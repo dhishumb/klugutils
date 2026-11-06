@@ -871,6 +871,10 @@ pub fn run(args: &[String]) -> color_eyre::Result<()> {
         if let Some(l) = kludge_storage::upgrade::rollback_leftover_line(&opened.db) {
             println!("{l}");
         }
+        // 7.1.1: an older kludge's plaintext leftovers, named, never removed.
+        for l in crate::legacy_store::leftover_lines() {
+            println!("{l}");
+        }
         return Ok(());
     };
     let rows = match &op {

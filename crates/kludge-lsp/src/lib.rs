@@ -30,6 +30,22 @@ pub use lang::{ServerSpec, server_for_ext, workspace_root};
 use server::{ServerCmd, ServerHandle, spawn_server};
 pub use server::{Cap, Goto, advertises, goto_locations, syncs_incrementally};
 
+/// Where the language servers' stderr lines go: unset until the binary's
+/// `main` calls [`set_stderr_log`], so a test binary (which never runs
+/// `main`) drains them and writes no file - never the real `~/.kludge`.
+static STDERR_LOG: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Send every language server's stderr to `path` (kludge's `dap.log`).
+/// The first call wins; `main` makes it, a test never does.
+pub fn set_stderr_log(path: PathBuf) {
+    let _ = STDERR_LOG.set(path);
+}
+
+/// The path [`set_stderr_log`] installed, `None` before that (a test).
+pub fn stderr_log() -> Option<PathBuf> {
+    STDERR_LOG.get().cloned()
+}
+
 /// An answer to one of the optional requests (rename, references,
 /// formatting, symbols, the go-to family): the value, "the server has no
 /// such capability" (the editor shows a one-line status, not an error),
@@ -1442,5 +1458,65 @@ mod goto_tests {
             vec![Location { uri, range: r(4) }]
         );
         assert!(goto_locations(None).is_empty(), "null is none");
+    }
+}
+
+/// 7.1.1: a test never writes the real `~/.kludge`. Language-server
+/// stderr from tests went to `~/.kludge/dap.log` until the path became
+/// one only `main` installs.
+#[cfg(test)]
+mod stderr_log_tests {
+    use std::path::{Path, PathBuf};
+
+    fn sources(dir: &Path, out: &mut Vec<(PathBuf, String)>) {
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                sources(&p, out);
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                let text = std::fs::read_to_string(&p).unwrap_or_default();
+                out.push((p, text));
+            }
+        }
+    }
+
+    #[test]
+    fn a_test_binary_has_no_stderr_log_and_only_main_installs_one() {
+        assert_eq!(super::stderr_log(), None, "nothing installs it in a test");
+        let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let mut files = Vec::new();
+        for c in std::fs::read_dir(crates).unwrap().flatten() {
+            let src = c.path().join("src");
+            if src.is_dir() {
+                sources(&src, &mut files);
+            }
+        }
+        // Split so this file's own test does not match itself.
+        let call = ["set_stderr", "_log("].concat();
+        let mut callers: Vec<String> = files
+            .iter()
+            .filter(|(p, text)| {
+                !p.ends_with("kludge-lsp/src/lib.rs")
+                    && text
+                        .lines()
+                        .any(|l| l.contains(&call) && !l.trim_start().starts_with("//"))
+            })
+            .map(|(p, _)| p.strip_prefix(crates).unwrap().display().to_string())
+            .collect();
+        callers.sort();
+        assert_eq!(callers, vec!["kludge-core/src/main.rs".to_string()]);
+        // No path of this crate's own is built from the home directory.
+        let home = ["home", "_dir("].concat();
+        for (p, text) in &files {
+            if p.strip_prefix(crates)
+                .is_ok_and(|r| r.starts_with("kludge-lsp"))
+            {
+                assert!(
+                    !text.contains(&home),
+                    "{} builds a path from the home",
+                    p.display()
+                );
+            }
+        }
     }
 }

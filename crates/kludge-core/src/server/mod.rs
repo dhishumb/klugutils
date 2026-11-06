@@ -968,6 +968,11 @@ pub fn serve() -> color_eyre::Result<()> {
     {
         eprintln!("kludge server: {line}");
     }
+    // 7.1.1: an older kludge's plaintext leftovers, one line each, never
+    // removed.
+    for line in crate::legacy_store::leftover_lines() {
+        eprintln!("kludge server: {line}");
+    }
     // The server's own background work - the index's upgrade pass and
     // git watch, the re-embed conversion - starts now and keeps ticking
     // with no session attached (sessions tick it too).

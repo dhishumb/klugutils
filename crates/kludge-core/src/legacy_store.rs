@@ -63,6 +63,84 @@ pub(crate) fn refuse_legacy_store() -> color_eyre::Result<()> {
     }
 }
 
+/// 7.1.1: the line `kludge db list` and the server log (at start) print
+/// for each plaintext leftover of an older kludge in the data dir;
+/// `{path}` and `{what}` are filled by [`leftover_line`]. Never deleted.
+pub const LEGACY_LEFTOVER_LINE: &str = "legacy: {path} ({what}) is plaintext from an older kludge; remove it when you no longer need it";
+
+/// A leftover of an older kludge in the data dir, named by its name only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Leftover {
+    pub path: PathBuf,
+    pub what: &'static str,
+}
+
+/// What a data-dir entry named `name` is, when it is a leftover: by name
+/// alone (and, for `db/`, that a `conf` is in it) - nothing is opened.
+fn leftover_kind(dir: &Path, name: &str, is_dir: bool) -> Option<&'static str> {
+    match name {
+        SLED_DIR if is_dir && dir.join(SLED_DIR).join("conf").exists() => {
+            Some("a pre-v2 sled store")
+        }
+        "imported" if is_dir => Some("legacy configs (imported)"),
+        _ if !is_dir && name.starts_with("config.toml.bak.") => Some("an old config backup"),
+        _ if !is_dir
+            && name.len() > "config.default..toml".len()
+            && name.starts_with("config.default.")
+            && name.ends_with(".toml") =>
+        {
+            Some("an old default config")
+        }
+        _ => None,
+    }
+}
+
+/// The leftovers in the data dir `dir`, in name order: a sled `db/` (one
+/// holding `conf`), `config.toml.bak.*`, `config.default.*.toml`,
+/// `imported/`. Reads the directory's names only; a symlink is not one.
+pub(crate) fn legacy_leftovers(dir: &Path) -> Vec<Leftover> {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out: Vec<Leftover> = rd
+        .flatten()
+        .filter_map(|e| {
+            let ft = e.file_type().ok()?;
+            if ft.is_symlink() {
+                return None;
+            }
+            let name = e.file_name().to_string_lossy().into_owned();
+            let what = leftover_kind(dir, &name, ft.is_dir())?;
+            Some(Leftover {
+                path: e.path(),
+                what,
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    out
+}
+
+/// One [`LEGACY_LEFTOVER_LINE`], the path shown `~/...` under `home`.
+pub(crate) fn leftover_line(l: &Leftover, home: Option<&Path>) -> String {
+    LEGACY_LEFTOVER_LINE
+        .replace("{path}", &shown(&l.path, home))
+        .replace("{what}", l.what)
+}
+
+/// Every leftover line for the default store's data dir.
+pub(crate) fn leftover_lines() -> Vec<String> {
+    let db = kludge_storage::default_db_path();
+    let Some(dir) = db.parent() else {
+        return Vec::new();
+    };
+    let home = dirs::home_dir();
+    legacy_leftovers(dir)
+        .iter()
+        .map(|l| leftover_line(l, home.as_deref()))
+        .collect()
+}
+
 fn shown(p: &Path, home: Option<&Path>) -> String {
     match home.and_then(|h| p.strip_prefix(h).ok().map(PathBuf::from)) {
         Some(rest) => format!("~/{}", rest.display()),
@@ -131,6 +209,84 @@ mod tests {
             "{n}"
         );
         assert!(n.contains("kludge migrate-sled"), "{n}");
+    }
+
+    #[test]
+    fn the_leftover_line_is_pinned() {
+        assert_eq!(
+            LEGACY_LEFTOVER_LINE,
+            "legacy: {path} ({what}) is plaintext from an older kludge; remove it when you \
+             no longer need it"
+        );
+        let h = home("pinned");
+        let l = Leftover {
+            path: h.join(".kludge/db"),
+            what: "a pre-v2 sled store",
+        };
+        assert_eq!(
+            leftover_line(&l, Some(&h)),
+            "legacy: ~/.kludge/db (a pre-v2 sled store) is plaintext from an older kludge; \
+             remove it when you no longer need it"
+        );
+    }
+
+    /// The 7.1.0 install's names: each leftover named once, by its name,
+    /// nothing else; nothing opened, nothing removed.
+    #[test]
+    fn leftovers_are_named_by_name_and_kept() {
+        let h = home("leftovers");
+        let k = h.join(".kludge");
+        for d in [
+            "db/blobs",
+            "imported",
+            "dap",
+            "agents.example",
+            "routing.example",
+            "rules.example",
+            "models",
+        ] {
+            std::fs::create_dir_all(k.join(d)).unwrap();
+        }
+        for f in [
+            "db/conf",
+            "db/db",
+            "kludge.db",
+            "config.default.v1.4.0.toml",
+            "config.toml.bak.20260510-123330",
+            "config.toml",
+            "config.default.toml",
+            "draft.log",
+            "examples.README.md",
+        ] {
+            std::fs::write(k.join(f), b"x").unwrap();
+        }
+        // A symlink by a leftover's name is not one.
+        std::os::unix::fs::symlink(k.join("draft.log"), k.join("config.toml.bak.link")).unwrap();
+        let lines: Vec<String> = legacy_leftovers(&k)
+            .iter()
+            .map(|l| leftover_line(l, Some(&h)))
+            .collect();
+        let tail = "is plaintext from an older kludge; remove it when you no longer need it";
+        assert_eq!(
+            lines,
+            vec![
+                format!(
+                    "legacy: ~/.kludge/config.default.v1.4.0.toml (an old default config) {tail}"
+                ),
+                format!(
+                    "legacy: ~/.kludge/config.toml.bak.20260510-123330 (an old config backup) {tail}"
+                ),
+                format!("legacy: ~/.kludge/db (a pre-v2 sled store) {tail}"),
+                format!("legacy: ~/.kludge/imported (legacy configs (imported)) {tail}"),
+            ]
+        );
+        assert!(
+            k.join("db/conf").exists() && k.join("imported").exists(),
+            "kept"
+        );
+        // A `db/` without `conf` is not a sled store.
+        std::fs::remove_file(k.join("db/conf")).unwrap();
+        assert!(legacy_leftovers(&k).iter().all(|l| !l.path.ends_with("db")));
     }
 
     #[test]

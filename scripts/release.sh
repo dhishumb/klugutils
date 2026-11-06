@@ -121,6 +121,10 @@ rm -rf "$STAGE"
 mkdir -p "$STAGE/scripts"
 install -m 755 target/release/kludge "$STAGE/kludge"
 install -m 755 scripts/install.sh    "$STAGE/scripts/install.sh"
+# The helpers install.sh sources (7.1.1: install-lib.sh; codesign-lib.sh
+# since 7.0, which the tarball lacked).
+install -m 644 scripts/install-lib.sh  "$STAGE/scripts/install-lib.sh"
+install -m 644 scripts/codesign-lib.sh "$STAGE/scripts/codesign-lib.sh"
 for f in README.md CHANGELOG.md LICENSE; do
     if [[ -f "$f" ]]; then
         cp "$f" "$STAGE/$f"

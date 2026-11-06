@@ -352,11 +352,21 @@ cargo run --release           # builds + launches
 ./target/release/kludge --version   # → kludge 3.18.0
 ```
 
+The script always builds the checkout it runs from (`cargo build
+--release`: a no-op when the build is current) and refuses a binary
+whose `--version` is not the workspace version in `Cargo.toml`, so a
+stale `target/release/kludge` is never installed. The build's features
+come from `--features <list>` or `KLUDGE_FEATURES`, else the ones the
+last install recorded in `~/.kludge/install.json`, else the defaults; a
+`features:` line names the choice and where it came from. Nothing needs
+passing by hand on a re-install.
+
 Override script behaviour:
 
 ```sh
 PREFIX=/usr/local      ./scripts/install.sh   # /usr/local/bin (needs sudo)
-SKIP_BUILD=1           ./scripts/install.sh   # reuse target/release/kludge
+./scripts/install.sh --features agent-azure   # extra cargo features (recorded for the next install)
+KLUDGE_BIN=./kludge    ./scripts/install.sh --upgrade   # a prebuilt binary, no build
 KLUDGE_SKIP_SERVER_STOP=1 ./scripts/install.sh # leave a running server alone
 ./scripts/install.sh --upgrade                # binary only, no next-steps text
 ./scripts/install.sh --help                   # all flags

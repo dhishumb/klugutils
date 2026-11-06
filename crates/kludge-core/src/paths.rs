@@ -103,25 +103,48 @@ pub fn store_home() -> Option<PathBuf> {
 }
 
 /// 7.0, on every start (the server, every CLI opener, the client): the
-/// data dir owner-only - `0700` dirs, `0600` files - for what kludge
-/// keeps there. The data dir is the store's directory: `~/.kludge`, or
-/// `$KLUDGE_DB_PATH`'s parent, and then nothing in the real `~/.kludge`
-/// is touched. Best effort: an error leaves a mode as it was.
-pub fn tighten_data_dir() {
+/// data dir owner-only - `0700` dirs, `0600` files. The data dir is the
+/// store's directory: `~/.kludge`, where (7.1.1) every entry is tightened,
+/// or `$KLUDGE_DB_PATH`'s parent, and then only the store's own files and
+/// nothing in the real `~/.kludge`. `deep` (the daemon's and standalone's
+/// start) walks `~/.kludge` to the bottom; otherwise (a CLI opener, the
+/// client, `__complete`) only its top-level entries - a `0700` dir already
+/// shuts what is under it, and the walk costs ~14 ms over a 5,000-file
+/// venv (`measure_tighten_walk`). Best effort: an error leaves a mode as
+/// it was.
+pub fn tighten_data_dir(deep: bool) {
     let db = kludge_storage::default_db_path();
-    tighten(&db, !db_overridden());
+    tighten(
+        &db,
+        !db_overridden(),
+        if deep { TIGHTEN_MAX_DEPTH } else { 0 },
+    );
 }
 
-/// [`tighten_data_dir`] for the store at `db`: its directory and the
+/// [`tighten_data_dir`] for the store at `db`. With `default_layout`
+/// (`~/.kludge`) the whole directory, recursively (7.1.1: older entries -
+/// a pre-v2 `db/`, config backups, `dap/`, `draft.log` - stayed `0644` /
+/// `0755` under a `0700` dir): every directory `0700`, every regular file
+/// `0600` - an owner execute bit kept (`dap/python`'s venv scripts), so
+/// `0755` -> `0700` - only entries the current uid owns (a foreign one is
+/// skipped with what is under it), symlinks never followed, an entry
+/// already owner-only left alone (no write: `models/`' multi-GB files cost
+/// one `lstat`). Without it (`$KLUDGE_DB_PATH`) only the directory and the
 /// store's files (`kludge.db`, `-wal`, `-shm`, `.lock`, an
-/// `.before-import-*` backup); with `default_layout` (`~/.kludge`) also
-/// `server.log`, `server.json`, `dap.log`, `install.json`, and `run/`,
-/// `models/`, `slm/`, `imported/` throughout (symlinks never followed).
-pub(crate) fn tighten(db: &std::path::Path, default_layout: bool) {
+/// `.before-import-*` backup, the recovery blob).
+pub(crate) fn tighten(db: &std::path::Path, default_layout: bool, max_depth: usize) {
     let Some(dir) = db.parent().filter(|d| !d.as_os_str().is_empty()) else {
         return;
     };
-    set_mode(dir, 0o700);
+    // The data dir itself may be a symlink to where the user keeps it:
+    // that target is the data dir, so it is followed (only here).
+    if let Ok(m) = std::fs::metadata(dir) {
+        tighten_entry(dir, &m);
+    }
+    if default_layout {
+        tighten_tree(dir, 0, max_depth);
+        return;
+    }
     let Some(name) = db.file_name().map(|n| n.to_string_lossy().into_owned()) else {
         return;
     };
@@ -130,58 +153,84 @@ pub(crate) fn tighten(db: &std::path::Path, default_layout: bool) {
     };
     for e in rd.flatten() {
         let fname = e.file_name().to_string_lossy().into_owned();
-        let Ok(ft) = e.file_type() else { continue };
-        if ft.is_symlink() {
+        if !(fname.starts_with(&name) || fname.starts_with("db-key.age")) {
             continue;
         }
-        let path = e.path();
-        if (fname.starts_with(&name) || fname.starts_with("db-key.age")) && ft.is_file() {
-            // kludge.db, -wal, -shm, .lock, .enc-tmp, .before-import-*;
-            // the recovery blob and its sidecar (7.1).
-            set_mode(&path, 0o600);
-        } else if default_layout {
-            match fname.as_str() {
-                "server.log" | "server.json" | "dap.log" | "install.json" if ft.is_file() => {
-                    set_mode(&path, 0o600)
-                }
-                "run" | "models" | "slm" | "imported" if ft.is_dir() => tighten_tree(&path, 0),
-                _ => {}
-            }
+        // kludge.db, -wal, -shm, .lock, .enc-tmp, .before-import-*; the
+        // recovery blob and its sidecar (7.1).
+        if let Ok(m) = e.metadata()
+            && m.file_type().is_file()
+        {
+            tighten_entry(&e.path(), &m);
         }
     }
 }
 
-fn tighten_tree(dir: &std::path::Path, depth: usize) {
-    set_mode(dir, 0o700);
-    if depth > 8 {
-        return;
-    }
+/// How deep a deep [`tighten_tree`] goes: no symlink is followed, so
+/// there is no cycle - this only bounds the recursion.
+pub(crate) const TIGHTEN_MAX_DEPTH: usize = 64;
+
+/// Tighten `dir`'s entries; below them while `depth < max_depth`.
+fn tighten_tree(dir: &std::path::Path, depth: usize, max_depth: usize) {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
     };
     for e in rd.flatten() {
-        let Ok(ft) = e.file_type() else { continue };
+        // `DirEntry::metadata` is an `lstat`: a symlink is itself.
+        let Ok(m) = e.metadata() else { continue };
+        let ft = m.file_type();
+        if ft.is_symlink() || !owned_by_me(&m) {
+            continue;
+        }
+        let path = e.path();
         if ft.is_dir() {
-            tighten_tree(&e.path(), depth + 1);
+            // Tightened before it is read: a dir the owner cannot list
+            // gets its owner bits back first.
+            tighten_entry(&path, &m);
+            if depth < max_depth {
+                tighten_tree(&path, depth + 1, max_depth);
+            }
         } else if ft.is_file() {
-            set_mode(&e.path(), 0o600);
+            tighten_entry(&path, &m);
         }
     }
 }
 
+/// The owner-only mode for an entry now `mode`: group and other bits
+/// dropped, the owner's `rwx` (a dir) or `rw` (a file) set, a file's
+/// owner execute bit kept; `None` when it is owner-only already.
+pub(crate) fn owner_only(mode: u32, is_dir: bool) -> Option<u32> {
+    if mode & 0o077 == 0 {
+        return None;
+    }
+    Some((mode & 0o700) | if is_dir { 0o700 } else { 0o600 })
+}
+
 #[cfg(unix)]
-fn set_mode(path: &std::path::Path, mode: u32) {
+fn owned_by_me(m: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid has no preconditions.
+    m.uid() == unsafe { libc::geteuid() }
+}
+
+#[cfg(not(unix))]
+fn owned_by_me(_m: &std::fs::Metadata) -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn tighten_entry(path: &std::path::Path, m: &std::fs::Metadata) {
     use std::os::unix::fs::PermissionsExt;
-    if let Ok(m) = std::fs::symlink_metadata(path)
-        && m.permissions().mode() & 0o777 != mode
-        && m.permissions().mode() & 0o077 != 0
-    {
+    if !owned_by_me(m) {
+        return;
+    }
+    if let Some(mode) = owner_only(m.permissions().mode() & 0o7777, m.is_dir()) {
         let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
     }
 }
 
 #[cfg(not(unix))]
-fn set_mode(_path: &std::path::Path, _mode: u32) {}
+fn tighten_entry(_path: &std::path::Path, _m: &std::fs::Metadata) {}
 
 #[cfg(test)]
 mod tests {
@@ -240,7 +289,7 @@ mod tests {
         ] {
             loose(&p);
         }
-        tighten(&home.join("kludge.db"), true);
+        tighten(&home.join("kludge.db"), true, TIGHTEN_MAX_DEPTH);
         assert_eq!(mode(&home), 0o700);
         for d in ["run", "models", "models/llm/m", "slm", "imported"] {
             assert_eq!(mode(&home.join(d)), 0o700, "{d}");
@@ -256,9 +305,188 @@ mod tests {
         ] {
             assert_eq!(mode(&home.join(f)), 0o600, "{f}");
         }
-        // Not kludge's: left alone.
-        assert_eq!(mode(&home.join("other")), 0o755);
-        assert_eq!(mode(&home.join("other/keep.txt")), 0o644);
+        // 7.1.1: an entry of no fixed name is tightened too.
+        assert_eq!(mode(&home.join("other")), 0o700);
+        assert_eq!(mode(&home.join("other/keep.txt")), 0o600);
+        let _ = std::fs::remove_dir_all(home.parent().unwrap());
+    }
+
+    /// 7.1.1: every entry under `~/.kludge`, at any depth, the names the
+    /// 7.1.0 install left loose included; an owner execute bit kept; a
+    /// symlink - in the tree, to a file or a dir outside it - never
+    /// followed, so its target keeps its mode; an owner-only entry
+    /// untouched.
+    #[test]
+    fn every_entry_is_tightened_and_a_symlink_target_outside_keeps_its_mode() {
+        let root = scratch("walk");
+        let home = root.join(".kludge");
+        for d in [
+            "agents.example",
+            "dap/python/bin",
+            "dap/js-debug/src",
+            "db/blobs",
+            "routing.example/a/b/c",
+            "rules.example",
+        ] {
+            std::fs::create_dir_all(home.join(d)).unwrap();
+        }
+        let files = [
+            "kludge.db",
+            "config.default.v1.4.0.toml",
+            "config.toml.bak.20260510-123330",
+            "draft.log",
+            "examples.README.md",
+            "db/conf",
+            "db/db",
+            "db/blobs/1",
+            "dap/js-debug/src/dapDebugServer.js",
+            "routing.example/a/b/c/deep.toml",
+            "agents.example/claude.toml",
+        ];
+        for f in files {
+            std::fs::write(home.join(f), b"x").unwrap();
+        }
+        std::fs::write(home.join("dap/python/bin/pip"), b"#!/bin/sh\n").unwrap();
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("target.txt"), b"x").unwrap();
+        std::os::unix::fs::symlink(outside.join("target.txt"), home.join("rules.example/link"))
+            .unwrap();
+        std::os::unix::fs::symlink(&outside, home.join("dap/outside-dir")).unwrap();
+        // Already owner-only: a read-only file stays read-only.
+        std::fs::write(home.join("sealed"), b"x").unwrap();
+        std::fs::set_permissions(home.join("sealed"), std::fs::Permissions::from_mode(0o400))
+            .unwrap();
+        let set = |p: &std::path::Path, m: u32| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap()
+        };
+        for d in [
+            "",
+            "agents.example",
+            "dap",
+            "dap/python",
+            "dap/python/bin",
+            "dap/js-debug",
+            "dap/js-debug/src",
+            "db",
+            "db/blobs",
+            "routing.example",
+            "routing.example/a",
+            "routing.example/a/b",
+            "routing.example/a/b/c",
+            "rules.example",
+        ] {
+            set(&home.join(d), 0o755);
+        }
+        for f in files {
+            set(&home.join(f), 0o644);
+        }
+        set(&home.join("dap/python/bin/pip"), 0o755);
+        set(&outside, 0o755);
+        set(&outside.join("target.txt"), 0o644);
+
+        tighten(&home.join("kludge.db"), true, TIGHTEN_MAX_DEPTH);
+
+        assert_eq!(mode(&home), 0o700);
+        for d in [
+            "agents.example",
+            "dap",
+            "dap/python",
+            "dap/python/bin",
+            "dap/js-debug/src",
+            "db",
+            "db/blobs",
+            "routing.example/a/b/c",
+            "rules.example",
+        ] {
+            assert_eq!(mode(&home.join(d)), 0o700, "{d}");
+        }
+        for f in files {
+            assert_eq!(mode(&home.join(f)), 0o600, "{f}");
+        }
+        assert_eq!(
+            mode(&home.join("dap/python/bin/pip")),
+            0o700,
+            "owner x kept"
+        );
+        assert_eq!(mode(&home.join("sealed")), 0o400, "owner-only: untouched");
+        // Outside the tree, reached only through symlinks: unchanged.
+        assert_eq!(mode(&outside), 0o755);
+        assert_eq!(mode(&outside.join("target.txt")), 0o644);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A CLI opener's start (not deep): every top-level entry, nothing
+    /// under a directory - the `0700` dir already shuts it.
+    #[test]
+    fn a_shallow_start_tightens_the_top_level_only() {
+        let home = scratch("shallow").join(".kludge");
+        std::fs::create_dir_all(home.join("db/blobs")).unwrap();
+        std::fs::write(home.join("draft.log"), b"x").unwrap();
+        std::fs::write(home.join("db/conf"), b"x").unwrap();
+        for p in [
+            home.clone(),
+            home.join("db"),
+            home.join("db/blobs"),
+            home.join("draft.log"),
+            home.join("db/conf"),
+        ] {
+            loose(&p);
+        }
+        tighten(&home.join("kludge.db"), true, 0);
+        assert_eq!(mode(&home), 0o700);
+        assert_eq!(mode(&home.join("db")), 0o700);
+        assert_eq!(mode(&home.join("draft.log")), 0o600);
+        assert_eq!(mode(&home.join("db/blobs")), 0o755, "not walked");
+        assert_eq!(mode(&home.join("db/conf")), 0o644, "not walked");
+        let _ = std::fs::remove_dir_all(home.parent().unwrap());
+    }
+
+    #[test]
+    fn owner_only_drops_group_and_other_and_keeps_owner_execute() {
+        assert_eq!(owner_only(0o644, false), Some(0o600));
+        assert_eq!(owner_only(0o755, false), Some(0o700));
+        assert_eq!(owner_only(0o755, true), Some(0o700));
+        assert_eq!(owner_only(0o444, false), Some(0o600));
+        assert_eq!(owner_only(0o4755, false), Some(0o700), "setuid dropped");
+        assert_eq!(owner_only(0o600, false), None);
+        assert_eq!(owner_only(0o400, false), None);
+        assert_eq!(owner_only(0o700, true), None);
+    }
+
+    /// The cost of a start's walk once everything is tight: one `lstat`
+    /// per entry, no write. Run alone: `cargo test -p kludge-core --bin
+    /// kludge --release measure_tighten_walk -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn measure_tighten_walk() {
+        let home = scratch("measure").join(".kludge");
+        let mut n = 0;
+        for d in 0..50 {
+            let dir = home.join(format!("dap/python/lib/site-packages/pkg{d}/sub"));
+            std::fs::create_dir_all(&dir).unwrap();
+            for f in 0..100 {
+                std::fs::write(dir.join(format!("m{f}.py")), b"x").unwrap();
+                n += 1;
+            }
+        }
+        std::fs::write(home.join("kludge.db"), b"x").unwrap();
+        let t = std::time::Instant::now();
+        tighten(&home.join("kludge.db"), true, TIGHTEN_MAX_DEPTH);
+        let first = t.elapsed();
+        let mut runs = Vec::new();
+        for _ in 0..20 {
+            let t = std::time::Instant::now();
+            tighten(&home.join("kludge.db"), true, TIGHTEN_MAX_DEPTH);
+            runs.push(t.elapsed());
+        }
+        runs.sort();
+        println!(
+            "tighten walk, {n} files + {} dirs: first (chmod) {first:?}, then median {:?}, p95 {:?}",
+            50 * 2 + 4,
+            runs[runs.len() / 2],
+            runs[runs.len() * 95 / 100]
+        );
         let _ = std::fs::remove_dir_all(home.parent().unwrap());
     }
 
@@ -288,7 +516,7 @@ mod tests {
         ] {
             loose(&p);
         }
-        tighten(&data.join("kludge.db"), false);
+        tighten(&data.join("kludge.db"), false, TIGHTEN_MAX_DEPTH);
         assert_eq!(mode(&data), 0o700);
         assert_eq!(mode(&data.join("kludge.db")), 0o600);
         // Not the store's: an overridden dir is not ~/.kludge.

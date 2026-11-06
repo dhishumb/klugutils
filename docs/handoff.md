@@ -94,7 +94,8 @@ Microsoft Graph for OneNote, PingID MFA.
   --tests`. Then: `Cargo.toml` line 11 version, `cargo update -w`,
   README `git checkout vX` pins, CHANGELOG header + Upgrading, commit
   `release: vX — ...`, annotated tag, push main + tag, `cargo build
-  --release`, `SKIP_BUILD=1 ./scripts/install.sh --upgrade`, `kludge
+  --release`, `./scripts/install.sh --upgrade` (7.1.1: it always builds
+  the checkout - a no-op after that build - and checks the version), `kludge
   --version`. Every change ships as a bump (patch / minor / major).
   Build the release from a clean detached worktree of the tag if a
   builder is editing the tree.

@@ -2752,7 +2752,6 @@ name = "kludge-lsp"
 version = "7.1.0"
 dependencies = [
  "async-lsp",
- "dirs 5.0.1",
  "futures",
  "kludge-log",
  "lsp-types",

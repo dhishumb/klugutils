@@ -6,6 +6,41 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+Upgrading: `git fetch --tags && git checkout v7.1.1 && ./scripts/install.sh --upgrade` (a patch; the server restarts as in 7.1.0, after it asks).
+
+- **Everything in `~/.kludge` is owner-only.** 7.1.0 tightened a fixed
+  list, so older entries (`db/`, `dap/`, `draft.log`, config backups,
+  the `*.example` folders) stayed `0644` / `0755` inside a `0700`
+  directory. The server's (and standalone's) start now walks the whole
+  of `~/.kludge`: every directory `0700`, every file `0600` (a file the
+  owner could execute keeps that bit: `0755` becomes `0700`, so the
+  debugger's `~/.kludge/dap/python` venv still runs), only entries you
+  own, symlinks never followed, an entry already owner-only untouched.
+  Every other start (a CLI command, the client) tightens the top level
+  only - a `0700` directory already shuts what is under it, and the walk
+  costs about 14 ms over a 5,000-file venv. With `KLUDGE_DB_PATH` set,
+  only the store's own directory and files, as before.
+- **Old plaintext files are named.** `kludge db list` and the server log
+  (at start) print one line for each plaintext leftover of an older
+  kludge, found by its name only - never opened, never deleted: a pre-v2
+  sled `db/`, `config.toml.bak.*`, `config.default.*.toml`, `imported/`.
+  `legacy: ~/.kludge/db (a pre-v2 sled store) is plaintext from an older
+  kludge; remove it when you no longer need it`.
+- **Tests no longer write `~/.kludge/dap.log`.** Language servers'
+  stderr goes to `dap.log` only when the kludge binary's `main` says so;
+  a test binary drains it. A guard test fails if anything else installs
+  the path.
+- **`install.sh` always builds the checkout.** No more reusing whatever
+  `target/release/kludge` is there: unless `KLUDGE_BIN` is set (a release
+  tarball), it runs `cargo build --release` (a no-op when current) and
+  refuses to install a binary whose `--version` is not the workspace
+  version. `SKIP_BUILD=1` without `KLUDGE_BIN` is ignored, with a warning.
+  The features come from `--features <list>` / `KLUDGE_FEATURES`, else
+  the ones the last install recorded in `~/.kludge/install.json` (now
+  written `0600` with `"features": [...]`), else the defaults - printed
+  as one `features:` line. `scripts/test-install-lib.sh` tests the choice
+  on a scratch home.
+
 ## [7.1.0] — 2026-11-05
 
 Upgrading: `git fetch --tags && git checkout v7.1.0 && ./scripts/install.sh --upgrade` (the installer restarts the server itself, after it asks; from 6.x this is the upgrade that encrypts the store, with a rollback copy until the new server is proven).

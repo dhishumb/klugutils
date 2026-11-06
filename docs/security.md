@@ -211,7 +211,7 @@ client-side copy.
 | Test-free fallback trace | `/tmp/kludge-dap.log` when there is no home | (see Data at rest) |
 
 Inside `~/.kludge`, owner-only since 7.0: `dap.log` and `draft.log`
-are created `0600` (and every file and directory is tightened on start: see Data at rest).
+are created `0600` (and every file and directory is tightened on the server's start, the top level on every other: see Data at rest).
 
 ## Logs and `Debug`
 
@@ -425,18 +425,46 @@ are created `0600` (and every file and directory is tightened on start: see Data
   is never exported). `kludge db import <file> [--replace]` re-keys it
   under the new Mac's key. The passphrase comes from the tty with echo
   off, or as one stdin line; never argv or env.
-- **Modes.** Every start makes `~/.kludge` and its `run/`, `models/`,
-  `slm/` and `imported/` `0700`, and the store, its WAL, `server.log`,
-  `server.json`, `dap.log`, `install.json` and (7.1) `db-key.age` with its sidecar `0600`. With
-  `KLUDGE_DB_PATH`, only that directory is tightened. There is no
-  process umask, because every child (the inline shell, git, `!sh`,
-  builds) would inherit it and write `0600` files into the user's repos.
-  kludge's own files get explicit modes instead.
-- **Legacy configs.** `~/.kludge/imported/*.toml` holds the pre-3.8
-  config files, which were imported into the store long ago. They are
-  plaintext and may hold an API key. kludge leaves them in place, with
-  `0600` / `0700` modes; delete them by hand once you no longer need
-  them.
+- **Modes (7.1.1).** The server's and standalone's start walks the whole
+  of `~/.kludge`, recursively: every directory `0700`, every regular file
+  `0600` (an owner execute bit is kept, so `0755` becomes `0700`: the
+  debugger's `dap/python` venv still runs). Only entries owned by the
+  current uid are changed (a foreign one is skipped with what is under
+  it), symlinks are never followed (a link's target outside keeps its
+  mode; only `~/.kludge` itself is followed when it is a link), and an
+  entry already owner-only is not written. Every other start (a CLI
+  opener, the client, `__complete`) tightens the top level only: a `0700`
+  directory already shuts what is under it, and the walk costs ~14 ms
+  over a 5,000-file tree (`paths::tests::measure_tighten_walk`, release:
+  first pass with the chmods 110 ms, then median 14.4 ms, p95 16.3 ms).
+  7.0 and 7.1.0 tightened a fixed list, so older entries (`db/`, `dap/`,
+  `draft.log`, config backups) stayed `0644` / `0755`. With
+  `KLUDGE_DB_PATH`, only that directory and the store's own files
+  (`kludge.db`, WAL, `-shm`, `.lock`, backups, `db-key.age` with its
+  sidecar) are tightened. There is no process umask, because every child
+  (the inline shell, git, `!sh`, builds) would inherit it and write
+  `0600` files into the user's repos. kludge's own files get explicit
+  modes instead (`install.json`: `0600`, written by `install.sh`).
+- **Legacy plaintext leftovers (7.1.1).** Files an older kludge left in
+  the data dir are plaintext and may hold an API key. kludge never opens
+  or deletes them; it names them, found by name only, one line each in
+  `kludge db list` and in the server log at start:
+  `legacy: <path> (<what>) is plaintext from an older kludge; remove it
+  when you no longer need it`
+  (`legacy_store::LEGACY_LEFTOVER_LINE`), where `<what>` is:
+  - `a pre-v2 sled store` - a `db/` directory holding `conf`;
+  - `an old config backup` - `config.toml.bak.*`;
+  - `an old default config` - `config.default.*.toml`;
+  - `legacy configs (imported)` - `imported/` (the pre-3.8 config files,
+    imported into the store long ago).
+
+  They keep the owner-only modes above; delete them by hand once you no
+  longer need them.
+- **Tests and `~/.kludge`.** A test never writes the real `~/.kludge`:
+  language servers' stderr reaches `dap.log` only through the path the
+  binary's `main` installs (`kludge_lsp::set_stderr_log`); a test binary
+  installs none and drains it (guard:
+  `kludge-lsp` `stderr_log_tests`).
 - **Proof.** `scripts/keychain-proof.sh`, run 2026-11-05 on a scratch
   data dir with the signed release build and the real login keychain:
   - 30 tables and 395 rows migrated;

@@ -2595,11 +2595,23 @@ storage crate's `platform_provider` - the Keychain, a debug build's
 `KLUDGE_TEST_DB_KEY` first -, `server::older_server_version` as the
 migration's older-server check, and a fatal hook that prints a pinned
 refusal line and exits 1; `__complete` gets no fatal hook, it stays
-silent) and `paths::tighten_data_dir` (the store's directory `0700` and
-its files `0600`; for the default `~/.kludge` also `server.log`,
-`server.json`, `dap.log`, `install.json` and `run/` `models/` `slm/`
-`imported/` throughout; with `KLUDGE_DB_PATH` set only that directory -
-`paths::tighten`, tests `paths::tests`). `paths::store_home()` is `None`
+silent) and `paths::tighten_data_dir(deep)` (7.1.1: for the default
+`~/.kludge` every entry - directories `0700`, regular files `0600` with
+an owner execute bit kept (`paths::owner_only`: `0755` -> `0700`), only
+entries the euid owns (a foreign dir is skipped with its subtree),
+symlinks never followed (only `~/.kludge` itself, when it is one), an
+owner-only entry not written; `deep` - the daemon and `--standalone` -
+walks to the bottom, every other start the top level only (~14 ms over
+5,000 files, `measure_tighten_walk`); with `KLUDGE_DB_PATH` set only that
+directory and the store's files - `paths::tighten`, tests
+`paths::tests`). Then `kludge_lsp::set_stderr_log(~/.kludge/dap.log)`:
+only `main` installs it, so a test binary's language servers write no
+file (guard `kludge-lsp` `stderr_log_tests`). `legacy_store::
+leftover_lines` names an older kludge's plaintext leftovers by name only
+(a sled `db/` with `conf`, `config.toml.bak.*`, `config.default.*.toml`,
+`imported/`; `LEGACY_LEFTOVER_LINE`, pinned by
+`the_leftover_line_is_pinned`): printed by `kludge db list` and logged by
+`serve` at start, never opened or deleted. `paths::store_home()` is `None`
 under `KLUDGE_DB_PATH` (and in tests), so the legacy config import never
 reads the real `~/.kludge` then; `server_running()` / `server_meta()`
 read `paths::runtime_dir_path()` and create nothing. Test binaries never

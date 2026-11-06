@@ -3,7 +3,7 @@
 #
 # Two install modes:
 #
-#   default   Full install — build (or reuse) release binary, install it,
+#   default   Full install — build the release binary, install it,
 #             print the next steps. Nothing is seeded: config lives in the
 #             database, ~/.kludge/kludge.db is created the first time the
 #             server starts, and unsaved documents use built-in defaults. A
@@ -14,16 +14,22 @@
 #             next-steps text. Pair with KLUDGE_BIN when running from a
 #             release tarball.
 #
-# Sources for the binary (checked in order):
+# The binary (7.1.1): $KLUDGE_BIN when set (release tarballs set it to
+# ./kludge); otherwise this checkout is always built - `cargo build
+# --release [--features ...]`, a no-op when the build is current - and the
+# result must report the workspace version in Cargo.toml, or nothing is
+# installed. A stale target/release/kludge is never reused.
 #
-#   1. $KLUDGE_BIN          # explicit path; release tarballs set this to ./kludge
-#   2. target/release/kludge # output of `cargo build --release`
-#   3. cargo build --release # falls through to a fresh build when neither exists
-#                            # (skipped if SKIP_BUILD=1)
+# Features, in this order (one `features:` line says which and why):
+#   1. --features <list>, then $KLUDGE_FEATURES, passed to cargo as given;
+#   2. the features the last install recorded in ~/.kludge/install.json
+#      (every install records them there, beside the checkout);
+#   3. the default features.
 #
 # Override targets:
 #   PREFIX=/usr/local      ./scripts/install.sh   # install to /usr/local/bin
-#   SKIP_BUILD=1           ./scripts/install.sh   # reuse existing target/release/kludge
+#   ./scripts/install.sh --features agent-azure  # a build with the Azure agent
+#   KLUDGE_FEATURES=agent-azure ./scripts/install.sh   # the same
 #   KLUDGE_BIN=./kludge    ./scripts/install.sh --upgrade   # release-tarball flow
 #   KLUDGE_SKIP_SERVER_STOP=1 ./scripts/install.sh # leave a running server alone
 #   KLUDGE_KEEP_IMAGE_PROTOCOL=1 ./scripts/install.sh # don't touch image_protocol
@@ -60,13 +66,32 @@ set -euo pipefail
 
 MODE="full"
 ASSUME_YES=0
-for arg in "$@"; do
+CLI_FEATURES=""
+while (( $# > 0 )); do
+    arg="$1"
+    shift
     case "$arg" in
         --upgrade) MODE="upgrade" ;;
         --full)    MODE="full" ;;
         --yes|-y)  ASSUME_YES=1 ;;
+        --features)
+            if (( $# == 0 )) || [[ -z "$1" ]]; then
+                printf '\033[33m⚠\033[0m --features needs a list (see --help)\n' >&2
+                exit 1
+            fi
+            CLI_FEATURES="$1"
+            shift
+            ;;
+        --features=*)
+            CLI_FEATURES="${arg#--features=}"
+            if [[ -z "$CLI_FEATURES" ]]; then
+                printf '\033[33m⚠\033[0m --features needs a list (see --help)\n' >&2
+                exit 1
+            fi
+            ;;
         -h|--help)
-            sed -n '2,57p' "$0" | sed 's/^# \{0,1\}//'
+            # The header comment, up to its first blank line.
+            awk 'NR > 1 && /^$/ { exit } NR > 1' "$0" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *)
@@ -91,8 +116,14 @@ info() { printf '\033[36m▸\033[0m %s\n' "$*"; }
 ok()   { printf '\033[32m✓\033[0m %s\n' "$*"; }
 warn() { printf '\033[33m⚠\033[0m %s\n' "$*" >&2; }
 
-# 1. Locate or build the binary. Priority: KLUDGE_BIN → existing
-# target/release/kludge → fresh cargo build (unless SKIP_BUILD=1).
+# shellcheck source=scripts/install-lib.sh
+source "$REPO_ROOT/scripts/install-lib.sh"
+
+# 1. The binary: KLUDGE_BIN, else this checkout built (always: cargo is
+# incremental) with the features select_features picks.
+INSTALL_JSON="$KLUDGE_DIR/install.json"
+select_features "$CLI_FEATURES" "$INSTALL_JSON"
+BUILT=0
 SOURCE_BIN=""
 if [[ -n "${KLUDGE_BIN:-}" ]]; then
     # Accept either the binary itself or a directory containing it, so
@@ -112,23 +143,39 @@ if [[ -n "${KLUDGE_BIN:-}" ]]; then
         exit 1
     fi
     info "using prebuilt binary at $SOURCE_BIN"
-elif [[ -x "target/release/kludge" && "${SKIP_BUILD:-0}" == "1" ]]; then
-    SOURCE_BIN="target/release/kludge"
-    info "SKIP_BUILD=1 — reusing $SOURCE_BIN"
+    # Its features are not known here: the last record is kept.
+    if [[ -n "$CLI_FEATURES" || -n "${KLUDGE_FEATURES:-}" ]]; then
+        warn "--features / KLUDGE_FEATURES do nothing with KLUDGE_BIN (nothing is built)"
+    fi
+    SELECTED_FEATURES="$(recorded_features "$INSTALL_JSON" || true)"
 else
+    if [[ "${SKIP_BUILD:-0}" == "1" ]]; then
+        warn "SKIP_BUILD=1 only applies with KLUDGE_BIN; building this checkout"
+    fi
     if ! command -v cargo >/dev/null 2>&1; then
         warn "cargo not found on PATH — install Rust via https://rustup.rs"
         warn "or pass KLUDGE_BIN=<path-to-kludge> to skip the build step"
         exit 1
     fi
-    info "building release binary (this can take a couple of minutes)…"
-    cargo build --release
+    info "$(features_line)"
+    info "building release binary (a no-op when it is current; a full build takes a few minutes)…"
+    if [[ -n "$SELECTED_FEATURES" ]]; then
+        cargo build --release --features "$SELECTED_FEATURES"
+    else
+        cargo build --release
+    fi
     SOURCE_BIN="target/release/kludge"
+    BUILT=1
     ok "built $SOURCE_BIN"
 fi
 if [[ ! -x "$SOURCE_BIN" ]]; then
     warn "binary not found at $SOURCE_BIN"
     exit 1
+fi
+# The binary must be this checkout's version (a tarball without
+# Cargo.toml has nothing to compare against).
+if (( BUILT )) || [[ -f "$REPO_ROOT/Cargo.toml" ]]; then
+    check_built_version "$SOURCE_BIN" "$REPO_ROOT/Cargo.toml" || exit 1
 fi
 
 # The store the server opens; with one, the install is the safe upgrade.
@@ -362,15 +409,14 @@ fi
 
 # 2b. Record the checkout this install came from, for the server's daily
 # update check (`[ui] update_check`: `git ls-remote --tags` against this
-# checkout's origin; `kludge --check-update` asks now). Only a git
-# checkout is recorded - a release tarball has no remote to ask.
+# checkout's origin; `kludge --check-update` asks now), and the features
+# it was built with, for the next install (7.1.1). Only a git checkout is
+# recorded - a release tarball has no remote to ask, nor a build whose
+# features to keep, so it leaves an earlier record alone.
 if [[ -e "$REPO_ROOT/.git" ]]; then
     mkdir -p "$KLUDGE_DIR"
-    esc_root="${REPO_ROOT//\\/\\\\}"
-    esc_root="${esc_root//\"/\\\"}"
-    printf '{"checkout": "%s", "installed_at": "%s"}\n' \
-        "$esc_root" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$KLUDGE_DIR/install.json"
-    ok "recorded the checkout in $KLUDGE_DIR/install.json (update check)"
+    write_install_json "$INSTALL_JSON" "$REPO_ROOT" "$SELECTED_FEATURES"
+    ok "recorded the checkout and its features in $INSTALL_JSON"
 fi
 
 # 3a. Stop a server left running by the previous install.

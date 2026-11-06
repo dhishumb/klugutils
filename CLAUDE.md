@@ -173,8 +173,13 @@ tab crate — cross-tab communication routes through `TabAction` only.
 
 Addon **agent** crates follow the same pattern but go through
 `kludge_agents::AgentFactory` registration instead of the `Tab` trait.
-`crates/kludge-agent-azure-oauth/` is the reference shape; build with
-`cargo build --features agent-azure` at work. Built-in kinds
+`crates/kludge-agent-azure-oauth/` is the reference shape; it is
+default-off and no install needs it (the work build is the default
+one). `scripts/install.sh` builds the checkout it runs from with the
+features `--features` / `KLUDGE_FEATURES` name, else the ones the last
+install recorded in `~/.kludge/install.json`, else the defaults (7.1.1;
+`scripts/install-lib.sh`, tested by `scripts/test-install-lib.sh`), and
+refuses a binary whose `--version` is not the workspace version. Built-in kinds
 (`echo` / `acp` / `ollama`) register from inside `kludge-agents` so
 they're always available.
 

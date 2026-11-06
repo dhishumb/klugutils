@@ -149,6 +149,12 @@ language-specific markers (e.g. `Cargo.toml`, `package.json`, `.git`).
   binary installed since is picked up without a restart. The 5.13 probe
   caught it (20 files on a missing server).
 
+- **Server stderr** (7.1.1): each server's stderr lines are stamped and
+  appended to the path `set_stderr_log` installed - kludge's `main`
+  installs `~/.kludge/dap.log`; nothing else may (a test binary never
+  runs `main`, so its servers' stderr is drained and dropped, never the
+  real `~/.kludge`). Guard: `stderr_log_tests::a_test_binary_has_no_stderr_log_and_only_main_installs_one`.
+
 Currently registered: rust (`rust-analyzer`),
 typescript/javascript (`typescript-language-server`),
 python (`pyright-langserver`), go (`gopls`). Add new languages in

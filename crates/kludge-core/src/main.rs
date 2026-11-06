@@ -112,7 +112,16 @@ fn main() -> color_eyre::Result<()> {
         daemon,
         handed,
     );
-    paths::tighten_data_dir();
+    // The whole of `~/.kludge` for the process that serves (the daemon,
+    // standalone); the top level for everything else (7.1.1).
+    paths::tighten_data_dir(daemon || args.first().map(String::as_str) == Some("--standalone"));
+    // Language servers' stderr goes to dap.log only from this binary: a
+    // test binary never runs `main`, so its servers write no file (7.1.1).
+    kludge_lsp::set_stderr_log(
+        dirs::home_dir()
+            .map(|h| h.join(".kludge").join("dap.log"))
+            .unwrap_or_else(|| std::path::PathBuf::from("/tmp/kludge-dap.log")),
+    );
     // `kl <tab>`: one argument that names a tab wins over a subcommand
     // (`kl notes` is the Notes tab; `kludge notes` the subcommand), but a
     // file of that name here is edited. `kludge <file>[:line[:col]] ...`

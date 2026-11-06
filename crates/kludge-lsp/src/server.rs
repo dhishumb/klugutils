@@ -503,16 +503,21 @@ pub fn spawn_server(rt: &Handle, spec: ServerSpec, root: PathBuf) -> ServerHandl
             tokio::spawn(async move {
                 use tokio::io::{AsyncBufReadExt, BufReader};
                 let mut reader = BufReader::new(stderr).lines();
-                let log_path = dirs::home_dir()
-                    .map(|h| h.join(".kludge").join("dap.log"))
-                    .unwrap_or_else(|| std::path::PathBuf::from("/tmp/kludge-dap.log"));
+                // 7.1.1: the path `main` installed (`set_stderr_log`); a
+                // test binary installs none, so its servers' stderr is
+                // drained and dropped - never the real `~/.kludge`.
+                let log_path = crate::stderr_log();
                 while let Ok(Some(line)) = reader.next_line().await {
+                    let Some(log_path) = &log_path else { continue };
                     // 7.1: stamped like the DAP trace (the retention trim
                     // dates every line), plain text, `0600`, under the log
                     // writers' lock.
                     let stamp = kludge_log::stamp(std::time::SystemTime::now());
                     let text = kludge_log::strip_ansi(&line);
-                    let _ = kludge_log::append(&log_path, &format!("[{stamp}] [lsp:{program}] {text}\n"));
+                    let _ = kludge_log::append(
+                        log_path,
+                        &format!("[{stamp}] [lsp:{program}] {text}\n"),
+                    );
                 }
             });
         }
