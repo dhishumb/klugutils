@@ -396,8 +396,21 @@ pub fn call_in(
     input: Option<&[u8]>,
     timeout: Duration,
 ) -> Result<Output, String> {
+    call_input(tool, runner, args, input, timeout, None)
+}
+
+/// `call_in` that `cancel` can stop (a search's query on stdin, Kludge
+/// 7.1.0).
+pub fn call_input(
+    tool: &Tool,
+    runner: &dyn Runner,
+    args: &[String],
+    input: Option<&[u8]>,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<Output, String> {
     let t = Instant::now();
-    let (code, r) = runner.run_in(args, input, timeout, None);
+    let (code, r) = runner.run_in(args, input, timeout, cancel);
     let ms = t.elapsed().as_millis();
     let verb = verb_of(args);
     let log = tool.log;
@@ -615,11 +628,14 @@ pub fn ply_sessions(
 ) -> Vec<(String, bool, String)> {
     let line = crate::terminal::shell_line(argv);
     let (_, out) = ply.run(&["ls".to_string()], timeout, None);
-    let sessions = match out {
-        Ok(o) => crate::terminal::parse_ply_sessions(&o.text),
+    let (sessions, locked) = match out {
+        Ok(o) => (
+            crate::terminal::parse_ply_sessions(&o.text),
+            crate::ply::says_locked(&o.stderr),
+        ),
         Err(e) => {
             say!("{log}: ply ls: {e}");
-            Vec::new()
+            (Vec::new(), false)
         }
     };
     sessions
@@ -628,7 +644,7 @@ pub fn ply_sessions(
         .map(|(name, attached)| {
             let window = if attached { "window open" } else { "no window" };
             let hint = format!("types `{line}` into its focused pane · {window}");
-            (name, attached, hint)
+            (name, attached, crate::ply::noted_hint(&hint, locked))
         })
         .collect()
 }

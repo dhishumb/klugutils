@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use crate::crypto::{self, Mode, Source, Vault};
 use crate::ipc::{self, Request, Response};
-use crate::{paths, recovery, secret_input, transfer};
+use crate::{backup as backups, paths, recovery, secret_input, transfer};
 
 /// `pluck store <verb>`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,6 +27,17 @@ pub enum StoreCmd {
         json: bool,
     },
     Recover {
+        json: bool,
+    },
+    /// 3.17.1: a foreground read of the store key with the Keychain's
+    /// dialog allowed (a new build's one prompt), proved against the data.
+    Unlock {
+        json: bool,
+    },
+    /// 3.17.1: the installer's copy of the data files
+    /// (`<data dir>/backup/<label>/`, `backup`).
+    Backup {
+        label: String,
         json: bool,
     },
     /// Scratch data dirs only: delete their Keychain items.
@@ -59,6 +70,8 @@ pub fn run_store(cmd: StoreCmd) -> i32 {
         } => import(&file, replace, json),
         StoreCmd::Seal { check, json } => seal(check, json),
         StoreCmd::Recover { json } => recover(json),
+        StoreCmd::Unlock { json } => unlock(json),
+        StoreCmd::Backup { label, json } => backup(&label, json),
         StoreCmd::ForgetKeychain => forget_keychain(),
     })
 }
@@ -286,9 +299,19 @@ fn recover(json: bool) -> Result<(), Fail> {
     }
     let account = paths::key_account(&dir);
     let vault = crypto::Keychain;
+    // Read with dialogs off: an item this build may not read yet is
+    // never overwritten blind; `store unlock` asks first.
     let existing = vault
         .get(crypto::KEY_SERVICE, &account)
-        .map_err(|e| Fail(format!("store recover: {e}"), 1))?
+        .map_err(|e| {
+            Fail(
+                format!(
+                    "store recover: the Keychain item (account {account}) could not be read \
+                     without a prompt ({e}); run pluck store unlock first"
+                ),
+                1,
+            )
+        })?
         .and_then(|t| crypto::parse_key(&t));
     // Never overwrite an item whose key already opens the data.
     let changed = match existing {
@@ -314,6 +337,130 @@ fn recover(json: bool) -> Result<(), Fail> {
         println!("recovered: the store key is in this Mac's Keychain (account {account})");
     } else {
         println!("recovered: nothing to do, this Mac's Keychain key already opens the store");
+    }
+    Ok(())
+}
+
+#[derive(serde::Serialize)]
+struct Unlocked {
+    account: String,
+    /// "keychain", "keyfile" (a pre-3.17 `.key` not moved yet), "test",
+    /// "none" (no store key yet: the daemon makes one at its first start).
+    source: &'static str,
+    checked: Vec<String>,
+}
+
+/// The line `store unlock` prints before the Keychain may ask.
+pub const UNLOCK_ASKS: &str = "macOS may ask once whether this build of Pluck may use its store \
+     key: choose Always Allow (it asks for your login password)";
+
+fn unlock(json: bool) -> Result<(), Fail> {
+    let dir = data_dir()?;
+    let account = paths::key_account(&dir);
+    let checked: Vec<String> = crypto::probes(&dir).into_iter().map(|(n, _)| n).collect();
+    let done = |source: &'static str, line: String| {
+        if json {
+            print_json(&Unlocked {
+                account: account.clone(),
+                source,
+                checked: checked.clone(),
+            });
+        } else {
+            println!("{line}");
+        }
+        Ok(())
+    };
+    if let Some(k) = crypto::test_key() {
+        if !crypto::opens(&k, &crypto::probes(&dir)) {
+            return fail(format!(
+                "store unlock: {} does not open the store",
+                crypto::TEST_KEY_ENV
+            ));
+        }
+        return done(
+            "test",
+            format!(
+                "unlocked: {} (debug build); no Keychain",
+                crypto::TEST_KEY_ENV
+            ),
+        );
+    }
+    say!("{UNLOCK_ASKS}");
+    // The one read that may put up the dialog (a new build's cdhash, a
+    // locked login keychain), as a reader: nothing is moved or minted.
+    crypto::allow_keychain_ui(true);
+    let asked = crypto::resolve(&dir, &account, &crypto::Keychain, Mode::ReadOnly);
+    crypto::allow_keychain_ui(false);
+    match asked.source {
+        Source::Closed if asked.is_locked() => {
+            return fail(format!(
+                "store unlock: the Keychain did not hand over the store key (account {account}): {}",
+                asked.why.as_deref().unwrap_or("refused")
+            ));
+        }
+        Source::Closed if checked.is_empty() && !dir.join(crypto::KEY_FILE).exists() => {
+            return done(
+                "none",
+                "unlocked: nothing to unlock yet (no store key; the daemon makes one at its first start)"
+                    .into(),
+            );
+        }
+        Source::Closed => return fail(format!("store unlock: {}", asked.note)),
+        Source::KeyFile => {
+            return done(
+                "keyfile",
+                "unlocked: the key is still in .key; the daemon moves it into the Keychain at its next start"
+                    .into(),
+            );
+        }
+        Source::Keychain | Source::Test => {}
+    }
+    // Then as the daemon reads it: no dialog. "Allow" (not "Always
+    // Allow") lets the read above through once and this one not.
+    let quiet = crypto::resolve(&dir, &account, &crypto::Keychain, Mode::ReadOnly);
+    if quiet.key().is_none() || quiet.key() != asked.key() {
+        return fail(format!(
+            "store unlock: this build read the store key once but not without asking \
+             (account {account}); run pluck store unlock again and choose Always Allow"
+        ));
+    }
+    done(
+        "keychain",
+        format!("unlocked: this build reads the store key (account {account})"),
+    )
+}
+
+fn backup(label: &str, json: bool) -> Result<(), Fail> {
+    let dir = data_dir()?;
+    if !backups::valid_label(label) {
+        return Err(Fail(
+            format!(
+                "store backup: {label:?} is not a backup name (letters, digits, '.', '-', '_')"
+            ),
+            2,
+        ));
+    }
+    let key = usable_key(Mode::ReadOnly)?;
+    let r = backups::take(&dir, label, &key).map_err(|e| Fail(format!("store backup: {e}"), 1))?;
+    if json {
+        print_json(&r);
+    } else {
+        println!(
+            "backup: {} ({} files, {} images{}{})",
+            r.dir,
+            r.files,
+            r.blobs,
+            if r.unreadable > 0 {
+                format!("; {} the key does not open", r.unreadable)
+            } else {
+                String::new()
+            },
+            if r.pruned.is_empty() {
+                String::new()
+            } else {
+                format!("; deleted the older {}", r.pruned.join(", "))
+            }
+        );
     }
     Ok(())
 }
@@ -387,6 +534,8 @@ const PRODUCTS: &[(&str, &str)] = &[
 /// One installed product's seal, in words.
 struct ProductSeal {
     name: String,
+    /// What its `--version` said (`7.1.0`), when it said one.
+    version: Option<String>,
     word: String,
 }
 
@@ -402,17 +551,38 @@ fn product_seals() -> Vec<ProductSeal> {
         ) else {
             continue;
         };
+        let t = std::time::Duration::from_secs(10);
+        let said = crate::command::run(&found, &["--version"], t).unwrap_or_default();
+        let version = parse_version(&said).map(|(a, b, c)| format!("{a}.{b}.{c}"));
         let word = match *bin {
-            "kludge" => kludge_seal(&found),
-            "issei" => issei_seal(&found),
-            _ => "pending their release".into(),
+            "kludge" => kludge_seal_word(&said, || {
+                crate::command::run(&found, &["db", "seal", "--check", "--json"], t)
+            }),
+            "issei" => issei_seal_word(&said, || {
+                crate::command::run(&found, &["doctor", "--json"], t)
+            }),
+            "ply" => ply_seal_word(&said, || {
+                crate::command::run(&found, &["store", "status", "--json"], t)
+            }),
+            _ => ERMINE_PENDING.into(),
         };
         out.push(ProductSeal {
             name: name.to_string(),
+            version,
             word,
         });
     }
     out
+}
+
+/// Ermine's line until its recovery seal ships.
+pub const ERMINE_PENDING: &str = "pending its release";
+
+/// The daemon's store, when it did not open (its doctor's line).
+fn pluck_closed_line() -> Option<String> {
+    daemon_seen()
+        .filter(|d| !d.store_open)
+        .map(|d| d.store_line)
 }
 
 /// `pluck recovery status` as lines (Settings › Security shows the same).
@@ -428,9 +598,22 @@ pub fn status_lines() -> Result<Vec<String>, String> {
         ),
         _ => "recovery key: none".into(),
     }];
-    lines.push(format!("  {:<8} {}", "Pluck", product_word(own.recovery)));
+    lines.push(format!(
+        "  {:<8} {:<8} {}",
+        "Pluck",
+        env!("CARGO_PKG_VERSION"),
+        product_word(own.recovery)
+    ));
+    if let Some(l) = pluck_closed_line() {
+        lines.push(format!("  {:<8} {:<8} {l}", "", ""));
+    }
     for p in product_seals() {
-        lines.push(format!("  {:<8} {}", p.name, p.word));
+        lines.push(format!(
+            "  {:<8} {:<8} {}",
+            p.name,
+            p.version.as_deref().unwrap_or("?"),
+            p.word
+        ));
     }
     Ok(lines)
 }
@@ -445,8 +628,9 @@ fn recovery_status(json: bool) -> Result<(), Fail> {
     let path = recovery::recipient_path();
     let recipient = current_recipient()?;
     let own = recovery::status().map_err(|e| Fail(e, 1))?;
-    let mut others = serde_json::Map::new();
+    let (mut others, mut versions) = (serde_json::Map::new(), serde_json::Map::new());
     for p in product_seals() {
+        versions.insert(p.name.clone(), p.version.into());
         others.insert(p.name, serde_json::Value::String(p.word));
     }
     print_json(&serde_json::json!({
@@ -454,21 +638,29 @@ fn recovery_status(json: bool) -> Result<(), Fail> {
         "recipient": recipient,
         "pluck": own,
         "products": others,
+        "versions": versions,
     }));
     Ok(())
 }
 
-/// Issei 2.0.0+: `issei doctor --json`'s `store.recovery`.
-fn issei_seal(bin: &Path) -> String {
-    let t = std::time::Duration::from_secs(10);
-    let version = crate::command::run(bin, &["--version"], t).unwrap_or_default();
-    issei_seal_word(&version, || {
-        crate::command::run(bin, &["doctor", "--json"], t).ok()
-    })
-}
+/// A call's answer for the seal words: stdout, or what it said on stderr.
+type Said = Result<String, crate::command::Failure>;
 
-fn issei_seal_word(version: &str, doctor: impl FnOnce() -> Option<String>) -> String {
-    crate::sources::issei::parse::seal_word(version, doctor)
+/// Issei 2.0.0+: `issei doctor --json`'s `store.recovery` (never
+/// `--apply`: as of 2.0.5 a plain `doctor --json` deletes nothing). A
+/// store Issei could not open is its line (`parse::store_closed`).
+fn issei_seal_word(version: &str, doctor: impl FnOnce() -> Said) -> String {
+    use crate::sources::issei::parse;
+    let mut closed = None;
+    let word = parse::seal_word(version, || match doctor() {
+        Ok(out) => Some(out),
+        Err(crate::command::Failure::Exit(e)) => {
+            closed = parse::store_closed(&e);
+            None
+        }
+        Err(_) => None,
+    });
+    closed.unwrap_or(word)
 }
 
 fn product_word(recovery: &str) -> &'static str {
@@ -479,23 +671,20 @@ fn product_word(recovery: &str) -> &'static str {
     }
 }
 
-/// Kludge 7.1.0+: `kludge db seal --check --json`'s `recovery`.
-fn kludge_seal(bin: &Path) -> String {
-    let t = std::time::Duration::from_secs(10);
-    let version = crate::command::run(bin, &["--version"], t).unwrap_or_default();
-    kludge_seal_word(&version, || {
-        crate::command::run(bin, &["db", "seal", "--check", "--json"], t).ok()
-    })
-}
-
-/// Pure part of `kludge_seal`: `version` is `kludge --version`'s output.
-pub fn kludge_seal_word(version: &str, check: impl FnOnce() -> Option<String>) -> String {
+/// Kludge 7.1.0+: `kludge db seal --check --json`'s `recovery`; a store
+/// Kludge could not open is its hint (`parse::store_closed`).
+pub fn kludge_seal_word(version: &str, check: impl FnOnce() -> Said) -> String {
     let at_least = parse_version(version).is_some_and(|v| v >= (7, 1, 0));
     if !at_least {
         return "needs Kludge 7.1.0".into();
     }
-    let Some(out) = check() else {
-        return "unknown (kludge db seal --check failed)".into();
+    let out = match check() {
+        Ok(out) => out,
+        Err(crate::command::Failure::Exit(e)) => {
+            return crate::sources::kludge::parse::store_closed(&e)
+                .unwrap_or_else(|| "unknown (kludge db seal --check failed)".into());
+        }
+        Err(_) => return "unknown (kludge db seal --check failed)".into(),
     };
     let word = serde_json::from_str::<serde_json::Value>(out.trim())
         .ok()
@@ -507,6 +696,33 @@ pub fn kludge_seal_word(version: &str, check: impl FnOnce() -> Option<String>) -
     match word.as_deref() {
         Some(w @ ("sealed" | "stale" | "none")) => product_word(w).into(),
         _ => "unknown".into(),
+    }
+}
+
+/// The first Ply whose `store status --json` says `recovery` and `state`.
+pub const PLY_STORE: (u32, u32, u32) = (3, 0, 0);
+
+/// Ply 3.0.0+: `ply store status --json`'s `recovery` (and `state`: a
+/// locked one says what unlocks it). Only those two fields are read.
+pub fn ply_seal_word(version: &str, status: impl FnOnce() -> Said) -> String {
+    if crate::ply::version(version).is_none_or(|v| v < PLY_STORE) {
+        return "needs Ply 3.0.0".into();
+    }
+    let Ok(out) = status() else {
+        return "unknown (ply store status --json failed)".into();
+    };
+    let v = serde_json::from_str::<serde_json::Value>(out.trim()).ok();
+    let field = |k: &str| {
+        v.as_ref()
+            .and_then(|v| v.get(k)?.as_str().map(str::to_string))
+    };
+    let word = match field("recovery").as_deref() {
+        Some(w @ ("sealed" | "stale" | "none")) => product_word(w).to_string(),
+        _ => "unknown".into(),
+    };
+    match field("state").as_deref() {
+        Some("open") | None => word,
+        Some(_) => format!("{word}; {}", crate::ply::LOCKED),
     }
 }
 
@@ -525,13 +741,110 @@ fn parse_version(text: &str) -> Option<(u32, u32, u32)> {
     ))
 }
 
+/// The daemon as `pluck doctor` sees it over the socket.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct DaemonSeen {
+    pub pid: u32,
+    pub version: String,
+    pub items: usize,
+    pub pinned: usize,
+    pub secrets: usize,
+    /// From its doctor (None: it did not say).
+    pub notes: Option<usize>,
+    /// Its store key resolved (its doctor's first line is not `Closed`).
+    pub store_open: bool,
+    /// That line's note (`crypto::LOCKED_LINE` when locked).
+    pub store_line: String,
+}
+
+/// The daemon's half of `pluck doctor` in words (`daemon_doctor`):
+/// (store open, its note, notes count).
+pub fn read_daemon_doctor(text: &str) -> (bool, String, Option<usize>) {
+    let mut open = true;
+    let mut line = String::new();
+    let mut notes = None;
+    for l in text.lines() {
+        if let Some(rest) = l.strip_prefix("store key: ") {
+            let (source, note) = rest.split_once(": ").unwrap_or((rest, ""));
+            open = source != "Closed";
+            line = note.to_string();
+        } else if let Some(n) = l.strip_prefix("notes: ") {
+            notes = n.trim().parse().ok();
+        }
+    }
+    (open, line, notes)
+}
+
+fn daemon_seen() -> Option<DaemonSeen> {
+    let Ok(Response::Status {
+        pid,
+        items,
+        pinned,
+        secrets,
+        version,
+        ..
+    }) = ipc::request(&Request::Status)
+    else {
+        return None;
+    };
+    let (store_open, store_line, notes) = match ipc::request(&Request::Doctor) {
+        Ok(Response::Text(t)) => read_daemon_doctor(&t),
+        _ => (true, String::new(), None),
+    };
+    Some(DaemonSeen {
+        pid,
+        version,
+        items,
+        pinned,
+        secrets,
+        notes,
+        store_open,
+        store_line,
+    })
+}
+
+fn source_word(s: Source) -> &'static str {
+    match s {
+        Source::Keychain => "keychain",
+        Source::KeyFile => "keyfile",
+        Source::Test => "test",
+        Source::Closed => "closed",
+    }
+}
+
+/// `pluck doctor --json` (3.17.1; the installer's before and after): this
+/// process's view of the store and the daemon's counts. Never key
+/// material, never data.
+fn doctor_json(dir: &Path) -> i32 {
+    let st = crypto::init(Mode::ReadOnly);
+    print_json(&serde_json::json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "data_dir": dir.display().to_string(),
+        "store": {
+            "open": st.key().is_some(),
+            "source": source_word(st.source),
+            "account": st.account,
+            "line": st.note,
+            "why": st.why,
+        },
+        "key_file": dir.join(crypto::KEY_FILE).exists(),
+        "wide": wide_entries(dir),
+        "recovery": recovery::status().ok(),
+        "daemon": daemon_seen(),
+    }));
+    0
+}
+
 /// `pluck doctor`: the store, its key, modes and the recovery seal, as
 /// this process and the daemon see them. Never key material, never data.
-pub fn doctor() -> i32 {
+pub fn doctor(json: bool) -> i32 {
     let Some(dir) = paths::dir() else {
         say!("no data directory");
         return 1;
     };
+    if json {
+        return doctor_json(&dir);
+    }
     println!("{} {}", crate::brand::CLI, env!("CARGO_PKG_VERSION"));
     println!("data dir: {}", dir.display());
     let st = crypto::init(Mode::ReadOnly);
@@ -635,9 +948,11 @@ fn wide_entries(dir: &Path) -> Vec<String> {
 mod tests {
     use super::*;
 
+    use crate::command::Failure;
+
     #[test]
     fn kludge_status_needs_710_and_reads_the_shared_shape() {
-        let never = || -> Option<String> { panic!("must not run below 7.1.0") };
+        let never = || -> Said { panic!("must not run below 7.1.0") };
         assert_eq!(
             kludge_seal_word("kludge 7.0.0", never),
             "needs Kludge 7.1.0"
@@ -647,30 +962,97 @@ mod tests {
             "needs Kludge 7.1.0"
         );
         assert_eq!(kludge_seal_word("", never), "needs Kludge 7.1.0");
-        let sealed = r#"{"recovery":"sealed","recipient":"age1x","sealed_to":"age1x","blob":"/k/db-key.age"}"#;
+        // 7.1.0's banner line, as `kludge --version` prints it.
+        let banner = include_str!("sources/testdata/kludge-7.1-version.txt");
+        let sealed = include_str!("sources/testdata/kludge-7.1-db-seal-check.json");
         assert_eq!(
-            kludge_seal_word("kludge 7.1.0", || Some(sealed.into())),
+            kludge_seal_word(banner, || Ok(sealed.into())),
             "sealed to the current key"
         );
         let stale = r#"{"recovery":"stale","recipient":"age1y","sealed_to":"age1x","blob":"/k/db-key.age"}"#;
         assert!(
-            kludge_seal_word("kludge 7.2.3", || Some(stale.into()))
+            kludge_seal_word("kludge 7.2.3", || Ok(stale.into()))
                 .starts_with("sealed to an old key")
         );
         let none =
             r#"{"recovery":"none","recipient":null,"sealed_to":null,"blob":"/k/db-key.age"}"#;
         assert_eq!(
-            kludge_seal_word("kludge 8.0.0", || Some(none.into())),
+            kludge_seal_word("kludge 8.0.0", || Ok(none.into())),
             "unknown (no recovery key)"
         );
         assert_eq!(
-            kludge_seal_word("kludge 7.1.0", || None),
+            kludge_seal_word("kludge 7.1.0", || Err(Failure::TimedOut)),
             "unknown (kludge db seal --check failed)"
         );
         assert_eq!(
-            kludge_seal_word("kludge 7.1.0", || Some("garbage".into())),
+            kludge_seal_word("kludge 7.1.0", || Ok("garbage".into())),
             "unknown"
         );
+        // 7.1.0 headless, a build the Keychain has not allowed yet: the hint.
+        let unlock = include_str!("sources/testdata/kludge-7.1-cannot-read-key-stderr.txt");
+        assert_eq!(
+            kludge_seal_word("kludge 7.1.0", || Err(Failure::Exit(unlock.into()))),
+            "Open a terminal and run `kludge db unlock`"
+        );
+    }
+
+    #[test]
+    fn issei_status_needs_200_and_a_closed_store_is_its_line() {
+        let never = || -> Said { panic!("must not run below 2.0.0") };
+        assert_eq!(issei_seal_word("issei 1.8.0", never), "needs Issei 2.0.0");
+        let doctor = include_str!("sources/testdata/issei-2.0-doctor.json");
+        assert_eq!(
+            issei_seal_word("issei 2.0.5", || Ok(doctor.into())),
+            "sealed to the current key"
+        );
+        let refused = include_str!("sources/testdata/issei-2.0.2-not-allowed-stderr.txt");
+        assert_eq!(
+            issei_seal_word("issei 2.0.5", || Err(Failure::Exit(refused.into()))),
+            refused.trim()
+        );
+        assert_eq!(
+            issei_seal_word("issei 2.0.5", || Err(Failure::Exit("boom".into()))),
+            "unknown (issei doctor --json failed)"
+        );
+    }
+
+    #[test]
+    fn ply_status_needs_300_and_reads_only_recovery_and_state() {
+        let never = || -> Said { panic!("must not run below 3.0.0") };
+        for v in ["ply 2.8.1", "ply 2.99.0\n", "", "ply"] {
+            assert_eq!(ply_seal_word(v, never), "needs Ply 3.0.0", "{v:?}");
+        }
+        let open = include_str!("sources/testdata/ply-3.0-store-status.json");
+        assert_eq!(
+            ply_seal_word("ply 3.0.2", || Ok(open.into())),
+            "sealed to the current key"
+        );
+        let locked = include_str!("sources/testdata/ply-3.0-store-status-locked.json");
+        assert_eq!(
+            ply_seal_word("ply 3.0.4", || Ok(locked.into())),
+            "sealed to an old key (or not yet); it reseals at its next start; \
+             Ply's saved state is locked: run `ply store unlock`"
+        );
+        assert_eq!(
+            ply_seal_word("ply 3.0.0", || Err(Failure::TimedOut)),
+            "unknown (ply store status --json failed)"
+        );
+        assert_eq!(ply_seal_word("ply 3.1.0", || Ok("{}".into())), "unknown");
+    }
+
+    #[test]
+    fn the_daemon_doctor_line_reads_back() {
+        let open = "store key: Keychain: Keychain (account db-key)\nnotes: 4";
+        assert_eq!(
+            read_daemon_doctor(open),
+            (true, "Keychain (account db-key)".into(), Some(4))
+        );
+        let locked = format!("store key: Closed: {}\nnotes: 0", crypto::LOCKED_LINE);
+        assert_eq!(
+            read_daemon_doctor(&locked),
+            (false, crypto::LOCKED_LINE.into(), Some(0))
+        );
+        assert_eq!(read_daemon_doctor(""), (true, String::new(), None));
     }
 
     #[test]

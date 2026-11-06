@@ -602,6 +602,11 @@ pub fn store_closed(stderr: &str) -> Option<String> {
         if t.starts_with("the store needs a one-time encryption") {
             return Some(RESTART.to_string());
         }
+        // 7.1.0: a headless call (Pluck's) by a build the Keychain has not
+        // allowed yet; the one prompt is the human's, in a terminal.
+        if t.starts_with("this build cannot read the store key without a prompt") {
+            return Some(UNLOCK_IN_TERMINAL.to_string());
+        }
         if t.starts_with("the store is encrypted but this Mac's Keychain has no key for it")
             || t.starts_with("this Mac's Keychain key does not open the store")
         {
@@ -611,6 +616,9 @@ pub fn store_closed(stderr: &str) -> Option<String> {
     None
 }
 
+/// The hint for Kludge 7.1.0's `this build cannot read the store key
+/// without a prompt` (Pluck never runs `kludge db unlock` itself).
+pub const UNLOCK_IN_TERMINAL: &str = "Open a terminal and run `kludge db unlock`";
 /// What fixes a locked login keychain, after Kludge's line.
 pub const UNLOCK: &str = "Unlock the login keychain (or log in) and try again.";
 /// The hint for a store whose one-time encryption waits on an older
@@ -621,7 +629,7 @@ pub const RESTART: &str = "Kludge needs a restart to encrypt its store: kludge s
 /// that did not open: no embeddings check is offered for it, nothing
 /// more is asked of Kludge about it.
 pub fn store_is_closed(e: &str) -> bool {
-    e == RESTART || store_closed(e).is_some()
+    e == RESTART || e == UNLOCK_IN_TERMINAL || store_closed(e).is_some()
 }
 
 /// `[kludge: ]embeddings: loaded bundled model … (N ms)`: news, not
@@ -1769,6 +1777,23 @@ pub fn human_size(n: u64) -> String {
     } else {
         format!("{v:.1} {}", UNITS[u])
     }
+}
+
+/// `kludge --version` → (major, minor, patch): the first word that
+/// starts with a digit (7.1.0 prints a banner before it).
+pub fn version(text: &str) -> Option<(u32, u32, u32)> {
+    let word = strip_ansi(text)
+        .split_whitespace()
+        .find(|w| w.chars().next().is_some_and(|c| c.is_ascii_digit()))?
+        .to_string();
+    let mut it = word
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|s| !s.is_empty());
+    Some((
+        it.next()?.parse().ok()?,
+        it.next()?.parse().ok()?,
+        it.next().and_then(|s| s.parse().ok()).unwrap_or(0),
+    ))
 }
 
 /// The arguments of a `Run` verb (`kg show <arg>`, …).
@@ -3586,6 +3611,13 @@ mod tests {
             assert_eq!(store_closed(said).as_deref(), Some(said.trim()));
             assert!(said.contains("kludge db recover") && said.contains("kludge db import"));
         }
+        // 7.1.0 headless: the unlock hint, never the bare failure.
+        let unlock = include_str!("../testdata/kludge-7.1-cannot-read-key-stderr.txt");
+        assert_eq!(
+            store_closed(unlock).as_deref(),
+            Some("Open a terminal and run `kludge db unlock`")
+        );
+        assert!(store_is_closed(UNLOCK_IN_TERMINAL));
         // Any other line: not this, and shown as before.
         for other in [
             "kludge: notes search: nothing matches `zzzz`",

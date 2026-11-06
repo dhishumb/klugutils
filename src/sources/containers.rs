@@ -1476,23 +1476,33 @@ mod tests {
         let ps_a = fixture("ps-a.json", PODMAN_PS_A);
         let machines = fixture("machines.json", MACHINES);
         let docker_a = fixture("docker.jsonl", DOCKER_PS_A);
-        let exe = |name: &str, body: String| {
+        // Each fake engine says it is up, then waits (up to 10 s) for the
+        // other: side by side they meet; one after the other, the first
+        // gives up and the listing fails. No timing, so a busy machine
+        // cannot fail it.
+        let exe = |name: &str, other: &str, body: String| {
             let p = dir.join(name);
-            std::fs::write(&p, format!("#!/bin/sh\nsleep 0.5\n{body}\n")).unwrap();
+            let up = |n: &str| {
+                crate::terminal::shell_quote(&dir.join(format!("{n}.up")).to_string_lossy())
+            };
+            let (me, them) = (up(name), up(other));
+            let script = format!(
+                "#!/bin/sh\ntouch {me}\ni=0\nwhile [ ! -e {them} ]; do i=$((i+1)); \
+                 [ $i -gt 200 ] && exit 3; sleep 0.05; done\n{body}\n"
+            );
+            std::fs::write(&p, script).unwrap();
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
             p
         };
         let engines = Engines {
             podman: Some(exe(
                 "podman",
+                "docker",
                 format!("case \"$1\" in ps) cat {ps_a} ;; machine) cat {machines} ;; esac"),
             )),
-            docker: Some(exe("docker", format!("cat {docker_a}"))),
+            docker: Some(exe("docker", "podman", format!("cat {docker_a}"))),
         };
-        let t = Instant::now();
         let (listing, quiet) = list(&engines, true);
-        let took = t.elapsed();
-        assert!(took < Duration::from_millis(1200), "took {took:?}");
         assert_eq!(listing.error, None);
         assert_eq!(quiet, None);
         assert_eq!(listing.machines, ["podman-machine-default"]);

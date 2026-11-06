@@ -185,10 +185,11 @@ at most 103 bytes, gotcha 13), and usually `PLUCK_ISOLATED=1`:
 | `focus.rs`       | Remember the frontmost app before the panel takes focus; re-activate it before pasting (macOS + Windows) |
 | `launchagent.rs` | The LaunchAgent: `plist_xml` (pure), `label` (scratch label under `$PLUCK_HOME`), `install` (records `autostart` in config.json, then writes and loads the plist; the registered path is the canonical binary, never the `~/.local/bin` symlink) / `uninstall` / `is_installed` / `is_loaded` / `status` (`launchctl print`, parsed by `parse_print`) / `start` (bootstrap or kickstart) / `stop` (bootout) / `restart` (kickstart -k); `sync_on_startup` (reconcile with `config.autostart`), `before_quit`, `legacy_agent_loaded`; the `control_start/stop/restart` used by `pluck daemon …` and Settings; `spawn_detached`. macOS only, "unsupported" elsewhere |
 | `log.rs`         | `install()`: stderr → pipe → writer thread → `~/.pluck/pluck.log`, appended (0600), every line timestamped to the ms; retention (a thread: at start, then every 5 min) trims `pluck.log` and `launchd.log` in place to the last hour, ERROR and panic records to 24 h, and deletes `*.log.N`; `flush()` before `_exit`/abort; `starts()` counts daemon starts for `status` |
-| `crypto.rs`      | XChaCha20-Poly1305 AEAD for the data files. 3.17.0: the key in the login keychain (`KEY_SERVICE` `dev.dhishumb.pluck`, account from `paths::key_account`): the `Vault` trait (`Keychain`, test fakes), `resolve` (every case: the item, the one-time move of `.key` proved against `probes` before deleting it, a fresh key only for an empty dir and only in `Mode::Owner`, closed with `no_item_line` / `wrong_item_line`, never a new key over data), `init`/`state`/`available`, `KeyState` (a `Debug` that hides the key), `PLUCK_TEST_KEY` (debug builds with `$PLUCK_HOME` only), `cfg(test)` fixed key; `parse_key` / `key_file_text` / `random_key` |
+| `crypto.rs`      | XChaCha20-Poly1305 AEAD for the data files. 3.17.0: the key in the login keychain (`KEY_SERVICE` `dev.dhishumb.pluck`, account from `paths::key_account`): the `Vault` trait (`Keychain`, test fakes), `resolve` (every case: the item, the one-time move of `.key` proved against `probes` before deleting it, a fresh key only for an empty dir and only in `Mode::Owner`, closed with `no_item_line` / `wrong_item_line`, never a new key over data), `init`/`state`/`available`, `KeyState` (a `Debug` that hides the key), `PLUCK_TEST_KEY` (debug builds with `$PLUCK_HOME` only; 3.17.1: proved against the files like the Keychain's), `cfg(test)` fixed key; `parse_key` / `key_file_text` / `random_key`. 3.17.1: the data key's Keychain calls run with dialogs off (`SecKeychain::disable_user_interaction`, held for that call only) on a thread bounded by `QUIET_BOUND` (5 s; `bounded`/`bounded_for`); any failure is `KeyState::locked` (`LOCKED_LINE`, the Keychain's words in `why`); only `pluck store unlock` turns dialogs on (`allow_keychain_ui`); Secret values (service `Pluck`) are read as before; `closed_line` for the panel |
 | `recovery.rs`    | 3.17.0: the master recovery key (age X25519): `recipient_path` (`$DHISHUMB_RECOVERY_PUB`, else `~/.config/dhishumb/recovery.pub`; a temp path under `cargo test`), `create_at` (create / rotate), `Status` (the shared `sealed`/`stale`/`none` shape, `line`), `seal_into`/`reseal`/`seal_on_start`, `unseal` (`UnsealError`) |
 | `transfer.rs`    | 3.17.0: `pluck store export` / `import`: the `PLUCK-EXPORT1` file (Argon2id `KDF` in the header, XChaCha20-Poly1305 with the header as AAD), `export`, `import` (staging dir, Secret values into the Keychain with undo, `--replace` keeps `before-import-<stamp>/` with `secret-values.json`), `Counts`, `SecretPlace` (`Here`), `FakeVault` for tests |
-| `storecli.rs`    | 3.17.0: `pluck doctor`, `pluck store export|import|seal|recover|forget-keychain`, `pluck recovery create|rotate|status` (the instance lock for import/recover, Kludge/Issei seal status by version, `status_lines` shared with Settings), `daemon_doctor` |
+| `storecli.rs`    | 3.17.0: `pluck doctor`, `pluck store export|import|seal|recover|forget-keychain`, `pluck recovery create|rotate|status` (the instance lock for import/recover, Kludge/Issei seal status by version, `status_lines` shared with Settings), `daemon_doctor`. 3.17.1: `store unlock` (one read with dialogs allowed, then one without: "Allow" is told from "Always Allow"), `store backup LABEL`, `doctor --json` (`DaemonSeen`, `read_daemon_doctor`), Ply's seal (`ply_seal_word`, `store status --json`'s `recovery` and `state` only), Ermine pending, each product's version, a closed Kludge or Issei store as its hint |
+| `backup.rs`      | 3.17.1: `pluck store backup LABEL` (the installer's `pre-<version>`): `take` copies the data files and the sealed key into `backup/<label>/` (0700/0600) via `.<label>.tmp`, encrypted files as they are (each proved with the key, `unreadable`), a plaintext one encrypted; `prune` keeps the newest `KEPT` (2); `valid_label` |
 | `secret_input.rs`| 3.17.0: a passphrase or recovery secret from `/dev/tty` with echo off, else one stdin line; `MIN_PASSPHRASE` |
 | `settings_security.rs` | 3.17.0: Settings › Security: create / rotate (press twice) / status; the secret's masked view (`Ctrl+e`, `Ctrl+c` without history, cleared on close) |
 | `paths.rs`       | All persistence paths under `~/.pluck/` (`$PLUCK_HOME` overrides; a temp dir under `cargo test`), `blobs/`, the socket name; `atomic_write` (tmp, 0600 even over a stale tmp → fsync → rename); 3.17.0: `create_private_dir` (0700), `tighten` (dirs 0700, files 0600), `default_dir`, `dir_tag` / `key_account` (the account rule) |
@@ -259,7 +260,25 @@ same items as A), and `store recover` into C, which has A's files and
 sealed key but no item (a wrong secret exits 1, a non-secret 2, the
 right one writes C's item, a second run is "nothing to do"). Its drop
 guard runs `pluck store forget-keychain` for each dir and checks with
-`security find-generic-password` that every item is gone.
+`security find-generic-password` that every item is gone. 3.17.1 adds
+`a_rebuild_is_locked_headless_without_a_prompt_and_never_mints_a_key`:
+build A (cargo's) and build B (A re-signed ad hoc under another
+identifier, so its cdhash differs); A's daemon makes the scratch item,
+B headless (`doctor`, `doctor --json`, its daemon) is locked with
+`LOCKED_LINE` in about half a second (errSecAuthFailed, no dialog),
+writes one log line, touches neither the files nor the item; A still
+opens it; a guard deletes the item with A. The interactive half (B's
+`store unlock`, Always Allow) needs a person at the screen and is not
+run by the test.
+
+`scripts/install.sh` takes `PLUCK_APP_DIR` (default `/Applications`), so
+the whole `--upgrade` path runs on scratch: `PLUCK_HOME`, `PLUCK_ISOLATED=1`,
+`PLUCK_TEST_KEY`, `DHISHUMB_RECOVERY_PUB`, `PREFIX` and `PLUCK_APP_DIR` all
+under a short temp dir (the socket path must stay under 104 bytes),
+`PLUCK_SKIP_CODESIGN=1 KEEP_BUILD=1 PLUCK_BIN=target/debug/pluck`, with
+the real LaunchAgent plist present so the restart goes to the scratch
+daemon (a scratch `PLUCK_HOME` gets its own label and is never
+installed as an agent on that path).
 
 ### Install scripts (`scripts/`)
 
@@ -269,7 +288,7 @@ machine builds its own binary).
 
 | Script            | Role                                                                                 |
 | ----------------- | ------------------------------------------------------------------------------------ |
-| `install.sh`      | Build → `/Applications/Pluck.app` (signed) → `~/.local/bin/pluck` symlink → smoke test → retire Hoarder (`hoarder_stop`, `hoarder_remove_cli`, `hoarder_seed_data_dir`) → `pluck daemon install` + `start` → wait ≤ 10 s for `pluck status` = running → `pluck migrate` and the rest of the Hoarder removal (app, data if the marker is clean, keychain entries if nothing remains, certificate) → first-run notes. `--upgrade`: `pluck daemon restart` instead of install, no notes. |
+| `install.sh`      | 3.17.1: build → stage and sign `dist/Pluck.app` → `<staged> store unlock` in the foreground (the one Keychain prompt; on failure nothing changes, exit 1) → `<staged> doctor --json` (the counts before) → `<staged> store backup pre-<version>` → `/Applications/Pluck.app` kept as `Pluck.app.prev` → `ditto` the staged bundle in (byte for byte: the cdhash just allowed) → retire Hoarder (`hoarder_stop`, `hoarder_remove_cli`, `hoarder_seed_data_dir`) → `pluck daemon install` + `start` → wait ≤ 10 s for `pluck status` = running → `pluck migrate` and the rest of the Hoarder removal (app, data if the marker is clean, keychain entries if nothing remains, certificate) → first-run notes. `--upgrade`: `pluck daemon restart` instead of install, no notes. Then the post-check (`doctor --json` read with `plutil -extract`: the store open; on `--upgrade` the daemon on the new version with its store open and the same pinned, Secret and note counts, history not smaller); a failed one puts `Pluck.app.prev` back, restarts it and exits 1. `PLUCK_APP_DIR` moves the app (scratch runs). |
 | `uninstall.sh`    | Bootout + stop + remove the plist, the symlink, the app (Pluck and any Hoarder); `--purge` (asks unless `--yes`) also `~/.pluck`, `~/.hoarder`, the Application Support folder, the `Pluck` / `Hoarder` keychain items and the `hoarder-codesign` certificate. |
 | `hoarder-lib.sh`  | Sourced by both: every path, label, service and certificate a 1.0 … 2.9 Hoarder left behind, and the `hoarder_*` functions that remove them (`hoarder_migration_complete` guards the data). |
 | `bundle-app.sh`   | `dist/Pluck.app` (executable `pluck`, bundle id `com.dhishumb.pluck`, `LSUIElement=true`); `--install` copies to `/Applications`, then removes `dist/Pluck.app` (and an empty `dist/`) and, when the binary came from `target/`, runs `cargo clean`. Without `--install` the bundle stays. |
@@ -291,7 +310,15 @@ Signing with one stable self-signed identity is what makes the
 Accessibility (TCC) grant and Keychain ACLs survive upgrades — both key
 on the binary's designated requirement, which is identical across builds
 signed by the same cert. Ad-hoc signatures (`codesign -s -`) embed the
-cdhash and change every build. See gotcha #7.
+cdhash and change every build. See gotcha #7. **Except the Keychain
+(3.17.1, found by Ply 3.0.x):** with no team ID macOS files an item's
+access by cdhash too, so each rebuild reads the data key only after one
+"Always Allow" (which asks for the login password). Hence `store
+unlock` in the installer, and dialogs off everywhere else (`crypto`).
+Pluck's daemon is restarted by launchd (`kickstart -k`), not by
+re-exec'ing itself, so there is no parent to hand the key to across an
+exec (`--key-fd`, as Ply and Kludge do); a restart of the same build
+reads the item again without a dialog, since its cdhash was allowed.
 
 ## Code flow walkthroughs
 

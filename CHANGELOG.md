@@ -1,5 +1,117 @@
 # Changelog
 
+## v3.17.1 — 2026-11-05
+
+The follow-ups to the security pass, now that Kludge 7.1.0, Issei 2.0.5
+and Ply 3.0.x are out. **Install it at the screen**: the new build's one
+Keychain prompt needs you (`./scripts/install.sh --upgrade`, then *Always
+Allow*).
+
+- **Live tests leave the real tools alone.** The ignored live tests that
+  drive the user's own Ply, Kludge and Issei now skip unless
+  `PLUCK_LIVE_REAL_TOOLS=1` is set, so a broad `cargo test -- --ignored`
+  can no longer open sessions or send requests with them.
+- **A second unreadable `items.json` no longer overwrites the first
+  aside copy**: it gets `items.json.corrupt-<unix secs>`.
+- **The containers test proves side by side without a clock**: each fake
+  engine waits for the other, so a busy machine cannot fail it.
+- **Pluck is described as the hub it has become.** The README, Settings ›
+  About and Cargo.toml's `description` now say "one key to reach
+  everything: clipboard history, notes and secrets, Kludge, Issei, Ply,
+  Tatami, containers and Artifactory". No names, paths, ids or commands
+  change.
+- **Every rebuild is a new binary to the Keychain.** With no team ID,
+  macOS files the data key's access by cdhash, so a new build can read
+  it only after one "Always Allow".
+  - The daemon, `pluck doctor` and every other command now read the data
+    key with Keychain dialogs off (`SecKeychainSetUserInteractionAllowed
+    (false)`) and give up after 5 s.
+  - A build that has not been allowed yet, a locked login keychain, or a
+    Keychain that does not answer keeps the store closed. It never
+    prompts, hangs or mints a key. The panel (in the history and notes,
+    footer and empty list), `pluck doctor` and the log show one line:
+    "Pluck's data is locked: run `pluck store unlock` in a terminal".
+    The log line also carries the Keychain's own words.
+  - Secret values are read as before, when you pick one.
+- **`pluck store unlock [--json]`** reads the store key in the
+  foreground, with the Keychain's dialog allowed. It proves the key
+  opens the encrypted files, then reads it again with dialogs off, so
+  "Allow" is told apart from "Always Allow". It never writes or makes a
+  key. It prints `unlocked: this build reads the store key (account …)`,
+  or that there is nothing to unlock yet.
+- **`pluck store backup LABEL [--json]`** copies the data files and the
+  sealed key into `~/.pluck/backup/LABEL/` (0700/0600, written to a tmp
+  dir, then renamed).
+  - Encrypted files are copied as they are, and each is checked with the
+    key.
+  - A plaintext data file would be encrypted on the way in.
+  - The newest two backups are kept.
+- **`pluck doctor --json`**: the store (open, source, account, its line,
+  the Keychain's words), modes, the recovery seal, and the daemon's pid,
+  version, counts and store state. Never data or key material.
+- **The installer never leaves the running Pluck worse off**
+  (`install.sh`, both modes). In order:
+  1. It stages and signs the new build in `dist/`.
+  2. It runs `<staged> store unlock` in the foreground, after a line
+     saying macOS will ask once. On Deny or any failure it stops: the
+     running daemon and the installed app are untouched, and it says why.
+  3. It reads the counts the daemon has now, then runs `store backup
+     pre-<version>`.
+  4. It keeps the installed app as `/Applications/Pluck.app.prev` (the
+     bare binary as `pluck.prev`).
+  5. It copies the staged bundle in byte for byte (`ditto`), so the
+     cdhash is the one just allowed, and restarts the daemon.
+  6. It checks with `doctor --json` that the daemon runs the new version
+     with its store open, the same pinned, Secret and note counts, and no
+     smaller history.
+  7. If not, it puts `Pluck.app.prev` back, restarts it and says why
+     (exit 1).
+
+  `PLUCK_APP_DIR` moves the app, for scratch runs. A relative or
+  absolute `PLUCK_BIN` now both work: an absolute one used to get the
+  repo path in front of it.
+- **No key across an exec.** Pluck's daemon is restarted by launchd
+  (`kickstart -k`), never by re-exec'ing itself, so there is no parent
+  to hand the key to (`--key-fd`). A restart of the same build does not
+  ask, because its cdhash was allowed.
+- **`PLUCK_TEST_KEY` is proved against the files** (debug builds only),
+  like the Keychain's key. A wrong one leaves the store closed instead
+  of starting an empty history over it.
+- **Kludge 7.1.0: queries on stdin.** The typed text of `notes search`
+  (text and related), `kg search`, `kg symbol` and `kg show` (typed, or
+  a code hit's symbol), including Ask Kludge…'s searches, goes to Kludge
+  on stdin with `-` in its place, never in argv. Pluck reads `kludge
+  --version` once per panel. A Kludge below 7.1.0 gets argv as before.
+  `kg why`, `kg neighbourhood` and `kg links` take no `-` in 7.1.0 and
+  keep argv. `docs/security.md` says so.
+- **The other products' new lines are hints, never a bare failure or an
+  empty list.** Pluck never runs an unlock, recover, import or `--apply`
+  itself.
+  - Kludge 7.1.0's `this build cannot read the store key without a
+    prompt` shows "Open a terminal and run `kludge db unlock`".
+  - Issei 2.0.2's three Keychain lines (`not yet allowed`, `the login
+    keychain is locked`, `could not be read from the Keychain`) show as
+    they are.
+  - Issei 2.0.3's `the store is in use by …` shows with "(try again in a
+    moment)".
+  - Ply 3.0.x with its saved state locked still lists its sessions, each
+    with "Ply's saved state is locked: run `ply store unlock`". Pluck
+    sees this in `ply ls`'s stderr, or from 3.0.0 in `ply store status
+    --json`'s `state` (3.0.4's `ls --json` says nothing).
+- **Recovery status for every product.** `pluck recovery status` and
+  Settings › Security show each product with its version:
+  - Ply 3.0.0+: `ply store status --json`'s `recovery` and `state`, and
+    nothing else.
+  - Kludge 7.1.0+: `kludge db seal --check --json`.
+  - Issei 2.0.0+: `issei doctor --json`'s `store.recovery`, never
+    `--apply`.
+  - Ermine: "pending its release".
+  - Older versions say what they need (`needs Ply 3.0.0`, `needs Kludge
+    7.1.0`, `needs Issei 2.0.0`).
+  - A Kludge or Issei store that would not open shows its hint.
+  - Pluck's own line adds the locked line when the daemon's store is
+    closed.
+
 ## v3.17.0 — 2026-11-05
 
 The security pass shared by every product (`docs/plans/security-baseline.md`).

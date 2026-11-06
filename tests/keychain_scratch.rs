@@ -324,3 +324,192 @@ fn ls_of_a_again(s: &Scratch, a: &Path) -> Vec<String> {
     let _d = Daemon::start(s, a);
     ls(s, a)
 }
+
+/// Two builds of the same code whose cdhashes differ: A as cargo built it,
+/// B re-signed ad hoc under another identifier. Every account here is a
+/// scratch one (`db-key-<12 hex>`); the guard deletes A's item with A
+/// itself (the item's maker, so no dialog) and checks it is gone, even
+/// when the test fails.
+struct TwoBuilds {
+    root: PathBuf,
+    home: PathBuf,
+    a: PathBuf,
+    b: PathBuf,
+    account: Option<String>,
+}
+
+impl TwoBuilds {
+    fn new() -> TwoBuilds {
+        let root = std::env::temp_dir().join(format!("pk-cd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("h")).unwrap();
+        let root = root.canonicalize().unwrap();
+        let (a, b) = (root.join("pluck-a"), root.join("pluck-b"));
+        std::fs::copy(BIN, &a).unwrap();
+        std::fs::copy(BIN, &b).unwrap();
+        let signed = Command::new("/usr/bin/codesign")
+            .args([
+                "--force",
+                "--sign",
+                "-",
+                "--identifier",
+                "dev.dhishumb.pluck.cdhash-b",
+            ])
+            .arg(&b)
+            .output()
+            .unwrap();
+        assert!(signed.status.success(), "{:?}", signed);
+        TwoBuilds {
+            home: root.join("h"),
+            root,
+            a,
+            b,
+            account: None,
+        }
+    }
+
+    fn cmd(&self, bin: &Path, args: &[&str]) -> Command {
+        let mut c = Command::new(bin);
+        c.args(args)
+            .env("PLUCK_HOME", &self.home)
+            .env("PLUCK_ISOLATED", "1")
+            .env("DHISHUMB_RECOVERY_PUB", self.root.join("none.pub"))
+            .env_remove("PLUCK_TEST_KEY")
+            // Headless, as launchd or Pluck's own calls run it.
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        c
+    }
+
+    fn run(&self, bin: &Path, args: &[&str]) -> Output {
+        self.cmd(bin, args).output().unwrap()
+    }
+}
+
+impl Drop for TwoBuilds {
+    fn drop(&mut self) {
+        let _ = self.run(&self.a, &["daemon", "stop"]);
+        let out = self.run(&self.a, &["store", "forget-keychain"]);
+        eprintln!("cleanup: {}", String::from_utf8_lossy(&out.stdout).trim());
+        if let Some(a) = &self.account {
+            assert!(a != "db-key", "never the user's item");
+            assert!(!item_exists(a), "{a} still in the Keychain");
+            eprintln!("cleanup: {a} removed (security find-generic-password finds nothing)");
+        }
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn cdhash(bin: &Path) -> String {
+    let o = Command::new("/usr/bin/codesign")
+        .args(["-dvvv"])
+        .arg(bin)
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&o.stderr)
+        .lines()
+        .find_map(|l| l.strip_prefix("CDHash=").map(str::to_string))
+        .expect("a CDHash line")
+}
+
+const LOCKED: &str = "Pluck's data is locked: run `pluck store unlock` in a terminal";
+
+#[test]
+#[ignore = "uses the login keychain (a scratch account only); needs a macOS GUI session"]
+fn a_rebuild_is_locked_headless_without_a_prompt_and_never_mints_a_key() {
+    let mut t = TwoBuilds::new();
+    let (ha, hb) = (cdhash(&t.a), cdhash(&t.b));
+    eprintln!("cdhash A {ha}, B {hb}");
+    assert_ne!(ha, hb, "two builds, two cdhashes");
+
+    // A: its daemon makes the key; two fake items.
+    let mut d = t
+        .cmd(&t.a, &["daemon"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !t.run(&t.a, &["status"]).status.success() {
+        assert!(Instant::now() < deadline, "daemon A did not answer");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    for v in ["fake-alpha", "fake-bravo"] {
+        let mut c = t
+            .cmd(&t.a, &["copy"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        c.stdin.take().unwrap().write_all(v.as_bytes()).unwrap();
+        assert!(c.wait().unwrap().success());
+    }
+    let _ = t.run(&t.a, &["daemon", "stop"]);
+    let _ = d.wait();
+    let doc_a = String::from_utf8(t.run(&t.a, &["doctor", "--json"]).stdout).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&doc_a).unwrap();
+    let account = v["store"]["account"].as_str().unwrap().to_string();
+    assert!(
+        account.starts_with("db-key-") && account.len() == 19,
+        "{account}"
+    );
+    t.account = Some(account.clone());
+    assert!(item_exists(&account));
+    assert_eq!(v["store"]["open"], true, "A reads its own item: {doc_a}");
+    let items = std::fs::read(t.home.join("items.json")).unwrap();
+
+    // B, headless: the locked line at once, no dialog, no key minted.
+    let started = Instant::now();
+    let doc_b = t.run(&t.b, &["doctor"]);
+    let took = started.elapsed();
+    let text = String::from_utf8_lossy(&doc_b.stdout).to_string();
+    eprintln!("B doctor ({} ms):\n{text}", took.as_millis());
+    assert!(text.contains("store key: CLOSED"), "{text}");
+    assert!(text.contains(&format!("  {LOCKED}\n")), "{text}");
+    assert!(took < Duration::from_secs(7), "bounded: {took:?}");
+    let json_b: serde_json::Value =
+        serde_json::from_slice(&t.run(&t.b, &["doctor", "--json"]).stdout).unwrap();
+    assert_eq!(json_b["store"]["open"], false);
+    assert_eq!(json_b["store"]["line"], LOCKED);
+    eprintln!("B the Keychain said: {}", json_b["store"]["why"]);
+
+    // B's daemon, headless: up, its store closed and said so in one log
+    // line; the files are not touched; the item is still A's.
+    let mut d = t
+        .cmd(&t.b, &["daemon"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !t.run(&t.b, &["status"]).status.success() {
+        assert!(Instant::now() < deadline, "daemon B did not answer");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let seen: serde_json::Value =
+        serde_json::from_slice(&t.run(&t.b, &["doctor", "--json"]).stdout).unwrap();
+    assert_eq!(seen["daemon"]["store_open"], false, "{seen}");
+    assert_eq!(seen["daemon"]["store_line"], LOCKED);
+    let _ = t.run(&t.b, &["daemon", "stop"]);
+    let _ = d.wait();
+    let log = std::fs::read_to_string(t.home.join("pluck.log")).unwrap();
+    let locked: Vec<&str> = log.lines().filter(|l| l.contains(LOCKED)).collect();
+    assert_eq!(locked.len(), 1, "one line: {locked:?}");
+    eprintln!("B daemon log: {}", locked[0]);
+    assert!(
+        !log.contains("made a new store key") || log.matches("made a new store key").count() == 1
+    );
+    assert!(!log.contains("fake-alpha"));
+    assert_eq!(
+        std::fs::read(t.home.join("items.json")).unwrap(),
+        items,
+        "untouched"
+    );
+    assert!(item_exists(&account));
+
+    // A still opens it (B changed nothing).
+    let again: serde_json::Value =
+        serde_json::from_slice(&t.run(&t.a, &["doctor", "--json"]).stdout).unwrap();
+    assert_eq!(again["store"]["open"], true);
+    drop(t); // the guard removes the scratch item and checks
+}

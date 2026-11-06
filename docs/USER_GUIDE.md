@@ -1271,6 +1271,10 @@ LaunchAgent's label and plist path.
   and every file in it `0600`.
 - **Notes are encrypted the same way** (`~/.pluck/notes.json`), and
   their text is never written to the log.
+- **What you type into a Kludge search goes to Kludge on its standard
+  input**, never on a command line where other programs could see it
+  (Kludge 7.1.0 or later: notes search, code search, symbol search and
+  `kg show`; an older Kludge still gets it as an argument).
 - **Your Artifactory login is encrypted the same way**
   (`~/.pluck/artifactory.json`, mode `0600`). It goes to `curl` on its
   standard input, never on a command line, and neither the user ID nor
@@ -1303,6 +1307,32 @@ If the Keychain item is lost, or does not open the files, Pluck never
 makes a new key over them; it says to run `pluck store recover` or
 `pluck store import`.
 
+**After an upgrade, macOS asks once (3.17.1).** Every new build is a new
+program to the Keychain, so the first read of the store key by a new
+build needs your OK. `./scripts/install.sh --upgrade` asks for it in the
+terminal, before it changes anything: it prints that macOS will ask
+once, runs `pluck store unlock`, and you choose *Always Allow* (macOS
+asks for your login password). If you choose *Deny*, or anything fails,
+the install stops and the running Pluck and the installed app stay as
+they were. Then the installer copies your data files, encrypted, to
+`~/.pluck/backup/pre-<version>/` (the newest two are kept), keeps the
+installed app as `/Applications/Pluck.app.prev`, swaps in the new one,
+restarts the daemon and checks with `pluck doctor --json` that the store
+is open and the counts are the same as before. If not, it puts
+`Pluck.app.prev` back and says why.
+
+The daemon, `pluck doctor` and every other command read the key with
+Keychain dialogs off and give up after about 5 seconds, so they never
+put a dialog up or hang. A build that has not been allowed yet keeps the
+store closed and says, in the panel, in `pluck doctor` and in the log:
+
+    Pluck's data is locked: run `pluck store unlock` in a terminal
+
+Run `pluck store unlock` in a terminal, choose *Always Allow*, then
+`pluck daemon restart`. `store unlock` only reads the key and checks it
+against your files. It never makes a new key. If you chose *Allow*
+instead of *Always Allow*, it says so (the daemon would still be locked).
+
 ### Recovery key, moving to a new Mac
 
 - **Recovery key.** `pluck recovery create` (or Settings › Security ›
@@ -1314,8 +1344,14 @@ makes a new key over them; it says to run `pluck store recover` or
   `~/.config/dhishumb/recovery.pub`, and Pluck seals its data key to it
   (`~/.pluck/db-key.age`) at every start. `pluck recovery rotate` (press
   Rotate twice in Settings) makes a new pair; copies sealed before still
-  open with the old secret. `pluck recovery status` lists each installed
-  product: sealed to the current key, to an old one, or unknown.
+  open with the old secret. `pluck recovery status` (and Settings ›
+  Security) lists each installed product with its version: sealed to the
+  current key, to an old one, or unknown. Ply 3.0.0+ is read from `ply
+  store status --json` (with "Ply's saved state is locked: run `ply store
+  unlock`" when it is), Kludge 7.1.0+ from `kludge db seal --check
+  --json`, and Issei 2.0.0+ from `issei doctor --json` (never `--apply`).
+  An older version says what it needs (`needs Issei 2.0.0`). Ermine is
+  "pending its release". These are read-only calls.
 - **The Keychain item is gone** (a password reset, a new Mac with
   `~/.pluck` copied over): `pluck daemon stop`, then `pluck store
   recover` and type the recovery key (it is not echoed; or pipe it as
@@ -1373,6 +1409,20 @@ records each paste attempt.
 **`pluck` exits immediately with "another instance is already running".**
 That's the single-instance lock (`~/.pluck/pluck.lock`). Use the one
 that's running (Ctrl+Shift+v), or stop it first (`pluck daemon stop`).
+
+**The panel says "Pluck's data is locked".** This build of Pluck has
+not been allowed to read its store key yet. That happens after an
+upgrade when the installer's prompt was skipped, or after a hand-made
+build. Run `pluck store unlock` in a terminal, choose *Always Allow*,
+then run `pluck daemon restart`.
+
+**A Kludge, Issei or Ply row says to unlock something.** Each tool reads
+its own key without a dialog when Pluck calls it. When it can't, the row
+shows the tool's own line or what to run: "Open a terminal and run
+`kludge db unlock`", Issei's `issei store unlock` line, or "Ply's saved
+state is locked: run `ply store unlock`" next to every Ply session.
+Pluck never runs these itself. "issei: the store is in use by …" means
+another Issei is upgrading its store, so try again in a moment.
 
 **A Keychain prompt appears when pasting a Secret.** Either the secret
 came from Hoarder and is being moved to the `Pluck` keychain service (once

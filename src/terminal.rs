@@ -927,6 +927,12 @@ mod tests {
     #[test]
     #[ignore]
     fn plyterm_live_the_command_reads_only_what_is_typed_to_it() {
+        if std::env::var_os("PLUCK_LIVE_REAL_TOOLS").is_none() {
+            eprintln!(
+                "skipped: drives the user's real tools; set PLUCK_LIVE_REAL_TOOLS=1 to run it"
+            );
+            return;
+        }
         let inst = Installed::detect();
         let ply = inst.ply.clone().expect("ply installed");
         let dir = std::env::temp_dir().join(format!("pluck-test-live-{}", std::process::id()));
@@ -962,6 +968,12 @@ mod tests {
     #[test]
     #[ignore]
     fn plyterm_live_reap_and_type_into_throwaway_sessions() {
+        if std::env::var_os("PLUCK_LIVE_REAL_TOOLS").is_none() {
+            eprintln!(
+                "skipped: drives the user's real tools; set PLUCK_LIVE_REAL_TOOLS=1 to run it"
+            );
+            return;
+        }
         let inst = Installed::detect();
         let ply = inst.ply.clone().expect("ply installed");
         let app = inst.plyterm_app.clone().expect("Plyterm.app");

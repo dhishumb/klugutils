@@ -1,0 +1,1 @@
+issei: the store is in use by the issei TUI (pid 4242); it is left as it is until they are gone (quit the TUI, let the launch finish), then run issei again

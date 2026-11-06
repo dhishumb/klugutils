@@ -68,20 +68,41 @@ pub const STORE_NEWER: &str = "needs Issei 2.0.0";
 /// How Issei 2.0.0 begins the line of a store this Mac cannot open (no
 /// Keychain key, or one that does not open it). The line names `issei
 /// store recover` and `issei store import` itself; Pluck runs neither.
-pub const STORE_CLOSED: [&str; 2] = [
+///
+/// Issei 2.0.2 adds the Keychain's refusals of a `--json` call, which
+/// reads with dialogs off (every rebuild is a new binary to the
+/// Keychain): a build not allowed yet (`issei store unlock`, the human's
+/// step), a locked login keychain, any other OSStatus. Shown as they are;
+/// Pluck never runs an unlock, recover, import or `--apply` itself.
+pub const STORE_CLOSED: [&str; 5] = [
     "issei: the store is encrypted but this Mac's Keychain has no key for it",
     "issei: this Mac's Keychain key does not open the store",
+    "issei: this build of issei is not yet allowed to read the store key from the Keychain",
+    "issei: the login keychain is locked",
+    "issei: the store's key could not be read from the Keychain",
 ];
+/// Issei 2.0.3: another issei (the TUI, a launch) holds the store while
+/// it upgrades; it passes. A "retry later" hint (`IN_USE_LATER`).
+pub const STORE_IN_USE: &str = "issei: the store is in use by";
+/// What follows the in-use line.
+pub const IN_USE_LATER: &str = "try again in a moment";
 
 /// The line of a failed call's stderr saying this Mac cannot open the
 /// store (`STORE_CLOSED`), ANSI codes gone, any line of it: what a row,
-/// a detail or the footer shows verbatim in place of the failure.
+/// a detail or the footer shows verbatim in place of the failure. A store
+/// in use (`STORE_IN_USE`) is its line with `IN_USE_LATER` after it.
 pub fn store_closed(stderr: &str) -> Option<String> {
-    super::super::cli::strip_ansi(stderr)
-        .lines()
-        .map(str::trim)
-        .find(|l| STORE_CLOSED.iter().any(|p| l.starts_with(p)))
-        .map(str::to_string)
+    let text = super::super::cli::strip_ansi(stderr);
+    let mut lines = text.lines().map(str::trim);
+    lines.find_map(|l| {
+        if STORE_CLOSED.iter().any(|p| l.starts_with(p)) {
+            Some(l.to_string())
+        } else if l.starts_with(STORE_IN_USE) {
+            Some(format!("{l} ({IN_USE_LATER})"))
+        } else {
+            None
+        }
+    })
 }
 
 /// `pluck recovery status`'s words for Issei, from `version` (`issei
@@ -1954,6 +1975,26 @@ mod tests {
         }
         // A 2.0.0 pre-release is 2.0.0 (as `version` reads it).
         assert!(seal("issei 2.0.0-rc.1", Some(DOCTOR_20)).1);
+    }
+
+    #[test]
+    fn issei_2_0_2_keychain_refusals_are_their_lines_and_in_use_is_retry_later() {
+        for said in [
+            include_str!("../testdata/issei-2.0.2-not-allowed-stderr.txt"),
+            include_str!("../testdata/issei-2.0.2-keychain-locked-stderr.txt"),
+            include_str!("../testdata/issei-2.0.2-key-unreadable-stderr.txt"),
+        ] {
+            assert_eq!(store_closed(said).as_deref(), Some(said.trim()), "{said}");
+            // Coloured, after another line.
+            let noisy = format!("note\n\u{1b}[31m{}\u{1b}[0m\n", said.trim());
+            assert_eq!(store_closed(&noisy).as_deref(), Some(said.trim()));
+        }
+        let busy = include_str!("../testdata/issei-2.0.3-in-use-stderr.txt");
+        assert_eq!(
+            store_closed(busy),
+            Some(format!("{} (try again in a moment)", busy.trim()))
+        );
+        assert!(!busy.contains("--apply"));
     }
 
     #[test]

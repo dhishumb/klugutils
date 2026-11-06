@@ -18,6 +18,10 @@ macro_rules! cli_name {
 
 /// Shown in window titles, messages and the bundle (`Pluck.app`).
 pub const APP_NAME: &str = "Pluck";
+/// What Pluck is, in one line (Settings › About, Cargo.toml's
+/// `description`, the README's first line say the same).
+pub const TAGLINE: &str = "One key to reach everything: clipboard history, notes and secrets, \
+     Kludge, Issei, Ply, Tatami, containers and Artifactory.";
 /// The executable and command (`pluck copy`, `pluck daemon`).
 pub const CLI: &str = cli_name!();
 /// `CFBundleIdentifier` of `Pluck.app` (`scripts/bundle-app.sh` writes the

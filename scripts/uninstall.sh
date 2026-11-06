@@ -3,8 +3,8 @@
 #
 # Stops the daemon (boots out the LaunchAgent first: with KeepAlive,
 # launchd would restart a killed daemon), removes the LaunchAgent plist,
-# the ~/.local/bin/pluck link (or $PREFIX/bin/pluck), /Applications/Pluck.app
-# and the repo-local dist/Pluck.app. A pre-3.0 Hoarder install that
+# the ~/.local/bin/pluck link (or $PREFIX/bin/pluck), /Applications/Pluck.app (and the
+# Pluck.app.prev an upgrade kept) and the repo-local dist/Pluck.app. A pre-3.0 Hoarder install that
 # install.sh never retired goes the same way (its agent, login item, CLI,
 # app bundle and caches; see scripts/hoarder-lib.sh).
 #
@@ -101,6 +101,7 @@ stop_app "$AGENT_LABEL" "$CLI"
 
 # 2. The CLI link and the bundles.
 remove_paths "$BIN_DIR/$CLI" "/Applications/${APP_NAME}.app" \
+    "/Applications/${APP_NAME}.app.prev" "$BIN_DIR/$CLI.prev" "$BIN_DIR/.$CLI.new" \
     "$HOME/Applications/${APP_NAME}.app" "$REPO_ROOT/dist/${APP_NAME}.app"
 
 # 2a. The pre-3.0 install too, in case install.sh never retired it (its

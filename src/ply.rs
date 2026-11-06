@@ -505,6 +505,72 @@ pub fn pane_state(sessions: &[Session], session: &str, pane: u64, title: &str) -
     PaneState::Gone
 }
 
+/// What `ply ls` prints on stderr while its saved state is locked (Ply
+/// 3.0.x: the daemon runs with persistence off until `ply store unlock`).
+pub const LOCKED_SAID: &str = "state: locked";
+/// What Pluck shows wherever it lists Ply sessions then (the listing
+/// itself still works). Pluck never runs `ply store unlock` itself.
+pub const LOCKED: &str = "Ply's saved state is locked: run `ply store unlock`";
+/// The first Ply with `store status --json` (its `state`).
+pub const STORE: (u32, u32, u32) = (3, 0, 0);
+
+/// Whether `ply`'s stderr says its saved state is locked.
+pub fn says_locked(stderr: &str) -> bool {
+    crate::sources::cli::strip_ansi(stderr)
+        .lines()
+        .any(|l| l.trim().starts_with(LOCKED_SAID))
+}
+
+/// A row's hint with `LOCKED` in front when the state is locked.
+pub fn noted_hint(hint: &str, locked: bool) -> String {
+    match (locked, hint.is_empty()) {
+        (false, _) => hint.to_string(),
+        (true, true) => LOCKED.to_string(),
+        (true, false) => format!("{LOCKED} · {hint}"),
+    }
+}
+
+/// The sessions, and whether Ply's saved state is locked.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Listed {
+    pub sessions: Vec<Session>,
+    pub locked: bool,
+}
+
+/// `ply ls --json`, and whether Ply's saved state is locked: its stderr
+/// says so (`LOCKED_SAID`), or, from 3.0.0 (`version`), `ply store status
+/// --json`'s `state` is not `open` (3.0.4's `ls --json` keeps stderr
+/// quiet). Only `state` is read from it.
+pub fn list_noted(
+    ply: &dyn Runner,
+    log: &str,
+    version: Option<(u32, u32, u32)>,
+) -> Result<Listed, String> {
+    let (_, r) = ply.run(&["ls".into(), "--json".into()], TIMEOUT, None);
+    let o = r.map_err(|f| {
+        say!("{log}: ply ls --json: {f}");
+        format!("ply ls: {f}")
+    })?;
+    let sessions = sessions(&o.text).inspect_err(|e| say!("{log}: {e}"))?;
+    let mut locked = says_locked(&o.stderr);
+    if !locked && version.is_some_and(|v| v >= STORE) {
+        let (_, st) = ply.run(
+            &["store".into(), "status".into(), "--json".into()],
+            TIMEOUT,
+            None,
+        );
+        locked = st
+            .ok()
+            .and_then(|o| serde_json::from_str::<serde_json::Value>(o.text.trim()).ok())
+            .and_then(|v| v.get("state")?.as_str().map(|s| s != "open"))
+            .unwrap_or(false);
+    }
+    if locked {
+        say!("{log}: ply: saved state locked (ply store unlock)");
+    }
+    Ok(Listed { sessions, locked })
+}
+
 /// `ply ls --json` through `ply`.
 pub fn list(ply: &dyn Runner, log: &str) -> Result<Vec<Session>, String> {
     let (_, r) = ply.run(&["ls".into(), "--json".into()], TIMEOUT, None);
@@ -698,6 +764,10 @@ pub(crate) mod tests {
         pub version: &'static str,
         pub ls: String,
         pub plain: String,
+        /// What `ls` (either form) prints on stderr.
+        pub ls_stderr: String,
+        /// `store status --json` (None: an unknown command, Ply before 3.0).
+        pub store_status: Option<&'static str>,
         pub run_err: Option<&'static str>,
         pub close_err: Option<&'static str>,
         pub calls: Mutex<Vec<Vec<String>>>,
@@ -710,6 +780,8 @@ pub(crate) mod tests {
                 version,
                 ls: ls.into(),
                 plain: String::new(),
+                ls_stderr: String::new(),
+                store_status: None,
                 run_err: None,
                 close_err: None,
                 calls: Mutex::new(Vec::new()),
@@ -743,8 +815,27 @@ pub(crate) mod tests {
             self.calls.lock().unwrap().push(args.to_vec());
             match args.first().map(String::as_str) {
                 Some("--version") => ok(self.version),
-                Some("ls") if args.get(1).is_some_and(|a| a == "--json") => ok(&self.ls),
-                Some("ls") => ok(&self.plain),
+                Some("ls") => {
+                    let text = if args.get(1).is_some_and(|a| a == "--json") {
+                        &self.ls
+                    } else {
+                        &self.plain
+                    };
+                    (
+                        Some(0),
+                        Ok(Output {
+                            text: text.clone(),
+                            truncated: false,
+                            stderr: self.ls_stderr.clone(),
+                        }),
+                    )
+                }
+                Some("store") if args.get(1).is_some_and(|a| a == "status") => {
+                    match self.store_status {
+                        Some(j) => ok(j),
+                        None => (Some(1), Err(Failure::Exit("Error: unknown command".into()))),
+                    }
+                }
                 Some("run") => match self.run_err {
                     Some(e) => (Some(1), Err(Failure::Exit(e.into()))),
                     None => ok(RUN),
@@ -1233,5 +1324,49 @@ pub(crate) mod tests {
             "demo · local · run: no such pane: 1"
         );
         assert!(!mismatch("no such pane: 1"));
+    }
+
+    /// 3.17.1: a locked Ply (3.0.x, persistence off until `ply store
+    /// unlock`) still lists its sessions, and Pluck says it is locked:
+    /// from `ls`'s stderr line, or 3.0.0+'s `store status --json` state.
+    #[test]
+    fn a_locked_ply_lists_its_sessions_and_says_so() {
+        let said = include_str!("sources/testdata/ply-3.0-ls-locked-stderr.txt");
+        assert!(says_locked(said));
+        assert!(says_locked(&format!("\u{1b}[33m{}\u{1b}[0m", said.trim())));
+        assert!(!says_locked("") && !says_locked("spawning daemon"));
+        let open = include_str!("sources/testdata/ply-3.0-store-status.json");
+        let locked = include_str!("sources/testdata/ply-3.0-store-status-locked.json");
+        let want = sessions(LS).unwrap();
+        // stderr says it (any version): no store status asked.
+        let mut p = FakePly::new("ply 3.0.4", LS);
+        p.ls_stderr = said.into();
+        let l = list_noted(&p, "test", Some((3, 0, 4))).unwrap();
+        assert_eq!((l.sessions.clone(), l.locked), (want.clone(), true));
+        assert!(!p.calls().iter().any(|c| c[0] == "store"));
+        // Quiet stderr, 3.0.0+: its state.
+        for (status, is_locked) in [(open, false), (locked, true)] {
+            let mut p = FakePly::new("ply 3.0.2", LS);
+            p.store_status = Some(status);
+            let l = list_noted(&p, "test", Some((3, 0, 2))).unwrap();
+            assert_eq!((l.sessions, l.locked), (want.clone(), is_locked));
+            assert!(p.calls().contains(&s(&["store", "status", "--json"])));
+            // Read-only: never unlock, seal, recover or import.
+            assert!(
+                p.calls()
+                    .iter()
+                    .all(|c| c[0] != "store" || c[1] == "status")
+            );
+        }
+        // Below 3.0.0: never asked.
+        let p = FakePly::new("ply 2.8.0", LS);
+        assert!(!list_noted(&p, "test", Some((2, 8, 0))).unwrap().locked);
+        assert!(!p.calls().iter().any(|c| c[0] == "store"));
+        assert_eq!(
+            noted_hint("new tab · ~/src", true),
+            "Ply's saved state is locked: run `ply store unlock` · new tab · ~/src"
+        );
+        assert_eq!(noted_hint("new tab", false), "new tab");
+        assert_eq!(noted_hint("", true), LOCKED);
     }
 }

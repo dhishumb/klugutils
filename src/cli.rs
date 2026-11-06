@@ -76,7 +76,7 @@ const USAGE_ROWS: &[(&str, &str)] = &[
     ),
     ("", "service to {app}'s now (the installer runs this)"),
     (
-        "doctor",
+        "doctor [--json]",
         "the store key (Keychain), modes, recovery seal, daemon",
     ),
     ("", "counts; never data or key material"),
@@ -99,6 +99,16 @@ const USAGE_ROWS: &[(&str, &str)] = &[
         "put the sealed key back into this Mac's Keychain with",
     ),
     ("", "the recovery key (daemon stopped)"),
+    (
+        "store unlock",
+        "let this build read the store key (macOS asks once:",
+    ),
+    ("", "Always Allow); run it in a terminal after a rebuild"),
+    (
+        "store backup LABEL",
+        "copy the data files, encrypted, to backup/LABEL/",
+    ),
+    ("", "(the installer's pre-<version>; the newest two kept)"),
     (
         "recovery create|rotate",
         "make the recovery key pair; prints the secret once",
@@ -276,8 +286,10 @@ pub enum Command {
     /// `pluck doctor kludge` (3.11.1): Kludge's calls from the daemon and
     /// from this terminal, side by side, to send.
     DoctorKludge,
-    /// `pluck doctor` (3.17.0).
-    Doctor,
+    /// `pluck doctor [--json]` (3.17.0; `--json` 3.17.1).
+    Doctor {
+        json: bool,
+    },
     /// `pluck store …` (3.17.0).
     Store(crate::storecli::StoreCmd),
     /// `pluck recovery …` (3.17.0).
@@ -365,9 +377,10 @@ pub fn parse(args: &[String], launch: &Launch) -> Result<Command, UsageError> {
         "status" => no_args(Command::Status),
         "migrate" => no_args(Command::Migrate),
         "doctor" => match rest {
-            [] => Ok(Command::Doctor),
+            [] => Ok(Command::Doctor { json: false }),
+            [w] if *w == "--json" => Ok(Command::Doctor { json: true }),
             [w] if *w == "kludge" => Ok(Command::DoctorKludge),
-            _ => err("doctor: `pluck doctor` or `pluck doctor kludge`"),
+            _ => err("doctor: `pluck doctor [--json]` or `pluck doctor kludge`"),
         },
         "store" => parse_store(rest).map(Command::Store),
         "recovery" => {
@@ -473,7 +486,7 @@ pub fn parse(args: &[String], launch: &Launch) -> Result<Command, UsageError> {
 fn parse_store(rest: &[&String]) -> Result<crate::storecli::StoreCmd, UsageError> {
     use crate::storecli::StoreCmd;
     let Some((verb, args)) = rest.split_first() else {
-        return err("store: export, import, seal or recover");
+        return err("store: export, import, seal, recover, unlock or backup");
     };
     let mut file: Option<PathBuf> = None;
     let (mut json, mut replace, mut check) = (false, false, false);
@@ -483,7 +496,7 @@ fn parse_store(rest: &[&String]) -> Result<crate::storecli::StoreCmd, UsageError
             "--replace" if verb.as_str() == "import" => replace = true,
             "--check" if verb.as_str() == "seal" => check = true,
             f if f.starts_with('-') => return err(format!("store {verb}: unknown option {f:?}")),
-            f if file.is_none() && matches!(verb.as_str(), "export" | "import") => {
+            f if file.is_none() && matches!(verb.as_str(), "export" | "import" | "backup") => {
                 file = Some(PathBuf::from(f))
             }
             other => return err(format!("store {verb}: unexpected argument {other:?}")),
@@ -505,6 +518,15 @@ fn parse_store(rest: &[&String]) -> Result<crate::storecli::StoreCmd, UsageError
         },
         "seal" => StoreCmd::Seal { check, json },
         "recover" => StoreCmd::Recover { json },
+        "unlock" => StoreCmd::Unlock { json },
+        "backup" => StoreCmd::Backup {
+            label: file
+                .clone()
+                .ok_or_else(|| UsageError("store backup needs a LABEL (pre-<version>)".into()))?
+                .to_string_lossy()
+                .into_owned(),
+            json,
+        },
         "forget-keychain" if !json => StoreCmd::ForgetKeychain,
         other => return err(format!("store: unknown action {other:?}")),
     })
@@ -591,7 +613,7 @@ pub fn run(cmd: Command) -> i32 {
             doctor_kludge();
             Ok(())
         }
-        Command::Doctor => return crate::storecli::doctor(),
+        Command::Doctor { json } => return crate::storecli::doctor(json),
         Command::Store(c) => return crate::storecli::run_store(c),
         Command::Recovery(c) => return crate::storecli::run_recovery(c),
         Command::Migrate => match migrate() {
@@ -1241,7 +1263,21 @@ mod tests {
         assert_eq!(p(&["clear"]), Ok(Command::Clear));
         assert_eq!(p(&["show"]), Ok(Command::Show));
         assert_eq!(p(&["doctor", "kludge"]), Ok(Command::DoctorKludge));
-        assert_eq!(p(&["doctor"]), Ok(Command::Doctor));
+        assert_eq!(p(&["doctor"]), Ok(Command::Doctor { json: false }));
+        assert_eq!(p(&["doctor", "--json"]), Ok(Command::Doctor { json: true }));
+        assert_eq!(
+            p(&["store", "unlock"]),
+            Ok(Command::Store(StoreCmd::Unlock { json: false }))
+        );
+        assert_eq!(
+            p(&["store", "backup", "pre-3.17.1", "--json"]),
+            Ok(Command::Store(StoreCmd::Backup {
+                label: "pre-3.17.1".into(),
+                json: true
+            }))
+        );
+        assert!(p(&["store", "backup"]).is_err(), "needs a label");
+        assert!(p(&["store", "unlock", "x"]).is_err());
         assert!(p(&["doctor", "x"]).is_err());
         use crate::storecli::{RecoveryCmd, StoreCmd};
         assert_eq!(

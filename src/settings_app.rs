@@ -369,6 +369,7 @@ fn open_log() {
 
 fn about_section(ui: &mut Ui) {
     settings::heading(ui, "About");
+    settings::note(ui, crate::brand::TAGLINE);
     let row = |ui: &mut Ui, k: &str, v: String| {
         ui.horizontal(|ui| {
             ui.add_sized([150.0, 18.0], egui::Label::new(k));

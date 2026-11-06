@@ -476,7 +476,7 @@ enum Payload {
     },
     /// A picker level: what `ply ls --json` lists, or None for a Ply
     /// before 2.7.0 (or none).
-    Places(Result<Option<Vec<ply::Session>>, String>),
+    Places(Result<Option<ply::Listed>, String>),
     /// `ply run` answered; `track`: a launch (a "Running in Ply" row).
     PlyStarted {
         title: String,
@@ -1553,7 +1553,9 @@ impl IsseiSource {
                 };
                 self.spawn_with(ply, target, wake, |r| {
                     Payload::Places(match ply::ask_version(r, TOOL.log) {
-                        Some(v) if v >= ply::RUNS => ply::list(r, TOOL.log).map(Some),
+                        Some(v) if v >= ply::RUNS => {
+                            ply::list_noted(r, TOOL.log, Some(v)).map(Some)
+                        }
                         _ => Ok(None),
                     })
                 });
@@ -1568,8 +1570,8 @@ impl IsseiSource {
                 };
                 self.spawn_with(ply, target, wake, move |r| {
                     // Ply 2.7.0: the places to run it in, never typed.
-                    if ply::ask_version(r, TOOL.log).is_some_and(|v| v >= ply::RUNS) {
-                        return Payload::Places(ply::list(r, TOOL.log).map(Some));
+                    if let Some(v) = ply::ask_version(r, TOOL.log).filter(|v| *v >= ply::RUNS) {
+                        return Payload::Places(ply::list_noted(r, TOOL.log, Some(v)).map(Some));
                     }
                     let found = cli::ply_sessions(r, &argv, TOOL.log, LIST_TIMEOUT);
                     Payload::Kids {
@@ -2334,14 +2336,14 @@ impl IsseiSource {
 
     /// A picker level's rows (`sessions` None: a Ply before 2.7.0, so
     /// only Here in Pluck), the remembered place highlighted.
-    fn picker_rows(&mut self, n: usize, sessions: Option<Vec<ply::Session>>) -> Vec<Built> {
+    fn picker_rows(&mut self, n: usize, listed: Option<ply::Listed>) -> Vec<Built> {
         let of = self.picker_of(n);
         let here = matches!(
             self.nodes[of].item,
             Item::Launch { .. } | Item::Profile { .. }
         );
         let (root, base, key) = self.picker_target(of);
-        let Some(sessions) = sessions else {
+        let Some(ply::Listed { sessions, locked }) = listed else {
             self.picked.remove(&n);
             return vec![Built::leaf(
                 "Here in Pluck",
@@ -2372,7 +2374,13 @@ impl IsseiSource {
         self.picked.insert(n, (sessions, at));
         choices
             .into_iter()
-            .map(|c| Built::leaf(&c.text, &c.hint, Item::Place { of, place: c.place }))
+            .map(|c| {
+                Built::leaf(
+                    &c.text,
+                    &ply::noted_hint(&c.hint, locked),
+                    Item::Place { of, place: c.place },
+                )
+            })
             .collect()
     }
 

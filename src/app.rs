@@ -3650,6 +3650,15 @@ impl PluckApp {
             hints.push("Esc".into());
             return hints.join("   ");
         }
+        // A closed store says why on every screen of its data, even when
+        // something copied since is listed (it is not saved).
+        if matches!(
+            self.open_source(),
+            None | Some(SourceId::Clipboard) | Some(SourceId::Notes)
+        ) && let Some(line) = crate::crypto::closed_line()
+        {
+            return line;
+        }
         let mut hints: Vec<String> = match self.open_source() {
             None => vec!["Enter open".into(), format!("{m}, settings")],
             Some(SourceId::Clipboard) => {
@@ -3768,6 +3777,14 @@ impl PluckApp {
     fn empty_message(&self) -> String {
         match self.view {
             View::Root | View::Note { .. } | View::ImportCurl => "No matches.".to_string(),
+            // The store did not open (3.17.1: a new build the Keychain has
+            // not allowed yet): its one line, not an empty history.
+            View::In {
+                source: SourceId::Clipboard | SourceId::Notes,
+                ..
+            } if crate::crypto::closed_line().is_some() => {
+                crate::crypto::closed_line().unwrap_or_default()
+            }
             View::In {
                 source: SourceId::Clipboard,
                 section,

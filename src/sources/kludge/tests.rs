@@ -206,6 +206,21 @@ pub struct Fake {
     /// Kludge 7.0.0 with its store closed: every call but `--version`
     /// and a `--help` prints this one line on stderr and exits 1.
     pub closed: Mutex<Option<&'static str>>,
+    /// What `--version` prints ("" as before 3.17.1's fakes: no version,
+    /// so queries stay in argv). `kludge-7.1-version.txt`: 7.1.0, whose
+    /// searches take `-` and read the query from stdin.
+    pub version: Mutex<&'static str>,
+}
+
+/// The verbs Kludge 7.1.0 reads a `-` query for, and where the `-` is.
+fn stdin_query_at(a: &[&str]) -> Option<usize> {
+    match a {
+        ["notes", "search", "-", ..]
+        | ["kg", "search", "-", ..]
+        | ["kg", "symbol", "-", ..]
+        | ["kg", "show", "-", ..] => Some(2),
+        _ => None,
+    }
 }
 
 impl Fake {
@@ -373,6 +388,25 @@ impl Runner for Fake {
             self.calls.lock().unwrap().push(args.to_vec());
             return closed;
         }
+        // 7.1.0: `-` and the query on stdin answer as the query in argv
+        // did; the call is recorded as it was made.
+        if let (Some(at), Some(i)) = (stdin_query_at(&a), input)
+            && self.version.lock().unwrap().contains("7.1.0")
+        {
+            let q = String::from_utf8_lossy(i).trim().to_string();
+            if q.is_empty() {
+                self.calls.lock().unwrap().push(args.to_vec());
+                return (
+                    Some(2),
+                    Err(Failure::Exit("kludge: the query is empty\n".into())),
+                );
+            }
+            let mut as_argv = args.to_vec();
+            as_argv[at] = q;
+            let r = self.run(&as_argv, timeout, cancel);
+            *self.calls.lock().unwrap().last_mut().unwrap() = args.to_vec();
+            return r;
+        }
         if a.starts_with(&["http", "import", "--curl", "-"]) {
             self.calls.lock().unwrap().push(args.to_vec());
             let cmd = input.map(String::from_utf8_lossy).unwrap_or_default();
@@ -443,6 +477,7 @@ impl Runner for Fake {
             false
         };
         match a.as_slice() {
+            ["--version"] => ok(&self.version.lock().unwrap()),
             ["db", "rows", ..] if self.old => usage(1, OLD_DB_ROWS),
             ["db", "get", ..] if self.old => usage(1, OLD_DB_GET),
             ["db", "list"] => ok(DB_LIST),
@@ -722,6 +757,7 @@ pub fn fake_kludge(old: bool) -> (KludgeSource, Arc<Fake>) {
         status: Mutex::new(STATUS_NOT_RUNNING),
         v612: Mutex::new(None),
         closed: Mutex::new(None),
+        version: Mutex::new(""),
     });
     let mut k = KludgeSource::with_runner(f.clone(), PathBuf::from("/x/kludge"));
     k.debounce_scale = 0.1;
@@ -847,7 +883,7 @@ fn http_loads_on_first_visit_then_nests() {
         .lock()
         .unwrap()
         .iter()
-        .filter(|c| c[..2] == ["http", "ls"])
+        .filter(|c| c.len() >= 2 && c[..2] == ["http", "ls"])
         .count();
     assert_eq!(ls, 1);
 }
@@ -939,7 +975,7 @@ fn a_query_level_debounces_and_drops_the_call_it_replaces() {
             .lock()
             .unwrap()
             .iter()
-            .filter(|c| c[..2] == ["kg", "search"])
+            .filter(|c| c.len() >= 2 && c[..2] == ["kg", "search"])
             .count()
     };
     assert_eq!(searches(&f), 0, "nothing runs inside the debounce");
@@ -992,7 +1028,7 @@ fn run_verbs_wait_for_enter_and_profiles_reset_what_was_loaded() {
             .lock()
             .unwrap()
             .iter()
-            .any(|c| c[..2] == ["kg", "show"]),
+            .any(|c| c.len() >= 2 && c[..2] == ["kg", "show"]),
         "nothing runs until Enter"
     );
     // Picking a profile passes --profile and reloads HTTP.
@@ -1008,7 +1044,7 @@ fn run_verbs_wait_for_enter_and_profiles_reset_what_was_loaded() {
         .unwrap()
         .iter()
         .rev()
-        .find(|c| c[..2] == ["http", "ls"])
+        .find(|c| c.len() >= 2 && c[..2] == ["http", "ls"])
         .cloned()
         .unwrap();
     assert_eq!(last_ls, ["http", "ls", "--json", "--profile", "dev"]);
@@ -1123,7 +1159,9 @@ fn tokens_are_the_presets_and_enter_fetches_into_a_masked_token_view() {
     };
     assert!(hint(&rows, 2).starts_with("no token cached · password · dev.auth0.test"));
     assert!(
-        !calls(&f).iter().any(|c| c[..2] == ["http", "show"]),
+        !calls(&f)
+            .iter()
+            .any(|c| c.len() >= 2 && c[..2] == ["http", "show"]),
         "no per-request scan"
     );
     let Action::Kludge(Op::Run(n)) = k.activate(&rows[2]) else {
@@ -1482,6 +1520,10 @@ fn http_show_reveals_by_running_again_and_forgets_it_on_close() {
 #[test]
 #[ignore]
 fn kludge_live_tokens_login_and_a_localhost_send() {
+    if std::env::var_os("PLUCK_LIVE_REAL_TOOLS").is_none() {
+        eprintln!("skipped: drives the user's real tools; set PLUCK_LIVE_REAL_TOOLS=1 to run it");
+        return;
+    }
     let bin = detect().expect("kludge installed");
     let mut k = KludgeSource::new(bin);
     settle(&mut k, &[], "", |k| k.active.is_some());
@@ -1556,7 +1598,10 @@ fn status_soon(k: &mut KludgeSource) -> Option<String> {
 }
 
 fn http_ls_count(f: &Fake) -> usize {
-    calls(f).iter().filter(|c| c[..2] == ["http", "ls"]).count()
+    calls(f)
+        .iter()
+        .filter(|c| c.len() >= 2 && c[..2] == ["http", "ls"])
+        .count()
 }
 
 // ───────── 3.11.0: the Import curl form ─────────
@@ -2134,7 +2179,11 @@ fn real_aws_runs_and_sends_start_only_on_a_second_press_within_3_s() {
         panic!()
     };
     assert_eq!(k.start_run(n, &waker()), None);
-    assert!(!calls(&f).iter().any(|c| c[..2] == ["http", "send"]));
+    assert!(
+        !calls(&f)
+            .iter()
+            .any(|c| c.len() >= 2 && c[..2] == ["http", "send"])
+    );
     // Another row's press in between disarms it.
     let local = k.rows_at(&[1, 4, 0], 0, "").remove(0);
     let Some(Op::Run(other)) = k.ctrl_enter(id_of(&local)) else {
@@ -2145,7 +2194,7 @@ fn real_aws_runs_and_sends_start_only_on_a_second_press_within_3_s() {
     assert_eq!(k.start_run(n, &waker()), None, "armed afresh");
     let sends: Vec<Vec<String>> = calls(&f)
         .into_iter()
-        .filter(|c| c[..2] == ["http", "send"])
+        .filter(|c| c.len() >= 2 && c[..2] == ["http", "send"])
         .collect();
     assert_eq!(sends.len(), 1);
     assert!(sends[0][2].starts_with("cfaas-local"));
@@ -2281,7 +2330,7 @@ fn a_key_is_edited_with_its_real_value_and_saved_over_stdin_with_its_part() {
     let shows = |f: &Fake| {
         calls(f)
             .iter()
-            .filter(|c| c[..2] == ["profile", "show"])
+            .filter(|c| c.len() >= 2 && c[..2] == ["profile", "show"])
             .count()
     };
     let before = shows(&f);
@@ -2360,7 +2409,11 @@ fn ctrl_n_adds_a_key_to_the_part_and_ctrl_backspace_deletes_on_a_second_press() 
         k.delete_key(id_of(&gone), &waker()).as_deref(),
         Some("Ctrl+Backspace again within 3 s to delete MY_SECRET_THING")
     );
-    assert!(!calls(&f).iter().any(|c| c[..2] == ["profile", "unset"]));
+    assert!(
+        !calls(&f)
+            .iter()
+            .any(|c| c.len() >= 2 && c[..2] == ["profile", "unset"])
+    );
     k.delete_key(id_of(&gone), &waker());
     assert_eq!(
         status_soon(&mut k).as_deref(),
@@ -2389,7 +2442,8 @@ fn an_older_kludge_shows_only_the_newer_kludge_row_in_a_profiles_keys() {
     assert!(
         !calls(&f)
             .iter()
-            .any(|c| c[..2] == ["profile", "set"] || c[..2] == ["profile", "unset"])
+            .any(|c| c.len() >= 2
+                && (c[..2] == ["profile", "set"] || c[..2] == ["profile", "unset"]))
     );
 }
 
@@ -2725,7 +2779,12 @@ fn a_db_table_is_a_level_of_its_rows_paged_and_filtered_by_key_prefix() {
         ["(no key starts with zz)"]
     );
     // Ctrl+r lists it again.
-    let listed = |f: &Fake| calls(f).iter().filter(|c| c[..2] == ["db", "rows"]).count();
+    let listed = |f: &Fake| {
+        calls(f)
+            .iter()
+            .filter(|c| c.len() >= 2 && c[..2] == ["db", "rows"])
+            .count()
+    };
     let before = listed(&f);
     k.reload(&p);
     rows_of(&mut k, &p, "");
@@ -2927,7 +2986,11 @@ fn an_older_kludge_shows_only_the_newer_kludge_row_in_a_table() {
     )) as u64;
     k.open_detail(id, &waker());
     assert_eq!(loaded(&mut k, id).body, Body::Failed(NEEDS_NEWER.into()));
-    assert!(calls(&f).iter().any(|c| c[..2] == ["db", "get"]));
+    assert!(
+        calls(&f)
+            .iter()
+            .any(|c| c.len() >= 2 && c[..2] == ["db", "get"])
+    );
 }
 
 /// Live (3.10.0, Kludge 6.2.0), a SCRATCH store only (as above), holding
@@ -4184,7 +4247,7 @@ fn the_top_level_search_asks_kludge_below_the_menu_rows_it_matches() {
     assert!(
         !f.calls.lock().unwrap()[before..]
             .iter()
-            .any(|c| c[..2] == ["kg", "search"])
+            .any(|c| c.len() >= 2 && c[..2] == ["kg", "search"])
     );
     // The root's row opens Ask Kludge… (the panel moves there).
     let root = k.rows(0, "anything");
@@ -4829,10 +4892,16 @@ fn shown_at(k: &mut KludgeSource, path: &[usize], q: &str) -> Vec<String> {
     texts(&rows_of(k, path, q))
 }
 
-/// Pluck never restarts the server, recovers or imports the store itself.
+/// Pluck never restarts the server, recovers, imports or unlocks the
+/// store itself.
 fn never_fixed_by_pluck(f: &Fake) {
     for c in calls(f) {
-        for verb in [["server", "restart"], ["db", "recover"], ["db", "import"]] {
+        for verb in [
+            ["server", "restart"],
+            ["db", "recover"],
+            ["db", "import"],
+            ["db", "unlock"],
+        ] {
             assert!(!c.starts_with(&args(&verb)), "{c:?}");
         }
     }
@@ -4846,6 +4915,11 @@ fn a_store_that_did_not_open_7_0_is_each_views_hint_never_an_empty_list() {
         (KEYCHAIN_OSSTATUS, KEYCHAIN_OSSTATUS.trim().to_string()),
         (ENCRYPT_REFUSED, RESTART_HINT.to_string()),
         (NO_KEY, NO_KEY.trim().to_string()),
+        // 7.1.0, headless, a build the Keychain has not allowed yet.
+        (
+            include_str!("../testdata/kludge-7.1-cannot-read-key-stderr.txt"),
+            "Open a terminal and run `kludge db unlock`".to_string(),
+        ),
     ] {
         let (mut k, f) = fake();
         // The DB tables found while it opened, then it closed.
@@ -4927,4 +5001,106 @@ fn the_doctor_shows_each_calls_hint_when_the_store_did_not_open() {
     assert!(r.contains(&format!("  stderr: {}\n{hint}", ENCRYPT_REFUSED.trim())));
     assert!(!r.contains("$ kludge --version\n  exit 1"), "{r}");
     never_fixed_by_pluck(&f);
+}
+
+/// 3.17.1: Kludge 7.1.0 takes `-` for the typed text of `notes search`,
+/// `kg search`, `kg symbol` and `kg show` and reads it from stdin; Pluck
+/// sends it there, so it is never in argv (`ps`, EDR argv logging). An
+/// older Kludge (7.0.0, or one with no version line) keeps argv.
+#[test]
+fn kludge_7_1_gets_the_typed_text_on_stdin_and_older_ones_in_argv() {
+    let levels: [([usize; 2], [&str; 2], &str, &str); 4] = [
+        ([2, 0], ["notes", "search"], "codelldb", "# Rust — codelldb"),
+        ([2, 1], ["notes", "search"], "debugger", "repo: python"),
+        ([3, 0], ["kg", "search"], "fibonacci", "main"),
+        ([3, 1], ["kg", "symbol"], "mai", "main"),
+    ];
+    for version in [
+        include_str!("../testdata/kludge-7.1-version.txt"),
+        "kludge 7.0.0\n",
+        "",
+    ] {
+        let stdin = version.contains("7.1.0");
+        let (mut k, f) = fake();
+        *f.version.lock().unwrap() = version;
+        settle(&mut k, &[2], "", |k| !loading(k, &[2]));
+        for (path, verb, q, want) in levels {
+            let rows = searched(&mut k, &path, q);
+            assert!(
+                texts(&rows).contains(&want.to_string()),
+                "{version:?} {path:?}: the same hits either way: {:?}",
+                texts(&rows)
+            );
+            let ran = calls_of(&f, verb).pop().unwrap();
+            if stdin {
+                assert_eq!(ran[2], "-", "{path:?}: {ran:?}");
+                assert!(
+                    f.inputs
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|(a, i)| *a == ran && i == q),
+                    "{path:?}: {q:?} went to stdin"
+                );
+            } else {
+                assert_eq!(ran[2], q, "{version:?} {path:?}: argv as before");
+            }
+        }
+        // `kg show`, typed (Run) and a hit's: the symbol the same way.
+        let show = [3, 2];
+        let w = waker();
+        k.visit(&show, "python:main.py#main", &w);
+        let rows = k.rows_at(&show, 0, "python:main.py#main");
+        let Action::Detail(id) = k.activate(&rows[0]) else {
+            panic!()
+        };
+        k.open_detail(id, &w);
+        let ran = called(&f, ["kg", "show"]);
+        if stdin {
+            assert_eq!(ran[2..], ["-"]);
+            assert!(
+                f.inputs
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(a, i)| a[..2] == ["kg", "show"] && i == "python:main.py#main")
+            );
+        } else {
+            assert_eq!(ran[2], "python:main.py#main");
+        }
+        // The version is asked once per source, not per search.
+        let asked = calls(&f).iter().filter(|c| c[..] == ["--version"]).count();
+        assert_eq!(asked, 1, "{version:?}");
+        // With stdin, no call carries any typed text in its argv.
+        if stdin {
+            for (_, _, q, _) in levels {
+                assert!(
+                    !calls(&f).iter().any(|c| c.iter().any(|a| a == q)),
+                    "{q:?} in argv: {:?}",
+                    calls(&f)
+                );
+            }
+            assert!(
+                !calls(&f)
+                    .iter()
+                    .any(|c| c.contains(&"python:main.py#main".into()))
+            );
+        } else {
+            assert!(f.inputs.lock().unwrap().is_empty(), "nothing on stdin");
+        }
+    }
+    // Other verbs keep their words: `kg neighbourhood` is not on 7.1.0's
+    // list (docs/security.md says so).
+    assert!(!QueryKind::Run(RunVerb::Neighbourhood).takes_stdin());
+    assert!(!QueryKind::ImportFile.takes_stdin());
+    assert_eq!(
+        QueryKind::KgSearch.call("fib", true),
+        (
+            ["kg", "search", "-", "--k", "20", "--json"]
+                .map(String::from)
+                .to_vec(),
+            Some("fib".into())
+        )
+    );
+    assert_eq!(QueryKind::KgSearch.call("fib", false).1, None);
 }

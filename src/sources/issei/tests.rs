@@ -2797,6 +2797,10 @@ fn status_soon_long(k: &mut IsseiSource) -> Option<String> {
 #[test]
 #[ignore]
 fn issei_live_sigterm_child() {
+    if std::env::var_os("PLUCK_LIVE_REAL_TOOLS").is_none() {
+        eprintln!("skipped: drives the user's real tools; set PLUCK_LIVE_REAL_TOOLS=1 to run it");
+        return;
+    }
     if std::env::var("PLUCK_ISSEI_TERM_CHILD").is_err() {
         return;
     }
@@ -3194,4 +3198,71 @@ fn ply_live_scratch_launch_in_a_tab_each_policy_and_close_pane() {
     };
     eprintln!("kludge: {said}");
     assert!(said.contains("open in Ply"), "{said}");
+}
+
+/// 3.17.1: Ply 3.0.x with its saved state locked still lists the places,
+/// each saying it is locked and what unlocks it (Pluck never runs it).
+#[test]
+fn a_locked_ply_still_lists_the_places_and_says_what_unlocks_it() {
+    let mut fake = crate::ply::tests::FakePly::new("ply 3.0.2\n", PLY_LS);
+    fake.store_status = Some(include_str!("../testdata/ply-3.0-store-status-locked.json"));
+    let (mut k, _f, ply) = with_fake_ply("issei 1.5.0\n", fake);
+    let launches = level(&mut k, &[2, 2]);
+    let n = node_of_row(&launches[0]);
+    k.set_picker(n);
+    let rows = level(&mut k, &[2, 2, PICK]);
+    assert_eq!(texts(&rows)[0], "demo · tab 1 · ~/src/demo-shop/api · idle");
+    for r in &rows {
+        let Row::Node { hint, .. } = r else { panic!() };
+        assert!(
+            hint.starts_with("Ply's saved state is locked: run `ply store unlock`"),
+            "{hint}"
+        );
+    }
+    assert!(
+        ply.calls()
+            .iter()
+            .all(|c| c[0] != "store" || c[..] == ["store", "status", "--json"]),
+        "read-only"
+    );
+}
+
+/// 3.17.1: Issei 2.0.2's Keychain refusals and 2.0.3's store in use are
+/// each level's hint (the line; in use with "try again in a moment"),
+/// never a bare failure or an empty list.
+#[test]
+fn issei_2_0_2_keychain_lines_and_a_store_in_use_are_each_levels_hint() {
+    let busy = include_str!("../testdata/issei-2.0.3-in-use-stderr.txt");
+    for (said, want) in [
+        (
+            include_str!("../testdata/issei-2.0.2-not-allowed-stderr.txt"),
+            None,
+        ),
+        (
+            include_str!("../testdata/issei-2.0.2-keychain-locked-stderr.txt"),
+            None,
+        ),
+        (
+            include_str!("../testdata/issei-2.0.2-key-unreadable-stderr.txt"),
+            None,
+        ),
+        (
+            busy,
+            Some(format!("{} (try again in a moment)", busy.trim())),
+        ),
+    ] {
+        let (mut k, f) = fake_with(false, "issei 2.0.5\n");
+        *f.broken.lock().unwrap() = Some(said);
+        let want = want.unwrap_or_else(|| said.trim_end().to_string());
+        for p in [[0], [1], [2], [3], [4]] {
+            let rows = level(&mut k, &p);
+            assert_eq!(texts(&rows), [format!("({want})")], "{p:?}");
+        }
+        assert!(
+            !f.calls.lock().unwrap().iter().any(|c| c
+                .iter()
+                .any(|a| a == "unlock" || a == "--apply" || a == "recover" || a == "import")),
+            "Pluck never unlocks, recovers, imports or applies"
+        );
+    }
 }

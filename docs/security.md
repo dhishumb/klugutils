@@ -3,7 +3,7 @@
 What Pluck keeps, where it is, and every way data leaves the process.
 The standard is `docs/plans/security-baseline.md` (shared by Pluck,
 Kludge, Ply, Tatami, Issei and Ermine). This file is checked against the
-code for each release; the last check was 3.17.0.
+code for each release; the last check was 3.17.1.
 
 ## Data at rest
 
@@ -40,6 +40,23 @@ code for each release; the last check was 3.17.0.
   decrypting an existing encrypted file with the read-back key, and only
   then deleted. Any failure keeps `.key` and keeps using it, with one log
   line (no key material).
+- **Every rebuild is a new binary to the Keychain** (3.17.1). With no
+  team ID macOS files the item's access by cdhash, so a new build reads
+  it only after one dialog ("Always Allow" asks for the login
+  password). The data key is therefore read with Keychain dialogs off
+  (`SecKeychainSetUserInteractionAllowed(false)` through
+  `security-framework`, held for that one call) and at most 5 s. A read
+  that would have asked (errSecAuthFailed), a locked login keychain or
+  a Keychain that does not answer leaves the store closed, with one
+  line in the panel, `pluck doctor` and the log: "Pluck's data is
+  locked: run `pluck store unlock` in a terminal". The daemon never
+  prompts, hangs or mints a key. `pluck store unlock`, typed in a
+  terminal, is the only call that allows the dialog. It reads the key
+  (never writes or mints one), proves it against the encrypted files,
+  and reads it again with dialogs off, so "Allow" is told apart from
+  "Always Allow". `scripts/install.sh` runs it in the foreground before
+  it swaps anything (see Upgrades). Secret values (service `Pluck`) are
+  read as before, when the user picks one.
 - **No Keychain** (an SSH session, a locked login keychain): the log and
   `pluck doctor` say so and the encrypted files stay closed: nothing is
   read, moved aside, swept or written. Never plaintext, never a new key
@@ -48,10 +65,23 @@ code for each release; the last check was 3.17.0.
   or with an item that does not open it: the store stays closed and the
   item is not touched; the line names `pluck store recover` and `pluck
   store import`.
+- **Upgrades** (3.17.1, the safe-upgrade rule). `install.sh` stages
+  and signs the new build, runs `<staged> store unlock` (Deny or any
+  failure: nothing changes, exit 1), copies the data files to
+  `~/.pluck/backup/pre-<version>/` (`pluck store backup`: the encrypted
+  files as they are, each proved with the key; a plaintext one would be
+  encrypted on the way in; 0700/0600; the newest two kept), keeps the
+  installed app as `Pluck.app.prev`, swaps, restarts the daemon, and
+  checks with `pluck doctor --json` (counts and state, never data) that
+  the store is open with the same counts. If not, it puts the previous
+  app back. The daemon is restarted by launchd, not by itself, so there
+  is no exec to hand the key across (`--key-fd`). A restart of the same
+  build does not ask.
 - **Tests.** Unit tests use a fixed `cfg(test)` key and never reach the
   Keychain or `~/.pluck` (`paths::dir` is a temp dir under `cargo test`).
   The end-to-end tests use `PLUCK_TEST_KEY` (honoured by debug builds
-  only, and only with `$PLUCK_HOME` set). `tests/keychain_scratch.rs`
+  only, and only with `$PLUCK_HOME` set; since 3.17.1 proved against the
+  files like the Keychain's key, so a wrong one never writes over them). `tests/keychain_scratch.rs`
   uses the real Keychain under scratch accounts and deletes them with a
   drop guard (`pluck store forget-keychain`, refused for `~/.pluck`).
 
@@ -108,9 +138,9 @@ need it (Kludge's AWS profile, Issei's PATH).
 
 | Child | argv | stdin | env | Output |
 | --- | --- | --- | --- | --- |
-| `kludge` | verbs, profile / key / table / collection names, request paths, presets, `db get <table> <key>`, `db rows` with the typed key prefix, `http import <path>`; **the typed search text** for `notes search`, `kg search`, `kg symbol` (also the searches Ask Kludge… runs on the question) | the Ask question (`ask -`), a profile value (`profile set … --secret`), a curl command from the clipboard (`http import --curl -`) | inherited | shown in the panel; the log gets the verb (first two args), exit code, time and the first stderr line masked when it looks secret |
-| `issei` | slugs, app and env names, key names, `launch … --env --mode`, `restore --json [--run N]` | an env value (`env set`) | inherited, `PATH` from `issei_path` + toolchains | panel; log as above |
-| `ply` | `run <session> --tab … --cwd <root> --title <t> -- <argv>` (an Issei launch or a Kludge run), `close-pane`, `ls`, `delete`, `send <session> <shell-quoted line>` (types into the user's session), `attach` | none | inherited (`PATH` for Issei) | session, pane and tab ids logged, never the command |
+| `kludge` | verbs, profile / key / table / collection names, request paths, presets, `db get <table> <key>`, `db rows` with the typed key prefix, `http import <path>`, the typed text of `kg why`, `kg neighbourhood` and `kg links` (Kludge reads no `-` for them); `-` in place of the search text for Kludge 7.1.0+ (below 7.1.0: the text itself) | 7.1.0+: **the typed search text** of `notes search`, `kg search`, `kg symbol` and `kg show` (also the searches Ask Kludge… runs on the question, and a hit's symbol for `kg show`); the Ask question (`ask -`), a profile value (`profile set … --secret`), a curl command from the clipboard (`http import --curl -`) | inherited | shown in the panel; the log gets the verb (first two args), exit code, time and the first stderr line masked when it looks secret |
+| `issei` | slugs, app and env names, key names, `launch … --env --mode`, `restore --json [--run N]`; `doctor --json` for `recovery status` (2.0.0+, never `--apply`) | an env value (`env set`) | inherited, `PATH` from `issei_path` + toolchains | panel; log as above |
+| `ply` | `run <session> --tab … --cwd <root> --title <t> -- <argv>` (an Issei launch or a Kludge run), `close-pane`, `ls`, `delete`, `send <session> <shell-quoted line>` (types into the user's session), `attach`; 3.0.0+: `store status --json` (read-only: only `recovery` and `state` are read; for `recovery status` and a session listing's "locked" note). Never `store unlock`, `seal`, `recover` or `import` | none | inherited (`PATH` for Issei) | session, pane and tab ids logged, never the command |
 | `tatami` | `list-windows --all --json`, `list-monitors --json`, `focus --window-id N`, `close`, `move-node-to-workspace N` | none | inherited | window titles shown; first stderr line logged |
 | `podman` / `docker` | `ps`, `machine list`, `stop|start <name>`, and in a terminal `exec -it <name> sh`, `logs -f`, `machine ssh` | none | inherited | names shown; first stderr line logged |
 | `/bin/ps`, `/bin/kill` | `-x -U <uid> -o …`; `-TERM|-KILL <pid>` (Pluck's own pid refused) | none | inherited | — |
@@ -129,6 +159,8 @@ need it (Kludge's AWS profile, Issei's PATH).
 | `$HOME/.config/dhishumb/recovery.pub` (or `$DHISHUMB_RECOVERY_PUB`) | `pluck recovery create | rotate`, Settings › Security | 0600, dir 0700 |
 | the export file the user names | `pluck store export FILE` | 0600 |
 | `$TMPDIR/pk-<hex>` and `.go` | opening a Plyterm tab for a command (deleted by the script itself) | 0600, created new (never follows an existing name) |
+| `~/.pluck/backup/pre-<version>/` (inside the data dir) | `pluck store backup`, run by `install.sh` before a swap | 0700 / 0600, encrypted as the data files are; the newest two kept |
+| `/Applications/Pluck.app.prev` | `install.sh`, the build it replaced (put back if the post-check fails) | as installed |
 | Keychain items | data key: first start, `store import`, `store recover`; Secret values: saving a Secret, `store import` | Keychain |
 
 ### Clipboard, keystrokes, Accessibility, notifications
@@ -169,17 +201,26 @@ records a day).
 
 ### Accepted, with reasons
 
-- **Kludge search text in argv.** `notes search`, `kg search` and `kg
-  symbol` take the query only as arguments (Kludge 6.15), so the typed
-  text is visible to other processes (`ps`) and to EDR argv logging while
-  the search runs. Pluck keeps the Ask question itself on stdin. Fix
-  needs a Kludge change (a `-` query read from stdin); until then this is
-  the user's own search text going to the user's own tool.
+- **Kludge search text in argv: fixed for Kludge 7.1.0** (3.17.1).
+  For 7.1.0 and later (`kludge --version`, asked once per panel),
+  `notes search`, `kg search`, `kg symbol` and `kg show` get `-` and
+  the text on stdin, so it never shows in `ps` or EDR argv logging. A
+  Kludge below 7.1.0 still gets the text as an argument (it has no
+  other way). `kg why`, `kg neighbourhood` and `kg links` take no `-`
+  in 7.1.0 and keep their typed text in argv; that needs a Kludge
+  change. Pluck uses no `http history` search.
 - **Inherited environment for the user's tools.** Kludge, Issei, Ply and
   the container engines need the user's environment. Only curl, which
   talks to a remote host, gets a cleaned one.
 - **Unmasked first stderr lines** from tatami, podman/docker, `ps` and
   launchctl: these tools do not print user secrets.
+
+### Fixed in 3.17.1
+
+Kludge 7.1.0's queries on stdin (above); the data key read with Keychain
+dialogs off and bounded, a locked store said in one line, `pluck store
+unlock`; the installer's safe upgrade (prove the key, back up, keep
+`.prev`, check, roll back); `PLUCK_TEST_KEY` proved against the files.
 
 ### Fixed in 3.17.0
 
@@ -198,7 +239,9 @@ serde errors and panic messages logged without quoted values.
 ## Dependencies
 
 `./scripts/audit.sh` (`cargo audit --deny warnings`) is a release gate.
-3.17.0: 0 vulnerabilities. Ignored in `.cargo/audit.toml`, both
+3.17.1: 0 vulnerabilities (450 crates; `security-framework` 3.7, already
+under `apple-native-keyring-store`, is now also a direct macOS dependency
+for the dialog-free data-key read). Ignored in `.cargo/audit.toml`, both
 informational "unmaintained" advisories in build-time-only proc macros
 of `age` (its `i18n-embed-fl` localisation macro), not linked into the
 binary:

@@ -17,6 +17,28 @@
 #             (pluck daemon restart; PLUCK_NO_RELAUNCH=1 leaves it on the
 #             old build until you restart it). Use this after a `git pull`.
 #
+# An upgrade never leaves the running Pluck worse off (3.17.1; the
+# safe-upgrade rule of docs/plans/security-baseline.md). Every rebuild is
+# a new binary to the Keychain, so, in order:
+#
+#   1. the new build is staged (dist/Pluck.app) and signed;
+#   2. `<staged> pluck store unlock` runs in the foreground: macOS asks
+#      once whether the new build may use Pluck's store key (choose Always
+#      Allow; it asks for your login password). On Deny or any failure the
+#      install stops here: the running daemon and the installed app are
+#      untouched, and it says why;
+#   3. `<staged> pluck store backup pre-<version>`: an encrypted copy of
+#      the data files in ~/.pluck/backup/pre-<version>/ (0700/0600; the
+#      newest two kept);
+#   4. the installed app is kept as /Applications/Pluck.app.prev (the
+#      bare binary as pluck.prev);
+#   5. the new one goes in and the daemon restarts on it;
+#   6. `pluck doctor --json` checks the daemon runs the new version with
+#      its store open and the same counts as before (pinned items,
+#      Secrets, notes; history may only grow);
+#   7. if not, Pluck.app.prev goes back, the daemon restarts on it, and
+#      the install says why (exit 1).
+#
 # Both modes remove a pre-3.0 Hoarder install completely (scripts/
 # hoarder-lib.sh lists what 1.0 … 2.9 left behind): it is stopped and its
 # LaunchAgent, login item and CLI go before the daemon starts; once the
@@ -49,6 +71,8 @@
 #   PLUCK_NO_RELAUNCH=1     ./scripts/install.sh --upgrade   # keep the old one running
 #   PLUCK_KEEP_HOARDER=1    ./scripts/install.sh   # stop Hoarder but delete none of
 #                                                  # its files, data, keychain items
+#   PLUCK_APP_DIR=<dir>     ./scripts/install.sh   # where Pluck.app goes (default
+#                                                  # /Applications; scratch tests)
 #
 # On macOS the .app is signed with a local self-signed certificate
 # ("pluck-codesign"; created on first run with one password prompt) so
@@ -64,7 +88,7 @@ for arg in "$@"; do
         --upgrade) MODE="upgrade" ;;
         --full)    MODE="full" ;;
         -h|--help)
-            sed -n '2,58p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '2,83p' "$0" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *)
@@ -78,7 +102,7 @@ done
 APP_NAME="Pluck"
 CLI="pluck"
 AGENT_LABEL="com.dhishumb.pluck"
-DATA_DIR="$HOME/.pluck"
+DATA_DIR="${PLUCK_HOME:-$HOME/.pluck}"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
@@ -87,7 +111,8 @@ source "$REPO_ROOT/scripts/codesign-lib.sh"
 
 PREFIX="${PREFIX:-$HOME/.local}"
 BIN_DIR="$PREFIX/bin"
-APP="/Applications/${APP_NAME}.app"
+APP="${PLUCK_APP_DIR:-/Applications}/${APP_NAME}.app"
+APP_PREV="${APP}.prev"
 APP_BIN="$APP/Contents/MacOS/$CLI"
 IS_MAC=0; [[ "$(uname -s)" == "Darwin" ]] && IS_MAC=1
 USE_APP=0; [[ "$IS_MAC" == "1" && "${PLUCK_SKIP_MACAPP:-0}" != "1" ]] && USE_APP=1
@@ -140,18 +165,72 @@ if [[ ! -x "$SOURCE_BIN" ]]; then
     warn "binary not found at $SOURCE_BIN"
     exit 1
 fi
+# Absolute from here on (a PLUCK_BIN may be either).
+case "$SOURCE_BIN" in /*) ;; *) SOURCE_BIN="$REPO_ROOT/$SOURCE_BIN" ;; esac
 
-# 2. macOS: assemble and sign /Applications/Pluck.app, link the CLI to the
-#    binary inside it. Elsewhere (or with PLUCK_SKIP_MACAPP=1): copy the
-#    bare binary.
+# 2. Stage and sign the new build, prove it can read the store key (the
+#    one Keychain prompt), back the data up, keep the installed build as
+#    .prev, then swap. Nothing installed or running changes until the key
+#    is proved (see the top of this file).
 mkdir -p "$BIN_DIR"
+abort() {
+    warn "$*"
+    warn "nothing was changed: the running daemon and the installed ${APP_NAME} are as they were"
+    warn "(the new build is kept for a retry: dist/${APP_NAME}.app or $BIN_DIR/.${CLI}.new)"
+    exit 1
+}
 if [[ "$USE_APP" == "1" ]]; then
-    info "building ${APP}…"
-    # KEEP_BUILD=1: this script cleans up itself, once the install worked.
-    if ! KEEP_BUILD=1 PLUCK_BIN="$REPO_ROOT/$SOURCE_BIN" "$REPO_ROOT/scripts/bundle-app.sh" --install >/dev/null; then
+    info "building and signing the new ${APP_NAME}.app (staged in dist/)…"
+    # No --install: the staged bundle goes in only after the key check.
+    if ! KEEP_BUILD=1 PLUCK_BIN="$SOURCE_BIN" "$REPO_ROOT/scripts/bundle-app.sh" >/dev/null; then
         warn "${APP_NAME}.app build failed (run ./scripts/bundle-app.sh directly to see the error)"
         exit 1
     fi
+    STAGED="$REPO_ROOT/dist/${APP_NAME}.app"
+    STAGED_BIN="$STAGED/Contents/MacOS/$CLI"
+else
+    STAGED="$BIN_DIR/.${CLI}.new"
+    rm -f "$STAGED"
+    install -m 755 "$SOURCE_BIN" "$STAGED"
+    if [[ "$IS_MAC" == "1" ]]; then sign_for_tcc "$STAGED" || true; fi
+    STAGED_BIN="$STAGED"
+fi
+if ! NEW_VERSION="$("$STAGED_BIN" --version 2>/dev/null | awk '{print $2}')" || [[ -z "$NEW_VERSION" ]]; then
+    abort "the staged build does not run (\`$STAGED_BIN --version\`)"
+fi
+ok "staged ${APP_NAME} $NEW_VERSION"
+
+# 2a. The one prompt, in the foreground, before anything is swapped.
+echo
+bold "macOS will ask once whether ${APP_NAME} $NEW_VERSION may use its store key:"
+bold "choose Always Allow (it asks for your login password). Deny stops the install."
+if ! "$STAGED_BIN" store unlock; then
+    abort "the new build could not read the store key, so it was not installed"
+fi
+
+# 2b. What the running daemon has now, to check against after the swap.
+BEFORE_JSON="$("$STAGED_BIN" doctor --json 2>/dev/null || true)"
+json_at() { printf '%s' "$1" | /usr/bin/plutil -extract "$2" raw -o - - 2>/dev/null; }
+
+# 2c. An encrypted copy of the data files (the newest two kept).
+if [[ -d "$DATA_DIR" || -n "${PLUCK_HOME:-}" ]]; then
+    if ! backup_out="$("$STAGED_BIN" store backup "pre-$NEW_VERSION" 2>&1)"; then
+        abort "the backup failed: $backup_out"
+    fi
+    ok "$backup_out"
+fi
+
+# 2d. Keep the installed build, put the new one in.
+if [[ "$USE_APP" == "1" ]]; then
+    if [[ -d "$APP" ]]; then
+        rm -rf "$APP_PREV"
+        mv "$APP" "$APP_PREV"
+        ok "kept the previous build as $APP_PREV"
+    fi
+    mkdir -p "$(dirname "$APP")"
+    # ditto keeps the bundle byte for byte, so its cdhash is the one the
+    # Keychain was just told about.
+    ditto "$STAGED" "$APP"
     ok "installed $APP"
     if [[ -e "$BIN_DIR/$CLI" && ! -L "$BIN_DIR/$CLI" ]]; then
         rm -f "$BIN_DIR/$CLI"
@@ -159,12 +238,18 @@ if [[ "$USE_APP" == "1" ]]; then
     ln -sfn "$APP_BIN" "$BIN_DIR/$CLI"
     ok "linked $BIN_DIR/$CLI → $APP_BIN"
     CLI_BIN="$APP_BIN"
+    PREV_BIN="$APP_PREV/Contents/MacOS/$CLI"
 else
-    rm -f "$BIN_DIR/$CLI"
-    install -m 755 "$SOURCE_BIN" "$BIN_DIR/$CLI"
-    if [[ "$IS_MAC" == "1" ]]; then sign_for_tcc "$BIN_DIR/$CLI" || true; fi
+    if [[ -e "$BIN_DIR/$CLI" && ! -L "$BIN_DIR/$CLI" ]]; then
+        mv -f "$BIN_DIR/$CLI" "$BIN_DIR/$CLI.prev"
+        ok "kept the previous build as $BIN_DIR/$CLI.prev"
+    else
+        rm -f "$BIN_DIR/$CLI"
+    fi
+    mv "$STAGED" "$BIN_DIR/$CLI"
     ok "installed $BIN_DIR/$CLI"
     CLI_BIN="$BIN_DIR/$CLI"
+    PREV_BIN="$BIN_DIR/$CLI.prev"
 fi
 
 # 3. Smoke test — `--version` returns before any UI / clipboard / data dir work.
@@ -240,6 +325,64 @@ check_daemon() {
 
 DAEMON_OK=0
 if start_daemon && check_daemon; then DAEMON_OK=1; fi
+
+# 6a. The post-check: the store open, and (upgrade) the daemon on the new
+#     version with the counts it had before. 7. Else the previous build
+#     goes back. `pluck doctor --json` prints counts and state, never data.
+post_check() {
+    local after why=""
+    after="$("$CLI_BIN" doctor --json 2>/dev/null || true)"
+    # A first install with no daemon yet has no store key: nothing to open.
+    if [[ "$(json_at "$after" store.open)" != "true" && "$(json_at "$after" store.line)" != "no store key yet"* ]]; then
+        why="the new build cannot open the store: $(json_at "$after" store.line)"
+    elif [[ "$USE_APP" == "1" && "$MODE" == "upgrade" && -z "${PLUCK_NO_RELAUNCH:-}" ]]; then
+        local v; v="$(json_at "$after" daemon.version)"
+        if [[ "$DAEMON_OK" != "1" ]]; then
+            why="the daemon did not come back on the new build"
+        elif [[ "$v" != "$NEW_VERSION" ]]; then
+            why="the daemon runs ${v:-nothing}, not $NEW_VERSION"
+        elif [[ "$(json_at "$after" daemon.store_open)" != "true" ]]; then
+            why="the daemon's store did not open: $(json_at "$after" daemon.store_line)"
+        elif [[ -n "$(json_at "$BEFORE_JSON" daemon.pid)" ]]; then
+            local k b a
+            for k in pinned secrets notes; do
+                b="$(json_at "$BEFORE_JSON" "daemon.$k")"; a="$(json_at "$after" "daemon.$k")"
+                if [[ -n "$b" && "$a" != "$b" ]]; then why="$k: $b before, ${a:-none} after"; break; fi
+            done
+            b="$(json_at "$BEFORE_JSON" daemon.items)"; a="$(json_at "$after" daemon.items)"
+            if [[ -z "$why" && -n "$b" ]] && (( ${a:-0} < b )); then
+                why="history: $b items before, ${a:-0} after"
+            fi
+        fi
+    fi
+    if [[ -z "$why" ]]; then
+        ok "post-check: the store is open$( [[ -n "$(json_at "$after" daemon.pid)" ]] && printf ', the daemon runs %s, counts as before' "$(json_at "$after" daemon.version)")"
+        return 0
+    fi
+    warn "post-check failed: $why"
+    roll_back "$why"
+}
+roll_back() {
+    if [[ ! -e "$PREV_BIN" ]]; then
+        warn "there is no previous build to put back; the backup is in $DATA_DIR/backup/pre-$NEW_VERSION"
+        exit 1
+    fi
+    if [[ "$USE_APP" == "1" ]]; then
+        rm -rf "$APP"
+        mv "$APP_PREV" "$APP"
+    else
+        mv -f "$PREV_BIN" "$BIN_DIR/$CLI"
+    fi
+    warn "put the previous build back ($("$CLI_BIN" --version 2>/dev/null || echo '?'))"
+    if [[ "$USE_APP" == "1" ]]; then
+        "$CLI_BIN" daemon restart >/dev/null 2>&1 || "$CLI_BIN" daemon start >/dev/null 2>&1 || true
+        check_daemon || true
+    fi
+    warn "${APP_NAME} $NEW_VERSION was not kept: $1"
+    warn "the data backup is in $DATA_DIR/backup/pre-$NEW_VERSION"
+    exit 1
+}
+post_check
 
 # 7. Delete what is left of Hoarder, now that the daemon has had its first
 #    start (the ~/.hoarder → ~/.pluck copy runs then). Secret values are

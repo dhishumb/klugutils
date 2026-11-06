@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clipboard_rs::common::RustImage;
 use clipboard_rs::{
@@ -1110,7 +1110,14 @@ fn load_items() -> Option<Vec<Item>> {
     }
     // Never overwrite a file we could not read: it may be recoverable
     // (a different .key, a bug in this build). Start empty beside it.
-    let aside = p.with_extension("json.corrupt");
+    // Never over an earlier aside copy either: a second one gets a stamp.
+    let mut aside = p.with_extension("json.corrupt");
+    if aside.exists() {
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        aside = p.with_extension(format!("json.corrupt-{secs}"));
+    }
     say!(
         "{ITEMS_FILE} could not be decrypted or parsed; moved it to {} and starting empty",
         aside.display()

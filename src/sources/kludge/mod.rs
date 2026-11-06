@@ -108,7 +108,7 @@
 pub mod doctor;
 mod files;
 pub mod form;
-mod parse;
+pub(crate) mod parse;
 mod run;
 
 use std::collections::{HashMap, HashSet};
@@ -329,6 +329,30 @@ impl QueryKind {
             QueryKind::NotesText | QueryKind::NotesRelated => NOTES_DEBOUNCE,
             _ => KG_DEBOUNCE,
         }
+    }
+
+    /// The call for `q` and what goes to its stdin: with `stdin` (Kludge
+    /// 7.1.0, `QUERY_STDIN`) the verbs that take `-` get it in place of
+    /// the typed text, which then goes on stdin, never in argv (where
+    /// `ps` and EDR argv logging see it). The other verbs keep argv.
+    fn call(self, q: &str, stdin: bool) -> (Vec<String>, Option<String>) {
+        let args = self.args(if stdin && self.takes_stdin() { "-" } else { q });
+        let input = (stdin && self.takes_stdin()).then(|| q.to_string());
+        (args, input)
+    }
+
+    /// Kludge 7.1.0 reads its query from stdin for `-`: `notes search`,
+    /// `kg search`, `kg symbol`, `kg show` (not `why`, `neighbourhood` or
+    /// `links`, nor a path for `http import`).
+    fn takes_stdin(self) -> bool {
+        matches!(
+            self,
+            QueryKind::NotesText
+                | QueryKind::NotesRelated
+                | QueryKind::KgSearch
+                | QueryKind::KgSymbol
+                | QueryKind::Run(RunVerb::Show)
+        )
     }
 
     /// The call for `q`.
@@ -825,7 +849,7 @@ type ProfileList = (Vec<(String, String)>, Option<String>);
 enum Payload {
     Kids(Result<Vec<Built>, String>),
     /// A Ply 2.7.0 session level: what `ply ls --json` lists.
-    Places(Result<Vec<ply::Session>, String>),
+    Places(Result<ply::Listed, String>),
     Profiles(Result<ProfileList, String>),
     Presets(Result<Vec<parse::Preset>, String>),
     Text(Result<(String, bool), String>),
@@ -971,6 +995,9 @@ pub struct KludgeSource {
     rx: Receiver<Done>,
     /// A verb that embeds has run once (later calls get the short timeout).
     warm: Arc<AtomicBool>,
+    /// Whether this Kludge reads queries from stdin (7.1.0; None: not
+    /// asked yet; `reads_stdin`).
+    query_stdin: Arc<Mutex<Option<bool>>>,
     /// The last `server status` showed a re-embed (3.12.1): each vector
     /// search asks again, so its note follows the progress.
     reembedding: Arc<AtomicBool>,
@@ -1130,6 +1157,51 @@ fn call(
     cancel: Option<&AtomicBool>,
 ) -> Result<Output, String> {
     closed_hint(runner, |w| cli::call(&TOOL, w, args, timeout, cancel))
+}
+
+/// The first Kludge whose searches take `-` and read the query from
+/// stdin (`notes search`, `kg search | symbol | show`).
+pub const QUERY_STDIN: (u32, u32, u32) = (7, 1, 0);
+
+/// Whether this Kludge reads a query from stdin (`QUERY_STDIN`), from
+/// `kludge --version`, asked once per source (`known`). A `--version`
+/// that did not run is asked again next time; one without a version is
+/// an older Kludge.
+fn reads_stdin(r: &dyn Runner, known: &Mutex<Option<bool>>) -> bool {
+    if let Some(k) = *known.lock().unwrap_or_else(|e| e.into_inner()) {
+        return k;
+    }
+    let (_, out) = r.run(&["--version".to_string()], LIST_TIMEOUT, None);
+    let Ok(o) = out else {
+        return false;
+    };
+    let v = parse::version(&o.text);
+    let yes = v.is_some_and(|v| v >= QUERY_STDIN);
+    say!(
+        "kludge: {}; queries go {}",
+        v.map_or("no version line".to_string(), |(a, b, c)| format!(
+            "kludge {a}.{b}.{c}"
+        )),
+        if yes { "on stdin" } else { "in argv" }
+    );
+    *known.lock().unwrap_or_else(|e| e.into_inner()) = Some(yes);
+    yes
+}
+
+/// `call` with `input` on stdin when there is one (a query, Kludge 7.1.0).
+fn call_query(
+    runner: &dyn Runner,
+    args: &[String],
+    input: Option<&str>,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<Output, String> {
+    match input {
+        None => call(runner, args, timeout, cancel),
+        Some(q) => closed_hint(runner, |w| {
+            cli::call_input(&TOOL, w, args, Some(q.as_bytes()), timeout, cancel)
+        }),
+    }
 }
 
 /// The runner a call goes through, noting whether a failed call's stderr
@@ -1402,6 +1474,7 @@ impl KludgeSource {
             tx,
             rx,
             warm: Arc::new(AtomicBool::new(false)),
+            query_stdin: Arc::new(Mutex::new(None)),
             reembedding: Arc::new(AtomicBool::new(false)),
             checked: Arc::new(Mutex::new(None)),
             check: 0,
@@ -2129,8 +2202,8 @@ impl KludgeSource {
                 };
                 self.spawn_with(ply, target, wake, move |r| {
                     // Ply 2.7.0: the places to open it in, never typed.
-                    if ply::ask_version(r, TOOL.log).is_some_and(|v| v >= ply::RUNS) {
-                        return Payload::Places(ply::list(r, TOOL.log));
+                    if let Some(v) = ply::ask_version(r, TOOL.log).filter(|v| *v >= ply::RUNS) {
+                        return Payload::Places(ply::list_noted(r, TOOL.log, Some(v)));
                     }
                     let found = cli::ply_sessions(r, &argv, TOOL.log, LIST_TIMEOUT);
                     Payload::Kids(Ok(found
@@ -2377,7 +2450,8 @@ impl KludgeSource {
         flag: &Arc<AtomicBool>,
         wake: &Waker,
     ) {
-        let args = kind.args(q);
+        let query = q.to_string();
+        let stdin_known = self.query_stdin.clone();
         let warm = self.warm.clone();
         let reembedding = self.reembedding.clone();
         let checked = self.checked.clone();
@@ -2397,7 +2471,9 @@ impl KludgeSource {
             } else {
                 LIST_TIMEOUT
             };
-            let out = call(r, &args, timeout, Some(&flag));
+            let stdin = kind.takes_stdin() && reads_stdin(r, &stdin_known);
+            let (args, input) = kind.call(&query, stdin);
+            let out = call_query(r, &args, input.as_deref(), timeout, Some(&flag));
             if embeds && out.is_ok() {
                 warm.store(true, Ordering::Relaxed);
             }
@@ -4065,7 +4141,8 @@ impl KludgeSource {
 
     /// A Ply 2.7.0 session level's rows: the places to open it in, the
     /// one picked last for the root highlighted.
-    fn picker_rows(&mut self, n: usize, sessions: Vec<ply::Session>) -> Vec<Built> {
+    fn picker_rows(&mut self, n: usize, listed: ply::Listed) -> Vec<Built> {
+        let ply::Listed { sessions, locked } = listed;
         let Some((_, root)) = self.sessions_of(n) else {
             return Vec::new();
         };
@@ -4096,7 +4173,7 @@ impl KludgeSource {
             .map(|c| {
                 Built::leaf(
                     &c.text,
-                    &c.hint,
+                    &ply::noted_hint(&c.hint, locked),
                     Item::Place {
                         of: n,
                         place: c.place,
@@ -4527,6 +4604,15 @@ impl Source for KludgeSource {
         let mut s3 = false;
         let kg_verb = matches!(node.item, Item::Run { .. });
         let history = matches!(node.item, Item::History { .. });
+        // `kg show`'s symbol (typed, or a hit's): on stdin for 7.1.0.
+        let show_arg = match &node.item {
+            Item::Hit { show: Some(t), .. } => Some(t.clone()),
+            Item::Run {
+                verb: RunVerb::Show,
+                arg,
+            } => Some(arg.clone()),
+            _ => None,
+        };
         let masks = self.masks_history;
         let args = match &node.item {
             Item::Request { path } => {
@@ -4565,8 +4651,15 @@ impl Source for KludgeSource {
         };
         self.details.insert(id, DetailState::Loading);
         let warm = self.warm.clone();
+        let stdin_known = self.query_stdin.clone();
         self.spawn(Target::Detail(id), wake, move |r| {
-            let out = call(r, &args, timeout, None);
+            let (args, input) = match show_arg {
+                Some(q) if reads_stdin(r, &stdin_known) => {
+                    (parse::run_args(RunVerb::Show, "-"), Some(q))
+                }
+                _ => (args, None),
+            };
+            let out = call_query(r, &args, input.as_deref(), timeout, None);
             if timeout == EMBED_FIRST && out.is_ok() {
                 warm.store(true, Ordering::Relaxed);
             }

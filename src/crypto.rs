@@ -26,6 +26,16 @@
 //! - Encrypted data with no item, or an item that does not open it: the
 //!   store stays closed and nothing is overwritten (`pluck store recover`
 //!   or `pluck store import` restores it).
+//! - Every rebuild is a new binary to the Keychain (3.17.1; Ply 3.0.x
+//!   found it): with no team ID, macOS files the item's access by cdhash,
+//!   so a new build reads it only after one dialog ("Always Allow" asks
+//!   for the login password). So the data key is read with Keychain
+//!   dialogs off (`SecKeychainSetUserInteractionAllowed(false)`) and at
+//!   most `QUIET_BOUND` (5 s): a read that would have asked fails, and
+//!   the store stays closed with `LOCKED_LINE`. Only `pluck store
+//!   unlock`, typed in a terminal (the installer runs it in the
+//!   foreground), allows the dialog (`allow_keychain_ui`). Secret values
+//!   (service `Pluck`) are read as before, when the user picks one.
 //! - AEAD: XChaCha20-Poly1305 with a fresh random 24-byte nonce per write.
 //! - File format: `b"HRDR1\0" | nonce(24) | ciphertext+tag`.
 //!
@@ -35,6 +45,8 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use chacha20poly1305::aead::rand_core::RngCore;
 use chacha20poly1305::aead::{Aead, KeyInit, OsRng};
@@ -52,6 +64,28 @@ pub const KEY_SERVICE: &str = crate::brand::DATA_KEY_SERVICE;
 /// build ignores it.
 #[cfg_attr(test, allow(dead_code))]
 pub const TEST_KEY_ENV: &str = "PLUCK_TEST_KEY";
+
+/// The one line a store whose key the Keychain did not hand over
+/// without a dialog shows: in the panel, `pluck doctor` and the log.
+pub const LOCKED_LINE: &str = "Pluck's data is locked: run `pluck store unlock` in a terminal";
+/// How long a data-key call with dialogs off may take before Pluck gives
+/// up on it (securityd answers in milliseconds; this bounds a wedged one).
+pub const QUIET_BOUND: Duration = Duration::from_secs(5);
+
+/// Whether a data-key call may put up a Keychain dialog (`pluck store
+/// unlock` only). Off by default: the daemon, `pluck doctor` and every
+/// other reader never ask.
+static INTERACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Allow (or stop allowing) the Keychain's dialog for the data key in this
+/// process.
+pub fn allow_keychain_ui(on: bool) {
+    INTERACTIVE.store(on, Ordering::SeqCst);
+}
+
+fn keychain_ui_allowed() -> bool {
+    INTERACTIVE.load(Ordering::SeqCst)
+}
 
 /// The data files whose header proves a key: the first that exists and
 /// is encrypted is decrypted with a candidate key before anything is
@@ -102,26 +136,102 @@ impl Keychain {
         keychain_ready()?;
         keyring_core::Entry::new(service, account).map_err(describe)
     }
-}
 
-impl Vault for Keychain {
-    fn get(&self, service: &str, account: &str) -> Result<Option<String>, String> {
+    fn get_now(service: &str, account: &str) -> Result<Option<String>, String> {
         match Self::entry(service, account)?.get_password() {
             Ok(v) => Ok(Some(v)),
             Err(keyring_core::Error::NoEntry) => Ok(None),
             Err(e) => Err(describe(e)),
         }
     }
-    fn set(&self, service: &str, account: &str, value: &str) -> Result<(), String> {
+
+    fn set_now(service: &str, account: &str, value: &str) -> Result<(), String> {
         Self::entry(service, account)?
             .set_password(value)
             .map_err(describe)
     }
-    fn delete(&self, service: &str, account: &str) -> Result<(), String> {
+
+    fn delete_now(service: &str, account: &str) -> Result<(), String> {
         match Self::entry(service, account)?.delete_credential() {
             Ok(()) | Err(keyring_core::Error::NoEntry) => Ok(()),
             Err(e) => Err(describe(e)),
         }
+    }
+}
+
+/// Whether a call on `service` must not put up a dialog: the data key's,
+/// unless `allow_keychain_ui` said so.
+fn quiet(service: &str) -> bool {
+    service == KEY_SERVICE && !keychain_ui_allowed()
+}
+
+/// `f` with Keychain dialogs off, on a thread, for at most `QUIET_BOUND`.
+/// The setting is process-wide, so it is held only for this one call.
+fn bounded<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    bounded_for(QUIET_BOUND, f)
+}
+
+fn bounded_for<T: Send + 'static>(
+    bound: Duration,
+    f: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let r = match no_dialogs() {
+            Ok(_quiet) => f(),
+            Err(e) => Err(e),
+        };
+        let _ = tx.send(r);
+    });
+    rx.recv_timeout(bound).unwrap_or_else(|_| {
+        Err(format!(
+            "the Keychain did not answer in {} ms",
+            bound.as_millis()
+        ))
+    })
+}
+
+/// Keychain dialogs off until the guard drops.
+#[cfg(target_os = "macos")]
+fn no_dialogs() -> Result<impl Drop, String> {
+    security_framework::os::macos::keychain::SecKeychain::disable_user_interaction()
+        .map_err(|e| format!("Keychain: {e}"))
+}
+
+/// Elsewhere there is no dialog to turn off.
+#[cfg(not(target_os = "macos"))]
+fn no_dialogs() -> Result<impl Drop, String> {
+    struct Nothing;
+    impl Drop for Nothing {
+        fn drop(&mut self) {}
+    }
+    Ok(Nothing)
+}
+
+impl Vault for Keychain {
+    fn get(&self, service: &str, account: &str) -> Result<Option<String>, String> {
+        if !quiet(service) {
+            return Self::get_now(service, account);
+        }
+        let (s, a) = (service.to_string(), account.to_string());
+        bounded(move || Self::get_now(&s, &a))
+    }
+    fn set(&self, service: &str, account: &str, value: &str) -> Result<(), String> {
+        if !quiet(service) {
+            return Self::set_now(service, account, value);
+        }
+        let (s, a) = (service.to_string(), account.to_string());
+        let v = zeroize::Zeroizing::new(value.to_string());
+        bounded(move || Self::set_now(&s, &a, &v))
+    }
+    fn delete(&self, service: &str, account: &str) -> Result<(), String> {
+        if !quiet(service) {
+            return Self::delete_now(service, account);
+        }
+        let (s, a) = (service.to_string(), account.to_string());
+        bounded(move || Self::delete_now(&s, &a))
     }
 }
 
@@ -155,6 +265,9 @@ pub struct KeyState {
     pub source: Source,
     pub account: String,
     pub note: String,
+    /// What the Keychain said when it did not hand the key over (the log
+    /// line after `note`); never key material.
+    pub why: Option<String>,
 }
 
 impl std::fmt::Debug for KeyState {
@@ -164,6 +277,7 @@ impl std::fmt::Debug for KeyState {
             .field("source", &self.source)
             .field("account", &self.account)
             .field("note", &self.note)
+            .field("why", &self.why)
             .finish()
     }
 }
@@ -175,6 +289,7 @@ impl KeyState {
             source,
             account: account.to_string(),
             note,
+            why: None,
         }
     }
     fn closed(account: &str, note: String) -> KeyState {
@@ -183,7 +298,19 @@ impl KeyState {
             source: Source::Closed,
             account: account.to_string(),
             note,
+            why: None,
         }
+    }
+    /// Closed because the Keychain did not hand the key over (`why`).
+    fn locked(account: &str, why: String) -> KeyState {
+        KeyState {
+            why: Some(why),
+            ..KeyState::closed(account, LOCKED_LINE.into())
+        }
+    }
+    /// The Keychain did not hand the key over (`LOCKED_LINE`).
+    pub fn is_locked(&self) -> bool {
+        self.source == Source::Closed && self.why.is_some()
     }
     pub fn key(&self) -> Option<[u8; 32]> {
         self.key.as_deref().copied()
@@ -268,13 +395,10 @@ pub fn resolve(dir: &Path, account: &str, vault: &dyn Vault, mode: Mode) -> KeyS
                 account,
                 format!("the Keychain is unavailable ({why}); still using .key"),
             ),
-            None => KeyState::closed(
-                account,
-                format!(
-                    "the store key is in the macOS Keychain, which is unavailable here ({why}); \
-                     the store stays closed"
-                ),
-            ),
+            // A read that would have asked (a new build's cdhash, a
+            // locked login keychain), or no Keychain answering: closed,
+            // nothing minted, `pluck store unlock` asks in a terminal.
+            None => KeyState::locked(account, why),
         },
         Ok(Some(text)) => {
             let Some(k) = parse_key(&text) else {
@@ -482,6 +606,12 @@ pub fn available() -> bool {
     state().key.is_some()
 }
 
+/// The line a closed store shows in the panel (None when it is open).
+pub fn closed_line() -> Option<String> {
+    let st = state();
+    st.key.is_none().then(|| st.note.clone())
+}
+
 #[cfg(test)]
 fn load(_mode: Mode) -> KeyState {
     // Unit tests never touch the Keychain.
@@ -499,6 +629,14 @@ fn load(mode: Mode) -> KeyState {
     };
     let account = crate::paths::key_account(&dir);
     if let Some(k) = test_override() {
+        // Proved like the Keychain's: a test key that does not open the
+        // files never gets to write over them (3.17.1).
+        if !opens(&k, &probes(&dir)) {
+            return KeyState::closed(
+                &account,
+                format!("{TEST_KEY_ENV} does not open the store; the store stays closed"),
+            );
+        }
         return KeyState::with(
             k,
             Source::Test,
@@ -509,8 +647,12 @@ fn load(mode: Mode) -> KeyState {
     resolve(&dir, &account, &Keychain, mode)
 }
 
+/// `PLUCK_TEST_KEY`, when it stands in for the Keychain in this process.
+pub fn test_key() -> Option<[u8; 32]> {
+    if cfg!(test) { None } else { test_override() }
+}
+
 /// `PLUCK_TEST_KEY`, honoured only by a debug build with `$PLUCK_HOME` set.
-#[cfg(not(test))]
 fn test_override() -> Option<[u8; 32]> {
     if !cfg!(debug_assertions) || !crate::paths::home_overridden() {
         return None;
@@ -782,7 +924,10 @@ mod tests {
         let d = data_dir("kc-closed", Some(&K), None);
         let st = resolve(&d, ACC, &NoVault, Mode::Owner);
         assert_eq!((st.source, st.key()), (Source::Closed, None));
-        assert!(st.note.contains("the store stays closed"), "{}", st.note);
+        // 3.17.1: one line, what to run; the Keychain's words beside it.
+        assert_eq!(st.note, LOCKED_LINE);
+        assert!(st.is_locked());
+        assert_eq!(st.why.as_deref(), Some("keychain locked"));
         // An empty dir does not get a key file either.
         let e = data_dir("kc-closed-empty", None, None);
         let st = resolve(&e, ACC, &NoVault, Mode::Owner);
@@ -833,6 +978,65 @@ mod tests {
         assert_eq!(item(&v), st.key());
         assert!(!d.join(KEY_FILE).exists());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The Keychain refused without a dialog (a new build's cdhash): the
+    /// owner neither mints a key nor touches the item or the files.
+    struct Refusing(FakeVault);
+    impl Vault for Refusing {
+        fn get(&self, _: &str, _: &str) -> Result<Option<String>, String> {
+            Err("Keychain failure: errSecAuthFailed (-25293)".into())
+        }
+        fn set(&self, s: &str, a: &str, v: &str) -> Result<(), String> {
+            self.0.set(s, a, v)
+        }
+        fn delete(&self, s: &str, a: &str) -> Result<(), String> {
+            self.0.delete(s, a)
+        }
+    }
+
+    #[test]
+    fn a_refused_read_is_locked_and_never_mints_a_key_even_for_an_empty_dir() {
+        for (name, data) in [("kc-refused", Some(&K)), ("kc-refused-empty", None)] {
+            let d = data_dir(name, data, None);
+            let before = std::fs::read_dir(&d).unwrap().flatten().count();
+            let v = Refusing(FakeVault::default());
+            for mode in [Mode::Owner, Mode::ReadOnly] {
+                let st = resolve(&d, ACC, &v, mode);
+                assert_eq!((st.source, st.key()), (Source::Closed, None), "{name}");
+                assert_eq!(st.note, LOCKED_LINE);
+                assert!(st.why.as_deref().unwrap().contains("-25293"));
+            }
+            assert_eq!(v.0.get(KEY_SERVICE, ACC).unwrap(), None, "nothing written");
+            let after = std::fs::read_dir(&d).unwrap().flatten().count();
+            assert_eq!(before, after, "no file made or removed");
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    #[test]
+    fn only_the_data_key_is_read_quietly_and_only_unlock_allows_the_dialog() {
+        assert!(quiet(KEY_SERVICE));
+        assert!(
+            !quiet(crate::brand::KEYCHAIN_SERVICE),
+            "Secret values as before"
+        );
+        allow_keychain_ui(true);
+        assert!(!quiet(KEY_SERVICE));
+        allow_keychain_ui(false);
+        assert!(quiet(KEY_SERVICE));
+    }
+
+    #[test]
+    fn a_wedged_keychain_call_is_given_up_on() {
+        let t = std::time::Instant::now();
+        let r: Result<(), String> = bounded_for(Duration::from_millis(50), || {
+            std::thread::sleep(Duration::from_secs(2));
+            Ok(())
+        });
+        assert_eq!(r, Err("the Keychain did not answer in 50 ms".into()));
+        assert!(t.elapsed() < Duration::from_secs(1));
+        assert_eq!(bounded_for(Duration::from_secs(1), || Ok(7)), Ok(7));
     }
 
     #[test]

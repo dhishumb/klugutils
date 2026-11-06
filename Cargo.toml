@@ -1,9 +1,9 @@
 [package]
 name = "pluck"
-version = "3.17.0"
+version = "3.17.1"
 edition = "2024"
 build = "build.rs"
-description = "Pluck: a clipboard manager with a centred panel and an xclip-style CLI for text, images and files (macOS; Windows compiles)"
+description = "Pluck: one key to reach everything: clipboard history, notes and secrets, Kludge, Issei, Ply, Tatami, containers and Artifactory (macOS; Windows compiles)"
 homepage = "https://github.com/dhishumb/pluck"
 repository = "https://github.com/dhishumb/pluck"
 license = "MIT"
@@ -37,6 +37,9 @@ dispatch2 = "0.3.1"
 objc2 = "0.6"
 objc2-app-kit = "0.3.2"
 objc2-foundation = "0.3.2"
+# Already under apple-native-keyring-store: the data key is read with
+# Keychain dialogs off (`SecKeychainSetUserInteractionAllowed(false)`).
+security-framework = "3.7"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.186"

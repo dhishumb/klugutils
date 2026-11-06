@@ -2,6 +2,7 @@
 mod brand;
 
 mod app;
+mod backup;
 mod cli;
 mod color;
 mod command;
@@ -179,8 +180,14 @@ fn run_daemon() {
     // The store key, before anything reads the store: the Keychain item,
     // moving a pre-3.17 `.key` into it once (`crypto::resolve`).
     secrets::init();
+    // Read with Keychain dialogs off, at most 5 s (`crypto::QUIET_BOUND`):
+    // a new build the Keychain has not allowed yet is closed and says
+    // so (`crypto::LOCKED_LINE`); it never asks, hangs or mints a key.
     let key = crypto::init(crypto::Mode::Owner);
-    say!("store key: {}", key.note);
+    match &key.why {
+        Some(why) => say!("store key: {}; the Keychain said: {why}", key.note),
+        None => say!("store key: {}", key.note),
+    }
     // On the first start after the 3.0 rename this seeds the data dir
     // from the old one (`migrate`), under the key above.
     migrate::run(key.key());

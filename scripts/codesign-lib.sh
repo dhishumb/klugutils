@@ -150,7 +150,7 @@ sign_for_tcc() {
     local cert
     cert="$(resolve_codesign_identity)" || return 1
     if codesign --force --deep --sign "$cert" "$target" 2>/dev/null; then
-        _cs_ok "signed $(basename "$target") with '$cert' (Accessibility + Keychain grants persist across upgrades)"
+        _cs_ok "signed $(basename "$target") with '$cert' (the Accessibility grant persists across upgrades; the Keychain asks once per build)"
         return 0
     fi
     _cs_warn "codesign failed for $target"

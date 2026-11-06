@@ -1,9 +1,10 @@
 # Pluck
 
-A clipboard manager for macOS: a **centred, keyboard-driven panel** that
-pastes any recent copy back into the app you were in, and an
-**`xclip`-style command line** for the same history — text, images and
-files alike. Pure Rust on [egui](https://github.com/emilk/egui);
+One key to reach everything on macOS: clipboard history, notes and
+secrets, Kludge, Issei, Ply, Tatami, containers and Artifactory, in a
+**centred, keyboard-driven panel** that pastes any recent copy back into
+the app you were in, with an **`xclip`-style command line** for the same
+history — text, images and files alike. Pure Rust on [egui](https://github.com/emilk/egui);
 history encrypted at rest; secrets in the Keychain. (Formerly Hoarder;
 see [Migrating from Hoarder](#migrating-from-hoarder).)
 
@@ -420,7 +421,19 @@ pluck daemon stop && pluck store recover   # the recovery key, typed (hidden)
 ```
 
 `pluck doctor` says where the key is, whether the files are owner-only,
-the recovery seal and the daemon's counts, never any data.
+the recovery seal and the daemon's counts, never any data (`--json` for
+scripts; the installer's post-check reads it).
+
+### After an upgrade: one Keychain prompt
+
+Every rebuild is a new binary to the Keychain, so a new build reads the
+store key only after one OK. `./scripts/install.sh --upgrade` asks for
+it before it changes anything (`pluck store unlock` in the foreground:
+choose *Always Allow*), backs the data up encrypted to
+`~/.pluck/backup/pre-<version>/`, keeps the old app as
+`Pluck.app.prev`, swaps, restarts and checks; a failed check puts the
+old app back. The daemon itself never asks: a build not allowed yet says
+"Pluck's data is locked: run `pluck store unlock` in a terminal".
 
 ## Windows
 

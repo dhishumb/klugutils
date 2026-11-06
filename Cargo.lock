@@ -2583,7 +2583,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "pluck"
-version = "3.17.0"
+version = "3.17.1"
 dependencies = [
  "age",
  "apple-native-keyring-store",
@@ -2604,6 +2604,7 @@ dependencies = [
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
  "raw-window-handle",
+ "security-framework",
  "serde",
  "serde_json",
  "sha2 0.11.1",
