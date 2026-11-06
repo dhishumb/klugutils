@@ -176,6 +176,74 @@ fn the_chat_set_adds_tools_and_absent_train_and_never_refuses_an_answerable_item
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// The tools train items are read whole before a refusal: every item whose
+/// source does not resolve or whose answer names keys its source lacks is
+/// named in the one error, each with every missing key; with them gone,
+/// the rest read.
+#[test]
+fn tools_items_names_every_bad_item_at_once() {
+    let (dir, ply) = crate::help_corpus::tests::ply_tool("v4-tools-bad");
+    let tools = sets::tools_corpus(std::slice::from_ref(&ply));
+    let (ix, _) = dataset_chat::dataset_index_with(None, Questions::Queries, &tools);
+    let good = item(
+        "pt1",
+        "ply",
+        "how do i split a ply pane side by side",
+        "`ctrl+b %` splits it side by side.",
+        Some("ply:docs/USER_GUIDE.md#Panes"),
+    );
+    let items = vec![
+        item(
+            "pt2",
+            "ply",
+            "what closes a ply window",
+            "`ctrl+b &` closes it.",
+            Some("ply:docs/USER_GUIDE.md#Windows"),
+        ),
+        good.clone(),
+        item(
+            "pt3",
+            "ply",
+            "what opens a new tab in ply",
+            "`ctrl+b c` opens one, `ctrl+b n` and `ctrl+b p` walk them.",
+            Some("ply:docs/USER_GUIDE.md#Tabs"),
+        ),
+        item(
+            "pt4",
+            "ply",
+            "how do i install ply",
+            "`make uninstall`.",
+            Some("ply:README.md#Install"),
+        ),
+    ];
+    let err = dataset_chat::tools_items(&ix, &items, &[], "t.jsonl")
+        .map(|_| ())
+        .unwrap_err();
+    assert!(err.starts_with("3 item(s)"), "{err}");
+    assert!(
+        err.contains("t.jsonl:pt2: ") && err.contains("names no section of the `ply` docs"),
+        "{err}"
+    );
+    assert!(
+        err.contains("t.jsonl:pt3: the answer names `ctrl+b n`, `ctrl+b p`,"),
+        "{err}"
+    );
+    assert!(
+        !err.contains("`ctrl+b c`"),
+        "a key the source has is not named: {err}"
+    );
+    assert!(
+        err.contains("t.jsonl:pt4: the answer names `make uninstall`,"),
+        "{err}"
+    );
+    assert!(!err.contains("pt1"), "{err}");
+    assert_eq!(err.lines().count(), 4, "{err}");
+    let ok = dataset_chat::tools_items(&ix, &[good], &[], "t.jsonl").unwrap();
+    assert_eq!(ok.len(), 1);
+    assert_eq!(ok[0].id, "pt1");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// `--gold`: a grounded gold answer replaces the target, one naming a key
 /// its excerpts lack is refused (and the line keeps its own), an unknown id
 /// is counted; then the automatic check drops a line whose target names a
@@ -636,6 +704,63 @@ fn every_shipped_eval_items_gold_scores_correct() {
             .unwrap_err()
             .contains("absent item")
     );
+}
+
+/// `docs/slm/tools-eval.jsonl` against the tools a config names, as `slm
+/// eval --set tools` reads it: `KLUDGE_SLM_TOOLS_CONFIG` is a config file
+/// with the `[[chat.help_docs]]` tables (`~/.kludge/slm/tools/eval-agents-
+/// v4.toml`); unset, the test is skipped (the tools are cloned only on the
+/// owner's machine). Every file the tables list is read, every item's
+/// source resolves in those docs, every key a gold answer names is a whole
+/// key of its source section, and the gold scores as
+/// [`every_shipped_eval_items_gold_scores_correct`] scores it - with the
+/// section's text and the fixed prompt that names the tools.
+#[test]
+fn the_tools_eval_resolves_against_the_configured_docs() {
+    let Some(path) = std::env::var_os("KLUDGE_SLM_TOOLS_CONFIG") else {
+        eprintln!("KLUDGE_SLM_TOOLS_CONFIG unset: the tools eval check skipped");
+        return;
+    };
+    let text = std::fs::read_to_string(&path).unwrap();
+    let (config, _) = kludge_config::Config::from_toml_str(&text).unwrap();
+    let docs = &config.chat.help_docs;
+    assert!(!docs.is_empty(), "no [[chat.help_docs]] in {path:?}");
+    let tools = sets::tools_corpus(docs);
+    assert!(tools.problems.is_empty(), "{:?}", tools.problems);
+    let items = sets::parse_chat_eval_in(sets::TOOLS_EVAL, "tools-eval.jsonl", &tools).unwrap();
+    let fixed = crate::help_corpus::compact_system_prompt_for(docs);
+    let mut checked = 0;
+    for c in items.iter().filter(|c| c.kind != "absent") {
+        let src = super::eval_chat::source_text(c.source.as_deref(), &tools);
+        assert!(!src.is_empty(), "{}: no source text", c.id);
+        let loose = sets::loose(&src);
+        for k in sets::backticks(&c.a) {
+            assert!(
+                kludge_agents::local::has_key(&loose, &sets::loose(&k)),
+                "{}: `{k}` is not in {}",
+                c.id,
+                c.source.as_deref().unwrap_or("")
+            );
+        }
+        let req = c
+            .required
+            .as_deref()
+            .unwrap_or_else(|| panic!("{} has no `required`", c.id));
+        let score =
+            |a: &str| super::score::score_help_with(a, &c.a, Some(req), &src, &fixed, false);
+        assert_eq!(score(&c.a), Label::Correct, "{}", c.id);
+        assert_eq!(score(NOT_COVERED), Label::Refused, "{}", c.id);
+        assert_eq!(score("Press `qqZZ-nowhere`."), Label::Invented, "{}", c.id);
+        let only: Vec<String> = req.iter().map(|k| format!("`{k}`")).collect();
+        let only = format!("Use {}.", only.join(" then "));
+        assert_eq!(score(&only), Label::Correct, "{}: {only}", c.id);
+        checked += 1;
+    }
+    eprintln!(
+        "tools eval: {checked} answerable items checked against {} tool(s)",
+        tools.names.len()
+    );
+    assert!(checked > 0);
 }
 
 /// `score_help` on real items: the "main key only" answers to c01 - c09

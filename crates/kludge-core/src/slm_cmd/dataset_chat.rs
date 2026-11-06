@@ -378,20 +378,36 @@ fn near_eval(q: &str, eval: &[ChatItem], file: &str, line: &str) -> Option<Strin
 
 /// The tools train items (`chat-train-tools.jsonl`) over `ix`: sources
 /// resolved in its chunks (the tools'), every backticked key of an answer
-/// a whole key of its source section, none near an eval question.
+/// a whole key of its source section, none near an eval question. A
+/// source that does not resolve or an answer naming a key its source
+/// lacks does not stop the read: the error names every such item.
 pub(crate) fn tools_items(ix: &HelpIndex, items: &[ChatItem], eval: &[ChatItem], file: &str) -> Result<Vec<Raw>, String> {
     let mut out = Vec::new();
+    let mut bad: Vec<String> = Vec::new();
     for it in items {
         if let Some(e) = near_eval(&it.q, eval, file, &it.id) {
             return Err(e);
         }
         let src = it.source.as_deref().ok_or_else(|| format!("{file}:{}: a tools train item needs a source", it.id))?;
-        let source = help_corpus::resolve_source(&ix.chunks, src).map_err(|e| format!("{file}:{}: {e}", it.id))?;
-        let text = sets::loose(&sets::section_text(&ix.chunks, &source));
-        for k in sets::backticks(&it.a) {
-            if !super::recall::has_key(&text, &sets::loose(&k)) {
-                return Err(format!("{file}:{}: the answer names `{k}`, which its source ({src}) does not", it.id));
+        let source = match help_corpus::resolve_source(&ix.chunks, src) {
+            Ok(s) => s,
+            Err(e) => {
+                bad.push(format!("{file}:{}: {e}", it.id));
+                continue;
             }
+        };
+        let text = sets::loose(&sets::section_text(&ix.chunks, &source));
+        let missing: Vec<String> = sets::backticks(&it.a)
+            .into_iter()
+            .filter(|k| !super::recall::has_key(&text, &sets::loose(k)))
+            .collect();
+        if !missing.is_empty() {
+            bad.push(format!(
+                "{file}:{}: the answer names {}, which its source ({src}) does not",
+                it.id,
+                missing.iter().map(|k| format!("`{k}`")).collect::<Vec<_>>().join(", ")
+            ));
+            continue;
         }
         out.push(Raw {
             kind: "tools",
@@ -402,6 +418,9 @@ pub(crate) fn tools_items(ix: &HelpIndex, items: &[ChatItem], eval: &[ChatItem],
             source,
             source_text: Some(src.to_string()),
         });
+    }
+    if !bad.is_empty() {
+        return Err(format!("{} item(s) name keys their source lacks:\n{}", bad.len(), bad.join("\n")));
     }
     Ok(out)
 }
