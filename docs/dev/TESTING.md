@@ -241,7 +241,10 @@ import -window root shot.png                 # screenshot (ImageMagick)
 
 Static fixtures for hints, menus and links: a portal menu (MUI/Radix style), a
 `<dialog>.showModal()` menu, a popover menu, shadow roots, a combobox, a link zoo, a
-`<base href>` page and a scroll-locked page. `index.html` links them all.
+`<base href>` page and a scroll-locked page, search fields and menus that close on Escape,
+and Jenkins's dropdowns and dialogs (`jenkins-*.html`: Jenkins's own code on the tippy.js
+and Popper it ships, vendored under `vendor/` with their MIT licences). `index.html` links
+them all.
 
 ```sh
 python3 -I tools/testpages/serve.py [PORT]   # default 8790, binds 127.0.0.1

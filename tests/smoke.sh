@@ -1225,6 +1225,58 @@ if command -v xdotool >/dev/null; then
     else
         fail "menu.html: click-element did not open the menu"
     fi
+    # Jenkins (jenkins-dropdown.html, jenkins-dialog.html: Jenkins's own code on the
+    # tippy.js it ships), each popup opened by a hint with real keys (f, its label). The
+    # tippy dropdowns have no Escape handling (they close on a press outside): an Escape
+    # the page leaves unhandled presses outside the open popup (`js/dismiss.js`). The
+    # dialogs close on the Escape themselves; an Escape with nothing open sends nothing.
+    jk_label() {
+        cli eval "(() => { const r = document.getElementById('$1').getBoundingClientRect(); let best = null, bd = 1e9; for (const s of document.querySelectorAll('[data-ermine-hint]')) { if (s.style.display === 'none') continue; const q = s.getBoundingClientRect(); const d = Math.hypot(q.x - r.x, q.y - r.y); if (d < bd) { bd = d; best = s.textContent.trim(); } } return best; })()"
+    }
+    jk_open() { eval_is "JSON.parse(state()).$1" true; }
+    # jk_hint PAGE ID STATE: open PAGE, follow the hint on element ID, wait for STATE open.
+    jk_hint() {
+        open_page "$1" || return 1
+        xdotool key f
+        retry 5 eval_is "$labels_js > 0" true || return 1
+        xdotool type --delay 80 "$(jk_label "$2")"
+        retry 5 jk_open "$3" && sleep 0.5
+    }
+    declare -A jk_res=([dropdown]="" [dialog]="")
+    for jk in dropdown:chev:chev dropdown:build:build dropdown:crumb:crumb dropdown:add:add \
+        dialog:modal:modal dialog:confirm:confirm dialog:prompt:prompt \
+        dialog:root-action-SearchAction:palette; do
+        IFS=: read -r jk_page jk_id jk_st <<<"$jk"
+        if ! jk_hint "jenkins-$jk_page.html" "$jk_id" "$jk_st"; then
+            jk_res[$jk_page]+=" $jk_st:not-opened"
+            continue
+        fi
+        xdotool key Escape
+        if retry 5 eval_is "JSON.parse(state()).$jk_st" false; then
+            jk_res[$jk_page]+=" $jk_st"
+        else
+            jk_res[$jk_page]+=" $jk_st:$(cli eval 'state()') saw $(cli eval 'JSON.stringify(__log.slice(-4))')"
+        fi
+    done
+    if [[ ${jk_res[dropdown]} == " chev build crumb add" ]]; then
+        pass "Escape closes Jenkins's tippy.js dropdowns opened by a hint (job, build, breadcrumb, Add)"
+    else
+        fail "Jenkins dropdowns after Escape:${jk_res[dropdown]}"
+    fi
+    if [[ ${jk_res[dialog]} == " modal confirm prompt palette" ]]; then
+        pass "Escape closes Jenkins's dialogs and command palette opened by a hint"
+    else
+        fail "Jenkins dialogs after Escape:${jk_res[dialog]}"
+    fi
+    open_page jenkins-dropdown.html
+    xdotool key Escape
+    sleep 1
+    if eval_is '__log.some(l => l.startsWith("keydown key=Escape"))' true &&
+        eval_is '__log.some(l => l.includes("trusted=false"))' false; then
+        pass "an Escape with no popup open presses nothing on the page"
+    else
+        fail "Escape with nothing open: page saw $(cli eval 'JSON.stringify(__log)')"
+    fi
     tabs_before=$(cli tabs | wc -l)
     cli ":open -t $pages/escape.html?close" >/dev/null
     retry 15 eval_is "location.search === '?close' && document.readyState === 'complete'" true
