@@ -1,10 +1,13 @@
 //! ermine-extras: an RPC script that adds `:prs` (your open pull requests, via `gh`),
 //! `:term` (a terminal in the local clone of the GitHub repository on the page) and `:jump`
 //! (one fuzzy picker over every tab, pane and bookmark). It ships inside the Ermine bundle
-//! and Ermine starts it (`extras.enabled`); a build of your own runs from
-//! `startup = ["~/.cargo/bin/ermine-extras"]` in `~/.ermine/config.toml`, or by hand.
-//! It binds `<Space>o`, `<Space>p` and `<Space>T` (`DEFAULT_BINDINGS`) where those keys
-//! are free; the bindings go with it.
+//! and Ermine starts it on first use (`extras.enabled`): the bundle carries its
+//! `--manifest`, from which Ermine registers the commands and keys as placeholders, and
+//! the first invocation starts the script with `--idle-exit SECONDS`, after which it exits
+//! once no command has run for that long (`ermine_core::ondemand`). A build of your own
+//! runs from `startup = ["~/.cargo/bin/ermine-extras"]` in `~/.ermine/config.toml`, or by
+//! hand, and then stays. It binds `<Space>o`, `<Space>p` and `<Space>T`
+//! (`DEFAULT_BINDINGS`) where those keys are free; the bindings go with it.
 //!
 //! The connection that registered the commands only serves `command.invoke`: each
 //! invocation is answered at once and then runs on a thread with a connection of its own,
@@ -26,10 +29,12 @@ use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "usage: ermine-extras [--help | --version]
+const USAGE: &str = "usage: ermine-extras [--help | --version | --manifest] [--idle-exit SECONDS]
 
 Connects to the running Ermine ($ERMINE_RPC_SOCKET, else the socket for $ERMINE_DIR) and
-adds :prs, :term and :jump until the browser goes away. Configuration:
+adds :prs, :term and :jump until the browser goes away, or with --idle-exit until no
+command ran for SECONDS. --manifest prints the commands and default bindings as JSON (the
+bundle carries it, so Ermine knows them before it starts the script). Configuration:
 $ERMINE_DIR/extras.toml (default ~/.ermine/extras.toml). ERMINE_EXTRAS_DRY_RUN=1 shows the
 clone, checkout and terminal commands instead of running them.";
 
@@ -699,7 +704,8 @@ fn run(ctx: &Ctx, name: &str, p: &Value) {
     }
 }
 
-fn register(client: &mut Client) -> Result<(), ClientError> {
+/// The `command.register` params of every command, in registration order.
+fn commands() -> Vec<Value> {
     let flag = |name: &str, short: Option<&str>, desc: &str| {
         let mut a = json!({"name": name, "kind": "flag", "desc": desc});
         if let Some(s) = short {
@@ -707,8 +713,7 @@ fn register(client: &mut Client) -> Result<(), ClientError> {
         }
         a
     };
-    client.call(
-        "command.register",
+    vec![
         json!({
             "name": "prs",
             "desc": "Pick one of your open pull requests (gh) and open it beside the page",
@@ -719,23 +724,33 @@ fn register(client: &mut Client) -> Result<(), ClientError> {
                 flag("tab", Some("t"), "Open in a new tab instead of a pane"),
             ],
         }),
-    )?;
-    client.call(
-        "command.register",
         json!({
             "name": "term",
             "desc": "Open a terminal in the local clone of the GitHub repository on the page",
         }),
-    )?;
-    client.call(
-        "command.register",
         json!({
             "name": "jump",
             "desc": "Jump to a tab, pane or bookmark, picked by fuzzy search",
             "args": [{"name": "query", "kind": "vararg",
                       "desc": "Jump straight to the best match"}],
         }),
-    )?;
+    ]
+}
+
+/// `--manifest`: what `register` and `bind_defaults` send, for the bundle
+/// (`ermine_core::ondemand::Manifest`).
+fn manifest() -> Value {
+    let bindings: Vec<Value> = DEFAULT_BINDINGS
+        .iter()
+        .map(|(key, command)| json!({"mode": "normal", "key": key, "command": command}))
+        .collect();
+    json!({"commands": commands(), "bindings": bindings})
+}
+
+fn register(client: &mut Client) -> Result<(), ClientError> {
+    for params in commands() {
+        client.call("command.register", params)?;
+    }
     Ok(())
 }
 
@@ -750,21 +765,70 @@ fn bind_defaults(client: &mut Client) {
     }
 }
 
+/// Invocations running and when the last one ended, for `--idle-exit`.
+struct Activity {
+    active: usize,
+    last: Instant,
+}
+
+impl Activity {
+    /// How long to wait before looking again; `None` once `idle` has passed with nothing
+    /// running.
+    fn due(&self, idle: Duration, now: Instant) -> Option<Duration> {
+        if self.active > 0 {
+            return Some(idle);
+        }
+        let left = idle.saturating_sub(now.saturating_duration_since(self.last));
+        (!left.is_zero()).then_some(left)
+    }
+}
+
+/// Exit once no command ran for `idle`. The decision is taken under the lock the serving
+/// loop takes before it accepts an invocation, so an accepted invocation always runs; one
+/// sent as the process goes is never answered, and Ermine sends it to the next one.
+fn idle_watch(activity: Arc<Mutex<Activity>>, idle: Duration) {
+    loop {
+        let wait = {
+            let a = activity.lock().unwrap();
+            match a.due(idle, Instant::now()) {
+                Some(wait) => wait,
+                // Quietly: Ermine shows a script's stderr as errors.
+                None => std::process::exit(0),
+            }
+        };
+        std::thread::sleep(wait);
+    }
+}
+
 fn main() {
-    match std::env::args().nth(1).as_deref() {
-        Some("--help" | "-h") => {
-            println!("{USAGE}");
-            return;
+    let mut idle_exit: Option<Duration> = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--help" | "-h" => {
+                println!("{USAGE}");
+                return;
+            }
+            "--version" | "-V" => {
+                println!("ermine-extras {}", env!("CARGO_PKG_VERSION"));
+                return;
+            }
+            "--manifest" => {
+                println!("{}", manifest());
+                return;
+            }
+            "--idle-exit" => match args.next().and_then(|s| s.parse::<u64>().ok()) {
+                Some(secs) if secs > 0 => idle_exit = Some(Duration::from_secs(secs)),
+                _ => {
+                    eprintln!("ermine-extras: --idle-exit takes seconds\n{USAGE}");
+                    std::process::exit(2);
+                }
+            },
+            other => {
+                eprintln!("ermine-extras: unknown argument {other}\n{USAGE}");
+                std::process::exit(2);
+            }
         }
-        Some("--version" | "-V") => {
-            println!("ermine-extras {}", env!("CARGO_PKG_VERSION"));
-            return;
-        }
-        Some(other) => {
-            eprintln!("ermine-extras: unknown argument {other}\n{USAGE}");
-            std::process::exit(2);
-        }
-        None => {}
     }
     let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
     let config_file = ermine_rpc::ermine_dir().join("extras.toml");
@@ -796,6 +860,14 @@ fn main() {
         std::process::exit(1);
     }
     bind_defaults(&mut client);
+    let activity = Arc::new(Mutex::new(Activity {
+        active: 0,
+        last: Instant::now(),
+    }));
+    if let Some(idle) = idle_exit {
+        let activity = activity.clone();
+        std::thread::spawn(move || idle_watch(activity, idle));
+    }
     // Serve invocations until the connection closes.
     while let Ok(msg) = client.next_message() {
         let Message::Request(Request {
@@ -810,6 +882,7 @@ fn main() {
         if method != "command.invoke" {
             continue;
         }
+        activity.lock().unwrap().active += 1;
         if client
             .send(&Response::ok(id, json!({"messages": []})))
             .is_err()
@@ -819,7 +892,13 @@ fn main() {
         let p = params.unwrap_or(Value::Null);
         let name = p["name"].as_str().unwrap_or("").to_string();
         let ctx = ctx.clone();
-        std::thread::spawn(move || run(&ctx, &name, &p));
+        let activity = activity.clone();
+        std::thread::spawn(move || {
+            run(&ctx, &name, &p);
+            let mut a = activity.lock().unwrap();
+            a.active -= 1;
+            a.last = Instant::now();
+        });
     }
 }
 
@@ -950,6 +1029,42 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The manifest is what `register` and `bind_defaults` send, in the form Ermine reads.
+    #[test]
+    fn manifest_matches_registration() {
+        let m = ermine_core::ondemand::Manifest::parse(&manifest().to_string()).unwrap();
+        assert_eq!(m.names().collect::<Vec<_>>(), ["prs", "term", "jump"]);
+        assert_eq!(m.commands.len(), commands().len());
+        for (c, sent) in m.commands.iter().zip(commands()) {
+            assert_eq!(&Value::Object(c.clone()), &sent);
+        }
+        let binds: Vec<(&str, &str)> = m
+            .bindings
+            .iter()
+            .map(|b| (b.key.as_str(), b.command.as_str()))
+            .collect();
+        assert_eq!(binds, DEFAULT_BINDINGS);
+        assert!(m.bindings.iter().all(|b| b.mode == "normal"));
+    }
+
+    #[test]
+    fn idle_exit_waits_for_running_commands() {
+        let idle = Duration::from_secs(10);
+        let t0 = Instant::now();
+        let mut a = Activity {
+            active: 0,
+            last: t0,
+        };
+        assert_eq!(a.due(idle, t0), Some(idle));
+        assert_eq!(
+            a.due(idle, t0 + Duration::from_secs(4)),
+            Some(Duration::from_secs(6))
+        );
+        assert_eq!(a.due(idle, t0 + idle), None);
+        a.active = 1;
+        assert_eq!(a.due(idle, t0 + idle * 5), Some(idle));
     }
 
     #[test]

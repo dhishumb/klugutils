@@ -38,6 +38,7 @@ pub use downloads::DOWNLOAD_ROW_H;
 mod hints;
 mod marks;
 mod nav;
+mod ondemand;
 pub mod pages;
 mod panes;
 mod passwords;
@@ -850,6 +851,8 @@ pub struct Shell {
     rpc_inflight: Vec<(u64, u64)>,
     /// `command.run` requests waiting for remote commands to answer.
     rpc_waiters: Vec<rpc::RpcWaiter>,
+    /// The bundled ermine-extras when it starts on first use (`ondemand.rs`).
+    extras: Option<ondemand::Extras>,
     /// Id of the active window (`tab-give`, `:tabs` page); `others` holds the rest.
     win_id: u32,
     next_win_id: u32,
@@ -969,6 +972,7 @@ impl Shell {
             autosave_text: String::new(),
             rpc_inflight: Vec::new(),
             rpc_waiters: Vec::new(),
+            extras: None,
             greasemonkey: None,
             user_css: None,
             fp_key: ermine_core::fingerprint::key_from_hex(&urlmarks::new_token()),
@@ -1038,6 +1042,7 @@ impl Shell {
             self.tabbar_deadline(),
             self.redraw_deadline(),
             self.search_deadline(),
+            self.extras_deadline(),
             self.discard_at,
             self.chromium_check_deadline(),
             self.retention_deadline(),
@@ -1056,6 +1061,7 @@ impl Shell {
         self.tabbar_tick(now);
         self.redraw_tick(now);
         self.search_tick(now);
+        self.extras_tick(now);
         self.discard_tick(now);
         self.chromium_check_tick(now);
         self.retention_tick(now);
@@ -1593,10 +1599,11 @@ impl Shell {
             for w in std::mem::take(&mut self.core.config_warnings) {
                 self.error(w);
             }
+            // Scripts first: the on-demand ermine-extras' placeholders serve `ermine ':jump x'`.
+            self.run_startup_scripts();
             for cmd in commands {
                 self.run_command_line(&cmd[1..], None);
             }
-            self.run_startup_scripts();
             self.retention_start();
         }
     }
@@ -2950,7 +2957,8 @@ impl Shell {
             .get(&inv.name)
             .and_then(|s| s.remote.clone())
         {
-            return self.rpc_invoke_remote(&inv, &tag);
+            self.rpc_invoke_remote(&inv, &tag);
+            return;
         }
         let args = &inv.args;
         let count = inv.count;

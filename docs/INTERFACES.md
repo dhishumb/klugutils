@@ -102,7 +102,7 @@ Ermine's own settings (`EXTRA` in `tools/gen-settings.py`):
 | `content.viewer.json` | bool, per-site (JSON documents shown pretty-printed, Raw toggle) | `true` |
 | `content.viewer.markdown` | bool, per-site (Markdown documents shown rendered, Raw toggle) | `true` |
 | `tabs.discard.after` | int, minutes, per-site (background tabs unused this long are discarded; `0` never) | `30` |
-| `extras.enabled` | bool (start the bundled `ermine-extras`: `:jump`, `:prs`, `:term`) | `true` |
+| `extras.enabled` | bool (the bundled `ermine-extras`' `:jump`, `:prs`, `:term`; its process runs from their first use until 10 minutes idle) | `true` |
 | `chromium.components.enabled` | bool (Chromium's component updater: Widevine, CRLSet and others from `update.googleapis.com`; since 2.0.0) | `false` |
 | `chromium.update_check.enabled` | bool (once a day, ask Google's version history API whether Chrome stable is ahead of Ermine's Chromium; off by default since 2.0.0) | `false` |
 | `content.retention.forget_after` | int, minutes (a site's cookies, storage and history are forgotten this long after its last page closed; `0` never) | `0` |
@@ -326,7 +326,8 @@ Not promised: `ERMINE_TEST_AUTH`, `ERMINE_TEST_CLIENT_CERT`,
 `ERMINE_TEST_KEYCHAIN` (a throwaway keychain file instead of the default one, macOS tests;
 never for `~/.ermine`'s store key), `ERMINE_TEST_KEY` (a fixed store key for scratch home
 directories, debug builds only), `ERMINE_TEST_MOCK_KEYCHAIN` (Chromium's mock cookie key
-instead of a login Keychain item, macOS tests; `ERMINE_TEST_BACKGROUND` implies it)
+instead of a login Keychain item, macOS tests; `ERMINE_TEST_BACKGROUND` implies it),
+`ERMINE_EXTRAS_IDLE_SECS` (seconds before the bundled `ermine-extras` exits unused)
 (test knobs), `ERMINE_KEY_FD` (the pipe a relaunched Ermine gets its store key on, set by
 Ermine itself for the process it starts),
 `ERMINE_BENCH_LISTS` (a benchmark's input), and `RUST_LOG` filters.

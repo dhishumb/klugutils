@@ -11,7 +11,8 @@
 //! ([`panes`]), which background panes give their memory back ([`discard`]), bookmark
 //! folders ([`urlmarks`]) and their picker ([`bookmark_jump`]), the keyhint sheet
 //! ([`keyhint`]), the editor choice ([`editor`]), `--check-config` ([`check`]), the JSON and Markdown viewers ([`viewer`]),
-//! the names 1.0.0 removed ([`removed`]), the settings accepted without effect
+//! the names 1.0.0 removed ([`removed`]), the bundled script that runs only while it is
+//! used ([`ondemand`]), the settings accepted without effect
 //! ([`support`]), the tab focus stack ([`focusstack`]), URL arithmetic ([`navigate`]), the
 //! external file picker's command ([`fileselect`]), the Chromium update comparison
 //! ([`chromium`]), which sites' data is forgotten when ([`retention`]), the tracking
@@ -47,6 +48,7 @@ pub mod logtrim;
 pub mod markdown;
 pub mod modeman;
 pub mod navigate;
+pub mod ondemand;
 pub mod panes;
 pub mod passwords;
 pub mod permissions;

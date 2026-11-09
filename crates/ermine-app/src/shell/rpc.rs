@@ -20,9 +20,9 @@ pub struct RpcConn {
     commands: Vec<String>,
     /// `(mode, key)` bound by this connection (`keys.bind`); unbound with it.
     binds: Vec<(String, String)>,
-    /// Ids of the requests we sent to the client, with the command they invoked.
+    /// Ids of the requests we sent to the client, with the invocation they carry.
     next_req: u64,
-    pending: HashMap<u64, String>,
+    pending: HashMap<u64, Invocation>,
 }
 
 /// A `command.run` whose command line invoked remote commands: answered once every
@@ -34,14 +34,14 @@ pub struct RpcWaiter {
 }
 
 /// The `remote` tag of a command registered by connection `conn`.
-fn remote_tag(conn: u64) -> String {
+pub(super) fn remote_tag(conn: u64) -> String {
     format!("rpc:{conn}")
 }
 
 /// Build a command spec from `command.register` params:
 /// `{name, desc?, args?: [{name, kind?, short?, desc?, choices?}], maxsplit?, count?, modes?}`
 /// where `kind` is `positional` (default), `optional`, `vararg`, `flag` or `option`.
-fn spec_from_json(p: &Map<String, Json>, conn: u64) -> Result<CommandSpec, RpcError> {
+pub(super) fn spec_from_json(p: &Map<String, Json>, conn: u64) -> Result<CommandSpec, RpcError> {
     let name = str_of(p, "name").ok_or_else(|| invalid("name required"))?;
     if name.is_empty()
         || !name
@@ -232,16 +232,6 @@ impl Shell {
         for name in &c.commands {
             self.core.registry.unregister(name);
         }
-        for (id, name) in &c.pending {
-            self.rpc_remote_answered(
-                conn,
-                *id,
-                vec![(
-                    "error".into(),
-                    format!("{name}: the script that registered it is gone"),
-                )],
-            );
-        }
         for (mode, key) in &c.binds {
             self.core.config.bind(mode, key, None, Scope::Temp);
         }
@@ -254,6 +244,37 @@ impl Shell {
             );
             self.core.apply_config();
         }
+        // The on-demand ermine-extras' commands and keys come back as placeholders.
+        self.extras_placeholders(false);
+        let mut pending: Vec<_> = c.pending.into_iter().collect();
+        pending.sort_by_key(|(id, _)| *id);
+        for (id, inv) in pending {
+            if self.extras_requeue(conn, id, &inv) {
+                continue;
+            }
+            self.rpc_remote_answered(
+                conn,
+                id,
+                vec![(
+                    "error".into(),
+                    format!("{}: the script that registered it is gone", inv.name),
+                )],
+            );
+        }
+    }
+
+    /// Whether a `command.run` waits for `key`.
+    pub(super) fn rpc_has_waiter(&self, key: (u64, u64)) -> bool {
+        self.rpc_waiters.iter().any(|w| w.remaining.contains(&key))
+    }
+
+    /// The invocation a `command.run` waits for is now known as `to`.
+    pub(super) fn rpc_rekey(&mut self, from: (u64, u64), to: (u64, u64)) {
+        for w in &mut self.rpc_waiters {
+            for k in w.remaining.iter_mut().filter(|k| **k == from) {
+                *k = to;
+            }
+        }
     }
 
     /// A client answered a `command.invoke` of ours: show what it said.
@@ -263,7 +284,7 @@ impl Shell {
             .rpc_conns
             .get_mut(&conn)
             .and_then(|c| c.pending.remove(&id))
-            .unwrap_or_else(|| "remote command".into());
+            .map_or_else(|| "remote command".into(), |inv| inv.name);
         let messages: Vec<(String, String)> = match resp.into_result() {
             Ok(v) => ermine_rpc::messages_of(&v)
                 .into_iter()
@@ -310,22 +331,30 @@ impl Shell {
         }
     }
 
-    /// Forward an invocation of a remote command to the script that registered it.
-    pub(super) fn rpc_invoke_remote(&mut self, inv: &Invocation, tag: &str) {
+    /// Forward an invocation of a remote command to the script that registered it, or to
+    /// the on-demand ermine-extras (a placeholder, `ondemand::EXTRAS_TAG`). Returns the
+    /// `(conn, request id)` it went out as.
+    pub(super) fn rpc_invoke_remote(&mut self, inv: &Invocation, tag: &str) -> Option<(u64, u64)> {
+        if tag == ondemand::EXTRAS_TAG {
+            self.extras_invoke(inv.clone());
+            return None;
+        }
         let conn: u64 = tag
             .strip_prefix("rpc:")
             .and_then(|c| c.parse().ok())
             .unwrap_or(0);
         let Some(c) = self.rpc_conns.get_mut(&conn) else {
             self.core.registry.unregister(&inv.name);
-            return self.error(format!(
+            self.extras_placeholders(false);
+            self.error(format!(
                 "{}: the script that registered it is gone",
                 inv.name
             ));
+            return None;
         };
         c.next_req += 1;
         let id = c.next_req;
-        c.pending.insert(id, inv.name.clone());
+        c.pending.insert(id, inv.clone());
         self.rpc_inflight.push((conn, id));
         let flags: Map<String, Json> = inv
             .args
@@ -353,16 +382,16 @@ impl Shell {
             }),
         );
         if !crate::rpc::send_to(conn, ermine_rpc::line(&req)) {
+            // The pending invocation is answered (or queued again) on the way out.
             self.rpc_disconnected(conn);
-            self.error(format!(
-                "{}: the script that registered it is gone",
-                inv.name
-            ));
+            return None;
         }
+        Some((conn, id))
     }
 
     /// `startup = [...]` from config.toml, then the bundled `ermine-extras`
-    /// (`bundled_extras`): run each with the socket in its environment once the first tab
+    /// (`bundled_extras`), which waits for its first use when the bundle has its manifest
+    /// (`extras_setup`): run each with the socket in its environment once the first tab
     /// exists.
     pub(super) fn run_startup_scripts(&mut self) {
         // (program, arguments, what the log and errors call it)
@@ -379,47 +408,62 @@ impl Shell {
                 .collect();
             entries.push((cmd, args, entry.clone()));
         }
-        if let Some(extras) = self.bundled_extras(&entries) {
+        if let Some(extras) = self
+            .bundled_extras(&entries)
+            .and_then(|p| self.extras_setup(p))
+        {
             entries.push((extras, Vec::new(), "ermine-extras (bundled)".into()));
         }
-        if entries.is_empty() {
-            return;
-        }
-        let socket = crate::rpc::socket().map(|p| p.display().to_string());
         for (cmd, args, entry) in entries {
-            let mut env = vec![(
-                "ERMINE_DIR".to_string(),
-                crate::ermine_dir().display().to_string(),
-            )];
-            if let Some(s) = &socket {
-                env.push(("ERMINE_RPC_SOCKET".to_string(), s.clone()));
-            }
             let label = entry.clone();
             tracing::info!(
                 "startup: {}",
                 crate::process::program_name(entry.split_whitespace().next().unwrap_or_default())
             );
-            if let Err(e) = crate::process::start(crate::process::Spec {
-                what: "startup script",
+            let started = self.start_script(
                 cmd,
                 args,
-                env,
-                report: crate::process::Report {
-                    verbose: false,
-                    output_messages: true,
-                    output: false,
-                },
-                on_exit: Some(Box::new(move |s, code| {
+                Box::new(move |s, code| {
                     if let Some(code) = code
                         && code != 0
                     {
                         s.error(format!("startup: {label} exited with status {code}"));
                     }
-                })),
-            }) {
+                }),
+            );
+            if let Err(e) = started {
                 self.error(format!("startup: {entry}: {e}"));
             }
         }
+    }
+
+    /// Start an RPC script with the socket and the home directory in its environment; its
+    /// stderr lines show as errors.
+    pub(super) fn start_script(
+        &self,
+        cmd: String,
+        args: Vec<String>,
+        on_exit: crate::process::OnExit,
+    ) -> Result<u32, String> {
+        let mut env = vec![(
+            "ERMINE_DIR".to_string(),
+            crate::ermine_dir().display().to_string(),
+        )];
+        if let Some(s) = crate::rpc::socket() {
+            env.push(("ERMINE_RPC_SOCKET".to_string(), s.display().to_string()));
+        }
+        crate::process::start(crate::process::Spec {
+            what: "startup script",
+            cmd,
+            args,
+            env,
+            report: crate::process::Report {
+                verbose: false,
+                output_messages: true,
+                output: false,
+            },
+            on_exit: Some(on_exit),
+        })
     }
 
     /// The `ermine-extras` shipped next to the executable (`cargo xtask bundle` puts it
@@ -1120,7 +1164,10 @@ impl Shell {
                     if existing.remote.is_none() {
                         return Err(invalid(&format!("{name} is a built-in command")));
                     }
-                    if existing.remote.as_deref() != Some(&remote_tag(conn)) {
+                    // An on-demand ermine-extras placeholder gives way to any script.
+                    let mine = existing.remote.as_deref() == Some(&remote_tag(conn))
+                        || existing.remote.as_deref() == Some(ondemand::EXTRAS_TAG);
+                    if !mine {
                         return Err(invalid(&format!("{name} is registered by another script")));
                     }
                 }
@@ -1129,6 +1176,7 @@ impl Shell {
                 if !c.commands.contains(&name) {
                     c.commands.push(name.clone());
                 }
+                self.extras_registered(conn, &name);
                 Ok(json!({"name": name}))
             }
             "command.unregister" => {
@@ -1146,6 +1194,7 @@ impl Shell {
                 if let Some(c) = self.rpc_conns.get_mut(&conn) {
                     c.commands.retain(|n| n != &name);
                 }
+                self.extras_placeholders(false);
                 Ok(json!({"name": name}))
             }
             "keys.bind" => {

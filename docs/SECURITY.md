@@ -185,7 +185,7 @@ started Ermine with.
 | `open` / `xdg-open` | opening a download, the fallback editor | the file's path | |
 | `$SHELL -lic` | once at start, only when `VISUAL` and `EDITOR` are unset (a Dock start) | a fixed `printf` of `VISUAL`, `EDITOR`, `PATH` | its own session, killed after 5 s |
 | `defaults` / `gsettings`, `ps` (macOS) | at start (the colour scheme), the sandbox check | fixed | |
-| `startup` entries, `ermine-extras` | once the first tab exists | as configured | `ERMINE_DIR`, `ERMINE_RPC_SOCKET`; ermine-extras runs `gh` for `:prs` and `:term` (GitHub, with `gh`'s own login) |
+| `startup` entries, `ermine-extras` | once the first tab exists; `ermine-extras` at the first `:jump`, `:prs` or `:term` (it exits after 10 minutes without one) | as configured | `ERMINE_DIR`, `ERMINE_RPC_SOCKET`; ermine-extras runs `gh` for `:prs` and `:term` (GitHub, with `gh`'s own login) |
 | the file picker (`fileselect.*`) | an upload with `fileselect.handler = external` | the picker and a new 0600 file in `~/.ermine/runtime/` (in a shared `/tmp` until 1.18.2) | |
 
 Files Ermine writes outside its home directory: downloads (your download directory),

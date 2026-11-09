@@ -11,6 +11,19 @@ their `Upgrading` part here names each one.
 
 ### Changed
 
+- `ermine-extras` (`:jump`, `:prs`, `:term`) no longer runs from startup for everyone: it
+  was one more process (about 2.5 MB, a thread, a watcher thread in the browser) in every
+  session, also for the many that never use it, and an extra entry next to Ermine in the
+  process list. The bundle now carries its commands and default keys
+  (`ermine-extras.json`, from `ermine-extras --manifest` at bundle time); Ermine
+  registers them at startup without the process, the first `:jump`, `:prs` or `:term`
+  starts it and runs once it has registered (a few tens of milliseconds later), and it
+  exits after 10 minutes without an invocation. The commands, their completion and the
+  `<Space>o`/`<Space>p`/`<Space>T` keys stay throughout, and the next use starts it again.
+  `extras.enabled = false` still means none of it, and a `startup` entry running an
+  `ermine-extras` of your own still replaces the bundled one (and keeps running as
+  before).
+
 - `ermine://bookmarks` (`Sq`) shows each bookmark's `:bookmark-jump` keys before its
   title, and it was easy to take them for keys the page itself answers to: typing them
   there did nothing. Only the middle of a paragraph said they follow `<Space>b`. That is

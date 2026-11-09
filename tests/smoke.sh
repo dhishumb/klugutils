@@ -152,7 +152,8 @@ while True:
 https_pid=$!
 retry 5 test -s "$work/https.log"
 https_port=$(head -n1 "$work/https.log")
-"$bundle/ermine" --use-fake-device-for-media-stream \
+# ERMINE_EXTRAS_IDLE_SECS: the bundled ermine-extras exits after 6 s unused, not 10 min.
+ERMINE_EXTRAS_IDLE_SECS=6 "$bundle/ermine" --use-fake-device-for-media-stream \
     "--host-resolver-rules=MAP *.ermine-test.com:80 127.0.0.1:$pages_port, MAP *.ermine-test.com:443 127.0.0.1:$https_port" \
     about:blank ':later 180000 quit' >"$log" 2>&1 &
 ermine_pid=$!
@@ -215,16 +216,39 @@ fi
 cli :tab-close >/dev/null
 retry 10 tab_count_is 1 || fail "closing ermine://history left $(tab_count) tabs"
 
-# --- the bundled ermine-extras starts with the first tab (`extras.enabled`) and binds
-# `<Space>o` to its `:jump` (only where the key is free, and gone when it exits).
+# --- the bundled ermine-extras runs only while it is used (`extras.enabled`,
+# `ermine_core::ondemand`): from the bundle's ermine-extras.json its commands are
+# placeholders and `<Space>o` is bound to `:jump` from the start, with no process; the
+# first `:jump` starts it and runs once it registered; after ERMINE_EXTRAS_IDLE_SECS (6 s
+# here) without an invocation it exits and the placeholders and the key stay.
 extras_bound() { [[ $(cli ':bind <Space>o' 2>/dev/null) == *"bound to 'jump'"* ]]; }
-if [[ ! -x $bundle/ermine-extras ]]; then
-    fail "no ermine-extras in $bundle"
-elif retry 15 extras_bound; then
-    pass "bundled ermine-extras registered :jump (<Space>o)"
+extras_pid() { pgrep -P "$ermine_pid" -f ermine-extras | tr '\n' ' '; }
+extras_running() { [[ -n $(extras_pid) ]]; }
+extras_gone() { [[ -z $(extras_pid) ]]; }
+current_index() { cli current 2>/dev/null | awk '{print $2}'; }
+current_is() { [[ $(current_index) == "$1" ]]; }
+if [[ ! -x $bundle/ermine-extras || ! -s $bundle/ermine-extras.json ]]; then
+    fail "no ermine-extras or no ermine-extras.json in $bundle"
+elif extras_bound && extras_gone; then
+    pass "ermine-extras: <Space>o bound to jump before first use, no process"
 else
-    fail "bundled ermine-extras: <Space>o is not bound to jump: $(cli ':bind <Space>o' 2>&1)"
+    fail "ermine-extras before first use: $(cli ':bind <Space>o' 2>&1); pid '$(extras_pid)'"
 fi
+cli ':open -t about:blank' >/dev/null
+retry 10 tab_count_is 2
+if cli ':jump t1' >/dev/null && retry 10 current_is 1 && extras_running; then
+    pass "ermine-extras: the first :jump t1 started it (pid $(extras_pid)) and focused tab 1"
+else
+    fail "ermine-extras: first :jump t1: current tab $(current_index), pid '$(extras_pid)'"
+fi
+if retry 20 extras_gone && extras_bound && cli ':jump t2' >/dev/null && retry 10 current_is 2 &&
+    extras_running; then
+    pass "ermine-extras: gone when idle, <Space>o still bound, :jump t2 started it again"
+else
+    fail "ermine-extras after idle: pid '$(extras_pid)', $(cli ':bind <Space>o' 2>&1), current tab $(current_index)"
+fi
+cli :tab-close >/dev/null
+retry 10 tab_count_is 1 || fail "closing the :jump tab left $(tab_count) tabs"
 
 # --- tabs and an ermine:// page
 if cli :open -t ermine://version && retry 10 has_tabs 2 && [[ $(tab_count) -eq 2 ]]; then

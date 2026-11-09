@@ -586,10 +586,11 @@ startup = ["python3 ~/.ermine/scripts/tabsearch.py", "node ~/.ermine/scripts/hel
 A bare program name is looked up on Ermine's own `$PATH`, which is minimal when Ermine is
 started from the Dock, so give the full path (`~` and `~/` are expanded).
 
-`ermine-extras` (`:jump`, `:prs`, `:term`) ships in the bundle and starts by itself like a
-`startup` entry; `extras.enabled = false` turns it off. A `startup` entry that runs an
-`ermine-extras` of your own (`"~/.cargo/bin/ermine-extras"`, built from `extras/`) takes
-its place.
+`ermine-extras` (`:jump`, `:prs`, `:term`) ships in the bundle. Its commands and keys are
+there from the start, but the process starts only at the first use of one of them and
+exits after 10 minutes without one; `extras.enabled = false` turns it off. A `startup`
+entry that runs an `ermine-extras` of your own (`"~/.cargo/bin/ermine-extras"`, built
+from `extras/`) takes its place and runs as long as Ermine.
 
 Each entry is a command line run once the first tab exists, with `ERMINE_RPC_SOCKET` and
 `ERMINE_DIR` set, typically an RPC script that adds commands ([RPC.md](RPC.md)). Commands

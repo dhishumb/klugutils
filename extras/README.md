@@ -13,8 +13,11 @@ exist while it is connected and go when it exits.
 
 Nothing to install: `ermine-extras` ships inside the Ermine bundle (next to `ermine-cli`:
 `/Applications/Ermine.app/Contents/MacOS/ermine-extras` on macOS,
-`~/.local/lib/ermine/ermine-extras` on Linux) and Ermine starts it once the first tab is
-open. Then:
+`~/.local/lib/ermine/ermine-extras` on Linux). The commands and keys are there as soon as
+Ermine is; the process starts at the first use of one of them (that first one waits a
+moment for it) and exits after 10 minutes without one, to start again the next time. The
+bundle carries the list of commands and keys (`ermine-extras.json` with the resources,
+written by `ermine-extras --manifest` when the bundle is built). Then:
 
 | Key | Command | What |
 |---|---|---|
@@ -48,7 +51,7 @@ startup = ["~/.cargo/bin/ermine-extras"]
 ```
 
 A `startup` entry that runs an `ermine-extras` replaces the bundled copy, so the commands
-are not registered twice. A `startup` entry is split like a shell line and started
+are not registered twice; it runs as long as Ermine (no `--idle-exit`). A `startup` entry is split like a shell line and started
 directly, with no shell:
 
 - `~` and `~/...` are expanded, in the program and in its arguments. `~user` and `$VARS`
@@ -62,8 +65,9 @@ directly, with no shell:
   messages: errors from stderr, information from stdout.
 
 By hand, against a running Ermine: `ermine-extras` (`ERMINE_DIR` selects the browser, as
-for `ermine-cli`); stop the bundled one first with `extras.enabled = false`, or the
-commands are registered twice and the second registration is refused.
+for `ermine-cli`). It takes over the commands while the bundled copy is not running; while
+it is (from a first use until it went idle), the second registration is refused, so turn
+the bundled one off with `extras.enabled = false` for that.
 `ermine-extras --help` lists the environment it reads.
 
 ## Configuration

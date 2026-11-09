@@ -55,6 +55,25 @@ const PLUGINS: &[(&str, &str)] = &[
     ("sdks/node/package.json", "sdks/node/package.json"),
 ];
 
+/// The bundled ermine-extras' commands and default bindings (`ermine-extras --manifest`),
+/// written to `dest`: Ermine registers them as placeholders and starts the script on
+/// their first use (`ermine_core::ondemand`). It sits with the resources, not with the
+/// executables (codesign seals non-code files in `Contents/Resources`).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn write_extras_manifest(extras: &std::path::Path, dest: &std::path::Path) -> Result<()> {
+    let out = std::process::Command::new(extras)
+        .arg("--manifest")
+        .output()
+        .context("running ermine-extras --manifest")?;
+    if !out.status.success() || out.stdout.is_empty() {
+        bail!(
+            "ermine-extras --manifest failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    std::fs::write(dest, &out.stdout).with_context(|| format!("writing {}", dest.display()))
+}
+
 /// Copy [`PLUGINS`] into `dest` (replaced as a whole, so a dropped file goes too).
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn copy_plugins(root: &std::path::Path, dest: &std::path::Path) -> Result<()> {
@@ -142,8 +161,9 @@ fn bundle(release: bool) -> Result<()> {
     std::fs::rename(&staging, &final_app)?;
     browser_plist(&final_app.join("Contents").join("Info.plist"))?;
     // The RPC client ships inside the bundle (install.sh puts a launcher on PATH), and so
-    // do ermine-extras, which Ermine starts itself (`extras.enabled`), and the plugins
-    // config.toml's commented `startup` lines name (`copy_plugins`).
+    // do ermine-extras, which Ermine starts on first use (`extras.enabled`, its manifest in
+    // Resources), and the plugins config.toml's commented `startup` lines name
+    // (`copy_plugins`).
     for bin in BUNDLED_BINS {
         std::fs::copy(
             target_path.join(bin),
@@ -154,6 +174,13 @@ fn bundle(release: bool) -> Result<()> {
     copy_plugins(
         &root,
         &final_app.join("Contents").join("Resources").join("plugins"),
+    )?;
+    write_extras_manifest(
+        &target_path.join("ermine-extras"),
+        &final_app
+            .join("Contents")
+            .join("Resources")
+            .join("ermine-extras.json"),
     )?;
     println!("bundle ready: {}", final_app.display());
     Ok(())
@@ -248,6 +275,10 @@ fn bundle(release: bool) -> Result<()> {
         .with_context(|| format!("copying {bin}"))?;
     }
     copy_plugins(&root, &app_dir.join("plugins"))?;
+    write_extras_manifest(
+        &root.join("target").join(profile).join("ermine-extras"),
+        &app_dir.join("ermine-extras.json"),
+    )?;
     std::fs::copy(
         root.join("assets").join("ermine.png"),
         app_dir.join("ermine.png"),

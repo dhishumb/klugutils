@@ -321,7 +321,9 @@ Measured and left:
 - **The audio service** runs out of process and sandboxed while sound plays; moving it
   into the browser process would trade that isolation for one process. It stays.
 - **`ermine-extras`** is one process with one thread at idle (plus one watcher in the
-  browser); `extras.enabled = false` removes it.
+  browser); `extras.enabled = false` removes it. It starts at the first `:jump`, `:prs` or
+  `:term` and exits 10 minutes after the last, so a session that does not use them never
+  has it.
 - **`qt.chromium.process_model`.** With `process-per-site` the user's shape takes 8
   processes, 126 threads and 282 MiB instead of 9, 139 and 308 (the article: 8, 125 and
   270 MiB instead of 10, 148 and 325): tabs of one site share a renderer, so it pays when

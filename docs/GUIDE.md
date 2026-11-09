@@ -287,13 +287,14 @@ session of two tabs, the first split into two panes:
 | `ermine Helper (Renderer)`, one per site | runs a page's HTML, CSS and JavaScript in the sandbox; a frame from another site (a video player, a sign-in box) gets one of its own |
 | one more `ermine Helper (Renderer)` | an empty one Chromium keeps ready, so the next tab or site opens without waiting for a process to start |
 | `ermine Helper` (audio service) | only while a page plays sound |
-| `ermine-extras` | the bundled `:jump`, `:prs` and `:term` |
+| `ermine-extras` | the bundled `:jump`, `:prs` and `:term`, from their first use until 10 minutes after the last |
 
 That makes nine processes for three pages of two sites, about 300 MiB in all. Each
 Chromium process runs 11 to 20 threads, the browser process about 45: most are Chromium's
 worker pools, which grow as work comes and then sleep without using the CPU, so the
 count is mostly a high-water mark, not a cost. Ermine's own part of the browser process
-is two threads while idle: one for the RPC socket and one watching `ermine-extras`.
+is one thread while idle, for the RPC socket (and one watching `ermine-extras` while it
+runs).
 
 What you can turn down (each in `config.toml`; the first two are read at start, so
 `:restart`):
@@ -305,7 +306,8 @@ What you can turn down (each in `config.toml`; the first two are read at start, 
 - `qt.chromium.low_end_device_mode = "always"`: smaller renderers with less caching.
 - `tabs.discard.after`: minutes before an unused background tab gives its renderer back
   (above).
-- `extras.enabled = false`: no `ermine-extras` process.
+- `extras.enabled = false`: no `:jump`, `:prs` and `:term`, and never an `ermine-extras`
+  process (which otherwise runs only while you use them).
 
 ## Windows and private windows
 
