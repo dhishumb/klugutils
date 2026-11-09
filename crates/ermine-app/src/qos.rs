@@ -21,6 +21,13 @@
 //! stand-in Chromium puts on the renderers of hidden pages. Threads and helpers created
 //! after that are boosted and signalled every 10 ms until the process exits. Nothing is
 //! undone: the process is on its way out.
+//!
+//! A helper whose browser is gone without that (the watchdog's `_exit`, a crash, a kill)
+//! does the same by itself: [`boost_on_signal`] also watches the parent process
+//! (`DISPATCH_PROC_EXIT`), boosts when it exits, and ends the helper [`ORPHAN_GRACE`]
+//! later if it is still there. Before, the network service stranded by the watchdog kept
+//! running with launchd as its parent, as long as its starved writes took, and an upgrade
+//! (`install.sh`) could start the next browser on the same profile next to it.
 
 #[cfg(target_os = "macos")]
 mod imp {
@@ -35,6 +42,10 @@ mod imp {
     const QOS_CLASS_USER_INITIATED: u32 = 0x19;
     /// Asks a helper to boost itself; helpers ignore it otherwise (`boost_on_signal`).
     const SIGNAL: libc::c_int = libc::SIGUSR2;
+    /// `DISPATCH_PROC_EXIT` (`dispatch/source.h`).
+    const DISPATCH_PROC_EXIT: usize = 0x8000_0000;
+    /// How long a helper whose browser is gone may go on finishing its work, boosted.
+    pub const ORPHAN_GRACE: Duration = Duration::from_secs(10);
 
     #[repr(C)]
     struct SourceType {
@@ -61,6 +72,7 @@ mod imp {
         ) -> libc::kern_return_t;
         // libdispatch, part of libSystem.
         static _dispatch_source_type_signal: SourceType;
+        static _dispatch_source_type_proc: SourceType;
         fn dispatch_get_global_queue(identifier: isize, flags: usize) -> *mut c_void;
         fn dispatch_source_create(
             ty: *const SourceType,
@@ -218,21 +230,51 @@ mod imp {
         boost(false);
     }
 
+    /// The browser (our parent) exited: boost as at a quit, and end this process
+    /// `ORPHAN_GRACE` later unless it ended itself.
+    extern "C" fn orphaned(_: *mut c_void) {
+        signalled(std::ptr::null_mut());
+        let _ = std::thread::Builder::new()
+            .name("orphan-exit".into())
+            .spawn(|| {
+                std::thread::sleep(ORPHAN_GRACE);
+                // SAFETY: _exit(2) ends the process without running anything else; what
+                // the helper had not written by now is what a crash would lose.
+                unsafe { libc::_exit(0) };
+            });
+    }
+
     pub fn boost_on_signal() {
         // SAFETY: SIG_IGN keeps the signal from ending the process (Chromium resets only
-        // the signals it handles); the dispatch source still sees it, on a queue of
-        // user-initiated QoS so that the boost itself is not starved. The source lives as
-        // long as the process.
+        // the signals it handles); the dispatch sources still see it and the parent's
+        // exit, on a queue of user-initiated QoS so that the boost itself is not starved.
+        // The sources are registered before the sandbox starts and live as long as the
+        // process.
         unsafe {
             libc::signal(SIGNAL, libc::SIG_IGN);
             let queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED as isize, 0);
             let source =
                 dispatch_source_create(&_dispatch_source_type_signal, SIGNAL as usize, 0, queue);
-            if source.is_null() {
+            if !source.is_null() {
+                dispatch_source_set_event_handler_f(source, signalled);
+                dispatch_resume(source);
+            }
+            // A helper started by anything but a browser (launchd as the parent) has no
+            // browser to outlive.
+            let parent = libc::getppid();
+            if parent <= 1 {
                 return;
             }
-            dispatch_source_set_event_handler_f(source, signalled);
-            dispatch_resume(source);
+            let source = dispatch_source_create(
+                &_dispatch_source_type_proc,
+                parent as usize,
+                DISPATCH_PROC_EXIT,
+                queue,
+            );
+            if !source.is_null() {
+                dispatch_source_set_event_handler_f(source, orphaned);
+                dispatch_resume(source);
+            }
         }
     }
 
@@ -248,6 +290,47 @@ mod imp {
             let n = done.len();
             boost_threads(&mut done);
             assert!(done.len() >= n);
+        }
+
+        /// The child side of `orphan_ends_after_grace`: a helper's watch, then a long sleep.
+        #[test]
+        fn orphan_child() {
+            if std::env::var_os("ERMINE_QOS_ORPHAN_CHILD").is_none() {
+                return;
+            }
+            boost_on_signal();
+            std::thread::sleep(Duration::from_secs(60));
+        }
+
+        /// A helper whose parent exits ends `ORPHAN_GRACE` later, not when its work is done.
+        #[test]
+        fn orphan_ends_after_grace() {
+            let exe = std::env::current_exe().unwrap();
+            // The parent: starts the child, stays a second (the child watches it), exits.
+            let out = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg("\"$0\" --exact qos::imp::tests::orphan_child --nocapture >/dev/null 2>&1 & echo $!; sleep 1")
+                .arg(&exe)
+                .env("ERMINE_QOS_ORPHAN_CHILD", "1")
+                .output()
+                .unwrap();
+            let pid: libc::pid_t = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
+            let gone_after = |limit: Duration| {
+                let start = std::time::Instant::now();
+                // SAFETY: kill(2) with signal 0 only asks whether the pid exists.
+                while unsafe { libc::kill(pid, 0) } == 0 {
+                    if start.elapsed() > limit {
+                        return None;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Some(start.elapsed())
+            };
+            assert_eq!(gone_after(ORPHAN_GRACE - Duration::from_secs(2)), None);
+            let t = gone_after(Duration::from_secs(10));
+            // SAFETY: our own child's pid, in case it outlived the limit.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+            assert!(t.is_some(), "the orphan outlived ORPHAN_GRACE by 10 s");
         }
 
         #[test]
@@ -279,7 +362,8 @@ pub fn quitting() {
     imp::quitting();
 }
 
-/// Helper process: boost this process's threads when the browser quits (`quitting`).
+/// Helper process: boost this process's threads when the browser quits (`quitting`), and
+/// when it is gone without quitting, also end this process `ORPHAN_GRACE` later.
 /// Call before CEF starts. No-op off macOS.
 #[allow(dead_code)] // used by the helper binary only
 pub fn boost_on_signal() {

@@ -30,6 +30,17 @@ their `Upgrading` part here names each one.
   now a line of its own above the list: press `<Space>b` (the key bound to
   `bookmark-jump`), then the keys, and the keys alone do nothing on the page.
 
+### Fixed
+
+- An `ermine Helper` could stay in the process list after its Ermine had gone. When a quit
+  takes Chromium's teardown watchdog (`Teardown watchdog expired`, exit status 2), the
+  browser ends at once and the network service, whose starved writes it was waiting for,
+  is left running with launchd as its parent; a renderer of a hidden tab likewise took up
+  to 9 s to notice a browser that had crashed or been killed. Every helper now watches its
+  browser (macOS, a dispatch source on the parent's exit, registered before the sandbox):
+  when the browser is gone it boosts itself as at a quit, so it finishes what it was
+  writing, and it ends 10 s later at the latest.
+
 ## [2.0.2] — 2026-11-06
 
 ### Fixed
