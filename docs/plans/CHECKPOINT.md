@@ -4,6 +4,17 @@ Plan: `docs/plans/road-to-1.0.md` (done). Now: 1.1.0, driven by the user's feedb
 
 ## State (2026-11-05)
 
+- **2.1.0 published** (2026-11-09, v2.1.0 = d7abb6e): `ermine-extras` on demand
+  (`ermine_core::ondemand`, `shell/ondemand.rs`, bundle manifest `ermine-extras.json`
+  from `ermine-extras --manifest`; idle exit 10 min, `ERMINE_EXTRAS_IDLE_SECS`). Helpers
+  watch their browser (`qos.rs`, `DISPATCH_PROC_EXIT`, `ORPHAN_GRACE` 10 s). install.sh
+  waits for all old-bundle processes and `sweep_orphans` stops `--type=` orphans of the
+  replaced bundle (`tests/install-sweep.sh`). Bookmarks page states the `<Space>b` leader.
+  User's stray "ermine Helper 18070": likely a network service stranded by the teardown
+  watchdog (unconfirmed; asked the user for `ps -o pid,ppid,lstart,command -p PID`).
+  megabox 221/221 vk+gl. Shared CEF_PATH is now `~/Library/Caches/ermine-cef`.
+  Install pending (user runs install.sh).
+
 - **2.0.2 published** (2026-11-06, v2.0.2 = d7a1674): `<Escape>` closes Jenkins's tippy.js
   dropdowns, which have no Escape handling in any browser (the Escape already reached the
   page, trusted, in normal mode). CEF `on_key_event` (key the page left unhandled) after an
