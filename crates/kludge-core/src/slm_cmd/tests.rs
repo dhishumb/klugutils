@@ -1266,6 +1266,11 @@ fn the_chat_dataset_files_are_private_and_split() {
     };
     let out = run_verb(&env, &s(&["dataset", "--set", "chat", "--n", "300", "--json"]), &mut io);
     assert_eq!(out.code(), 0, "{:?}", out.notes);
+    assert!(
+        !out.notes.iter().any(|n| n.contains("leaves no room")),
+        "{:?}",
+        out.notes
+    );
     let v: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
     let set = PathBuf::from(v["path"].as_str().unwrap());
     assert_eq!(set, dir.join("data").join("20261102T210000Z-chat"));
@@ -1368,6 +1373,67 @@ fn the_chat_dataset_files_are_private_and_split() {
         "{}",
         text.stdout
     );
+}
+
+/// `--n` counts every item, the file items first: an `--n` at or under
+/// their count leaves no key item, says so on stderr and writes `keys: 0`
+/// in the manifest; the chat set's default `--n` is 800, the others' 400.
+#[test]
+fn an_n_under_the_file_items_warns_and_writes_no_keys() {
+    assert_eq!(
+        super::dataset_chat::NO_ROOM_FOR_KEYS,
+        "slm dataset: --n {n} leaves no room for key items (the files hold {files}); raise --n"
+    );
+    let (cmd, _) = super::parse_verb(&s(&["dataset", "--set", "chat"])).unwrap();
+    let super::Cmd::Dataset(d) = cmd else {
+        panic!()
+    };
+    assert_eq!(d.n, 800);
+    let (cmd, _) = super::parse_verb(&s(&["dataset", "--all"])).unwrap();
+    let super::Cmd::Dataset(d) = cmd else {
+        panic!()
+    };
+    assert_eq!(d.n, 400, "the commits set keeps its default");
+    let dir = temp("ds-chat-no-room");
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let env = env_over(&dir, rt.handle().clone(), "");
+    let mut inp = std::io::Cursor::new(Vec::<u8>::new());
+    let mut display = Vec::new();
+    let mut io = Io {
+        input: &mut inp,
+        display: &mut display,
+    };
+    let out = run_verb(
+        &env,
+        &s(&["dataset", "--set", "chat", "--n", "100", "--json"]),
+        &mut io,
+    );
+    assert_eq!(out.code(), 0, "{:?}", out.notes);
+    let v: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(v["keys"], 0);
+    assert_eq!(v["n"], 100);
+    let dropped = v["dropped_by_score"].as_array().unwrap().len() as u64;
+    let files = v["guides"].as_u64().unwrap() + v["absent"].as_u64().unwrap() + dropped;
+    assert!(files > 100, "{files} file items");
+    let line = super::dataset_chat::no_room_line(100, files as usize);
+    assert_eq!(
+        line,
+        format!(
+            "slm dataset: --n 100 leaves no room for key items (the files hold {files}); raise --n"
+        )
+    );
+    assert_eq!(
+        out.notes.iter().filter(|n| **n == line).count(),
+        1,
+        "{:?}",
+        out.notes
+    );
+    let manifest: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(PathBuf::from(v["path"].as_str().unwrap()).join("manifest.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(manifest["keys"], 0);
 }
 
 /// MEASUREMENT (ignored): the local chat and tests turns on a real GGUF,

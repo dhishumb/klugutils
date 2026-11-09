@@ -6,6 +6,15 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- `kludge slm dataset --set chat` defaults to `--n 800` (was 400). `--n`
+  counts every item and the file items (now 522) come first, so 400 left
+  no key item and a model trained on it lost the kludge key answers; an
+  `--n` the files fill now prints `slm dataset: --n <n> leaves no room for
+  key items (the files hold <count>); raise --n` (the manifest still says
+  `keys: 0`).
+
 ## [7.4.0] — 2026-11-09
 
 Upgrading: `git fetch --tags && git checkout v7.4.0 && ./scripts/install.sh --upgrade` (no data change; the client / server protocol moves to 20, so the server must restart - the installer does it, after it asks; until then a 7.4 `kludge` is refused by the old server with `protocol mismatch ... Run kludge server restart`).

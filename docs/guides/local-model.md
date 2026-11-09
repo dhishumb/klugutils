@@ -469,6 +469,11 @@ and spacing of named keys; a letter keeps its case (`G` is not `g`), and
 `s/u` is either key. The blind sheet is still shown and written, second.
 
 **Training data** (`kludge slm dataset --set chat`):
+- `--n` (800) counts every item: the file items (guides, tools train,
+  absent train) come first and the generated key items fill what is left;
+  an `--n` the files already fill writes no key item and says so (`slm
+  dataset: --n <n> leaves no room for key items (the files hold <count>);
+  raise --n`);
 - an answerable item never trains the refusal (`--no-refuse-answerable`,
   the default; `--refuse-answerable` / `--keep-miss` is v3's rule);
 - `--absent-train docs/slm/absent-train.jsonl` adds 80 questions about

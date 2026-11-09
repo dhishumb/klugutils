@@ -2311,8 +2311,14 @@ also checks each code source's `root` and its place after `ref`); `kludge_storag
     `first_p50_ms` and, for chat, per kind (`kludge` / `absent`). An agent
     without the `help` role is counted on the display (never named) and
     listed in the file.
-  - `dataset --set chat [--n 400] [--guides <file>] [--seed 7]` (6.3,
-    `dataset_chat.rs`): `<slm dir>/data/<stamp>-chat/{train,valid}.jsonl`
+  - `dataset --set chat [--n 800] [--guides <file>] [--seed 7]` (6.3,
+    `dataset_chat.rs`; `--n` counts every item: the file items - guides,
+    tools train, absent train - come first and the key items fill what is
+    left; `DEFAULT_N` 800 since 400 left none once the files held 522, and
+    an `--n` the files fill while the reference has key items prints
+    `NO_ROOM_FOR_KEYS` - `slm dataset: --n <n> leaves no room for key
+    items (the files hold <count>); raise --n` - with `keys: 0` in the
+    manifest; test `an_n_under_the_file_items_warns_and_writes_no_keys`): `<slm dir>/data/<stamp>-chat/{train,valid}.jsonl`
     (90 / 10 by a seeded hash) + `manifest.json`; system =
     `compact_system_prompt()`, user = `local::user_message(None,
     [excerpts], q)` through `dataset_chat::messages` - the live turn's

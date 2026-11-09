@@ -91,6 +91,23 @@ pub(crate) use kludge_agents::local::NOT_COVERED;
 /// Near-duplicate threshold against the eval questions.
 pub(crate) const NEAR_DUP: f64 = 0.8;
 
+/// `--set chat`'s default `--n`. `--n` counts every item: the file items
+/// (guides, tools train, absent train) come first and the generated key
+/// items fill what is left, so 400 left none once the files held 522.
+pub(crate) const DEFAULT_N: usize = 800;
+
+/// The stderr line when the file items fill `--n` while the reference has
+/// key items to offer (`{n}`, `{files}` filled in by [`no_room_line`]).
+pub const NO_ROOM_FOR_KEYS: &str =
+    "slm dataset: --n {n} leaves no room for key items (the files hold {files}); raise --n";
+
+/// [`NO_ROOM_FOR_KEYS`] for an `--n` and a file item count.
+pub(crate) fn no_room_line(n: usize, files: usize) -> String {
+    NO_ROOM_FOR_KEYS
+        .replace("{n}", &n.to_string())
+        .replace("{files}", &files.to_string())
+}
+
 /// `--keep-miss`'s default: the share of the answerable items that keep a
 /// retrieval miss (dev's miss rate, about one in ten).
 pub(crate) const KEEP_MISS: f64 = 0.10;
@@ -219,6 +236,9 @@ pub(crate) struct Built {
     pub questions: Questions,
     /// Tools train items whose tool the run's config does not name.
     pub tools_skipped: usize,
+    /// `(n, file items)` when the file items left no room for key items
+    /// while the reference had some to offer ([`NO_ROOM_FOR_KEYS`]).
+    pub no_room_for_keys: Option<(usize, usize)>,
 }
 
 impl Built {
@@ -767,6 +787,7 @@ pub(crate) fn build_with(o: &Opts) -> Result<Built, String> {
     let file_count = raw.len();
     let mut keys = key_items(&ix, seed);
     keys.sort_by_key(|k| seeded(seed, &k.q));
+    let no_room_for_keys = (o.n <= file_count && !keys.is_empty()).then_some((o.n, file_count));
     let want = o.n.saturating_sub(raw.len());
     let mut near_dup_keys = 0;
     for k in keys {
@@ -840,6 +861,7 @@ pub(crate) fn build_with(o: &Opts) -> Result<Built, String> {
         corpus_sha: ix.sha.clone(),
         questions: o.questions,
         tools_skipped,
+        no_room_for_keys,
     })
 }
 
@@ -1054,6 +1076,9 @@ pub(super) fn exec(env: &SlmEnv, a: &super::DatasetArgs, json: bool) -> Out {
         return Out::failure(format!("slm dataset: {}: {e}", out.display()));
     }
     let mut notes: Vec<String> = Vec::new();
+    if let Some((n, files)) = built.no_room_for_keys {
+        notes.push(no_room_line(n, files));
+    }
     if let Some(p) = &a.emit_prompts {
         let mut s = String::new();
         for e in &built.examples {

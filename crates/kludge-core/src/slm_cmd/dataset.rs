@@ -31,7 +31,8 @@ pub(crate) struct DatasetArgs {
     /// `commits` (the default), `chat` (`dataset_chat.rs`) or `pr`
     /// (`dataset_pr.rs`).
     pub set: String,
-    /// `--set chat`: how many items in all.
+    /// `--set chat`: how many items in all - the file items first, the key
+    /// items fill what is left (default `dataset_chat::DEFAULT_N`).
     pub n: usize,
     /// `--set chat`: the guide items' file (default: the shipped one).
     pub guides: Option<PathBuf>,
@@ -126,7 +127,14 @@ pub(super) fn parse(a: &mut Args) -> Result<DatasetArgs, Usage> {
         ranges: a.number(&["--ranges"], super::dataset_pr::RANGES_PER_REPO)?,
         max_items: a.number(&["--max-items"], super::dataset_pr::MAX_ITEMS_PER_REPO)?,
         eval_ranges: a.value(&["--eval-ranges"])?.map(PathBuf::from),
-        n: a.number(&["--n", "-n"], 400)?,
+        n: a.number(
+            &["--n", "-n"],
+            if set == "chat" {
+                super::dataset_chat::DEFAULT_N
+            } else {
+                400
+            },
+        )?,
         guides: a.value(&["--guides"])?.map(PathBuf::from),
         set,
         repos,
