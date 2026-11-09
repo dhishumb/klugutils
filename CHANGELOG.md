@@ -9,6 +9,13 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+### Upgrading
+
+- `extras.enabled` (in INTERFACES.md) keeps its name, type and default; what changed is when
+  its process runs. No `ermine-extras` process exists until the first `:jump`, `:prs` or
+  `:term`, and it goes again after 10 minutes unused. Anything that looked for the process
+  right after startup will not find it; the commands and keys are there either way.
+
 ### Changed
 
 - `ermine-extras` (`:jump`, `:prs`, `:term`) no longer runs from startup for everyone: it
