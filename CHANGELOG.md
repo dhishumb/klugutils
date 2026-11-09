@@ -9,6 +9,8 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+## [2.1.0] — 2026-11-09
+
 ### Upgrading
 
 - `extras.enabled` (in INTERFACES.md) keeps its name, type and default; what changed is when
