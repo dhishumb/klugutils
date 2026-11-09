@@ -6,6 +6,20 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Added
+
+- **`ply run --split right|down --at <pane id> [--at-title T]`.**
+  `--split` always split the session's focused pane, so a launcher
+  couldn't put a command beside the pane where the project was already
+  running. It had to land wherever you happened to be. `--at` names the
+  pane to split beside, in whichever tab holds it; without `--cwd` the
+  command starts in that pane's directory. As with `focus-pane`, the
+  pane must exist, be in the session given, and carry the `--at-title`
+  label if one is given. Otherwise the run is refused and nothing is
+  created. A floating pane is refused, as before. The tab becomes the
+  active one, the new pane takes the focus, and the windows come
+  forward, as with any `ply run`. Protocol 21.
+
 ## [3.2.2] — 2026-11-09
 
 ### Fixed

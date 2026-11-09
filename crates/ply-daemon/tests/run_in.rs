@@ -3,7 +3,8 @@
 // tab with the cwd it was given and takes an attached window's focus,
 // `ListSessions` reports what each pane runs, closing a pane gives its
 // process time to tidy up on SIGHUP before anything harsher,
-// `FocusPaneById` (`ply focus-pane`) goes back to a running pane, and
+// `FocusPaneById` (`ply focus-pane`) goes back to a running pane,
+// `RunPlace::SplitAt` (`ply run --at`) splits beside the pane named, and
 // `StopDaemon` (`ply daemon stop`) won't end running shells unforced.
 
 use std::process::{Command, Stdio};
@@ -422,6 +423,152 @@ async fn focus_pane_goes_back_to_a_running_pane() {
                 ServerMsg::Raise => raised = true,
                 _ => {}
             }
+        }
+    })
+    .await;
+    res.expect("test timed out");
+}
+
+#[tokio::test]
+async fn run_at_splits_beside_the_pane_named() {
+    let plyd = Plyd::start("ra").await;
+    let sock = plyd.sock.clone();
+    let work = std::fs::canonicalize(&plyd.tmp).unwrap();
+
+    let res = timeout(Duration::from_secs(40), async {
+        let spawned = |m: ServerMsg| match m {
+            ServerMsg::Spawned { pane, window, .. } => (pane, window),
+            other => panic!("expected Spawned, got {other:?}"),
+        };
+        let titled = |session: &str, create, title: &str| {
+            let mut m = run(session, create, &work, "sleep 30");
+            if let ClientMsg::RunIn { title: t, .. } = &mut m {
+                *t = Some(title.into());
+            }
+            m
+        };
+        // proj: tab 1 a shell, tab 2 the job, tab 3 something else (and
+        // the focus). side: a session of its own.
+        let (job, job_tab) = spawned(ask(&sock, run("proj", true, &work, "sleep 30")).await);
+        let (other, _) = spawned(ask(&sock, titled("proj", false, "other")).await);
+        let (stranger, _) = spawned(ask(&sock, titled("side", true, "job")).await);
+        let at = |session: &str, create, pane, name: Option<&str>| {
+            let mut m = titled(session, create, "beside");
+            if let ClientMsg::RunIn { place, .. } = &mut m {
+                *place = RunPlace::SplitAt {
+                    dir: ply_protocol::SplitDir::Vertical,
+                    pane,
+                    name: name.map(String::from),
+                };
+            }
+            m
+        };
+        let shape = |list: &[SessionInfo]| {
+            let mut v: Vec<(String, Vec<Vec<PaneId>>)> = list
+                .iter()
+                .map(|s| {
+                    let tabs = s
+                        .windows
+                        .iter()
+                        .map(|w| w.panes.iter().map(|p| p.id).collect())
+                        .collect();
+                    (s.name.clone(), tabs)
+                })
+                .collect();
+            v.sort();
+            v
+        };
+        let before = shape(&sessions(&sock).await);
+        let focused = |list: &[SessionInfo]| {
+            let s = list.iter().find(|s| s.name == "proj").unwrap();
+            s.windows
+                .iter()
+                .flat_map(|w| &w.panes)
+                .find(|p| p.focused)
+                .map(|p| p.id)
+        };
+        assert_eq!(focused(&sessions(&sock).await), Some(other));
+
+        // A pane in another session, a wrong label, a pane that isn't
+        // there, a session that doesn't hold it even with --new: refused,
+        // and nothing is made anywhere.
+        for (msg, says) in [
+            (
+                at("proj", false, stranger, None),
+                "is in session side, not proj",
+            ),
+            (
+                at("proj", false, job, Some("other")),
+                "is named \"job\", not \"other\"",
+            ),
+            (at("proj", false, PaneId(9999), None), "no such pane: 9999"),
+            (
+                at("fresh", true, job, None),
+                "is in session proj, not fresh",
+            ),
+        ] {
+            match ask(&sock, msg).await {
+                ServerMsg::Error(e) => assert!(e.contains(says), "{e}"),
+                other => panic!("expected Error, got {other:?}"),
+            }
+        }
+        assert_eq!(shape(&sessions(&sock).await), before);
+        assert_eq!(focused(&sessions(&sock).await), Some(other));
+
+        // The job's tab gets the new pane beside it, that tab becomes the
+        // active one, and the new pane has the focus.
+        let (new, tab) = spawned(ask(&sock, at("proj", false, job, Some("job"))).await);
+        assert_eq!(tab, job_tab);
+        let list = sessions(&sock).await;
+        let proj = list.iter().find(|s| s.name == "proj").unwrap();
+        let w = &proj.windows[job_tab as usize];
+        assert!(w.active);
+        assert_eq!(w.panes.iter().map(|p| p.id).collect::<Vec<_>>(), [job, new]);
+        assert!(w.panes.iter().any(|p| p.id == new && p.focused));
+
+        // A floating pane is refused (`other` is alone in its tab, so
+        // the new pane is the one that can float).
+        let (mut r, mut w) = connect(&sock).await;
+        write_frame(
+            &mut w,
+            &ClientMsg::Attach {
+                session: "proj".into(),
+                cols: 80,
+                rows: 24,
+            },
+        )
+        .await
+        .unwrap();
+        match read_frame::<_, ServerMsg>(&mut r).await.unwrap() {
+            ServerMsg::Attached { .. } => {}
+            other => panic!("expected Attached, got {other:?}"),
+        }
+        write_frame(&mut w, &ClientMsg::FocusPane { pane: new })
+            .await
+            .unwrap();
+        write_frame(&mut w, &ClientMsg::FloatPane { pane: new })
+            .await
+            .unwrap();
+        loop {
+            match timeout(Duration::from_secs(10), read_frame::<_, ServerMsg>(&mut r))
+                .await
+                .expect("the pane never floated")
+                .unwrap()
+            {
+                ServerMsg::Layout(l)
+                    if l.windows
+                        .iter()
+                        .flat_map(|w| &w.floating)
+                        .any(|f| f.pane == new) =>
+                {
+                    break;
+                }
+                _ => {}
+            }
+        }
+        match ask(&sock, at("proj", false, new, None)).await {
+            ServerMsg::Error(e) => assert!(e.contains("is floating"), "{e}"),
+            other => panic!("expected Error, got {other:?}"),
         }
     })
     .await;

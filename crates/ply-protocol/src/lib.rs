@@ -22,8 +22,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// and per-pane cwd, process, idle and focus in `PaneSummary`. 18 =
 /// `ClosePaneById`'s session and name checks, `StopDaemon`. 19 = `Store`
 /// (the encrypted state: status, unlock, export, import, recover, seal).
-/// 20 = `FocusPaneById`.
-pub const PROTOCOL_VERSION: u32 = 20;
+/// 20 = `FocusPaneById`. 21 = `RunPlace::SplitAt`.
+pub const PROTOCOL_VERSION: u32 = 21;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -260,12 +260,20 @@ pub struct SessionInfo {
 }
 
 /// Where `ClientMsg::RunIn` puts the new pane.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum RunPlace {
     /// A new tab of its own.
     Tab,
     /// Split off the session's focused pane.
     Split(SplitDir),
+    /// Split off `pane`, in whatever tab holds it. It must be in the
+    /// `RunIn` session and, with `name`, carry that label (the checks of
+    /// `ClosePaneById`), or nothing is created.
+    SplitAt {
+        dir: SplitDir,
+        pane: PaneId,
+        name: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

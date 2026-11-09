@@ -97,8 +97,9 @@ For launchers and scripts that start a long-running job where the user
 can watch it, without typing into whatever pane has focus:
 
 ```sh
-ply run <name> [--tab | --split right|down] [--cwd DIR] [--title T] \
-        [--keep] [--new] [--no-window] [--json] -- <cmd> [args…]
+ply run <name> [--tab | --split right|down [--at <id> [--at-title T]]] \
+        [--cwd DIR] [--title T] [--keep] [--new] [--no-window] [--json] \
+        -- <cmd> [args…]
 ply ls --json
 ply close-pane <id> [--session S] [--title T]
 ply focus-pane <id> [--session S] [--title T] [--no-window] [--json]
@@ -119,6 +120,14 @@ ply daemon stop [--force]
   `--keep` leaves the pane open after the command exits, on a
   `[… exited N — press any key to close]` line, so its last output can
   be read.
+  `--split … --at <id>` splits beside that pane instead of the focused
+  one, in whatever tab holds it, and starts in its directory unless
+  `--cwd` says otherwise. The pane must be in `<name>`, and with
+  `--at-title T` carry the label T; a mismatch, or a floating pane, is
+  refused and nothing is created: `run: no such pane: 7`,
+  `run: pane 7 is in session work, not main`,
+  `run: pane 7 is named "", not "build"`, `run: pane 7 is floating;
+  split a tiled pane`.
 - **`ply ls --json`** lists every session with its tabs and panes. A
   session has `name`, `live` (running, rather than only on disk),
   `windows_open` (windows attached now), `last_used` (unix seconds of

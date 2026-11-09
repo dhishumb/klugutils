@@ -2896,6 +2896,11 @@ pub async fn run_in(mux: &Arc<Mutex<Mux>>, spec: RunSpec) -> Result<(PaneId, usi
     {
         anyhow::bail!("no such directory: {}", dir.display());
     }
+    // A named pane to split is checked before anything is made: with it
+    // in `spec.session`, that session exists and `create` makes nothing.
+    if let RunPlace::SplitAt { pane, name, .. } = &spec.place {
+        check_split_target(mux, *pane, &spec.session, name.as_deref()).await?;
+    }
     let (session, storage, new_id) = {
         let mut m = mux.lock().await;
         let session = match m.get_existing(&spec.session, 24, 80)? {
@@ -2912,10 +2917,15 @@ pub async fn run_in(mux: &Arc<Mutex<Mux>>, spec: RunSpec) -> Result<(PaneId, usi
         {
             anyhow::bail!("the focused pane is floating; run it in a tab instead");
         }
+        // Without --cwd, start where the pane it goes beside is.
+        let beside = match &spec.place {
+            RunPlace::SplitAt { pane, .. } => *pane,
+            _ => s.focused(),
+        };
         let cwd = spec
             .cwd
             .clone()
-            .or_else(|| s.panes.get(&s.focused()).and_then(|p| p.cwd()));
+            .or_else(|| s.panes.get(&beside).and_then(|p| p.cwd()));
         (s.rows, s.cols, s.events_tx.clone(), cwd)
     };
     let pane = Pane::spawn_with(
@@ -2937,8 +2947,11 @@ pub async fn run_in(mux: &Arc<Mutex<Mux>>, spec: RunSpec) -> Result<(PaneId, usi
             s.windows.push(Window::new(name, new_id));
             s.windows.len() - 1
         }
-        RunPlace::Split(dir) => {
-            let from = s.focused();
+        RunPlace::Split(dir) | RunPlace::SplitAt { dir, .. } => {
+            let from = match &spec.place {
+                RunPlace::SplitAt { pane, .. } => *pane,
+                _ => s.focused(),
+            };
             let wi = s
                 .window_of(from)
                 .filter(|&wi| !s.windows[wi].is_floating(from));
@@ -2948,9 +2961,15 @@ pub async fn run_in(mux: &Arc<Mutex<Mux>>, spec: RunSpec) -> Result<(PaneId, usi
                     wi
                 }
                 _ => {
-                    // The focus moved under us between the check and now.
+                    // The pane moved, floated or closed between the check
+                    // and now.
                     pane.kill();
-                    anyhow::bail!("the focused pane changed; try again");
+                    match &spec.place {
+                        RunPlace::SplitAt { pane, .. } => {
+                            anyhow::bail!("pane {} changed; try again", pane.0)
+                        }
+                        _ => anyhow::bail!("the focused pane changed; try again"),
+                    }
                 }
             }
         }
@@ -2971,6 +2990,31 @@ pub async fn run_in(mux: &Arc<Mutex<Mux>>, spec: RunSpec) -> Result<(PaneId, usi
     layout_changed(&mut s, &storage).await;
     let _ = s.events_tx.send(SessionEvent::Raise);
     Ok((new_id, wi, attached))
+}
+
+/// `ply run --at`: is `pane` one to split beside? It must exist, be in
+/// `session`, carry `name` when one is given, and be tiled.
+async fn check_split_target(
+    mux: &Arc<Mutex<Mux>>,
+    pane: PaneId,
+    session: &str,
+    name: Option<&str>,
+) -> Result<()> {
+    let sessions = mux.lock().await.snapshot_handles();
+    for (sname, sess) in sessions {
+        let s = sess.lock().await;
+        if !s.panes.contains_key(&pane) {
+            continue;
+        }
+        check_pane(&s, &sname, pane, Some(session), name)?;
+        if s.window_of(pane)
+            .is_some_and(|wi| s.windows[wi].is_floating(pane))
+        {
+            anyhow::bail!("pane {} is floating; split a tiled pane", pane.0);
+        }
+        return Ok(());
+    }
+    anyhow::bail!("no such pane: {}", pane.0)
 }
 
 /// `ply close-pane`: close `pane` in whichever session holds it.

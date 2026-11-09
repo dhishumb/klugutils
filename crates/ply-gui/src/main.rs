@@ -318,7 +318,7 @@ fn print_help() {
         "    ply checkpoint [--stop] [name]  save state + config to ~/.ply/checkpoints/<name>/ (before a reboot / OS upgrade)"
     );
     println!(
-        "    ply run <name> [--tab | --split right|down] [--cwd DIR] [--title T] [--keep] [--new] [--no-window] [--json] -- <cmd…>"
+        "    ply run <name> [--tab | --split right|down [--at <pane id> [--at-title T]]] [--cwd DIR] [--title T] [--keep] [--new] [--no-window] [--json] -- <cmd…>"
     );
     println!(
         "                              run a command in a new tab or split of a session, and show it"

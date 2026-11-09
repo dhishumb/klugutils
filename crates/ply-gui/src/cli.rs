@@ -73,8 +73,9 @@ pub fn ls_json(list: &[SessionInfo]) -> serde_json::Value {
     serde_json::Value::Array(sessions)
 }
 
-const RUN_USAGE: &str = "usage: ply run <session> [--tab | --split right|down] [--cwd DIR] \
-[--title T] [--keep] [--new] [--no-window] [--json] -- <cmd> [args…]";
+const RUN_USAGE: &str = "usage: ply run <session> [--tab | --split right|down \
+[--at <pane id> [--at-title T]]] [--cwd DIR] [--title T] [--keep] [--new] [--no-window] [--json] \
+-- <cmd> [args…]";
 
 /// `ply run`, parsed.
 #[derive(Debug, PartialEq)]
@@ -93,6 +94,7 @@ struct RunArgs {
 fn parse_run(args: &[String]) -> Result<RunArgs> {
     let mut it = args.iter();
     let mut session = None;
+    let (mut at, mut at_title) = (None, None);
     let mut out = RunArgs {
         session: String::new(),
         place: RunPlace::Tab,
@@ -118,6 +120,18 @@ fn parse_run(args: &[String]) -> Result<RunArgs> {
                     _ => bail!("--split takes right or down\n{RUN_USAGE}"),
                 }
             }
+            // Split beside this pane instead of the session's focused one;
+            // `--at-title` is the label it must carry (`name` in `ls --json`).
+            "--at" => {
+                let id = it.next().context(RUN_USAGE)?;
+                at = Some(
+                    id.trim_start_matches("pane#")
+                        .parse::<u64>()
+                        .ok()
+                        .with_context(|| format!("--at takes a pane id, not {id}\n{RUN_USAGE}"))?,
+                );
+            }
+            "--at-title" => at_title = Some(it.next().context(RUN_USAGE)?.clone()),
             "--cwd" => {
                 let dir = it.next().context(RUN_USAGE)?;
                 out.cwd = Some(std::path::absolute(dir).context("--cwd")?);
@@ -138,6 +152,18 @@ fn parse_run(args: &[String]) -> Result<RunArgs> {
         }
     }
     out.session = session.context(RUN_USAGE)?;
+    match (at, &out.place) {
+        (Some(pane), RunPlace::Split(dir)) => {
+            out.place = RunPlace::SplitAt {
+                dir: *dir,
+                pane: PaneId(pane),
+                name: at_title,
+            }
+        }
+        (Some(_), _) => bail!("--at needs --split right|down\n{RUN_USAGE}"),
+        (None, _) if at_title.is_some() => bail!("--at-title needs --at\n{RUN_USAGE}"),
+        (None, _) => {}
+    }
     if out.cmd.is_empty() {
         bail!("nothing to run\n{RUN_USAGE}");
     }
@@ -635,5 +661,35 @@ mod tests {
         assert!(parse_run(&args("work --")).is_err(), "nothing to run");
         assert!(parse_run(&args("--tab -- ls")).is_err(), "no session");
         assert!(parse_run(&args("work --split left -- ls")).is_err());
+    }
+
+    #[test]
+    fn run_at_names_the_pane_to_split_beside() {
+        let a = parse_run(&args(
+            "work --split right --at pane#7 --at-title build -- ls",
+        ))
+        .unwrap();
+        assert_eq!(
+            a.place,
+            RunPlace::SplitAt {
+                dir: SplitDir::Vertical,
+                pane: PaneId(7),
+                name: Some("build".into()),
+            }
+        );
+        // Order doesn't matter, and the label is optional.
+        let a = parse_run(&args("work --at 7 --split down -- ls")).unwrap();
+        assert_eq!(
+            a.place,
+            RunPlace::SplitAt {
+                dir: SplitDir::Horizontal,
+                pane: PaneId(7),
+                name: None,
+            }
+        );
+        assert!(parse_run(&args("work --at 7 -- ls")).is_err(), "no --split");
+        assert!(parse_run(&args("work --tab --at 7 -- ls")).is_err());
+        assert!(parse_run(&args("work --split down --at x -- ls")).is_err());
+        assert!(parse_run(&args("work --split down --at-title b -- ls")).is_err());
     }
 }
