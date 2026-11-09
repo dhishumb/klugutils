@@ -1,0 +1,5 @@
+{
+  "name": "provider-001",
+  "source": "schema",
+  "body": "{\n  \"input\": {\n    \"region\": \"\",\n    \"count\": 0,\n    \"client_secret\": \"fake-schema-secret-9876\"\n  },\n  \"providername\": \"provider-001\"\n}"
+}

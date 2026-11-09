@@ -400,3 +400,77 @@ focus-pane`), which Ply does not have yet.
   `FakePly::split_err`. Its words are not matched, so any refusal
   falls back to a tab.
 - No window was opened: every test runs on `FakePly`.
+
+## 3.18.0: a new pane next to where the project runs (Ply 3.3.0)
+
+"can it look for where the project is running or maybe ask the session
+where i want to open the pane not just the current one" (the user,
+2026-11-09).
+
+### Facts (Ply 3.3.0's source, `~/source/rust/plyterm`, read only)
+
+- `ply run <session> --split right|down --at <pane id> [--at-title T]
+  [--cwd DIR] [--title T] [--keep] [--new] [--no-window] [--json] --
+  <cmd…>`: `--at` takes `7` or `pane#7`; `--at-title` is checked
+  against the target's `name` in `ls --json`. It splits beside that
+  pane in whichever tab holds it; that tab becomes active, the new pane
+  takes the focus, the windows are raised (one opens unless
+  `--no-window`). `--json` prints `{"session","pane","tab"}`, `tab` the
+  target's, from 0.
+- Usage errors exit 2 (`--at needs --split right|down`, `--at takes a
+  pane id, not X`). Refusals exit 1, `Error: run: <reason>`, nothing
+  created: `no such pane: 7`, `pane 7 is in session work, not main`,
+  `pane 7 is named "", not "build"`, `pane 7 is floating; split a tiled
+  pane`, `pane 7 changed; try again` (`mux.rs`, `check_split_target`,
+  `run_in`).
+- `ls --json` lists floating panes with the tiled ones, unmarked
+  (`Window::all_panes()`; `ls_json` prints `id, index, cwd, process,
+  idle, title, name, focused`). `name` is a `--title` or a `rename
+  pane` label alike.
+
+### Decisions
+
+1. **`SPLIT_AT` = 3.3.0**, read into `Listed::split_at` by
+   `list_noted`. Below it the picker is 3.17.4's, unchanged.
+2. **The order** (`choices_for`): Go to the running one (Issei, when it
+   applies); one row per live pane inside the project (realpath'd),
+   sessions with a window open first, then by last use, tab and pane:
+   `new pane next to <session> · tab N · <cwd ~> · <idle|process|busy>`
+   (`Place::SplitAt`); every `<session> · new pane here`; every
+   `<session> · new tab`; then the rest as in 3.17.4. Pluck's own
+   `pluck-*` sessions and on-disk ones are left out.
+3. **`--at-title` only for a pane Pluck named** (`pluck_named`: an Issei
+   launch's or profile's `a · b · c`, `issei`, `kludge`, `kludge · x`).
+4. **The default** (`preselect`) is the first project pane in a window
+   that is open; never a second window while one is open. A remembered
+   place keys the session (`ply-at:<session>`; 3.17.4's `ply-pane:<s>`
+   too), never a pane id, which changes: when that session has a
+   project pane row, it is highlighted.
+5. **Refusals** (`start_noted`): `changed` → `ls --json` again and, the
+   same pane (id, and name with `--at-title`) still there, once more;
+   gone, changed twice, floating or `no such pane` → a new tab of that
+   session, said in the footer (`(pane 7 is floating, so a new tab)`);
+   any other refusal is Ply's words, nothing else tried. A refused
+   3.17.4 "new pane here" now says so too.
+6. **`Pane::floating`** is read (`#[serde(default)]`) for a Ply that
+   adds it; floating panes are then left out.
+
+### Files
+
+- `src/ply.rs`: `SPLIT_AT`, `Place::SplitAt`, `Listed::split_at`,
+  `choices_for`, `pluck_named`, `preselect`, `run_args`,
+  `start_noted`/`Went`; tests with `FakePly::at_errs`.
+- `src/sources/issei/{mod,tests}.rs`, `src/sources/kludge/{mod,tests}.rs`:
+  the pickers call `choices_for` and `start_noted`.
+- `src/sources/testdata/ply-3.3-ls.json`.
+
+### Not verified
+
+- No real Ply ran: everything is on `FakePly`; the fixture is written
+  from Ply's source shape, not captured. A real floating pane, a real
+  `changed`, window raising, and the panel by eye were not seen.
+
+### Asks
+
+- Ply: `"floating": bool` per pane in `ls --json`, so a floating pane is
+  never offered.

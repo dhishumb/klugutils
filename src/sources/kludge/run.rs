@@ -26,7 +26,7 @@ use crate::command::{Failure, Pipe};
 
 /// What a run is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum RunKind {
+pub(in crate::sources) enum RunKind {
     Send,
     Token,
     Login,
@@ -47,72 +47,77 @@ pub(super) enum RunKind {
 
 impl RunKind {
     /// Its stdout is JSON: parsed at the end, never shown as is (a
-    /// token's holds the token).
-    pub(super) fn json(self) -> bool {
-        matches!(self, RunKind::Token | RunKind::Login)
+    /// token's holds the token; a send's, 3.18.0, is shown formatted).
+    pub(in crate::sources) fn json(self) -> bool {
+        matches!(self, RunKind::Token | RunKind::Login | RunKind::Send)
     }
 }
 
 /// A command running (or done) for a row, its output streaming into a
 /// run view.
-pub(super) struct Run {
-    pub(super) title: String,
-    pub(super) kind: RunKind,
-    pub(super) since: Instant,
-    pub(super) cancel: Arc<AtomicBool>,
-    pub(super) out: Arc<Mutex<RunOut>>,
+pub(in crate::sources) struct Run {
+    pub(in crate::sources) title: String,
+    pub(in crate::sources) kind: RunKind,
+    pub(in crate::sources) since: Instant,
+    pub(in crate::sources) cancel: Arc<AtomicBool>,
+    pub(in crate::sources) out: Arc<Mutex<RunOut>>,
 }
 
 impl Run {
-    pub(super) fn running(&self) -> bool {
+    pub(in crate::sources) fn running(&self) -> bool {
         lock(&self.out).end.is_none()
     }
 }
 
-pub(super) fn lock(m: &Mutex<RunOut>) -> std::sync::MutexGuard<'_, RunOut> {
+pub(in crate::sources) fn lock(m: &Mutex<RunOut>) -> std::sync::MutexGuard<'_, RunOut> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// A run's output so far.
 #[derive(Default)]
-pub(super) struct RunOut {
+pub(in crate::sources) struct RunOut {
     /// Whole lines, stderr marked, in the order they ended.
-    pub(super) lines: Vec<(bool, String)>,
+    pub(in crate::sources) lines: Vec<(bool, String)>,
     /// The unfinished line of stdout, of stderr.
-    pub(super) partial: [Vec<u8>; 2],
+    pub(in crate::sources) partial: [Vec<u8>; 2],
     /// A JSON verb's stdout (`RunKind::json`).
-    pub(super) json: Vec<u8>,
-    pub(super) bytes: usize,
-    pub(super) truncated: bool,
+    pub(in crate::sources) json: Vec<u8>,
+    pub(in crate::sources) bytes: usize,
+    pub(in crate::sources) truncated: bool,
     /// The end line (`exit 0 · 1.2 s`); None while it runs.
-    pub(super) end: Option<String>,
-    pub(super) ok: bool,
+    pub(in crate::sources) end: Option<String>,
+    pub(in crate::sources) ok: bool,
     /// It failed with an older Kludge's usage error.
-    pub(super) newer: bool,
+    pub(in crate::sources) newer: bool,
     /// What the view shows above the output once done: a login's lines,
     /// a token's source and expiry.
-    pub(super) summary: Vec<String>,
+    pub(in crate::sources) summary: Vec<String>,
     /// The fetched token, kept only while its view is open.
-    pub(super) token: Option<String>,
-    pub(super) viewing: bool,
+    pub(in crate::sources) token: Option<String>,
+    pub(in crate::sources) viewing: bool,
     /// An ask's answer (`RunKind::Ask`): its stdout lines go here.
-    pub(super) ask: Option<AskOut>,
+    pub(in crate::sources) ask: Option<AskOut>,
+    /// A send's `--json` answer may be this big (`http::SEND_JSON_CAP`;
+    /// 0: `CAP`).
+    pub(in crate::sources) json_cap: usize,
+    /// A send's response as its view shows it (3.18.0), once it ended.
+    pub(in crate::sources) send: Option<crate::sources::http::Formatted>,
 }
 
 /// `kludge ask --json`'s answer as it comes (3.14.0).
 #[derive(Default)]
-pub(super) struct AskOut {
-    pub(super) text: String,
-    pub(super) sources: Vec<parse::AskSource>,
+pub(in crate::sources) struct AskOut {
+    pub(in crate::sources) text: String,
+    pub(in crate::sources) sources: Vec<parse::AskSource>,
     /// The agent that answered (`done`).
-    pub(super) agent: Option<String>,
+    pub(in crate::sources) agent: Option<String>,
     /// Kludge's `error` event (the last line of a failed ask).
-    pub(super) error: Option<String>,
-    pub(super) done: bool,
+    pub(in crate::sources) error: Option<String>,
+    pub(in crate::sources) done: bool,
     /// `kg roots`' paths (asked at the end when a code source has no
     /// `root` of its own, before 6.12.0): what a code ref's root name
     /// stands for.
-    pub(super) roots: Vec<String>,
+    pub(in crate::sources) roots: Vec<String>,
 }
 
 impl AskOut {
@@ -134,7 +139,7 @@ impl AskOut {
 
     /// The sources per kind, for the log and the footer: `code 3, note 2,
     /// http 1` (`none`).
-    pub(super) fn counts(&self) -> String {
+    pub(in crate::sources) fn counts(&self) -> String {
         let mut by: Vec<(&str, usize)> = Vec::new();
         for s in &self.sources {
             match by.iter_mut().find(|(k, _)| *k == s.kind) {
@@ -153,10 +158,17 @@ impl AskOut {
 }
 
 impl RunOut {
-    pub(super) fn take(&mut self, pipe: Pipe, b: &[u8], json: bool) {
+    pub(in crate::sources) fn take(&mut self, pipe: Pipe, b: &[u8], json: bool) {
         if json && pipe == Pipe::Out {
-            if self.json.len() < CAP {
+            let cap = if self.json_cap == 0 {
+                CAP
+            } else {
+                self.json_cap
+            };
+            if self.json.len() < cap {
                 self.json.extend_from_slice(b);
+            } else {
+                self.truncated = true;
             }
             return;
         }
@@ -169,7 +181,7 @@ impl RunOut {
     }
 
     /// The unfinished lines, once the run is over.
-    pub(super) fn flush(&mut self) {
+    pub(in crate::sources) fn flush(&mut self) {
         for i in 0..2 {
             if !self.partial[i].is_empty() {
                 let line = std::mem::take(&mut self.partial[i]);
@@ -180,7 +192,7 @@ impl RunOut {
 
     /// One line, ANSI codes gone; a line rewritten with `\r` (a progress
     /// bar) is shown as it ended. Past `CAP` nothing more is kept.
-    pub(super) fn push(&mut self, err: bool, raw: &[u8]) {
+    pub(in crate::sources) fn push(&mut self, err: bool, raw: &[u8]) {
         if self.truncated {
             return;
         }
@@ -200,7 +212,7 @@ impl RunOut {
         self.lines.push((err, parse::strip_ansi(last)));
     }
 
-    pub(super) fn stderr(&self) -> String {
+    pub(in crate::sources) fn stderr(&self) -> String {
         self.lines
             .iter()
             .filter(|(e, _)| *e)
@@ -215,7 +227,7 @@ impl RunOut {
 /// verb (a fetched token is kept only while its view is open) and what
 /// the footer says.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn run_thread(
+pub(in crate::sources) fn run_thread(
     r: &dyn Runner,
     args: &[String],
     input: Option<&[u8]>,
@@ -399,6 +411,33 @@ pub(super) fn run_thread(
             | RunKind::Ask => {}
         }
     }
+    // A send (3.18.0, `--json`): its response formatted; stdout that is
+    // not the JSON (an older Kludge's text) shown as it came, line by line.
+    let mut sent = None;
+    if kind == RunKind::Send && !json_out.trim().is_empty() {
+        let notes = o.stderr();
+        match crate::sources::http::send_view(&json_out, &notes) {
+            Ok(f) if !o.truncated => {
+                sent = f.status.clone();
+                o.lines.retain(|(e, _)| !*e);
+                o.send = Some(f);
+            }
+            Ok(_) | Err(_) if o.truncated => {
+                o.lines.push((
+                    true,
+                    "the response was too big to show here: `kludge http send` in a terminal shows it"
+                        .into(),
+                ));
+            }
+            _ => {
+                let text: Vec<(bool, String)> = json_out
+                    .lines()
+                    .map(|l| (false, parse::strip_ansi(l)))
+                    .collect();
+                o.lines.splice(0..0, text);
+            }
+        }
+    }
     // An import says what it imported; a collection run how its steps went
     // (also when one failed: exit 1).
     let said = match kind {
@@ -462,6 +501,8 @@ pub(super) fn run_thread(
         o.summary.first().cloned().unwrap_or_default()
     } else if o.ok && kind == RunKind::Token {
         format!("{title}: fetched")
+    } else if let Some(line) = sent.filter(|_| o.ok) {
+        format!("{title}: {line}")
     } else if o.ok {
         format!("{title}: {end}")
     } else {
@@ -480,7 +521,7 @@ pub(super) fn run_thread(
 }
 
 /// A row's tag for its run: `running 3 s`, then the end line.
-pub(super) fn run_tag(r: &Run) -> String {
+pub(in crate::sources) fn run_tag(r: &Run) -> String {
     match &lock(&r.out).end {
         None => format!("running {} s", r.since.elapsed().as_secs()),
         Some(e) => e.clone(),

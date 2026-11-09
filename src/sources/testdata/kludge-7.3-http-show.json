@@ -1,0 +1,54 @@
+{
+  "method": "POST",
+  "url": "http://127.0.0.1:18082/echo?token=********&q=1",
+  "headers": [
+    [
+      "X-Keep",
+      "k1"
+    ],
+    [
+      "Authorization",
+      "Bearer ********"
+    ],
+    [
+      "Content-Type",
+      "application/json"
+    ],
+    [
+      "X-Collection",
+      "from-the-folder"
+    ]
+  ],
+  "body": "{\"password\":\"********\",\"name\":\"n\"}",
+  "preset": null,
+  "profile": "local",
+  "masked": true,
+  "edit": {
+    "method": "POST",
+    "url": "{{BASE}}/echo?token=********&q=1",
+    "headers": [
+      {
+        "name": "X-Keep",
+        "value": "k1",
+        "enabled": true
+      },
+      {
+        "name": "Authorization",
+        "value": "Bearer ********",
+        "enabled": true
+      },
+      {
+        "name": "Content-Type",
+        "value": "application/json",
+        "enabled": true
+      },
+      {
+        "name": "X-Off",
+        "value": "1",
+        "enabled": false
+      }
+    ],
+    "body": "{\"password\":\"********\",\"name\":\"n\"}",
+    "body_kind": "json"
+  }
+}

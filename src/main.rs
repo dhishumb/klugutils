@@ -63,6 +63,8 @@ pub enum Event {
     ShowContainers,
     /// Open the panel straight into Kludge (`kludge_hotkey`).
     ShowKludge,
+    /// Open the panel straight into HTTP (`http_hotkey`, 3.18.0).
+    ShowHttp,
     /// Open the panel straight into Issei (`issei_hotkey`, 3.12.0).
     ShowIssei,
     /// Open the panel straight into Artifactory (`artifactory_hotkey`,
@@ -308,6 +310,7 @@ fn dispatch(tx: &mpsc::Sender<Event>, ctx: &egui::Context, event: Event) {
         | Event::ShowTatami
         | Event::ShowContainers
         | Event::ShowKludge
+        | Event::ShowHttp
         | Event::ShowIssei
         | Event::ShowArtifactory
         | Event::ImportCurl
@@ -380,6 +383,7 @@ pub fn reload_config() {
         || old.tatami_hotkey != new.tatami_hotkey
         || old.containers_hotkey != new.containers_hotkey
         || old.kludge_hotkey != new.kludge_hotkey
+        || old.http_hotkey != new.http_hotkey
         || old.issei_hotkey != new.issei_hotkey
         || old.artifactory_hotkey != new.artifactory_hotkey
         || old.copy_hotkey != new.copy_hotkey
@@ -566,6 +570,15 @@ fn bindings(cfg: &config::Config) -> Vec<(String, Event)> {
             out.push((normalize_accel(kludge), Event::ShowKludge));
         } else {
             say!("kludge_hotkey {kludge} not registered: no kludge CLI was found");
+        }
+    }
+    // HTTP's (3.18.0): off unless set; the same Kludge CLI.
+    let http = cfg.http_hotkey.trim();
+    if !http.is_empty() {
+        if sources::kludge::detect().is_some() {
+            out.push((normalize_accel(http), Event::ShowHttp));
+        } else {
+            say!("http_hotkey {http} not registered: no kludge CLI was found");
         }
     }
     // Off unless set; and only with an Issei CLI to run.

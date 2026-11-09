@@ -1,0 +1,1399 @@
+//! HTTP (3.18.0) against the fake `kludge` (no process is started): the
+//! tests of Kludge's HTTP menu before 3.18.0, at HTTP's own levels, and
+//! the new ones (the formatted body, Providers, Edit and send).
+
+use std::path::Path;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+use crate::sources::cli::CONFIRM;
+
+use crate::app::Row;
+use crate::sources::kludge::tests::*;
+use crate::sources::kludge::*;
+use crate::sources::{Action, Body, Detail, Source, SourceId, Span, Tone};
+
+use super::form;
+
+#[test]
+fn http_is_its_own_entry_with_its_levels_and_its_own_profile() {
+    let (mut k, _) = fake_http();
+    assert_eq!(k.id(), SourceId::Http);
+    assert_eq!(k.name(), "HTTP");
+    settle(&mut k, &[], "", |k| k.active.is_some());
+    assert_eq!(
+        texts(&k.rows_at(&[], 0, "")),
+        [
+            "Profile: local",
+            "Collections",
+            "Token presets",
+            "History",
+            "Providers",
+            "Import curl",
+            "Import file…",
+            "Help"
+        ]
+    );
+    assert_eq!(k.rows_at(&[], 0, "").len(), super::TOP_ROWS);
+    assert_eq!(k.crumbs(&[]), ["HTTP (local)"]);
+    // Its own profile: picked here, it is HTTP's (`Action::Http`).
+    settle(&mut k, &[0], "", |k| !loading(k, &[0]));
+    let p = k.rows_at(&[0], 0, "");
+    assert_eq!(
+        k.activate(&p[2]),
+        Action::Http(Op::SetProfile("dev".into()))
+    );
+    assert!(
+        hint_of(&k.rows_at(&[], 0, "")[0]).contains("Kludge's active"),
+        "{:?}",
+        hint_of(&k.rows_at(&[], 0, "")[0])
+    );
+    k.set_profile("dev");
+    assert!(hint_of(&k.rows_at(&[], 0, "")[0]).contains("config http_profile"));
+    // Help: Pluck's keys for HTTP, then what Kludge prints.
+    let help = k.rows_at(&[], 0, "").remove(7);
+    let Action::Detail(id) = k.activate(&help) else {
+        panic!("Help opens a detail")
+    };
+    k.open_detail(id, &waker());
+    let d = loaded(&mut k, id);
+    let Body::Text { text, .. } = &d.body else {
+        panic!("{:?}", d.body)
+    };
+    assert!(text.starts_with("HTTP in Pluck (3.18.0)"), "{text}");
+    assert!(text.contains("Ctrl+j: copy it pretty"));
+    assert!(text.ends_with("kludge http - help"), "{text}");
+    // Kludge's own menu: HTTP's old place says where it went, and opens it.
+    let (mut kl, _) = fake();
+    settle(&mut kl, &[], "", |k| k.active.is_some());
+    let top = kl.rows_at(&[], 0, "");
+    assert_eq!(texts(&top)[1], "");
+    assert_eq!(hint_of(&top[1]), HTTP_MOVED);
+    assert_eq!(kl.activate(&top[1]), Action::Drill(SourceId::Http));
+    assert_eq!(kl.keys(&top[1]), ["Enter open HTTP"]);
+}
+
+#[test]
+fn http_loads_on_first_visit_then_nests() {
+    let (mut k, f) = fake_http();
+    let w = waker();
+    k.visit(&[1], "", &w);
+    assert!(loading(&k, &[1]), "a dim loading row first");
+    settle(&mut k, &[1], "", |k| !loading(k, &[1]));
+    assert_eq!(
+        texts(&k.rows_at(&[1], 0, "")),
+        [
+            "cfaas-aws (REAL AWS - costs money - the AWS step only)",
+            "cfaas-local (no AWS)",
+            "MyTestCollection",
+        ]
+    );
+    // The count on Collections: its requests (11).
+    let top = k.rows_at(&[], 0, "");
+    assert!(matches!(&top[1], Row::Node { tag, child: Some(1), .. } if tag == "11"));
+    // The root's search lists the requests, tagged from their collection.
+    let hits = k.rows(0, "ping");
+    assert!(!hits.is_empty());
+    assert!(
+        hits.iter()
+            .all(|r| matches!(r, Row::Node { source: SourceId::Http, tag, .. } if tag.starts_with("cfaas-local") || tag.starts_with("MyTest"))),
+        "{hits:?}"
+    );
+    assert_eq!(
+        texts(&k.rows_at(&[1, 1], 0, "")),
+        ["agentcore-addition", "bedrock-sim-addition"]
+    );
+    assert_eq!(texts(&k.rows_at(&[1, 1, 0], 0, ""))[0], "GET ping");
+    assert_eq!(
+        k.crumbs(&[1, 1, 0]),
+        [
+            "HTTP (local)",
+            "Collections",
+            "cfaas-local (no AWS)",
+            "agentcore-addition"
+        ]
+    );
+    // Search at a middle level: that subtree's leaves, with their path.
+    let hits = k.rows_at(&[1, 1], 0, "PING");
+    let tags: Vec<String> = hits
+        .iter()
+        .map(|r| match r {
+            Row::Node { text, tag, .. } => format!("{text} | {tag}"),
+            _ => unreachable!(),
+        })
+        .collect();
+    assert_eq!(
+        tags,
+        [
+            "GET ping | agentcore-addition",
+            "GET ping | bedrock-sim-addition"
+        ]
+    );
+    // One `http ls`, however often the level is visited.
+    let ls = f
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|c| c.len() >= 2 && c[..2] == ["http", "ls"])
+        .count();
+    assert_eq!(ls, 1);
+}
+
+#[test]
+fn enter_on_a_request_shows_http_show_and_ctrl_enter_sends_in_a_run() {
+    let (mut k, _) = fake_http();
+    settle(&mut k, &[1], "", |k| !loading(k, &[1]));
+    let row = k.rows_at(&[1, 1, 0], 0, "").remove(0);
+    let Action::Detail(id) = k.activate(&row) else {
+        panic!("a request opens its detail")
+    };
+    k.open_detail(id, &waker());
+    let t = Instant::now();
+    while k.detail(id).unwrap().body == Body::Loading && t.elapsed() < Duration::from_secs(2) {
+        k.visit(&[1, 1, 0], "", &waker());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        k.detail(id).unwrap(),
+        Detail {
+            title: "GET ping".into(),
+            body: Body::Text {
+                text: "GET cfaas-local (no AWS)/agentcore-addition/ping".into(),
+                truncated: false
+            }
+        }
+    );
+    // Ctrl+Enter sends in the panel's run view, never a terminal.
+    assert_eq!(k.ctrl_enter(id), Some(Op::Run(id as usize)));
+}
+
+#[test]
+fn tokens_are_the_presets_and_enter_fetches_into_a_masked_token_view() {
+    let (mut k, f) = fake_http();
+    settle(&mut k, &[], "", |k| k.active.is_some());
+    settle(&mut k, &[2], "", |k| !loading(k, &[2]));
+    let rows = k.rows_at(&[2], 0, "");
+    assert_eq!(
+        texts(&rows),
+        ["Fetch all", "Okta (client credentials)", "Auth0 dev"]
+    );
+    let hint = |rows: &[Row], i: usize| match &rows[i] {
+        Row::Node { hint, .. } => hint.clone(),
+        _ => unreachable!(),
+    };
+    assert!(hint(&rows, 2).starts_with("no token cached · password · dev.auth0.test"));
+    assert!(
+        !calls(&f)
+            .iter()
+            .any(|c| c.len() >= 2 && c[..2] == ["http", "show"]),
+        "no per-request scan"
+    );
+    let Action::Http(Op::Run(n)) = k.activate(&rows[2]) else {
+        panic!("Enter fetches")
+    };
+    let id = k.start_run(n, &waker()).unwrap();
+    let d = finished(&mut k, id);
+    assert_eq!(d.title, "token: Auth0 dev");
+    let secret: Vec<&Span> = spans(&d).iter().filter(|s| s.secret).collect();
+    assert_eq!(secret.len(), 1);
+    assert_eq!(secret[0].text, "fake-preset-token-0000-wxyz");
+    let text = shown(&d);
+    assert!(text.contains("token    ••••••••wxyz"), "{text}");
+    assert!(text.contains("source   fetched"), "{text}");
+    assert!(!text.contains("fake-preset"), "masked: {text}");
+    assert!(calls(&f).contains(&vec![
+        "http".into(),
+        "token".into(),
+        "--preset".into(),
+        "AUTH0_DEV".into(),
+        "--json".into()
+    ]));
+    // The row's hint now knows the fetched token's expiry.
+    let rows = k.rows_at(&[2], 0, "");
+    assert!(hint(&rows, 2).starts_with("expire"), "{}", hint(&rows, 2));
+    // Closing the view drops the token.
+    k.close_detail(id);
+    let d = k.detail(id).unwrap();
+    assert!(spans(&d).iter().all(|s| !s.secret));
+    assert!(shown(&d).contains("dropped when its view closed"));
+}
+
+#[test]
+fn a_send_shows_the_headers_then_the_json_body_formatted_and_masked() {
+    let (mut k, f) = fake_http();
+    settle(&mut k, &[1], "", |k| !loading(k, &[1]));
+    let row = k.rows_at(&[1, 1, 0], 0, "").remove(0);
+    let Row::Node { id: n, .. } = row else {
+        unreachable!()
+    };
+    let Some(Op::Run(n)) = k.ctrl_enter(n) else {
+        panic!()
+    };
+    let id = k.start_run(n, &waker()).unwrap();
+    let d = finished(&mut k, id);
+    assert_eq!(d.title, "kludge http send GET ping");
+    assert!(
+        calls(&f).contains(&args(&[
+            "http",
+            "send",
+            "cfaas-local (no AWS)/agentcore-addition/ping",
+            "-i",
+            "--json",
+            "--profile",
+            "local"
+        ])) || calls(&f).contains(&args(&[
+            "http",
+            "send",
+            "cfaas-local (no AWS)/agentcore-addition/ping",
+            "-i",
+            "--json"
+        ])),
+        "{:?}",
+        calls(&f)
+    );
+    let secrets: Vec<&str> = spans(&d)
+        .iter()
+        .filter(|s| s.secret)
+        .map(|s| s.text.as_str())
+        .collect();
+    assert_eq!(
+        secrets,
+        [
+            "sid=fake-cookie-value-5678; Path=/",
+            "fake-api-key-abcd",
+            "fake-not-a-real-token-1234"
+        ]
+    );
+    // The status line, a header a line, then the body pretty, 2 spaces,
+    // keys in their order; Kludge's stderr status line not twice.
+    let text = shown(&d);
+    assert_eq!(
+        text,
+        "HTTP 200 OK  12 ms  120 B\n\
+         server: BaseHTTP/0.6 Python/3.13.5\n\
+         content-type: application/json\n\
+         set-cookie: ••••••••th=/\n\
+         x-api-key: ••••••••abcd\n\
+         content-length: 120\n\
+         \n\
+         {\n  \"status\": \"Healthy\",\n  \"access_token\": \"••••••••1234\",\n  \"count\": 3,\n  \
+         \"ok\": true,\n  \"none\": null,\n  \"items\": [\n    1,\n    2.50\n  ]\n}\n"
+    );
+    // Each piece its colour.
+    let tone = |t: &str| spans(&d).iter().find(|s| s.text == t).map(|s| s.tone);
+    assert_eq!(tone("\"status\""), Some(Tone::Key));
+    assert_eq!(tone("\"Healthy\""), Some(Tone::Str));
+    assert_eq!(tone("3"), Some(Tone::Num));
+    assert_eq!(tone("null"), Some(Tone::Lit));
+    assert_eq!(tone("{"), Some(Tone::Punct));
+    // Ctrl+c copies the body as it came; Ctrl+j its pretty form. Both
+    // real, and kept out of the history (secrets were masked).
+    let f = k.formatted(id).unwrap();
+    assert_eq!(
+        f.raw,
+        serde_json::from_str::<serde_json::Value>(SEND_JSON).unwrap()["body"]
+    );
+    assert!(
+        f.pretty
+            .as_deref()
+            .unwrap()
+            .contains("\"access_token\": \"fake-not-a-real-token-1234\"")
+    );
+    assert!(f.secret);
+    assert!(
+        k.detail_keys(id)
+            .contains(&"Ctrl+j copy pretty".to_string())
+    );
+    assert!(
+        k.detail_keys(id)
+            .contains(&"Ctrl+Shift+Enter edit and send".to_string())
+    );
+    // Leaving keeps the run: its row's tag and Ctrl+o bring it back.
+    k.close_detail(id);
+    let row = k.rows_at(&[1, 1, 0], 0, "").remove(0);
+    assert!(matches!(&row, Row::Node { tag, .. } if tag.starts_with("exit 0 · ")));
+    assert_eq!(k.ctrl_o(n as u64), Some(Op::LastRun(n)));
+    assert!(k.keys(&row).contains(&"Ctrl+o last send".to_string()));
+}
+
+#[test]
+fn http_show_reveals_by_running_again_and_forgets_it_on_close() {
+    let (mut k, f) = fake_http();
+    settle(&mut k, &[1], "", |k| !loading(k, &[1]));
+    let row = k.rows_at(&[1, 1, 0], 0, "").remove(0);
+    let Action::Detail(id) = k.activate(&row) else {
+        panic!()
+    };
+    k.open_detail(id, &waker());
+    assert!(k.can_reveal(id));
+    k.reveal(id, true, &waker());
+    let t = Instant::now();
+    while k.detail(id).unwrap().body == Body::Loading && t.elapsed() < Duration::from_secs(2) {
+        k.receive();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let d = k.detail(id).unwrap();
+    assert_eq!(d.title, "GET ping (revealed)");
+    assert!(matches!(&d.body, Body::Text { text, .. } if text.ends_with("with secrets")));
+    assert!(
+        calls(&f)
+            .iter()
+            .any(|c| c.contains(&"--reveal".to_string()))
+    );
+    k.close_detail(id);
+    assert!(!k.details.contains_key(&(REVEAL_ID | id)));
+    let d = k.detail(id).unwrap();
+    assert_eq!(d.title, "GET ping");
+}
+
+/// Live, against the installed `kludge` (no AWS: Tokens only
+/// ask it whether it knows the verb; the send goes to the localhost ping
+/// request, which needs a server on 127.0.0.1:8080).
+/// `cargo test kludge_live -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn kludge_live_tokens_login_and_a_localhost_send() {
+    if std::env::var_os("PLUCK_LIVE_REAL_TOOLS").is_none() {
+        eprintln!("skipped: drives the user's real tools; set PLUCK_LIVE_REAL_TOOLS=1 to run it");
+        return;
+    }
+    let bin = detect().expect("kludge installed");
+    let mut k = crate::sources::http::new(bin);
+    settle(&mut k, &[], "", |k| k.active.is_some());
+    settle(&mut k, &[1], "", |k| !loading(k, &[1]));
+    settle(&mut k, &[2], "", |k| !loading(k, &[2]));
+    let tokens = texts(&k.rows_at(&[2], 0, ""));
+    eprintln!("Tokens: {tokens:?}");
+    // The ping: HTTP › Collections › cfaas-local › agentcore-addition ›
+    // GET ping.
+    let http = texts(&k.rows_at(&[1], 0, ""));
+    let local = http
+        .iter()
+        .position(|t| t.starts_with("cfaas-local"))
+        .unwrap();
+    assert!(http[local].contains("no AWS"));
+    let ping = k.rows_at(&[1, local, 0], 0, "").remove(0);
+    let Row::Node { id: n, text, .. } = &ping else {
+        unreachable!()
+    };
+    assert_eq!(text, "GET ping");
+    let Some(Op::Run(n)) = k.ctrl_enter(*n) else {
+        panic!()
+    };
+    let id = k.start_run(n, &waker()).unwrap();
+    let d = finished(&mut k, id);
+    eprintln!("Send: {:?}\n{}", d.body_state(), shown(&d));
+}
+
+#[test]
+fn the_import_curl_row_opens_the_form_with_the_clipboard_curl_and_a_preview() {
+    let (mut k, f) = fake_http();
+    settle(&mut k, &[1], "", |k| !loading(k, &[1]));
+    k.set_clipboard_curl(Some(ORDER_CURL.into()));
+    let row = k.rows_at(&[], 0, "").remove(5);
+    assert_eq!(texts(std::slice::from_ref(&row)), ["Import curl"]);
+    assert_eq!(
+        hint_of(&row),
+        "from the clipboard: POST https://api.example.test/v1/orders?…"
+    );
+    assert_eq!(k.activate(&row), Action::Http(Op::ImportForm));
+    assert_eq!(k.ctrl_enter(id_of(&row)), Some(Op::ImportForm));
+    assert_eq!(k.keys(&row), ["Enter fill in and import"]);
+    open_form(&mut k, None, "");
+    assert_eq!(
+        k.import_support(),
+        Some(form::Support::Newer { replace: true })
+    );
+    let form = k.form().unwrap();
+    assert_eq!(form.curl, ORDER_CURL, "the clipboard's newest curl");
+    let form::Preview::Ready(p) = &form.preview else {
+        panic!("{:?}", form.preview)
+    };
+    assert_eq!(
+        (p.method.as_str(), p.name.as_str()),
+        ("POST", "POST /v1/login")
+    );
+    assert!(p.headers[0].masked && p.query[1].masked);
+    assert_eq!(form.name, "POST /v1/login", "the preview's name");
+    assert!(!form.name_typed);
+    // The dry run had the command on stdin, never on the command line.
+    let inputs = f.inputs.lock().unwrap().clone();
+    assert_eq!(
+        inputs[0],
+        (
+            args(&["http", "import", "--curl", "-", "--dry-run", "--json"]),
+            ORDER_CURL.to_string()
+        )
+    );
+    assert!(
+        calls(&f)
+            .iter()
+            .flatten()
+            .all(|a| !a.contains("fake-token"))
+    );
+    // A command typed later is previewed once typing pauses; Kludge's
+    // message stands in for a preview of something that is not curl.
+    k.form_mut().unwrap().curl = "wget https://x".into();
+    let t = Instant::now();
+    while !matches!(k.form().unwrap().preview, form::Preview::Failed(_))
+        && t.elapsed() < Duration::from_secs(2)
+    {
+        k.drive_form(&waker());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        k.form().unwrap().preview,
+        form::Preview::Failed("http import: --curl: the command starts with `curl`".into())
+    );
+    // A name of one's own is kept when the preview comes back.
+    let fm = k.form_mut().unwrap();
+    fm.name = "mine".into();
+    fm.edited(form::Field::Name);
+    fm.curl = ORDER_CURL.into();
+    let t = Instant::now();
+    while !matches!(k.form().unwrap().preview, form::Preview::Ready(_))
+        && t.elapsed() < Duration::from_secs(2)
+    {
+        k.drive_form(&waker());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(k.form().unwrap().name, "mine");
+    k.close_form();
+    assert!(k.form().is_none(), "the command goes with the form");
+}
+
+#[test]
+fn the_form_suggests_collections_and_their_folders_and_says_what_is_new() {
+    let (mut k, _) = fake_http();
+    open_form(&mut k, Some(ORDER_CURL), "");
+    use form::Field::{Collection, Folder};
+    assert_eq!(
+        k.suggestions(Collection),
+        [
+            "cfaas-aws (REAL AWS - costs money - the AWS step only)",
+            "cfaas-local (no AWS)",
+            "MyTestCollection"
+        ]
+    );
+    k.form_mut().unwrap().collection = "LOCAL".into();
+    assert_eq!(k.suggestions(Collection), ["cfaas-local (no AWS)"]);
+    assert!(k.is_new(Collection), "LOCAL is not a collection yet");
+    k.form_mut().unwrap().collection = "cfaas-local (no AWS)".into();
+    assert!(!k.is_new(Collection));
+    assert!(k.suggestions(Collection).is_empty(), "not the name itself");
+    assert_eq!(
+        k.suggestions(Folder),
+        ["agentcore-addition", "bedrock-sim-addition"]
+    );
+    k.form_mut().unwrap().folder = "bed".into();
+    assert_eq!(k.suggestions(Folder), ["bedrock-sim-addition"]);
+    assert!(k.is_new(Folder));
+    assert_eq!(form::clean_folder(" a / b/ "), "a/b");
+    let many: Vec<String> = (0..9).map(|i| format!("c{i}")).collect();
+    assert_eq!(form::filter(&many, "").len(), form::SUGGESTIONS);
+    assert_eq!(
+        form::filter(&["xab".into(), "abc".into()], "ab"),
+        ["abc", "xab"]
+    );
+}
+
+#[test]
+fn the_form_imports_where_it_says_and_the_panel_finds_the_new_request() {
+    let (mut k, f) = fake_http();
+    open_form(&mut k, Some(ORDER_CURL), "Orders");
+    // A collection is required, so nothing lands in `curl` by accident.
+    k.form_mut().unwrap().collection.clear();
+    assert_eq!(k.submit_form(&waker()), Err(form::Field::Collection));
+    assert_eq!(
+        k.form().unwrap().refusal(About::Collection),
+        Some("name the collection it goes in")
+    );
+    assert!(form_imports(&f).is_empty(), "nothing ran");
+    let fm = k.form_mut().unwrap();
+    fm.collection = "Orders".into();
+    fm.folder = "/v1/admin/".into();
+    fm.name = "create order".into();
+    fm.edited(form::Field::Name);
+    assert_eq!(k.submit_form(&waker()), Ok(()));
+    assert!(k.form().unwrap().importing());
+    let imp = imported_soon(&mut k).expect("imported");
+    assert_eq!(imp.path, "Orders/v1/admin/create order");
+    assert_eq!(
+        form_imports(&f),
+        [(
+            args(&[
+                "http",
+                "import",
+                "--curl",
+                "-",
+                "--collection",
+                "Orders",
+                "--folder",
+                "v1/admin",
+                "--name",
+                "create order",
+                "--json"
+            ]),
+            ORDER_CURL.to_string()
+        )]
+    );
+    // HTTP is listed again, and the new request is found by its path.
+    let before = http_ls_count(&f);
+    k.jump_to(imp.path.clone());
+    let (path, row) = jump_soon(&mut k).expect("the jump");
+    assert_eq!(http_ls_count(&f), before + 1, "HTTP listed again");
+    // (The first crumb names the profile once `profile list` is back.)
+    assert_eq!(
+        k.crumbs(&path)[1..],
+        ["Collections", "Orders", "v1", "admin"]
+    );
+    let rows = k.rows_at(&path, 0, "");
+    assert_eq!(
+        texts(std::slice::from_ref(&rows[row])),
+        ["POST create order"]
+    );
+    // A path that is not there opens HTTP.
+    k.jump_to("Nowhere/x".into());
+    assert_eq!(jump_soon(&mut k), Some((vec![1], 0)));
+}
+
+#[test]
+fn a_taken_name_is_said_under_the_name_and_ctrl_enter_again_replaces_it() {
+    let (mut k, f) = fake_http();
+    open_form(&mut k, Some(ORDER_CURL), "Orders");
+    let fm = k.form_mut().unwrap();
+    fm.name = "taken".into();
+    fm.edited(form::Field::Name);
+    k.submit_form(&waker()).unwrap();
+    assert!(imported_soon(&mut k).is_none());
+    let form = k.form().unwrap();
+    assert_eq!(
+        form.refusal(About::Name),
+        Some(
+            "http import: request `POST /v1/items` already exists in shop/orders/new (--replace overwrites it)"
+        )
+    );
+    assert!(form.offers_replace());
+    // Editing the name drops the offer.
+    let fm = k.form_mut().unwrap();
+    fm.name = "taken!".into();
+    fm.edited(form::Field::Name);
+    assert!(!k.form().unwrap().offers_replace());
+    assert!(k.form().unwrap().refusal(About::Name).is_none());
+    let fm = k.form_mut().unwrap();
+    fm.name = "taken".into();
+    k.submit_form(&waker()).unwrap();
+    assert!(imported_soon(&mut k).is_none());
+    assert!(k.form().unwrap().offers_replace());
+    k.submit_form(&waker()).unwrap();
+    let imp = imported_soon(&mut k).expect("replaced");
+    assert_eq!(imp.name, "taken");
+    let last = form_imports(&f).pop().unwrap().0;
+    assert_eq!(last.last().map(String::as_str), Some("--replace"));
+}
+
+/// Kludge 6.4.0 matches a collection ignoring case, and refuses a `/` in
+/// one and an empty folder part (exit 2): the form says so first, under
+/// the field, and calls nothing.
+#[test]
+fn a_collection_in_other_case_is_reused_and_bad_names_are_said_before_kludge() {
+    let (mut k, f) = fake_http();
+    open_form(&mut k, Some(ORDER_CURL), "MYTESTCOLLECTION");
+    use form::Field::{Collection, Folder};
+    assert!(!k.is_new(Collection), "MyTestCollection, in other case");
+    assert!(k.suggestions(Collection).is_empty(), "not itself again");
+    k.submit_form(&waker()).unwrap();
+    let imp = imported_soon(&mut k).expect("imported");
+    assert_eq!(imp.collection, "MyTestCollection");
+    assert!(!imp.created_collection);
+    // A `/` in the collection, an empty folder part: refused here.
+    let before = form_imports(&f).len();
+    k.form_mut().unwrap().collection = "a/b".into();
+    assert_eq!(k.submit_form(&waker()), Err(Collection));
+    assert_eq!(
+        k.form().unwrap().refusal(About::Collection),
+        Some("`a/b`: a collection name has no /")
+    );
+    let fm = k.form_mut().unwrap();
+    fm.collection = "shop".into();
+    fm.folder = "orders//new".into();
+    assert_eq!(k.submit_form(&waker()), Err(Folder));
+    assert_eq!(
+        k.form().unwrap().refusal(About::Folder),
+        Some("`orders//new`: an empty folder name")
+    );
+    assert_eq!(form_imports(&f).len(), before, "Kludge was not asked");
+    // Outer slashes and spaces are fine (Kludge trims them too).
+    assert_eq!(form::folder_problem(" /orders/new/ "), None);
+    assert_eq!(form::folder_problem(""), None);
+    assert_eq!(form::clean_folder(" /Orders / new/ "), "Orders/new");
+    assert!(form::same_name("Shop", "shop"));
+}
+
+#[test]
+fn an_older_kludge_offers_only_the_curl_collection_and_still_jumps_to_the_request() {
+    let (mut k, f) = fake_http();
+    f.old_import.store(true, Ordering::Relaxed);
+    open_form(&mut k, Some("curl http://127.0.0.1:8080/ping"), "Orders");
+    assert_eq!(k.import_support(), Some(form::Support::Older));
+    assert_eq!(
+        k.form().unwrap().preview,
+        form::Preview::Local("GET http://127.0.0.1:8080/ping".into()),
+        "Pluck's own reading: no dry run"
+    );
+    k.submit_form(&waker()).unwrap();
+    let imp = imported_soon(&mut k).expect("imported");
+    assert_eq!(
+        (imp.collection.as_str(), imp.path.as_str()),
+        ("curl", "curl/GET /ping")
+    );
+    assert_eq!(
+        form_imports(&f),
+        [(
+            args(&["http", "import", "--curl", "-"]),
+            "curl http://127.0.0.1:8080/ping".to_string()
+        )]
+    );
+    assert!(
+        calls(&f)
+            .iter()
+            .all(|c| !c.contains(&"--dry-run".to_string())),
+        "an older Kludge gets no dry run"
+    );
+    // The name with a `/` is one row under `curl`, not a folder `GET `.
+    k.jump_to(imp.path);
+    let (path, row) = jump_soon(&mut k).expect("the jump");
+    assert_eq!(k.crumbs(&path)[1..], ["Collections", "curl"]);
+    assert_eq!(texts(&k.rows_at(&path, 0, ""))[row], "GET /ping");
+}
+
+/// 3.11.0's bug: an import's reload asked for while a listing was on its
+/// way (begun before the import) was lost, and the listing showed HTTP
+/// without the new collection. Now that answer is dropped and HTTP lists
+/// again.
+#[test]
+fn a_reload_asked_for_while_http_lists_lists_it_again() {
+    let (mut k, f) = fake_http();
+    let w = waker();
+    k.visit(&[1], "", &w);
+    assert!(loading(&k, &[1]), "the listing is on its way");
+    k.reload_http();
+    settle(&mut k, &[1], "", |k| !loading(k, &[1]));
+    assert_eq!(
+        http_ls_count(&f),
+        2,
+        "the older answer dropped, HTTP listed again"
+    );
+    // A file import's end reloads it too, as before.
+    let before = http_ls_count(&f);
+    k.reload_http();
+    settle(&mut k, &[1], "", |k| !loading(k, &[1]));
+    assert_eq!(http_ls_count(&f), before + 1);
+}
+
+#[test]
+fn import_file_offers_recent_collections_filters_and_imports_or_links() {
+    let (mut k, f) = fake_http();
+    let home = scratch_home("import");
+    k.home = Some(home.clone());
+    settle(&mut k, &[1], "", |k| !loading(k, &[1]));
+    let level = [6];
+    assert_eq!(
+        k.crumbs(&level).last().map(String::as_str),
+        Some("Import file…")
+    );
+    settle(&mut k, &level, "", |k| k.rows_at(&level, 0, "").len() == 2);
+    let rows = k.rows_at(&level, 0, "");
+    let mut names = texts(&rows);
+    names.sort();
+    assert_eq!(names, ["bruno-col/", "postman.json"]);
+    let bruno = rows
+        .iter()
+        .find(|r| texts(std::slice::from_ref(r))[0] == "bruno-col/")
+        .unwrap();
+    assert!(
+        hint_of(bruno).starts_with("Bruno folder · ~/Desktop · "),
+        "{}",
+        hint_of(bruno)
+    );
+    // Typed text filters; a typed path gets a row of its own, first.
+    assert_eq!(texts(&k.rows_at(&level, 0, "POST")), ["postman.json"]);
+    k.visit(&level, "~/Downloads/postman.json", &waker());
+    let rows = k.rows_at(&level, 0, "~/Downloads/postman.json");
+    assert_eq!(
+        texts(&rows),
+        ["Import ~/Downloads/postman.json", "postman.json"]
+    );
+    assert_eq!(hint_of(&rows[0]), "Enter imports it");
+    let Action::Http(Op::Run(n)) = k.activate(&rows[0]) else {
+        panic!("Enter imports")
+    };
+    let id = k.start_run(n, &waker()).unwrap();
+    let d = finished(&mut k, id);
+    assert_eq!(d.title, "kludge http import ~/Downloads/postman.json");
+    let path = home
+        .join("Downloads/postman.json")
+        .to_string_lossy()
+        .into_owned();
+    assert!(calls(&f).contains(&vec!["http".into(), "import".into(), path]));
+    assert_eq!(
+        status_soon(&mut k).as_deref(),
+        Some("imported Fake Postman (2) (Postman v2.1): 2 request(s), 1 folder(s)")
+    );
+    // HTTP lists again (the level shows loading meanwhile).
+    settle(&mut k, &level, "bruno", |k| {
+        texts(&k.rows_at(&level, 0, "bruno")) == ["bruno-col/"]
+    });
+    // A Bruno folder: Ctrl+Enter keeps it linked.
+    let bruno = k
+        .rows_at(&level, 0, "bruno")
+        .into_iter()
+        .next()
+        .expect("the Bruno folder");
+    assert!(
+        k.keys(&bruno)
+            .contains(&"Ctrl+Enter import linked (--link)".to_string())
+    );
+    let Some(Op::Link(n)) = k.ctrl_enter(id_of(&bruno)) else {
+        panic!("Ctrl+Enter links")
+    };
+    let id = k.start_linked(n, &waker()).unwrap();
+    finished(&mut k, id);
+    let dir = home
+        .join("Desktop/bruno-col")
+        .to_string_lossy()
+        .into_owned();
+    assert!(calls(&f).contains(&vec!["http".into(), "import".into(), dir, "--link".into()]));
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn a_refused_import_shows_kludges_message_not_its_report() {
+    let (mut k, _) = fake_http();
+    let n = k.insert(Built::leaf(
+        "random.json",
+        "",
+        Item::ImportPath {
+            path: "/x/random.json".into(),
+            bruno: false,
+        },
+    ));
+    let id = k.start_run(n, &waker()).unwrap();
+    let d = finished(&mut k, id);
+    assert_eq!(
+        shown(&d),
+        "http import --curl: the command starts with `curl`\n"
+    );
+    assert_eq!(
+        status_soon(&mut k).as_deref(),
+        Some(
+            "kludge http import /x/random.json: http import --curl: the command starts with `curl`"
+        )
+    );
+}
+
+#[test]
+fn ctrl_enter_runs_a_collection_or_folder_with_the_profile_as_env() {
+    let (mut k, f) = fake_http();
+    settle(&mut k, &[1], "", |k| !loading(k, &[1]));
+    let local = k.rows_at(&[1], 0, "").remove(1);
+    assert!(k.keys(&local).contains(&"Ctrl+Enter run".to_string()));
+    let Some(Op::Run(n)) = k.ctrl_enter(id_of(&local)) else {
+        panic!("Ctrl+Enter on a collection runs it")
+    };
+    let id = k.start_run(n, &waker()).unwrap();
+    let d = finished(&mut k, id);
+    assert_eq!(d.title, "kludge http run cfaas-local (no AWS)");
+    assert!(shown(&d).contains("PASS  GET     ping"), "{}", shown(&d));
+    assert!(calls(&f).contains(&vec![
+        "http".into(),
+        "run".into(),
+        "cfaas-local (no AWS)".into()
+    ]));
+    assert_eq!(
+        status_soon(&mut k).as_deref(),
+        Some("run Fake Postman: 1 passed, 1 failed | 4 ms")
+    );
+    // The collection's tag says how its run went; Ctrl+o shows it.
+    let local = k.rows_at(&[1], 0, "").remove(1);
+    assert!(matches!(&local, Row::Node { tag, .. } if tag.starts_with("exit 0")));
+    assert!(k.keys(&local).contains(&"Ctrl+o last run".to_string()));
+    // A folder, with a profile chosen in Pluck: `--env`, not `--profile`.
+    k.set_profile("dev");
+    settle(&mut k, &[1], "", |k| !loading(k, &[1]));
+    let folder = k.rows_at(&[1, 1], 0, "").remove(0);
+    let Some(Op::Run(n)) = k.ctrl_enter(id_of(&folder)) else {
+        panic!()
+    };
+    let id = k.start_run(n, &waker()).unwrap();
+    finished(&mut k, id);
+    assert!(calls(&f).contains(&vec![
+        "http".into(),
+        "run".into(),
+        "cfaas-local (no AWS)/agentcore-addition".into(),
+        "--env".into(),
+        "dev".into()
+    ]));
+}
+
+#[test]
+fn real_aws_runs_and_sends_start_only_on_a_second_press_within_3_s() {
+    let (mut k, f) = fake_http();
+    settle(&mut k, &[1], "", |k| !loading(k, &[1]));
+    let aws = k.rows_at(&[1], 0, "").remove(0);
+    assert!(texts(std::slice::from_ref(&aws))[0].contains("REAL AWS"));
+    assert!(
+        k.keys(&aws)
+            .contains(&"Ctrl+Enter run (twice: costs money)".to_string())
+    );
+    let Some(Op::Run(n)) = k.ctrl_enter(id_of(&aws)) else {
+        panic!()
+    };
+    let ran = |f: &Fake| {
+        calls(f)
+            .iter()
+            .any(|c| c.len() > 2 && c[..2] == ["http", "run"] && c[2].contains("REAL AWS"))
+    };
+    assert_eq!(
+        k.start_run(n, &waker()),
+        None,
+        "the first press only arms it"
+    );
+    assert_eq!(k.take_status().as_deref(), Some(COSTS_MONEY));
+    std::thread::sleep(Duration::from_millis(30));
+    assert!(!ran(&f));
+    // Too late: it arms again instead.
+    let what = k.armed.what().unwrap().to_string();
+    k.armed
+        .arm_at(what, Instant::now() - CONFIRM - Duration::from_millis(1));
+    assert_eq!(k.start_run(n, &waker()), None);
+    let id = k
+        .start_run(n, &waker())
+        .expect("the second press within 3 s runs it");
+    finished(&mut k, id);
+    assert!(ran(&f));
+    // A send inside it: the same.
+    let req = k.rows_at(&[1, 0, 0], 0, "").remove(0);
+    assert!(
+        k.keys(&req)
+            .contains(&"Ctrl+Enter send (twice: costs money)".to_string())
+    );
+    let Some(Op::Run(n)) = k.ctrl_enter(id_of(&req)) else {
+        panic!()
+    };
+    assert_eq!(k.start_run(n, &waker()), None);
+    assert!(
+        !calls(&f)
+            .iter()
+            .any(|c| c.len() >= 2 && c[..2] == ["http", "send"])
+    );
+    // Another row's press in between disarms it.
+    let local = k.rows_at(&[1, 1, 0], 0, "").remove(0);
+    let Some(Op::Run(other)) = k.ctrl_enter(id_of(&local)) else {
+        panic!()
+    };
+    let id = k.start_run(other, &waker()).expect("no AWS: runs at once");
+    finished(&mut k, id);
+    assert_eq!(k.start_run(n, &waker()), None, "armed afresh");
+    let sends: Vec<Vec<String>> = calls(&f)
+        .into_iter()
+        .filter(|c| c.len() >= 2 && c[..2] == ["http", "send"])
+        .collect();
+    assert_eq!(sends.len(), 1);
+    assert!(sends[0][2].starts_with("cfaas-local"));
+}
+
+/// Live (3.11.0), a SCRATCH store only (as above): the Import curl form
+/// against the installed Kludge, with or without a scratch server
+/// (`XDG_RUNTIME_DIR` short, in the scratch dir: never the real one).
+/// 6.4.0 and newer: a dry run; a named import into a new collection and
+/// folder; the same collection in other case reused; a taken name, then
+/// `--replace`; a name with `/` one row; each found by the jump. Older:
+/// the import into `curl` and its jump. Prints names, paths and yes/no
+/// answers, never the command or a value.
+#[test]
+#[ignore]
+fn kludge_live_scratch_import_form() {
+    let db = std::env::var("KLUDGE_DB_PATH").expect("KLUDGE_DB_PATH: a scratch store");
+    let home = std::env::var("HOME").unwrap();
+    assert!(
+        db.starts_with(&home) && Path::new(&home).parent() != Some(Path::new("/Users")),
+        "a scratch HOME and store only"
+    );
+    let bin = detect().expect("kludge installed");
+    let mut k = crate::sources::http::new(bin);
+    settle(&mut k, &[], "", |k| k.active.is_some());
+    let cmd = "curl -X POST 'https://h.test/v1/login?page=2&api_key=fake-key-1111' \
+        -H 'Authorization: Bearer fake-token-0000' -H 'Content-Type: application/json' \
+        -d '{\"user\":\"me\",\"password\":\"fake-pass-2222\"}'";
+    let t = Instant::now();
+    open_form(&mut k, Some(cmd), "");
+    eprintln!(
+        "support: {:?}, collections: {:?} ({} ms)",
+        k.import_support(),
+        k.collections(),
+        t.elapsed().as_millis()
+    );
+    let newer = k.import_support().is_some_and(form::Support::newer);
+    match &k.form().unwrap().preview {
+        form::Preview::Ready(p) => {
+            let shown = format!("{p:?}");
+            eprintln!(
+                "preview: {} {} name {:?}; headers {:?}; query {:?}; body {:?}; auth {:?}; \
+                 a fake secret in it: {}",
+                p.method,
+                p.url,
+                p.name,
+                p.headers
+                    .iter()
+                    .map(|h| (&h.key, h.masked))
+                    .collect::<Vec<_>>(),
+                p.query
+                    .iter()
+                    .map(|h| (&h.key, h.masked))
+                    .collect::<Vec<_>>(),
+                p.body.as_ref().map(|b| b.kind.clone()),
+                p.auth,
+                shown.contains("fake-")
+            );
+            assert!(!shown.contains("fake-"), "secrets masked by Kludge");
+        }
+        other => eprintln!("preview: {other:?}"),
+    }
+    // One import as the form does it; where it went, and the jump to it.
+    let import = |k: &mut KludgeSource, c: &str, folder: &str, name: &str| {
+        // As typing would: only what changes is edited (an edit
+        // withdraws the offer to replace).
+        if newer {
+            let f = k.form_mut().unwrap();
+            for (field, v) in [
+                (form::Field::Collection, c),
+                (form::Field::Folder, folder),
+                (form::Field::Name, name),
+            ] {
+                if !(field == form::Field::Name && v.is_empty()) && f.text(field) != v {
+                    *f.text_mut(field) = v.into();
+                    f.edited(field);
+                }
+            }
+        }
+        let t = Instant::now();
+        k.submit_form(&waker()).unwrap();
+        let imp = imported_soon(k);
+        let ms = t.elapsed().as_millis();
+        let Some(imp) = imp else {
+            let f = k.form().unwrap();
+            eprintln!(
+                "refused in {ms} ms: {:?}; offers --replace: {}",
+                f.refused,
+                f.offers_replace()
+            );
+            return None;
+        };
+        eprintln!(
+            "imported in {ms} ms: collection {:?} folder {:?} name {:?} path {:?} new {}",
+            imp.collection, imp.folder, imp.name, imp.path, imp.created_collection
+        );
+        let t = Instant::now();
+        k.jump_to(imp.path.clone());
+        let (path, row) = jump_soon(k).expect("the jump");
+        let rows = k.rows_at(&path, 0, "");
+        eprintln!(
+            "  jump in {} ms: {:?} row {:?}",
+            t.elapsed().as_millis(),
+            &k.crumbs(&path)[1..],
+            texts(&rows).get(row)
+        );
+        assert!(
+            texts(&rows)[row].ends_with(&imp.name),
+            "one row, named as Kludge named it"
+        );
+        Some(imp)
+    };
+    if !newer {
+        import(&mut k, "", "", "").expect("imported into curl");
+        k.close_form();
+        return;
+    }
+    let first = import(&mut k, "Fake Shop", "orders/new", "").expect("a new collection");
+    assert!(first.created_collection);
+    let again = import(&mut k, "FAKE SHOP", "Orders/New", "second").expect("reused");
+    assert_eq!(again.collection, "Fake Shop", "the same collection");
+    assert!(!again.created_collection);
+    assert!(
+        import(&mut k, "Fake Shop", "orders/new", "second").is_none(),
+        "taken"
+    );
+    assert!(k.form().unwrap().offers_replace());
+    let replaced = import(&mut k, "Fake Shop", "orders/new", "second").expect("replaced");
+    assert_eq!(replaced.path, again.path);
+    let slash = import(&mut k, "Fake Shop", "", "GET a/b").expect("a name with /");
+    assert_eq!(slash.path, "Fake Shop/GET a/b");
+    // Refused before Kludge is asked.
+    k.form_mut().unwrap().collection = "a/b".into();
+    eprintln!("a/b: {:?}", k.submit_form(&waker()));
+    k.close_form();
+}
+
+/// A text body is shown as it came, line by line; a body over the cap
+/// as it came with a note; a JSON body without a JSON content type still
+/// formatted.
+#[test]
+fn a_body_that_is_not_json_is_shown_as_it_came() {
+    let f = super::send_view(SEND_TEXT_JSON, "").unwrap();
+    let text: String = f.spans.iter().map(|s| s.text.as_str()).collect();
+    assert!(text.ends_with("\npong\nsecond line\n"), "{text}");
+    assert_eq!(f.pretty, None);
+    assert_eq!(
+        super::copy_body(&f, true),
+        "not JSON: nothing to pretty-print"
+    );
+    // JSON with no JSON content type: it parses, so it is formatted.
+    let mut j = super::Formatted::default();
+    super::body_spans("[1,{\"a\":\"b\"}]", false, &mut j);
+    assert_eq!(
+        j.pretty.as_deref(),
+        Some("[\n  1,\n  {\n    \"a\": \"b\"\n  }\n]")
+    );
+    // Too big: as it came, said.
+    let big = format!("[{}1]", "1,".repeat(super::PRETTY_CAP / 2 + 1));
+    let mut b = super::Formatted::default();
+    super::body_spans(&big, true, &mut b);
+    assert_eq!(b.pretty, None);
+    assert!(b.spans[0].dim && b.spans[0].text.contains("over 2 MB"));
+    // An empty body says so.
+    let mut e = super::Formatted::default();
+    super::body_spans("", true, &mut e);
+    assert_eq!(e.spans, [Span::dim("(no body)\n")]);
+    // A JSON body that does not parse stays as it came.
+    let mut bad = super::Formatted::default();
+    super::body_spans("{\"a\": 1,}", true, &mut bad);
+    assert_eq!(bad.pretty, None);
+    assert_eq!(bad.spans[0].text, "{\"a\": 1,}");
+}
+
+#[test]
+fn history_lists_recent_sends_and_enter_shows_one() {
+    let (mut k, f) = fake_http();
+    settle(&mut k, &[3], "", |k| !loading(k, &[3]));
+    let rows = k.rows_at(&[3], 0, "");
+    assert_eq!(texts(&rows)[0], "200 GET pmscratch/search");
+    assert_eq!(
+        hint_of(&rows[0]),
+        "2026-11-05 05:14 · 0 ms · http://127.0.0.1:18082/search"
+    );
+    assert!(calls(&f).contains(&args(&["http", "history", "-n", "50", "--json"])));
+    let Action::Detail(id) = k.activate(&rows[0]) else {
+        panic!("Enter shows the entry")
+    };
+    k.open_detail(id, &waker());
+    let d = loaded(&mut k, id);
+    assert!(shown(&d).contains("HTTP 200 OK"), "{}", shown(&d));
+    assert!(calls(&f).iter().any(|c| c.len() > 3
+        && c[..3] == ["http", "history", "show"]
+        && !c.contains(&"--reveal".into())));
+    // Typed text filters the list.
+    assert_eq!(
+        texts(&k.rows_at(&[3], 0, "login2")),
+        ["200 POST scratch/login2"]
+    );
+}
+
+/// A runprovider request, as `http ls` lists one.
+fn runprovider(f: &Fake, collection: &str) {
+    f.imported.lock().unwrap().push(serde_json::json!({
+        "collection": collection, "folder": null, "name": "runprovider", "method": "POST",
+        "path": format!("{collection}/runprovider"), "url": "{{BASE}}/runprovider/"
+    }));
+}
+
+#[test]
+fn providers_are_listed_filtered_shown_formatted_and_sent_with_the_runprovider_request() {
+    let (mut k, f) = fake_http();
+    runprovider(&f, "providers");
+    settle(&mut k, &[4], "", |k| {
+        !loading(k, &[4]) && k.runprovider_candidates().is_some()
+    });
+    let rows = k.rows_at(&[4], 0, "");
+    assert_eq!(
+        texts(&rows),
+        [
+            "Runprovider request: providers/runprovider",
+            "not-a-provider",
+            "provider-000",
+            "provider-001",
+            "provider-002"
+        ]
+    );
+    assert_eq!(hint_of(&rows[4]), "saved entry");
+    assert!(calls(&f).contains(&args(&["http", "providers", "--json"])));
+    // Typing filters (Kludge listed them once).
+    assert_eq!(texts(&k.rows_at(&[4], 0, "001")), ["provider-001"]);
+    // Enter: the body Kludge would fill, formatted; secrets masked.
+    let p = rows[3].clone();
+    assert_eq!(k.keys(&p), ["Enter body", "Ctrl+Enter send"]);
+    let Action::Detail(id) = k.activate(&p) else {
+        panic!("Enter shows the body")
+    };
+    k.open_detail(id, &waker());
+    let t = Instant::now();
+    while k.detail(id).unwrap().body == Body::Loading && t.elapsed() < Duration::from_secs(2) {
+        k.receive();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let d = k.detail(id).unwrap();
+    let text = shown(&d);
+    assert!(
+        text.starts_with("provider provider-001 · body from the schema\n\n{\n  \"input\": {"),
+        "{text}"
+    );
+    assert!(
+        text.contains("\"client_secret\": \"••••••••9876\""),
+        "{text}"
+    );
+    assert!(
+        k.detail_keys(id)
+            .contains(&"Ctrl+j copy pretty".to_string())
+    );
+    // The send key: the runprovider request with --provider.
+    let Some(Op::Run(n)) = k.ctrl_enter(id) else {
+        panic!("Ctrl+Enter sends")
+    };
+    let rid = k.start_run(n, &waker()).unwrap();
+    let d = finished(&mut k, rid);
+    assert_eq!(
+        d.title,
+        "provider provider-001: kludge http send providers/runprovider"
+    );
+    assert!(
+        calls(&f).contains(&args(&[
+            "http",
+            "send",
+            "providers/runprovider",
+            "-i",
+            "--json",
+            "--provider",
+            "provider-001"
+        ])) || calls(&f).iter().any(|c| c.len() > 7
+            && c[..7]
+                == args(&[
+                    "http",
+                    "send",
+                    "providers/runprovider",
+                    "-i",
+                    "--json",
+                    "--provider",
+                    "provider-001"
+                ])[..])
+    );
+    let text = shown(&d);
+    assert!(text.starts_with("HTTP 200 OK"), "{text}");
+    assert!(
+        text.contains("provider provider-001: body from the schema"),
+        "Kludge's note, dim below: {text}"
+    );
+    assert!(
+        k.take_status()
+            .is_some_and(|s| s.ends_with("HTTP 200 OK  12 ms  120 B"))
+    );
+}
+
+#[test]
+fn with_more_than_one_runprovider_request_the_one_picked_is_kept_per_profile() {
+    let (mut k, f) = fake_http();
+    // None at all: Kludge's own words, and nothing is sent.
+    settle(&mut k, &[4], "", |k| {
+        !loading(k, &[4]) && k.runprovider_candidates().is_some()
+    });
+    let rows = k.rows_at(&[4], 0, "");
+    assert_eq!(hint_of(&rows[0]), super::NO_RUNPROVIDER);
+    let Some(Op::Run(n)) = k.ctrl_enter(id_of(&rows[2])) else {
+        panic!()
+    };
+    assert_eq!(k.start_run(n, &waker()), None);
+    assert_eq!(k.take_status().as_deref(), Some(super::NO_RUNPROVIDER));
+    // Two: asked once (the row says so), the pick kept for this profile.
+    runprovider(&f, "providers");
+    runprovider(&f, "adapt");
+    k.reload(&[1]);
+    settle(&mut k, &[4], "", |k| {
+        k.runprovider_candidates().is_some_and(|c| c.len() == 2)
+    });
+    assert_eq!(
+        texts(&k.rows_at(&[4], 0, ""))[0],
+        "Pick the runprovider request"
+    );
+    assert_eq!(k.start_run(n, &waker()), None);
+    assert!(k.take_status().unwrap().contains("pick one first"));
+    settle(&mut k, &[4, 0], "", |k| !loading(k, &[4, 0]));
+    let picks = k.rows_at(&[4, 0], 0, "");
+    assert_eq!(
+        texts(&picks),
+        ["adapt/runprovider", "providers/runprovider"]
+    );
+    assert_eq!(
+        k.activate(&picks[1]),
+        Action::Http(Op::SetRunprovider("providers/runprovider".into()))
+    );
+    // The panel keeps it (config `http_runprovider`) under this profile.
+    settle(&mut k, &[], "", |k| k.active.is_some());
+    let mut m = std::collections::BTreeMap::new();
+    m.insert(k.profile_name(), "providers/runprovider".to_string());
+    k.set_runprovider(&m);
+    assert_eq!(
+        k.runprovider_path().as_deref(),
+        Some("providers/runprovider")
+    );
+    assert_eq!(
+        texts(&k.rows_at(&[4], 0, ""))[0],
+        "Runprovider request: providers/runprovider"
+    );
+    // Another profile has not picked one.
+    k.set_profile("dev");
+    settle(&mut k, &[4], "", |k| {
+        k.runprovider_candidates().is_some_and(|c| c.len() == 2)
+    });
+    assert_eq!(k.runprovider_path(), None);
+}
+
+#[test]
+fn without_the_cloud_addon_providers_says_kludges_line() {
+    let (mut k, f) = fake_http();
+    f.no_cloud.store(true, std::sync::atomic::Ordering::Relaxed);
+    settle(&mut k, &[4], "", |k| !loading(k, &[4]));
+    let rows = k.rows_at(&[4], 0, "");
+    assert_eq!(rows.len(), 1);
+    assert!(
+        hint_of(&rows[0]).starts_with("http providers: providers (needs the Cloud addon)"),
+        "{}",
+        hint_of(&rows[0])
+    );
+}
+
+/// Drive the Edit and send form until `done` (2 s at most); the run view
+/// it went to, if it went.
+fn drive_edit(k: &mut KludgeSource, done: impl Fn(&KludgeSource) -> bool) -> Option<u64> {
+    let t = Instant::now();
+    loop {
+        if let Some(id) = k.drive_edit_form() {
+            return Some(id);
+        }
+        if done(k) || t.elapsed() > Duration::from_secs(2) {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn edit_and_send_needs_kludge_7_3_and_sends_only_what_changed_on_stdin() {
+    let (mut k, f) = fake_http();
+    *f.version.lock().unwrap() = ":(){:k|:l|:u|:d|:g|:e&};: 7.2.0";
+    settle(&mut k, &[1], "", |k| {
+        !loading(k, &[1]) && k.version.is_some()
+    });
+    let row = k.rows_at(&[1, 1, 0], 0, "").remove(0);
+    let n = id_of(&row);
+    assert!(
+        k.keys(&row)
+            .contains(&"Ctrl+Shift+Enter edit and send".to_string())
+    );
+    assert_eq!(k.ctrl_shift_enter(n), Some(Op::EditSend(n as usize)));
+    // 7.2.0: the action says what it needs; nothing runs.
+    assert_eq!(
+        k.begin_edit_send(n as usize, &waker()),
+        Err("Edit and send needs Kludge 7.3.0 (this is 7.2.0)".into())
+    );
+    assert!(k.edit_form().is_none());
+    // 7.3.0: the form, from `http show --json` (masked, never --reveal).
+    k.version = Some((7, 3, 0));
+    k.begin_edit_send(n as usize, &waker()).unwrap();
+    drive_edit(&mut k, |k| {
+        k.edit_form().unwrap().state != super::edit::EditState::Loading
+    });
+    let show = calls(&f)
+        .into_iter()
+        .find(|c| c.len() > 3 && c[..2] == ["http", "show"] && c.contains(&"--json".into()))
+        .unwrap();
+    assert!(!show.contains(&"--reveal".into()));
+    let form = k.edit_form_mut().unwrap();
+    assert_eq!(form.headers[1].value, "Bearer ********");
+    assert!(form.body.starts_with("{\n  \"password\""), "pretty JSON");
+    // Change a header and remove one; the masked one is left alone.
+    form.headers[0].value = "k2".into();
+    form.remove_header(3);
+    k.submit_edit_send(&waker()).unwrap();
+    let id = drive_edit(&mut k, |_| false).expect("it went");
+    assert!(k.edit_form().is_none(), "the form goes once Kludge took it");
+    let d = finished(&mut k, id);
+    assert_eq!(d.title, "kludge http send GET ping (edited)");
+    let (sent, patch) = f
+        .inputs
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(a, _)| a.contains(&"--edit".into()))
+        .cloned()
+        .unwrap();
+    assert_eq!(
+        &sent[..7],
+        &args(&[
+            "http",
+            "send",
+            "cfaas-local (no AWS)/agentcore-addition/ping",
+            "-i",
+            "--json",
+            "--edit",
+            "-"
+        ])[..]
+    );
+    assert_eq!(patch, r#"{"headers":{"X-Keep":"k2","X-Off":null}}"#);
+    assert!(
+        calls(&f).iter().flatten().all(|a| !a.contains("k2")),
+        "the patch only on stdin"
+    );
+    // Nothing changed: `{}`, as saved.
+    k.begin_edit_send(n as usize, &waker()).unwrap();
+    drive_edit(&mut k, |k| {
+        k.edit_form().unwrap().state != super::edit::EditState::Loading
+    });
+    k.submit_edit_send(&waker()).unwrap();
+    let id = drive_edit(&mut k, |_| false).unwrap();
+    let d = finished(&mut k, id);
+    assert_eq!(
+        d.title,
+        "kludge http send GET ping (as saved: nothing changed)"
+    );
+    assert_eq!(f.inputs.lock().unwrap().last().unwrap().1, "{}");
+    // Kludge refuses an edit (exit 2): its line under the form, which
+    // stays.
+    f.refuse_edit.store(true, Ordering::Relaxed);
+    k.begin_edit_send(n as usize, &waker()).unwrap();
+    drive_edit(&mut k, |k| {
+        k.edit_form().unwrap().state != super::edit::EditState::Loading
+    });
+    k.edit_form_mut().unwrap().method = "PUT".into();
+    k.submit_edit_send(&waker()).unwrap();
+    assert_eq!(
+        drive_edit(&mut k, |k| k.edit_form().is_some_and(|f| f.error.is_some())),
+        None
+    );
+    let form = k.edit_form().unwrap();
+    assert_eq!(form.state, super::edit::EditState::Ready);
+    assert_eq!(
+        form.error,
+        Some((
+            None,
+            "kludge: http send --edit: unknown field `bogus`".into()
+        ))
+    );
+    // A secret changed but still masked never reaches Kludge.
+    let before = f.inputs.lock().unwrap().len();
+    k.edit_form_mut().unwrap().url = "{{BASE}}/echo?token=********&q=9".into();
+    assert_eq!(
+        k.submit_edit_send(&waker()),
+        Err(super::edit::SECRET_FIELD.into())
+    );
+    assert_eq!(f.inputs.lock().unwrap().len(), before);
+}

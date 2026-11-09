@@ -54,6 +54,13 @@
 //! Running in Ply row goes to it (`ply focus-pane`), and the picker of a
 //! launch that already runs in Ply starts with "Go to the running one"
 //! (`Item::GoTo`), highlighted.
+//!
+//! 3.18.0, Issei 2.1.0's venvs: the run view shows each app's pre-flight
+//! `info` line (the venv it runs in) dim, never as a warning, and under
+//! the plan a `venv …` line per app (`venv none` for a Python app the
+//! no-venv warning named); an import error's `fail` reason is drawn
+//! whole, a part a line. An app's details show its *venv* setting
+//! read-only, with the `issei app set … --venv` that changes it.
 
 pub mod inply;
 pub mod launch;
@@ -495,7 +502,7 @@ enum Payload {
     PlyStarted {
         title: String,
         track: bool,
-        got: Result<ply::Started, String>,
+        got: Result<ply::Went, String>,
     },
     /// `ply ls --json` for the "Running in Ply" rows.
     PlyPoll(Result<Vec<ply::Session>, String>),
@@ -660,7 +667,12 @@ fn app_row(slug: &str, a: &parse::App, policy: bool) -> Built {
         vec![
             Built::leaf(
                 "Details",
-                "kind, dirs, ports, commands",
+                // Issei 2.1.0 lists each app's venv setting.
+                if a.venv.is_some() {
+                    "kind, dirs, ports, commands, venv"
+                } else {
+                    "kind, dirs, ports, commands"
+                },
                 Item::AppDetails {
                     slug: slug.clone(),
                     id: id.clone(),
@@ -1299,14 +1311,16 @@ impl IsseiSource {
             // A Ply launch is tracked whatever happened since it started.
             if let Payload::PlyStarted { title, track, got } = d.payload {
                 match got {
-                    Ok(st) => {
+                    Ok(went) => {
+                        let st = &went.started;
                         self.status.push(format!(
-                            "{title}: running in Ply {} · tab {}",
+                            "{title}: running in Ply {} · tab {}{}",
                             st.session,
-                            st.tab + 1
+                            st.tab + 1,
+                            went.aside()
                         ));
                         if track {
-                            self.ply_runs.push(PlyRun::new(title, &st));
+                            self.ply_runs.push(PlyRun::new(title, st));
                             inply::trim(&mut self.ply_runs);
                             self.ply_poll = Some(Instant::now());
                         }
@@ -2131,7 +2145,9 @@ impl IsseiSource {
         // says what 2.7.0 would do.
         let note =
             (kind == RunKind::Launch && self.ply_probe.runs() == Some(false)).then_some(ply::OLDER);
-        let out = Arc::new(Mutex::new(RunOut::default()));
+        let mut fresh = RunOut::default();
+        fresh.home = self.home.clone();
+        let out = Arc::new(Mutex::new(fresh));
         let stop = Arc::new(AtomicBool::new(false));
         self.runs.insert(
             item.clone(),
@@ -2406,7 +2422,12 @@ impl IsseiSource {
             Item::Launch { .. } | Item::Profile { .. }
         );
         let (root, base, key) = self.picker_target(of);
-        let Some(ply::Listed { sessions, locked }) = listed else {
+        let Some(ply::Listed {
+            sessions,
+            locked,
+            split_at,
+        }) = listed
+        else {
             self.picked.remove(&n);
             return vec![Built::leaf(
                 "Here in Pluck",
@@ -2418,7 +2439,8 @@ impl IsseiSource {
             )];
         };
         let home = self.home.clone();
-        let choices = ply::choices(
+        let choices = ply::choices_for(
+            split_at,
             &sessions,
             root.as_deref(),
             &base,
@@ -2642,7 +2664,7 @@ impl IsseiSource {
         let title = job.title.clone();
         self.status.push(format!("{title}: starting in Ply…"));
         self.spawn_with(ply, Target::Status, wake, move |r| Payload::PlyStarted {
-            got: ply::start(r, TOOL.log, &job),
+            got: ply::start_noted(r, TOOL.log, &job),
             title,
             track,
         });

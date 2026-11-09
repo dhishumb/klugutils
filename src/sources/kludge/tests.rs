@@ -3,53 +3,67 @@
 use std::sync::Mutex;
 
 use super::*;
-use crate::sources::cli::CONFIRM;
 
-const HTTP_LS: &str = include_str!("../testdata/kludge-http-ls.json");
-const NOTES_LS: &str = include_str!("../testdata/kludge-notes-ls.json");
-const KG_SEARCH: &str = include_str!("../testdata/kludge-kg-search.json");
-const PROFILES: &str = include_str!("../testdata/kludge-profile-list.txt");
-const NO_CREDS: &str = include_str!("../testdata/kludge-no-credentials.txt");
-const KG_ROOTS: &str = include_str!("../testdata/kludge-kg-roots.json");
-const PRESETS: &str = include_str!("../testdata/kludge-http-presets.json");
-const TOKEN_PRESET: &str = include_str!("../testdata/kludge-http-token-preset.json");
-const LOGIN: &str = include_str!("../testdata/kludge-cloud-login.json");
-const SEND_I: &str = include_str!("../testdata/kludge-http-send-i.txt");
-const OLD_PRESETS: &str = include_str!("../testdata/kludge-old-http-presets.txt");
-const OLD_LOGIN: &str = include_str!("../testdata/kludge-old-cloud-login.txt");
-const OLD_TOKEN: &str = include_str!("../testdata/kludge-old-token-preset.txt");
-const IMPORT: &str = include_str!("../testdata/kludge-http-import.txt");
-const IMPORT_CURL: &str = include_str!("../testdata/kludge-http-import-curl.txt");
-const IMPORT_BAD: &str = include_str!("../testdata/kludge-http-import-curl-bad.txt");
-const HTTP_RUN: &str = include_str!("../testdata/kludge-http-run.txt");
-const OLD_PROFILE: &str = include_str!("../testdata/kludge-old-profile.txt");
-const PROFILE_SHOW: &str = include_str!("../testdata/kludge-profile-show.json");
-const PROFILE_SHOW_REVEAL: &str = include_str!("../testdata/kludge-profile-show-reveal.json");
-const PROFILE_SET: &str = include_str!("../testdata/kludge-profile-set.json");
-const PROFILE_UNSET: &str = include_str!("../testdata/kludge-profile-unset.json");
+pub(crate) const HTTP_LS: &str = include_str!("../testdata/kludge-http-ls.json");
+pub(crate) const NOTES_LS: &str = include_str!("../testdata/kludge-notes-ls.json");
+pub(crate) const KG_SEARCH: &str = include_str!("../testdata/kludge-kg-search.json");
+pub(crate) const PROFILES: &str = include_str!("../testdata/kludge-profile-list.txt");
+pub(crate) const NO_CREDS: &str = include_str!("../testdata/kludge-no-credentials.txt");
+pub(crate) const KG_ROOTS: &str = include_str!("../testdata/kludge-kg-roots.json");
+pub(crate) const PRESETS: &str = include_str!("../testdata/kludge-http-presets.json");
+pub(crate) const TOKEN_PRESET: &str = include_str!("../testdata/kludge-http-token-preset.json");
+pub(crate) const LOGIN: &str = include_str!("../testdata/kludge-cloud-login.json");
+pub(crate) const SEND_I: &str = include_str!("../testdata/kludge-http-send-i.txt");
+// 3.18.0: Kludge 7.2.0's `--json` answers (shapes from `http_cmd.rs` and
+// its tests, fake values): a send, providers, a request.
+pub(crate) const SEND_JSON: &str = include_str!("../testdata/kludge-7.2-http-send.json");
+pub(crate) const SEND_TEXT_JSON: &str = include_str!("../testdata/kludge-7.2-http-send-text.json");
+pub(crate) const PROVIDERS: &str = include_str!("../testdata/kludge-7.2-http-providers.json");
+pub(crate) const PROVIDERS_SHOW: &str =
+    include_str!("../testdata/kludge-7.2-http-providers-show.json");
+pub(crate) const PROVIDERS_NO_CLOUD: &str =
+    include_str!("../testdata/kludge-7.2-http-providers-no-cloud-stderr.txt");
+pub(crate) const SHOW_JSON: &str = include_str!("../testdata/kludge-7.3-http-show.json");
+pub(crate) const HISTORY_LIST: &str = include_str!("../testdata/kludge-6.12-history.json");
+pub(crate) const OLD_PRESETS: &str = include_str!("../testdata/kludge-old-http-presets.txt");
+pub(crate) const OLD_LOGIN: &str = include_str!("../testdata/kludge-old-cloud-login.txt");
+pub(crate) const OLD_TOKEN: &str = include_str!("../testdata/kludge-old-token-preset.txt");
+pub(crate) const IMPORT: &str = include_str!("../testdata/kludge-http-import.txt");
+pub(crate) const IMPORT_CURL: &str = include_str!("../testdata/kludge-http-import-curl.txt");
+pub(crate) const IMPORT_BAD: &str = include_str!("../testdata/kludge-http-import-curl-bad.txt");
+pub(crate) const HTTP_RUN: &str = include_str!("../testdata/kludge-http-run.txt");
+pub(crate) const OLD_PROFILE: &str = include_str!("../testdata/kludge-old-profile.txt");
+pub(crate) const PROFILE_SHOW: &str = include_str!("../testdata/kludge-profile-show.json");
+pub(crate) const PROFILE_SHOW_REVEAL: &str =
+    include_str!("../testdata/kludge-profile-show-reveal.json");
+pub(crate) const PROFILE_SET: &str = include_str!("../testdata/kludge-profile-set.json");
+pub(crate) const PROFILE_UNSET: &str = include_str!("../testdata/kludge-profile-unset.json");
 // Kludge 6.2.0 on a scratch store, fake values only.
-const DB_LIST: &str = include_str!("../testdata/kludge-db-list-6.2.txt");
-const DB_ROWS: &str = include_str!("../testdata/kludge-db-rows.json");
-const DB_ROWS_AFTER: &str = include_str!("../testdata/kludge-db-rows-after.json");
-const DB_ROWS_LAST: &str = include_str!("../testdata/kludge-db-rows-last.json");
-const DB_ROWS_HISTORY: &str = include_str!("../testdata/kludge-db-rows-history.json");
-const DB_GET: &str = include_str!("../testdata/kludge-db-get.json");
-const DB_GET_STDERR: &str = include_str!("../testdata/kludge-db-get-masked-stderr.txt");
-const DB_GET_REVEAL: &str = include_str!("../testdata/kludge-db-get-reveal.json");
-const DB_GET_HISTORY: &str = include_str!("../testdata/kludge-db-get-history.json");
-const DB_NO_ROW: &str = include_str!("../testdata/kludge-db-no-row.txt");
-const OLD_DB_ROWS: &str = include_str!("../testdata/kludge-old-db-rows.txt");
-const OLD_DB_GET: &str = include_str!("../testdata/kludge-old-db-get.txt");
+pub(crate) const DB_LIST: &str = include_str!("../testdata/kludge-db-list-6.2.txt");
+pub(crate) const DB_ROWS: &str = include_str!("../testdata/kludge-db-rows.json");
+pub(crate) const DB_ROWS_AFTER: &str = include_str!("../testdata/kludge-db-rows-after.json");
+pub(crate) const DB_ROWS_LAST: &str = include_str!("../testdata/kludge-db-rows-last.json");
+pub(crate) const DB_ROWS_HISTORY: &str = include_str!("../testdata/kludge-db-rows-history.json");
+pub(crate) const DB_GET: &str = include_str!("../testdata/kludge-db-get.json");
+pub(crate) const DB_GET_STDERR: &str = include_str!("../testdata/kludge-db-get-masked-stderr.txt");
+pub(crate) const DB_GET_REVEAL: &str = include_str!("../testdata/kludge-db-get-reveal.json");
+pub(crate) const DB_GET_HISTORY: &str = include_str!("../testdata/kludge-db-get-history.json");
+pub(crate) const DB_NO_ROW: &str = include_str!("../testdata/kludge-db-no-row.txt");
+pub(crate) const OLD_DB_ROWS: &str = include_str!("../testdata/kludge-old-db-rows.txt");
+pub(crate) const OLD_DB_GET: &str = include_str!("../testdata/kludge-old-db-get.txt");
 // 3.11.0: what 6.3.1 and 6.4.0 say to the form's flags (measured on a
 // scratch store, fake values only).
-const OLD_IMPORT_HELP: &str = include_str!("../testdata/kludge-old-import-help.txt");
-const OLD_IMPORT_DRY_RUN: &str = include_str!("../testdata/kludge-old-import-dry-run.txt");
-const IMPORT_HELP: &str = include_str!("../testdata/kludge-import-help.txt");
-const DRY_RUN: &str = include_str!("../testdata/kludge-import-dry-run.json");
-const IMPORT_TAKEN: &str = include_str!("../testdata/kludge-import-taken.txt");
-const IMPORT_NOT_CURL: &str = include_str!("../testdata/kludge-import-not-curl.txt");
-const IMPORT_SLASH: &str = include_str!("../testdata/kludge-import-slash-collection.txt");
-const IMPORT_EMPTY_FOLDER: &str = include_str!("../testdata/kludge-import-empty-folder.txt");
+pub(crate) const OLD_IMPORT_HELP: &str = include_str!("../testdata/kludge-old-import-help.txt");
+pub(crate) const OLD_IMPORT_DRY_RUN: &str =
+    include_str!("../testdata/kludge-old-import-dry-run.txt");
+pub(crate) const IMPORT_HELP: &str = include_str!("../testdata/kludge-import-help.txt");
+pub(crate) const DRY_RUN: &str = include_str!("../testdata/kludge-import-dry-run.json");
+pub(crate) const IMPORT_TAKEN: &str = include_str!("../testdata/kludge-import-taken.txt");
+pub(crate) const IMPORT_NOT_CURL: &str = include_str!("../testdata/kludge-import-not-curl.txt");
+pub(crate) const IMPORT_SLASH: &str =
+    include_str!("../testdata/kludge-import-slash-collection.txt");
+pub(crate) const IMPORT_EMPTY_FOLDER: &str =
+    include_str!("../testdata/kludge-import-empty-folder.txt");
 // 3.11.1: the searches. Measured with 6.6.0 on a scratch store (fake
 // notes, a scratch repo): `nothing matches`, an embedder that does not
 // answer, `kg neighbourhood` with nothing indexed, `ask` and `embeddings`
@@ -59,40 +73,49 @@ const IMPORT_EMPTY_FOLDER: &str = include_str!("../testdata/kludge-import-empty-
 // mismatch, a bundled model that is not there for a failed probe): the
 // fallback note, a dimension mismatch, a missing model, `embeddings
 // check` (text and `--json`), `server status` around a re-embed.
-const NOTES_SEARCH: &str = include_str!("../testdata/kludge-notes-search.json");
-const NOTES_RELATED: &str = include_str!("../testdata/kludge-notes-related.json");
-const KG_SYMBOL: &str = include_str!("../testdata/kludge-kg-symbol.json");
-const KG_SEARCH_DOWN: &str = include_str!("../testdata/kludge-kg-search-embed-down.txt");
-const RELATED_DOWN: &str = include_str!("../testdata/kludge-notes-related-embed-down.txt");
-const EMBED_DIMS: &str = include_str!("../testdata/kludge-embed-dims.txt");
-const EMBED_NO_MODEL: &str = include_str!("../testdata/kludge-embed-no-model.txt");
-const VECTORS_UNAVAILABLE: &str = include_str!("../testdata/kludge-vectors-unavailable.txt");
-const NEIGHBOURHOOD_EMPTY: &str = include_str!("../testdata/kludge-kg-neighbourhood-empty.txt");
-const NEIGHBOURHOOD_EMPTY_STDERR: &str =
+pub(crate) const NOTES_SEARCH: &str = include_str!("../testdata/kludge-notes-search.json");
+pub(crate) const NOTES_RELATED: &str = include_str!("../testdata/kludge-notes-related.json");
+pub(crate) const KG_SYMBOL: &str = include_str!("../testdata/kludge-kg-symbol.json");
+pub(crate) const KG_SEARCH_DOWN: &str = include_str!("../testdata/kludge-kg-search-embed-down.txt");
+pub(crate) const RELATED_DOWN: &str =
+    include_str!("../testdata/kludge-notes-related-embed-down.txt");
+pub(crate) const EMBED_DIMS: &str = include_str!("../testdata/kludge-embed-dims.txt");
+pub(crate) const EMBED_NO_MODEL: &str = include_str!("../testdata/kludge-embed-no-model.txt");
+pub(crate) const VECTORS_UNAVAILABLE: &str =
+    include_str!("../testdata/kludge-vectors-unavailable.txt");
+pub(crate) const NEIGHBOURHOOD_EMPTY: &str =
+    include_str!("../testdata/kludge-kg-neighbourhood-empty.txt");
+pub(crate) const NEIGHBOURHOOD_EMPTY_STDERR: &str =
     include_str!("../testdata/kludge-kg-neighbourhood-empty-stderr.txt");
-const NOTHING_MATCHES: &str = include_str!("../testdata/kludge-notes-search-nothing.txt");
-const OLD_ASK: &str = include_str!("../testdata/kludge-old-ask.txt");
-const OLD_EMBEDDINGS: &str = include_str!("../testdata/kludge-old-embeddings-check.txt");
+pub(crate) const NOTHING_MATCHES: &str =
+    include_str!("../testdata/kludge-notes-search-nothing.txt");
+pub(crate) const OLD_ASK: &str = include_str!("../testdata/kludge-old-ask.txt");
+pub(crate) const OLD_EMBEDDINGS: &str = include_str!("../testdata/kludge-old-embeddings-check.txt");
 // 3.14.0: Kludge 6.10.0's real `ask` (scratch store, fake notes and code,
 // the echo agent; the answer's text chunks rewritten, the sources and
 // errors as Kludge printed them).
-const ASK_JSONL: &str = include_str!("../testdata/kludge-ask.jsonl");
-const ASK_HELP: &str = include_str!("../testdata/kludge-ask-help.txt");
-const ASK_USAGE: &str = include_str!("../testdata/kludge-ask-usage.txt");
-const ASK_NO_AGENT: &str = include_str!("../testdata/kludge-ask-no-agent.jsonl");
-const ASK_NO_AGENT_STDERR: &str = include_str!("../testdata/kludge-ask-no-agent-stderr.txt");
-const ASK_NOTHING: &str = include_str!("../testdata/kludge-ask-nothing.jsonl");
-const ASK_NOTHING_STDERR: &str = include_str!("../testdata/kludge-ask-nothing-stderr.txt");
-const ASK_FALLBACK_STDERR: &str = include_str!("../testdata/kludge-ask-fallback-stderr.txt");
-const ASK_ROOTS: &str = include_str!("../testdata/kludge-6.10-kg-roots.json");
-const CONFIG_SEARCH: &str = include_str!("../testdata/kludge-config-search.toml");
+pub(crate) const ASK_JSONL: &str = include_str!("../testdata/kludge-ask.jsonl");
+pub(crate) const ASK_HELP: &str = include_str!("../testdata/kludge-ask-help.txt");
+pub(crate) const ASK_USAGE: &str = include_str!("../testdata/kludge-ask-usage.txt");
+pub(crate) const ASK_NO_AGENT: &str = include_str!("../testdata/kludge-ask-no-agent.jsonl");
+pub(crate) const ASK_NO_AGENT_STDERR: &str =
+    include_str!("../testdata/kludge-ask-no-agent-stderr.txt");
+pub(crate) const ASK_NOTHING: &str = include_str!("../testdata/kludge-ask-nothing.jsonl");
+pub(crate) const ASK_NOTHING_STDERR: &str =
+    include_str!("../testdata/kludge-ask-nothing-stderr.txt");
+pub(crate) const ASK_FALLBACK_STDERR: &str =
+    include_str!("../testdata/kludge-ask-fallback-stderr.txt");
+pub(crate) const ASK_ROOTS: &str = include_str!("../testdata/kludge-6.10-kg-roots.json");
+pub(crate) const CONFIG_SEARCH: &str = include_str!("../testdata/kludge-config-search.toml");
 // Kludge 6.12.0 on a scratch store (fake secrets, a localhost server):
 // `http history show` masked and revealed, `ask --dry-run --json`, an
 // ask whose code sources carry their root.
-const HISTORY_612: &str = include_str!("../testdata/kludge-6.12-history-show.txt");
-const HISTORY_612_STDERR: &str = include_str!("../testdata/kludge-6.12-history-show-stderr.txt");
-const HISTORY_612_REVEAL: &str = include_str!("../testdata/kludge-6.12-history-show-reveal.txt");
-const ASK_612: &str = include_str!("../testdata/kludge-6.12-ask.jsonl");
+pub(crate) const HISTORY_612: &str = include_str!("../testdata/kludge-6.12-history-show.txt");
+pub(crate) const HISTORY_612_STDERR: &str =
+    include_str!("../testdata/kludge-6.12-history-show-stderr.txt");
+pub(crate) const HISTORY_612_REVEAL: &str =
+    include_str!("../testdata/kludge-6.12-history-show-reveal.txt");
+pub(crate) const ASK_612: &str = include_str!("../testdata/kludge-6.12-ask.jsonl");
 pub const DRY_612: (&str, &str) = (
     include_str!("../testdata/kludge-6.12-ask-dry-run.jsonl"),
     "",
@@ -107,30 +130,42 @@ pub const DRY_612_MISSING: (&str, &str) = (
 );
 // Kludge 6.11.0 on a scratch store: the server's JSON status, a check
 // while it re-embeds, the searches' fallback rows.
-const STATUS_611: &str = include_str!("../testdata/kludge-6.11-server-status.json");
-const STATUS_611_REEMBEDDING: &str =
+pub(crate) const STATUS_611: &str = include_str!("../testdata/kludge-6.11-server-status.json");
+pub(crate) const STATUS_611_REEMBEDDING: &str =
     include_str!("../testdata/kludge-6.11-server-status-reembedding.json");
-const STATUS_611_OFF: &str = include_str!("../testdata/kludge-6.11-server-status-off.json");
-const CHECK_611_REEMBEDDING: &str =
+pub(crate) const STATUS_611_OFF: &str =
+    include_str!("../testdata/kludge-6.11-server-status-off.json");
+pub(crate) const CHECK_611_REEMBEDDING: &str =
     include_str!("../testdata/kludge-6.11-embeddings-check-reembedding.json");
-const KG_FALLBACK_611: &str = include_str!("../testdata/kludge-6.11-kg-search-fallback.json");
-const RELATED_FALLBACK_611_JSON: &str =
+pub(crate) const KG_FALLBACK_611: &str =
+    include_str!("../testdata/kludge-6.11-kg-search-fallback.json");
+pub(crate) const RELATED_FALLBACK_611_JSON: &str =
     include_str!("../testdata/kludge-6.11-notes-related-fallback.json");
-const RELATED_FALLBACK_611: &str =
+pub(crate) const RELATED_FALLBACK_611: &str =
     include_str!("../testdata/kludge-6.11-notes-related-fallback-stderr.txt");
-const EMBEDDINGS_CHECK: &str = include_str!("../testdata/kludge-embeddings-check.txt");
-const VECTORS_NO_MODEL: &str = include_str!("../testdata/kludge-vectors-unavailable-no-model.txt");
-const KG_SEARCH_DIMS: &str = include_str!("../testdata/kludge-kg-search-dims.txt");
-const KG_SEARCH_UPGRADING: &str = include_str!("../testdata/kludge-kg-search-upgrading.txt");
-const CHECK_JSON: &str = include_str!("../testdata/kludge-embeddings-check.json");
-const CHECK_MISMATCH: &str = include_str!("../testdata/kludge-embeddings-check-mismatch.json");
-const CHECK_MISMATCH_TEXT: &str = include_str!("../testdata/kludge-embeddings-check-mismatch.txt");
-const CHECK_FAILED: &str = include_str!("../testdata/kludge-embeddings-check-failed.json");
-const CHECK_ASSUMED: &str = include_str!("../testdata/kludge-embeddings-check-assumed.json");
-const OLD_CHECK_JSON: &str = include_str!("../testdata/kludge-old-embeddings-check-json.txt");
-const STATUS_NOT_RUNNING: &str = include_str!("../testdata/kludge-server-status-not-running.txt");
-const STATUS_REEMBEDDING: &str = include_str!("../testdata/kludge-server-status-reembedding.txt");
-const STATUS_REEMBEDDED: &str = include_str!("../testdata/kludge-server-status-reembedded.txt");
+pub(crate) const EMBEDDINGS_CHECK: &str = include_str!("../testdata/kludge-embeddings-check.txt");
+pub(crate) const VECTORS_NO_MODEL: &str =
+    include_str!("../testdata/kludge-vectors-unavailable-no-model.txt");
+pub(crate) const KG_SEARCH_DIMS: &str = include_str!("../testdata/kludge-kg-search-dims.txt");
+pub(crate) const KG_SEARCH_UPGRADING: &str =
+    include_str!("../testdata/kludge-kg-search-upgrading.txt");
+pub(crate) const CHECK_JSON: &str = include_str!("../testdata/kludge-embeddings-check.json");
+pub(crate) const CHECK_MISMATCH: &str =
+    include_str!("../testdata/kludge-embeddings-check-mismatch.json");
+pub(crate) const CHECK_MISMATCH_TEXT: &str =
+    include_str!("../testdata/kludge-embeddings-check-mismatch.txt");
+pub(crate) const CHECK_FAILED: &str =
+    include_str!("../testdata/kludge-embeddings-check-failed.json");
+pub(crate) const CHECK_ASSUMED: &str =
+    include_str!("../testdata/kludge-embeddings-check-assumed.json");
+pub(crate) const OLD_CHECK_JSON: &str =
+    include_str!("../testdata/kludge-old-embeddings-check-json.txt");
+pub(crate) const STATUS_NOT_RUNNING: &str =
+    include_str!("../testdata/kludge-server-status-not-running.txt");
+pub(crate) const STATUS_REEMBEDDING: &str =
+    include_str!("../testdata/kludge-server-status-reembedding.txt");
+pub(crate) const STATUS_REEMBEDDED: &str =
+    include_str!("../testdata/kludge-server-status-reembedded.txt");
 
 /// What `embeddings check` the fake has (3.12.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -151,7 +186,7 @@ pub enum CheckMode {
 
 /// `db rows <table> --prefix <p>`: the table's fixture rows whose key
 /// starts with `p`, one page.
-fn db_prefix_page(table: &str, p: &str) -> String {
+pub(crate) fn db_prefix_page(table: &str, p: &str) -> String {
     let pages: &[&str] = if table == "http/history" {
         &[DB_ROWS_HISTORY]
     } else {
@@ -169,7 +204,7 @@ fn db_prefix_page(table: &str, p: &str) -> String {
 }
 
 /// `db get` of a plain row (nothing masked).
-fn db_plain(table: &str, key: &str, value: &str) -> String {
+pub(crate) fn db_plain(table: &str, key: &str, value: &str) -> String {
     serde_json::json!({"table": table, "key": key, "value": value, "masked": false,
         "bytes": value.len()})
     .to_string()
@@ -206,6 +241,10 @@ pub struct Fake {
     /// Kludge 7.0.0 with its store closed: every call but `--version`
     /// and a `--help` prints this one line on stderr and exits 1.
     pub closed: Mutex<Option<&'static str>>,
+    /// Kludge without the Cloud addon (3.18.0): `http providers` says so.
+    pub no_cloud: AtomicBool,
+    /// `http send --edit -` refuses the edit (exit 2, Kludge 7.3.0's line).
+    pub refuse_edit: AtomicBool,
     /// What `--version` prints ("" as before 3.17.1's fakes: no version,
     /// so queries stay in argv). `kludge-7.1-version.txt`: 7.1.0, whose
     /// searches take `-` and read the query from stdin.
@@ -213,7 +252,7 @@ pub struct Fake {
 }
 
 /// The verbs Kludge 7.1.0 reads a `-` query for, and where the `-` is.
-fn stdin_query_at(a: &[&str]) -> Option<usize> {
+pub(crate) fn stdin_query_at(a: &[&str]) -> Option<usize> {
     match a {
         ["notes", "search", "-", ..]
         | ["kg", "search", "-", ..]
@@ -540,7 +579,39 @@ impl Runner for Fake {
             ["http", "token", "--preset", ..] if self.old => usage(2, OLD_TOKEN),
             ["http", "presets", ..] => ok(PRESETS),
             ["http", "token", "--preset", ..] => ok(TOKEN_PRESET),
+            // 3.18.0: `--json`, the status line on stderr; `--provider`
+            // says where the body came from first.
+            ["http", "send", .., "--provider", name] => noted(
+                SEND_JSON,
+                &format!("provider {name}: body from the schema\nHTTP 200 OK  12 ms  120 B\n"),
+            ),
+            ["http", "send", ..]
+                if a.contains(&"--edit") && self.refuse_edit.load(Ordering::Relaxed) =>
+            {
+                usage(2, "kludge: http send --edit: unknown field `bogus`\n")
+            }
+            ["http", "send", path, ..] if a.contains(&"--json") => noted(
+                if path.contains("text") {
+                    SEND_TEXT_JSON
+                } else {
+                    SEND_JSON
+                },
+                "HTTP 200 OK  12 ms  120 B\n",
+            ),
             ["http", "send", ..] => ok(SEND_I),
+            ["http", "providers", "show", name, ..] if self.no_cloud.load(Ordering::Relaxed) => {
+                usage(
+                    1,
+                    &format!("http providers: provider {name} (needs the Cloud addon)\n"),
+                )
+            }
+            ["http", "providers", "show", ..] => ok(PROVIDERS_SHOW),
+            ["http", "providers", ..] if self.no_cloud.load(Ordering::Relaxed) => {
+                usage(1, PROVIDERS_NO_CLOUD)
+            }
+            ["http", "providers", ..] => ok(PROVIDERS),
+            ["http", "history", "-n", ..] => ok(HISTORY_LIST),
+            ["http", "show", _, "--json", ..] => ok(SHOW_JSON),
             ["cloud", "login", ..] => ok(LOGIN),
             ["cloud", "logout", ..] => ok(""),
             ["kg", "roots", ..] if self.unindexed.load(Ordering::Relaxed) => {
@@ -704,7 +775,7 @@ impl Runner for Fake {
 /// `nothing` and `fallback` carry Kludge's stderr notes, `hold on` waits to
 /// be stopped (2 s), anything else is the answer (`v612`: 6.12.0's, its
 /// code sources with their root).
-fn ask_answer(
+pub(crate) fn ask_answer(
     q: &str,
     cancel: Option<&AtomicBool>,
     v612: bool,
@@ -744,7 +815,27 @@ pub fn fake() -> (KludgeSource, Arc<Fake>) {
 }
 
 pub fn fake_kludge(old: bool) -> (KludgeSource, Arc<Fake>) {
-    let f = Arc::new(Fake {
+    let f = fake_runner(old);
+    let mut k = KludgeSource::with_runner(f.clone(), PathBuf::from("/x/kludge"));
+    k.debounce_scale = 0.1;
+    (k, f)
+}
+
+/// HTTP's tree (3.18.0) on the fake Kludge.
+pub fn fake_http() -> (KludgeSource, Arc<Fake>) {
+    fake_http_kludge(false)
+}
+
+pub fn fake_http_kludge(old: bool) -> (KludgeSource, Arc<Fake>) {
+    let f = fake_runner(old);
+    let mut k = crate::sources::http::with_runner(f.clone(), PathBuf::from("/x/kludge"));
+    k.debounce_scale = 0.1;
+    (k, f)
+}
+
+/// The fake Kludge (`old`: 5.17.0's verbs).
+pub fn fake_runner(old: bool) -> Arc<Fake> {
+    Arc::new(Fake {
         calls: Mutex::new(Vec::new()),
         inputs: Mutex::new(Vec::new()),
         old,
@@ -757,11 +848,10 @@ pub fn fake_kludge(old: bool) -> (KludgeSource, Arc<Fake>) {
         status: Mutex::new(STATUS_NOT_RUNNING),
         v612: Mutex::new(None),
         closed: Mutex::new(None),
+        no_cloud: AtomicBool::new(false),
+        refuse_edit: AtomicBool::new(false),
         version: Mutex::new(""),
-    });
-    let mut k = KludgeSource::with_runner(f.clone(), PathBuf::from("/x/kludge"));
-    k.debounce_scale = 0.1;
-    (k, f)
+    })
 }
 
 pub fn waker() -> Waker {
@@ -781,7 +871,7 @@ pub fn settle(k: &mut KludgeSource, path: &[usize], q: &str, done: impl Fn(&Klud
     }
 }
 
-fn texts(rows: &[Row]) -> Vec<String> {
+pub(crate) fn texts(rows: &[Row]) -> Vec<String> {
     rows.iter()
         .map(|r| match r {
             Row::Node {
@@ -798,7 +888,7 @@ fn texts(rows: &[Row]) -> Vec<String> {
         .collect()
 }
 
-fn loading(k: &KludgeSource, path: &[usize]) -> bool {
+pub(crate) fn loading(k: &KludgeSource, path: &[usize]) -> bool {
     texts(&k.rows_at(path, 0, "")) == ["(loading…)"]
 }
 
@@ -810,7 +900,8 @@ fn the_top_level_names_the_profile_and_lists_the_groups() {
         texts(&k.rows_at(&[], 0, "")),
         [
             "Profile: local",
-            "HTTP",
+            // 3.18.0: HTTP's old place, a dim note (`HTTP_MOVED`).
+            "",
             "Notes",
             "Code index (kg)",
             "Cloud",
@@ -823,97 +914,6 @@ fn the_top_level_names_the_profile_and_lists_the_groups() {
     );
     assert_eq!(k.crumbs(&[]), ["Kludge (local)"]);
     assert_eq!(k.rows_at(&[], 0, "").len(), TOP_ROWS);
-}
-
-#[test]
-fn http_loads_on_first_visit_then_nests() {
-    let (mut k, f) = fake();
-    let w = waker();
-    k.visit(&[1], "", &w);
-    assert!(loading(&k, &[1]), "a dim loading row first");
-    settle(&mut k, &[1], "", |k| !loading(k, &[1]));
-    assert_eq!(
-        texts(&k.rows_at(&[1], 0, "")),
-        [
-            "Tokens",
-            "Import curl",
-            "Import file…",
-            "cfaas-aws (REAL AWS - costs money - the AWS step only)",
-            "cfaas-local (no AWS)",
-            "MyTestCollection",
-            "Help"
-        ]
-    );
-    // The count on HTTP: its requests (11), not the menu rows.
-    let top = k.rows_at(&[], 0, "");
-    assert!(matches!(&top[1], Row::Node { tag, child: Some(1), .. } if tag == "11"));
-    assert_eq!(
-        texts(&k.rows_at(&[1, 4], 0, "")),
-        ["agentcore-addition", "bedrock-sim-addition"]
-    );
-    assert_eq!(texts(&k.rows_at(&[1, 4, 0], 0, ""))[0], "GET ping");
-    assert_eq!(
-        k.crumbs(&[1, 4, 0]),
-        [
-            "Kludge (local)",
-            "HTTP",
-            "cfaas-local (no AWS)",
-            "agentcore-addition"
-        ]
-    );
-    // Search at a middle level: that subtree's leaves, with their path.
-    let hits = k.rows_at(&[1, 4], 0, "PING");
-    let tags: Vec<String> = hits
-        .iter()
-        .map(|r| match r {
-            Row::Node { text, tag, .. } => format!("{text} | {tag}"),
-            _ => unreachable!(),
-        })
-        .collect();
-    assert_eq!(
-        tags,
-        [
-            "GET ping | agentcore-addition",
-            "GET ping | bedrock-sim-addition"
-        ]
-    );
-    // One `http ls`, however often the level is visited.
-    let ls = f
-        .calls
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|c| c.len() >= 2 && c[..2] == ["http", "ls"])
-        .count();
-    assert_eq!(ls, 1);
-}
-
-#[test]
-fn enter_on_a_request_shows_http_show_and_ctrl_enter_sends_in_a_run() {
-    let (mut k, _) = fake();
-    settle(&mut k, &[1], "", |k| !loading(k, &[1]));
-    let row = k.rows_at(&[1, 4, 0], 0, "").remove(0);
-    let Action::Detail(id) = k.activate(&row) else {
-        panic!("a request opens its detail")
-    };
-    k.open_detail(id, &waker());
-    let t = Instant::now();
-    while k.detail(id).unwrap().body == Body::Loading && t.elapsed() < Duration::from_secs(2) {
-        k.visit(&[1, 4, 0], "", &waker());
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    assert_eq!(
-        k.detail(id).unwrap(),
-        Detail {
-            title: "GET ping".into(),
-            body: Body::Text {
-                text: "GET cfaas-local (no AWS)/agentcore-addition/ping".into(),
-                truncated: false
-            }
-        }
-    );
-    // Ctrl+Enter sends in the panel's run view, never a terminal.
-    assert_eq!(k.ctrl_enter(id), Some(Op::Run(id as usize)));
 }
 
 #[test]
@@ -1031,23 +1031,23 @@ fn run_verbs_wait_for_enter_and_profiles_reset_what_was_loaded() {
             .any(|c| c.len() >= 2 && c[..2] == ["kg", "show"]),
         "nothing runs until Enter"
     );
-    // Picking a profile passes --profile and reloads HTTP.
-    settle(&mut k, &[1], "", |k| !loading(k, &[1]));
+    // Picking a profile passes --profile and reloads Cloud's S3.
+    settle(&mut k, &[4, 2], "", |k| !loading(k, &[4, 2]));
     k.set_profile("dev");
     assert_eq!(k.crumbs(&[]), ["Kludge (dev)"]);
-    k.visit(&[1], "", &w);
-    assert!(loading(&k, &[1]));
-    settle(&mut k, &[1], "", |k| !loading(k, &[1]));
+    k.visit(&[4, 2], "", &w);
+    assert!(loading(&k, &[4, 2]));
+    settle(&mut k, &[4, 2], "", |k| !loading(k, &[4, 2]));
     let last_ls = f
         .calls
         .lock()
         .unwrap()
         .iter()
         .rev()
-        .find(|c| c.len() >= 2 && c[..2] == ["http", "ls"])
+        .find(|c| c.len() >= 3 && c[..3] == ["cloud", "s3", "ls"])
         .cloned()
         .unwrap();
-    assert_eq!(last_ls, ["http", "ls", "--json", "--profile", "dev"]);
+    assert_eq!(last_ls, ["cloud", "s3", "ls", "--json", "--profile", "dev"]);
     // Profile rows: Kludge's active first, then each profile.
     settle(&mut k, &[0], "", |k| !loading(k, &[0]));
     let p = k.rows_at(&[0], 0, "");
@@ -1096,7 +1096,7 @@ fn binary_lookup_order_and_absence() {
 }
 
 /// The run view of `id` once its run is over (2 s at most).
-fn finished(k: &mut KludgeSource, id: u64) -> Detail {
+pub(crate) fn finished(k: &mut KludgeSource, id: u64) -> Detail {
     let t = Instant::now();
     loop {
         k.receive();
@@ -1118,14 +1118,14 @@ fn finished(k: &mut KludgeSource, id: u64) -> Detail {
     }
 }
 
-fn spans(d: &Detail) -> &[Span] {
+pub(crate) fn spans(d: &Detail) -> &[Span] {
     match &d.body {
         Body::Rich { spans, .. } => spans,
         other => panic!("a rich body, not {other:?}"),
     }
 }
 
-fn shown(d: &Detail) -> String {
+pub(crate) fn shown(d: &Detail) -> String {
     spans(d)
         .iter()
         .map(|s| {
@@ -1138,71 +1138,20 @@ fn shown(d: &Detail) -> String {
         .collect()
 }
 
-fn calls(f: &Fake) -> Vec<Vec<String>> {
+pub(crate) fn calls(f: &Fake) -> Vec<Vec<String>> {
     f.calls.lock().unwrap().clone()
-}
-
-#[test]
-fn tokens_are_the_presets_and_enter_fetches_into_a_masked_token_view() {
-    let (mut k, f) = fake();
-    settle(&mut k, &[], "", |k| k.active.is_some());
-    settle(&mut k, &[1], "", |k| !loading(k, &[1]));
-    settle(&mut k, &[1, 0], "", |k| !loading(k, &[1, 0]));
-    let rows = k.rows_at(&[1, 0], 0, "");
-    assert_eq!(
-        texts(&rows),
-        ["Fetch all", "Okta (client credentials)", "Auth0 dev"]
-    );
-    let hint = |rows: &[Row], i: usize| match &rows[i] {
-        Row::Node { hint, .. } => hint.clone(),
-        _ => unreachable!(),
-    };
-    assert!(hint(&rows, 2).starts_with("no token cached · password · dev.auth0.test"));
-    assert!(
-        !calls(&f)
-            .iter()
-            .any(|c| c.len() >= 2 && c[..2] == ["http", "show"]),
-        "no per-request scan"
-    );
-    let Action::Kludge(Op::Run(n)) = k.activate(&rows[2]) else {
-        panic!("Enter fetches")
-    };
-    let id = k.start_run(n, &waker()).unwrap();
-    let d = finished(&mut k, id);
-    assert_eq!(d.title, "token: Auth0 dev");
-    let secret: Vec<&Span> = spans(&d).iter().filter(|s| s.secret).collect();
-    assert_eq!(secret.len(), 1);
-    assert_eq!(secret[0].text, "fake-preset-token-0000-wxyz");
-    let text = shown(&d);
-    assert!(text.contains("token    ••••••••wxyz"), "{text}");
-    assert!(text.contains("source   fetched"), "{text}");
-    assert!(!text.contains("fake-preset"), "masked: {text}");
-    assert!(calls(&f).contains(&vec![
-        "http".into(),
-        "token".into(),
-        "--preset".into(),
-        "AUTH0_DEV".into(),
-        "--json".into()
-    ]));
-    // The row's hint now knows the fetched token's expiry.
-    let rows = k.rows_at(&[1, 0], 0, "");
-    assert!(hint(&rows, 2).starts_with("expire"), "{}", hint(&rows, 2));
-    // Closing the view drops the token.
-    k.close_detail(id);
-    let d = k.detail(id).unwrap();
-    assert!(spans(&d).iter().all(|s| !s.secret));
-    assert!(shown(&d).contains("dropped when its view closed"));
 }
 
 #[test]
 fn an_older_kludge_says_so_and_login_never_falls_back_to_cloud_check() {
     let (mut k, f) = fake_kludge(true);
-    settle(&mut k, &[1], "", |k| !loading(k, &[1]));
-    settle(&mut k, &[1, 0], "", |k| !loading(k, &[1, 0]));
-    let rows = k.rows_at(&[1, 0], 0, "");
+    // HTTP's token presets (its own tree since 3.18.0).
+    let (mut h, _) = fake_http_kludge(true);
+    settle(&mut h, &[2], "", |k| !loading(k, &[2]));
+    let rows = h.rows_at(&[2], 0, "");
     assert_eq!(texts(&rows), ["(needs a newer Kludge (update Kludge))"]);
     assert_eq!(
-        k.activate(&rows[0]),
+        h.activate(&rows[0]),
         Action::Nothing,
         "it does nothing else"
     );
@@ -1246,48 +1195,6 @@ fn login_stores_credentials_shows_who_and_reloads_cloud() {
         .collect();
     assert_eq!(login, [["cloud", "login", "local", "--json"]]);
     assert!(loading(&k, &[4, 2]), "Cloud reloads after a login");
-}
-
-#[test]
-fn a_send_streams_masks_auth_headers_and_outlives_its_view() {
-    let (mut k, _) = fake();
-    settle(&mut k, &[1], "", |k| !loading(k, &[1]));
-    let row = k.rows_at(&[1, 4, 0], 0, "").remove(0);
-    let Row::Node { id: n, .. } = row else {
-        unreachable!()
-    };
-    let Some(Op::Run(n)) = k.ctrl_enter(n) else {
-        panic!()
-    };
-    let id = k.start_run(n, &waker()).unwrap();
-    let d = finished(&mut k, id);
-    assert_eq!(d.title, "kludge http send GET ping");
-    let secrets: Vec<&str> = spans(&d)
-        .iter()
-        .filter(|s| s.secret)
-        .map(|s| s.text.as_str())
-        .collect();
-    assert_eq!(
-        secrets,
-        [
-            "sid=fake-cookie-value-5678; Path=/",
-            "fake-api-key-abcd",
-            "fake-not-a-real-token-1234"
-        ]
-    );
-    let text = shown(&d);
-    assert!(text.starts_with("HTTP 200 OK"), "{text}");
-    assert!(text.contains("content-type: application/json"));
-    assert!(!text.contains("fake-api-key"));
-    // Ctrl+c copies the real text, and history must skip it.
-    let (copied, secret) = d.body.copy_text().unwrap();
-    assert!(copied.contains("x-api-key: fake-api-key-abcd") && secret);
-    // Leaving keeps the run: its row's tag and Ctrl+o bring it back.
-    k.close_detail(id);
-    let row = k.rows_at(&[1, 4, 0], 0, "").remove(0);
-    assert!(matches!(&row, Row::Node { tag, .. } if tag.starts_with("exit 0 · ")));
-    assert_eq!(k.ctrl_o(n as u64), Some(Op::LastRun(n)));
-    assert!(k.keys(&row).contains(&"Ctrl+o last send".to_string()));
 }
 
 #[test]
@@ -1489,83 +1396,124 @@ fn with_ply_2_7_open_kludge_and_a_hit_ask_where_and_open_a_new_pane() {
     assert_eq!(k.take_preselect(&pick), Some(0));
 }
 
+/// 3.18.0, Ply 3.3.0: a hit's picker starts with a new pane beside each
+/// of the root's panes, the first highlighted; Enter splits beside that
+/// pane (`--at`, `--at-title` only for a pane Pluck named), the session
+/// is remembered, and a pane Ply says is gone gets a new tab, said.
 #[test]
-fn http_show_reveals_by_running_again_and_forgets_it_on_close() {
-    let (mut k, f) = fake();
-    settle(&mut k, &[1], "", |k| !loading(k, &[1]));
-    let row = k.rows_at(&[1, 4, 0], 0, "").remove(0);
-    let Action::Detail(id) = k.activate(&row) else {
-        panic!()
+fn with_ply_3_3_a_hit_opens_beside_the_roots_pane_or_says_where_it_went() {
+    let (mut k, _) = fake();
+    k.home = Some(PathBuf::from("/Users/me"));
+    let ply = Arc::new(crate::ply::tests::FakePly::new(
+        "ply 3.3.0\n",
+        crate::ply::tests::LS,
+    ));
+    k.ply = Some(ply.clone());
+    let hit = || {
+        (
+            vec!["/x/kludge".to_string(), "/Users/me/src/demo/a.py:3".into()],
+            Some("/Users/me/src/demo".to_string()),
+        )
     };
-    k.open_detail(id, &waker());
-    assert!(k.can_reveal(id));
-    k.reveal(id, true, &waker());
-    let t = Instant::now();
-    while k.detail(id).unwrap().body == Body::Loading && t.elapsed() < Duration::from_secs(2) {
-        k.receive();
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    let d = k.detail(id).unwrap();
-    assert_eq!(d.title, "GET ping (revealed)");
-    assert!(matches!(&d.body, Body::Text { text, .. } if text.ends_with("with secrets")));
-    assert!(
-        calls(&f)
-            .iter()
-            .any(|c| c.contains(&"--reveal".to_string()))
+    let (argv, root) = hit();
+    k.set_picker(argv, root);
+    let pick = [3, 0, PICK];
+    settle(&mut k, &pick, "", |k| !loading(k, &pick));
+    let rows = k.rows_at(&pick, 0, "");
+    assert_eq!(
+        texts(&rows),
+        [
+            "new pane next to demo · tab 1 · ~/src/demo · idle",
+            "new pane next to demo · tab 2 · ~/src/demo/api · bash",
+            "new pane next to demo · tab 3 · ~/src/demo/sub · ply",
+            "work · new pane here",
+            "demo · new pane here",
+            "work · new tab",
+            "demo · new tab",
+            "notes",
+            "old",
+            "New Ply session demo-2 in ~/src/demo",
+        ]
     );
-    k.close_detail(id);
-    assert!(!k.details.contains_key(&(REVEAL_ID | id)));
-    let d = k.detail(id).unwrap();
-    assert_eq!(d.title, "GET ping");
-}
-
-/// Live, against the installed `kludge` (no AWS: Tokens and Login only
-/// ask it whether it knows the verb; the send goes to the localhost ping
-/// request, which needs a server on 127.0.0.1:8080).
-/// `cargo test kludge_live -- --ignored --nocapture`.
-#[test]
-#[ignore]
-fn kludge_live_tokens_login_and_a_localhost_send() {
-    if std::env::var_os("PLUCK_LIVE_REAL_TOOLS").is_none() {
-        eprintln!("skipped: drives the user's real tools; set PLUCK_LIVE_REAL_TOOLS=1 to run it");
-        return;
-    }
-    let bin = detect().expect("kludge installed");
-    let mut k = KludgeSource::new(bin);
-    settle(&mut k, &[], "", |k| k.active.is_some());
-    settle(&mut k, &[1], "", |k| !loading(k, &[1]));
-    settle(&mut k, &[1, 0], "", |k| !loading(k, &[1, 0]));
-    let tokens = texts(&k.rows_at(&[1, 0], 0, ""));
-    eprintln!("Tokens: {tokens:?}");
-    let login = k.rows_at(&[4], 0, "").remove(0);
-    let Action::Kludge(Op::Run(n)) = k.activate(&login) else {
+    assert_eq!(k.take_preselect(&pick), Some(0));
+    let runs = || {
+        ply.calls()
+            .into_iter()
+            .filter(|c| c[0] == "run")
+            .collect::<Vec<_>>()
+    };
+    let opened = |k: &mut KludgeSource| {
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(2) {
+            if let Some(s) = k.take_status()
+                && s.contains("open in Ply")
+            {
+                return s;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        "no status".to_string()
+    };
+    // Beside Issei's launch (a title Pluck gave): `--at-title`.
+    let Action::Kludge(Op::RunIn(n)) = k.activate(&rows[1]) else {
+        panic!("{:?}", k.activate(&rows[1]))
+    };
+    assert!(k.run_in(n, &waker()));
+    assert_eq!(opened(&mut k), "kludge · a.py:3: open in Ply demo · tab 2");
+    assert_eq!(
+        runs()[0][..8],
+        [
+            "run",
+            "demo",
+            "--split",
+            "right",
+            "--at",
+            "1",
+            "--at-title",
+            "demo · local · run"
+        ]
+    );
+    assert_eq!(
+        k.places
+            .get("kludge:/Users/me/src/demo")
+            .map(String::as_str),
+        Some("ply-at:demo")
+    );
+    // Beside `quick` (not a title Pluck gives): no `--at-title`; Ply says
+    // it is gone, so a new tab of the same session, and the footer says so.
+    ply.at_errs
+        .lock()
+        .unwrap()
+        .push("Error: run: no such pane: 2\n");
+    let (argv, root) = hit();
+    k.set_picker(argv, root);
+    settle(&mut k, &pick, "", |k| !loading(k, &pick));
+    assert_eq!(
+        k.take_preselect(&pick),
+        Some(0),
+        "the session kept: its first pane"
+    );
+    let rows = k.rows_at(&pick, 0, "");
+    let Action::Kludge(Op::RunIn(n)) = k.activate(&rows[2]) else {
         panic!()
     };
-    let id = k.start_run(n, &waker()).unwrap();
-    let d = finished(&mut k, id);
-    eprintln!("Login: {:?} / {}", d.body_state(), shown(&d).trim());
-    // The ping: HTTP › cfaas-local › agentcore-addition › GET ping.
-    let http = texts(&k.rows_at(&[1], 0, ""));
-    let local = http
-        .iter()
-        .position(|t| t.starts_with("cfaas-local"))
-        .unwrap();
-    assert!(http[local].contains("no AWS"));
-    let ping = k.rows_at(&[1, local, 0], 0, "").remove(0);
-    let Row::Node { id: n, text, .. } = &ping else {
-        unreachable!()
-    };
-    assert_eq!(text, "GET ping");
-    let Some(Op::Run(n)) = k.ctrl_enter(*n) else {
-        panic!()
-    };
-    let id = k.start_run(n, &waker()).unwrap();
-    let d = finished(&mut k, id);
-    eprintln!("Send: {:?}\n{}", d.body_state(), shown(&d));
+    assert!(k.run_in(n, &waker()));
+    assert_eq!(
+        opened(&mut k),
+        "kludge · a.py:3: open in Ply demo · tab 2 (pane 2 is gone, so a new tab)"
+    );
+    let runs = runs();
+    assert_eq!(runs.len(), 3);
+    assert_eq!(
+        runs[1][..6],
+        ["run", "demo", "--split", "right", "--at", "2"]
+    );
+    assert!(!runs[1].contains(&"--at-title".to_string()));
+    assert_eq!(runs[2][..3], ["run", "demo", "--tab"]);
 }
 
 impl Detail {
-    fn body_state(&self) -> Option<&RunState> {
+    pub(crate) fn body_state(&self) -> Option<&RunState> {
         match &self.body {
             Body::Rich { run, .. } => run.as_ref(),
             _ => None,
@@ -1575,14 +1523,14 @@ impl Detail {
 
 // ───────── 3.9.0: imports, collection runs, profile env ─────────
 
-fn hint_of(r: &Row) -> String {
+pub(crate) fn hint_of(r: &Row) -> String {
     match r {
         Row::Node { hint, .. } => hint.clone(),
         _ => unreachable!(),
     }
 }
 
-fn id_of(r: &Row) -> u64 {
+pub(crate) fn id_of(r: &Row) -> u64 {
     match r {
         Row::Node { id, .. } => *id,
         _ => unreachable!(),
@@ -1590,7 +1538,7 @@ fn id_of(r: &Row) -> u64 {
 }
 
 /// The first footer line the source has (2 s at most).
-fn status_soon(k: &mut KludgeSource) -> Option<String> {
+pub(crate) fn status_soon(k: &mut KludgeSource) -> Option<String> {
     let t = Instant::now();
     loop {
         if let Some(s) = k.take_status() {
@@ -1603,7 +1551,7 @@ fn status_soon(k: &mut KludgeSource) -> Option<String> {
     }
 }
 
-fn http_ls_count(f: &Fake) -> usize {
+pub(crate) fn http_ls_count(f: &Fake) -> usize {
     calls(f)
         .iter()
         .filter(|c| c.len() >= 2 && c[..2] == ["http", "ls"])
@@ -1612,12 +1560,12 @@ fn http_ls_count(f: &Fake) -> usize {
 
 // ───────── 3.11.0: the Import curl form ─────────
 
-const ORDER_CURL: &str = "curl -X POST https://api.example.test/v1/orders?page=2 \
+pub(crate) const ORDER_CURL: &str = "curl -X POST https://api.example.test/v1/orders?page=2 \
     -H 'Authorization: Bearer fake-token-5678' -d '{\"item\":\"x\"}'";
 
 /// Open the form (as the panel does) and let it settle: what `http
 /// import` takes known, HTTP listed, the preview back.
-fn open_form(k: &mut KludgeSource, curl: Option<&str>, collection: &str) {
+pub(crate) fn open_form(k: &mut KludgeSource, curl: Option<&str>, collection: &str) {
     let w = waker();
     k.open_form(curl.map(str::to_string), collection, &w);
     let t = Instant::now();
@@ -1635,7 +1583,7 @@ fn open_form(k: &mut KludgeSource, curl: Option<&str>, collection: &str) {
 }
 
 /// The import's answer (2 s at most).
-fn imported_soon(k: &mut KludgeSource) -> Option<Imported> {
+pub(crate) fn imported_soon(k: &mut KludgeSource) -> Option<Imported> {
     let t = Instant::now();
     loop {
         if let Some(i) = k.take_imported() {
@@ -1649,7 +1597,7 @@ fn imported_soon(k: &mut KludgeSource) -> Option<Imported> {
 }
 
 /// Where `take_jump` lands once HTTP is listed again (2 s at most).
-fn jump_soon(k: &mut KludgeSource) -> Option<(Vec<usize>, usize)> {
+pub(crate) fn jump_soon(k: &mut KludgeSource) -> Option<(Vec<usize>, usize)> {
     let t = Instant::now();
     loop {
         let h = k.http_index().unwrap();
@@ -1664,7 +1612,7 @@ fn jump_soon(k: &mut KludgeSource) -> Option<(Vec<usize>, usize)> {
     }
 }
 
-fn form_imports(f: &Fake) -> Vec<(Vec<String>, String)> {
+pub(crate) fn form_imports(f: &Fake) -> Vec<(Vec<String>, String)> {
     f.inputs
         .lock()
         .unwrap()
@@ -1674,311 +1622,8 @@ fn form_imports(f: &Fake) -> Vec<(Vec<String>, String)> {
         .collect()
 }
 
-#[test]
-fn the_import_curl_row_opens_the_form_with_the_clipboard_curl_and_a_preview() {
-    let (mut k, f) = fake();
-    settle(&mut k, &[1], "", |k| !loading(k, &[1]));
-    k.set_clipboard_curl(Some(ORDER_CURL.into()));
-    let row = k.rows_at(&[1], 0, "").remove(1);
-    assert_eq!(texts(std::slice::from_ref(&row)), ["Import curl"]);
-    assert_eq!(
-        hint_of(&row),
-        "from the clipboard: POST https://api.example.test/v1/orders?…"
-    );
-    assert_eq!(k.activate(&row), Action::Kludge(Op::ImportForm));
-    assert_eq!(k.ctrl_enter(id_of(&row)), Some(Op::ImportForm));
-    assert_eq!(k.keys(&row), ["Enter fill in and import"]);
-    open_form(&mut k, None, "");
-    assert_eq!(
-        k.import_support(),
-        Some(form::Support::Newer { replace: true })
-    );
-    let form = k.form().unwrap();
-    assert_eq!(form.curl, ORDER_CURL, "the clipboard's newest curl");
-    let form::Preview::Ready(p) = &form.preview else {
-        panic!("{:?}", form.preview)
-    };
-    assert_eq!(
-        (p.method.as_str(), p.name.as_str()),
-        ("POST", "POST /v1/login")
-    );
-    assert!(p.headers[0].masked && p.query[1].masked);
-    assert_eq!(form.name, "POST /v1/login", "the preview's name");
-    assert!(!form.name_typed);
-    // The dry run had the command on stdin, never on the command line.
-    let inputs = f.inputs.lock().unwrap().clone();
-    assert_eq!(
-        inputs[0],
-        (
-            args(&["http", "import", "--curl", "-", "--dry-run", "--json"]),
-            ORDER_CURL.to_string()
-        )
-    );
-    assert!(
-        calls(&f)
-            .iter()
-            .flatten()
-            .all(|a| !a.contains("fake-token"))
-    );
-    // A command typed later is previewed once typing pauses; Kludge's
-    // message stands in for a preview of something that is not curl.
-    k.form_mut().unwrap().curl = "wget https://x".into();
-    let t = Instant::now();
-    while !matches!(k.form().unwrap().preview, form::Preview::Failed(_))
-        && t.elapsed() < Duration::from_secs(2)
-    {
-        k.drive_form(&waker());
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    assert_eq!(
-        k.form().unwrap().preview,
-        form::Preview::Failed("http import: --curl: the command starts with `curl`".into())
-    );
-    // A name of one's own is kept when the preview comes back.
-    let fm = k.form_mut().unwrap();
-    fm.name = "mine".into();
-    fm.edited(form::Field::Name);
-    fm.curl = ORDER_CURL.into();
-    let t = Instant::now();
-    while !matches!(k.form().unwrap().preview, form::Preview::Ready(_))
-        && t.elapsed() < Duration::from_secs(2)
-    {
-        k.drive_form(&waker());
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    assert_eq!(k.form().unwrap().name, "mine");
-    k.close_form();
-    assert!(k.form().is_none(), "the command goes with the form");
-}
-
-#[test]
-fn the_form_suggests_collections_and_their_folders_and_says_what_is_new() {
-    let (mut k, _) = fake();
-    open_form(&mut k, Some(ORDER_CURL), "");
-    use form::Field::{Collection, Folder};
-    assert_eq!(
-        k.suggestions(Collection),
-        [
-            "cfaas-aws (REAL AWS - costs money - the AWS step only)",
-            "cfaas-local (no AWS)",
-            "MyTestCollection"
-        ]
-    );
-    k.form_mut().unwrap().collection = "LOCAL".into();
-    assert_eq!(k.suggestions(Collection), ["cfaas-local (no AWS)"]);
-    assert!(k.is_new(Collection), "LOCAL is not a collection yet");
-    k.form_mut().unwrap().collection = "cfaas-local (no AWS)".into();
-    assert!(!k.is_new(Collection));
-    assert!(k.suggestions(Collection).is_empty(), "not the name itself");
-    assert_eq!(
-        k.suggestions(Folder),
-        ["agentcore-addition", "bedrock-sim-addition"]
-    );
-    k.form_mut().unwrap().folder = "bed".into();
-    assert_eq!(k.suggestions(Folder), ["bedrock-sim-addition"]);
-    assert!(k.is_new(Folder));
-    assert_eq!(form::clean_folder(" a / b/ "), "a/b");
-    let many: Vec<String> = (0..9).map(|i| format!("c{i}")).collect();
-    assert_eq!(form::filter(&many, "").len(), form::SUGGESTIONS);
-    assert_eq!(
-        form::filter(&["xab".into(), "abc".into()], "ab"),
-        ["abc", "xab"]
-    );
-}
-
-#[test]
-fn the_form_imports_where_it_says_and_the_panel_finds_the_new_request() {
-    let (mut k, f) = fake();
-    open_form(&mut k, Some(ORDER_CURL), "Orders");
-    // A collection is required, so nothing lands in `curl` by accident.
-    k.form_mut().unwrap().collection.clear();
-    assert_eq!(k.submit_form(&waker()), Err(form::Field::Collection));
-    assert_eq!(
-        k.form().unwrap().refusal(About::Collection),
-        Some("name the collection it goes in")
-    );
-    assert!(form_imports(&f).is_empty(), "nothing ran");
-    let fm = k.form_mut().unwrap();
-    fm.collection = "Orders".into();
-    fm.folder = "/v1/admin/".into();
-    fm.name = "create order".into();
-    fm.edited(form::Field::Name);
-    assert_eq!(k.submit_form(&waker()), Ok(()));
-    assert!(k.form().unwrap().importing());
-    let imp = imported_soon(&mut k).expect("imported");
-    assert_eq!(imp.path, "Orders/v1/admin/create order");
-    assert_eq!(
-        form_imports(&f),
-        [(
-            args(&[
-                "http",
-                "import",
-                "--curl",
-                "-",
-                "--collection",
-                "Orders",
-                "--folder",
-                "v1/admin",
-                "--name",
-                "create order",
-                "--json"
-            ]),
-            ORDER_CURL.to_string()
-        )]
-    );
-    // HTTP is listed again, and the new request is found by its path.
-    let before = http_ls_count(&f);
-    k.jump_to(imp.path.clone());
-    let (path, row) = jump_soon(&mut k).expect("the jump");
-    assert_eq!(http_ls_count(&f), before + 1, "HTTP listed again");
-    // (The first crumb names the profile once `profile list` is back.)
-    assert_eq!(k.crumbs(&path)[1..], ["HTTP", "Orders", "v1", "admin"]);
-    let rows = k.rows_at(&path, 0, "");
-    assert_eq!(
-        texts(std::slice::from_ref(&rows[row])),
-        ["POST create order"]
-    );
-    // A path that is not there opens HTTP.
-    k.jump_to("Nowhere/x".into());
-    assert_eq!(jump_soon(&mut k), Some((vec![1], 0)));
-}
-
-#[test]
-fn a_taken_name_is_said_under_the_name_and_ctrl_enter_again_replaces_it() {
-    let (mut k, f) = fake();
-    open_form(&mut k, Some(ORDER_CURL), "Orders");
-    let fm = k.form_mut().unwrap();
-    fm.name = "taken".into();
-    fm.edited(form::Field::Name);
-    k.submit_form(&waker()).unwrap();
-    assert!(imported_soon(&mut k).is_none());
-    let form = k.form().unwrap();
-    assert_eq!(
-        form.refusal(About::Name),
-        Some(
-            "http import: request `POST /v1/items` already exists in shop/orders/new (--replace overwrites it)"
-        )
-    );
-    assert!(form.offers_replace());
-    // Editing the name drops the offer.
-    let fm = k.form_mut().unwrap();
-    fm.name = "taken!".into();
-    fm.edited(form::Field::Name);
-    assert!(!k.form().unwrap().offers_replace());
-    assert!(k.form().unwrap().refusal(About::Name).is_none());
-    let fm = k.form_mut().unwrap();
-    fm.name = "taken".into();
-    k.submit_form(&waker()).unwrap();
-    assert!(imported_soon(&mut k).is_none());
-    assert!(k.form().unwrap().offers_replace());
-    k.submit_form(&waker()).unwrap();
-    let imp = imported_soon(&mut k).expect("replaced");
-    assert_eq!(imp.name, "taken");
-    let last = form_imports(&f).pop().unwrap().0;
-    assert_eq!(last.last().map(String::as_str), Some("--replace"));
-}
-
-/// Kludge 6.4.0 matches a collection ignoring case, and refuses a `/` in
-/// one and an empty folder part (exit 2): the form says so first, under
-/// the field, and calls nothing.
-#[test]
-fn a_collection_in_other_case_is_reused_and_bad_names_are_said_before_kludge() {
-    let (mut k, f) = fake();
-    open_form(&mut k, Some(ORDER_CURL), "MYTESTCOLLECTION");
-    use form::Field::{Collection, Folder};
-    assert!(!k.is_new(Collection), "MyTestCollection, in other case");
-    assert!(k.suggestions(Collection).is_empty(), "not itself again");
-    k.submit_form(&waker()).unwrap();
-    let imp = imported_soon(&mut k).expect("imported");
-    assert_eq!(imp.collection, "MyTestCollection");
-    assert!(!imp.created_collection);
-    // A `/` in the collection, an empty folder part: refused here.
-    let before = form_imports(&f).len();
-    k.form_mut().unwrap().collection = "a/b".into();
-    assert_eq!(k.submit_form(&waker()), Err(Collection));
-    assert_eq!(
-        k.form().unwrap().refusal(About::Collection),
-        Some("`a/b`: a collection name has no /")
-    );
-    let fm = k.form_mut().unwrap();
-    fm.collection = "shop".into();
-    fm.folder = "orders//new".into();
-    assert_eq!(k.submit_form(&waker()), Err(Folder));
-    assert_eq!(
-        k.form().unwrap().refusal(About::Folder),
-        Some("`orders//new`: an empty folder name")
-    );
-    assert_eq!(form_imports(&f).len(), before, "Kludge was not asked");
-    // Outer slashes and spaces are fine (Kludge trims them too).
-    assert_eq!(form::folder_problem(" /orders/new/ "), None);
-    assert_eq!(form::folder_problem(""), None);
-    assert_eq!(form::clean_folder(" /Orders / new/ "), "Orders/new");
-    assert!(form::same_name("Shop", "shop"));
-}
-
-#[test]
-fn an_older_kludge_offers_only_the_curl_collection_and_still_jumps_to_the_request() {
-    let (mut k, f) = fake();
-    f.old_import.store(true, Ordering::Relaxed);
-    open_form(&mut k, Some("curl http://127.0.0.1:8080/ping"), "Orders");
-    assert_eq!(k.import_support(), Some(form::Support::Older));
-    assert_eq!(
-        k.form().unwrap().preview,
-        form::Preview::Local("GET http://127.0.0.1:8080/ping".into()),
-        "Pluck's own reading: no dry run"
-    );
-    k.submit_form(&waker()).unwrap();
-    let imp = imported_soon(&mut k).expect("imported");
-    assert_eq!(
-        (imp.collection.as_str(), imp.path.as_str()),
-        ("curl", "curl/GET /ping")
-    );
-    assert_eq!(
-        form_imports(&f),
-        [(
-            args(&["http", "import", "--curl", "-"]),
-            "curl http://127.0.0.1:8080/ping".to_string()
-        )]
-    );
-    assert!(
-        calls(&f)
-            .iter()
-            .all(|c| !c.contains(&"--dry-run".to_string())),
-        "an older Kludge gets no dry run"
-    );
-    // The name with a `/` is one row under `curl`, not a folder `GET `.
-    k.jump_to(imp.path);
-    let (path, row) = jump_soon(&mut k).expect("the jump");
-    assert_eq!(k.crumbs(&path)[1..], ["HTTP", "curl"]);
-    assert_eq!(texts(&k.rows_at(&path, 0, ""))[row], "GET /ping");
-}
-
-/// 3.11.0's bug: an import's reload asked for while a listing was on its
-/// way (begun before the import) was lost, and the listing showed HTTP
-/// without the new collection. Now that answer is dropped and HTTP lists
-/// again.
-#[test]
-fn a_reload_asked_for_while_http_lists_lists_it_again() {
-    let (mut k, f) = fake();
-    let w = waker();
-    k.visit(&[1], "", &w);
-    assert!(loading(&k, &[1]), "the listing is on its way");
-    k.reload_http();
-    settle(&mut k, &[1], "", |k| !loading(k, &[1]));
-    assert_eq!(
-        http_ls_count(&f),
-        2,
-        "the older answer dropped, HTTP listed again"
-    );
-    // A file import's end reloads it too, as before.
-    let before = http_ls_count(&f);
-    k.reload_http();
-    settle(&mut k, &[1], "", |k| !loading(k, &[1]));
-    assert_eq!(http_ls_count(&f), before + 1);
-}
-
 /// A scratch home with a Downloads and a Desktop.
-fn scratch_home(name: &str) -> PathBuf {
+pub(crate) fn scratch_home(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("pluck-home-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(d.join("Downloads")).unwrap();
@@ -1994,220 +1639,8 @@ fn scratch_home(name: &str) -> PathBuf {
     d
 }
 
-#[test]
-fn import_file_offers_recent_collections_filters_and_imports_or_links() {
-    let (mut k, f) = fake();
-    let home = scratch_home("import");
-    k.home = Some(home.clone());
-    settle(&mut k, &[1], "", |k| !loading(k, &[1]));
-    let level = [1, 2];
-    assert_eq!(
-        k.crumbs(&level).last().map(String::as_str),
-        Some("Import file…")
-    );
-    settle(&mut k, &level, "", |k| k.rows_at(&level, 0, "").len() == 2);
-    let rows = k.rows_at(&level, 0, "");
-    let mut names = texts(&rows);
-    names.sort();
-    assert_eq!(names, ["bruno-col/", "postman.json"]);
-    let bruno = rows
-        .iter()
-        .find(|r| texts(std::slice::from_ref(r))[0] == "bruno-col/")
-        .unwrap();
-    assert!(
-        hint_of(bruno).starts_with("Bruno folder · ~/Desktop · "),
-        "{}",
-        hint_of(bruno)
-    );
-    // Typed text filters; a typed path gets a row of its own, first.
-    assert_eq!(texts(&k.rows_at(&level, 0, "POST")), ["postman.json"]);
-    k.visit(&level, "~/Downloads/postman.json", &waker());
-    let rows = k.rows_at(&level, 0, "~/Downloads/postman.json");
-    assert_eq!(
-        texts(&rows),
-        ["Import ~/Downloads/postman.json", "postman.json"]
-    );
-    assert_eq!(hint_of(&rows[0]), "Enter imports it");
-    let Action::Kludge(Op::Run(n)) = k.activate(&rows[0]) else {
-        panic!("Enter imports")
-    };
-    let id = k.start_run(n, &waker()).unwrap();
-    let d = finished(&mut k, id);
-    assert_eq!(d.title, "kludge http import ~/Downloads/postman.json");
-    let path = home
-        .join("Downloads/postman.json")
-        .to_string_lossy()
-        .into_owned();
-    assert!(calls(&f).contains(&vec!["http".into(), "import".into(), path]));
-    assert_eq!(
-        status_soon(&mut k).as_deref(),
-        Some("imported Fake Postman (2) (Postman v2.1): 2 request(s), 1 folder(s)")
-    );
-    // HTTP lists again (the level shows loading meanwhile).
-    settle(&mut k, &level, "bruno", |k| {
-        texts(&k.rows_at(&level, 0, "bruno")) == ["bruno-col/"]
-    });
-    // A Bruno folder: Ctrl+Enter keeps it linked.
-    let bruno = k
-        .rows_at(&level, 0, "bruno")
-        .into_iter()
-        .next()
-        .expect("the Bruno folder");
-    assert!(
-        k.keys(&bruno)
-            .contains(&"Ctrl+Enter import linked (--link)".to_string())
-    );
-    let Some(Op::Link(n)) = k.ctrl_enter(id_of(&bruno)) else {
-        panic!("Ctrl+Enter links")
-    };
-    let id = k.start_linked(n, &waker()).unwrap();
-    finished(&mut k, id);
-    let dir = home
-        .join("Desktop/bruno-col")
-        .to_string_lossy()
-        .into_owned();
-    assert!(calls(&f).contains(&vec!["http".into(), "import".into(), dir, "--link".into()]));
-    let _ = std::fs::remove_dir_all(&home);
-}
-
-#[test]
-fn a_refused_import_shows_kludges_message_not_its_report() {
-    let (mut k, _) = fake();
-    let n = k.insert(Built::leaf(
-        "random.json",
-        "",
-        Item::ImportPath {
-            path: "/x/random.json".into(),
-            bruno: false,
-        },
-    ));
-    let id = k.start_run(n, &waker()).unwrap();
-    let d = finished(&mut k, id);
-    assert_eq!(
-        shown(&d),
-        "http import --curl: the command starts with `curl`\n"
-    );
-    assert_eq!(
-        status_soon(&mut k).as_deref(),
-        Some(
-            "kludge http import /x/random.json: http import --curl: the command starts with `curl`"
-        )
-    );
-}
-
-#[test]
-fn ctrl_enter_runs_a_collection_or_folder_with_the_profile_as_env() {
-    let (mut k, f) = fake();
-    settle(&mut k, &[1], "", |k| !loading(k, &[1]));
-    let local = k.rows_at(&[1], 0, "").remove(4);
-    assert!(k.keys(&local).contains(&"Ctrl+Enter run".to_string()));
-    let Some(Op::Run(n)) = k.ctrl_enter(id_of(&local)) else {
-        panic!("Ctrl+Enter on a collection runs it")
-    };
-    let id = k.start_run(n, &waker()).unwrap();
-    let d = finished(&mut k, id);
-    assert_eq!(d.title, "kludge http run cfaas-local (no AWS)");
-    assert!(shown(&d).contains("PASS  GET     ping"), "{}", shown(&d));
-    assert!(calls(&f).contains(&vec![
-        "http".into(),
-        "run".into(),
-        "cfaas-local (no AWS)".into()
-    ]));
-    assert_eq!(
-        status_soon(&mut k).as_deref(),
-        Some("run Fake Postman: 1 passed, 1 failed | 4 ms")
-    );
-    // The collection's tag says how its run went; Ctrl+o shows it.
-    let local = k.rows_at(&[1], 0, "").remove(4);
-    assert!(matches!(&local, Row::Node { tag, .. } if tag.starts_with("exit 0")));
-    assert!(k.keys(&local).contains(&"Ctrl+o last run".to_string()));
-    // A folder, with a profile chosen in Pluck: `--env`, not `--profile`.
-    k.set_profile("dev");
-    settle(&mut k, &[1], "", |k| !loading(k, &[1]));
-    let folder = k.rows_at(&[1, 4], 0, "").remove(0);
-    let Some(Op::Run(n)) = k.ctrl_enter(id_of(&folder)) else {
-        panic!()
-    };
-    let id = k.start_run(n, &waker()).unwrap();
-    finished(&mut k, id);
-    assert!(calls(&f).contains(&vec![
-        "http".into(),
-        "run".into(),
-        "cfaas-local (no AWS)/agentcore-addition".into(),
-        "--env".into(),
-        "dev".into()
-    ]));
-}
-
-#[test]
-fn real_aws_runs_and_sends_start_only_on_a_second_press_within_3_s() {
-    let (mut k, f) = fake();
-    settle(&mut k, &[1], "", |k| !loading(k, &[1]));
-    let aws = k.rows_at(&[1], 0, "").remove(3);
-    assert!(texts(std::slice::from_ref(&aws))[0].contains("REAL AWS"));
-    assert!(
-        k.keys(&aws)
-            .contains(&"Ctrl+Enter run (twice: costs money)".to_string())
-    );
-    let Some(Op::Run(n)) = k.ctrl_enter(id_of(&aws)) else {
-        panic!()
-    };
-    let ran = |f: &Fake| {
-        calls(f)
-            .iter()
-            .any(|c| c.len() > 2 && c[..2] == ["http", "run"] && c[2].contains("REAL AWS"))
-    };
-    assert_eq!(
-        k.start_run(n, &waker()),
-        None,
-        "the first press only arms it"
-    );
-    assert_eq!(k.take_status().as_deref(), Some(COSTS_MONEY));
-    std::thread::sleep(Duration::from_millis(30));
-    assert!(!ran(&f));
-    // Too late: it arms again instead.
-    let what = k.armed.what().unwrap().to_string();
-    k.armed
-        .arm_at(what, Instant::now() - CONFIRM - Duration::from_millis(1));
-    assert_eq!(k.start_run(n, &waker()), None);
-    let id = k
-        .start_run(n, &waker())
-        .expect("the second press within 3 s runs it");
-    finished(&mut k, id);
-    assert!(ran(&f));
-    // A send inside it: the same.
-    let req = k.rows_at(&[1, 3, 0], 0, "").remove(0);
-    assert!(
-        k.keys(&req)
-            .contains(&"Ctrl+Enter send (twice: costs money)".to_string())
-    );
-    let Some(Op::Run(n)) = k.ctrl_enter(id_of(&req)) else {
-        panic!()
-    };
-    assert_eq!(k.start_run(n, &waker()), None);
-    assert!(
-        !calls(&f)
-            .iter()
-            .any(|c| c.len() >= 2 && c[..2] == ["http", "send"])
-    );
-    // Another row's press in between disarms it.
-    let local = k.rows_at(&[1, 4, 0], 0, "").remove(0);
-    let Some(Op::Run(other)) = k.ctrl_enter(id_of(&local)) else {
-        panic!()
-    };
-    let id = k.start_run(other, &waker()).expect("no AWS: runs at once");
-    finished(&mut k, id);
-    assert_eq!(k.start_run(n, &waker()), None, "armed afresh");
-    let sends: Vec<Vec<String>> = calls(&f)
-        .into_iter()
-        .filter(|c| c.len() >= 2 && c[..2] == ["http", "send"])
-        .collect();
-    assert_eq!(sends.len(), 1);
-    assert!(sends[0][2].starts_with("cfaas-local"));
-}
-
 /// The Profile level's `<name> env` row for `name`: its path.
-fn env_level(k: &mut KludgeSource, name: &str) -> Vec<usize> {
+pub(crate) fn env_level(k: &mut KludgeSource, name: &str) -> Vec<usize> {
     settle(k, &[], "", |k| k.active.is_some());
     settle(k, &[0], "", |k| !loading(k, &[0]));
     let want = format!("{name} env");
@@ -2472,16 +1905,17 @@ fn kludge_live_scratch_imports_a_run_and_profile_env() {
         "a scratch HOME and store only"
     );
     let bin = detect().expect("kludge installed");
-    let mut k = KludgeSource::new(bin);
+    // HTTP (its own tree since 3.18.0): Collections is its row 1.
+    let mut k = crate::sources::http::new(bin);
     assert_eq!(k.home.as_deref(), Some(Path::new(&home)));
     settle(&mut k, &[], "", |k| k.active.is_some());
     settle(&mut k, &[1], "", |k| !loading(k, &[1]));
     eprintln!("HTTP: {:?}", texts(&k.rows_at(&[1], 0, "")));
     // Import curl (3.11.0: the form), the command on stdin.
     k.set_clipboard_curl(Some("curl http://127.0.0.1:8080/ping".into()));
-    let row = k.rows_at(&[1], 0, "").remove(1);
+    let row = k.rows_at(&[], 0, "").remove(5);
     eprintln!("Import curl row hint: {}", hint_of(&row));
-    assert_eq!(k.activate(&row), Action::Kludge(Op::ImportForm));
+    assert_eq!(k.activate(&row), Action::Http(Op::ImportForm));
     open_form(&mut k, None, "");
     if k.import_support().is_some_and(form::Support::newer) {
         k.form_mut().unwrap().collection = "Fake curl".into();
@@ -2490,7 +1924,7 @@ fn kludge_live_scratch_imports_a_run_and_profile_env() {
     eprintln!("imported: {:?}", imported_soon(&mut k).map(|i| i.path));
     // Import file…: what the scratch Downloads and Desktop offer.
     settle(&mut k, &[1], "", |k| !loading(k, &[1]));
-    let level = [1, 2];
+    let level = [6];
     settle(&mut k, &level, "", |k| {
         !texts(&k.rows_at(&level, 0, ""))[0].starts_with("(looking")
     });
@@ -2510,7 +1944,7 @@ fn kludge_live_scratch_imports_a_run_and_profile_env() {
         let id = match op {
             Some(Op::Link(n)) => k.start_linked(n, &waker()),
             _ => match k.activate(r) {
-                Action::Kludge(Op::Run(n)) => k.start_run(n, &waker()),
+                Action::Http(Op::Run(n)) => k.start_run(n, &waker()),
                 _ => None,
             },
         }
@@ -2663,7 +2097,7 @@ fn kludge_live_scratch_profile_env() {
 // ───────── 3.10.0: a DB table's rows and values ─────────
 
 /// The path of table `name`'s level under DB.
-fn db_table(k: &mut KludgeSource, name: &str) -> Vec<usize> {
+pub(crate) fn db_table(k: &mut KludgeSource, name: &str) -> Vec<usize> {
     settle(k, &[5], "", |k| !loading(k, &[5]));
     let rows = k.rows_at(&[5], 0, "");
     let i = rows
@@ -2674,7 +2108,7 @@ fn db_table(k: &mut KludgeSource, name: &str) -> Vec<usize> {
 }
 
 /// The rows at `path` for `q` once nothing is loading (2 s at most).
-fn rows_of(k: &mut KludgeSource, path: &[usize], q: &str) -> Vec<Row> {
+pub(crate) fn rows_of(k: &mut KludgeSource, path: &[usize], q: &str) -> Vec<Row> {
     settle(k, path, q, |k| {
         !texts(&k.rows_at(path, 0, q))
             .iter()
@@ -2684,7 +2118,7 @@ fn rows_of(k: &mut KludgeSource, path: &[usize], q: &str) -> Vec<Row> {
 }
 
 /// The detail of `id` once it is not loading (2 s at most).
-fn loaded(k: &mut KludgeSource, id: u64) -> Detail {
+pub(crate) fn loaded(k: &mut KludgeSource, id: u64) -> Detail {
     let t = Instant::now();
     loop {
         k.receive();
@@ -2696,7 +2130,7 @@ fn loaded(k: &mut KludgeSource, id: u64) -> Detail {
     }
 }
 
-fn args(v: &[&str]) -> Vec<String> {
+pub(crate) fn args(v: &[&str]) -> Vec<String> {
     v.iter().map(|s| s.to_string()).collect()
 }
 
@@ -3135,143 +2569,11 @@ fn kludge_live_scratch_db_rows() {
     }
 }
 
-/// Live (3.11.0), a SCRATCH store only (as above): the Import curl form
-/// against the installed Kludge, with or without a scratch server
-/// (`XDG_RUNTIME_DIR` short, in the scratch dir: never the real one).
-/// 6.4.0 and newer: a dry run; a named import into a new collection and
-/// folder; the same collection in other case reused; a taken name, then
-/// `--replace`; a name with `/` one row; each found by the jump. Older:
-/// the import into `curl` and its jump. Prints names, paths and yes/no
-/// answers, never the command or a value.
-#[test]
-#[ignore]
-fn kludge_live_scratch_import_form() {
-    let db = std::env::var("KLUDGE_DB_PATH").expect("KLUDGE_DB_PATH: a scratch store");
-    let home = std::env::var("HOME").unwrap();
-    assert!(
-        db.starts_with(&home) && Path::new(&home).parent() != Some(Path::new("/Users")),
-        "a scratch HOME and store only"
-    );
-    let bin = detect().expect("kludge installed");
-    let mut k = KludgeSource::new(bin);
-    settle(&mut k, &[], "", |k| k.active.is_some());
-    let cmd = "curl -X POST 'https://h.test/v1/login?page=2&api_key=fake-key-1111' \
-        -H 'Authorization: Bearer fake-token-0000' -H 'Content-Type: application/json' \
-        -d '{\"user\":\"me\",\"password\":\"fake-pass-2222\"}'";
-    let t = Instant::now();
-    open_form(&mut k, Some(cmd), "");
-    eprintln!(
-        "support: {:?}, collections: {:?} ({} ms)",
-        k.import_support(),
-        k.collections(),
-        t.elapsed().as_millis()
-    );
-    let newer = k.import_support().is_some_and(form::Support::newer);
-    match &k.form().unwrap().preview {
-        form::Preview::Ready(p) => {
-            let shown = format!("{p:?}");
-            eprintln!(
-                "preview: {} {} name {:?}; headers {:?}; query {:?}; body {:?}; auth {:?}; \
-                 a fake secret in it: {}",
-                p.method,
-                p.url,
-                p.name,
-                p.headers
-                    .iter()
-                    .map(|h| (&h.key, h.masked))
-                    .collect::<Vec<_>>(),
-                p.query
-                    .iter()
-                    .map(|h| (&h.key, h.masked))
-                    .collect::<Vec<_>>(),
-                p.body.as_ref().map(|b| b.kind.clone()),
-                p.auth,
-                shown.contains("fake-")
-            );
-            assert!(!shown.contains("fake-"), "secrets masked by Kludge");
-        }
-        other => eprintln!("preview: {other:?}"),
-    }
-    // One import as the form does it; where it went, and the jump to it.
-    let import = |k: &mut KludgeSource, c: &str, folder: &str, name: &str| {
-        // As typing would: only what changes is edited (an edit
-        // withdraws the offer to replace).
-        if newer {
-            let f = k.form_mut().unwrap();
-            for (field, v) in [
-                (form::Field::Collection, c),
-                (form::Field::Folder, folder),
-                (form::Field::Name, name),
-            ] {
-                if !(field == form::Field::Name && v.is_empty()) && f.text(field) != v {
-                    *f.text_mut(field) = v.into();
-                    f.edited(field);
-                }
-            }
-        }
-        let t = Instant::now();
-        k.submit_form(&waker()).unwrap();
-        let imp = imported_soon(k);
-        let ms = t.elapsed().as_millis();
-        let Some(imp) = imp else {
-            let f = k.form().unwrap();
-            eprintln!(
-                "refused in {ms} ms: {:?}; offers --replace: {}",
-                f.refused,
-                f.offers_replace()
-            );
-            return None;
-        };
-        eprintln!(
-            "imported in {ms} ms: collection {:?} folder {:?} name {:?} path {:?} new {}",
-            imp.collection, imp.folder, imp.name, imp.path, imp.created_collection
-        );
-        let t = Instant::now();
-        k.jump_to(imp.path.clone());
-        let (path, row) = jump_soon(k).expect("the jump");
-        let rows = k.rows_at(&path, 0, "");
-        eprintln!(
-            "  jump in {} ms: {:?} row {:?}",
-            t.elapsed().as_millis(),
-            &k.crumbs(&path)[1..],
-            texts(&rows).get(row)
-        );
-        assert!(
-            texts(&rows)[row].ends_with(&imp.name),
-            "one row, named as Kludge named it"
-        );
-        Some(imp)
-    };
-    if !newer {
-        import(&mut k, "", "", "").expect("imported into curl");
-        k.close_form();
-        return;
-    }
-    let first = import(&mut k, "Fake Shop", "orders/new", "").expect("a new collection");
-    assert!(first.created_collection);
-    let again = import(&mut k, "FAKE SHOP", "Orders/New", "second").expect("reused");
-    assert_eq!(again.collection, "Fake Shop", "the same collection");
-    assert!(!again.created_collection);
-    assert!(
-        import(&mut k, "Fake Shop", "orders/new", "second").is_none(),
-        "taken"
-    );
-    assert!(k.form().unwrap().offers_replace());
-    let replaced = import(&mut k, "Fake Shop", "orders/new", "second").expect("replaced");
-    assert_eq!(replaced.path, again.path);
-    let slash = import(&mut k, "Fake Shop", "", "GET a/b").expect("a name with /");
-    assert_eq!(slash.path, "Fake Shop/GET a/b");
-    // Refused before Kludge is asked.
-    k.form_mut().unwrap().collection = "a/b".into();
-    eprintln!("a/b: {:?}", k.submit_form(&waker()));
-    k.close_form();
-}
-
 // ───────── 3.11.1: the searches, Ask Kludge… ─────────
 
 /// The calls whose first two words are `verb`.
 /// `calls_of` once there is one (a detail's call runs on a thread).
-fn called(f: &Fake, verb: [&str; 2]) -> Vec<String> {
+pub(crate) fn called(f: &Fake, verb: [&str; 2]) -> Vec<String> {
     let t = Instant::now();
     loop {
         if let Some(c) = calls_of(f, verb).pop() {
@@ -3282,7 +2584,7 @@ fn called(f: &Fake, verb: [&str; 2]) -> Vec<String> {
     }
 }
 
-fn calls_of(f: &Fake, verb: [&str; 2]) -> Vec<Vec<String>> {
+pub(crate) fn calls_of(f: &Fake, verb: [&str; 2]) -> Vec<Vec<String>> {
     f.calls
         .lock()
         .unwrap()
@@ -3293,7 +2595,7 @@ fn calls_of(f: &Fake, verb: [&str; 2]) -> Vec<Vec<String>> {
 }
 
 /// The rows of `path` for `q` once nothing in them is searching.
-fn searched(k: &mut KludgeSource, path: &[usize], q: &str) -> Vec<Row> {
+pub(crate) fn searched(k: &mut KludgeSource, path: &[usize], q: &str) -> Vec<Row> {
     settle(k, path, q, |k| {
         !texts(&k.rows_at(path, 0, q))
             .iter()
@@ -3303,7 +2605,7 @@ fn searched(k: &mut KludgeSource, path: &[usize], q: &str) -> Vec<Row> {
 }
 
 /// Each row's tag (`Code · function 0.62`).
-fn tags(rows: &[Row]) -> Vec<String> {
+pub(crate) fn tags(rows: &[Row]) -> Vec<String> {
     rows.iter()
         .map(|r| match r {
             Row::Node { tag, .. } => tag.clone(),
@@ -3313,7 +2615,7 @@ fn tags(rows: &[Row]) -> Vec<String> {
 }
 
 /// What a detail view shows, its dim pieces in brackets.
-fn body_text(b: &Body) -> String {
+pub(crate) fn body_text(b: &Body) -> String {
     match b {
         Body::Text { text, .. } | Body::Failed(text) => text.clone(),
         Body::Rich { spans, .. } => spans
@@ -4024,7 +3326,7 @@ fn an_ask_says_why_it_failed_and_shows_kludges_notes_dim() {
 // ───────── 3.14.3: Kludge 6.12.0 ─────────
 
 /// The fake secrets the 6.12.0 history fixtures hold (revealed only).
-const FAKE_612_SECRETS: [&str; 7] = [
+pub(crate) const FAKE_612_SECRETS: [&str; 7] = [
     "fake-token-123",
     "fake-cookie-222",
     "fake-body-pass-333",
@@ -4035,7 +3337,7 @@ const FAKE_612_SECRETS: [&str; 7] = [
 ];
 
 /// Ask `q` on Ask Kludge… and wait for the answer; the rows after.
-fn asked(k: &mut KludgeSource, q: &str) -> Vec<Row> {
+pub(crate) fn asked(k: &mut KludgeSource, q: &str) -> Vec<Row> {
     let ask = [k.ask_child().unwrap()];
     let rows = searched(k, &ask, q);
     let Action::Kludge(Op::Run(n)) = k.activate(&rows[0]) else {
@@ -4047,7 +3349,7 @@ fn asked(k: &mut KludgeSource, q: &str) -> Vec<Row> {
 }
 
 /// The row whose text is `text`.
-fn row_named<'a>(rows: &'a [Row], text: &str) -> &'a Row {
+pub(crate) fn row_named<'a>(rows: &'a [Row], text: &str) -> &'a Row {
     rows.iter()
         .find(|r| texts(std::slice::from_ref(r))[0] == text)
         .unwrap_or_else(|| panic!("no row {text:?} in {:?}", texts(rows)))
@@ -4292,8 +3594,19 @@ fn an_answer_pluck_cannot_read_says_so_and_a_failure_its_exit_code() {
         PathBuf::from("/x/kludge"),
     );
     k.debounce_scale = 0.1;
-    for path in [vec![1], vec![2], vec![3, 6], vec![5]] {
-        settle(&mut k, &path, "", |k| !loading(k, &path));
+    // HTTP's Collections (3.18.0: its own tree) as Kludge's levels.
+    let mut h = crate::sources::http::with_runner(
+        Arc::new(Says(r#"{"items": []}"#.into())),
+        PathBuf::from("/x/kludge"),
+    );
+    for (http, path) in [
+        (true, vec![1]),
+        (false, vec![2]),
+        (false, vec![3, 6]),
+        (false, vec![5]),
+    ] {
+        let k = if http { &mut h } else { &mut k };
+        settle(k, &path, "", |k| !loading(k, &path));
         let t = texts(&k.rows_at(&path, 0, ""));
         assert_eq!(t.len(), 1, "{path:?}: {t:?}");
         assert!(
@@ -4887,20 +4200,24 @@ fn kludge_live_scratch_ask() {
 
 // Kludge 7.0.0 with its store closed (written from the announced lines;
 // each one line on stderr, exit 1).
-const KEYCHAIN_LOCKED: &str = include_str!("../testdata/kludge-7.0-keychain-locked-stderr.txt");
-const KEYCHAIN_OSSTATUS: &str = include_str!("../testdata/kludge-7.0-keychain-osstatus-stderr.txt");
-const ENCRYPT_REFUSED: &str = include_str!("../testdata/kludge-7.0-encrypt-refused-stderr.txt");
-const NO_KEY: &str = include_str!("../testdata/kludge-7.0-no-key-stderr.txt");
-const RESTART_HINT: &str = "Kludge needs a restart to encrypt its store: kludge server restart";
+pub(crate) const KEYCHAIN_LOCKED: &str =
+    include_str!("../testdata/kludge-7.0-keychain-locked-stderr.txt");
+pub(crate) const KEYCHAIN_OSSTATUS: &str =
+    include_str!("../testdata/kludge-7.0-keychain-osstatus-stderr.txt");
+pub(crate) const ENCRYPT_REFUSED: &str =
+    include_str!("../testdata/kludge-7.0-encrypt-refused-stderr.txt");
+pub(crate) const NO_KEY: &str = include_str!("../testdata/kludge-7.0-no-key-stderr.txt");
+pub(crate) const RESTART_HINT: &str =
+    "Kludge needs a restart to encrypt its store: kludge server restart";
 
 /// Every row at `path` for `q` once nothing loads, as `texts`.
-fn shown_at(k: &mut KludgeSource, path: &[usize], q: &str) -> Vec<String> {
+pub(crate) fn shown_at(k: &mut KludgeSource, path: &[usize], q: &str) -> Vec<String> {
     texts(&rows_of(k, path, q))
 }
 
 /// Pluck never restarts the server, recovers, imports or unlocks the
 /// store itself.
-fn never_fixed_by_pluck(f: &Fake) {
+pub(crate) fn never_fixed_by_pluck(f: &Fake) {
     for c in calls(f) {
         for verb in [
             ["server", "restart"],
@@ -4932,9 +4249,10 @@ fn a_store_that_did_not_open_7_0_is_each_views_hint_never_an_empty_list() {
         let p = db_table(&mut k, "env/profiles");
         *f.closed.lock().unwrap() = Some(said);
         let want = vec![format!("({hint})")];
-        // HTTP, a table's rows, DB's tables (asked again): the hint
-        // alone, with no exit code.
-        assert_eq!(shown_at(&mut k, &[1], ""), want, "http ls");
+        // HTTP's collections, a table's rows, DB's tables (asked again):
+        // the hint alone, with no exit code.
+        let mut h = crate::sources::http::with_runner(f.clone(), PathBuf::from("/x/kludge"));
+        assert_eq!(shown_at(&mut h, &[1], ""), want, "http ls");
         assert_eq!(shown_at(&mut k, &p, ""), want, "db rows");
         k.reload(&[5]);
         assert_eq!(shown_at(&mut k, &[5], ""), want, "db list");

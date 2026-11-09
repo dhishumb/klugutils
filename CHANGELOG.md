@@ -1,5 +1,120 @@
 # Changelog
 
+## v3.18.0 — 2026-11-09
+
+- **HTTP is its own entry on the main menu.** "maybe http just needs to
+  move out of kludge and be an http tab on the main menu". The launcher
+  lists **HTTP** right after Kludge, whenever the `kludge` CLI is found:
+  Profile, Collections, Token presets, History (the last 50 sends;
+  `Enter` shows one, its secrets masked until `Ctrl+e`), Providers,
+  Import curl, Import file… and Help. It is the same tree over the same
+  CLI as before, now built with HTTP's own menu. The Import curl form
+  and the file scan moved out of the Kludge source into
+  `src/sources/http/`.
+  - Kludge's menu no longer lists HTTP. For this release its old place
+    is a dim "HTTP moved to the main menu" row, and `Enter` there opens
+    HTTP.
+  - New optional `http_hotkey` (empty: off), in Settings › Hotkeys as
+    "Show HTTP".
+  - HTTP has its own profile, `http_profile`, picked at HTTP › Profile
+    or in Settings › HTTP. A config from before 3.18.0 starts it as
+    `kludge_profile`, which Kludge keeps for Cloud. The Import curl
+    form's last collection is now `http_import_collection`; the old
+    `kludge_import_collection` still loads and is rewritten.
+- **A response body reads as JSON.** "can the response have some basic
+  json formatting. it is hard to read." A send now runs `kludge http
+  send <path> -i --json`, and its view lists the status line, each
+  header on its own line, then the body.
+  - When the content type says JSON, or the body parses as JSON, it is
+    pretty-printed with a two-space indent and keys in the order they
+    came. Strings and numbers are kept byte for byte, using a small
+    formatter rather than `serde_json`, so no dependency was added.
+  - Keys, strings, numbers, `true`/`false`/`null` and punctuation are
+    coloured in muted tones mixed into the text colour, so they read on
+    light, dark and custom themes alike.
+  - A body over 2 MB, or one that isn't JSON, is shown as it came (the
+    2 MB case with a note). Kludge's stderr notes are dim below.
+  - Only what Kludge returned is formatted. Secret headers and every
+    secret-named JSON field stay masked until `Ctrl+e`.
+  - `Ctrl+c` copies the body as received, and **`Ctrl+j`** copies it
+    pretty-printed. It is not `Ctrl+Shift+c`, because that is the global
+    copy chord. Either copy stays out of the clipboard history when
+    anything was masked.
+- **Providers (Kludge's "adapt").** "kludge runs adapt which is a very
+  customized way of running can it be included?" HTTP › Providers lists
+  the provider names from Valkey (`kludge http providers --json`), and
+  typing filters them.
+  - `Enter` shows the body Kludge would fill (`providers show --json`),
+    formatted as above.
+  - `Ctrl+Enter` sends the runprovider request with it (`http send
+    <path> -i --json --provider <name>`), into the same view.
+  - The runprovider request is the collection request whose URL ends in
+    `runprovider`. With more than one, the first row picks it, and the
+    pick is kept per profile (`http_runprovider`). With none, the row is
+    Kludge's own line.
+  - Without Valkey or the Cloud addon, the level shows Kludge's stderr
+    line.
+- **Edit and send.** "can i edit the request/headers when i send?"
+  `Ctrl+Shift+Enter` on a request, or in its details, opens a form: the
+  method, the URL, the request's headers (a row each, `Ctrl+n` adds,
+  `Ctrl+Backspace` removes; the collection's own headers are listed
+  read-only) and the body (pretty when JSON; a form or multipart body is
+  read-only).
+  - `Ctrl+Enter` sends it once, with only what changed, as `kludge http
+    send <path> -i --json --edit -` with the JSON on stdin (`{}` when
+    nothing changed).
+  - Nothing is saved to Kludge, and the form says so.
+  - Secrets stay `********`. Left as they are, Kludge keeps the saved
+    values. A changed field that still holds a mask is stopped with
+    "this field holds a secret; edit it in Kludge", so Pluck never
+    reveals one.
+  - Kludge's refusal (exit 2) shows under the form, which stays open.
+  - It needs Kludge 7.3.0. An older Kludge gets "Edit and send needs
+    Kludge 7.3.0 (this is 7.2.0)".
+- **A new pane next to where the project runs (Ply 3.3.0).** "can it
+  look for where the project is running or maybe ask the session where
+  i want to open the pane not just the current one". Issei's "Where
+  should this run?" and Kludge's picker now start with one row per pane
+  of a live Ply session inside the project, "new pane next to
+  <session> · tab N · <dir> · <what runs>", sessions with a window open
+  first.
+  - `Enter` runs `ply run <s> --split right --at <pane>`, adding
+    `--at-title` when Pluck named that pane. The new pane lands beside
+    it, in whichever tab holds it.
+  - Then come each open window's "new pane here", then its "new tab",
+    then the rest as before.
+  - The default is the first such pane in an open window. A remembered
+    new pane is kept by its session (`ply-at:<session>`), since pane ids
+    change.
+  - If Ply says the pane changed, Pluck lists again and tries once more.
+    If the pane is floating or gone, the run goes to a new tab of that
+    session and the footer says so. Any other refusal is shown as Ply
+    said it. A refused "new pane here" now says so too.
+  - Ply 3.3.0 doesn't mark floating panes in `ls --json`, so one may be
+    offered and then refused.
+  - Below Ply 3.3.0 the picker is as in 3.17.4.
+- **Issei 2.1.0's venvs.** Issei 2.1.0 runs each app in the Python venv
+  it finds from the command's directory up to the project root, or in
+  the one the app's new venv setting names. Pluck now shows which.
+  - A launch's pre-flight `info` line (`venv: ~/src/app/.venv (found in
+    ~/src/app)`, `(set)`, `, via bin/activate`) is dim. It never counts
+    as a warning and never brings the `--force` offer. A level Pluck does
+    not know is shown the same way.
+  - Under the plan's `starting …`, each app gets `venv <path> (found in
+    <dir> | set)[ · via activate]`. A Python app with none gets `venv
+    none`.
+  - The new no-venv warning (`python app: no venv found …`) shows whole
+    and keeps the `Ctrl+Enter` `--force` offer. A venv setting that is
+    not a venv is a pre-flight error.
+  - An app that exits on an import error shows its `fail` reason whole,
+    a part a line: the venv it ran in, the `python` it got, and the
+    `issei app set <project> <app> --venv <path>` that fixes it. The
+    footer has the reason on one line.
+  - Projects › app › Details shows the app's venv and activate settings
+    read-only, with that command. Changing them stays in Issei.
+  - Paths show the home dir as `~`. Everything keys off what Issei
+    prints, so an older Issei reads exactly as before.
+
 ## v3.17.4 — 2026-11-06
 
 - **Artifactory takes three settings: Base URL, Repository, Package

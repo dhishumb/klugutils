@@ -49,10 +49,20 @@ pub struct Config {
     /// Opens the panel straight into the Kludge source. Empty (the
     /// default) means off, and a blank value stays blank.
     pub kludge_hotkey: String,
-    /// The Kludge profile the HTTP and Cloud menus pass as `--profile`;
-    /// empty (the default) follows Kludge's own `[profiles] active`.
-    /// Picked in the panel (Kludge › Profile) or set here.
+    /// The Kludge profile the Cloud menu passes as `--profile`; empty
+    /// (the default) follows Kludge's own `[profiles] active`. Picked in
+    /// the panel (Kludge › Profile) or set here.
     pub kludge_profile: String,
+    /// Opens the panel straight into the HTTP source (3.18.0). Empty (the
+    /// default) means off, and a blank value stays blank.
+    pub http_hotkey: String,
+    /// The Kludge profile HTTP passes as `--profile` (3.18.0, picked at
+    /// HTTP › Profile); empty follows Kludge's `[profiles] active`. A
+    /// config from before 3.18.0 has none: it starts as `kludge_profile`.
+    pub http_profile: String,
+    /// The runprovider request HTTP's Providers sends (3.18.0), by
+    /// profile (`""`: Kludge's active one), when there is more than one.
+    pub http_runprovider: BTreeMap<String, String>,
     /// Opens the panel straight into the Issei source (3.12.0). Empty (the
     /// default) means off, and a blank value stays blank.
     pub issei_hotkey: String,
@@ -86,8 +96,9 @@ pub struct Config {
     /// it, so Enter twice runs it there again. Written by the panel.
     pub run_places: BTreeMap<String, String>,
     /// The collection the Import curl form (3.11.0) last imported into:
-    /// what it offers next time. Empty: none yet (the form asks).
-    pub kludge_import_collection: String,
+    /// what it offers next time. Empty: none yet (the form asks). Before
+    /// 3.18.0 `kludge_import_collection`, which still loads.
+    pub http_import_collection: String,
     /// The Containers source lists stopped containers too (`Ctrl+a` in
     /// the panel flips it; it sticks across opens and restarts).
     pub containers_show_all: bool,
@@ -149,7 +160,10 @@ impl Default for Config {
             containers_hotkey: String::new(),
             kludge_hotkey: String::new(),
             kludge_profile: String::new(),
-            kludge_import_collection: String::new(),
+            http_hotkey: String::new(),
+            http_profile: String::new(),
+            http_runprovider: BTreeMap::new(),
+            http_import_collection: String::new(),
             run_places: BTreeMap::new(),
             issei_hotkey: String::new(),
             issei_path: String::new(),
@@ -287,27 +301,47 @@ fn try_load() -> Option<Config> {
 
 /// Keys earlier versions wrote that no longer mean anything: the corner
 /// popup's size and margins (2.8.0: `panel_width` / `panel_rows`) and the
-/// quit hotkey (2.8.0: quitting is Settings → Quit or `Quit` over IPC).
-const LEGACY_KEYS: [&str; 5] = [
+/// quit hotkey (2.8.0: quitting is Settings → Quit or `Quit` over IPC);
+/// 3.18.0's `kludge_import_collection` (`MOVED` carries it over).
+const LEGACY_KEYS: [&str; 6] = [
     "popup_width",
     "popup_height",
     "margin_top",
     "margin_right",
     "quit_hotkey",
+    "kludge_import_collection",
+];
+
+/// Keys 3.18.0 gave HTTP (the new key ← the old one it starts from when
+/// the file has no new key yet): what was Kludge's follows HTTP.
+const MOVED: [(&str, &str); 2] = [
+    ("http_profile", "kludge_profile"),
+    ("http_import_collection", "kludge_import_collection"),
 ];
 
 /// Parse a config.json body: the sanitized config, and whether the file
 /// should be rewritten (values were clamped or migrated, or it still
 /// holds keys this version dropped).
 pub(crate) fn parse(s: &str) -> Option<(Config, bool)> {
-    let raw: serde_json::Value = serde_json::from_str(s).ok()?;
+    let mut raw: serde_json::Value = serde_json::from_str(s).ok()?;
     let stale = raw
         .as_object()
         .is_some_and(|o| LEGACY_KEYS.iter().any(|k| o.contains_key(*k)));
+    let mut moved = false;
+    if let Some(o) = raw.as_object_mut() {
+        for (new, old) in MOVED {
+            if !o.contains_key(new)
+                && let Some(v) = o.get(old).cloned()
+            {
+                o.insert(new.to_string(), v);
+                moved = true;
+            }
+        }
+    }
     let mut cfg: Config = serde_json::from_value(raw).ok()?;
     let as_loaded = cfg.clone();
     cfg.sanitize();
-    let rewrite = stale || cfg != as_loaded;
+    let rewrite = stale || moved || cfg != as_loaded;
     Some((cfg, rewrite))
 }
 
@@ -363,7 +397,8 @@ impl Config {
             self.notes_hotkey = d.notes_hotkey;
         }
         self.kludge_profile = self.kludge_profile.trim().to_string();
-        self.kludge_import_collection = self.kludge_import_collection.trim().to_string();
+        self.http_profile = self.http_profile.trim().to_string();
+        self.http_import_collection = self.http_import_collection.trim().to_string();
         self.issei_path = self.issei_path.trim().to_string();
         self.artifactory_url =
             crate::sources::artifactory::api::normalize_base(&self.artifactory_url);
@@ -547,11 +582,47 @@ mod tests {
     }
 
     #[test]
+    fn http_keeps_what_was_kludges_and_its_hotkey_is_off_unless_set() {
+        // A 3.17 config: HTTP starts from Kludge's profile and the
+        // collection the form used last; the file is rewritten with them.
+        let (cfg, rewrite) = parse(
+            r#"{"kludge_profile": "dev", "kludge_import_collection": "Orders",
+                "run_places": {"kludge:": "ply:main"}}"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.http_profile, "dev");
+        assert_eq!(cfg.kludge_profile, "dev", "Kludge keeps its own");
+        assert_eq!(cfg.http_import_collection, "Orders");
+        assert_eq!(
+            cfg.run_places.get("kludge:").map(String::as_str),
+            Some("ply:main")
+        );
+        assert_eq!(cfg.http_hotkey, "", "missing → off");
+        assert!(cfg.http_runprovider.is_empty());
+        assert!(rewrite);
+        let saved = serde_json::to_string(&cfg).unwrap();
+        assert!(!saved.contains("kludge_import_collection"));
+        // Once HTTP has its own, Kludge's does not move it.
+        let (cfg, rewrite) = parse(
+            r#"{"kludge_profile": "dev", "http_profile": "", "http_hotkey": "Ctrl+Shift+h",
+                "http_runprovider": {"dev": "providers/runprovider"}}"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.http_profile, "", "Kludge's active one, as chosen");
+        assert_eq!(cfg.http_hotkey, "Ctrl+Shift+h");
+        assert_eq!(
+            cfg.http_runprovider.get("dev").map(String::as_str),
+            Some("providers/runprovider")
+        );
+        assert!(!rewrite);
+    }
+
+    #[test]
     fn the_kludge_hotkey_is_off_unless_set() {
         let (cfg, rewrite) = parse(r#"{"toggle_hotkey": "Ctrl+Shift+v"}"#).unwrap();
         assert_eq!(cfg.kludge_hotkey, "", "missing → off");
         assert_eq!(cfg.kludge_profile, "", "missing → Kludge's active profile");
-        assert_eq!(cfg.kludge_import_collection, "", "missing → none yet");
+        assert_eq!(cfg.http_import_collection, "", "missing → none yet");
         assert!(!rewrite);
         let (blank, _) = parse(r#"{"kludge_hotkey": "  "}"#).unwrap();
         assert_eq!(blank.kludge_hotkey.trim(), "", "blank → still off");
@@ -559,8 +630,8 @@ mod tests {
             parse(r#"{"kludge_hotkey": "Ctrl+Shift+k", "kludge_profile": " dev "}"#).unwrap();
         assert_eq!(set.kludge_hotkey, "Ctrl+Shift+k");
         assert_eq!(set.kludge_profile, "dev", "trimmed");
-        let (last, _) = parse(r#"{"kludge_import_collection": " Orders "}"#).unwrap();
-        assert_eq!(last.kludge_import_collection, "Orders", "trimmed");
+        let (last, _) = parse(r#"{"http_import_collection": " Orders "}"#).unwrap();
+        assert_eq!(last.http_import_collection, "Orders", "trimmed");
     }
 
     #[test]

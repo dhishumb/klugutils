@@ -1,0 +1,2 @@
+{"app":"api","level":"warn","text":"python app: no venv found (.venv, venv, or a dir with bin/activate and pyvenv.cfg, from the command's dir up to the project root), so its packages will not be found; run `uv sync` or create one there, or name it: issei app set demo-py api --venv <path>","type":"preflight"}
+{"app":"worker","level":"info","text":"venv: /Users/me/src/demo-py/venvs/worker (set), via bin/activate","type":"preflight"}

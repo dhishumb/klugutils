@@ -122,6 +122,11 @@ pub struct RunOut {
     pub newer: bool,
     /// Pre-flight warnings refused it: `--force` would start it.
     pub needs_force: bool,
+    /// The home dir, shown as `~` in Issei 2.1.0's venv lines.
+    pub home: Option<PathBuf>,
+    /// The apps 2.1.0's no-venv warning named: Python apps, so the plan
+    /// says `venv none` for them.
+    python: BTreeSet<String>,
     /// A JSON restore's stdout until it ends, then what it said.
     json: String,
     pub restore: Option<parse::RestorePlan>,
@@ -189,13 +194,41 @@ impl RunOut {
     }
 
     fn event(&mut self, ev: Event) {
+        // 2.1.0's venv lines and import-error explanations name paths:
+        // the home dir as `~`. Nothing an older Issei says is changed.
+        let home_dir = self.home.clone();
+        let home = home_dir.as_deref();
+        let ev = match ev {
+            Event::Preflight { level, app, text } if text.starts_with("venv: ") => {
+                Event::Preflight {
+                    level,
+                    app,
+                    text: parse::tilde_all(&text, home),
+                }
+            }
+            Event::Fail { app, reason } if reason.contains(parse::IMPORT_HINT) => Event::Fail {
+                app,
+                reason: parse::tilde_all(&reason, home),
+            },
+            ev => ev,
+        };
+        let mut more = Vec::new();
         match &ev {
-            Event::Planned { apps } => {
+            Event::Planned { apps, venvs } => {
                 self.planned = true;
                 self.width = apps.iter().map(|(a, _)| a.len()).max().unwrap_or(0);
+                more = parse::venv_lines(venvs, &self.python, self.width.max(3), home);
             }
             Event::Preflight { level, .. } if level == "error" => self.errors += 1,
-            Event::Preflight { .. } => self.warns += 1,
+            Event::Preflight { level, app, text } if level == "warn" => {
+                self.warns += 1;
+                if let Some(app) = app.as_ref().filter(|_| text.starts_with(parse::NO_VENV)) {
+                    self.python.insert(app.clone());
+                }
+            }
+            // `info` (2.1.0), or a level this Pluck does not know: shown
+            // dim, never a warning (it never needs `--force`).
+            Event::Preflight { .. } => {}
             Event::Up { app } => {
                 if self.up.insert(app.clone()) {
                     self.ever_up += 1;
@@ -218,6 +251,9 @@ impl RunOut {
         let output = matches!(ev, Event::Output { .. });
         let (text, dim) = parse::event_line(&ev, self.width.max(3));
         self.push(text, dim, output, false);
+        for l in more {
+            self.push(l, true, false, false);
+        }
     }
 
     /// One line; an output line counts against `CAP`, and past it the
@@ -260,12 +296,15 @@ impl RunOut {
             .join("\n")
     }
 
-    /// The first `fail` line (`fail api: service exited (code 3)`).
-    fn first_fail(&self) -> Option<&str> {
+    /// The first `fail` line (`fail api: service exited (code 3)`), on
+    /// one line for the footer (2.1.0's import-error explanation is drawn
+    /// a part a line in the view).
+    fn first_fail(&self) -> Option<String> {
         self.lines
             .iter()
             .map(|l| l.text.as_str())
             .find(|t| t.starts_with("fail "))
+            .map(|t| t.replace(parse::FAIL_MORE, "; "))
     }
 
     /// The last stdout line of a plain run (`restored 1 file(s), …`).
@@ -720,6 +759,159 @@ mod tests {
         assert!(f.failed);
         assert!(texts(&f).contains(&"fail demo-api: service exited (code 3)"));
         assert!(texts(&f).contains(&"tearing down: service exited (demo-api)"));
+    }
+
+    /// `out` fed `jsonl` as a launch's stdout, with `/Users/me` as home.
+    fn fed(jsonl: &str) -> RunOut {
+        let mut o = RunOut {
+            home: Some(PathBuf::from("/Users/me")),
+            ..RunOut::default()
+        };
+        o.take(Pipe::Out, jsonl.as_bytes(), RunKind::Launch);
+        o.flush(RunKind::Launch);
+        o
+    }
+
+    fn dim_of<'a>(o: &'a RunOut, start: &str) -> Option<(&'a str, bool)> {
+        o.lines
+            .iter()
+            .find(|l| l.text.starts_with(start))
+            .map(|l| (l.text.as_str(), l.dim))
+    }
+
+    /// Issei 2.1.0: `info` (and a level this Pluck does not know) is dim
+    /// and never counts as a warning or an error; the plan gives a venv
+    /// line per app; an import error's reason is drawn whole, a part a
+    /// line, and is one line again for the footer.
+    #[test]
+    fn issei_2_1_info_is_dim_the_plan_names_each_venv_and_an_import_error_reads_whole() {
+        let o = fed(include_str!(
+            "../testdata/issei-2.1-preflight-unknown-level.jsonl"
+        ));
+        assert_eq!((o.warns, o.errors), (0, 0));
+        assert_eq!(
+            texts(&o),
+            [
+                "info   api  venv: ~/src/demo-py/.venv (found in ~/src/demo-py)",
+                "debug  api  a level this Pluck does not know yet",
+                "note        no app named, and a level of its own",
+            ]
+        );
+        assert!(o.lines.iter().all(|l| l.dim), "none of them is a warning");
+
+        let o = fed(include_str!(
+            "../testdata/issei-2.1-launch-import-fail.jsonl"
+        ));
+        assert_eq!((o.warns, o.errors), (0, 0));
+        assert_eq!(
+            dim_of(&o, "info   worker"),
+            Some((
+                "info   worker  venv: ~/src/demo-py/venvs/worker (set), via bin/activate",
+                true
+            ))
+        );
+        let t = texts(&o);
+        let at = t.iter().position(|l| l.starts_with("starting")).unwrap();
+        assert_eq!(
+            &t[at..at + 3],
+            [
+                "starting  api:4518  worker  web:4519",
+                "api     venv ~/src/demo-py/.venv (found in ~/src/demo-py)",
+                "worker  venv ~/src/demo-py/venvs/worker (set) · via activate",
+            ],
+            "nothing for web: not a Python app, and no venv"
+        );
+        assert!(o.lines[at + 1].dim && o.lines[at + 2].dim);
+        let reason = "fail api: service exited (code 1)\n      \
+             python could not import a package (ModuleNotFoundError: No module named \
+             'fastapi'): venv ~/src/demo-py/.venv (found in ~/src/demo-py)\n      \
+             python resolves to ~/src/demo-py/.venv/bin/python\n      \
+             install into that venv (uv sync, or pip install into it) or name the right one: \
+             issei app set demo-py api --venv <path> (pyproject: [tool.issei] venv = \"<path>\")";
+        assert_eq!(dim_of(&o, "fail api"), Some((reason, false)));
+        assert_eq!(
+            o.first_fail().as_deref(),
+            Some(
+                "fail api: service exited (code 1); python could not import a package \
+                 (ModuleNotFoundError: No module named 'fastapi'): venv ~/src/demo-py/.venv \
+                 (found in ~/src/demo-py); python resolves to ~/src/demo-py/.venv/bin/python; \
+                 install into that venv (uv sync, or pip install into it) or name the right \
+                 one: issei app set demo-py api --venv <path> (pyproject: [tool.issei] venv = \
+                 \"<path>\")"
+            )
+        );
+        // An app's own output is never changed.
+        assert!(
+            t.contains(&"api    !   File \"/Users/me/src/demo-py/app.py\", line 1, in <module>")
+        );
+    }
+
+    /// The no-venv warning is a warning (the `--force` offer), names a
+    /// Python app, so a forced launch's plan says `venv none` for it.
+    #[test]
+    fn issei_2_1_a_python_app_the_warning_named_has_venv_none_in_the_plan() {
+        let o = fed(include_str!("../testdata/issei-2.1-launch-forced.jsonl"));
+        assert_eq!((o.warns, o.errors), (1, 0));
+        let t = texts(&o);
+        let at = t.iter().position(|l| l.starts_with("starting")).unwrap();
+        assert_eq!(
+            &t[at..at + 3],
+            [
+                "starting  api:4518  worker  web:4519",
+                "api     venv none",
+                "worker  venv ~/src/demo-py/venvs/worker (set) · via activate",
+            ]
+        );
+        assert!(!t[at + 3].contains("venv"), "web: nothing");
+        // An error stays one.
+        let o = fed(include_str!(
+            "../testdata/issei-2.1-preflight-bad-venv.jsonl"
+        ));
+        assert_eq!((o.warns, o.errors), (0, 1));
+        assert_eq!(
+            dim_of(&o, "error"),
+            Some((
+                "error  worker  venv: ~/src/demo-py/venvs/nope (set) is not a venv: no \
+                 bin/activate or bin/python there; fix the app's venv setting (issei app set … \
+                 --venv <path>, or --venv auto to look again)",
+                false
+            ))
+        );
+    }
+
+    /// An older Issei's output reads exactly as before 2.1.0 (no `~`, no
+    /// venv lines, a warning a warning).
+    #[test]
+    fn older_issei_runs_read_as_before() {
+        let o = fed(include_str!("../testdata/issei-2.0.7-preflight-venv.jsonl"));
+        assert_eq!((o.warns, o.errors), (1, 0));
+        assert_eq!(
+            o.lines,
+            [Line {
+                text: "warn   demo-py  python app: no .venv (or venv) found in the app's dir or \
+                       the project root, so its packages will not be found; run `uv sync` (or \
+                       create one)"
+                    .into(),
+                dim: false,
+                output: false,
+                err: false,
+            }]
+        );
+        let o = fed(include_str!("../testdata/issei-2.0.7-fail-held.jsonl"));
+        assert_eq!(
+            texts(&o),
+            [
+                "starting  demo-api:4517",
+                "fail demo-api: /Users/me/src/demo-shop/api/.env: a launch of demo-shop (run 41, \
+                 issei pid 52310) still holds it and /Users/me/src/demo-shop/api/.env.issei.bak \
+                 is its original; stop that launch first",
+                "torn down · no file restored",
+            ]
+        );
+        let o = fed(LAUNCH);
+        assert_eq!(o.lines.len(), LAUNCH.lines().count(), "a line an event");
+        let o = fed(include_str!("../testdata/issei-launch-error.jsonl"));
+        assert_eq!((o.warns, o.errors), (1, 1));
     }
 
     #[test]

@@ -49,6 +49,14 @@ const FAIL_HELD: &str = include_str!("../testdata/issei-2.0.7-fail-held.jsonl");
 const FAIL_UNCLAIMED: &str = include_str!("../testdata/issei-2.0.7-fail-unclaimed.jsonl");
 const FAIL_PUTBACK: &str = include_str!("../testdata/issei-2.0.7-fail-putback.jsonl");
 const PREFLIGHT_VENV: &str = include_str!("../testdata/issei-2.0.7-preflight-venv.jsonl");
+/// Issei 2.1.0's venv output, written from its code (not measured).
+const LIST_21: &str = include_str!("../testdata/issei-2.1-list.json");
+const IMPORT_FAIL: &str = include_str!("../testdata/issei-2.1-launch-import-fail.jsonl");
+const NO_VENV_WARN: &str = include_str!("../testdata/issei-2.1-preflight-no-venv.jsonl");
+const FORCED_21: &str = include_str!("../testdata/issei-2.1-launch-forced.jsonl");
+const BAD_VENV: &str = include_str!("../testdata/issei-2.1-preflight-bad-venv.jsonl");
+const UNKNOWN_LEVEL: &str = include_str!("../testdata/issei-2.1-preflight-unknown-level.jsonl");
+const PREFLIGHT_FAILED: &str = include_str!("../testdata/issei-launch-error.txt");
 
 /// Answers by the call's first words; records every call, what went to
 /// stdin and a launch's environment. `old`: an Issei that knows none of
@@ -80,6 +88,9 @@ pub struct Fake {
     /// A launch without `--force` prints this stdout (JSONL) and stderr
     /// and exits 1 instead (Issei 2.0.7's refusals and warnings).
     pub scripted: Mutex<Option<(&'static str, &'static str)>>,
+    /// A launch with `--force` prints this stdout (JSONL) and exits 0
+    /// instead (Issei 2.1.0's run started past its warnings).
+    pub forced: Mutex<Option<&'static str>>,
 }
 
 /// 1.8.0's `list --json` with `demo-api`'s policy `own` (None: inherit).
@@ -156,7 +167,10 @@ impl Runner for Fake {
             return fail(1, e);
         }
         let policy = parse::version(self.version) >= Some(POLICY);
+        let venv = parse::version(self.version) >= Some((2, 1, 0));
         match a.as_slice() {
+            // 2.1.0: one Python project whose apps have a venv setting.
+            ["list", "--json"] if venv => out(0, LIST_21),
             // 1.8.0: one project (`demo`) whose app has an env policy.
             ["list", "--json"] if policy => {
                 out(0, &list_18(self.policy.lock().unwrap().as_deref()))
@@ -301,6 +315,12 @@ impl Runner for Fake {
             sink(Pipe::Err, err.as_bytes());
             return (Some(1), Err(Failure::Exit(String::new())));
         }
+        if a.contains(&"--force")
+            && let Some(out) = *self.forced.lock().unwrap()
+        {
+            lines(out, sink);
+            return (Some(0), Ok(()));
+        }
         if a.contains(&"demo-web") && !a.contains(&"--force") {
             lines(LAUNCH_WARN, sink);
             sink(Pipe::Err, LAUNCH_WARN_ERR.as_bytes());
@@ -347,6 +367,7 @@ pub fn fake_with(old: bool, version: &'static str) -> (IsseiSource, Arc<Fake>) {
         policy: Mutex::new(None),
         broken: Mutex::new(None),
         scripted: Mutex::new(None),
+        forced: Mutex::new(None),
     });
     let mut k = IsseiSource::with_runner(f.clone(), PathBuf::from("/x/issei"));
     k.home = Some(PathBuf::from("/Users/me"));
@@ -3387,6 +3408,233 @@ fn issei_2_0_7_a_missing_venv_warns_and_offers_ctrl_enter_with_force() {
     status_soon(&mut k);
 }
 
+/// The run view's spans of `id`: (text, dim).
+fn view_spans(k: &IsseiSource, id: u64) -> Vec<(String, bool)> {
+    match k.detail(id).map(|d| d.body) {
+        Some(Body::Rich { spans, .. }) => spans.into_iter().map(|s| (s.text, s.dim)).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// 3.18.0, Issei 2.1.0: a launch past pre-flight with `info` lines (the
+/// venv each app runs in) is not offered `--force`; the plan names each
+/// venv; an app that exits on an import error says why, whole, in the
+/// view and the footer.
+#[test]
+fn issei_2_1_info_lines_are_dim_and_an_import_error_is_the_runs_error_in_full() {
+    let (mut k, f) = fake();
+    *f.scripted.lock().unwrap() = Some((IMPORT_FAIL, ""));
+    let launches = level(&mut k, &[2, 2]);
+    let id = start(&mut k, &launches[0]).unwrap();
+    let status = status_soon(&mut k).unwrap();
+    let reason = "service exited (code 1); python could not import a package \
+                  (ModuleNotFoundError: No module named 'fastapi'): venv ~/src/demo-py/.venv \
+                  (found in ~/src/demo-py); python resolves to ~/src/demo-py/.venv/bin/python; \
+                  install into that venv (uv sync, or pip install into it) or name the right \
+                  one: issei app set demo-py api --venv <path> (pyproject: [tool.issei] venv = \
+                  \"<path>\")";
+    assert_eq!(
+        status,
+        format!("issei launch demo-shop --env local --mode run: fail api: {reason}")
+    );
+    let spans = view_spans(&k, id);
+    let span = |start: &str| spans.iter().find(|(t, _)| t.starts_with(start)).cloned();
+    assert_eq!(
+        span("info   api"),
+        Some((
+            "info   api  venv: ~/src/demo-py/.venv (found in ~/src/demo-py)\n".into(),
+            true
+        ))
+    );
+    assert_eq!(
+        span("api     venv"),
+        Some((
+            "api     venv ~/src/demo-py/.venv (found in ~/src/demo-py)\n".into(),
+            true
+        ))
+    );
+    assert_eq!(
+        span("worker  venv"),
+        Some((
+            "worker  venv ~/src/demo-py/venvs/worker (set) · via activate\n".into(),
+            true
+        ))
+    );
+    assert_eq!(span("web     venv"), None, "not a Python app");
+    // Every word of the reason, a `; ` part a line (the view wraps each).
+    let (fail, dim) = span("fail api").unwrap();
+    assert!(!dim);
+    assert_eq!(
+        fail.replace(parse::FAIL_MORE, "; "),
+        format!("fail api: {reason}\n")
+    );
+    assert_eq!(fail.lines().count(), 4, "{fail}");
+    let v = view_text(&k, id);
+    assert!(!v.contains("Ctrl+Enter launches with --force"), "{v}");
+    assert_eq!(
+        k.ctrl_enter(id),
+        Some(Op::Run(id as usize & !(RUN_ID as usize)))
+    );
+    assert_eq!(tag_of(&level(&mut k, &[2, 2]).remove(0)), "failed");
+}
+
+/// 3.18.0, Issei 2.1.0: the no-venv warning's new text shows whole and
+/// offers `--force` (its `info` line beside it counts for nothing); the
+/// forced launch's plan says `venv none` for that Python app.
+#[test]
+fn issei_2_1_the_no_venv_warning_shows_whole_and_a_forced_plan_says_venv_none() {
+    let (mut k, f) = fake();
+    *f.scripted.lock().unwrap() = Some((NO_VENV_WARN, LAUNCH_WARN_ERR));
+    *f.forced.lock().unwrap() = Some(FORCED_21);
+    let launches = level(&mut k, &[2, 2]);
+    let id = start(&mut k, &launches[0]).unwrap();
+    let status = status_soon(&mut k).unwrap();
+    assert_eq!(
+        status,
+        "issei launch demo-shop --env local --mode run: pre-flight warnings; Ctrl+Enter launches \
+         with --force"
+    );
+    let spans = view_spans(&k, id);
+    assert!(
+        spans.contains(&(
+            "warn   api  python app: no venv found (.venv, venv, or a dir with bin/activate and \
+             pyvenv.cfg, from the command's dir up to the project root), so its packages will \
+             not be found; run `uv sync` or create one there, or name it: issei app set demo-py \
+             api --venv <path>\n"
+                .into(),
+            false
+        )),
+        "{spans:?}"
+    );
+    assert!(spans.contains(&(
+        "info   worker  venv: ~/src/demo-py/venvs/worker (set), via bin/activate\n".into(),
+        true
+    )));
+    assert!(view_text(&k, id).contains("Ctrl+Enter launches with --force"));
+    assert_eq!(k.detail_keys(id), ["Ctrl+Enter launch with --force"]);
+    let n = id as usize & !(RUN_ID as usize);
+    assert_eq!(k.ctrl_enter(id), Some(Op::Force(n)));
+    k.start_run(n, true, &waker()).unwrap();
+    status_soon(&mut k).unwrap();
+    assert!(called(
+        &f,
+        &[
+            "launch",
+            "demo-shop",
+            "--env",
+            "local",
+            "--mode",
+            "run",
+            "--force",
+            "--json"
+        ]
+    ));
+    let v = view_text(&k, id);
+    assert!(
+        v.contains(
+            "starting  api:4518  worker  web:4519\napi     venv none\nworker  venv \
+             ~/src/demo-py/venvs/worker (set) · via activate\napi     started"
+        ),
+        "{v}"
+    );
+}
+
+/// 3.18.0, Issei 2.1.0: a venv setting that is not a venv is a pre-flight
+/// error (no `--force` offer); a level this Pluck does not know is shown
+/// dim and refuses nothing.
+#[test]
+fn issei_2_1_a_bad_venv_is_an_error_and_an_unknown_level_refuses_nothing() {
+    let (mut k, f) = fake();
+    *f.scripted.lock().unwrap() = Some((BAD_VENV, PREFLIGHT_FAILED));
+    let launches = level(&mut k, &[2, 2]);
+    let id = start(&mut k, &launches[0]).unwrap();
+    let status = status_soon(&mut k).unwrap();
+    assert_eq!(
+        status,
+        "issei launch demo-shop --env local --mode run: pre-flight failed"
+    );
+    let spans = view_spans(&k, id);
+    assert!(
+        spans.contains(&(
+            "error  worker  venv: ~/src/demo-py/venvs/nope (set) is not a venv: no bin/activate \
+             or bin/python there; fix the app's venv setting (issei app set … --venv <path>, or \
+             --venv auto to look again)\n"
+                .into(),
+            false
+        )),
+        "{spans:?}"
+    );
+    assert!(!view_text(&k, id).contains("--force"));
+    assert_ne!(
+        k.ctrl_enter(id),
+        Some(Op::Force(id as usize & !(RUN_ID as usize)))
+    );
+
+    let (mut k, f) = fake();
+    *f.scripted.lock().unwrap() = Some((UNKNOWN_LEVEL, ""));
+    let launches = level(&mut k, &[2, 2]);
+    let id = start(&mut k, &launches[0]).unwrap();
+    let status = status_soon(&mut k).unwrap();
+    assert!(!status.contains("--force"), "{status}");
+    let spans = view_spans(&k, id);
+    assert!(spans.contains(&(
+        "debug  api  a level this Pluck does not know yet\n".into(),
+        true
+    )));
+    assert!(!view_text(&k, id).contains("--force"));
+}
+
+/// 3.18.0, Issei 2.1.0: `list --json` gives each app its venv setting,
+/// read-only in its details with the command that changes it; before
+/// 2.1.0 there is none.
+#[test]
+fn issei_2_1_an_apps_venv_setting_reads_in_its_details() {
+    let (mut k, _f) = fake_with(false, "issei 2.1.0\n");
+    let apps = level(&mut k, &[0, 0]);
+    assert_eq!(texts(&apps), ["api", "worker", "web"]);
+    for (i, venv, activate) in [
+        (
+            0,
+            "auto (looked for from the command's dir up to the project root)",
+            "no (bin/activate only for a venv without pyvenv.cfg)",
+        ),
+        (
+            1,
+            "~/src/demo-py/venvs/worker (set)",
+            "yes (always through its bin/activate)",
+        ),
+        (
+            2,
+            "off (none, and no warning for it)",
+            "no (bin/activate only for a venv without pyvenv.cfg)",
+        ),
+    ] {
+        let app = level(&mut k, &[0, 0, i]);
+        assert_eq!(texts(&app)[0], "Details");
+        assert_eq!(hint_of(&app[0]), "kind, dirs, ports, commands, venv");
+        assert_eq!(
+            k.activate(&app[0]),
+            Action::Detail(id_of(&app[0])),
+            "read-only: its details"
+        );
+        let name = ["api", "worker", "web"][i];
+        let d = detail_text(&mut k, id_of(&app[0]));
+        assert!(
+            d.ends_with(&format!(
+                "venv        {venv}\nactivate    {activate}\n            change it: issei app \
+                 set demo-py {name} --venv <path> (or auto, off; --venv-activate on|off)\n"
+            )),
+            "{d}"
+        );
+    }
+    // 1.8.0: no venv.
+    let (mut k, _f) = fake_with(false, "issei 1.8.0\n");
+    level(&mut k, &[0, 0]);
+    let app = level(&mut k, &[0, 0, 0]);
+    assert_eq!(hint_of(&app[0]), "kind, dirs, ports, commands");
+    assert!(!detail_text(&mut k, id_of(&app[0])).contains("venv"));
+}
+
 /// Start the first launch in Ply (a new pane of `demo`), tracked as a
 /// Running in Ply row; that row.
 fn launched_in_ply(k: &mut IsseiSource) -> Row {
@@ -3538,4 +3786,136 @@ fn below_ply_3_2_there_is_no_going_to_the_running_one() {
     let rows = level(&mut k, &[2, 2, PICK]);
     assert_eq!(texts(&rows)[0], "demo · new pane here");
     assert!(!ply.calls().iter().any(|c| c[0] == "focus-pane"));
+}
+
+/// 3.18.0, Ply 3.3.0: a launch's picker offers a new pane beside each of
+/// the project's panes first (after going to the running one, when it
+/// runs); Enter splits beside that pane, `--at-title` for the launch's
+/// own; a floating pane gets a new tab, said; another session's pane is
+/// said, and nothing else is tried.
+#[test]
+fn with_ply_3_3_a_launch_runs_beside_the_projects_pane_or_says_why_not() {
+    let (mut k, _f, ply) = with_ply("issei 1.5.0\n", "ply 3.3.0\n", PLY_LS);
+    let launches = level(&mut k, &[2, 2]);
+    k.set_picker(node_of_row(&launches[0]));
+    let pick = [2, 2, PICK];
+    let rows = level(&mut k, &pick);
+    assert_eq!(
+        texts(&rows),
+        [
+            "new pane next to demo · tab 1 · ~/src/demo-shop/api · idle",
+            "new pane next to demo · tab 2 · ~/src/demo-shop · bash",
+            "demo · new pane here",
+            "demo · new tab",
+            "notes",
+            "New Ply session demo-shop in ~/src/demo-shop",
+            "Here in Pluck",
+        ]
+    );
+    assert_eq!(k.take_preselect(&pick), Some(0));
+    let Action::Issei(Op::RunIn(p)) = k.activate(&rows[1]) else {
+        panic!("a place")
+    };
+    assert_eq!(k.run_in(p, &waker()), RunIn::Started);
+    assert_eq!(
+        status_with(&mut k, "running in Ply"),
+        "demo-shop · local · run: running in Ply demo · tab 2"
+    );
+    let run = ply.calls().into_iter().find(|c| c[0] == "run").unwrap();
+    assert_eq!(
+        run[..8],
+        [
+            "run",
+            "demo",
+            "--split",
+            "right",
+            "--at",
+            "1",
+            "--at-title",
+            "demo-shop · local · run"
+        ]
+    );
+    assert!(run.contains(&"--keep".to_string()));
+    assert_eq!(
+        k.places.get("issei:demo-shop").map(String::as_str),
+        Some("ply-at:demo")
+    );
+    // It runs now: going to it first, then the panes.
+    let launches = level(&mut k, &[2, 2]);
+    k.set_picker(node_of_row(&launches[0]));
+    let rows = level(&mut k, &pick);
+    assert_eq!(
+        texts(&rows)[..3],
+        [
+            "Go to the running one (demo · tab 2 · pane 1)",
+            "new pane next to demo · tab 1 · ~/src/demo-shop/api · idle",
+            "new pane next to demo · tab 2 · ~/src/demo-shop · bash",
+        ]
+    );
+    assert_eq!(k.take_preselect(&pick), Some(0));
+    // Ply's refusals: floating, a new tab said; another session's, said.
+    for (err, want, tried) in [
+        (
+            "Error: run: pane 0 is floating; split a tiled pane\n",
+            "demo-shop · local · run: running in Ply demo · tab 2 (pane 0 is floating, so a new tab)",
+            2,
+        ),
+        (
+            "Error: run: pane 0 is in session work, not demo\n",
+            "Ply: run: pane 0 is in session work, not demo",
+            1,
+        ),
+    ] {
+        let fake = crate::ply::tests::FakePly::new("ply 3.3.0\n", PLY_LS);
+        fake.at_errs.lock().unwrap().push(err);
+        let (mut k, _f, ply) = with_fake_ply("issei 1.5.0\n", fake);
+        let launches = level(&mut k, &[2, 2]);
+        k.set_picker(node_of_row(&launches[0]));
+        let rows = level(&mut k, &pick);
+        let Action::Issei(Op::RunIn(p)) = k.activate(&rows[0]) else {
+            panic!("a place")
+        };
+        assert_eq!(k.run_in(p, &waker()), RunIn::Started);
+        let seen = if tried == 2 {
+            "so a new tab"
+        } else {
+            "Ply: run"
+        };
+        assert_eq!(status_with(&mut k, seen), want);
+        let runs: Vec<Vec<String>> = ply.calls().into_iter().filter(|c| c[0] == "run").collect();
+        assert_eq!(runs.len(), tried, "{runs:?}");
+        assert_eq!(
+            runs[0][..6],
+            ["run", "demo", "--split", "right", "--at", "0"]
+        );
+        assert!(
+            !runs[0].contains(&"--at-title".to_string()),
+            "an idle shell"
+        );
+        if tried == 2 {
+            assert_eq!(runs[1][..3], ["run", "demo", "--tab"]);
+        }
+    }
+}
+
+/// The titles Issei gives its panes are ones `ply::pluck_named` knows,
+/// so a new pane beside one checks its title (`--at-title`).
+#[test]
+fn issei_titles_its_ply_panes_as_pluck_named_says() {
+    for item in [
+        Item::Launch {
+            slug: "demo-shop".into(),
+            env: "local".into(),
+            mode: "run".into(),
+        },
+        Item::Profile {
+            name: "shop".into(),
+            env: "prod".into(),
+            project: "demo-shop".into(),
+        },
+    ] {
+        let t = IsseiSource::ply_title(&item).unwrap();
+        assert!(crate::ply::pluck_named(&t), "{t}");
+    }
+    assert!(crate::ply::pluck_named("issei"), "Open Issei");
 }

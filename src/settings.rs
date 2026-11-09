@@ -36,6 +36,8 @@ pub struct Form {
     containers: Option<String>,
     kludge: Option<String>,
     kludge_profile: Option<String>,
+    http: Option<String>,
+    http_profile: Option<String>,
     issei: Option<String>,
     artifactory: Option<String>,
     artifactory_url: Option<String>,
@@ -278,6 +280,17 @@ impl Form {
         }
         if let Some(v) = hotkey_row_inner(
             ui,
+            "Show HTTP",
+            &mut self.http,
+            &cfg.http_hotkey,
+            "empty = off · Ctrl+Shift+h  (needs the kludge CLI)",
+            true,
+        ) {
+            cfg.http_hotkey = v.clone();
+            commit_hotkey(e, |c| c.http_hotkey = v);
+        }
+        if let Some(v) = hotkey_row_inner(
+            ui,
             "Show Issei",
             &mut self.issei,
             &cfg.issei_hotkey,
@@ -338,7 +351,7 @@ pub fn panel_keys_note() -> String {
 }
 
 impl Form {
-    /// Kludge: the profile its HTTP and Cloud menus use.
+    /// Kludge: the profile its Cloud menu uses; HTTP's (3.18.0) its own.
     pub fn kludge(&mut self, ui: &mut Ui, cfg: &mut Config, e: &mut Edits) {
         heading(ui, "Kludge");
         if let Some(v) = hotkey_row_inner(
@@ -354,8 +367,25 @@ impl Form {
         }
         note(
             ui,
-            "Passed as --profile to Kludge's HTTP and Cloud verbs (as --env to a \
-             collection run). The panel's Kludge › Profile row picks one too.",
+            "Passed as --profile to Kludge's Cloud verbs. The panel's Kludge › Profile \
+             row picks one too.",
+        );
+        heading(ui, "HTTP");
+        if let Some(v) = hotkey_row_inner(
+            ui,
+            "Profile",
+            &mut self.http_profile,
+            &cfg.http_profile,
+            "empty = Kludge's active profile · dev · sandbox",
+            true,
+        ) {
+            cfg.http_profile = v.clone();
+            save(e, |c| c.http_profile = v);
+        }
+        note(
+            ui,
+            "Passed as --profile to Kludge's HTTP verbs (as --env to a collection run). \
+             The panel's HTTP › Profile row picks one too.",
         );
     }
 }

@@ -1,7 +1,7 @@
 # Pluck
 
 One key to reach everything on macOS: clipboard history, notes and
-secrets, Kludge, Issei, Ply, Tatami, containers and Artifactory, in a
+secrets, Kludge, HTTP, Issei, Ply, Tatami, containers and Artifactory, in a
 **centred, keyboard-driven panel** that pastes any recent copy back into
 the app you were in, with an **`xclip`-style command line** for the same
 history — text, images and files alike. Pure Rust on [egui](https://github.com/emilk/egui);
@@ -18,7 +18,7 @@ pluck ls                   # index, kind, age, preview
 
 Press **`Ctrl+Shift+v`** anywhere for the panel: type to filter, `Up`/`Down`, `Enter` pastes.
 Press **`Ctrl+Shift+Space`** for the launcher (Clipboard, Notes, Processes,
-Tatami, Containers, Kludge, Issei, Artifactory), **`Ctrl+Shift+n`** to jot a note, and pipe lines into **`pluck
+Tatami, Containers, Kludge, HTTP, Issei, Artifactory), **`Ctrl+Shift+n`** to jot a note, and pipe lines into **`pluck
 menu`** to pick one from a script, dmenu-style.
 
 ## How it works
@@ -87,33 +87,66 @@ short-lived clients that talk to it over a private Unix socket
   an HTTP history entry (its secrets hidden until `Ctrl+e`; from 6.12.0
   Kludge masks them itself). The question goes on stdin and is never
   logged.
-  Then **Profile** (the profile HTTP and Cloud
-  use, and each profile's keys to look at, reveal, edit, add and
-  delete), **HTTP** (the collections tree; `Enter` shows the request as
-  it would be sent, secrets masked; `Ctrl+Enter` sends it, or runs a
-  whole collection or folder; `Ctrl+c` copies it as curl; **Tokens**
-  lists the profile's token presets and fetches them; **Import curl**
-  opens a form: the curl command you last copied, a preview of what
-  Kludge will store, the collection, folder and request name, then
-  `Ctrl+Enter` imports it and the panel shows the new request; **Import file…** imports a
-  Postman, Insomnia, OpenAPI, HAR or Bruno export, offering the recent
-  ones in Downloads and Desktop), **Notes** (text and related search, the category tree), **Code
+  Then **Profile** (the profile Cloud
+  uses, and each profile's keys to look at, reveal, edit, add and
+  delete), **Notes** (text and related search, the category tree), **Code
   index (kg)** (search, symbol, show, why, neighbourhood, links, hub,
   deps, roots, index), **Cloud** (Login, which only stores credentials,
   Logout, S3, DynamoDB, Valkey, Vault, read-only), **DB** (each table's
   rows, filtered by key prefix, and a row's value, Kludge's masked
   secrets hidden until `Ctrl+e`; read-only), a
   **Help** row in each, and **Open Kludge** (with Ply 2.7.0, in a new
-  tab of the Ply session you pick; a code hit's `Ctrl+Enter` opens it at
-  the line the same way, the sessions in its root first). Sends, collection runs, imports, token fetches, Login,
-  Logout and indexing run inside the panel, no terminal: their output streams into a run view
-  (`Ctrl+k` stops one, `Esc` leaves it running). Anything in a
-  collection named `REAL AWS` needs `Ctrl+Enter` twice within 3 s.
-  In the Clipboard, `Ctrl+i` opens the Import curl form on a copied curl
-  command; `pluck import-curl` opens it from a terminal.
+  tab of the Ply session you pick, or with Ply 3.3.0 in a new pane next
+  to the project's Ply pane; a code hit's `Ctrl+Enter` opens it at
+  the line the same way, the sessions in its root first). Login, Logout
+  and indexing run inside the panel, no terminal: their output streams into a run view
+  (`Ctrl+k` stops one, `Esc` leaves it running).
   Levels load in the
   background; `Ctrl+r` reloads one. It complements the command line, it
-  does not replace it.
+  does not replace it. (HTTP moved to its own entry in 3.18.0; for one
+  release Kludge's old HTTP row says so and opens it.)
+- **HTTP** — with Kludge installed, the launcher entry beside Kludge is
+  Kludge's HTTP (the same `kludge` CLI; `http_hotkey` opens it, empty by
+  default): **Profile** (its own, `http_profile`; a config from before
+  3.18.0 starts with Kludge's), **Collections** (the collections tree;
+  `Enter` shows the request as it would be sent, secrets masked;
+  `Ctrl+Enter` sends it, or runs a whole collection or folder; `Ctrl+c`
+  copies it as curl), **Token presets** (fetch them), **History** (the
+  last 50 sends, `Enter` shows one), **Providers** (below), **Import
+  curl** (a form: the curl command you last copied, a preview of what
+  Kludge will store, the collection, folder and request name, then
+  `Ctrl+Enter` imports it and the panel shows the new request), **Import
+  file…** (a Postman, Insomnia, OpenAPI, HAR or Bruno export, offering
+  the recent ones in Downloads and Desktop) and **Help**.
+  A send's view lists the status line, then each response header on its
+  own line, then the body: JSON (by its content type, or because it
+  parses) is pretty-printed with two-space indent, keys in the order
+  they came, and coloured in muted tones (keys, strings, numbers,
+  `true`/`false`/`null`, punctuation); a body over 2 MB, or one that is
+  not JSON, shows as it came. Secret headers and secret-named JSON
+  fields stay `••••••••` until `Ctrl+e`. `Ctrl+c` copies the body as
+  received, `Ctrl+j` copies it pretty-printed; both are kept out of the
+  clipboard history when anything was masked.
+  **Edit and send** (`Ctrl+Shift+Enter` on a request or in its details,
+  Kludge 7.3.0 or newer): a form with the method, URL, the request's
+  headers (a row each; `Ctrl+n` adds one, `Ctrl+Backspace` removes one;
+  the collection's own headers listed read-only) and the body (pretty
+  when JSON). `Ctrl+Enter` sends it once with only what you changed
+  (`kludge http send --edit -`, the changes on stdin); nothing is saved
+  to Kludge. A secret stays `********`: left as it is, Kludge keeps the
+  saved one; a field that still holds a mask cannot be edited here
+  ("this field holds a secret; edit it in Kludge"). Kludge's refusal
+  shows under the form.
+  **Providers** (Kludge's "adapt" runprovider bodies, from Valkey; needs
+  the Cloud addon): type to filter the names; `Enter` shows the body
+  Kludge would fill, formatted; `Ctrl+Enter` sends the runprovider
+  request with it (`--provider`), into the same send view. The
+  runprovider request is the one in your collections whose URL ends in
+  `runprovider`; with more than one, the first row picks it, kept per
+  profile. Anything in a collection named `REAL AWS` needs `Ctrl+Enter`
+  twice within 3 s. In the Clipboard, `Ctrl+i` opens the Import curl
+  form on a copied curl command; `pluck import-curl` opens it from a
+  terminal.
 - **Issei** — with Issei 1.4.0 or later installed (`issei` in `PATH` or
   `~/.local/bin`), a launcher entry is your Issei store:
   **Projects** (each project's apps; `Enter` shows an app's dir, sample,
@@ -124,8 +157,9 @@ short-lived clients that talk to it over a private Unix socket
   copies the real value; values go to Issei on stdin, never on a command
   line), **Run** (your saved profiles, then each project's launches in
   each env and mode: with Ply 2.7.0, `Enter` asks **where should this
-  run?** (first a new pane or a new tab in each Ply window already
-  open, the default a new pane beside the focused one; then the Ply
+  run?** (with Ply 3.3.0, first a new pane next to each Ply pane
+  already in the project, the default one in a window open; then a new
+  pane or a new tab in each Ply window already open; then the Ply
   sessions in the project's root, your other sessions, a new session
   named after the project, or here in Pluck; a choice that opens a new
   window says so; the place you picked last is highlighted while its
@@ -139,7 +173,10 @@ short-lived clients that talk to it over a private Unix socket
   3 m · 3 up`, `stopped` or `failed`; `Ctrl+k` stops it with one SIGTERM,
   so Issei stops the apps and puts the `.env` files back; prod asks for a
   second `Enter`; pre-flight warnings offer `Ctrl+Enter` to launch with
-  `--force`; **Restore after a crash** lists the runs a killed launch
+  `--force`; with Issei 2.1.0 the view names each app's venv (dim
+  `venv ~/src/app/.venv (found in ~/src/app)`, `venv none` for a Python
+  app without one) and an import error's reason whole, with the `issei
+  app set … --venv <path>` that fixes it; **Restore after a crash** lists the runs a killed launch
   left open, alive or dead, then restores them on a second `Enter`),
   **Stories**
   (`Enter` shows one, `Ctrl+Enter` puts its repos on their feature
@@ -192,7 +229,7 @@ short-lived clients that talk to it over a private Unix socket
 - **Nested menus** — a source can have levels: `Enter` or `Right` opens
   a group, `Left` or `Esc` goes back up one level with the row you were
   on still highlighted, the search field shows where you are (`Search
-  Kludge (local) › HTTP › cfaas-local`), and typing searches everything
+  HTTP (local) › Collections › cfaas-local`), and typing searches everything
   loaded below the level.
 - **`pluck menu`** — dmenu over the panel: `ls | pluck menu` shows the
   lines, prints the one you pick (exit 0) or nothing on `Esc` (exit 1).
@@ -336,10 +373,13 @@ command line.
 | `Enter` · `Ctrl+l` · `Ctrl+s` | Containers | Shell in the container (a stopped one: start it) · follow its logs · stop (a stopped one: start) |
 | `Ctrl+a` | Containers | Show stopped containers too, or running only again (saved) |
 | `Enter` | Containers, `podman machine` row | `podman machine ssh` into the VM |
-| `Enter` · `Ctrl+Enter` · `Ctrl+c` · `Ctrl+t` | Kludge, HTTP request | Details (`http show`) · send, in the panel · copy as curl · copy its token |
-| `Enter` · `Ctrl+c` | Kludge, HTTP › Tokens preset | Fetch it and show it (hidden) · fetch and copy it |
-| `Ctrl+Enter` · `Ctrl+o` | Kludge, HTTP collection or folder | Run it (`http run`), in the panel · its last run |
-| `Enter` · `Ctrl+Enter` | Kludge, HTTP › Import file… | Import the file or folder · a Bruno folder, kept linked |
+| `Enter` · `Ctrl+Enter` · `Ctrl+Shift+Enter` · `Ctrl+c` · `Ctrl+t` | HTTP, a request | Details (`http show`) · send, in the panel · Edit and send (Kludge 7.3.0) · copy as curl · copy its token |
+| `Ctrl+c` · `Ctrl+j` · `Ctrl+e` | HTTP, a send's view or a provider's body | Copy the body as received · copy it pretty-printed · show the masked values |
+| `Tab` `Shift+Tab` · `Ctrl+n` · `Ctrl+Backspace` · `Ctrl+Enter` · `Esc` | Edit and send form | Next or previous field · add a header · remove the header · send once (nothing saved) · cancel |
+| `Enter` · `Ctrl+Enter` · `Ctrl+o` | HTTP › Providers, a provider | Its body, formatted · send the runprovider request with it · its last send |
+| `Enter` · `Ctrl+c` | HTTP › Token presets, a preset | Fetch it and show it (hidden) · fetch and copy it |
+| `Ctrl+Enter` · `Ctrl+o` | HTTP, a collection or folder | Run it (`http run`), in the panel · its last run |
+| `Enter` · `Ctrl+Enter` | HTTP › Import file… | Import the file or folder · a Bruno folder, kept linked |
 | `Ctrl+i` | Clipboard, a curl command | The Import curl form, on it |
 | `Tab` `Shift+Tab` · `Up` `Down` · `Enter` · `Ctrl+Enter` · `Esc` | Import curl form | Next or previous field · a suggestion (`Tab` picks it) · newline in the command, next field elsewhere · import · cancel |
 | `Enter` · `Ctrl+c` · `Ctrl+e` · `Ctrl+n` · `Ctrl+Backspace` | Kludge, a profile's key | Edit its value · copy the value · reveal or hide the values · new key · delete (press twice) |
@@ -352,7 +392,7 @@ command line.
 | `Enter` · `Ctrl+c` | Issei, a project · an app | Open it · copy the project's root · (an app) its details |
 | `Enter` · `Ctrl+c` · `Ctrl+e` · `Ctrl+n` · `Ctrl+Backspace` | Issei, Env › a key | Edit its value · copy the value · reveal or hide the project's values · new key · delete (press twice) |
 | `Enter` · `Ctrl+Enter` · `Ctrl+o` · `Ctrl+p` | Issei, Run › a profile or a launch | Pick where it runs (Ply 2.7.0), or launch it in the panel (prod: press twice) · launch with `--force` after pre-flight warnings · its last run · a one-off env policy for the next launch |
-| `Enter` | Issei, Where should this run? | Run it there (prod: press twice); type a name for a new Ply session |
+| `Enter` | Issei, Where should this run? | Run it there (a new pane beside that pane, Ply 3.3.0; prod: press twice); type a name for a new Ply session |
 | `Enter` · `Ctrl+g` · `Ctrl+k` | Issei, Run › Running in Ply | Where it runs · go to its pane (Ply 3.2.0) · stop it through Ply (SIGHUP; Issei puts the `.env` back) |
 | `Enter` · `Ctrl+Enter` · `Ctrl+c` | Issei, a story | `story show` · `story prep` in the panel · copy its URL |
 | `Enter` · `Ctrl+Enter` | Artifactory, a deleted version (or its detail) | Its files: original path, size, deleted time · restore that version only (press twice within 3 s) |

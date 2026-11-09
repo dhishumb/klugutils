@@ -1,0 +1,2 @@
+{"app":"worker","level":"error","text":"venv: /Users/me/src/demo-py/venvs/nope (set) is not a venv: no bin/activate or bin/python there; fix the app's venv setting (issei app set … --venv <path>, or --venv auto to look again)","type":"preflight"}
+{"app":"api","level":"info","text":"venv: /Users/me/src/demo-py/.venv (found in /Users/me/src/demo-py)","type":"preflight"}

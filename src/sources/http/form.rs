@@ -1,4 +1,5 @@
-//! The Import curl form (3.11.0, plan `docs/plans/pluck-kludge.md`):
+//! The Import curl form (3.11.0, plan `docs/plans/pluck-kludge.md`; under
+//! HTTP since 3.18.0):
 //! "the whole experience is a little goofy and tough to interpret". The
 //! curl command (the newest one on the clipboard to start with), a
 //! preview of what Kludge would make of it (`http import --curl -
@@ -20,10 +21,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use super::parse::{self, About, CurlPreview, Imported};
-use super::{
+use crate::sources::Waker;
+use crate::sources::kludge::parse::{self, About, CurlPreview, Imported};
+use crate::sources::kludge::{
     IMPORT_TIMEOUT, Item, Kids, KludgeSource, LIST_TIMEOUT, Load, NEEDS_NEWER, Payload, Target,
-    Waker, call, call_in,
+    call, call_in,
 };
 
 /// The preview runs this long after the last change to the command.
@@ -589,7 +591,7 @@ impl KludgeSource {
     }
 
     /// An answer for the form.
-    pub(super) fn form_done(&mut self, target: Target, payload: Payload) {
+    pub(in crate::sources) fn form_done(&mut self, target: Target, payload: Payload) {
         match (target, payload) {
             (Target::Support, Payload::Support(s)) => {
                 say!("kludge: http import takes {s:?}");

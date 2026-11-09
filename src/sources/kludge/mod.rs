@@ -102,12 +102,16 @@
 //! no in-Pluck choice for an edit. An older Ply types into a session as
 //! before, and the level says what 2.7.0 would do.
 //!
+//! 3.18.0 (plan `docs/plans/pluck-http.md`): HTTP is its own entry on the
+//! main menu (`sources::http`): the same tree over the same CLI, built
+//! with HTTP's menu (`Menu::Http`), its profile its own (config
+//! `http_profile`). Kludge's menu no longer lists HTTP; for one release
+//! its old place is a dim `HTTP moved to the main menu` row that opens it.
+//!
 //! The tree is an arena of nodes; a row's `id` is its node's index, so a
 //! detail view, a copy or a key can find what the row stands for.
 
 pub mod doctor;
-mod files;
-pub mod form;
 pub(crate) mod parse;
 mod run;
 
@@ -122,20 +126,32 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub use super::cli::Runner;
 use super::cli::{self, Armed, Bin, Tool, log_line, looks_secret, verb_of};
 use super::env::{EnvEntry, Envs, KeyEdit, KeyEditor};
+use super::http::{files, form};
 use super::{Action, Body, Detail, RunState, Source, SourceId, Span, Waker};
 use crate::app::Row;
 use crate::command::{self, Failure, Output};
 use crate::platform::MOD_LABEL;
 use crate::ply;
 pub use parse::{About, CurlPreview, Imported, NEEDS_NEWER, Pair, curl_command};
-use run::{AskOut, Run, RunKind, RunOut, lock, run_tag, run_thread};
+pub(in crate::sources) use run::lock;
+use run::{AskOut, Run, RunKind, RunOut, run_tag, run_thread};
 
 /// The root entry, the breadcrumb's first crumb, the root-search prefix.
 pub const NAME: &str = "Kludge";
+/// Kludge's top-level row where HTTP was (3.18.0, for one release).
+pub const HTTP_MOVED: &str = "HTTP moved to the main menu";
+
+/// Which menu a tree carries (3.18.0): Kludge's own, or HTTP's
+/// (`sources::http`). Each is its own `KludgeSource` over the same CLI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Menu {
+    Kludge,
+    Http,
+}
 /// Rows of the top level (`top()`), for sizing the panel before it shows.
 pub const TOP_ROWS: usize = 10;
 /// Listings and shows.
-const LIST_TIMEOUT: Duration = Duration::from_secs(5);
+pub(in crate::sources) const LIST_TIMEOUT: Duration = Duration::from_secs(5);
 /// A verb that embeds the query loads the bundled model on its first
 /// call in this process run.
 const EMBED_FIRST: Duration = Duration::from_secs(30);
@@ -153,13 +169,13 @@ pub const DB_DEBOUNCE: Duration = Duration::from_millis(300);
 const GET_CAP: usize = 16 * 1024 * 1024;
 pub const KG_DEBOUNCE: Duration = Duration::from_millis(400);
 /// An error row's id: this bit plus the failed group's node.
-const ERROR_ID: u64 = 1 << 63;
+pub(in crate::sources) const ERROR_ID: u64 = 1 << 63;
 /// A dim note (loading…, what to type): nothing to open.
 pub const INFO_ID: u64 = u64::MAX;
 /// A run view's detail id: this bit plus the row's node.
 pub const RUN_ID: u64 = 1 << 62;
 /// Where a revealed `http show` is kept (`details`): this bit plus the node.
-const REVEAL_ID: u64 = 1 << 61;
+pub(in crate::sources) const REVEAL_ID: u64 = 1 << 61;
 /// The root's `Ask Kludge` row (it opens Ask Kludge… with the root's text).
 pub const ASK_ID: u64 = 1 << 60;
 /// A searching part of Ask Kludge… (no node of its own).
@@ -173,14 +189,14 @@ pub const NO_SESSION: &str = "no Ply session open: start one in Plyterm first";
 const TYPED_ID: u64 = 1 << 59;
 /// Run limits: an HTTP send and a token fetch (OAuth can be slow), a
 /// login (its login command gives up at 60 s), a logout (a file), an index.
-const SEND_TIMEOUT: Duration = Duration::from_secs(120);
+pub(in crate::sources) const SEND_TIMEOUT: Duration = Duration::from_secs(120);
 const TOKEN_TIMEOUT: Duration = Duration::from_secs(120);
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(90);
 const LOGOUT_TIMEOUT: Duration = Duration::from_secs(10);
 const INDEX_TIMEOUT: Duration = Duration::from_secs(600);
 /// An import (it parses a file; a big OpenAPI document takes a while) and
 /// a collection run (every request in it, in turn).
-const IMPORT_TIMEOUT: Duration = Duration::from_secs(120);
+pub(in crate::sources) const IMPORT_TIMEOUT: Duration = Duration::from_secs(120);
 const COLLECTION_TIMEOUT: Duration = Duration::from_secs(600);
 /// `kludge ask`: retrieval, then a model writing the answer.
 const ASK_TIMEOUT: Duration = Duration::from_secs(180);
@@ -191,7 +207,7 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
 const CHECK_FRESH: Duration = Duration::from_secs(60);
 pub const COSTS_MONEY: &str = "costs money: Ctrl+Enter again within 3 s to run";
 /// What a secret value of a profile is until revealed (Kludge's own mask).
-const KLUDGE_MASK: &str = "********";
+pub(in crate::sources) const KLUDGE_MASK: &str = "********";
 
 /// Kludge's calls in the log and in what a failure says (`sources::cli`).
 pub const TOOL: Tool = Tool {
@@ -413,7 +429,29 @@ pub enum Item {
     /// Use Kludge's own `[profiles] active` (config `kludge_profile` empty).
     ProfileFollow,
     Profile(String),
+    /// HTTP's collections (`http ls`): in HTTP's menu, its Collections
+    /// level (3.18.0).
     Http,
+    /// Kludge's dim row where HTTP was (3.18.0): Enter opens HTTP.
+    HttpMoved,
+    /// HTTP's History level (3.18.0): `http history --json`, newest
+    /// first; each row an `Item::History`.
+    HttpHistory,
+    /// HTTP's Providers level (3.18.0): `http providers --json`, typed
+    /// text filtering the names.
+    Providers,
+    /// One provider: Enter shows its body (`providers show`), the send
+    /// key sends the runprovider request with it (`--provider`).
+    Provider {
+        name: String,
+        saved: bool,
+    },
+    /// The runprovider requests to choose from (more than one).
+    RunproviderMenu,
+    /// One of them: Enter makes it the one Providers sends (per profile).
+    Runprovider {
+        path: String,
+    },
     /// A collection or a folder: `collection[/folder…]`, what `http run`
     /// takes.
     Folder {
@@ -602,7 +640,13 @@ impl Item {
     fn aside(&self) -> bool {
         matches!(
             self,
-            Item::Tokens | Item::IndexMenu | Item::ProfileMenu | Item::Sessions { .. }
+            Item::Tokens
+                | Item::IndexMenu
+                | Item::ProfileMenu
+                | Item::Sessions { .. }
+                | Item::HttpHistory
+                | Item::Providers
+                | Item::RunproviderMenu
         )
     }
 }
@@ -656,7 +700,7 @@ impl Built {
             kids: BuiltKids::Lazy,
         }
     }
-    fn query(text: &str, kind: QueryKind) -> Built {
+    pub(in crate::sources) fn query(text: &str, kind: QueryKind) -> Built {
         Built {
             text: text.into(),
             hint: String::new(),
@@ -664,7 +708,7 @@ impl Built {
             kids: BuiltKids::Query,
         }
     }
-    fn help(group: Option<&'static str>) -> Built {
+    pub(in crate::sources) fn help(group: Option<&'static str>) -> Built {
         let hint = match group {
             Some(g) => format!("kludge {g} --help"),
             None => "kludge --help".into(),
@@ -683,7 +727,7 @@ impl Built {
 }
 
 #[derive(Clone, Debug)]
-enum Load {
+pub(in crate::sources) enum Load {
     Idle,
     Loading,
     Ready { kids: Vec<usize>, at: Instant },
@@ -691,7 +735,7 @@ enum Load {
 }
 
 #[derive(Clone, Debug)]
-enum Kids {
+pub(in crate::sources) enum Kids {
     Leaf,
     Static(Vec<usize>),
     Lazy(Load),
@@ -699,15 +743,15 @@ enum Kids {
 }
 
 #[derive(Clone, Debug)]
-struct Node {
-    text: String,
-    hint: String,
-    item: Item,
-    kids: Kids,
+pub(in crate::sources) struct Node {
+    pub(in crate::sources) text: String,
+    pub(in crate::sources) hint: String,
+    pub(in crate::sources) item: Item,
+    pub(in crate::sources) kids: Kids,
 }
 
 /// A query level's state.
-struct QueryState {
+pub(in crate::sources) struct QueryState {
     /// What was typed, and when it last changed (the debounce).
     typed: String,
     changed: Instant,
@@ -725,7 +769,7 @@ struct QueryState {
 /// Kludge wrote on stderr (`nothing matches …`, `vectors unavailable`);
 /// `why`, for a vector search: the server's re-embed of its table, or
 /// what `embeddings check` says of it (3.12.1).
-struct Hits {
+pub(in crate::sources) struct Hits {
     q: String,
     rows: Result<Vec<Found>, String>,
     note: Option<String>,
@@ -733,7 +777,7 @@ struct Hits {
 }
 
 /// A row of a search's answer: its node, its kind and score.
-struct Found {
+pub(in crate::sources) struct Found {
     node: usize,
     kind: String,
     score: Option<f64>,
@@ -741,7 +785,7 @@ struct Found {
     text_only: bool,
 }
 
-enum DetailState {
+pub(in crate::sources) enum DetailState {
     Loading,
     Ready(String, bool),
     /// Text in pieces (a `kg` verb's stderr dim below its stdout).
@@ -752,11 +796,13 @@ enum DetailState {
     Failed(String),
     /// A `db get` answer (the whole value; the view shows `CAP` of it).
     Value(parse::DbValue),
+    /// A body shown formatted (a provider's, 3.18.0).
+    Formatted(super::http::Formatted),
 }
 
 /// A table's level (3.10.0): `db rows` for the typed key prefix, a page
 /// at a time. The rows' nodes, never their values.
-struct DbRows {
+pub(in crate::sources) struct DbRows {
     /// What was typed, and when it last changed (the debounce).
     typed: String,
     changed: Instant,
@@ -778,6 +824,11 @@ struct DbRows {
 pub enum Op {
     /// Use this profile ("" = Kludge's active one); saved as config.
     SetProfile(String),
+    /// Providers sends this runprovider request (HTTP, 3.18.0); kept per
+    /// profile in config `http_runprovider`.
+    SetRunprovider(String),
+    /// Open the Edit and send form on request node `n` (HTTP, 3.18.0).
+    EditSend(usize),
     /// Start node `n`'s run (unless it is running) and show its view.
     Run(usize),
     /// The same, with `--link` (a Bruno folder's import).
@@ -813,7 +864,7 @@ pub enum Op {
     },
 }
 
-enum Target {
+pub(in crate::sources) enum Target {
     Kids(usize),
     Detail(u64),
     /// A query level's call (`part`: one of Ask Kludge…'s).
@@ -841,12 +892,16 @@ enum Target {
     /// what `http import --help` says.
     Form(u64),
     Support,
+    /// `kludge --version` (HTTP's Edit and send, 3.18.0).
+    Version,
+    /// `http show --json` for the Edit and send form `seq`.
+    EditShown(u64),
 }
 
 /// `profile list`: (name, hint) per profile, and Kludge's active one.
 type ProfileList = (Vec<(String, String)>, Option<String>);
 
-enum Payload {
+pub(in crate::sources) enum Payload {
     Kids(Result<Vec<Built>, String>),
     /// A Ply 2.7.0 session level: what `ply ls --json` lists.
     Places(Result<ply::Listed, String>),
@@ -902,6 +957,12 @@ enum Payload {
     /// The form's dry run, its import.
     Preview(Result<CurlPreview, String>),
     Import(Result<Imported, String>),
+    /// `kludge --version`'s version (None: no version line, or no answer).
+    Version(Option<(u32, u32, u32)>),
+    /// A body to show formatted (a provider's, 3.18.0).
+    Formatted(Result<super::http::Formatted, String>),
+    /// What the Edit and send form starts from.
+    EditShown(Result<super::http::edit::Original, String>),
 }
 
 /// Where a profile key being added or edited goes.
@@ -916,112 +977,125 @@ pub type EnvEdit = KeyEdit<ProfilePart>;
 
 /// The candidates of `Import file…` (node ids), and whether a scan runs.
 #[derive(Default)]
-struct Scan {
+pub(in crate::sources) struct Scan {
     running: bool,
     ids: Option<Vec<usize>>,
 }
 
-struct Done {
+pub(in crate::sources) struct Done {
     epoch: u64,
     target: Target,
     payload: Payload,
 }
 
 pub struct KludgeSource {
-    runner: Arc<dyn Runner>,
-    bin: PathBuf,
-    nodes: Vec<Node>,
-    /// Config `kludge_profile` ("" = Kludge's active one).
-    profile: String,
+    pub(in crate::sources) runner: Arc<dyn Runner>,
+    pub(in crate::sources) bin: PathBuf,
+    /// Kludge's menu or HTTP's (3.18.0).
+    pub(in crate::sources) menu: Menu,
+    pub(in crate::sources) nodes: Vec<Node>,
+    /// Config `kludge_profile`, or `http_profile` for HTTP's menu ("" =
+    /// Kludge's active one).
+    pub(in crate::sources) profile: String,
     /// Kludge's `[profiles] active` profile, once `profile list` ran.
-    active: Option<String>,
-    details: HashMap<u64, DetailState>,
-    queries: HashMap<usize, QueryState>,
+    pub(in crate::sources) active: Option<String>,
+    pub(in crate::sources) details: HashMap<u64, DetailState>,
+    pub(in crate::sources) queries: HashMap<usize, QueryState>,
     /// DB tables' levels, by node.
-    db: HashMap<usize, DbRows>,
-    db_seq: u64,
+    pub(in crate::sources) db: HashMap<usize, DbRows>,
+    pub(in crate::sources) db_seq: u64,
     /// Fetched in this open, by preset prefix (never the token).
-    tokens: HashMap<String, TokenInfo>,
+    pub(in crate::sources) tokens: HashMap<String, TokenInfo>,
     /// `http presets`, by prefix (the rows' hints).
-    presets: HashMap<String, parse::Preset>,
-    runs: HashMap<Item, Run>,
+    pub(in crate::sources) presets: HashMap<String, parse::Preset>,
+    pub(in crate::sources) runs: HashMap<Item, Run>,
     /// `ply`, when found: the Ply session level lists `ply ls`.
     pub(crate) ply: Option<Arc<dyn Runner>>,
     /// The Ply session level a code hit opened (child `PICK`).
-    picker: Option<usize>,
+    pub(in crate::sources) picker: Option<usize>,
     /// A picker's row to highlight once it loaded: (its node, the row).
-    preselect: Option<(usize, usize)>,
+    pub(in crate::sources) preselect: Option<(usize, usize)>,
     /// Each picker level's sessions and where a new one would open.
-    picked: HashMap<usize, (Vec<ply::Session>, String)>,
+    pub(in crate::sources) picked: HashMap<usize, (Vec<ply::Session>, String)>,
     /// The row for the name typed at a picker: (its node, the row).
-    typed: Option<(usize, ply::Choice)>,
+    pub(in crate::sources) typed: Option<(usize, ply::Choice)>,
     /// Config `run_places`: the place picked last, by root.
-    places: std::collections::BTreeMap<String, String>,
+    pub(in crate::sources) places: std::collections::BTreeMap<String, String>,
     /// The `http show` detail shown revealed.
-    revealed: Option<u64>,
+    pub(in crate::sources) revealed: Option<u64>,
     /// The level `visit` saw last (a Ply session level lists again when
     /// it is entered).
-    last_level: Option<usize>,
+    pub(in crate::sources) last_level: Option<usize>,
     /// The newest curl command on the clipboard (the panel keeps it
     /// current): what the Import curl form starts with.
-    clip_curl: Option<String>,
+    pub(in crate::sources) clip_curl: Option<String>,
     /// The Import curl form while it is open, and what `http import`
     /// takes (asked once per run).
-    form: Option<form::ImportForm>,
-    support: Option<form::Support>,
-    form_seq: u64,
+    pub(in crate::sources) form: Option<form::ImportForm>,
+    pub(in crate::sources) support: Option<form::Support>,
+    pub(in crate::sources) form_seq: u64,
     /// The `http ls` path of a request just imported: the panel opens
     /// there once HTTP is listed again.
-    jump: Option<String>,
+    pub(in crate::sources) jump: Option<String>,
     /// Lazy levels whose load on its way began before something changed
     /// them (an import): its answer is dropped and they load again.
-    stale: HashSet<usize>,
-    scan: Scan,
+    pub(in crate::sources) stale: HashSet<usize>,
+    pub(in crate::sources) scan: Scan,
     /// `~`: where `Import file…` looks (`Downloads`, `Desktop`) and what
     /// `~/` in a typed path means.
     pub(crate) home: Option<PathBuf>,
     /// A first press waiting for its second (`CONFIRM`).
-    armed: Armed,
+    pub(in crate::sources) armed: Armed,
     /// Profile values by profile name (`profile show`), masked unless
     /// revealed (`sources::env`).
-    env: Envs,
-    edit: Option<EnvEdit>,
-    edit_seq: u64,
-    status: Vec<String>,
+    pub(in crate::sources) env: Envs,
+    pub(in crate::sources) edit: Option<EnvEdit>,
+    pub(in crate::sources) edit_seq: u64,
+    pub(in crate::sources) status: Vec<String>,
     /// Bumped when the profile changes or the tree resets: work started
     /// before is dropped when it comes back.
-    epoch: u64,
-    tx: Sender<Done>,
-    rx: Receiver<Done>,
+    pub(in crate::sources) epoch: u64,
+    pub(in crate::sources) tx: Sender<Done>,
+    pub(in crate::sources) rx: Receiver<Done>,
     /// A verb that embeds has run once (later calls get the short timeout).
-    warm: Arc<AtomicBool>,
+    pub(in crate::sources) warm: Arc<AtomicBool>,
     /// Whether this Kludge reads queries from stdin (7.1.0; None: not
     /// asked yet; `reads_stdin`).
-    query_stdin: Arc<Mutex<Option<bool>>>,
+    pub(in crate::sources) query_stdin: Arc<Mutex<Option<bool>>>,
     /// The last `server status` showed a re-embed (3.12.1): each vector
     /// search asks again, so its note follows the progress.
-    reembedding: Arc<AtomicBool>,
+    pub(in crate::sources) reembedding: Arc<AtomicBool>,
     /// The last `embeddings check` an empty or failed search ran, and
     /// when (one per `CHECK_FRESH`: it embeds a probe).
-    checked: Checked,
+    pub(in crate::sources) checked: Checked,
     /// The `kludge embeddings check` node (`Item::EmbedCheck`).
-    check: usize,
+    pub(in crate::sources) check: usize,
     /// Whether this Kludge has `ask` (None: not known yet), and when it
     /// was asked (again once `FRESH` is over: the config may change).
-    ask_verb: Option<bool>,
-    ask_asked: Option<Instant>,
+    pub(in crate::sources) ask_verb: Option<bool>,
+    pub(in crate::sources) ask_asked: Option<Instant>,
     /// What `ask --dry-run --json` said (6.12.0): the agent an ask would
     /// use, or why there is none. None: not known, or an older Kludge.
-    ask_plan: Option<Result<parse::AskPlan, String>>,
+    pub(in crate::sources) ask_plan: Option<Result<parse::AskPlan, String>>,
     /// This Kludge answered a dry run, so it is 6.12.0 or newer: it masks
     /// `http history show` itself, and Pluck does not.
-    masks_history: bool,
+    pub(in crate::sources) masks_history: bool,
     /// An answer's sources (by question), once its run ended.
-    answers: HashMap<String, Vec<Found>>,
+    pub(in crate::sources) answers: HashMap<String, Vec<Found>>,
     /// Each question's `Ask: <q>` row (one node per question, made as it
     /// is typed), and the one asked last (`Last answer`, `Ctrl+o`).
-    ask_nodes: HashMap<String, usize>,
-    last_answer: Option<usize>,
+    pub(in crate::sources) ask_nodes: HashMap<String, usize>,
+    pub(in crate::sources) last_answer: Option<usize>,
+    /// `kludge --version` (3.18.0, asked once by HTTP's menu: what the
+    /// edit before a send needs); None until it answered.
+    pub(in crate::sources) version: Option<(u32, u32, u32)>,
+    pub(in crate::sources) version_asked: bool,
+    /// Config `http_runprovider`: the runprovider request picked, by
+    /// profile (3.18.0, Providers).
+    pub(in crate::sources) runprovider: std::collections::BTreeMap<String, String>,
+    /// The Edit and send form while it is open (3.18.0).
+    pub(in crate::sources) edit_send: Option<super::http::edit::EditSend>,
+    pub(in crate::sources) edit_send_seq: u64,
     pub debounce_scale: f32,
 }
 
@@ -1062,7 +1136,9 @@ fn top(bin: &str) -> Built {
         Item::Top,
         vec![
             Built::lazy("Profile", "", Item::ProfileMenu),
-            Built::lazy("HTTP", "", Item::Http),
+            // 3.18.0: HTTP is on the main menu; for one release its old
+            // place says so (and opens it).
+            Built::leaf("", HTTP_MOVED, Item::HttpMoved),
             Built::lazy("Notes", "", Item::Notes),
             Built::group("Code index (kg)", "", Item::Kg, kg),
             Built::group("Cloud", "", Item::Cloud, cloud),
@@ -1143,14 +1219,14 @@ fn ask_spans(a: &AskOut, lines: &[(bool, String)], over: bool, spans: &mut Vec<S
     }
 }
 
-fn now_secs() -> i64 {
+pub(in crate::sources) fn now_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64)
 }
 
 /// Run one call: logged as verb, exit code and time (never its output).
-fn call(
+pub(in crate::sources) fn call(
     runner: &dyn Runner,
     args: &[String],
     timeout: Duration,
@@ -1275,12 +1351,12 @@ fn closed_hint(
 
 /// A parser's answer for the call `args`: its error says Kludge's answer
 /// could not be read (another Kludge's shape).
-fn read<T>(args: &[String], r: Result<T, String>) -> Result<T, String> {
+pub(in crate::sources) fn read<T>(args: &[String], r: Result<T, String>) -> Result<T, String> {
     cli::read(&TOOL, args, r)
 }
 
 /// `call` keeping up to `cap` bytes of stdout (`db get`).
-fn call_cap(
+pub(in crate::sources) fn call_cap(
     runner: &dyn Runner,
     args: &[String],
     timeout: Duration,
@@ -1343,7 +1419,7 @@ fn value_body(v: &parse::DbValue, revealed: bool) -> Body {
 
 /// `call` with `input` on stdin (a value for `profile set`; it never goes
 /// on the command line or into the log).
-fn call_in(
+pub(in crate::sources) fn call_in(
     runner: &dyn Runner,
     args: &[String],
     input: Option<&[u8]>,
@@ -1376,7 +1452,7 @@ fn run_spans(o: Output) -> (Vec<Span>, bool) {
 /// it itself (`masks`, or its stderr says so): each of its masks a secret
 /// span, `masked by Kludge` dim below, nothing hidden by Pluck. An older
 /// Kludge as a send's run view draws it (`history_spans`).
-fn history_view(o: Output, masks: bool) -> (Vec<Span>, bool, bool) {
+pub(in crate::sources) fn history_view(o: Output, masks: bool) -> (Vec<Span>, bool, bool) {
     if parse::history_masked(&o.stderr) {
         let mut spans = Vec::new();
         for (i, piece) in parse::strip_ansi(&o.text).split(KLUDGE_MASK).enumerate() {
@@ -1416,7 +1492,7 @@ fn history_spans(o: Output) -> (Vec<Span>, bool) {
 
 /// A detail's text: stdout, or stderr when stdout is empty (Kludge prints
 /// its `--help` on stderr).
-fn text_of(o: Output) -> (String, bool) {
+pub(in crate::sources) fn text_of(o: Output) -> (String, bool) {
     let text = if o.text.trim().is_empty() {
         &o.stderr
     } else {
@@ -1435,10 +1511,48 @@ impl KludgeSource {
     }
 
     pub fn with_runner(runner: Arc<dyn Runner>, bin: PathBuf) -> KludgeSource {
+        KludgeSource::with_menu(runner, bin, Menu::Kludge)
+    }
+
+    /// The source id this tree answers as.
+    pub(in crate::sources) fn sid(&self) -> SourceId {
+        match self.menu {
+            Menu::Kludge => SourceId::Kludge,
+            Menu::Http => SourceId::Http,
+        }
+    }
+
+    /// What the panel does for `op` on this tree's rows.
+    pub(in crate::sources) fn act(&self, op: Op) -> Action {
+        match self.menu {
+            Menu::Kludge => Action::Kludge(op),
+            Menu::Http => Action::Http(op),
+        }
+    }
+
+    /// The root entry's name and the breadcrumb's first crumb.
+    pub fn label(&self) -> &'static str {
+        match self.menu {
+            Menu::Kludge => NAME,
+            Menu::Http => super::http::NAME,
+        }
+    }
+
+    /// The config key this tree's profile is kept under.
+    pub(in crate::sources) fn profile_key(&self) -> &'static str {
+        match self.menu {
+            Menu::Kludge => "kludge_profile",
+            Menu::Http => "http_profile",
+        }
+    }
+
+    /// A tree over `runner` carrying `menu` (Kludge's own, or HTTP's).
+    pub fn with_menu(runner: Arc<dyn Runner>, bin: PathBuf, menu: Menu) -> KludgeSource {
         let (tx, rx) = mpsc::channel();
         let mut k = KludgeSource {
             runner,
             bin,
+            menu,
             nodes: Vec::new(),
             profile: String::new(),
             active: None,
@@ -1485,9 +1599,17 @@ impl KludgeSource {
             answers: HashMap::new(),
             ask_nodes: HashMap::new(),
             last_answer: None,
+            version: None,
+            version_asked: false,
+            runprovider: std::collections::BTreeMap::new(),
+            edit_send: None,
+            edit_send_seq: 0,
             debounce_scale: 1.0,
         };
-        let top = top(&k.bin.to_string_lossy());
+        let top = match menu {
+            Menu::Kludge => top(&k.bin.to_string_lossy()),
+            Menu::Http => super::http::top(),
+        };
         k.insert(top);
         k.check = k.insert(Built::leaf(
             "kludge embeddings check",
@@ -1497,7 +1619,7 @@ impl KludgeSource {
         k
     }
 
-    fn insert(&mut self, b: Built) -> usize {
+    pub(in crate::sources) fn insert(&mut self, b: Built) -> usize {
         let id = self.nodes.len();
         self.nodes.push(Node {
             text: b.text,
@@ -1515,7 +1637,7 @@ impl KludgeSource {
         id
     }
 
-    fn insert_all(&mut self, v: Vec<Built>) -> Vec<usize> {
+    pub(in crate::sources) fn insert_all(&mut self, v: Vec<Built>) -> Vec<usize> {
         v.into_iter().map(|b| self.insert(b)).collect()
     }
 
@@ -1538,7 +1660,7 @@ impl KludgeSource {
         self.reset(None);
     }
 
-    fn pflag(&self) -> Vec<String> {
+    pub(in crate::sources) fn pflag(&self) -> Vec<String> {
         if self.profile.is_empty() {
             Vec::new()
         } else {
@@ -1548,7 +1670,7 @@ impl KludgeSource {
 
     /// The node at `path` (child indices from the top; `PICK` is the Ply
     /// session level a code hit opened).
-    fn resolve(&self, path: &[usize]) -> Option<usize> {
+    pub(in crate::sources) fn resolve(&self, path: &[usize]) -> Option<usize> {
         let mut at = 0;
         for &i in path {
             at = self.child(at, i)?;
@@ -1558,7 +1680,7 @@ impl KludgeSource {
 
     /// Whether `path` stops resolving at a level that is (about to be)
     /// loading.
-    fn reloading(&self, path: &[usize]) -> bool {
+    pub(in crate::sources) fn reloading(&self, path: &[usize]) -> bool {
         let mut at = 0;
         for &i in path {
             match self.child(at, i) {
@@ -1571,7 +1693,7 @@ impl KludgeSource {
         false
     }
 
-    fn child(&self, at: usize, i: usize) -> Option<usize> {
+    pub(in crate::sources) fn child(&self, at: usize, i: usize) -> Option<usize> {
         if i == PICK {
             self.picker
         } else {
@@ -1597,17 +1719,26 @@ impl KludgeSource {
         self.picker = Some(n);
     }
 
-    fn kids_of(&self, n: usize) -> Option<&Vec<usize>> {
+    pub(in crate::sources) fn kids_of(&self, n: usize) -> Option<&Vec<usize>> {
         match &self.nodes.get(n)?.kids {
             Kids::Static(k) | Kids::Lazy(Load::Ready { kids: k, .. }) => Some(k),
             _ => None,
         }
     }
 
+    /// The levels the root's search lists the loaded rows of: Kludge's
+    /// notes, HTTP's requests.
+    pub(in crate::sources) fn root_searched(&self) -> Vec<Item> {
+        match self.menu {
+            Menu::Kludge => vec![Item::Notes],
+            Menu::Http => vec![Item::Http],
+        }
+    }
+
     /// The node of `want` in the tree as it is now (two levels deep:
     /// the top's groups and theirs). The arena keeps nodes of earlier
     /// loads, so a plain scan could find an old one.
-    fn find(&self, want: &Item) -> Option<usize> {
+    pub(in crate::sources) fn find(&self, want: &Item) -> Option<usize> {
         let top = self.kids_of(0)?;
         top.iter()
             .copied()
@@ -1623,7 +1754,7 @@ impl KludgeSource {
     /// Drop loaded levels: all of them (`None`), or those loaded longer
     /// ago than `older` (an open of the source). Details and query
     /// answers go too.
-    fn reset(&mut self, older: Option<Duration>) {
+    pub(in crate::sources) fn reset(&mut self, older: Option<Duration>) {
         for n in &mut self.nodes {
             if let Kids::Lazy(load) = &mut n.kids {
                 let stale = match (&*load, older) {
@@ -1665,7 +1796,7 @@ impl KludgeSource {
 
     /// Drop the listing of the DB table at node `n` (None: of every
     /// table), killing a page on its way; it lists again when next shown.
-    fn drop_db(&mut self, n: Option<usize>) {
+    pub(in crate::sources) fn drop_db(&mut self, n: Option<usize>) {
         let gone: Vec<usize> = match n {
             Some(n) => vec![n],
             None => self.db.keys().copied().collect(),
@@ -1686,7 +1817,7 @@ impl KludgeSource {
         self.details.clear();
     }
 
-    fn idle_below(&mut self, n: usize) {
+    pub(in crate::sources) fn idle_below(&mut self, n: usize) {
         let kids: Vec<usize> = self.kids_of(n).cloned().unwrap_or_default();
         if let Kids::Lazy(load) = &mut self.nodes[n].kids {
             *load = Load::Idle;
@@ -1696,7 +1827,7 @@ impl KludgeSource {
         }
     }
 
-    fn spawn(
+    pub(in crate::sources) fn spawn(
         &self,
         target: Target,
         wake: &Waker,
@@ -1705,7 +1836,7 @@ impl KludgeSource {
         self.spawn_with(self.runner.clone(), target, wake, f);
     }
 
-    fn spawn_with(
+    pub(in crate::sources) fn spawn_with(
         &self,
         runner: Arc<dyn Runner>,
         target: Target,
@@ -1727,7 +1858,7 @@ impl KludgeSource {
     }
 
     /// Take in what the worker threads finished.
-    fn receive(&mut self) {
+    pub(in crate::sources) fn receive(&mut self) {
         while let Ok(d) = self.rx.try_recv() {
             // A run's end is reported whatever happened since it started.
             if let (Target::Run(item), Payload::Ran { ok, status, token }) = (&d.target, &d.payload)
@@ -1738,6 +1869,18 @@ impl KludgeSource {
             // So is the form's (a profile change does not touch it).
             if matches!(d.target, Target::Form(_) | Target::Support) {
                 self.form_done(d.target, d.payload);
+                continue;
+            }
+            // And what this Kludge is, and the Edit and send form's start.
+            if let (Target::Version, Payload::Version(v)) = (&d.target, &d.payload) {
+                self.version = *v;
+                continue;
+            }
+            if let (Target::EditShown(seq), Payload::EditShown(_)) = (&d.target, &d.payload) {
+                let seq = *seq;
+                if let Payload::EditShown(r) = d.payload {
+                    self.edit_shown(seq, r);
+                }
                 continue;
             }
             if d.epoch != self.epoch {
@@ -1949,6 +2092,13 @@ impl KludgeSource {
                         }
                     }
                 }
+                (Target::Detail(id), Payload::Formatted(r)) => {
+                    let st = match r {
+                        Ok(f) => DetailState::Formatted(f),
+                        Err(e) => DetailState::Failed(e),
+                    };
+                    self.details.insert(id, st);
+                }
                 (Target::Detail(id), Payload::DbValue(r)) => {
                     let st = match r {
                         Ok(v) => DetailState::Value(v),
@@ -1992,7 +2142,13 @@ impl KludgeSource {
 
     /// A run ended: the footer says so; a login or logout reloads Cloud, a
     /// token's expiry goes into its row's hint.
-    fn ran(&mut self, item: &Item, ok: bool, status: String, token: Option<TokenInfo>) {
+    pub(in crate::sources) fn ran(
+        &mut self,
+        item: &Item,
+        ok: bool,
+        status: String,
+        token: Option<TokenInfo>,
+    ) {
         self.status.push(status);
         let kind = self.runs.get(item).map(|r| r.kind);
         if ok && matches!(kind, Some(RunKind::Login | RunKind::Logout)) {
@@ -2014,7 +2170,7 @@ impl KludgeSource {
 
     /// The sources `kludge ask --json` named in the run of `item`, as
     /// nodes (a source named twice once).
-    fn answer_sources(&mut self, item: &Item) -> Vec<Found> {
+    pub(in crate::sources) fn answer_sources(&mut self, item: &Item) -> Vec<Found> {
         let Some(run) = self.runs.get(item) else {
             return Vec::new();
         };
@@ -2041,7 +2197,7 @@ impl KludgeSource {
             .collect()
     }
 
-    fn loaded(&mut self, n: usize, r: Result<Vec<Built>, String>) {
+    pub(in crate::sources) fn loaded(&mut self, n: usize, r: Result<Vec<Built>, String>) {
         if !matches!(self.nodes[n].kids, Kids::Lazy(Load::Loading)) {
             return;
         }
@@ -2053,19 +2209,9 @@ impl KludgeSource {
         let item = self.nodes[n].item.clone();
         let load = match r {
             Ok(mut v) => {
-                // The menu's own rows around what was listed.
+                // The menu's own rows around what was listed (HTTP's,
+                // Tokens … Help, are its top level since 3.18.0).
                 match item {
-                    Item::Http => {
-                        // Before the collections: an import that adds one
-                        // leaves these rows where they were.
-                        v.insert(
-                            0,
-                            Built::lazy("Tokens", "the profile's token presets", Item::Tokens),
-                        );
-                        v.insert(1, Built::leaf("Import curl", "", Item::ImportCurl));
-                        v.insert(2, Built::query("Import file…", QueryKind::ImportFile));
-                        v.push(Built::help(Some("http")));
-                    }
                     Item::Notes => {
                         v.insert(0, Built::query("Search text…", QueryKind::NotesText));
                         v.insert(
@@ -2088,7 +2234,7 @@ impl KludgeSource {
     }
 
     /// Start loading node `n`'s children if nobody has.
-    fn ensure(&mut self, n: usize, wake: &Waker) {
+    pub(in crate::sources) fn ensure(&mut self, n: usize, wake: &Waker) {
         if !matches!(self.nodes[n].kids, Kids::Lazy(Load::Idle)) {
             return;
         }
@@ -2125,6 +2271,23 @@ impl KludgeSource {
                 target,
                 wake,
                 list(with_p(a(&["http", "ls", "--json"])), parse::http_tree),
+            ),
+            // HTTP's History and Providers (3.18.0, `sources::http`).
+            Item::HttpHistory => self.spawn(
+                target,
+                wake,
+                list(
+                    a(&["http", "history", "-n", super::http::HISTORY_N, "--json"]),
+                    super::http::history_rows,
+                ),
+            ),
+            Item::Providers => self.spawn(
+                target,
+                wake,
+                list(
+                    with_p(a(&["http", "providers", "--json"])),
+                    super::http::provider_rows,
+                ),
             ),
             Item::ProfileEnv { name } => {
                 let revealed = self.env.revealing() == Some(name.as_str());
@@ -2183,6 +2346,7 @@ impl KludgeSource {
                     }))
                 });
             }
+            Item::RunproviderMenu => self.runprovider_kids(n, wake),
             Item::Tokens => {
                 let args = with_p(a(&["http", "presets", "--json"]));
                 self.spawn(target, wake, move |r| {
@@ -2328,7 +2492,7 @@ impl KludgeSource {
         }
     }
 
-    fn query_state(&mut self, node: usize) -> &mut QueryState {
+    pub(in crate::sources) fn query_state(&mut self, node: usize) -> &mut QueryState {
         self.queries.entry(node).or_insert_with(|| QueryState {
             typed: String::new(),
             changed: Instant::now(),
@@ -2342,7 +2506,13 @@ impl KludgeSource {
     /// A query level: debounce what is typed, then run the verb on it
     /// (Ask Kludge…: its parts side by side), killing the calls it
     /// replaces.
-    fn drive_query(&mut self, node: usize, kind: QueryKind, q: &str, wake: &Waker) {
+    pub(in crate::sources) fn drive_query(
+        &mut self,
+        node: usize,
+        kind: QueryKind,
+        q: &str,
+        wake: &Waker,
+    ) {
         if kind == QueryKind::ImportFile {
             self.drive_import(node, q);
             return;
@@ -2425,7 +2595,7 @@ impl KludgeSource {
     /// The `Ask: <q>` row's node for question `q` (made once per
     /// question). Nothing runs until Enter on it: one model call per
     /// question asked, never per keystroke.
-    fn answer_node(&mut self, q: &str) -> usize {
+    pub(in crate::sources) fn answer_node(&mut self, q: &str) -> usize {
         if let Some(&n) = self.ask_nodes.get(q) {
             return n;
         }
@@ -2441,7 +2611,7 @@ impl KludgeSource {
     /// One search on a thread: `kind`'s verb on `q` (for `part` of Ask
     /// Kludge…), its hits and stderr note. A code search that found
     /// nothing says so when nothing is indexed (`kg roots`).
-    fn search_call(
+    pub(in crate::sources) fn search_call(
         &self,
         node: usize,
         kind: QueryKind,
@@ -2500,7 +2670,7 @@ impl KludgeSource {
     /// and no model call; a Kludge that refuses the flag is asked `ask
     /// --help` (6.10.0 prints its usage, an older one says `unknown
     /// argument "ask"`).
-    fn ask_verb_known(&mut self, wake: &Waker) {
+    pub(in crate::sources) fn ask_verb_known(&mut self, wake: &Waker) {
         if self.ask_asked.is_some_and(|t| t.elapsed() < FRESH) {
             return;
         }
@@ -2541,7 +2711,7 @@ impl KludgeSource {
 
     /// The `Ask:` row's hint: the agent the dry run named, or why there
     /// is none (an ask would fail the same way), else what it does.
-    fn ask_hint(&self) -> String {
+    pub(in crate::sources) fn ask_hint(&self) -> String {
         match &self.ask_plan {
             Some(Ok(p)) => format!(
                 "Enter: ask {} from your notes, code and HTTP history",
@@ -2557,7 +2727,7 @@ impl KludgeSource {
 
     /// A DB table's level: its first page at once, then a page for the
     /// typed key prefix once typing pauses (the call it replaces killed).
-    fn drive_db(&mut self, node: usize, q: &str, wake: &Waker) {
+    pub(in crate::sources) fn drive_db(&mut self, node: usize, q: &str, wake: &Waker) {
         let debounce = DB_DEBOUNCE.mul_f32(self.debounce_scale);
         let st = self.db.entry(node).or_insert_with(|| DbRows {
             typed: String::new(),
@@ -2616,7 +2786,7 @@ impl KludgeSource {
 
     /// Start a page of `db rows` for the table at node `n`, in its
     /// current listing.
-    fn db_page(&mut self, n: usize, after: Option<String>, wake: &Waker) {
+    pub(in crate::sources) fn db_page(&mut self, n: usize, after: Option<String>, wake: &Waker) {
         let Item::DbTable { name } = &self.nodes[n].item else {
             return;
         };
@@ -2640,12 +2810,12 @@ impl KludgeSource {
 
     /// A DB table's rows for `q`: what is loaded, then `loading…`,
     /// `more…` or why it stopped.
-    fn table_rows(&self, n: usize, q: &str) -> Vec<Row> {
+    pub(in crate::sources) fn table_rows(&self, n: usize, q: &str) -> Vec<Row> {
         let Some(st) = self.db.get(&n) else {
-            return vec![Self::info("loading…", INFO_ID)];
+            return vec![self.info("loading…", INFO_ID)];
         };
         if st.prefix.as_deref() != Some(q) {
-            return vec![Self::info("searching…", INFO_ID)];
+            return vec![self.info("searching…", INFO_ID)];
         }
         // Kludge filtered by the prefix sent (`db_prefix`); the typed text
         // can be half a byte longer.
@@ -2659,15 +2829,15 @@ impl KludgeSource {
             .collect();
         match (&st.error, st.more) {
             // An older Kludge: that row alone.
-            (Some(e), _) if e == NEEDS_NEWER => return vec![Self::info(NEEDS_NEWER, INFO_ID)],
-            (Some(e), _) => out.push(Self::info(e.lines().next().unwrap_or("failed"), INFO_ID)),
-            _ if st.loading => out.push(Self::info("loading…", INFO_ID)),
+            (Some(e), _) if e == NEEDS_NEWER => return vec![self.info(NEEDS_NEWER, INFO_ID)],
+            (Some(e), _) => out.push(self.info(e.lines().next().unwrap_or("failed"), INFO_ID)),
+            _ if st.loading => out.push(self.info("loading…", INFO_ID)),
             (None, Some(m)) => out.push(self.row(m, None, String::new())),
             (None, None) if out.is_empty() && q.is_empty() => {
-                out.push(Self::info("no rows", INFO_ID))
+                out.push(self.info("no rows", INFO_ID))
             }
             (None, None) if out.is_empty() => {
-                out.push(Self::info(&format!("no key starts with {q}"), INFO_ID))
+                out.push(self.info(&format!("no key starts with {q}"), INFO_ID))
             }
             (None, None) => {}
         }
@@ -2675,7 +2845,7 @@ impl KludgeSource {
     }
 
     /// The dim count of what is listed under `n`, when it is loaded.
-    fn count(&self, n: usize) -> Option<usize> {
+    pub(in crate::sources) fn count(&self, n: usize) -> Option<usize> {
         match &self.nodes[n].kids {
             Kids::Leaf | Kids::Query | Kids::Lazy(Load::Idle | Load::Loading | Load::Failed(_)) => {
                 None
@@ -2701,18 +2871,24 @@ impl KludgeSource {
         }
     }
 
-    fn row(&self, n: usize, child: Option<usize>, tag: String) -> Row {
+    pub(in crate::sources) fn row(&self, n: usize, child: Option<usize>, tag: String) -> Row {
         let node = &self.nodes[n];
         let text = match &node.item {
             Item::ProfileMenu => match self.effective_profile() {
                 Some(p) => format!("Profile: {p}"),
                 None => "Profile".into(),
             },
+            Item::RunproviderMenu => self.runprovider_row().0,
             _ => node.text.clone(),
         };
         let hint = match &node.item {
             Item::ProfileMenu if self.profile.is_empty() => "Kludge's active profile".into(),
-            Item::ProfileMenu => "chosen here (config kludge_profile)".into(),
+            Item::ProfileMenu => format!("chosen here (config {})", self.profile_key()),
+            Item::Runprovider { path } if self.runprovider_path().as_deref() == Some(path) => {
+                format!("{}  · in use", node.hint)
+            }
+            Item::Provider { saved: true, .. } => "saved entry".into(),
+            Item::RunproviderMenu => self.runprovider_row().1,
             Item::Profile(p) if *p == self.profile => format!("{}  · in use", node.hint),
             Item::ProfileFollow if self.profile.is_empty() => "in use".into(),
             Item::Preset { prefix } => match self.presets.get(prefix) {
@@ -2736,7 +2912,7 @@ impl KludgeSource {
             _ => tag,
         };
         Row::Node {
-            source: SourceId::Kludge,
+            source: self.sid(),
             text,
             hint,
             tag,
@@ -2746,9 +2922,9 @@ impl KludgeSource {
         }
     }
 
-    fn info(text: &str, id: u64) -> Row {
+    pub(in crate::sources) fn info(&self, text: &str, id: u64) -> Row {
         Row::Node {
-            source: SourceId::Kludge,
+            source: self.sid(),
             text: String::new(),
             hint: text.to_string(),
             tag: String::new(),
@@ -2759,22 +2935,22 @@ impl KludgeSource {
     }
 
     /// A level's own rows (no search).
-    fn level_rows(&self, n: usize) -> Vec<Row> {
+    pub(in crate::sources) fn level_rows(&self, n: usize) -> Vec<Row> {
         let kids = match &self.nodes[n].kids {
             Kids::Leaf => return Vec::new(),
             Kids::Query => return Vec::new(),
-            Kids::Lazy(Load::Idle | Load::Loading) => return vec![Self::info("loading…", INFO_ID)],
+            Kids::Lazy(Load::Idle | Load::Loading) => return vec![self.info("loading…", INFO_ID)],
             Kids::Lazy(Load::Failed(e)) if e == NEEDS_NEWER => {
-                return vec![Self::info(NEEDS_NEWER, INFO_ID)];
+                return vec![self.info(NEEDS_NEWER, INFO_ID)];
             }
             Kids::Lazy(Load::Failed(e)) => {
                 let first = e.lines().next().unwrap_or("failed");
-                return vec![Self::info(first, ERROR_ID | n as u64)];
+                return vec![self.info(first, ERROR_ID | n as u64)];
             }
             Kids::Static(k) | Kids::Lazy(Load::Ready { kids: k, .. }) => k,
         };
         if kids.is_empty() {
-            return vec![Self::info(empty_line(&self.nodes[n].item), INFO_ID)];
+            return vec![self.info(empty_line(&self.nodes[n].item), INFO_ID)];
         }
         let mut rows: Vec<Row> = kids
             .iter()
@@ -2794,14 +2970,20 @@ impl KludgeSource {
             .iter()
             .any(|&c| matches!(self.nodes[c].item, Item::Session { .. }))
         {
-            rows.push(Self::info(ply::OLDER, INFO_ID));
+            rows.push(self.info(ply::OLDER, INFO_ID));
         }
         rows
     }
 
     /// The loaded leaves under `n` matching `q`, each tagged with the
     /// groups between `n` and it.
-    fn search(&self, n: usize, q: &str, path: &mut Vec<String>, out: &mut Vec<Row>) {
+    pub(in crate::sources) fn search(
+        &self,
+        n: usize,
+        q: &str,
+        path: &mut Vec<String>,
+        out: &mut Vec<Row>,
+    ) {
         let Some(kids) = self.kids_of(n) else {
             return;
         };
@@ -2832,12 +3014,12 @@ impl KludgeSource {
         }
     }
 
-    fn query_rows(&self, n: usize, kind: QueryKind, q: &str) -> Vec<Row> {
+    pub(in crate::sources) fn query_rows(&self, n: usize, kind: QueryKind, q: &str) -> Vec<Row> {
         if kind == QueryKind::ImportFile {
             return self.import_rows(n, q);
         }
         if q.is_empty() {
-            let mut out = vec![Self::info(kind.prompt(), INFO_ID)];
+            let mut out = vec![self.info(kind.prompt(), INFO_ID)];
             // The answer asked last, to read again (`Ctrl+o` too).
             if kind == QueryKind::Ask
                 && let Some(a) = self.last_answer.filter(|&a| self.has_run(a))
@@ -2865,19 +3047,19 @@ impl KludgeSource {
                 self.hits_rows(h, kind.embeds(), None, &mut out, |_| String::new());
                 out
             }
-            None => vec![Self::info("searching…", INFO_ID)],
+            None => vec![self.info("searching…", INFO_ID)],
         }
     }
 
     /// A dim row saying why a search shows nothing (or what it fell back
     /// from); one of an embedding search offers `kludge embeddings
     /// check` (Enter runs it).
-    fn why_row(&self, text: &str, check: bool) -> Row {
+    pub(in crate::sources) fn why_row(&self, text: &str, check: bool) -> Row {
         if !check {
-            return Self::info(text, INFO_ID);
+            return self.info(text, INFO_ID);
         }
         Row::Node {
-            source: SourceId::Kludge,
+            source: self.sid(),
             text: String::new(),
             hint: format!("{text}   Enter: check embeddings"),
             tag: String::new(),
@@ -2890,7 +3072,7 @@ impl KludgeSource {
     /// A search's rows into `out`: Kludge's note first (dim), then the
     /// hits tagged by `tag`; an error, or nothing, says so. `group`
     /// names the rows' group in those lines (Ask Kludge…).
-    fn hits_rows(
+    pub(in crate::sources) fn hits_rows(
         &self,
         h: &Hits,
         embeds: bool,
@@ -2936,7 +3118,7 @@ impl KludgeSource {
     /// once), each tagged `Group · kind score`. With a Kludge that has no
     /// `ask` the Ask row is a dim line at the bottom, so the first hit
     /// stays the first row.
-    fn ask_rows(&self, n: usize, q: &str) -> Vec<Row> {
+    pub(in crate::sources) fn ask_rows(&self, n: usize, q: &str) -> Vec<Row> {
         // A text match the vector search fell back to says `text`, not 0.
         let score = |f: &Found| match f.score {
             _ if f.text_only => " text".to_string(),
@@ -2954,7 +3136,7 @@ impl KludgeSource {
             }
         }
         let Some(st) = self.queries.get(&n).filter(|s| s.ran.as_deref() == Some(q)) else {
-            out.push(Self::info("searching notes and code…", INFO_ID));
+            out.push(self.info("searching notes and code…", INFO_ID));
             return out;
         };
         let part = |p: AskPart| st.parts.get(&p).filter(|h| h.q == q);
@@ -2964,7 +3146,7 @@ impl KludgeSource {
             Some(h) => self.hits_rows(h, true, Some(code), &mut out, |f| {
                 format!("{code} · {}{}", f.kind, score(f))
             }),
-            None => out.push(Self::info(&format!("{code}: searching…"), INFO_ID)),
+            None => out.push(self.info(&format!("{code}: searching…"), INFO_ID)),
         }
         // Notes: related first, then what only the text search found.
         let note_id = |f: &Found| match &self.nodes[f.node].item {
@@ -3002,7 +3184,7 @@ impl KludgeSource {
                     listed.extend(note_id(f));
                 }
             }
-            None => out.push(Self::info(&format!("{notes}: searching…"), INFO_ID)),
+            None => out.push(self.info(&format!("{notes}: searching…"), INFO_ID)),
         }
         match text {
             Some(Hits { rows: Ok(rows), .. }) => {
@@ -3017,19 +3199,19 @@ impl KludgeSource {
             }
             Some(h) => self.hits_rows(h, false, Some(notes), &mut out, |_| String::new()),
             None if related.is_some() => {
-                out.push(Self::info(&format!("{notes}: searching…"), INFO_ID))
+                out.push(self.info(&format!("{notes}: searching…"), INFO_ID))
             }
             None => {}
         }
         if self.ask_verb == Some(false) {
-            out.push(Self::info(&format!("Ask: {NEEDS_NEWER}"), INFO_ID));
+            out.push(self.info(&format!("Ask: {NEEDS_NEWER}"), INFO_ID));
         }
         out
     }
 
     /// The node a row (or its run view) stands for (None for dim notes
     /// and error rows).
-    fn node_index(&self, id: u64) -> Option<usize> {
+    pub(in crate::sources) fn node_index(&self, id: u64) -> Option<usize> {
         if id & ERROR_ID != 0 {
             return None;
         }
@@ -3037,7 +3219,7 @@ impl KludgeSource {
         (n < self.nodes.len()).then_some(n)
     }
 
-    fn node_of(&self, id: u64) -> Option<&Node> {
+    pub(in crate::sources) fn node_of(&self, id: u64) -> Option<&Node> {
         self.node_index(id).map(|n| &self.nodes[n])
     }
 
@@ -3103,9 +3285,13 @@ impl KludgeSource {
                 } else {
                     format!("{m}Enter send")
                 },
+                format!("{m}Shift+Enter edit and send"),
                 format!("{m}c copy curl"),
                 format!("{m}t copy token"),
             ],
+            Item::Provider { .. } => vec!["Enter body".into(), format!("{m}Enter send")],
+            Item::Runprovider { .. } => vec!["Enter use it".into()],
+            Item::HttpMoved => vec!["Enter open HTTP".into()],
             Item::Preset { .. } => vec!["Enter fetch and show".into(), format!("{m}c copy token")],
             Item::FetchAll => vec!["Enter fetch every token".into()],
             Item::Note { .. } => vec!["Enter details".into(), format!("{m}c copy text")],
@@ -3152,7 +3338,7 @@ impl KludgeSource {
             _ => vec!["Enter details".into()],
         };
         let what = match &node.item {
-            Item::Request { .. } => "send",
+            Item::Request { .. } | Item::Provider { .. } => "send",
             Item::Preset { .. } => "fetch",
             Item::Login | Item::Logout => "run",
             Item::ImportPath { .. } => "import",
@@ -3170,6 +3356,7 @@ impl KludgeSource {
         let n = self.node_index(id)?;
         match &self.nodes[n].item {
             Item::Request { .. }
+            | Item::Provider { .. }
             | Item::IndexAll
             | Item::IndexRoot { .. }
             | Item::Login
@@ -3200,34 +3387,37 @@ impl KludgeSource {
         self.has_run(n).then_some(Op::LastRun(n))
     }
 
-    fn activate_node(&self, n: usize) -> Action {
+    pub(in crate::sources) fn activate_node(&self, n: usize) -> Action {
         let item = &self.nodes[n].item;
         match item {
-            Item::Profile(p) => Action::Kludge(Op::SetProfile(p.clone())),
-            Item::ProfileFollow => Action::Kludge(Op::SetProfile(String::new())),
+            Item::HttpMoved => Action::Drill(SourceId::Http),
+            Item::Runprovider { path } => self.act(Op::SetRunprovider(path.clone())),
+
+            Item::Profile(p) => self.act(Op::SetProfile(p.clone())),
+            Item::ProfileFollow => self.act(Op::SetProfile(String::new())),
             Item::Login | Item::Logout | Item::Preset { .. } | Item::ImportPath { .. } => {
-                Action::Kludge(Op::Run(n))
+                self.act(Op::Run(n))
             }
-            Item::ImportCurl => Action::Kludge(Op::ImportForm),
-            Item::EnvKey { .. } => Action::Kludge(Op::EditKey(n)),
-            Item::FetchAll => Action::Kludge(Op::FetchAll),
-            Item::DbMore { table } => Action::Kludge(Op::More(*table)),
+            Item::ImportCurl => self.act(Op::ImportForm),
+            Item::EnvKey { .. } => self.act(Op::EditKey(n)),
+            Item::FetchAll => self.act(Op::FetchAll),
+            Item::DbMore { table } => self.act(Op::More(*table)),
             Item::IndexAll | Item::IndexRoot { .. } | Item::Answer { .. }
                 if self.runs.contains_key(item) =>
             {
-                Action::Kludge(Op::LastRun(n))
+                self.act(Op::LastRun(n))
             }
-            Item::Answer { .. } | Item::EmbedCheck => Action::Kludge(Op::Run(n)),
+            Item::Answer { .. } | Item::EmbedCheck => self.act(Op::Run(n)),
             Item::Session {
                 name,
                 attached,
                 argv,
-            } => Action::Kludge(Op::TypeInto {
+            } => self.act(Op::TypeInto {
                 session: name.clone(),
                 attached: *attached,
                 argv: argv.clone(),
             }),
-            Item::Place { .. } => Action::Kludge(Op::RunIn(n)),
+            Item::Place { .. } => self.act(Op::RunIn(n)),
             _ => Action::Detail(n as u64),
         }
     }
@@ -3309,7 +3499,11 @@ impl KludgeSource {
 
     /// The levels below `n` down to request `want` (child indices) and
     /// its row there.
-    fn request_at(&self, n: usize, want: &str) -> Option<(Vec<usize>, usize)> {
+    pub(in crate::sources) fn request_at(
+        &self,
+        n: usize,
+        want: &str,
+    ) -> Option<(Vec<usize>, usize)> {
         let kids = self.kids_of(n)?;
         for (i, &c) in kids.iter().enumerate() {
             match &self.nodes[c].item {
@@ -3328,11 +3522,50 @@ impl KludgeSource {
 
     /// Whether a second press within `CONFIRM` of a first one for `what`
     /// confirms it; a first press arms it.
-    fn confirm(&mut self, what: String) -> bool {
+    pub(in crate::sources) fn confirm(&mut self, what: String) -> bool {
         self.armed.confirm(what)
     }
 
-    fn launch(&mut self, n: usize, linked: bool, wake: &Waker) -> Option<u64> {
+    pub(in crate::sources) fn launch(
+        &mut self,
+        n: usize,
+        linked: bool,
+        wake: &Waker,
+    ) -> Option<u64> {
+        self.launch_with(n, linked, None, wake)
+    }
+
+    /// Send request node `n` once with the Edit and send form's `patch`
+    /// (`--edit -`, the patch on stdin; `{}`: as saved).
+    pub(in crate::sources) fn launch_edit(
+        &mut self,
+        n: usize,
+        patch: String,
+        wake: &Waker,
+    ) -> Option<u64> {
+        self.launch_with(n, false, Some(patch), wake)
+    }
+
+    /// `launch`; `edit`: an Edit and send (its patch).
+    fn launch_with(
+        &mut self,
+        n: usize,
+        linked: bool,
+        edit: Option<String>,
+        wake: &Waker,
+    ) -> Option<u64> {
+        // The runprovider request a provider's send goes to (3.18.0).
+        let runprovider = match self.nodes.get(n).map(|x| &x.item) {
+            Some(Item::Provider { .. }) => match self.runprovider_path() {
+                Some(p) => Some(p),
+                None => {
+                    let why = self.runprovider_why();
+                    self.status.push(why);
+                    return None;
+                }
+            },
+            _ => None,
+        };
         let node = self.nodes.get(n)?;
         let item = node.item.clone();
         let id = RUN_ID | n as u64;
@@ -3350,12 +3583,33 @@ impl KludgeSource {
             .into_iter()
             .collect();
         let (kind, title, mut args, timeout) = match &item {
-            Item::Request { path } => (
-                RunKind::Send,
-                format!("kludge http send {}", node.text),
-                s(&["http", "send", path, "-i"]),
-                SEND_TIMEOUT,
-            ),
+            // `--json` (3.18.0): the response formatted in the view.
+            Item::Request { path } => {
+                let mut a = s(&["http", "send", path, "-i", "--json"]);
+                if edit.is_some() {
+                    a.extend(s(&["--edit", "-"]));
+                }
+                let edited = match edit.as_deref() {
+                    Some("{}") => " (as saved: nothing changed)",
+                    Some(_) => " (edited)",
+                    None => "",
+                };
+                (
+                    RunKind::Send,
+                    format!("kludge http send {}{edited}", node.text),
+                    a,
+                    SEND_TIMEOUT,
+                )
+            }
+            Item::Provider { name, .. } => {
+                let path = runprovider.clone().unwrap_or_default();
+                (
+                    RunKind::Send,
+                    format!("provider {name}: kludge http send {path}"),
+                    s(&["http", "send", &path, "-i", "--json", "--provider", name]),
+                    SEND_TIMEOUT,
+                )
+            }
             Item::Preset { prefix } => (
                 RunKind::Token,
                 format!("token: {}", node.text),
@@ -3443,8 +3697,10 @@ impl KludgeSource {
             ),
             _ => return None,
         };
-        let input = match &item {
-            Item::Answer { q } => Some(q.clone().into_bytes()),
+        let input = match (&item, edit) {
+            (Item::Answer { q }, _) => Some(q.clone().into_bytes()),
+            // The patch on stdin, never in argv (`ps`) or the log.
+            (Item::Request { .. }, Some(p)) => Some(p.into_bytes()),
             _ => None,
         };
         if matches!(kind, RunKind::Send | RunKind::Token | RunKind::Ask) {
@@ -3458,6 +3714,7 @@ impl KludgeSource {
         // A REAL AWS collection: the first press only arms it.
         let money = match &item {
             Item::Request { path } | Item::Folder { path } => costs_money(path),
+            Item::Provider { .. } => runprovider.as_deref().is_some_and(costs_money),
             _ => false,
         };
         if money && !self.confirm(format!("run {item:?}")) {
@@ -3471,6 +3728,11 @@ impl KludgeSource {
         let out = Arc::new(Mutex::new(RunOut {
             viewing: true,
             ask: (kind == RunKind::Ask).then(AskOut::default),
+            json_cap: if kind == RunKind::Send {
+                super::http::SEND_JSON_CAP
+            } else {
+                0
+            },
             ..RunOut::default()
         }));
         let cancel = Arc::new(AtomicBool::new(false));
@@ -3532,7 +3794,7 @@ impl KludgeSource {
     }
 
     /// The run view of node `n`.
-    fn run_detail(&self, n: usize) -> Option<Detail> {
+    pub(in crate::sources) fn run_detail(&self, n: usize) -> Option<Detail> {
         let node = self.nodes.get(n)?;
         let run = self.runs.get(&node.item)?;
         let o = lock(&run.out);
@@ -3560,6 +3822,10 @@ impl KludgeSource {
             if let Some(a) = &o.ask {
                 ask_spans(a, &o.lines, o.end.is_some(), &mut spans);
             }
+            // A send's response, formatted (3.18.0).
+            if let Some(f) = &o.send {
+                spans.extend(f.spans.iter().cloned());
+            }
             for (err, line) in o.lines.iter().filter(|_| o.ask.is_none()) {
                 let secret = if run.kind == RunKind::Send {
                     parse::secret_span(line)
@@ -3581,11 +3847,12 @@ impl KludgeSource {
             None => RunState::Running { since: run.since },
             Some(e) => RunState::Done(e.clone()),
         };
+        let truncated = o.truncated || o.send.as_ref().is_some_and(|f| f.truncated);
         Some(Detail {
             title: run.title.clone(),
             body: Body::Rich {
                 spans,
-                truncated: o.truncated,
+                truncated,
                 run: Some(state),
             },
         })
@@ -3700,7 +3967,7 @@ impl KludgeSource {
     // ───────── Import file… (3.9.0) ─────────
 
     /// The typed text's row (a path), and a scan when the level is new.
-    fn drive_import(&mut self, node: usize, q: &str) {
+    pub(in crate::sources) fn drive_import(&mut self, node: usize, q: &str) {
         let have = self
             .queries
             .get(&node)
@@ -3746,7 +4013,7 @@ impl KludgeSource {
 
     /// Look in `~/Downloads` and `~/Desktop` on a thread (each time the
     /// level is entered; what was found before shows meanwhile).
-    fn start_scan(&mut self, wake: &Waker) {
+    pub(in crate::sources) fn start_scan(&mut self, wake: &Waker) {
         if self.scan.running {
             return;
         }
@@ -3768,7 +4035,7 @@ impl KludgeSource {
         });
     }
 
-    fn import_rows(&self, n: usize, q: &str) -> Vec<Row> {
+    pub(in crate::sources) fn import_rows(&self, n: usize, q: &str) -> Vec<Row> {
         let mut out: Vec<Row> = match self.queries.get(&n).and_then(|s| s.results.as_ref()) {
             Some(Hits {
                 q: rq,
@@ -3783,7 +4050,7 @@ impl KludgeSource {
         let ql = q.to_lowercase();
         let home = self.home.clone();
         match &self.scan.ids {
-            None => out.push(Self::info("looking in ~/Downloads and ~/Desktop…", INFO_ID)),
+            None => out.push(self.info("looking in ~/Downloads and ~/Desktop…", INFO_ID)),
             Some(ids) => {
                 for &i in ids {
                     let Item::ImportPath { path, .. } = &self.nodes[i].item else {
@@ -3797,7 +4064,7 @@ impl KludgeSource {
             }
         }
         if out.is_empty() {
-            out.push(Self::info(QueryKind::ImportFile.prompt(), INFO_ID));
+            out.push(self.info(QueryKind::ImportFile.prompt(), INFO_ID));
         }
         out
     }
@@ -3805,21 +4072,26 @@ impl KludgeSource {
     // ───────── profile env (3.9.0; `sources::env` since 3.12.0) ─────────
 
     /// A key row's hint: its value, a secret one masked unless revealed.
-    fn env_hint(&self, profile: &str, part: &str, key: &str) -> String {
+    pub(in crate::sources) fn env_hint(&self, profile: &str, part: &str, key: &str) -> String {
         self.env.hint(profile, part, key)
     }
 
     #[cfg(test)]
-    fn shows_secrets(&self, profile: &str) -> bool {
+    pub(in crate::sources) fn shows_secrets(&self, profile: &str) -> bool {
         self.env.shows_secrets(profile)
     }
 
     /// The real value when it is here (not secret, or revealed).
-    fn real_value(&self, profile: &str, part: &str, key: &str) -> Option<String> {
+    pub(in crate::sources) fn real_value(
+        &self,
+        profile: &str,
+        part: &str,
+        key: &str,
+    ) -> Option<String> {
         self.env.real_value(profile, part, key)
     }
 
-    fn reveal_key(&self, profile: &str) -> String {
+    pub(in crate::sources) fn reveal_key(&self, profile: &str) -> String {
         self.env.reveal_key(profile)
     }
 
@@ -3839,7 +4111,7 @@ impl KludgeSource {
 
     /// Mask the revealed profile again (`Envs::unreveal`): its level
     /// loads masked again.
-    fn unreveal(&mut self) {
+    pub(in crate::sources) fn unreveal(&mut self) {
         let Some(p) = self.env.unreveal(KLUDGE_MASK) else {
             return;
         };
@@ -3909,7 +4181,7 @@ impl KludgeSource {
     }
 
     #[cfg(test)]
-    fn node_text(&self, id: u64) -> &str {
+    pub(in crate::sources) fn node_text(&self, id: u64) -> &str {
         &self.nodes[id as usize].text
     }
 }
@@ -4099,6 +4371,9 @@ fn fetch_tokens(
 fn empty_line(item: &Item) -> &'static str {
     match item {
         Item::Http => "no requests",
+        Item::HttpHistory => "no sends yet",
+        Item::RunproviderMenu => super::http::NO_RUNPROVIDER,
+        Item::Providers => "no providers under [http.providers] prefix",
         Item::Tokens => "no token presets in this profile",
         Item::Sessions { .. } => NO_SESSION,
         Item::Notes | Item::Category => "no notes",
@@ -4124,7 +4399,10 @@ impl KludgeSource {
     }
 
     /// The `Sessions` level `n`'s command and root.
-    fn sessions_of(&self, n: usize) -> Option<(Vec<String>, Option<PathBuf>)> {
+    pub(in crate::sources) fn sessions_of(
+        &self,
+        n: usize,
+    ) -> Option<(Vec<String>, Option<PathBuf>)> {
         match &self.nodes.get(n)?.item {
             Item::Sessions { argv, root } => Some((argv.clone(), root.as_ref().map(PathBuf::from))),
             _ => None,
@@ -4132,7 +4410,7 @@ impl KludgeSource {
     }
 
     /// The key config `run_places` keeps a root's place under.
-    fn place_key(root: Option<&Path>) -> String {
+    pub(in crate::sources) fn place_key(root: Option<&Path>) -> String {
         format!(
             "kludge:{}",
             root.map_or(String::new(), |r| r.to_string_lossy().into_owned())
@@ -4141,8 +4419,12 @@ impl KludgeSource {
 
     /// A Ply 2.7.0 session level's rows: the places to open it in, the
     /// one picked last for the root highlighted.
-    fn picker_rows(&mut self, n: usize, listed: ply::Listed) -> Vec<Built> {
-        let ply::Listed { sessions, locked } = listed;
+    pub(in crate::sources) fn picker_rows(&mut self, n: usize, listed: ply::Listed) -> Vec<Built> {
+        let ply::Listed {
+            sessions,
+            locked,
+            split_at,
+        } = listed;
         let Some((_, root)) = self.sessions_of(n) else {
             return Vec::new();
         };
@@ -4150,7 +4432,8 @@ impl KludgeSource {
             parse::repo_name(&r.to_string_lossy()).to_string()
         });
         let home = self.home.clone();
-        let choices = ply::choices(
+        let choices = ply::choices_for(
+            split_at,
             &sessions,
             root.as_deref(),
             &base,
@@ -4228,8 +4511,13 @@ impl KludgeSource {
         };
         self.status.push(format!("{title}: opening in Ply…"));
         self.spawn_with(ply, Target::Status, wake, move |r| {
-            Payload::Status(match ply::start(r, TOOL.log, &job) {
-                Ok(st) => format!("{title}: open in Ply {} · tab {}", st.session, st.tab + 1),
+            Payload::Status(match ply::start_noted(r, TOOL.log, &job) {
+                Ok(w) => format!(
+                    "{title}: open in Ply {} · tab {}{}",
+                    w.started.session,
+                    w.started.tab + 1,
+                    w.aside()
+                ),
                 Err(e) => format!("Ply: {e}"),
             })
         });
@@ -4249,36 +4537,45 @@ fn tilde_path(path: &str, home: Option<&Path>) -> String {
 
 impl Source for KludgeSource {
     fn id(&self) -> SourceId {
-        SourceId::Kludge
+        self.sid()
     }
 
     fn name(&self) -> &str {
-        NAME
+        self.label()
     }
 
     fn sections(&self) -> &[&str] {
         &[]
     }
 
-    /// Root search: a row that asks Kludge (Ask Kludge… on the typed
-    /// text), then the HTTP requests and the note titles loaded so far.
+    /// Root search: Kludge's a row that asks Kludge (Ask Kludge… on the
+    /// typed text), then the note titles loaded so far; HTTP's the
+    /// requests (3.18.0: HTTP is its own entry).
     fn rows(&self, _section: usize, query: &str) -> Vec<Row> {
         let q = query.trim().to_lowercase();
         if q.is_empty() {
             return Vec::new();
         }
-        let mut out = vec![Row::Node {
-            source: SourceId::Kludge,
-            text: "Ask Kludge".into(),
-            hint: "search notes and code for this; Enter on Ask: there for an answer".into(),
-            tag: String::new(),
-            id: ASK_ID,
-            child: None,
-            dim: false,
-        }];
-        for item in [Item::Http, Item::Notes] {
+        let mut out = Vec::new();
+        if self.menu == Menu::Kludge {
+            out.push(Row::Node {
+                source: self.sid(),
+                text: "Ask Kludge".into(),
+                hint: "search notes and code for this; Enter on Ask: there for an answer".into(),
+                tag: String::new(),
+                id: ASK_ID,
+                child: None,
+                dim: false,
+            });
+        }
+        for item in self.root_searched() {
             if let Some(n) = self.find(&item) {
-                let mut path = vec![self.nodes[n].text.clone()];
+                // HTTP's hits are tagged from their collection (the
+                // entry's name is drawn before them already).
+                let mut path = match self.menu {
+                    Menu::Kludge => vec![self.nodes[n].text.clone()],
+                    Menu::Http => Vec::new(),
+                };
                 self.search(n, &q, &mut path, &mut out);
             }
         }
@@ -4286,46 +4583,32 @@ impl Source for KludgeSource {
     }
 
     fn activate(&self, row: &Row) -> Action {
-        match row {
-            Row::Node {
-                source: SourceId::Kludge,
-                child: Some(i),
-                ..
-            } => Action::Descend(*i),
-            Row::Node {
-                source: SourceId::Kludge,
-                id,
-                ..
-            } if *id == INFO_ID => Action::Nothing,
-            Row::Node {
-                source: SourceId::Kludge,
-                id,
-                ..
-            } if *id == ASK_ID => Action::Kludge(Op::Ask),
-            Row::Node {
-                source: SourceId::Kludge,
-                id,
-                ..
-            } if id & TYPED_ID != 0 && id & (ERROR_ID | RUN_ID | REVEAL_ID | ASK_ID) == 0 => {
+        let Row::Node {
+            source, child, id, ..
+        } = row
+        else {
+            return Action::Nothing;
+        };
+        if *source != self.sid() {
+            return Action::Nothing;
+        }
+        let id = *id;
+        match child {
+            Some(i) => Action::Descend(*i),
+            None if id == INFO_ID => Action::Nothing,
+            None if id == ASK_ID => self.act(Op::Ask),
+            None if id & TYPED_ID != 0 && id & (ERROR_ID | RUN_ID | REVEAL_ID | ASK_ID) == 0 => {
                 match &self.typed {
-                    Some((n, c)) if *n as u64 == id & !TYPED_ID => Action::Kludge(Op::RunTyped {
+                    Some((n, c)) if *n as u64 == id & !TYPED_ID => self.act(Op::RunTyped {
                         of: *n,
                         place: c.place.clone(),
                     }),
                     _ => Action::Nothing,
                 }
             }
-            Row::Node {
-                source: SourceId::Kludge,
-                id,
-                ..
-            } if id & ERROR_ID != 0 => Action::Detail(*id),
-            Row::Node {
-                source: SourceId::Kludge,
-                id,
-                ..
-            } if (*id as usize) < self.nodes.len() => self.activate_node(*id as usize),
-            _ => Action::Nothing,
+            None if id & ERROR_ID != 0 => Action::Detail(id),
+            None if (id as usize) < self.nodes.len() => self.activate_node(id as usize),
+            None => Action::Nothing,
         }
     }
 
@@ -4337,7 +4620,7 @@ impl Source for KludgeSource {
         let Some(n) = self.resolve(path) else {
             // A level above is loading again (HTTP after an import).
             return if self.reloading(path) {
-                vec![Self::info("loading…", INFO_ID)]
+                vec![self.info("loading…", INFO_ID)]
             } else {
                 Vec::new()
             };
@@ -4360,7 +4643,7 @@ impl Source for KludgeSource {
             && *at == n
         {
             out.push(Row::Node {
-                source: SourceId::Kludge,
+                source: self.sid(),
                 text: c.text.clone(),
                 hint: c.hint.clone(),
                 tag: String::new(),
@@ -4380,9 +4663,10 @@ impl Source for KludgeSource {
     }
 
     fn crumbs(&self, path: &[usize]) -> Vec<String> {
+        let name = self.label();
         let mut v = vec![match self.effective_profile() {
-            Some(p) => format!("{NAME} ({p})"),
-            None => NAME.to_string(),
+            Some(p) => format!("{name} ({p})"),
+            None => name.to_string(),
         }];
         let mut at = 0;
         for &i in path {
@@ -4461,6 +4745,11 @@ impl Source for KludgeSource {
                 }
                 Some(DetailState::Failed(e)) => Body::Failed(e.clone()),
                 Some(DetailState::Value(v)) => value_body(v, self.revealed == Some(id)),
+                Some(DetailState::Formatted(f)) => Body::Rich {
+                    spans: f.spans.clone(),
+                    truncated: f.truncated,
+                    run: None,
+                },
             },
         };
         let title = if self.revealed == Some(id) {
@@ -4481,6 +4770,10 @@ impl Source for KludgeSource {
         // The top level names the profile: list them once.
         if let Some(pm) = self.find(&Item::ProfileMenu) {
             self.ensure(pm, wake);
+        }
+        // HTTP asks what this Kludge is once (Edit and send needs 7.3.0).
+        if self.menu == Menu::Http {
+            self.ask_version(wake);
         }
         // Every level along the path loads (one above the shown level can
         // be loading again: HTTP after an import, a profile after a save).
@@ -4510,6 +4803,17 @@ impl Source for KludgeSource {
             if self.nodes[n].item == Item::Query(QueryKind::ImportFile) {
                 self.start_scan(wake);
             }
+            // The runprovider requests are listed afresh from the
+            // collections each time.
+            if self.nodes[n].item == Item::RunproviderMenu {
+                self.nodes[n].kids = Kids::Lazy(Load::Idle);
+            }
+        }
+        // Providers names the runprovider request: the collections list.
+        if matches!(self.nodes[n].item, Item::Providers | Item::RunproviderMenu)
+            && let Some(h) = self.find(&Item::Http)
+        {
+            self.ensure(h, wake);
         }
         // A name typed at a picker: its row.
         let q = query.trim();
@@ -4536,7 +4840,7 @@ impl Source for KludgeSource {
 
     fn visit_root(&mut self, _query: &str, wake: &Waker) {
         self.receive();
-        for item in [Item::Http, Item::Notes] {
+        for item in self.root_searched() {
             let Some(n) = self.find(&item) else { continue };
             if at_elapsed(&self.nodes[n].kids) > FRESH {
                 self.nodes[n].kids = Kids::Lazy(Load::Idle);
@@ -4588,6 +4892,12 @@ impl Source for KludgeSource {
             });
             return;
         }
+        // A provider's body (3.18.0), formatted.
+        if let Item::Provider { name, .. } = &node.item {
+            let name = name.clone();
+            self.open_provider(id, name, wake);
+            return;
+        }
         // Check Kludge: the report, through the panel's runner.
         if node.item == Item::Doctor {
             let bin = self.bin.clone();
@@ -4614,6 +4924,13 @@ impl Source for KludgeSource {
             _ => None,
         };
         let masks = self.masks_history;
+        // HTTP's Help (3.18.0): Pluck's keys for it, then Kludge's own.
+        let about = (self.menu == Menu::Http
+            && node.item
+                == (Item::Help {
+                    group: Some("http"),
+                }))
+        .then_some(super::http::HELP);
         let args = match &node.item {
             Item::Request { path } => {
                 let mut a = s(&["http", "show", path]);
@@ -4678,7 +4995,11 @@ impl Source for KludgeSource {
                     }
                     parse::s3_body(&o.text).map(|b| (b, false))
                 } else {
-                    Ok(text_of(o))
+                    let (text, cut) = text_of(o);
+                    Ok(match about {
+                        Some(a) => (format!("{a}\n{text}"), cut),
+                        None => (text, cut),
+                    })
                 }
             }))
         });
@@ -4714,10 +5035,12 @@ impl Source for KludgeSource {
             self.revealed = None;
         }
         self.details.remove(&(REVEAL_ID | id));
-        if self
-            .node_of(id)
-            .is_some_and(|n| matches!(n.item, Item::DbRow { .. } | Item::Doctor))
-            && id & (ERROR_ID | RUN_ID) == 0
+        if self.node_of(id).is_some_and(|n| {
+            matches!(
+                n.item,
+                Item::DbRow { .. } | Item::Doctor | Item::Provider { .. }
+            )
+        }) && id & (ERROR_ID | RUN_ID) == 0
         {
             self.details.remove(&id);
         }
@@ -4795,6 +5118,10 @@ impl Source for KludgeSource {
         {
             return Some(self.copy_value(id, table.clone(), key.clone(), wake));
         }
+        // A formatted body (a send's, a provider's): the body as it came.
+        if let Some(f) = self.formatted(id) {
+            return Some(super::http::copy_body(&f, false));
+        }
         if id & RUN_ID != 0 {
             let run = self.runs.get(&self.nodes[n].item)?;
             if run.kind == RunKind::Ask {
@@ -4838,8 +5165,48 @@ impl Source for KludgeSource {
         Some(format!("fetching the {what}…"))
     }
 
+    fn copy_pretty(&mut self, id: u64) -> Option<String> {
+        self.formatted(id).map(|f| super::http::copy_body(&f, true))
+    }
+
     fn detail_keys(&self, id: u64) -> Vec<String> {
         let m = MOD_LABEL;
+        let mut pretty: Vec<String> = self
+            .has_pretty(id)
+            .then(|| format!("{m}j copy pretty"))
+            .into_iter()
+            .collect();
+        let request = self
+            .node_of(id)
+            .is_some_and(|n| matches!(n.item, Item::Request { .. }))
+            && id & ERROR_ID == 0;
+        if request && !self.running(id) {
+            pretty.push(format!("{m}Shift+Enter edit and send"));
+        }
+        if id & ERROR_ID == 0
+            && id & RUN_ID != 0
+            && self
+                .node_of(id)
+                .is_some_and(|n| matches!(n.item, Item::Request { .. } | Item::Provider { .. }))
+        {
+            let mut v = if self.running(id) {
+                vec![format!("{m}k stop")]
+            } else {
+                vec![format!("{m}Enter send again")]
+            };
+            v.extend(pretty);
+            return v;
+        }
+        if let Some(Item::Provider { .. }) = self.node_of(id).map(|n| &n.item) {
+            let mut v = vec![format!("{m}Enter send")];
+            v.extend(pretty);
+            return v;
+        }
+        if request {
+            let mut v = vec![format!("{m}Enter send")];
+            v.extend(pretty);
+            return v;
+        }
         if id & ERROR_ID == 0 && id & RUN_ID != 0 {
             let ask = self
                 .node_of(id)
@@ -4873,7 +5240,6 @@ impl Source for KludgeSource {
             };
         }
         match self.node_of(id).map(|n| &n.item) {
-            Some(Item::Request { .. }) => vec![format!("{m}Enter send")],
             Some(Item::IndexAll | Item::IndexRoot { .. }) => vec![format!("{m}Enter index")],
             Some(Item::Hit { .. }) => vec![format!("{m}Enter open in Kludge")],
             _ => Vec::new(),
@@ -4884,7 +5250,7 @@ impl Source for KludgeSource {
 impl KludgeSource {
     /// `Ctrl+c` on an `Ask:` row or in its run view: the answer's text so
     /// far, kept out of the clipboard history. The footer line.
-    fn copy_answer(&self, n: usize) -> String {
+    pub(in crate::sources) fn copy_answer(&self, n: usize) -> String {
         let text = self
             .runs
             .get(&self.nodes[n].item)
@@ -4902,7 +5268,13 @@ impl KludgeSource {
     /// `Ctrl+c` in a DB value: the real value, through the copy history
     /// skips; the one here unless Kludge masked it, else fetched with
     /// `--reveal`. Never the mask. The footer line.
-    fn copy_value(&mut self, id: u64, table: String, key: String, wake: &Waker) -> String {
+    pub(in crate::sources) fn copy_value(
+        &mut self,
+        id: u64,
+        table: String,
+        key: String,
+        wake: &Waker,
+    ) -> String {
         if let Some(v) = self.db_value_here(id) {
             return match crate::paste::copy_text(&v, false) {
                 Ok(()) => "copied the value".into(),
@@ -4921,7 +5293,7 @@ impl KludgeSource {
 
     /// DB row `id`'s real value when it is here: revealed, or not masked
     /// to begin with.
-    fn db_value_here(&self, id: u64) -> Option<String> {
+    pub(in crate::sources) fn db_value_here(&self, id: u64) -> Option<String> {
         [REVEAL_ID | id, id]
             .iter()
             .find_map(|k| match self.details.get(k) {
@@ -4933,7 +5305,7 @@ impl KludgeSource {
     /// `http show <path> --reveal` for request row `id`, `http history
     /// show <id> --reveal` for a history entry; and what it is, for the
     /// footer.
-    fn reveal_args(&self, id: u64) -> Option<(Vec<String>, &'static str)> {
+    pub(in crate::sources) fn reveal_args(&self, id: u64) -> Option<(Vec<String>, &'static str)> {
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         match &self.node_of(id)?.item {
             Item::Request { path } => {

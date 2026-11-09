@@ -47,6 +47,26 @@
 //! not the one named (`pane 7 is in session …, not …`, `… is named "…",
 //! not "…"`); `focus` says which (`FocusRefused`).
 //!
+//! From Ply 3.3.0 (`SPLIT_AT`, 3.18.0: "can it look for where the
+//! project is running or maybe ask the session where i want to open the
+//! pane not just the current one", the user) `ply run <s> --split right
+//! --at <pane> [--at-title T]` splits beside a pane named by id, in
+//! whichever tab holds it. The picker (`choices_for`) then starts with a
+//! "new pane next to" row for each pane of a live session inside the
+//! project's root (`Place::SplitAt`), the sessions with a window open
+//! first; then each open window's "new pane here", then its "new tab",
+//! then the rest as in 3.17.4. `--at-title` is passed only for a pane
+//! whose `name` is a title Pluck gives (`pluck_named`): a label the user
+//! gave may be changed at any time, and Pluck's own are what it checks
+//! elsewhere. Ply refuses, and makes nothing, when the pane changed
+//! (`pane 7 changed; try again`: `ls` again and, the pane still there,
+//! once more), is floating or is gone (a new tab of that session
+//! instead, said in the footer); any other refusal (another session,
+//! another name) is said and nothing else is tried. Ply 3.3.0's `ls
+//! --json` lists a tab's floating panes with its tiled ones and does not
+//! mark them, so a floating pane is offered and refused then; a
+//! `floating` Ply may add is read and such a pane left out.
+//!
 //! Below 2.7.0 (or without `ply`) nothing here runs: Issei launches in
 //! the panel and the Open … levels type into a session as before, with
 //! `OLDER` said.
@@ -68,6 +88,9 @@ pub const RUNS: (u32, u32, u32) = (2, 7, 0);
 pub const CHECKS: (u32, u32, u32) = (2, 8, 0);
 /// The first Ply with `focus-pane` (go to a pane: its tab, its windows).
 pub const FOCUS: (u32, u32, u32) = (3, 2, 0);
+/// The first Ply whose `run --split` takes `--at <pane>` (split beside
+/// that pane, in its tab) and `--at-title`.
+pub const SPLIT_AT: (u32, u32, u32) = (3, 3, 0);
 /// What a Ply before `FOCUS` gets said when asked to go to a pane.
 pub const FOCUS_OLDER: &str = "going to a running launch needs Ply 3.2.0 or later";
 /// What an older Ply (or none) gets said.
@@ -123,11 +146,16 @@ pub struct Pane {
     /// Its own shell owns the terminal (nothing runs in it).
     #[serde(default)]
     pub idle: bool,
-    /// What `ply run --title` named it.
+    /// What `ply run --title` named it (or the user, `rename pane`).
     #[serde(default)]
     pub name: String,
     #[serde(default)]
     pub focused: bool,
+    /// In its tab's floating layer. Ply 3.3.0 does not say (a tab's
+    /// `panes` holds its floating panes too, unmarked): false until a Ply
+    /// does.
+    #[serde(default)]
+    pub floating: bool,
 }
 
 /// `ply ls --json` (or `run --json`): the JSON from the first line that
@@ -174,6 +202,15 @@ pub enum Place {
     /// (`--split right`; 3.17.4). Only offered for a session with a
     /// window open.
     Split(String),
+    /// A new pane beside pane `pane` of this session, in whichever tab
+    /// holds it (`--split right --at`, Ply 3.3.0; 3.18.0); `at_title`
+    /// is the `name` Ply must find on it (`--at-title`), only a title
+    /// Pluck gave.
+    SplitAt {
+        session: String,
+        pane: u64,
+        at_title: Option<String>,
+    },
     /// A new tab of this session (live or on disk).
     Tab(String),
     /// A new session of this name (`--new`).
@@ -184,11 +221,14 @@ pub enum Place {
 
 impl Place {
     /// What config `run_places` keeps (a new session is that session the
-    /// next time). A new pane is `ply-pane:<session>` (3.17.4); the keys
-    /// before it (`ply:<session>`, `here`) read as they always did.
+    /// next time). A new pane is `ply-pane:<session>` (3.17.4); one beside
+    /// a pane `ply-at:<session>` (3.18.0), never the pane's id, which Ply
+    /// gives again to another pane once the daemon starts over; the keys
+    /// before them (`ply:<session>`, `here`) read as they always did.
     pub fn key(&self) -> String {
         match self {
             Place::Split(s) => format!("ply-pane:{s}"),
+            Place::SplitAt { session, .. } => format!("ply-at:{session}"),
             Place::Tab(s) | Place::New(s) => format!("ply:{s}"),
             Place::Here => "here".into(),
         }
@@ -288,10 +328,100 @@ fn pane_in<'a>(s: &'a Session, root: &Path) -> Option<(&'a Tab, &'a Pane)> {
         .copied()
 }
 
+/// What a pane is doing, as a row says it: `idle` (its shell at a
+/// prompt), its foreground process, or `busy` when Ply does not know.
+fn doing(p: &Pane) -> String {
+    if p.idle {
+        "idle".to_string()
+    } else if p.process.is_empty() {
+        "busy".to_string()
+    } else {
+        p.process.clone()
+    }
+}
+
+/// Whether `name` is a title Pluck gives a pane it starts: Issei's
+/// `<project> · <env> · <mode>` and `<profile> · <env> · profile`, Open
+/// Issei's `issei`, Kludge's `kludge` and `kludge · <file>:<line>`. Only
+/// such a pane is split beside with `--at-title` (module docs).
+pub fn pluck_named(name: &str) -> bool {
+    let parts: Vec<&str> = name.split(" · ").collect();
+    matches!(name, "issei" | "kludge")
+        || (parts.len() == 2 && parts[0] == "kludge" && !parts[1].trim().is_empty())
+        || (parts.len() == 3 && parts.iter().all(|p| !p.trim().is_empty()))
+}
+
+/// Ply 3.3.0's rows (3.18.0): a new pane beside each tiled pane of a
+/// live session inside `root`, the sessions with a window open first,
+/// each by last use; within one, by tab, then as its tab lists them.
+fn beside_rows(theirs: &[&Session], root: &Path, home: Option<&Path>) -> Vec<Choice> {
+    let mut live: Vec<&Session> = theirs.iter().copied().filter(|s| s.live).collect();
+    live.sort_by(|a, b| {
+        (b.windows_open > 0)
+            .cmp(&(a.windows_open > 0))
+            .then_with(|| b.last_used.cmp(&a.last_used))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    let mut out = Vec::new();
+    for s in live {
+        let open = s.windows_open > 0;
+        for t in &s.tabs {
+            for p in &t.panes {
+                if p.floating || p.cwd.is_empty() || !real(Path::new(&p.cwd)).starts_with(root) {
+                    continue;
+                }
+                let mut hint = vec![if open {
+                    "beside that pane, in the window open".to_string()
+                } else {
+                    format!("beside that pane · {OPENS_WINDOW}")
+                }];
+                if !p.name.is_empty() {
+                    hint.push(format!("\"{}\"", p.name));
+                }
+                out.push(Choice {
+                    text: format!(
+                        "new pane next to {} · tab {} · {} · {}",
+                        s.name,
+                        t.index + 1,
+                        tilde(&p.cwd, home),
+                        doing(p)
+                    ),
+                    hint: hint.join(" · "),
+                    place: Place::SplitAt {
+                        session: s.name.clone(),
+                        pane: p.id,
+                        at_title: pluck_named(&p.name).then(|| p.name.clone()),
+                    },
+                    window_open: open,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// What the picker offers, in order, for a Ply before 3.3.0 (module
+/// docs, 3.17.4): `choices_for` without `split_at`, as the tests ask it.
+#[cfg(test)]
+pub fn choices(
+    sessions: &[Session],
+    root: Option<&Path>,
+    base: &str,
+    here: bool,
+    home: Option<&Path>,
+    now: u64,
+) -> Vec<Choice> {
+    choices_for(false, sessions, root, base, here, home, now)
+}
+
 /// What the picker offers, in order (module docs). `root`: the project's
 /// (None: no project, Open Kludge); `base`: the new session's name;
-/// `here`: offer Pluck's own run view; `now`: unix seconds.
-pub fn choices(
+/// `here`: offer Pluck's own run view; `now`: unix seconds. With
+/// `split_at` (Ply 3.3.0, `Listed::split_at`), a new pane beside each of
+/// the project's panes first, then each open window's new pane, then its
+/// new tab; without, the rows of 3.17.4.
+pub fn choices_for(
+    split_at: bool,
     sessions: &[Session],
     root: Option<&Path>,
     base: &str,
@@ -304,7 +434,10 @@ pub fn choices(
         .iter()
         .filter(|s| !crate::terminal::is_pluck_session(&s.name))
         .collect();
-    let mut out = Vec::new();
+    let mut out = match &root {
+        Some(r) if split_at => beside_rows(&theirs, r, home),
+        _ => Vec::new(),
+    };
     let mut listed: Vec<&str> = Vec::new();
     let used = |s: &Session| {
         (s.last_used > 0).then(|| format!("used {}", ago(now.saturating_sub(s.last_used))))
@@ -320,6 +453,9 @@ pub fn choices(
         .filter(|s| s.live && s.windows_open > 0)
         .collect();
     open.sort_by(by_use);
+    // 3.17.4: each open window's new pane then its new tab; with Ply
+    // 3.3.0 every new pane (beside the focused one), then every new tab.
+    let mut tabs = Vec::new();
     for s in open {
         let mut facts = Vec::new();
         if let Some((t, p)) = root.as_ref().and_then(|r| pane_in(s, r)) {
@@ -337,14 +473,20 @@ pub fn choices(
             place: Place::Split(s.name.clone()),
             window_open: true,
         });
-        out.push(Choice {
+        let tab = Choice {
             text: format!("{} · new tab", s.name),
             hint: format!("a new tab, in the window open{tail}"),
             place: Place::Tab(s.name.clone()),
             window_open: true,
-        });
+        };
+        if split_at {
+            tabs.push(tab);
+        } else {
+            out.push(tab);
+        }
         listed.push(&s.name);
     }
+    out.extend(tabs);
     if let Some(root) = &root {
         let rest: Vec<&&Session> = theirs
             .iter()
@@ -352,13 +494,7 @@ pub fn choices(
             .collect();
         for s in rest {
             if let Some((t, p)) = pane_in(s, root) {
-                let what = if p.idle {
-                    "idle".to_string()
-                } else if p.process.is_empty() {
-                    "busy".to_string()
-                } else {
-                    p.process.clone()
-                };
+                let what = doing(p);
                 out.push(Choice {
                     text: format!(
                         "{} · tab {} · {} · {what}",
@@ -452,9 +588,37 @@ pub fn typed_choice(typed: &str, sessions: &[Session], at: &str) -> Option<Choic
 /// else the first session with a window open, its new pane; with no
 /// window open anywhere, the one kept when it is listed, a new session
 /// when the one kept is gone, else the first.
+///
+/// With Ply 3.3.0's rows (3.18.0) a new pane kept (`ply-at:<s>`, or
+/// 3.17.4's `ply-pane:<s>`) is its session's first pane of the project
+/// (pane ids change), else, for `ply-at:`, that session's new pane here;
+/// the default is the first pane of the project in a window open, before
+/// any focused pane's; and, with no window open anywhere, the first pane
+/// of the project before a new session. A row that would open a second
+/// window is never the default while one is open (3.17.4).
 pub fn preselect(choices: &[Choice], remembered: Option<&str>) -> usize {
-    let kept = remembered.and_then(|r| choices.iter().position(|c| c.place.key() == r));
+    let beside = |c: &Choice| matches!(c.place, Place::SplitAt { .. });
+    let kept = remembered.and_then(|r| {
+        let pane = r
+            .strip_prefix("ply-at:")
+            .or_else(|| r.strip_prefix("ply-pane:"));
+        pane.and_then(|s| {
+            choices
+                .iter()
+                .position(|c| matches!(&c.place, Place::SplitAt { session, .. } if session == s))
+        })
+        .or_else(|| choices.iter().position(|c| c.place.key() == r))
+        .or_else(|| {
+            let s = r.strip_prefix("ply-at:")?;
+            choices
+                .iter()
+                .position(|c| c.place == Place::Split(s.to_string()))
+        })
+    });
     if let Some(i) = kept.filter(|&i| choices[i].window_open || choices[i].place == Place::Here) {
+        return i;
+    }
+    if let Some(i) = choices.iter().position(|c| c.window_open && beside(c)) {
         return i;
     }
     if let Some(i) = choices
@@ -463,10 +627,12 @@ pub fn preselect(choices: &[Choice], remembered: Option<&str>) -> usize {
     {
         return i;
     }
-    if let Some(i) = kept {
+    if let Some(i) = kept.or_else(|| choices.iter().position(beside)) {
         return i;
     }
-    if remembered.is_some_and(|r| r.starts_with("ply:") || r.starts_with("ply-pane:"))
+    if ["ply:", "ply-pane:", "ply-at:"]
+        .iter()
+        .any(|k| remembered.is_some_and(|r| r.starts_with(k)))
         && let Some(i) = choices
             .iter()
             .position(|c| matches!(c.place, Place::New(_)))
@@ -499,12 +665,28 @@ pub struct Job {
 }
 
 /// `ply run`'s arguments for `job` (None for `Place::Here`): a new pane
-/// beside the focused one (`--split right`), or a new tab, `--new` for a
-/// new session.
+/// beside the focused one (`--split right`) or beside a pane named by id
+/// (`--at`, 3.3.0), or a new tab, `--new` for a new session.
 pub fn run_args(job: &Job) -> Option<Vec<String>> {
     let mut a: Vec<String> = vec!["run".into()];
     match &job.place {
         Place::Split(s) => a.extend([s.clone(), "--split".into(), "right".into()]),
+        Place::SplitAt {
+            session,
+            pane,
+            at_title,
+        } => {
+            a.extend([
+                session.clone(),
+                "--split".into(),
+                "right".into(),
+                "--at".into(),
+                pane.to_string(),
+            ]);
+            if let Some(t) = at_title {
+                a.extend(["--at-title".into(), t.clone()]);
+            }
+        }
         Place::Tab(s) => a.extend([s.clone(), "--tab".into()]),
         Place::New(s) => a.extend([s.clone(), "--tab".into(), "--new".into()]),
         Place::Here => return None,
@@ -527,25 +709,129 @@ pub fn run_args(job: &Job) -> Option<Vec<String>> {
     Some(a)
 }
 
-/// Start `job` (module docs). A new pane Ply refuses (the session's
-/// focused pane is floating, say) goes to a new tab of the same session
-/// instead, once, and the log says so; a call that timed out is not
+/// Start `job` (module docs): `start_noted`, where it went, as the
+/// tests ask it.
+#[cfg(test)]
+pub fn start(ply: &dyn Runner, log: &str, job: &Job) -> Result<Started, String> {
+    start_noted(ply, log, job).map(|w| w.started)
+}
+
+/// Where a run went, and, when it is not where it was asked to go, what
+/// Pluck did instead (`pane 7 is floating, so a new tab`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Went {
+    pub started: Started,
+    pub instead: Option<String>,
+}
+
+impl Went {
+    /// What a footer line adds: ` (<instead>)`, or nothing.
+    pub fn aside(&self) -> String {
+        self.instead
+            .as_ref()
+            .map_or_else(String::new, |i| format!(" ({i})"))
+    }
+}
+
+/// Ply 3.3.0's refusals of `--at` (module docs), in what `said` leaves.
+fn at_changed(said: &str) -> bool {
+    said.ends_with(" changed; try again")
+}
+
+fn at_gone(said: &str) -> bool {
+    said.contains("no such pane: ")
+}
+
+fn at_floating(said: &str) -> bool {
+    said.contains(" is floating; ")
+}
+
+/// Pane `pane` of live session `session`, tiled, carrying `name` when
+/// one is given, as `ls` lists it now.
+fn still_there(sessions: &[Session], session: &str, pane: u64, name: Option<&str>) -> bool {
+    sessions
+        .iter()
+        .filter(|s| s.live && s.name == session)
+        .flat_map(|s| s.tabs.iter().flat_map(|t| &t.panes))
+        .any(|p| p.id == pane && !p.floating && name.is_none_or(|n| p.name == n))
+}
+
+/// Start `job` (module docs). A new pane beside the focused one that Ply
+/// refuses (it is floating, say) goes to a new tab of the same session
+/// instead, once. One beside pane N (Ply 3.3.0) that Ply says changed is
+/// tried once more if `ls` still lists that pane; one that is floating
+/// or gone (or changed twice) goes to a new tab of the same session;
+/// any other refusal (another session's pane, another name) is what
+/// Ply said, and nothing else is tried. Each step is logged; what was
+/// done instead is in `Went::instead`. A call that timed out is not
 /// tried again (it may have started). Blocking (tens of ms); run it on a
 /// thread.
-pub fn start(ply: &dyn Runner, log: &str, job: &Job) -> Result<Started, String> {
+pub fn start_noted(ply: &dyn Runner, log: &str, job: &Job) -> Result<Went, String> {
+    let tab = |s: &str, instead: String| {
+        let tab = Job {
+            place: Place::Tab(s.to_string()),
+            ..job.clone()
+        };
+        start_once(ply, log, &tab)
+            .map(|started| Went {
+                started,
+                instead: Some(instead),
+            })
+            .map_err(Refused::text)
+    };
+    let went = |r: Result<Started, Refused>| {
+        r.map(|started| Went {
+            started,
+            instead: None,
+        })
+    };
     match (&job.place, start_once(ply, log, job)) {
         (Place::Split(s), Err(Refused::Said(e))) => {
             say!(
                 "{log}: ply run {s} refused a new pane ({}); trying a new tab of {s}",
                 log_line(&e)
             );
-            let tab = Job {
-                place: Place::Tab(s.clone()),
-                ..job.clone()
-            };
-            start_once(ply, log, &tab).map_err(Refused::text)
+            tab(s, "no new pane beside the focused one, so a new tab".into())
         }
-        (_, r) => r.map_err(Refused::text),
+        (
+            Place::SplitAt {
+                session,
+                pane,
+                at_title,
+            },
+            Err(Refused::Said(mut e)),
+        ) => {
+            if at_changed(&e) {
+                let there = list(ply, log)
+                    .is_ok_and(|all| still_there(&all, session, *pane, at_title.as_deref()));
+                if !there {
+                    say!(
+                        "{log}: ply run {session}: pane {pane} changed and is gone; trying a new tab of {session}"
+                    );
+                    return tab(session, format!("pane {pane} is gone, so a new tab"));
+                }
+                say!("{log}: ply run {session}: pane {pane} changed; trying it once more");
+                match start_once(ply, log, job) {
+                    Err(Refused::Said(again)) => e = again,
+                    r => return went(r).map_err(Refused::text),
+                }
+            }
+            let why = if at_changed(&e) {
+                format!("pane {pane} changed")
+            } else if at_floating(&e) {
+                format!("pane {pane} is floating")
+            } else if at_gone(&e) {
+                format!("pane {pane} is gone")
+            } else {
+                return Err(e);
+            };
+            say!(
+                "{log}: ply run {session} refused a new pane beside pane {pane} ({}); trying a new tab of {session}",
+                log_line(&e)
+            );
+            tab(session, format!("{why}, so a new tab"))
+        }
+        (_, r) => went(r).map_err(Refused::text),
     }
 }
 
@@ -568,10 +854,11 @@ impl Refused {
 /// never the command.
 fn start_once(ply: &dyn Runner, log: &str, job: &Job) -> Result<Started, Refused> {
     let args = run_args(job).ok_or(Refused::Other("not a Ply place".into()))?;
-    let how = match job.place {
-        Place::New(_) => "a new session",
-        Place::Split(_) => "a new pane",
-        _ => "a new tab",
+    let how = match &job.place {
+        Place::New(_) => "a new session".to_string(),
+        Place::Split(_) => "a new pane".to_string(),
+        Place::SplitAt { pane, .. } => format!("a new pane beside pane {pane}"),
+        _ => "a new tab".to_string(),
     };
     let env: Vec<(String, String)> = job
         .path
@@ -725,11 +1012,14 @@ pub fn noted_hint(hint: &str, locked: bool) -> String {
     }
 }
 
-/// The sessions, and whether Ply's saved state is locked.
+/// The sessions, whether Ply's saved state is locked, and whether it
+/// splits beside a pane named by id.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Listed {
     pub sessions: Vec<Session>,
     pub locked: bool,
+    /// The Ply listed takes `run --split --at` (3.3.0, `SPLIT_AT`).
+    pub split_at: bool,
 }
 
 /// `ply ls --json`, and whether Ply's saved state is locked: its stderr
@@ -763,7 +1053,11 @@ pub fn list_noted(
     if locked {
         say!("{log}: ply: saved state locked (ply store unlock)");
     }
-    Ok(Listed { sessions, locked })
+    Ok(Listed {
+        sessions,
+        locked,
+        split_at: version.is_some_and(|v| v >= SPLIT_AT),
+    })
 }
 
 /// `ply ls --json` through `ply`.
@@ -955,6 +1249,18 @@ pub(crate) mod tests {
     pub const FOCUS_OTHER_SESSION: &str = "Error: pane 1 is in session work, not demo\n";
     pub const FOCUS_OTHER_TITLE: &str =
         "Error: pane 1 is named \"job\", not \"demo-shop · local · run\"\n";
+    /// Ply 3.3.0's `ls --json` (its shape: a session with a window open
+    /// whose tab 2 holds three of the project's panes, one Pluck's, one
+    /// the user labelled; another with a window and none; one with none;
+    /// Pluck's own; on disk), and `run --split --at`'s refusals, as its
+    /// `check_split_target` and `run_in` word them.
+    pub const LS_AT: &str = include_str!("sources/testdata/ply-3.3-ls.json");
+    pub const AT_CHANGED: &str = "Error: run: pane 6 changed; try again\n";
+    pub const AT_FLOATING: &str = "Error: run: pane 6 is floating; split a tiled pane\n";
+    pub const AT_GONE: &str = "Error: run: no such pane: 6\n";
+    pub const AT_OTHER_SESSION: &str = "Error: run: pane 6 is in session side, not work\n";
+    pub const AT_OTHER_NAME: &str =
+        "Error: run: pane 6 is named \"\", not \"demo · local · run\"\n";
 
     /// A fake `ply`: `--version` says `version`, `ls --json` prints `ls`,
     /// `run` answers `RUN` (or exits 1 with `run_err`), `close-pane`
@@ -977,6 +1283,10 @@ pub(crate) mod tests {
         /// What `focus-pane` says on stderr (a refusal) instead of going
         /// there.
         pub focus_err: Option<&'static str>,
+        /// What each `run --split --at` says on stderr (a refusal), the
+        /// first first, each once; then it starts. Below 3.3.0 `--at` is
+        /// a usage error (exit 2), as it is to such a Ply.
+        pub at_errs: Mutex<Vec<&'static str>>,
         pub calls: Mutex<Vec<Vec<String>>>,
         pub envs: Mutex<Vec<Vec<(String, String)>>>,
     }
@@ -993,6 +1303,7 @@ pub(crate) mod tests {
                 split_err: None,
                 close_err: None,
                 focus_err: None,
+                at_errs: Mutex::new(Vec::new()),
                 calls: Mutex::new(Vec::new()),
                 envs: Mutex::new(Vec::new()),
             }
@@ -1043,6 +1354,22 @@ pub(crate) mod tests {
                     match self.store_status {
                         Some(j) => ok(j),
                         None => (Some(1), Err(Failure::Exit("Error: unknown command".into()))),
+                    }
+                }
+                Some("run") if args.iter().any(|a| a == "--at") => {
+                    if !version(self.version).is_some_and(|v| v >= SPLIT_AT) {
+                        return (
+                            Some(2),
+                            Err(Failure::Exit("error: unexpected argument '--at'".into())),
+                        );
+                    }
+                    let mut errs = self.at_errs.lock().unwrap();
+                    match self
+                        .run_err
+                        .or_else(|| (!errs.is_empty()).then(|| errs.remove(0)))
+                    {
+                        Some(e) => (Some(1), Err(Failure::Exit(e.into()))),
+                        None => ok(RUN),
                     }
                 }
                 Some("run") => match (self.run_err, self.split_err) {
@@ -1777,5 +2104,334 @@ pub(crate) mod tests {
         );
         assert_eq!(noted_hint("new tab", false), "new tab");
         assert_eq!(noted_hint("", true), LOCKED);
+    }
+
+    /// Ply 3.3.0 (3.18.0): a new pane beside each of the project's live
+    /// panes first, the windows open first, `--at-title` only for a pane
+    /// Pluck named; then each open window's new pane, then its new tab,
+    /// then as in 3.17.4. Below 3.3.0, exactly 3.17.4's rows.
+    #[test]
+    fn with_ply_3_3_the_picker_offers_a_new_pane_beside_each_of_the_projects_panes_first() {
+        let all = sessions(LS_AT).unwrap();
+        let home = Path::new("/Users/me");
+        let root = Path::new("/Users/me/src/demo");
+        let now = 1762365600 + 300;
+        let c = choices_for(true, &all, Some(root), "demo", true, Some(home), now);
+        let texts: Vec<&str> = c.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "new pane next to work · tab 2 · ~/src/demo · cargo",
+                "new pane next to work · tab 2 · ~/src/demo/api · bash",
+                "new pane next to work · tab 2 · ~/src/demo · idle",
+                // No window: after the windows open, and it opens one.
+                "new pane next to notes · tab 1 · ~/src/demo/docs · idle",
+                "work · new pane here",
+                "side · new pane here",
+                "work · new tab",
+                "side · new tab",
+                "notes · tab 1 · ~/src/demo/docs · idle",
+                "old",
+                "New Ply session demo in ~/src/demo",
+                "Here in Pluck",
+            ]
+        );
+        let at = |session: &str, pane, t: Option<&str>| Place::SplitAt {
+            session: session.into(),
+            pane,
+            at_title: t.map(String::from),
+        };
+        // `build` is the user's label, `demo · local · run` Pluck's.
+        assert_eq!(c[0].place, at("work", 5, None));
+        assert_eq!(c[1].place, at("work", 6, Some("demo · local · run")));
+        assert_eq!(c[2].place, at("work", 7, None));
+        assert_eq!(c[3].place, at("notes", 3, None));
+        assert_eq!(
+            c[0].hint,
+            "beside that pane, in the window open · \"build\""
+        );
+        assert_eq!(c[2].hint, "beside that pane, in the window open");
+        assert_eq!(c[3].hint, "beside that pane · opens a new window");
+        assert!(c[..3].iter().all(|c| c.window_open) && !c[3].window_open);
+        assert_eq!(
+            c[4].hint,
+            "beside its focused pane, in the window open · in the project (tab 2, ~/src/demo) · used 5 m ago"
+        );
+        assert_eq!(c[4].place, Place::Split("work".into()));
+        assert_eq!(c[6].place, Place::Tab("work".into()));
+        // Pluck's own session and the one on disk give no pane rows.
+        assert!(c.iter().all(|c| !c.text.contains("pluck-")));
+        assert_eq!(
+            c.iter()
+                .filter(|c| matches!(c.place, Place::SplitAt { .. }))
+                .count(),
+            4
+        );
+        // A floating pane is left out once `ls` says so (Ply 3.3.0 does
+        // not: pane 7 above may be one, and Ply refuses it then).
+        let floating = LS_AT.replace(
+            r#""id":7,"idle":true"#,
+            r#""floating":true,"id":7,"idle":true"#,
+        );
+        assert_ne!(floating, LS_AT);
+        let f = choices_for(
+            true,
+            &sessions(&floating).unwrap(),
+            Some(root),
+            "demo",
+            true,
+            Some(home),
+            now,
+        );
+        assert!(f.iter().all(|c| c.place != at("work", 7, None)));
+        assert_eq!(f.len(), c.len() - 1);
+        // No project (Open Kludge): no pane rows.
+        let k = choices_for(true, &all, None, "kludge", false, Some(home), now);
+        assert_eq!(k[0].text, "work · new pane here");
+        assert_eq!(k[1].text, "side · new pane here");
+        // Below 3.3.0: 3.17.4's rows, pairs and all, and no `--at`.
+        let old = choices_for(false, &all, Some(root), "demo", true, Some(home), now);
+        assert_eq!(
+            old,
+            choices(&all, Some(root), "demo", true, Some(home), now)
+        );
+        assert_eq!(
+            old.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(),
+            [
+                "work · new pane here",
+                "work · new tab",
+                "side · new pane here",
+                "side · new tab",
+                "notes · tab 1 · ~/src/demo/docs · idle",
+                "old",
+                "New Ply session demo in ~/src/demo",
+                "Here in Pluck",
+            ]
+        );
+        assert!(
+            old.iter()
+                .all(|c| !matches!(c.place, Place::SplitAt { .. }))
+        );
+        assert!(
+            sessions(LS)
+                .unwrap()
+                .iter()
+                .flat_map(|s| s.tabs.iter().flat_map(|t| &t.panes))
+                .all(|p| !p.floating),
+            "no `floating`: none is"
+        );
+    }
+
+    /// 3.18.0: the default is the first pane of the project in a window
+    /// open; a new pane kept is its session (pane ids change), so that
+    /// session's first pane of the project.
+    #[test]
+    fn with_ply_3_3_the_projects_pane_is_highlighted_and_its_session_remembered() {
+        let all = sessions(LS_AT).unwrap();
+        let root = Some(Path::new("/Users/me/src/demo"));
+        let c = choices_for(true, &all, root, "demo", true, None, 0);
+        assert_eq!(preselect(&c, None), 0);
+        assert_eq!(
+            c[1].place.key(),
+            "ply-at:work",
+            "a session, never a pane id"
+        );
+        assert_eq!(preselect(&c, Some("ply-at:work")), 0);
+        // 3.17.4's new pane kept: that session's pane of the project.
+        assert_eq!(preselect(&c, Some("ply-pane:work")), 0);
+        // A session with no pane of the project: its new pane here.
+        assert_eq!(c[5].text, "side · new pane here");
+        assert_eq!(preselect(&c, Some("ply-pane:side")), 5);
+        assert_eq!(preselect(&c, Some("ply-at:side")), 5);
+        // A new tab kept is a new tab; Here is Here.
+        assert_eq!(preselect(&c, Some("ply:work")), 6);
+        assert_eq!(preselect(&c, Some("here")), 11);
+        // Kept, with no window open: the window open's pane, not a
+        // second window.
+        assert_eq!(preselect(&c, Some("ply-at:notes")), 0);
+        assert_eq!(preselect(&c, Some("ply-at:deleted")), 0);
+        let mut opened = all.clone();
+        opened
+            .iter_mut()
+            .find(|s| s.name == "notes")
+            .unwrap()
+            .windows_open = 1;
+        let o = choices_for(true, &opened, root, "demo", true, None, 0);
+        assert_eq!(o[3].place.key(), "ply-at:notes");
+        assert_eq!(preselect(&o, Some("ply-at:notes")), 3);
+        // No window open anywhere: the one kept, else the first pane of
+        // the project before a new session.
+        let mut shut = all.clone();
+        for s in &mut shut {
+            s.windows_open = 0;
+        }
+        let d = choices_for(true, &shut, root, "demo", true, None, 0);
+        assert!(d.iter().all(|c| !c.window_open));
+        assert!(matches!(d[0].place, Place::SplitAt { .. }));
+        assert_eq!(preselect(&d, None), 0);
+        assert_eq!(preselect(&d, Some("ply:deleted")), 0);
+        let at = d.iter().position(|c| c.place.key() == "ply:old").unwrap();
+        assert_eq!(preselect(&d, Some("ply:old")), at);
+        assert_eq!(preselect(&d, Some("ply-at:notes")), 3);
+    }
+
+    #[test]
+    fn a_new_pane_beside_a_pane_names_it_and_its_title_only_when_pluck_gave_it() {
+        let job = |at_title: Option<&str>| Job {
+            place: Place::SplitAt {
+                session: "work".into(),
+                pane: 6,
+                at_title: at_title.map(String::from),
+            },
+            cwd: "/src/demo".into(),
+            title: "demo · local · run".into(),
+            keep: true,
+            argv: s(&["/u/bin/issei", "launch", "demo"]),
+            path: None,
+        };
+        let a = run_args(&job(Some("demo · local · run"))).unwrap();
+        assert_eq!(
+            a[..8],
+            [
+                "run",
+                "work",
+                "--split",
+                "right",
+                "--at",
+                "6",
+                "--at-title",
+                "demo · local · run"
+            ]
+        );
+        assert!(!a.contains(&"--tab".to_string()) && !a.contains(&"--new".to_string()));
+        assert_eq!(a[a.len() - 3..], ["/u/bin/issei", "launch", "demo"]);
+        let a = run_args(&job(None)).unwrap();
+        assert_eq!(a[..6], ["run", "work", "--split", "right", "--at", "6"]);
+        assert!(!a.contains(&"--at-title".to_string()));
+        for ours in [
+            "demo-shop · local · run",
+            "shop · prod · profile",
+            "issei",
+            "kludge",
+            "kludge · main.py:20",
+        ] {
+            assert!(pluck_named(ours), "{ours}");
+        }
+        for theirs in ["", "build", "a · b", "kludge · ", "a ·  · c", "zsh"] {
+            assert!(!pluck_named(theirs), "{theirs}");
+        }
+        assert!(version("ply 3.2.2").is_some_and(|v| v < SPLIT_AT));
+        assert!(version("ply 3.3.0").is_some_and(|v| v >= SPLIT_AT));
+    }
+
+    /// 3.18.0: what Pluck does when Ply refuses a new pane beside pane N.
+    #[test]
+    fn a_refused_new_pane_beside_a_pane_retries_once_goes_to_a_tab_or_says_why() {
+        let job = Job {
+            place: Place::SplitAt {
+                session: "work".into(),
+                pane: 6,
+                at_title: Some("demo · local · run".into()),
+            },
+            cwd: "/src/demo".into(),
+            title: "kludge · a.py:3".into(),
+            keep: false,
+            argv: s(&["/x/kludge", "a.py:3"]),
+            path: None,
+        };
+        let fake = |ls: &str, errs: &[&'static str]| {
+            let f = FakePly::new("ply 3.3.0\n", ls);
+            *f.at_errs.lock().unwrap() = errs.to_vec();
+            f
+        };
+        let how = |f: &FakePly| {
+            f.calls()
+                .iter()
+                .map(|c| {
+                    match c[0].as_str() {
+                        "run" if c.contains(&"--at".to_string()) => "at",
+                        "run" if c.contains(&"--tab".to_string()) => "tab",
+                        other => other,
+                    }
+                    .to_string()
+                })
+                .collect::<Vec<_>>()
+        };
+        let want = run_args(&job).unwrap();
+        // Taken: one call, nothing instead.
+        let f = fake(LS_AT, &[]);
+        let w = start_noted(&f, "test", &job).unwrap();
+        assert_eq!(
+            (w.started.pane, w.instead.clone(), w.aside()),
+            (1, None, String::new())
+        );
+        assert_eq!(f.calls(), std::slice::from_ref(&want));
+        // Changed, and `ls` still lists that pane with that name: once more.
+        let f = fake(LS_AT, &[AT_CHANGED]);
+        assert_eq!(start_noted(&f, "test", &job).unwrap().instead, None);
+        assert_eq!(how(&f), ["at", "ls", "at"]);
+        assert_eq!(f.calls()[2], want);
+        // Changed, and that pane is gone (another id, or another name): a
+        // new tab of the same session, said.
+        for ls in [
+            LS_AT.replace(r#""id":6"#, r#""id":16"#),
+            LS_AT.replace(
+                r#""name":"demo · local · run""#,
+                r#""name":"demo · local · debug""#,
+            ),
+        ] {
+            assert_ne!(ls, LS_AT);
+            let f = fake(&ls, &[AT_CHANGED]);
+            let w = start_noted(&f, "test", &job).unwrap();
+            assert_eq!(w.instead.as_deref(), Some("pane 6 is gone, so a new tab"));
+            assert_eq!(how(&f), ["at", "ls", "tab"]);
+            let tab = &f.calls()[2];
+            assert_eq!(&tab[..3], ["run", "work", "--tab"]);
+            assert!(!tab.contains(&"--new".to_string()), "the same session");
+        }
+        // Changed twice: no third try at it, a new tab.
+        let f = fake(LS_AT, &[AT_CHANGED, AT_CHANGED]);
+        let w = start_noted(&f, "test", &job).unwrap();
+        assert_eq!(w.instead.as_deref(), Some("pane 6 changed, so a new tab"));
+        assert_eq!(how(&f), ["at", "ls", "at", "tab"]);
+        // Floating, or gone: a new tab of the same session, said.
+        for (err, why) in [
+            (AT_FLOATING, "pane 6 is floating, so a new tab"),
+            (AT_GONE, "pane 6 is gone, so a new tab"),
+        ] {
+            let f = fake(LS_AT, &[err]);
+            let w = start_noted(&f, "test", &job).unwrap();
+            assert_eq!(w.instead.as_deref(), Some(why));
+            assert_eq!(w.aside(), format!(" ({why})"));
+            assert_eq!(how(&f), ["at", "tab"]);
+            assert_eq!(&f.calls()[1][..3], ["run", "work", "--tab"]);
+        }
+        // Another session's pane, or another name: what Ply said, and
+        // nothing else is tried.
+        for (err, said) in [
+            (AT_OTHER_SESSION, "run: pane 6 is in session side, not work"),
+            (
+                AT_OTHER_NAME,
+                "run: pane 6 is named \"\", not \"demo · local · run\"",
+            ),
+        ] {
+            let f = fake(LS_AT, &[err]);
+            assert_eq!(start_noted(&f, "test", &job).unwrap_err(), said);
+            assert_eq!(how(&f), ["at"]);
+        }
+        // `start` is where it went.
+        let f = fake(LS_AT, &[AT_FLOATING]);
+        assert_eq!(start(&f, "test", &job).unwrap().pane, 1);
+        // A new pane beside the focused one refused: a tab, said now too.
+        let mut f = FakePly::new("ply 3.3.0\n", LS_AT);
+        f.split_err = Some("Error: run: the focused pane is floating; run it in a tab instead\n");
+        let split = Job {
+            place: Place::Split("work".into()),
+            ..job.clone()
+        };
+        assert_eq!(
+            start_noted(&f, "test", &split).unwrap().instead.as_deref(),
+            Some("no new pane beside the focused one, so a new tab")
+        );
     }
 }

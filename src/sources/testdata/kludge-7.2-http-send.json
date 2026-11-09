@@ -1,0 +1,36 @@
+{
+  "method": "GET",
+  "url": "http://127.0.0.1:18082/ping",
+  "status": 200,
+  "status_text": "OK",
+  "elapsed_ms": 12,
+  "size_bytes": 120,
+  "headers": [
+    [
+      "server",
+      "BaseHTTP/0.6 Python/3.13.5"
+    ],
+    [
+      "content-type",
+      "application/json"
+    ],
+    [
+      "set-cookie",
+      "sid=fake-cookie-value-5678; Path=/"
+    ],
+    [
+      "x-api-key",
+      "fake-api-key-abcd"
+    ],
+    [
+      "content-length",
+      "120"
+    ]
+  ],
+  "body": "{\"status\":\"Healthy\",\"access_token\":\"fake-not-a-real-token-1234\",\"count\":3,\"ok\":true,\"none\":null,\"items\":[1,2.50]}",
+  "truncated": false,
+  "checks": [],
+  "history_id": 1793855674749014,
+  "provider": null,
+  "notes": []
+}

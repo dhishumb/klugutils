@@ -675,3 +675,49 @@ event's `policy` and `kept` in the run view. Measured on a scratch
 store: the shapes and each policy's merged `.env` are in
 `pluck-ply.md`. The run view keeps the panel's height and follows its
 output (`pluck-ply.md`, decision 11).
+
+## 3.18.0: Issei 2.1.0's venvs
+
+Issei 2.1.0 (its source, `~/source/rust/projectrunner`, read only:
+`cli_out.rs`, `launch/venv.rs`, `orchestrator.rs`, `preflight.rs`) runs
+each app in the venv it finds from the command's directory up to the
+project root, or the one the app's `venv` setting names. All of it is
+additive, so nothing reads Issei's version: each new path keys off the
+output itself, and an older Issei reads exactly as before.
+
+### Decisions
+
+1. **Pre-flight `info`** (`venv: <path> (found in <dir>)` or `(set)`,
+   `, via bin/activate`) is dim, counts as nothing, never offers
+   `--force`. Only `warn` counts as a warning, `error` as an error; any
+   other level (`debug`, none) is dim like `info`.
+2. **The plan's venvs**: `planned`'s apps carry `venv` (an object or
+   null): under `starting …`, `venv <path ~> (found in <dir ~> | set)[ ·
+   via activate]`; `venv none` for a Python app (one the `python app: no
+   venv found` warning named, or one with a venv); nothing for another.
+3. **The no-venv warning** shows whole; it is the warnings → `--force`
+   path as before.
+4. **An import error's `fail` reason** (`… python could not import a
+   package …`) is split at `; ` into lines under `fail <app>: service
+   exited (code N)`, every word kept; the footer has it on one line.
+5. **A venv that is not one** (`venv: <path> (set) is not a venv: …`) is
+   a pre-flight error.
+6. **`list --json`'s `venv` and `venv_activate`** show read-only in an
+   app's Details, with `issei app set <slug> <app> --venv <path>`.
+7. `~` for the home dir only in 2.1.0's text.
+
+### Files
+
+- `src/sources/issei/parse.rs`: `NO_VENV`, `IMPORT_HINT`, `Venv`,
+  `venv_lines`, `preflight_counts`, `Event::Planned::venvs`, `App`'s
+  venv fields.
+- `src/sources/issei/launch.rs`: `RunOut::event` (levels, `~`, Python
+  apps, the plan's lines), `first_fail`.
+- `src/sources/issei/mod.rs`: the run's home dir, the Details hint.
+- `src/sources/issei/tests.rs`, `src/sources/testdata/issei-2.1-*`.
+
+### Not verified
+
+- No real Issei 2.1.0 ran: the fixtures are written from its code. The
+  wrapped fail lines and the dim lines were not looked at in the panel.
+- Launches in Ply use Issei's text output, not `--json`: unchanged.

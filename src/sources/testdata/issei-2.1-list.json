@@ -1,0 +1,115 @@
+[
+  {
+    "added_at": "2026-11-09T10:12:40Z",
+    "apps": [
+      {
+        "debug": [],
+        "debug_kind": "none",
+        "debug_pre": [],
+        "debug_program": null,
+        "default_port": 4518,
+        "dir": ".",
+        "enabled": true,
+        "env_policy": null,
+        "env_policy_effective": "replace",
+        "env_target": ".env",
+        "id": "api",
+        "kind": "python",
+        "name": "api",
+        "port_key": "PORT",
+        "ports": {
+          "dev": 4518,
+          "local": 4518,
+          "prod": 4518,
+          "qa": 4518
+        },
+        "required_keys": [
+          "PORT"
+        ],
+        "role": "service",
+        "run": [
+          "uvicorn",
+          "app:app",
+          "--port",
+          "4518"
+        ],
+        "sample": ".env.example",
+        "test": [
+          "pytest"
+        ],
+        "venv": "auto",
+        "venv_activate": false
+      },
+      {
+        "debug": [],
+        "debug_kind": "none",
+        "debug_pre": [],
+        "debug_program": null,
+        "default_port": null,
+        "dir": "worker",
+        "enabled": true,
+        "env_policy": null,
+        "env_policy_effective": "replace",
+        "env_target": "worker/.env",
+        "id": "worker",
+        "kind": "python",
+        "name": "worker",
+        "port_key": null,
+        "ports": {
+          "dev": null,
+          "local": null,
+          "prod": null,
+          "qa": null
+        },
+        "required_keys": [],
+        "role": "service",
+        "run": [
+          "python",
+          "worker.py"
+        ],
+        "sample": null,
+        "test": [],
+        "venv": "/Users/me/src/demo-py/venvs/worker",
+        "venv_activate": true
+      },
+      {
+        "debug": [],
+        "debug_kind": "none",
+        "debug_pre": [],
+        "debug_program": null,
+        "default_port": 4519,
+        "dir": "web",
+        "enabled": true,
+        "env_policy": null,
+        "env_policy_effective": "replace",
+        "env_target": "web/.env",
+        "id": "web",
+        "kind": "node",
+        "name": "web",
+        "port_key": "PORT",
+        "ports": {
+          "dev": 4519,
+          "local": 4519,
+          "prod": 4519,
+          "qa": 4519
+        },
+        "required_keys": [
+          "PORT"
+        ],
+        "role": "service",
+        "run": [
+          "npm",
+          "run",
+          "start"
+        ],
+        "sample": "web/.env.example",
+        "test": [],
+        "venv": "off",
+        "venv_activate": false
+      }
+    ],
+    "name": "demo-py",
+    "root": "/Users/me/src/demo-py",
+    "slug": "demo-py"
+  }
+]

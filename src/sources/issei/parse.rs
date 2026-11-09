@@ -13,6 +13,16 @@
 //! Data is on stdout, messages on stderr; `--json` prints one pretty
 //! value (`launch --json` one event per line); exit 1 is the thing
 //! failed, 2 a usage error (clap's `unrecognized …`, an older Issei).
+//!
+//! Issei 2.1.0 (3.18.0) runs every app in a venv and says which: a
+//! pre-flight `info` line per app, `planned`'s `venv`, the no-venv
+//! warning's new text (`NO_VENV`), an import error's explanation at the
+//! end of a `fail` reason (`IMPORT_HINT`), and each app's *venv* setting
+//! in `list --json`. The `../testdata/issei-2.1-*` fixtures are written
+//! from Issei 2.1.0's own code (`cli_out.rs`, `launch/venv.rs`,
+//! `orchestrator.rs`), not measured. All of it is read from the output
+//! itself (a field, a level, a prefix), never from the version line, so
+//! an older Issei reads exactly as before.
 
 use std::collections::BTreeMap;
 
@@ -52,6 +62,16 @@ pub const ISSEI_MASK: &str = "********";
 pub const ENVS: [&str; 4] = ["local", "dev", "qa", "prod"];
 /// The launch modes, in the order the Run level offers them.
 pub const MODES: [&str; 3] = ["run", "debug", "test"];
+/// How Issei 2.1.0's pre-flight warning for a Python app with no venv
+/// begins (the rest names where it looked and the fix). 2.0.7's began
+/// `python app: no .venv (or venv) found` and is just a warning here.
+pub const NO_VENV: &str = "python app: no venv found";
+/// Issei 2.1.0: what a `fail` reason goes on with when the app exited on
+/// an import error (the venv, the `python` it got, the fix).
+pub const IMPORT_HINT: &str = "; python could not import a package (";
+/// How a `fail` line with that explanation continues each `; ` part, so
+/// it reads as a short list under the app's line in the run view.
+pub const FAIL_MORE: &str = "\n      ";
 
 /// `issei --version`: `issei 1.5.0`.
 pub fn version(text: &str) -> Option<(u32, u32, u32)> {
@@ -180,6 +200,13 @@ pub struct App {
     /// The policy a launch uses for it (1.8.0); None before.
     #[serde(default)]
     pub env_policy_effective: Option<String>,
+    /// Its *venv* setting (2.1.0): `auto`, `off`, or a path (relative to
+    /// the app's dir, or absolute); None before.
+    #[serde(default)]
+    pub venv: Option<String>,
+    /// Whether its venv always runs through `bin/activate` (2.1.0).
+    #[serde(default)]
+    pub venv_activate: Option<bool>,
 }
 
 fn yes() -> bool {
@@ -286,6 +313,26 @@ impl App {
         ));
         if let Some(p) = self.policy_words() {
             t.push_str(&format!("env policy  {p}\n"));
+        }
+        // 2.1.0: read-only here; Issei's Apps tab or `app set` changes it.
+        if let Some(v) = self.venv.as_deref() {
+            let venv = match v {
+                "auto" => "auto (looked for from the command's dir up to the project root)".into(),
+                "off" => "off (none, and no warning for it)".into(),
+                path => format!("{} (set)", tilde(path, home)),
+            };
+            let activate = if self.venv_activate == Some(true) {
+                "yes (always through its bin/activate)"
+            } else {
+                "no (bin/activate only for a venv without pyvenv.cfg)"
+            };
+            t.push_str(&format!(
+                "venv        {venv}\n\
+                 activate    {activate}\n            \
+                 change it: issei app set {} {} --venv <path> (or auto, off; \
+                 --venv-activate on|off)\n",
+                project.slug, self.id
+            ));
         }
         t
     }
@@ -921,7 +968,7 @@ fn flat(e: &str) -> String {
 }
 
 /// `text` with every `<home>/` in it as `~/` (an error names two paths).
-fn tilde_all(text: &str, home: Option<&std::path::Path>) -> String {
+pub fn tilde_all(text: &str, home: Option<&std::path::Path>) -> String {
     match home.map(|h| h.to_string_lossy().into_owned()) {
         Some(h) if !h.is_empty() => text.replace(&format!("{h}/"), "~/"),
         _ => text.to_string(),
@@ -1486,9 +1533,74 @@ pub fn doctor_text(json: &str) -> Result<String, String> {
     Ok(t)
 }
 
+/// The venv an app runs in, from 2.1.0's `planned`: `{"path", "source":
+/// "found"|"set", "found_in": <dir>|null, "via": "env"|"activate"}`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Venv {
+    pub path: String,
+    /// The app's *venv* setting named it (not found by looking).
+    pub set: bool,
+    /// Where the look found it.
+    pub found_in: Option<String>,
+    /// It runs through its own `bin/activate`.
+    pub activate: bool,
+}
+
+impl Venv {
+    fn of(v: &Value) -> Option<Self> {
+        Some(Self {
+            path: v["path"].as_str()?.to_string(),
+            set: v["source"].as_str() == Some("set"),
+            found_in: v["found_in"].as_str().map(str::to_string),
+            activate: v["via"].as_str() == Some("activate"),
+        })
+    }
+
+    /// `venv ~/src/x/.venv (found in ~/src/x)`, `venv ~/v (set) · via
+    /// activate`.
+    pub fn words(&self, home: Option<&std::path::Path>) -> String {
+        let from = match (&self.found_in, self.set) {
+            (_, true) => "set".to_string(),
+            (Some(d), false) => format!("found in {}", tilde(d, home)),
+            (None, false) => "found".to_string(),
+        };
+        format!(
+            "venv {} ({from}){}",
+            tilde(&self.path, home),
+            if self.activate {
+                " · via activate"
+            } else {
+                ""
+            }
+        )
+    }
+}
+
+/// The plan's venv lines (2.1.0), one per app that `planned` gave a
+/// `venv`: where it is, or `venv none` for a Python app without one (an
+/// app the `NO_VENV` warning named, `python`); nothing for any other app
+/// without one, nor before 2.1.0 (`venvs` empty). `w`: the app column.
+pub fn venv_lines(
+    venvs: &[(String, Option<Venv>)],
+    python: &std::collections::BTreeSet<String>,
+    w: usize,
+    home: Option<&std::path::Path>,
+) -> Vec<String> {
+    venvs
+        .iter()
+        .filter_map(|(app, v)| match v {
+            Some(v) => Some(format!("{app:<w$}  {}", v.words(home))),
+            None if python.contains(app) => Some(format!("{app:<w$}  venv none")),
+            None => None,
+        })
+        .collect()
+}
+
 /// One line of `launch --json`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
+    /// `level`: `error`, `warn`, 2.1.0's `info`; any other (a newer
+    /// Issei's) reads as info: shown dim, never counted, never `--force`.
     Preflight {
         level: String,
         app: Option<String>,
@@ -1496,6 +1608,8 @@ pub enum Event {
     },
     Planned {
         apps: Vec<(String, Option<u64>)>,
+        /// 2.1.0: each app's venv (None: it has none); empty before.
+        venvs: Vec<(String, Option<Venv>)>,
     },
     Env {
         app: String,
@@ -1591,6 +1705,18 @@ pub fn event(line: &str) -> Option<Event> {
                         .collect()
                 })
                 .unwrap_or_default(),
+            // Only the apps with the key: none before 2.1.0.
+            venvs: v["apps"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| {
+                            let venv = x.get("venv")?;
+                            Some((x["app"].as_str().unwrap_or("").to_string(), Venv::of(venv)))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
         },
         "env" => Event::Env {
             app: s("app"),
@@ -1679,6 +1805,13 @@ fn policy_said(policy: Option<&str>, kept: Option<u64>) -> String {
     }
 }
 
+/// Whether a pre-flight line of `level` is a warning or an error (what
+/// refuses a launch); 2.1.0's `info`, and a level this Pluck does not
+/// know, are neither.
+pub fn preflight_counts(level: &str) -> bool {
+    matches!(level, "warn" | "error")
+}
+
 /// What a run line of `event` reads as: its text and whether it is dim
 /// (`w`: the app column's width).
 pub fn event_line(ev: &Event, w: usize) -> (String, bool) {
@@ -1686,9 +1819,11 @@ pub fn event_line(ev: &Event, w: usize) -> (String, bool) {
     match ev {
         Event::Preflight { level, app, text } => (
             format!("{level:<5}  {}  {text}", col(app.as_deref().unwrap_or(""))),
-            false,
+            // 2.1.0's `info` (the venv an app runs in): something to know,
+            // nothing to fix.
+            !preflight_counts(level),
         ),
-        Event::Planned { apps } => (
+        Event::Planned { apps, .. } => (
             format!(
                 "starting  {}",
                 apps.iter()
@@ -1747,6 +1882,15 @@ pub fn event_line(ev: &Event, w: usize) -> (String, bool) {
                 }
             ),
             true,
+        ),
+        // 2.1.0's import-error explanation: each `; ` part on a line of
+        // its own under the first, every word kept.
+        Event::Fail { app, reason } if reason.contains(IMPORT_HINT) => (
+            format!(
+                "fail {app}: {}",
+                reason.split("; ").collect::<Vec<_>>().join(FAIL_MORE)
+            ),
+            false,
         ),
         Event::Fail { app, reason } => (format!("fail {app}: {reason}"), false),
         Event::AllUp => ("all up".into(), false),
@@ -2611,5 +2755,66 @@ mod tests {
         let old = projects(include_str!("../testdata/issei-list.json")).unwrap();
         assert_eq!(old[0].apps[0].policy_words(), None);
         assert_eq!(old[0].policy(), None);
+    }
+
+    /// Issei 2.1.0's `planned` venvs (written from its `venv_json`) and
+    /// pre-flight levels; `planned` without the key (before 2.1.0) has
+    /// none.
+    #[test]
+    fn issei_2_1_venvs_and_levels_are_read() {
+        let home = Some(std::path::Path::new("/Users/me"));
+        let planned = include_str!("../testdata/issei-2.1-launch-import-fail.jsonl")
+            .lines()
+            .filter_map(event)
+            .find(|e| matches!(e, Event::Planned { .. }))
+            .unwrap();
+        let Event::Planned { venvs, .. } = &planned else {
+            unreachable!()
+        };
+        assert_eq!(
+            venvs
+                .iter()
+                .map(|(a, v)| (a.as_str(), v.as_ref().map(|v| v.words(home))))
+                .collect::<Vec<_>>(),
+            [
+                (
+                    "api",
+                    Some("venv ~/src/demo-py/.venv (found in ~/src/demo-py)".into())
+                ),
+                (
+                    "worker",
+                    Some("venv ~/src/demo-py/venvs/worker (set) · via activate".into())
+                ),
+                ("web", None),
+            ]
+        );
+        // Without a home: the paths as they are; found with no dir named.
+        let v = Venv {
+            path: "/opt/v".into(),
+            set: false,
+            found_in: None,
+            activate: false,
+        };
+        assert_eq!(v.words(None), "venv /opt/v (found)");
+        // Python apps get `venv none`, any other app nothing.
+        let python = ["api".to_string()].into_iter().collect();
+        let none = [("api".to_string(), None), ("web".to_string(), None)];
+        assert_eq!(venv_lines(&none, &python, 3, home), ["api  venv none"]);
+        let old = event(LAUNCH.lines().next().unwrap()).unwrap();
+        assert!(matches!(&old, Event::Planned { venvs, .. } if venvs.is_empty()));
+        for (level, counts) in [
+            ("error", true),
+            ("warn", true),
+            ("info", false),
+            ("debug", false),
+            ("", false),
+        ] {
+            assert_eq!(preflight_counts(level), counts, "{level}");
+            let ev = event(&format!(
+                r#"{{"type":"preflight","level":"{level}","app":"a","text":"t"}}"#
+            ))
+            .unwrap();
+            assert_eq!(event_line(&ev, 3).1, !counts, "{level} dim");
+        }
     }
 }

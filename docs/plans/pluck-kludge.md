@@ -1496,3 +1496,14 @@ there (`ply run … --tab -- kludge …`, no `--keep`). There is no
 in-Pluck choice for an edit. The place picked last for the root is
 highlighted (config `run_places`, `kludge:<root>`). An older Ply keeps
 3.8.0's typed rows, with a line saying what 2.7.0 does.
+
+## 3.18.0: HTTP moves to the main menu
+
+Plan `docs/plans/pluck-http.md`. Kludge's HTTP level is now its own
+launcher entry, **HTTP** (the same tree engine with `Menu::Http`, its
+own profile `http_profile`). Kludge's top keeps HTTP's place for one
+release as a dim `HTTP moved to the main menu` row whose `Enter` opens
+HTTP; remove it in 3.19. The Import curl form (`form.rs`) and the file
+scan (`files.rs`) moved to `src/sources/http/`. Kludge's Profile is the
+one Cloud uses (`kludge_profile`); the root search lists Kludge's note
+titles, and HTTP's requests under HTTP.

@@ -95,7 +95,8 @@ opens the [note editor](#notes).
 **Tatami** is listed only when the `tatami` command is installed (see
 [Tatami](#tatami)), **Containers** only when Podman or Docker is (see
 [Containers](#containers)), **Kludge** only when `kludge` is (see
-[Kludge](#kludge)), **Issei** only when `issei` is (see [Issei](#issei)),
+[Kludge](#kludge)), **HTTP** only when `kludge` is (see [HTTP](#http)),
+**Issei** only when `issei` is (see [Issei](#issei)),
 and **Artifactory**, the last one, on macOS (it calls Artifactory through
 `/usr/bin/curl`; see [Artifactory](#artifactory)).
 
@@ -338,7 +339,7 @@ many flags stays there.
 ┌──────────────────────────────────────────────────────────────┐
 │ Search Kludge (local)                                          │
 │ ▸ Profile: local      Kludge's active profile                  │
-│ ▸ HTTP                                                     48  │
+│   HTTP moved to the main menu                                  │
 │ ▸ Notes                                                     3  │
 │ ▸ Code index (kg)                                              │
 │ ▸ Cloud                                                        │
@@ -349,11 +350,15 @@ many flags stays there.
 └──────────────────────────────────────────────────────────────┘
 ```
 
+The dim `HTTP moved to the main menu` row stands where Kludge's HTTP
+used to be: `Enter` on it opens [HTTP](#http). It goes away in a later
+release.
+
 **Levels.** `Enter` or `Right` on a row with `▸` opens it; `Left` (with
 an empty search field) or `Esc` goes back up one level, with the row
 you were on highlighted again; from the top, back to the launcher (or
 closed, when a hotkey opened it). The search field shows the way down,
-`Search Kludge (local) › HTTP › cfaas-local (no AWS)`, cut from the left
+`Search Kludge (local) › Code index (kg) › Search`, cut from the left
 with `…` when it is long. A grey number at the right counts what is
 listed below a group. A level loads the first time you open it (a grey
 `loading…` row meanwhile; the panel never waits for Kludge) and is kept
@@ -364,8 +369,9 @@ shows all of it.
 **Searching.** Typing searches everything loaded below the level you are
 on and lists the matches with their path in grey on the right; clearing
 the search brings back the level with the same row highlighted. Typing
-at the launcher's root also finds Kludge's HTTP requests and note
-titles (prefixed `Kludge`).
+at the launcher's root also finds Kludge's note titles (prefixed
+`Kludge`); HTTP requests are found under [HTTP](#http) now (prefixed
+`HTTP`).
 
 **Asking Kludge.** Ask questions about your notes, code and HTTP history
 ("what does the ping endpoint answer"). **Ask Kludge…** (a row at
@@ -439,9 +445,9 @@ Kludge's output, scrollable with `Up`, `Down`, `PageUp` and `PageDown`;
 `Ctrl+c` copies all of it; `Left` or `Esc` goes back. Output over 1 MiB
 is cut, with a grey `… truncated` line.
 
-**Runs, in the panel.** Nothing in Kludge opens a terminal. A send, a
-collection run, an import, a token fetch, Login, Logout and an index
-run in the background with no
+**Runs, in the panel.** Nothing in Kludge (or HTTP) opens a terminal.
+Login, Logout and an index here, and HTTP's sends, collection runs,
+imports and token fetches, run in the background with no
 terminal attached, and their output streams into a run view in the
 list area: a spinner and the time while it runs, then `exit 0 · 1.2 s`;
 what Kludge prints on stderr is grey, colours are stripped. `Esc` goes
@@ -470,18 +476,14 @@ is dropped when its view closes; none is ever written to the log.
 
 | Menu | What it does |
 | --- | --- |
-| **Profile: local** | The profile HTTP and Cloud use (`--profile`). `Enter` lists `kludge profile list`; picking one saves it as `kludge_profile`; **Kludge's active** follows Kludge's own `[profiles] active`. The search field then says `Search Kludge (dev)`. |
-| **HTTP** | **Tokens**, **Import curl**, **Import file…**, then your collections, folders and requests (`kludge http ls`), then **Help**. `Ctrl+Enter` on a collection or folder runs every request in it (`kludge http run`, with `--env <profile>` when you picked one under Profile) into a run view: a line per step (`PASS  GET  ping  200  0 ms`), then `run …: 1 passed, 1 failed`, which the footer repeats; `Ctrl+o` shows the last run; its grey tag says how it ended. On a request: `Enter` shows it as it would be sent, `{{KEY}}` resolved and secrets masked (`http show`); `Ctrl+e` there shows it with the secrets (`http show --reveal`), and `Ctrl+c` copies it that way; `Ctrl+Enter` sends it (`http send -i`) into a run view, the headers and body as received with auth headers and cookies hidden — never `Enter`, because some requests cost money; `Ctrl+o` shows the last send; `Ctrl+c` copies it as curl; `Ctrl+t` copies its bearer token. |
-| **HTTP › Tokens** | The profile's token presets (`kludge http presets`): each with its expiry, grant and host (`expires in 54m · client_credentials · login.example.com`, or `no token cached`). `Enter` fetches the token (`http token --preset`, Kludge caches it so later sends are fast) and shows it, hidden until `Ctrl+e`, with its source and expiry; `Ctrl+c` fetches it and copies it; **Fetch all** fetches each in turn (`3 fetched, 1 failed`). A copied token or curl command is kept out of Pluck's history. With a Kludge older than 5.18.0 the level says `needs a newer Kludge (update Kludge)`. |
-| **HTTP › Import curl** | Opens the **Import curl form** (below). Its grey text names the newest curl command on your clipboard by method and URL only (`from the clipboard: POST https://api.example.com/items?…`; headers and body can hold tokens, so they are never shown). A curl command is text that starts with `curl ` once trimmed (a `$ ` prompt in front is fine); clipboard Secrets are never offered. In the **Clipboard**, `Ctrl+i` on such an item opens the form on that one (the footer shows the key only on a curl command, and only with Kludge installed); `pluck import-curl` opens it from a terminal. |
-| **HTTP › Import file…** | Type a path (`~` works) for an **Import …** row, or pick one of the files offered below: what `kludge http import` takes in `~/Downloads` and `~/Desktop` (and one folder level below), changed in the last 30 days, newest first — `.json` exports from Postman or Insomnia, OpenAPI `.yaml`/`.yml`, `.har`, and Bruno folders (with a `bruno.json`). A `.json` or `.yaml` is offered only when its start looks like such an export. Typing filters them. `Enter` imports into a run view (`imported Fake API (OpenAPI 3): 4 request(s), 1 folder(s)`), then HTTP loads again with the new collection; on a Bruno folder `Ctrl+Enter` imports it linked (`--link`: Kludge re-reads it later). The first time, macOS may ask whether Pluck may read Downloads and Desktop. |
+| **Profile: local** | The profile Kludge's Cloud uses (`--profile`; `kludge_profile`). `Enter` lists `kludge profile list`; picking one saves it as `kludge_profile`; **Kludge's active** follows Kludge's own `[profiles] active`. The search field then says `Search Kludge (dev)`. |
 | **Profile › *name* env** | After the profiles, one level per profile with its keys (`kludge profile show`, Kludge 5.19.0 or newer), in two groups, **HTTP** (the HTTP tab's `{{KEY}}`s) and **Env** (the environment of what a Kludge session starts). Each row is `KEY  value`; a secret value, or one Kludge hides because its name looks secret, shows as `••••••••` until `Ctrl+e`, which fetches the real values for that profile and hides them again on a second press, when you leave the profile's levels or when the panel closes. `Ctrl+c` copies a key's real value, kept out of Pluck's history. `Enter` edits a value: the search field becomes the value (dots for a secret until `Ctrl+e`), filled with the real value; `Ctrl+s` turns secret on or off; `Enter` saves it (`kludge profile set`, the value on stdin, never on a command line), `Esc` cancels. `Ctrl+n` in **HTTP** or **Env** adds a key: type its name (letters, digits and `_`, not starting with a digit), `Enter`, then its value as above. `Ctrl+Backspace` deletes a key once you press it a second time within 3 s (`kludge profile unset`). With an older Kludge the level says `needs a newer Kludge (update Kludge)` and nothing else. |
 | **Notes** | **Search text…** and **Related (vector)…** (type, and `kludge notes search` runs after a short pause), then the category tree (`a/b/c` → nested levels; pinned notes first, then newest), then **Help**. `Enter` on a note shows its markdown (`notes show --raw`); `Ctrl+c` copies it. |
 | **Code index (kg)** | The verbs of `kludge kg --help`, in its order. **Search** and **Symbol**: type, and the hits come back (a newer search stops the older one); `Enter` shows the symbol's source (`kg show`), `Ctrl+Enter` asks which Ply session to open Kludge's editor at the line in (see **Open Kludge**), `Ctrl+c` copies `path:line`. **Show**, **Why**, **Neighbourhood**, **Links**: type the argument, `Enter` runs it. **Hub**, **Deps**, **Roots**: lists. **Index**: `Ctrl+Enter` indexes a root (or all) in a run view. |
 | **Cloud** | **Login** runs `kludge cloud login` in a run view: it gets the profile's credentials (stored ones while they are valid, else the login command) and stores them, with no AWS call, then says `logged in: dev · stored · expires in 54m` (`static keys` for fixed keys) and the Cloud levels reload. A login command that asks for something (MFA) fails there with its message; use the command line for it. **Logout** removes the stored credentials; S3 and DynamoDB list only the buckets and tables the profile names (Kludge's `cloud s3 ls` and `cloud ddb ls`); **S3** (buckets, then one level per `/`; `Enter` on a key shows it when it is text under 1 MiB), **DynamoDB** (tables, then the first 50 items; `Enter` shows one as JSON), **Valkey** (keys; `Enter` shows a value), **Vault** (paths only; values are never read). All read-only. Without credentials each shows Kludge's message. |
 | **DB** | `kludge db list`: one level per table, its rows and size in grey (the full-text indexes are not tables); a vector table also shows the dimension and model that wrote it (`403 rows  1.3 MiB  (768-dim, nomic-embed-text)`, Kludge 6.8.0 or newer). `Enter` on a table lists its rows (`kludge db rows`, Kludge 6.2.0 or newer), 200 at a time: each row is its key, then its size and the start of its value (`812 B · {"env":…`), or `••••••••` when Kludge masked a secret in it. The search field shows the table's rows and size (`… › DB › env/profiles · 5 rows  4.2 KiB`). Typing lists the keys that start with what you typed (Kludge filters, after a short pause). A last **more…** row loads the next 200 with `Enter`. A key that is not text shows as Kludge gives it, `hex:` and its bytes; the 8-byte time keys of `http/history` also show their time in grey (`2026-11-04 04:20:19 UTC · 1.3 KiB · ••••••••`), and typing `hex:` and digits lists the keys that start with them. `Ctrl+c` on a row copies its key. `Enter` on a row shows its value (`kludge db get`), pretty JSON when it is JSON; a value Kludge masked (cloud credentials, OAuth tokens, a profile's secrets and cookies, HTTP headers and parameters, any field whose name looks secret) is hidden until `Ctrl+e`, which fetches it with the secrets (`--reveal`) and hides it again on a second press or when you leave the view or close the panel. `Ctrl+c` there copies the real value, fetched with the secrets when only the masked one is shown, and kept out of Pluck's history. A value over 1 MiB is cut in the view (`… truncated`); `Ctrl+c` copies all of it. Nothing that deletes, drops or compacts is offered. With an older Kludge a table's level says `needs a newer Kludge (update Kludge)` and nothing else. |
 | **Help** | In every group: that group's `kludge <group> --help`. |
-| **Open Kludge** | Where to open Kludge. With Ply 2.7.0 or later it opens in a **new tab**, never typed into a pane that is there (`ply run <session> --tab --cwd <dir> -- kludge [<file>:<line>]`): from a code hit, first the Ply sessions with a pane inside the hit's root (`demo · tab 1 · ~/src/demo · idle`: the pane, where it is, and `idle` when only its shell runs there), then your other live sessions, most recently used first, then the sessions on disk (Ply brings one back), then **New Ply session demo in ~/src/demo**, named after the root and made unique (`demo-2`); type a name to get a row for that session instead. The tab opens in the root (in your home for Open Kludge itself). The place you picked last for that root is highlighted, so `Enter` twice opens it there again. There is no "here in Pluck" choice for the editor. With an older Ply, the level lists your sessions (`ply ls`; Pluck's own `pluck-…` ones left out), each marked `window open` or `no window`, and says `Ply 2.7.0 or later runs this in a Ply tab`; `Enter` types `kludge` (or `kludge <file>:<line>`) into that session's focused pane with `ply send` and brings Plyterm forward, so pick a session at a shell prompt. With no session open (or no Plyterm) it says `no Ply session open: start one in Plyterm first`. |
+| **Open Kludge** | Where to open Kludge. With Ply 2.7.0 or later it opens in a **new tab**, never typed into a pane that is there (`ply run <session> --tab --cwd <dir> -- kludge [<file>:<line>]`): from a code hit, first the Ply sessions with a pane inside the hit's root (`demo · tab 1 · ~/src/demo · idle`: the pane, where it is, and `idle` when only its shell runs there), then your other live sessions, most recently used first, then the sessions on disk (Ply brings one back), then **New Ply session demo in ~/src/demo**, named after the root and made unique (`demo-2`); type a name to get a row for that session instead. The tab opens in the root (in your home for Open Kludge itself). The place you picked last for that root is highlighted, so `Enter` twice opens it there again. With Ply 3.3.0 the pane rows of the Issei picker (`new pane next to <session> · tab N …`, see [Issei](#issei)) come first here too. There is no "here in Pluck" choice for the editor. With an older Ply, the level lists your sessions (`ply ls`; Pluck's own `pluck-…` ones left out), each marked `window open` or `no window`, and says `Ply 2.7.0 or later runs this in a Ply tab`; `Enter` types `kludge` (or `kludge <file>:<line>`) into that session's focused pane with `ply send` and brings Plyterm forward, so pick a session at a shell prompt. With no session open (or no Plyterm) it says `no Ply session open: start one in Plyterm first`. |
 
 **When a search is empty, partial or failed.** A search never shows a
 blank list. Kludge's own line comes first, grey. When the embedder does
@@ -549,9 +551,124 @@ time limit; the log notes the verb, exit code and time
 `Ctrl+Enter`, Login, Logout, token fetches, Open Kludge, the imports and
 a profile key's save or delete change anything.
 
+**A hotkey for it.** Settings → Hotkeys → **Show Kludge**
+(`kludge_hotkey`) opens the panel straight into Kludge. It is off
+(empty) by default; for example `Ctrl+Shift+k`.
+
+## HTTP
+
+With Kludge installed, the launcher has an **HTTP** entry beside Kludge
+(3.18.0; before that it was a row inside Kludge). It is the same `kludge`
+CLI, so it is present whenever `kludge` is found, and it has a hotkey of
+its own: `http_hotkey`, set in Settings › Hotkeys › **Show HTTP**; empty
+(the default) is off. It has its own profile, `http_profile` (Settings ›
+HTTP › Profile); a config from before 3.18.0 starts with
+`kludge_profile`. `http_import_collection` replaces
+`kludge_import_collection`, which still loads. Levels, searching, details,
+runs, hidden values and the press-twice rule for `REAL AWS` collections
+work as described under [Kludge](#kludge).
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│ Search HTTP (local)                                            │
+│ ▸ Profile: local      Kludge's active profile                  │
+│ ▸ Collections                                              48  │
+│ ▸ Token presets                                                │
+│ ▸ History                                                      │
+│ ▸ Providers                                                    │
+│   Import curl                                                  │
+│ ▸ Import file…                                                 │
+│   Help                kludge http --help                       │
+│ Enter open   Ctrl+r reload   Left back   Esc                   │
+└──────────────────────────────────────────────────────────────┘
+```
+
+| Menu | What it does |
+| --- | --- |
+| **Profile: local** | The profile HTTP uses (`--profile`). `Enter` lists `kludge profile list`; picking one saves it as `http_profile`; **Kludge's active** follows Kludge's own `[profiles] active`. |
+| **Collections** | Your collections, folders and requests (`kludge http ls`). `Ctrl+Enter` on a collection or folder runs every request in it (`kludge http run`, with `--env <profile>` when you picked one under Profile) into a run view: a line per step (`PASS  GET  ping  200  0 ms`), then `run …: 1 passed, 1 failed`, which the footer repeats; `Ctrl+o` shows the last run; its grey tag says how it ended. On a request: `Enter` shows it as it would be sent, `{{KEY}}` resolved and secrets masked (`http show`); `Ctrl+e` there shows it with the secrets (`http show --reveal`), and `Ctrl+c` copies it that way; `Ctrl+Enter` sends it (`http send -i`) into a run view, the headers and body as received with auth headers and cookies hidden — never `Enter`, because some requests cost money; `Ctrl+o` shows the last send; `Ctrl+c` copies it as curl; `Ctrl+t` copies its bearer token. |
+| **Token presets** | The profile's token presets (`kludge http presets`): each with its expiry, grant and host (`expires in 54m · client_credentials · login.example.com`, or `no token cached`). `Enter` fetches the token (`http token --preset`, Kludge caches it so later sends are fast) and shows it, hidden until `Ctrl+e`, with its source and expiry; `Ctrl+c` fetches it and copies it; **Fetch all** fetches each in turn (`3 fetched, 1 failed`). A copied token or curl command is kept out of Pluck's history. With a Kludge older than 5.18.0 the level says `needs a newer Kludge (update Kludge)`. |
+| **History** | The last 50 sends (`kludge http history -n 50 --json`), newest first. `Enter` shows one, with its secrets hidden until `Ctrl+e`. |
+| **Providers** | Kludge's runprovider bodies (below). |
+| **Import curl** | Opens the **Import curl form** (below). Its grey text names the newest curl command on your clipboard by method and URL only (`from the clipboard: POST https://api.example.com/items?…`; headers and body can hold tokens, so they are never shown). A curl command is text that starts with `curl ` once trimmed (a `$ ` prompt in front is fine); clipboard Secrets are never offered. In the **Clipboard**, `Ctrl+i` on such an item opens the form on that one (the footer shows the key only on a curl command, and only with Kludge installed); `pluck import-curl` opens it from a terminal. |
+| **Import file…** | Type a path (`~` works) for an **Import …** row, or pick one of the files offered below: what `kludge http import` takes in `~/Downloads` and `~/Desktop` (and one folder level below), changed in the last 30 days, newest first — `.json` exports from Postman or Insomnia, OpenAPI `.yaml`/`.yml`, `.har`, and Bruno folders (with a `bruno.json`). A `.json` or `.yaml` is offered only when its start looks like such an export. Typing filters them. `Enter` imports into a run view (`imported Fake API (OpenAPI 3): 4 request(s), 1 folder(s)`), then HTTP loads again with the new collection; on a Bruno folder `Ctrl+Enter` imports it linked (`--link`: Kludge re-reads it later). The first time, macOS may ask whether Pluck may read Downloads and Desktop. |
+| **Profile › *name* env** | After the profiles, one level per profile with its keys (`kludge profile show`, Kludge 5.19.0 or newer), in two groups, **HTTP** (the HTTP tab's `{{KEY}}`s) and **Env** (the environment of what a Kludge session starts). Each row is `KEY  value`; a secret value, or one Kludge hides because its name looks secret, shows as `••••••••` until `Ctrl+e`, which fetches the real values for that profile and hides them again on a second press, when you leave the profile's levels or when the panel closes. `Ctrl+c` copies a key's real value, kept out of Pluck's history. `Enter` edits a value: the search field becomes the value (dots for a secret until `Ctrl+e`), filled with the real value; `Ctrl+s` turns secret on or off; `Enter` saves it (`kludge profile set`, the value on stdin, never on a command line), `Esc` cancels. `Ctrl+n` in **HTTP** or **Env** adds a key: type its name (letters, digits and `_`, not starting with a digit), `Enter`, then its value as above. `Ctrl+Backspace` deletes a key once you press it a second time within 3 s (`kludge profile unset`). With an older Kludge the level says `needs a newer Kludge (update Kludge)` and nothing else. |
+| **Help** | `kludge http --help`. |
+
+### Sends, formatted
+
+A send's view (`Ctrl+Enter` on a request) shows the status line, then
+each response header on its own line, then the body. A body is shown as
+pretty JSON when its content type says JSON or when it parses: two-space
+indent, keys in the order they came, in muted colours (keys, strings,
+numbers, `true`/`false`/`null`, and dimmer punctuation). A body over 2 MB,
+or one that is not JSON, is shown as it came, with a note for the 2 MB
+case. The view is cut at 1 MiB with `… truncated`. Kludge's own stderr
+notes are dim below the body.
+
+Secrets stay masked as before until `Ctrl+e`: secret headers and now
+every secret-named JSON field. `Ctrl+c` copies the body as received and
+`Ctrl+j` the pretty form (not `Ctrl+Shift+c`: that is the global copy
+chord). Both are kept out of the clipboard history when something was
+masked.
+
+### Edit and send
+
+`Ctrl+Shift+Enter` on a request, or in its details, opens a form to send
+it once with changes. It needs Kludge 7.3.0 or newer; with older, the
+footer says `Edit and send needs Kludge 7.3.0 (this is 7.2.0)`. The
+fields, top to bottom:
+
+| Field | What it is |
+| --- | --- |
+| **Method** | The request's method. |
+| **URL** | Its URL, `{{KEY}}`s kept. |
+| **Headers** | One row per header of the request itself; a disabled one carries an `off` tag. |
+| **Also sent** | Read-only: the headers the collection and folder add. |
+| **Body** | The body, pretty when it is JSON. A form or multipart body is read-only. |
+
+| Key | Does |
+| --- | --- |
+| `Tab` · `Shift+Tab` | Next field · previous field |
+| `Enter` | The next field, in a single-line field |
+| `Ctrl+n` | Add a header |
+| `Ctrl+Backspace` | Remove the header with focus |
+| `Ctrl+Enter` | Send once |
+| `Esc` | Cancel |
+
+The form says `Nothing here is saved to Kludge: it changes this one send
+only.` Only what changed is sent: `kludge http send <path> -i --json
+--edit -` with a JSON object on stdin, `{}` when nothing changed.
+
+A value shown as `********` that you leave alone keeps Kludge's saved
+one. If you change a field that still holds `********`, Pluck refuses it
+under the field: `this field holds a secret; edit it in Kludge`. When
+Kludge itself refuses the edit, its line (`kludge: http send --edit: …`)
+shows under the form, which stays open. Otherwise the send's view opens
+over the request, titled `kludge http send <request> (edited)`, or
+`(as saved: nothing changed)`.
+
+### Providers
+
+**Providers** lists Kludge's "adapt" runprovider bodies, kept in Valkey
+(it needs Kludge's Cloud addon). Type to filter the names. `Enter` shows
+a body formatted, with `provider X · body from the schema` dim above it.
+`Ctrl+Enter` sends the runprovider request with `--provider <name>`, into
+the same send view.
+
+The runprovider request is the collection request whose URL's last
+segment is `runprovider`. With one, it is used. With more, the first row,
+**Pick the runprovider request**, lists them; the pick is kept per
+profile (`http_runprovider`) and the row then reads `Runprovider request:
+<path>`. With none, the row is Kludge's own line: `no runprovider request
+open or in a collection - make one first (POST {{BASE}}/runprovider)`.
+Without Valkey or the Cloud addon the level shows Kludge's stderr line,
+for example `http providers: providers (needs the Cloud addon) (exit
+1)`. A collection named `REAL AWS` still needs `Ctrl+Enter` twice.
+
 ### The Import curl form
 
-HTTP › **Import curl**, `Ctrl+i` on a curl command in the Clipboard, or
+HTTP › **Import curl** (see [HTTP](#http)), `Ctrl+i` on a curl command in the Clipboard, or
 `pluck import-curl` opens the panel as a small form, the way
 `Ctrl+Shift+n` opens it as the note editor. Top to bottom:
 
@@ -574,7 +691,7 @@ Keys (the footer spells out the ones for the field you are in):
 | `Esc` | Drop a highlighted suggestion; otherwise cancel (back where you opened the form, or the panel closes) |
 
 When the import goes through, the form closes and the panel opens at
-Kludge › HTTP › the collection › the folder with the new request
+HTTP › Collections › the collection › the folder with the new request
 highlighted; the footer says `added <name> to <collection>`. When Kludge
 refuses (a name already taken, say), the form stays and its message
 sits under that field; for a taken name, `Ctrl+Enter again replaces it`
@@ -587,10 +704,6 @@ Kludge 6.4.0 or newer. With 6.3.1 or older the form has the
 command and its method and URL only, says `needs a newer Kludge to name
 the collection and request`, and `Ctrl+Enter` imports it into `curl`
 under Kludge's own name, then shows it there.
-
-**A hotkey for it.** Settings → Hotkeys → **Show Kludge**
-(`kludge_hotkey`) opens the panel straight into Kludge. It is off
-(empty) by default; for example `Ctrl+Shift+k`.
 
 ## Issei
 
@@ -655,7 +768,23 @@ picked last for the project (kept in `config.json` as `run_places`) is
 highlighted, so `Enter` twice launches there again. A prod launch asks
 for a second `Enter` on the place, within 3 s.
 
-A launch in Ply always gets a **new tab** in the project's root, titled
+**With Ply 3.3.0** the picker first offers one row per pane of a live
+Ply session inside the project: `new pane next to demo · tab N · <dir> ·
+idle` (or the process that runs there), the sessions with a window open
+first. `Enter` runs `ply run <session> --split right --at <pane>` (with
+`--at-title` when Pluck named that pane), and the new pane lands beside
+it, in whichever tab holds it. Then come each open window's `<session> ·
+new pane here`, then `<session> · new tab`, then the rest as above. The
+default highlight is the first such pane in an open window. A remembered
+new pane is kept by session (`ply-at:<session>`), since pane ids change.
+If Ply says the pane changed, Pluck lists again and tries once more. If
+the pane is floating or gone, the run goes to a new tab of that session
+and the footer says so (`(pane 7 is floating, so a new tab)`); any other
+refusal is shown as Ply said it. Ply 3.3.0 does not mark floating panes
+in `ls --json`, so one may be offered and then refused. Below Ply 3.3.0
+the picker is as above.
+
+A launch in Ply without a pane choice always gets a **new tab** in the project's root, titled
 `demo-shop · local · run`, never typed into a pane that is there: `ply
 run <session> --tab --cwd <root> --title … --keep -- issei launch
 demo-shop --env local --mode run`, with the launch PATH below. Ply
@@ -941,9 +1070,16 @@ Clipboard only; on macOS `Cmd` works in place of `Ctrl` for them.
 | `Enter` (`pluck menu`) | Print the highlighted line and close; `Esc` cancels (exit 1)     |
 | `Enter` · `Right` (Kludge) | Open a group; on a row, its details                          |
 | `Left` · `Esc` (Kludge) | Up one level (`Left` with an empty search field)                |
-| `Ctrl+Enter` (Kludge) | Send the request / run the collection or folder / index, in a run view (`REAL AWS`: press twice within 3 s); on a Bruno folder in Import file…: import it linked; on a code hit: pick where to open Kludge at the line (a new Ply tab, with Ply 2.7.0) |
-| `Ctrl+c` · `Ctrl+t` (Kludge) | Copy (curl, note text, `path:line`, a token, a detail's text) · copy a request's token |
-| `Ctrl+o` (Kludge) | The row's last run (send, collection run, import, token, Login, Logout, index) |
+| `Ctrl+Enter` (Kludge) | Run the collection or folder / index, in a run view (`REAL AWS`: press twice within 3 s); on a code hit: pick where to open Kludge at the line (a new Ply tab, with Ply 2.7.0) |
+| `Ctrl+c` (Kludge) | Copy (note text, `path:line`, a detail's text) |
+| `Ctrl+o` (Kludge) | The row's last run (token, Login, Logout, index) |
+| `Enter` · `Ctrl+Enter` · `Ctrl+Shift+Enter` · `Ctrl+c` · `Ctrl+t` (HTTP, a request) | Details (`http show`) · send, in the panel (`REAL AWS`: press twice within 3 s) · Edit and send (Kludge 7.3.0) · copy as curl · copy its token |
+| `Ctrl+c` · `Ctrl+j` · `Ctrl+e` (HTTP, a send's view or a provider's body) | Copy the body as received · copy it pretty-printed · show the masked values |
+| `Tab` `Shift+Tab` · `Ctrl+n` · `Ctrl+Backspace` · `Ctrl+Enter` · `Esc` (Edit and send form) | Next or previous field · add a header · remove the header with focus · send once (nothing saved) · cancel |
+| `Enter` · `Ctrl+Enter` · `Ctrl+o` (HTTP › Providers, a provider) | Its body, formatted · send the runprovider request with it · its last send |
+| `Enter` · `Ctrl+c` (HTTP › Token presets, a preset) | Fetch it and show it (hidden) · fetch and copy it |
+| `Ctrl+Enter` · `Ctrl+o` (HTTP, a collection or folder) | Run it (`http run`), in the panel · its last run |
+| `Enter` · `Ctrl+Enter` (HTTP › Import file…) | Import the file or folder · a Bruno folder, kept linked |
 | `Enter` · `Ctrl+c` (Kludge, a profile's key) | Edit its value · copy the real value          |
 | `Enter` · `Ctrl+c` (Kludge, a DB table's row) | Show its value · copy its key; on **more…**, `Enter` loads the next 200 rows |
 | `Ctrl+e` · `Ctrl+c` (Kludge, a DB value) | Reveal or hide what Kludge masked · copy the real value |
@@ -1183,6 +1319,8 @@ window still edits `config.json`; the daemon reads it when it starts.
   found.
 - **Show Kludge** — off (empty) by default: straight into
   [Kludge](#kludge). Registered only when `kludge` was found.
+- **Show HTTP** — off (empty) by default: straight into
+  [HTTP](#http) (`http_hotkey`). Registered only when `kludge` was found.
 - **Show Issei** — off (empty) by default: straight into
   [Issei](#issei). Registered only when `issei` was found.
 - **Show Artifactory** — off (empty) by default: straight into
@@ -1211,9 +1349,16 @@ quit hotkey (2.8.0).
 
 ### Kludge
 
-- **Profile** — the Kludge profile the HTTP and Cloud menus pass as
+- **Profile** — the Kludge profile the Cloud menu passes as
   `--profile` (`kludge_profile`). Empty (the default) follows Kludge's
   own `[profiles] active`. Kludge › Profile in the panel sets it too.
+
+### HTTP
+
+- **Profile** — the Kludge profile the HTTP entry passes as `--profile`
+  (`http_profile`). Empty follows Kludge's own `[profiles] active`; a
+  config from before 3.18.0 starts with its `kludge_profile`. HTTP ›
+  Profile in the panel sets it too.
 
 ### Artifactory
 

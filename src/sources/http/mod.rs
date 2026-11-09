@@ -1,0 +1,608 @@
+//! HTTP (3.18.0, plan `docs/plans/pluck-http.md`): "maybe http just needs
+//! to move out of kludge and be an http tab on the main menu". Kludge's
+//! HTTP verbs, their own entry on the panel's root, beside Kludge:
+//!
+//! ```text
+//! HTTP
+//!   Profile: local      the profile the HTTP verbs use (config
+//!                       `http_profile`; `kludge_profile` until set)
+//!   Collections         `http ls`: collections, folders, requests
+//!   Token presets       `http presets`; Enter fetches one's token
+//!   History             `http history --json`, newest first
+//!   Providers           `http providers --json`: the runprovider bodies
+//!   Import curl         the form (`form.rs`)
+//!   Import file…        `files.rs`
+//!   Help                `kludge http --help`
+//! ```
+//!
+//! It is the same tree as Kludge's (`kludge::KludgeSource`, built with
+//! `Menu::Http`): the same CLI, the same calls on threads, logged as verb,
+//! exit code and time, never their output. Present whenever `kludge` is
+//! found. Kludge's own menu no longer lists HTTP.
+//!
+//! A send is `http send <path> -i --json` (3.18.0): the status line, the
+//! headers one per line, then the body, as JSON pretty-printed and
+//! coloured (`json.rs`) when the response says JSON or the body parses as
+//! it, up to `PRETTY_CAP`; anything else as it came. Only what Kludge
+//! returned is formatted: a header or JSON field whose name says secret
+//! stays masked until `Ctrl+e` (`cli::secret_span`, per formatted line).
+//! `Ctrl+c` copies the body as received, `Ctrl+j` the pretty form.
+//!
+//! Providers ("kludge runs adapt which is a very customized way of
+//! running"): the names Kludge reads from Valkey (`[http.providers]`),
+//! filtered as typed; Enter shows the body Kludge would fill (`providers
+//! show --json`), `Ctrl+Enter` sends the runprovider request with it
+//! (`send … --provider <name>`). The runprovider request is the
+//! collections' request whose URL ends in `runprovider`; with more than
+//! one, the one picked is kept per profile (config `http_runprovider`).
+//!
+//! Edit and send (`edit.rs`, Kludge 7.3.0's `send --edit -`): a form over
+//! the request's method, URL, headers and body; only what changed goes,
+//! as a JSON patch on stdin; masked values stay masked and are never
+//! sent back changed; nothing is saved to Kludge.
+
+pub mod edit;
+pub mod files;
+pub mod form;
+pub mod json;
+#[cfg(test)]
+pub(crate) mod tests;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use serde::Deserialize;
+
+use super::cli::{Bin, secret_span};
+use super::kludge::{
+    Built, CAP, DetailState, ERROR_ID, Item, Kids, KludgeSource, LIST_TIMEOUT, Load, Menu, Op,
+    Payload, QueryKind, RUN_ID, Target, call, lock, parse, read,
+};
+use super::{Span, Tone, Waker};
+
+/// The root entry, the breadcrumb's first crumb.
+pub const NAME: &str = "HTTP";
+/// Rows of the top level (`top()`), for sizing the panel before it shows.
+pub const TOP_ROWS: usize = 8;
+/// Sends the History level lists.
+pub const HISTORY_N: &str = "50";
+/// The first Kludge whose `http send` takes `--edit -` (Edit and send).
+pub const EDIT: (u32, u32, u32) = (7, 3, 0);
+/// A body bigger than this is shown as it came, not formatted.
+pub const PRETTY_CAP: usize = 2 * 1024 * 1024;
+/// Most of a send's `--json` answer kept (Kludge cuts a body at 16 MB;
+/// JSON escapes make it longer).
+pub const SEND_JSON_CAP: usize = 48 * 1024 * 1024;
+/// Kludge's own words when there is no runprovider request.
+pub const NO_RUNPROVIDER: &str =
+    "no runprovider request open or in a collection - make one first (POST {{BASE}}/runprovider)";
+
+/// What HTTP's Help row says before `kludge http --help`: Pluck's keys.
+pub const HELP: &str = "\
+HTTP in Pluck (3.18.0): Kludge's HTTP verbs, the same kludge CLI.
+
+  Collections    Enter: the request as sent (secrets masked; Ctrl+e shows them)
+                 Ctrl+Enter: send it (a collection or folder: run it)
+                 Ctrl+Shift+Enter: Edit and send (Kludge 7.3.0): method, URL,
+                   headers, body; sent once, nothing saved to Kludge
+                 Ctrl+c: copy as curl   Ctrl+t: copy its token   Ctrl+o: last send
+  A send         the status line, a header a line, the body (JSON pretty and
+                 coloured; over 2 MB or not JSON: as it came)
+                 Ctrl+c: copy the body as received   Ctrl+j: copy it pretty
+                 Ctrl+e: show what is masked   Ctrl+k: stop it
+  Token presets  Enter: fetch and show (hidden)   Ctrl+c: fetch and copy
+  History        the last 50 sends; Enter: one, its secrets masked
+  Providers      type to filter; Enter: the body Kludge would fill
+                 Ctrl+Enter: send the runprovider request with it (--provider)
+                 with more than one runprovider request, the first row picks it
+  Import curl    the form: the curl command you copied last, then where it goes
+  Import file…   a Postman, Insomnia, OpenAPI, HAR or Bruno export
+
+  Profile        HTTP's own (config http_profile); http_hotkey opens HTTP
+";
+
+/// HTTP's entry: Kludge's tree with HTTP's menu.
+pub type HttpSource = KludgeSource;
+
+/// HTTP over the `kludge` CLI at `bin`.
+pub fn new(bin: PathBuf) -> HttpSource {
+    KludgeSource::with_menu(Arc::new(Bin(bin.clone())), bin, Menu::Http)
+}
+
+/// HTTP over `runner` (the tests' fake Kludge).
+#[cfg(test)]
+pub fn with_runner(runner: Arc<dyn super::cli::Runner>, bin: PathBuf) -> HttpSource {
+    KludgeSource::with_menu(runner, bin, Menu::Http)
+}
+
+/// HTTP's top level.
+pub(in crate::sources) fn top() -> Built {
+    Built::group(
+        NAME,
+        "",
+        Item::Top,
+        vec![
+            Built::lazy("Profile", "", Item::ProfileMenu),
+            Built::lazy("Collections", "", Item::Http),
+            Built::lazy("Token presets", "the profile's token presets", Item::Tokens),
+            Built::lazy("History", "recent sends, newest first", Item::HttpHistory),
+            Built::lazy(
+                "Providers",
+                "runprovider bodies from Valkey, sent with --provider",
+                Item::Providers,
+            ),
+            Built::leaf("Import curl", "", Item::ImportCurl),
+            Built::query("Import file…", QueryKind::ImportFile),
+            Built::help(Some("http")),
+        ],
+    )
+}
+
+/// `http history -n 50 --json`: a row per send, `200 GET collection/name`
+/// (the URL when it was no saved request), when and how long as its hint.
+pub fn history_rows(json: &str) -> Result<Vec<Built>, String> {
+    #[derive(Deserialize)]
+    struct Row {
+        id: i64,
+        #[serde(default)]
+        time: String,
+        #[serde(default)]
+        method: String,
+        #[serde(default)]
+        url: String,
+        #[serde(default)]
+        status: u16,
+        #[serde(default)]
+        elapsed_ms: u64,
+        #[serde(default)]
+        request: Option<String>,
+    }
+    let rows: Vec<Row> = serde_json::from_str(json).map_err(|e| format!("http history: {e}"))?;
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            let what = r.request.as_deref().unwrap_or(&r.url);
+            let mut hint = format!("{} · {} ms", r.time, r.elapsed_ms);
+            if r.request.is_some() {
+                hint.push_str(&format!(" · {}", r.url));
+            }
+            Built::leaf(
+                &format!("{} {} {what}", r.status, r.method),
+                &hint,
+                Item::History {
+                    id: r.id.to_string(),
+                },
+            )
+        })
+        .collect())
+}
+
+/// `http providers --json`: the runprovider request row, then a row per
+/// provider (a saved entry says so).
+pub fn provider_rows(json: &str) -> Result<Vec<Built>, String> {
+    #[derive(Deserialize)]
+    struct Row {
+        name: String,
+        #[serde(default)]
+        saved: bool,
+    }
+    let rows: Vec<Row> = serde_json::from_str(json).map_err(|e| format!("http providers: {e}"))?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut v = vec![Built::lazy(
+        "Runprovider request",
+        "",
+        Item::RunproviderMenu,
+    )];
+    v.extend(rows.into_iter().map(|r| {
+        Built::leaf(
+            &r.name,
+            "",
+            Item::Provider {
+                name: r.name.clone(),
+                saved: r.saved,
+            },
+        )
+    }));
+    Ok(v)
+}
+
+/// Whether `url`'s last path segment is `runprovider` (any case; a
+/// trailing `/`, the query and the fragment ignored), as Kludge decides.
+pub fn is_runprovider(url: &str) -> bool {
+    let path = url.trim().split(['?', '#']).next().unwrap_or("");
+    path.trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .is_some_and(|s| s.eq_ignore_ascii_case("runprovider"))
+}
+
+/// A body (or a provider's) as the detail shows it: its pieces (cut at
+/// `CAP`), what `Ctrl+c` and `Ctrl+j` copy, and whether a piece is
+/// masked (the copy then skips the clipboard history).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Formatted {
+    pub spans: Vec<Span>,
+    pub truncated: bool,
+    /// The body as Kludge gave it.
+    pub raw: String,
+    /// The body pretty-printed, when it is JSON.
+    pub pretty: Option<String>,
+    pub secret: bool,
+    /// A send's status line (`HTTP 200 OK  12 ms  64 B`).
+    pub status: Option<String>,
+}
+
+/// One line as pieces: the part `secret_span` finds masked, the rest as
+/// `tone` says (`toned`: a formatted JSON line's pieces).
+fn line_spans(pieces: &[(Tone, String)], out: &mut Vec<Span>) -> bool {
+    let line: String = pieces.iter().map(|(_, t)| t.as_str()).collect();
+    let secret = secret_span(&line);
+    let mut at = 0;
+    for (tone, t) in pieces {
+        let (s, e) = (at, at + t.len());
+        at = e;
+        let piece = |a: usize, b: usize| Span::toned(&line[a..b], *tone);
+        match &secret {
+            Some(r) if r.start < e && r.end > s => {
+                if r.start > s {
+                    out.push(piece(s, r.start));
+                }
+                // The masked part goes once, where it starts.
+                if r.start >= s {
+                    out.push(Span::secret(&line[r.clone()]));
+                }
+                if r.end < e {
+                    out.push(piece(r.end, e));
+                }
+            }
+            _ => out.push(piece(s, e)),
+        }
+    }
+    out.push(Span::plain("\n"));
+    secret.is_some()
+}
+
+/// A body's pieces: pretty JSON (`json`: the response says JSON) when it
+/// parses, up to `PRETTY_CAP`; else as it came, line by line.
+pub fn body_spans(body: &str, json_said: bool, out: &mut Formatted) {
+    out.raw = body.to_string();
+    if body.is_empty() {
+        out.spans.push(Span::dim("(no body)\n"));
+        return;
+    }
+    let t = body.trim_start();
+    let looks = json_said || t.starts_with('{') || t.starts_with('[');
+    if looks && body.len() > PRETTY_CAP {
+        out.spans.push(Span::dim(format!(
+            "over {} MB: shown as it came, not formatted\n",
+            PRETTY_CAP / (1024 * 1024)
+        )));
+    } else if looks && let Some(p) = json::pretty(body) {
+        for line in &p.lines {
+            out.secret |= line_spans(line, &mut out.spans);
+        }
+        out.pretty = Some(p.text());
+        return;
+    }
+    for line in body.lines() {
+        out.secret |= line_spans(&[(Tone::Text, line.to_string())], &mut out.spans);
+    }
+}
+
+/// `spans` cut to `CAP` bytes of text; whether anything was cut.
+fn cap_spans(spans: &mut Vec<Span>) -> bool {
+    let mut total = 0;
+    for (i, s) in spans.iter_mut().enumerate() {
+        if total + s.text.len() > CAP {
+            let mut end = CAP - total;
+            while !s.text.is_char_boundary(end) {
+                end -= 1;
+            }
+            s.text.truncate(end);
+            spans.truncate(i + 1);
+            return true;
+        }
+        total += s.text.len();
+    }
+    false
+}
+
+/// A send's view from `http send <path> -i --json`: the status line, the
+/// headers, the body (`body_spans`), then what Kludge said on stderr
+/// (`notes`: a provider's, checks, scripts), dim.
+pub fn send_view(json: &str, notes: &str) -> Result<Formatted, String> {
+    #[derive(Deserialize)]
+    struct Sent {
+        #[serde(default)]
+        status: u16,
+        #[serde(default)]
+        status_text: String,
+        #[serde(default)]
+        elapsed_ms: u64,
+        #[serde(default)]
+        size_bytes: u64,
+        #[serde(default)]
+        headers: Vec<(String, String)>,
+        #[serde(default)]
+        body: String,
+        #[serde(default)]
+        truncated: bool,
+    }
+    let s: Sent = serde_json::from_str(json).map_err(|e| format!("http send: {e}"))?;
+    let status = format!(
+        "HTTP {} {}  {} ms  {} B",
+        s.status, s.status_text, s.elapsed_ms, s.size_bytes
+    );
+    let mut f = Formatted {
+        status: Some(status.clone()),
+        ..Formatted::default()
+    };
+    f.spans.push(Span::plain(format!("{status}\n")));
+    for (k, v) in &s.headers {
+        f.secret |= line_spans(&[(Tone::Text, format!("{k}: {v}"))], &mut f.spans);
+    }
+    f.spans.push(Span::plain("\n"));
+    let json_said = s.headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("content-type") && v.to_ascii_lowercase().contains("json")
+    });
+    body_spans(&s.body, json_said, &mut f);
+    if s.truncated {
+        f.spans
+            .push(Span::dim("\nthe body was cut at Kludge's 16 MB limit\n"));
+    }
+    let said: Vec<&str> = notes
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && *l != status.trim())
+        .collect();
+    if !said.is_empty() {
+        f.spans.push(Span::dim("\n"));
+        for l in said {
+            f.spans.push(Span::dim(format!("{l}\n")));
+        }
+    }
+    f.truncated = cap_spans(&mut f.spans);
+    Ok(f)
+}
+
+/// `http providers show <name> --json`: where the body comes from, dim,
+/// then the body (`body_spans`).
+pub fn provider_view(json: &str) -> Result<Formatted, String> {
+    #[derive(Deserialize)]
+    struct Shown {
+        name: String,
+        #[serde(default)]
+        source: String,
+        #[serde(default)]
+        body: String,
+    }
+    let s: Shown = serde_json::from_str(json).map_err(|e| format!("http providers show: {e}"))?;
+    let mut f = Formatted::default();
+    f.spans.push(Span::dim(format!(
+        "provider {} · body from the {}\n\n",
+        s.name, s.source
+    )));
+    body_spans(&s.body, false, &mut f);
+    f.truncated = cap_spans(&mut f.spans);
+    Ok(f)
+}
+
+/// The copy of `f`'s body (`pretty`: its pretty form): the footer line.
+pub fn copy_body(f: &Formatted, pretty: bool) -> String {
+    let (text, what) = match (pretty, &f.pretty) {
+        (true, Some(p)) => (p.as_str(), "the body (pretty)"),
+        (true, None) => return "not JSON: nothing to pretty-print".into(),
+        (false, _) => (f.raw.as_str(), "the body"),
+    };
+    match crate::paste::copy_text(text, !f.secret) {
+        Ok(()) => format!("copied {what}"),
+        Err(e) => e,
+    }
+}
+
+impl KludgeSource {
+    /// `Ctrl+Shift+Enter` on a request row or in its detail: Edit and
+    /// send.
+    pub fn ctrl_shift_enter(&self, id: u64) -> Option<Op> {
+        let n = self.node_index(id)?;
+        matches!(self.nodes[n].item, Item::Request { .. }).then_some(Op::EditSend(n))
+    }
+
+    /// Config `http_runprovider` (the runprovider request picked, by
+    /// profile).
+    pub fn set_runprovider(&mut self, m: &std::collections::BTreeMap<String, String>) {
+        self.runprovider = m.clone();
+    }
+
+    /// The key `http_runprovider` keeps this profile's pick under.
+    pub fn profile_name(&self) -> String {
+        self.effective_profile().unwrap_or("").to_string()
+    }
+
+    /// The collections' runprovider requests (`http ls` paths), None
+    /// while they load.
+    pub(in crate::sources) fn runprovider_candidates(&self) -> Option<Vec<String>> {
+        let http = self.find(&Item::Http)?;
+        if !matches!(self.nodes[http].kids, Kids::Lazy(Load::Ready { .. })) {
+            return None;
+        }
+        let mut out = Vec::new();
+        let mut stack = vec![http];
+        while let Some(n) = stack.pop() {
+            for &c in self.kids_of(n).into_iter().flatten().rev() {
+                match &self.nodes[c].item {
+                    Item::Request { path } if is_runprovider(&self.nodes[c].hint) => {
+                        out.push(path.clone())
+                    }
+                    Item::Folder { .. } => stack.push(c),
+                    _ => {}
+                }
+            }
+        }
+        out.sort();
+        Some(out)
+    }
+
+    /// The runprovider request Providers sends: the one there is, or the
+    /// one picked for this profile.
+    pub fn runprovider_path(&self) -> Option<String> {
+        let c = self.runprovider_candidates()?;
+        match c.len() {
+            0 => None,
+            1 => c.into_iter().next(),
+            _ => self
+                .runprovider
+                .get(&self.profile_name())
+                .filter(|p| c.contains(p))
+                .cloned(),
+        }
+    }
+
+    /// Why Providers cannot send (no runprovider request, more than one).
+    pub(in crate::sources) fn runprovider_why(&self) -> String {
+        match self.runprovider_candidates() {
+            None => "the collections are loading; again in a moment".into(),
+            Some(c) if c.is_empty() => NO_RUNPROVIDER.into(),
+            Some(c) => format!(
+                "{} runprovider requests: pick one first (Providers › Runprovider request)",
+                c.len()
+            ),
+        }
+    }
+
+    /// The Runprovider request row: its text and hint.
+    pub(in crate::sources) fn runprovider_row(&self) -> (String, String) {
+        let Some(c) = self.runprovider_candidates() else {
+            return (
+                "Runprovider request".into(),
+                "loading the collections…".into(),
+            );
+        };
+        match (c.len(), self.runprovider_path()) {
+            (0, _) => (String::new(), NO_RUNPROVIDER.into()),
+            (1, Some(p)) => (
+                format!("Runprovider request: {p}"),
+                "the one in your collections".into(),
+            ),
+            (n, Some(p)) => (
+                format!("Runprovider request: {p}"),
+                format!("{n} in your collections; Enter picks another"),
+            ),
+            (n, None) => (
+                "Pick the runprovider request".into(),
+                format!("{n} in your collections; the one picked is sent"),
+            ),
+        }
+    }
+
+    /// The runprovider requests as a level (once the collections are
+    /// listed; until then they are asked for).
+    pub(in crate::sources) fn runprovider_kids(&mut self, n: usize, wake: &Waker) {
+        match self.runprovider_candidates() {
+            Some(c) => {
+                let kids = c
+                    .iter()
+                    .map(|p| Built::leaf(p, "", Item::Runprovider { path: p.clone() }))
+                    .collect();
+                let ids = self.insert_all(kids);
+                self.nodes[n].kids = Kids::Lazy(Load::Ready {
+                    kids: ids,
+                    at: std::time::Instant::now(),
+                });
+            }
+            None => {
+                self.nodes[n].kids = Kids::Lazy(Load::Idle);
+                if let Some(h) = self.find(&Item::Http) {
+                    self.ensure(h, wake);
+                }
+            }
+        }
+    }
+
+    /// `kludge --version`, asked once (what Edit and send needs).
+    pub(in crate::sources) fn ask_version(&mut self, wake: &Waker) {
+        if self.version_asked {
+            return;
+        }
+        self.version_asked = true;
+        self.spawn(Target::Version, wake, |r| {
+            let args = vec!["--version".to_string()];
+            let v = call(r, &args, LIST_TIMEOUT, None)
+                .ok()
+                .and_then(|o| parse::version(&o.text));
+            Payload::Version(v)
+        });
+    }
+
+    /// What `kludge --version` said, as the tests want it.
+    #[cfg(test)]
+    pub fn set_version(&mut self, v: (u32, u32, u32)) {
+        self.version = Some(v);
+        self.version_asked = true;
+    }
+
+    /// Why Edit and send cannot run with this Kludge (None: it can).
+    pub fn edit_refused(&self) -> Option<String> {
+        let (a, b, c) = EDIT;
+        match self.version {
+            Some(v) if v >= EDIT => None,
+            Some((x, y, z)) => Some(format!(
+                "Edit and send needs Kludge {a}.{b}.{c} (this is {x}.{y}.{z})"
+            )),
+            None => Some(format!("Edit and send needs Kludge {a}.{b}.{c}")),
+        }
+    }
+
+    /// `providers show <name> --json` into the detail of `id`.
+    pub(in crate::sources) fn open_provider(&mut self, id: u64, name: String, wake: &Waker) {
+        let mut args: Vec<String> = ["http", "providers", "show", &name, "--json"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        args.extend(self.pflag());
+        self.details.insert(id, DetailState::Loading);
+        self.spawn(Target::Detail(id), wake, move |r| {
+            Payload::Formatted(
+                call(r, &args, LIST_TIMEOUT, None)
+                    .and_then(|o| read(&args, provider_view(&o.text))),
+            )
+        });
+    }
+
+    /// The formatted body the detail of `id` shows (a send's run view, a
+    /// provider's body).
+    pub(in crate::sources) fn formatted(&self, id: u64) -> Option<Formatted> {
+        if id & ERROR_ID != 0 {
+            return None;
+        }
+        if id & RUN_ID != 0 {
+            let run = self.runs.get(&self.node_of(id)?.item)?;
+            return lock(&run.out).send.clone();
+        }
+        match self.details.get(&id)? {
+            DetailState::Formatted(f) => Some(f.clone()),
+            _ => None,
+        }
+    }
+
+    /// Whether the detail of `id` has a pretty form to copy (`Ctrl+j`).
+    pub(in crate::sources) fn has_pretty(&self, id: u64) -> bool {
+        if id & ERROR_ID != 0 {
+            return false;
+        }
+        if id & RUN_ID != 0 {
+            return self
+                .node_of(id)
+                .and_then(|n| self.runs.get(&n.item))
+                .is_some_and(|r| {
+                    lock(&r.out)
+                        .send
+                        .as_ref()
+                        .is_some_and(|f| f.pretty.is_some())
+                });
+        }
+        matches!(self.details.get(&id), Some(DetailState::Formatted(f)) if f.pretty.is_some())
+    }
+}

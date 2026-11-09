@@ -32,7 +32,8 @@ use crate::secrets::SecretRef;
 use crate::sources::clipboard::Tab;
 use crate::sources::containers::{INFO_ROW, RowKind};
 use crate::sources::env::KeyEditor;
-use crate::sources::kludge::form::{self, Field};
+use crate::sources::http::edit::{EditField, EditState};
+use crate::sources::http::form::{self, Field};
 use crate::sources::{self, Action, ContainerOp, Registry, Source, SourceId, TatamiThen, menu};
 use crate::store::{self, Item, Kind, SlotItem};
 use crate::{Event, focus, notes, paste, terminal};
@@ -79,9 +80,13 @@ enum View {
         from: NoteFrom,
     },
     /// The Import curl form (3.11.0): the command, a preview, the
-    /// collection, folder and name (`sources::kludge::form`); where Esc
+    /// collection, folder and name (`sources::http::form`); where Esc
     /// goes is `PluckApp::form_back`.
     ImportCurl,
+    /// The Edit and send form (3.18.0, `sources::http::edit`): a request's
+    /// method, URL, headers and body, sent once; Esc goes back to
+    /// `PluckApp::form_back`.
+    EditSend,
 }
 
 impl View {
@@ -175,7 +180,23 @@ impl NoteEdit {
     }
 }
 
-/// Where the Import curl form's keyboard is (its text is the Kludge
+/// Where the Edit and send form's keyboard is (3.18.0; its text is the
+/// HTTP source's, `edit::EditSend`).
+struct EditUi {
+    field: EditField,
+    focus: Option<EditField>,
+}
+
+impl EditUi {
+    fn new() -> EditUi {
+        EditUi {
+            field: EditField::Method,
+            focus: Some(EditField::Method),
+        }
+    }
+}
+
+/// Where the Import curl form's keyboard is (its text is the HTTP
 /// source's, `form::ImportForm`).
 struct FormUi {
     /// The field with keyboard focus (as of the last frame).
@@ -321,6 +342,7 @@ pub fn rows_on_show(panel_rows: usize, event: Event) -> usize {
         Event::ShowContainers => 1,
         // Kludge's top level: Profile … Open Kludge; Issei's: Projects …
         Event::ShowKludge => sources::kludge::TOP_ROWS,
+        Event::ShowHttp => sources::http::TOP_ROWS,
         Event::ShowIssei => sources::issei::TOP_ROWS,
         Event::ShowArtifactory => sources::artifactory::TOP_ROWS,
         // The form has its own height.
@@ -406,7 +428,7 @@ fn hint_text(view: &View, reg: &Registry, mode: Mode) -> String {
                 None => "Search".into(),
             },
             View::Note { .. } => "Label".into(),
-            View::ImportCurl => String::new(),
+            View::ImportCurl | View::EditSend => String::new(),
         },
     }
 }
@@ -544,7 +566,9 @@ pub struct PluckApp {
     /// The Import curl form's focus, and what Esc goes back to (None:
     /// it opened on a hidden panel, so Esc hides).
     form_ui: FormUi,
+    /// Where Esc in the Import curl or the Edit and send form goes.
     form_back: Option<(View, usize)>,
+    edit_ui: EditUi,
 
     snap_gen: u64,
     cfg: Config,
@@ -608,6 +632,10 @@ impl PluckApp {
                 if let Some(k) = r.kludge.as_mut() {
                     k.set_profile(&cfg.kludge_profile);
                 }
+                if let Some(h) = r.http.as_mut() {
+                    h.set_profile(&cfg.http_profile);
+                    h.set_runprovider(&cfg.http_runprovider);
+                }
                 if let Some(i) = r.issei.as_mut() {
                     i.set_path(&cfg.issei_path);
                 }
@@ -643,6 +671,7 @@ impl PluckApp {
             notes_gen: u64::MAX,
             form_ui: FormUi::new(),
             form_back: None,
+            edit_ui: EditUi::new(),
             snap_gen: u64::MAX,
             cfg_gen: config::generation(),
             cfg,
@@ -693,6 +722,7 @@ impl PluckApp {
             notes_gen: u64::MAX,
             form_ui: FormUi::new(),
             form_back: None,
+            edit_ui: EditUi::new(),
             snap_gen: u64::MAX,
             cfg_gen: 0,
             cfg: Config::default(),
@@ -716,6 +746,10 @@ impl PluckApp {
             if let Some(k) = self.registry.kludge.as_mut() {
                 k.set_profile(&self.cfg.kludge_profile);
                 k.set_places(&self.cfg.run_places);
+            }
+            if let Some(h) = self.registry.http.as_mut() {
+                h.set_profile(&self.cfg.http_profile);
+                h.set_runprovider(&self.cfg.http_runprovider);
             }
             if let Some(i) = self.registry.issei.as_mut() {
                 i.set_path(&self.cfg.issei_path);
@@ -758,8 +792,8 @@ impl PluckApp {
                     snap.items.iter().map(|i| i.id).collect();
                 self.thumbs.retain(|id, _| live.contains(id));
                 let curl = newest_curl(&snap.items);
-                if let Some(k) = self.registry.kludge.as_mut() {
-                    k.set_clipboard_curl(curl);
+                if let Some(h) = self.registry.http.as_mut() {
+                    h.set_clipboard_curl(curl);
                 }
             }
         }
@@ -851,7 +885,7 @@ impl PluckApp {
     /// The source open right now (None at the root).
     fn open_source(&self) -> Option<SourceId> {
         match self.view {
-            View::Root | View::Note { .. } | View::ImportCurl => None,
+            View::Root | View::Note { .. } | View::ImportCurl | View::EditSend => None,
             View::In { source, .. } => Some(source),
         }
     }
@@ -862,6 +896,10 @@ impl PluckApp {
 
     fn in_form(&self) -> bool {
         self.view == View::ImportCurl
+    }
+
+    fn in_edit(&self) -> bool {
+        self.view == View::EditSend
     }
 
     /// The list length the panel sizes for: the editor always takes the
@@ -910,7 +948,7 @@ impl PluckApp {
                 .get(*source)
                 .map(|s| s.rows_at(&trail.path, *section, q))
                 .unwrap_or_default(),
-            View::Note { .. } | View::ImportCurl => Vec::new(),
+            View::Note { .. } | View::ImportCurl | View::EditSend => Vec::new(),
         }
     }
 
@@ -921,9 +959,15 @@ impl PluckApp {
         // and the command in it go.
         self.commit_note();
         if self.in_form()
-            && let Some(k) = self.registry.kludge.as_mut()
+            && let Some(h) = self.registry.http.as_mut()
         {
-            k.close_form();
+            h.close_form();
+        }
+        // The Edit and send form goes too, and what was typed in it.
+        if self.in_edit()
+            && let Some(h) = self.registry.http.as_mut()
+        {
+            h.close_edit_form();
         }
         self.view = view;
         if let View::Note { id, .. } = self.view {
@@ -1074,7 +1118,7 @@ impl PluckApp {
                 .map(|s| s.id())
                 .collect(),
             View::In { .. } => self.open_tree().into_iter().collect(),
-            View::Note { .. } | View::ImportCurl => Vec::new(),
+            View::Note { .. } | View::ImportCurl | View::EditSend => Vec::new(),
         };
         let path = self
             .view
@@ -1103,8 +1147,8 @@ impl PluckApp {
             }
         }
         // An import just went through: open the levels down to it.
-        if self.open_source() == Some(SourceId::Kludge)
-            && let Some((path, row)) = self.registry.kludge.as_mut().and_then(|k| k.take_jump())
+        if self.open_source() == Some(SourceId::Http)
+            && let Some((path, row)) = self.registry.http.as_mut().and_then(|k| k.take_jump())
             && let View::In { trail, .. } = &mut self.view
         {
             *trail = Trail {
@@ -1186,23 +1230,41 @@ impl PluckApp {
         self.registry.get(d.source)?.detail(d.id)
     }
 
-    /// Something only Kludge does.
-    fn kludge_op(&mut self, ctx: &egui::Context, op: sources::kludge::Op) {
+    /// Something only Kludge's tree does (Kludge's menu, or HTTP's: `sid`).
+    fn kludge_op(&mut self, ctx: &egui::Context, sid: SourceId, op: sources::kludge::Op) {
         use sources::kludge::Op;
         let wake = self.waker(ctx);
-        let Some(k) = self.registry.kludge.as_mut() else {
+        let Some(k) = self.registry.kludge_of_mut(sid) else {
             return;
         };
         match op {
             Op::Run(n) => {
                 if let Some(id) = k.start_run(n, &wake) {
-                    self.open_detail(ctx, SourceId::Kludge, id);
+                    self.open_detail(ctx, sid, id);
                 }
             }
             Op::Link(n) => {
                 if let Some(id) = k.start_linked(n, &wake) {
-                    self.open_detail(ctx, SourceId::Kludge, id);
+                    self.open_detail(ctx, sid, id);
                 }
+            }
+            Op::EditSend(n) => match k.begin_edit_send(n, &wake) {
+                Ok(()) => self.open_edit_form(),
+                Err(e) => self.status = Some((e, Instant::now())),
+            },
+            Op::SetRunprovider(path) => {
+                let profile = k.profile_name();
+                self.cfg
+                    .http_runprovider
+                    .insert(profile.clone(), path.clone());
+                let all = self.cfg.http_runprovider.clone();
+                k.set_runprovider(&all);
+                config::try_update(|c| {
+                    c.http_runprovider.insert(profile, path.clone());
+                });
+                say!("http: providers send the runprovider request picked");
+                self.ascend();
+                self.status = Some(("Providers send it now".into(), Instant::now()));
             }
             Op::EditKey(n) => {
                 if let Some(msg) = k.begin_edit(n, &wake) {
@@ -1211,7 +1273,7 @@ impl PluckApp {
             }
             Op::LastRun(n) => {
                 if k.has_run(n) {
-                    self.open_detail(ctx, SourceId::Kludge, sources::kludge::RUN_ID | n as u64);
+                    self.open_detail(ctx, sid, sources::kludge::RUN_ID | n as u64);
                 }
             }
             Op::FetchAll => k.fetch_all(&wake),
@@ -1253,14 +1315,20 @@ impl PluckApp {
             } => self.type_into(ctx, session, attached, argv, "kludge"),
             Op::SetProfile(p) => {
                 k.set_profile(&p);
-                self.cfg.kludge_profile = p.clone();
-                config::update(|c| c.kludge_profile = p.clone());
+                // Kludge's Cloud and HTTP each keep their own (3.18.0).
+                if sid == SourceId::Http {
+                    self.cfg.http_profile = p.clone();
+                    config::try_update(|c| c.http_profile = p.clone());
+                } else {
+                    self.cfg.kludge_profile = p.clone();
+                    config::try_update(|c| c.kludge_profile = p.clone());
+                }
                 let shown = if p.is_empty() {
                     "Kludge's active profile".to_string()
                 } else {
                     format!("profile {p}")
                 };
-                say!("kludge: using {shown}");
+                say!("{}: using {shown}", sid.log_name());
                 // Back to the top, where the Profile row names it.
                 if let View::In { trail, .. } = &mut self.view {
                     *trail = Trail::default();
@@ -1472,7 +1540,7 @@ impl PluckApp {
         let wanted = match self.view {
             View::Root => !self.query.trim().is_empty(),
             View::In { source, .. } => source == SourceId::Processes,
-            View::Note { .. } | View::ImportCurl => false,
+            View::Note { .. } | View::ImportCurl | View::EditSend => false,
         };
         self.visible
             && wanted
@@ -1509,7 +1577,7 @@ impl PluckApp {
         let wanted = match self.view {
             View::Root => !self.query.trim().is_empty(),
             View::In { source, .. } => source == SourceId::Tatami,
-            View::Note { .. } | View::ImportCurl => false,
+            View::Note { .. } | View::ImportCurl | View::EditSend => false,
         };
         self.visible
             && wanted
@@ -1545,7 +1613,7 @@ impl PluckApp {
         let shown = match self.view {
             View::Root => !self.query.trim().is_empty(),
             View::In { source, .. } => source == SourceId::Containers,
-            View::Note { .. } | View::ImportCurl => false,
+            View::Note { .. } | View::ImportCurl | View::EditSend => false,
         };
         let keep = if shown {
             self.rows().get(self.selected).and_then(Row::container_row)
@@ -1640,7 +1708,7 @@ impl PluckApp {
 
     /// Rows the panel should have room for right now.
     fn wanted_rows(&self, items: usize) -> usize {
-        if self.in_form() {
+        if self.in_form() || self.in_edit() {
             return FORM_ROWS.max(self.cfg.panel_rows);
         }
         // A run view keeps the height the panel had (3.16.0: it used to
@@ -1694,6 +1762,7 @@ impl PluckApp {
             View::In { source, .. } => source.log_name(),
             View::Note { .. } => "note",
             View::ImportCurl => "import curl",
+            View::EditSend => "edit and send",
         };
         say!("panel shown ({what}, {rows} rows)");
         if !self.visible {
@@ -1725,13 +1794,19 @@ impl PluckApp {
         }
         if let Some(k) = self.registry.kludge.as_mut() {
             k.on_hide();
+        }
+        if let Some(h) = self.registry.http.as_mut() {
+            h.on_hide();
             // Nor does a curl command typed in the form (it can hold a
-            // token).
+            // token), nor an edit of a request (3.18.0).
             if self.view == View::ImportCurl {
-                k.close_form();
+                h.close_form();
+            }
+            if self.view == View::EditSend {
+                h.close_edit_form();
             }
         }
-        if self.view == View::ImportCurl {
+        if matches!(self.view, View::ImportCurl | View::EditSend) {
             self.form_back = None;
         }
         if self.visible {
@@ -1806,6 +1881,13 @@ impl PluckApp {
                 self.cancel_menu();
                 self.show(ctx, View::open(SourceId::Kludge, 0, false));
             }
+            Event::ShowHttp if self.registry.http.is_none() => {
+                say!("http hotkey: no kludge CLI was found; nothing to show");
+            }
+            Event::ShowHttp => {
+                self.cancel_menu();
+                self.show(ctx, View::open(SourceId::Http, 0, false));
+            }
             Event::ShowIssei if self.registry.issei.is_none() => {
                 say!("issei hotkey: no issei CLI was found; nothing to show");
             }
@@ -1820,7 +1902,7 @@ impl PluckApp {
                 self.cancel_menu();
                 self.show(ctx, View::open(SourceId::Artifactory, 0, false));
             }
-            Event::ImportCurl if self.registry.kludge.is_none() => {
+            Event::ImportCurl if self.registry.http.is_none() => {
                 say!("import curl: no kludge CLI was found; nothing to show");
             }
             Event::ImportCurl => {
@@ -1862,7 +1944,7 @@ impl PluckApp {
                 .registry
                 .get(*source)
                 .map_or(Action::Nothing, |s| s.activate(&row)),
-            View::Note { .. } | View::ImportCurl => Action::Nothing,
+            View::Note { .. } | View::ImportCurl | View::EditSend => Action::Nothing,
         };
         match action {
             Action::Paste => self.paste_item(ctx, row),
@@ -1880,7 +1962,8 @@ impl PluckApp {
             Action::Container(op) => self.container_op(ctx, op),
             Action::Descend(child) => self.descend(child),
             Action::Detail(id) => self.open_detail(ctx, row.source(), id),
-            Action::Kludge(op) => self.kludge_op(ctx, op),
+            Action::Kludge(op) => self.kludge_op(ctx, SourceId::Kludge, op),
+            Action::Http(op) => self.kludge_op(ctx, SourceId::Http, op),
             Action::Issei(op) => self.issei_op(ctx, op),
             Action::Artifactory(op) => self.artifactory_op(ctx, op),
             Action::Refresh => self.refresh_processes(true),
@@ -2247,7 +2330,7 @@ impl PluckApp {
     fn form_fields(&self) -> Vec<Field> {
         let newer = self
             .registry
-            .kludge
+            .http
             .as_ref()
             .and_then(|k| k.import_support())
             .is_some_and(|s| s.newer());
@@ -2260,7 +2343,7 @@ impl PluckApp {
 
     fn form_suggestions(&self, f: Field) -> Vec<String> {
         self.registry
-            .kludge
+            .http
             .as_ref()
             .map_or_else(Vec::new, |k| k.suggestions(f))
     }
@@ -2269,7 +2352,7 @@ impl PluckApp {
     /// clipboard). Esc comes back to what the panel showed, or hides it
     /// when it was hidden.
     fn open_import_form(&mut self, ctx: &egui::Context, curl: Option<String>) {
-        if self.registry.kludge.is_none() {
+        if self.registry.http.is_none() {
             return;
         }
         let back = if !self.visible {
@@ -2283,8 +2366,8 @@ impl PluckApp {
         self.form_back = back;
         self.form_ui = FormUi::new();
         let wake = self.waker(ctx);
-        let last = self.cfg.kludge_import_collection.clone();
-        if let Some(k) = self.registry.kludge.as_mut() {
+        let last = self.cfg.http_import_collection.clone();
+        if let Some(k) = self.registry.http.as_mut() {
             k.open_form(curl, &last, &wake);
         }
     }
@@ -2304,7 +2387,7 @@ impl PluckApp {
     /// Ctrl+Enter in the form.
     fn form_submit(&mut self, ctx: &egui::Context) {
         let wake = self.waker(ctx);
-        let Some(k) = self.registry.kludge.as_mut() else {
+        let Some(k) = self.registry.http.as_mut() else {
             return;
         };
         if let Err(f) = k.submit_form(&wake) {
@@ -2319,7 +2402,7 @@ impl PluckApp {
             return;
         }
         let wake = self.waker(ctx);
-        let Some(k) = self.registry.kludge.as_mut() else {
+        let Some(k) = self.registry.http.as_mut() else {
             return;
         };
         k.drive_form(&wake);
@@ -2329,7 +2412,7 @@ impl PluckApp {
         }
     }
 
-    /// The import went through: Kludge › HTTP › its collection › folder,
+    /// The import went through: HTTP › Collections › its collection › folder,
     /// the new request highlighted once HTTP is listed again
     /// (`take_jump`), and the footer says where it went.
     fn form_imported(&mut self, imp: sources::kludge::Imported, newer: bool) {
@@ -2337,7 +2420,7 @@ impl PluckApp {
             self.form_back,
             Some((
                 View::In {
-                    source: SourceId::Kludge,
+                    source: SourceId::Http,
                     from_root: true,
                     ..
                 },
@@ -2345,14 +2428,14 @@ impl PluckApp {
             ))
         );
         // Offered next time (an older Kludge chose `curl` itself).
-        if newer && self.cfg.kludge_import_collection != imp.collection {
+        if newer && self.cfg.http_import_collection != imp.collection {
             let c = imp.collection.clone();
-            self.cfg.kludge_import_collection = c.clone();
-            config::try_update(|cfg| cfg.kludge_import_collection = c.clone());
+            self.cfg.http_import_collection = c.clone();
+            config::try_update(|cfg| cfg.http_import_collection = c.clone());
         }
         self.form_back = None;
-        self.enter_view(View::open(SourceId::Kludge, 0, from_root));
-        if let Some(k) = self.registry.kludge.as_mut() {
+        self.enter_view(View::open(SourceId::Http, 0, from_root));
+        if let Some(k) = self.registry.http.as_mut() {
             k.jump_to(imp.path.clone());
             // HTTP's level (loading again) until the request is found.
             if let Some(h) = k.http_index()
@@ -2445,7 +2528,7 @@ impl PluckApp {
                     .take()
                     .and_then(|p| self.form_suggestions(field).get(p).cloned())
             };
-            if let Some(f) = self.registry.kludge.as_mut().and_then(|k| k.form_mut()) {
+            if let Some(f) = self.registry.http.as_mut().and_then(|k| k.form_mut()) {
                 if apply_typed(f.text_mut(field), &before) {
                     f.edited(field);
                 }
@@ -2483,7 +2566,7 @@ impl PluckApp {
             // The caret goes to the end, to carry on writing.
             let len = self
                 .registry
-                .kludge
+                .http
                 .as_ref()
                 .and_then(|k| k.form())
                 .map_or(0, |form| form.text(f).chars().count());
@@ -2501,13 +2584,13 @@ impl PluckApp {
     /// 38 pt: what the form is for, and `importing…` while it runs.
     fn draw_form_header(&mut self, ui: &mut Ui, pal: &Palette) {
         ui.label(
-            RichText::new("Import a curl command into Kludge")
+            RichText::new("Import a curl command into HTTP")
                 .size(15.0)
                 .color(pal.fg),
         );
         let importing = self
             .registry
-            .kludge
+            .http
             .as_ref()
             .and_then(|k| k.form())
             .is_some_and(|f| f.importing());
@@ -2525,7 +2608,7 @@ impl PluckApp {
     fn draw_form(&mut self, ui: &mut Ui, pal: &Palette) {
         let fields = self.form_fields();
         let focused = self.form_ui.field;
-        let Some(k) = self.registry.kludge.as_ref() else {
+        let Some(k) = self.registry.http.as_ref() else {
             return;
         };
         let Some(form) = k.form() else {
@@ -2575,7 +2658,7 @@ impl PluckApp {
         let mut clicked: Option<String> = None;
         let mut edited: Vec<Field> = Vec::new();
         let mut has_focus = None;
-        let Some(form) = self.registry.kludge.as_mut().and_then(|k| k.form_mut()) else {
+        let Some(form) = self.registry.http.as_mut().and_then(|k| k.form_mut()) else {
             return;
         };
         ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
@@ -2712,7 +2795,7 @@ impl PluckApp {
         let several = self.form_fields().len() > 1;
         let replace = self
             .registry
-            .kludge
+            .http
             .as_ref()
             .and_then(|k| k.form())
             .is_some_and(|f| f.offers_replace());
@@ -2736,6 +2819,445 @@ impl PluckApp {
         } else {
             format!("{m}Enter import")
         });
+        v.push("Esc cancel".into());
+        v.join("   ")
+    }
+
+    // ───────────────────────── Edit and send (3.18.0) ─────────────────────────
+
+    /// The form (its text is HTTP's, loading `http show --json`); Esc comes
+    /// back to the row or detail it was opened from.
+    fn open_edit_form(&mut self) {
+        let back = if self.in_edit() {
+            self.form_back.take()
+        } else {
+            Some((self.view.clone(), self.selected))
+        };
+        self.drop_detail();
+        self.view = View::EditSend;
+        self.query.clear();
+        self.form_back = back;
+        self.edit_ui = EditUi::new();
+    }
+
+    /// Esc in the form: back where it was opened from; nothing was sent.
+    fn edit_cancel(&mut self, ctx: &egui::Context) {
+        if let Some(h) = self.registry.http.as_mut() {
+            h.close_edit_form();
+        }
+        match self.form_back.take() {
+            Some((view, selected)) => {
+                self.enter_view(view);
+                self.selected = selected;
+                self.scroll_to_selected = true;
+            }
+            None => self.hide(ctx),
+        }
+    }
+
+    /// Ctrl+Enter in the form: send it; the form stays until Kludge
+    /// took the edit (`drive_edit`), so a refusal shows under it.
+    fn edit_submit(&mut self, ctx: &egui::Context) {
+        let wake = self.waker(ctx);
+        let Some(h) = self.registry.http.as_mut() else {
+            return;
+        };
+        if let Err(e) = h.submit_edit_send(&wake) {
+            self.status = Some((e, Instant::now()));
+        }
+    }
+
+    /// While the form shows: `http show`'s answer, and once a send went,
+    /// its run view over where the form was opened from.
+    fn drive_edit(&mut self, ctx: &egui::Context) {
+        if !self.visible || !self.in_edit() {
+            return;
+        }
+        let Some(id) = self
+            .registry
+            .http
+            .as_mut()
+            .and_then(|h| h.drive_edit_form())
+        else {
+            return;
+        };
+        if let Some((view, selected)) = self.form_back.take() {
+            self.view = view;
+            self.selected = selected;
+            self.query.clear();
+        }
+        self.open_detail(ctx, SourceId::Http, id);
+    }
+
+    fn edit_fields(&self) -> Vec<EditField> {
+        self.registry
+            .http
+            .as_ref()
+            .and_then(|h| h.edit_form())
+            .map_or_else(|| vec![EditField::Method], |f| f.fields())
+    }
+
+    /// The form's keys, consumed before its fields are drawn.
+    fn handle_edit_keys(&mut self, ctx: &egui::Context) {
+        let consume = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
+        let chord = |k: Key| {
+            (cfg!(target_os = "macos") && consume(Modifiers::COMMAND, k))
+                || consume(Modifiers::CTRL, k)
+        };
+        if chord(Key::Enter) {
+            self.edit_submit(ctx);
+            return;
+        }
+        if consume(Modifiers::NONE, Key::Escape) {
+            self.edit_cancel(ctx);
+            return;
+        }
+        let field = self.edit_ui.field;
+        // Ctrl+n a header row; Ctrl+Backspace removes the one with focus.
+        if chord(Key::N)
+            && let Some(f) = self.registry.http.as_mut().and_then(|h| h.edit_form_mut())
+        {
+            self.edit_ui.focus = Some(f.add_header());
+        }
+        if let Some(i) = field.header()
+            && (chord(Key::Backspace) || chord(Key::Delete))
+            && let Some(f) = self.registry.http.as_mut().and_then(|h| h.edit_form_mut())
+        {
+            self.edit_ui.focus = Some(f.remove_header(i));
+        }
+        let fields = self.edit_fields();
+        if !fields.contains(&self.edit_ui.field) {
+            self.edit_ui.field = EditField::Method;
+            self.edit_ui.focus.get_or_insert(EditField::Method);
+        }
+        let field = self.edit_ui.field;
+        // Tab, Shift+Tab and Enter in a single-line field move on now, so
+        // what was typed before goes to the old field (as the Import curl
+        // form does).
+        let switch = |e: &egui::Event| match e {
+            egui::Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } if !modifiers.ctrl && !modifiers.command && !modifiers.alt => {
+                *key == Key::Tab || (*key == Key::Enter && !modifiers.shift && field.single_line())
+            }
+            _ => false,
+        };
+        let found = ctx.input_mut(|i| {
+            let at = i.events.iter().position(switch)?;
+            let before: Vec<egui::Event> = i.events.drain(..at).collect();
+            let ev = i.events.remove(0);
+            Some((before, ev))
+        });
+        if let Some((before, ev)) = found {
+            let back =
+                matches!(&ev, egui::Event::Key { key: Key::Tab, modifiers, .. } if modifiers.shift);
+            if let Some(t) = self
+                .registry
+                .http
+                .as_mut()
+                .and_then(|h| h.edit_form_mut())
+                .and_then(|f| f.text_mut(field))
+            {
+                apply_typed(t, &before);
+            }
+            let n = fields.len();
+            let i = fields.iter().position(|&f| f == field).unwrap_or(0);
+            self.edit_ui.focus = Some(if back {
+                fields[(i + n - 1) % n]
+            } else {
+                fields[(i + 1) % n]
+            });
+        }
+        let nothing_focused = ctx.memory(|m| m.focused().is_none());
+        let want = self
+            .edit_ui
+            .focus
+            .take()
+            .or(nothing_focused.then_some(self.edit_ui.field));
+        if let Some(f) = want {
+            let id = edit_field_id(f);
+            ctx.memory_mut(|m| m.request_focus(id));
+            let len = self
+                .registry
+                .http
+                .as_ref()
+                .and_then(|h| h.edit_form())
+                .map_or(0, |form| form.text(f).chars().count());
+            let mut state = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
+            state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::one(
+                    egui::text::CCursor::new(len),
+                )));
+            state.store(ctx, id);
+            self.edit_ui.field = f;
+        }
+    }
+
+    /// 38 pt: what is being sent, and `loading…` while Kludge answers.
+    fn draw_edit_header(&mut self, ui: &mut Ui, pal: &Palette) {
+        let (title, busy) = self
+            .registry
+            .http
+            .as_ref()
+            .and_then(|h| h.edit_form())
+            .map_or((String::new(), None), |f| {
+                let busy = match f.state {
+                    EditState::Loading => Some("loading…"),
+                    EditState::Sending(_) => Some("sending…"),
+                    _ => None,
+                };
+                (f.title.clone(), busy)
+            });
+        ui.label(
+            RichText::new(format!("Edit and send: {title}"))
+                .size(15.0)
+                .color(pal.fg),
+        );
+        if let Some(what) = busy {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(RichText::new(what).size(11.0).color(pal.dim));
+                ui.add(egui::Spinner::new().size(11.0).color(pal.dim));
+            });
+        }
+    }
+
+    /// The rows band: Method, URL, a row per header (name, value), the
+    /// headers the collection adds (read-only), Body, what is wrong under
+    /// the field it is about, and that nothing is saved.
+    fn draw_edit(&mut self, ui: &mut Ui, pal: &Palette) {
+        let focused = self.edit_ui.field;
+        let error = Color32::from_rgb(230, 80, 70);
+        let rect = ui.max_rect().shrink2(egui::vec2(PAD, 6.0));
+        let Some(form) = self.registry.http.as_mut().and_then(|h| h.edit_form_mut()) else {
+            return;
+        };
+        let mut has_focus = None;
+        let mut add = false;
+        let mut remove = None;
+        let problem = form.error.clone();
+        let said = |ui: &mut Ui, at: Option<EditField>| {
+            if let Some((f, msg)) = &problem
+                && *f == at
+            {
+                ui.add(egui::Label::new(RichText::new(msg).size(11.0).color(error)).wrap());
+            }
+        };
+        ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .id_salt("pluck-edit")
+                .show(ui, |ui| {
+                    ui.set_width(rect.width());
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    match &form.state {
+                        EditState::Loading => {
+                            ui.label(
+                                RichText::new("asking Kludge for the request (masked)…")
+                                    .color(pal.dim),
+                            );
+                            return;
+                        }
+                        EditState::Failed(e) => {
+                            ui.add(
+                                egui::Label::new(RichText::new(e).size(12.0).color(error)).wrap(),
+                            );
+                            return;
+                        }
+                        EditState::Ready | EditState::Sending(_) => {}
+                    }
+                    let frame = |f: EditField| {
+                        egui::Frame::new()
+                            .fill(pal.hover)
+                            .stroke(Stroke::new(
+                                1.0,
+                                if f == focused { pal.accent } else { pal.border },
+                            ))
+                            .corner_radius(4.0)
+                            .inner_margin(egui::Margin::symmetric(6, 4))
+                    };
+                    let label = |ui: &mut Ui, text: &str, tag: &str| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(text).size(11.0).color(pal.fg));
+                            if !tag.is_empty() {
+                                ui.label(RichText::new(tag).size(10.5).color(pal.dim));
+                            }
+                        });
+                    };
+                    for f in [EditField::Method, EditField::Url] {
+                        let (name, tag) = match f {
+                            EditField::Method => ("Method", "GET POST PUT PATCH DELETE HEAD OPTIONS"),
+                            _ if form.masked(f) => ("URL", "holds a secret (********): left as it is, kept"),
+                            _ => ("URL", "{{KEY}} resolves as it does on any send"),
+                        };
+                        label(ui, name, tag);
+                        if let Some(t) = form.text_mut(f) {
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(t)
+                                    .id(edit_field_id(f))
+                                    .font(FontId::monospace(12.5))
+                                    .text_color(pal.fg)
+                                    .frame(frame(f))
+                                    .desired_width(f32::INFINITY),
+                            );
+                            if resp.has_focus() {
+                                has_focus = Some(f);
+                            }
+                        }
+                        said(ui, Some(f));
+                        ui.add_space(4.0);
+                    }
+                    label(ui, "Headers", "the request's own, a row each: name, value");
+                    let width = ui.available_width();
+                    for i in 0..form.headers.len() {
+                        let (nf, vf) = (EditField::HeaderName(i), EditField::HeaderValue(i));
+                        let masked = form.masked(vf);
+                        let off = form.headers[i].off;
+                        ui.horizontal(|ui| {
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut form.headers[i].name)
+                                    .id(edit_field_id(nf))
+                                    .font(FontId::monospace(12.5))
+                                    .text_color(if off { pal.dim } else { pal.fg })
+                                    .frame(frame(nf))
+                                    .desired_width(width * 0.3),
+                            );
+                            if resp.has_focus() {
+                                has_focus = Some(nf);
+                            }
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut form.headers[i].value)
+                                    .id(edit_field_id(vf))
+                                    .font(FontId::monospace(12.5))
+                                    .text_color(if masked || off { pal.dim } else { pal.fg })
+                                    .frame(frame(vf))
+                                    .desired_width(width * 0.55),
+                            );
+                            if resp.has_focus() {
+                                has_focus = Some(vf);
+                            }
+                            if off {
+                                ui.label(RichText::new("off").size(10.5).color(pal.dim));
+                            }
+                            if ui
+                                .add(
+                                    egui::Label::new(RichText::new("×").color(pal.dim))
+                                        .sense(Sense::click()),
+                                )
+                                .on_hover_text(format!("{MOD_LABEL}Backspace removes it"))
+                                .clicked()
+                            {
+                                remove = Some(i);
+                            }
+                        });
+                        said(ui, Some(nf));
+                        said(ui, Some(vf));
+                    }
+                    if ui
+                        .add(
+                            egui::Label::new(
+                                RichText::new(format!("+ add a header ({MOD_LABEL}n)"))
+                                    .size(11.5)
+                                    .color(pal.accent),
+                            )
+                            .sense(Sense::click()),
+                        )
+                        .clicked()
+                    {
+                        add = true;
+                    }
+                    if form.headers.iter().any(|h| h.value.contains("********")) {
+                        ui.label(
+                            RichText::new(
+                                "******** is a secret Kludge masked: left as it is, the saved one is sent",
+                            )
+                            .size(10.5)
+                            .color(pal.dim),
+                        );
+                    }
+                    if !form.orig.inherited.is_empty() {
+                        ui.add_space(2.0);
+                        label(ui, "Also sent", "from the collection or folder (name one above to override)");
+                        for (k, v) in &form.orig.inherited {
+                            let v = if crate::sources::cli::secret_span(&format!("{k}: {v}")).is_some() {
+                                crate::sources::mask(v)
+                            } else {
+                                v.clone()
+                            };
+                            ui.label(
+                                RichText::new(format!("{k}: {v}"))
+                                    .font(FontId::monospace(11.5))
+                                    .color(pal.dim),
+                            );
+                        }
+                    }
+                    ui.add_space(4.0);
+                    if form.orig.body_fixed() {
+                        label(ui, "Body", &format!("a {} body: edit it in Kludge", form.orig.body_kind));
+                    } else {
+                        let tag = if form.masked(EditField::Body) {
+                            "holds a secret (********): left as it is, kept"
+                        } else if form.body_start != form.orig.body.clone().unwrap_or_default() {
+                            "JSON shown pretty; sent as you leave it"
+                        } else {
+                            ""
+                        };
+                        label(ui, "Body", tag);
+                        let resp = ui.add(
+                            egui::TextEdit::multiline(&mut form.body)
+                                .id(edit_field_id(EditField::Body))
+                                .desired_rows(8)
+                                .font(FontId::monospace(12.0))
+                                .text_color(pal.fg)
+                                .frame(frame(EditField::Body))
+                                .lock_focus(true)
+                                .desired_width(f32::INFINITY),
+                        );
+                        if resp.has_focus() {
+                            has_focus = Some(EditField::Body);
+                        }
+                        said(ui, Some(EditField::Body));
+                    }
+                    said(ui, None);
+                    ui.add_space(6.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "Nothing here is saved to Kludge: it changes this one send only.",
+                            )
+                            .size(11.0)
+                            .color(pal.dim),
+                        )
+                        .wrap(),
+                    );
+                });
+        });
+        if add {
+            self.edit_ui.focus = Some(form.add_header());
+        }
+        if let Some(i) = remove {
+            self.edit_ui.focus = Some(form.remove_header(i));
+        }
+        if let Some(f) = has_focus {
+            self.edit_ui.field = f;
+        }
+    }
+
+    /// The form's footer: its keys, and that nothing is saved.
+    fn edit_footer_text(&self) -> String {
+        let m = MOD_LABEL;
+        let mut v: Vec<String> = vec!["Tab next field".into()];
+        if self.edit_ui.field.single_line() {
+            v.push("Enter next field".into());
+        }
+        v.push(format!("{m}n add header"));
+        if self.edit_ui.field.header().is_some() {
+            v.push(format!("{m}Backspace remove header"));
+        }
+        v.push(format!("{m}Enter send once (not saved)"));
         v.push("Esc cancel".into());
         v.join("   ")
     }
@@ -2801,6 +3323,11 @@ impl PluckApp {
         let chord = |k: Key| {
             (cfg!(target_os = "macos") && consume(Modifiers::COMMAND, k))
                 || consume(Modifiers::CTRL, k)
+        };
+        // Ctrl+Shift+<key> (3.18.0: Ctrl+Shift+Enter, Edit and send).
+        let shift_chord = |k: Key| {
+            (cfg!(target_os = "macos") && consume(Modifiers::COMMAND | Modifiers::SHIFT, k))
+                || consume(Modifiers::CTRL | Modifiers::SHIFT, k)
         };
         if consume(Modifiers::NONE, Key::Escape) || consume(Modifiers::NONE, Key::ArrowLeft) {
             self.close_detail();
@@ -2876,23 +3403,52 @@ impl PluckApp {
             };
             self.status = Some((msg, Instant::now()));
         }
+        // Ctrl+j (3.18.0) copies a JSON body pretty-printed.
+        if chord(Key::J)
+            && let Some(msg) = self
+                .registry
+                .get_mut(source)
+                .and_then(|s| s.copy_pretty(id))
+        {
+            self.status = Some((msg, Instant::now()));
+        }
         // Ctrl+k stops a running run view.
-        if source == SourceId::Kludge
+        if matches!(source, SourceId::Kludge | SourceId::Http)
             && chord(Key::K)
-            && let Some(k) = self.registry.kludge.as_mut()
+            && let Some(k) = self.registry.kludge_of_mut(source)
             && k.stop(id)
         {
             self.status = Some(("stopping…".into(), Instant::now()));
         }
+        // Ctrl+Shift+Enter on a request's detail (or its send's view):
+        // Edit and send (3.18.0). Before Ctrl+Enter, which it would match.
+        if source == SourceId::Http && self.detail.is_some() && shift_chord(Key::Enter) {
+            match self
+                .registry
+                .http
+                .as_ref()
+                .and_then(|k| k.ctrl_shift_enter(id))
+            {
+                Some(op) => self.kludge_op(ctx, source, op),
+                None => {
+                    self.status = Some((
+                        "Edit and send is for a saved request".into(),
+                        Instant::now(),
+                    ))
+                }
+            }
+            return;
+        }
         // Ctrl+Enter on a Kludge row's detail does what it does on the row.
-        if let Some(OpenDetail {
-            source: SourceId::Kludge,
-            id,
-        }) = self.detail
+        if let Some(OpenDetail { source, id }) = self.detail
+            && matches!(source, SourceId::Kludge | SourceId::Http)
             && chord(Key::Enter)
-            && let Some(op) = self.registry.kludge.as_ref().and_then(|k| k.ctrl_enter(id))
+            && let Some(op) = self
+                .registry
+                .kludge_of(source)
+                .and_then(|k| k.ctrl_enter(id))
         {
-            self.kludge_op(ctx, op);
+            self.kludge_op(ctx, source, op);
         }
         // An Issei run view: Ctrl+k sends its one SIGTERM; Ctrl+Enter
         // launches again (with --force after pre-flight warnings) or preps
@@ -3013,17 +3569,18 @@ impl PluckApp {
         false
     }
 
-    /// Kludge's keys on a row (in the source, or a root search hit).
-    /// True when one acted.
+    /// Kludge's keys on a row (in the source, or a root search hit; also
+    /// HTTP's, 3.18.0). True when one acted.
     fn kludge_chords(
         &mut self,
         ctx: &egui::Context,
         row: Option<&Row>,
         chord: &impl Fn(Key) -> bool,
+        shift_chord: &impl Fn(Key) -> bool,
     ) -> bool {
         let wake = self.waker(ctx);
         let Some(Row::Node {
-            source: SourceId::Kludge,
+            source: sid @ (SourceId::Kludge | SourceId::Http),
             id,
             child,
             dim: false,
@@ -3032,17 +3589,30 @@ impl PluckApp {
         else {
             return false;
         };
-        let (id, group) = (*id, child.is_some());
+        let (sid, id, group) = (*sid, *id, child.is_some());
+        // Ctrl+Shift+Enter on a request: Edit and send (before Ctrl+Enter,
+        // which would match it too).
+        if sid == SourceId::Http && !group && shift_chord(Key::Enter) {
+            if let Some(op) = self
+                .registry
+                .http
+                .as_ref()
+                .and_then(|k| k.ctrl_shift_enter(id))
+            {
+                self.kludge_op(ctx, sid, op);
+            }
+            return true;
+        }
         // Ctrl+Enter and Ctrl+o work on a collection or folder too (a run).
         if chord(Key::Enter) {
-            if let Some(op) = self.registry.kludge.as_ref().and_then(|k| k.ctrl_enter(id)) {
-                self.kludge_op(ctx, op);
+            if let Some(op) = self.registry.kludge_of(sid).and_then(|k| k.ctrl_enter(id)) {
+                self.kludge_op(ctx, sid, op);
             }
             return true;
         }
         if chord(Key::O) {
-            match self.registry.kludge.as_ref().and_then(|k| k.ctrl_o(id)) {
-                Some(op) => self.kludge_op(ctx, op),
+            match self.registry.kludge_of(sid).and_then(|k| k.ctrl_o(id)) {
+                Some(op) => self.kludge_op(ctx, sid, op),
                 None => self.status = Some(("no run here yet".into(), Instant::now())),
             }
             return true;
@@ -3054,8 +3624,7 @@ impl PluckApp {
             if chord(key) {
                 if let Some(msg) = self
                     .registry
-                    .kludge
-                    .as_mut()
+                    .kludge_of_mut(sid)
                     .and_then(|k| k.copy(id, token, &wake))
                 {
                     self.status = Some((msg, Instant::now()));
@@ -3184,6 +3753,10 @@ impl PluckApp {
             self.handle_form_keys(ctx);
             return;
         }
+        if self.in_edit() {
+            self.handle_edit_keys(ctx);
+            return;
+        }
         if self.detail.is_some() {
             self.handle_detail_keys(ctx);
             return;
@@ -3195,6 +3768,11 @@ impl PluckApp {
         let chord = |k: Key| {
             (cfg!(target_os = "macos") && consume(Modifiers::COMMAND, k))
                 || consume(Modifiers::CTRL, k)
+        };
+        // Ctrl+Shift+<key> (3.18.0: Ctrl+Shift+Enter, Edit and send).
+        let shift_chord = |k: Key| {
+            (cfg!(target_os = "macos") && consume(Modifiers::COMMAND | Modifiers::SHIFT, k))
+                || consume(Modifiers::CTRL | Modifiers::SHIFT, k)
         };
 
         let in_save = !matches!(self.mode, Mode::Search);
@@ -3264,7 +3842,7 @@ impl PluckApp {
             let n = self.sections().len();
             let section = match self.view {
                 View::In { section, .. } => section,
-                View::Root | View::Note { .. } | View::ImportCurl => 0,
+                View::Root | View::Note { .. } | View::ImportCurl | View::EditSend => 0,
             };
             if consume(Modifiers::NONE, Key::Tab) && n > 0 {
                 self.switch_section((section + 1) % n);
@@ -3288,7 +3866,7 @@ impl PluckApp {
                 }
                 // Ctrl+i on a curl command: the Import curl form, on it.
                 if let Some(cmd) = items.get(self.selected).and_then(curl_of)
-                    && self.registry.kludge.is_some()
+                    && self.registry.http.is_some()
                     && chord(Key::I)
                 {
                     self.open_import_form(ctx, Some(cmd));
@@ -3302,7 +3880,7 @@ impl PluckApp {
                     return;
                 }
                 if self.key_chords(ctx, selected, &chord)
-                    || self.kludge_chords(ctx, selected, &chord)
+                    || self.kludge_chords(ctx, selected, &chord, &shift_chord)
                     || self.issei_chords(ctx, selected, &chord)
                     || self.artifactory_chords(ctx, selected, &chord)
                 {
@@ -3554,7 +4132,7 @@ impl PluckApp {
         }
         let current = match self.view {
             View::In { section, .. } => section,
-            View::Root | View::Note { .. } | View::ImportCurl => 0,
+            View::Root | View::Note { .. } | View::ImportCurl | View::EditSend => 0,
         };
         let labels: Vec<String> = self.sections().iter().map(|s| s.to_string()).collect();
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -3635,6 +4213,9 @@ impl PluckApp {
         }
         if self.in_form() {
             return self.form_footer_text();
+        }
+        if self.in_edit() {
+            return self.edit_footer_text();
         }
         let m = MOD_LABEL;
         match self.mode {
@@ -3719,23 +4300,22 @@ impl PluckApp {
                         format!("{m}n name"),
                     ];
                     // Only on a curl command, and only with Kludge found.
-                    if self.registry.kludge.is_some()
+                    if self.registry.http.is_some()
                         && self.rows().get(self.selected).and_then(curl_of).is_some()
                     {
-                        v.push(format!("{m}i import into Kludge"));
+                        v.push(format!("{m}i import into HTTP"));
                     }
                     v.push(format!("{m}, settings"));
                     v
                 }
             }
             Some(SourceId::Menu) => vec!["Enter pick".into()],
-            Some(SourceId::Kludge) => match (
-                self.registry.kludge.as_ref(),
-                self.rows().get(self.selected),
-            ) {
-                (Some(k), Some(row)) => k.keys(row),
-                _ => Vec::new(),
-            },
+            Some(id @ (SourceId::Kludge | SourceId::Http)) => {
+                match (self.registry.kludge_of(id), self.rows().get(self.selected)) {
+                    (Some(k), Some(row)) => k.keys(row),
+                    _ => Vec::new(),
+                }
+            }
             Some(SourceId::Issei) => {
                 match (self.registry.issei.as_ref(), self.rows().get(self.selected)) {
                     (Some(i), Some(row)) => i.keys(row),
@@ -3809,7 +4389,9 @@ impl PluckApp {
 
     fn empty_message(&self) -> String {
         match self.view {
-            View::Root | View::Note { .. } | View::ImportCurl => "No matches.".to_string(),
+            View::Root | View::Note { .. } | View::ImportCurl | View::EditSend => {
+                "No matches.".to_string()
+            }
             // The store did not open (3.17.1: a new build the Keychain has
             // not allowed yet): its one line, not an empty history.
             View::In {
@@ -4075,11 +4657,36 @@ impl PluckApp {
     }
 }
 
+/// A JSON piece's colour (3.18.0): muted hues mixed into the text colour,
+/// so they read on the light and the dark theme alike (and on a custom
+/// one); punctuation dim, plain text the text colour.
+fn tone_color(tone: sources::Tone, pal: &Palette) -> Color32 {
+    use sources::Tone;
+    let hue = match tone {
+        Tone::Text => return pal.fg,
+        Tone::Punct => return pal.dim,
+        Tone::Key => pal.accent,
+        Tone::Str => Color32::from_rgb(76, 160, 92),
+        Tone::Num => Color32::from_rgb(204, 140, 52),
+        Tone::Lit => Color32::from_rgb(170, 110, 200),
+    };
+    mix(pal.fg, hue, 0.6)
+}
+
+/// `a` and `b` mixed, `t` of `b` (alpha from `a`).
+fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    let ch = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    let [ar, ag, ab, aa] = a.to_srgba_unmultiplied();
+    let [br, bg, bb, _] = b.to_srgba_unmultiplied();
+    Color32::from_rgba_unmultiplied(ch(ar, br), ch(ag, bg), ch(ab, bb), aa)
+}
+
 /// Where leaf hints start in a list of tree rows: after the widest key
 /// (at most 40% of the width), so `za   Toggle…` lines up. None when the
 /// list has no leaf with a hint.
 /// A rich detail's text: dim spans in the dim colour, secret spans
-/// masked unless `revealed`, all monospace.
+/// masked unless `revealed`, a JSON body's pieces in their muted colours
+/// (`tone_color`), all monospace.
 fn rich_job(spans: &[sources::Span], revealed: bool, pal: &Palette, size: f32) -> LayoutJob {
     let mut job = LayoutJob::default();
     let font = FontId::monospace(size);
@@ -4087,7 +4694,7 @@ fn rich_job(spans: &[sources::Span], revealed: bool, pal: &Palette, size: f32) -
         let color = if s.dim || (s.secret && !revealed) {
             pal.dim
         } else {
-            pal.fg
+            tone_color(s.tone, pal)
         };
         let text = if s.secret && !revealed {
             sources::mask(&s.text)
@@ -4197,6 +4804,11 @@ fn form_field_id(f: Field) -> egui::Id {
         Field::Folder => "pluck-form-folder",
         Field::Name => "pluck-form-name",
     })
+}
+
+/// The Edit and send form's text fields have fixed ids too.
+fn edit_field_id(f: EditField) -> egui::Id {
+    egui::Id::new(("pluck-edit", f))
 }
 
 /// Apply the typing in `events` to the end of `field` (where the caret is
@@ -4388,6 +5000,7 @@ impl PluckApp {
         self.track_query();
         self.drive_trees(&ctx);
         self.drive_form(&ctx);
+        self.drive_edit(&ctx);
 
         let items = self.rows();
         self.selected = self.selected.min(items.len().saturating_sub(1));
@@ -4396,6 +5009,7 @@ impl PluckApp {
         self.drive_containers(&ctx);
         self.drive_trees(&ctx);
         self.drive_form(&ctx);
+        self.drive_edit(&ctx);
         // Keys can change what the list shows (view, section, mode, Settings).
         let items = if self.visible { self.rows() } else { items };
         self.selected = self.selected.min(items.len().saturating_sub(1));
@@ -4426,6 +5040,7 @@ impl PluckApp {
                 );
                 let in_note = self.in_note();
                 let in_form = self.in_form();
+                let in_edit = self.in_edit();
                 ui.scope_builder(
                     UiBuilder::new()
                         .max_rect(header.shrink2(egui::vec2(PAD, 0.0)))
@@ -4435,6 +5050,8 @@ impl PluckApp {
                             self.draw_note_header(ui, &pal)
                         } else if in_form {
                             self.draw_form_header(ui, &pal)
+                        } else if in_edit {
+                            self.draw_edit_header(ui, &pal)
                         } else {
                             self.draw_header(ui, &pal)
                         }
@@ -4452,6 +5069,9 @@ impl PluckApp {
                             None
                         } else if in_form {
                             self.draw_form(ui, &pal);
+                            None
+                        } else if in_edit {
+                            self.draw_edit(ui, &pal);
                             None
                         } else if self.detail.is_some() {
                             self.draw_detail(ui, &pal);
@@ -4556,6 +5176,7 @@ mod tests {
             tatami: None,
             containers: None,
             kludge: None,
+            http: None,
             issei: None,
             artifactory: None,
             menu: Some(MenuSource::new(
@@ -4672,15 +5293,17 @@ mod tests {
 
     // ───────── tree levels (3.7.0) ─────────
 
-    use crate::sources::kludge::tests::{fake, settle};
+    use crate::sources::kludge::tests::{fake, fake_http, settle};
 
-    /// The test registry plus a Kludge source on a fake CLI, with HTTP
-    /// (top row 1) loaded.
+    /// The test registry plus Kludge and HTTP (3.18.0) on a fake CLI, with
+    /// HTTP's Collections (its top row 1) loaded.
     fn tree_app() -> PluckApp {
         let mut reg = registry();
-        let (mut k, _) = fake();
-        settle(&mut k, &[1], "", |k| k.rows_at(&[1], 0, "").len() > 1);
+        let (k, _) = fake();
+        let (mut h, _) = fake_http();
+        settle(&mut h, &[1], "", |k| k.rows_at(&[1], 0, "").len() > 1);
         reg.kludge = Some(k);
+        reg.http = Some(h);
         PluckApp::for_test(reg)
     }
 
@@ -4743,26 +5366,29 @@ mod tests {
         let at = app
             .rows()
             .iter()
-            .position(|r| matches!(r, Row::Source(SourceId::Kludge)))
+            .position(|r| matches!(r, Row::Source(SourceId::Http)))
             .unwrap();
+        assert!(
+            matches!(app.rows()[at - 1], Row::Source(SourceId::Kludge)),
+            "HTTP sits beside Kludge"
+        );
         app.selected = at;
         key(&mut app, &ctx, Key::Enter);
-        assert_eq!(app.open_source(), Some(SourceId::Kludge));
+        assert_eq!(app.open_source(), Some(SourceId::Http));
         assert!(app.opened_from_root());
-        assert_eq!(texts(&app)[1], "HTTP");
+        settle_app(&mut app, &ctx, |a| texts(a)[0].starts_with("Profile:"));
+        assert_eq!(texts(&app)[1], "Collections");
         key(&mut app, &ctx, Key::ArrowDown);
-        key(&mut app, &ctx, Key::Enter); // into HTTP
+        key(&mut app, &ctx, Key::Enter); // into Collections
         assert_eq!(path(&app), [1]);
-        assert_eq!(texts(&app)[4], "cfaas-local (no AWS)");
-        for _ in 0..4 {
-            key(&mut app, &ctx, Key::ArrowDown);
-        }
+        assert_eq!(texts(&app)[1], "cfaas-local (no AWS)");
+        key(&mut app, &ctx, Key::ArrowDown);
         key(&mut app, &ctx, Key::ArrowRight); // into cfaas-local
-        assert_eq!(path(&app), [1, 4]);
+        assert_eq!(path(&app), [1, 1]);
         assert_eq!(texts(&app), ["agentcore-addition", "bedrock-sim-addition"]);
         assert_eq!(
             super::hint_text(&app.view, &app.registry, app.mode),
-            "Search Kludge (local) › HTTP › cfaas-local (no AWS)"
+            "Search HTTP (local) › Collections › cfaas-local (no AWS)"
         );
         assert!(
             app.footer_text().ends_with("Left back   Esc"),
@@ -4770,25 +5396,49 @@ mod tests {
             app.footer_text()
         );
         key(&mut app, &ctx, Key::ArrowDown);
-        key(&mut app, &ctx, Key::ArrowLeft); // back to HTTP
+        key(&mut app, &ctx, Key::ArrowLeft); // back to Collections
         assert_eq!(
             (path(&app), app.selected),
-            (vec![1], 4),
+            (vec![1], 1),
             "cfaas-local again"
         );
         key(&mut app, &ctx, Key::Escape); // back to the top
-        assert_eq!((path(&app), app.selected), (vec![], 1), "HTTP again");
+        assert_eq!((path(&app), app.selected), (vec![], 1), "Collections again");
         key(&mut app, &ctx, Key::Escape); // opened from the root: back there
         assert_eq!(app.view, View::Root);
-        assert_eq!(app.selected, at, "Kludge highlighted");
+        assert_eq!(app.selected, at, "HTTP highlighted");
         assert!(app.visible);
+    }
+
+    #[test]
+    fn kludges_old_http_row_opens_http_and_its_hotkey_opens_it_too() {
+        let ctx = egui::Context::default();
+        let mut app = tree_app();
+        app.enter_view(View::open(SourceId::Kludge, 0, true));
+        app.selected = 1;
+        assert!(
+            app.footer_text().contains("Enter open HTTP"),
+            "{}",
+            app.footer_text()
+        );
+        key(&mut app, &ctx, Key::Enter);
+        assert_eq!(app.open_source(), Some(SourceId::Http));
+        assert!(app.opened_from_root(), "Esc goes back to the root");
+        app.hide(&ctx);
+        app.handle_event(&ctx, crate::Event::ShowHttp);
+        assert_eq!(app.open_source(), Some(SourceId::Http));
+        assert!(!app.opened_from_root());
+        assert_eq!(
+            super::rows_on_show(20, crate::Event::ShowHttp),
+            crate::sources::http::TOP_ROWS
+        );
     }
 
     #[test]
     fn a_tree_opened_by_its_hotkey_closes_from_its_top() {
         let ctx = egui::Context::default();
         let mut app = tree_app();
-        app.enter_view(View::open(SourceId::Kludge, 0, false));
+        app.enter_view(View::open(SourceId::Http, 0, false));
         app.selected = 1;
         key(&mut app, &ctx, Key::Enter);
         assert_eq!(path(&app), [1]);
@@ -4842,10 +5492,10 @@ mod tests {
     fn search_at_a_middle_level_lists_its_leaves_and_clearing_restores_the_row() {
         let ctx = egui::Context::default();
         let mut app = tree_app();
-        app.enter_view(View::open(SourceId::Kludge, 0, true));
+        app.enter_view(View::open(SourceId::Http, 0, true));
         app.selected = 1;
-        key(&mut app, &ctx, Key::Enter); // HTTP
-        app.selected = 4;
+        key(&mut app, &ctx, Key::Enter); // Collections
+        app.selected = 1;
         key(&mut app, &ctx, Key::Enter); // cfaas-local
         app.selected = 1;
         app.query = "ping".into();
@@ -4868,7 +5518,7 @@ mod tests {
         );
         // Left moves the caret while something is typed.
         key(&mut app, &ctx, Key::ArrowLeft);
-        assert_eq!(path(&app), [1, 4]);
+        assert_eq!(path(&app), [1, 1]);
         app.query.clear();
         app.track_query();
         assert_eq!(app.selected, 1, "the row from before the search");
@@ -5120,6 +5770,7 @@ mod tests {
         app.query = "main".into();
         app.kludge_op(
             &ctx,
+            SourceId::Kludge,
             sources::kludge::Op::Pick {
                 argv: vec!["/x/kludge".into(), "/a.py:1".into()],
                 root: None,
@@ -5148,6 +5799,109 @@ mod tests {
         )
         .textures_delta
         .clear();
+    }
+
+    // ───────── 3.18.0: HTTP's Edit and send ─────────
+
+    #[test]
+    fn ctrl_shift_enter_opens_edit_and_send_esc_comes_back_and_ctrl_enter_sends_once() {
+        let ctx = egui::Context::default();
+        let mut app = tree_app();
+        app.visible = true;
+        app.registry.http.as_mut().unwrap().set_version((7, 3, 0));
+        app.enter_view(View::open(SourceId::Http, 0, true));
+        if let View::In { trail, .. } = &mut app.view {
+            trail.path = vec![1, 1, 0];
+            trail.above = vec![(1, String::new()), (1, String::new()), (0, String::new())];
+        }
+        app.selected = 0;
+        assert!(
+            app.footer_text().contains("Ctrl+Shift+Enter edit and send"),
+            "{}",
+            app.footer_text()
+        );
+        press(
+            &mut app,
+            &ctx,
+            Key::Enter,
+            Modifiers::CTRL | Modifiers::SHIFT,
+        );
+        assert_eq!(app.view, View::EditSend);
+        assert!(
+            app.detail.is_none(),
+            "no send yet: Ctrl+Shift+Enter is not Ctrl+Enter"
+        );
+        frames_until(&mut app, &ctx, |a| {
+            a.registry
+                .http
+                .as_ref()
+                .and_then(|h| h.edit_form())
+                .is_some_and(|f| f.state == EditState::Ready)
+        });
+        assert_eq!(
+            app.footer_text(),
+            "Tab next field   Enter next field   Ctrl+n add header   Ctrl+Enter send once (not saved)   Esc cancel"
+        );
+        // Ctrl+n adds a header row, focused.
+        frame(&mut app, &ctx, vec![key_event(Key::N, Modifiers::CTRL)]);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.edit_ui.field, EditField::HeaderName(4));
+        frame(&mut app, &ctx, vec![egui::Event::Text("X-New".into())]);
+        assert_eq!(
+            app.registry
+                .http
+                .as_ref()
+                .unwrap()
+                .edit_form()
+                .unwrap()
+                .headers[4]
+                .name,
+            "X-New"
+        );
+        // Esc: back on the request, nothing sent, the form gone.
+        frame(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::Escape, Modifiers::NONE)],
+        );
+        assert_eq!(path(&app), [1, 1, 0]);
+        assert!(app.registry.http.as_ref().unwrap().edit_form().is_none());
+        // Again, then Ctrl+Enter: once Kludge took it, its run view.
+        press(
+            &mut app,
+            &ctx,
+            Key::Enter,
+            Modifiers::CTRL | Modifiers::SHIFT,
+        );
+        frames_until(&mut app, &ctx, |a| {
+            a.registry
+                .http
+                .as_ref()
+                .and_then(|h| h.edit_form())
+                .is_some_and(|f| f.state == EditState::Ready)
+        });
+        frame(&mut app, &ctx, vec![key_event(Key::Enter, Modifiers::CTRL)]);
+        frames_until(&mut app, &ctx, |a| a.detail.is_some());
+        assert_eq!(path(&app), [1, 1, 0], "the run view over the request");
+        let d = app.detail_content().unwrap();
+        assert_eq!(
+            d.title,
+            "kludge http send GET ping (as saved: nothing changed)"
+        );
+        // Below 7.3.0 the action says what it needs.
+        app.close_detail();
+        app.registry.http.as_mut().unwrap().set_version((7, 2, 0));
+        press(
+            &mut app,
+            &ctx,
+            Key::Enter,
+            Modifiers::CTRL | Modifiers::SHIFT,
+        );
+        assert_ne!(app.view, View::EditSend);
+        assert_eq!(
+            app.status.as_ref().map(|s| s.0.as_str()),
+            Some("Edit and send needs Kludge 7.3.0 (this is 7.2.0)")
+        );
     }
 
     // ───────── 3.11.1: the searches, typed ─────────
@@ -5480,16 +6234,16 @@ mod tests {
             ],
             secrets: Vec::new(),
         });
-        let (mut k, f) = fake();
+        let (mut k, f) = fake_http();
         f.old_import.store(old, Ordering::Relaxed);
         k.set_clipboard_curl(newest_curl(&reg.clipboard.snap.items));
-        reg.kludge = Some(k);
+        reg.http = Some(k);
         (PluckApp::for_test(reg), f)
     }
 
     fn form(app: &PluckApp) -> &form::ImportForm {
         app.registry
-            .kludge
+            .http
             .as_ref()
             .unwrap()
             .form()
@@ -5507,7 +6261,7 @@ mod tests {
     }
 
     fn known(app: &PluckApp) -> bool {
-        let k = app.registry.kludge.as_ref().unwrap();
+        let k = app.registry.http.as_ref().unwrap();
         k.import_support() != Some(form::Support::Asking)
             && k.collections().is_some()
             && k.form()
@@ -5538,14 +6292,10 @@ mod tests {
     fn the_import_curl_row_opens_the_form_and_esc_comes_back() {
         let ctx = egui::Context::default();
         let (mut app, _) = form_app(false);
-        app.enter_view(View::open(SourceId::Kludge, 0, true));
+        app.enter_view(View::open(SourceId::Http, 0, true));
         settle_app(&mut app, &ctx, |a| texts(a).len() > 1);
-        if let View::In { trail, .. } = &mut app.view {
-            trail.path = vec![1];
-        }
-        settle_app(&mut app, &ctx, |a| texts(a).len() > 3);
-        app.selected = 1;
-        assert_eq!(texts(&app)[1], "Import curl");
+        app.selected = 5;
+        assert_eq!(texts(&app)[5], "Import curl");
         key(&mut app, &ctx, Key::Enter);
         assert_eq!(app.view, View::ImportCurl);
         assert_eq!(
@@ -5563,9 +6313,9 @@ mod tests {
             "Tab next field   Enter newline   Shift+Tab back   Ctrl+Enter import   Esc cancel"
         );
         key(&mut app, &ctx, Key::Escape);
-        assert_eq!(path(&app), [1], "back at HTTP");
-        assert_eq!(app.selected, 1, "on Import curl");
-        assert!(app.registry.kludge.as_ref().unwrap().form().is_none());
+        assert_eq!(path(&app), Vec::<usize>::new(), "back at HTTP's top");
+        assert_eq!(app.selected, 5, "on Import curl");
+        assert!(app.registry.http.as_ref().unwrap().form().is_none());
         // Opened on a hidden panel (`pluck import-curl`): Esc hides.
         app.visible = false;
         app.handle_event(&ctx, Event::ImportCurl);
@@ -5575,7 +6325,7 @@ mod tests {
         // Hiding drops the command typed in it.
         app.handle_event(&ctx, Event::ImportCurl);
         app.hide(&ctx);
-        assert!(app.registry.kludge.as_ref().unwrap().form().is_none());
+        assert!(app.registry.http.as_ref().unwrap().form().is_none());
     }
 
     #[test]
@@ -5601,7 +6351,7 @@ mod tests {
         events(&mut app, &ctx, vec![key_event(Key::Tab, Modifiers::SHIFT)]);
         assert_eq!(app.form_ui.field, Field::Collection);
         app.registry
-            .kludge
+            .http
             .as_mut()
             .unwrap()
             .form_mut()
@@ -5643,7 +6393,7 @@ mod tests {
         let ctx = egui::Context::default();
         let (mut app, f) = form_app(false);
         app.enter_view(View::open(SourceId::Clipboard, 0, false));
-        assert!(app.footer_text().contains("Ctrl+i import into Kludge"));
+        assert!(app.footer_text().contains("Ctrl+i import into HTTP"));
         app.selected = 1;
         assert!(!app.footer_text().contains("Ctrl+i"), "not on other text");
         press(&mut app, &ctx, Key::I, Modifiers::CTRL);
@@ -5660,23 +6410,23 @@ mod tests {
                 .refusal(sources::kludge::About::Collection)
                 .is_some()
         );
-        let fm = app.registry.kludge.as_mut().unwrap().form_mut().unwrap();
+        let fm = app.registry.http.as_mut().unwrap().form_mut().unwrap();
         fm.collection = "Orders".into();
         fm.folder = "v1".into();
         press(&mut app, &ctx, Key::Enter, Modifiers::CTRL);
         settle_form(&mut app, &ctx, |a| !a.in_form());
         settle_app(&mut app, &ctx, |a| path(a).len() == 3);
-        assert_eq!(app.open_source(), Some(SourceId::Kludge));
+        assert_eq!(app.open_source(), Some(SourceId::Http));
         // (The first crumb names the profile once `profile list` is back.)
-        let crumbs = app.registry.kludge.as_ref().unwrap().crumbs(&path(&app));
-        assert_eq!(crumbs[1..], ["HTTP", "Orders", "v1"]);
+        let crumbs = app.registry.http.as_ref().unwrap().crumbs(&path(&app));
+        assert_eq!(crumbs[1..], ["Collections", "Orders", "v1"]);
         assert_eq!(texts(&app)[app.selected], "POST /v1/login");
         assert_eq!(
             app.status.as_ref().map(|s| s.0.as_str()),
             Some("added POST /v1/login to Orders")
         );
         assert_eq!(
-            app.cfg.kludge_import_collection, "Orders",
+            app.cfg.http_import_collection, "Orders",
             "offered next time"
         );
         // Esc goes up the levels it opened.
@@ -5713,7 +6463,7 @@ mod tests {
             app.status.as_ref().map(|s| s.0.as_str()),
             Some("added GET /ping to curl")
         );
-        assert_eq!(app.cfg.kludge_import_collection, "", "Kludge chose curl");
+        assert_eq!(app.cfg.http_import_collection, "", "Kludge chose curl");
     }
 
     #[test]
@@ -6075,11 +6825,11 @@ mod tests {
     fn ctrl_enter_and_ctrl_o_work_on_a_collection_row() {
         let ctx = egui::Context::default();
         let mut app = tree_app();
-        app.enter_view(View::open(SourceId::Kludge, 0, true));
+        app.enter_view(View::open(SourceId::Http, 0, true));
         if let View::In { trail, .. } = &mut app.view {
             trail.path = vec![1];
         }
-        app.selected = 4; // cfaas-local (no AWS)
+        app.selected = 1; // cfaas-local (no AWS)
         assert!(app.footer_text().contains("Ctrl+Enter run"));
         press(&mut app, &ctx, Key::Enter, Modifiers::CTRL);
         assert!(app.detail.is_some(), "the run view");
@@ -6092,7 +6842,7 @@ mod tests {
         settle_app(&mut app, &ctx, |a| a.status.is_some());
         app.status = None;
         // REAL AWS: the first press only says so.
-        app.selected = 3;
+        app.selected = 0;
         press(&mut app, &ctx, Key::Enter, Modifiers::CTRL);
         assert!(app.detail.is_none());
         settle_app(&mut app, &ctx, |a| a.status.is_some());

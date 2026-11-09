@@ -47,3 +47,18 @@ Work Mac: done 2026-11-06. The user upgraded each product by hand (not upgrade-a
 - Issei 2.0.7 (65f4107): Python apps run in their venv, and an existing .env.issei.bak is never overwritten.
 - Ply 3.2.0 adds `ply focus-pane`; 3.2.1 makes a bare `ply` from a script print help instead of opening a window. A second window on a session was Pluck's picker choosing a session with no window, not a Ply bug.
 - Work install order: Ply 3.2.1, Issei 2.0.7, Pluck 3.17.4. scripts/upgrade-all.sh keeps its earlier minimums (the one-time pass is done).
+
+2026-11-09, second feedback round:
+- **Pluck 3.18.0:**
+  - HTTP is on the main menu, with formatted JSON responses, a Providers (Adapt) level, and Edit and send (needs Kludge 7.3.0).
+  - The Ply picker offers a new pane next to the project's panes (needs Ply 3.3.0).
+  - It renders Issei 2.1.0's venv lines.
+  - Tagged and pushed; not installed here (the Keychain prompt needs the user; this Mac is still on 3.17.3).
+- **Kludge 7.3.1:** `http send --edit -`; rusqlite 0.41.1 for RUSTSEC-2026-0459.
+- **Issei 2.1.0:** venv for every app kind, a per-app `--venv` setting, activate mode, and the import-error diagnosis; rusqlite 0.41.
+- **Ply 3.3.0:** `run --split … --at <pane>`.
+- **Open:**
+  - SQLite 3.54.1 needs a libsqlite3-sys release on sqlcipher-src 420; then bump Kludge, Issei, Ply and Ermine.
+  - Ply's `ls --json` has no `floating` flag on panes.
+  - Leftover scratch plyd pid 66012 on the home Mac (the user to `kill`).
+- **Install order (both Macs):** Ply 3.3.0, Kludge 7.3.1, Issei 2.1.0, Pluck 3.18.0.

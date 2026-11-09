@@ -6,7 +6,9 @@
 //! running processes (flat, refreshed while open), Tatami's windows (3.5.0,
 //! macOS, only when the `tatami` CLI is found), containers (3.6.0, macOS,
 //! only when `podman` or `docker` is found), Kludge (3.7.0, a tree: nested
-//! levels loaded from Kludge's CLI, only when `kludge` is found), Issei
+//! levels loaded from Kludge's CLI, only when `kludge` is found), HTTP
+//! (3.18.0, Kludge's HTTP verbs as their own entry, the same tree over
+//! the same CLI: `http/`), Issei
 //! (3.12.0, a tree over Issei's CLI, only when `issei` is found),
 //! Artifactory (3.15.0, a tree over Artifactory's REST API through
 //! `/usr/bin/curl`, macOS) and a transient `pluck menu` (flat, lines from
@@ -27,6 +29,7 @@ pub mod cli;
 pub mod clipboard;
 pub mod containers;
 pub mod env;
+pub mod http;
 pub mod issei;
 pub mod kludge;
 pub mod menu;
@@ -39,6 +42,7 @@ use crate::app::Row;
 pub use artifactory::ArtifactorySource;
 pub use clipboard::ClipboardSource;
 pub use containers::{ContainerOp, ContainersSource};
+pub use http::HttpSource;
 pub use issei::IsseiSource;
 pub use kludge::KludgeSource;
 pub use menu::MenuSource;
@@ -54,6 +58,7 @@ pub enum SourceId {
     Tatami,
     Containers,
     Kludge,
+    Http,
     Issei,
     Artifactory,
     Menu,
@@ -69,6 +74,7 @@ impl SourceId {
             SourceId::Tatami => "tatami",
             SourceId::Containers => "containers",
             SourceId::Kludge => "kludge",
+            SourceId::Http => "http",
             SourceId::Issei => "issei",
             SourceId::Artifactory => "artifactory",
             SourceId::Menu => "menu",
@@ -106,6 +112,8 @@ pub enum Action {
     Detail(u64),
     /// Something only Kludge does: a run, a profile, a Ply session.
     Kludge(kludge::Op),
+    /// The same for the HTTP entry (3.18.0: Kludge's tree, its own menu).
+    Http(kludge::Op),
     /// Something only Issei does: a launch, a key's edit, a Ply session.
     Issei(issei::Op),
     /// Something only Artifactory does: the login's edit, a refresh.
@@ -155,6 +163,23 @@ pub struct Span {
     pub dim: bool,
     /// Masked (`mask`) unless the view is revealed.
     pub secret: bool,
+    /// A JSON body's colour (3.18.0, `http::json`); `Tone::Text` is the
+    /// text colour (or dim).
+    pub tone: Tone,
+}
+
+/// What a piece of a formatted JSON body is, for its muted colour.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Tone {
+    #[default]
+    Text,
+    Key,
+    Str,
+    Num,
+    /// `true`, `false`, `null`.
+    Lit,
+    /// `{ } [ ] , :`
+    Punct,
 }
 
 impl Span {
@@ -163,6 +188,7 @@ impl Span {
             text: t.into(),
             dim: false,
             secret: false,
+            tone: Tone::Text,
         }
     }
     pub fn dim(t: impl Into<String>) -> Span {
@@ -170,6 +196,7 @@ impl Span {
             text: t.into(),
             dim: true,
             secret: false,
+            tone: Tone::Text,
         }
     }
     pub fn secret(t: impl Into<String>) -> Span {
@@ -177,6 +204,15 @@ impl Span {
             text: t.into(),
             dim: false,
             secret: true,
+            tone: Tone::Text,
+        }
+    }
+    pub fn toned(t: impl Into<String>, tone: Tone) -> Span {
+        Span {
+            text: t.into(),
+            dim: false,
+            secret: false,
+            tone,
         }
     }
 }
@@ -285,6 +321,12 @@ pub trait Source {
     fn copy_detail(&mut self, _id: u64, _wake: &Waker) -> Option<String> {
         None
     }
+    /// `Ctrl+j` in the detail of `id` (3.18.0): copy its body
+    /// pretty-printed (a JSON response's). Some(footer line); None: the
+    /// detail has no such thing.
+    fn copy_pretty(&mut self, _id: u64) -> Option<String> {
+        None
+    }
     /// Whether `Ctrl+e` means something in the detail of `id` beyond its
     /// secret spans (a view the source masks itself).
     fn can_reveal(&self, _id: u64) -> bool {
@@ -306,8 +348,9 @@ pub trait Source {
 }
 
 /// The sources in root order: Clipboard, Notes, Processes, Tatami (when its
-/// CLI was found), Containers (when Podman or Docker was found), Kludge
-/// and Issei (when their CLI was found), Artifactory (when curl was found;
+/// CLI was found), Containers (when Podman or Docker was found), Kludge,
+/// HTTP (both when `kludge` was found) and Issei (when its CLI was found),
+/// Artifactory (when curl was found;
 /// last of the launcher's entries), then Menu while one is pending.
 /// The fields are typed because the panel drives a few
 /// source-specific things (the clipboard's snapshot, the process refresh,
@@ -319,6 +362,7 @@ pub struct Registry {
     pub tatami: Option<TatamiSource>,
     pub containers: Option<ContainersSource>,
     pub kludge: Option<KludgeSource>,
+    pub http: Option<HttpSource>,
     pub issei: Option<IsseiSource>,
     pub artifactory: Option<ArtifactorySource>,
     pub menu: Option<MenuSource>,
@@ -328,6 +372,7 @@ impl Registry {
     pub fn new() -> Registry {
         let mut r = Registry::with_tools(tatami::detect(), containers::detect());
         r.kludge = kludge::detect().map(KludgeSource::new);
+        r.http = kludge::detect().map(http::new);
         r.issei = issei::detect().map(IsseiSource::new);
         r.artifactory = artifactory::detect().map(ArtifactorySource::new);
         r
@@ -353,6 +398,7 @@ impl Registry {
             tatami: tatami.map(TatamiSource::new),
             containers: engines.any().then(|| ContainersSource::new(engines)),
             kludge: None,
+            http: None,
             issei: None,
             artifactory: None,
             menu: None,
@@ -370,6 +416,9 @@ impl Registry {
         }
         if let Some(k) = &self.kludge {
             v.push(k);
+        }
+        if let Some(h) = &self.http {
+            v.push(h);
         }
         if let Some(i) = &self.issei {
             v.push(i);
@@ -395,9 +444,27 @@ impl Registry {
             SourceId::Tatami => self.tatami.as_mut().map(|s| s as &mut dyn Source),
             SourceId::Containers => self.containers.as_mut().map(|s| s as &mut dyn Source),
             SourceId::Kludge => self.kludge.as_mut().map(|s| s as &mut dyn Source),
+            SourceId::Http => self.http.as_mut().map(|s| s as &mut dyn Source),
             SourceId::Issei => self.issei.as_mut().map(|s| s as &mut dyn Source),
             SourceId::Artifactory => self.artifactory.as_mut().map(|s| s as &mut dyn Source),
             SourceId::Menu => self.menu.as_mut().map(|s| s as &mut dyn Source),
+        }
+    }
+
+    /// The Kludge tree behind `id`: Kludge's own menu, or HTTP's (3.18.0).
+    pub fn kludge_of(&self, id: SourceId) -> Option<&KludgeSource> {
+        match id {
+            SourceId::Kludge => self.kludge.as_ref(),
+            SourceId::Http => self.http.as_ref(),
+            _ => None,
+        }
+    }
+
+    pub fn kludge_of_mut(&mut self, id: SourceId) -> Option<&mut KludgeSource> {
+        match id {
+            SourceId::Kludge => self.kludge.as_mut(),
+            SourceId::Http => self.http.as_mut(),
+            _ => None,
         }
     }
 
@@ -406,6 +473,7 @@ impl Registry {
     pub fn editor(&self, id: SourceId) -> Option<&dyn env::KeyEditor> {
         match id {
             SourceId::Kludge => self.kludge.as_ref().map(|s| s as &dyn env::KeyEditor),
+            SourceId::Http => self.http.as_ref().map(|s| s as &dyn env::KeyEditor),
             SourceId::Issei => self.issei.as_ref().map(|s| s as &dyn env::KeyEditor),
             SourceId::Artifactory => self.artifactory.as_ref().map(|s| s as &dyn env::KeyEditor),
             _ => None,
@@ -415,6 +483,7 @@ impl Registry {
     pub fn editor_mut(&mut self, id: SourceId) -> Option<&mut dyn env::KeyEditor> {
         match id {
             SourceId::Kludge => self.kludge.as_mut().map(|s| s as &mut dyn env::KeyEditor),
+            SourceId::Http => self.http.as_mut().map(|s| s as &mut dyn env::KeyEditor),
             SourceId::Issei => self.issei.as_mut().map(|s| s as &mut dyn env::KeyEditor),
             SourceId::Artifactory => self
                 .artifactory
@@ -429,6 +498,9 @@ impl Registry {
         let mut v: Vec<&mut dyn env::KeyEditor> = Vec::new();
         if let Some(k) = self.kludge.as_mut() {
             v.push(k);
+        }
+        if let Some(h) = self.http.as_mut() {
+            v.push(h);
         }
         if let Some(i) = self.issei.as_mut() {
             v.push(i);
@@ -445,7 +517,7 @@ impl Registry {
 pub fn root_len_on_show() -> usize {
     3 + usize::from(tatami::detect().is_some())
         + usize::from(containers::detect().any())
-        + usize::from(kludge::detect().is_some())
+        + 2 * usize::from(kludge::detect().is_some())
         + usize::from(issei::detect().is_some())
         + usize::from(artifactory::detect().is_some())
         + usize::from(menu::pending_len().is_some())

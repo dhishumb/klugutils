@@ -1,0 +1,3 @@
+{"app":"api","level":"info","text":"venv: /Users/me/src/demo-py/.venv (found in /Users/me/src/demo-py)","type":"preflight"}
+{"app":"api","level":"debug","text":"a level this Pluck does not know yet","type":"preflight"}
+{"level":"note","text":"no app named, and a level of its own","type":"preflight"}
