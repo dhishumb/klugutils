@@ -6,6 +6,8 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [3.3.0] — 2026-11-09
+
 ### Added
 
 - **`ply run --split right|down --at <pane id> [--at-title T]`.**
