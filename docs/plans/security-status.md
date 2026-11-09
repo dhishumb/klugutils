@@ -56,9 +56,8 @@ Work Mac: done 2026-11-06. The user upgraded each product by hand (not upgrade-a
   - Tagged and pushed; not installed here (the Keychain prompt needs the user; this Mac is still on 3.17.3).
 - **Kludge 7.3.1:** `http send --edit -`; rusqlite 0.41.1 for RUSTSEC-2026-0459.
 - **Issei 2.1.0:** venv for every app kind, a per-app `--venv` setting, activate mode, and the import-error diagnosis; rusqlite 0.41.
-- **Ply 3.3.0:** `run --split … --at <pane>`.
+- **Ply 3.3.0:** `run --split … --at <pane>`; 3.4.0 adds `floating` to `ls --json` panes, which Pluck 3.18.0 already reads.
 - **Open:**
   - SQLite 3.54.1 needs a libsqlite3-sys release on sqlcipher-src 420; then bump Kludge, Issei, Ply and Ermine.
-  - Ply's `ls --json` has no `floating` flag on panes.
   - Leftover scratch plyd pid 66012 on the home Mac (the user to `kill`).
-- **Install order (both Macs):** Ply 3.3.0, Kludge 7.3.1, Issei 2.1.0, Pluck 3.18.0.
+- **Install order (both Macs):** Ply 3.4.0, Kludge 7.3.1, Issei 2.1.0, Pluck 3.18.0.
