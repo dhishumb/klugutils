@@ -61,6 +61,10 @@ What it checks, in order:
   lists them; an empty home directory exits 0.
 - Startup: the RPC socket answers, `version` reports this version, a full Chromium
   version and protocol 1; the first tab opens.
+- The bundled `ermine-extras` runs only while it is used: `<Space>o` is bound to `:jump`
+  and no process runs before the first use; the first `:jump t1` starts it and focuses
+  the tab; it exits after `ERMINE_EXTRAS_IDLE_SECS` (6 here) and the next `:jump` starts
+  it again.
 - Tabs and pages: `:open -t`, `eval document.title`, `ermine://version`.
 - The startup line reads `sandbox: on (...)`, `site isolation: on (...)` (`hardening.rs`
   looks at the renderers: a nested PID namespace and seccomp-bpf on Linux).
@@ -84,6 +88,10 @@ What it checks, in order:
   tab bar refused.
 - Windows: `:open -w`, `:close` closes one window and Ermine keeps running.
 - `:quit` exits 0, and the log has no panic.
+- At the end, `tests/install-sweep.sh` (also runs alone, on macOS too, needs `cc`): with
+  fake processes in a scratch install, `install.sh --upgrade` stops the orphaned helpers
+  of the bundle it replaces (one ignores SIGTERM) and leaves a browser, its helper and
+  another bundle's orphan alone.
 
 ### Running it
 
