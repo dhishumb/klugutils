@@ -6,6 +6,19 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Fixed
+
+- **Copy mode reaches the scrollback.** `⌘g [` put the cursor on the
+  screen and kept it there: `k` stopped at the top line, `g` went to
+  the top of the screen, and the only way through a long log was the
+  mouse wheel. The cursor now moves through the whole scrollback, and
+  the view scrolls to follow it. `Ctrl+u`/`Ctrl+d` move half a page,
+  `Ctrl+b`/`Ctrl+f` and `PgUp`/`PgDn` a whole page, and `g` goes to the
+  oldest line. A selection can span more than one screen, and `y`
+  copies all of it, including the lines scrolled out of view. `G` was
+  matched after lowercasing, so it went to the top like `g`; it now
+  goes to the bottom. Leaving copy mode returns to the live screen.
+
 ## [3.2.1] — 2026-11-06
 
 ### Fixed

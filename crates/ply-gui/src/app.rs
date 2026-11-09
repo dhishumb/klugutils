@@ -343,14 +343,181 @@ const CLIPBOARD_PROMPT_ARM: Duration = Duration::from_millis(400);
 
 #[derive(Debug, Clone, Copy)]
 struct CopyState {
-    /// Cursor position in the focused pane's grid (row, col).
-    cur_row: u16,
+    /// Cursor position: an absolute row (`Term::abs_rows`) and a column.
+    /// Absolute, not a screen row, so the cursor walks up into the
+    /// scrollback and the view follows it there.
+    cur_row: u64,
     cur_col: u16,
-    /// Anchor of the visual selection. `None` until `v`/`Ctrl-V` is pressed.
-    anchor: Option<(u16, u16)>,
+    /// Anchor of the visual selection, absolute like the cursor, so it
+    /// holds while the view scrolls away. `None` until `v`/`Ctrl-V`.
+    anchor: Option<(u64, u16)>,
     /// Shape of the active selection. Re-set when toggling between `v` and
     /// `Ctrl-V`.
     mode: SelectionMode,
+}
+
+/// One copy-mode cursor move. Rows are counts, so a page is `Up(rows - 1)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CopyMotion {
+    Left,
+    Right,
+    Up(u64),
+    Down(u64),
+    LineStart,
+    LineEnd,
+    /// The oldest line of the scrollback.
+    Top,
+    /// The screen's last line.
+    Bottom,
+}
+
+impl CopyState {
+    /// Start at the shell's cursor, or at the bottom of the view when the
+    /// pane is already scrolled back and the shell's cursor is out of it.
+    fn enter(t: &Term) -> Self {
+        let (rows, _) = t.size();
+        let (cur, col) = t.cursor();
+        let top = Self::view_top(t);
+        let live = t.abs_rows().1 + 1 - rows as u64 + cur as u64;
+        let (cur_row, cur_col) = if live < top + rows as u64 {
+            (live, col)
+        } else {
+            (top + rows.saturating_sub(1) as u64, 0)
+        };
+        CopyState {
+            cur_row,
+            cur_col,
+            anchor: None,
+            mode: SelectionMode::Linear,
+        }
+    }
+
+    /// The absolute row on the view's top line. On the alt screen
+    /// `viewport_top_abs` can sit above what `cell` shows (the screen has
+    /// no history); the floor of `abs_rows` is the screen's top there.
+    fn view_top(t: &Term) -> u64 {
+        t.viewport_top_abs().max(t.abs_rows().0)
+    }
+
+    /// Move the cursor, then scroll the view just far enough to keep it on
+    /// screen — up into the scrollback, or back down toward the prompt.
+    fn apply(&mut self, t: &mut Term, m: CopyMotion) {
+        let (lo, hi) = t.abs_rows();
+        let (rows, cols) = t.size();
+        let max_col = cols.saturating_sub(1);
+        match m {
+            CopyMotion::Left => self.cur_col = self.cur_col.saturating_sub(1),
+            CopyMotion::Right => self.cur_col = (self.cur_col + 1).min(max_col),
+            CopyMotion::Up(n) => self.cur_row = self.cur_row.saturating_sub(n),
+            CopyMotion::Down(n) => self.cur_row = self.cur_row.saturating_add(n),
+            CopyMotion::LineStart => self.cur_col = 0,
+            CopyMotion::LineEnd => self.cur_col = max_col,
+            CopyMotion::Top => self.cur_row = lo,
+            CopyMotion::Bottom => self.cur_row = hi,
+        }
+        // History rolls off the far end while copy mode is open; clamp
+        // after the move so the cursor never points at a gone row.
+        self.cur_row = self.cur_row.clamp(lo, hi);
+        let rows = rows.max(1) as u64;
+        let top = Self::view_top(t);
+        if self.cur_row < top {
+            t.scroll_to_abs_row(self.cur_row);
+        } else if self.cur_row >= top + rows {
+            t.scroll_to_abs_row(self.cur_row + 1 - rows);
+        }
+    }
+
+    /// The cursor as a (col, row) on the view, if it is on it.
+    fn view_cursor(&self, t: &Term) -> Option<(u16, u16)> {
+        let top = Self::view_top(t);
+        let row = self.cur_row.checked_sub(top)?;
+        (row < t.size().0 as u64).then_some((self.cur_col, row as u16))
+    }
+
+    /// The selection as the view shows it. An end scrolled off the top
+    /// starts the highlight at the view's first line, one off the bottom
+    /// runs it to the last; the yank still reads the whole of it.
+    fn view_selection(&self, t: &Term) -> Option<Selection> {
+        let (ar, ac) = self.anchor?;
+        let top = Self::view_top(t);
+        let (rows, cols) = t.size();
+        let last = rows.saturating_sub(1);
+        let block = self.mode == SelectionMode::Block;
+        let place = |row: u64, col: u16| -> CellPos {
+            if row < top {
+                CellPos::new(if block { col } else { 0 }, 0)
+            } else if row - top > last as u64 {
+                CellPos::new(if block { col } else { cols.saturating_sub(1) }, last)
+            } else {
+                CellPos::new(col, (row - top) as u16)
+            }
+        };
+        let mut sel = Selection::new(place(ar, ac));
+        sel.set_mode(self.mode);
+        sel.extend(place(self.cur_row, self.cur_col));
+        Some(sel)
+    }
+
+    /// The selected text, read by absolute row, so the parts scrolled out
+    /// of view come along.
+    fn selection_text(&self, t: &Term) -> Option<String> {
+        let a = self.anchor?;
+        let b = (self.cur_row, self.cur_col);
+        let (start, end) = match self.mode {
+            SelectionMode::Linear => (a.min(b), a.max(b)),
+            SelectionMode::Block => ((a.0.min(b.0), a.1.min(b.1)), (a.0.max(b.0), a.1.max(b.1))),
+        };
+        let cols = t.size().1;
+        Some(crate::selection::text_between(
+            self.mode,
+            start,
+            end,
+            cols,
+            |row, col| t.abs_cell(row, col),
+        ))
+    }
+}
+
+/// The cursor move a copy-mode key makes, if it is one. `rows` is the
+/// pane's height, for the page keys. Arrow keys mirror hjkl for users
+/// who don't live in vim; Home/End map to 0/$ and PgUp/PgDn to
+/// Ctrl-b/Ctrl-f for the same reason.
+fn copy_motion(key: &winit::keyboard::Key, ctrl: bool, rows: u16) -> Option<CopyMotion> {
+    use winit::keyboard::{Key as WKey, NamedKey};
+    let page = (rows as u64).saturating_sub(1).max(1);
+    let half = (rows as u64 / 2).max(1);
+    let typed = match key {
+        WKey::Named(NamedKey::ArrowLeft) => return Some(CopyMotion::Left),
+        WKey::Named(NamedKey::ArrowRight) => return Some(CopyMotion::Right),
+        WKey::Named(NamedKey::ArrowUp) => return Some(CopyMotion::Up(1)),
+        WKey::Named(NamedKey::ArrowDown) => return Some(CopyMotion::Down(1)),
+        WKey::Named(NamedKey::PageUp) => return Some(CopyMotion::Up(page)),
+        WKey::Named(NamedKey::PageDown) => return Some(CopyMotion::Down(page)),
+        WKey::Named(NamedKey::Home) => return Some(CopyMotion::LineStart),
+        WKey::Named(NamedKey::End) => return Some(CopyMotion::LineEnd),
+        WKey::Character(s) => s.chars().next()?,
+        _ => return None,
+    };
+    // `G` is its own key, so it is matched as typed; the rest are
+    // lowercased so Caps Lock doesn't strand you.
+    if typed == 'G' {
+        return Some(CopyMotion::Bottom);
+    }
+    match (ctrl, typed.to_ascii_lowercase()) {
+        (true, 'b') => Some(CopyMotion::Up(page)),
+        (true, 'f') => Some(CopyMotion::Down(page)),
+        (true, 'u') => Some(CopyMotion::Up(half)),
+        (true, 'd') => Some(CopyMotion::Down(half)),
+        (true, _) => None,
+        (false, 'h') => Some(CopyMotion::Left),
+        (false, 'l') => Some(CopyMotion::Right),
+        (false, 'k') => Some(CopyMotion::Up(1)),
+        (false, 'j') => Some(CopyMotion::Down(1)),
+        (false, '0') => Some(CopyMotion::LineStart),
+        (false, '$') => Some(CopyMotion::LineEnd),
+        (false, 'g') => Some(CopyMotion::Top),
+        _ => None,
+    }
 }
 
 /// Active mouse-drag on a split divider. `pane_in_a` is the first leaf of
@@ -2326,10 +2493,9 @@ impl State {
         let layout = self.current_layout();
         let focused_pane = self.focused_pane;
 
-        let copy_cursor = if let Mode::Copy(cs) = &self.mode {
-            Some((cs.cur_col, cs.cur_row))
-        } else {
-            None
+        let copy_cursor = match (&self.mode, self.focused_pane) {
+            (Mode::Copy(cs), Some(p)) => self.panes.get(&p).and_then(|t| cs.view_cursor(t)),
+            _ => None,
         };
         let search_hl: Vec<(u16, u16, u16, bool)> = match &self.mode {
             Mode::Search(st) => self
@@ -3029,13 +3195,8 @@ impl State {
                     Ok(p) => p,
                     Err(e) => return Some(e),
                 };
-                let (cur_row, cur_col) = self.panes.get(&p).map(|t| t.cursor()).unwrap_or((0, 0));
-                self.mode = Mode::Copy(CopyState {
-                    cur_row,
-                    cur_col,
-                    anchor: None,
-                    mode: SelectionMode::Linear,
-                });
+                let t = self.panes.get(&p)?;
+                self.mode = Mode::Copy(CopyState::enter(t));
             }
             Action::WhichKey => {
                 // Open the sheet for this level now, and hold it until a
@@ -4210,9 +4371,7 @@ impl State {
                     self.window.request_redraw();
                     return;
                 };
-                let (rows, cols) = self.panes.get(&pane_id).map(|t| t.size()).unwrap_or((1, 1));
-                let max_row = rows.saturating_sub(1);
-                let max_col = cols.saturating_sub(1);
+                let rows = self.panes.get(&pane_id).map(|t| t.size().0).unwrap_or(1);
                 let ch = match &event.logical_key {
                     WKey::Character(s) => s.chars().next().map(|c| c.to_ascii_lowercase()),
                     _ => None,
@@ -4222,33 +4381,15 @@ impl State {
                 let mut yank = false;
                 let mut stage_diff = false;
                 let mut stage_trash = false;
-                // Arrow keys mirror hjkl for users who don't live in vim.
-                // Home/End map to 0/$ for the same reason.
-                match &event.logical_key {
-                    WKey::Named(NamedKey::ArrowLeft) => {
-                        cs.cur_col = cs.cur_col.saturating_sub(1);
+                let motion = copy_motion(&event.logical_key, ctrl, rows);
+                if let Some(m) = motion {
+                    if let Some(t) = self.panes.get_mut(&pane_id) {
+                        cs.apply(t, m);
                     }
-                    WKey::Named(NamedKey::ArrowRight) => {
-                        cs.cur_col = (cs.cur_col + 1).min(max_col);
-                    }
-                    WKey::Named(NamedKey::ArrowUp) => {
-                        cs.cur_row = cs.cur_row.saturating_sub(1);
-                    }
-                    WKey::Named(NamedKey::ArrowDown) => {
-                        cs.cur_row = (cs.cur_row + 1).min(max_row);
-                    }
-                    WKey::Named(NamedKey::Home) => cs.cur_col = 0,
-                    WKey::Named(NamedKey::End) => cs.cur_col = max_col,
-                    WKey::Named(NamedKey::Escape) => exit = true,
-                    _ => match ch {
-                        Some('h') => cs.cur_col = cs.cur_col.saturating_sub(1),
-                        Some('l') => cs.cur_col = (cs.cur_col + 1).min(max_col),
-                        Some('k') => cs.cur_row = cs.cur_row.saturating_sub(1),
-                        Some('j') => cs.cur_row = (cs.cur_row + 1).min(max_row),
-                        Some('0') => cs.cur_col = 0,
-                        Some('$') => cs.cur_col = max_col,
-                        Some('g') => cs.cur_row = 0,
-                        Some('G') => cs.cur_row = max_row,
+                } else if matches!(event.logical_key, WKey::Named(NamedKey::Escape)) {
+                    exit = true;
+                } else {
+                    match ch {
                         // `v` → linear visual; Ctrl-V → block visual.
                         // Pressing the same chord again toggles the anchor
                         // off; switching shapes re-anchors at the cursor.
@@ -4288,19 +4429,12 @@ impl State {
                             self.pending_diff_files.clear();
                         }
                         _ => {}
-                    },
+                    }
                 }
-                let mirror_selection = |cs: &CopyState| -> Option<Selection> {
-                    let (ar, ac) = cs.anchor?;
-                    let mut sel = Selection::new(CellPos::new(ac, ar));
-                    sel.set_mode(cs.mode);
-                    sel.extend(CellPos::new(cs.cur_col, cs.cur_row));
-                    Some(sel)
-                };
-                if yank && let Some(sel) = mirror_selection(&cs) {
-                    self.selection = Some(sel);
-                    self.copy_selection_to_clipboard();
-                    self.selection = None;
+                if yank
+                    && let Some(text) = self.panes.get(&pane_id).and_then(|t| cs.selection_text(t))
+                {
+                    self.copy_text_to_clipboard(text);
                     exit = true;
                 }
                 // Shell-quote a path for safe injection — wraps in single
@@ -4310,13 +4444,14 @@ impl State {
                 // one, otherwise the whitespace-delimited word under the
                 // cursor. Returns None if neither yields a non-empty path.
                 let staged_text = |cs: &CopyState, parser: &ply_term::Term| -> Option<String> {
-                    if let Some(sel) = mirror_selection(cs) {
-                        let t = sel.to_text(parser).trim().to_string();
+                    if let Some(t) = cs.selection_text(parser) {
+                        let t = t.trim().to_string();
                         if !t.is_empty() {
                             return Some(t);
                         }
                     }
-                    word_at_cursor(parser, cs.cur_row, cs.cur_col)
+                    let (col, row) = cs.view_cursor(parser)?;
+                    word_at_cursor(parser, row, col)
                 };
                 if stage_diff {
                     if let Some(parser) = self.panes.get(&pane_id)
@@ -4353,9 +4488,15 @@ impl State {
                     exit = true;
                 }
                 if exit {
+                    // Leaving copy mode goes back to the live screen, the
+                    // way typing into the pane does.
+                    self.selection = None;
+                    if let Some(t) = self.panes.get_mut(&pane_id) {
+                        t.snap_to_bottom();
+                    }
                     self.mode = Mode::Terminal;
                 } else {
-                    self.selection = mirror_selection(&cs);
+                    self.selection = self.panes.get(&pane_id).and_then(|t| cs.view_selection(t));
                     self.mode = Mode::Copy(cs);
                 }
                 self.blink_anchor = Instant::now();
@@ -5307,13 +5448,19 @@ impl State {
     /// active anchor — used to seed an AI pane with whatever the user
     /// last highlighted. Returns `None` when there's no selection.
     fn copy_mode_selection_text(&self) -> Option<String> {
-        let sel = self.selection.as_ref()?;
-        if sel.is_empty() {
-            return None;
-        }
         let pane_id = self.focused_pane?;
         let parser = self.panes.get(&pane_id)?;
-        let text = sel.to_text(parser);
+        // In copy mode the selection can run past the view; read all of it.
+        let text = match &self.mode {
+            Mode::Copy(cs) => cs.selection_text(parser)?,
+            _ => {
+                let sel = self.selection.as_ref()?;
+                if sel.is_empty() {
+                    return None;
+                }
+                sel.to_text(parser)
+            }
+        };
         if text.trim().is_empty() {
             None
         } else {
@@ -5701,6 +5848,10 @@ impl State {
             return;
         };
         let text = sel.to_text(parser);
+        self.copy_text_to_clipboard(text);
+    }
+
+    fn copy_text_to_clipboard(&mut self, text: String) {
         if let Some(cb) = self.clipboard.as_mut()
             && let Err(e) = cb.set_text(text)
         {
@@ -6335,7 +6486,9 @@ fn builtin_mode_keys(mode: &Mode) -> Vec<crate::keymap::WhichKeyEntry> {
         Mode::Copy(_) => &[
             ("hjkl ←↓↑→", "move"),
             ("0 $", "line start / end"),
-            ("g G", "top / bottom"),
+            ("g G", "oldest line / bottom"),
+            ("PgUp PgDn ^b ^f", "page up / down"),
+            ("^u ^d", "half page up / down"),
             ("v", "linear visual"),
             ("Ctrl+v", "block visual"),
             ("y", "yank to clipboard"),
@@ -6791,6 +6944,89 @@ fn pane_identity(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A 4-row pane with `n` numbered lines fed through it: line `i`
+    /// reads `L{i}`, the last few on screen and the rest in history.
+    fn copy_pane(n: usize) -> Term {
+        let mut t = Term::new(4, 10);
+        let lines: Vec<String> = (0..n).map(|i| format!("L{i}")).collect();
+        t.feed(lines.join("\r\n").as_bytes());
+        t
+    }
+
+    fn view_line(t: &Term, row: u16) -> String {
+        (0..10)
+            .filter_map(|c| t.cell(row, c).map(|c| c.contents().to_string()))
+            .collect::<String>()
+            .trim_end()
+            .to_string()
+    }
+
+    #[test]
+    fn copy_mode_walks_up_into_the_scrollback() {
+        let mut t = copy_pane(40);
+        let mut cs = CopyState::enter(&t);
+        assert_eq!(cs.view_cursor(&t), Some((3, 3)), "starts on the prompt");
+        // Up past the top of the screen scrolls the view with the cursor.
+        for _ in 0..5 {
+            cs.apply(&mut t, CopyMotion::Up(1));
+        }
+        assert_eq!(cs.view_cursor(&t), Some((3, 0)));
+        assert_eq!(view_line(&t, 0), "L34");
+        // `g` goes to the oldest line, `G` back to the screen's last.
+        cs.apply(&mut t, CopyMotion::Top);
+        assert_eq!(view_line(&t, 0), "L0");
+        assert_eq!(cs.view_cursor(&t), Some((3, 0)));
+        cs.apply(&mut t, CopyMotion::Down(3));
+        cs.apply(&mut t, CopyMotion::Down(3));
+        assert_eq!(view_line(&t, 3), "L6");
+        assert_eq!(cs.view_cursor(&t), Some((3, 3)));
+        cs.apply(&mut t, CopyMotion::Bottom);
+        assert_eq!(t.scrollback_offset(), 0);
+        assert_eq!(cs.view_cursor(&t), Some((3, 3)));
+        // Nothing past either end.
+        cs.apply(&mut t, CopyMotion::Down(100));
+        assert_eq!(cs.view_cursor(&t), Some((3, 3)));
+        cs.apply(&mut t, CopyMotion::Up(1000));
+        assert_eq!(view_line(&t, 0), "L0");
+    }
+
+    #[test]
+    fn copy_mode_yanks_lines_scrolled_out_of_view() {
+        let mut t = copy_pane(40);
+        let mut cs = CopyState::enter(&t);
+        cs.apply(&mut t, CopyMotion::Top);
+        cs.apply(&mut t, CopyMotion::LineStart);
+        cs.anchor = Some((cs.cur_row, cs.cur_col));
+        cs.apply(&mut t, CopyMotion::Down(9));
+        cs.apply(&mut t, CopyMotion::LineEnd);
+        let want: Vec<String> = (0..10).map(|i| format!("L{i}")).collect();
+        assert_eq!(cs.selection_text(&t).unwrap(), want.join("\n"));
+        // The highlight is clipped to the view, starting on its top line.
+        let sel = cs.view_selection(&t).unwrap();
+        assert_eq!(sel.ordered().0, CellPos::new(0, 0));
+        assert_eq!(sel.ordered().1, CellPos::new(9, 3));
+    }
+
+    #[test]
+    fn copy_mode_keys_page_and_tell_g_from_shift_g() {
+        use winit::keyboard::{Key, NamedKey, SmolStr};
+        let ch = |c: &str| Key::Character(SmolStr::new(c));
+        assert_eq!(copy_motion(&ch("g"), false, 24), Some(CopyMotion::Top));
+        assert_eq!(copy_motion(&ch("G"), false, 24), Some(CopyMotion::Bottom));
+        assert_eq!(copy_motion(&ch("K"), false, 24), Some(CopyMotion::Up(1)));
+        assert_eq!(copy_motion(&ch("u"), true, 24), Some(CopyMotion::Up(12)));
+        assert_eq!(copy_motion(&ch("d"), true, 24), Some(CopyMotion::Down(12)));
+        assert_eq!(copy_motion(&ch("b"), true, 24), Some(CopyMotion::Up(23)));
+        assert_eq!(copy_motion(&ch("f"), true, 24), Some(CopyMotion::Down(23)));
+        assert_eq!(
+            copy_motion(&Key::Named(NamedKey::PageUp), false, 24),
+            Some(CopyMotion::Up(23))
+        );
+        // Plain `d` stages a diff and Ctrl-V starts a block: not motions.
+        assert_eq!(copy_motion(&ch("d"), false, 24), None);
+        assert_eq!(copy_motion(&ch("v"), true, 24), None);
+    }
 
     #[test]
     fn clipboard_prompt_takes_only_a_deliberate_y() {

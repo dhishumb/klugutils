@@ -1487,6 +1487,36 @@ impl Term {
             .saturating_sub(self.state.history.len() as u64)
     }
 
+    /// The absolute rows a cursor can visit, oldest and newest: the history
+    /// through the screen's last line. The alt screen has no history, so
+    /// there it is only the screen.
+    pub fn abs_rows(&self) -> (u64, u64) {
+        let st = &self.state;
+        let last = st.abs_base + st.grid.rows().saturating_sub(1) as u64;
+        if st.mode.contains(TermMode::ALT_SCREEN) {
+            (st.abs_base, last)
+        } else {
+            (self.oldest_abs_row(), last)
+        }
+    }
+
+    /// Cell at an absolute row, wherever the viewport is. Copy mode reads
+    /// a selection through this, since its ends can be scrolled off.
+    pub fn abs_cell(&self, abs: u64, col: u16) -> Option<&Cell> {
+        let st = &self.state;
+        if abs >= st.abs_base {
+            let row = u16::try_from(abs - st.abs_base).ok()?;
+            return st.grid.cell(row, col);
+        }
+        if st.mode.contains(TermMode::ALT_SCREEN) {
+            return None;
+        }
+        let back = usize::try_from(st.abs_base - abs).ok()?;
+        st.history
+            .get(st.history.len().checked_sub(back)?)
+            .and_then(|row| row.cells.get(col as usize))
+    }
+
     /// Scroll so absolute row `abs` is the top of the viewport (clamped to
     /// what exists). Returns true if the viewport moved.
     pub fn scroll_to_abs_row(&mut self, abs: u64) -> bool {
@@ -4021,6 +4051,33 @@ mod tests {
             top.push_str(t.cell(0, c).unwrap().contents());
         }
         assert_eq!(top, "AAA");
+    }
+
+    #[test]
+    fn abs_cell_reads_history_wherever_the_view_is() {
+        let mut t = Term::new(2, 3);
+        t.feed(b"AAA\r\nBBB\r\nCCC\r\nDDD");
+        let (lo, hi) = t.abs_rows();
+        assert_eq!(hi - lo, 3, "two history rows and the two-row screen");
+        let line = |t: &Term, abs: u64| -> String {
+            (0..3)
+                .map(|c| t.abs_cell(abs, c).unwrap().contents().to_string())
+                .collect()
+        };
+        let all = |t: &Term| (lo..=hi).map(|r| line(t, r)).collect::<Vec<_>>();
+        assert_eq!(all(&t), ["AAA", "BBB", "CCC", "DDD"]);
+        t.scroll_history_up(2);
+        assert_eq!(
+            all(&t),
+            ["AAA", "BBB", "CCC", "DDD"],
+            "scrolling moves nothing"
+        );
+        assert!(t.abs_cell(hi + 1, 0).is_none());
+        // The alt screen has no history to reach.
+        t.feed(b"\x1b[?1049h");
+        let (alo, ahi) = t.abs_rows();
+        assert_eq!(ahi - alo, 1);
+        assert!(t.abs_cell(lo, 0).is_none());
     }
 
     #[test]

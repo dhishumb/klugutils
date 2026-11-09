@@ -613,21 +613,24 @@ fresh session under the name you were on).
 
 ## Copy mode + selection
 
-`⌘g [` enters vim-style copy mode. The cursor lives on the grid; pause
-and the which-key sheet shows the available chords.
+`⌘g [` enters vim-style copy mode. The cursor walks the whole
+scrollback, and the view scrolls along with it; pause and the
+which-key sheet shows the available chords.
 
 | Key             | Action                                            |
 | --------------- | ------------------------------------------------- |
-| `hjkl` / arrows | Move                                              |
+| `hjkl` / arrows | Move (past the screen's edge scrolls)             |
+| `Ctrl+u` / `Ctrl+d` | Half page up / down                           |
+| `Ctrl+b` / `Ctrl+f`, `PgUp` / `PgDn` | Page up / down               |
 | `0` / `$`       | Line start / end                                  |
-| `g` / `G`       | Top / bottom                                      |
+| `g` / `G`       | Oldest line of the scrollback / bottom            |
 | `v`             | Linear visual                                     |
 | `Ctrl+v`        | Block visual (trims trailing blanks on yank)      |
 | `y`             | Yank to clipboard                                 |
 | `d`             | Stage file path at cursor for delta diff          |
 | `c`             | Cancel diff staging                               |
 | `t`             | `gtrash put` file at cursor                       |
-| `Esc`           | Exit copy mode                                    |
+| `Esc`           | Exit copy mode, back to the live screen           |
 
 With a selection live, `⌘i` feeds the selection to the AI sidecar
 as context for your next question.

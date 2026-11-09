@@ -447,13 +447,17 @@ jump between shell prompts. Shift+scroll-wheel browses scrollback;
 
 `⌘g [` (`copy mode` in the palette) enters vim-style copy mode. Pause and the which-key sheet lists everything; the high-value chords:
 
-- **`hjkl`** / arrows move; **`0`/`$`** line ends; **`g`/`G`** top/bottom.
+- **`hjkl`** / arrows move; past the top or bottom of the screen the
+  view scrolls with the cursor, through the whole scrollback.
+- **`Ctrl+u`/`Ctrl+d`** half a page, **`Ctrl+b`/`Ctrl+f`** (or
+  `PgUp`/`PgDn`) a page; **`g`** the oldest line, **`G`** the bottom;
+  **`0`/`$`** line ends.
 - **`v`** linear visual; **`Ctrl+v`** block visual.
 - **`y`** copies the selection to the system clipboard.
 - **`d`** stages the word at cursor as a file path; `d` on a second
   path opens the two in a diff viewer pane. `c` cancels staging.
 - **`t`** runs `gtrash put` on the file at the cursor.
-- **`Esc`** exits copy mode without yanking.
+- **`Esc`** exits copy mode without yanking, back to the live screen.
 
 `d` and `t` only type into a pane that is sitting at a shell prompt
 and only if the tool is installed. `copy output` in the palette puts

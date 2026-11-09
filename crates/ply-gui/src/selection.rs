@@ -107,46 +107,58 @@ impl Selection {
     /// Extract selected text from the terminal, with trailing whitespace
     /// trimmed per line and newlines between rows.
     pub fn to_text(self, term: &ply_term::Term) -> String {
-        let (_rows, cols) = term.size();
         let (start, end) = match self.mode {
             SelectionMode::Block => self.ordered_block(),
             SelectionMode::Linear => self.ordered(),
         };
-        let mut out = String::new();
-        for row in start.row..=end.row {
-            let (c_start, c_end) = match self.mode {
-                SelectionMode::Block => (start.col, end.col),
-                SelectionMode::Linear => {
-                    let s = if row == start.row { start.col } else { 0 };
-                    let e = if row == end.row {
-                        end.col
-                    } else {
-                        cols.saturating_sub(1)
-                    };
-                    (s, e)
-                }
-            };
-            let mut line = String::new();
-            for col in c_start..=c_end {
-                if let Some(cell) = term.cell(row, col) {
-                    let c = cell.contents();
-                    if c.is_empty() {
-                        line.push(' ');
-                    } else {
-                        line.push_str(c);
-                    }
+        let (_rows, cols) = term.size();
+        text_between(
+            self.mode,
+            (start.row as u64, start.col),
+            (end.row as u64, end.col),
+            cols,
+            |row, col| term.cell(row as u16, col),
+        )
+    }
+}
+
+/// The text from `start` to `end` (row, col; in reading order, or the
+/// rectangle's corners for a block), with `cell` reading a row. Rows are
+/// u64 so copy mode can pass absolute rows, which reach past the screen.
+pub fn text_between<'a>(
+    mode: SelectionMode,
+    start: (u64, u16),
+    end: (u64, u16),
+    cols: u16,
+    cell: impl Fn(u64, u16) -> Option<&'a ply_term::Cell>,
+) -> String {
+    let mut out = String::new();
+    for row in start.0..=end.0 {
+        let (c_start, c_end) = match mode {
+            SelectionMode::Block => (start.1, end.1),
+            SelectionMode::Linear => {
+                let s = if row == start.0 { start.1 } else { 0 };
+                let e = if row == end.0 {
+                    end.1
                 } else {
-                    line.push(' ');
-                }
+                    cols.saturating_sub(1)
+                };
+                (s, e)
             }
-            let trimmed = line.trim_end_matches(' ');
-            out.push_str(trimmed);
-            if row != end.row {
-                out.push('\n');
+        };
+        let mut line = String::new();
+        for col in c_start..=c_end {
+            match cell(row, col).map(|c| c.contents()) {
+                Some(c) if !c.is_empty() => line.push_str(c),
+                _ => line.push(' '),
             }
         }
-        out
+        out.push_str(line.trim_end_matches(' '));
+        if row != end.0 {
+            out.push('\n');
+        }
     }
+    out
 }
 
 #[cfg(test)]
