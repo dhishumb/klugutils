@@ -1098,7 +1098,8 @@ fn launch_env_policy_merges_the_project_s_own_env_file() {
     assert_eq!(
         v,
         serde_json::json!({"project": "p", "app": "svc", "env_policy": "issei-wins",
-                           "env_policy_effective": "issei-wins"})
+                           "env_policy_effective": "issei-wins",
+                           "venv": "auto", "venv_activate": false})
     );
     let v = json_of(&issei().args(["list", "--json"]).assert().success());
     assert_eq!(v[0]["apps"][0]["env_policy"], "issei-wins", "{v}");
@@ -1966,9 +1967,34 @@ fn a_python_app_launches_in_its_venv_and_pre_flight_names_a_missing_one() {
         let deadline = Instant::now() + Duration::from_secs(60);
         let seen = wait_all_up(&rx, &errs, deadline);
         assert!(
-            !seen.iter().any(|e| e["type"] == "preflight"),
+            !seen
+                .iter()
+                .any(|e| e["type"] == "preflight" && e["level"] != "info"),
             "no warning with a venv there: {seen:?}"
         );
+        let info = seen
+            .iter()
+            .find(|e| e["type"] == "preflight" && e["level"] == "info")
+            .unwrap_or_else(|| panic!("{seen:?}"));
+        assert_eq!(
+            info["text"],
+            format!(
+                "venv: {} (found in {})",
+                repo.join(venv).display(),
+                repo.display()
+            ),
+            "{info}"
+        );
+        let planned = seen.iter().find(|e| e["type"] == "planned").unwrap();
+        let pv = &planned["apps"][0]["venv"];
+        assert_eq!(
+            pv["path"],
+            repo.join(venv).display().to_string(),
+            "{planned}"
+        );
+        assert_eq!(pv["source"], "found");
+        assert_eq!(pv["found_in"], repo.display().to_string());
+        assert_eq!(pv["via"], "env");
         let lines: Vec<&str> = seen
             .iter()
             .filter(|e| e["type"] == "output")
@@ -2021,6 +2047,189 @@ fn a_python_app_launches_in_its_venv_and_pre_flight_names_a_missing_one() {
         .collect();
     assert_eq!(warn.len(), 1, "{text}");
     assert_eq!(warn[0]["level"], "warn");
-    assert_eq!(warn[0]["text"], issei::launch::plan::NO_VENV);
+    assert!(
+        warn[0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("python app: no venv found"),
+        "{}",
+        warn[0]
+    );
     assert!(String::from_utf8_lossy(&out.get_output().stderr).contains("pre-flight has warnings"),);
+}
+
+/// A venv with `bin/activate` but no `pyvenv.cfg` runs the command
+/// through its script (whatever else it sets reaches the app); the
+/// `app set --venv` / `--venv-activate` settings are stored, shown and
+/// obeyed.
+#[test]
+fn an_activate_only_venv_runs_through_its_script_and_the_setting_is_stored() {
+    let home = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("py-activate-venv");
+    assert!(
+        std::process::Command::new("cp")
+            .arg("-R")
+            .arg(fixture("py-activate-venv"))
+            .arg(&repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let repo = repo.canonicalize().unwrap();
+    let issei = || {
+        let mut c = Command::cargo_bin("issei").unwrap();
+        c.env("ISSEI_HOME", home.path());
+        c
+    };
+    issei().arg("add").arg(&repo).assert().success();
+    let v = json_of(&issei().args(["list", "--json"]).assert().success());
+    let slug = v[0]["slug"].as_str().unwrap().to_string();
+    assert_eq!(v[0]["apps"][0]["venv"], "auto", "{v}");
+    assert_eq!(v[0]["apps"][0]["venv_activate"], false, "{v}");
+    let launch = |extra: &[&str]| {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_issei"));
+        cmd.args(["launch", &slug, "--json"]).args(extra);
+        let (mut child, rx, errs, _stop, _reader) = spawn_launch_with(home.path(), cmd);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let seen = wait_all_up(&rx, &errs, deadline);
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(child.id() as i32),
+            nix::sys::signal::Signal::SIGTERM,
+        )
+        .unwrap();
+        wait_exit(&mut child, deadline, "SIGTERM");
+        seen
+    };
+    let lines_of = |seen: &[serde_json::Value]| -> Vec<String> {
+        seen.iter()
+            .filter(|e| e["type"] == "output")
+            .filter_map(|e| e["line"].as_str().map(String::from))
+            .collect()
+    };
+    let seen = launch(&[]);
+    let lines = lines_of(&seen);
+    let venv = repo.join("venv");
+    assert!(
+        lines.contains(&"PROBE_FROM_ACTIVATE=1".to_string()),
+        "{lines:?}"
+    );
+    assert!(
+        lines.contains(&format!("VIRTUAL_ENV={}", venv.display())),
+        "{lines:?}"
+    );
+    assert!(lines.contains(&"PYTHONHOME=unset".to_string()), "{lines:?}");
+    let info = seen
+        .iter()
+        .find(|e| e["type"] == "preflight" && e["level"] == "info")
+        .unwrap_or_else(|| panic!("{seen:?}"));
+    assert_eq!(
+        info["text"],
+        format!(
+            "venv: {} (found in {}), via bin/activate",
+            venv.display(),
+            repo.display()
+        )
+    );
+    let planned = seen.iter().find(|e| e["type"] == "planned").unwrap();
+    assert_eq!(planned["apps"][0]["venv"]["via"], "activate", "{planned}");
+
+    // Off: no venv line, no venv in the plan (whether a `python` of the
+    // machine's own then runs the probe, or pre-flight finds none, is
+    // the machine's business: stop at the first of the two).
+    let app = v[0]["apps"][0]["id"].as_str().unwrap().to_string();
+    let out = json_of(
+        &issei()
+            .args(["app", "set", &slug, &app, "--venv", "off", "--json"])
+            .assert()
+            .success(),
+    );
+    assert_eq!(out["venv"], "off", "{out}");
+    let v2 = json_of(&issei().args(["list", "--json"]).assert().success());
+    assert_eq!(v2[0]["apps"][0]["venv"], "off", "{v2}");
+    {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_issei"));
+        cmd.args(["launch", &slug, "--json", "--force"]);
+        let (mut child, rx, _errs, _stop, _reader) = spawn_launch_with(home.path(), cmd);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut seen: Vec<serde_json::Value> = Vec::new();
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let Ok(line) = rx.recv_timeout(left) else {
+                break;
+            };
+            let e: serde_json::Value = serde_json::from_str(&line).unwrap();
+            let stop = e["type"] == "all_up"
+                || e["type"] == "down"
+                || (e["type"] == "preflight" && e["level"] == "error");
+            seen.push(e);
+            if stop {
+                break;
+            }
+        }
+        assert!(!seen.is_empty(), "no events");
+        assert!(
+            !seen
+                .iter()
+                .any(|e| e["type"] == "preflight" && e["level"] == "info"),
+            "{seen:?}"
+        );
+        if let Some(planned) = seen.iter().find(|e| e["type"] == "planned") {
+            assert!(planned["apps"][0]["venv"].is_null(), "{planned}");
+        }
+        let _ = nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(child.id() as i32),
+            nix::sys::signal::Signal::SIGTERM,
+        );
+        wait_exit(&mut child, deadline, "SIGTERM");
+    }
+    // A path, with the script forced: stored, shown, obeyed.
+    let out = json_of(
+        &issei()
+            .args([
+                "app",
+                "set",
+                &slug,
+                &app,
+                "--venv",
+                "venv",
+                "--venv-activate",
+                "on",
+                "--json",
+            ])
+            .assert()
+            .success(),
+    );
+    assert_eq!(out["venv"], "venv", "{out}");
+    assert_eq!(out["venv_activate"], true, "{out}");
+    let text = issei().args(["app", "set", &slug, &app]).assert().success();
+    let text = String::from_utf8_lossy(&text.get_output().stdout).to_string();
+    assert!(
+        text.contains(&format!("{slug}/{app}: venv venv, via bin/activate")),
+        "{text}"
+    );
+    let seen = launch(&[]);
+    let info = seen
+        .iter()
+        .find(|e| e["type"] == "preflight" && e["level"] == "info")
+        .unwrap_or_else(|| panic!("{seen:?}"));
+    assert_eq!(
+        info["text"],
+        format!("venv: {} (set), via bin/activate", venv.display())
+    );
+    assert!(
+        lines_of(&seen).contains(&"PROBE_FROM_ACTIVATE=1".to_string()),
+        "{seen:?}"
+    );
+    // A path that is not a venv is a pre-flight error.
+    issei()
+        .args(["app", "set", &slug, &app, "--venv", "nowhere"])
+        .assert()
+        .success();
+    let out = issei().args(["launch", &slug, "--json"]).assert().failure();
+    let text = String::from_utf8_lossy(&out.get_output().stdout).to_string();
+    assert!(
+        text.contains("\"level\":\"error\"") && text.contains("is not a venv"),
+        "{text}"
+    );
 }

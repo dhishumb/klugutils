@@ -481,6 +481,7 @@ fn dashboard_applies_run_events_and_guards_quit() {
             port: Some(3000),
             debug_port: Some(9229),
             argv: vec!["npm".into(), "run".into(), "dev".into()],
+            venv: None,
         }],
     }));
     v.on_msg(&Msg::Run(RunEvent::Spawned {

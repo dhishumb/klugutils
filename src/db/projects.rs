@@ -52,13 +52,20 @@ fn app_from_row(r: &Row<'_>) -> rusqlite::Result<App> {
             Some(s) if !s.is_empty() => Some(parse_text::<EnvPolicy>(s, "env_policy")?),
             _ => None,
         },
+        venv: r
+            .get::<_, Option<String>>("venv")?
+            .as_deref()
+            .unwrap_or("")
+            .parse()
+            .unwrap_or_default(),
+        venv_activate: r.get::<_, i64>("venv_activate")? != 0,
     })
 }
 
 const APP_COLS: &str =
     "id, app_id, name, dir, kind, role, enabled, sample, env_target, port_key, default_port,
     run_json, test_json, debug_json, debug_pre_json, debug_kind, debug_program, required_json,
-    env_policy";
+    env_policy, venv, venv_activate";
 
 impl Db {
     /// A slug for `root` that no stored project uses: the directory name,
@@ -123,7 +130,7 @@ impl Db {
             "UPDATE apps SET name=?2, dir=?3, kind=?4, role=?5, enabled=?6, sample=?7, env_target=?8,
              port_key=?9, default_port=?10, run_json=?11, test_json=?12, debug_json=?13,
              debug_pre_json=?14, debug_kind=?15, debug_program=?16, required_json=?17,
-             env_policy=?18
+             env_policy=?18, venv=?19, venv_activate=?20
              WHERE id = ?1",
             params![
                 id,
@@ -144,6 +151,8 @@ impl Db {
                 a.debug_program,
                 json_vec(&a.required_keys),
                 a.env_policy.map(|p| p.to_string()),
+                venv_text(&a.venv),
+                a.venv_activate as i64,
             ],
         )?;
         Ok(())
@@ -270,8 +279,8 @@ fn insert_app(
     conn.execute(
         "INSERT INTO apps (project_id, app_id, name, dir, kind, role, enabled, sample, env_target,
             port_key, default_port, run_json, test_json, debug_json, debug_pre_json, debug_kind,
-            debug_program, required_json, position, env_policy)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+            debug_program, required_json, position, env_policy, venv, venv_activate)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
         params![
             project_id,
             a.app_id,
@@ -293,11 +302,21 @@ fn insert_app(
             json_vec(&a.required_keys),
             pos,
             a.env_policy.map(|p| p.to_string()),
+            venv_text(&a.venv),
+            a.venv_activate as i64,
         ],
     )
     .with_context(|| format!("insert app {}", a.app_id))?;
     a.id = Some(conn.last_insert_rowid());
     Ok(())
+}
+
+/// The venv setting's column: NULL for the default.
+fn venv_text(v: &crate::model::VenvSetting) -> Option<String> {
+    match v {
+        crate::model::VenvSetting::Auto => None,
+        other => Some(other.to_string()),
+    }
 }
 
 #[cfg(test)]

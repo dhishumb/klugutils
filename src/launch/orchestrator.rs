@@ -99,6 +99,8 @@ pub struct AppSummary {
     pub port: Option<u16>,
     pub debug_port: Option<u16>,
     pub argv: Vec<String>,
+    /// The Python venv the commands run in, when any.
+    pub venv: Option<super::venv::Venv>,
 }
 
 pub enum Cmd {
@@ -165,6 +167,9 @@ struct Running {
     done: Vec<String>,
     all_ready_sent: bool,
     tearing_down: bool,
+    /// The first output line per app that was Python failing to import
+    /// a package: an exit after it is explained with the venv.
+    import_errors: HashMap<String, String>,
 }
 
 async fn run(
@@ -233,6 +238,11 @@ fn handle(
 ) -> Option<(String, Vec<String>)> {
     match ev {
         Internal::Output(app_id, stream, line) => {
+            if super::venv::is_import_error(&line) {
+                r.import_errors
+                    .entry(app_id.clone())
+                    .or_insert_with(|| line.clone());
+            }
             emit(RunEvent::Output {
                 app_id,
                 stream,
@@ -268,6 +278,10 @@ fn handle(
                 return None;
             }
             let app = r.plan.apps.iter().find(|a| a.app_id == app_id);
+            let hint = match (app, r.import_errors.get(&app_id)) {
+                (Some(a), Some(line)) => import_hint(a, line),
+                _ => String::new(),
+            };
             match app.map(|a| a.ready) {
                 Some(ReadyCheck::Exit0) if code == Some(0) => {
                     r.done.push(app_id);
@@ -277,20 +291,59 @@ fn handle(
                 Some(ReadyCheck::Exit0) => {
                     emit(RunEvent::Failed {
                         app_id: app_id.clone(),
-                        reason: format!("exited with {}", describe(code, signal)),
+                        reason: format!("exited with {}{hint}", describe(code, signal)),
                     });
                     Some(("task failed".into(), vec![app_id]))
                 }
                 _ => {
                     emit(RunEvent::Failed {
                         app_id: app_id.clone(),
-                        reason: format!("service exited ({})", describe(code, signal)),
+                        reason: format!("service exited ({}){hint}", describe(code, signal)),
                     });
                     Some(("service exited".into(), vec![app_id]))
                 }
             }
         }
     }
+}
+
+/// Why Python could not import a package, as the tail of a failure's
+/// reason: the venv the app ran in (or none), the `python` its PATH
+/// resolves to, and the setting that points it elsewhere.
+fn import_hint(a: &AppLaunch, line: &str) -> String {
+    let path = a
+        .env
+        .iter()
+        .find(|(k, _)| k == "PATH")
+        .map(|(_, v)| v.clone())
+        .or_else(|| std::env::var("PATH").ok());
+    let python = ["python", "python3"]
+        .into_iter()
+        .find_map(|p| which::which_in(p, path.as_ref(), &a.cwd).ok())
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "nothing on PATH".into());
+    let venv = match &a.venv {
+        Some(v) => format!(
+            "venv {} ({}{})",
+            v.path.display(),
+            v.source_text(),
+            if v.how == super::venv::How::Activate {
+                ", via bin/activate"
+            } else {
+                ""
+            }
+        ),
+        None => "no venv".into(),
+    };
+    let app = a
+        .app_id
+        .strip_prefix(&format!("{}/", a.project_slug))
+        .unwrap_or(&a.app_id);
+    format!(
+        "; python could not import a package ({}): {venv}; python resolves to {python}; install into that venv (uv sync, or pip install into it) or name the right one: issei app set {} {app} --venv <path> (pyproject: [tool.issei] venv = \"<path>\")",
+        line.trim(),
+        a.project_slug
+    )
 }
 
 fn describe(code: Option<i32>, signal: Option<i32>) -> String {
@@ -337,6 +390,7 @@ async fn start(
                 port: a.port,
                 debug_port: a.debug_port,
                 argv: a.argv.clone(),
+                venv: a.venv.clone(),
             })
             .collect(),
     });
@@ -354,6 +408,7 @@ async fn start(
         done: Vec::new(),
         all_ready_sent: false,
         tearing_down: false,
+        import_errors: HashMap::new(),
     };
 
     // 1. Env files (journal first).
@@ -472,7 +527,7 @@ async fn start(
         (cfg.timeouts.task_secs > 0).then(|| Duration::from_secs(cfg.timeouts.task_secs));
     let interval = Duration::from_millis(cfg.timeouts.probe_interval_ms.max(20));
     for a in r.plan.apps.clone() {
-        match child::spawn(&a.argv, &a.cwd, &a.env, &a.env_unset) {
+        match child::spawn(&a.exec_argv(&a.argv), &a.cwd, &a.env, &a.env_unset) {
             Ok(mut ch) => {
                 let pid = ch.id().unwrap_or(0);
                 if let (Some(db), Some(id)) = (&db, run_id) {
@@ -491,24 +546,24 @@ async fn start(
                 });
                 r.procs
                     .insert(a.app_id.clone(), Proc { pid, exited: false });
-                if let Some(out) = ch.stdout.take() {
+                let out_reader = ch.stdout.take().map(|out| {
                     let (tx, id) = (itx.clone(), a.app_id.clone());
                     tokio::spawn(async move {
                         child::read_lines(out, |l| {
                             let _ = tx.send(Internal::Output(id.clone(), Stream::Stdout, l));
                         })
                         .await;
-                    });
-                }
-                if let Some(err) = ch.stderr.take() {
+                    })
+                });
+                let err_reader = ch.stderr.take().map(|err| {
                     let (tx, id) = (itx.clone(), a.app_id.clone());
                     tokio::spawn(async move {
                         child::read_lines(err, |l| {
                             let _ = tx.send(Internal::Output(id.clone(), Stream::Stderr, l));
                         })
                         .await;
-                    });
-                }
+                    })
+                });
                 // Waiter.
                 {
                     let (tx, id) = (itx.clone(), a.app_id.clone());
@@ -534,6 +589,18 @@ async fn start(
                             Ok(s) => (s.code(), s.signal()),
                             Err(_) => (None, None),
                         };
+                        // The last lines first, so an exit is explained
+                        // by what was printed before it (a traceback);
+                        // briefly, since a grandchild may hold the pipes.
+                        let drain = async {
+                            if let Some(t) = out_reader {
+                                let _ = t.await;
+                            }
+                            if let Some(t) = err_reader {
+                                let _ = t.await;
+                            }
+                        };
+                        let _ = tokio::time::timeout(Duration::from_millis(500), drain).await;
                         let _ = tx.send(Internal::Exited(id, code, signal));
                     });
                 }
@@ -581,7 +648,7 @@ async fn run_pre(
     timeout: Duration,
     itx: &mpsc::UnboundedSender<Internal>,
 ) -> bool {
-    let mut ch = match child::spawn(pre, &a.cwd, &a.env, &a.env_unset) {
+    let mut ch = match child::spawn(&a.exec_argv(pre), &a.cwd, &a.env, &a.env_unset) {
         Ok(c) => c,
         Err(e) => {
             let _ = itx.send(Internal::Output(

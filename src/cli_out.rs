@@ -97,6 +97,8 @@ fn app_json(db: &Db, a: &App, setting: crate::model::EnvPolicy) -> Value {
         "required_keys": a.required_keys,
         "env_policy": a.env_policy.map(|p| p.to_string()),
         "env_policy_effective": a.env_policy.unwrap_or(setting).to_string(),
+        "venv": a.venv.to_string(),
+        "venv_activate": a.venv_activate,
     })
 }
 
@@ -396,10 +398,26 @@ fn run_line_text(p: &crate::launch::envwrite::RunPlan) -> String {
 pub fn preflight_json(f: &preflight::Finding) -> Value {
     json!({
         "type": "preflight",
-        "level": match f.level { preflight::Level::Error => "error", preflight::Level::Warn => "warn" },
+        "level": f.level.as_str(),
         "app": f.app_id,
         "text": f.text,
     })
+}
+
+/// The venv an app runs in, for `planned`: `{"path", "source":
+/// "found"|"set", "found_in": <dir>|null, "via": "env"|"activate"}`, or
+/// `null`.
+pub fn venv_json(v: Option<&crate::launch::venv::Venv>) -> Value {
+    use crate::launch::venv::Source;
+    match v {
+        None => Value::Null,
+        Some(v) => json!({
+            "path": v.path,
+            "source": match v.source { Source::Found(_) => "found", Source::Set => "set" },
+            "found_in": match &v.source { Source::Found(d) => Some(d.clone()), Source::Set => None },
+            "via": v.how.as_str(),
+        }),
+    }
 }
 
 /// One run event as one line of the `launch --json` stream. `type` is
@@ -417,6 +435,7 @@ pub fn run_event_json(ev: &RunEvent) -> Value {
                 "port": a.port,
                 "debug_port": a.debug_port,
                 "argv": a.argv,
+                "venv": venv_json(a.venv.as_ref()),
             })).collect::<Vec<_>>(),
         }),
         RunEvent::EnvWritten {
@@ -578,6 +597,7 @@ mod tests {
                     port: Some(3000),
                     debug_port: None,
                     argv: vec!["npm".into(), "start".into()],
+                    venv: None,
                 }],
             },
             RunEvent::EnvWritten {

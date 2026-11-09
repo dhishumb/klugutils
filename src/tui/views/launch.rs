@@ -646,6 +646,7 @@ impl View<Msg> for LaunchView {
                     let (tag, color) = match x.level {
                         preflight::Level::Error => ("error", theme.error),
                         preflight::Level::Warn => ("warn ", theme.warn),
+                        preflight::Level::Info => ("info ", theme.muted),
                     };
                     lines.push(Line::from(vec![
                         Span::styled(format!("{tag} "), Style::default().fg(color)),

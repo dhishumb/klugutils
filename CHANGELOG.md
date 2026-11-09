@@ -7,6 +7,94 @@ ships as one (see CLAUDE.md).
 
 ## [Unreleased]
 
+## [2.1.0] — 2026-11-09
+
+**2.1.0** (minor): every app runs in the Python venv found from its
+command's directory up to the project root, or the one its new *venv*
+setting names; the venv is shown in the plan, the pre-flight and
+`launch --json`; an exit on an import error names the venv and the fix.
+SQLCipher 4.19 (rusqlite 0.41) for RUSTSEC-2026-0459.
+
+### Upgrading
+
+`git fetch --tags && git checkout v2.1.0 && ./scripts/install.sh
+--upgrade`. Nothing to run: the store migrates itself (schema v10, two
+columns on `apps`; `issei.db.pre-2.1.0` is kept first, the installer's
+`store check` and `doctor --apply` gate it as before). New per-app
+settings: *venv* and *venv activate* on the Apps tab, `issei app set
+<project> <app> --venv <path|off|auto> --venv-activate on|off`, and in
+`pyproject.toml` `[tool.issei] venv = "<path>"` (relative to that dir)
+or `venv = false`, `venv_activate = true`.
+
+### Added
+- **The venv, for every app.** 2.0.7 applied a venv to apps detected as
+  Python when `.venv` or `venv` sat in the app's dir or the project
+  root. Now every app, whatever its kind (a hand-written `python …`
+  command included), gets the venv found by looking from the directory
+  its command runs in up through each parent to the project root: in
+  each, `.venv`, then `venv`, then any directory holding `bin/activate`
+  and `pyvenv.cfg`. Applied as `source bin/activate` would:
+  `VIRTUAL_ENV`, the venv's `bin` first on `PATH` (so `python` is the
+  venv's), `PYTHONHOME` taken out, for the run, test and debug commands
+  and the debug pre-steps, `uv run …` included.
+- **The *venv* setting** per app: a path (relative to the app's dir, or
+  absolute) wins over the look; `off` turns it off (and the no-venv
+  warning with it); `auto` (the default) looks. A path that is not a
+  venv is a pre-flight error: `venv: <path> (set) is not a venv: no
+  bin/activate or bin/python there; fix the app's venv setting …`.
+- **Through `bin/activate` when that is what it takes.** A venv with a
+  `bin/activate` but no `pyvenv.cfg` may set more than the standard
+  three variables, so its commands run as `/bin/sh -c '. "$0/bin/activate"
+  && exec "$@"' <venv> <argv…>`: the script runs, then `exec` replaces
+  the shell, so the pid issei journals is the program's own. The *venv
+  activate* setting forces that form for any venv; otherwise a venv with
+  `pyvenv.cfg` gets the variables and no shell.
+- **Visible.** Pre-flight has a new level, `info`, with one line per
+  app that has a venv: `venv: <path> (found in <dir>)` or `venv: <path>
+  (set)`, `, via bin/activate` appended when the script runs. It is
+  printed by `launch` (`info  <app>  venv: …`), shown in the TUI's
+  launch confirm, and in `launch --json` as `{"type":"preflight",
+  "level":"info","app":…,"text":…}`; an info line never needs `--force`.
+  The `planned` event's apps gain `venv`: `{"path", "source":
+  "found"|"set", "found_in": <dir>|null, "via": "env"|"activate"}` or
+  `null`. `list --json` apps and `app set --json` gain `venv` (`auto`,
+  `off` or the path) and `venv_activate`.
+- **An import error is explained.** When an app exits after printing
+  `ModuleNotFoundError` / `No module named`, the fail reason goes on:
+  `; python could not import a package (<that line>): venv <path>
+  (found in <dir>|set[, via bin/activate]) | no venv; python resolves to
+  <path>|nothing on PATH; install into that venv (uv sync, or pip
+  install into it) or name the right one: issei app set <project> <app>
+  --venv <path> (pyproject: [tool.issei] venv = "<path>")`. For that,
+  an exit now waits up to 500 ms for the app's last output lines before
+  it is reported.
+- Fixtures `py-sub-venv` (the app in `svc/`, `venv/` one level up at
+  the root) and `py-activate-venv` (a `venv/` with `bin/activate` and no
+  `pyvenv.cfg`, whose script sets a variable of its own that the
+  stand-in interpreter reports).
+
+### Changed
+- The no-venv warning is for apps that run Python (kind `python`, or a
+  command whose program is `python`, `python3`, `uv`, `uvicorn`,
+  `gunicorn`, `pytest`, `flask`, … or names a `.py` file), never for one
+  whose *venv* is `off`, and reads `python app: no venv found (.venv,
+  venv, or a dir with bin/activate and pyvenv.cfg, from the command's
+  dir up to the project root), so its packages will not be found; run
+  \`uv sync\` or create one there, or name it: issei app set <project>
+  <app> --venv <path>` (2.0.7's text began `python app: no .venv (or
+  venv) found`).
+
+### Security
+- rusqlite 0.38 → 0.41 (`libsqlite3-sys` 0.36 → 0.39.1, SQLCipher
+  4.14.0 → 4.19.0, SQLite 3.51.3 → 3.53.4) for RUSTSEC-2026-0459 /
+  CVE-2026-119375 (uninitialized page-cache memory read when a database
+  is opened with a crafted sibling `-wal`; local, needs write access to
+  the victim's files). `cargo audit` is clean again; the SQLCipher
+  bundle is still on SQLite 3.53.4, which the advisory's own text marks
+  affected, so `docs/security.md` records issei's exposure (its own
+  0600 files only) and that the next SQLCipher bump is wanted.
+
+
 ## [2.0.7] — 2026-11-06
 
 **2.0.7** (patch): a Python app runs in its venv, and a `.env` backup

@@ -248,6 +248,7 @@ mod tests {
                     port: Some(3000),
                     debug_port: None,
                     argv: vec!["x".into()],
+                    venv: None,
                 },
                 AppSummary {
                     app_id: "job".into(),
@@ -256,6 +257,7 @@ mod tests {
                     port: None,
                     debug_port: None,
                     argv: vec!["y".into()],
+                    venv: None,
                 },
             ],
         });

@@ -34,7 +34,7 @@ pub use tokens::{CachedToken, EARLY_SECS, NO_EXPIRY_REUSE_SECS, now_secs};
 
 /// Schema version this binary writes. Bump with every entry added to
 /// [`MIGRATIONS`].
-pub const SCHEMA_VERSION: i32 = 9;
+pub const SCHEMA_VERSION: i32 = 10;
 
 /// One SQL script per schema version, applied in order on open.
 const MIGRATIONS: &[&str] = &[
@@ -199,6 +199,13 @@ ALTER TABLE run_backups ADD COLUMN last_error TEXT;
     // issei-wins, project-wins); NULL = the *env policy* setting.
     r#"
 ALTER TABLE apps ADD COLUMN env_policy TEXT;
+"#,
+    // v10: the Python venv an app's commands run in (`auto` / NULL =
+    // found by looking, `off`, or a path) and whether they go through
+    // its bin/activate.
+    r#"
+ALTER TABLE apps ADD COLUMN venv TEXT;
+ALTER TABLE apps ADD COLUMN venv_activate INTEGER NOT NULL DEFAULT 0;
 "#,
 ];
 
@@ -867,7 +874,10 @@ mod tests {
             .unwrap();
         // Back to v8: the v9 column gone, the version lowered.
         db.conn()
-            .execute_batch("ALTER TABLE apps DROP COLUMN env_policy; PRAGMA user_version = 8;")
+            .execute_batch(
+                "ALTER TABLE apps DROP COLUMN env_policy; ALTER TABLE apps DROP COLUMN venv;
+                 ALTER TABLE apps DROP COLUMN venv_activate; PRAGMA user_version = 8;",
+            )
             .unwrap();
         let want = table_counts(db.conn()).unwrap();
         drop(db);

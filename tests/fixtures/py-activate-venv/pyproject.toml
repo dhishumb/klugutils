@@ -1,0 +1,9 @@
+[project]
+name = "probe-activate"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = []
+
+[tool.issei]
+run = ["python", "probe.py"]
+role = "task"

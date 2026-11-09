@@ -46,11 +46,13 @@ pub(crate) enum Field {
     DebugProgram,
     RequiredKeys,
     EnvPolicy,
+    Venv,
+    VenvActivate,
 }
 
 /// Every editable field; `PromptId::AppField(i)` indexes this. The
 /// first [`APP_FIELDS`] are the app, the rest its debugger.
-pub(crate) const FIELDS: [Field; 17] = [
+pub(crate) const FIELDS: [Field; 19] = [
     Field::Name,
     Field::Dir,
     Field::Kind,
@@ -64,6 +66,8 @@ pub(crate) const FIELDS: [Field; 17] = [
     Field::Test,
     Field::RequiredKeys,
     Field::EnvPolicy,
+    Field::Venv,
+    Field::VenvActivate,
     Field::Debug,
     Field::DebugPre,
     Field::DebugKind,
@@ -71,7 +75,7 @@ pub(crate) const FIELDS: [Field; 17] = [
 ];
 
 /// Where the debugger group of [`FIELDS`] starts.
-pub(crate) const APP_FIELDS: usize = 13;
+pub(crate) const APP_FIELDS: usize = 15;
 
 impl Field {
     pub(crate) fn label(self) -> &'static str {
@@ -93,6 +97,8 @@ impl Field {
             Field::DebugProgram => "debug program",
             Field::RequiredKeys => "required keys",
             Field::EnvPolicy => "env policy",
+            Field::Venv => "venv",
+            Field::VenvActivate => "venv activate",
         }
     }
 
@@ -119,6 +125,11 @@ impl Field {
             Field::DebugProgram => a.debug_program.clone().unwrap_or_default(),
             Field::RequiredKeys => a.required_keys.join(" "),
             Field::EnvPolicy => a.env_policy.map(|p| p.to_string()).unwrap_or_default(),
+            Field::Venv => match &a.venv {
+                crate::model::VenvSetting::Auto => String::new(),
+                other => other.to_string(),
+            },
+            Field::VenvActivate => a.venv_activate.to_string(),
         }
     }
 
@@ -168,6 +179,8 @@ impl Field {
                     Some(v.parse::<crate::model::EnvPolicy>()?)
                 }
             }
+            Field::Venv => a.venv = v.parse().unwrap_or_default(),
+            Field::VenvActivate => a.venv_activate = matches!(v, "true" | "yes" | "1" | "on"),
         }
         Ok(())
     }
@@ -184,6 +197,12 @@ impl Field {
             Field::RequiredKeys => "space-separated keys that must not be blank at launch",
             Field::EnvPolicy => {
                 "replace | issei-wins | project-wins; empty = the env policy setting"
+            }
+            Field::Venv => {
+                "a path (relative to dir) | off; empty = look for .venv / venv from dir up to the root"
+            }
+            Field::VenvActivate => {
+                "true: run through the venv's bin/activate; false: only when it has no pyvenv.cfg"
             }
             _ => "",
         }

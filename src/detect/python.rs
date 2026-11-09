@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use toml::Value;
 
-use crate::model::{App, AppKind, AppRole, DebugKind};
+use crate::model::{App, AppKind, AppRole, DebugKind, VenvSetting};
 
 use super::{SKIP_DIRS, rel};
 
@@ -251,6 +251,20 @@ pub fn detect(root: &Path, path: &Path) -> anyhow::Result<Option<(App, Vec<Strin
         && let Ok(r) = role.parse()
     {
         app.role = r;
+    }
+    // `venv = "path"` (relative to this dir) or `venv = false`;
+    // `venv_activate = true` runs the commands through its bin/activate.
+    match tool.and_then(|t| t.get("venv")) {
+        Some(Value::Boolean(false)) => app.venv = VenvSetting::Off,
+        Some(Value::String(p)) => app.venv = p.parse().unwrap_or_default(),
+        _ => {}
+    }
+    if tool
+        .and_then(|t| t.get("venv_activate"))
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        app.venv_activate = true;
     }
 
     if !dir.join("uv.lock").exists() {

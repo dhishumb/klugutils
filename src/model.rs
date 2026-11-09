@@ -187,6 +187,52 @@ pub struct App {
     /// *env policy* setting.
     #[serde(default)]
     pub env_policy: Option<EnvPolicy>,
+    /// The Python venv the app's commands run in (see `launch::venv`).
+    #[serde(default)]
+    pub venv: VenvSetting,
+    /// Run the commands through the venv's `bin/activate` (`/bin/sh -c
+    /// '. "$0/bin/activate" && exec "$@"'`) instead of setting the
+    /// environment variables; the default for a venv with no
+    /// `pyvenv.cfg`.
+    #[serde(default)]
+    pub venv_activate: bool,
+}
+
+/// How an app's Python venv is chosen: by looking (the default: `.venv`,
+/// `venv`, or a dir with `bin/activate` and `pyvenv.cfg`, from the
+/// command's dir up to the project root), a path set by hand (relative
+/// to the app's dir, or absolute), or none at all. Text form: `auto`,
+/// `off`, or the path.
+#[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VenvSetting {
+    #[default]
+    Auto,
+    Off,
+    Path(String),
+}
+
+impl fmt::Display for VenvSetting {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            VenvSetting::Auto => f.write_str("auto"),
+            VenvSetting::Off => f.write_str("off"),
+            VenvSetting::Path(p) => f.write_str(p),
+        }
+    }
+}
+
+impl FromStr for VenvSetting {
+    type Err = std::convert::Infallible;
+    /// Never fails: `""` / `auto` / `inherit`, `off` / `none` / `false`,
+    /// anything else is a path.
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Ok(match s.trim() {
+            "" | "auto" | "inherit" => VenvSetting::Auto,
+            "off" | "none" | "false" | "no" => VenvSetting::Off,
+            p => VenvSetting::Path(p.to_string()),
+        })
+    }
 }
 
 impl App {
@@ -219,6 +265,8 @@ impl App {
             debug_program: None,
             required_keys: Vec::new(),
             env_policy: None,
+            venv: VenvSetting::Auto,
+            venv_activate: false,
         }
     }
 }

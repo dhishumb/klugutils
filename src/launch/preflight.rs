@@ -8,8 +8,20 @@ use super::{LaunchPlan, ReadyCheck, plan::program_exists};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Level {
+    /// Something to know, nothing to fix: the venv an app runs in.
+    Info,
     Warn,
     Error,
+}
+
+impl Level {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Level::Info => "info",
+            Level::Warn => "warn",
+            Level::Error => "error",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -30,6 +42,13 @@ impl Finding {
     fn warn(app: &str, text: impl Into<String>) -> Self {
         Self {
             level: Level::Warn,
+            app_id: Some(app.into()),
+            text: text.into(),
+        }
+    }
+    fn info(app: &str, text: impl Into<String>) -> Self {
+        Self {
+            level: Level::Info,
             app_id: Some(app.into()),
             text: text.into(),
         }
@@ -96,6 +115,12 @@ pub fn check(plan: &LaunchPlan, is_free: &dyn Fn(u16) -> bool) -> Vec<Finding> {
         for w in &a.warnings {
             out.push(Finding::warn(&a.app_id, w.clone()));
         }
+        for e in &a.errors {
+            out.push(Finding::error(&a.app_id, e.clone()));
+        }
+        if let Some(v) = &a.venv {
+            out.push(Finding::info(&a.app_id, v.line()));
+        }
         if plan.mode == Mode::Debug
             && a.debug_kind != crate::model::DebugKind::None
             && a.debug_port.is_none()
@@ -151,6 +176,11 @@ pub fn has_errors(findings: &[Finding]) -> bool {
     findings.iter().any(|f| f.level == Level::Error)
 }
 
+/// Whether anything needs a look before starting (an info line does not).
+pub fn has_warnings(findings: &[Finding]) -> bool {
+    findings.iter().any(|f| f.level >= Level::Warn)
+}
+
 fn git_tracked(path: &std::path::Path) -> bool {
     let Some(dir) = path.parent() else {
         return false;
@@ -190,6 +220,7 @@ mod tests {
             cwd: std::env::temp_dir(),
             env: Vec::new(),
             env_unset: Vec::new(),
+            venv: None,
             env_target: std::env::temp_dir().join(".env"),
             env_text: String::new(),
             env_policy: crate::model::EnvPolicy::Replace,
@@ -201,6 +232,7 @@ mod tests {
             debug_program: None,
             blank_required: Vec::new(),
             warnings: Vec::new(),
+            errors: Vec::new(),
         }
     }
 

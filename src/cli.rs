@@ -728,7 +728,7 @@ fn kludge(apply: bool) -> anyhow::Result<()> {
 #[derive(Subcommand, Debug)]
 pub enum AppCmd {
     /// Change an app's settings; prints the app's env policy (the
-    /// stored one and the one a launch would use).
+    /// stored one and the one a launch would use) and its venv setting.
     Set {
         slug: String,
         app: String,
@@ -736,7 +736,19 @@ pub enum AppCmd {
         /// use the *env policy* setting again.
         #[arg(long, value_name = "POLICY")]
         env_policy: Option<String>,
-        /// `{"project","app","env_policy","env_policy_effective"}`.
+        /// The Python venv the app's commands run in: a path (relative
+        /// to the app's dir, or absolute), `off`, or `auto` to look for
+        /// one again (`.venv`, `venv`, or a dir with bin/activate and
+        /// pyvenv.cfg, from the command's dir up to the project root).
+        #[arg(long, value_name = "PATH|off|auto")]
+        venv: Option<String>,
+        /// `on`: run the commands through the venv's bin/activate
+        /// (`/bin/sh -c '. "$0/bin/activate" && exec "$@"'`) instead of
+        /// setting VIRTUAL_ENV / PATH; `off`: only when the venv has no
+        /// pyvenv.cfg (the default).
+        #[arg(long, value_name = "on|off")]
+        venv_activate: Option<String>,
+        /// `{"project","app","env_policy","env_policy_effective","venv","venv_activate"}`.
         #[arg(long)]
         json: bool,
     },
@@ -750,8 +762,16 @@ fn app_cmd(cmd: AppCmd) -> anyhow::Result<()> {
             slug,
             app,
             env_policy,
+            venv,
+            venv_activate,
             json,
         } => {
+            let venv_activate = match venv_activate.as_deref().map(str::trim) {
+                None => None,
+                Some("on" | "true" | "yes" | "1") => Some(true),
+                Some("off" | "false" | "no" | "0") => Some(false),
+                Some(v) => cli_out::usage(&format!("--venv-activate {v}: on or off")),
+            };
             let policy = match env_policy.as_deref().map(str::trim) {
                 None => None,
                 Some("inherit") | Some("") => Some(None),
@@ -770,8 +790,20 @@ fn app_cmd(cmd: AppCmd) -> anyhow::Result<()> {
                 .into_iter()
                 .find(|a| a.app_id == app)
                 .ok_or_else(|| anyhow::anyhow!("no app `{app}` in `{slug}`"))?;
+            let mut changed = false;
             if let Some(p) = policy {
                 a.env_policy = p;
+                changed = true;
+            }
+            if let Some(v) = &venv {
+                a.venv = v.parse().unwrap_or_default();
+                changed = true;
+            }
+            if let Some(on) = venv_activate {
+                a.venv_activate = on;
+                changed = true;
+            }
+            if changed {
                 db.update_app(&a)?;
             }
             let cfg = Config::load(&db)?;
@@ -782,12 +814,23 @@ fn app_cmd(cmd: AppCmd) -> anyhow::Result<()> {
                     "app": app,
                     "env_policy": a.env_policy.map(|p| p.to_string()),
                     "env_policy_effective": effective.to_string(),
+                    "venv": a.venv.to_string(),
+                    "venv_activate": a.venv_activate,
                 }));
             } else {
                 match a.env_policy {
                     Some(p) => println!("{slug}/{app}: env policy {p}"),
                     None => println!("{slug}/{app}: env policy {effective} (the setting)"),
                 }
+                println!(
+                    "{slug}/{app}: venv {}{}",
+                    a.venv,
+                    if a.venv_activate {
+                        ", via bin/activate"
+                    } else {
+                        ""
+                    }
+                );
             }
             Ok(())
         }
@@ -1154,10 +1197,7 @@ fn launch(
         } else {
             println!(
                 "{:<5} {:<16} {}",
-                match f.level {
-                    preflight::Level::Error => "error",
-                    preflight::Level::Warn => "warn",
-                },
+                f.level.as_str(),
                 f.app_id.clone().unwrap_or_default(),
                 f.text
             );
@@ -1166,7 +1206,7 @@ fn launch(
     if preflight::has_errors(&findings) {
         anyhow::bail!("pre-flight failed");
     }
-    if !findings.is_empty() && !force {
+    if preflight::has_warnings(&findings) && !force {
         anyhow::bail!("pre-flight has warnings; pass --force to start anyway");
     }
     let tty = std::io::stdout().is_terminal();

@@ -9,7 +9,7 @@ Checked for 2.0.0 (2026-11-05); the rebuild rule added in 2.0.2.
 
 | What | Where | How it is kept |
 |---|---|---|
-| The store (projects, apps, env values for local/dev/qa/prod, run profiles, the launch journal, stories and agent transcripts, settings incl. the Jira token and the token endpoint's client secret, cached bearer tokens) | `~/.config/issei/issei.db` (or `$XDG_CONFIG_HOME/issei`, `$ISSEI_HOME`) | **SQLCipher 4** (4.14.0 on SQLite 3.51.3, the amalgamation bundled by `libsqlite3-sys`, CommonCrypto on macOS, no OpenSSL). Raw 32-byte key (`PRAGMA key = "x'…'"`, no KDF), `cipher_memory_security = ON`, WAL on (frames are encrypted). File `0600`, directory `0700`, both tightened on every open. |
+| The store (projects, apps, env values for local/dev/qa/prod, run profiles, the launch journal, stories and agent transcripts, settings incl. the Jira token and the token endpoint's client secret, cached bearer tokens) | `~/.config/issei/issei.db` (or `$XDG_CONFIG_HOME/issei`, `$ISSEI_HOME`) | **SQLCipher 4** (4.19.0 on SQLite 3.53.4 since 2.1.0, before it 4.14.0 on 3.51.3; the amalgamation bundled by `libsqlite3-sys`, CommonCrypto on macOS, no OpenSSL). Raw 32-byte key (`PRAGMA key = "x'…'"`, no KDF), `cipher_memory_security = ON`, WAL on (frames are encrypted). File `0600`, directory `0700`, both tightened on every open. |
 | The key | macOS login keychain, generic password, service `dev.dhishumb.issei`, account `db-key` | Made once from `/dev/urandom`, read back before use. The login keychain never syncs to iCloud. The item's ACL trusts the binary that made it; every build is signed with the stable self-signed identity **`issei-codesign`** (`scripts/codesign-lib.sh`, made by `install.sh`; its private key is usable by `/usr/bin/codesign` only), but with no team ID the Keychain still goes by the binary's cdhash (found by Ply), so **every rebuild gets one dialog** ("Always Allow"). `install.sh` takes it by opening the store once in the foreground; `issei store unlock` does the same by hand. A `--json` call (a program's) reads with interaction off (`SecKeychainSetUserInteractionAllowed`) and a refused read fails at once with the line that names `store unlock` (`db::key::Refused`), never a dialog nobody answers. Proved on 2026-11-05 with two builds against a scratch account: the second was refused in one second with that line while the first still read. Without a reachable Keychain issei refuses to open the store; there is no plaintext fallback and no key file. A scratch data directory (`ISSEI_HOME`, tests) uses account `db-key-<12 hex of sha256(dir)>`, so nothing run against a scratch store can touch the real key. Tests use `ISSEI_TEST_KEY`, honoured by debug builds for scratch directories only. |
 | The recovery copy of the key | `<data dir>/db-key.age` + `db-key.age.recipient`, `0600` | The key sealed (age, X25519) to the recipient in `~/.config/dhishumb/recovery.pub` (`$DHISHUMB_RECOVERY_PUB`), whose secret half the user keeps offline (made by `pluck recovery create`). Sealed on every store open when missing or stale, and by `issei store seal`. `issei store recover` reads the secret from the terminal (echo off) or one stdin line and puts the key into this Mac's Keychain. Useless without the secret half. |
 | An export for another Mac | the file `issei store export <file>` names, `0600` | SQLCipher passphrase mode (PBKDF2-HMAC-SHA512, SQLCipher's default), passphrase of 12+ characters from the terminal (asked twice) or one stdin line, never argv or env. The raw key is not in it. `store import` checks it (`integrity_check`, row counts) and re-encrypts under this Mac's own key; `--replace` keeps the store that was here aside, still encrypted. |
@@ -73,11 +73,26 @@ argv.
 
   `scripts/audit.sh` runs `cargo audit --deny warnings` with that file
   and `scripts/check.sh` runs it, so it gates every push.
-- Bundled C: SQLCipher **4.14.0** (SQLite **3.51.3**) from
-  `libsqlite3-sys` 0.38.2; `vendor/sqlite-vec` **0.1.10-alpha.4**
-  (kludge's vendored copy; flat KNN only, DiskANN and rescore compiled
-  out), built against the same `sqlite3ext.h` API. No advisories for
-  either at the time of writing.
+- 2026-11-09 (2.1.0): RUSTSEC-2026-0459 (CVE-2026-119375) against
+  `libsqlite3-sys` ≤ 0.38: SQLite before 3.54.0 can return
+  uninitialized page-cache memory when a database is opened together
+  with a `-wal` file whose page size differs from the database's; a
+  local attacker who can write both files to a victim's disk can read
+  stale bytes of the victim's process. Fixed by moving to rusqlite 0.41
+  / `libsqlite3-sys` 0.39.1, which the advisory marks patched. **Read
+  the small print:** the `bundled-sqlcipher` build issei uses bundles
+  SQLCipher 4.19.0 on SQLite **3.53.4**, which the advisory's own text
+  says is still affected; only the plain `bundled` SQLite is 3.54.1.
+  issei's exposure is what it opens: its own `issei.db` and `-wal` (0600
+  in a 0700 directory, written by issei alone), the scratch copies it
+  makes itself, and, for kludge < 7 only, the user's own plaintext
+  `kludge.db` read-only. Someone who can write those files already has
+  the user's account. Kept in view: the SQLCipher bump to SQLite ≥ 3.54
+  will be taken when `sqlcipher-src` ships it.
+- Bundled C: SQLCipher **4.19.0** (SQLite **3.53.4**) from
+  `libsqlite3-sys` 0.39.1 (`sqlcipher-src` 419.0.6); `vendor/sqlite-vec`
+  **0.1.10-alpha.4** (kludge's vendored copy; flat KNN only, DiskANN and
+  rescore compiled out), built against the same `sqlite3ext.h` API.
 - `age` 0.12 (X25519 only, no plugins, no ssh), `keyring-core` 1 +
   `apple-native-keyring-store` 1 (the legacy login keychain, as pluck).
 

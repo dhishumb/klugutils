@@ -159,7 +159,7 @@ pub fn rows(db: &Db, table: &str, limit: usize) -> anyhow::Result<Vec<Vec<String
     let mut st = db
         .conn()
         .prepare(&format!("SELECT * FROM {} LIMIT ?1", quote(table)))?;
-    let cols: Vec<String> = st.column_names().into_iter().map(String::from).collect();
+    let cols: Vec<String> = st.column_names().map(String::from).collect();
     let n = cols.len();
     let mut out: Vec<Vec<String>> = st
         .query_map([limit as i64], |r| {

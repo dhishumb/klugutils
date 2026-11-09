@@ -55,6 +55,7 @@ fn app(id: &str, role: AppRole, port: Option<u16>, args: &[String], dir: &Path) 
         cwd: dir.to_path_buf(),
         env: Vec::new(),
         env_unset: Vec::new(),
+        venv: None,
         env_target: dir.join(format!("{id}.env")),
         env_text: format!("APP={id}\n"),
         env_policy: issei::model::EnvPolicy::Replace,
@@ -69,6 +70,7 @@ fn app(id: &str, role: AppRole, port: Option<u16>, args: &[String], dir: &Path) 
         debug_program: None,
         blank_required: Vec::new(),
         warnings: Vec::new(),
+        errors: Vec::new(),
     }
 }
 
@@ -614,4 +616,38 @@ async fn a_backup_already_there_is_restored_first_or_the_launch_refuses() {
     sup3.shutdown().await.unwrap();
     let db = Db::open(store.path()).unwrap();
     assert!(db.runs_open().unwrap().is_empty(), "every run is closed");
+}
+
+/// An app that dies on a Python import error is explained: the venv it
+/// ran in (or none), the `python` its PATH resolves to, the setting
+/// that points it elsewhere.
+#[tokio::test]
+async fn an_import_error_names_the_venv_and_the_fix() {
+    let store = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sup = spawn_supervisor(store.path().to_path_buf(), tx);
+    let mut a = exit("job", 1, 0, work.path());
+    a.argv = vec![
+        "sh".into(),
+        "-c".into(),
+        "echo 'ModuleNotFoundError: No module named fastapi' >&2; exit 1".into(),
+    ];
+    a.project_slug = "shop".into();
+    a.app_id = "shop/job".into();
+    sup.launch(plan(vec![a], work.path(), Mode::Run), cfg(10, 2));
+    let evs = collect(&mut rx, |e| matches!(e, RunEvent::Stopped { .. })).await;
+    let reason = evs
+        .iter()
+        .find_map(|e| match e {
+            RunEvent::Failed { reason, .. } => Some(reason.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("{evs:?}"));
+    assert!(reason.starts_with("exited with code 1; python could not import a package (ModuleNotFoundError: No module named fastapi): no venv; python resolves to "), "{reason}");
+    assert!(
+        reason.contains("issei app set shop job --venv <path>"),
+        "{reason}"
+    );
+    sup.shutdown().await.unwrap();
 }

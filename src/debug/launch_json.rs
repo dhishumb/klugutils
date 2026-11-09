@@ -317,6 +317,7 @@ mod tests {
             cwd: PathBuf::from("/repo").join(dir),
             env: vec![("PORT".into(), "1".into())],
             env_unset: Vec::new(),
+            venv: None,
             env_target: PathBuf::from("/repo/.env"),
             env_text: String::new(),
             env_policy: crate::model::EnvPolicy::Replace,
@@ -329,6 +330,7 @@ mod tests {
                 .then(|| PathBuf::from("/repo/target/debug/gw")),
             blank_required: Vec::new(),
             warnings: Vec::new(),
+            errors: Vec::new(),
         }
     }
 

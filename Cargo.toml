@@ -1,6 +1,6 @@
 [package]
 name = "issei"
-version = "2.0.7"
+version = "2.1.0"
 edition = "2024"
 rust-version = "1.91"
 description = "issei (一斉) — one place for every project's local/dev/qa/prod env, and a launcher that brings a set of apps up together or not at all."
@@ -31,7 +31,7 @@ nix = { version = "0.31", features = ["signal", "process", "hostname", "poll", "
 # SQLCipher 4 (the bundled amalgamation; CommonCrypto on macOS, no OpenSSL):
 # the store holds env values, so it is encrypted at rest. The key lives
 # in the macOS Keychain (`db::key`).
-rusqlite = { version = "0.38", features = ["bundled-sqlcipher"] }
+rusqlite = { version = "0.41", features = ["bundled-sqlcipher"] }
 
 # Errors
 anyhow = "1"

@@ -9,6 +9,7 @@
 //!   service port and every task exit, tear it all down on the first
 //!   failure, put the `.env` files back.
 //! - [`state`]: the UI's mirror of a run, fed by [`RunEvent`]s.
+//! - [`venv`]: the Python venv an app's commands run in.
 
 pub mod child;
 pub mod envwrite;
@@ -17,6 +18,7 @@ pub mod plan;
 pub mod ports;
 pub mod preflight;
 pub mod state;
+pub mod venv;
 
 pub use orchestrator::{AppSummary, Cmd, RunEvent, Stream, Supervisor, spawn_supervisor};
 pub use plan::{AppLaunch, LaunchPlan, ReadyCheck};

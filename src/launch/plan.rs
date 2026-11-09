@@ -42,6 +42,9 @@ pub struct AppLaunch {
     /// Taken out of the parent environment first (a Python app in a
     /// venv runs without `PYTHONHOME`, as `bin/activate` does).
     pub env_unset: Vec<String>,
+    /// The Python venv the commands run in, when one was found or set
+    /// (`argv` and `pre` are spawned through [`AppLaunch::exec_argv`]).
+    pub venv: Option<super::venv::Venv>,
     /// Absolute path of the `.env` written for this app.
     pub env_target: PathBuf,
     pub env_text: String,
@@ -59,6 +62,20 @@ pub struct AppLaunch {
     pub blank_required: Vec<String>,
     /// Things pre-flight should surface as warnings.
     pub warnings: Vec<String>,
+    /// Things pre-flight should surface as errors (a venv setting that
+    /// names no venv).
+    pub errors: Vec<String>,
+}
+
+impl AppLaunch {
+    /// What to spawn for one of the app's commands: the argv itself, or
+    /// wrapped in the venv's `bin/activate` (see [`super::venv`]).
+    pub fn exec_argv(&self, argv: &[String]) -> Vec<String> {
+        match &self.venv {
+            Some(v) => v.wrap(argv),
+            None => argv.to_vec(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -360,29 +377,38 @@ fn build_app(
     {
         env_pairs.push(("PATH".into(), path));
     }
-    // A Python app runs in its venv the way `source bin/activate` does:
-    // `VIRTUAL_ENV`, its `bin` first on PATH, no `PYTHONHOME`. Every
-    // command of the app (run, test, debug and its pre-steps) gets it,
-    // `uv run …` too (uv takes a `VIRTUAL_ENV` that is its project's
-    // env and says so when it is another). Without one its packages
-    // are not found: pre-flight says so before the import error would.
+    // The venv (any app kind: a hand-written command is as likely to
+    // be `python …`), from the app's setting or a look from the
+    // command's dir up to the root; applied to every command of the
+    // app. An app that runs Python with none gets a warning before the
+    // import error would come.
     let mut env_unset = Vec::new();
-    if app.kind == AppKind::Python {
-        match find_venv(&cwd, &project.root) {
-            Some(venv) => {
-                let path = launch_path
-                    .or_else(|| std::env::var("PATH").ok())
-                    .unwrap_or_default();
-                env_pairs.retain(|(k, _)| k != "PATH" && k != "VIRTUAL_ENV");
-                env_pairs.push(("VIRTUAL_ENV".into(), venv.display().to_string()));
-                env_pairs.push((
-                    "PATH".into(),
-                    format!("{}:{path}", venv.join("bin").display()),
-                ));
-                env_unset.push("PYTHONHOME".into());
-            }
-            None => warnings.push(NO_VENV.into()),
+    let mut errors = Vec::new();
+    let venv = match super::venv::resolve(app, &cwd, &project.root) {
+        Ok(v) => v,
+        Err(e) => {
+            errors.push(e);
+            None
         }
+    };
+    match &venv {
+        Some(v) => {
+            let base = env_pairs
+                .iter()
+                .find(|(k, _)| k == "PATH")
+                .map(|(_, p)| p.clone())
+                .or(launch_path)
+                .or_else(|| std::env::var("PATH").ok())
+                .unwrap_or_default();
+            v.apply(&mut env_pairs, &mut env_unset, &base);
+        }
+        None if errors.is_empty()
+            && app.venv != crate::model::VenvSetting::Off
+            && (app.kind == AppKind::Python || super::venv::looks_python(&argv)) =>
+        {
+            warnings.push(super::venv::no_venv(&project.slug, &app.app_id));
+        }
+        None => {}
     }
 
     let target_dir = crate::detect::rust::target_dir(&project.root, &app_dir);
@@ -418,6 +444,7 @@ fn build_app(
         cwd,
         env: env_pairs,
         env_unset,
+        venv,
         env_target,
         env_text,
         env_policy,
@@ -429,24 +456,8 @@ fn build_app(
         debug_program,
         blank_required,
         warnings,
+        errors,
     })
-}
-
-/// The pre-flight warning for a Python app with no venv (Pluck reads
-/// it; keep it as it is).
-pub const NO_VENV: &str = "python app: no .venv (or venv) found in the app's dir or the project root, so its packages will not be found; run `uv sync` (or create one)";
-
-/// The virtualenv a Python app runs in: `.venv` or `venv` holding
-/// `bin/python`, in the app's dir first, then the project root (a uv
-/// workspace's members share the root's).
-pub fn find_venv(app_dir: &Path, root: &Path) -> Option<PathBuf> {
-    let mut dirs = vec![app_dir];
-    if root != app_dir {
-        dirs.push(root);
-    }
-    dirs.into_iter()
-        .flat_map(|d| [".venv", "venv"].into_iter().map(move |n| d.join(n)))
-        .find(|v| v.join("bin/python").is_file())
 }
 
 /// What [`merge`] makes of an app's own env file and the store's pairs.
@@ -748,18 +759,26 @@ mod tests {
     }
 
     #[test]
-    fn a_python_app_runs_in_its_venv_or_pre_flight_says_there_is_none() {
+    fn an_app_runs_in_its_venv_or_pre_flight_says_there_is_none() {
+        use crate::launch::venv::{How, Source};
+        use crate::model::{App, VenvSetting};
         // uv's `.venv` and a pip-style `venv`: VIRTUAL_ENV, its bin
         // first on PATH, PYTHONHOME taken out, for every command.
         for (fixture, venv) in [("py-uv-venv", ".venv"), ("py-pip-venv", "venv")] {
             let (_d, db, p) = stored(fixture);
             let cfg = Config::default();
             let venv_dir = p.root.join(venv);
-            assert_eq!(find_venv(&p.root, &p.root), Some(venv_dir.clone()));
             for mode in [Mode::Run, Mode::Test, Mode::Debug] {
                 let plan = build(&db, &cfg, &p, EnvName::Local, mode, &[], &|_| true).unwrap();
                 let a = &plan.apps[0];
                 assert_eq!(a.kind, AppKind::Python);
+                let v = a
+                    .venv
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("{fixture} {mode}"));
+                assert_eq!(v.path, venv_dir);
+                assert_eq!(v.source, Source::Found(p.root.clone()));
+                assert_eq!(v.how, How::Env);
                 let env = |k: &str| {
                     a.env
                         .iter()
@@ -768,8 +787,7 @@ mod tests {
                 };
                 assert_eq!(
                     env("VIRTUAL_ENV").as_deref(),
-                    Some(venv_dir.display().to_string().as_str()),
-                    "{fixture} {mode}"
+                    Some(venv_dir.display().to_string().as_str())
                 );
                 let path = env("PATH").unwrap();
                 assert!(
@@ -777,16 +795,45 @@ mod tests {
                     "{fixture} {mode}: {path}"
                 );
                 assert_eq!(a.env_unset, vec!["PYTHONHOME".to_string()]);
-                assert!(
-                    !a.warnings.iter().any(|w| w.contains("no .venv")),
-                    "{:?}",
-                    a.warnings
-                );
+                assert_eq!(a.exec_argv(&a.argv), a.argv, "no shell with pyvenv.cfg");
+                assert!(a.warnings.is_empty() && a.errors.is_empty(), "{a:?}");
             }
         }
-        // No venv: the warning, nothing else changes.
-        let (_d, db, p) = stored("py-uv-fastapi");
-        assert_eq!(find_venv(&p.root, &p.root), None);
+        // An app in a subfolder, `venv/` one level up at the root; a
+        // custom-command app in the same project gets it too.
+        let (_d, db, mut p) = stored("py-sub-venv");
+        let mut tool = App::new("tool", ".", AppKind::Custom);
+        tool.role = crate::model::AppRole::Task;
+        tool.run = vec!["python".into(), "-m".into(), "tool".into()];
+        db.insert_app(p.id.unwrap(), &mut tool).unwrap();
+        let mut other = App::new("other", ".", AppKind::Custom);
+        other.role = crate::model::AppRole::Task;
+        other.run = vec!["sh".into(), "-c".into(), "true".into()];
+        db.insert_app(p.id.unwrap(), &mut other).unwrap();
+        p = db.get_project(&p.slug).unwrap().unwrap();
+        let plan = build(
+            &db,
+            &Config::default(),
+            &p,
+            EnvName::Local,
+            Mode::Run,
+            &[],
+            &|_| true,
+        )
+        .unwrap();
+        for a in &plan.apps {
+            let v = a.venv.as_ref().unwrap_or_else(|| panic!("{}", a.app_id));
+            assert_eq!(v.path, p.root.join("venv"), "{}", a.app_id);
+            assert_eq!(v.source, Source::Found(p.root.clone()), "{}", a.app_id);
+        }
+        assert_eq!(plan.apps[0].cwd, p.root.join("svc"));
+        // No venv: the warning for the app that runs Python only.
+        let (_d, db, mut p) = stored("py-uv-fastapi");
+        let mut other = App::new("other", ".", AppKind::Custom);
+        other.role = crate::model::AppRole::Task;
+        other.run = vec!["sh".into(), "-c".into(), "true".into()];
+        db.insert_app(p.id.unwrap(), &mut other).unwrap();
+        p = db.get_project(&p.slug).unwrap().unwrap();
         let plan = build(
             &db,
             &Config::default(),
@@ -798,24 +845,78 @@ mod tests {
         )
         .unwrap();
         let a = &plan.apps[0];
+        assert!(a.venv.is_none() && a.env_unset.is_empty());
         assert!(!a.env.iter().any(|(k, _)| k == "VIRTUAL_ENV"));
-        assert!(a.env_unset.is_empty());
+        assert_eq!(a.warnings.len(), 1, "{:?}", a.warnings);
         assert!(
-            a.warnings.contains(&NO_VENV.to_string()),
-            "{:?}",
-            a.warnings
+            a.warnings[0].starts_with("python app: no venv found")
+                && a.warnings[0].contains(&format!("issei app set {} {} --venv", p.slug, a.app_id)),
+            "{}",
+            a.warnings[0]
         );
-        // The app's dir wins over the root; `bin/python` is what makes a venv.
+        assert!(
+            plan.apps[1].warnings.is_empty(),
+            "{:?}",
+            plan.apps[1].warnings
+        );
+        // The setting: a path wins over the look, off turns it off, a
+        // wrong path is a pre-flight error.
         let t = tempfile::tempdir().unwrap();
-        let (root, app) = (t.path().join("r"), t.path().join("r/app"));
-        std::fs::create_dir_all(root.join(".venv/bin")).unwrap();
-        std::fs::create_dir_all(app.join("venv")).unwrap();
-        assert_eq!(find_venv(&app, &root), None, "an empty dir is not a venv");
-        std::fs::write(root.join(".venv/bin/python"), "").unwrap();
-        assert_eq!(find_venv(&app, &root), Some(root.join(".venv")));
-        std::fs::create_dir_all(app.join("venv/bin")).unwrap();
-        std::fs::write(app.join("venv/bin/python"), "").unwrap();
-        assert_eq!(find_venv(&app, &root), Some(app.join("venv")));
+        std::fs::create_dir_all(t.path().join("envs/x/bin")).unwrap();
+        std::fs::write(t.path().join("envs/x/bin/python"), "").unwrap();
+        std::fs::write(t.path().join("envs/x/pyvenv.cfg"), "").unwrap();
+        let mut a0 = p.apps[0].clone();
+        a0.venv = VenvSetting::Path(t.path().join("envs/x").display().to_string());
+        db.update_app(&a0).unwrap();
+        let p = db.get_project(&p.slug).unwrap().unwrap();
+        assert_eq!(p.apps[0].venv, a0.venv, "stored and read back");
+        let plan = build(
+            &db,
+            &Config::default(),
+            &p,
+            EnvName::Local,
+            Mode::Run,
+            &[],
+            &|_| true,
+        )
+        .unwrap();
+        let v = plan.apps[0].venv.as_ref().unwrap();
+        assert_eq!(
+            (v.path.clone(), v.source.clone()),
+            (t.path().join("envs/x"), Source::Set)
+        );
+        let mut a0 = p.apps[0].clone();
+        a0.venv = VenvSetting::Off;
+        db.update_app(&a0).unwrap();
+        let p = db.get_project(&p.slug).unwrap().unwrap();
+        let plan = build(
+            &db,
+            &Config::default(),
+            &p,
+            EnvName::Local,
+            Mode::Run,
+            &[],
+            &|_| true,
+        )
+        .unwrap();
+        assert!(plan.apps[0].venv.is_none() && plan.apps[0].warnings.is_empty());
+        let mut a0 = p.apps[0].clone();
+        a0.venv = VenvSetting::Path("nowhere".into());
+        db.update_app(&a0).unwrap();
+        let p = db.get_project(&p.slug).unwrap().unwrap();
+        let plan = build(
+            &db,
+            &Config::default(),
+            &p,
+            EnvName::Local,
+            Mode::Run,
+            &[],
+            &|_| true,
+        )
+        .unwrap();
+        assert!(plan.apps[0].venv.is_none());
+        assert_eq!(plan.apps[0].errors.len(), 1, "{:?}", plan.apps[0].errors);
+        assert!(plan.apps[0].errors[0].contains("is not a venv"));
     }
 
     #[test]

@@ -102,11 +102,11 @@ Lint, settings, store and logs are global.
 
 ```sh
 git clone https://github.com/dhishumb/issei.git && cd issei
-git checkout v2.0.7             # optional: pin to the latest tagged release
+git checkout v2.1.0             # optional: pin to the latest tagged release
 ./scripts/install.sh            # cargo build --release → ~/.local/bin/issei
 ```
 
-To upgrade: `git fetch --tags && git checkout v2.0.7 && ./scripts/install.sh
+To upgrade: `git fetch --tags && git checkout v2.1.0 && ./scripts/install.sh
 --upgrade` (the binary only). `issei --version` says what is installed;
 [CHANGELOG.md](CHANGELOG.md) says what each version changed and whether
 anything has to be run after it (so far, nothing). See
@@ -168,6 +168,7 @@ issei launch payments --env local --mode run     # headless; Ctrl-C stops everyt
 issei launch payments billing web --mode debug   # several projects as one set
 issei launch payments --env-policy project-wins  # keep the repo's own .env keys for this run
 issei app set payments api --env-policy issei-wins   # that app's policy from now on (inherit = the setting)
+issei app set payments api --venv ../.venv           # the Python venv its commands run in (off | auto = look for one)
 issei profile save checkout payments billing web --env qa --mode debug
 issei launch --profile checkout                  # the saved set; issei profile list | rm checkout
 issei alias payments-service-backend pay         # the name it goes by from now on
@@ -274,12 +275,20 @@ details and the list of everything that leaves issei.
    file's pairs, so the app sees the same values however it loads them.
 2. Every app starts in its own process group with the env injected into
    its environment as well (loaders that do not override existing vars
-   see the same values). A Python app runs in its venv (`.venv` or
-   `venv` holding `bin/python`, in the app's directory or else the
-   project root) the way `source bin/activate` would: `VIRTUAL_ENV`,
-   its `bin` first on `PATH`, no `PYTHONHOME`, for every command of the
-   app, `uv run …` included; without one, pre-flight says so. A Node
-   app gets its `node_modules/.bin` in front of `PATH`.
+   see the same values). Every app runs in the Python venv found from
+   its command's directory up to the project root (`.venv`, `venv`, or
+   a directory holding `bin/activate` and `pyvenv.cfg`), or the one its
+   *venv* setting names (Apps tab; `issei app set <project> <app>
+   --venv <path>|off|auto`; `[tool.issei] venv = "<path>"` or `false`
+   in `pyproject.toml`), the way `source bin/activate` would:
+   `VIRTUAL_ENV`, its `bin` first on `PATH`, no `PYTHONHOME`, for every
+   command of the app, `uv run …` included. A venv with no `pyvenv.cfg`
+   (or an app whose *venv activate* is on) runs its commands through
+   its own `bin/activate` instead. Pre-flight shows the venv per app
+   (`venv: <path> (found in <dir>)` or `(set)`) and warns when an app
+   that runs Python has none; an exit on an import error names the
+   venv, the `python` found, and the setting that fixes it. A Node app
+   gets its `node_modules/.bin` in front of `PATH`.
 3. Services are probed on their port; tasks must exit 0. When everything
    is up, the Run tab says *all up*.
 4. The first failure, a `q`, or `x` in the Run tab sends SIGTERM to every
