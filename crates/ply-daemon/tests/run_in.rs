@@ -570,6 +570,16 @@ async fn run_at_splits_beside_the_pane_named() {
             ServerMsg::Error(e) => assert!(e.contains("is floating"), "{e}"),
             other => panic!("expected Error, got {other:?}"),
         }
+        // `ls --json` says which panes float, so a launcher can leave them
+        // out of its split targets instead of learning from a refusal.
+        let floats: Vec<(PaneId, bool)> = sessions(&sock)
+            .await
+            .iter()
+            .filter(|s| s.name == "proj")
+            .flat_map(|s| &s.windows[job_tab as usize].panes)
+            .map(|p| (p.id, p.floating))
+            .collect();
+        assert_eq!(floats, [(job, false), (new, true)]);
     })
     .await;
     res.expect("test timed out");

@@ -50,6 +50,7 @@ pub fn ls_json(list: &[SessionInfo]) -> serde_json::Value {
                                 "title": p.title,
                                 "name": p.name,
                                 "focused": p.focused,
+                                "floating": p.floating,
                             })
                         })
                         .collect();
@@ -661,6 +662,44 @@ mod tests {
         assert!(parse_run(&args("work --")).is_err(), "nothing to run");
         assert!(parse_run(&args("--tab -- ls")).is_err(), "no session");
         assert!(parse_run(&args("work --split left -- ls")).is_err());
+    }
+
+    #[test]
+    fn ls_json_says_which_panes_float() {
+        let pane = |id, floating| ply_protocol::PaneSummary {
+            id: PaneId(id),
+            title: String::new(),
+            index: id as u32,
+            cwd: String::new(),
+            process: String::new(),
+            idle: false,
+            focused: false,
+            name: String::new(),
+            floating,
+        };
+        let panes = vec![pane(1, false), pane(2, true)];
+        let list = [SessionInfo {
+            name: "work".into(),
+            pane_count: 2,
+            attached: true,
+            panes: panes.clone(),
+            windows: vec![ply_protocol::WindowSummary {
+                index: 0,
+                name: "1".into(),
+                active: true,
+                panes,
+            }],
+            clients: 0,
+            last_used: 0,
+        }];
+        let v = ls_json(&list);
+        let floats: Vec<_> = v[0]["tabs"][0]["panes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| (p["id"].as_u64().unwrap(), p["floating"].as_bool().unwrap()))
+            .collect();
+        assert_eq!(floats, [(1, false), (2, true)]);
     }
 
     #[test]

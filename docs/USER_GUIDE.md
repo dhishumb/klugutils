@@ -133,7 +133,8 @@ ply daemon stop [--force]
   `windows_open` (windows attached now), `last_used` (unix seconds of
   the last attach or keystroke since the daemon started; 0 if none) and
   `tabs`. A pane has `id`, `index`, `cwd`, `process` (its foreground
-  process), `idle`, `title`, `name` and `focused`. `idle` means the
+  process), `idle`, `title`, `name`, `focused` and `floating` (in the
+  tab's floating layer, so `run --at` won't split it). `idle` means the
   pane's own shell has the terminal (a prompt is waiting), so typing into
   it starts a command; a `ply run` pane is never idle. One caveat: after
   a daemon hot-swap a pane is taken to have been started as a shell, so a

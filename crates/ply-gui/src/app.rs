@@ -7112,6 +7112,7 @@ mod tests {
                             idle: false,
                             focused: false,
                             name: String::new(),
+                            floating: false,
                         }
                     })
                     .collect(),

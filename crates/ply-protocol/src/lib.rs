@@ -22,8 +22,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// and per-pane cwd, process, idle and focus in `PaneSummary`. 18 =
 /// `ClosePaneById`'s session and name checks, `StopDaemon`. 19 = `Store`
 /// (the encrypted state: status, unlock, export, import, recover, seal).
-/// 20 = `FocusPaneById`. 21 = `RunPlace::SplitAt`.
-pub const PROTOCOL_VERSION: u32 = 21;
+/// 20 = `FocusPaneById`. 21 = `RunPlace::SplitAt`. 22 =
+/// `PaneSummary::floating`.
+pub const PROTOCOL_VERSION: u32 = 22;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -226,6 +227,9 @@ pub struct PaneSummary {
     pub focused: bool,
     /// The user-set label (`rename pane`); empty for none.
     pub name: String,
+    /// In its tab's floating layer rather than the tiled tree; it can't be
+    /// split (`RunPlace::SplitAt` refuses it).
+    pub floating: bool,
 }
 
 /// One tab of a session as the session picker shows it.

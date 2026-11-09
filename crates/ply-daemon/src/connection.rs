@@ -1051,6 +1051,10 @@ fn saved_session_info(name: &str, snap: &ply_protocol::LayoutSnapshot) -> Sessio
                 idle: false,
                 focused: false,
                 name: snap.pane_names.get(id).cloned().unwrap_or_default(),
+                floating: snap
+                    .windows
+                    .iter()
+                    .any(|w| w.floating.iter().any(|f| f.pane == *id)),
             })
             .collect()
     };
@@ -1115,6 +1119,10 @@ fn live_session_info(name: &str, s: &Session) -> SessionInfo {
             idle: status.is_some_and(|st| st.idle),
             focused: id == focused,
             name: s.pane_names.get(&id).cloned().unwrap_or_default(),
+            floating: s
+                .windows
+                .iter()
+                .any(|w| w.floating.iter().any(|f| f.pane == id)),
         }
     };
     let mut leaves: Vec<PaneId> = s.windows.iter().flat_map(|w| w.all_panes()).collect();

@@ -6,6 +6,14 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Added
+
+- **`ply ls --json` says which panes float.** Each pane has a
+  `floating` field. `ply run --at` refuses to split a floating pane. A
+  launcher offering split targets used to find that out only from the
+  refusal, and then had to fall back to a new tab. Now it can leave
+  those panes out up front. Protocol 22.
+
 ## [3.3.0] — 2026-11-09
 
 ### Added
