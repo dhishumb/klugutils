@@ -6,6 +6,8 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [3.2.2] — 2026-11-09
+
 ### Fixed
 
 - **Copy mode reaches the scrollback.** `⌘g [` put the cursor on the
