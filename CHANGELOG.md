@@ -6,6 +6,8 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [3.4.0] — 2026-11-09
+
 ### Added
 
 - **`ply ls --json` says which panes float.** Each pane has a
