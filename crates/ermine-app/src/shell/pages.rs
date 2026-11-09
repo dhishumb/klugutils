@@ -486,9 +486,11 @@ impl Shell {
              <code>{add}</code> bookmarks a page, <code>{add_folder}</code> into a folder (on a \
              page already bookmarked it moves it). Here, <b>move</b> asks for a folder \
              (a new name creates it), <b>rename</b> renames or nests a folder \
-             (<code>Work/Old</code>), <b>delete</b> on a folder moves its bookmarks up. \
-             <code>{jump}</code> opens one by the keys before its title (with Shift in a new \
-             tab); <b>key</b> sets its own. <span class=\"acts\">{new_folder}</span></p>",
+             (<code>Work/Old</code>), <b>delete</b> on a folder moves its bookmarks up, \
+             <b>key</b> sets a bookmark's own key. <span class=\"acts\">{new_folder}</span></p>\
+             <p class=\"lead\">To open one, press <kbd>{jump}</kbd> and then the keys \
+             before its title (with Shift for a new tab). The keys alone do nothing on \
+             this page.</p>",
             b.len(),
             b.folders().len()
         ));

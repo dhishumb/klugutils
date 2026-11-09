@@ -9,6 +9,14 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+### Changed
+
+- `ermine://bookmarks` (`Sq`) shows each bookmark's `:bookmark-jump` keys before its
+  title, and it was easy to take them for keys the page itself answers to: typing them
+  there did nothing. Only the middle of a paragraph said they follow `<Space>b`. That is
+  now a line of its own above the list: press `<Space>b` (the key bound to
+  `bookmark-jump`), then the keys, and the keys alone do nothing on the page.
+
 ## [2.0.2] — 2026-11-06
 
 ### Fixed
