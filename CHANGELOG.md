@@ -6,6 +6,8 @@ All notable changes to tatami will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [1.3.5] - 2026-11-09
+
 ### Fixed
 
 - **A restored split no longer collapses after a minute.** Outlook can
