@@ -129,7 +129,7 @@ impl HttpTab {
     /// The values `show` masks: every non-empty value of a secret var
     /// (flagged, or by the key rule) of the active profile and `shared`,
     /// and of the collection's vars; longest first.
-    fn secret_values(&self, col: usize) -> Vec<String> {
+    pub(crate) fn secret_values(&self, col: usize) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         for e in self.envs.iter().filter(|e| {
             e.name == SHARED_PROFILE || Some(e.name.as_str()) == self.active_env_name_opt()
@@ -239,6 +239,9 @@ pub struct ShownRequest {
     pub profile: String,
     /// Secret values were masked.
     pub masked: bool,
+    /// The fields `send --edit -` reads, unresolved (`{{KEY}}` kept) and
+    /// masked unless `reveal` (7.3): what Pluck edits.
+    pub edit: crate::request_edit::EditableRequest,
 }
 
 /// What a mask leaves of a secret.
@@ -259,6 +262,8 @@ pub fn show_headless(
 ) -> Result<ShownRequest, String> {
     let mut tab = open_tab(kv, rt, req)?;
     let (col, _) = tab.load_path(path)?;
+    let secrets = tab.secret_values(col);
+    let edit = tab.editable_request(&secrets, reveal);
     let job = tab.live_job();
     let r = codegen::resolve(&job.state, &job.env_vars, &job.cookies);
     let preset = job.preset.as_ref().map(|p| match p {
@@ -273,9 +278,9 @@ pub fn show_headless(
         preset,
         profile: tab.active_env_name().to_string(),
         masked: !reveal,
+        edit,
     };
     if !reveal {
-        let secrets = tab.secret_values(col);
         let m = |s: &str| mask_values(s, &secrets);
         shown.url = mask_query(&m(&shown.url));
         shown.body = masked_body(&m(&shown.body)).0;
@@ -341,9 +346,16 @@ pub(crate) fn chat_masked_param(key: &str, value: &str) -> String {
 /// found as written); anything else by `kludge_storage::mask_text` (`key=value`
 /// pairs, credential headers, a `Bearer` token, a URL's password).
 pub(crate) fn masked_body(body: &str) -> (String, bool) {
-    let Some((hidden, masked)) = json_secrets(body) else {
+    masked_body_keeping(body, |_| false)
+}
+
+/// [`masked_body`], a JSON string for which `keep` is true left as it is
+/// (`show --json`'s `edit`: a `{{KEY}}` placeholder is not a secret).
+pub(crate) fn masked_body_keeping(body: &str, keep: fn(&str) -> bool) -> (String, bool) {
+    let Some((mut hidden, masked)) = json_secrets(body) else {
         return kludge_storage::mask_text(body);
     };
+    hidden.retain(|s| !keep(s));
     if hidden.is_empty() {
         return (body.to_string(), false);
     }
@@ -452,7 +464,7 @@ fn body_text(b: &Body) -> String {
 }
 
 /// `s` with every secret value in `secrets` (longest first) masked.
-fn mask_values(s: &str, secrets: &[String]) -> String {
+pub(crate) fn mask_values(s: &str, secrets: &[String]) -> String {
     let mut out = s.to_string();
     for v in secrets {
         out = out.replace(v.as_str(), SHOW_MASK);
@@ -507,16 +519,54 @@ pub fn send_headless(
     path: &str,
     provider: Option<&str>,
 ) -> Result<SendOutcome, String> {
-    let mut tab = open_tab(kv, rt.clone(), req)?;
-    let (col, _) = tab.load_path(path)?;
+    send_edited_headless(kv, rt, req, path, provider, None).map_err(SendError::into_message)
+}
+
+/// Why [`send_edited_headless`] sent nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SendError {
+    /// The edit does not apply to the request (a usage error: exit 2); the
+    /// problem line (`request_edit::problem`).
+    Edit(String),
+    /// The request could not be sent (exit 1).
+    Send(String),
+}
+
+impl SendError {
+    /// The message, whichever it is.
+    pub fn into_message(self) -> String {
+        match self {
+            Self::Edit(m) | Self::Send(m) => m,
+        }
+    }
+}
+
+/// [`send_headless`] with `edit` applied to the request after the
+/// provider's fill and before `{{KEY}}` resolves (`request_edit`'s rules;
+/// nothing saved, the history row records what was sent).
+pub fn send_edited_headless(
+    kv: Arc<dyn KvStore>,
+    rt: Handle,
+    req: &HeadlessReq,
+    path: &str,
+    provider: Option<&str>,
+    edit: Option<&crate::request_edit::RequestEdit>,
+) -> Result<SendOutcome, SendError> {
+    let mut tab = open_tab(kv, rt.clone(), req).map_err(SendError::Send)?;
+    let (col, _) = tab.load_path(path).map_err(SendError::Send)?;
     let mut provider_note = None;
     if let Some(name) = provider {
-        let (body, header, source) = tab.provider_body_blocking(name)?;
+        let (body, header, source) = tab.provider_body_blocking(name).map_err(SendError::Send)?;
         tab.apply_provider_body_to(col, body, header, false);
         provider_note = Some(format!("provider {name}: body from the {source}"));
     }
+    if let Some(e) = edit {
+        tab.apply_edit(col, e).map_err(SendError::Edit)?;
+    }
     if crate::METHODS[tab.method_idx] == "WS" {
-        return Err("a WebSocket request: open it in the HTTP tab".into());
+        return Err(SendError::Send(
+            "a WebSocket request: open it in the HTTP tab".into(),
+        ));
     }
     let job = tab.live_job();
     let mut notes: Vec<String> = job
@@ -583,9 +633,9 @@ pub fn send_headless(
         } => {
             let mut lines = script_notes(&pre_log, &post_log);
             lines.push(message);
-            Err(lines.join("\n"))
+            Err(SendError::Send(lines.join("\n")))
         }
-        SendMsg::Head { .. } | SendMsg::Chunk(_) => Err("send: no answer".into()),
+        SendMsg::Head { .. } | SendMsg::Chunk(_) => Err(SendError::Send("send: no answer".into())),
     }
 }
 

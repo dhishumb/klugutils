@@ -54,7 +54,7 @@ use color_eyre::eyre::eyre;
 use kludge_storage::{EnvStore, KvStore};
 use kludge_tab_api::ValkeyReader;
 use kludge_tab_http::import::{CurlImportOpts, CurlImported, is_curl_command};
-use kludge_tab_http::{CodeLang, ExportFormat, HeadlessReq};
+use kludge_tab_http::{CodeLang, ExportFormat, HeadlessReq, RequestEdit, SendError};
 use serde_json::json;
 
 use crate::cli_out::{Args, Out, Usage, table};
@@ -76,6 +76,11 @@ pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()
                 && let Err(out) =
                     crate::stdin_query::resolve(query, &mut crate::stdin_query::RealStdin)
             {
+                return crate::cli_out::exit(out.emit());
+            }
+            // `send --edit -`: the edit is read (and checked) before the
+            // store opens.
+            if let Err(out) = resolve_edit(&mut cmd, &mut crate::stdin_query::RealStdin) {
                 return crate::cli_out::exit(out.emit());
             }
             let env = CliEnv::open(rt, cmd.needs_valkey())?;
@@ -135,11 +140,15 @@ pub(crate) const VERBS: &[(&str, &str)] = &[
     ),
     (
         "send",
-        "kludge http send <path> [-i] [--fail] [--provider <name>] [--profile p] [--var K=V]... [--json]\n\
+        "kludge http send <path> [-i] [--fail] [--provider <name>] [--edit -] [--profile p] [--var K=V]... [--json]\n\
          Send it: the status line to stderr, the body to stdout (pretty JSON on\n\
          a terminal, as received when piped); -i adds the headers; checks print\n\
          to stderr. Exit 1 when a check failed, or a non-2xx with --fail.\n\
-         --provider fills the runprovider request's body from that provider first.",
+         --provider fills the runprovider request's body from that provider first.\n\
+         --edit - reads one JSON object on stdin and sends the request changed by it\n\
+         ({\"method\", \"url\", \"headers\": {\"Name\": \"value\" | null}, \"body\": \"...\" | null,\n\
+         \"body_kind\"}; omitted fields keep the saved value, ******** keeps a masked\n\
+         one); nothing is saved. A bad edit is exit 2 with one line, nothing sent.",
     ),
     (
         "token",
@@ -229,6 +238,9 @@ pub(crate) fn usage_of(verb: &str) -> &'static str {
 
 /// A usage error of `verb` (exit 2, its help on stderr).
 fn usage(verb: &str, u: Usage) -> Out {
+    if let Some(problem) = u.0.strip_prefix(EDIT_PREFIX) {
+        return edit_error(problem);
+    }
     Out::usage_error(usage_of(verb), format_args!("http {verb}: {u}"))
 }
 
@@ -247,6 +259,8 @@ enum Verb {
         include: bool,
         fail: bool,
         provider: Option<String>,
+        /// `--edit -`.
+        edit: Edit,
     },
     Token {
         path: String,
@@ -285,6 +299,72 @@ enum Verb {
     ProviderShow {
         name: String,
     },
+}
+
+/// `send --edit`: none, `-` (stdin, not read yet), or the edit read.
+#[derive(Debug, Clone, PartialEq, Default)]
+enum Edit {
+    #[default]
+    No,
+    Stdin,
+    Read(RequestEdit),
+}
+
+/// The start of every `send --edit` problem line (exit 2).
+pub(crate) const EDIT_PREFIX: &str = "kludge: http send --edit: ";
+
+/// `--edit` was given something other than `-`.
+pub(crate) const EDIT_TAKES_DASH: &str =
+    "takes only - (one JSON object on stdin; never the edit in argv)";
+
+/// Stdin is a terminal: the edit is never prompted for.
+pub(crate) const EDIT_STDIN_IS_TERMINAL: &str = "stdin is a terminal - pipe the edit (printf %s '{\"url\":\"...\"}' | kludge http send <path> --edit -)";
+
+/// The edit was never read (a caller skipped [`resolve_edit`]).
+const EDIT_STDIN_UNREAD: &str = "the edit on stdin was not read";
+
+/// The stderr line of an edit problem (`problem` is
+/// `kludge_tab_http::request_edit::problem`'s, or one above).
+pub(crate) fn edit_line(problem: &str) -> String {
+    format!("{EDIT_PREFIX}{problem}")
+}
+
+/// An edit problem: exit 2, the one line, nothing else.
+fn edit_error(problem: &str) -> Out {
+    Out {
+        notes: vec![edit_line(problem)],
+        usage: true,
+        ..Out::default()
+    }
+}
+
+/// The stderr line naming what an edited send changed (field and header
+/// names, never a value).
+pub(crate) fn edited_note(edit: &RequestEdit) -> String {
+    format!(
+        "http send: edited for this send, not saved: {}",
+        edit.summary()
+    )
+}
+
+/// Read `send --edit -`'s JSON from `input` into `cmd` (no-op for any
+/// other verb): a terminal stdin is refused, never waited on; a bad edit
+/// is its one line (exit 2).
+fn resolve_edit(cmd: &mut Cmd, input: &mut dyn crate::stdin_query::QueryInput) -> Result<(), Out> {
+    let Verb::Send { edit, .. } = &mut cmd.verb else {
+        return Ok(());
+    };
+    if *edit != Edit::Stdin {
+        return Ok(());
+    }
+    if input.is_tty() {
+        return Err(edit_error(EDIT_STDIN_IS_TERMINAL));
+    }
+    let text = input
+        .read_all()
+        .map_err(|e| edit_error(&format!("stdin: {e}")))?;
+    *edit = Edit::Read(RequestEdit::parse(&text).map_err(|p| edit_error(&p))?);
+    Ok(())
 }
 
 /// A verb with the options every verb reads.
@@ -341,11 +421,20 @@ fn parse_verb(verb: &str, args: &[String]) -> Result<Cmd, Usage> {
             let include = a.flag(&["-i", "--include"]);
             let fail = a.flag(&["--fail", "-f"]);
             let provider = a.value(&["--provider"])?;
+            let edit = match a
+                .value(&["--edit"])
+                .map_err(|_| Usage(edit_line(EDIT_TAKES_DASH)))?
+            {
+                None => Edit::No,
+                Some(v) if v == "-" => Edit::Stdin,
+                Some(_) => return Err(Usage(edit_line(EDIT_TAKES_DASH))),
+            };
             Verb::Send {
                 path: one(a)?,
                 include,
                 fail,
                 provider,
+                edit,
             }
         }
         "token" => {
@@ -533,6 +622,16 @@ fn valkey_reader(
 /// same in two steps, so a usage error answers before the store opens.
 #[cfg(test)]
 pub(crate) fn run_verb(env: &CliEnv, args: &[String]) -> Out {
+    run_verb_in(env, args, &mut crate::stdin_query::tests::Piped::new(""))
+}
+
+/// [`run_verb`] with `stdin` as the process's stdin (`send --edit -`).
+#[cfg(test)]
+pub(crate) fn run_verb_in(
+    env: &CliEnv,
+    args: &[String],
+    stdin: &mut dyn crate::stdin_query::QueryInput,
+) -> Out {
     let verb = args.first().map(String::as_str).unwrap_or("");
     if verb == "import" {
         // `import --curl`, saved straight into `env`'s store (no server).
@@ -549,7 +648,10 @@ pub(crate) fn run_verb(env: &CliEnv, args: &[String]) -> Out {
         });
     }
     match parse_verb(verb, args.get(1..).unwrap_or(&[])) {
-        Ok(cmd) => exec(env, cmd),
+        Ok(mut cmd) => match resolve_edit(&mut cmd, stdin) {
+            Ok(()) => exec(env, cmd),
+            Err(out) => out,
+        },
         Err(u) => usage(verb, u),
     }
 }
@@ -618,10 +720,33 @@ fn exec(env: &CliEnv, cmd: Cmd) -> Out {
             include,
             fail: fail_non_2xx,
             provider,
-        } => match kludge_tab_http::send_headless(kv, rt, &req, &path, provider.as_deref()) {
-            Err(e) => fail("send", e),
-            Ok(o) => send_out(&o, json, include, fail_non_2xx, env.tty),
-        },
+            edit,
+        } => {
+            let edit = match edit {
+                Edit::No => None,
+                Edit::Read(e) => Some(e),
+                // `run` / `run_verb` read it first; never sent unread.
+                Edit::Stdin => return edit_error(EDIT_STDIN_UNREAD),
+            };
+            match kludge_tab_http::send_edited_headless(
+                kv,
+                rt,
+                &req,
+                &path,
+                provider.as_deref(),
+                edit.as_ref(),
+            ) {
+                Err(SendError::Edit(p)) => edit_error(&p),
+                Err(SendError::Send(e)) => fail("send", e),
+                Ok(o) => {
+                    let mut out = send_out(&o, json, include, fail_non_2xx, env.tty);
+                    if let Some(e) = &edit {
+                        out.notes.insert(0, edited_note(e));
+                    }
+                    out
+                }
+            }
+        }
         Verb::Token { path } => match kludge_tab_http::token_headless(kv, rt, &req, &path) {
             Err(e) => fail("token", e),
             Ok(t) => Out::data(json, json!(t), format!("{}\n", t.token)),
@@ -1300,6 +1425,9 @@ fn help_text() -> String {
 }
 
 #[cfg(test)]
+mod edit_tests;
+
+#[cfg(test)]
 pub(crate) mod tests {
     use super::*;
 
@@ -1459,6 +1587,27 @@ pub(crate) mod tests {
         pub token_calls: std::sync::atomic::AtomicUsize,
         /// `(path, body)` of every other request.
         pub requests: std::sync::Mutex<Vec<(String, String)>>,
+        /// Every other request whole (method, headers), in order.
+        pub wire: std::sync::Mutex<Vec<Wire>>,
+    }
+
+    /// One request as the fixture's server read it.
+    #[derive(Clone, Debug, Default)]
+    pub(crate) struct Wire {
+        pub method: String,
+        pub path: String,
+        pub headers: Vec<(String, String)>,
+        pub body: String,
+    }
+
+    impl Wire {
+        /// Header `name`'s value (any case), the first.
+        pub(crate) fn header(&self, name: &str) -> Option<&str> {
+            self.headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.as_str())
+        }
     }
 
     /// One HTTP/1.1 exchange on `s`: `/token` answers a token (counted),
@@ -1470,16 +1619,19 @@ pub(crate) mod tests {
         let mut line = String::new();
         let _ = r.read_line(&mut line);
         let path = line.split_whitespace().nth(1).unwrap_or("").to_string();
+        let method = line.split_whitespace().next().unwrap_or("").to_string();
         let mut len = 0usize;
+        let mut headers = Vec::new();
         loop {
             let mut h = String::new();
             if r.read_line(&mut h).unwrap_or(0) == 0 || h.trim().is_empty() {
                 break;
             }
-            if let Some((k, v)) = h.split_once(':')
-                && k.eq_ignore_ascii_case("content-length")
-            {
-                len = v.trim().parse().unwrap_or(0);
+            if let Some((k, v)) = h.split_once(':') {
+                headers.push((k.trim().to_string(), v.trim().to_string()));
+                if k.eq_ignore_ascii_case("content-length") {
+                    len = v.trim().parse().unwrap_or(0);
+                }
             }
         }
         let mut body = vec![0u8; len];
@@ -1491,10 +1643,14 @@ pub(crate) mod tests {
                 format!(r#"{{"access_token":"tok-{n}-zz","expires_in":3600}}"#),
             )
         } else {
-            seen.requests
-                .lock()
-                .unwrap()
-                .push((path.clone(), String::from_utf8_lossy(&body).into_owned()));
+            let text = String::from_utf8_lossy(&body).into_owned();
+            seen.wire.lock().unwrap().push(Wire {
+                method,
+                path: path.clone(),
+                headers,
+                body: text.clone(),
+            });
+            seen.requests.lock().unwrap().push((path.clone(), text));
             if path.starts_with("/fail") {
                 (500, r#"{"error":"boom"}"#.to_string())
             } else {
@@ -1703,7 +1859,8 @@ pub(crate) mod tests {
                 path: "api/x".into(),
                 include: true,
                 fail: true,
-                provider: None
+                provider: None,
+                edit: Edit::No,
             }
         );
         assert_eq!(c.vars, [("A".to_string(), "1".to_string())]);

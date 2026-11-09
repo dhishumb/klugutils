@@ -1844,7 +1844,22 @@ terminal - see that crate's CLAUDE.md). `VERBS` holds each verb's usage
 status line `HTTP 200 OK  12 ms  34 B` and the checks (`ok <line>` / `x
 <line>  <detail>`) on stderr, the body on stdout (`SendOutcome::pretty`
 on a tty, else as received), `-i` puts the status and headers on stdout
-first. `history [--reveal]` / `history show <id> [--reveal]` pass
+first. **`send --edit -`** (7.3, Pluck): `parse_verb` takes `--edit`
+(`Edit::{No, Stdin, Read(RequestEdit)}`; anything but `-`, or no value,
+is `EDIT_TAKES_DASH`); `resolve_edit(cmd, &mut dyn QueryInput)` reads
+stdin before the store opens (`run` with `RealStdin`, tests through
+`run_verb_in` with `stdin_query::tests::Piped`): a terminal is
+`EDIT_STDIN_IS_TERMINAL`, never read; the text goes through
+`kludge_tab_http::RequestEdit::parse`. Every edit problem is
+`edit_error` - exit 2, the one line `edit_line(problem)` =
+`EDIT_PREFIX` (`kludge: http send --edit: `) + the problem (the tab
+crate's `request_edit::problem` / `EDIT_EMPTY`, or the two consts here;
+`usage()` turns a `Usage` carrying the prefix into that one line, not the
+help). `exec` calls `send_edited_headless`: `SendError::Edit` (a stray
+`********`, a body for a form request) is exit 2 too, `SendError::Send`
+exit 1; a send adds `edited_note` (`http send: edited for this send, not
+saved: method, headers X-A, body` - names only) first on stderr. `show
+--json` carries the tab's `ShownRequest::edit`. `history [--reveal]` / `history show <id> [--reveal]` pass
 `reveal` to `history_headless` / `history_entry_headless`, which mask
 unless it is set (the tab crate's `masked_header` / `masked_url` /
 `masked_body`, `show`'s path); a masked result adds the stderr line
@@ -1875,6 +1890,22 @@ variables file, its mode and the child env; `import_curl_flags_parse`,
 `a_taken_name_exits_1_and_replace_overwrites`,
 `dry_run_writes_nothing_and_masks`,
 `the_import_path_is_the_ls_row_and_ls_json_names_its_parts`),
+`http_cmd::edit_tests` (`http_cmd/edit_tests.rs`: the fixture's server
+records every request whole - `Seen::wire`, `Wire::header` - plus a
+collection `edit` with literal secrets in the URL, a header and a JSON
+body; `an_empty_edit_sends_the_saved_request`,
+`the_edit_changes_method_url_headers_and_body_and_saves_nothing`,
+`a_masked_value_passes_the_saved_one_through` (show's `edit` sent back:
+the server got the real values),
+`a_mask_that_is_not_the_saved_value_is_refused_and_nothing_is_sent`,
+`every_bad_input_is_exit_2_one_line_and_nothing_sent` (the exact lines,
+`--edit` without `-`, a terminal stdin, nothing on the wire),
+`the_history_row_is_what_was_sent_and_masked`,
+`the_parsed_command_never_shows_a_value`,
+`show_json_gives_the_editable_fields_unresolved_and_masked`, and under
+`tab-cloud` `the_provider_fills_then_the_edit_applies` and
+`the_providers_json_shapes_are_pinned` - `providers --json` rows `{name,
+saved}`, `providers show --json` `{name, source, body}`),
 `server::tests::http_curl_import_is_saved_before_the_reply` (a
 read-only open of the server's store file lists the request the reply
 names - what a separate `kludge http ls` sees),

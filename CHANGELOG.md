@@ -6,6 +6,38 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [7.3.0] — 2026-11-09
+
+Upgrading: `git fetch --tags && git checkout v7.3.0 && ./scripts/install.sh --upgrade` (no data change).
+
+One-shot edits for `kl http send` (Pluck changes a saved request for one
+send without saving it).
+
+- **`kl http send <path> --edit -`** reads one JSON object on stdin -
+  `{"method", "url", "headers": {"Name": "value" | null}, "body": "..." |
+  null, "body_kind"}`, every field optional - and sends the request
+  changed by it. Omitted fields keep the saved value; a header named
+  like a saved one (any case) is replaced in place and enabled, `null`
+  removes it, a new one is appended in the order given; `body: null`
+  sends none; `{{KEY}}` in an edited value resolves as usual; with
+  `--provider` the provider fills the body first and the edit applies
+  on top. Nothing is saved; the history row records what was sent,
+  masked as before. Stdin only: `--edit` takes nothing but `-`, and a
+  terminal stdin is refused.
+- **Masked passthrough.** A header value of `********`, or a header /
+  the URL / the body equal to its masked form in `show --json`'s `edit`,
+  keeps the saved value, so Pluck edits from `show --json` without
+  `--reveal`; a value still holding `********` otherwise is refused.
+- **`kl http show <path> --json`** keeps its fields (the wire form,
+  `{{KEY}}` resolved) and adds `edit`: `{method, url, headers: [{name,
+  value, enabled}], body, body_kind}` unresolved and masked (`body`
+  `null` for no body, left out for form / multipart).
+- A bad edit (not JSON, not an object, a wrong type, an unknown field, a
+  bad method, an empty URL, an unknown body kind, a stray mask) is exit
+  2 with one stderr line `kludge: http send --edit: <problem>` naming
+  the field, and nothing is sent. `kl http providers --json` / `providers
+  show --json` are unchanged; their shapes are now pinned by a test.
+
 ## [7.2.0] — 2026-11-05
 
 Upgrading: `git fetch --tags && git checkout v7.2.0 && ./scripts/install.sh --upgrade` (no data change; `[router.local] max_changed_lines` still reads as `max_change_lines`).

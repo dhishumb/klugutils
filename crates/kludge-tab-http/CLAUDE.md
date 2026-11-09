@@ -1152,7 +1152,9 @@ is `!reveal`; test kludge-core `http_cmd::tests::show_masks_the_body_unless_reve
 `send_headless` (`--provider`: `provider_body_blocking` - the entry, else
 the schema via `read_schema_blocking` - then `apply_provider_body_to(..,
 persist: false)`; `live_job` -> `execute` -> `append_history`; `Err` for a
-`SendMsg::Error`), `token_headless` (the preset's `preset_token`, else a
+`SendMsg::Error`; `send_edited_headless(.., edit: Option<&RequestEdit>)
+-> Result<_, SendError::{Edit, Send}>` is the same with a one-shot edit -
+below), `token_headless` (the preset's `preset_token`, else a
 manual OAuth's `oauth::fresh_manual` - the block `execute` now calls too
 - else a Bearer value; `TokenSource::{Cache, Fetched, Request}`; the
 `Debug` masks the token; the body is `token_of_job`, shared with hurl's
@@ -1196,6 +1198,38 @@ no cookie, profile, collection or strip write. Tests:
 `send_records_history_and_curl_matches_yc`,
 `providers_without_a_reader_need_the_cloud_addon`); the CLI's in
 kludge-core `http_cmd::tests` / `cli_out::tests`.
+
+**One-shot edits** (`request_edit.rs`, 7.3; `kl http send <path> --edit
+-`). `RequestEdit::parse(text)` reads one JSON object through an
+order-keeping visitor (`Ordered`: no `preserve_order` here, so header
+order comes from the parse) into `{method, url, headers: Vec<(name,
+Option<value>)>, body: Option<Option<String>>, body_kind}`; every
+problem is one line from `request_edit::problem` (or `EDIT_EMPTY`) -
+the CLI prefixes `kludge: http send --edit: `, exit 2. The `Debug` is
+hand-written (fields given and header names, never a value; test
+`the_debug_names_fields_never_values`). `HttpTab::apply_edit(col, edit)`
+runs on the live fields after `load_path` and the provider's fill,
+before `live_job` (so `{{KEY}}` in an edited value resolves), checking
+everything before it changes anything: a header matching a request
+header (any case) sets the first row in place and enables it, later
+rows of the name dropped; `null` removes every row of the name; a new
+one is appended. `body: null` = kind `none`; a text body for a `form` /
+`multipart` kind is refused; a body for kind `none` becomes `raw` (the
+`fill_from_request!` rule). **Masked passthrough** (`passthrough`): a
+field equal to its current value, to `MASK` (headers), or to its masked
+form - `edit_masked_header` / `edit_masked_url` / `edit_masked_body`,
+the same functions `HttpTab::editable_request` uses for `show --json`'s
+`ShownRequest::edit` (`EditableRequest { method, url, headers:
+[EditableHeader { name, value, enabled }], body, body_kind }`) - keeps
+the current value; one that still holds `MASK` otherwise is refused.
+The edit form masks unresolved text: a value that is only `{{KEY}}`
+placeholders (an `Authorization` scheme before them allowed,
+`only_placeholders`) is shown as is; else `masked_header` / the secret
+values (`mask_values`) / `mask_query` per pair / `masked_body_keeping`.
+`body_kind` names are what `BodyKind` serializes to (`none raw json form
+multipart graph_q_l`, `BODY_KIND_NAMES`, kept equal by a test). Nothing
+is saved; `append_history` records what was sent. Tests:
+`request_edit::tests`; kludge-core `http_cmd::edit_tests`.
 
 **Hurl** (`export/hurl.rs`; `kl http hurl`, the tree's `X` picker and
 the `yC` picker). `HttpTab::hurl_plan(target)`: a request path, else a

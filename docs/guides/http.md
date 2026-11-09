@@ -1241,6 +1241,62 @@ While in-flight the response status line shows a `... sending` chip.
 When the response lands you get a colored badge with status code,
 elapsed ms, size and, when the request has checks, `checks n/m`.
 
+### One-shot edits from the shell (`kl http send --edit -`)
+
+`kl http send <path> --edit -` sends a saved request changed for this
+one send, saving nothing. The edit is one JSON object on stdin (never
+in argv: a value can be a secret; a terminal stdin is refused):
+
+```sh
+printf %s '{"method":"POST","headers":{"X-Trace":"t-1","Accept":null},"body":"{\"id\":{{USER_ID}}}","body_kind":"json"}' \
+  | kl http send api/users/create --edit -
+```
+
+| Field | Takes | Does |
+| ----- | ----- | ---- |
+| `method` | `GET` `POST` `PUT` `PATCH` `DELETE` `HEAD` `OPTIONS`, any case | replaces the method |
+| `url` | a string, not empty | replaces the URL (the Params rows are still added) |
+| `headers` | `{"Name": "value" \| null}` | a name the request has (any case) gets the value in place, enabled; `null` removes it; a new name is added, in the order given. An inherited (folder / collection) header is overridden by naming it |
+| `body` | a string, or `null` | the text body (raw / json / graphql's query); `null` sends no body. Form and multipart bodies are rows: not editable here |
+| `body_kind` | `none` `raw` `json` `form` `multipart` `graph_q_l` | the body kind (the names a saved request stores) |
+
+An omitted field keeps the saved value; `{}` sends the request as saved.
+`{{KEY}}` in an edited value resolves as usual. With `--provider` the
+provider fills the body first and the edit applies on top. The history
+row records what was sent, masked as always; stderr names the fields
+changed (`http send: edited for this send, not saved: method, headers
+X-Trace, Accept, body, body_kind`).
+
+**Editing from `kl http show --json`.** Its object keeps the wire form
+(`method`, `url`, `headers`, `body` resolved) and adds `edit`: the same
+request unresolved (`{{KEY}}` kept) and masked - `{"method", "url",
+"headers": [{"name", "value", "enabled"}], "body", "body_kind"}` (`body`
+`null` for no body, left out for form / multipart). Send a field back
+unchanged and the saved value is used: a header value equal to
+`********`, or a header / the URL / the body equal to its masked form in
+`edit` (`Bearer ********`, `?token=********`, a JSON body with
+`"password": "********"`), keeps the value it stands for. A value that
+still holds `********` otherwise (a masked JSON body with one field
+changed) is refused: send the real value (`show --json --reveal`) or
+the masked one untouched.
+
+A bad edit is exit 2, one stderr line, and nothing is sent:
+
+```text
+kludge: http send --edit: not JSON (EOF while parsing a value at line 1 column 8)
+kludge: http send --edit: not a JSON object (got an array)
+kludge: http send --edit: unknown field `verb` (the fields are method, url, headers, body, body_kind)
+kludge: http send --edit: url: a string (got a number)
+kludge: http send --edit: method `YANK`: one of GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS
+kludge: http send --edit: url: empty
+kludge: http send --edit: body_kind `xml`: one of none, raw, json, form, multipart, graph_q_l
+kludge: http send --edit: headers `A`: a string or null (got an array)
+kludge: http send --edit: body: holds ******** but is not the masked saved value - send the real value (show --reveal) or the masked one unchanged
+kludge: http send --edit: takes only - (one JSON object on stdin; never the edit in argv)
+```
+
+A path that names no request is still exit 1 (`http send: no request ...`).
+
 ### Streaming
 
 A `text/event-stream` (SSE) body, or a chunked body with no length that
@@ -1656,7 +1712,9 @@ wherever they appear, the credential and secret-named headers, secret
 query values, and the body by `history show`'s rule - a JSON body's
 secret-named fields in place (`"password": "********"`, layout kept), a
 form or other text body by the free-text rule (`client_secret=********`).
-`--reveal` shows it all; the `--json` object carries `"masked"`. `kl
+`--reveal` shows it all; the `--json` object carries `"masked"`, and
+`edit` - the request unresolved and masked, the form `send --edit -`
+reads back (see One-shot edits from the shell, above). `kl
 http curl` and `kl http code` are not masked: like `yc` / `yC` they
 print a command that sends the request, secrets included.
 

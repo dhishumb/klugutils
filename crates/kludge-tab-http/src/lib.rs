@@ -122,6 +122,7 @@ mod user_token_tests;
 mod popup;
 mod profiles;
 mod providers;
+pub mod request_edit;
 mod resp_tools;
 mod response;
 mod runner;
@@ -133,12 +134,13 @@ mod test_support;
 mod tree;
 pub use headless::{
     CheckRow, CodeLang, ExportFormat, Exported, HURL_MISSING, HeadlessReq, HistoryDetail,
-    HistoryRow, HurlRun, PresetInfo, ProviderBody, ProviderRow, RequestRow, SendOutcome,
-    ShownRequest, TokenOutcome, TokenSource, export_headless, history_entry_headless,
-    history_headless, hurl_run_headless, list_headless, presets_headless,
-    provider_body_headless, providers_headless, saved_provider_names, send_headless,
-    show_headless, token_headless, token_preset_headless,
+    HistoryRow, HurlRun, PresetInfo, ProviderBody, ProviderRow, RequestRow, SendError,
+    SendOutcome, ShownRequest, TokenOutcome, TokenSource, export_headless,
+    history_entry_headless, history_headless, hurl_run_headless, list_headless,
+    presets_headless, provider_body_headless, providers_headless, saved_provider_names,
+    send_edited_headless, send_headless, show_headless, token_headless, token_preset_headless,
 };
+pub use request_edit::{EditableHeader, EditableRequest, RequestEdit};
 pub use oauth::{Pruned, prune_expired};
 pub use runner::{HeadlessOutcome, HeadlessRun, run_headless};
 use profiles::{ProfFocus, ProfIo, SideView};
