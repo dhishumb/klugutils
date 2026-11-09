@@ -2960,6 +2960,16 @@ if grep -q 'panicked' "$pw_log"; then
     fail "passwords log has a panic: $(grep -m1 'panicked' "$pw_log")"
 fi
 
+# --- install.sh stops the helpers an earlier Ermine left running from the bundle it
+# replaces (parent gone), and nothing else: fake processes, no CEF (tests/install-sweep.sh).
+while IFS= read -r line; do
+    case "$line" in
+        PASS*) pass "install sweep: ${line#PASS }" ;;
+        FAIL*) fail "install sweep: ${line#FAIL }" ;;
+        "    "*) echo "$line" ;;
+    esac
+done < <(TMPDIR=$work bash "$root/tests/install-sweep.sh" 2>&1)
+
 if ((failures > 0)); then
     echo "$failures check(s) failed"
     exit 1

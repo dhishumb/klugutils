@@ -40,6 +40,15 @@ their `Upgrading` part here names each one.
   browser (macOS, a dispatch source on the parent's exit, registered before the sandbox):
   when the browser is gone it boosts itself as at a quit, so it finishes what it was
   writing, and it ends 10 s later at the latest.
+- `install.sh --upgrade` waited for the old browser's helpers to go before it started the
+  new Ermine, but looked only in `Contents/MacOS`, never at the helpers in
+  `Contents/Frameworks`: a network service the watchdog had stranded still had the
+  profile open while the new browser started on it. It now waits (12 s at most) for every
+  process of the old bundle, and once the bundle is aside it stops the Chromium helpers
+  still running from it whose browser is gone (parent launchd or init, or no process of
+  the bundle): SIGTERM, then SIGKILL after 3 s, with one line saying how many. A browser
+  process is never one of them, nor a helper whose browser runs (another `ERMINE_DIR`'s).
+  `tests/install-sweep.sh` checks this with fake processes; the smoke test runs it.
 
 ## [2.0.2] — 2026-11-06
 

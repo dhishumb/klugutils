@@ -34,6 +34,11 @@
 # running Ermine does not answer or does not exit in time, nothing is replaced (it is never
 # killed) and the script stops as before, with ERMINE_FORCE=1 as the way past it.
 #
+# Once the old bundle is aside, Chromium helper processes (`--type=`) still running from it
+# whose browser is gone (their parent is init or no process of the bundle) are stopped:
+# SIGTERM, SIGKILL after 3 s, and one line says how many. A browser process is never one of
+# them, nor a helper whose browser runs (another ERMINE_DIR's).
+#
 # Sources for the bundle (checked in order):
 #
 #   1. $ERMINE_BUNDLE            directory holding Ermine.app (macOS) or ermine/ (Linux);
@@ -249,6 +254,72 @@ count_windows() {
 
 plural() { if [[ "$1" == 1 ]]; then echo "$1 $2"; else echo "$1 ${2}s"; fi; }
 
+# Whether process $1 (command line $2) runs from one of the directories $3...: its command
+# line starts there (macOS shows the path it was started by), or on Linux its executable
+# lies there (`/proc/PID/exe` follows a moved bundle).
+runs_from() {
+    local pid="$1" args="$2" exe="" d
+    shift 2
+    [[ -L "/proc/$pid/exe" ]] && exe="$(readlink "/proc/$pid/exe" 2>/dev/null || true)"
+    for d in "$@"; do
+        [[ "$args" == "$d/"* || "$exe" == "$d/"* ]] && return 0
+    done
+    return 1
+}
+
+# Chromium helpers (`--type=`) running from the bundle at $@ (its paths before and after
+# the move) whose browser is gone: their parent is init (ppid 1) or a process of no such
+# bundle (a subreaper such as Linux's `systemd --user`). A live helper's parent is its
+# browser or, on Linux, the zygote, both from the bundle, so the helpers of an Ermine that
+# runs (another ERMINE_DIR) never match, and no browser does (it has no `--type=`).
+orphan_helpers() {
+    local pid ppid args pargs
+    ps -A -ww -o pid=,ppid=,args= 2>/dev/null | while read -r pid ppid args; do
+        [[ "$args" == *" --type="* ]] || continue
+        runs_from "$pid" "$args" "$@" || continue
+        if [[ "$ppid" != 1 ]]; then
+            pargs="$(ps -ww -o args= -p "$ppid" 2>/dev/null)" || pargs=""
+            [[ -n "$pargs" ]] && runs_from "$ppid" "$pargs" "$@" && continue
+        fi
+        echo "$pid"
+    done
+}
+
+# Stop the helpers an earlier Ermine of the replaced bundle ($@) left behind (see the
+# header). Helpers of a browser that has just quit get a moment to go by themselves.
+sweep_orphans() {
+    local pids left p ticks=0 n
+    pids="$(orphan_helpers "$@")"
+    while [[ -n "$pids" ]] && (( ticks < 20 )); do
+        sleep 0.1
+        ticks=$((ticks + 1))
+        pids="$(orphan_helpers "$@")"
+    done
+    [[ -n "$pids" ]] || return 0
+    n="$(printf '%s\n' "$pids" | grep -c .)"
+    # shellcheck disable=SC2086 # one pid per word
+    kill -TERM $pids 2>/dev/null || true
+    ticks=0
+    while (( ticks < 30 )); do
+        left=""
+        for p in $pids; do
+            kill -0 "$p" 2>/dev/null && left="$left $p"
+        done
+        [[ -n "$left" ]] || break
+        sleep 0.1
+        ticks=$((ticks + 1))
+    done
+    if [[ -n "$left" ]]; then
+        # Only what is still an orphan of the bundle (a pid is not reused meanwhile).
+        for p in $(orphan_helpers "$@"); do
+            [[ " $left " == *" $p "* ]] && kill -KILL "$p" 2>/dev/null || true
+        done
+    fi
+    local what="helper processes"
+    [[ "$n" == 1 ]] && what="helper process"
+    ok "stopped $n $what an earlier Ermine left running after its browser exited"
+}
+
 # $1 the installed executable, then candidate ermine-cli paths (the installed copy's, the
 # new bundle's: RPC protocol 1 since 1.0, so either can talk to either).
 swap_out() {
@@ -315,9 +386,15 @@ swap_out() {
         sleep 0.1
         ticks=$((ticks + 1))
     done
-    # Chromium's helpers go with the browser; give them a moment before their files do.
+    # Chromium's helpers go with the browser; give them a moment before their files do, and
+    # before the next browser opens the profile. All of the bundle's processes: until 2.0.2
+    # this looked in Contents/MacOS only, never at the helpers in Contents/Frameworks, so a
+    # network service the teardown watchdog had stranded still had the profile open when
+    # the new browser started on it. What is left after 12 s is stopped (`sweep_orphans`).
+    local root="${exe%/Contents/MacOS/*}"
+    [[ "$root" == "$exe" ]] && root="${exe%/*}"
     ticks=0
-    while pgrep -f "^${exe%/*}/" >/dev/null 2>&1 && (( ticks < 50 )); do
+    while pgrep -f "^${root}/" >/dev/null 2>&1 && (( ticks < 120 )); do
         sleep 0.1
         ticks=$((ticks + 1))
     done
@@ -637,6 +714,8 @@ rm -rf "$PREV"
 [[ -e "$DEST" ]] && mv "$DEST" "$PREV"
 mv "$STAGE" "$DEST"
 ok "installed $DEST ($(du -sh "$DEST" | cut -f1))"
+# Nothing runs from the new bundle yet: what runs from either path is the old one's.
+sweep_orphans "$DEST" "$PREV"
 
 if [[ "$OS" == "Darwin" ]]; then
     APP="$DEST"
