@@ -268,7 +268,8 @@ are created `0600` (and every file and directory is tightened on the server's st
 ## Data at rest
 
 - **The store.** `~/.kludge/kludge.db`, with its WAL and `-shm`, is
-  SQLCipher 4 (4.6.1 community, rusqlite `bundled-sqlcipher`).
+  SQLCipher 4 (4.19.0 community over SQLite 3.53.4 since 7.3.1, 4.6.1
+  before; rusqlite 0.41 `bundled-sqlcipher`).
   - Crypto: CommonCrypto on macOS, with no libcrypto linked
     (`otool -L` shows the Security framework only). Other targets
     vendor OpenSSL.
@@ -500,6 +501,38 @@ gate. Its exit status is the gate.
 | RUSTSEC-2026-0374 | basic-toml 0.1.10 (unmaintained) | 7.1, only inside age's i18n proc macro (i18n-embed-fl -> i18n-config), which parses age's bundled i18n.toml at compile time; not linked into kludge (Pluck ignores it alike) |
 | RUSTSEC-2026-0173 | proc-macro-error2 2.0.1 (unmaintained) | 7.1, also only in i18n-embed-fl, a proc macro the compiler runs; not in the binary |
 
+- **RUSTSEC-2026-0459 (7.3.1): a bundled SQLite still affected.** SQLite
+  before 3.54.0 can return uninitialized page-cache memory when it opens
+  a database with a sibling `-wal` file whose page size differs (CVE
+  2026-119375; local, the victim must open the crafted pair). 7.3.1
+  moves rusqlite 0.37 -> 0.41.1 and libsqlite3-sys 0.35 -> 0.39.1, which
+  the advisory marks patched, so `cargo audit` no longer flags it and no
+  ignore is needed. But libsqlite3-sys 0.39.1's `bundled-sqlcipher` pins
+  `sqlcipher-src =419.0.6` (SQLCipher 4.19.0 over **SQLite 3.53.4**), and
+  the advisory's own text says that build is still affected; the fix
+  arrives with a libsqlite3-sys that takes `sqlcipher-src` 420
+  (SQLCipher 4.20.0 over SQLite 3.54.1, already published). Residual
+  exposure:
+  - The store and its `-wal` / `-shm` live in `~/.kludge` (`0700`, every
+    entry owner-only, `paths::tighten_data_dir`), or in the directory of
+    `$KLUDGE_DB_PATH` (tightened the same way, `paths::tighten`);
+    `kludge.db` is created `0600` (`sqlite_store::restrict_file`) and
+    SQLite gives its `-wal` / `-shm` the database file's mode. A crafted
+    `-wal` there needs write access to the owner's data dir, which
+    already means the owner's account.
+  - Every other database kludge opens is one it writes itself in that
+    directory (`kludge.db.pre-<tag>`, `.before-import-*`,
+    `.rollback-6x`, the dry run's copy in a private temp dir), except
+    the files at a path the user names: `kludge db import <file>`
+    attaches the export wherever it is, and `kludge db export <file>`
+    reopens its temp file beside `<file>` to check it. SQLite reads a
+    `-wal` it finds beside a database whatever the header's journal
+    mode, so a `<file>-wal` planted there would be read too; the pair
+    must still open under the passphrase the user types. Import
+    exports you made yourself, from a directory only you write.
+  - SQLCipher encrypts WAL frames under the store key; the uninitialized
+    bytes would surface in query results of the process that opened the
+    pair, not on the wire.
 - **Added in 7.1.** `age` 0.11.5 (no default features; the version Pluck
   uses) for the recovery blob, with its RustCrypto dependencies
   (x25519-dalek, chacha20poly1305, hkdf, scrypt) and i18n-embed / fluent
@@ -518,8 +551,9 @@ gate. Its exit status is the gate.
     feature for its binary download.
   - ratatui is held at 0.30.0, as above.
 - **Bundled C code.** Each item is checked against its upstream
-  advisories; none is known:
-  - the SQLite / SQLCipher amalgamation (see "Data at rest");
+  advisories; one is known:
+  - the SQLite / SQLCipher amalgamation (see "Data at rest"): SQLite
+    3.53.4 is affected by RUSTSEC-2026-0459, above;
   - `vendor/sqlite-vec` 0.1.10-alpha.4, an alpha that RustSec does not
     track;
   - `vendor/aalpaca-lite`, the owner's own MIT engine;

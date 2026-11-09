@@ -167,10 +167,10 @@ macOS / Linux are tested. Windows hasn't been; expect rough edges.
 
 | Tool                  | Purpose                                                   | Install                                          |
 | --------------------- | --------------------------------------------------------- | ------------------------------------------------ |
-| **Rust toolchain**    | `cargo build --release`. Edition 2024 → stable 1.85+      | `curl --proto =https --tlsv1.2 -sSf https://sh.rustup.rs \| sh` |
+| **Rust toolchain**    | `cargo build --release`. rusqlite 0.41 → stable 1.89+     | `curl --proto =https --tlsv1.2 -sSf https://sh.rustup.rs \| sh` |
 
 After the rustup install, restart your shell or `source $HOME/.cargo/env`,
-then verify with `rustc --version` (should print `rustc 1.85.x` or later).
+then verify with `rustc --version` (should print `rustc 1.89.x` or later).
 
 #### Strongly recommended (RAG + agents)
 
@@ -337,7 +337,7 @@ overwrite (the previous text stays in the document's history).
 ```sh
 git clone https://github.com/dhishumb/kludge
 cd kludge
-git checkout v7.3.0        # optional — pin to the latest tagged release
+git checkout v7.3.1        # optional — pin to the latest tagged release
 ./scripts/install.sh          # builds release + installs to ~/.local/bin (kludge, and kl -> kludge)
 ```
 

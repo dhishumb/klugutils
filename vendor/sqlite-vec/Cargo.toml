@@ -30,7 +30,7 @@ path = "src/lib.rs"
 [dependencies]
 # Only for `DEP_SQLITE3_INCLUDE` (build.rs). No features: kludge-storage
 # picks them (bundled SQLCipher) and Cargo unifies.
-libsqlite3-sys = "0.35"
+libsqlite3-sys = "0.39"
 
 [build-dependencies]
 cc = "1.0"

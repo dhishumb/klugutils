@@ -338,7 +338,7 @@ impl SqliteStore {
         self.path.as_deref()
     }
 
-    /// `PRAGMA cipher_version` (`4.6.1 community`); `None` for a
+    /// `PRAGMA cipher_version` (`4.19.0 community`); `None` for a
     /// connection SQLCipher does not answer.
     pub fn cipher_version(&self) -> Option<String> {
         self.read(|c| {

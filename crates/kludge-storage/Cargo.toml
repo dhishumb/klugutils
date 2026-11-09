@@ -44,7 +44,7 @@ age = { version = "0.11.5", default-features = false }
 # `OSX_10_15` exposes `kSecUseDataProtectionKeychain` (key.rs tries it
 # first).
 [target.'cfg(target_os = "macos")'.dependencies]
-rusqlite = { version = "0.37", features = ["bundled-sqlcipher", "backup"] }
+rusqlite = { version = "0.41", features = ["bundled-sqlcipher", "backup"] }
 security-framework = { version = "3.7", features = ["OSX_10_15"] }
 
 # Elsewhere (the ubuntu CI) SQLCipher needs a crypto library: OpenSSL,
@@ -52,4 +52,4 @@ security-framework = { version = "3.7", features = ["OSX_10_15"] }
 # Keychain, so a release build there refuses to open a store; tests run
 # on the debug test key.
 [target.'cfg(not(target_os = "macos"))'.dependencies]
-rusqlite = { version = "0.37", features = ["bundled-sqlcipher-vendored-openssl", "backup"] }
+rusqlite = { version = "0.41", features = ["bundled-sqlcipher-vendored-openssl", "backup"] }

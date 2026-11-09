@@ -6,6 +6,30 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [7.3.1] — 2026-11-09
+
+Upgrading: `git fetch --tags && git checkout v7.3.1 && ./scripts/install.sh --upgrade` (no data change; the store opens as it is).
+
+### Security
+
+- **rusqlite 0.37 -> 0.41.1** (libsqlite3-sys 0.35 -> 0.39.1) for
+  RUSTSEC-2026-0459: SQLite before 3.54.0 can return uninitialized
+  page-cache memory when it opens a database with a crafted sibling
+  `-wal` file (local; CVE-2026-119375). `cargo audit` is clean again.
+  The bundled SQLCipher moves 4.6.1 -> 4.19.0, but libsqlite3-sys
+  0.39.1 pins `sqlcipher-src` 419.0.6, whose SQLite is 3.53.4 - still
+  affected by the advisory's own text, until a libsqlite3-sys takes
+  `sqlcipher-src` 420 (SQLite 3.54.1). The residual exposure is in
+  `docs/security.md`: kludge opens a `-wal` only beside the store it
+  writes in `~/.kludge` (`0700`, the store `0600`), and beside the file
+  `kludge db import` / `export` is pointed at.
+- No code change: the API kludge uses compiled unchanged across
+  0.38-0.41. `vendor/sqlite-vec` now builds against libsqlite3-sys
+  0.39's SQLCipher headers. New packages in Cargo.lock: `sqlcipher-src`
+  (the amalgamation, a build dependency), `sqlite-wasm-rs` and
+  `rsqlite-vfs` (wasm32 targets only, never built here); `hashlink`
+  0.10 -> 0.12 (`hashbrown` 0.15 / `foldhash` 0.1 dropped).
+
 ## [7.3.0] — 2026-11-09
 
 Upgrading: `git fetch --tags && git checkout v7.3.0 && ./scripts/install.sh --upgrade` (no data change).

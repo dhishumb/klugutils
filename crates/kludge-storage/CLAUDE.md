@@ -59,7 +59,10 @@ data. Test: `sqlite_store::tests::a_read_only_open_reads_and_refuses_writes`.
 
 ## Encryption (7.0): `key.rs`, `encrypt_migration.rs`, `transfer.rs`
 
-**The engine.** rusqlite `bundled-sqlcipher` on macOS, built against
+**The engine.** rusqlite 0.41 `bundled-sqlcipher` on macOS (7.3.1:
+libsqlite3-sys 0.39.1, whose `sqlcipher-src` =419.0.6 is SQLCipher
+4.19.0 over SQLite 3.53.4 - the SQLite of RUSTSEC-2026-0459, see
+`docs/security.md`; 4.6.1 before), built against
 CommonCrypto (`-DSQLCIPHER_CRYPTO_CC`, the Security framework; `otool
 -L` shows no libcrypto - never set `OPENSSL_DIR` when building, or
 libsqlite3-sys links that instead); `bundled-sqlcipher-vendored-openssl`
@@ -70,9 +73,10 @@ no KDF; `encrypt_migration::apply_key`): the writer, the readers,
 defaults (AES-256-CBC, HMAC-SHA512 per 4 KiB page); WAL frames are
 encrypted too. `cipher_memory_security` stays OFF
 (`CIPHER_MEMORY_SECURITY`: measured +94% on KNN, +127% on open; in
-SQLCipher 4.6 it is process-wide and can only be switched on).
+SQLCipher 4.6 it was process-wide and could only be switched on; never
+sent, so 4.19 changes nothing).
 `SqliteStore::cipher_version()` / `encryption_line()` (`kludge db
-list`'s `store: encrypted (SQLCipher 4.6.1 community, key: Keychain
+list`'s `store: encrypted (SQLCipher 4.19.0 community, key: Keychain
 dev.dhishumb.kludge/<account>)`).
 
 **The key** (`key.rs`): `DbKey` (32 bytes; `Debug` `DbKey(****)`,
