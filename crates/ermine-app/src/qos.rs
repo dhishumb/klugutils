@@ -295,7 +295,7 @@ mod imp {
         /// The child side of `orphan_ends_after_grace`: a helper's watch, then a long sleep.
         #[test]
         fn orphan_child() {
-            if std::env::var_os("ERMINE_QOS_ORPHAN_CHILD").is_none() {
+            if std::env::var_os("QOS_TEST_ORPHAN_CHILD").is_none() {
                 return;
             }
             boost_on_signal();
@@ -311,7 +311,7 @@ mod imp {
                 .arg("-c")
                 .arg("\"$0\" --exact qos::imp::tests::orphan_child --nocapture >/dev/null 2>&1 & echo $!; sleep 1")
                 .arg(&exe)
-                .env("ERMINE_QOS_ORPHAN_CHILD", "1")
+                .env("QOS_TEST_ORPHAN_CHILD", "1")
                 .output()
                 .unwrap();
             let pid: libc::pid_t = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
