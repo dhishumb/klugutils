@@ -12,7 +12,7 @@ their `Upgrading` part here names each one.
 ### Changed
 
 - `ermine-extras` (`:jump`, `:prs`, `:term`) no longer runs from startup for everyone: it
-  was one more process (about 2.5 MB, a thread, a watcher thread in the browser) in every
+  was one more process (2.3 MB, a thread, a watcher thread in the browser) in every
   session, also for the many that never use it, and an extra entry next to Ermine in the
   process list. The bundle now carries its commands and default keys
   (`ermine-extras.json`, from `ermine-extras --manifest` at bundle time); Ermine
