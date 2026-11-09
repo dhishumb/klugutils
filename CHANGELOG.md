@@ -48,6 +48,9 @@ their `Upgrading` part here names each one.
   still running from it whose browser is gone (parent launchd or init, or no process of
   the bundle): SIGTERM, then SIGKILL after 3 s, with one line saying how many. A browser
   process is never one of them, nor a helper whose browser runs (another `ERMINE_DIR`'s).
+  On Linux, where the helpers are the browser's own executable with `--type=`, such a
+  leftover helper made `install.sh` refuse ("Ermine is running") with no Ermine running;
+  it now looks for a browser process only.
   `tests/install-sweep.sh` checks this with fake processes; the smoke test runs it.
 
 ## [2.0.2] — 2026-11-06

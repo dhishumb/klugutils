@@ -164,7 +164,10 @@ fi
 #    source tree or another prefix does not use these files.
 refuse_if_running() {
     local exe="$1"
-    if pgrep -f "^${exe}( |\$)" >/dev/null 2>&1 && [[ "${ERMINE_FORCE:-0}" != "1" ]]; then
+    # A browser (`main_pids`), not a helper: on Linux the helpers are the same executable
+    # with `--type=`, and one an earlier Ermine left behind is no running Ermine; it is
+    # stopped once the bundle is replaced (`sweep_orphans`).
+    if [[ -n "$(main_pids "$exe")" ]] && [[ "${ERMINE_FORCE:-0}" != "1" ]]; then
         warn "Ermine is running from $exe. Quit it (:quit) and re-run, or set ERMINE_FORCE=1"
         warn "to replace it anyway (the running instance keeps working until it opens a new process)."
         exit 1
