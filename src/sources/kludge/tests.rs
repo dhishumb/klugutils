@@ -7,6 +7,12 @@ use super::*;
 pub(crate) const HTTP_LS: &str = include_str!("../testdata/kludge-http-ls.json");
 pub(crate) const NOTES_LS: &str = include_str!("../testdata/kludge-notes-ls.json");
 pub(crate) const KG_SEARCH: &str = include_str!("../testdata/kludge-kg-search.json");
+// 3.20.0: `kg show <t> --json` (the shape of Kludge 7.4.0's `show_out`,
+// `kg_cmd.rs`; the lines of the search fixture's `main`), and with
+// `--notes`.
+pub(crate) const KG_SHOW_JSON: &str = include_str!("../testdata/kludge-7.4-kg-show.json");
+pub(crate) const KG_SHOW_NOTES_JSON: &str =
+    include_str!("../testdata/kludge-7.4-kg-show-notes.json");
 pub(crate) const PROFILES: &str = include_str!("../testdata/kludge-profile-list.txt");
 pub(crate) const NO_CREDS: &str = include_str!("../testdata/kludge-no-credentials.txt");
 pub(crate) const KG_ROOTS: &str = include_str!("../testdata/kludge-kg-roots.json");
@@ -676,6 +682,8 @@ impl Runner for Fake {
                 noted("[]", &format!("notes search: nothing matches `{q}`\n"))
             }
             ["notes", "search", ..] => ok(NOTES_SEARCH),
+            // A code hit's lines (3.20.0).
+            ["kg", "show", _, "--json"] => ok(KG_SHOW_JSON),
             ["kg", "neighbourhood", "nothing", ..] => {
                 noted(NEIGHBOURHOOD_EMPTY, NEIGHBOURHOOD_EMPTY_STDERR)
             }
@@ -1072,13 +1080,23 @@ fn help_rows_show_what_kludge_prints_on_stderr() {
         k.visit(&[3], "", &waker());
         std::thread::sleep(Duration::from_millis(5));
     }
+    // 3.20.0: Pluck's keys for the code index first, spelled out.
     assert_eq!(
         k.detail(id).unwrap().body,
         Body::Text {
-            text: "kludge kg - help".into(),
+            text: format!("{KG_HELP}\nkludge kg - help"),
             truncated: false
         }
     );
+    for key in [
+        "Ctrl+Shift+e",
+        "Alt+Down",
+        "Ctrl+p",
+        "Ctrl+y",
+        "Shift with them",
+    ] {
+        assert!(KG_HELP.contains(key), "{key}");
+    }
     // The profile row has no count.
     settle(&mut k, &[], "", |k| k.active.is_some());
     assert!(matches!(&k.rows_at(&[], 0, "")[0], Row::Node { tag, .. } if tag.is_empty()));
@@ -4427,4 +4445,108 @@ fn kludge_7_1_gets_the_typed_text_on_stdin_and_older_ones_in_argv() {
         )
     );
     assert_eq!(QueryKind::KgSearch.call("fib", false).1, None);
+}
+
+// ───────── 3.20.0: a code hit's lines, browsed ─────────
+
+#[test]
+fn a_code_hits_lines_are_a_code_view_and_its_row_is_coloured() {
+    use crate::sources::Tone;
+    let (mut k, f) = fake();
+    let search = [3, 0]; // Code index › Search
+    let rows = searched(&mut k, &search, "main");
+    assert_eq!(texts(&rows), ["main", "main.py"]);
+    let node = |r: &Row| match r {
+        Row::Node { id, .. } => *id,
+        _ => unreachable!(),
+    };
+    let (hit, chunk) = (node(&rows[0]), node(&rows[1]));
+    // The row: the symbol in the accent, `[fn]`, the path dim but the
+    // file's name, the lines a number, the score faint.
+    let Row::Node { text, hint, .. } = &rows[0] else {
+        unreachable!()
+    };
+    let (t, h) = k.row_spans(hit, text, hint).expect("a hit is coloured");
+    assert_eq!((t[0].text.as_str(), t[0].tone), ("main", Tone::Key));
+    assert_eq!((h[0].text.as_str(), h[0].dim), ("[fn]", true));
+    assert!(h.iter().any(|s| s.text == "python/" && s.dim));
+    assert!(h.iter().any(|s| s.text == "main.py" && !s.dim));
+    assert!(h.iter().any(|s| s.text == ":20-28" && s.tone == Tone::Num));
+    assert!(
+        h.iter()
+            .any(|s| s.text == "  0.62" && s.tone == Tone::Faint)
+    );
+    assert_eq!(k.row_spans(INFO_ID, "x", "y"), None);
+    // Its lines: `kg show --json`, a code view once they are here.
+    assert_eq!(k.code_view(hit), None, "not before its lines");
+    k.open_detail(hit, &waker());
+    assert_eq!(
+        called(&f, ["kg", "show"])[2..],
+        ["python:main.py#main", "--json"]
+    );
+    settle(&mut k, &search, "main", |k| {
+        k.detail(hit).unwrap().body != Body::Loading
+    });
+    assert_eq!(
+        k.code_view(hit),
+        Some(CodeView {
+            file: "/Users/vgupta/source/python/main.py".into(),
+            label: "python/main.py".into(),
+            first: 20,
+            lines: 9,
+            hit: 20,
+        })
+    );
+    assert!(body_text(&k.detail(hit).unwrap().body).starts_with("def main() -> None:\n"));
+    // A hit with no symbol: its snippet, from its line.
+    let cv = k.code_view(chunk).expect("a snippet is code too");
+    assert_eq!((cv.first, cv.lines, cv.hit), (31, 2, 31));
+    // Ctrl+Shift+e's command: Kludge at a line, in the place picker.
+    assert_eq!(
+        k.open_at(hit, 23),
+        Some(Op::Pick {
+            argv: vec![
+                "/x/kludge".into(),
+                "/Users/vgupta/source/python/main.py:23".into()
+            ],
+            root: Some("/Users/vgupta/source/python".into())
+        })
+    );
+    assert!(k.is_hit(hit) && k.is_hit(chunk) && !k.is_hit(INFO_ID));
+    assert_eq!(k.open_at(INFO_ID, 1), None);
+}
+
+#[test]
+fn kg_show_json_with_notes_and_what_kludge_said() {
+    let s = parse::kg_show(KG_SHOW_NOTES_JSON).unwrap();
+    assert_eq!((s.start, s.code_lines()), (20, 9));
+    let spans = s.spans(
+        "kludge: kg show: the file has changed since it was indexed (8 of 9 lines) - kludge kg index\n",
+    );
+    let text = body_text(&Body::Rich {
+        spans,
+        truncated: false,
+        run: None,
+    });
+    let (code, rest) = text.split_at(text.find("[\n-- notes").unwrap());
+    assert_eq!(code.lines().count(), 9);
+    assert_eq!(
+        rest,
+        "[\n-- notes linking python:main.py#main:\n]  Decision: cache users  (line 3)\n  \
+         main.py overview  (line 1, the file)\n[\nkludge: kg show: the file has changed since \
+         it was indexed (8 of 9 lines) - kludge kg index\n]"
+    );
+    // Not its JSON (cut, or an answer Pluck cannot read): text, as before.
+    let plain = Output {
+        text: "def main():\n".into(),
+        truncated: false,
+        stderr: String::new(),
+    };
+    assert!(matches!(code_payload(plain), Payload::Text(Ok(_))));
+    let cut = Output {
+        text: KG_SHOW_JSON.into(),
+        truncated: true,
+        stderr: String::new(),
+    };
+    assert!(matches!(code_payload(cut), Payload::Text(Ok((_, true)))));
 }

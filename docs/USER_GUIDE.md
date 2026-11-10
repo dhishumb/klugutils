@@ -529,7 +529,7 @@ is dropped when its view closes; none is ever written to the log.
 | **Profile: local** | The profile Kludge's Cloud uses (`--profile`; `kludge_profile`). `Enter` lists `kludge profile list`; picking one saves it as `kludge_profile`; **Kludge's active** follows Kludge's own `[profiles] active`. The search field then says `Search Kludge (dev)`. |
 | **Profile › *name* env** | After the profiles, one level per profile with its keys (`kludge profile show`, Kludge 5.19.0 or newer), in two groups, **HTTP** (the HTTP tab's `{{KEY}}`s) and **Env** (the environment of what a Kludge session starts). Each row is `KEY  value`; a secret value, or one Kludge hides because its name looks secret, shows as `••••••••` until `Ctrl+e`, which fetches the real values for that profile and hides them again on a second press, when you leave the profile's levels or when the panel closes. `Ctrl+c` copies a key's real value, kept out of Pluck's history. `Enter` edits a value: the search field becomes the value (dots for a secret until `Ctrl+e`), filled with the real value; `Ctrl+s` turns secret on or off; `Enter` saves it (`kludge profile set`, the value on stdin, never on a command line), `Esc` cancels. `Ctrl+n` in **HTTP** or **Env** adds a key: type its name (letters, digits and `_`, not starting with a digit), `Enter`, then its value as above. `Ctrl+Backspace` deletes a key once you press it a second time within 3 s (`kludge profile unset`). With an older Kludge the level says `needs a newer Kludge (update Kludge)` and nothing else. |
 | **Notes** | **Search text…** and **Related (vector)…** (type, and `kludge notes search` runs after a short pause), then the category tree (`a/b/c` → nested levels; pinned notes first, then newest), then **Help**. `Enter` on a note shows its markdown (`notes show --raw`); `Ctrl+c` copies it. |
-| **Code index (kg)** | The verbs of `kludge kg --help`, in its order. **Search** and **Symbol**: type, and the hits come back (a newer search stops the older one); `Enter` shows the symbol's source (`kg show`), `Ctrl+Enter` asks which Ply session to open Kludge's editor at the line in (see **Open Kludge**), `Ctrl+c` copies `path:line`. **Show**, **Why**, **Neighbourhood**, **Links**: type the argument, `Enter` runs it. **Hub**, **Deps**, **Roots**: lists. **Index**: `Ctrl+Enter` indexes a root (or all) in a run view. |
+| **Code index (kg)** | The verbs of `kludge kg --help`, in its order. **Search** and **Symbol**: type, and the hits come back (a newer search stops the older one), in colour: the symbol, its kind in grey brackets (`[fn]`, `[class]`), the path in grey with the file's name in the text colour, the lines as a number, the score faint; `Enter` shows the symbol's lines (`kg show`), coloured and browsable (see [Browsing code](#browsing-code)), `Ctrl+Enter` asks which Ply session to open Kludge's editor at the line in (see **Open Kludge**), `Ctrl+c` copies `path:line`. **Show**, **Why**, **Neighbourhood**, **Links**: type the argument, `Enter` runs it. **Hub**, **Deps**, **Roots**: lists (a hub's and a dependency's names in the accent, paths grey, as is a hub's report). **Help**: Pluck's keys for the code index, then `kludge kg --help`. **Index**: `Ctrl+Enter` indexes a root (or all) in a run view. |
 | **Cloud** | **Login** runs `kludge cloud login` in a run view: it gets the profile's credentials (stored ones while they are valid, else the login command) and stores them, with no AWS call, then says `logged in: dev · stored · expires in 54m` (`static keys` for fixed keys) and the Cloud levels reload. A login command that asks for something (MFA) fails there with its message; use the command line for it. **Logout** removes the stored credentials; S3 and DynamoDB list only the buckets and tables the profile names (Kludge's `cloud s3 ls` and `cloud ddb ls`); **S3** (buckets, then one level per `/`; `Enter` on a key shows it when it is text under 1 MiB), **DynamoDB** (tables, then the first 50 items; `Enter` shows one as JSON), **Valkey** (keys; `Enter` shows a value), **Vault** (paths only; values are never read). All read-only. Without credentials each shows Kludge's message. |
 | **DB** | `kludge db list`: one level per table, its rows and size in grey (the full-text indexes are not tables); a vector table also shows the dimension and model that wrote it (`403 rows  1.3 MiB  (768-dim, nomic-embed-text)`, Kludge 6.8.0 or newer). `Enter` on a table lists its rows (`kludge db rows`, Kludge 6.2.0 or newer), 200 at a time: each row is its key, then its size and the start of its value (`812 B · {"env":…`), or `••••••••` when Kludge masked a secret in it. The search field shows the table's rows and size (`… › DB › env/profiles · 5 rows  4.2 KiB`). Typing lists the keys that start with what you typed (Kludge filters, after a short pause). A last **more…** row loads the next 200 with `Enter`. A key that is not text shows as Kludge gives it, `hex:` and its bytes; the 8-byte time keys of `http/history` also show their time in grey (`2026-11-04 04:20:19 UTC · 1.3 KiB · ••••••••`), and typing `hex:` and digits lists the keys that start with them. `Ctrl+c` on a row copies its key. `Enter` on a row shows its value (`kludge db get`), pretty JSON when it is JSON; a value Kludge masked (cloud credentials, OAuth tokens, a profile's secrets and cookies, HTTP headers and parameters, any field whose name looks secret) is hidden until `Ctrl+e`, which fetches it with the secrets (`--reveal`) and hides it again on a second press or when you leave the view or close the panel. `Ctrl+c` there copies the real value, fetched with the secrets when only the masked one is shown, and kept out of Pluck's history. A value over 1 MiB is cut in the view (`… truncated`); `Ctrl+c` copies all of it. Nothing that deletes, drops or compacts is offered. With an older Kludge a table's level says `needs a newer Kludge (update Kludge)` and nothing else. |
 | **Help** | In every group: that group's `kludge <group> --help`. |
@@ -604,6 +604,50 @@ a profile key's save or delete change anything.
 **A hotkey for it.** Settings → Hotkeys → **Show Kludge**
 (`kludge_hotkey`) opens the panel straight into Kludge. It is off
 (empty) by default; for example `Ctrl+Shift+k`.
+
+### Browsing code
+
+Since 3.20.0 a code hit's lines (`Enter` on a **Search** or **Symbol**
+hit, or on an answer's code source) are drawn like a small read-only
+editor, with the same keys as [Browsing JSON](#browsing-json) where they
+mean the same thing. Each line has its number in a grey gutter. The
+hit's line (the symbol's declaration, or the line the hit names) is lit
+in the accent and the view opens on it, in the middle. A hit with no
+symbol shows its snippet the same way, numbered from its line.
+
+The code is coloured by the file's extension, lightly: keywords, strings,
+comments, numbers, and types and capitalised names. Pluck knows Rust,
+Python, JavaScript and TypeScript, Go, Java, Kotlin and C#, shell, TOML,
+YAML and JSON; anything else is plain. A comment or a string that runs
+over several lines (a block comment, a Python docstring, a Rust raw
+string) stays coloured on every line. The colours are worked out once
+when the lines arrive, not on every frame, and code over 5,000 lines is
+shown plain.
+
+Blocks fold by indentation: a line with lines indented under it (a
+function, an `if`, a class) gets a marker, and folding it hides them and
+the `}` that closes them, reading `fn main() {…}  12 lines`. Notes that
+link the symbol, and what Kludge said (`the file has changed since it
+was indexed`), are below the code, without numbers.
+
+| Key | Action |
+| --- | --- |
+| `Up` · `Down` · `PageUp` · `PageDown` · `Home` · `End` | Move the cursor line |
+| `Shift` with any of those | Select lines, from where the cursor was |
+| `Left` | Fold the block at the cursor, or go up to the block it is in. With nothing to fold or climb, back, as always |
+| `Right` · `Enter` | Unfold, or go into the block · fold or unfold the one at the cursor |
+| `Ctrl+-` · `Ctrl+=` (or `Ctrl+0`) · `Ctrl+1` .. `Ctrl+4` | Fold everything · unfold everything · show that many levels |
+| `Ctrl+f` | Find: matches lit everywhere, `2 of 5`; `Enter` or `Ctrl+g` next, `Shift+Enter` or `Ctrl+Shift+g` previous, `Esc` closes the bar. A match inside a fold opens it |
+| `Ctrl+y` | Copy the cursor's line, or the lines selected |
+| `Ctrl+p` | Copy where it is: `repo/path:line` (`python/main.py:23`), the cursor's line |
+| `Ctrl+c` | Copy all the code (not the notes below it) |
+| `Ctrl+Shift+e` | Open Kludge at the cursor's line: `kludge <file>:<line>` in the Ply place you pick, as `Ctrl+Enter` does |
+| `Ctrl+Enter` | Open Kludge at the hit's line (as before) |
+| `Alt+Down` · `Alt+Up` | The next or previous code hit of the same list, shown in place; its row is selected when you go back |
+
+The footer shows the main ones: `Ctrl+f find   Ctrl+y line   Ctrl+p
+path   Ctrl+Shift+e Kludge here   Alt+Down next hit   Ctrl+c copy`.
+**Code index (kg) › Help** lists them all before Kludge's own help.
 
 ## HTTP
 
@@ -1170,6 +1214,7 @@ Clipboard only; on macOS `Cmd` works in place of `Ctrl` for them.
 | `Ctrl+o` (Kludge) | The row's last run (token, Login, Logout, index) |
 | `Enter` · `Ctrl+Enter` · `Ctrl+Shift+Enter` · `Ctrl+c` · `Ctrl+t` · `Ctrl+Shift+e` (HTTP, a request) | Details (`http show`) · send, in the panel (`REAL AWS`: press twice within 3 s) · Edit and send (Kludge 7.3.0) · copy as curl · copy its token · open it in Kludge's HTTP tab |
 | `Up` `Down` · `Left` `Right` · `Ctrl+f` · `Ctrl+y` · `Ctrl+p` · `Ctrl+Shift+e` (a JSON body) | Move · fold or unfold · find · copy the value · copy its jq path · open it in Kludge (see Browsing JSON) |
+| `Up` `Down` (`Shift`: select) · `Left` `Right` · `Ctrl+f` · `Ctrl+y` · `Ctrl+p` · `Ctrl+c` · `Ctrl+Shift+e` · `Alt+Down` `Alt+Up` (a code hit's lines) | Move · fold or unfold a block · find · copy the line or lines · copy `repo/path:line` · copy all the code · open Kludge at the line · the next or previous hit (see Browsing code) |
 | `Ctrl+c` · `Ctrl+j` · `Ctrl+e` (HTTP, a send's view or a provider's body) | Copy the body as received · copy it pretty-printed · show the masked values |
 | `Tab` `Shift+Tab` · `Ctrl+n` · `Ctrl+Backspace` · `Ctrl+Enter` · `Esc` (Edit and send form) | Next or previous field · add a header · remove the header with focus · send once (nothing saved) · cancel |
 | `Enter` · `Ctrl+Enter` · `Ctrl+o` (HTTP › Providers, a provider) | Its body, formatted · send the runprovider request with it · its last send |

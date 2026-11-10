@@ -156,6 +156,24 @@ pub enum Body {
     },
 }
 
+/// A detail that is code (3.20.0, a code hit's `kg show`): drawn a line
+/// at a time with a line-number gutter, coloured by `file`'s extension,
+/// browsed like JSON (`app/jsonui.rs`). The body's first `lines` lines
+/// are the code; what follows (Kludge's notes) is drawn plain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodeView {
+    /// The file, absolute: what Open in Kludge opens.
+    pub file: String,
+    /// `repo/path`: what `Ctrl+p` copies, with the line.
+    pub label: String,
+    /// The number of the body's first line.
+    pub first: u32,
+    /// How many of the body's lines are code.
+    pub lines: usize,
+    /// The line the hit names (its declaration): lit, and gone to.
+    pub hit: u32,
+}
+
 /// A piece of a `Body::Rich`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Span {
@@ -168,7 +186,8 @@ pub struct Span {
     pub tone: Tone,
 }
 
-/// What a piece of a formatted JSON body is, for its muted colour.
+/// What a piece of a formatted JSON body is, for its muted colour; since
+/// 3.20.0 also a piece of code (`kludge::code`) or of a code hit's row.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Tone {
     #[default]
@@ -180,6 +199,14 @@ pub enum Tone {
     Lit,
     /// `{ } [ ] , :`
     Punct,
+    /// A keyword (3.20.0).
+    Kw,
+    /// A comment (3.20.0).
+    Comment,
+    /// A type, or a capitalised name (3.20.0).
+    Type,
+    /// Fainter than dim: a hit's score (3.20.0).
+    Faint,
 }
 
 impl Span {
@@ -331,6 +358,16 @@ pub trait Source {
     /// secret spans (a view the source masks itself).
     fn can_reveal(&self, _id: u64) -> bool {
         false
+    }
+    /// Whether the detail of `id` is code (3.20.0), and where it is from.
+    /// None until its body is here.
+    fn code_view(&self, _id: u64) -> Option<CodeView> {
+        None
+    }
+    /// A row drawn in colours (3.20.0, a code hit's): the pieces of its
+    /// text and of its hint. None: drawn as text and a dim hint.
+    fn row_spans(&self, _id: u64, _text: &str, _hint: &str) -> Option<(Vec<Span>, Vec<Span>)> {
+        None
     }
     /// Keys the detail of `id` adds to the footer (after `Ctrl+c copy`).
     fn detail_keys(&self, _id: u64) -> Vec<String> {

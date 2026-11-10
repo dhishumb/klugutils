@@ -1,5 +1,59 @@
 # Changelog
 
+## v3.20.0 — 2026-11-09
+
+- **The code index gets 3.19.0's treatment.** "can the kg search also
+  get the same treatment for coloring and shortcuts". Colour, find,
+  copy, browsing keys and Open in Kludge, as the JSON viewer and the
+  note editor have them, for Kludge's code hits.
+  - **Hit rows in colour** (`kg search`, `kg symbol`, an answer's code
+    hits): the symbol in the accent, its kind in grey brackets (`[fn]`,
+    `[method]`), the path grey with the file's name in the text colour,
+    the lines a number, the score faint (`Tone::Faint`). A hub's and a
+    dependency's rows, and a hub's report and a dependency's detail,
+    are coloured too (`Source::row_spans`).
+  - **A hit's lines are code** (`kg show <t> --json`, Kludge 5.16.0's,
+    so they start at the right line; output that is not its JSON shows
+    as text, as before). A line-number gutter, the hit's line lit and
+    the view centred on it, monospace. A hit with no symbol shows its
+    snippet numbered from its line. Notes linking the symbol and
+    Kludge's stderr (`the file has changed since it was indexed`) sit
+    below the code, unnumbered.
+  - **Light syntax colouring** (`src/sources/kludge/code.rs`): a small
+    hand-written tokenizer per family, picked by extension: Rust,
+    Python, JS/TS, Go, Java/Kotlin/C#, shell, TOML, YAML, JSON; anything
+    else plain. Keywords, strings with escapes, line and block comments,
+    numbers, types and capitalised names (`Tone::Kw`, `Comment`,
+    `Type`). Coloured a line at a time with a state carried between
+    lines: block comments (Rust's nested), Python's and TOML's triple
+    quotes, Rust's raw strings (`r#"…"#`), JS template and Go raw
+    strings; Rust's lifetimes and chars told apart. No syntect or
+    tree-sitter (no new crate). Once per body, never per frame; over
+    5,000 lines the code is plain.
+  - **The same keys as JSON where they mean the same**: the cursor line
+    (`Up`, `Down`, `PageUp`, `PageDown`, `Home`, `End`), blocks folded by
+    indentation (`Left`, `Right`, `Enter`, `Ctrl+-`, `Ctrl+=`/`Ctrl+0`,
+    `Ctrl+1`..`Ctrl+4`; a folded block reads `fn main() {…}  12 lines`),
+    `Ctrl+f` find (`2 of 5`, `Enter`/`Ctrl+g` next, `Shift+Enter`/
+    `Ctrl+Shift+g` previous). New for code: `Shift` with a move selects
+    lines, `Ctrl+y` copies the line (or the lines selected), `Ctrl+p`
+    copies `repo/path:line`, `Ctrl+c` the code (not the notes below it),
+    `Ctrl+Shift+e` opens `kludge <file>:<line>` at the cursor's line
+    through the Ply place picker (`Ctrl+Enter` still opens the hit's),
+    `Alt+Down`/`Alt+Up` show the next or previous code hit of the same
+    list in place. The footer names the main ones; **Code index (kg) ›
+    Help** lists them all, spelled out, before `kludge kg --help`. None
+    clashes with the global hotkeys (`Ctrl+Shift+v`, `Ctrl+Shift+Space`,
+    `Ctrl+Shift+p`, `Ctrl+Shift+n`, `Ctrl+Shift+c`, the `Ctrl+Shift`
+    slots) or the detail's own (`Ctrl+e`, `Ctrl+j`, `Ctrl+k`); the
+    chords match exactly (3.19.0's `lead_key`), and `Alt+Down`/`Alt+Up`
+    and `Shift` with a move are taken before the plain moves.
+  - The JSON viewer's model is shared, not copied:
+    `sources/http/jsonview.rs` gains `Doc::code` (indentation blocks,
+    `lines_of`, `Folds::go`) and `app/jsonui.rs` draws both.
+  - An answer's code source without a symbol no longer carries its "Ctrl+Enter
+    opens it" text as a snippet (it is not code); its detail says the same.
+
 ## v3.19.0 — 2026-11-09
 
 - **The note editor has basic editor keys.** "the editor we use on

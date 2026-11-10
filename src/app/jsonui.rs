@@ -17,10 +17,23 @@
 //! Shift+Enter or Ctrl+Shift+g previous, Esc closes); Ctrl+y copies the
 //! value at the cursor, Ctrl+p its jq path (both masked, always);
 //! Ctrl+Shift+e opens the block in Kludge (masked, read-only).
+//!
+//! 3.20.0: "can the kg search also get the same treatment for coloring
+//! and shortcuts" (the user). A code hit's lines (`Source::code_view`)
+//! are the same view over a code `Doc` (`Doc::code`, coloured once by
+//! `kludge::code`): a line-number gutter, the hit's line lit and gone
+//! to, blocks folded by indentation with the same keys, and the same
+//! find. Its own keys (`code_keys`): Shift with a move selects lines;
+//! Ctrl+y copies the line (or the lines selected), Ctrl+p `repo/path:
+//! line`, Ctrl+c all the code; Ctrl+Shift+e opens Kludge at the cursor's
+//! line (the place picker, as Ctrl+Enter does at the hit's); Alt+Down and
+//! Alt+Up go to the next or previous hit of the list it came from.
 
 use super::*;
 use crate::outside;
+use crate::sources::CodeView;
 use crate::sources::http::jsonview::{self, Doc, Folds, Kind};
+use crate::sources::kludge::code;
 
 /// Which body a `JsonView` was built from.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,6 +42,7 @@ pub(super) struct Print {
     id: u64,
     pieces: usize,
     bytes: usize,
+    code: Option<CodeView>,
 }
 
 /// The JSON view of the open detail.
@@ -43,6 +57,10 @@ pub(super) struct JsonView {
     /// Last frame's scroll offset and height of the rows.
     offset: f32,
     height: f32,
+    /// Code (3.20.0): where it is from; None for JSON.
+    code: Option<CodeView>,
+    /// Code: the other end of the lines selected (Shift with a move).
+    anchor: Option<usize>,
 }
 
 /// The cache: the body last looked at, and its view (None: no JSON).
@@ -52,7 +70,12 @@ const FONT: f32 = 12.0;
 
 /// The body's pieces and fingerprint: Kludge's and HTTP's views only
 /// (where `http::json` formats), and not while a run is still running.
-fn print(source: SourceId, id: u64, body: &sources::Body) -> Option<(Print, Vec<sources::Span>)> {
+fn print(
+    source: SourceId,
+    id: u64,
+    body: &sources::Body,
+    code: Option<CodeView>,
+) -> Option<(Print, Vec<sources::Span>)> {
     if !matches!(source, SourceId::Kludge | SourceId::Http) {
         return None;
     }
@@ -70,8 +93,25 @@ fn print(source: SourceId, id: u64, body: &sources::Body) -> Option<(Print, Vec<
         id,
         pieces: spans.len(),
         bytes: spans.iter().map(|s| s.text.len()).sum(),
+        code,
     };
     Some((p, spans))
+}
+
+/// A code body as a document (3.20.0): its code lines coloured by the
+/// file's language (once; plain over `code::COLOUR_CAP`), what follows
+/// as it came.
+fn code_doc(spans: &[sources::Span], cv: &CodeView) -> Doc {
+    let mut lines = jsonview::lines_of(spans);
+    let n = cv.lines.min(lines.len());
+    let texts: Vec<String> = lines[..n]
+        .iter()
+        .map(|l| l.iter().map(|p| p.text.as_str()).collect())
+        .collect();
+    let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+    let coloured = code::colour(code::lang_of(&cv.file), &refs);
+    lines.splice(..n, coloured);
+    Doc::code(lines, n)
 }
 
 impl PluckApp {
@@ -82,9 +122,10 @@ impl PluckApp {
             self.json = None;
             return;
         };
+        let code = self.registry.get(d.source).and_then(|s| s.code_view(d.id));
         let Some((p, spans)) = self
             .detail_content()
-            .and_then(|c| print(d.source, d.id, &c.body))
+            .and_then(|c| print(d.source, d.id, &c.body, code.clone()))
         else {
             self.json = None;
             return;
@@ -96,22 +137,38 @@ impl PluckApp {
             .json
             .take()
             .and_then(|(q, v)| v.filter(|_| q.source == p.source && q.id == p.id));
-        let view = Doc::from_spans(&spans).map(|doc| {
+        let doc = match &code {
+            Some(cv) => Some(code_doc(&spans, cv)),
+            None => Doc::from_spans(&spans),
+        };
+        let view = doc.map(|doc| {
             // The same body revealed (or masked again): folds and cursor stay.
             match old {
-                Some(mut v) if v.doc.len() == doc.len() => {
+                Some(mut v) if v.doc.len() == doc.len() && v.code == code => {
                     v.doc = Arc::new(doc);
                     v
                 }
-                _ => JsonView {
-                    folds: Folds::initial(&doc),
-                    doc: Arc::new(doc),
-                    find: None,
-                    focus_find: false,
-                    scroll: Some(Align::Min),
-                    offset: 0.0,
-                    height: 0.0,
-                },
+                _ => {
+                    let mut folds = Folds::initial(&doc);
+                    // Code opens on the hit's line, in the middle.
+                    let mut scroll = Align::Min;
+                    if let Some(cv) = &code {
+                        let at = cv.hit.saturating_sub(cv.first) as usize;
+                        folds.cursor = at.min(doc.code.saturating_sub(1));
+                        scroll = Align::Center;
+                    }
+                    JsonView {
+                        folds,
+                        doc: Arc::new(doc),
+                        find: None,
+                        focus_find: false,
+                        scroll: Some(scroll),
+                        offset: 0.0,
+                        height: 0.0,
+                        code,
+                        anchor: None,
+                    }
+                }
             }
         });
         self.json = Some((p, view));
@@ -149,8 +206,25 @@ impl PluckApp {
             })
         };
         let chord = |k: Key, shift: bool| editor::lead_key(ctx, k, shift);
+        // `k` with exactly Alt (or exactly Shift) held: taken before the
+        // moves below, whose `consume_key` ignores extra Alt and Shift.
+        let only = |k: Key, alt: bool| {
+            ctx.input_mut(|i| {
+                let at = i.events.iter().position(|e| {
+                    matches!(e, egui::Event::Key { key, pressed: true, modifiers: m, .. }
+                        if *key == k
+                            && !(m.ctrl || m.command || m.mac_cmd)
+                            && m.alt == alt
+                            && m.shift == !alt)
+                });
+                at.map(|a| i.events.remove(a)).is_some()
+            })
+        };
         let mut said: Option<String> = None;
         let mut open_kludge = false;
+        // Code (3.20.0): Alt+Down / Alt+Up, Ctrl+Shift+e at a line.
+        let mut step_hit: Option<bool> = None;
+        let mut open_at: Option<u32> = None;
         {
             let Some(v) = self.json_view_mut() else {
                 return false;
@@ -185,6 +259,31 @@ impl PluckApp {
             let typing = ctx.memory(|m| m.has_focus(egui::Id::new("pluck-json-find")));
             let before = v.folds.cursor;
             let mut moved = false;
+            let code = v.code.is_some();
+            if code {
+                if only(Key::ArrowDown, true) {
+                    step_hit = Some(true);
+                } else if only(Key::ArrowUp, true) {
+                    step_hit = Some(false);
+                }
+                // Shift with a move selects lines.
+                for (k, f) in [
+                    (Key::ArrowUp, 0),
+                    (Key::ArrowDown, 1),
+                    (Key::PageUp, 2),
+                    (Key::PageDown, 3),
+                    (Key::Home, 4),
+                    (Key::End, 5),
+                ] {
+                    if !(typing && f >= 4) && only(k, false) {
+                        let at = v.folds.cursor;
+                        v.anchor.get_or_insert(at);
+                        v.folds.go(&doc, f, page);
+                        moved = true;
+                    }
+                }
+            }
+            let selecting = moved;
             for (k, f) in [
                 (Key::ArrowUp, 0),
                 (Key::ArrowDown, 1),
@@ -194,16 +293,13 @@ impl PluckApp {
                 (Key::End, 5),
             ] {
                 if !(typing && f >= 4) && consume(Modifiers::NONE, k) {
-                    match f {
-                        0 => v.folds.up(&doc, 1),
-                        1 => v.folds.down(&doc, 1),
-                        2 => v.folds.up(&doc, page),
-                        3 => v.folds.down(&doc, page),
-                        4 => v.folds.home(&doc),
-                        _ => v.folds.end(&doc),
-                    }
+                    v.folds.go(&doc, f, page);
+                    v.anchor = None;
                     moved = true;
                 }
+            }
+            if !selecting && v.folds.cursor != before {
+                v.anchor = None;
             }
             // Left with nothing to fold or climb is the detail's Left (back).
             if !typing && pressed(Key::ArrowLeft) && v.folds.left(&doc) {
@@ -247,32 +343,132 @@ impl PluckApp {
                 v.scroll = Some(Align::Min);
             }
             let at = v.folds.cursor;
-            if chord(Key::Y, false) {
-                said = Some(match doc.value(at) {
-                    Some(val) => copy(&val, &doc, at, "the value"),
-                    None => "no value on this line".into(),
-                });
-            }
-            if chord(Key::P, false) {
-                said = Some(match doc.path(at) {
-                    Some(p) => match paste::copy_text(&p, true) {
-                        Ok(()) => format!("copied {p}"),
+            if let Some(cv) = v.code.clone() {
+                if chord(Key::Y, false) {
+                    said = Some(v.copy_lines());
+                }
+                if chord(Key::P, false) {
+                    let place = format!("{}:{}", cv.label, v.line_number(&cv));
+                    said = Some(match paste::copy_text(&place, true) {
+                        Ok(()) => format!("copied {place}"),
                         Err(e) => e,
-                    },
-                    None => "no path on this line".into(),
-                });
+                    });
+                }
+                // Ctrl+c: the code, not Kludge's notes below it.
+                if chord(Key::C, false) {
+                    let all: Vec<String> = (0..doc.code).map(|i| doc.shown(i, false)).collect();
+                    let n = all.len();
+                    said = Some(
+                        match paste::copy_text(&format!("{}\n", all.join("\n")), true) {
+                            Ok(()) => {
+                                format!("copied {n} {}", if n == 1 { "line" } else { "lines" })
+                            }
+                            Err(e) => e,
+                        },
+                    );
+                }
+                if chord(Key::E, true) {
+                    open_at = Some(v.line_number(&cv));
+                }
+            } else {
+                if chord(Key::Y, false) {
+                    said = Some(match doc.value(at) {
+                        Some(val) => copy(&val, &doc, at, "the value"),
+                        None => "no value on this line".into(),
+                    });
+                }
+                if chord(Key::P, false) {
+                    said = Some(match doc.path(at) {
+                        Some(p) => match paste::copy_text(&p, true) {
+                            Ok(()) => format!("copied {p}"),
+                            Err(e) => e,
+                        },
+                        None => "no path on this line".into(),
+                    });
+                }
+                if chord(Key::E, true) {
+                    open_kludge = true;
+                }
             }
-            if chord(Key::E, true) {
-                open_kludge = true;
-            }
-        }
-        if open_kludge {
-            self.json_to_kludge(ctx);
         }
         if let Some(s) = said {
             self.say(s);
         }
+        if open_kludge {
+            self.json_to_kludge(ctx);
+        }
+        if let Some(line) = open_at {
+            self.code_to_kludge(ctx, line);
+            return true;
+        }
+        if let Some(forward) = step_hit {
+            self.step_hit(ctx, forward);
+            return true;
+        }
         false
+    }
+
+    /// `Ctrl+Shift+e` in code (3.20.0): `kludge <file>:<line>` where the
+    /// place picker says, as `Ctrl+Enter` opens the hit's line.
+    fn code_to_kludge(&mut self, ctx: &egui::Context, line: u32) {
+        let Some(d) = self.detail.clone() else {
+            return;
+        };
+        match self
+            .registry
+            .kludge_of(d.source)
+            .and_then(|k| k.open_at(d.id, line))
+        {
+            Some(op) => self.kludge_op(ctx, d.source, op),
+            None => self.say("Open in Kludge is for a code hit"),
+        }
+    }
+
+    /// `Alt+Down` / `Alt+Up` in code (3.20.0): the next (or previous)
+    /// code hit of the list the detail was opened from, its lines shown
+    /// in place, the row it is selected in the list.
+    pub(super) fn step_hit(&mut self, ctx: &egui::Context, forward: bool) {
+        let Some(d) = self.detail.clone() else {
+            return;
+        };
+        let rows = self.rows();
+        let target = {
+            let Some(k) = self.registry.kludge_of(d.source) else {
+                return;
+            };
+            let hit = |r: &Row| match r {
+                Row::Node {
+                    source,
+                    id,
+                    child: None,
+                    dim: false,
+                    ..
+                } if *source == d.source && k.is_hit(*id) => Some(*id),
+                _ => None,
+            };
+            let at = rows
+                .iter()
+                .position(|r| matches!(r, Row::Node { source, id, .. } if *source == d.source && *id == d.id))
+                .unwrap_or(self.selected);
+            let mut order: Box<dyn Iterator<Item = usize>> = if forward {
+                Box::new(at + 1..rows.len())
+            } else {
+                Box::new((0..at.min(rows.len())).rev())
+            };
+            order.find_map(|i| hit(&rows[i]).map(|id| (i, id)))
+        };
+        match target {
+            Some((i, id)) => {
+                self.selected = i;
+                self.scroll_to_selected = true;
+                self.open_detail(ctx, d.source, id);
+            }
+            None => self.say(if forward {
+                "no next hit: this is the last"
+            } else {
+                "no previous hit: this is the first"
+            }),
+        }
     }
 
     /// `Ctrl+Shift+e`: the block at the cursor, masked, to a private temp
@@ -390,6 +586,18 @@ impl PluckApp {
         }
         let mut clicked: Option<(usize, bool)> = None;
         let cursor = v.folds.cursor;
+        // Code (3.20.0): the gutter's width, the hit's line, the lines
+        // selected.
+        let gutter = v.code.as_ref().map(|cv| {
+            let last = cv.first as usize + doc.code.saturating_sub(1);
+            last.to_string().len()
+        });
+        let hit_row = v
+            .code
+            .as_ref()
+            .map(|cv| cv.hit.saturating_sub(cv.first) as usize)
+            .filter(|&h| h < doc.code);
+        let selected = v.anchor.map(|_| v.selection());
         let out = area.show_rows(ui, row_h, shown.len(), |ui, rows| {
             for row in rows {
                 let i = shown[row];
@@ -398,6 +606,14 @@ impl PluckApp {
                     egui::vec2(ui.available_width().max(200.0), row_h),
                     Sense::click(),
                 );
+                if hit_row == Some(i) {
+                    ui.painter()
+                        .rect_filled(rect, 3.0, pal.accent.gamma_multiply(0.16));
+                }
+                if selected.is_some_and(|(lo, hi)| (lo..=hi).contains(&i)) {
+                    ui.painter()
+                        .rect_filled(rect, 0.0, pal.selection.gamma_multiply(0.6));
+                }
                 if i == cursor {
                     ui.painter().rect_filled(rect, 3.0, pal.selection);
                 }
@@ -422,7 +638,27 @@ impl PluckApp {
                     ui.painter()
                         .add(egui::Shape::convex_polygon(pts, pal.dim, Stroke::NONE));
                 }
-                let job = line_job(
+                let mut job = LayoutJob::default();
+                // A code line's number (the lines after the code: blank).
+                if let (Some(w), Some(cv)) = (gutter, v.code.as_ref()) {
+                    let num = if i < doc.code {
+                        (cv.first as usize + i).to_string()
+                    } else {
+                        String::new()
+                    };
+                    let color = if hit_row == Some(i) {
+                        pal.accent
+                    } else {
+                        pal.dim
+                    };
+                    job.append(
+                        &format!("{num:>w$}  "),
+                        0.0,
+                        egui::TextFormat::simple(font.clone(), color),
+                    );
+                }
+                line_job(
+                    &mut job,
                     &doc,
                     i,
                     &v.folds,
@@ -447,6 +683,7 @@ impl PluckApp {
         v.height = out.inner_rect.height();
         if let Some((i, on_marker)) = clicked {
             v.folds.cursor = i;
+            v.anchor = None;
             if on_marker && matches!(doc.lines[i].kind, Kind::Open { .. }) {
                 v.folds.toggle(&doc, i);
             }
@@ -460,6 +697,16 @@ impl PluckApp {
         if self.json_view().is_some_and(|v| v.find.is_some()) {
             return vec!["Enter next   Shift+Enter previous   Esc close find".into()];
         }
+        // Code (3.20.0); the rest are in the code index's Help.
+        if self.code_view().is_some() {
+            return vec![
+                format!("{m}f find"),
+                format!("{m}y line"),
+                format!("{m}p path"),
+                format!("{m}Shift+e Kludge here"),
+                "Alt+Down next hit".into(),
+            ];
+        }
         vec![
             "Arrows browse".to_string(),
             format!("{m}f find"),
@@ -468,10 +715,62 @@ impl PluckApp {
     }
 }
 
+impl PluckApp {
+    /// The open detail's code view (3.20.0), when it is code.
+    pub(super) fn code_view(&self) -> Option<&CodeView> {
+        self.json_view().and_then(|v| v.code.as_ref())
+    }
+}
+
 impl JsonView {
     #[cfg(test)]
     pub(super) fn doc(&self) -> &Arc<Doc> {
         &self.doc
+    }
+
+    #[cfg(test)]
+    pub(super) fn anchor(&self) -> Option<usize> {
+        self.anchor
+    }
+
+    /// The lines selected (Shift with a move), else the cursor's: first
+    /// and last.
+    fn selection(&self) -> (usize, usize) {
+        let c = self.folds.cursor;
+        let a = self.anchor.unwrap_or(c);
+        (a.min(c), a.max(c))
+    }
+
+    /// Code: the file's line number at the cursor; on a line below the
+    /// code (Kludge's notes), the hit's.
+    fn line_number(&self, cv: &CodeView) -> u32 {
+        let c = self.folds.cursor;
+        if c < self.doc.code {
+            cv.first + c as u32
+        } else {
+            cv.hit
+        }
+    }
+
+    /// `Ctrl+y` in code: the cursor's line, or the lines selected.
+    fn copy_lines(&self) -> String {
+        let (lo, hi) = self.selection();
+        let lines: Vec<String> = (lo..=hi.min(self.doc.len().saturating_sub(1)))
+            .map(|i| self.doc.shown(i, false))
+            .collect();
+        let n = lines.len();
+        let mut text = lines.join("\n");
+        if n > 1 {
+            text.push('\n');
+        }
+        match paste::copy_text(&text, true) {
+            Ok(()) if n == 1 => match &self.code {
+                Some(cv) if lo < self.doc.code => format!("copied line {}", cv.first + lo as u32),
+                _ => "copied the line".into(),
+            },
+            Ok(()) => format!("copied {n} lines"),
+            Err(e) => e,
+        }
     }
 
     #[cfg(test)]
@@ -531,6 +830,7 @@ fn copy(text: &str, doc: &Doc, at: usize, what: &str) -> String {
 /// revealed), the matches on it lit, and a folded line's tail.
 #[allow(clippy::too_many_arguments)]
 fn line_job(
+    job: &mut LayoutJob,
     doc: &Doc,
     i: usize,
     folds: &Folds,
@@ -539,8 +839,7 @@ fn line_job(
     cur: Option<&(usize, std::ops::Range<usize>)>,
     font: &FontId,
     pal: &Palette,
-) -> LayoutJob {
-    let mut job = LayoutJob::default();
+) {
     let lit: Vec<(std::ops::Range<usize>, bool)> = hits
         .iter()
         .filter(|(l, _)| *l == i)
@@ -590,5 +889,4 @@ fn line_job(
         );
         job.append(&count, 0.0, egui::TextFormat::simple(font.clone(), pal.dim));
     }
-    job
 }

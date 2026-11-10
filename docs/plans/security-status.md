@@ -67,4 +67,5 @@ Work Mac: done 2026-11-06. The user upgraded each product by hand (not upgrade-a
 - **Issei 2.2.0:** `issei token …` and `issei settings get|set`.
 - **Ply 3.4.1:** debug builds never read the real recovery.pub.
 - **Ermine:** checked read-only. Its unit tests read only `$DHISHUMB_RECOVERY_PUB` (None otherwise), so the only gap is a shell that exports it, as Kludge and Ply had. Optional fix for its session.
-- **Install order (both Macs):** Ply 3.4.1, Kludge 7.4.0, Issei 2.2.0, Pluck 3.19.0.
+- **Pluck 3.20.0:** kg search hits and code details coloured, with a code view (gutter, syntax colour, folds, find, copy line and path, open in Kludge at a line, Alt+Down/Up between hits).
+- **Install order (both Macs):** Ply 3.4.1, Kludge 7.4.0, Issei 2.2.0, Pluck 3.20.0.

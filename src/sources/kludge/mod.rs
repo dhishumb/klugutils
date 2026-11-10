@@ -111,6 +111,7 @@
 //! The tree is an arena of nodes; a row's `id` is its node's index, so a
 //! detail view, a copy or a key can find what the row stands for.
 
+pub mod code;
 pub mod doctor;
 pub(crate) mod parse;
 mod run;
@@ -127,7 +128,7 @@ pub use super::cli::Runner;
 use super::cli::{self, Armed, Bin, Tool, log_line, looks_secret, verb_of};
 use super::env::{EnvEntry, Envs, KeyEdit, KeyEditor};
 use super::http::{files, form};
-use super::{Action, Body, Detail, RunState, Source, SourceId, Span, Waker};
+use super::{Action, Body, CodeView, Detail, RunState, Source, SourceId, Span, Waker};
 use crate::app::Row;
 use crate::command::{self, Failure, Output};
 use crate::platform::MOD_LABEL;
@@ -206,6 +207,35 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
 /// long.
 const CHECK_FRESH: Duration = Duration::from_secs(60);
 pub const COSTS_MONEY: &str = "costs money: Ctrl+Enter again within 3 s to run";
+
+/// What the code index's Help row says before `kludge kg --help` (3.20.0):
+/// Pluck's keys for it, spelled out.
+pub const KG_HELP: &str = "\
+The code index in Pluck (3.20.0): Kludge's kg verbs, the same kludge CLI.
+
+  Search, Symbol   type, and the hits come back: the symbol, [its kind],
+                   repo/path:lines, the score
+                   Enter: its lines   Ctrl+Enter: open Kludge at the line
+                   Ctrl+c: copy path:line
+  A hit's lines    a line number each, coloured by the file's language
+                   (Rust, Python, JS and TS, Go, Java, Kotlin, C#, shell,
+                   TOML, YAML, JSON); the hit's line lit and gone to
+                   Up Down PageUp PageDown Home End: the cursor line
+                   Shift with them: select lines
+                   Left: fold the block, or up to the one it is in
+                     (nothing to do: back)
+                   Right: unfold, or into the block   Enter: fold or unfold
+                   Ctrl+- fold all   Ctrl+= or Ctrl+0 unfold all
+                   Ctrl+1 .. Ctrl+4: fold below that depth
+                   Ctrl+f: find (Enter or Ctrl+g next, Shift+Enter or
+                     Ctrl+Shift+g previous, Esc closes it)
+                   Ctrl+y: copy the line (or the lines selected)
+                   Ctrl+p: copy repo/path:line   Ctrl+c: copy all the lines
+                   Ctrl+Shift+e: open Kludge at the cursor's line
+                   Ctrl+Enter: open Kludge at the hit's line
+                   Alt+Down, Alt+Up: the next or the previous hit
+  Hub, Deps        a root's hub, the dependencies between roots
+";
 /// What a secret value of a profile is until revealed (Kludge's own mask).
 pub(in crate::sources) const KLUDGE_MASK: &str = "********";
 
@@ -798,6 +828,14 @@ pub(in crate::sources) enum DetailState {
     Value(parse::DbValue),
     /// A body shown formatted (a provider's, 3.18.0).
     Formatted(super::http::Formatted),
+    /// A code hit's lines (`kg show --json`, 3.20.0): the pieces, cut,
+    /// the first line's number and how many lines are code.
+    Code {
+        spans: Vec<Span>,
+        truncated: bool,
+        first: u32,
+        lines: usize,
+    },
 }
 
 /// A table's level (3.10.0): `db rows` for the typed key prefix, a page
@@ -910,6 +948,9 @@ pub(in crate::sources) enum Payload {
     Text(Result<(String, bool), String>),
     /// A detail in pieces (a `kg` verb's stdout, then its stderr dim).
     Spans(Result<(Vec<Span>, bool), String>),
+    /// A code hit's `kg show --json` (3.20.0): pieces, cut, the first
+    /// line's number, the code's lines.
+    Code(Result<(Vec<Span>, bool, u32, usize), String>),
     /// `http history show`: its pieces, truncated, and whether Kludge
     /// masked it (6.12.0).
     History(Result<(Vec<Span>, bool, bool), String>),
@@ -1505,6 +1546,29 @@ pub(in crate::sources) fn text_of(o: Output) -> (String, bool) {
     (parse::strip_ansi(text), o.truncated)
 }
 
+/// A code hit's `kg show --json` (3.20.0): its lines as code; output
+/// that is not its JSON (cut, or from a Kludge that does not say it)
+/// shown as text, as before.
+fn code_payload(o: Output) -> Payload {
+    if !o.truncated
+        && let Ok(shown) = parse::kg_show(&o.text)
+    {
+        let spans = shown.spans(&o.stderr);
+        return Payload::Code(Ok((spans, false, shown.start, shown.code_lines())));
+    }
+    Payload::Text(Ok(text_of(o)))
+}
+
+/// A hit's `repo/path`: its root's last part, then the file under it.
+fn hit_label(root: &str, file: &str) -> String {
+    let root = root.trim_end_matches('/');
+    let path = file
+        .strip_prefix(root)
+        .and_then(|p| p.strip_prefix('/'))
+        .unwrap_or(file);
+    format!("{}/{path}", parse::repo_name(root))
+}
+
 impl KludgeSource {
     pub fn new(bin: PathBuf) -> KludgeSource {
         let mut k = KludgeSource::with_runner(Arc::new(Bin(bin.clone())), bin);
@@ -1728,6 +1792,15 @@ impl KludgeSource {
 
     /// A code hit's `Ctrl+Enter`: the Ply session level for typing `argv`,
     /// reached as child `PICK` of the level the panel shows.
+    /// The command the place picker opens (tests).
+    #[cfg(test)]
+    pub fn picker_argv(&self) -> Option<&[String]> {
+        match &self.nodes.get(self.picker?)?.item {
+            Item::Sessions { argv, .. } => Some(argv),
+            _ => None,
+        }
+    }
+
     pub fn set_picker(&mut self, argv: Vec<String>, root: Option<String>) {
         let n = self.insert(Built::lazy(
             "Open in Kludge",
@@ -2025,6 +2098,18 @@ impl KludgeSource {
                 (Target::Detail(id), Payload::Spans(r)) => {
                     let st = match r {
                         Ok((spans, trunc)) => DetailState::Spans(spans, trunc),
+                        Err(e) => DetailState::Failed(e),
+                    };
+                    self.details.insert(id, st);
+                }
+                (Target::Detail(id), Payload::Code(r)) => {
+                    let st = match r {
+                        Ok((spans, truncated, first, lines)) => DetailState::Code {
+                            spans,
+                            truncated,
+                            first,
+                            lines,
+                        },
                         Err(e) => DetailState::Failed(e),
                     };
                     self.details.insert(id, st);
@@ -3400,6 +3485,28 @@ impl KludgeSource {
         }
     }
 
+    /// Whether row `id` is a code hit (a search's, a symbol, an answer's
+    /// code source): `Alt+Down` and `Alt+Up` in a code view go between
+    /// them (3.20.0).
+    pub fn is_hit(&self, id: u64) -> bool {
+        matches!(self.node_of(id).map(|n| &n.item), Some(Item::Hit { .. }))
+    }
+
+    /// `Ctrl+Shift+e` in a code view (3.20.0): `kludge <file>:<line>` in
+    /// the place picker, as `Ctrl+Enter` does, at `line`.
+    pub fn open_at(&self, id: u64, line: u32) -> Option<Op> {
+        let Some(Item::Hit { file, root, .. }) = self.node_of(id).map(|n| &n.item) else {
+            return None;
+        };
+        Some(Op::Pick {
+            argv: vec![
+                self.bin.to_string_lossy().into_owned(),
+                format!("{file}:{line}"),
+            ],
+            root: Some(root.clone()),
+        })
+    }
+
     /// `Ctrl+o` on a row: its last run.
     pub fn ctrl_o(&self, id: u64) -> Option<Op> {
         let n = self.node_index(id)?;
@@ -4740,7 +4847,13 @@ impl Source for KludgeSource {
             truncated: false,
         };
         let body = match &node.item {
-            Item::Dep { text } | Item::AskSource { text } => local(text.clone()),
+            // A dependency coloured as its row is (3.20.0).
+            Item::Dep { text } => Body::Rich {
+                spans: code::dep_detail(text),
+                truncated: false,
+                run: None,
+            },
+            Item::AskSource { text } => local(text.clone()),
             Item::DynamoRow { json } => local(json.clone()),
             Item::VaultPath { path } => local(format!(
                 "{path}\n\nVault values are never read here (Kludge's Vault view is read-only too)."
@@ -4754,6 +4867,17 @@ impl Source for KludgeSource {
             Item::IndexRoot { root } => local(format!(
                 "Ctrl+Enter runs `kludge kg index {root}` here (long; it writes the index). \
                  Its output streams in; Esc leaves it running."
+            )),
+            // An answer's source with no symbol (3.20.0: no snippet).
+            Item::Hit {
+                show: None,
+                snippet,
+                file,
+                root,
+                line,
+            } if snippet.is_empty() => local(format!(
+                "{}:{line}\n\nCtrl+Enter opens it in Kludge.",
+                hit_label(root, file).replacen('/', ":", 1)
             )),
             Item::Hit {
                 show: None,
@@ -4781,6 +4905,13 @@ impl Source for KludgeSource {
                 Some(DetailState::Formatted(f)) => Body::Rich {
                     spans: f.spans.clone(),
                     truncated: f.truncated,
+                    run: None,
+                },
+                Some(DetailState::Code {
+                    spans, truncated, ..
+                }) => Body::Rich {
+                    spans: spans.clone(),
+                    truncated: *truncated,
                     run: None,
                 },
             },
@@ -4947,6 +5078,9 @@ impl Source for KludgeSource {
         let mut s3 = false;
         let kg_verb = matches!(node.item, Item::Run { .. });
         let history = matches!(node.item, Item::History { .. });
+        // A code hit's lines as JSON (3.20.0): where they start.
+        let code_hit = matches!(node.item, Item::Hit { show: Some(_), .. });
+        let hub = matches!(node.item, Item::Hub { .. } | Item::Root { .. });
         // `kg show`'s symbol (typed, or a hit's): on stdin for 7.1.0.
         let show_arg = match &node.item {
             Item::Hit { show: Some(t), .. } => Some(t.clone()),
@@ -4958,12 +5092,17 @@ impl Source for KludgeSource {
         };
         let masks = self.masks_history;
         // HTTP's Help (3.18.0): Pluck's keys for it, then Kludge's own.
-        let about = (self.menu == Menu::Http
-            && node.item
-                == (Item::Help {
+        let about = match (self.menu, &node.item) {
+            (
+                Menu::Http,
+                Item::Help {
                     group: Some("http"),
-                }))
-        .then_some(super::http::HELP);
+                },
+            ) => Some(super::http::HELP),
+            // The code index's Help (3.20.0): Pluck's keys for it first.
+            (Menu::Kludge, Item::Help { group: Some("kg") }) => Some(KG_HELP),
+            _ => None,
+        };
         let args = match &node.item {
             Item::Request { path } => {
                 let mut a = s(&["http", "show", path]);
@@ -4971,7 +5110,7 @@ impl Source for KludgeSource {
                 a
             }
             Item::Note { id } => s(&["notes", "show", id, "--raw"]),
-            Item::Hit { show: Some(t), .. } => s(&["kg", "show", t]),
+            Item::Hit { show: Some(t), .. } => s(&["kg", "show", t, "--json"]),
             Item::History { id } => s(&["http", "history", "show", id]),
             Item::Run { verb, arg } => {
                 if *verb == RunVerb::Neighbourhood {
@@ -5005,7 +5144,11 @@ impl Source for KludgeSource {
         self.spawn(Target::Detail(id), wake, move |r| {
             let (args, input) = match show_arg {
                 Some(q) if reads_stdin(r, &stdin_known) => {
-                    (parse::run_args(RunVerb::Show, "-"), Some(q))
+                    let mut a = parse::run_args(RunVerb::Show, "-");
+                    if code_hit {
+                        a.push("--json".into());
+                    }
+                    (a, Some(q))
                 }
                 _ => (args, None),
             };
@@ -5020,6 +5163,24 @@ impl Source for KludgeSource {
             }
             if history {
                 return Payload::History(out.map(|o| history_view(o, masks)));
+            }
+            if code_hit {
+                return match out {
+                    Ok(o) => code_payload(o),
+                    Err(e) => Payload::Code(Err(e)),
+                };
+            }
+            if hub {
+                return Payload::Spans(out.map(|o| {
+                    let said = !o.text.trim().is_empty();
+                    let (text, cut) = text_of(o);
+                    let spans = if said {
+                        code::hub_detail(&text)
+                    } else {
+                        vec![Span::plain(text)]
+                    };
+                    (spans, cut)
+                }));
             }
             Payload::Text(out.and_then(|o| {
                 if s3 {
@@ -5200,6 +5361,52 @@ impl Source for KludgeSource {
 
     fn copy_pretty(&mut self, id: u64) -> Option<String> {
         self.formatted(id).map(|f| super::http::copy_body(&f, true))
+    }
+
+    /// A code hit's lines (3.20.0): `kg show`'s, from where they start;
+    /// a hit with no symbol its snippet, from its line.
+    fn code_view(&self, id: u64) -> Option<CodeView> {
+        if id & (ERROR_ID | RUN_ID) != 0 {
+            return None;
+        }
+        let Some(Item::Hit {
+            file,
+            root,
+            line,
+            show,
+            snippet,
+        }) = self.node_of(id).map(|n| &n.item)
+        else {
+            return None;
+        };
+        let (first, lines) = match (show, self.details.get(&id)) {
+            (Some(_), Some(DetailState::Code { first, lines, .. })) => (*first, *lines),
+            (None, _) if !snippet.is_empty() => (*line, snippet.lines().count()),
+            _ => return None,
+        };
+        let last = first + (lines as u32).saturating_sub(1);
+        Some(CodeView {
+            file: file.clone(),
+            label: hit_label(root, file),
+            first,
+            lines,
+            hit: if (first..=last).contains(line) {
+                *line
+            } else {
+                first
+            },
+        })
+    }
+
+    /// A code hit's row (and a symbol's, a hub's, a dependency's) in
+    /// 3.18.0's tones (3.20.0).
+    fn row_spans(&self, id: u64, text: &str, hint: &str) -> Option<(Vec<Span>, Vec<Span>)> {
+        match &self.node_of(id)?.item {
+            Item::Hit { .. } => code::hit_row(text, hint),
+            Item::Hub { .. } => code::hub_row(text, hint),
+            Item::Dep { .. } => code::dep_row(text, hint),
+            _ => None,
+        }
     }
 
     fn detail_keys(&self, id: u64) -> Vec<String> {

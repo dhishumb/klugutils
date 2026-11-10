@@ -1246,7 +1246,8 @@ pub fn ask_source(src: &AskSource, roots: &[String]) -> Scored {
                         root: root.to_string(),
                         line,
                         show: symbol.map(|s| format!("{name}:{path}#{s}")),
-                        snippet: format!("{name}:{path}:{line}\n\nCtrl+Enter opens it in Kludge."),
+                        // Not code: its detail says where it is (3.20.0).
+                        snippet: String::new(),
                     },
                     (None, Some(s)) => Item::Run {
                         verb: RunVerb::Show,
@@ -1794,6 +1795,75 @@ pub fn version(text: &str) -> Option<(u32, u32, u32)> {
         it.next()?.parse().ok()?,
         it.next().and_then(|s| s.parse().ok()).unwrap_or(0),
     ))
+}
+
+/// `kg show <target> --json` (Kludge 5.16.0): one symbol's indexed
+/// lines, where they start, and the notes linking it (with `--notes`).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct KgShown {
+    pub repo: String,
+    pub path: String,
+    pub start: u32,
+    #[serde(default)]
+    pub qualname: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub notes: Vec<KgShowNote>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct KgShowNote {
+    pub title: String,
+    #[serde(default)]
+    pub line: u32,
+    /// It links the file, not the symbol.
+    #[serde(default)]
+    pub file: bool,
+}
+
+pub fn kg_show(json: &str) -> Result<KgShown, String> {
+    serde_json::from_str(json).map_err(|e| format!("kg show: {e}"))
+}
+
+impl KgShown {
+    /// The detail's pieces: the lines, then the notes linking it as
+    /// `kg show --notes` prints them (its header dim), then what Kludge
+    /// said on stderr, dim (`the file has changed since it was indexed`).
+    pub fn spans(&self, stderr: &str) -> Vec<crate::sources::Span> {
+        use crate::sources::Span;
+        let mut out = Vec::new();
+        if !self.source.is_empty() {
+            let nl = if self.source.ends_with('\n') {
+                ""
+            } else {
+                "\n"
+            };
+            out.push(Span::plain(format!("{}{nl}", self.source)));
+        }
+        if !self.notes.is_empty() {
+            let target = format!("{}:{}#{}", repo_name(&self.repo), self.path, self.qualname);
+            out.push(Span::dim(format!("\n-- notes linking {target}:\n")));
+            for n in &self.notes {
+                let what = if n.file { ", the file" } else { "" };
+                out.push(Span::plain(format!(
+                    "  {}  (line {}{what})\n",
+                    n.title, n.line
+                )));
+            }
+        }
+        let err = strip_ansi(stderr);
+        let err = err.trim();
+        if !err.is_empty() {
+            out.push(Span::dim(format!("\n{err}\n")));
+        }
+        out
+    }
+
+    /// How many of `spans`' lines are code.
+    pub fn code_lines(&self) -> usize {
+        self.source.lines().count()
+    }
 }
 
 /// The arguments of a `Run` verb (`kg show <arg>`, …).

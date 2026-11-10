@@ -4326,7 +4326,10 @@ impl PluckApp {
                     format!("{m}e reveal")
                 });
             }
-            hints.extend(src.map(|s| s.detail_keys(d.id)).unwrap_or_default());
+            // Code's own keys say how to open it (3.20.0).
+            if self.code_view().is_none() {
+                hints.extend(src.map(|s| s.detail_keys(d.id)).unwrap_or_default());
+            }
             if !json {
                 hints.push("Left back".into());
             }
@@ -4637,19 +4640,32 @@ impl PluckApp {
                         job.append(name, 0.0, fg.clone());
                     }
                     Row::Node {
+                        source,
                         text,
                         hint,
                         child,
                         dim: note,
+                        id,
                         ..
                     } => {
+                        // A code hit's row in colours (3.20.0).
+                        let coloured = (!*note && child.is_none())
+                            .then(|| {
+                                self.registry
+                                    .get(*source)
+                                    .and_then(|s| s.row_spans(*id, text, hint))
+                            })
+                            .flatten();
                         if *note {
                             job.append(hint, 0.0, dim.clone());
                         } else {
                             if child.is_some() {
                                 job.append("▸  ", 0.0, dim.clone());
                             }
-                            job.append(&one_line(text), 0.0, fg.clone());
+                            match &coloured {
+                                Some((t, _)) => append_spans(&mut job, t, 0.0, &font, pal),
+                                None => job.append(&one_line(text), 0.0, fg.clone()),
+                            }
                             if !hint.is_empty() {
                                 // Leaves line their hints up after the
                                 // widest key of the list (capped).
@@ -4669,7 +4685,10 @@ impl PluckApp {
                                     }
                                     _ => 12.0,
                                 };
-                                job.append(hint, pad, dim.clone());
+                                match &coloured {
+                                    Some((_, h)) => append_spans(&mut job, h, pad, &font, pal),
+                                    None => job.append(hint, pad, dim.clone()),
+                                }
                             }
                         }
                     }
@@ -4728,18 +4747,42 @@ impl PluckApp {
 
 /// A JSON piece's colour (3.18.0): muted hues mixed into the text colour,
 /// so they read on the light and the dark theme alike (and on a custom
-/// one); punctuation dim, plain text the text colour.
+/// one); punctuation dim, plain text the text colour. 3.20.0: code's
+/// keywords and types, comments dim, a hit's score fainter still.
 fn tone_color(tone: sources::Tone, pal: &Palette) -> Color32 {
     use sources::Tone;
     let hue = match tone {
         Tone::Text => return pal.fg,
-        Tone::Punct => return pal.dim,
+        Tone::Punct | Tone::Comment => return pal.dim,
+        Tone::Faint => return mix(pal.dim, pal.bg, 0.4),
         Tone::Key => pal.accent,
         Tone::Str => Color32::from_rgb(76, 160, 92),
         Tone::Num => Color32::from_rgb(204, 140, 52),
         Tone::Lit => Color32::from_rgb(170, 110, 200),
+        Tone::Kw => Color32::from_rgb(86, 124, 222),
+        Tone::Type => Color32::from_rgb(40, 160, 170),
     };
     mix(pal.fg, hue, 0.6)
+}
+
+/// A row's pieces (3.20.0, `Source::row_spans`) into `job`: dim ones
+/// dim, the rest in their tone.
+fn append_spans(
+    job: &mut LayoutJob,
+    spans: &[sources::Span],
+    lead: f32,
+    font: &FontId,
+    pal: &Palette,
+) {
+    for (i, s) in spans.iter().enumerate() {
+        let color = if s.dim {
+            pal.dim
+        } else {
+            tone_color(s.tone, pal)
+        };
+        let at = if i == 0 { lead } else { 0.0 };
+        job.append(&s.text, at, egui::TextFormat::simple(font.clone(), color));
+    }
 }
 
 /// `a` and `b` mixed, `t` of `b` (alpha from `a`).
@@ -7159,5 +7202,132 @@ mod tests {
             vec![key_event(Key::Escape, Modifiers::NONE)],
         );
         assert!(app.detail.is_none());
+    }
+
+    // ───────── 3.20.0: a code hit's lines, browsed ─────────
+
+    fn said(app: &PluckApp) -> String {
+        app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default()
+    }
+
+    #[test]
+    fn a_code_hits_lines_browse_copy_and_alt_down_goes_to_the_next_hit() {
+        let ctx = egui::Context::default();
+        let (mut app, _f) = kludge_app();
+        app.visible = true;
+        open_level(&mut app, &ctx, &[3, 0]);
+        type_in(&mut app, &ctx, "main");
+        assert_eq!(texts(&app), ["main", "main.py"]);
+        app.selected = 0;
+        frame(&mut app, &ctx, vec![key_event(Key::Enter, Modifiers::NONE)]);
+        frames_until(&mut app, &ctx, |a| a.code_view().is_some());
+        let cv = app.code_view().expect("its lines are code").clone();
+        assert_eq!((cv.first, cv.lines, cv.hit), (20, 9, 20));
+        assert_eq!(app.json_view().unwrap().cursor(), 0, "on the hit's line");
+        let foot = app.footer_text();
+        assert!(
+            foot.contains("Ctrl+Shift+e Kludge here") && foot.contains("Alt+Down next hit"),
+            "{foot}"
+        );
+        let ctrl =
+            |app: &mut PluckApp, k: Key| frame(app, &ctx, vec![key_event(k, Modifiers::CTRL)]);
+        // Ctrl+p: `repo/path:line`, the cursor's.
+        ctrl(&mut app, Key::P);
+        assert_eq!(said(&app), "copied python/main.py:20");
+        for _ in 0..2 {
+            frame(
+                &mut app,
+                &ctx,
+                vec![key_event(Key::ArrowDown, Modifiers::NONE)],
+            );
+        }
+        ctrl(&mut app, Key::P);
+        assert_eq!(said(&app), "copied python/main.py:22");
+        // Shift+Down selects lines; Ctrl+y copies them.
+        for _ in 0..2 {
+            frame(
+                &mut app,
+                &ctx,
+                vec![key_event(Key::ArrowDown, Modifiers::SHIFT)],
+            );
+        }
+        let v = app.json_view().unwrap();
+        assert_eq!((v.anchor(), v.cursor()), (Some(2), 4));
+        ctrl(&mut app, Key::Y);
+        assert_eq!(said(&app), "copied 3 lines");
+        // A plain move ends the selection; Ctrl+y the line.
+        frame(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::ArrowUp, Modifiers::NONE)],
+        );
+        assert_eq!(app.json_view().unwrap().anchor(), None);
+        ctrl(&mut app, Key::Y);
+        assert_eq!(said(&app), "copied line 23");
+        // Ctrl+c: all the code.
+        ctrl(&mut app, Key::C);
+        assert_eq!(said(&app), "copied 9 lines");
+        // Ctrl+f: the first match at or after the cursor.
+        ctrl(&mut app, Key::F);
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![egui::Event::Text("fibonacci".into())]);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.json_view().unwrap().cursor(), 4);
+        frame(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::Escape, Modifiers::NONE)],
+        );
+        assert!(app.detail.is_some(), "Esc closed the find bar only");
+        // Alt+Down: the next hit's lines, in place; its row selected.
+        let first = app.detail.clone().unwrap().id;
+        frame(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::ArrowDown, Modifiers::ALT)],
+        );
+        frames_until(&mut app, &ctx, |a| {
+            a.code_view().is_some_and(|c| c.first == 31)
+        });
+        assert_eq!(app.selected, 1);
+        assert_ne!(app.detail.clone().unwrap().id, first);
+        assert_eq!(app.json_view().unwrap().cursor(), 0);
+        frame(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::ArrowDown, Modifiers::ALT)],
+        );
+        assert_eq!(said(&app), "no next hit: this is the last");
+        frame(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::ArrowUp, Modifiers::ALT)],
+        );
+        frames_until(&mut app, &ctx, |a| {
+            a.code_view().is_some_and(|c| c.first == 20)
+        });
+        assert_eq!((app.selected, app.detail.clone().unwrap().id), (0, first));
+        // Ctrl+Shift+e: Kludge at the cursor's line, in the place picker.
+        frame(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::ArrowDown, Modifiers::NONE)],
+        );
+        frame(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::E, Modifiers::CTRL | Modifiers::SHIFT)],
+        );
+        assert_eq!(path(&app), [3, 0, sources::kludge::PICK]);
+        assert!(app.detail.is_none());
+        assert_eq!(
+            app.registry.kludge.as_ref().unwrap().picker_argv(),
+            Some(
+                &[
+                    "/x/kludge".to_string(),
+                    "/Users/vgupta/source/python/main.py:21".to_string()
+                ][..]
+            )
+        );
     }
 }

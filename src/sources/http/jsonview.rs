@@ -15,7 +15,11 @@
 //! headers, notes) are `Kind::Plain`.
 //!
 //! Built once per body (`Doc::from_spans`); the view keeps a `Folds` (the
-//! folded lines and the cursor). Masking: a piece marked secret is shown
+//! folded lines and the cursor).
+//!
+//! 3.20.0: code too (`Doc::code`, a code hit's lines, coloured by
+//! `kludge::code`): the same cursor, find and fold model, a block being
+//! the lines indented below a line (and the `}` that closes them). Masking: a piece marked secret is shown
 //! as `mask` until the view is revealed, and every copy (`value`,
 //! `block_text`) is masked whether revealed or not.
 
@@ -35,6 +39,8 @@ pub struct Doc {
     pub lines: Vec<Line>,
     /// The JSON blocks, as ranges of line indices.
     blocks: Vec<Range<usize>>,
+    /// How many of the first lines are code (`Doc::code`; 0: JSON).
+    pub code: usize,
 }
 
 /// One line: its pieces (no newline), and where it sits in its block.
@@ -85,39 +91,7 @@ impl Doc {
         if total > super::PRETTY_CAP {
             return None;
         }
-        let mut lines: Vec<Vec<Span>> = vec![Vec::new()];
-        for s in spans {
-            for (k, part) in s.text.split('\n').enumerate() {
-                if k > 0 {
-                    lines.push(Vec::new());
-                }
-                if !part.is_empty()
-                    && let Some(l) = lines.last_mut()
-                {
-                    l.push(Span {
-                        text: part.to_string(),
-                        ..s.clone()
-                    });
-                }
-            }
-        }
-        if lines.last().is_some_and(Vec::is_empty) {
-            lines.pop();
-        }
-        let mut doc = Doc {
-            lines: lines
-                .into_iter()
-                .map(|pieces| Line {
-                    pieces,
-                    depth: 0,
-                    kind: Kind::Plain,
-                    parent: None,
-                    seg: None,
-                    at: 0,
-                })
-                .collect(),
-            blocks: Vec::new(),
-        };
+        let mut doc = Doc::plain(lines_of(spans));
         let texts: Vec<String> = (0..doc.lines.len()).map(|i| doc.real(i)).collect();
         let mut i = 0;
         while i < texts.len() {
@@ -135,6 +109,112 @@ impl Doc {
             i += 1;
         }
         (!doc.blocks.is_empty()).then_some(doc)
+    }
+
+    /// Every line plain, none structured.
+    fn plain(lines: Vec<Vec<Span>>) -> Doc {
+        Doc {
+            lines: lines
+                .into_iter()
+                .map(|pieces| Line {
+                    pieces,
+                    depth: 0,
+                    kind: Kind::Plain,
+                    parent: None,
+                    seg: None,
+                    at: 0,
+                })
+                .collect(),
+            blocks: Vec::new(),
+            code: 0,
+        }
+    }
+
+    /// Code (3.20.0): `lines`, the first `code` of them code, folded by
+    /// indentation. A line the next non-blank line is indented under
+    /// opens a block: it holds the lines indented deeper, and a line at
+    /// its own indent that closes it (`}`, `)`, `]`, `end`, `fi`, `done`,
+    /// `esac`) unless that line opens one too (`} else {`). Blank lines
+    /// belong to the block around them. The rest are plain.
+    pub fn code(lines: Vec<Vec<Span>>, code: usize) -> Doc {
+        let mut doc = Doc::plain(lines);
+        doc.code = code.min(doc.len());
+        let texts: Vec<String> = (0..doc.code).map(|i| doc.real(i)).collect();
+        doc.indent_blocks(&texts);
+        doc
+    }
+
+    fn indent_blocks(&mut self, texts: &[String]) {
+        let n = texts.len();
+        let ind: Vec<Option<usize>> = texts.iter().map(|t| indent(t)).collect();
+        // The next non-blank line after each.
+        let mut next = vec![None; n];
+        let mut after = None;
+        for k in (0..n).rev() {
+            next[k] = after;
+            if ind[k].is_some() {
+                after = Some(k);
+            }
+        }
+        let mut stack: Vec<(usize, usize)> = Vec::new();
+        let mut last: Option<usize> = None;
+        let mut blanks: Vec<usize> = Vec::new();
+        for k in 0..n {
+            let Some(i) = ind[k] else {
+                blanks.push(k);
+                continue;
+            };
+            let opens = next[k].and_then(|j| ind[j]).is_some_and(|j| j > i);
+            // Close the blocks this line is not in; one at its indent it
+            // may close itself.
+            let mut closes = None;
+            while let Some(&(o, oi)) = stack.last() {
+                if i > oi {
+                    break;
+                }
+                stack.pop();
+                if i == oi && !opens && is_closer(&texts[k]) {
+                    self.close_at(o, k);
+                    closes = Some(o);
+                    break;
+                }
+                self.close_at(o, last.unwrap_or(o));
+            }
+            let around = closes.or(stack.last().map(|&(o, _)| o));
+            for b in blanks.drain(..) {
+                self.lines[b].parent = around;
+                self.lines[b].depth = stack.len() + usize::from(closes.is_some());
+            }
+            let line = &mut self.lines[k];
+            if let Some(o) = closes {
+                line.kind = Kind::Close;
+                line.parent = Some(o);
+                line.depth = stack.len();
+            } else {
+                line.parent = stack.last().map(|&(o, _)| o);
+                line.depth = stack.len();
+                if opens {
+                    line.kind = Kind::Open {
+                        close: k,
+                        count: 0,
+                        array: false,
+                    };
+                    stack.push((k, i));
+                }
+            }
+            last = Some(k);
+        }
+        while let Some((o, _)) = stack.pop() {
+            self.close_at(o, last.unwrap_or(o));
+        }
+    }
+
+    /// Code block `o` ends at line `c` (`count`: the lines it hides).
+    fn close_at(&mut self, o: usize, c: usize) {
+        if let Kind::Open { close, count, .. } = &mut self.lines[o].kind {
+            *close = c;
+            *count = c - o;
+        }
     }
 
     /// Kinds, depths, parents and keys of the lines of one (valid) block.
@@ -347,6 +427,55 @@ impl Doc {
     }
 }
 
+/// `spans` cut into lines (no newlines; a last empty line dropped), each
+/// piece keeping its look.
+pub fn lines_of(spans: &[Span]) -> Vec<Vec<Span>> {
+    let mut lines: Vec<Vec<Span>> = vec![Vec::new()];
+    for s in spans {
+        for (k, part) in s.text.split('\n').enumerate() {
+            if k > 0 {
+                lines.push(Vec::new());
+            }
+            if !part.is_empty()
+                && let Some(l) = lines.last_mut()
+            {
+                l.push(Span {
+                    text: part.to_string(),
+                    ..s.clone()
+                });
+            }
+        }
+    }
+    if lines.last().is_some_and(Vec::is_empty) {
+        lines.pop();
+    }
+    lines
+}
+
+/// A code line's indent (a tab is four), None for a blank line.
+fn indent(t: &str) -> Option<usize> {
+    let mut n = 0;
+    for c in t.chars() {
+        match c {
+            ' ' => n += 1,
+            '\t' => n += 4,
+            c if c.is_whitespace() => n += 1,
+            _ => return Some(n),
+        }
+    }
+    None
+}
+
+/// A line that closes the block above it at its own indent.
+fn is_closer(t: &str) -> bool {
+    let t = t.trim_start();
+    t.starts_with(['}', ')', ']'])
+        || ["end", "fi", "done", "esac"].iter().any(|w| {
+            t.strip_prefix(w)
+                .is_some_and(|r| !r.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
+        })
+}
+
 /// The end (exclusive, past the closing quote) of the JSON string `s`
 /// starts with.
 fn string_end(s: &str) -> Option<usize> {
@@ -447,6 +576,19 @@ impl Folds {
     /// before it).
     fn place(&self, vis: &[usize]) -> usize {
         vis.iter().rposition(|&v| v <= self.cursor).unwrap_or(0)
+    }
+
+    /// A move by key: 0 up, 1 down, 2 a page up, 3 a page down
+    /// (`page` lines), 4 the first line, 5 the last.
+    pub fn go(&mut self, doc: &Doc, f: u8, page: usize) {
+        match f {
+            0 => self.up(doc, 1),
+            1 => self.down(doc, 1),
+            2 => self.up(doc, page),
+            3 => self.down(doc, page),
+            4 => self.home(doc),
+            _ => self.end(doc),
+        }
     }
 
     pub fn up(&mut self, doc: &Doc, n: usize) {
@@ -584,6 +726,15 @@ pub fn folded_tail(doc: &Doc, i: usize) -> Option<(String, String)> {
     else {
         return None;
     };
+    // Code: `…` and the line that closes it (`…}`), `  12 lines`.
+    if i < doc.code {
+        let shut = match doc.lines[close].kind {
+            Kind::Close => format!("…{}", doc.real(close).trim()),
+            _ => "…".into(),
+        };
+        let noun = if count == 1 { "line" } else { "lines" };
+        return Some((shut, format!("  {count} {noun}")));
+    }
     let comma = if doc.real(close).ends_with(',') {
         ","
     } else {
@@ -907,5 +1058,96 @@ mod tests {
         let few: Vec<String> = (0..60).map(|i| format!("  {i}")).collect();
         let d = Doc::from_spans(&[Span::plain(format!("[\n{}\n]", few.join(",\n")))]).unwrap();
         assert!(Folds::initial(&d).folded.is_empty());
+    }
+
+    // ───────── 3.20.0: code ─────────
+
+    /// `src` as a code doc, a dim note below it.
+    fn code_doc(src: &str) -> Doc {
+        let mut lines = lines_of(&[Span::plain(src)]);
+        let n = lines.len();
+        lines.push(vec![Span::dim("-- notes linking x:")]);
+        Doc::code(lines, n)
+    }
+
+    fn open(close: usize, count: usize) -> Kind {
+        Kind::Open {
+            close,
+            count,
+            array: false,
+        }
+    }
+
+    #[test]
+    fn code_blocks_by_indent_with_the_line_that_closes_them() {
+        let d = code_doc(
+            "fn a() {\n    if x {\n        y();\n    } else {\n        z();\n    }\n\n    w();\n}\n\nfn b() {}\n",
+        );
+        assert_eq!(d.code, 11);
+        assert_eq!(d.len(), 12);
+        assert_eq!(d.lines[0].kind, open(8, 8), "through its closing line");
+        assert_eq!(d.lines[1].kind, open(2, 1), "an else line opens its own");
+        assert_eq!(d.lines[3].kind, open(5, 2));
+        assert_eq!((d.lines[5].kind, d.lines[5].parent), (Kind::Close, Some(3)));
+        assert_eq!(d.lines[6].parent, Some(0), "a blank line inside");
+        assert_eq!(d.lines[7].parent, Some(0));
+        assert_eq!((d.lines[8].kind, d.lines[8].parent), (Kind::Close, Some(0)));
+        assert_eq!(d.lines[9].parent, None, "a blank line between");
+        assert_eq!(d.lines[10].kind, Kind::Plain);
+        assert_eq!(d.lines[11].kind, Kind::Plain, "the note is no code");
+        assert_eq!((d.lines[2].depth, d.lines[4].depth), (2, 2));
+        assert_eq!(
+            folded_tail(&d, 0),
+            Some(("…}".to_string(), "  8 lines".to_string()))
+        );
+        assert_eq!(
+            folded_tail(&d, 1),
+            Some(("…".to_string(), "  1 line".to_string()))
+        );
+        // The same folding keys as JSON.
+        let mut f = Folds::default();
+        f.toggle(&d, 0);
+        assert_eq!(f.visible(&d), [0, 9, 10, 11]);
+        f.unfold_all();
+        f.fold_depth(&d, 1);
+        assert_eq!(f.folded, BTreeSet::from([1, 3]));
+        f.unfold_all();
+        f.cursor = 4;
+        assert!(f.left(&d), "up to its block");
+        assert_eq!(f.cursor, 3);
+        assert!(f.left(&d), "which folds");
+        assert!(f.folded.contains(&3));
+        f.cursor = 10;
+        assert!(!f.left(&d), "nothing to do: back");
+        // Find sees the code and the note.
+        assert_eq!(find(&d, "notes", false), [(11, 3..8)]);
+        assert_eq!(find(&d, "();", false).len(), 3);
+        assert_eq!(d.path(10), None, "no jq path in code");
+    }
+
+    #[test]
+    fn python_blocks_end_where_the_indent_does() {
+        let d = code_doc(
+            "class A:\n    def f(self):\n        return 1\n\n    def g(self):\n\t\tpass\nx = 1\n",
+        );
+        assert_eq!(d.lines[0].kind, open(5, 5));
+        assert_eq!(d.lines[1].kind, open(2, 1));
+        assert_eq!(d.lines[3].parent, Some(0), "between methods: the class's");
+        assert_eq!(d.lines[4].kind, open(5, 1), "a tab is four");
+        assert_eq!(d.lines[5].parent, Some(4));
+        assert_eq!((d.lines[6].kind, d.lines[6].parent), (Kind::Plain, None));
+        // `end`, `fi`, `done` close as `}` does; `endless` does not.
+        let d = code_doc("if a; then\n  b\nfi\nwhile c; do\n  d\ndone\n");
+        assert_eq!(d.lines[0].kind, open(2, 2));
+        assert_eq!(d.lines[2].kind, Kind::Close);
+        assert_eq!(d.lines[3].kind, open(5, 2));
+        let d = code_doc("x:\n  y\nendless\n");
+        assert_eq!(d.lines[0].kind, open(1, 1));
+        assert_eq!(d.lines[2].kind, Kind::Plain);
+        // Nothing indented: nothing to fold; an empty body is no trouble.
+        let d = code_doc("a\nb\n");
+        assert!(d.lines.iter().all(|l| l.kind == Kind::Plain));
+        let d = Doc::code(Vec::new(), 3);
+        assert_eq!((d.len(), d.code), (0, 0));
     }
 }
