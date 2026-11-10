@@ -6,6 +6,19 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Fixed
+
+- **A session opened while the state is locked no longer erases its
+  saved tabs.** When plyd starts cold and the keychain won't hand it the
+  key without asking, it runs locked, and the window's last session
+  can't be read, so it comes up as one new tab. Once `ply store unlock`
+  opened the state, the next save wrote that one tab over the session's
+  real layout: every saved tab, split and screen of it was gone, with
+  the only copy in a backup. Such a session now saves nothing until the
+  state opens, and then its saved tabs come back ahead of the new one:
+  fresh shells in their saved folders, their old screens, their names.
+  The new tab keeps its shell and the focus.
+
 ## [3.4.1] — 2026-11-09
 
 ### Security

@@ -972,6 +972,12 @@ pub struct Session {
     /// real layout is still on disk; nothing writes over it until
     /// `relayout_pending` puts it back once the state opens.
     pub layout_pending: bool,
+    /// Made fresh while the state was locked (a cold start that couldn't
+    /// read the key): its panes are new, and whatever is saved under this
+    /// name was never read. Comes with `layout_pending`, so the one new
+    /// tab doesn't save over the saved ones; once the state opens they
+    /// are respawned beside it.
+    pub created_locked: bool,
 }
 
 impl Session {
@@ -1431,6 +1437,12 @@ impl Mux {
         PaneId(self.next_pane.fetch_add(1, Ordering::SeqCst))
     }
 
+    /// The first of `n` consecutive pane ids, for panes spawned away from
+    /// the mux lock.
+    pub fn alloc_pane_ids(&self, n: usize) -> u64 {
+        self.next_pane.fetch_add(n as u64, Ordering::SeqCst)
+    }
+
     pub fn storage(&self) -> Arc<Storage> {
         self.storage.clone()
     }
@@ -1527,6 +1539,8 @@ impl Mux {
         let pane = Pane::spawn_in(pane_id, rows, cols, events_tx.clone(), cwd)?;
         let mut panes = HashMap::new();
         panes.insert(pane_id, Arc::new(pane));
+        // Locked, "nothing saved" only means nothing could be read.
+        let locked = !self.storage.is_open();
         Ok(Session {
             name: name.to_string(),
             windows: vec![Window::new("1".into(), pane_id)],
@@ -1540,7 +1554,8 @@ impl Mux {
             client_sizes: HashMap::new(),
             client_focus: HashMap::new(),
             last_used: 0,
-            layout_pending: false,
+            layout_pending: locked,
+            created_locked: locked,
         })
     }
 
@@ -1553,38 +1568,14 @@ impl Mux {
         events_tx: broadcast::Sender<SessionEvent>,
     ) -> Result<Session> {
         // Storage always hands us at least one window (older shapes are
-        // wrapped on decode). Respawn every pane of every window in its
-        // saved cwd and rebuild each tree with the new ids.
-        let mut mapping: HashMap<PaneId, PaneId> = HashMap::new();
-        let mut panes: HashMap<PaneId, Arc<Pane>> = HashMap::new();
-        // Keyed by the *saved* pane ids, which is what we still have here.
-        let replays = self.storage.load_replay(name).ok().flatten();
-        let saved_trees: Vec<PaneTree> = saved
-            .windows
-            .iter()
-            .map(|w| ply_mux::from_wire(&w.tree))
-            .collect();
-        let float_ids: Vec<PaneId> = saved
-            .windows
-            .iter()
-            .flat_map(|w| w.floating.iter().map(|f| f.pane))
-            .collect();
-        for old_id in saved_trees.iter().flat_map(leaves).chain(float_ids) {
-            if mapping.contains_key(&old_id) {
-                continue;
-            }
-            let new_id = self.alloc_pane_id();
-            mapping.insert(old_id, new_id);
-            let cwd = saved.cwds.get(&old_id).map(std::path::PathBuf::from);
-            let replay = replays
-                .as_ref()
-                .and_then(|r| r.panes.get(&old_id))
-                .map(Vec::as_slice);
-            let pane = Pane::spawn_restored(new_id, rows, cols, events_tx.clone(), cwd, replay)?;
-            panes.insert(new_id, Arc::new(pane));
-        }
-        let defaults = ply_config::load(&ply_config::default_path()).layout;
-        let mut windows = Self::rebuild_windows(saved, &saved_trees, &mapping, &defaults);
+        // wrapped on decode).
+        let Respawned {
+            mut panes,
+            mut windows,
+            pane_names,
+        } = respawn_saved(&self.storage, name, saved, rows, cols, &events_tx, || {
+            self.alloc_pane_id()
+        })?;
         if windows.is_empty() {
             let pane_id = self.alloc_pane_id();
             let pane = Pane::spawn(pane_id, rows, cols, events_tx.clone())?;
@@ -1592,11 +1583,6 @@ impl Mux {
             windows.push(Window::new("1".into(), pane_id));
         }
         let active = saved.active.min(windows.len() - 1);
-        let pane_names = saved
-            .pane_names
-            .iter()
-            .filter_map(|(old, name)| mapping.get(old).map(|new| (*new, name.clone())))
-            .collect();
         Ok(Session {
             name: name.to_string(),
             windows,
@@ -1611,6 +1597,7 @@ impl Mux {
             client_focus: HashMap::new(),
             last_used: 0,
             layout_pending: false,
+            created_locked: false,
         })
     }
 
@@ -1850,6 +1837,7 @@ impl Mux {
                 client_focus: HashMap::new(),
                 last_used: 0,
                 layout_pending: saved.is_none() && !self.storage.is_open(),
+                created_locked: false,
             };
             self.install_session(session, sup_rx);
             sessions += 1;
@@ -3125,7 +3113,9 @@ pub async fn live_panes(mux: &Arc<Mutex<Mux>>) -> Vec<(String, usize)> {
 /// locked (`layout_pending`), now that it can be read: the state just
 /// opened (`ply store unlock` or `recover`). Every live pane keeps its
 /// process; a saved pane that has gone since is left out, and a live one
-/// the layout doesn't know gets a tab of its own. Returns how many
+/// the layout doesn't know gets a tab of its own. A session made fresh
+/// while locked has no panes the layout knows; its saved tabs are
+/// respawned beside its own (`put_saved_beside`). Returns how many
 /// sessions got their layout back.
 pub async fn relayout_pending(mux: &Arc<Mutex<Mux>>) -> usize {
     let (handles, storage) = {
@@ -3138,8 +3128,16 @@ pub async fn relayout_pending(mux: &Arc<Mutex<Mux>>) -> usize {
     let defaults = ply_config::load(&ply_config::default_path()).layout;
     let mut restored = 0;
     for (name, sess) in handles {
+        let created_locked = {
+            let s = sess.lock().await;
+            s.layout_pending && s.created_locked
+        };
+        if created_locked {
+            restored += usize::from(put_saved_beside(mux, &storage, &name, &sess).await);
+            continue;
+        }
         let mut s = sess.lock().await;
-        if !s.layout_pending {
+        if !s.layout_pending || s.created_locked {
             continue;
         }
         s.layout_pending = false;
@@ -3159,6 +3157,144 @@ pub async fn relayout_pending(mux: &Arc<Mutex<Mux>>) -> usize {
         layout_changed(&mut s, &storage).await;
     }
     restored
+}
+
+/// A session made while the state was locked, now that it has opened: the
+/// tabs saved under its name come back ahead of the ones made since, as a
+/// restore brings them back (new shells in their saved cwds, their saved
+/// screens), and the live tabs keep their processes and the focus. Their
+/// pane ids are reserved before the session lock is taken, so the mux lock
+/// is never wanted under it. Returns whether anything saved came back.
+async fn put_saved_beside(
+    mux: &Arc<Mutex<Mux>>,
+    storage: &Storage,
+    name: &str,
+    sess: &Arc<Mutex<Session>>,
+) -> bool {
+    // Nothing writes this name while `layout_pending` holds, so what is
+    // read here is still what is saved when the session lock is retaken.
+    let saved = storage.load_layout(name).ok().flatten();
+    let first = match &saved {
+        Some(saved) => mux.lock().await.alloc_pane_ids(saved_panes(saved).len()),
+        None => 0,
+    };
+    let mut s = sess.lock().await;
+    // Another unlock got here first.
+    if !(s.layout_pending && s.created_locked) {
+        return false;
+    }
+    s.layout_pending = false;
+    s.created_locked = false;
+    let mut next = first;
+    let respawned = saved.map(|saved| {
+        respawn_saved(storage, name, &saved, s.rows, s.cols, &s.events_tx, || {
+            next += 1;
+            PaneId(next - 1)
+        })
+    });
+    let back = match respawned {
+        Some(Ok(r)) if !r.windows.is_empty() => {
+            let live = std::mem::take(&mut s.windows);
+            let ahead = r.windows.len();
+            s.panes.extend(r.panes);
+            s.pane_names.extend(r.pane_names);
+            s.windows = r.windows;
+            for mut w in live {
+                // "1" again beside the saved "1": numbered tabs renumber.
+                if w.name.parse::<usize>().is_ok() {
+                    w.name = s.next_window_name();
+                }
+                s.windows.push(w);
+            }
+            s.active += ahead;
+            tracing::info!(%name, tabs = ahead, "state: put the saved tabs back beside the new ones");
+            true
+        }
+        Some(Ok(r)) => {
+            for pane in r.panes.values() {
+                pane.kill();
+            }
+            false
+        }
+        Some(Err(e)) => {
+            tracing::warn!(error = %format!("{e:#}"), %name, "state: couldn't respawn the saved tabs");
+            false
+        }
+        None => false,
+    };
+    layout_changed(&mut s, storage).await;
+    back
+}
+
+/// A saved layout's panes respawned under new ids, and its windows
+/// rebuilt over them.
+struct Respawned {
+    panes: HashMap<PaneId, Arc<Pane>>,
+    windows: Vec<Window>,
+    pane_names: HashMap<PaneId, String>,
+}
+
+/// Every pane of `saved`, tiled or floating, once each, in window order.
+fn saved_panes(saved: &LayoutSnapshot) -> Vec<PaneId> {
+    let mut seen = std::collections::HashSet::new();
+    let tiled = saved
+        .windows
+        .iter()
+        .flat_map(|w| leaves(&ply_mux::from_wire(&w.tree)));
+    let floating = saved
+        .windows
+        .iter()
+        .flat_map(|w| w.floating.iter().map(|f| f.pane));
+    tiled
+        .chain(floating)
+        .filter(|id| seen.insert(*id))
+        .collect()
+}
+
+/// Respawn every pane of every saved window in its saved cwd, with its
+/// saved screen, under an id from `fresh`, and rebuild each tree over the
+/// new ids.
+fn respawn_saved(
+    storage: &Storage,
+    name: &str,
+    saved: &LayoutSnapshot,
+    rows: u16,
+    cols: u16,
+    events_tx: &broadcast::Sender<SessionEvent>,
+    mut fresh: impl FnMut() -> PaneId,
+) -> Result<Respawned> {
+    let mut mapping: HashMap<PaneId, PaneId> = HashMap::new();
+    let mut panes: HashMap<PaneId, Arc<Pane>> = HashMap::new();
+    // Keyed by the *saved* pane ids, which is what we still have here.
+    let replays = storage.load_replay(name).ok().flatten();
+    for old_id in saved_panes(saved) {
+        let new_id = fresh();
+        mapping.insert(old_id, new_id);
+        let cwd = saved.cwds.get(&old_id).map(std::path::PathBuf::from);
+        let replay = replays
+            .as_ref()
+            .and_then(|r| r.panes.get(&old_id))
+            .map(Vec::as_slice);
+        let pane = Pane::spawn_restored(new_id, rows, cols, events_tx.clone(), cwd, replay)?;
+        panes.insert(new_id, Arc::new(pane));
+    }
+    let saved_trees: Vec<PaneTree> = saved
+        .windows
+        .iter()
+        .map(|w| ply_mux::from_wire(&w.tree))
+        .collect();
+    let defaults = ply_config::load(&ply_config::default_path()).layout;
+    let windows = Mux::rebuild_windows(saved, &saved_trees, &mapping, &defaults);
+    let pane_names = saved
+        .pane_names
+        .iter()
+        .filter_map(|(old, name)| mapping.get(old).map(|new| (*new, name.clone())))
+        .collect();
+    Ok(Respawned {
+        panes,
+        windows,
+        pane_names,
+    })
 }
 
 /// `saved`'s windows over the panes `s` has now, plus a tab for each live
@@ -4143,6 +4279,103 @@ mod tests {
         for child in [&mut ca, &mut cb, &mut cc] {
             let _ = child.kill();
             let _ = child.wait();
+        }
+    }
+
+    /// A cold start that can't read the key, and a window that attaches to
+    /// its last session: the session can't be read, so it is made fresh,
+    /// one tab. Once the state opens, that tab must not be saved over the
+    /// real ones (it was: every tab of the session, gone), and the saved
+    /// tabs come back beside it.
+    #[tokio::test]
+    async fn a_session_made_while_locked_gets_its_saved_tabs_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b, c) = (PaneId(1), PaneId(2), PaneId(3));
+        let mut split = PaneTree::single(a);
+        assert!(split.split(a, b, SplitDir::Vertical));
+        let window = |name: &str, tree: &PaneTree, focused| ply_protocol::WindowSnapshot {
+            name: name.into(),
+            tree: to_wire(tree),
+            focused,
+            zoomed: None,
+            sync: false,
+            floating: Vec::new(),
+            floating_visible: false,
+            master: false,
+            masters: 1,
+        };
+        let layout = LayoutSnapshot {
+            tree: to_wire(&split),
+            focused: a,
+            cols: 80,
+            rows: 24,
+            pane_names: [(b, "logs".to_string())].into(),
+            cwds: HashMap::new(),
+            windows: vec![
+                window("kludge", &split, a),
+                window("pluck", &PaneTree::single(c), c),
+            ],
+            active: 0,
+            protocol: PROTOCOL_VERSION,
+        };
+        let account = crate::keystore::account_for(dir.path());
+        {
+            let open = crate::storage::scratch(dir.path());
+            open.save_layout("s", &layout).unwrap();
+        }
+        let later = dir.path().join("later");
+        std::fs::create_dir_all(&later).unwrap();
+        let storage = Arc::new(crate::storage::Storage::open_with(
+            dir.path(),
+            crate::keystore::Keystore::Dir(later.clone()),
+            None,
+        ));
+        assert!(!storage.is_open());
+        let image = SelfImage {
+            path: "/nonexistent/plyd".into(),
+            hash: None,
+            listen_fd: None,
+            adopted_from: None,
+        };
+        let mux = Arc::new(Mutex::new(Mux::new(storage.clone(), image)));
+        let sess = mux.lock().await.get_or_create("s", 24, 80).unwrap();
+        let fresh = {
+            let s = sess.lock().await;
+            assert_eq!(s.windows.len(), 1, "nothing could be read: one new tab");
+            leaves(&s.windows[0].tree)[0]
+        };
+        assert_eq!(relayout_pending(&mux).await, 0, "still locked");
+
+        std::fs::copy(dir.path().join("keys").join(&account), later.join(&account)).unwrap();
+        storage.unlock().unwrap();
+        // A flush lands before the relayout does: the one new tab must
+        // not be saved over the two real ones.
+        persist_with_replay(&storage, &*sess.lock().await);
+        assert_eq!(storage.load_layout("s").unwrap().unwrap().windows.len(), 2);
+
+        assert_eq!(relayout_pending(&mux).await, 1);
+        {
+            let s = sess.lock().await;
+            let names: Vec<&str> = s.windows.iter().map(|w| w.name.as_str()).collect();
+            assert_eq!(names, ["kludge", "pluck", "3"]);
+            assert_eq!(s.active, 2, "the focus stays on the tab in use");
+            assert_eq!(leaves(&s.windows[2].tree), [fresh]);
+            let kludge = leaves(&s.windows[0].tree);
+            assert_eq!(kludge.len(), 2);
+            assert!(!kludge.contains(&fresh), "saved panes get new ids");
+            assert_eq!(
+                s.pane_names.get(&kludge[1]).map(String::as_str),
+                Some("logs")
+            );
+            assert_eq!(s.panes.len(), 4);
+        }
+        let saved = storage.load_layout("s").unwrap().unwrap();
+        assert_eq!(saved.windows.len(), 3);
+
+        let mut s = sess.lock().await;
+        s.deleted = true;
+        for pane in s.panes.values() {
+            pane.kill();
         }
     }
 
