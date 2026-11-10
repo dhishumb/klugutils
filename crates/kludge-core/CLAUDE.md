@@ -2243,6 +2243,25 @@ also checks each code source's `root` and its place after `ref`); `kludge_storag
   sha256, dest, force)` - the files must exist, then `check_place` over
   them (the same sha / extract path; tarball by name or the gzip magic,
   so `split`'s `xaa` / `xab` work) and the files are **never** removed.
+  **Published models (7.5).** Every install goes through an `LlmPlan {
+  name, repo, tag, assets, sha256, dest }`: `llm_plans(cfg, model, force)`
+  - with `--model`, that one (`[router.local]`'s own model, or a
+  `kludge_config::published_local` one; another name is
+  `LlmError::Usage`, exit 2, naming the published ones), else
+  `[router.local]`'s model, then every published model a `kind = "local"`
+  agent names as its `model` (a dir name; a `.gguf` / `/` path is the
+  user's) whose `model.gguf` is missing (all with `--force`; an installed
+  one prints "already present"), each from its own `release_tag` /
+  `asset` / `sha256` in `[router.local] release_repo`; an agent model
+  nobody publishes is one line, skipped, never an error. `from_plan` for
+  `--from`: `--model`'s (a published one with its sha), else the
+  published model whose `asset` the first file is named
+  (`llama3.2-3b-v4.tar.gz` -> v4's dir and sha), else `[router.local]`'s.
+  `fetch_llm(cfg, force, model, from, download)` runs each plan through
+  `fetch_plan` (a failure does not stop the next; all are reported, exit
+  1); `download: &mut Download` is the network in `run`
+  (`download_to`) and a closure in the tests. The 404 hint is per plan
+  (its tag and asset).
   `[router.local]` defaults to the published `llama3.2-3b-v3` (`models-v3`,
   one tarball, its sha; the repo is private); while it is not installed an
   installed `llama3.2-3b-v2` (`kludge_config::LOCAL_PREVIOUS`) answers, and
@@ -2258,9 +2277,14 @@ also checks each code source's `root` and its place after `ref`); `kludge_storag
   a_part_sha_mismatch_is_refused,
   fetch_llm_from_a_local_tarball_installs_and_keeps_the_source,
   from_with_a_wrong_sha_installs_nothing, from_parts_in_order,
-  the_args_parse, a_404_names_the_private_release_route}` (local files in
-  temp dirs: the config's `model_dir` set, never `~/.kludge`),
-  `completions::tests::fetch_models_completes_its_flags`.
+  the_args_parse, a_404_names_the_private_release_route,
+  from_a_published_v4_tarball_installs_into_its_own_dir,
+  an_agent_model_that_is_published_is_fetched_too,
+  an_unknown_agent_model_is_skipped_with_a_line}` (local files in
+  temp dirs: the config's `model_dir` set, never `~/.kludge`; a fake
+  downloader, never the network),
+  `completions::tests::fetch_models_completes_its_flags` (`--model`
+  offers the published names).
 - **`kludge slm`** (`slm_cmd.rs` + `slm_cmd/{dataset,eval,bench,recall,tests}.rs`),
   the `cli_out` contract (`VERBS`, `usage_of`, `parse_verb` pure, `SlmEnv
   { config, dir, rt, ctx, stamp }`, `exec(env, cmd, json, Io { input,

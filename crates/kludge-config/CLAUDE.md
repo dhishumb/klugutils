@@ -86,7 +86,18 @@ no-op.
   dir)`, `idle_unload()`. The model keys default to the published model
   (`LOCAL_MODEL` `llama3.2-3b-v3`, `LOCAL_ASSET`
   `llama3.2-3b-v3.tar.gz`, `LOCAL_SHA256`); `DEFAULT_TOML` carries the
-  same block. `LOCAL_PREVIOUS` (`["llama3.2-3b-v2"]`, newest first) are
+  same block. `PUBLISHED_LOCAL` (7.5) is every published local model,
+  `PublishedLocal { name, release_tag, asset, sha256 }` (`&'static str`):
+  v3 from the `LOCAL_*` consts (`models-v3`) and `LOCAL_PR_MODEL`
+  `llama3.2-3b-v4` (`models-v4`, one tarball, its sha) - the PR model
+  (drafts 96% grounded vs v3's 91%; help 59% vs 61%, so `LOCAL_MODEL`
+  stays v3). `published_local(name)` finds one by directory name;
+  kludge-core's `fetch-models --llm` reads it (agent models, `--model`,
+  `--from <asset>`). `DEFAULT_TOML`'s commented "Commit messages and PR
+  comments" example is two agents, `local` (commit) and `local-pr`
+  (`model = "llama3.2-3b-v4"`, pr_comment). Test:
+  `published_local_models_and_the_pr_agent_example` (v3 = the defaults,
+  v4's tag / asset / sha, the uncommented example parses). `LOCAL_PREVIOUS` (`["llama3.2-3b-v2"]`, newest first) are
   the earlier defaults: `resolve_model(models dir)` (`path` wins, no
   fallback; else `resolve_named_model(dir, model)`) gives the newest of
   them whose `model.gguf` exists while the default's is missing - only

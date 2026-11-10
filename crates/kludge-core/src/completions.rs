@@ -688,7 +688,14 @@ fn area_words(n: &Names, area: &str, rest: &[String], cur: &str) -> Vec<String> 
             ),
         },
         "completions" if rest.is_empty() => SHELLS.iter().map(|s| s.to_string()).collect(),
-        // Its flags; a file after `--from` is the script's file fallback.
+        // `--model`: the published local models; its flags; a file after
+        // `--from` is the script's file fallback.
+        "fetch-models" if rest.last().is_some_and(|w| w == "--model") => {
+            kludge_config::PUBLISHED_LOCAL
+                .iter()
+                .map(|p| p.name.to_string())
+                .collect()
+        }
         "fetch-models" if cur.starts_with('-') => crate::fetch_models::FLAGS
             .iter()
             .filter(|f| !rest.iter().any(|w| w == *f))
@@ -1284,6 +1291,15 @@ mod tests {
             ["--from", "--force"]
         );
         assert!(candidates(&n, false, &w("fetch-models --llm --from ")).is_empty());
+        // `--model`: the published local models.
+        assert_eq!(
+            candidates(&n, false, &w("fetch-models --llm --model ")),
+            ["llama3.2-3b-v3", "llama3.2-3b-v4"]
+        );
+        assert_eq!(
+            candidates(&n, false, &w("fetch-models --llm --model llama3.2-3b-v4")),
+            ["llama3.2-3b-v4"]
+        );
     }
 
     /// `slm`: the verbs, each verb's flags, `--set` / `--compute` choices

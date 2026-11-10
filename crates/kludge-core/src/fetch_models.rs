@@ -84,7 +84,16 @@ pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()
         eprintln!("fetch-models: config warning - {w}");
     }
     if llm {
-        return fetch_llm(&rt, &cfg, force, model_override, &from);
+        let net = cfg.network.overlay(&cfg.router.embeddings.network);
+        let mut download = |url: &str, part: &Path| rt.block_on(download_to(url, part, &net));
+        return match fetch_llm(&cfg, force, model_override.as_deref(), &from, &mut download) {
+            Ok(()) => Ok(()),
+            Err(LlmError::Usage(why)) => {
+                eprintln!("{why}");
+                crate::cli_out::exit(crate::cli_out::EXIT_USAGE)
+            }
+            Err(LlmError::Failed(why)) => Err(eyre!("{why}")),
+        };
     }
     let bundled = &cfg.router.embeddings.bundled;
     let effective_net = cfg.network.overlay(&cfg.router.embeddings.network);
@@ -166,21 +175,28 @@ fn print_help() {
          the gateway, never sent to GitHub). With --llm,\n\
          `[router.local]`: the in-process LLM's release asset (one file, or\n\
          parts joined in order; one sha256 for the whole), into\n\
-         <models>/llm/<model>/model.gguf.\n\
+         <models>/llm/<model>/model.gguf - then every published model a\n\
+         `kind = \"local\"` agent names as its `model` and has not installed\n\
+         (each from its own release; another name is skipped with a line).\n\
+         Published: {published}.\n\
          \n\
-         The models-v3 release is in a private repo: where the download gets\n\
-         a 404, fetch the asset yourself and install it from the file:\n  \
-             gh release download models-v3 -R dhishumb/kludge -p 'llama3.2-3b-v3.tar.gz'\n  \
-             kludge fetch-models --llm --from llama3.2-3b-v3.tar.gz\n\
+         The models-v* releases are in a private repo: where the download gets\n\
+         a 404, fetch the asset yourself and install it from the file (the\n\
+         file name says which model it is):\n  \
+             gh release download models-v4 -R dhishumb/kludge -p 'llama3.2-3b-v4.tar.gz'\n  \
+             kludge fetch-models --llm --from llama3.2-3b-v4.tar.gz\n\
          \n\
          options:\n  \
              --force          Re-download (or re-install) even if the model is already there.\n  \
              --llm            The local LLM ([router.local]) instead of the embedder.\n  \
              --from FILE...   With --llm: install from files on disk (the asset, or its parts in\n                   \
-                              order) instead of downloading; checked against [router.local] sha256\n                   \
-                              (a mismatch installs nothing). The files are left where they are.\n  \
-             --model NAME     Override the model directory name (default: [router.embeddings] model,\n                   \
-                              or [router.local] model with --llm).\n"
+                              order) instead of downloading; a published asset's name installs\n                   \
+                              that model with its sha256, anything else [router.local]'s (a\n                   \
+                              mismatch installs nothing). The files are left where they are.\n  \
+             --model NAME     The embedder's model directory (default: [router.embeddings] model).\n                   \
+                              With --llm: fetch only that published model, or [router.local]'s;\n                   \
+                              with --from, the directory to install into.\n",
+        published = published_names()
     );
 }
 
@@ -225,56 +241,252 @@ fn already_present(dest_dir: &Path, marker: &str, force: bool) -> bool {
     there
 }
 
-/// `kludge fetch-models --llm`: `[router.local]`'s release asset(s) into
-/// `<models>/llm/<model>/model.gguf`; with `--from`, the files on disk
-/// instead of a download.
-fn fetch_llm(
-    rt: &tokio::runtime::Handle,
-    cfg: &kludge_config::Config,
-    force: bool,
-    model_override: Option<String>,
-    from: &[PathBuf],
-) -> color_eyre::Result<()> {
-    let local = &cfg.router.local;
-    let dest_dir = llm_dest(cfg, model_override)?;
-    if !from.is_empty() {
-        return install_from(from, &local.sha256, &dest_dir, force)
-            .map_err(|e| eyre!("fetch-models --llm: {e}"));
+/// Why `fetch-models --llm` stopped: a usage error (exit 2) or a failure
+/// (exit 1).
+#[derive(Debug, PartialEq)]
+enum LlmError {
+    /// A `--model` that names no published model.
+    Usage(String),
+    /// A download, check or install that failed.
+    Failed(String),
+}
+
+impl std::fmt::Display for LlmError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Usage(why) | Self::Failed(why) => f.write_str(why),
+        }
     }
-    if local.release_asset.is_empty() || local.release_tag.is_empty() {
-        return Err(eyre!(
-            "fetch-models --llm: `[router.local]` needs release_tag and release_asset (the release's file names)"
+}
+
+/// One model `fetch-models --llm` installs: where it comes from, the
+/// sha256 the whole asset must have and the directory it lands in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LlmPlan {
+    name: String,
+    repo: String,
+    tag: String,
+    assets: Vec<String>,
+    sha256: String,
+    dest: PathBuf,
+}
+
+/// `<models>/llm/`: where every local model's directory is.
+fn llm_root(cfg: &kludge_config::Config) -> PathBuf {
+    cfg.router
+        .embeddings
+        .bundled
+        .resolved_model_dir()
+        .join("llm")
+}
+
+/// `[router.local]`'s release, installed as `name`.
+fn router_plan(cfg: &kludge_config::Config, name: &str) -> LlmPlan {
+    let local = &cfg.router.local;
+    LlmPlan {
+        name: name.into(),
+        repo: local.release_repo.clone(),
+        tag: local.release_tag.clone(),
+        assets: local.release_asset.clone(),
+        sha256: local.sha256.clone(),
+        dest: llm_root(cfg).join(name),
+    }
+}
+
+/// A published model's own release (in `[router.local] release_repo`).
+fn published_plan(cfg: &kludge_config::Config, p: &kludge_config::PublishedLocal) -> LlmPlan {
+    LlmPlan {
+        name: p.name.into(),
+        repo: cfg.router.local.release_repo.clone(),
+        tag: p.release_tag.into(),
+        assets: vec![p.asset.into()],
+        sha256: p.sha256.into(),
+        dest: llm_root(cfg).join(p.name),
+    }
+}
+
+/// The published model names, for a line that lists them.
+fn published_names() -> String {
+    kludge_config::PUBLISHED_LOCAL
+        .iter()
+        .map(|p| p.name)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// What `--llm` (no `--from`) installs, and a line per agent model it
+/// skips: with `--model`, that one model (`[router.local]`'s own, or a
+/// published one; another name is a usage error); else `[router.local]`'s
+/// model, then every published model a `kind = "local"` agent names whose
+/// `model.gguf` is missing (all of them with `force`). Pure but for the
+/// installed checks (an "already present" line each).
+fn llm_plans(
+    cfg: &kludge_config::Config,
+    model: Option<&str>,
+    force: bool,
+) -> Result<(Vec<LlmPlan>, Vec<String>), LlmError> {
+    let router = cfg.router.local.model.trim();
+    if let Some(name) = model.map(str::trim).filter(|m| !m.is_empty()) {
+        if name == router {
+            return Ok((vec![router_plan(cfg, name)], Vec::new()));
+        }
+        return match kludge_config::published_local(name) {
+            Some(p) => Ok((vec![published_plan(cfg, p)], Vec::new())),
+            None => Err(LlmError::Usage(format!(
+                "fetch-models --llm --model {name}: not a published model (published: {}); \
+                 install another with --llm --from <file>... --model {name}",
+                published_names()
+            ))),
+        };
+    }
+    let mut plans = Vec::new();
+    let mut notes = Vec::new();
+    let mut named = !router.is_empty();
+    if named {
+        plans.push(router_plan(cfg, router));
+    }
+    for agent in cfg.agents.iter().filter(|a| a.kind == "local") {
+        let Some(name) = agent.model.as_deref().map(str::trim) else {
+            continue;
+        };
+        // Empty: `[router.local]`'s; a path: the user's own file.
+        if name.is_empty() || name.ends_with(".gguf") || name.contains('/') {
+            continue;
+        }
+        named = true;
+        if plans.iter().any(|p| p.name == name) {
+            continue;
+        }
+        match kludge_config::published_local(name) {
+            Some(p) => {
+                let plan = published_plan(cfg, p);
+                // Installed: one "already present" line, not planned.
+                if force || !already_present(&plan.dest, "model.gguf", false) {
+                    plans.push(plan);
+                }
+            }
+            None => notes.push(format!(
+                "fetch-models --llm: agent `{}` names `{name}`, not a published model \
+                 (published: {}); skipped",
+                agent.name,
+                published_names()
+            )),
+        }
+    }
+    if !named {
+        return Err(LlmError::Failed(
+            "fetch-models --llm: no model selected - set `[router.local] model = \"...\"` or pass --model NAME"
+                .into(),
         ));
     }
-    if already_present(&dest_dir, "model.gguf", force) {
+    Ok((plans, notes))
+}
+
+/// What `--llm --from <file>...` installs: `--model`'s model (a published
+/// one with its own sha256; any other name with `[router.local]`'s), else
+/// the published model whose asset the first file is named, else
+/// `[router.local]`'s model.
+fn from_plan(
+    cfg: &kludge_config::Config,
+    model: Option<&str>,
+    from: &[PathBuf],
+) -> Result<LlmPlan, LlmError> {
+    let router = cfg.router.local.model.trim();
+    if let Some(name) = model.map(str::trim).filter(|m| !m.is_empty()) {
+        return Ok(match kludge_config::published_local(name) {
+            Some(p) if name != router => published_plan(cfg, p),
+            _ => router_plan(cfg, name),
+        });
+    }
+    let first = from
+        .first()
+        .and_then(|f| f.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if let Some(p) = kludge_config::PUBLISHED_LOCAL
+        .iter()
+        .find(|p| p.asset == first)
+    {
+        return Ok(published_plan(cfg, p));
+    }
+    if router.is_empty() {
+        return Err(LlmError::Failed(
+            "fetch-models --llm: no model selected - set `[router.local] model = \"...\"` or pass --model NAME"
+                .into(),
+        ));
+    }
+    Ok(router_plan(cfg, router))
+}
+
+/// Downloads `url` into the part file `part` (the network in `run`; tests
+/// hand in files).
+type Download<'a> = dyn FnMut(&str, &Path) -> Result<(), DownloadFailed> + 'a;
+
+/// `kludge fetch-models --llm`: every model [`llm_plans`] names into
+/// `<models>/llm/<model>/model.gguf` (each from its own release, a failure
+/// not stopping the next); with `--from`, the files on disk instead of a
+/// download ([`from_plan`]).
+fn fetch_llm(
+    cfg: &kludge_config::Config,
+    force: bool,
+    model: Option<&str>,
+    from: &[PathBuf],
+    download: &mut Download<'_>,
+) -> Result<(), LlmError> {
+    if !from.is_empty() {
+        let plan = from_plan(cfg, model, from)?;
+        return install_from(from, &plan.sha256, &plan.dest, force)
+            .map_err(|e| LlmError::Failed(format!("fetch-models --llm: {e}")));
+    }
+    let (plans, notes) = llm_plans(cfg, model, force)?;
+    for n in &notes {
+        eprintln!("{n}");
+    }
+    let failed: Vec<String> = plans
+        .iter()
+        .filter_map(|p| fetch_plan(p, force, download).err())
+        .collect();
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(LlmError::Failed(failed.join("\n")))
+    }
+}
+
+/// One model's release asset(s) downloaded part by part, checked and put
+/// in place (nothing when it is there already and `force` is off).
+fn fetch_plan(plan: &LlmPlan, force: bool, download: &mut Download<'_>) -> Result<(), String> {
+    if plan.assets.is_empty() || plan.tag.is_empty() {
+        return Err(
+            "fetch-models --llm: `[router.local]` needs release_tag and release_asset (the release's file names)"
+                .into(),
+        );
+    }
+    if already_present(&plan.dest, "model.gguf", force) {
         return Ok(());
     }
-    fs::create_dir_all(&dest_dir)?;
-    let net = cfg.network.overlay(&cfg.router.embeddings.network);
+    fs::create_dir_all(&plan.dest)
+        .map_err(|e| format!("fetch-models --llm: {}: {e}", plan.dest.display()))?;
     let mut parts = Vec::new();
-    for (i, asset) in local.release_asset.iter().enumerate() {
+    for (i, asset) in plan.assets.iter().enumerate() {
         let url = format!(
             "https://github.com/{}/releases/download/{}/{}",
-            local.release_repo, local.release_tag, asset
+            plan.repo, plan.tag, asset
         );
-        let part = dest_dir.join(format!(".part{i}"));
+        let part = plan.dest.join(format!(".part{i}"));
         eprintln!(
             "fetch-models: downloading {url} ({} of {})",
             i + 1,
-            local.release_asset.len()
+            plan.assets.len()
         );
-        if let Err(e) = rt.block_on(download_to(&url, &part, &net)) {
+        if let Err(e) = download(&url, &part) {
             remove_all(&parts);
             let _ = fs::remove_file(&part);
-            let mut msg = format!("fetch-models --llm: {}", e.why);
-            if let Some(hint) = e.status.and_then(|s| {
-                private_release_hint(
-                    s,
-                    &local.release_repo,
-                    &local.release_tag,
-                    &local.release_asset,
-                )
-            }) {
+            let mut msg = format!("fetch-models --llm: {}: {}", plan.name, e.why);
+            if let Some(hint) = e
+                .status
+                .and_then(|s| private_release_hint(s, &plan.repo, &plan.tag, &plan.assets))
+            {
                 msg.push('\n');
                 msg.push_str(&hint);
             }
@@ -282,47 +494,21 @@ fn fetch_llm(
                 "\nIf your network blocks GitHub Releases, fetch the asset(s) another way \
                  and run kludge fetch-models --llm --from <file>... (the parts in order).",
             );
-            return Err(eyre!("{msg}"));
+            return Err(msg);
         }
         parts.push(part);
     }
-    let tarball = local
-        .release_asset
+    let tarball = plan
+        .assets
         .first()
         .is_some_and(|a| a.contains(".tar.gz") || a.contains(".tgz"));
-    match join_check_place(&parts, &local.sha256, &dest_dir, tarball) {
-        Ok(()) => {
-            eprintln!(
-                "fetch-models: {} ready",
-                dest_dir.join("model.gguf").display()
-            );
-            Ok(())
-        }
-        Err(e) => Err(eyre!("fetch-models --llm: {e}")),
-    }
-}
-
-/// Where `--llm` installs: `<models>/llm/<model>/` (`--model` over
-/// `[router.local] model`).
-fn llm_dest(
-    cfg: &kludge_config::Config,
-    model_override: Option<String>,
-) -> color_eyre::Result<PathBuf> {
-    let model = model_override
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| cfg.router.local.model.clone());
-    if model.trim().is_empty() {
-        return Err(eyre!(
-            "fetch-models --llm: no model selected - set `[router.local] model = \"...\"` or pass --model NAME"
-        ));
-    }
-    Ok(cfg
-        .router
-        .embeddings
-        .bundled
-        .resolved_model_dir()
-        .join("llm")
-        .join(model.trim()))
+    join_check_place(&parts, &plan.sha256, &plan.dest, tarball)
+        .map_err(|e| format!("fetch-models --llm: {}: {e}", plan.name))?;
+    eprintln!(
+        "fetch-models: {} ready",
+        plan.dest.join("model.gguf").display()
+    );
+    Ok(())
 }
 
 /// `--from`: the asset (or its parts, in order) already on disk, checked
@@ -581,8 +767,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::{
-        UNPINNED_ASSET, check_and_unpack, install_from, join_check_place, llm_dest,
-        private_release_hint,
+        UNPINNED_ASSET, check_and_unpack, install_from, join_check_place, private_release_hint,
     };
 
     fn temp(tag: &str) -> PathBuf {
@@ -683,10 +868,17 @@ mod tests {
         c
     }
 
-    fn rt() -> tokio::runtime::Runtime {
-        tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap()
+    /// `fetch-models --llm` with no network: a test that downloads calls
+    /// `super::fetch_llm` with its own downloader.
+    fn fetch_llm(
+        c: &kludge_config::Config,
+        force: bool,
+        model: Option<&str>,
+        from: &[PathBuf],
+    ) -> Result<(), super::LlmError> {
+        super::fetch_llm(c, force, model, from, &mut |url, _| {
+            panic!("no network in tests: {url}")
+        })
     }
 
     #[test]
@@ -697,32 +889,29 @@ mod tests {
         let src = d.join("llama3.2-3b-v2.tar.gz");
         std::fs::write(&src, &tgz).unwrap();
         let c = cfg(&d, &sha(&tgz));
-        super::fetch_llm(rt().handle(), &c, false, None, std::slice::from_ref(&src)).unwrap();
+        fetch_llm(&c, false, None, std::slice::from_ref(&src)).unwrap();
         let dest = d.join("models/llm/llama3.2-3b-v3");
-        assert_eq!(dest, llm_dest(&c, None).unwrap());
+        assert_eq!(
+            dest,
+            super::from_plan(&c, None, std::slice::from_ref(&src))
+                .unwrap()
+                .dest
+        );
         assert_eq!(std::fs::read(dest.join("model.gguf")).unwrap(), model);
         assert_eq!(std::fs::read(dest.join("LICENSE")).unwrap(), b"MIT");
         assert!(dest.join("SOURCE").exists());
         assert_eq!(std::fs::read(&src).unwrap(), tgz, "the source file is kept");
         // Again: already there, nothing done; --force installs again.
         std::fs::write(dest.join("model.gguf"), b"older").unwrap();
-        super::fetch_llm(rt().handle(), &c, false, None, std::slice::from_ref(&src)).unwrap();
+        fetch_llm(&c, false, None, std::slice::from_ref(&src)).unwrap();
         assert_eq!(std::fs::read(dest.join("model.gguf")).unwrap(), b"older");
-        super::fetch_llm(rt().handle(), &c, true, None, std::slice::from_ref(&src)).unwrap();
+        fetch_llm(&c, true, None, std::slice::from_ref(&src)).unwrap();
         assert_eq!(std::fs::read(dest.join("model.gguf")).unwrap(), model);
         assert!(src.exists());
         // --model names another directory; a missing file is refused.
-        super::fetch_llm(
-            rt().handle(),
-            &c,
-            false,
-            Some("other".into()),
-            std::slice::from_ref(&src),
-        )
-        .unwrap();
+        fetch_llm(&c, false, Some("other"), std::slice::from_ref(&src)).unwrap();
         assert!(d.join("models/llm/other/model.gguf").exists());
-        let e =
-            super::fetch_llm(rt().handle(), &c, false, None, &[d.join("nope.tar.gz")]).unwrap_err();
+        let e = fetch_llm(&c, false, None, &[d.join("nope.tar.gz")]).unwrap_err();
         assert!(e.to_string().contains("no such file"), "{e}");
     }
 
@@ -733,8 +922,7 @@ mod tests {
         let src = d.join("llama3.2-3b-v2.tar.gz");
         std::fs::write(&src, &tgz).unwrap();
         let c = cfg(&d, &sha(b"another tarball"));
-        let e = super::fetch_llm(rt().handle(), &c, false, None, std::slice::from_ref(&src))
-            .unwrap_err();
+        let e = fetch_llm(&c, false, None, std::slice::from_ref(&src)).unwrap_err();
         assert!(e.to_string().contains("sha256 mismatch"), "{e}");
         let dest = d.join("models/llm/llama3.2-3b-v3");
         let left: Vec<_> = std::fs::read_dir(&dest)
@@ -746,8 +934,7 @@ mod tests {
         // the release's is refused).
         let c = cfg(&d, kludge_config::LOCAL_SHA256);
         assert_eq!(c.router.local, kludge_config::LocalLlmConfig::default());
-        let e = super::fetch_llm(rt().handle(), &c, false, None, std::slice::from_ref(&src))
-            .unwrap_err();
+        let e = fetch_llm(&c, false, None, std::slice::from_ref(&src)).unwrap_err();
         assert!(e.to_string().contains(kludge_config::LOCAL_SHA256), "{e}");
         assert!(!dest.join("model.gguf").exists());
     }
@@ -764,10 +951,9 @@ mod tests {
         std::fs::write(&b, &tgz[half..]).unwrap();
         let c = cfg(&d, &sha(&tgz));
         // Out of order: one sha over the join, so a mismatch.
-        let e =
-            super::fetch_llm(rt().handle(), &c, false, None, &[b.clone(), a.clone()]).unwrap_err();
+        let e = fetch_llm(&c, false, None, &[b.clone(), a.clone()]).unwrap_err();
         assert!(e.to_string().contains("sha256 mismatch"), "{e}");
-        super::fetch_llm(rt().handle(), &c, false, None, &[a.clone(), b.clone()]).unwrap();
+        fetch_llm(&c, false, None, &[a.clone(), b.clone()]).unwrap();
         let dest = d.join("models/llm/llama3.2-3b-v3");
         assert_eq!(std::fs::read(dest.join("model.gguf")).unwrap(), model);
         assert!(
@@ -789,6 +975,214 @@ mod tests {
         .unwrap();
         assert_eq!(std::fs::read(raw.join("out/model.gguf")).unwrap(), model);
         assert!(p.exists() && q.exists());
+    }
+
+    /// A config over `dir` with two local agents: `local` on
+    /// `[router.local]`'s model and `local-pr` naming `pr_model`.
+    fn cfg_with_pr_agent(dir: &Path, sha: &str, pr_model: &str) -> kludge_config::Config {
+        let mut c = cfg(dir, sha);
+        for (name, model) in [("local", None), ("local-pr", Some(pr_model))] {
+            c.agents.push(kludge_config::AgentConfig {
+                name: name.into(),
+                kind: "local".into(),
+                model: model.map(String::from),
+                ..Default::default()
+            });
+        }
+        c
+    }
+
+    /// `--from llama3.2-3b-v4.tar.gz`: the file's name says which model -
+    /// v4's directory and v4's sha256, not `[router.local]`'s (v3).
+    #[test]
+    fn from_a_published_v4_tarball_installs_into_its_own_dir() {
+        let d = temp("from-v4");
+        let model: Vec<u8> = (0..30_000u32).map(|i| (i * 3 % 251) as u8).collect();
+        let tgz = tarball(&model);
+        let src = d.join("llama3.2-3b-v4.tar.gz");
+        std::fs::write(&src, &tgz).unwrap();
+        // [router.local]'s sha is this tarball's: it must not be the one used.
+        let c = cfg(&d, &sha(&tgz));
+        let v4 = kludge_config::published_local(kludge_config::LOCAL_PR_MODEL).unwrap();
+        let plan = super::from_plan(&c, None, std::slice::from_ref(&src)).unwrap();
+        assert_eq!(plan.name, "llama3.2-3b-v4");
+        assert_eq!(plan.dest, d.join("models/llm/llama3.2-3b-v4"));
+        assert_eq!(plan.sha256, v4.sha256);
+        // `--model llama3.2-3b-v4` with any file name is the same plan.
+        let other = d.join("download.bin");
+        assert_eq!(
+            super::from_plan(&c, Some("llama3.2-3b-v4"), &[other]).unwrap(),
+            plan
+        );
+        // Not the release's tarball: refused against v4's sha, nothing in
+        // either model's directory.
+        let e = fetch_llm(&c, false, None, std::slice::from_ref(&src)).unwrap_err();
+        assert!(e.to_string().contains(v4.sha256), "{e}");
+        assert!(!plan.dest.join("model.gguf").exists());
+        assert!(!d.join("models/llm/llama3.2-3b-v3/model.gguf").exists());
+        // The release's bytes (its sha) install into v4's own directory.
+        install_from(std::slice::from_ref(&src), &sha(&tgz), &plan.dest, false).unwrap();
+        assert_eq!(std::fs::read(plan.dest.join("model.gguf")).unwrap(), model);
+        assert!(src.exists(), "the source file is kept");
+        // Any other file name is still [router.local]'s model.
+        let v2 = d.join("llama3.2-3b-v2.tar.gz");
+        let p = super::from_plan(&c, None, &[v2]).unwrap();
+        assert_eq!(
+            (p.name.as_str(), p.sha256.as_str()),
+            ("llama3.2-3b-v3", sha(&tgz).as_str())
+        );
+    }
+
+    /// A `kind = "local"` agent naming a published model gets it fetched
+    /// after `[router.local]`'s, each from its own release; an installed
+    /// one is not planned (but with `--force`); a 404 names its own route.
+    #[test]
+    fn an_agent_model_that_is_published_is_fetched_too() {
+        let d = temp("agent-v4");
+        let model: Vec<u8> = (0..20_000u32).map(|i| (i * 5 % 251) as u8).collect();
+        let tgz = tarball(&model);
+        let c = cfg_with_pr_agent(&d, &sha(&tgz), "llama3.2-3b-v4");
+        let (plans, notes) = super::llm_plans(&c, None, false).unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
+        let shape: Vec<_> = plans
+            .iter()
+            .map(|p| {
+                (
+                    p.name.as_str(),
+                    p.repo.as_str(),
+                    p.tag.as_str(),
+                    p.assets.clone(),
+                    p.sha256.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                (
+                    "llama3.2-3b-v3",
+                    "dhishumb/kludge",
+                    "models-v3",
+                    vec!["llama3.2-3b-v3.tar.gz".to_string()],
+                    sha(&tgz),
+                ),
+                (
+                    "llama3.2-3b-v4",
+                    "dhishumb/kludge",
+                    "models-v4",
+                    vec!["llama3.2-3b-v4.tar.gz".to_string()],
+                    "7912073b4aeefc212d5a6ae91f4cd068451dc8343dc46b7ca8ea87de74a0ade0".into(),
+                ),
+            ]
+        );
+        assert_eq!(plans[1].dest, d.join("models/llm/llama3.2-3b-v4"));
+        // `--model llama3.2-3b-v4`: that one only.
+        let (only, _) = super::llm_plans(&c, Some("llama3.2-3b-v4"), false).unwrap();
+        assert_eq!(only, plans[1..]);
+        // Run with a downloader that serves the test tarball: v3 (its sha
+        // pinned to it) installs, v4 (the release's sha) is refused - each
+        // from its own URL, no part left behind.
+        let mut urls = Vec::new();
+        let e = super::fetch_llm(&c, false, None, &[], &mut |url, part| {
+            urls.push(url.to_string());
+            std::fs::write(part, &tgz).map_err(super::DownloadFailed::from)
+        })
+        .unwrap_err();
+        assert_eq!(
+            urls,
+            [
+                "https://github.com/dhishumb/kludge/releases/download/models-v3/llama3.2-3b-v3.tar.gz",
+                "https://github.com/dhishumb/kludge/releases/download/models-v4/llama3.2-3b-v4.tar.gz",
+            ]
+        );
+        assert_eq!(
+            std::fs::read(d.join("models/llm/llama3.2-3b-v3/model.gguf")).unwrap(),
+            model
+        );
+        let e = e.to_string();
+        assert!(
+            e.contains("llama3.2-3b-v4: sha256 mismatch") && e.contains(plans[1].sha256.as_str()),
+            "{e}"
+        );
+        let left: Vec<_> = std::fs::read_dir(&plans[1].dest)
+            .unwrap()
+            .flatten()
+            .collect();
+        assert!(left.is_empty(), "nothing in v4's dir: {left:?}");
+        // A 404 on v4 names v4's tag and asset.
+        let e = super::fetch_llm(&c, false, None, &[], &mut |_, _| {
+            Err(super::DownloadFailed {
+                status: Some(404),
+                why: "download status 404 Not Found".into(),
+            })
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(
+            e.contains(
+                "gh release download models-v4 -R dhishumb/kludge -p 'llama3.2-3b-v4.tar.gz'"
+            ) && e.contains("--from llama3.2-3b-v4.tar.gz"),
+            "{e}"
+        );
+        // v3 was already there: only v4 was asked for.
+        assert!(!e.contains("models-v3"), "{e}");
+        // v4 installed: nothing more to plan; --force plans it again.
+        std::fs::create_dir_all(&plans[1].dest).unwrap();
+        std::fs::write(plans[1].dest.join("model.gguf"), b"v4").unwrap();
+        let (plans2, _) = super::llm_plans(&c, None, false).unwrap();
+        assert_eq!(plans2, plans[..1]);
+        let (forced, _) = super::llm_plans(&c, None, true).unwrap();
+        assert_eq!(forced, plans);
+    }
+
+    /// An agent model nobody publishes is one line and skipped, never an
+    /// error; a path is the user's own file, never fetched; `--model` with
+    /// an unknown name is a usage error naming the published ones.
+    #[test]
+    fn an_unknown_agent_model_is_skipped_with_a_line() {
+        let d = temp("agent-unknown");
+        let mut c = cfg_with_pr_agent(&d, "", "qwen3-mine");
+        c.agents.push(kludge_config::AgentConfig {
+            name: "local-file".into(),
+            kind: "local".into(),
+            model: Some("~/models/x.gguf".into()),
+            ..Default::default()
+        });
+        let (plans, notes) = super::llm_plans(&c, None, false).unwrap();
+        assert_eq!(
+            plans.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+            ["llama3.2-3b-v3"]
+        );
+        assert_eq!(
+            notes,
+            [
+                "fetch-models --llm: agent `local-pr` names `qwen3-mine`, not a published model \
+              (published: llama3.2-3b-v3, llama3.2-3b-v4); skipped"
+            ]
+        );
+        // With no [router.local] model the line still stands, no error.
+        c.router.local.model = String::new();
+        let (plans, notes) = super::llm_plans(&c, None, false).unwrap();
+        assert!(plans.is_empty() && notes.len() == 1, "{plans:?} {notes:?}");
+        // Nothing named at all: the old "no model selected".
+        c.agents.clear();
+        let e = super::llm_plans(&c, None, false).unwrap_err();
+        assert!(matches!(&e, super::LlmError::Failed(w) if w.contains("no model selected")));
+        // `--model qwen3-mine`: exit 2, the published names listed.
+        let e = super::llm_plans(&c, Some("qwen3-mine"), false).unwrap_err();
+        assert_eq!(
+            e,
+            super::LlmError::Usage(
+                "fetch-models --llm --model qwen3-mine: not a published model \
+                 (published: llama3.2-3b-v3, llama3.2-3b-v4); install another with \
+                 --llm --from <file>... --model qwen3-mine"
+                    .into()
+            )
+        );
+        assert_eq!(
+            fetch_llm(&c, false, Some("qwen3-mine"), &[]).unwrap_err(),
+            e
+        );
     }
 
     #[test]
@@ -829,6 +1223,15 @@ mod tests {
         assert!(a("--from x").unwrap_err().contains("--llm"));
         assert!(a("--bogus").unwrap_err().contains("unknown arg"));
         assert_eq!(a("").unwrap(), super::FetchArgs::default());
+        // `--model` with --llm: the published model to fetch.
+        let got = a("--llm --model llama3.2-3b-v4").unwrap();
+        assert!(got.llm && !got.force && got.from.is_empty());
+        assert_eq!(got.model.as_deref(), Some("llama3.2-3b-v4"));
+        let got = a("--llm --from llama3.2-3b-v4.tar.gz").unwrap();
+        assert_eq!(got.from, [PathBuf::from("llama3.2-3b-v4.tar.gz")]);
+        assert_eq!(got.model, None);
+        // A `--model` with no name is not a flag this takes.
+        assert!(a("--llm --model").unwrap_err().contains("unknown arg"));
     }
 
     /// The bundled-embedder tarball is unpacked only when its pin matches:

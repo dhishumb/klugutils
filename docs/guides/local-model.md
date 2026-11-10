@@ -77,6 +77,52 @@ Its own `model = "..."` overrides the model: a directory name under
 `~/.kludge/models/llm/`, or a path to a `.gguf` - handy for comparing two
 models (`local-a` / `local-b`).
 
+### Which model drafts what (7.5)
+
+Two models are published, and each is better at one job:
+
+| Model | Release | Drafts | Measured |
+| --- | --- | --- | --- |
+| `llama3.2-3b-v3` | `models-v3` | help chat, commit messages (`[router.local]`'s default) | help 61%, PR drafts 91% grounded |
+| `llama3.2-3b-v4` | `models-v4` | PR descriptions and review comments | PR drafts 96% grounded, help 59% |
+
+"Grounded" is the share of PR drafts that name no file or identifier the
+diff lacks (`kludge slm eval --set pr`); "help" the share of help answers
+scored `correct` (`kludge slm eval --set chat`). So v4 takes the PRs and
+v3 keeps the help and the commits: two local agents, the second naming v4
+as its `model` and holding only `pr_comment` (the template's commented
+example, `kludge config export`):
+
+```toml
+[[agents]]
+name  = "local"
+kind  = "local"
+roles = ["commit"]
+
+[[agents]]
+name  = "local-pr"
+kind  = "local"
+model = "llama3.2-3b-v4"
+roles = ["pr_comment"]
+```
+
+Install v4 with `kludge fetch-models --llm` once `local-pr` is in the
+config: after `[router.local]`'s model it fetches every published model a
+`kind = "local"` agent names and has not installed, each from its own
+release (a name it does not publish is one line, skipped). `kludge
+fetch-models --llm --model llama3.2-3b-v4` fetches that one only. The repo
+is private, so by hand:
+
+```sh
+gh release download models-v4 -R dhishumb/kludge -p 'llama3.2-3b-v4.tar.gz'
+kludge fetch-models --llm --from llama3.2-3b-v4.tar.gz
+```
+
+The file's name says which model it is: it is checked against v4's
+sha256 and unpacked into `~/.kludge/models/llm/llama3.2-3b-v4/`. Both
+agents share the server's one loaded model at a time: a commit after a
+PR draft reloads v3 (a few seconds).
+
 ## 3. Who drafts commits and PRs: the role order
 
 The Git tab's commit, PR-description and PR-review drafts try **every

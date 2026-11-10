@@ -6,6 +6,39 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [7.5.0] — 2026-11-10
+
+Upgrading: `git fetch --tags && git checkout v7.5.0 && ./scripts/install.sh --upgrade` (no data change; nothing changes until you opt in - to have v4 draft PR descriptions and review comments, add the `local-pr` agent below (`kludge config edit`) and run `kludge fetch-models --llm`).
+
+The trained `llama3.2-3b-v4` ships for PR descriptions and review
+comments only; the help chat and commit messages stay on
+`llama3.2-3b-v3`. Measured: PR drafts grounded in the diff 96% (v3 91%),
+help answers correct 59% (v3 61%).
+
+### Added
+
+- **`llama3.2-3b-v4`** on the `models-v4` release (`dhishumb/kludge`,
+  private): one asset, `llama3.2-3b-v4.tar.gz` (model.gguf, LICENSE,
+  SOURCE), sha256 `7912073b...a0ade0`. `kludge_config::PUBLISHED_LOCAL`
+  lists the published local models (v3 and v4: tag, asset, sha256),
+  `LOCAL_PR_MODEL` names v4; `[router.local]`'s default model stays v3.
+- **`kludge fetch-models --llm`** fetches, after `[router.local]`'s model,
+  every published model a `kind = "local"` agent names as its `model`
+  and has not installed, each from its own release and checked against
+  its own sha256; an agent model nobody publishes is one line saying it
+  is not a published model and is skipped, never an error. `--llm --model <name>` fetches that one published model (an
+  unknown name: exit 2, naming the published ones). `--llm --from
+  llama3.2-3b-v4.tar.gz` installs into v4's own directory with v4's
+  sha256 (the file's name says which model); any other file is
+  `[router.local]`'s model as before. The private-repo hint after a 404
+  names each model's tag and asset. Completions offer the published
+  names after `--model`.
+- The template's commented "Commit messages and PR comments on the local
+  model" example is two agents: `local` (`commit`) and `local-pr`
+  (`model = "llama3.2-3b-v4"`, `pr_comment`), with how to install v4. No
+  default agent is local.
+- `docs/guides/local-model.md`: "Which model drafts what".
+
 ### Fixed
 
 - `kludge slm dataset --set chat` defaults to `--n 800` (was 400). `--n`

@@ -1247,6 +1247,47 @@ pub const LOCAL_SHA256: &str = "ca7e038105cdcb7dc47c00a737ef7ee14c6b13e18a407a7c
 /// The earlier published defaults of [`LOCAL_MODEL`], newest first: one stands in while the default is not installed.
 pub const LOCAL_PREVIOUS: &[&str] = &["llama3.2-3b-v2"];
 
+/// The published local model trained for PR descriptions and review
+/// comments (`models-v4`): a second `kind = "local"` agent names it as its
+/// `model` and holds `pr_comment`; [`LOCAL_MODEL`] stays the help / commit model.
+pub const LOCAL_PR_MODEL: &str = "llama3.2-3b-v4";
+
+/// One local model a `models-v*` release publishes: where
+/// `kludge fetch-models --llm` gets it and the sha256 it must have.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PublishedLocal {
+    /// The model directory name: `<models>/llm/<name>/model.gguf`.
+    pub name: &'static str,
+    /// The release tag carrying it (in `[router.local] release_repo`).
+    pub release_tag: &'static str,
+    /// The release's one asset: a tarball holding `model.gguf`, LICENSE, SOURCE.
+    pub asset: &'static str,
+    /// SHA-256 of the whole asset.
+    pub sha256: &'static str,
+}
+
+/// Every published local model, oldest first: [`LOCAL_MODEL`] (`models-v3`)
+/// and [`LOCAL_PR_MODEL`] (`models-v4`).
+pub const PUBLISHED_LOCAL: &[PublishedLocal] = &[
+    PublishedLocal {
+        name: LOCAL_MODEL,
+        release_tag: "models-v3",
+        asset: LOCAL_ASSET,
+        sha256: LOCAL_SHA256,
+    },
+    PublishedLocal {
+        name: LOCAL_PR_MODEL,
+        release_tag: "models-v4",
+        asset: "llama3.2-3b-v4.tar.gz",
+        sha256: "7912073b4aeefc212d5a6ae91f4cd068451dc8343dc46b7ca8ea87de74a0ade0",
+    },
+];
+
+/// The published local model of that directory name, if one is.
+pub fn published_local(name: &str) -> Option<&'static PublishedLocal> {
+    PUBLISHED_LOCAL.iter().find(|p| p.name == name.trim())
+}
+
 /// A local model's GGUF resolved against the models directory.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalModelPath {
@@ -2156,10 +2197,26 @@ weight  = 0.1
 # changes draft locally and large ones go to the frontier. (Take the two
 # roles off "ollama" above when you do.)
 #
+# Two local agents: "local" on [router.local]'s model (llama3.2-3b-v3,
+# the help / commit model) for commits, and "local-pr" on
+# llama3.2-3b-v4 for PR descriptions and review comments - v4 drafts PRs
+# better (96% of its drafts grounded in the diff vs v3's 91%), v3 stays
+# the help and commit model. Install v4 with `kludge fetch-models --llm`
+# once the agent is in the config, or by hand (the repo is private):
+# `gh release download models-v4 -R dhishumb/kludge -p
+# 'llama3.2-3b-v4.tar.gz'` then `kludge fetch-models --llm --from
+# llama3.2-3b-v4.tar.gz`.
+#
 # [[agents]]
 # name  = "local"
 # kind  = "local"
-# roles = ["commit", "pr_comment"]
+# roles = ["commit"]
+#
+# [[agents]]
+# name  = "local-pr"
+# kind  = "local"
+# model = "llama3.2-3b-v4"
+# roles = ["pr_comment"]
 #
 # At home the frontier is a larger aalpaca model:
 # [[agents]]
@@ -3621,6 +3678,60 @@ mod tests {
         assert_eq!(names("pr_comment"), ["local", "copilot"]);
         assert!(names("review").is_empty());
         assert_eq!(cfg.agent_with_role("commit").unwrap().name, "local");
+    }
+
+    /// The published models: v3 is `[router.local]`'s default (its consts),
+    /// v4 the PR model; the template's commented two-agent example, once
+    /// uncommented, parses into `local` (commit) and `local-pr` (v4,
+    /// pr_comment).
+    #[test]
+    fn published_local_models_and_the_pr_agent_example() {
+        let d = LocalLlmConfig::default();
+        let v3 = published_local(LOCAL_MODEL).unwrap();
+        assert_eq!(v3.release_tag, d.release_tag);
+        assert_eq!([v3.asset.to_string()], d.release_asset.as_slice());
+        assert_eq!(v3.sha256, d.sha256);
+        let v4 = published_local(" llama3.2-3b-v4 ").unwrap();
+        assert_eq!(v4.name, LOCAL_PR_MODEL);
+        assert_eq!(v4.release_tag, "models-v4");
+        assert_eq!(v4.asset, "llama3.2-3b-v4.tar.gz");
+        assert_eq!(
+            v4.sha256,
+            "7912073b4aeefc212d5a6ae91f4cd068451dc8343dc46b7ca8ea87de74a0ade0"
+        );
+        assert_eq!(published_local("llama3.2-3b-v2"), None);
+        assert_eq!(published_local("mine"), None);
+        let at = DEFAULT_TOML.find("# name  = \"local\"").unwrap();
+        let block: String = DEFAULT_TOML[at - "# [[agents]]\n".len()..]
+            .lines()
+            .take_while(|l| l.starts_with('#') && !l.starts_with("# At home"))
+            .map(|l| format!("{}\n", l.trim_start_matches('#').trim_start()))
+            .collect();
+        let cfg: Config = toml::from_str(&block).unwrap();
+        let shape: Vec<_> = cfg
+            .agents
+            .iter()
+            .map(|a| {
+                (
+                    a.name.as_str(),
+                    a.kind.as_str(),
+                    a.model.as_deref(),
+                    a.roles.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                ("local", "local", None, vec!["commit".to_string()]),
+                (
+                    "local-pr",
+                    "local",
+                    Some(LOCAL_PR_MODEL),
+                    vec!["pr_comment".to_string()]
+                ),
+            ]
+        );
     }
 
     #[test]
