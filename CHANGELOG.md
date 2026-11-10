@@ -6,6 +6,8 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [3.4.1] — 2026-11-09
+
 ### Security
 
 - **A test daemon never seals to your recovery key.** Ply's tests run
