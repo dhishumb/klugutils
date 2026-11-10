@@ -367,10 +367,10 @@ fn the_secret_is_never_shown() {
 }
 
 #[test]
-fn a_test_process_reads_only_the_variable() {
-    if std::env::var_os(RECOVERY_PUB_ENV).is_none() {
-        assert_eq!(recipient_path(), None, "never $HOME in a test process");
-    }
+fn a_test_process_reads_no_recipient() {
+    // Neither `$HOME`'s recovery.pub nor an exported variable: a test
+    // never seals to the owner's real recipient.
+    assert_eq!(recipient_path(), None, "no recipient in a test process");
 }
 
 /// For `scripts/recovery-proof.sh` when `age-keygen` is not installed:

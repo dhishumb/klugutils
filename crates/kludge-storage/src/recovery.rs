@@ -5,9 +5,8 @@
 //! - **The recipient** (`age1...`, the public half) is read from the file
 //!   `$DHISHUMB_RECOVERY_PUB` names, else `$HOME/.config/dhishumb/recovery.pub`
 //!   ([`recipient_path`]) - honoured in every build: it is a public key. A
-//!   test process never reads the `$HOME` path ([`recipient_path`] answers
-//!   only the variable there), and the functions below take the path, so
-//!   tests hand theirs in.
+//!   test process reads neither ([`recipient_path`] answers `None` there),
+//!   and the functions below take the path, so tests hand theirs in.
 //! - **The blob** is `<data dir>/db-key.age` (the raw 32 bytes, age
 //!   encrypted to the recipient) beside `<data dir>/db-key.age.recipient`
 //!   (the recipient it was sealed to, one line), both `0600`, each written
@@ -87,13 +86,15 @@ pub fn sidecar_path(db: &Path) -> PathBuf {
 
 /// Where this process reads the recipient from: `$DHISHUMB_RECOVERY_PUB`
 /// when set (an empty value: none), else `$HOME/.config/dhishumb/recovery.pub`
-/// - except in a test process, which only ever gets the variable's file.
+/// - except in a test process, which gets neither: a test hands its
+/// recipient path in, so an exported variable can't seal a test key to
+/// the owner's real recipient (7.4.0).
 pub fn recipient_path() -> Option<PathBuf> {
-    if let Some(v) = std::env::var_os(RECOVERY_PUB_ENV) {
-        return (!v.is_empty()).then(|| PathBuf::from(v));
-    }
     if in_test_process() {
         return None;
+    }
+    if let Some(v) = std::env::var_os(RECOVERY_PUB_ENV) {
+        return (!v.is_empty()).then(|| PathBuf::from(v));
     }
     std::env::var_os("HOME")
         .filter(|h| !h.is_empty())

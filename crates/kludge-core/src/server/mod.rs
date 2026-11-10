@@ -1570,7 +1570,7 @@ mod tests {
     /// that ends up in front (`Tab::name`), waited on with a hang-catcher
     /// deadline only.
     #[cfg(any(feature = "tab-settings", feature = "tab-http"))]
-    fn open_tab_lands_on(name: &str, expect: &str) -> String {
+    fn open_tab_lands_on(name: &str, targets: &[&str], expect: &str) -> String {
         let services = test_services();
         let registry = Arc::new(Registry::new());
         let dir = crate::search::test_dir("open-tab");
@@ -1596,7 +1596,15 @@ mod tests {
             panic!("expected Attached");
         };
         t.join().unwrap().unwrap();
-        kludge_ipc::write_msg(&mut c, &ClientMsg::OpenTab { name: name.into() }).unwrap();
+        let targets = targets.iter().map(|t| t.to_string()).collect();
+        kludge_ipc::write_msg(
+            &mut c,
+            &ClientMsg::OpenTab {
+                name: name.into(),
+                targets,
+            },
+        )
+        .unwrap();
         let mut reader = c.try_clone().unwrap();
         std::thread::spawn(
             move || while kludge_ipc::read_msg::<_, ServerMsg>(&mut reader).is_ok() {},
@@ -1628,7 +1636,7 @@ mod tests {
     #[cfg(feature = "tab-settings")]
     #[test]
     fn open_tab_brings_the_named_tab_forward() {
-        assert_eq!(open_tab_lands_on("Settings", "Settings"), "Settings");
+        assert_eq!(open_tab_lands_on("Settings", &[], "Settings"), "Settings");
     }
 
     /// `kl h` against a running server: the client sends the tab's key
@@ -1639,7 +1647,13 @@ mod tests {
     fn kl_h_lands_on_the_http_tab() {
         let tab = kludge_tab_api::tab_for_arg("h").unwrap();
         assert_eq!(tab, "http");
-        assert_eq!(open_tab_lands_on(tab, "HTTP"), "HTTP");
+        assert_eq!(open_tab_lands_on(tab, &[], "HTTP"), "HTTP");
+        // `kludge --tab http --request <path> --profile <p>`: the targets
+        // ride along; a miss still lands on the tab (its status says so).
+        assert_eq!(
+            open_tab_lands_on(tab, &["pin:nope", "request:api/nope"], "HTTP"),
+            "HTTP"
+        );
     }
 
     /// `kludge <file>` against a running server: a client that sends

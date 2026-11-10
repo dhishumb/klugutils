@@ -160,7 +160,7 @@ impl HttpTab {
 }
 
 /// `folder/name` (or `name` at the root) of a request in its collection.
-fn request_rel(r: &crate::SavedRequest) -> String {
+pub(crate) fn request_rel(r: &crate::SavedRequest) -> String {
     if r.folder.is_empty() {
         r.name.clone()
     } else {

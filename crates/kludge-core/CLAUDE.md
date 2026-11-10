@@ -187,11 +187,34 @@ same route: `kludge_tab_api::tab_for_arg` resolves a letter or a tab
 key, `open_tab_session` refuses a tab the build lacks
 (`app::tab_in_build`, kept in step with `tab_slots` by
 `lazy_tab_tests::kl_tab_args_open_their_tab`) and runs
-`ClientMode::NewWithTab(key)`; `TabSlot::answers_to` takes the key in
+`ClientMode::NewWithTab(key, targets)`; `TabSlot::answers_to` takes the key in
 any case, so no display-name table. `invoked_as_kl` reads `argv[0]`'s
 file name; under `kl` one argument that is a tab wins, anything else
 falls through to the `kludge` dispatch. Tests: `help_tests`,
-`server::tests::kl_h_lands_on_the_http_tab`. The Settings tab (`kludge-tab-settings`, registered in
+`server::tests::kl_h_lands_on_the_http_tab`.
+
+**`--tab http --request <path> [--profile <p>]` / `kl http open <path>
+[--profile <p>]`** (7.4, `tab_open.rs`; Pluck's "Open in Kludge"):
+`tab_open::parse_tab` (pure, `cli_out::Args`: the tab, `--request`,
+`--profile`; an error is one line, `main` prints `kludge: <line>` and
+exits 2 - `--request` / `--profile` with another tab, an empty value, a
+stray word or flag, no tab, an unknown one) -> `TabOpen { key, request,
+profile }`; `http_cmd::run` routes `open` to `tab_open::parse_http_open`
+(a usage error: `http open: <why>` + `OPEN_USAGE`, exit 2) before the
+quick-access verbs (it opens no store). Both end in `open_tab_session`
+(the build check, then `NewWithTab(key, TabOpen::targets())`: `pin:<p>`
+then `request:<path>`, `kludge_tab_api::TARGET_PIN` / `TARGET_REQUEST`).
+`App::run` takes `Frontend::take_open_tab() -> (name, targets)` and
+calls `App::open_tab_with`: `activate` (built on the way) then
+`Tab::open_target` per target - the HTTP tab's `open_target.rs` does
+the rest (resolution, pin, status line). No new log line. Completions:
+`tab_words` (`--request` the request paths, `--profile` the profiles),
+`http open`'s path as `http show`'s. Tests: `tab_open::tests`,
+`env_tests::open_tab_targets_open_the_request_and_pin_the_profile` (two
+sessions: the request open and `http:dev` in A, the miss and the
+unknown profile on B's status line, nothing pinned),
+`server::tests::kl_h_lands_on_the_http_tab` (targets over the wire),
+`completions::tests::tab_request_and_http_open_complete_the_request_paths`. The Settings tab (`kludge-tab-settings`, registered in
 `App::new_session` behind `tab-settings`) gets `DocSchema { validate:
 config_hub::validate, default_text: config_hub::default_text }`,
 saves through its own `ConfigStore` over `Services::kv` and posts
@@ -778,7 +801,8 @@ route goes by role or name: `OpenInEditorTab`, `OpenAt`, `OpenScratch`
 -> `roles[Editor]`; Git's `follow_root` -> the `Git` role in
 `activate`; `kludge config edit` (`ClientMsg::OpenTab`) ->
 `activate_named("Settings")`, `kl h` / `kludge --tab h` the same with
-the key (`activate_named("http")`, built on the way); `TabAction::OpenTabAt { name, target }`
+the key (`open_tab_with("http", targets)`, built on the way, then
+each target to `Tab::open_target`); `TabAction::OpenTabAt { name, target }`
 (the Cloud tab's `e`) -> `App::open_tab_at` (name any case, then
 `Tab::open_target(target)`: Settings opens `profile:<name>`); `F3`'s root -> the active tab's
 `search_root()`. The v3.15 index audit fixed the tests that assumed

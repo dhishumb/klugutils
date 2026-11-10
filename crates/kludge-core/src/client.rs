@@ -56,8 +56,9 @@ pub enum ClientMode {
     /// Start a new session (auto-spawning a server if needed).
     New,
     /// Start a new session with the tab called `name` in front
-    /// (`kludge config edit` -> `Settings`).
-    NewWithTab(String),
+    /// (`kludge config edit` -> `Settings`), handing it the targets
+    /// (`kludge --tab http --request <path>`: `request:<path>`).
+    NewWithTab(String, Vec<String>),
     /// Start an edit session on these files (`kludge <file>[:line[:col]]
     /// ...`, kludge as `$EDITOR`): runs until the last one closes, and
     /// `run` returns the code the session ended with (`:cq`: 1).
@@ -83,7 +84,9 @@ pub fn run(mode: ClientMode) -> color_eyre::Result<i32> {
             Ok(0)
         }
         ClientMode::New => attach(Attach::New, None),
-        ClientMode::NewWithTab(name) => attach(Attach::New, Some(ClientMsg::OpenTab { name })),
+        ClientMode::NewWithTab(name, targets) => {
+            attach(Attach::New, Some(ClientMsg::OpenTab { name, targets }))
+        }
         ClientMode::Edit(targets) => attach(Attach::New, Some(ClientMsg::OpenFiles { targets })),
         ClientMode::Attach(id) => attach(Attach::Resume(id), None),
         ClientMode::End(id) => end_sessions(ClientMsg::EndSession { id }).map(|()| 0),

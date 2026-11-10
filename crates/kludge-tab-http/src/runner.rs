@@ -1407,6 +1407,12 @@ pub fn run_headless(
     Ok(HeadlessOutcome { report })
 }
 
+/// The miss line for profile `name` among `names` (the headless verbs'
+/// `--profile`, `kludge --tab http --profile`).
+pub(crate) fn no_profile(name: &str, names: &[String]) -> String {
+    format!("no profile `{name}` (there are: {})", names.join(", "))
+}
+
 impl HttpTab {
     /// Load every profile now and make `name` the HTTP profile (the
     /// headless runner; the tab loads off-thread).
@@ -1417,10 +1423,7 @@ impl HttpTab {
             .map_err(|e| format!("profiles: {e}"))?;
         if !all.iter().any(|p| p.name == name) {
             let names: Vec<String> = all.iter().map(|p| p.name.clone()).collect();
-            return Err(format!(
-                "no profile `{name}` (there are: {})",
-                names.join(", ")
-            ));
+            return Err(no_profile(name, &names));
         }
         self.envs = all.into_iter().map(crate::Env::from_profile).collect();
         self.env_active = name.to_string();

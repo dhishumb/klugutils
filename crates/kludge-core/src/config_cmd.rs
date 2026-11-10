@@ -111,7 +111,7 @@ pub fn run(args: &[String]) -> color_eyre::Result<()> {
                 }
                 drop(cli);
                 return crate::exit_with(crate::client::run(
-                    crate::client::ClientMode::NewWithTab(SETTINGS_TAB.into()),
+                    crate::client::ClientMode::NewWithTab(SETTINGS_TAB.into(), Vec::new()),
                 ));
             }
             edit(&cli, name)

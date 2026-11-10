@@ -603,10 +603,31 @@ mod tests {
         assert!(!shown.contains("h.test"), "{shown}");
     }
 
-    /// `ServerStatus::json` (`kludge server status --json`) changed the
-    /// protocol's shape.
+    /// `OpenTab`'s `targets` (`kludge --tab http --request <path>
+    /// --profile <p>`) changed the protocol's shape.
     #[test]
-    fn the_protocol_is_19() {
-        assert_eq!(crate::proto::PROTOCOL_VERSION, 19);
+    fn the_protocol_is_20() {
+        assert_eq!(crate::proto::PROTOCOL_VERSION, 20);
+    }
+
+    /// `kludge --tab http --request <path> --profile <p>`: the tab and its
+    /// targets an attached client sends after `Attached`, in order; a
+    /// plain `--tab` sends none.
+    #[test]
+    fn open_tab_with_targets_round_trips() {
+        for msg in [
+            ClientMsg::OpenTab {
+                name: "http".into(),
+                targets: vec!["pin:qa".into(), "request:api/users/POST /v1/items".into()],
+            },
+            ClientMsg::OpenTab {
+                name: "Settings".into(),
+                targets: Vec::new(),
+            },
+        ] {
+            let mut buf = Vec::new();
+            write_msg(&mut buf, &msg).unwrap();
+            assert_eq!(read_msg::<_, ClientMsg>(&mut Cursor::new(buf)).unwrap(), msg);
+        }
     }
 }

@@ -66,6 +66,14 @@ pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()
             print_help();
             Ok(())
         }
+        // `kl http open <path>`: `kludge --tab http --request <path>`.
+        Some("open") => match crate::tab_open::parse_http_open(&args[1..]) {
+            Ok(open) => crate::open_tab_session(open),
+            Err(u) => crate::cli_out::exit(
+                Out::usage_error(crate::tab_open::OPEN_USAGE, format_args!("http open: {u}"))
+                    .emit(),
+            ),
+        },
         Some(verb) if is_verb(verb) => {
             // A usage error answers before the store opens.
             let mut cmd = match parse_verb(verb, &args[1..]) {
@@ -229,6 +237,9 @@ request is saved through it before this exits.";
 pub(crate) fn usage_of(verb: &str) -> &'static str {
     if verb == "import" {
         return IMPORT_USAGE;
+    }
+    if verb == "open" {
+        return crate::tab_open::OPEN_USAGE;
     }
     VERBS
         .iter()
@@ -1382,7 +1393,8 @@ fn help_text() -> String {
          [profiles] active one; data goes to stdout, messages to stderr; --json on\n\
          every verb; exit 0 ok, 1 failed (not found, a check, --fail), 2 usage:",
     );
-    for (_, u) in VERBS {
+    let usages = VERBS.iter().map(|(_, u)| *u);
+    for u in usages.chain([crate::tab_open::OPEN_USAGE]) {
         for line in u.lines() {
             let indent = if line.starts_with("kludge http") {
                 "  "

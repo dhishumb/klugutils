@@ -932,6 +932,7 @@ mod tests {
             .env("KLUDGE_DB_PATH", db)
             .env("XDG_RUNTIME_DIR", dir.join("run"))
             .env("HOME", dir)
+            .env_remove(kludge_storage::recovery::RECOVERY_PUB_ENV)
             .env(
                 kludge_storage::key::TEST_KEY_ENV,
                 kludge_storage::key::TEST_DB_KEY_HEX,

@@ -113,6 +113,7 @@ mod history;
 mod inherit;
 mod json;
 mod oauth;
+mod open_target;
 #[cfg(test)]
 mod pass2_tests;
 #[cfg(test)]
@@ -1464,6 +1465,9 @@ pub struct HttpTab {
     /// path / query / full URL respectively. Cleared on any other key.
     yank_pending: bool,
     status: Option<(String, StatusKind)>,
+    /// `status` holds what an `open_target` wrote: the next target of the
+    /// same open joins it (`open_target.rs`). Cleared by any key.
+    open_note: bool,
 
     /// Open request slots, analogous to the editor's `Vec<Buffer>`.
     /// Each `RequestSlot` is a snapshot of the per-request fields
@@ -1624,7 +1628,7 @@ enum OAuthMsg {
     Error(String),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum StatusKind {
     Info,
     Error,
@@ -1732,6 +1736,7 @@ impl HttpTab {
             dd_pending: false,
             yank_pending: false,
             status: None,
+            open_note: false,
             slots: vec![RequestSlot::fresh()],
             active_slot: 0,
             ws_session: None,
@@ -5512,6 +5517,12 @@ impl Tab for HttpTab {
         Some("HTTP")
     }
 
+    /// `pin:<p>` / `request:<path>` (`kludge --tab http --request <path>
+    /// --profile <p>`): `open_target.rs`.
+    fn open_target(&mut self, target: &str) {
+        self.open_by_target(target);
+    }
+
     /// The picker's pin: what `s` in the Profiles view does.
     fn pin_profile(&mut self, name: &str) {
         let name = kludge_storage::normalize_profile_name(name);
@@ -5660,6 +5671,7 @@ impl Tab for HttpTab {
     }
 
     fn handle_event(&mut self, event: &Event) {
+        self.open_note = false;
         if self.prompt.is_none() && self.edit_target.is_none() {
             self.status = None;
         }

@@ -69,7 +69,11 @@ tab crates don't have to learn the whole app shell to compile.
 - **`TabAction::OpenTabAt { name, target }` + `Tab::open_target`** —
   bring the tab called `name` (any case) forward and hand it `target`;
   the Settings tab opens `profile:<name>`. Posted by the Cloud tab's
-  "not configured" `e`. Default `open_target`: ignore.
+  "not configured" `e`. Default `open_target`: ignore. A client's
+  `OpenTab { name, targets }` (7.4) hands its targets the same way
+  (`App::open_tab_with`): `TARGET_PIN` (`pin:<p>`) and `TARGET_REQUEST`
+  (`request:<collection/folder/name>`) are the HTTP tab's, from `kludge
+  --tab http --profile <p> --request <path>` / `kl http open`.
 - **`valkey`** - `ValkeyReader` (`scan(conn, pattern)` a full SCAN
   capped at `SCAN_CAP` 10 000, `read(conn, key, field)` = `GET` / `HGET`,
   `key_type(conn, key)`, `set_profile(name)` default no-op), each

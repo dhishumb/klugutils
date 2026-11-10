@@ -53,6 +53,7 @@ mod session_switch;
 mod slm_cmd;
 mod store_key;
 mod sysmon;
+mod tab_open;
 mod term;
 mod update_check;
 #[cfg(feature = "tab-cloud")]
@@ -129,7 +130,9 @@ fn main() -> color_eyre::Result<()> {
     // this (client) process's: the server's would be wrong.
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     match edit_args::parse_invocation(&args, kl, &cwd, &edit_args::disk_kind) {
-        Ok(edit_args::Invocation::Tab(tab)) => return open_tab_session(tab),
+        Ok(edit_args::Invocation::Tab(tab)) => {
+            return open_tab_session(tab_open::TabOpen::plain(tab));
+        }
         Ok(edit_args::Invocation::Edit(targets)) => {
             return exit_with(client::run(client::ClientMode::Edit(targets)));
         }
@@ -230,16 +233,14 @@ fn main() -> color_eyre::Result<()> {
             return exit_with(client::run(client::ClientMode::EndDetached));
         }
         Some("--tab") | Some("-t") => {
-            let Some(arg) = args.get(1) else {
-                return Err(color_eyre::eyre::eyre!(
-                    "--tab needs a tab - one of {}",
-                    tab_choices()
-                ));
+            // A usage error is one line, exit 2.
+            return match tab_open::parse_tab(&args[1..]) {
+                Ok(open) => open_tab_session(open),
+                Err(line) => {
+                    eprintln!("kludge: {line}");
+                    cli_out::exit(cli_out::EXIT_USAGE)
+                }
             };
-            let Some(tab) = kludge_tab_api::tab_for_arg(arg) else {
-                return Err(color_eyre::eyre::eyre!("{}", unknown_tab_message(arg)));
-            };
-            return open_tab_session(tab);
         }
         Some("--check-update") => {
             let (config, _) = config_cmd::cli_config()?;
@@ -282,17 +283,23 @@ fn invoked_as_kl(argv0: &str) -> bool {
         .is_some_and(|n| n == "kl")
 }
 
-/// A new session with the tab `key` (a `[ui] tabs` name) in front:
+/// A new session with the tab `open.key` (a `[ui] tabs` name) in front:
 /// `ClientMsg::OpenTab` with the key, which `TabSlot::answers_to`
-/// matches. A tab this build lacks is an error, not a silent Editor.
-fn open_tab_session(key: &'static str) -> color_eyre::Result<()> {
+/// matches, and its targets (`--request` / `--profile`). A tab this
+/// build lacks is an error, not a silent Editor.
+fn open_tab_session(open: tab_open::TabOpen) -> color_eyre::Result<()> {
+    let key = open.key;
     if !app::tab_in_build(key) {
         return Err(color_eyre::eyre::eyre!(
             "this kludge was built without the {key} tab - one of {}",
             tab_choices()
         ));
     }
-    exit_with(client::run(client::ClientMode::NewWithTab(key.to_string())))
+    let targets = open.targets();
+    exit_with(client::run(client::ClientMode::NewWithTab(
+        key.to_string(),
+        targets,
+    )))
 }
 
 /// A session's exit code as this process's: 0 returns (the normal
@@ -440,6 +447,9 @@ fn help_text() -> String {
              \x20                             Under `kl` one argument that names a tab wins: `kl notes` is the Notes tab,\n  \
              \x20                             `kludge notes` the subcommand; anything else is `kludge`'s (`kl --list`).\n  \
              \x20                             A file of that name in the current directory wins over the tab: it is edited.\n  \
+             kludge --tab http --request <path> [--profile <p>]\n  \
+             \x20                             The HTTP tab with saved request <path> (collection/folder/name) open\n  \
+             \x20                             (`kl http open <path>`); --profile pins its HTTP profile. Nothing is sent.\n  \
              kludge --list                 List running sessions.\n  \
              kludge --attach <id>          Re-attach to a detached session.\n  \
              kludge --end <id>             End a session for good (closes it, not just detach).\n  \
@@ -594,7 +604,9 @@ mod help_tests {
     #[test]
     fn a_slim_build_refuses_an_addon_tab() {
         assert!(!super::tab_choices().contains("http"));
-        let e = super::open_tab_session("http").unwrap_err().to_string();
+        let e = super::open_tab_session(super::tab_open::TabOpen::plain("http"))
+            .unwrap_err()
+            .to_string();
         assert!(e.contains("built without the http tab"), "{e}");
     }
 }

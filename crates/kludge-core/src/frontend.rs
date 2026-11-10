@@ -84,8 +84,9 @@ pub trait Frontend {
     }
 
     /// A tab the client asked to bring forward (`ClientMsg::OpenTab`),
-    /// once. Standalone has no client to ask.
-    fn take_open_tab(&mut self) -> Option<String> {
+    /// with the targets to hand it (`Tab::open_target`), once. Standalone
+    /// has no client to ask.
+    fn take_open_tab(&mut self) -> Option<(String, Vec<String>)> {
         None
     }
 

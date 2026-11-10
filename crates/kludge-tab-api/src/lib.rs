@@ -488,6 +488,15 @@ pub enum TabRole {
     Other,
 }
 
+/// [`Tab::open_target`] prefix: pin this tab's own profile, `pin:<name>`
+/// (the HTTP tab's `{{KEY}}` profile; `kludge --tab http --profile <p>`).
+pub const TARGET_PIN: &str = "pin:";
+
+/// [`Tab::open_target`] prefix: open a saved request by its
+/// `collection/folder/name` path, `request:<path>` (the HTTP tab;
+/// `kludge --tab http --request <path>`, `kl http open <path>`).
+pub const TARGET_REQUEST: &str = "request:";
+
 pub trait Tab {
     fn name(&self) -> &str;
     fn render(&mut self, frame: &mut Frame, area: Rect);
@@ -691,8 +700,10 @@ pub trait Tab {
         }
     }
 
-    /// Open `target` after a [`TabAction::OpenTabAt`] brought this tab
-    /// forward (`"profile:<name>"` for the Settings tab). Default: ignore.
+    /// Open `target` after a [`TabAction::OpenTabAt`] (or a client's
+    /// `OpenTab` with targets) brought this tab forward (`"profile:<name>"`
+    /// for the Settings tab; [`TARGET_PIN`] / [`TARGET_REQUEST`] for the
+    /// HTTP tab). Default: ignore.
     fn open_target(&mut self, _target: &str) {}
 
     /// When this tab can pin a profile of its own (the HTTP tab's `{{KEY}}`

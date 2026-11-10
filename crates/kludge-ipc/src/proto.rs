@@ -19,7 +19,7 @@ use crate::glyphs::GlyphWidths;
 /// most likely failure while developing this. The handshake rejects it
 /// with an actionable message rather than letting the two sides
 /// misinterpret each other's bytes.
-pub const PROTOCOL_VERSION: u32 = 19;
+pub const PROTOCOL_VERSION: u32 = 20;
 
 /// Stable identifier for a session, handed out at attach.
 pub type SessionId = u32;
@@ -460,9 +460,12 @@ pub enum ClientMsg {
     /// Bring the tab called `name` forward in this client's session (an
     /// attached client only, sent right after `Attached`): `kludge
     /// config edit` opens the Settings tab this way. An unknown name
-    /// does nothing.
+    /// does nothing. Then each of `targets`, in order, goes to the tab's
+    /// `open_target` (protocol 20): `kludge --tab http --request <path>
+    /// --profile <p>` sends `pin:<p>` and `request:<path>`.
     OpenTab {
         name: String,
+        targets: Vec<String>,
     },
     /// Make this attached client's session an **edit session** and open
     /// `targets` in its Editor (sent right after `Attached`, like
@@ -739,7 +742,11 @@ impl std::fmt::Debug for ClientMsg {
                 .field("path", path)
                 .field("link", link)
                 .finish(),
-            ClientMsg::OpenTab { name } => f.debug_struct("OpenTab").field("name", name).finish(),
+            ClientMsg::OpenTab { name, targets } => f
+                .debug_struct("OpenTab")
+                .field("name", name)
+                .field("targets", targets)
+                .finish(),
             ClientMsg::OpenFiles { targets } => f
                 .debug_struct("OpenFiles")
                 .field("targets", targets)

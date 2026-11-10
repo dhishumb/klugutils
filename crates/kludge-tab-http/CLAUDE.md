@@ -1344,6 +1344,38 @@ target, forms / multipart / challenges, SigV4 at copy), `runner::plan_tests`,
 `http:auth-sigv4`, `http:auth-ntlm`, `http:settings-tls`
 (`show_pass2_sample`). The SigV4 vectors live in `kludge-sigv4`.
 
+## Opened from the CLI (`open_target.rs`, 7.4)
+
+`kludge --tab http --request <path> [--profile <p>]` / `kl http open
+<path> [--profile <p>]` (Pluck's "Open in Kludge") reach the tab as
+`Tab::open_target` calls, right after the session builds it, in order:
+
+- `pin:<p>` (`kludge_tab_api::TARGET_PIN`): `EnvStore::list` (one small
+  read, once per open) has it -> `set_http_profile` (what `pin_profile` /
+  the Profiles list's `s` do), status `http:<p> for {{KEY}} here`; else
+  nothing pinned and the status ``open: no profile `p` (there are: ...)
+  - nothing pinned`` (`runner::no_profile`, the headless verbs' text).
+- `request:<path>` (`TARGET_REQUEST`): `request_of_path` - `kl http
+  show`'s resolver (collection by the longest name, then `folder/name`
+  exact, then any case; a name may hold `/`). Found: the sidebar back on
+  Collections (providers block and edits left), `select_req` (unfolds its
+  way), `open_request_tab` - the `Enter` state - status `opened
+  <collection>/<folder>/<name>` (a full strip's refusal is ``open: 12
+  request tabs open: x closes one``). Not found: ``open: <http show's
+  miss>`` - ``no request `x` in api (there are: ...)`` / ``no collection
+  `x` (there are: ...)``; the tab stays as it was.
+- Anything else is ignored. Nothing is sent or saved; the strip is saved
+  as any `Enter` saves it.
+
+The notes of one open join on the status line (`a | b`, an error keeps
+the red): `open_note` is set by `note_open` and cleared by the next
+`handle_event`. Tests: `open_target::tests`
+(`a_request_path_is_selected_and_opened_like_enter`,
+`a_missing_request_names_the_candidates_and_opens_nothing`,
+`a_profile_pins_and_an_unknown_one_says_so`,
+`a_pin_then_a_request_and_an_unknown_target`); kludge-core
+`env_tests::open_tab_targets_open_the_request_and_pin_the_profile`.
+
 ## The `?` Here section (`HttpTab::here`)
 
 `hint_row` / `help_here` (kludge-tab-api) per area / state. `here()`

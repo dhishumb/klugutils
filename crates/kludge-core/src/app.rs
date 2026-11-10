@@ -1746,10 +1746,11 @@ impl App {
                 // leaves the client's screen scribbled), so keep drawing.
                 last_change = std::time::Instant::now();
             }
-            // `kludge config edit` against a running server: the client
-            // asked for a tab by name right after attaching.
-            if let Some(name) = fe.take_open_tab() {
-                self.activate_named(&name);
+            // `kludge config edit` / `kludge --tab http --request <path>`
+            // against a running server: the client asked for a tab by name
+            // (and what it should open) right after attaching.
+            if let Some((name, targets)) = fe.take_open_tab() {
+                self.open_tab_with(&name, &targets);
                 last_change = std::time::Instant::now();
             }
             // `kludge <file>`: the client asked for files right after
@@ -2037,6 +2038,19 @@ impl App {
         if let Some(idx) = self.tab_index(name) {
             self.activate(idx);
             self.tab_mut(idx).open_target(target);
+        }
+    }
+
+    /// `ClientMsg::OpenTab { name, targets }`: bring the tab called `name`
+    /// forward (any case, built on the way) and hand it each target in
+    /// order (`kludge --tab http --request <path> --profile <p>`: `pin:<p>`,
+    /// `request:<path>`). A build without it does nothing.
+    pub(crate) fn open_tab_with(&mut self, name: &str, targets: &[String]) {
+        if let Some(idx) = self.tab_index(name) {
+            self.activate(idx);
+            for t in targets {
+                self.tab_mut(idx).open_target(t);
+            }
         }
     }
 
@@ -9224,6 +9238,84 @@ mod env_tests {
         assert_eq!(http_resolve(&mut a, "{{DB_URL}}"), "postgres://dev-db");
         assert!(!status_row(&mut a).contains("http:"));
         assert_eq!(b.profile_active, "local");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `kludge --tab http --request <path> --profile <p>` (`kl http open`):
+    /// the client's `OpenTab` targets reach the HTTP tab of that session
+    /// only - the request open, the HTTP profile pinned (`http:dev` on the
+    /// status row, `{{KEY}}` from dev); a miss and an unknown profile are
+    /// the tab's status line, nothing pinned.
+    #[cfg(feature = "tab-http")]
+    #[test]
+    fn open_tab_targets_open_the_request_and_pin_the_profile() {
+        let _bg = OVERLAY_BG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let s = test_services();
+        seed(&s);
+        let mut c = kludge_tab_http::Collection {
+            name: "api".into(),
+            requests: vec![kludge_tab_http::SavedRequest {
+                name: "list".into(),
+                method: "GET".into(),
+                url: "{{DB_URL}}/users".into(),
+                folder: "users".into(),
+                ..kludge_tab_http::SavedRequest::default()
+            }],
+            ..kludge_tab_http::Collection::default()
+        };
+        c.normalize();
+        kludge_tab_http::import::put_collection(&*s.kv, &c).unwrap();
+        let dir = crate::search::test_dir("open-tab-targets");
+        let text = |app: &mut App| -> String {
+            let buf = snapshot(app, 220, 40);
+            (0..buf.area.height)
+                .map(|y| {
+                    (0..buf.area.width)
+                        .map(|x| buf[(x, y)].symbol())
+                        .collect::<String>()
+                        + "\n"
+                })
+                .collect()
+        };
+        let args: Vec<String> = ["h", "--request", "API/users/list", "--profile", "dev"]
+            .iter()
+            .map(|a| a.to_string())
+            .collect();
+        let open = crate::tab_open::parse_tab(&args).unwrap();
+        let mut a = test_app(s.clone(), dir.clone());
+        let mut b = test_app(s.clone(), dir.clone());
+        a.open_tab_with(open.key, &open.targets());
+        assert_eq!(a.tabs[a.active].key(), "http");
+        let shown = text(&mut a);
+        assert!(
+            shown.contains("http:dev for {{KEY}} here | opened api/users/list"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("{{DB_URL}}/users"),
+            "the request is in the editor: {shown}"
+        );
+        assert!(status_row(&mut a).contains("profile:local http:dev"));
+        assert_eq!(a.profile_active, "local", "the app profile stays");
+        assert_eq!(http_resolve(&mut a, "{{DB_URL}}"), "postgres://dev-db");
+        assert!(
+            a.tab_mut(a.active).take_pending_action().is_none(),
+            "nothing sent"
+        );
+
+        b.open_tab_with(
+            "http",
+            &["pin:nope".into(), "request:api/users/nope".into()],
+        );
+        assert_eq!(b.tabs[b.active].key(), "http");
+        let shown = text(&mut b);
+        assert!(
+            shown.contains("open: no profile `nope` (there are: ")
+                && shown.contains(" - nothing pinned | open: no request `users/nope` in api (there are: users/list)"),
+            "{shown}"
+        );
+        assert!(!status_row(&mut b).contains("http:"), "no pin");
+        assert_eq!(http_resolve(&mut b, "{{DB_URL}}"), "postgres://local-db");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

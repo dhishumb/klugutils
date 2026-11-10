@@ -91,6 +91,16 @@ mod tests {
             if spawns_kludge && !text.contains("TEST_KEY_ENV") {
                 bad.push(format!("{rel}: runs a kludge binary without the test key"));
             }
+            // A spawned binary is no test process: an inherited
+            // $DHISHUMB_RECOVERY_PUB would seal its scratch store to the
+            // owner's real recipient.
+            if spawns_kludge
+                && !text.contains("env_remove(kludge_storage::recovery::RECOVERY_PUB_ENV)")
+            {
+                bad.push(format!(
+                    "{rel}: runs a kludge binary without removing $DHISHUMB_RECOVERY_PUB"
+                ));
+            }
         }
         assert!(bad.is_empty(), "{bad:#?}");
     }

@@ -518,7 +518,7 @@ pub(crate) fn candidates(n: &Names, kl: bool, words: &[String]) -> Vec<String> {
     };
     let all: Vec<String> = match before.split_first() {
         None => top_words(kl),
-        Some((flag, [])) if flag == "--tab" || flag == "-t" => tabs(),
+        Some((flag, rest)) if flag == "--tab" || flag == "-t" => tab_words(n, rest, cur),
         Some((area, rest)) => area_words(n, area, rest, cur),
     };
     narrow(all, cur)
@@ -549,6 +549,24 @@ fn top_words(kl: bool) -> Vec<String> {
         out.extend(tabs());
     }
     out
+}
+
+/// After `kludge --tab`: the tab, then `--request` (the request paths, as
+/// `http show` completes them) and `--profile` (the profiles).
+fn tab_words(n: &Names, rest: &[String], cur: &str) -> Vec<String> {
+    let usage = crate::tab_open::TAB_USAGE.replacen(" --tab <tab>", "", 1);
+    after_verb(
+        &usage,
+        rest,
+        cur,
+        |flag| match flag {
+            #[cfg(feature = "tab-http")]
+            "--request" => n.requests(),
+            "--profile" => n.profiles(),
+            _ => Vec::new(),
+        },
+        |i, _| if i == 0 { tabs() } else { Vec::new() },
+    )
 }
 
 /// The tabs this build has, in the default order.
@@ -773,7 +791,7 @@ fn profile_in(rest: &[String]) -> Option<&str> {
 fn http_words(n: &Names, rest: &[String], cur: &str) -> Vec<String> {
     let Some((verb, rest)) = rest.split_first() else {
         let mut v = verb_names(crate::http_cmd::VERBS);
-        v.extend(["import", "run"].map(String::from));
+        v.extend(["import", "run", "open"].map(String::from));
         return v;
     };
     let profile = profile_in(rest);
@@ -799,7 +817,7 @@ fn http_words(n: &Names, rest: &[String], cur: &str) -> Vec<String> {
             _ => Vec::new(),
         },
         |i, pos| match (verb.as_str(), i) {
-            ("send" | "show" | "token" | "curl" | "code", 0) => n.requests(),
+            ("send" | "show" | "token" | "curl" | "code" | "open", 0) => n.requests(),
             ("hurl", 0) => {
                 let mut v = n.requests();
                 v.extend(n.folders());
@@ -1070,6 +1088,41 @@ mod tests {
         );
         assert!(candidates(&n, false, &w("http token -")).contains(&"--preset".to_string()));
         assert_eq!(candidates(&n, false, &w("http pre")), ["presets"]);
+    }
+
+    /// `kludge --tab http --request <path>` and `kl http open <path>`
+    /// complete the request paths as `http show` does; `--profile` the
+    /// profiles; `--tab` alone still the tabs.
+    #[cfg(feature = "tab-http")]
+    #[test]
+    fn tab_request_and_http_open_complete_the_request_paths() {
+        let fx = crate::http_cmd::tests::Fixture::new();
+        let ro = Arc::new(
+            kludge_storage::SqliteStore::open_read_only(fx.dir.join("kludge.db")).unwrap(),
+        );
+        let n = Names::over(ro.clone(), ro);
+        let users = ["api/users/list", "api/users/get"];
+        assert_eq!(candidates(&n, false, &w("--tab h")), ["http"]);
+        assert_eq!(candidates(&n, false, &w("-t http --request api/us")), users);
+        assert_eq!(
+            candidates(&n, true, &w("--tab http --request API/US")),
+            users
+        );
+        assert_eq!(
+            candidates(&n, false, &w("--tab http --request api/ping --profile d")),
+            ["dev"]
+        );
+        assert_eq!(
+            candidates(&n, false, &w("--tab http -")),
+            ["--request", "--profile"]
+        );
+        assert_eq!(candidates(&n, false, &w("http op")), ["open"]);
+        assert_eq!(candidates(&n, true, &w("http open api/us")), users);
+        assert_eq!(
+            candidates(&n, false, &w("http open api/ping --profile d")),
+            ["dev"]
+        );
+        assert_eq!(candidates(&n, false, &w("http open -")), ["--profile"]);
     }
 
     /// `http import` completes `--curl`'s flags (from its usage line),

@@ -1833,6 +1833,35 @@ request tab's edits are that window's alone until `S` saves them. So:
   an unsaved draft: the fields stay, the chip shows the URL's path with
   `+`, and `a` in the sidebar saves it as a new request.
 
+### Opening a request from the shell
+
+```sh
+kludge --tab http --request api/users/list            # or -t h
+kl http open "api/users/POST /v1/items" --profile qa  # the same
+```
+
+Both start a new session (attaching to the server, starting it if
+needed) with the HTTP tab in front and the saved request open in its
+request tab - the state `Enter` on it in the sidebar gives, the tree
+unfolded to it. The path is `collection/folder/name`, resolved as `kl
+http show` resolves it (exact, then any case; a request's name may hold
+a `/`). `--profile` pins the tab's HTTP profile for that session, as
+the palette's "Set HTTP profile..." does (the status row shows
+`profile:<app> http:qa`). Nothing is sent or saved.
+
+The tab opens even when something is not found, and its status line
+says what: ``open: no request `nope` in api (there are: users/list,
+...)`` (the same candidates `kl http show` prints), or ``open: no
+profile `qa2` (there are: local, dev, qa, ...) - nothing pinned``; both
+together are joined with ` | `. A found request reads `opened api/users/list`.
+
+`--request` and `--profile` only go with the HTTP tab: `kludge --tab
+git --request x` prints one `kludge: --request needs the http tab ...`
+line and exits 2, as does any other `--tab` usage error. `kl http open`
+with no path prints `http open: missing an argument` and its usage, exit
+2. The shell completions offer the request paths after `--request` and
+`kl http open`, and the profiles after `--profile`.
+
 ## Help overlay
 
 `?` from anywhere in the HTTP tab brings up a sectioned reference of

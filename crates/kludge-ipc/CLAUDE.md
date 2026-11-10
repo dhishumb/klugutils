@@ -93,12 +93,18 @@ text, a note body, a paste and a stdout as `<N bytes, not shown>`, a key
 event as `Input(Key)`, a child env as its keys, a frame as its cell
 count (`no_message_debug_shows_a_secret`). A new variant gets its arm.
 
-`ClientMsg::OpenTab { name }` (v6, attached clients) is sent right
-after `Attached` by `kludge config edit` with a server running
-(`ClientMode::NewWithTab("Settings")`): `WireFrontend::absorb` parks
-it and `App::run` takes it through `Frontend::take_open_tab` between
-events, bringing that tab forward by name (`App::activate_named`; an
-unknown name, e.g. a slim build, does nothing).
+`ClientMsg::OpenTab { name, targets }` (v6; `targets` v20, attached
+clients) is sent right after `Attached` by `kludge config edit` with a
+server running (`ClientMode::NewWithTab("Settings", [])`), `kl <tab>` /
+`kludge --tab <tab>`, and `kludge --tab http --request <path> --profile
+<p>` / `kl http open <path>` (targets `pin:<p>` then `request:<path>`,
+`kludge_tab_api::TARGET_PIN` / `TARGET_REQUEST`): `WireFrontend::absorb`
+parks it and `App::run` takes it through `Frontend::take_open_tab`
+between events - `App::open_tab_with` brings that tab forward by name
+and hands it each target, in order, through `Tab::open_target` (an
+unknown name, e.g. a slim build, does nothing; a target the tab does
+not know is ignored). The `Debug` shows the targets (a path and a
+profile name, never a secret).
 
 `ClientMsg::OpenFiles { targets: Vec<OpenFileTarget { path, line, col }> }`
 (v16, attached clients) is `kludge <file>[:line[:col]] ...`
@@ -194,7 +200,12 @@ import --curl`; codec tests `control_messages_round_trip`,
 `welcome_carries_client_settings`) to 18; `ServerStatus::json` (the
 status as one JSON object: `kludge server status --json`, and `kludge
 embeddings check` reading the server's re-embed; codec tests
-`control_messages_round_trip`, `the_protocol_is_19`) to 19.
+`control_messages_round_trip`) to 19; `ClientMsg::OpenTab.targets`
+(`kludge --tab http --request <path> --profile <p>`, `kl http open`;
+codec tests `open_tab_with_targets_round_trips`, `the_protocol_is_20`)
+to 20. An older server meets a 7.4 client at the handshake: `Hello`'s
+protocol differs, so it refuses before `Welcome` with the stale-daemon
+message (`kludge server restart`) - the new `OpenTab` never reaches it.
 
 ## Why the cell types are mirrored
 

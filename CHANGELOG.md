@@ -6,6 +6,49 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [7.4.0] — 2026-11-09
+
+Upgrading: `git fetch --tags && git checkout v7.4.0 && ./scripts/install.sh --upgrade` (no data change; the client / server protocol moves to 20, so the server must restart - the installer does it, after it asks; until then a 7.4 `kludge` is refused by the old server with `protocol mismatch ... Run kludge server restart`).
+
+"Open in Kludge" for a saved request (Pluck's button): a new session on
+the HTTP tab with that request open.
+
+### Added
+
+- **`kludge --tab http --request <collection/folder/name> [--profile
+  <p>]`** (`-t h` too) and its sugar **`kl http open <path> [--profile
+  <p>]`**: a new session, as `kludge --tab` starts one, with the request
+  selected in the tree and open in its request tab - the state `Enter`
+  on it gives. The path resolves as `kl http show` resolves it (a name
+  may hold `/`). `--profile` pins the tab's HTTP profile for that
+  session, as the palette's "Set HTTP profile..." does. Nothing is sent
+  or saved.
+- A miss still opens the tab; its status line says what: ``open: no
+  request `x` in api (there are: ...)`` (`http show`'s candidates) or
+  ``open: no profile `x` (there are: ...) - nothing pinned`` (no pin
+  set); both are joined with ` | `.
+- The shell completions offer the request paths after `--request` and
+  `kl http open`, the profiles after `--profile`.
+
+### Changed
+
+- `ClientMsg::OpenTab` carries `targets` (`pin:<p>`, `request:<path>`),
+  handed in order to the tab's `Tab::open_target`; protocol 19 -> 20.
+- Every `kludge --tab` usage error (no tab, an unknown one, `--request` /
+  `--profile` with a tab other than HTTP, a stray word or flag) is one
+  `kludge: ...` line and exit 2; it was an error report and exit 1.
+  `kl http open` without a path: `http open: missing an argument` and
+  its usage, exit 2.
+
+### Security
+
+- **Tests never seal to the owner's recovery recipient.** In a test
+  process `recovery::recipient_path()` now ignores `$DHISHUMB_RECOVERY_PUB`
+  as well as `$HOME`'s recovery.pub (tests hand their path in), and a
+  test that runs the kludge binary removes the variable from the child's
+  environment; the `store_key` guard fails on a spawn site that does not.
+  Nothing had been sealed this way (the variable is unset at home).
+
 ## [7.3.1] — 2026-11-09
 
 Upgrading: `git fetch --tags && git checkout v7.3.1 && ./scripts/install.sh --upgrade` (no data change; the store opens as it is).

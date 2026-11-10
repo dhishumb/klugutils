@@ -439,8 +439,9 @@ struct WireFrontend {
     finished: bool,
     /// A full repaint is owed (fresh attach or resize).
     redraw_pending: bool,
-    /// A `ClientMsg::OpenTab` waiting for the app loop.
-    open_tab: Option<String>,
+    /// A `ClientMsg::OpenTab` (the tab, its targets) waiting for the app
+    /// loop.
+    open_tab: Option<(String, Vec<String>)>,
     /// A `ClientMsg::OpenFiles` waiting for the app loop.
     open_files: Option<Vec<OpenFileTarget>>,
     /// The registry and shared layers, for the session switcher.
@@ -499,8 +500,8 @@ impl WireFrontend {
             // op we already gave up on. Nothing to do.
             SessionInput::Client(ClientMsg::OpResult { .. }) => None,
             // Delivered to the app by `take_open_tab`, between events.
-            SessionInput::Client(ClientMsg::OpenTab { name }) => {
-                self.open_tab = Some(name);
+            SessionInput::Client(ClientMsg::OpenTab { name, targets }) => {
+                self.open_tab = Some((name, targets));
                 None
             }
             // The same, by `take_open_files`: it makes this an edit session.
@@ -673,7 +674,7 @@ impl Frontend for WireFrontend {
         std::mem::take(&mut self.redraw_pending)
     }
 
-    fn take_open_tab(&mut self) -> Option<String> {
+    fn take_open_tab(&mut self) -> Option<(String, Vec<String>)> {
         self.open_tab.take()
     }
 
