@@ -151,8 +151,101 @@ pub enum Command {
         #[command(subcommand)]
         cmd: StoryCmd,
     },
+    /// The story API's bearer token: get it the way a story fetch
+    /// would (the store's while it is good, else fetched and kept) and
+    /// say its state, never the token itself; `set`, `clear` and
+    /// `test` manage the Jira token and the client secret.
+    Token {
+        #[command(subcommand)]
+        cmd: Option<TokenCmd>,
+        /// Fetch a new token even when the store's is still good.
+        #[arg(long)]
+        refresh: bool,
+        /// Write the bare token to stdout, for a pipe only (refused at
+        /// a terminal); the status line goes to stderr.
+        #[arg(long, conflicts_with = "json")]
+        print: bool,
+        /// `{"source":"cache"|"fetched","expires_at":<unix>|null,"expires_in":<secs>|null,"endpoint_host":"…"}`.
+        #[arg(long)]
+        json: bool,
+    },
+    /// The settings as the Settings tab lists them, by key
+    /// (`jira-url`, `token-client-id`, …): `get` shows (secrets masked),
+    /// `set` changes; a secret comes on stdin (`-`), never argv.
+    Settings {
+        #[command(subcommand)]
+        cmd: SettingsCmd,
+    },
     #[command(hide = true, subcommand)]
     Fake(crate::fake::Fake),
+}
+
+#[derive(Subcommand, Debug)]
+pub enum TokenCmd {
+    /// Store the Jira token (Cloud API token or Data Center PAT) or the
+    /// token endpoint's client secret, read from stdin: `-` is the
+    /// only value taken (a terminal prompts without echo).
+    #[command(group = clap::ArgGroup::new("which").required(true))]
+    Set {
+        /// The Jira token (*work: jira token*).
+        #[arg(long, group = "which")]
+        jira: bool,
+        /// The OAuth client secret (*token: client secret*); the cached
+        /// bearer token is dropped with it.
+        #[arg(long, group = "which")]
+        client_secret: bool,
+        /// Must be `-`: the value is read from stdin.
+        value: String,
+        /// `{"setting":"jira token"|"client secret","chars":<n>}`.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Forget the Jira token, the client secret and/or every cached
+    /// bearer token; no flag = all three.
+    Clear {
+        #[arg(long)]
+        jira: bool,
+        #[arg(long)]
+        client_secret: bool,
+        /// The cached bearer tokens in the store.
+        #[arg(long)]
+        cached: bool,
+        /// `{"jira_token_cleared":bool,"client_secret_cleared":bool,"cached_dropped":<n>}`.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Try the settings: the token (when a token endpoint is set), then
+    /// one story by KEY the way a fetch would (the story API, else
+    /// Jira), or Jira's `/myself` without a KEY. Prints the HTTP status
+    /// and what came back, never the story's text. Exit 1 when a step
+    /// fails.
+    Test {
+        /// A story key (or issue URL); the story API needs one.
+        key: Option<String>,
+        /// One object: `ok`, `source`, `site`, `token`, `call`, `found`, `error`.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum SettingsCmd {
+    /// One setting, or every one without a KEY; secrets masked.
+    Get {
+        key: Option<String>,
+        /// `{"key","label","kind","secret","value"}` (an array without a KEY).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Change one setting. `-` reads the value from stdin (a terminal
+    /// prompts; without echo for a secret); a secret takes nothing else.
+    Set {
+        key: String,
+        value: String,
+        /// The same object as `get`, plus `"set":true`.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -293,6 +386,13 @@ pub fn main() -> anyhow::Result<()> {
             tui_main()
         }
         Some(Command::Story { cmd }) => story(cmd),
+        Some(Command::Token {
+            cmd,
+            refresh,
+            print,
+            json,
+        }) => token_cmd(cmd, refresh, print, json),
+        Some(Command::Settings { cmd }) => settings_cmd(cmd),
         Some(Command::Add { path, dry_run }) => add(&path, dry_run),
         Some(Command::List { json }) => list(json),
         Some(Command::Env { cmd }) => env_cmd(cmd),
@@ -1638,4 +1738,247 @@ fn story(cmd: StoryCmd) -> anyhow::Result<()> {
             }
         }
     }
+}
+
+/// `issei token …`: the bearer token's state, the Jira token and the
+/// client secret, a test of the work settings. Nothing here prints a
+/// token or a secret except `--print`, which writes the bare token to
+/// a pipe.
+fn token_cmd(cmd: Option<TokenCmd>, refresh: bool, print: bool, json: bool) -> anyhow::Result<()> {
+    use std::io::IsTerminal;
+
+    use crate::{
+        db::now_secs,
+        work::{jira, oauth, story_api},
+    };
+    let db = Db::open_default()?;
+    let mut cfg = Config::load(&db)?;
+    let Some(cmd) = cmd else {
+        let Some(tc) = story_api::token_config(&cfg.work)? else {
+            anyhow::bail!("no token endpoint set (Settings › token: url)");
+        };
+        if print && std::io::stdout().is_terminal() {
+            cli_out::usage(
+                "token --print writes the token to a pipe only (issei token --print | …); at a terminal it is not shown",
+            );
+        }
+        let rt = tokio::runtime::Runtime::new()?;
+        let t = rt
+            .block_on(oauth::obtain(
+                &story_api::client()?,
+                &tc,
+                Some(db.root()),
+                refresh,
+            ))
+            .map_err(anyhow::Error::msg)?;
+        let now = now_secs();
+        if json {
+            print_json(&cli_out::token_json(&t, &tc.host(), now));
+            return Ok(());
+        }
+        let line = cli_out::token_line(&t, now);
+        if print {
+            eprintln!("{line}");
+            use std::io::Write;
+            let mut out = std::io::stdout().lock();
+            let _ = writeln!(out, "{}", t.access_token);
+            let _ = out.flush();
+        } else {
+            println!("{line}");
+        }
+        return Ok(());
+    };
+    match cmd {
+        TokenCmd::Set {
+            jira,
+            client_secret,
+            value,
+            json,
+        } => {
+            let (name, prompt) = if jira {
+                ("jira token", "Jira token")
+            } else {
+                ("client secret", "client secret")
+            };
+            if value != "-" {
+                cli_out::usage(&format!(
+                    "the {name} comes on stdin, never argv: printf '%s' \"$VALUE\" | issei token set --{} -",
+                    if jira { "jira" } else { "client-secret" }
+                ));
+            }
+            let v = secret_input(prompt, None)?;
+            if v.is_empty() {
+                cli_out::usage(&format!(
+                    "empty {name}; use `issei token clear` to forget one"
+                ));
+            }
+            if jira {
+                cfg.work.jira_token = v.clone();
+            } else {
+                // The old secret's bearer token may still be good, but a
+                // rotated secret means it should not be trusted.
+                if let Ok(tc) = oauth::TokenConfig::from_work(&cfg.work) {
+                    oauth::forget(&tc, Some(db.root()));
+                }
+                cfg.work.token_client_secret = v.clone();
+            }
+            cfg.save(&db)?;
+            let _ = client_secret;
+            if json {
+                print_json(&serde_json::json!({"setting": name, "chars": v.chars().count()}));
+            } else {
+                println!("{name}: set ({} chars)", v.chars().count());
+            }
+            Ok(())
+        }
+        TokenCmd::Clear {
+            jira,
+            client_secret,
+            cached,
+            json,
+        } => {
+            let all = !(jira || client_secret || cached);
+            let mut jira_cleared = false;
+            let mut secret_cleared = false;
+            let mut dropped = 0;
+            if jira || all {
+                jira_cleared = !cfg.work.jira_token.is_empty();
+                cfg.work.jira_token.clear();
+            }
+            if client_secret || all {
+                secret_cleared = !cfg.work.token_client_secret.is_empty();
+                cfg.work.token_client_secret.clear();
+            }
+            if jira || client_secret || all {
+                cfg.save(&db)?;
+            }
+            if cached || all {
+                dropped = db.token_forget_all()?;
+            }
+            if json {
+                print_json(&serde_json::json!({
+                    "jira_token_cleared": jira_cleared,
+                    "client_secret_cleared": secret_cleared,
+                    "cached_dropped": dropped,
+                }));
+                return Ok(());
+            }
+            let was = |cleared: bool| if cleared { "cleared" } else { "was not set" };
+            if jira || all {
+                println!("jira token: {}", was(jira_cleared));
+            }
+            if client_secret || all {
+                println!("client secret: {}", was(secret_cleared));
+            }
+            if cached || all {
+                println!("cached tokens: {dropped} dropped");
+            }
+            Ok(())
+        }
+        TokenCmd::Test { key, json } => {
+            let r = match &key {
+                Some(k) => jira::parse_ref(k)
+                    .ok_or_else(|| anyhow::anyhow!("`{k}` is not a Jira key or issue URL"))?,
+                None => jira::JiraRef {
+                    base: None,
+                    key: String::new(),
+                },
+            };
+            let rt = tokio::runtime::Runtime::new()?;
+            let report = rt.block_on(cli_out::token_test(&cfg.work, &r, Some(db.root())));
+            if json {
+                print_json(&report.json());
+                if report.error.is_some() {
+                    std::process::exit(1);
+                }
+                return Ok(());
+            }
+            for l in report.lines() {
+                println!("{l}");
+            }
+            if let Some(e) = report.error {
+                anyhow::bail!("{e}");
+            }
+            Ok(())
+        }
+    }
+}
+
+/// `issei settings get|set`: the Settings tab's fields by key.
+fn settings_cmd(cmd: SettingsCmd) -> anyhow::Result<()> {
+    use crate::tui::views::settings::{self as tab, FIELDS};
+    let db = Db::open_default()?;
+    let mut cfg = Config::load(&db)?;
+    match cmd {
+        SettingsCmd::Get { key: None, json } => {
+            if json {
+                print_json(&serde_json::Value::Array(
+                    FIELDS
+                        .iter()
+                        .map(|f| cli_out::setting_json(f, &cfg))
+                        .collect(),
+                ));
+                return Ok(());
+            }
+            for f in FIELDS {
+                println!("{:<24} {}", tab::key_of(f.label), tab::shown(f, &cfg));
+            }
+            Ok(())
+        }
+        SettingsCmd::Get { key: Some(k), json } => {
+            let f = setting_field(&k);
+            if json {
+                print_json(&cli_out::setting_json(f, &cfg));
+            } else {
+                println!("{}: {}", tab::key_of(f.label), tab::shown(f, &cfg));
+            }
+            Ok(())
+        }
+        SettingsCmd::Set { key, value, json } => {
+            let f = setting_field(&key);
+            let k = tab::key_of(f.label);
+            let v = if value == "-" {
+                secret_input(f.label, None)?
+            } else if tab::is_secret(f) {
+                cli_out::usage(&format!(
+                    "`{k}` is a secret: it comes on stdin, never argv: printf '%s' \"$VALUE\" | issei settings set {k} -"
+                ));
+            } else {
+                value
+            };
+            if let Err(e) = (f.set)(&mut cfg, &v) {
+                anyhow::bail!("{k}: {e}");
+            }
+            cfg.save(&db)?;
+            if json {
+                let mut j = cli_out::setting_json(f, &cfg);
+                j["set"] = serde_json::Value::Bool(true);
+                print_json(&j);
+                return Ok(());
+            }
+            if tab::is_secret(f) {
+                let n = (f.get)(&cfg).chars().count();
+                if n == 0 {
+                    println!("{k}: cleared");
+                } else {
+                    println!("{k}: set ({n} chars)");
+                }
+            } else {
+                println!("{k}: {}", tab::shown(f, &cfg));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// The field `key` names, or the usage error that lists them (exit 2).
+fn setting_field(key: &str) -> &'static crate::tui::views::settings::Field {
+    use crate::tui::views::settings::{FIELDS, field, key_of};
+    field(key).unwrap_or_else(|| {
+        let keys: Vec<String> = FIELDS.iter().map(|f| key_of(f.label)).collect();
+        cli_out::usage(&format!(
+            "no setting `{key}`; the keys are: {}",
+            keys.join(", ")
+        ))
+    })
 }

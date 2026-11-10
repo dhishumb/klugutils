@@ -51,7 +51,10 @@ pub enum Fake {
     /// (client credentials, client id `fake-id`) answers `fake-token`;
     /// `POST /story` with that bearer token and a body naming a key
     /// answers a Jira issue document for it; `GET /tokens` says how many
-    /// tokens were issued. Prints `fake: listening on <port>` first.
+    /// tokens were issued. It is a Jira too: `GET /rest/api/2/myself`
+    /// and `/rest/api/2/issue/<KEY>` under basic auth `fake-user` /
+    /// `fake-jira-token` or bearer `fake-pat`. Prints `fake: listening
+    /// on <port>` first.
     Story {
         #[arg(long, default_value_t = 0)]
         port: u16,
@@ -372,6 +375,7 @@ mod ollama {
         let mut line = String::new();
         rd.read_line(&mut line)?;
         let path = line.split_whitespace().nth(1).unwrap_or("/").to_string();
+        let path = path.split('?').next().unwrap_or("/").to_string();
         let mut len = 0usize;
         loop {
             let mut h = String::new();
@@ -503,6 +507,7 @@ mod story {
         let mut line = String::new();
         rd.read_line(&mut line)?;
         let path = line.split_whitespace().nth(1).unwrap_or("/").to_string();
+        let path = path.split('?').next().unwrap_or("/").to_string();
         let mut len = 0usize;
         let mut auth = String::new();
         loop {
@@ -580,6 +585,37 @@ mod story {
                     "200 OK",
                     &json!({"tokens": tokens.load(Ordering::SeqCst)}).to_string(),
                 )?;
+            }
+            // Jira: basic `fake-user` / `fake-jira-token`, or the PAT.
+            p if p.starts_with("/rest/api/2/") => {
+                let ok = auth == "Basic ZmFrZS11c2VyOmZha2UtamlyYS10b2tlbg=="
+                    || auth == "Bearer fake-pat";
+                if !ok {
+                    reply(
+                        &mut conn,
+                        "401 Unauthorized",
+                        r#"{"errorMessages": ["Unauthorized"]}"#,
+                    )?;
+                } else if p == "/rest/api/2/myself" {
+                    reply(
+                        &mut conn,
+                        "200 OK",
+                        &json!({"displayName": "Fake User", "name": "fake-user", "emailAddress": "fake-user@example.com"}).to_string(),
+                    )?;
+                } else if let Some(key) = p.strip_prefix("/rest/api/2/issue/") {
+                    let doc = json!({
+                        "key": key,
+                        "fields": {
+                            "summary": format!("Story {key} from the fake Jira"),
+                            "description": "h1. Goal\nDo the thing.",
+                            "status": {"name": "In Progress"},
+                            "issuetype": {"name": "Bug"}
+                        }
+                    });
+                    reply(&mut conn, "200 OK", &doc.to_string())?;
+                } else {
+                    reply(&mut conn, "404 Not Found", "{}")?;
+                }
             }
             _ => reply(&mut conn, "404 Not Found", "{}")?,
         }

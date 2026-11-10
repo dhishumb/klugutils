@@ -685,3 +685,271 @@ mod tests {
         }
     }
 }
+
+/// `42s`, `42m`, `2h 5m`.
+pub fn fmt_secs(secs: i64) -> String {
+    let secs = secs.max(0);
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{}h {}m", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
+/// `issei token`'s status: where the token came from and how long it
+/// is good for. Never the token.
+pub fn token_line(t: &crate::work::oauth::Obtained, now: i64) -> String {
+    let from = if t.fetched { "fetched" } else { "cached" };
+    match t.expires_in(now) {
+        Some(s) => format!("token: {from}, expires in {}", fmt_secs(s)),
+        None => format!(
+            "token: {from}, no expiry given (reused for {}s)",
+            crate::db::NO_EXPIRY_REUSE_SECS
+        ),
+    }
+}
+
+/// `issei token --json`.
+pub fn token_json(t: &crate::work::oauth::Obtained, host: &str, now: i64) -> Value {
+    json!({
+        "source": if t.fetched { "fetched" } else { "cache" },
+        "expires_at": (t.expires_at > 0).then_some(t.expires_at),
+        "expires_in": t.expires_in(now),
+        "endpoint_host": host,
+    })
+}
+
+/// One setting for `issei settings get`: the key, the tab's label,
+/// the kind, and the value as it may be shown (a secret masked).
+pub fn setting_json(f: &crate::tui::views::settings::Field, cfg: &crate::config::Config) -> Value {
+    use crate::tui::views::settings as tab;
+    json!({
+        "key": tab::key_of(f.label),
+        "label": f.label,
+        "kind": f.kind.as_str(),
+        "secret": tab::is_secret(f),
+        "value": tab::shown(f, cfg),
+    })
+}
+
+/// What `issei token test` found, step by step; `error` is the step
+/// that failed. Holds no story text and no token.
+#[derive(Debug, Default)]
+pub struct TokenTest {
+    /// `api` or `jira`.
+    pub source: &'static str,
+    pub site: String,
+    /// The token step: `cache` / `fetched` and the seconds left, or
+    /// `None` when the source takes no bearer token.
+    pub token: Option<(&'static str, Option<i64>)>,
+    /// The call made: method, host, path, status.
+    pub call: Option<(String, String, String, u16)>,
+    /// What came back, as fields: `key`, `summary_chars`, `status`,
+    /// `issue_type` for an issue; `user` for `/myself`.
+    pub found: Option<Value>,
+    pub error: Option<String>,
+}
+
+impl TokenTest {
+    pub fn json(&self) -> Value {
+        json!({
+            "ok": self.error.is_none(),
+            "source": self.source,
+            "site": self.site,
+            "token": self.token.map(|(s, left)| json!({"source": s, "expires_in": left})),
+            "call": self.call.as_ref().map(|(m, h, p, st)| json!({"method": m, "host": h, "path": p, "status": st})),
+            "found": self.found,
+            "error": self.error,
+        })
+    }
+
+    pub fn lines(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if !self.source.is_empty() {
+            out.push(format!(
+                "source: {} ({})",
+                if self.source == "api" {
+                    "the story API"
+                } else {
+                    "Jira"
+                },
+                self.site
+            ));
+        }
+        match self.token {
+            Some((s, left)) => {
+                let s = if s == "cache" { "cached" } else { s };
+                out.push(match left {
+                    Some(left) => format!("token: {s}, expires in {}", fmt_secs(left)),
+                    None => format!("token: {s}, no expiry given"),
+                });
+            }
+            None if self.source == "jira" => {
+                out.push("token: none needed (Jira takes work: jira token directly)".into())
+            }
+            None if self.source == "api" && self.error.is_none() || self.call.is_some() => {
+                out.push("token: none (no token: url set, the API is called without one)".into())
+            }
+            None => {}
+        }
+        if let Some((m, h, p, st)) = &self.call {
+            out.push(format!("{m} {h}{p} → HTTP {st}"));
+        }
+        if let Some(f) = &self.found {
+            if let Some(u) = f["user"].as_str() {
+                out.push(format!("found: user {u}"));
+            } else {
+                out.push(format!(
+                    "found: {} (summary {} chars, status {}, type {})",
+                    f["key"].as_str().unwrap_or("?"),
+                    f["summary_chars"],
+                    f["status"].as_str().unwrap_or("-"),
+                    f["issue_type"].as_str().unwrap_or("-"),
+                ));
+            }
+        } else if self.error.is_none() && self.call.is_none() {
+            out.push("story: not called (give a KEY to fetch one)".into());
+        }
+        out
+    }
+}
+
+/// Run `issei token test`: the token, then the story (or `/myself`).
+pub async fn token_test(
+    cfg: &crate::config::WorkConfig,
+    r: &crate::work::jira::JiraRef,
+    store: Option<&std::path::Path>,
+) -> TokenTest {
+    use crate::work::{jira, oauth, story_api};
+    let mut t = TokenTest::default();
+    let src = match story_api::source(cfg, r) {
+        Ok(s) => s,
+        Err(e) => {
+            t.error = Some(e);
+            return t;
+        }
+    };
+    t.site = src.site().to_string();
+    let now = crate::db::now_secs();
+    match src {
+        story_api::Source::Api(_) => {
+            t.source = "api";
+            let tc = match story_api::token_config(cfg) {
+                Ok(tc) => tc,
+                Err(e) => {
+                    t.error = Some(e.to_string());
+                    return t;
+                }
+            };
+            let client = match story_api::client() {
+                Ok(c) => c,
+                Err(e) => {
+                    t.error = Some(e.to_string());
+                    return t;
+                }
+            };
+            let mut bearer = None;
+            if let Some(tc) = &tc {
+                match oauth::obtain(&client, tc, store, false).await {
+                    Ok(o) => {
+                        t.token = Some((
+                            if o.fetched { "fetched" } else { "cache" },
+                            o.expires_in(now),
+                        ));
+                        bearer = Some(o.access_token);
+                    }
+                    Err(e) => {
+                        t.error = Some(e);
+                        return t;
+                    }
+                }
+            }
+            if r.key.is_empty() {
+                return t;
+            }
+            match story_api::call(cfg, &r.key, bearer.as_deref()).await {
+                Ok((method, status, text)) => {
+                    let url = cfg.story_api_url.trim();
+                    let host = oauth::host_of(url);
+                    let path = url
+                        .split_once("://")
+                        .map(|(_, rest)| rest)
+                        .unwrap_or(url)
+                        .find('/')
+                        .map(|i| {
+                            url.split_once("://").map(|(_, rest)| rest).unwrap_or(url)[i..]
+                                .to_string()
+                        })
+                        .unwrap_or_else(|| "/".into());
+                    t.call = Some((method.to_string(), host, path, status));
+                    if (200..300).contains(&status) {
+                        t.found = Some(found_json(&story_api::from_reply(&t.site, &r.key, &text)));
+                    } else {
+                        if status == 401
+                            && let Some(tc) = &tc
+                        {
+                            oauth::forget(tc, store);
+                        }
+                        t.error = Some(format!(
+                            "{} (HTTP {status} for {})",
+                            story_api::status_hint(status),
+                            r.key
+                        ));
+                    }
+                }
+                Err(e) => t.error = Some(format!("{e:#}")),
+            }
+        }
+        story_api::Source::Jira(site) => {
+            t.source = "jira";
+            let path = if r.key.is_empty() {
+                jira::MYSELF_PATH.to_string()
+            } else {
+                jira::issue_path(&r.key)
+            };
+            let url = format!("{}{path}", site.trim_end_matches('/'));
+            match jira::get(cfg, &url).await {
+                Ok((status, body)) => {
+                    let shown_path = path.split('?').next().unwrap_or(&path).to_string();
+                    t.call = Some(("GET".into(), oauth::host_of(&site), shown_path, status));
+                    if (200..300).contains(&status) {
+                        let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                        if r.key.is_empty() {
+                            let user = v["displayName"]
+                                .as_str()
+                                .or(v["name"].as_str())
+                                .unwrap_or("?");
+                            t.found = Some(json!({"user": user}));
+                        } else {
+                            t.found = Some(found_json(&jira::from_json(&site, &r.key, &v)));
+                        }
+                    } else {
+                        t.error = Some(format!(
+                            "{} (HTTP {status}{})",
+                            jira::status_hint(status),
+                            if r.key.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" for {}", r.key)
+                            }
+                        ));
+                    }
+                }
+                Err(e) => t.error = Some(format!("{e:#}")),
+            }
+        }
+    }
+    t
+}
+
+/// An issue as fields only: never its text.
+fn found_json(f: &crate::work::jira::Fetched) -> Value {
+    json!({
+        "key": f.key,
+        "summary_chars": f.summary.chars().count(),
+        "status": f.status,
+        "issue_type": f.issue_type,
+    })
+}

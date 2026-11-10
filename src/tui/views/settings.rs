@@ -25,7 +25,7 @@ use crate::{
 use super::{nav, step, with_notice};
 
 #[derive(Clone, Copy)]
-pub(crate) enum Kind {
+pub enum Kind {
     Text,
     Bool,
     Number,
@@ -37,12 +37,25 @@ pub(crate) enum Kind {
     Secret,
 }
 
-pub(crate) struct Field {
-    pub(crate) label: &'static str,
-    pub(crate) kind: Kind,
-    pub(crate) help: &'static str,
-    pub(crate) get: fn(&Config) -> String,
-    pub(crate) set: fn(&mut Config, &str) -> Result<(), String>,
+impl Kind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Kind::Text => "text",
+            Kind::Bool => "bool",
+            Kind::Number => "number",
+            Kind::List => "list",
+            Kind::Pairs => "pairs",
+            Kind::Secret => "secret",
+        }
+    }
+}
+
+pub struct Field {
+    pub label: &'static str,
+    pub kind: Kind,
+    pub help: &'static str,
+    pub get: fn(&Config) -> String,
+    pub set: fn(&mut Config, &str) -> Result<(), String>,
 }
 
 fn num<T: std::str::FromStr>(v: &str) -> Result<T, String>
@@ -54,6 +67,43 @@ where
 
 pub(crate) fn bool_of(v: &str) -> bool {
     matches!(v.trim(), "true" | "yes" | "1" | "on")
+}
+
+/// A setting's name as the CLI takes and prints it: the label with its
+/// `work:` prefix dropped, lowercase, every run of punctuation or
+/// space one `-` (`work: jira url` → `jira-url`, `token: client id` →
+/// `token-client-id`, `ready timeout (s)` → `ready-timeout-s`).
+pub fn key_of(label: &str) -> String {
+    let l = label.trim().strip_prefix("work:").unwrap_or(label.trim());
+    l.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+/// The field a CLI key names: its [`key_of`] form or its label as the
+/// Settings tab shows it, case and separators aside.
+pub fn field(key: &str) -> Option<&'static Field> {
+    let want = key_of(key);
+    FIELDS.iter().find(|f| key_of(f.label) == want)
+}
+
+/// Whether a field holds a secret or pairs that may: its value is
+/// masked when shown and taken from stdin only.
+pub fn is_secret(f: &Field) -> bool {
+    matches!(f.kind, Kind::Secret)
+}
+
+/// A field's value as it may be shown: a secret masked whole, pairs
+/// with their secret values masked, the rest as is.
+pub fn shown(f: &Field, cfg: &Config) -> String {
+    let v = (f.get)(cfg);
+    match f.kind {
+        Kind::Secret if !v.is_empty() => crate::db::browse::MASK.to_string(),
+        Kind::Pairs => crate::db::browse::mask_pairs(&v),
+        _ => v,
+    }
 }
 
 /// The groups of [`FIELDS`], each by the label of its first field;
@@ -86,7 +136,7 @@ pub(crate) fn group_at(i: usize) -> Option<&'static str> {
         .map(|(_, title)| *title)
 }
 
-pub(crate) const FIELDS: &[Field] = &[
+pub const FIELDS: &[Field] = &[
     Field {
         label: "editor command",
         kind: Kind::Text,
@@ -753,5 +803,44 @@ impl View<Msg> for SettingsView {
             }
             _ => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_keys_name_the_fields_the_tab_shows() {
+        assert_eq!(key_of("work: jira url"), "jira-url");
+        assert_eq!(key_of("token: client id"), "token-client-id");
+        assert_eq!(key_of("ready timeout (s)"), "ready-timeout-s");
+        for f in FIELDS {
+            assert_eq!(field(f.label).unwrap().label, f.label, "by its label");
+            assert_eq!(
+                field(&key_of(f.label)).unwrap().label,
+                f.label,
+                "by its key"
+            );
+        }
+        assert_eq!(field("Jira URL").unwrap().label, "work: jira url");
+        assert_eq!(
+            field("token_client_secret").unwrap().label,
+            "token: client secret"
+        );
+        assert!(field("nope").is_none());
+        let keys: std::collections::HashSet<String> =
+            FIELDS.iter().map(|f| key_of(f.label)).collect();
+        assert_eq!(keys.len(), FIELDS.len(), "every key names one field");
+        let mut cfg = Config::default();
+        cfg.work.jira_token = "secret-value".into();
+        cfg.work.agent_env = vec!["API_KEY=hidden".into(), "MODE=dev".into()];
+        let tok = field("jira-token").unwrap();
+        assert!(is_secret(tok));
+        assert_eq!(shown(tok, &cfg), crate::db::browse::MASK);
+        let env = field("agent-env").unwrap();
+        assert!(!is_secret(env));
+        let s = shown(env, &cfg);
+        assert!(s.contains("MODE=dev") && !s.contains("hidden"), "{s}");
     }
 }

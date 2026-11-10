@@ -102,11 +102,11 @@ Lint, settings, store and logs are global.
 
 ```sh
 git clone https://github.com/dhishumb/issei.git && cd issei
-git checkout v2.1.0             # optional: pin to the latest tagged release
+git checkout v2.2.0             # optional: pin to the latest tagged release
 ./scripts/install.sh            # cargo build --release → ~/.local/bin/issei
 ```
 
-To upgrade: `git fetch --tags && git checkout v2.1.0 && ./scripts/install.sh
+To upgrade: `git fetch --tags && git checkout v2.2.0 && ./scripts/install.sh
 --upgrade` (the binary only). `issei --version` says what is installed;
 [CHANGELOG.md](CHANGELOG.md) says what each version changed and whether
 anything has to be run after it (so far, nothing). See
@@ -183,6 +183,11 @@ issei story add PAY-12 --repos payments,web      # fetch from Jira (or --from-fi
 issei story prep PAY-12         # every repo onto its feature branch
 issei story plan PAY-12         # the plan file, with kludge's related code when it has an index
 issei story list | show PAY-12 | remove PAY-12
+issei token                     # the story API's bearer token: cached or fetched, how long it is good; --refresh, --json, --print (pipe only)
+printf '%s' "$JIRA_TOKEN" | issei token set --jira -        # the Jira token on stdin (--client-secret - for the OAuth secret)
+issei token test PAY-12         # the token, then one story (Jira: /myself without a key): HTTP status and fields, no text; --json
+issei settings get jira-url     # any Settings-tab field by key (get alone lists them; secrets masked; --json)
+issei settings set token-client-id my-client      # set one; a secret: printf '%s' "$S" | issei settings set token-client-secret -
 issei env show payments --app api --env qa     # values, secrets masked; --reveal shows them
 printf '%s' 'sk-live' | issei env set payments api qa STRIPE_KEY   # the value on stdin, never argv
 issei env unset payments api qa OLD_KEY OTHER  # all or nothing
@@ -346,7 +351,14 @@ Jira issue document wherever it sits (top level, `issue`, `data`,
 `issues[0]`); anything else lands in the story's text as it came, so
 you can see what the API said. The token and secret are masked in
 Settings and the store, never logged, and scrubbed from any error the
-endpoint echoes.
+endpoint echoes. From the shell, `issei token` says whether the token
+is cached or was fetched and how long it is good (never the token;
+`--print` writes it to a pipe), `issei token set --jira - |
+--client-secret -` stores a secret from stdin, `issei token test [KEY]`
+tries the settings end to end and prints the HTTP status and what came
+back without the story's text, and `issei settings get|set` reaches
+every Settings-tab field by key (`jira-url`, `token-client-id`, …);
+that is how a launcher like Pluck drives them.
 
 **Jira directly.** Settings → *work: jira url*
 (`https://acme.atlassian.net` or your server), *jira user* (Cloud: the

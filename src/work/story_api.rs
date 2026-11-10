@@ -103,34 +103,24 @@ pub async fn fetch(
     }
 }
 
-/// Call the story API for `key` with a bearer token (when a token
-/// endpoint is set; the store's, else a fresh one kept there) and read
-/// the issue out of the reply.
-pub async fn fetch_api(
-    cfg: &WorkConfig,
-    site: &str,
-    key: &str,
-    store: Option<&Path>,
-) -> anyhow::Result<Fetched> {
-    let url = cfg.story_api_url.trim();
-    let client = reqwest::Client::builder()
+/// The HTTP client every work call uses: 30 s, issei's user agent.
+pub fn client() -> anyhow::Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
         .user_agent(concat!("issei/", env!("CARGO_PKG_VERSION")))
-        .build()?;
-    let tc = if TokenConfig::is_set(cfg) {
-        Some(TokenConfig::from_work(cfg).map_err(anyhow::Error::msg)?)
-    } else {
-        None
-    };
-    let token = match &tc {
-        Some(tc) => Some(
-            oauth::token(&client, tc, store)
-                .await
-                .map_err(anyhow::Error::msg)?
-                .0,
-        ),
-        None => None,
-    };
+        .build()?)
+}
+
+/// The story API's own request for `key`: the configured method and
+/// body (`{key}` filled in), `token` as the bearer when there is one.
+/// The method, the status and the body, whatever the status.
+pub async fn call(
+    cfg: &WorkConfig,
+    key: &str,
+    token: Option<&str>,
+) -> anyhow::Result<(reqwest::Method, u16, String)> {
+    let url = cfg.story_api_url.trim();
+    let client = client()?;
     let method: reqwest::Method = cfg
         .story_api_method
         .trim()
@@ -141,7 +131,7 @@ pub async fn fetch_api(
     let mut req = client
         .request(method.clone(), url)
         .header("Accept", "application/json");
-    if let Some(t) = &token {
+    if let Some(t) = token {
         req = req.bearer_auth(t);
     }
     if method != reqwest::Method::GET && !body.trim().is_empty() {
@@ -156,23 +146,62 @@ pub async fn fetch_api(
         .send()
         .await
         .with_context(|| format!("{method} {}", origin(url)))?;
-    let status = resp.status();
+    let status = resp.status().as_u16();
     let text = resp.text().await.unwrap_or_default();
-    if !status.is_success() {
-        if status.as_u16() == 401
+    Ok((method, status, text))
+}
+
+/// The hint for a story API status that is not success.
+pub fn status_hint(status: u16) -> &'static str {
+    match status {
+        401 | 403 => "the story API refused the token: check the token: … settings",
+        404 => "the story API has no such story (or the url / body is off)",
+        _ => "the story API returned an error",
+    }
+}
+
+/// The token endpoint from Settings when one is set (an error names
+/// the setting to fill).
+pub fn token_config(cfg: &WorkConfig) -> anyhow::Result<Option<TokenConfig>> {
+    if TokenConfig::is_set(cfg) {
+        Ok(Some(
+            TokenConfig::from_work(cfg).map_err(anyhow::Error::msg)?,
+        ))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Call the story API for `key` with a bearer token (when a token
+/// endpoint is set; the store's, else a fresh one kept there) and read
+/// the issue out of the reply.
+pub async fn fetch_api(
+    cfg: &WorkConfig,
+    site: &str,
+    key: &str,
+    store: Option<&Path>,
+) -> anyhow::Result<Fetched> {
+    let tc = token_config(cfg)?;
+    let token = match &tc {
+        Some(tc) => Some(
+            oauth::token(&client()?, tc, store)
+                .await
+                .map_err(anyhow::Error::msg)?
+                .0,
+        ),
+        None => None,
+    };
+    let (_, status, text) = call(cfg, key, token.as_deref()).await?;
+    if !(200..300).contains(&status) {
+        if status == 401
             && let Some(tc) = &tc
         {
             oauth::forget(tc, store);
         }
-        let hint = match status.as_u16() {
-            401 | 403 => "the story API refused the token: check the token: … settings",
-            404 => "the story API has no such story (or the url / body is off)",
-            _ => "the story API returned an error",
-        };
         let shown: String = text.chars().take(300).collect();
         anyhow::bail!(
-            "{hint} (HTTP {} for {key}){}",
-            status.as_u16(),
+            "{} (HTTP {status} for {key}){}",
+            status_hint(status),
             if shown.trim().is_empty() {
                 String::new()
             } else {

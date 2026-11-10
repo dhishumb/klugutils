@@ -85,35 +85,54 @@ pub fn site(cfg: &WorkConfig, r: &JiraRef) -> Option<String> {
         .map(|b| b.trim_end_matches('/').to_string())
 }
 
-/// `GET /rest/api/2/issue/{key}`.
-pub async fn fetch(cfg: &WorkConfig, base: &str, key: &str) -> anyhow::Result<Fetched> {
+/// GET `url` at the site with the settings' credentials (basic: user +
+/// token; bearer: the token): the status and the body, whatever the
+/// status. The one place a Jira request is built.
+pub async fn get(cfg: &WorkConfig, url: &str) -> anyhow::Result<(u16, String)> {
     if cfg.jira_token.trim().is_empty() {
         anyhow::bail!("no Jira token in Settings (work: jira token); paste the story instead");
     }
-    let url = format!(
-        "{}/rest/api/2/issue/{}?fields=summary,description,status,issuetype",
-        base.trim_end_matches('/'),
-        key
-    );
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
         .user_agent(concat!("issei/", env!("CARGO_PKG_VERSION")))
         .build()?;
-    let req = client.get(&url).header("Accept", "application/json");
+    let req = client.get(url).header("Accept", "application/json");
     let req = match cfg.jira_auth.trim() {
         "bearer" => req.bearer_auth(cfg.jira_token.trim()),
         _ => req.basic_auth(cfg.jira_user.trim(), Some(cfg.jira_token.trim())),
     };
-    let resp = req.send().await.with_context(|| format!("GET {base}"))?;
-    let status = resp.status();
+    let resp = req
+        .send()
+        .await
+        .with_context(|| format!("GET {}", super::oauth::host_of(url)))?;
+    let status = resp.status().as_u16();
     let body = resp.text().await.unwrap_or_default();
-    if !status.is_success() {
-        let hint = match status.as_u16() {
-            401 | 403 => "Jira refused the credentials: check jira user / token / auth in Settings",
-            404 => "no such issue (or no permission to see it)",
-            _ => "Jira returned an error",
-        };
-        anyhow::bail!("{hint} (HTTP {} for {key})", status.as_u16());
+    Ok((status, body))
+}
+
+/// The hint for a Jira status that is not success.
+pub fn status_hint(status: u16) -> &'static str {
+    match status {
+        401 | 403 => "Jira refused the credentials: check jira user / token / auth in Settings",
+        404 => "no such issue (or no permission to see it)",
+        _ => "Jira returned an error",
+    }
+}
+
+/// `/rest/api/2/issue/{key}` with the fields issei keeps.
+pub fn issue_path(key: &str) -> String {
+    format!("/rest/api/2/issue/{key}?fields=summary,description,status,issuetype")
+}
+
+/// Who the credentials are: the path `token test` calls without a key.
+pub const MYSELF_PATH: &str = "/rest/api/2/myself";
+
+/// `GET /rest/api/2/issue/{key}`.
+pub async fn fetch(cfg: &WorkConfig, base: &str, key: &str) -> anyhow::Result<Fetched> {
+    let url = format!("{}{}", base.trim_end_matches('/'), issue_path(key));
+    let (status, body) = get(cfg, &url).await?;
+    if !(200..300).contains(&status) {
+        anyhow::bail!("{} (HTTP {status} for {key})", status_hint(status));
     }
     let v: serde_json::Value = serde_json::from_str(&body).context("Jira reply is not JSON")?;
     Ok(from_json(base, key, &v))

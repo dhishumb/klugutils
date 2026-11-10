@@ -112,6 +112,11 @@ impl Db {
             > 0)
     }
 
+    /// Drop every cached token (`issei token clear --cached`); how many.
+    pub fn token_forget_all(&self) -> anyhow::Result<usize> {
+        Ok(self.conn.execute("DELETE FROM tokens", [])?)
+    }
+
     /// Delete every token that is stale at `now`; how many went.
     pub fn prune_tokens(&self, now: i64) -> anyhow::Result<usize> {
         let mut st = self
@@ -184,6 +189,10 @@ mod tests {
         assert!(db.token_get("a").unwrap().is_none());
         assert!(db.token_get("b").unwrap().is_some());
         assert!(db.token_forget("b").unwrap());
+        db.token_set("c", &tok(10_000, 0)).unwrap();
+        db.token_set("d", &tok(10_000, 0)).unwrap();
+        assert_eq!(db.token_forget_all().unwrap(), 2);
+        assert_eq!(db.token_forget_all().unwrap(), 0);
         // The store survives a reopen with the token in it.
         db.token_set("k", &tok(3000, 0)).unwrap();
         drop(db);

@@ -2233,3 +2233,309 @@ fn an_activate_only_venv_runs_through_its_script_and_the_setting_is_stored() {
         "{text}"
     );
 }
+
+/// The fake story server (`issei fake story`): its base URL, and the
+/// child, killed on drop.
+struct FakeStory {
+    child: std::process::Child,
+    url: String,
+}
+
+impl Drop for FakeStory {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn fake_story() -> FakeStory {
+    use std::io::{BufRead, BufReader};
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_issei"))
+        .args(["fake", "story", "--port", "0"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("fake server");
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let port = line.trim().rsplit(' ').next().unwrap().to_string();
+    FakeStory {
+        child,
+        url: format!("http://127.0.0.1:{port}"),
+    }
+}
+
+#[test]
+fn token_and_settings_verbs_drive_the_work_half_without_showing_a_secret() {
+    let home = tempfile::tempdir().unwrap();
+    let fake = fake_story();
+    let url = fake.url.clone();
+    let issei = || {
+        let mut c = Command::cargo_bin("issei").unwrap();
+        c.env("ISSEI_HOME", home.path());
+        c
+    };
+    let text = |a: &assert_cmd::assert::Assert| -> String {
+        String::from_utf8_lossy(&a.get_output().stdout).to_string()
+    };
+    // `expires in 1h 0m` becomes `59m` a second after the fetch.
+    let norm = |s: String| -> String {
+        let mut out = String::new();
+        for line in s.lines() {
+            match line.split_once("expires in ") {
+                Some((head, _)) => {
+                    out.push_str(head);
+                    out.push_str("expires in T");
+                }
+                None => out.push_str(line),
+            }
+            out.push('\n');
+        }
+        out
+    };
+    let tokens_issued = || -> u64 {
+        use std::io::{Read, Write};
+        let mut c = std::net::TcpStream::connect(url.trim_start_matches("http://")).unwrap();
+        write!(
+            c,
+            "GET /tokens HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut s = String::new();
+        c.read_to_string(&mut s).unwrap();
+        let body = s.rsplit("\r\n\r\n").next().unwrap();
+        let v: serde_json::Value = serde_json::from_str(body).unwrap();
+        v["tokens"].as_u64().unwrap()
+    };
+
+    // The first open makes the store (and says where its key is
+    // sealed); after that every line on stderr is the verb's own.
+    issei()
+        .args(["settings", "get", "jira-url"])
+        .assert()
+        .success();
+    // Nothing set: one line, exit 1.
+    issei()
+        .arg("token")
+        .assert()
+        .code(1)
+        .stderr("issei: no token endpoint set (Settings › token: url)\n");
+
+    // Settings by key; a secret on argv is refused (exit 2), `-` reads it.
+    for (k, v) in [
+        ("story-api-url", format!("{url}/story")),
+        ("token-url", format!("{url}/oauth2/token")),
+        ("token: client id", "fake-id".to_string()),
+    ] {
+        issei()
+            .args(["settings", "set", k])
+            .arg(&v)
+            .assert()
+            .success();
+    }
+    issei()
+        .args(["settings", "set", "token-client-secret", "on-argv"])
+        .assert()
+        .code(2)
+        .stderr(predicates::str::contains("is a secret: it comes on stdin"));
+    issei()
+        .args(["token", "set", "-"])
+        .assert()
+        .code(2)
+        .stderr(predicates::str::contains("--jira"));
+    issei()
+        .args(["token", "set", "--client-secret", "wrong"])
+        .assert()
+        .code(2)
+        .stderr(predicates::str::contains("never argv"));
+    let out = issei()
+        .args(["token", "set", "--client-secret", "-", "--json"])
+        .write_stdin("fake-secret-value\n")
+        .assert()
+        .success();
+    assert_eq!(
+        json_of(&out),
+        serde_json::json!({"setting": "client secret", "chars": 17})
+    );
+    let out = issei()
+        .args(["settings", "get", "token-client-secret", "--json"])
+        .assert()
+        .success();
+    let v = json_of(&out);
+    assert_eq!(v["value"], "********", "{v}");
+    assert_eq!(v["secret"], true);
+    assert_eq!(v["label"], "token: client secret");
+    let out = issei()
+        .args(["settings", "get", "--json"])
+        .assert()
+        .success();
+    let all = json_of(&out);
+    let all = all.as_array().unwrap();
+    assert!(all.iter().any(|f| f["key"] == "jira-url"), "{all:?}");
+    let shown = serde_json::to_string(&all).unwrap();
+    assert!(
+        !shown.contains("fake-secret-value"),
+        "the secret never shows"
+    );
+    issei()
+        .args(["settings", "get", "nope"])
+        .assert()
+        .code(2)
+        .stderr(predicates::str::contains(
+            "no setting `nope`; the keys are: ",
+        ));
+    issei()
+        .args(["settings", "set", "jira-auth", "nonsense"])
+        .assert()
+        .code(1)
+        .stderr("issei: jira-auth: basic or bearer\n");
+
+    // The token: fetched once, then the store's; --refresh fetches.
+    let out = issei().arg("token").assert().success();
+    assert_eq!(text(&out), "token: fetched, expires in 1h 0m\n");
+    let out = issei().arg("token").assert().success();
+    assert_eq!(norm(text(&out)), "token: cached, expires in T\n");
+    assert_eq!(tokens_issued(), 1);
+    let out = issei().args(["token", "--json"]).assert().success();
+    let v = json_of(&out);
+    assert_eq!(v["source"], "cache");
+    assert_eq!(v["endpoint_host"], url.trim_start_matches("http://"));
+    assert!(v["expires_in"].as_i64().unwrap() > 3500, "{v}");
+    assert!(v["expires_at"].as_i64().unwrap() > 0, "{v}");
+    assert!(
+        !out.get_output()
+            .stdout
+            .windows(10)
+            .any(|w| w == b"fake-token")
+    );
+    let out = issei().args(["token", "--refresh"]).assert().success();
+    assert_eq!(text(&out), "token: fetched, expires in 1h 0m\n");
+    assert_eq!(tokens_issued(), 2);
+    // --print: the bare token on stdout (a pipe here), the line on stderr.
+    let out = issei().args(["token", "--print"]).assert().success();
+    assert_eq!(text(&out), "fake-token\n");
+    assert_eq!(
+        norm(String::from_utf8_lossy(&out.get_output().stderr).to_string()),
+        "token: cached, expires in T\n"
+    );
+
+    // token test: the API path, with and without a key.
+    let out = issei().args(["token", "test"]).assert().success();
+    assert_eq!(
+        norm(text(&out)),
+        format!(
+            "source: the story API ({url})\ntoken: cached, expires in T\nstory: not called (give a KEY to fetch one)\n"
+        )
+    );
+    let out = issei()
+        .args(["token", "test", "PAY-9", "--json"])
+        .assert()
+        .success();
+    let v = json_of(&out);
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(v["source"], "api");
+    assert_eq!(v["call"]["status"], 200);
+    assert_eq!(v["call"]["path"], "/story");
+    assert_eq!(v["found"]["key"], "PAY-9");
+    assert_eq!(v["found"]["status"], "To Do");
+    assert_eq!(v["token"]["source"], "cache");
+    assert!(!text(&out).contains("from the fake API"), "no story text");
+    let out = issei().args(["token", "test", "PAY-9"]).assert().success();
+    assert_eq!(
+        norm(text(&out)),
+        format!(
+            "source: the story API ({url})\ntoken: cached, expires in T\nPOST {host}/story → HTTP 200\nfound: PAY-9 (summary 29 chars, status To Do, type Story)\n",
+            host = url.trim_start_matches("http://")
+        )
+    );
+
+    // Clearing the cache drops the row; the next call fetches.
+    let out = issei()
+        .args(["token", "clear", "--cached"])
+        .assert()
+        .success();
+    assert_eq!(text(&out), "cached tokens: 1 dropped\n");
+    let out = issei().arg("token").assert().success();
+    assert_eq!(text(&out), "token: fetched, expires in 1h 0m\n");
+
+    // Jira directly: /myself without a key, the issue with one, 401 named.
+    issei()
+        .args(["settings", "set", "story-api-url", ""])
+        .assert()
+        .success();
+    issei()
+        .args(["settings", "set", "jira-url"])
+        .arg(&url)
+        .assert()
+        .success();
+    issei()
+        .args(["settings", "set", "jira-user", "fake-user"])
+        .assert()
+        .success();
+    let out = issei()
+        .args(["token", "set", "--jira", "-"])
+        .write_stdin("fake-jira-token")
+        .assert()
+        .success();
+    assert_eq!(text(&out), "jira token: set (15 chars)\n");
+    let out = issei().args(["token", "test"]).assert().success();
+    assert_eq!(
+        text(&out),
+        format!(
+            "source: Jira ({url})\ntoken: none needed (Jira takes work: jira token directly)\nGET {host}/rest/api/2/myself → HTTP 200\nfound: user Fake User\n",
+            host = url.trim_start_matches("http://")
+        )
+    );
+    let out = issei()
+        .args(["token", "test", "PAY-3", "--json"])
+        .assert()
+        .success();
+    let v = json_of(&out);
+    assert_eq!(v["source"], "jira");
+    assert_eq!(v["call"]["path"], "/rest/api/2/issue/PAY-3");
+    assert_eq!(v["found"]["issue_type"], "Bug");
+    assert_eq!(v["token"], serde_json::Value::Null);
+    issei()
+        .args(["settings", "set", "jira-auth", "bearer"])
+        .assert()
+        .success();
+    let out = issei().args(["token", "test", "--json"]).assert().code(1);
+    let v = json_of(&out);
+    assert_eq!(v["ok"], false);
+    assert_eq!(v["call"]["status"], 401);
+    assert!(
+        v["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("Jira refused the credentials"),
+        "{v}"
+    );
+    issei()
+        .args(["token", "test"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("Jira refused the credentials"))
+        .stdout(predicates::str::contains("/rest/api/2/myself → HTTP 401"));
+
+    // Clear everything: both secrets gone, said once each.
+    let out = issei().args(["token", "clear"]).assert().success();
+    assert_eq!(
+        text(&out),
+        "jira token: cleared\nclient secret: cleared\ncached tokens: 1 dropped\n"
+    );
+    let out = issei()
+        .args(["token", "clear", "--json"])
+        .assert()
+        .success();
+    assert_eq!(
+        json_of(&out),
+        serde_json::json!({"jira_token_cleared": false, "client_secret_cleared": false, "cached_dropped": 0})
+    );
+    issei()
+        .args(["token", "test"])
+        .assert()
+        .code(1)
+        .stderr("issei: no Jira token in Settings (work: jira token)\n");
+}

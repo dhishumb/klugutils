@@ -7,6 +7,91 @@ ships as one (see CLAUDE.md).
 
 ## [Unreleased]
 
+## [2.2.0] — 2026-11-09
+
+**2.2.0** (minor): the work half's token and settings from the shell,
+so a launcher can drive them: `issei token` (the story API's bearer
+token, cached or fetched, never shown; `--refresh`, `--print` for a
+pipe, `--json`), `issei token set --jira - | --client-secret -` (the
+secret on stdin, never argv), `issei token clear`, `issei token test
+[KEY]` (the token, then one story or Jira's `/myself`: the HTTP status
+and what came back, no story text), and `issei settings get|set <key>`
+for every field of the Settings tab, secrets masked and taken from
+stdin only. Under cargo, tests seal a scratch store's key to a fixture
+recipient, never to the user's recovery key.
+
+### Upgrading
+
+`git fetch --tags && git checkout v2.2.0 && ./scripts/install.sh
+--upgrade`. Nothing to run: no store change (schema stays v10).
+
+### Added
+- **`issei token [--refresh] [--print] [--json]`.** The story API's
+  bearer token the way a story fetch gets it: the store's while it is
+  still good, else fetched from *token: url* and kept; `--refresh`
+  always fetches. Prints its state only: `token: cached, expires in
+  42m` / `token: fetched, expires in 1h 0m` / `token: fetched, no
+  expiry given (reused for 60s)`. `--json` is
+  `{"source":"cache"|"fetched","expires_at":<unix>|null,"expires_in":<secs>|null,"endpoint_host":"host[:port]"}`.
+  `--print` writes the bare token to stdout for a pipe (the status
+  line goes to stderr) and is refused at a terminal (exit 2); it is
+  never logged. No endpoint: `issei: no token endpoint set (Settings ›
+  token: url)`, exit 1; a failed fetch is one scrubbed stderr line,
+  exit 1, as the Story tab shows it.
+- **`issei token set --jira - | --client-secret -`.** The Jira token
+  (Cloud API token or Data Center PAT) or the OAuth client secret,
+  read from stdin (a terminal prompts without echo); `-` is the only
+  value taken, anything else is exit 2. Prints `jira token: set (n
+  chars)` / `client secret: set (n chars)`; `--json`
+  `{"setting":"jira token"|"client secret","chars":n}`. A new client
+  secret drops the cached bearer token.
+- **`issei token clear [--jira] [--client-secret] [--cached] [--json]`.**
+  No flag = all three. `jira token: cleared | was not set`, `client
+  secret: …`, `cached tokens: n dropped`; `--json`
+  `{"jira_token_cleared","client_secret_cleared","cached_dropped"}`.
+- **`issei token test [KEY] [--json]`.** The settings tried the way a
+  fetch uses them: the story API when *work: story api url* is set
+  (the token first, then `KEY` through the configured method and
+  body; without a KEY only the token), else Jira (`GET
+  /rest/api/2/issue/KEY`, or `/rest/api/2/myself` without a KEY).
+  Prints `source: …`, `token: cached|fetched, expires in …` (or `none
+  needed`), `METHOD host/path → HTTP n`, and `found: KEY (summary n
+  chars, status …, type …)` or `found: user <display name>`: never the
+  story's text. A failed step is one stderr line and exit 1 (`--json`
+  prints the object with `"ok":false,"error":"…"` and exits 1). JSON:
+  `{"ok","source":"api"|"jira","site","token":{"source","expires_in"}|null,"call":{"method","host","path","status"}|null,"found":{…}|null,"error":null|"…"}`.
+- **`issei settings get [KEY] [--json]` / `settings set KEY VALUE|-`.**
+  Every field of the Settings tab by key: the label with its `work:`
+  dropped and spaces as `-` (`jira-url`, `jira-user`, `jira-token`,
+  `jira-auth`, `story-api-url`, `story-api-method`, `story-api-body`,
+  `token-url`, `token-client-id`, `token-client-secret`, `token-scope`,
+  `token-audience`, `token-payload`, `token-extra`, …; the tab's label
+  is accepted too). `get` shows a secret as `********` and masks the
+  secret values of a pairs field; `--json` is
+  `{"key","label","kind":"text|bool|number|list|pairs|secret","secret":bool,"value"}`
+  (an array without a KEY). `set` takes a secret from stdin only (`-`;
+  a terminal prompts without echo), exit 2 for one on argv; the tab's
+  own validation applies (`jira-auth: basic or bearer`, exit 1); an
+  unknown key is exit 2 with the list of keys. Prints `KEY: value`
+  (`KEY: set (n chars)` for a secret).
+- **`issei fake story` is a Jira too:** `GET /rest/api/2/myself` and
+  `/rest/api/2/issue/<KEY>` under basic `fake-user` / `fake-jira-token`
+  or bearer `fake-pat`.
+
+### Changed
+- **Tests never read the user's recovery key.** `.cargo/config.toml`
+  points `DHISHUMB_RECOVERY_PUB` at `tests/fixtures/recovery.pub`, a
+  recipient nobody holds the private half of, so a scratch store made
+  under cargo seals its test key to that and never to
+  `~/.config/dhishumb/recovery.pub` (before, every CLI test that opened
+  a fresh store did, public key only).
+- Internals: `work::oauth::obtain` (the token with where it came from
+  and its expiry; `token` wraps it), `work::jira::get` and
+  `work::story_api::call` return the status instead of failing on it
+  (`fetch` keeps its behaviour), one HTTP client builder
+  (`story_api::client`), the Settings tab's field table is `pub` with
+  `key_of` / `field` / `shown` for the CLI.
+
 ## [2.1.0] — 2026-11-09
 
 **2.1.0** (minor): every app runs in the Python venv found from its

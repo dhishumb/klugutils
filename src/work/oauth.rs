@@ -181,6 +181,12 @@ impl TokenConfig {
         &self.url
     }
 
+    /// `host[:port]` of the endpoint, for a status line that names it
+    /// without its path.
+    pub fn host(&self) -> String {
+        host_of(&self.url)
+    }
+
     /// The body fields: `grant_type`, the client, scope / audience when
     /// set, then the extras (an extra with a standard name replaces it).
     fn body_fields(&self) -> Vec<(String, String)> {
@@ -303,6 +309,17 @@ pub fn parse_token_response(body: &[u8]) -> Result<Token, String> {
     })
 }
 
+/// `host[:port]` of a URL (`""` when it has none).
+pub fn host_of(url: &str) -> String {
+    let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    rest[..end]
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(&rest[..end])
+        .to_string()
+}
+
 /// `application/x-www-form-urlencoded` for one key or value.
 fn form_encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -357,28 +374,61 @@ async fn send(
 /// being fetched waits and finds the first one's token in the store.
 static IN_FLIGHT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// A token in hand: the one from the store, or one fetched now.
+/// `Debug` masks it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Obtained {
+    pub access_token: String,
+    /// Fetched from the endpoint in this call (else the store's).
+    pub fetched: bool,
+    /// Unix seconds; 0 = no expiry known.
+    pub expires_at: i64,
+}
+
+impl fmt::Debug for Obtained {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Obtained")
+            .field("access_token", &MASK)
+            .field("fetched", &self.fetched)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+impl Obtained {
+    /// Seconds left at `now` (none when no expiry is known).
+    pub fn expires_in(&self, now: i64) -> Option<i64> {
+        (self.expires_at > 0).then(|| (self.expires_at - now).max(0))
+    }
+}
+
 /// A bearer token for `cfg`: the one in the store under `store` while
 /// it is good ([`CachedToken::still_good`]), else a fresh one from the
-/// endpoint, written to the store. Without a store (headless tests)
-/// every call fetches. Returns the token and whether it was fetched
-/// now.
-pub async fn token(
+/// endpoint, written to the store. `refresh` skips the store's and
+/// always fetches. Without a store (headless tests) every call fetches.
+pub async fn obtain(
     client: &reqwest::Client,
     cfg: &TokenConfig,
     store: Option<&Path>,
-) -> Result<(String, bool), String> {
+    refresh: bool,
+) -> Result<Obtained, String> {
     let _one = IN_FLIGHT.lock().await;
     let key = cfg.cache_key();
     let db = match store {
         Some(root) => Some(Db::open(root).map_err(|e| format!("open the store: {e:#}"))?),
         None => None,
     };
-    if let Some(db) = &db
+    if !refresh
+        && let Some(db) = &db
         && let Some(t) = db
             .token_take(&key, now_secs())
             .map_err(|e| format!("read the token: {e:#}"))?
     {
-        return Ok((t.access_token, false));
+        return Ok(Obtained {
+            access_token: t.access_token,
+            fetched: false,
+            expires_at: t.expires_at,
+        });
     }
     let bytes = send(client, cfg, cfg.request()).await?;
     let t = cfg.parse_response(&bytes)?;
@@ -396,7 +446,22 @@ pub async fn token(
     {
         tracing::warn!("the token was not kept: {e:#}");
     }
-    Ok((cached.access_token, true))
+    Ok(Obtained {
+        access_token: cached.access_token,
+        fetched: true,
+        expires_at: cached.expires_at,
+    })
+}
+
+/// [`obtain`] without a refresh: the token and whether it was fetched
+/// now.
+pub async fn token(
+    client: &reqwest::Client,
+    cfg: &TokenConfig,
+    store: Option<&Path>,
+) -> Result<(String, bool), String> {
+    let t = obtain(client, cfg, store, false).await?;
+    Ok((t.access_token, t.fetched))
 }
 
 /// Drop the stored token for `cfg` (a 401 from the API).
@@ -523,5 +588,34 @@ mod tests {
     #[test]
     fn form_encoding() {
         assert_eq!(form_encode("a b&c=d/é"), "a+b%26c%3Dd%2F%C3%A9");
+    }
+
+    #[test]
+    fn hosts_and_expiry() {
+        assert_eq!(
+            host_of("https://login.example.com:8443/oauth2/token"),
+            "login.example.com:8443"
+        );
+        assert_eq!(host_of("http://u:p@127.0.0.1:9/x?y"), "127.0.0.1:9");
+        assert_eq!(
+            TokenConfig::from_work(&cfg()).unwrap().host(),
+            "login.example.com"
+        );
+        let t = Obtained {
+            access_token: "abc".into(),
+            fetched: true,
+            expires_at: 1000,
+        };
+        assert_eq!(t.expires_in(900), Some(100));
+        assert_eq!(t.expires_in(2000), Some(0));
+        assert_eq!(
+            Obtained {
+                expires_at: 0,
+                ..t.clone()
+            }
+            .expires_in(1),
+            None
+        );
+        assert!(!format!("{t:?}").contains("abc"));
     }
 }
