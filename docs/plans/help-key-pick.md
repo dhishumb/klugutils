@@ -89,3 +89,28 @@ time, and the split of misses into wrong pick / no candidate / pick lost.
 Ship (7.6.0, default on for local agents) only if kludge help correct
 rises by >= 10 points, invented <= 2%, absent says-no >= 85%, tools does
 not drop, p50 rises <= 3 s.
+
+## Outcome (2026-11-10): not shipped
+
+Measured on `llama3.2-3b-v3`, BGE, second look forced at 3, the same
+build with and without `key_pick` (branch `keypick-measured`, not merged):
+
+| set | v3 | v3 + key pick |
+|---|---|---|
+| kludge help correct | 33/54 (61%) | 29/54 (54%) |
+| other tools correct | 34/60 (57%) | 33/60 (55%) |
+| absent | no change | no change |
+| p50 turn | 1.8 s | 2.6 s |
+
+The pick answered `none` on 43 of 60 kludge items, `no_candidates` on 6,
+and picked on 11: 4 right, 4 that broke an answer v3 had right, 3 wrong
+both ways. Offline, ranking the candidate lines by BGE similarity to the
+question puts the gold key first in 22 of 36 items, below the 26 of 36
+the free answer already gets right, so a deterministic pick loses too.
+
+Where the 54 kludge items stand: the gold key is a key line of the packed
+excerpts in 36 (v3 right on 26, 72%), only in prose in 14, not packed in
+4 (v3 right on 7 of those 18). So the 90% bar is out of reach on a 3B
+model choosing from 700-token excerpts: about a third of the questions
+lack the key as a line, and choosing among the lines tops out near 72%
+with either the model or embeddings.
