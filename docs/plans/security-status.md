@@ -59,7 +59,6 @@ Work Mac: done 2026-11-06. The user upgraded each product by hand (not upgrade-a
 - **Ply 3.3.0:** `run --split … --at <pane>`; 3.4.0 adds `floating` to `ls --json` panes, which Pluck 3.18.0 already reads.
 - **Open:**
   - SQLite 3.54.1 needs a libsqlite3-sys release on sqlcipher-src 420; then bump Kludge, Issei, Ply and Ermine.
-  - Leftover scratch plyd pid 66012 on the home Mac (the user to `kill`).
 - **Install order (both Macs):** Ply 3.4.0, Kludge 7.3.1, Issei 2.1.0, Pluck 3.18.0.
 
 2026-11-09, third round:
@@ -67,5 +66,5 @@ Work Mac: done 2026-11-06. The user upgraded each product by hand (not upgrade-a
 - **Kludge 7.4.0:** `--tab http --request`, and tests never seal to the real recovery.pub. Needs `kludge server restart` (protocol 20).
 - **Issei 2.2.0:** `issei token …` and `issei settings get|set`.
 - **Ply 3.4.1:** debug builds never read the real recovery.pub.
-- **Ermine:** not asked to check that its tests never seal to the real recovery.pub (no session reachable); the user to pass it on.
+- **Ermine:** checked read-only. Its unit tests read only `$DHISHUMB_RECOVERY_PUB` (None otherwise), so the only gap is a shell that exports it, as Kludge and Ply had. Optional fix for its session.
 - **Install order (both Macs):** Ply 3.4.1, Kludge 7.4.0, Issei 2.2.0, Pluck 3.19.0.
