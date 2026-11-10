@@ -45,6 +45,7 @@ pub mod edit;
 pub mod files;
 pub mod form;
 pub mod json;
+pub mod jsonview;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -68,6 +69,12 @@ pub const TOP_ROWS: usize = 8;
 pub const HISTORY_N: &str = "50";
 /// The first Kludge whose `http send` takes `--edit -` (Edit and send).
 pub const EDIT: (u32, u32, u32) = (7, 3, 0);
+/// The first Kludge that opens one request in its HTTP tab (3.19.0):
+/// `kludge --tab http --request <path> [--profile p]` (nothing sent or
+/// saved; a path it does not find still opens the tab).
+pub const OPEN_REQUEST: (u32, u32, u32) = (7, 4, 0);
+/// What Open in Kludge says with an older Kludge (`kl http`: the tab).
+pub const OPEN_OLDER: &str = "Kludge 7.4.0 opens the request itself";
 /// A body bigger than this is shown as it came, not formatted.
 pub const PRETTY_CAP: usize = 2 * 1024 * 1024;
 /// Most of a send's `--json` answer kept (Kludge cuts a body at 16 MB;
@@ -86,10 +93,23 @@ HTTP in Pluck (3.18.0): Kludge's HTTP verbs, the same kludge CLI.
                  Ctrl+Shift+Enter: Edit and send (Kludge 7.3.0): method, URL,
                    headers, body; sent once, nothing saved to Kludge
                  Ctrl+c: copy as curl   Ctrl+t: copy its token   Ctrl+o: last send
+                 Ctrl+Shift+e: open it in Kludge's HTTP tab (Kludge 7.4.0;
+                   before, the tab), where the Ply place picker says
   A send         the status line, a header a line, the body (JSON pretty and
                  coloured; over 2 MB or not JSON: as it came)
                  Ctrl+c: copy the body as received   Ctrl+j: copy it pretty
                  Ctrl+e: show what is masked   Ctrl+k: stop it
+  JSON           a send's body, a provider's, a history entry's (3.19.0):
+                 Up Down PageUp PageDown Home End: the cursor line
+                 Left: fold, or up to the parent (nothing to do: back)
+                 Right: unfold, or down to the first child   Enter: fold or unfold
+                 Ctrl+- fold all   Ctrl+= or Ctrl+0 unfold all
+                 Ctrl+1 .. Ctrl+4: fold below that depth
+                 Ctrl+f: find (Enter or Ctrl+g next, Shift+Enter or
+                   Ctrl+Shift+g previous, Esc closes it); a match in a fold opens it
+                 Ctrl+y: copy the value at the cursor   Ctrl+p: copy its jq path
+                   (both always masked; a string copies unquoted)
+                 Ctrl+Shift+e: the JSON (masked) in Kludge, read-only
   Token presets  Enter: fetch and show (hidden)   Ctrl+c: fetch and copy
   History        the last 50 sends; Enter: one, its secrets masked
   Providers      type to filter; Enter: the body Kludge would fill
@@ -403,6 +423,43 @@ pub fn copy_body(f: &Formatted, pretty: bool) -> String {
 }
 
 impl KludgeSource {
+    /// `Ctrl+Shift+e` on a request row or in its detail (3.19.0): Open in
+    /// Kludge, in the place picker. With Kludge 7.4.0, the request itself
+    /// in its HTTP tab, under HTTP's profile; before, the tab (`kl http`)
+    /// and `OPEN_OLDER` to say.
+    pub fn open_request(&self, id: u64) -> Option<(Op, Option<&'static str>)> {
+        let n = self.node_index(id)?;
+        let Item::Request { path } = &self.nodes[n].item else {
+            return None;
+        };
+        let bin = self.bin.to_string_lossy().into_owned();
+        if self.version.is_some_and(|v| v >= OPEN_REQUEST) {
+            let mut argv = vec![
+                bin,
+                "--tab".into(),
+                "http".into(),
+                "--request".into(),
+                path.clone(),
+            ];
+            argv.extend(self.pflag());
+            Some((Op::Pick { argv, root: None }, None))
+        } else {
+            let argv = vec![bin, "http".into()];
+            Some((Op::Pick { argv, root: None }, Some(OPEN_OLDER)))
+        }
+    }
+
+    /// `Ctrl+Shift+e` in a JSON detail: `kludge <file>` in the place
+    /// picker; `file` goes `outside::GRACE` after Kludge starts.
+    pub fn open_file(&mut self, file: std::path::PathBuf) -> Op {
+        let argv = vec![
+            self.bin.to_string_lossy().into_owned(),
+            file.to_string_lossy().into_owned(),
+        ];
+        self.set_scratch(Some(file));
+        Op::Pick { argv, root: None }
+    }
+
     /// `Ctrl+Shift+Enter` on a request row or in its detail: Edit and
     /// send.
     pub fn ctrl_shift_enter(&self, id: u64) -> Option<Op> {

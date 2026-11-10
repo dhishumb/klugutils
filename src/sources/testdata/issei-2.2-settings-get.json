@@ -1,0 +1,10 @@
+[
+  {"key":"editor","label":"Editor","kind":"text","secret":false,"value":"vim"},
+  {"key":"token-extra","label":"Token extra","kind":"pairs","secret":false,"value":{"aud":"pluck","env":"dev"}},
+  {"key":"jira-url","label":"Jira URL","kind":"text","secret":false,"value":"https://example.atlassian.net"},
+  {"key":"jira-user","label":"Jira user","kind":"text","secret":false,"value":"fake.user@example.test"},
+  {"key":"jira-token","label":"Jira token","kind":"secret","secret":true,"value":"fake-secret-jira-0000"},
+  {"key":"jira-auth","label":"Jira auth","kind":"text","secret":false,"value":"basic"},
+  {"key":"token-url","label":"Token URL","kind":"text","secret":false,"value":"https://auth.example.test/oauth/token"},
+  {"key":"token-client-secret","label":"Token client secret","kind":"secret","secret":true,"value":null}
+]

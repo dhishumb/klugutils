@@ -1013,6 +1013,10 @@ pub struct KludgeSource {
     pub(crate) ply: Option<Arc<dyn Runner>>,
     /// The Ply session level a code hit opened (child `PICK`).
     pub(in crate::sources) picker: Option<usize>,
+    /// A JSON detail's temp file the picker's run opens (3.19.0): deleted
+    /// `outside::GRACE` after Kludge started on it, or when another takes
+    /// its place (else at the next start).
+    pub(in crate::sources) scratch: Option<PathBuf>,
     /// A picker's row to highlight once it loaded: (its node, the row).
     pub(in crate::sources) preselect: Option<(usize, usize)>,
     /// Each picker level's sessions and where a new one would open.
@@ -1510,6 +1514,11 @@ impl KludgeSource {
         k
     }
 
+    /// The `kludge` binary (Open in Kludge runs it in a Ply pane).
+    pub fn bin(&self) -> &Path {
+        &self.bin
+    }
+
     pub fn with_runner(runner: Arc<dyn Runner>, bin: PathBuf) -> KludgeSource {
         KludgeSource::with_menu(runner, bin, Menu::Kludge)
     }
@@ -1565,6 +1574,7 @@ impl KludgeSource {
             runs: HashMap::new(),
             ply: None,
             picker: None,
+            scratch: None,
             preselect: None,
             picked: HashMap::new(),
             typed: None,
@@ -1706,6 +1716,14 @@ impl KludgeSource {
         self.kids_of(0)?
             .iter()
             .position(|&c| self.nodes[c].item == Item::Query(QueryKind::Ask))
+    }
+
+    /// The temp file the next picked run opens (module docs of
+    /// `crate::outside`); one left by an earlier pick goes now.
+    pub fn set_scratch(&mut self, file: Option<PathBuf>) {
+        if let Some(old) = std::mem::replace(&mut self.scratch, file) {
+            crate::outside::remove(&old);
+        }
     }
 
     /// A code hit's `Ctrl+Enter`: the Ply session level for typing `argv`,
@@ -3288,6 +3306,7 @@ impl KludgeSource {
                 format!("{m}Shift+Enter edit and send"),
                 format!("{m}c copy curl"),
                 format!("{m}t copy token"),
+                format!("{m}Shift+e open in Kludge"),
             ],
             Item::Provider { .. } => vec!["Enter body".into(), format!("{m}Enter send")],
             Item::Runprovider { .. } => vec!["Enter use it".into()],
@@ -4492,11 +4511,16 @@ impl KludgeSource {
                 c.run_places.insert(key, v);
             });
         }
-        // `kludge · main.py:20`, or `kludge`.
-        let title = match argv.get(1) {
-            Some(at) => format!("kludge · {}", at.rsplit('/').next().unwrap_or(at.as_str())),
-            None => "kludge".to_string(),
+        // `kludge · main.py:20`, `kludge · login` (a request, 3.19.0),
+        // `kludge · http`, or `kludge`.
+        let last = |s: &str| s.rsplit('/').next().unwrap_or(s).to_string();
+        let request = argv.iter().position(|a| a == "--request");
+        let title = match (request.and_then(|i| argv.get(i + 1)), argv.get(1)) {
+            (Some(path), _) => format!("kludge · {}", last(path)),
+            (None, Some(at)) => format!("kludge · {}", last(at)),
+            (None, None) => "kludge".to_string(),
         };
+        let scratch = self.scratch.take();
         let job = ply::Job {
             place,
             // `ply run --cwd` must exist.
@@ -4511,7 +4535,16 @@ impl KludgeSource {
         };
         self.status.push(format!("{title}: opening in Ply…"));
         self.spawn_with(ply, Target::Status, wake, move |r| {
-            Payload::Status(match ply::start_noted(r, TOOL.log, &job) {
+            let went = ply::start_noted(r, TOOL.log, &job);
+            if let Some(f) = scratch {
+                // Kludge reads it as it starts; it goes a little later.
+                if went.is_ok() {
+                    crate::outside::remove_later(f);
+                } else {
+                    crate::outside::remove(&f);
+                }
+            }
+            Payload::Status(match went {
                 Ok(w) => format!(
                     "{title}: open in Ply {} · tab {}{}",
                     w.started.session,

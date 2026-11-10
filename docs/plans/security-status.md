@@ -61,3 +61,11 @@ Work Mac: done 2026-11-06. The user upgraded each product by hand (not upgrade-a
   - SQLite 3.54.1 needs a libsqlite3-sys release on sqlcipher-src 420; then bump Kludge, Issei, Ply and Ermine.
   - Leftover scratch plyd pid 66012 on the home Mac (the user to `kill`).
 - **Install order (both Macs):** Ply 3.4.0, Kludge 7.3.1, Issei 2.1.0, Pluck 3.18.0.
+
+2026-11-09, third round:
+- **Pluck 3.19.0:** the note editor gets find/replace, line tools, JSON format, monospace, wrap, and open in Kludge or $EDITOR; a JSON viewer (fold, browse, find, copy value and path); Open in Kludge for requests; Issei › Token. Tagged and pushed; not installed.
+- **Kludge 7.4.0:** `--tab http --request`, and tests never seal to the real recovery.pub. Needs `kludge server restart` (protocol 20).
+- **Issei 2.2.0:** `issei token …` and `issei settings get|set`.
+- **Ply 3.4.1:** debug builds never read the real recovery.pub.
+- **Ermine:** not asked to check that its tests never seal to the real recovery.pub (no session reachable); the user to pass it on.
+- **Install order (both Macs):** Ply 3.4.1, Kludge 7.4.0, Issei 2.2.0, Pluck 3.19.0.

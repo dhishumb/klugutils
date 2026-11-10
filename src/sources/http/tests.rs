@@ -1397,3 +1397,68 @@ fn edit_and_send_needs_kludge_7_3_and_sends_only_what_changed_on_stdin() {
     );
     assert_eq!(f.inputs.lock().unwrap().len(), before);
 }
+
+// ───────── 3.19.0: Open in Kludge ─────────
+
+#[test]
+fn open_in_kludge_opens_the_request_with_7_4_and_the_tab_before() {
+    let (mut k, f) = fake_http();
+    *f.version.lock().unwrap() = "kludge 7.4.0";
+    settle(&mut k, &[1], "", |k| {
+        !loading(k, &[1]) && k.version.is_some()
+    });
+    let row = k.rows_at(&[1, 1, 0], 0, "").remove(0);
+    let n = id_of(&row);
+    assert!(
+        k.keys(&row)
+            .contains(&"Ctrl+Shift+e open in Kludge".to_string())
+    );
+    let (op, older) = k.open_request(n).expect("a request");
+    let Op::Pick { argv, root } = op else {
+        panic!("the place picker: {op:?}")
+    };
+    assert_eq!(older, None);
+    assert_eq!(root, None);
+    assert_eq!(
+        &argv[1..5],
+        ["--tab", "http", "--request", argv[4].as_str()]
+    );
+    assert!(argv[4].contains('/'), "a collection path: {}", argv[4]);
+    // HTTP's profile goes with it when one is picked.
+    k.set_profile("dev");
+    let (Op::Pick { argv, .. }, _) = k.open_request(n).unwrap() else {
+        unreachable!()
+    };
+    assert_eq!(&argv[5..], ["--profile", "dev"]);
+    // Before 7.4.0: Kludge's HTTP tab, and why it is only the tab.
+    k.set_version((7, 3, 0));
+    let (Op::Pick { argv, .. }, older) = k.open_request(n).unwrap() else {
+        unreachable!()
+    };
+    assert_eq!(&argv[1..], ["http"]);
+    assert_eq!(older, Some(super::OPEN_OLDER));
+    // Not a request: nothing.
+    assert_eq!(k.open_request(1), None);
+}
+
+#[test]
+fn a_json_files_pick_runs_kludge_on_it_and_a_new_one_drops_the_old() {
+    let (mut k, _) = fake_http();
+    let dir = crate::paths::test_dir("http-open-file");
+    let a = dir.join("a.json");
+    let b = dir.join("b.json");
+    std::fs::write(&a, "{}").unwrap();
+    std::fs::write(&b, "[]").unwrap();
+    let Op::Pick { argv, root } = k.open_file(a.clone()) else {
+        unreachable!()
+    };
+    assert_eq!(argv[1], a.to_string_lossy());
+    assert_eq!(root, None);
+    k.open_file(b.clone());
+    assert!(
+        !a.exists(),
+        "an abandoned pick's file goes when another comes"
+    );
+    assert!(b.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}

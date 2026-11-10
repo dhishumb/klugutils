@@ -61,11 +61,22 @@
 //! no-venv warning named); an import error's `fail` reason is drawn
 //! whole, a part a line. An app's details show its *venv* setting
 //! read-only, with the `issei app set … --venv` that changes it.
+//!
+//! 3.19.0, Issei 2.2.0's work token (`token.rs`): a Token level after
+//! Doctor. Its first row is `issei token --json` in words (`token:
+//! cached, expires in 42m · host`, or the line it failed with); Refresh
+//! (`--refresh`), Test (`token test [KEY]`, the KEY typed at the level),
+//! Set Jira token and Set client secret (the panel's value field, the
+//! value on stdin only), Clear… (Enter twice) and Settings (`settings get
+//! --json`'s work keys; each edited in the value field, a secret one on
+//! stdin, `********` until then). Never `--print`: Pluck has no use for
+//! the bare token. Below 2.2.0 the level is one dim row.
 
 pub mod inply;
 pub mod launch;
 pub mod parse;
 pub mod restore;
+pub mod token;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -88,11 +99,14 @@ use parse::{
     ENVS, ISSEI_MASK, MODES, OUTCOMES, OWNER_AWARE, POLICIES, POLICY, POLICY_NEWER, Project,
     RESTORE_BY_RUN, RestorePlan,
 };
+use token::{Clear, Secret, TOKEN, TOKEN_NEWER};
 
 /// The root entry, the breadcrumb's first crumb.
 pub const NAME: &str = "Issei";
 /// Rows of the top level, for sizing the panel before it shows.
-pub const TOP_ROWS: usize = 8;
+pub const TOP_ROWS: usize = 9;
+/// `issei token`: it may fetch one from the token endpoint.
+const TOKEN_TIMEOUT: Duration = Duration::from_secs(30);
 /// Listings, shows, an `env set`: 10–30 ms measured.
 const LIST_TIMEOUT: Duration = Duration::from_secs(10);
 /// `doctor` asks the local model servers (0.6 s measured).
@@ -271,6 +285,35 @@ pub enum Item {
         pane: u64,
         title: String,
     },
+    /// Issei 2.2.0's work token (`token.rs`): its level.
+    Token,
+    /// The first row: `issei token --json` in words (or what it said).
+    TokenStatus,
+    /// `issei token --refresh --json`.
+    TokenRefresh,
+    /// `issei token test [KEY] --json`, the KEY typed at the level.
+    TokenTest,
+    /// Set Jira token, Set client secret: the value on stdin.
+    TokenSet {
+        which: Secret,
+    },
+    /// Clear…: its three rows.
+    TokenClears,
+    /// `issei token clear --jira | --client-secret | --cached --json`,
+    /// on a second Enter.
+    TokenClear {
+        what: Clear,
+    },
+    /// The work settings (`settings get --json`).
+    WorkSettings,
+    /// One of them: Enter edits it (`prefill`: what the field starts
+    /// with, never a secret's value).
+    Setting {
+        key: String,
+        label: String,
+        hidden: bool,
+        prefill: String,
+    },
 }
 
 impl Item {
@@ -287,6 +330,7 @@ impl Item {
                 | Item::Story { .. }
                 | Item::Finding { .. }
                 | Item::OpenRun { .. }
+                | Item::Setting { .. }
         )
     }
 
@@ -294,7 +338,11 @@ impl Item {
     fn aside(&self) -> bool {
         matches!(
             self,
-            Item::Sessions { .. } | Item::Lint | Item::Places { .. } | Item::AppPolicy { .. }
+            Item::Sessions { .. }
+                | Item::Lint
+                | Item::Places { .. }
+                | Item::AppPolicy { .. }
+                | Item::Token
         )
     }
 
@@ -516,6 +564,19 @@ enum Payload {
     },
     /// `app set … --env-policy … --json` answered.
     PolicySet(Result<parse::AppPolicy, String>),
+    /// The Token level: what `token --json` said (an error: its line).
+    Token(Result<token::Status, String>),
+    /// `token --refresh --json` answered.
+    Refreshed(Result<token::Status, String>),
+    /// The Settings level: `settings get --json`'s work keys.
+    Settings(Result<Vec<token::Setting>, String>),
+    /// A `token set` or `settings set` ended: the footer line; `key`: the
+    /// setting (its row says a refusal, and the level lists again).
+    WorkSaved {
+        key: Option<String>,
+        ok: bool,
+        msg: String,
+    },
 }
 
 struct Done {
@@ -585,6 +646,16 @@ pub struct IsseiSource {
     polling: bool,
     /// A one-off `--env-policy` for a launch row's next launch (`Ctrl+p`).
     policy_once: HashMap<Item, String>,
+    /// What `token --json` (or `--refresh`) said last.
+    token_status: Option<Result<token::Status, String>>,
+    /// A token secret or a work setting being typed (`edit` is a project
+    /// key's).
+    work_edit: Option<KeyEdit<WorkAt>>,
+    /// What `settings set` refused, by key (its row says it until the
+    /// next save of it).
+    setting_errors: HashMap<String, String>,
+    /// What is typed at the Token level: Test's KEY.
+    test_key: String,
     /// Bumped when the tree resets: work started before is dropped.
     epoch: u64,
     tx: Sender<Done>,
@@ -607,6 +678,11 @@ fn top(bin: &str) -> Built {
                 "issei doctor: model servers, ACP command, Kludge's store",
                 Item::Doctor,
             ),
+            Built::lazy(
+                "Token",
+                "the work token, its secrets and settings (Issei 2.2.0)",
+                Item::Token,
+            ),
             Built::help(None),
             Built::lazy(
                 "Open Issei",
@@ -617,6 +693,130 @@ fn top(bin: &str) -> Built {
             ),
         ],
     )
+}
+
+/// Where a work edit goes (`IsseiSource::work_edit`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorkAt {
+    /// `token set --jira | --client-secret -`.
+    Token(Secret),
+    /// `settings set KEY VALUE` (`hidden`: `KEY -`, the value on stdin).
+    Setting {
+        key: String,
+        label: String,
+        hidden: bool,
+    },
+}
+
+/// The Token level: the status row (`status`: `token --json` in words,
+/// or the line it failed with), then what can be done.
+fn token_level(status: &str) -> Vec<Built> {
+    let clear = |what: Clear, text: &str| {
+        Built::leaf(
+            text,
+            &format!("Enter twice: issei token clear {}", what.flag()),
+            Item::TokenClear { what },
+        )
+    };
+    vec![
+        Built::leaf(status, "issei token", Item::TokenStatus),
+        Built::leaf(
+            "Refresh",
+            "fetch a new one (issei token --refresh)",
+            Item::TokenRefresh,
+        ),
+        Built::leaf(
+            "Test",
+            "type a KEY to test with it, then Enter (issei token test)",
+            Item::TokenTest,
+        ),
+        Built::leaf(
+            "Set Jira token",
+            "typed hidden, sent on stdin",
+            Item::TokenSet {
+                which: Secret::Jira,
+            },
+        ),
+        Built::leaf(
+            "Set client secret",
+            "typed hidden, sent on stdin",
+            Item::TokenSet {
+                which: Secret::ClientSecret,
+            },
+        ),
+        Built::group(
+            "Clear…",
+            "the Jira token, the client secret, the cached token",
+            Item::TokenClears,
+            vec![
+                clear(Clear::Jira, "Jira token"),
+                clear(Clear::ClientSecret, "Client secret"),
+                clear(Clear::Cached, "Cached token"),
+            ],
+        ),
+        Built::lazy(
+            "Settings",
+            "Jira, the story API, the token endpoint (issei settings)",
+            Item::WorkSettings,
+        ),
+        Built::help(Some("token")),
+    ]
+}
+
+/// The Settings level: a row per work key, its value (a secret one as
+/// `********`).
+fn settings_level(list: &[token::Setting]) -> Vec<Built> {
+    let mut v: Vec<Built> = list
+        .iter()
+        .map(|st| {
+            Built::leaf(
+                st.name(),
+                &st.hint(),
+                Item::Setting {
+                    key: st.key.clone(),
+                    label: st.name().to_string(),
+                    hidden: st.hidden(),
+                    prefill: st.edit_text(),
+                },
+            )
+        })
+        .collect();
+    v.push(Built::help(Some("settings")));
+    v
+}
+
+/// A token call's answer: stdout, or (it failed) the one line it said
+/// on stderr, verbatim (a usage error's too: exit 2). Logged as `call`
+/// is (verb, exit, time); `input` goes on stdin only.
+fn said_call(
+    r: &dyn Runner,
+    args: &[String],
+    input: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<String, String> {
+    let t = Instant::now();
+    let (code, res) = match input {
+        Some(i) => r.run_in(args, Some(i), timeout, None),
+        None => r.run(args, timeout, None),
+    };
+    match res {
+        Err(command::Failure::Exit(err)) => {
+            let line =
+                parse::store_closed(&err).unwrap_or_else(|| token::line(&cli::error_text(&err)));
+            let _ = cli::reported(
+                &TOOL,
+                args,
+                timeout,
+                t,
+                code,
+                Err(command::Failure::Exit(err)),
+            );
+            Err(line)
+        }
+        other => cli::reported(&TOOL, args, timeout, t, code, other)
+            .map(|o| o.text)
+            .map_err(|e| token::line(&e)),
+    }
 }
 
 /// `n app(s)` (or `n app`).
@@ -1091,6 +1291,10 @@ impl IsseiSource {
             ply_poll: None,
             polling: false,
             policy_once: HashMap::new(),
+            token_status: None,
+            work_edit: None,
+            setting_errors: HashMap::new(),
+            test_key: String::new(),
             epoch: 0,
             tx,
             rx,
@@ -1442,9 +1646,66 @@ impl IsseiSource {
                     }
                 }
                 (_, Payload::Status(msg)) => self.status.push(msg),
+                (Target::Kids(n), Payload::Token(got)) => {
+                    let line = match &got {
+                        Ok(st) => st.line(),
+                        Err(e) => e.clone(),
+                    };
+                    // An Issei without `token`: what the level says.
+                    let older = got
+                        .as_ref()
+                        .err()
+                        .is_some_and(|e| e == NEEDS_NEWER || cli::needs_newer(e));
+                    let kids = if older {
+                        Err(TOKEN_NEWER.to_string())
+                    } else {
+                        Ok(token_level(&line))
+                    };
+                    self.token_status = Some(got);
+                    self.loaded(n, kids);
+                }
+                (_, Payload::Refreshed(got)) => {
+                    let line = match &got {
+                        Ok(st) => st.line(),
+                        Err(e) => e.clone(),
+                    };
+                    for node in &mut self.nodes {
+                        if node.item == Item::TokenStatus {
+                            node.text.clone_from(&line);
+                        }
+                    }
+                    self.token_status = Some(got);
+                    self.status.push(line);
+                }
+                (Target::Kids(n), Payload::Settings(got)) => {
+                    let kids = got.map(|l| settings_level(&l));
+                    self.loaded(n, kids);
+                }
+                (_, Payload::WorkSaved { key, ok, msg }) => {
+                    if let Some(k) = key {
+                        if ok {
+                            self.setting_errors.remove(&k);
+                        } else {
+                            self.setting_errors.insert(k, msg.clone());
+                        }
+                        if let Some(n) = self.work_settings_node() {
+                            self.idle_below(n);
+                        }
+                    }
+                    self.status.push(msg);
+                }
                 _ => {}
             }
         }
+    }
+
+    /// The Settings level's node (under Token).
+    fn work_settings_node(&self) -> Option<usize> {
+        let t = self.find(&Item::Token)?;
+        self.kids_of(t)?
+            .iter()
+            .copied()
+            .find(|&c| self.nodes[c].item == Item::WorkSettings)
     }
 
     fn loaded(&mut self, n: usize, r: Result<Vec<Built>, String>) {
@@ -1521,10 +1782,31 @@ impl IsseiSource {
                 Some(Ok(())) => {}
             }
         }
+        // Issei 2.2.0's token (an unreadable version line: the call says).
+        if matches!(item, Item::Token | Item::WorkSettings)
+            && matches!(&self.version, Version::Known(Ok(Some(v)), _) if *v < TOKEN)
+        {
+            self.nodes[n].kids = Kids::Lazy(Load::Failed(TOKEN_NEWER.into()));
+            return;
+        }
         let target = Target::Kids(n);
         let home = self.home.clone();
         self.nodes[n].kids = Kids::Lazy(Load::Loading);
         match item {
+            Item::Token => self.spawn(target, wake, |r| {
+                let args = s(&["token", "--json"]);
+                Payload::Token(
+                    said_call(r, &args, None, TOKEN_TIMEOUT)
+                        .and_then(|t| read(&args, token::status(&t))),
+                )
+            }),
+            Item::WorkSettings => self.spawn(target, wake, |r| {
+                let args = s(&["settings", "get", "--json"]);
+                Payload::Settings(
+                    said_call(r, &args, None, LIST_TIMEOUT)
+                        .and_then(|t| read(&args, token::work_settings(&t))),
+                )
+            }),
             Item::Projects => {
                 let policy = self.at_least(POLICY);
                 self.spawn(
@@ -1735,6 +2017,11 @@ impl IsseiSource {
             item @ (Item::Launch { .. } | Item::Profile { .. }) => {
                 self.launch_hint(item, &node.hint)
             }
+            Item::Setting { key, .. } => self
+                .setting_errors
+                .get(key)
+                .cloned()
+                .unwrap_or_else(|| node.hint.clone()),
             _ => node.hint.clone(),
         };
         let text = match &node.item {
@@ -1809,7 +2096,9 @@ impl IsseiSource {
         let kids = match &self.nodes[n].kids {
             Kids::Leaf => return Vec::new(),
             Kids::Lazy(Load::Idle | Load::Loading) => return vec![Self::info("loading…", INFO_ID)],
-            Kids::Lazy(Load::Failed(e)) if e == NEEDS_NEWER || e == parse::RESTORE_NEWER => {
+            Kids::Lazy(Load::Failed(e))
+                if e == NEEDS_NEWER || e == parse::RESTORE_NEWER || e == TOKEN_NEWER =>
+            {
                 return vec![Self::info(e, INFO_ID)];
             }
             Kids::Lazy(Load::Failed(e)) => {
@@ -1982,6 +2271,15 @@ impl IsseiSource {
                 format!("{m}c copy URL"),
             ],
             Item::Session { .. } => vec!["Enter type it there".into()],
+            Item::TokenStatus => vec!["Enter details".into(), format!("{m}r check again")],
+            Item::TokenRefresh => vec!["Enter refresh".into()],
+            Item::TokenTest => vec!["type a KEY (optional)".into(), "Enter test".into()],
+            Item::TokenSet { .. } => vec!["Enter type it (hidden, sent on stdin)".into()],
+            Item::TokenClear { .. } => vec!["Enter clear (twice)".into()],
+            Item::Setting { hidden: true, .. } => {
+                vec!["Enter set it (hidden, sent on stdin)".into()]
+            }
+            Item::Setting { .. } => vec!["Enter edit".into()],
             _ => vec!["Enter show".into()],
         };
         if run.is_some() {
@@ -2025,7 +2323,10 @@ impl IsseiSource {
             }
             Item::Place { .. } | Item::GoTo { .. } => Action::Issei(Op::RunIn(n)),
             Item::PolicyPick { .. } => Action::Issei(Op::SetPolicy(n)),
-            Item::EnvKey { .. } => Action::Issei(Op::EditKey(n)),
+            Item::EnvKey { .. } | Item::TokenSet { .. } | Item::Setting { .. } => {
+                Action::Issei(Op::EditKey(n))
+            }
+            Item::TokenRefresh | Item::TokenClear { .. } => Action::Issei(Op::Run(n)),
             Item::Launch { .. } | Item::Profile { .. } | Item::Restore | Item::RestoreNow => {
                 Action::Issei(Op::Run(n))
             }
@@ -2053,6 +2354,10 @@ impl IsseiSource {
     /// restore only on a second press); the id of its run view.
     pub fn start_run(&mut self, n: usize, force: bool, wake: &Waker) -> Option<u64> {
         let item = self.nodes.get(n)?.item.clone();
+        if matches!(item, Item::TokenRefresh | Item::TokenClear { .. }) {
+            self.token_call(&item, wake);
+            return None;
+        }
         let id = RUN_ID | n as u64;
         if let Some(r) = self.runs.get(&item)
             && r.running()
@@ -2350,6 +2655,9 @@ impl IsseiSource {
 
     /// `Enter` on a key: fetch its real value for the edit field.
     pub fn begin_edit(&mut self, n: usize, wake: &Waker) -> Option<String> {
+        if let Some(msg) = self.begin_work_edit(n) {
+            return Some(msg);
+        }
         let Item::EnvKey {
             slug,
             env,
@@ -2379,6 +2687,126 @@ impl IsseiSource {
             seq,
         ));
         Some(msg)
+    }
+}
+
+// ───────── Issei 2.2.0's token (`token.rs`) ─────────
+
+impl IsseiSource {
+    /// Refresh, or a Clear row (on a second Enter within 3 s): the call,
+    /// its answer in the footer.
+    fn token_call(&mut self, item: &Item, wake: &Waker) {
+        match *item {
+            Item::TokenRefresh => {
+                self.status.push("refreshing the token…".into());
+                self.spawn(Target::Status, wake, |r| {
+                    let args = s(&["token", "--refresh", "--json"]);
+                    Payload::Refreshed(
+                        said_call(r, &args, None, TOKEN_TIMEOUT)
+                            .and_then(|t| read(&args, token::status(&t))),
+                    )
+                });
+            }
+            Item::TokenClear { what } => {
+                if !self.armed.confirm(format!("token clear {}", what.flag())) {
+                    self.status
+                        .push(format!("Enter again within 3 s to clear {}", what.words()));
+                    return;
+                }
+                self.spawn(Target::Status, wake, move |r| {
+                    let args = s(&["token", "clear", what.flag(), "--json"]);
+                    Payload::Status(match said_call(r, &args, None, LIST_TIMEOUT) {
+                        Ok(t) => token::clear_said(&t),
+                        Err(e) => e,
+                    })
+                });
+            }
+            _ => {}
+        }
+    }
+
+    /// Enter on Set Jira token, Set client secret or a setting: the
+    /// value field (a secret starts empty and is typed hidden; a setting
+    /// with its value). The footer line; None for any other row.
+    fn begin_work_edit(&mut self, n: usize) -> Option<String> {
+        let (at, name, hidden, prefill) = match self.nodes.get(n)?.item.clone() {
+            Item::TokenSet { which } => (
+                WorkAt::Token(which),
+                which.words().to_string(),
+                true,
+                String::new(),
+            ),
+            Item::Setting {
+                key,
+                label,
+                hidden,
+                prefill,
+            } => (
+                WorkAt::Setting {
+                    key: key.clone(),
+                    label: label.clone(),
+                    hidden,
+                },
+                label,
+                hidden,
+                prefill,
+            ),
+            _ => return None,
+        };
+        self.edit = None;
+        self.edit_seq += 1;
+        let mut e = KeyEdit::existing(at, name.clone(), hidden, self.edit_seq);
+        e.value = Some(Ok(prefill));
+        self.work_edit = Some(e);
+        Some(if hidden {
+            format!("type {name} (hidden; it goes to Issei on stdin)")
+        } else {
+            format!("edit {name}")
+        })
+    }
+
+    /// Enter in the value field on a work edit: `token set <flag> -` or
+    /// `settings set KEY -` with the value on stdin, an ordinary setting
+    /// as `settings set KEY VALUE`. The footer line.
+    fn save_work_edit(&mut self, e: KeyEdit<WorkAt>, value: &str, wake: &Waker) -> String {
+        let input = value.as_bytes().to_vec();
+        match e.at {
+            WorkAt::Token(which) => {
+                if value.is_empty() {
+                    return format!("nothing typed: {} is unchanged", which.words());
+                }
+                self.spawn(Target::Status, wake, move |r| {
+                    let args = s(&["token", "set", which.flag(), "-", "--json"]);
+                    let (ok, msg) = match said_call(r, &args, Some(&input), LIST_TIMEOUT) {
+                        Ok(t) => (true, token::set_said(&t, which.words())),
+                        Err(e) => (false, e),
+                    };
+                    Payload::WorkSaved { key: None, ok, msg }
+                });
+                format!("saving {}…", which.words())
+            }
+            WorkAt::Setting { key, label, hidden } => {
+                let args = if hidden {
+                    s(&["settings", "set", &key, "-", "--json"])
+                } else {
+                    s(&["settings", "set", &key, value, "--json"])
+                };
+                let saving = format!("saving {label}…");
+                self.spawn(Target::Status, wake, move |r| {
+                    let stdin = hidden.then_some(input.as_slice());
+                    let (ok, msg) = match said_call(r, &args, stdin, LIST_TIMEOUT) {
+                        Ok(_) => (true, format!("saved {label}")),
+                        Err(e) => (false, e),
+                    };
+                    Payload::WorkSaved {
+                        key: Some(key),
+                        ok,
+                        msg,
+                    }
+                });
+                saving
+            }
+        }
     }
 }
 
@@ -2874,6 +3302,19 @@ fn empty_line(item: &Item) -> &'static str {
 /// A project's keys, edited in the panel's search field.
 impl KeyEditor for IsseiSource {
     fn edit_hint(&self, naming: bool) -> Option<String> {
+        if let Some(w) = &self.work_edit {
+            return Some(match &w.at {
+                WorkAt::Token(which) => {
+                    format!("Type {} (hidden, sent on stdin), then Enter", which.words())
+                }
+                WorkAt::Setting {
+                    label,
+                    hidden: true,
+                    ..
+                } => format!("Type {label} (hidden, sent on stdin), then Enter"),
+                WorkAt::Setting { label, key, .. } => format!("{label} ({key}), then Enter"),
+            });
+        }
         let e = self.edit.as_ref()?;
         let AppEnv { slug, env, app } = &e.at;
         let new = if e.new { "new " } else { "" };
@@ -2885,11 +3326,22 @@ impl KeyEditor for IsseiSource {
     }
 
     fn edit_secret(&self) -> Option<bool> {
+        if let Some(w) = &self.work_edit {
+            return Some(w.secret);
+        }
         self.edit.as_ref().map(|e| e.secret)
+    }
+
+    /// A work edit's secret is the setting's kind, not a choice.
+    fn secret_fixed(&self) -> bool {
+        self.work_edit.is_some()
     }
 
     fn take_edit_value(&mut self) -> Option<Result<String, String>> {
         self.receive();
+        if self.work_edit.is_some() {
+            return super::env::take_value(&mut self.work_edit);
+        }
         super::env::take_value(&mut self.edit)
     }
 
@@ -2898,6 +3350,9 @@ impl KeyEditor for IsseiSource {
     }
 
     fn toggle_edit_secret(&mut self) {
+        if self.work_edit.is_some() {
+            return;
+        }
         if let Some(e) = self.edit.as_mut() {
             e.secret = !e.secret;
         }
@@ -2905,6 +3360,7 @@ impl KeyEditor for IsseiSource {
 
     fn cancel_edit(&mut self) {
         self.edit = None;
+        self.work_edit = None;
     }
 
     /// Enter in the value field: `env set <slug> <app> <env> <KEY>` with
@@ -2912,6 +3368,9 @@ impl KeyEditor for IsseiSource {
     /// changed the flag (they set it in every env of the app; a new key
     /// is otherwise flagged by its name). The footer line.
     fn save_edit(&mut self, value: &str, wake: &Waker) -> Option<String> {
+        if let Some(w) = self.work_edit.take() {
+            return Some(self.save_work_edit(w, value, wake));
+        }
         let e = self.edit.take()?;
         if e.key.is_empty() {
             return None;
@@ -3113,6 +3572,19 @@ impl Source for IsseiSource {
             return self.level_rows(n);
         }
         let mut out = Vec::new();
+        // The Token level: what is typed is Test's KEY.
+        if self.nodes[n].item == Item::Token
+            && let Some(&t) = self
+                .kids_of(n)
+                .and_then(|k| k.iter().find(|&&c| self.nodes[c].item == Item::TokenTest))
+        {
+            let mut row = self.row(t, None, String::new());
+            if let Row::Node { text, hint, .. } = &mut row {
+                *text = format!("Test with {q}");
+                *hint = format!("issei token test {q}");
+            }
+            out.push(row);
+        }
         self.search(n, &q.to_lowercase(), &mut Vec::new(), &mut out);
         // A picker: the session named as typed (a new one when no session
         // has that name).
@@ -3183,6 +3655,10 @@ impl Source for IsseiSource {
                 local(a.text(p, self.home.as_deref()))
             }
             Item::Finding { text } => local(text.clone()),
+            Item::TokenStatus => match self.token_status.as_ref()? {
+                Ok(st) => local(st.text()),
+                Err(e) => Body::Failed(e.clone()),
+            },
             Item::OpenRun { run, .. } => {
                 let r = self
                     .restore_plan
@@ -3204,6 +3680,9 @@ impl Source for IsseiSource {
             Item::Help { verb: None } => "issei --help".into(),
             Item::Story { key, .. } => format!("issei story show {key}"),
             Item::AppDetails { slug, id } => format!("{slug} · {id}"),
+            Item::TokenStatus => "issei token".into(),
+            Item::TokenTest if self.test_key.is_empty() => "issei token test".into(),
+            Item::TokenTest => format!("issei token test {}", self.test_key),
             _ => node.text.clone(),
         };
         Some(Detail { title, body })
@@ -3245,8 +3724,11 @@ impl Source for IsseiSource {
                 self.nodes[n].kids = Kids::Lazy(Load::Idle);
             }
         }
-        // A name typed at a picker: its row.
+        // A name typed at a picker: its row. At Token: Test's KEY.
         let q = query.trim();
+        if self.nodes[n].item == Item::Token {
+            self.test_key = q.to_string();
+        }
         self.typed = match self.picked.get(&n) {
             Some((sessions, at)) if !q.is_empty() => {
                 ply::typed_choice(q, sessions, at).map(|c| (n, c))
@@ -3287,7 +3769,7 @@ impl Source for IsseiSource {
         };
         let item = node.item.clone();
         if item.gated()
-            && matches!(item, Item::Story { .. } | Item::Doctor)
+            && matches!(item, Item::Story { .. } | Item::Doctor | Item::TokenTest)
             && let Some(Err(e)) = self.version_ok()
         {
             self.details.insert(id, DetailState::Failed(e));
@@ -3305,6 +3787,19 @@ impl Source for IsseiSource {
                 let args = s(&["doctor", "--json"]);
                 call(r, &args, DOCTOR_TIMEOUT).and_then(|t| read(&args, parse::doctor_text(&t)))
             }),
+            // Exit 1 still prints the object (`ok: false`, its `error`).
+            Item::TokenTest => {
+                let mut args = s(&["token", "test"]);
+                if !self.test_key.is_empty() {
+                    args.push(self.test_key.clone());
+                }
+                args.push("--json".into());
+                Box::new(move |r| {
+                    call_stdout(r, &args, TOKEN_TIMEOUT)
+                        .map_err(|e| token::line(&e))
+                        .and_then(|t| read(&args, token::test_text(&t)))
+                })
+            }
             Item::Help { verb } => Box::new(move |r| {
                 let mut args: Vec<String> = verb.map(|v| vec![v.to_string()]).unwrap_or_default();
                 args.push("--help".into());
@@ -3336,14 +3831,15 @@ impl Source for IsseiSource {
     fn on_hide(&mut self) {
         self.unreveal();
         self.edit = None;
+        self.work_edit = None;
     }
 
     /// A story or the doctor's report is fetched again next time.
     fn close_detail(&mut self, id: u64) {
         if id & (ERROR_ID | RUN_ID) == 0
-            && self
-                .node_of(id)
-                .is_some_and(|n| matches!(n.item, Item::Story { .. } | Item::Doctor))
+            && self.node_of(id).is_some_and(|n| {
+                matches!(n.item, Item::Story { .. } | Item::Doctor | Item::TokenTest)
+            })
         {
             self.details.remove(&id);
         }

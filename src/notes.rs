@@ -34,6 +34,11 @@ pub struct Note {
     pub created: u64,
     /// Unix seconds; moves only when the label or the text changed.
     pub updated: u64,
+    /// Shown in a monospace font (3.19.0, the editor's `Ctrl+Shift+m`:
+    /// code and JSON snippets). A file from before reads as false; an
+    /// older Pluck ignores it (and drops it when it saves).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mono: bool,
 }
 
 impl Note {
@@ -112,6 +117,7 @@ impl Notes {
             text: text.to_string(),
             created: now,
             updated: now,
+            mono: false,
         });
         Some(id)
     }
@@ -130,6 +136,18 @@ impl Notes {
         n.text = text.to_string();
         n.updated = now.max(n.updated);
         Update::Changed
+    }
+
+    /// The monospace flag; true when it changed. `updated` stays: the
+    /// note's words did not change.
+    pub fn set_mono(&mut self, id: u64, mono: bool) -> bool {
+        match self.list.iter_mut().find(|n| n.id == id) {
+            Some(n) if n.mono != mono => {
+                n.mono = mono;
+                true
+            }
+            _ => false,
+        }
     }
 
     pub fn delete(&mut self, id: u64) -> Option<Note> {
@@ -287,6 +305,15 @@ pub fn update(id: u64, label: &str, text: &str) -> bool {
     }
 }
 
+/// Show a note in monospace or not (the editor's toggle); saved in the
+/// background like an edit.
+pub fn set_mono(id: u64, mono: bool) {
+    if with(|n| n.set_mono(id, mono)) {
+        changed();
+        say!("note {id}: monospace {}", if mono { "on" } else { "off" });
+    }
+}
+
 pub fn delete(id: u64) -> Option<Note> {
     let gone = with(|n| n.delete(id))?;
     changed();
@@ -381,6 +408,28 @@ mod tests {
         assert_eq!(n.update(99, "a", "b", 3), Update::Missing);
     }
 
+    /// 3.19.0's monospace flag: kept in the file, absent from a file
+    /// written before it (read as off), and not an edit.
+    #[test]
+    fn the_monospace_flag_round_trips_and_older_files_read_as_off() {
+        let mut n = Notes::default();
+        let id = n.create("json", "{}", 10).unwrap();
+        assert!(n.set_mono(id, true));
+        assert!(!n.set_mono(id, true), "unchanged");
+        assert!(!n.set_mono(99, true), "missing");
+        assert_eq!(n.get(id).unwrap().updated, 10, "not an edit");
+        let json = serde_json::to_string(n.list()).unwrap();
+        assert!(json.contains("\"mono\":true"), "{json}");
+        let back: Vec<Note> = serde_json::from_str(&json).unwrap();
+        assert!(back[0].mono);
+        let old = r#"[{"id":1,"label":"a","text":"b","created":1,"updated":2}]"#;
+        let back: Vec<Note> = serde_json::from_str(old).unwrap();
+        assert!(!back[0].mono);
+        // Off is not written at all (an older Pluck reads the same file).
+        n.set_mono(id, false);
+        assert!(!serde_json::to_string(n.list()).unwrap().contains("mono"));
+    }
+
     #[test]
     fn updated_moves_only_on_a_change() {
         let mut n = Notes::default();
@@ -400,6 +449,7 @@ mod tests {
             text: text.into(),
             created: 0,
             updated: 0,
+            mono: false,
         };
         assert_eq!(note("standup", "a\nb").title(), "standup");
         assert_eq!(note(" ", "\n  milk, eggs \nbread").title(), "milk, eggs");

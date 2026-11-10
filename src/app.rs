@@ -38,6 +38,9 @@ use crate::sources::{self, Action, ContainerOp, Registry, Source, SourceId, Tata
 use crate::store::{self, Item, Kind, SlotItem};
 use crate::{Event, focus, notes, paste, terminal};
 
+mod editor;
+mod jsonui;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
     Search,
@@ -149,11 +152,14 @@ pub enum NoteFrom {
     Root,
 }
 
-/// The editor's two fields.
+/// The editor's fields: the label, the body, and the find bar's two
+/// (3.19.0).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NoteField {
     Label,
     Body,
+    Find,
+    With,
 }
 
 /// What the note editor holds while it is open.
@@ -166,6 +172,8 @@ struct NoteEdit {
     focus: Option<NoteField>,
     /// The last unsaved edit, for the 1 s autosave.
     changed_at: Option<Instant>,
+    /// Find, the selection, monospace (3.19.0, `editor`).
+    ed: editor::Editing,
 }
 
 impl NoteEdit {
@@ -176,6 +184,7 @@ impl NoteEdit {
             field: NoteField::Label,
             focus: Some(NoteField::Label),
             changed_at: None,
+            ed: editor::Editing::default(),
         }
     }
 }
@@ -562,6 +571,11 @@ pub struct PluckApp {
     waker: Option<sources::Waker>,
     /// The note editor's fields (meaningful in `View::Note`).
     note: NoteEdit,
+    /// What handing a note to an outside editor said (3.19.0; from its
+    /// thread, shown in the footer).
+    outside_said: Arc<std::sync::Mutex<Option<String>>>,
+    /// The open detail's JSON view (3.19.0, `jsonui`).
+    json: jsonui::JsonCache,
     notes_gen: u64,
     /// The Import curl form's focus, and what Esc goes back to (None:
     /// it opened on a hidden panel, so Esc hides).
@@ -668,6 +682,8 @@ impl PluckApp {
             search_from: None,
             waker: None,
             note: NoteEdit::new(String::new(), String::new()),
+            outside_said: Arc::default(),
+            json: None,
             notes_gen: u64::MAX,
             form_ui: FormUi::new(),
             form_back: None,
@@ -719,6 +735,8 @@ impl PluckApp {
             search_from: None,
             waker: None,
             note: NoteEdit::new(String::new(), String::new()),
+            outside_said: Arc::default(),
+            json: None,
             notes_gen: u64::MAX,
             form_ui: FormUi::new(),
             form_back: None,
@@ -971,10 +989,11 @@ impl PluckApp {
         }
         self.view = view;
         if let View::Note { id, .. } = self.view {
-            let (label, body) = id
+            let (label, body, mono) = id
                 .and_then(notes::get)
-                .map_or_else(Default::default, |n| (n.label, n.text));
+                .map_or_else(Default::default, |n| (n.label, n.text, n.mono));
             self.note = NoteEdit::new(label, body);
+            self.note.ed.mono = mono;
         }
         if let View::In {
             source: SourceId::Clipboard,
@@ -1338,6 +1357,18 @@ impl PluckApp {
                 self.scroll_to_selected = true;
                 self.status = Some((format!("using {shown}"), Instant::now()));
             }
+        }
+    }
+
+    /// Ctrl+Shift+e on an HTTP request (3.19.0): Kludge's HTTP tab on it
+    /// (7.4.0; before, the tab) where the place picker says.
+    fn open_request_in_kludge(&mut self, ctx: &egui::Context, id: u64) {
+        let Some((op, older)) = self.registry.http.as_ref().and_then(|h| h.open_request(id)) else {
+            return;
+        };
+        self.kludge_op(ctx, SourceId::Http, op);
+        if let Some(o) = older {
+            self.say(o);
         }
     }
 
@@ -1979,6 +2010,12 @@ impl PluckApp {
         let View::Note { id, from } = self.view else {
             return;
         };
+        // Nothing typed since the last save: nothing to write. (A note
+        // handed to an outside editor, 3.19.0, gets its saves from there;
+        // the panel's copy, left behind when it hid, must not undo them.)
+        if id.is_some() && self.note.changed_at.is_none() {
+            return;
+        }
         self.note.changed_at = None;
         match id {
             Some(id) => {
@@ -1986,6 +2023,9 @@ impl PluckApp {
             }
             None => {
                 if let Some(id) = notes::create(&self.note.label, &self.note.body) {
+                    if self.note.ed.mono {
+                        notes::set_mono(id, true);
+                    }
                     self.view = View::Note { id: Some(id), from };
                 }
             }
@@ -2060,6 +2100,7 @@ impl PluckApp {
 
     /// The editor's keys, consumed before its text fields see them.
     fn handle_note_keys(&mut self, ctx: &egui::Context) {
+        self.note_requeue(ctx);
         let consume = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
         let chord = |m: Modifiers, k: Key| {
             (cfg!(target_os = "macos") && consume(Modifiers::COMMAND | m, k))
@@ -2071,54 +2112,60 @@ impl PluckApp {
             return;
         }
         if consume(Modifiers::NONE, Key::Escape) {
-            self.note_back(ctx);
-            return;
+            // The keys sheet and the find bar close first (3.19.0).
+            if !self.note_escape() {
+                self.note_back(ctx);
+                return;
+            }
         }
         if chord(Modifiers::NONE, Key::Comma) {
             self.hide(ctx);
             crate::open_settings();
             return;
         }
-        // Enter or Tab in the label goes to the body; Shift+Tab in the body
-        // back to the label. Focus moves now, before the fields are drawn,
-        // so keys typed after the switch in the same frame (fast typing,
-        // synthesized input) land in the new field; the text typed before
-        // it is applied to the old field here.
-        let (from, to) = match self.note.field {
-            NoteField::Label => (NoteField::Label, NoteField::Body),
-            NoteField::Body => (NoteField::Body, NoteField::Label),
-        };
+        self.note_chords(ctx);
+        // Enter or Tab in the label goes to the body (Shift+Tab in the body
+        // outdents since 3.19.0; Ctrl+l goes back up). Focus moves now,
+        // before the fields are drawn, so keys typed after the switch in
+        // the same frame (fast typing, synthesized input) land in the body;
+        // the text typed before it is applied to the label here.
         let switch = |e: &egui::Event| match e {
             egui::Event::Key {
                 key,
                 pressed: true,
                 modifiers,
                 ..
-            } if !modifiers.ctrl && !modifiers.command && !modifiers.alt => match from {
-                NoteField::Label => *key == Key::Enter || (*key == Key::Tab && !modifiers.shift),
-                NoteField::Body => *key == Key::Tab && modifiers.shift,
-            },
+            } if !modifiers.ctrl && !modifiers.command && !modifiers.alt => {
+                *key == Key::Enter || (*key == Key::Tab && !modifiers.shift)
+            }
             _ => false,
         };
-        let before = ctx.input_mut(|i| {
-            let at = i.events.iter().position(switch)?;
-            let before: Vec<egui::Event> = i.events.drain(..at).collect();
-            i.events.remove(0);
-            Some(before)
-        });
+        let before = (self.note.field == NoteField::Label)
+            .then(|| {
+                ctx.input_mut(|i| {
+                    let at = i.events.iter().position(switch)?;
+                    let before: Vec<egui::Event> = i.events.drain(..at).collect();
+                    i.events.remove(0);
+                    Some(before)
+                })
+            })
+            .flatten();
         if let Some(before) = before {
-            let field = match from {
-                NoteField::Label => &mut self.note.label,
-                NoteField::Body => &mut self.note.body,
-            };
-            if apply_typed(field, &before) {
+            if apply_typed(&mut self.note.label, &before) {
                 self.note.changed_at = Some(Instant::now());
             }
-            self.note.focus = Some(to);
+            self.note.focus = Some(NoteField::Body);
         }
-        // Shift+Tab in the label goes nowhere (and never to another widget).
-        if from == NoteField::Label {
-            consume(Modifiers::SHIFT, Key::Tab);
+        match self.note.field {
+            // Shift+Tab in the label goes nowhere (and never to another widget).
+            NoteField::Label => {
+                consume(Modifiers::SHIFT, Key::Tab);
+            }
+            NoteField::Body if self.note.focus.is_none() && !self.note.ed.keys => {
+                self.note_body_keys(ctx);
+            }
+            NoteField::Find | NoteField::With => self.note_find_keys(ctx),
+            NoteField::Body => {}
         }
         // Give focus where it is wanted (opening, a switch, a click that
         // left nothing focused) before anything is drawn.
@@ -2131,18 +2178,33 @@ impl PluckApp {
         if let Some(f) = want {
             let id = note_field_id(f);
             ctx.memory_mut(|m| m.request_focus(id));
-            // The caret goes to the end, to carry on writing.
+            // The caret goes to the end, to carry on writing (back from the
+            // find bar, the body's goes to the match instead).
             let len = match f {
                 NoteField::Label => self.note.label.chars().count(),
                 NoteField::Body => self.note.body.chars().count(),
+                NoteField::Find => self
+                    .note
+                    .ed
+                    .find
+                    .as_ref()
+                    .map_or(0, |x| x.query.chars().count()),
+                NoteField::With => self
+                    .note
+                    .ed
+                    .find
+                    .as_ref()
+                    .map_or(0, |x| x.with.chars().count()),
             };
-            let mut state = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
-            state
-                .cursor
-                .set_char_range(Some(egui::text::CCursorRange::one(
-                    egui::text::CCursor::new(len),
-                )));
-            state.store(ctx, id);
+            if !(f == NoteField::Body && self.note.ed.going()) {
+                let mut state = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
+                state
+                    .cursor
+                    .set_char_range(Some(egui::text::CCursorRange::one(
+                        egui::text::CCursor::new(len),
+                    )));
+                state.store(ctx, id);
+            }
             self.note.field = f;
         }
     }
@@ -2180,34 +2242,6 @@ impl PluckApp {
         }
     }
 
-    /// The rows band: the body, scrolling inside.
-    fn draw_note_body(&mut self, ui: &mut Ui, pal: &Palette) {
-        let rect = ui.max_rect().shrink2(egui::vec2(PAD, 6.0));
-        ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .stick_to_bottom(false)
-                .show(ui, |ui| {
-                    let edit = egui::TextEdit::multiline(&mut self.note.body)
-                        .id(note_field_id(NoteField::Body))
-                        .hint_text(RichText::new("Write the note…").color(pal.dim))
-                        .text_color(pal.fg)
-                        .font(FontId::proportional(13.0))
-                        .frame(egui::Frame::NONE)
-                        .lock_focus(true)
-                        .desired_width(f32::INFINITY)
-                        .min_size(egui::vec2(rect.width(), rect.height()));
-                    let resp = ui.add(edit);
-                    if resp.changed() {
-                        self.note.changed_at = Some(Instant::now());
-                    }
-                    if resp.has_focus() {
-                        self.note.field = NoteField::Body;
-                    }
-                });
-        });
-    }
-
     /// The rows band as a detail view: the text, scrolling inside.
     fn draw_detail(&mut self, ui: &mut Ui, pal: &Palette) {
         let Some(d) = self.detail.clone() else {
@@ -2237,6 +2271,16 @@ impl PluckApp {
                         ui.label(RichText::new(end).color(pal.dim));
                     }
                 }
+            }
+            // A body with pretty JSON in it: browsed a line at a time.
+            if self.json_view().is_some() {
+                let truncated = match content.as_ref().map(|c| &c.body) {
+                    Some(sources::Body::Rich { truncated, .. })
+                    | Some(sources::Body::Text { truncated, .. }) => *truncated,
+                    _ => false,
+                };
+                self.draw_json(ui, pal, truncated);
+                return;
             }
             let mut area = egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
@@ -2306,21 +2350,6 @@ impl PluckApp {
                 }
             }
         });
-    }
-
-    fn note_footer_text(&self) -> String {
-        let m = MOD_LABEL;
-        let close = match self.view {
-            View::Note {
-                from: NoteFrom::Hotkey,
-                ..
-            } => "Esc save and close",
-            _ => "Esc save and back",
-        };
-        match self.note.field {
-            NoteField::Label => format!("Enter body   {m}Enter save   {close}"),
-            NoteField::Body => format!("Shift+Tab label   {m}Enter save   {close}"),
-        }
     }
 
     // ───────────────────────── the Import curl form (3.11.0) ─────────────────────────
@@ -3329,8 +3358,24 @@ impl PluckApp {
             (cfg!(target_os = "macos") && consume(Modifiers::COMMAND | Modifiers::SHIFT, k))
                 || consume(Modifiers::CTRL | Modifiers::SHIFT, k)
         };
+        // A JSON body's keys first (3.19.0): Up and Down move its cursor
+        // line, Left folds (and, with nothing to fold, goes back below).
+        if self.json_keys(ctx) {
+            return;
+        }
         if consume(Modifiers::NONE, Key::Escape) || consume(Modifiers::NONE, Key::ArrowLeft) {
             self.close_detail();
+            return;
+        }
+        // Ctrl+Shift+e on a request's detail: Open in Kludge (3.19.0).
+        if let Some(OpenDetail {
+            source: SourceId::Http,
+            id,
+        }) = self.detail
+            && self.json_view().is_none()
+            && shift_chord(Key::E)
+        {
+            self.open_request_in_kludge(ctx, id);
             return;
         }
         let page = (self.cfg.panel_rows as f32 * ROW_HEIGHT - 24.0).max(60.0);
@@ -3590,6 +3635,11 @@ impl PluckApp {
             return false;
         };
         let (sid, id, group) = (*sid, *id, child.is_some());
+        // Ctrl+Shift+e on a request: Open in Kludge (3.19.0).
+        if sid == SourceId::Http && !group && shift_chord(Key::E) {
+            self.open_request_in_kludge(ctx, id);
+            return true;
+        }
         // Ctrl+Shift+Enter on a request: Edit and send (before Ctrl+Enter,
         // which would match it too).
         if sid == SourceId::Http && !group && shift_chord(Key::Enter) {
@@ -4204,6 +4254,17 @@ impl PluckApp {
             }
             return;
         }
+        if self.in_note()
+            && let Some(place) = self.note_place()
+        {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(RichText::new(place).size(11.0).color(pal.dim));
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.label(RichText::new(self.footer_text()).size(11.0).color(pal.dim));
+                });
+            });
+            return;
+        }
         ui.label(RichText::new(self.footer_text()).size(11.0).color(pal.dim));
     }
 
@@ -4249,7 +4310,13 @@ impl PluckApp {
             } else {
                 "Up Down scroll"
             };
-            let mut hints = vec![scroll.to_string(), format!("{m}c copy")];
+            let json = self.json_view().is_some();
+            let mut hints = if json {
+                self.json_hints()
+            } else {
+                vec![scroll.to_string()]
+            };
+            hints.push(format!("{m}c copy"));
             let src = self.registry.get(d.source);
             let secret = self.detail_content().is_some_and(|c| c.body.has_secret());
             if secret || src.is_some_and(|s| s.can_reveal(d.id)) {
@@ -4260,7 +4327,9 @@ impl PluckApp {
                 });
             }
             hints.extend(src.map(|s| s.detail_keys(d.id)).unwrap_or_default());
-            hints.push("Left back".into());
+            if !json {
+                hints.push("Left back".into());
+            }
             hints.push("Esc".into());
             return hints.join("   ");
         }
@@ -4736,6 +4805,8 @@ fn note_field_id(f: NoteField) -> egui::Id {
     egui::Id::new(match f {
         NoteField::Label => "pluck-note-label",
         NoteField::Body => "pluck-note-body",
+        NoteField::Find => "pluck-note-find",
+        NoteField::With => "pluck-note-replace",
     })
 }
 
@@ -5004,7 +5075,9 @@ impl PluckApp {
 
         let items = self.rows();
         self.selected = self.selected.min(items.len().saturating_sub(1));
+        self.sync_json();
         self.handle_keys(&ctx, &items);
+        self.sync_json();
         // Keys can hide the panel or leave the source: stop listing now.
         self.drive_containers(&ctx);
         self.drive_trees(&ctx);
@@ -5015,6 +5088,10 @@ impl PluckApp {
         self.selected = self.selected.min(items.len().saturating_sub(1));
         if self.visible && self.in_note() {
             self.note_autosave(&ctx);
+            self.note_reload();
+        }
+        if let Some(msg) = self.outside_said.lock().ok().and_then(|mut s| s.take()) {
+            self.status = Some((msg, Instant::now()));
         }
         self.fit_to_content(&ctx, self.list_len(items.len()));
 
@@ -5121,6 +5198,7 @@ impl PluckApp {
 mod tests {
     use super::*;
     use crate::notes::Note;
+    use crate::sources::http::jsonview;
     use crate::sources::processes::{Proc, ProcessSource};
     use crate::sources::{ClipboardSource, MenuSource, NotesSource};
     use crate::store::Snapshot;
@@ -5153,6 +5231,7 @@ mod tests {
                     text: "ask about the cache".into(),
                     created: 0,
                     updated: 0,
+                    mono: false,
                 }],
                 Some(0),
             ),
@@ -6850,5 +6929,235 @@ mod tests {
             app.status.as_ref().map(|s| s.0.as_str()),
             Some(sources::kludge::COSTS_MONEY)
         );
+    }
+
+    // ───────── 3.19.0: the note editor's editing keys ─────────
+
+    /// A note editor on `body` with the body focused (a frame run so the
+    /// caret is at its end), never saved: no frame waits out the autosave.
+    fn editor_on(body: &str) -> (PluckApp, egui::Context) {
+        let ctx = egui::Context::default();
+        let mut app = PluckApp::for_test(registry());
+        app.view = View::Note {
+            id: None,
+            from: NoteFrom::Hotkey,
+        };
+        app.note = NoteEdit::new(String::new(), body.to_string());
+        app.note.focus = Some(NoteField::Body);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.note.field, NoteField::Body);
+        (app, ctx)
+    }
+
+    fn text(t: &str) -> egui::Event {
+        egui::Event::Text(t.into())
+    }
+
+    #[test]
+    fn enter_keeps_the_indent_and_editing_keys_land_in_order_with_typing() {
+        let (mut app, ctx) = editor_on("  - milk");
+        frame(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::Enter, Modifiers::NONE), text("eggs")],
+        );
+        assert_eq!(app.note.body, "  - milk\n  eggs");
+        // Typed before an editing key in the same frame: in order, the key
+        // and what follows it a frame later.
+        frame(
+            &mut app,
+            &ctx,
+            vec![text("!"), key_event(Key::Enter, Modifiers::NONE), text("x")],
+        );
+        assert_eq!(app.note.body, "  - milk\n  eggs!");
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.note.body, "  - milk\n  eggs!\n  x");
+        // Shift+Tab outdents (it no longer goes to the label); Tab indents.
+        frame(&mut app, &ctx, vec![key_event(Key::Tab, Modifiers::SHIFT)]);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.note.body, "  - milk\n  eggs!\nx");
+        assert_eq!(app.note.field, NoteField::Body);
+        frame(&mut app, &ctx, vec![key_event(Key::Tab, Modifiers::NONE)]);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.note.body, "  - milk\n  eggs!\nx  ");
+        assert!(app.note.changed_at.is_some(), "an edit, autosaved");
+    }
+
+    #[test]
+    fn line_keys_duplicate_delete_and_move() {
+        let (mut app, ctx) = editor_on("a\nb");
+        frame(&mut app, &ctx, vec![key_event(Key::D, Modifiers::CTRL)]);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.note.body, "a\nb\nb");
+        frame(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::ArrowUp, Modifiers::ALT)],
+        );
+        frame(&mut app, &ctx, vec![]);
+        frame(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::ArrowUp, Modifiers::ALT)],
+        );
+        frame(&mut app, &ctx, vec![text("<")]);
+        assert_eq!(app.note.body, "b<\na\nb", "the caret went with the line");
+        assert_eq!(
+            app.footer_text(),
+            "Ctrl+/ editing keys   Ctrl+f find   Ctrl+Enter save   Esc save and close"
+        );
+        assert_eq!(app.note_place().as_deref(), Some("Ln 1, Col 3 · 3 lines"));
+        frame(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::K, Modifiers::CTRL | Modifiers::SHIFT)],
+        );
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.note.body, "a\nb");
+        // Format JSON: not JSON says so and changes nothing.
+        frame(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::F, Modifiers::CTRL | Modifiers::SHIFT)],
+        );
+        assert_eq!(app.note.body, "a\nb");
+        assert_eq!(app.status.as_ref().map(|s| s.0.as_str()), Some("not JSON"));
+        app.note.body = r#"{"z":1,"a":[2]}"#.into();
+        frame(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::F, Modifiers::CTRL | Modifiers::SHIFT)],
+        );
+        assert_eq!(app.note.body, "{\n  \"z\": 1,\n  \"a\": [\n    2\n  ]\n}");
+    }
+
+    #[test]
+    fn find_counts_goes_to_matches_replaces_and_esc_closes_it() {
+        let (mut app, ctx) = editor_on("Cat cat dog CAT");
+        frame(&mut app, &ctx, vec![key_event(Key::F, Modifiers::CTRL)]);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.note.field, NoteField::Find);
+        frame(&mut app, &ctx, vec![text("cat")]);
+        assert_eq!(app.note.ed.find.as_ref().unwrap().query, "cat");
+        // Typing went to the first match after the caret (the end: wraps).
+        let cur = |a: &PluckApp| a.note.ed.find.as_ref().and_then(|f| f.cur_range());
+        assert_eq!(cur(&app), Some(0..3));
+        frame(&mut app, &ctx, vec![key_event(Key::Enter, Modifiers::NONE)]);
+        assert_eq!(cur(&app), Some(4..7));
+        frame(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::Enter, Modifiers::SHIFT)],
+        );
+        assert_eq!(cur(&app), Some(0..3));
+        frame(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::G, Modifiers::CTRL | Modifiers::SHIFT)],
+        );
+        assert_eq!(cur(&app), Some(12..15), "previous wraps");
+        assert!(app.note.body.contains("dog"), "find changes nothing");
+        // Replace: Ctrl+h, type, Enter replaces the match gone to.
+        frame(&mut app, &ctx, vec![key_event(Key::H, Modifiers::CTRL)]);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.note.field, NoteField::With);
+        frame(&mut app, &ctx, vec![text("cow")]);
+        frame(&mut app, &ctx, vec![key_event(Key::Enter, Modifiers::NONE)]);
+        assert_eq!(app.note.body, "Cat cat dog cow");
+        frame(&mut app, &ctx, vec![key_event(Key::Enter, Modifiers::ALT)]);
+        assert_eq!(app.note.body, "cow cow dog cow");
+        assert_eq!(
+            app.status.as_ref().map(|s| s.0.as_str()),
+            Some("replaced 2")
+        );
+        // Esc closes the bar, not the note.
+        frame(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::Escape, Modifiers::NONE)],
+        );
+        frame(&mut app, &ctx, vec![]);
+        assert!(app.note.ed.find.is_none());
+        assert!(matches!(app.view, View::Note { .. }));
+        assert_eq!(app.note.field, NoteField::Body);
+        // Ctrl+l is the way back to the label now.
+        frame(&mut app, &ctx, vec![key_event(Key::L, Modifiers::CTRL)]);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.note.field, NoteField::Label);
+    }
+
+    // ───────── 3.19.0: a JSON detail, browsed ─────────
+
+    #[test]
+    fn a_history_entrys_json_folds_browses_and_finds() {
+        let ctx = egui::Context::default();
+        let mut app = tree_app();
+        app.visible = true;
+        app.enter_view(View::open(SourceId::Http, 0, true));
+        if let View::In { trail, .. } = &mut app.view {
+            trail.path = vec![3];
+            trail.above = vec![(3, String::new())];
+        }
+        frames_until(&mut app, &ctx, |a| a.rows().len() > 1);
+        app.selected = 0;
+        frame(&mut app, &ctx, vec![key_event(Key::Enter, Modifiers::NONE)]);
+        frames_until(&mut app, &ctx, |a| a.json_view().is_some());
+        let v = app.json_view().expect("the response body is a JSON block");
+        let doc = v.doc().clone();
+        let root = v.cursor();
+        assert_eq!(
+            doc.lines[root].pieces[0].text, "{",
+            "the cursor starts on the body"
+        );
+        assert!(
+            app.footer_text()
+                .starts_with("Arrows browse   Ctrl+f find   Ctrl+y value   Ctrl+c copy"),
+            "{}",
+            app.footer_text()
+        );
+        // Down onto "ok", then Left goes to the parent, Left again folds it.
+        frame(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::ArrowDown, Modifiers::NONE)],
+        );
+        assert_eq!(app.json_view().unwrap().cursor(), root + 1);
+        frame(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::ArrowLeft, Modifiers::NONE)],
+        );
+        assert_eq!(app.json_view().unwrap().cursor(), root);
+        frame(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::ArrowLeft, Modifiers::NONE)],
+        );
+        assert!(app.json_view().unwrap().is_folded(root));
+        assert!(app.detail.is_some(), "Left folded; it did not go back");
+        // A search opens what holds its match.
+        frame(&mut app, &ctx, vec![key_event(Key::F, Modifiers::CTRL)]);
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![egui::Event::Text("PONG".into())]);
+        frame(&mut app, &ctx, vec![]);
+        let v = app.json_view().unwrap();
+        assert!(!v.is_folded(root), "the match's parent unfolded");
+        assert_eq!(
+            doc.lines[v.cursor()].seg,
+            Some(jsonview::Seg::Key("note".into()))
+        );
+        // Esc closes the find bar first, then the detail.
+        frame(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::Escape, Modifiers::NONE)],
+        );
+        assert!(app.detail.is_some());
+        frame(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::Escape, Modifiers::NONE)],
+        );
+        assert!(app.detail.is_none());
     }
 }

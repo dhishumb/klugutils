@@ -159,7 +159,7 @@ deleting clips never touch them.
 │ ask about the cache bust               │
 │ ping ops re: certs                     │
 │                                        │
-│ Shift+Tab label  Ctrl+Enter save  Esc save and close │
+│ Ctrl+/ editing keys  Ctrl+f find  …   Ln 2, Col 18 │
 └────────────────────────────────────────┘
 ```
 
@@ -167,15 +167,65 @@ deleting clips never touch them.
 | --- | --- |
 | type | The cursor starts in **Label** (one line, optional) |
 | `Enter` or `Tab` (in Label) | Go to the body. So a quick note is `Ctrl+Shift+n`, `Enter`, type |
-| `Enter` (in the body) | A new line |
-| `Shift+Tab` (in the body) | Back to Label |
+| `Enter` (in the body) | A new line, with the line's indent |
+| `Ctrl+l` (in the body) | Back to Label (`Shift+Tab` outdents since 3.19.0) |
 | `Ctrl+Enter` | Save and close (`Cmd+Enter` works too on macOS) |
 | `Esc` | Save and close; opened from the Notes list, save and go back to it |
 | `Ctrl+Shift+n` again | Save and close |
 | click elsewhere | Save and close |
 
 The note is also saved one second after you stop typing, so nothing is
-lost if Pluck stops. A new note with an empty label and body is not
+lost if Pluck stops.
+
+### Editing
+
+The body is a small editor (3.19.0): enough to keep snippets, find in
+them and tidy them, without being a full one. `Ctrl+/` shows these keys
+in the editor itself; `Esc` or `Ctrl+/` closes the list. `Cmd` works in
+place of `Ctrl` on macOS.
+
+| Key | Action |
+| --- | --- |
+| `Ctrl+f` | Find in the note: every match is lit, and the bar says `3 of 7`. `Enter` or `Ctrl+g` goes to the next, `Shift+Enter` or `Ctrl+Shift+g` to the previous (both wrap). Case doesn't matter. `Esc` closes the bar and leaves the match selected |
+| `Ctrl+h` | Find and replace: `Tab` moves between Find and Replace; in Replace, `Enter` replaces the match and goes to the next, `Alt+Enter` replaces them all (`replaced 3`) |
+| `Ctrl+d` | Duplicate the line, or every line the selection touches |
+| `Ctrl+Shift+k` | Delete the line (or the lines selected) |
+| `Alt+Up` · `Alt+Down` | Move the line (or the lines selected) up or down |
+| `Tab` · `Shift+Tab` | Indent or outdent the line, or every line selected, by two spaces. With nothing selected, `Tab` puts two spaces at the caret. `Tab` never leaves the body |
+| `Enter` | A new line that starts with the current line's indent |
+| `Ctrl+Shift+l` | A `- ` bullet at the start of the line (again: removes it) |
+| `Ctrl+Shift+x` | A `- [ ] ` box at the start of the line; again ticks it (`- [x] `), and again unticks it |
+| `Ctrl+Shift+f` | Format JSON: the selection, or the whole note when nothing is selected, re-indented by two spaces, keys in their order, numbers and strings as written. Not JSON: the footer says `not JSON` and nothing changes |
+| `Ctrl+c` · `Ctrl+x` · `Ctrl+v` | Copy, cut, paste. With nothing selected, copy takes the whole line (cut too). The global `Ctrl+Shift+c` copies the same way |
+| `Ctrl+z` · `Ctrl+Shift+z` · `Ctrl+a` | Undo, redo, select all |
+| `Ctrl+Shift+m` | Monospace for this note (for code and JSON). Each note remembers it |
+| `Ctrl+Shift+w` | Wrap long lines, or let them run on and scroll sideways. On by default; it is one setting for every note (`note_wrap` in the config) |
+| `Ctrl+Shift+e` | **Open in Kludge**, or in your own editor (below) |
+
+The footer shows where the caret is, `Ln 3, Col 7 · 12 lines`, and how
+many characters are selected when there is a selection. egui's editor
+already moves by word (`Alt+Left`/`Alt+Right` on macOS, `Ctrl` elsewhere)
+and to the line's ends (`Cmd+Left`/`Cmd+Right`, `Home`/`End`), and selects
+with `Shift`.
+
+**Open in Kludge, or your editor.** `Ctrl+Shift+e` writes the note to a
+file only you can read (`0600`, in a `0700` folder of its own in the
+temp directory; nowhere else) and opens it:
+
+- with Kludge installed, `kludge <file>` in a Ply pane, where Open Kludge
+  went last (else a new pane of the Ply window that is open, or a new
+  session);
+- without Kludge, `$VISUAL`, else `$EDITOR`, through your login shell, in
+  the same Ply pane;
+- without Ply (2.7.0 or newer), TextEdit.
+
+Each time you save there, the note in Pluck takes the new text and is
+saved as usual (an editor's last newline is dropped when the note had
+none). When the editor exits, the file is deleted; a file left by a
+Pluck that stopped meanwhile is deleted at its next start. The panel
+closes when Ply comes forward, as it does for any other app; the note
+is saved first. The footer says where it went (`open in Kludge: Ply
+work · tab 3; saves come back here`). A new note with an empty label and body is not
 kept; an existing note you empty stays (delete it from the list). A
 note without a label is listed by its first line.
 
@@ -612,6 +662,50 @@ every secret-named JSON field. `Ctrl+c` copies the body as received and
 chord). Both are kept out of the clipboard history when something was
 masked.
 
+### Browsing JSON
+
+Since 3.19.0 a JSON body in HTTP or Kludge (a send's view, a provider's
+body, a history entry's response, a DB value) can be folded, walked and
+searched. Each object and array has a marker; click it, or use the keys.
+A cursor line shows where you are. A body over 2,000 lines opens with
+its arrays of more than 50 items folded. A folded line reads
+`"items": […],  40 items` or `"user": {…},  3 keys`. Colours and masks
+are as above. A body over 2 MB is still shown as it came.
+
+| Key | Action |
+| --- | --- |
+| `Up` · `Down` · `PageUp` · `PageDown` · `Home` · `End` | Move the cursor line |
+| `Left` | Fold the object or array at the cursor, or go up to its parent. With nothing to fold or climb, back, as always |
+| `Right` | Unfold, or go down to the first child |
+| `Enter` | Fold or unfold the one at the cursor |
+| `Ctrl+-` · `Ctrl+=` (or `Ctrl+0`) | Fold everything · unfold everything |
+| `Ctrl+1` .. `Ctrl+4` | Show that many levels; deeper ones folded |
+| `Ctrl+f` | Find: matches are lit everywhere, the bar says `2 of 5`; `Enter` or `Ctrl+g` next, `Shift+Enter` or `Ctrl+Shift+g` previous. A match inside a fold opens it. `Esc` closes the bar. Until `Ctrl+e`, what is masked is searched as it shows |
+| `Ctrl+y` | Copy the value at the cursor: a string without its quotes, a number as written, an object or array pretty |
+| `Ctrl+p` | Copy its path, jq style: `.data.items[3].id` |
+| `Ctrl+c` · `Ctrl+j` | The whole body, as received · pretty (as before) |
+| `Ctrl+Shift+e` | The JSON in Kludge, for its own folding and vim search |
+
+A copied value or path is always masked where the view masks it, revealed
+or not: copying never shows a secret. (`Ctrl+c` and `Ctrl+j` copy the
+real body as before, kept out of the history.)
+
+`Ctrl+Shift+e` writes the JSON block at the cursor, pretty and masked, to
+a private temp `.json` file (as for a note above) and offers the places
+of Ply's picker; `Enter` opens `kludge <file>` there. Nothing comes back
+from Kludge. The file is deleted 30 seconds after Kludge starts on it
+(it has read it by then), or at Pluck's next start if no place was
+picked. It never holds an unmasked secret.
+
+### Open a request in Kludge
+
+`Ctrl+Shift+e` on a request (or in its details) opens it in Kludge's
+HTTP tab, in a Ply place you pick: with Kludge 7.4.0 or newer `kludge
+--tab http --request <collection/folder/name> --profile <HTTP's
+profile>` (the request itself; nothing is sent or saved; a path Kludge
+does not find still opens the tab), and before 7.4.0 `kl http`, the tab
+alone, with `Kludge 7.4.0 opens the request itself` in the footer.
+
 ### Edit and send
 
 `Ctrl+Shift+Enter` on a request, or in its details, opens a form to send
@@ -739,6 +833,7 @@ or later)`.
 | **Stories** | `issei story list`: `KEY  summary`, its state and status in grey. `Enter` shows the story (`issei story show`): state, status, type, source, URL, its repos and their branches, the text, the notes. `Ctrl+Enter` puts every repo of the story on its feature branch (`issei story prep`) in a run view. `Ctrl+c` copies the story's URL. |
 | **Lint** | Opening it runs `issei lint`: errors first (`error  demo-shop/demo-api/qa PORT: duplicate port (…)`), then warnings; its row says how many (`6 errors · 9 warnings`, `clean`); `no findings` when there are none. `Enter` shows a finding in full and where to edit it. `Ctrl+r` runs it again. |
 | **Doctor** | `issei doctor`: the local model servers and their model counts, the ACP command, Kludge's store, the agent setting and the verdict. |
+| **Token** | (Issei 2.2.0, Pluck 3.19.0.) The first row says where Issei's work token came from and when it expires (`token: cached, expires in 42m · auth.example.com`), or the line Issei said when it could not get one (`issei: no token endpoint set (Settings › token: url)`); `Enter` on it shows the details, `Ctrl+r` checks again. **Refresh** fetches a new one. **Test** runs `issei token test`: type a story KEY first to test with it (the row becomes **Test with KEY**), then `Enter`; the view shows a line per step (the token, the call and its status, what was found) and Issei's error when it failed. **Set Jira token** and **Set client secret** open the value field, typed hidden; the value goes to Issei on stdin only, never on a command line or into Pluck's log. **Clear…** lists the Jira token, the client secret and the cached token; `Enter` twice within 3 s clears one. **Settings** lists the work settings (Jira, the story API, the token endpoint) with their values, a secret one as `********`; `Enter` edits one in the value field (a secret one starts empty and goes on stdin), and what Issei refused (`issei: jira-auth: basic or bearer`) shows under the setting. Pluck never asks Issei for the token itself. With an Issei before 2.2.0 the level says `needs Issei 2.2.0`. |
 | **Help** | `issei --help`; in each group, that group's (`issei env --help`, `issei launch --help`, …). |
 | **Open Issei** | Where to open Issei's TUI, as in Open Kludge: with Ply 2.7.0 a new tab of the session you pick (from your home); with an older Ply, `Enter` types `issei` into that session's focused pane. |
 
@@ -1073,7 +1168,8 @@ Clipboard only; on macOS `Cmd` works in place of `Ctrl` for them.
 | `Ctrl+Enter` (Kludge) | Run the collection or folder / index, in a run view (`REAL AWS`: press twice within 3 s); on a code hit: pick where to open Kludge at the line (a new Ply tab, with Ply 2.7.0) |
 | `Ctrl+c` (Kludge) | Copy (note text, `path:line`, a detail's text) |
 | `Ctrl+o` (Kludge) | The row's last run (token, Login, Logout, index) |
-| `Enter` · `Ctrl+Enter` · `Ctrl+Shift+Enter` · `Ctrl+c` · `Ctrl+t` (HTTP, a request) | Details (`http show`) · send, in the panel (`REAL AWS`: press twice within 3 s) · Edit and send (Kludge 7.3.0) · copy as curl · copy its token |
+| `Enter` · `Ctrl+Enter` · `Ctrl+Shift+Enter` · `Ctrl+c` · `Ctrl+t` · `Ctrl+Shift+e` (HTTP, a request) | Details (`http show`) · send, in the panel (`REAL AWS`: press twice within 3 s) · Edit and send (Kludge 7.3.0) · copy as curl · copy its token · open it in Kludge's HTTP tab |
+| `Up` `Down` · `Left` `Right` · `Ctrl+f` · `Ctrl+y` · `Ctrl+p` · `Ctrl+Shift+e` (a JSON body) | Move · fold or unfold · find · copy the value · copy its jq path · open it in Kludge (see Browsing JSON) |
 | `Ctrl+c` · `Ctrl+j` · `Ctrl+e` (HTTP, a send's view or a provider's body) | Copy the body as received · copy it pretty-printed · show the masked values |
 | `Tab` `Shift+Tab` · `Ctrl+n` · `Ctrl+Backspace` · `Ctrl+Enter` · `Esc` (Edit and send form) | Next or previous field · add a header · remove the header with focus · send once (nothing saved) · cancel |
 | `Enter` · `Ctrl+Enter` · `Ctrl+o` (HTTP › Providers, a provider) | Its body, formatted · send the runprovider request with it · its last send |
@@ -1094,6 +1190,7 @@ Clipboard only; on macOS `Cmd` works in place of `Ctrl` for them.
 | `Enter` · `Ctrl+k` (Issei, Run › Running in Ply) | Where it runs · stop it (`ply close-pane`: SIGHUP, and Issei puts the `.env` back); an ended one held by Ply: close its tab |
 | `Enter` (Issei, Projects › app › Env policy) | Set the app's env policy (`inherit`: Issei's setting) |
 | `Enter` · `Ctrl+Enter` · `Ctrl+c` (Issei, Stories) | Show the story · `story prep` in a run view · copy its URL |
+| `Enter` · `Ctrl+r` (Issei, Token) | Refresh, test (type a KEY first), set a secret (hidden, on stdin), clear (press twice within 3 s), edit a setting · check the token again |
 | `Enter` · `Ctrl+Enter` (Artifactory, a version) | Its files · restore that version only, its `.tar.gz` and `.whl` (press twice within 3 s; also in its detail) |
 | `Enter` (Artifactory, Update credentials) | Your user ID, `Enter`, then your password or API key (dots), `Enter` |
 | `Ctrl+e` (detail view) | Reveal its hidden values, or hide them again                     |

@@ -130,6 +130,7 @@ mod tests {
             text: text.into(),
             created: 0,
             updated,
+            mono: false,
         }
     }
 

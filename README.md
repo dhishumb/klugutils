@@ -46,6 +46,13 @@ short-lived clients that talk to it over a private Unix socket
   lists them: `Enter` opens one, `Ctrl+Enter` pastes its body,
   `Ctrl+n` new, `Ctrl+Backspace` delete. Encrypted in
   `~/.pluck/notes.json`, never evicted or cleared with the history.
+  The body edits like a small editor (3.19.0; `Ctrl+/` lists the keys):
+  find and replace (`Ctrl+f`, `Ctrl+h`), duplicate, delete and move
+  lines, `Tab`/`Shift+Tab` indent, `Enter` keeps the indent, bullets and
+  boxes, Format JSON (`Ctrl+Shift+f`), monospace per note, soft wrap,
+  copy the line with nothing selected, the caret's line and column in
+  the footer, and `Ctrl+Shift+e` to open it in Kludge (or `$EDITOR`)
+  with every save coming back.
 - **Tatami windows** — with the [Tatami](https://github.com/dhishumb/tatami)
   tiler installed, the **Tatami** source lists every window on every
   monitor and workspace, like its `Alt+o` overview: `Enter` focuses,
@@ -181,7 +188,9 @@ short-lived clients that talk to it over a private Unix socket
   **Stories**
   (`Enter` shows one, `Ctrl+Enter` puts its repos on their feature
   branches, `Ctrl+c` copies its URL), **Lint** (errors first),
-  **Doctor**, **Help**, and **Open Issei** (Issei's TUI in a new tab of
+  **Doctor**, **Token** (Issei 2.2.0: the work token's status, Refresh,
+  Test, its secrets set on stdin only, Clear…, and the work Settings),
+  **Help**, and **Open Issei** (Issei's TUI in a new tab of
   the Ply session you pick). With Issei 1.8.0, an app's **Env policy**
   (`replace`, `issei-wins`, `project-wins`, or inherit Issei's setting)
   is set under Projects, each launch's hint names the policy it will
@@ -373,8 +382,9 @@ command line.
 | `Enter` · `Ctrl+l` · `Ctrl+s` | Containers | Shell in the container (a stopped one: start it) · follow its logs · stop (a stopped one: start) |
 | `Ctrl+a` | Containers | Show stopped containers too, or running only again (saved) |
 | `Enter` | Containers, `podman machine` row | `podman machine ssh` into the VM |
-| `Enter` · `Ctrl+Enter` · `Ctrl+Shift+Enter` · `Ctrl+c` · `Ctrl+t` | HTTP, a request | Details (`http show`) · send, in the panel · Edit and send (Kludge 7.3.0) · copy as curl · copy its token |
+| `Enter` · `Ctrl+Enter` · `Ctrl+Shift+Enter` · `Ctrl+c` · `Ctrl+t` · `Ctrl+Shift+e` | HTTP, a request | Details (`http show`) · send, in the panel · Edit and send (Kludge 7.3.0) · copy as curl · copy its token · open it in Kludge (7.4.0: the request; before, the tab) |
 | `Ctrl+c` · `Ctrl+j` · `Ctrl+e` | HTTP, a send's view or a provider's body | Copy the body as received · copy it pretty-printed · show the masked values |
+| `Up` `Down` · `Left` `Right` · `Enter` · `Ctrl+-` `Ctrl+=` · `Ctrl+f` · `Ctrl+y` · `Ctrl+p` · `Ctrl+Shift+e` | a JSON body (HTTP, Kludge) | Move the cursor line · fold or go up, unfold or go down · fold or unfold · fold all, unfold all · find · copy the value (masked) · copy its jq path · open it in Kludge (masked) |
 | `Tab` `Shift+Tab` · `Ctrl+n` · `Ctrl+Backspace` · `Ctrl+Enter` · `Esc` | Edit and send form | Next or previous field · add a header · remove the header · send once (nothing saved) · cancel |
 | `Enter` · `Ctrl+Enter` · `Ctrl+o` | HTTP › Providers, a provider | Its body, formatted · send the runprovider request with it · its last send |
 | `Enter` · `Ctrl+c` | HTTP › Token presets, a preset | Fetch it and show it (hidden) · fetch and copy it |

@@ -1,5 +1,94 @@
 # Changelog
 
+## v3.19.0 — 2026-11-09
+
+- **The note editor has basic editor keys.** "the editor we use on
+  pluck. does it have some basic editor qualities? i dont want it to be
+  a full fledged thing but the idea is a quick way to reference things
+  copy paste and get things that require me to open a complete editor."
+  egui's text field already moved by word and line, selected, undid and
+  redid, and cut, copied and pasted a selection (with Command on macOS).
+  New, in `src/editing.rs` (pure text operations, unit-tested) and
+  `src/app/editor.rs`:
+  - **Find** (`Ctrl+f`): case-insensitive, every match lit, `3 of 7`,
+    `Enter`/`Ctrl+g` next, `Shift+Enter`/`Ctrl+Shift+g` previous, `Esc`
+    closes it. **Replace** (`Ctrl+h`): `Enter` one, `Alt+Enter` all.
+  - **Lines**: `Ctrl+d` duplicate, `Ctrl+Shift+k` delete, `Alt+Up` /
+    `Alt+Down` move, on the line or every line the selection touches.
+    `Tab` / `Shift+Tab` indent and outdent (two spaces) and no longer
+    leave the body; `Ctrl+l` goes back to the label. `Enter` keeps the
+    line's indent. `Ctrl+Shift+l` toggles a `- ` bullet, `Ctrl+Shift+x`
+    a `- [ ] ` box (again: ticks it).
+  - **Format JSON** (`Ctrl+Shift+f`): the selection, or the whole note,
+    through HTTP's formatter (two spaces, key order and lexemes kept);
+    not JSON says `not JSON` and changes nothing.
+  - **Monospace** per note (`Ctrl+Shift+m`), kept in the note
+    (`notes.json` gains `mono`, written only when on; older files read
+    as off). **Soft wrap** (`Ctrl+Shift+w`), on by default, one setting
+    for all notes (`note_wrap`).
+  - **Copy the line**: the copy key with nothing selected copies the
+    line (also the global `Ctrl+Shift+c`). On macOS, Control+c, x, v, z,
+    Shift+z and a now copy, cut, paste, undo, redo and select all in the
+    editor, as Command does.
+  - **The footer** shows `Ln 3, Col 7 · 12 lines` and the selection's
+    length. `Ctrl+/` lists the editing keys in the editor.
+  - One editing key is handled per frame, at the front of the frame's
+    input; what was typed before it lands first, so fast typing stays in
+    order.
+- **Open in Kludge, or your editor** (`Ctrl+Shift+e` in a note). The
+  note goes to a `0600` file in a `0700` directory of its own
+  (`$TMPDIR/pluck-edit-<uid>`), and opens in a Ply pane where Open
+  Kludge went last: `kludge <file>` when Kludge is installed, else
+  `$VISUAL`/`$EDITOR` through the login shell; without Ply, TextEdit.
+  Every save there comes back into the note and is saved as usual. The
+  file goes when the editor exits (the pane's command leaves a marker),
+  after 12 hours at most, or at the next start (`src/outside.rs`). The
+  panel's own copy of a note no longer writes over the store when
+  nothing was typed in it (it hid while the outside editor saved).
+- **JSON in a detail view can be browsed.** "does pluck json have some
+  coloring way to minimize things search copy paste, browse". A pretty
+  JSON block in an HTTP or Kludge detail (a send, a provider's body, a
+  history entry, a DB value) is drawn a line at a time, 3.18.0's colours
+  and masks kept (`src/sources/http/jsonview.rs`, `src/app/jsonui.rs`).
+  - Fold: a marker on each object and array (click it), `Left` folds or
+    goes to the parent (with nothing to do, back as before), `Right`
+    unfolds or goes to the first child, `Enter` toggles, `Ctrl+-` folds
+    all, `Ctrl+=`/`Ctrl+0` unfolds all, `Ctrl+1`..`Ctrl+4` show that
+    many levels. A folded line reads `{…}  12 keys` / `[…]  40 items`.
+    Over 2,000 lines, arrays of more than 50 items open folded.
+  - Browse: a cursor line, `Up`/`Down`/`PageUp`/`PageDown`/`Home`/`End`.
+  - Find: `Ctrl+f`, the same keys as the note editor; matches in folds
+    open them; `2 of 5`.
+  - Copy: `Ctrl+y` the value at the cursor (a string unquoted, a
+    container pretty), `Ctrl+p` its jq path (`.data.items[3].id`), both
+    always masked; `Ctrl+c` and `Ctrl+j` as before.
+  - The document is built once per body (a fingerprint of its pieces),
+    never per frame, and over 2 MB the body stays as it came.
+  - `Ctrl+Shift+e` writes the block at the cursor, pretty and masked,
+    to a private temp `.json` and opens `kludge <file>` through the Ply
+    place picker; read-only, deleted 30 s after Kludge starts on it (or
+    at the next start).
+- **Open a request in Kludge.** "also an option to just open on kl
+  would help". `Ctrl+Shift+e` on an HTTP request (or in its details)
+  runs `kludge --tab http --request <path> --profile <HTTP's profile>`
+  with Kludge 7.4.0 (the request in Kludge's HTTP tab; nothing sent or
+  saved) through the place picker, and `kl http` (the tab) before 7.4.0,
+  saying `Kludge 7.4.0 opens the request itself`.
+- **Issei › Token** (Issei 2.2.0; below it one dim row, `needs Issei
+  2.2.0`). A new top-level Issei row after Doctor (Help and Open Issei
+  move down one): the work token's status (`issei token --json`: `token:
+  cached, expires in 42m · host`, or Issei's stderr line), Refresh
+  (`--refresh`), Test (`issei token test [KEY] --json`, a line per step
+  and the error; exit 1 still read), Set Jira token and Set client
+  secret (the hidden value field; the value on stdin only to `issei
+  token set --jira|--client-secret -`), Clear… (Jira token, client
+  secret, cached token; press twice), and Settings (`issei settings get
+  --json`, the 14 work keys; an ordinary key saved with `settings set
+  KEY VALUE`, a secret one always as `settings set KEY -` on stdin;
+  Issei's refusal shown under the setting; secrets as `********`).
+  `--print` is never used; the log keeps the verb, the exit code and a
+  masked stderr line only (`src/sources/issei/token.rs`).
+
 ## v3.18.0 — 2026-11-09
 
 - **HTTP is its own entry on the main menu.** "maybe http just needs to

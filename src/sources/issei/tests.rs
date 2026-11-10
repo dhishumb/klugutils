@@ -57,6 +57,18 @@ const FORCED_21: &str = include_str!("../testdata/issei-2.1-launch-forced.jsonl"
 const BAD_VENV: &str = include_str!("../testdata/issei-2.1-preflight-bad-venv.jsonl");
 const UNKNOWN_LEVEL: &str = include_str!("../testdata/issei-2.1-preflight-unknown-level.jsonl");
 const PREFLIGHT_FAILED: &str = include_str!("../testdata/issei-launch-error.txt");
+/// Issei 2.2.0's token and settings answers, written from the shapes it
+/// documents (not measured).
+const TOKEN_JSON: &str = include_str!("../testdata/issei-2.2-token.json");
+const TOKEN_REFRESH: &str = include_str!("../testdata/issei-2.2-token-refresh.json");
+const TOKEN_SET: &str = include_str!("../testdata/issei-2.2-token-set.json");
+const TOKEN_CLEAR: &str = include_str!("../testdata/issei-2.2-token-clear.json");
+const TOKEN_TEST: &str = include_str!("../testdata/issei-2.2-token-test.json");
+const TOKEN_TEST_FAIL: &str = include_str!("../testdata/issei-2.2-token-test-fail.json");
+const NO_ENDPOINT: &str = include_str!("../testdata/issei-2.2-token-no-endpoint-stderr.txt");
+const SETTINGS_GET: &str = include_str!("../testdata/issei-2.2-settings-get.json");
+const SETTINGS_SET: &str = include_str!("../testdata/issei-2.2-settings-set.json");
+const BAD_AUTH: &str = include_str!("../testdata/issei-2.2-settings-bad-auth-stderr.txt");
 
 /// Answers by the call's first words; records every call, what went to
 /// stdin and a launch's environment. `old`: an Issei that knows none of
@@ -91,6 +103,8 @@ pub struct Fake {
     /// A launch with `--force` prints this stdout (JSONL) and exits 0
     /// instead (Issei 2.1.0's run started past its warnings).
     pub forced: Mutex<Option<&'static str>>,
+    /// `token --json` fails with this on stderr, exit 1 (2.2.0).
+    pub token_fail: Mutex<Option<&'static str>>,
 }
 
 /// 1.8.0's `list --json` with `demo-api`'s policy `own` (None: inherit).
@@ -245,6 +259,27 @@ impl Runner for Fake {
                     )
                 }
             }
+            // 2.2.0's token and settings.
+            ["token", "--json"] => match *self.token_fail.lock().unwrap() {
+                Some(e) => fail(1, e),
+                None => out(0, TOKEN_JSON),
+            },
+            ["token", "--refresh", "--json"] => out(0, TOKEN_REFRESH),
+            ["token", "set", "--jira" | "--client-secret", "-", "--json"] => out(0, TOKEN_SET),
+            ["token", "set", ..] => fail(2, "error: unexpected argument found\n"),
+            ["token", "clear", "--jira", "--json"] => out(0, TOKEN_CLEAR),
+            ["token", "clear", _, "--json"] => out(
+                0,
+                r#"{"jira_token_cleared":false,"client_secret_cleared":false,"cached_dropped":true}"#,
+            ),
+            // Exit 1 still prints the object.
+            ["token", "test", "BAD-1", "--json"] => out(1, TOKEN_TEST_FAIL),
+            ["token", "test", ..] => out(0, TOKEN_TEST),
+            ["settings", "get", "--json"] => out(0, SETTINGS_GET),
+            ["settings", "set", "jira-auth", v, "--json"] if !["basic", "bearer"].contains(v) => {
+                fail(1, BAD_AUTH)
+            }
+            ["settings", "set", _, _, "--json"] => out(0, SETTINGS_SET),
             ["restore"] => out(0, "nothing to restore\n"),
             // 1.5.0 has no `--dry-run`: clap's usage error.
             ["restore", ..] if parse::version(self.version) < Some(OWNER_AWARE) => {
@@ -368,6 +403,7 @@ pub fn fake_with(old: bool, version: &'static str) -> (IsseiSource, Arc<Fake>) {
         broken: Mutex::new(None),
         scripted: Mutex::new(None),
         forced: Mutex::new(None),
+        token_fail: Mutex::new(None),
     });
     let mut k = IsseiSource::with_runner(f.clone(), PathBuf::from("/x/issei"));
     k.home = Some(PathBuf::from("/Users/me"));
@@ -505,6 +541,7 @@ fn the_top_level_names_each_part_of_issei() {
             "Stories",
             "Lint",
             "Doctor",
+            "Token",
             "Help",
             "Open Issei"
         ]
@@ -1738,7 +1775,7 @@ fn doctor_and_help_are_details() {
     let t = detail_text(&mut k, doc);
     assert!(t.contains("local model servers\n  aalpaca"), "{t}");
     assert_eq!(k.detail(doc).unwrap().title, "issei doctor");
-    let Action::Detail(help) = k.activate(&top[6]) else {
+    let Action::Detail(help) = k.activate(&top[7]) else {
         panic!()
     };
     assert!(detail_text(&mut k, help).contains("one env store and launcher"));
@@ -1771,7 +1808,7 @@ fn an_older_issei_says_it_needs_a_newer_one_and_help_still_works() {
         detail_text(&mut k, doc),
         "failed: needs a newer Issei (1.4.0 or later)"
     );
-    let Action::Detail(help) = k.activate(&top[6]) else {
+    let Action::Detail(help) = k.activate(&top[7]) else {
         panic!()
     };
     assert!(detail_text(&mut k, help).contains("one env store and launcher"));
@@ -1799,7 +1836,7 @@ fn open_issei_lists_the_ply_sessions_and_types_issei() {
         ls: "* work\nside\npluck-x\n".into(),
         calls: Mutex::new(Vec::new()),
     }));
-    let rows = level(&mut k, &[7]);
+    let rows = level(&mut k, &[8]);
     assert_eq!(
         texts(&rows),
         ["work", "side", &format!("({})", crate::ply::OLDER)]
@@ -2123,7 +2160,7 @@ fn below_ply_2_7_a_launch_runs_here_and_its_view_says_so() {
 #[test]
 fn open_issei_with_ply_2_7_runs_issei_in_a_new_pane_of_the_window_open() {
     let (mut k, _f, ply) = with_ply("issei 1.5.0\n", "ply 2.7.0\n", PLY_LS);
-    let rows = level(&mut k, &[7]);
+    let rows = level(&mut k, &[8]);
     assert_eq!(
         texts(&rows),
         [
@@ -3918,4 +3955,305 @@ fn issei_titles_its_ply_panes_as_pluck_named_says() {
         assert!(crate::ply::pluck_named(&t), "{t}");
     }
     assert!(crate::ply::pluck_named("issei"), "Open Issei");
+}
+
+// ───────── 3.19.0: Issei 2.2.0's Token level ─────────
+
+const TOKEN_AT: usize = 6;
+
+fn fake_22() -> (IsseiSource, Arc<Fake>) {
+    fake_with(false, "issei 2.2.0\n")
+}
+
+/// The row of `rows` whose text is `t`.
+fn row_named<'a>(rows: &'a [Row], t: &str) -> &'a Row {
+    rows.iter()
+        .find(|r| matches!(r, Row::Node { text, .. } if text == t))
+        .unwrap_or_else(|| panic!("no row {t:?} in {:?}", texts(rows)))
+}
+
+/// Nothing secret in any call's argv, nor in what the log says of a
+/// call (`cli::verb_of`: the log's words for it).
+fn no_secret_in_argv(f: &Fake, secrets: &[&str]) {
+    for c in calls(f) {
+        for sec in secrets {
+            assert!(!c.iter().any(|a| a.contains(sec)), "{sec:?} in argv {c:?}");
+            assert!(!cli::verb_of(&c).contains(sec), "{sec:?} would be logged");
+        }
+    }
+}
+
+#[test]
+fn below_issei_2_2_the_token_level_is_one_dim_row() {
+    let (mut k, f) = fake_with(false, "issei 2.1.0\n");
+    assert_eq!(texts(&level(&mut k, &[TOKEN_AT])), ["(needs Issei 2.2.0)"]);
+    let rows = k.rows_at(&[TOKEN_AT], 0, "");
+    assert_eq!(k.activate(&rows[0]), Action::Nothing);
+    assert!(!calls(&f).iter().any(|c| c[0] == "token"), "never asked");
+}
+
+#[test]
+fn the_token_level_says_where_it_came_from_and_refresh_fetches_a_new_one() {
+    let (mut k, f) = fake_22();
+    let rows = level(&mut k, &[TOKEN_AT]);
+    assert_eq!(
+        texts(&rows),
+        [
+            "token: cached, expires in 42m · auth.example.test",
+            "Refresh",
+            "Test",
+            "Set Jira token",
+            "Set client secret",
+            "Clear…",
+            "Settings",
+            "Help"
+        ]
+    );
+    assert!(called(&f, &["token", "--json"]));
+    assert!(
+        !calls(&f).iter().any(|c| c.iter().any(|a| a == "--print")),
+        "never the bare token"
+    );
+    let status = id_of(&rows[0]);
+    assert!(detail_text(&mut k, status).contains("endpoint    auth.example.test"));
+    let refresh = row_named(&rows, "Refresh");
+    let Action::Issei(Op::Run(n)) = k.activate(refresh) else {
+        panic!("Refresh runs");
+    };
+    assert_eq!(k.keys(refresh), ["Enter refresh"]);
+    assert_eq!(k.start_run(n, false, &waker()), None, "no run view");
+    assert_eq!(k.take_status().as_deref(), Some("refreshing the token…"));
+    assert_eq!(
+        status_soon(&mut k).as_deref(),
+        Some("token: fetched, expires in 1h · auth.example.test")
+    );
+    assert!(called(&f, &["token", "--refresh", "--json"]));
+    assert_eq!(
+        texts(&k.rows_at(&[TOKEN_AT], 0, ""))[0],
+        "token: fetched, expires in 1h · auth.example.test"
+    );
+}
+
+#[test]
+fn a_token_that_cannot_be_had_shows_the_line_issei_said() {
+    let (mut k, f) = fake_22();
+    *f.token_fail.lock().unwrap() = Some(NO_ENDPOINT);
+    let rows = level(&mut k, &[TOKEN_AT]);
+    assert_eq!(
+        texts(&rows)[0],
+        "issei: no token endpoint set (Settings › token: url)"
+    );
+    assert_eq!(texts(&rows)[1], "Refresh", "the rest is still there");
+}
+
+#[test]
+fn a_token_secret_is_typed_hidden_and_goes_on_stdin_only() {
+    let (mut k, f) = fake_22();
+    let rows = level(&mut k, &[TOKEN_AT]);
+    for (row, flag) in [
+        ("Set Jira token", "--jira"),
+        ("Set client secret", "--client-secret"),
+    ] {
+        let Action::Issei(Op::EditKey(n)) = k.activate(row_named(&rows, row)) else {
+            panic!("{row} edits");
+        };
+        assert!(k.begin_edit(n, &waker()).unwrap().contains("hidden"));
+        assert_eq!(k.take_edit_value(), Some(Ok(String::new())), "starts empty");
+        assert_eq!(k.edit_secret(), Some(true));
+        assert!(k.secret_fixed(), "no Ctrl+s");
+        k.toggle_edit_secret();
+        assert_eq!(k.edit_secret(), Some(true));
+        assert!(k.edit_hint(false).unwrap().contains("sent on stdin"));
+        let secret = format!("fake-secret{flag}-0000");
+        assert_eq!(
+            k.save_edit(&secret, &waker()).as_deref(),
+            Some(if flag == "--jira" {
+                "saving the Jira token…"
+            } else {
+                "saving the client secret…"
+            })
+        );
+        assert_eq!(
+            status_soon(&mut k).as_deref(),
+            Some("saved jira-token (40 chars)")
+        );
+        let inputs = f.inputs.lock().unwrap().clone();
+        assert!(inputs.contains(&(s(&["token", "set", flag, "-", "--json"]), secret.clone())));
+        no_secret_in_argv(&f, &[&secret]);
+    }
+    // Nothing typed: nothing sent.
+    let Action::Issei(Op::EditKey(n)) = k.activate(row_named(&rows, "Set Jira token")) else {
+        panic!();
+    };
+    k.begin_edit(n, &waker());
+    k.take_edit_value();
+    let before = calls(&f).len();
+    assert_eq!(
+        k.save_edit("", &waker()).as_deref(),
+        Some("nothing typed: the Jira token is unchanged")
+    );
+    assert_eq!(calls(&f).len(), before);
+}
+
+#[test]
+fn clear_asks_twice_and_says_what_went() {
+    let (mut k, f) = fake_22();
+    let rows = level(&mut k, &[TOKEN_AT, 5]);
+    assert_eq!(
+        texts(&rows),
+        ["Jira token", "Client secret", "Cached token"]
+    );
+    let Action::Issei(Op::Run(n)) = k.activate(&rows[0]) else {
+        panic!("Clear runs");
+    };
+    assert_eq!(k.keys(&rows[0]), ["Enter clear (twice)"]);
+    k.start_run(n, false, &waker());
+    assert_eq!(
+        k.take_status().as_deref(),
+        Some("Enter again within 3 s to clear the Jira token")
+    );
+    assert!(
+        !calls(&f)
+            .iter()
+            .any(|c| c.starts_with(&s(&["token", "clear"])))
+    );
+    k.start_run(n, false, &waker());
+    assert_eq!(
+        status_soon(&mut k).as_deref(),
+        Some("cleared the Jira token")
+    );
+    assert!(called(&f, &["token", "clear", "--jira", "--json"]));
+    let Action::Issei(Op::Run(c)) = k.activate(&rows[2]) else {
+        panic!();
+    };
+    k.start_run(c, false, &waker());
+    assert!(
+        k.take_status()
+            .is_some_and(|m| m.starts_with("Enter again"))
+    );
+    k.start_run(c, false, &waker());
+    assert_eq!(
+        status_soon(&mut k).as_deref(),
+        Some("dropped the cached token")
+    );
+}
+
+#[test]
+fn test_runs_with_the_key_typed_and_shows_a_line_per_step() {
+    let (mut k, f) = fake_22();
+    level(&mut k, &[TOKEN_AT]);
+    k.visit(&[TOKEN_AT], "DEMO-1", &waker());
+    let rows = k.rows_at(&[TOKEN_AT], 0, "DEMO-1");
+    assert_eq!(texts(&rows)[0], "Test with DEMO-1");
+    let Action::Detail(id) = k.activate(&rows[0]) else {
+        panic!("Test shows its steps");
+    };
+    assert_eq!(
+        detail_text(&mut k, id),
+        "ok through Jira (example.atlassian.net)\n\
+         token: none used\n\
+         call: GET example.atlassian.net/rest/api/2/issue/DEMO-1 → 200\n\
+         found: DEMO-1 · In Progress · Story · summary 31 chars"
+    );
+    assert_eq!(k.detail(id).unwrap().title, "issei token test DEMO-1");
+    assert!(called(&f, &["token", "test", "DEMO-1", "--json"]));
+    // Exit 1 still prints the object: its error is the last line.
+    k.close_detail(id);
+    k.visit(&[TOKEN_AT], "BAD-1", &waker());
+    let t = detail_text(&mut k, id);
+    assert!(
+        t.ends_with("error: the story API said 401 Unauthorized"),
+        "{t}"
+    );
+    // Nothing typed: no KEY.
+    k.close_detail(id);
+    k.visit(&[TOKEN_AT], "", &waker());
+    detail_text(&mut k, id);
+    assert!(called(&f, &["token", "test", "--json"]));
+}
+
+#[test]
+fn work_settings_edit_in_the_field_a_secret_one_on_stdin() {
+    let (mut k, f) = fake_22();
+    let at = [TOKEN_AT, 6];
+    let rows = level(&mut k, &at);
+    assert_eq!(
+        texts(&rows),
+        [
+            "Jira URL",
+            "Jira user",
+            "Jira token",
+            "Jira auth",
+            "Token URL",
+            "Token client secret",
+            "Token extra",
+            "Help"
+        ]
+    );
+    assert_eq!(hint_of(row_named(&rows, "Jira token")), "********");
+    assert_eq!(hint_of(row_named(&rows, "Token client secret")), "not set");
+    assert!(
+        !rows.iter().any(|r| hint_of(r).contains("fake-secret")),
+        "a secret's value is never shown"
+    );
+    // An ordinary one: its value in the field; a refusal under the row.
+    let Action::Issei(Op::EditKey(n)) = k.activate(row_named(&rows, "Jira auth")) else {
+        panic!("a setting edits");
+    };
+    k.begin_edit(n, &waker());
+    assert_eq!(k.take_edit_value(), Some(Ok("basic".into())));
+    assert_eq!(k.edit_secret(), Some(false));
+    k.save_edit("oauth", &waker());
+    assert_eq!(
+        status_soon(&mut k).as_deref(),
+        Some("issei: jira-auth: basic or bearer")
+    );
+    let rows = level(&mut k, &at);
+    assert_eq!(
+        hint_of(row_named(&rows, "Jira auth")),
+        "issei: jira-auth: basic or bearer"
+    );
+    let Action::Issei(Op::EditKey(n)) = k.activate(row_named(&rows, "Jira auth")) else {
+        panic!();
+    };
+    k.begin_edit(n, &waker());
+    k.take_edit_value();
+    k.save_edit("bearer", &waker());
+    assert_eq!(status_soon(&mut k).as_deref(), Some("saved Jira auth"));
+    assert!(called(
+        &f,
+        &["settings", "set", "jira-auth", "bearer", "--json"]
+    ));
+    let rows = level(&mut k, &at);
+    assert_eq!(
+        hint_of(row_named(&rows, "Jira auth")),
+        "basic",
+        "listed again"
+    );
+    // A secret one: starts empty, typed hidden, on stdin only.
+    let Action::Issei(Op::EditKey(n)) = k.activate(row_named(&rows, "Jira token")) else {
+        panic!();
+    };
+    assert_eq!(
+        k.keys(row_named(&rows, "Jira token")),
+        ["Enter set it (hidden, sent on stdin)"]
+    );
+    k.begin_edit(n, &waker());
+    assert_eq!(
+        k.take_edit_value(),
+        Some(Ok(String::new())),
+        "never prefilled"
+    );
+    assert_eq!(k.edit_secret(), Some(true));
+    k.save_edit("fake-secret-new-9999", &waker());
+    assert_eq!(status_soon(&mut k).as_deref(), Some("saved Jira token"));
+    assert!(f.inputs.lock().unwrap().contains(&(
+        s(&["settings", "set", "jira-token", "-", "--json"]),
+        "fake-secret-new-9999".to_string()
+    )));
+    no_secret_in_argv(&f, &["fake-secret-new-9999", "fake-secret-jira-0000"]);
+    // Cancel drops a work edit.
+    k.begin_edit(n, &waker());
+    k.cancel_edit();
+    assert_eq!(k.edit_secret(), None);
 }

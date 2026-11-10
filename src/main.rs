@@ -8,12 +8,14 @@ mod color;
 mod command;
 mod config;
 mod crypto;
+mod editing;
 mod focus;
 mod ipc;
 mod launchagent;
 mod log;
 mod migrate;
 mod notes;
+mod outside;
 mod paste;
 mod paths;
 mod platform;
@@ -202,6 +204,9 @@ fn run_daemon() {
     let cfg = config::init();
     store::start_capture();
     notes::init();
+    // A note or JSON body left in a temp file by an editor Pluck handed
+    // it to before it stopped (3.19.0).
+    outside::sweep();
     ipc::serve();
     launchagent::sync_on_startup();
     // An Issei launch is the daemon's child: launchd's SIGTERM (logout,

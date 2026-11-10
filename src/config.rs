@@ -102,6 +102,10 @@ pub struct Config {
     /// The Containers source lists stopped containers too (`Ctrl+a` in
     /// the panel flips it; it sticks across opens and restarts).
     pub containers_show_all: bool,
+    /// The note editor wraps long lines (3.19.0; `Ctrl+Shift+w` in the
+    /// editor flips it, for every note). Off: a line runs on and the body
+    /// scrolls sideways.
+    pub note_wrap: bool,
     /// Where a container's shell, logs or the Podman machine's ssh open:
     /// `auto` (the first installed of Plyterm, Ghostty, kitty, Terminal),
     /// `plyterm`, `ghostty`, `kitty` or `terminal`.
@@ -172,6 +176,7 @@ impl Default for Config {
             artifactory_alias: String::new(),
             artifactory_hotkey: String::new(),
             containers_show_all: false,
+            note_wrap: true,
             terminal: "auto".into(),
             copy_hotkey: "Ctrl+Shift+c".into(),
             slot_modifier: "Ctrl+Shift".into(),

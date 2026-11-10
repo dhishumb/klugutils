@@ -81,6 +81,12 @@ pub fn put_on_clipboard(item: &Item) -> Result<(), String> {
 /// watcher is told to skip it (a token, a curl command with credentials
 /// in it), so it never lands in Pluck's history. A no-op in an isolated
 /// daemon, like `put_on_clipboard`.
+/// The clipboard's text (the note editor's Control+v on macOS, where
+/// egui only pastes on Command+v).
+pub fn read_text() -> Option<String> {
+    ClipboardContext::new().ok()?.get_text().ok()
+}
+
 pub fn copy_text(text: &str, history: bool) -> Result<(), String> {
     if store::isolated() {
         say!("isolated; not writing the system clipboard");

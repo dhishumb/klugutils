@@ -1,0 +1,1 @@
+issei: jira-auth: basic or bearer
