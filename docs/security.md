@@ -125,8 +125,10 @@ secrets included, so the state is encrypted:
   `state.db` before storing it.
 - **Debug builds** never touch a real keychain or the real `~/.ply`
   state: they keep keys in a directory (`PLY_TEST_KEYSTORE`, else
-  `<state dir>/.test-keystore`) and refuse the `db-key` account. A
-  release build compiles that path out.
+  `<state dir>/.test-keystore`) and refuse the `db-key` account. Nor do
+  they read `DHISHUMB_RECOVERY_PUB` or `~/.config/dhishumb/recovery.pub`:
+  a test daemon's throwaway key is sealed only to `PLY_TEST_RECOVERY_PUB`,
+  if set. A release build compiles that path out.
 
 Owner-only modes keep other users of the machine out; the encryption
 keeps the state unreadable to a scanner or a copied disk without the

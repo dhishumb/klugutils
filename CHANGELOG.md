@@ -6,6 +6,19 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Security
+
+- **A test daemon never seals to your recovery key.** Ply's tests run
+  debug builds of plyd, each with a throwaway state key. Their HOME was
+  already cleared, so none found `~/.config/dhishumb/recovery.pub`. But
+  one started from a shell with `DHISHUMB_RECOVERY_PUB` set would still
+  have sealed its throwaway key to your real recovery recipient. That
+  leaked nothing, since only the public half is ever on the machine, but
+  it put stray blobs sealed to your key into scratch dirs. A debug build
+  now reads neither the variable nor the file, only
+  `PLY_TEST_RECOVERY_PUB`, the same way it already keeps keys out of
+  the real keychain. Release builds are unchanged.
+
 ## [3.4.0] — 2026-11-09
 
 ### Added

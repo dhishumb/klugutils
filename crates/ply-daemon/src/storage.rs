@@ -357,12 +357,7 @@ impl Storage {
     /// `handed`: the key the image this one replaced passed across the
     /// exec, tried before the keychain is asked anything.
     pub fn open_dir(dir: &Path, handed: Option<Key>) -> Storage {
-        // `DHISHUMB_RECOVERY_PUB` in every build: it's a public key.
-        let recovery_pub = std::env::var("DHISHUMB_RECOVERY_PUB").ok().or_else(|| {
-            let home = std::env::var_os("HOME")?;
-            let p = Path::new(&home).join(".config/dhishumb/recovery.pub");
-            Some(p.to_string_lossy().into_owned())
-        });
+        let recovery_pub = recovery_pub_source(cfg!(debug_assertions), |k| std::env::var(k).ok());
         Self::open_handed(dir, Keystore::from_env(dir), recovery_pub, handed)
     }
 
@@ -1194,6 +1189,23 @@ fn remove_legacy(legacy: &Path) {
     }
 }
 
+/// Where the recovery recipient comes from: `DHISHUMB_RECOVERY_PUB`, else
+/// `~/.config/dhishumb/recovery.pub`. A debug build reads neither, only
+/// `PLY_TEST_RECOVERY_PUB`, the way its keystore is a directory: every
+/// scratch plyd a test starts is a debug build, and one that inherited
+/// the user's environment would seal its throwaway key to their real
+/// recovery recipient. `var` reads the environment.
+fn recovery_pub_source(debug: bool, var: impl Fn(&str) -> Option<String>) -> Option<String> {
+    if debug {
+        return var("PLY_TEST_RECOVERY_PUB");
+    }
+    var("DHISHUMB_RECOVERY_PUB").or_else(|| {
+        let home = var("HOME")?;
+        let p = Path::new(&home).join(".config/dhishumb/recovery.pub");
+        Some(p.to_string_lossy().into_owned())
+    })
+}
+
 /// The age X25519 recipient the key is sealed to, from `source`: the
 /// recipient itself (`age1…`) or a file holding it. A missing file is no
 /// recipient. Only the public half; nothing here can decrypt.
@@ -1749,6 +1761,30 @@ mod tests {
         assert!(!std::fs::read(&bak).unwrap().starts_with(b"SQLite format 3"));
         let key = dst.inner.lock().unwrap().key.clone().unwrap();
         assert_eq!(count(&open_db(&bak, &key).unwrap(), "layouts").unwrap(), 1);
+    }
+
+    #[test]
+    fn a_debug_build_never_seals_to_the_users_recovery_key() {
+        let env = |k: &str| match k {
+            "DHISHUMB_RECOVERY_PUB" => Some("age1real".to_string()),
+            "HOME" => Some("/Users/someone".to_string()),
+            _ => None,
+        };
+        assert_eq!(recovery_pub_source(true, env), None);
+        assert_eq!(
+            recovery_pub_source(true, |k| (k == "PLY_TEST_RECOVERY_PUB")
+                .then(|| "age1test".to_string())),
+            Some("age1test".to_string())
+        );
+        // A release build: the variable, else the file under HOME.
+        assert_eq!(
+            recovery_pub_source(false, env),
+            Some("age1real".to_string())
+        );
+        assert_eq!(
+            recovery_pub_source(false, |k| (k == "HOME").then(|| "/h".to_string())),
+            Some("/h/.config/dhishumb/recovery.pub".to_string())
+        );
     }
 
     #[test]
