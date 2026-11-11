@@ -1,0 +1,10 @@
+# A uv workspace (an app and a custom package, one lock, one .venv at
+# the workspace root); issei's project is apps/web, below it.
+[project]
+name = "ws"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = []
+
+[tool.uv.workspace]
+members = ["apps/*", "packages/*"]

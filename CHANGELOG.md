@@ -7,6 +7,41 @@ ships as one (see CLAUDE.md).
 
 ## [Unreleased]
 
+## [2.2.1] — 2026-11-10
+
+**2.2.1** (patch): a uv project's venv is found where uv puts it. When
+nothing is found from the command's dir up to the project root, the
+look goes on to the uv project the app belongs to (the nearest
+directory up holding `uv.lock` or a `pyproject.toml` with
+`[tool.uv.workspace]`, never past `$HOME`) and uses its `.venv`: a
+uv workspace (an app plus custom packages, one lock and one `.venv` at
+the workspace root) whose root sits above issei's project root now
+runs in that venv. `UV_PROJECT_ENVIRONMENT`, when set in issei's
+environment, names the venv as it does for uv (relative to that
+directory, or absolute) and wins over the look.
+
+### Upgrading
+
+`git fetch --tags && git checkout v2.2.1 && ./scripts/install.sh
+--upgrade`. Nothing to run: no store change (schema stays v10).
+
+### Fixed
+- **A uv workspace's venv above the project root.** `launch::venv::look`:
+  the look up to the root first, as before, then `uv_root` (the nearest
+  `uv.lock` or `[tool.uv.workspace]` from the command's dir up; bounded
+  by `$HOME` when the dir is under it, else by the root) and its
+  `.venv`. The nearest uv root decides: one with no `.venv` means none,
+  not a venv further up. The plan line keeps its shape: `venv: <ws>/.venv
+  (found in <ws>)`; `planned.venv` is `"source": "found"`, `"found_in":
+  <ws>`.
+- **`UV_PROJECT_ENVIRONMENT`.** With a uv root above the command's dir
+  and the variable naming a venv (`bin/activate` or `bin/python`), that
+  venv is used ahead of the look: `venv: <path> (found in <uv root>)`.
+  Empty, or naming no venv yet (not synced), it is ignored. Under cargo
+  it is set empty so the developer's shell never reaches a test.
+- The no-venv pre-flight warning names the uv look too; it still starts
+  `python app: no venv found`.
+
 ## [2.2.0] — 2026-11-09
 
 **2.2.0** (minor): the work half's token and settings from the shell,

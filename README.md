@@ -102,11 +102,11 @@ Lint, settings, store and logs are global.
 
 ```sh
 git clone https://github.com/dhishumb/issei.git && cd issei
-git checkout v2.2.0             # optional: pin to the latest tagged release
+git checkout v2.2.1             # optional: pin to the latest tagged release
 ./scripts/install.sh            # cargo build --release → ~/.local/bin/issei
 ```
 
-To upgrade: `git fetch --tags && git checkout v2.2.0 && ./scripts/install.sh
+To upgrade: `git fetch --tags && git checkout v2.2.1 && ./scripts/install.sh
 --upgrade` (the binary only). `issei --version` says what is installed;
 [CHANGELOG.md](CHANGELOG.md) says what each version changed and whether
 anything has to be run after it (so far, nothing). See
@@ -282,7 +282,12 @@ details and the list of everything that leaves issei.
    its environment as well (loaders that do not override existing vars
    see the same values). Every app runs in the Python venv found from
    its command's directory up to the project root (`.venv`, `venv`, or
-   a directory holding `bin/activate` and `pyvenv.cfg`), or the one its
+   a directory holding `bin/activate` and `pyvenv.cfg`), else in its uv
+   project's (the nearest directory up, never past `$HOME`, holding
+   `uv.lock` or a `pyproject.toml` with `[tool.uv.workspace]`: its
+   `.venv`, so a uv workspace whose root sits above the project's is
+   found; `UV_PROJECT_ENVIRONMENT` in issei's environment, relative to
+   that directory or absolute, wins as it does for uv), or the one its
    *venv* setting names (Apps tab; `issei app set <project> <app>
    --venv <path>|off|auto`; `[tool.issei] venv = "<path>"` or `false`
    in `pyproject.toml`), the way `source bin/activate` would:

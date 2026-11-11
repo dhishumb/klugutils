@@ -16,3 +16,7 @@ ISSEI_KLUDGE_COMMAND = "issei-no-kludge-under-cargo"
 # scratch key to it (a test of recovery itself points this at its own
 # pair).
 DHISHUMB_RECOVERY_PUB = { value = "tests/fixtures/recovery.pub", relative = true }
+# uv's venv override (launch::venv) is read from issei's environment;
+# under cargo it is empty (= unset) whatever the developer's shell has,
+# so a fixture's venv is the one found. A test that wants it sets it.
+UV_PROJECT_ENVIRONMENT = { value = "", force = true }

@@ -2058,6 +2058,115 @@ fn a_python_app_launches_in_its_venv_and_pre_flight_names_a_missing_one() {
     assert!(String::from_utf8_lossy(&out.get_output().stderr).contains("pre-flight has warnings"),);
 }
 
+/// A uv workspace (an app and a custom package, one `.venv` at the
+/// workspace root) whose project root sits below it: the workspace's
+/// venv is found above the root (never past `$HOME`), and
+/// `UV_PROJECT_ENVIRONMENT`, relative or absolute, names the one uv
+/// uses. The plan's venv line keeps its shape.
+#[test]
+fn a_uv_workspace_venv_above_the_root_and_uv_project_environment_are_used() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("py-uv-workspace");
+    assert!(
+        std::process::Command::new("cp")
+            .arg("-R")
+            .arg(fixture("py-uv-workspace"))
+            .arg(&ws)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let ws = ws.canonicalize().unwrap();
+    let user_home = tmp.path().canonicalize().unwrap();
+    let root = ws.join("apps/web");
+    let abs = ws.join(".uv-env").display().to_string();
+    for (uv_env, venv) in [
+        (None, ".venv"),
+        (Some(".uv-env"), ".uv-env"),
+        (Some(abs.as_str()), ".uv-env"),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let issei = || {
+            let mut c = Command::cargo_bin("issei").unwrap();
+            c.env("ISSEI_HOME", home.path());
+            c
+        };
+        issei().arg("add").arg(&root).assert().success();
+        let v = json_of(&issei().args(["list", "--json"]).assert().success());
+        let slug = v[0]["slug"].as_str().unwrap().to_string();
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_issei"));
+        cmd.args(["launch", &slug, "--json"])
+            .env("HOME", &user_home)
+            .env("UV_PROJECT_ENVIRONMENT", uv_env.unwrap_or(""));
+        let (mut child, rx, errs, _stop, _reader) = spawn_launch_with(home.path(), cmd);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let seen = wait_all_up(&rx, &errs, deadline);
+        let venv_dir = ws.join(venv);
+        let info = seen
+            .iter()
+            .find(|e| e["type"] == "preflight" && e["level"] == "info")
+            .unwrap_or_else(|| panic!("{uv_env:?}: {seen:?}"));
+        assert_eq!(
+            info["text"],
+            format!("venv: {} (found in {})", venv_dir.display(), ws.display()),
+            "{uv_env:?}"
+        );
+        assert!(
+            !seen
+                .iter()
+                .any(|e| e["type"] == "preflight" && e["level"] != "info"),
+            "{uv_env:?}: {seen:?}"
+        );
+        let planned = seen.iter().find(|e| e["type"] == "planned").unwrap();
+        let pv = &planned["apps"][0]["venv"];
+        assert_eq!(pv["path"], venv_dir.display().to_string(), "{planned}");
+        assert_eq!(pv["source"], "found");
+        assert_eq!(pv["found_in"], ws.display().to_string());
+        assert!(
+            seen.iter().any(|e| e["type"] == "output"
+                && e["line"]
+                    == format!("python={}", venv_dir.join("bin/python").display()).as_str()),
+            "{uv_env:?}: {seen:?}"
+        );
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(child.id() as i32),
+            nix::sys::signal::Signal::SIGTERM,
+        )
+        .unwrap();
+        wait_exit(&mut child, deadline, "SIGTERM");
+    }
+
+    // $HOME below the workspace root: the look never goes past it, so
+    // no venv, and pre-flight says so.
+    let home = tempfile::tempdir().unwrap();
+    let issei = || {
+        let mut c = Command::cargo_bin("issei").unwrap();
+        c.env("ISSEI_HOME", home.path());
+        c
+    };
+    issei().arg("add").arg(&root).assert().success();
+    let v = json_of(&issei().args(["list", "--json"]).assert().success());
+    let slug = v[0]["slug"].as_str().unwrap().to_string();
+    let out = issei()
+        .args(["launch", &slug, "--json"])
+        .env("HOME", ws.join("apps"))
+        .env("UV_PROJECT_ENVIRONMENT", "")
+        .assert()
+        .failure();
+    let text = String::from_utf8_lossy(&out.get_output().stdout).to_string();
+    assert!(
+        text.lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .any(|e| e["type"] == "preflight"
+                && e["level"] == "warn"
+                && e["text"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("python app: no venv found")),
+        "{text}"
+    );
+}
+
 /// A venv with `bin/activate` but no `pyvenv.cfg` runs the command
 /// through its script (whatever else it sets reaches the app); the
 /// `app set --venv` / `--venv-activate` settings are stored, shown and

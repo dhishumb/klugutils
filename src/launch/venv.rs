@@ -9,7 +9,13 @@
 //! relative to the app's dir; or off), else a look from the directory
 //! the command runs in up through its parents to the project root, at
 //! each: `.venv`, `venv`, then any directory holding `bin/activate` and
-//! `pyvenv.cfg`.
+//! `pyvenv.cfg`. uv decides first and last: the app's uv project is the
+//! nearest directory from the command's up (never past `$HOME`)
+//! holding `uv.lock` or a `pyproject.toml` with `[tool.uv.workspace]`;
+//! when `UV_PROJECT_ENVIRONMENT` is set in issei's environment, the venv
+//! it names (relative to that directory) wins over the look, and when
+//! the look finds nothing up to the root, that directory's `.venv` is
+//! used (a uv workspace whose root sits above the project's).
 //!
 //! How it is applied: the environment variables above (no shell), or,
 //! when the venv has a `bin/activate` but no `pyvenv.cfg` (so the script
@@ -171,6 +177,86 @@ pub fn find(cwd: &Path, root: &Path) -> Option<(PathBuf, PathBuf)> {
     None
 }
 
+/// Whether `dir` is a uv project or workspace root: `uv.lock` is there,
+/// or a `pyproject.toml` with `[tool.uv.workspace]`.
+pub fn is_uv_root(dir: &Path) -> bool {
+    if dir.join("uv.lock").is_file() {
+        return true;
+    }
+    let Ok(text) = std::fs::read_to_string(dir.join("pyproject.toml")) else {
+        return false;
+    };
+    text.parse::<toml::Table>().is_ok_and(|t| {
+        t.get("tool")
+            .and_then(|t| t.get("uv"))
+            .and_then(|u| u.get("workspace"))
+            .is_some()
+    })
+}
+
+/// The uv root `cwd` belongs to: the nearest directory from `cwd` up
+/// that [`is_uv_root`]. The look goes no further up than `home` (itself
+/// included) and, for a `cwd` not under `home` (or with no `home`), no
+/// further than `root`; `cwd` alone when it is under neither.
+pub fn uv_root(cwd: &Path, root: &Path, home: Option<&Path>) -> Option<PathBuf> {
+    let bound = match home {
+        Some(h) if cwd.starts_with(h) => h,
+        _ if cwd.starts_with(root) => root,
+        _ => cwd,
+    };
+    let mut dir = Some(cwd);
+    while let Some(d) = dir {
+        if is_uv_root(d) {
+            return Some(d.to_path_buf());
+        }
+        if d == bound {
+            break;
+        }
+        dir = d.parent();
+    }
+    None
+}
+
+/// The venv uv uses for the project at `uv_root`: `UV_PROJECT_ENVIRONMENT`
+/// when set (absolute as given, else relative to `uv_root`), else
+/// `.venv` there.
+pub fn uv_venv(uv_root: &Path, uv_env: Option<&std::ffi::OsStr>) -> PathBuf {
+    match uv_env.filter(|e| !e.is_empty()) {
+        Some(e) if Path::new(e).is_absolute() => PathBuf::from(e),
+        Some(e) => uv_root.join(e),
+        None => uv_root.join(".venv"),
+    }
+}
+
+/// The automatic look, uv's choices included: with `UV_PROJECT_ENVIRONMENT`
+/// set (`uv_env`) and a uv root above `cwd`, the venv it names when it is
+/// one; else [`find`] up to `root`; else the uv root's venv (`.venv`
+/// there, a workspace root above `root` included). The venv and the
+/// directory it was found in (the uv root for uv's).
+pub fn look(
+    cwd: &Path,
+    root: &Path,
+    home: Option<&Path>,
+    uv_env: Option<&std::ffi::OsStr>,
+) -> Option<(PathBuf, PathBuf)> {
+    let uv_env = uv_env.filter(|e| !e.is_empty());
+    let uv = uv_root(cwd, root, home);
+    if uv_env.is_some()
+        && let Some(ur) = &uv
+    {
+        let v = uv_venv(ur, uv_env);
+        if is_venv(&v) {
+            return Some((v, ur.clone()));
+        }
+    }
+    if let Some(found) = find(cwd, root) {
+        return Some(found);
+    }
+    let ur = uv?;
+    let v = uv_venv(&ur, None);
+    is_venv(&v).then_some((v, ur))
+}
+
 /// The venv for `app`, whose command runs in `cwd` under `root`:
 /// `Ok(None)` when the setting is off or nothing is found, `Err` when
 /// the setting names something that is not a venv.
@@ -191,10 +277,14 @@ pub fn resolve(app: &App, cwd: &Path, root: &Path) -> Result<Option<Venv>, Strin
             }
             (path, Source::Set)
         }
-        VenvSetting::Auto => match find(cwd, root) {
-            Some((v, dir)) => (v, Source::Found(dir)),
-            None => return Ok(None),
-        },
+        VenvSetting::Auto => {
+            let home = std::env::var_os("HOME").filter(|h| !h.is_empty());
+            let uv_env = std::env::var_os("UV_PROJECT_ENVIRONMENT");
+            match look(cwd, root, home.as_deref().map(Path::new), uv_env.as_deref()) {
+                Some((v, dir)) => (v, Source::Found(dir)),
+                None => return Ok(None),
+            }
+        }
     };
     let activate = path.join("bin/activate").is_file();
     let how = if activate && (app.venv_activate || !path.join("pyvenv.cfg").is_file()) {
@@ -244,7 +334,7 @@ pub fn looks_python(argv: &[String]) -> bool {
 /// (Pluck matches its start: `python app: no venv found`).
 pub fn no_venv(slug: &str, app_id: &str) -> String {
     format!(
-        "python app: no venv found (.venv, venv, or a dir with bin/activate and pyvenv.cfg, from the command's dir up to the project root), so its packages will not be found; run `uv sync` or create one there, or name it: issei app set {slug} {app_id} --venv <path>"
+        "python app: no venv found (.venv, venv, or a dir with bin/activate and pyvenv.cfg, from the command's dir up to the project root; nor the uv project's, at the nearest uv.lock or [tool.uv.workspace] up to $HOME, or UV_PROJECT_ENVIRONMENT), so its packages will not be found; run `uv sync` or create one there, or name it: issei app set {slug} {app_id} --venv <path>"
     )
 }
 
@@ -364,6 +454,99 @@ mod tests {
             ]
         );
         assert_eq!(unset, vec!["PYTHONHOME".to_string()]);
+    }
+
+    #[test]
+    fn a_uv_workspace_s_venv_is_found_above_the_root_never_past_home() {
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().join("home");
+        let ws = home.join("src/ws");
+        let root = ws.join("apps/web");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(ws.join("packages/lib")).unwrap();
+        std::fs::write(
+            root.join("pyproject.toml"),
+            "[project]\nname = \"web\"\n[tool.uv.sources]\nlib = { workspace = true }\n",
+        )
+        .unwrap();
+        mk_venv(&ws.join(".venv"), true, true);
+        let none: Option<&std::ffi::OsStr> = None;
+        // No uv.lock nor [tool.uv.workspace] above: the look stops at the
+        // root, as before.
+        assert_eq!(uv_root(&root, &root, Some(&home)), None);
+        assert_eq!(look(&root, &root, Some(&home), none), None);
+        // The workspace root by its pyproject's [tool.uv.workspace]...
+        std::fs::write(
+            ws.join("pyproject.toml"),
+            "[project]\nname = \"ws\"\n\n[tool.uv.workspace]\nmembers = [\"apps/*\", \"packages/*\"]\n",
+        )
+        .unwrap();
+        assert!(is_uv_root(&ws) && !is_uv_root(&root));
+        assert_eq!(uv_root(&root, &root, Some(&home)), Some(ws.clone()));
+        assert_eq!(
+            look(&root, &root, Some(&home), none),
+            Some((ws.join(".venv"), ws.clone()))
+        );
+        // ... or by its uv.lock alone; from a subdir of the app too.
+        std::fs::write(ws.join("pyproject.toml"), "[project]\nname = \"ws\"\n").unwrap();
+        assert!(!is_uv_root(&ws));
+        std::fs::write(ws.join("uv.lock"), "version = 1\n").unwrap();
+        let sub = root.join("src");
+        std::fs::create_dir_all(&sub).unwrap();
+        assert_eq!(
+            look(&sub, &root, Some(&home), none),
+            Some((ws.join(".venv"), ws.clone()))
+        );
+        // A venv up to the root still wins over the workspace's.
+        mk_venv(&root.join(".venv"), true, true);
+        assert_eq!(
+            look(&root, &root, Some(&home), none),
+            Some((root.join(".venv"), root.clone()))
+        );
+        std::fs::remove_dir_all(root.join(".venv")).unwrap();
+        // Never past $HOME: with HOME below the workspace root, or no
+        // HOME (the look then ends at the root), nothing.
+        assert_eq!(look(&root, &root, Some(&ws.join("apps")), none), None);
+        assert_eq!(look(&root, &root, None, none), None);
+        // The nearest uv root decides: a uv.lock at the app with no
+        // .venv there means none, not the workspace's further up.
+        std::fs::write(root.join("uv.lock"), "version = 1\n").unwrap();
+        assert_eq!(look(&root, &root, Some(&home), none), None);
+        std::fs::remove_file(root.join("uv.lock")).unwrap();
+
+        // UV_PROJECT_ENVIRONMENT, relative to the uv root: wins over the
+        // look, and over a venv in the command's dir.
+        mk_venv(&ws.join(".uv-env"), true, true);
+        mk_venv(&root.join(".venv"), true, true);
+        let rel = std::ffi::OsString::from(".uv-env");
+        assert_eq!(
+            look(&root, &root, Some(&home), Some(&rel)),
+            Some((ws.join(".uv-env"), ws.clone()))
+        );
+        // Absolute, as given (anywhere).
+        let abs_dir = t.path().join("elsewhere/env");
+        mk_venv(&abs_dir, false, true);
+        let abs = abs_dir.clone().into_os_string();
+        assert_eq!(
+            look(&root, &root, Some(&home), Some(&abs)),
+            Some((abs_dir.clone(), ws.clone()))
+        );
+        // Naming no venv (not synced yet), or empty: the look as without it.
+        let missing = std::ffi::OsString::from("nope");
+        let empty = std::ffi::OsString::new();
+        for e in [&missing, &empty] {
+            assert_eq!(
+                look(&root, &root, Some(&home), Some(e)),
+                Some((root.join(".venv"), root.clone()))
+            );
+        }
+        // No uv root: the variable alone is not a reason to use it.
+        std::fs::remove_file(ws.join("uv.lock")).unwrap();
+        std::fs::remove_dir_all(root.join(".venv")).unwrap();
+        assert_eq!(look(&root, &root, Some(&home), Some(&abs)), None);
+        assert_eq!(uv_venv(&ws, None), ws.join(".venv"));
+        assert_eq!(uv_venv(&ws, Some(&rel)), ws.join(".uv-env"));
+        assert_eq!(uv_venv(&ws, Some(&abs)), abs_dir);
     }
 
     #[test]
