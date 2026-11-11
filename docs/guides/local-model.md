@@ -1,10 +1,19 @@
 # The local model
 
 kludge 6.0 can run a small chat model **inside the kludge server**, for
-the everyday non-coding work: commit messages, PR text, questions about
-kludge. Nothing extra runs: the model loads the first time a local agent
-answers and drops out of memory again after 15 idle minutes. Coding
-stays on Copilot, which also answers whenever the local model can't.
+the everyday non-coding work: commit messages and PR text. Nothing extra
+runs: the model loads the first time a local agent drafts and drops out
+of memory again after 15 idle minutes. Coding stays on Copilot, which
+also answers whenever the local model can't.
+
+**Help is the search, not the model (7.6).** A question about kludge to a
+local agent is answered by the key search (`kludge keys`, see
+[keybindings.md](keybindings.md#finding-a-key-kludge-keys-76)): the five
+best keybindings and commands and a `sources:` line, with no model call
+and no model installed. Three trained models reached 61% right on the
+help eval; the search puts the right key in its top three for 74% of
+the same questions, instantly, and never invents one. Training for help
+has stopped; the help datasets and evals stay in the tree.
 
 This page is the work part: fetch the model, configure it, route to it,
 rate it, and roll back. (Building and training the model happens at home;
@@ -223,8 +232,14 @@ mode     = "embeddings"
 fallback = "copilot"
 ```
 
-A local agent takes the help differently from Copilot (`help =
-"retrieved"`, the default for `kind = "local"`):
+A local agent's help question is answered by the key search (`help =
+"search"`, the default for `kind = "local"` since 7.6): the best five
+entries as `` `key` - what (tab > section) `` lines, then `sources:`, no
+model call. "Write unit tests for this" with a selection or a file
+attached is not a help question and still goes to the model.
+
+With `help = "retrieved"` (the default before 7.6) the model answers
+instead, from a short prompt and retrieved excerpts:
 
 - Its system prompt is short and the same on every turn: what kludge is,
   how to answer, the tabs with a line each, and the global keys (about
@@ -619,6 +634,7 @@ Chat questions are back on Copilot the same way: remove `"help"` from the
 | `chat_budget_tokens` | 700 | the excerpts a retrieved chat turn carries (characters / 3.5) |
 | `chat_rag_tokens` | 0 | code RAG for a local chat turn (0 = none) |
 
-An agent's own `help = "full" | "retrieved"` picks how a `help`-role agent
-gets the key reference (default: `retrieved` for `kind = "local"`, `full`
-for every other kind).
+An agent's own `help = "full" | "retrieved" | "search"` picks how a
+`help`-role agent gets the key reference (default: `search` for `kind =
+"local"` - the key search answers, no model - and `full` for every other
+kind).

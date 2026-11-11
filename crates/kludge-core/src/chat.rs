@@ -302,6 +302,9 @@ pub struct ChatPane {
     /// `Services`, which feeds it the live tab help). Built on the first
     /// retrieved turn, on that turn's worker.
     help: Arc<crate::help_corpus::HelpSlot>,
+    /// The key search `help = "search"` agents answer from (its vector
+    /// table built on the first search, on a `kludge-help-keys` thread).
+    keys: Arc<crate::help_keys::KeysSlot>,
 }
 
 /// How many finished tracked turns the pane remembers.
@@ -360,6 +363,8 @@ struct PreparedTurn {
     help: Option<Attachment>,
     /// Their sources line (`help_corpus::sources_line`).
     help_sources: Option<String>,
+    /// The key search's answer for `help = "search"` agents (no model).
+    keys_answer: Option<String>,
     /// Code RAG at `[router.local] chat_rag_tokens`, for local agents.
     local_rag: Option<Attachment>,
     /// Lines for the transcript about this turn's RAG: why it was
@@ -373,6 +378,9 @@ struct PrepareJob {
     index: Arc<Index>,
     /// The help corpus `retrieved` agents' excerpts come from.
     help: Arc<crate::help_corpus::HelpSlot>,
+    /// The key search `search` agents answer from (`None`: tests that
+    /// only build excerpts).
+    keys: Option<Arc<crate::help_keys::KeysSlot>>,
     rt: Handle,
     /// `Some` when routing is by embeddings; `None` means `targets` is set.
     router: Option<EmbeddingsRouter>,
@@ -758,6 +766,11 @@ impl ChatPane {
             embed.model_id(),
         );
         help.set_help_docs(&config.chat.help_docs);
+        // The key search: nothing read or embedded until the first search.
+        let keys = crate::help_keys::KeysSlot::new(
+            kv.clone(),
+            kludge_agents::embeddings::KgEmbedder::shared(embed.clone(), rt.clone()),
+        );
         let coder = Coder::new(config.clone());
         // Bootstrap load only for its parse warnings. Behaviour uses the
         // per-view rules (see `ChatView::rules`).
@@ -809,6 +822,7 @@ impl ChatPane {
             note_writer: None,
             notes_vec: None,
             help,
+            keys,
         };
         chat.refresh_embeddings();
         chat.notify_in_flight_runs();
@@ -844,6 +858,17 @@ impl ChatPane {
     /// The help corpus slot (`Services` keeps the same `Arc`).
     pub(crate) fn help_slot(&self) -> Arc<crate::help_corpus::HelpSlot> {
         self.help.clone()
+    }
+
+    /// The vector store the key search's table lives in (`Services`).
+    pub(crate) fn set_keys_vec(&self, vec: Arc<dyn kludge_storage::VectorStore>) {
+        self.keys.set_vec(vec);
+    }
+
+    /// Answer `search` turns from `slot` instead (tests).
+    #[cfg(test)]
+    pub(crate) fn set_keys_slot(&mut self, slot: Arc<crate::help_keys::KeysSlot>) {
+        self.keys = slot;
     }
 
     /// Answer `retrieved` turns from `slot` instead (tests inject a slot
@@ -1706,6 +1731,7 @@ impl ChatPane {
             Some((targets, _)) => {
                 (rag && self.rag_wanted(targets))
                     || targets.iter().any(|t| wants_help_excerpts(&self.config, t))
+                    || targets.iter().any(|t| wants_key_search(&self.config, t))
             }
         };
         // An earlier turn from this view still preparing: queue behind
@@ -1737,6 +1763,7 @@ impl ChatPane {
                 config: self.config.clone(),
                 index: self.index.clone(),
                 help: self.help.clone(),
+                keys: Some(self.keys.clone()),
                 rt: self.agents.rt().clone(),
                 router: if embed_route {
                     self.embeddings.clone()
@@ -1839,6 +1866,7 @@ impl ChatPane {
             rag,
             help,
             help_sources,
+            keys_answer,
             local_rag,
             rag_notes,
         } = prepared;
@@ -1903,6 +1931,17 @@ impl ChatPane {
 
         let mut errors: Vec<String> = Vec::new();
         for name in &targets {
+            // A `search` agent's help question: the key search answered it
+            // on the worker - no model call.
+            if let Some(answer) = keys_answer
+                .as_ref()
+                .filter(|_| wants_key_search(&self.config, name))
+            {
+                self.append_token(name, answer);
+                self.finalize_assistant(name, None);
+                self.handle_broadcast_finish(name);
+                continue;
+            }
             let timeout_ms = self
                 .config
                 .agent(name)
@@ -6506,6 +6545,14 @@ pub(crate) fn wants_help_excerpts(config: &Config, agent: &str) -> bool {
     })
 }
 
+/// A `help`-role agent with `help = "search"` (the default for `kind =
+/// "local"`) answers a help question with the key search, no model.
+pub(crate) fn wants_key_search(config: &Config, agent: &str) -> bool {
+    config.agent(agent).is_some_and(|a| {
+        a.roles.iter().any(|r| r == "help") && a.help_mode() == kludge_config::HelpMode::Search
+    })
+}
+
 /// `4100` -> `4,100`.
 fn thousands(n: usize) -> String {
     let s = n.to_string();
@@ -6613,12 +6660,35 @@ fn prepare_turn(mut job: PrepareJob) -> PreparedTurn {
     } else {
         (None, None)
     };
+    // A `search` agent's help question: the key search's best entries
+    // (embedding the question when the table is current). A turn that
+    // carries a selection / file and only general programming words is
+    // about that, not kludge: it goes to the model.
+    let keys_answer = match &job.keys {
+        Some(keys) if targets.iter().any(|t| wants_key_search(&job.config, t)) => {
+            let ix = crate::help_keys::KeyIndex::shipped();
+            if job.with_context && !ix.is_about_kludge(&job.text) {
+                None
+            } else {
+                let (ix, found) = keys.search(&job.text);
+                if let Some(why) = &found.text_only {
+                    note(Some(format!(
+                        "help: {}",
+                        crate::help_keys::text_only_line(why)
+                    )));
+                }
+                Some(crate::help_keys::chat_answer(&ix, &found))
+            }
+        }
+        _ => None,
+    };
     PreparedTurn {
         targets,
         explanation,
         rag,
         help,
         help_sources,
+        keys_answer,
         local_rag,
         rag_notes,
     }
@@ -6640,6 +6710,7 @@ pub(crate) fn prepared_excerpts_for_test(
         config,
         index,
         help,
+        keys: None,
         rt,
         router: None,
         targets: Some((targets, "test".into())),

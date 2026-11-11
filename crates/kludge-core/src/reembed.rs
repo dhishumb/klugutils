@@ -14,6 +14,8 @@
 //!   ids, payloads and full text untouched; a row changed meanwhile is
 //!   re-embedded and the swap tried again). No note is ever without its
 //!   row: until the swap commits the old vectors stay.
+//! - **`help/keys`** (7.6): the key search's table, built again from the
+//!   shipped corpus for the active model (`help_keys::build_table`).
 //! - **`coder/index/chunks`**: `Index::reset_for_reembed` and every root
 //!   through the upgrade pass (`IndexUpgrade::queue_reembed`, its
 //!   `index: re-embedding (n/m)` line).
@@ -232,6 +234,7 @@ impl Reembed {
             let res = match info.table.as_str() {
                 NOTES_TABLE => self.reembed_notes(d, &active, info.rows),
                 CODER_CHUNKS_TABLE => self.reembed_index(d, &active),
+                crate::help_keys::KEYS_TABLE => self.reembed_help_keys(d, &active),
                 other => {
                     log(&format!(
                         "{other}: no conversion for this table; left as it is"
@@ -338,6 +341,22 @@ impl Reembed {
     }
 
     /// The code index: reset, then every root through the upgrade pass.
+    /// The key search's table, built again for the active model (it is
+    /// derived from the shipped corpus: nothing to keep).
+    fn reembed_help_keys(&self, d: &Deps, active: &ActiveIdentity) -> Result<String, String> {
+        let emb = kludge_agents::embeddings::KgEmbedder::new(d.embed.clone(), d.rt.clone());
+        let ix = crate::help_keys::KeyIndex::shipped();
+        let table = crate::help_keys::KEYS_TABLE;
+        let n = crate::help_keys::build_table(
+            d.kv.as_ref(),
+            d.vec.as_ref(),
+            &emb,
+            &ix,
+            &mut |done, total| self.progress(table, &active.model, done, total),
+        )?;
+        Ok(format!("{n} help key{}", plural(n)))
+    }
+
     fn reembed_index(&self, d: &Deps, active: &ActiveIdentity) -> Result<String, String> {
         let roots = d.index.reset_for_reembed()?;
         let n = roots.len();

@@ -259,7 +259,7 @@ thing it does have.
 
 /// One line per tab for the fixed prompt: `[ui] tabs` name, title,
 /// letter, what it is.
-const TAB_LINES: &[(&str, &str, char, &str)] = &[
+pub(crate) const TAB_LINES: &[(&str, &str, char, &str)] = &[
     (
         "editor",
         "Editor",
@@ -432,7 +432,7 @@ pub(crate) fn binding(line: &str) -> Option<(&str, &str)> {
 }
 
 /// The `[ui] tabs` key of a reference tab title.
-fn tab_key_of_title(title: &str) -> Option<&'static str> {
+pub(crate) fn tab_key_of_title(title: &str) -> Option<&'static str> {
     Some(match title {
         "Editor" => "editor",
         "Git" => "git",
@@ -447,7 +447,7 @@ fn tab_key_of_title(title: &str) -> Option<&'static str> {
 
 /// Titles naming the tabs this build lacks (`HTTP tab`, ...), for the
 /// guide headings that are about one.
-fn tabs_not_in_build(in_build: &dyn Fn(&str) -> bool) -> Vec<&'static str> {
+pub(crate) fn tabs_not_in_build(in_build: &dyn Fn(&str) -> bool) -> Vec<&'static str> {
     let mut out = Vec::new();
     for (key, title, _, _) in TAB_LINES {
         if !in_build(key) {
@@ -461,7 +461,7 @@ fn tabs_not_in_build(in_build: &dyn Fn(&str) -> bool) -> Vec<&'static str> {
 }
 
 /// Whether guide `path` belongs to a tab this build has (or to none).
-fn guide_in_build(path: &str, in_build: &dyn Fn(&str) -> bool) -> bool {
+pub(crate) fn guide_in_build(path: &str, in_build: &dyn Fn(&str) -> bool) -> bool {
     match path {
         "docs/guides/http.md" => in_build("http"),
         "docs/guides/cloud.md" => in_build("cloud"),
@@ -560,7 +560,7 @@ pub(crate) fn shipped_chunks(params: &RetrievalParams) -> Vec<Chunk> {
 
 /// What this build has: a `[ui] tabs` key, or `db` (the Notes tab's DB
 /// view).
-fn this_build(key: &str) -> bool {
+pub(crate) fn this_build(key: &str) -> bool {
     match key {
         "db" => cfg!(feature = "tab-db"),
         k => crate::app::tab_in_build(k),
@@ -745,9 +745,9 @@ fn heading_of(line: &str) -> Option<(usize, &str)> {
 
 /// A markdown file's `#` title (empty when it has none) and its sections
 /// as (heading path, body lines), fences respected.
-type Sections<'a> = (String, Vec<(Vec<String>, Vec<&'a str>)>);
+pub(crate) type Sections<'a> = (String, Vec<(Vec<String>, Vec<&'a str>)>);
 
-fn markdown_sections(text: &str) -> Sections<'_> {
+pub(crate) fn markdown_sections(text: &str) -> Sections<'_> {
     let mut sections: Vec<(Vec<String>, Vec<&str>)> = Vec::new();
     let mut stack: Vec<(usize, String)> = Vec::new();
     let mut body: Vec<&str> = Vec::new();
@@ -790,6 +790,18 @@ fn markdown_sections(text: &str) -> Sections<'_> {
     (title, sections)
 }
 
+/// Whether a guide heading path is about a tab (or view) this build
+/// lacks: `missing` from [`tabs_not_in_build`].
+pub(crate) fn names_missing_tab(hpath: &[String], missing: &[&str]) -> bool {
+    hpath.iter().any(|h| {
+        missing.iter().any(|t| {
+            let low = h.to_ascii_lowercase();
+            let t = t.to_ascii_lowercase();
+            low.contains(&format!("{t} tab")) || low.contains(&format!("{t} view"))
+        })
+    })
+}
+
 fn guide_chunks(
     path: &'static str,
     text: &str,
@@ -810,14 +822,7 @@ fn guide_chunks(
         if hpath.is_empty() {
             hpath.push(title.clone());
         }
-        let names_missing = hpath.iter().any(|h| {
-            missing.iter().any(|t| {
-                let low = h.to_ascii_lowercase();
-                let t = t.to_ascii_lowercase();
-                low.contains(&format!("{t} tab")) || low.contains(&format!("{t} view"))
-            })
-        });
-        if names_missing {
+        if names_missing_tab(&hpath, missing) {
             continue;
         }
         let heading = hpath.join(" > ");
@@ -1363,7 +1368,7 @@ const STOPWORDS: &[&str] = &[
 
 /// A light stem: plural and verb endings, so `hunks` meets `hunk` and
 /// `copied` meets `copy`.
-fn stem(w: &str) -> String {
+pub(crate) fn stem(w: &str) -> String {
     let n = w.len();
     if n > 4 && (w.ends_with("ies") || w.ends_with("ied")) {
         return format!("{}y", &w[..n - 3]);
@@ -1553,7 +1558,7 @@ const SYNONYMS: &[(&str, &[&str])] = &[
 
 /// The query's terms with their weights: its own tokens at 1, their
 /// [`SYNONYMS`] at 0.5 (a term already there keeps its weight).
-fn query_terms(query: &str) -> Vec<(String, f32)> {
+pub(crate) fn query_terms(query: &str) -> Vec<(String, f32)> {
     let mut out: Vec<(String, f32)> = Vec::new();
     let own = tokens(query);
     for t in &own {
@@ -1626,12 +1631,24 @@ impl Bm25 {
     /// score (each of its known terms at its idf x (k1 + 1); a term the
     /// corpus lacks counts at the rarest term's idf).
     pub(crate) fn search(&self, query: &str) -> (Vec<(usize, f32)>, f32) {
+        self.search_terms(&query_terms(query))
+    }
+
+    /// Whether any document holds `token` (one of [`tokens`]'s).
+    pub(crate) fn has_token(&self, token: &str) -> bool {
+        self.postings.contains_key(token)
+    }
+
+    /// [`Self::search`] over weighted terms (a query's own at 1, its
+    /// expansions under 1 - those never count toward the most it could
+    /// score).
+    pub(crate) fn search_terms(&self, terms: &[(String, f32)]) -> (Vec<(usize, f32)>, f32) {
         let mut scores: HashMap<u32, f32> = HashMap::new();
         let mut best = 0.0;
         let max_idf = self.idf(0);
-        for (t, w) in query_terms(query) {
+        for (t, w) in terms.iter().map(|(t, w)| (t, *w)) {
             let own = w >= 1.0;
-            let Some(post) = self.postings.get(&t) else {
+            let Some(post) = self.postings.get(t) else {
                 if own {
                     best += max_idf * (K1 + 1.0);
                 }

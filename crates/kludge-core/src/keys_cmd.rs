@@ -1,0 +1,274 @@
+//! `kludge keys <query|-> [--tab <t>] [-n 8] [--json]` (`kl keys`): the
+//! keybindings and commands that match, from the key search
+//! (`help_keys.rs`), no model. The `cli_out` contract: rows `key  what
+//! (tab > section)` best first, `--json` `[{key, what, tab, section,
+//! source, score}]`; exit 1 when nothing matches, 2 on a usage error.
+//!
+//! The store is opened directly (writable): a missing or stale `help/keys`
+//! table is built here, once, in this process (as `kludge notes import`
+//! writes notes); with no embedder the search is text only and says so
+//! (`kludge: vectors unavailable: <reason>; text matches only`).
+
+use std::sync::Arc;
+
+use kludge_storage::{KvStore, VectorStore};
+
+use crate::cli_out::{Args, Out, Usage};
+use crate::help_keys::{self, KeyIndex};
+
+/// The usage line and what it does.
+pub(crate) const USAGE: &str = "kludge keys <query|-> [--tab <t>] [-n 8] [--json]\n\
+Find a keybinding or command by what it does: rows key  what  (tab > section),\n\
+best first, from the key reference, the guides and the CLI - no model.\n\
+--tab keeps one tab's (editor e, git g, http h, cloud c, notes n, settings s,\n\
+files f, global, cli); - reads the query from stdin.";
+
+/// `kludge keys` has no verbs: its one usage, for the key search's own
+/// entries and the completions.
+pub(crate) const VERBS: &[(&str, &str)] = &[("keys", USAGE)];
+
+/// Rows printed when `-n` is not given.
+pub(crate) const DEFAULT_N: usize = 8;
+
+/// The longest description a text row shows (`...` included).
+const WHAT_CHARS: usize = 100;
+
+/// A parsed `kludge keys`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct KeysCmd {
+    pub query: String,
+    /// A `[ui] tabs` key, `global`, `cli`, or a guide's name (lowercase).
+    pub tab: Option<String>,
+    pub n: usize,
+    pub json: bool,
+}
+
+/// `args` after `keys` (pure: a usage error answers before any store).
+pub(crate) fn parse(args: &[String]) -> Result<KeysCmd, Usage> {
+    let mut a = Args::new(args);
+    let json = a.flag(&["--json"]);
+    let tab = a.value(&["--tab", "-t"])?;
+    let n = a.number(&["-n"], DEFAULT_N)?;
+    if n == 0 {
+        return Err(Usage("-n: at least 1".into()));
+    }
+    let words = a.positionals(1, usize::MAX)?;
+    let query = crate::stdin_query::query_words(&words)?;
+    if query.trim().is_empty() {
+        return Err(Usage("missing an argument".into()));
+    }
+    let tab = tab.map(|t| tab_filter(&t)).transpose()?;
+    Ok(KeysCmd {
+        query,
+        tab,
+        n,
+        json,
+    })
+}
+
+/// `--tab`'s value as the filter: a tab's name or letter -> its `[ui]
+/// tabs` key; `global` / `cli` / a guide's name as given.
+pub(crate) fn tab_filter(t: &str) -> Result<String, Usage> {
+    let low = t.trim().to_ascii_lowercase();
+    for (key, title, letter, _) in crate::help_corpus::TAB_LINES {
+        if low == *key || low == letter.to_string() || low == title.to_ascii_lowercase() {
+            return Ok(key.to_string());
+        }
+    }
+    match low.as_str() {
+        "explorer" => return Ok("files".into()),
+        "db" => return Ok("notes".into()),
+        "global" | "cli" => return Ok(low),
+        _ => {}
+    }
+    if KeyIndex::shipped()
+        .entries
+        .iter()
+        .any(|e| e.tab.to_ascii_lowercase() == low)
+    {
+        return Ok(low);
+    }
+    Err(Usage(format!(
+        "--tab: no tab `{t}` (editor e, git g, http h, cloud c, notes n, settings s, files f, \
+global, cli)"
+    )))
+}
+
+/// What `exec` searches with: the store and the embedder.
+pub(crate) struct KeysEnv {
+    pub kv: Arc<dyn KvStore>,
+    pub vec: Arc<dyn VectorStore>,
+    pub embedder: Arc<dyn kludge_kg::Embedder>,
+}
+
+/// The search: the table built when it is missing or stale, the query's
+/// cosines, the ranking, `--tab`, `-n`.
+pub(crate) fn exec(env: &KeysEnv, cmd: &KeysCmd) -> Out {
+    let ix = KeyIndex::shipped();
+    exec_over(env, &ix, cmd)
+}
+
+/// [`exec`] over `ix` (tests pass a small one).
+pub(crate) fn exec_over(env: &KeysEnv, ix: &KeyIndex, cmd: &KeysCmd) -> Out {
+    let cos = (|| {
+        if let Some(why) = env.embedder.unavailable_reason() {
+            return Err(why);
+        }
+        if help_keys::table_current(env.kv.as_ref(), env.embedder.as_ref(), ix).is_err() {
+            help_keys::build_table(
+                env.kv.as_ref(),
+                env.vec.as_ref(),
+                env.embedder.as_ref(),
+                ix,
+                &mut |_, _| {},
+            )?;
+        }
+        help_keys::cosines(env.vec.as_ref(), env.embedder.as_ref(), &cmd.query)
+    })();
+    let hits = ix.rank(&cmd.query, cos.as_ref().ok());
+    let picked: Vec<_> = hits
+        .into_iter()
+        .filter(|h| {
+            let e = &ix.entries[h.entry];
+            cmd.tab
+                .as_deref()
+                .is_none_or(|t| e.tab_key == Some(t) || e.tab.eq_ignore_ascii_case(t))
+        })
+        .take(cmd.n)
+        .collect();
+    let mut out = if picked.is_empty() {
+        Out::failure(format!("keys: nothing matches `{}`", cmd.query))
+    } else {
+        let mut rows: Vec<Vec<String>> = Vec::new();
+        let mut values: Vec<serde_json::Value> = Vec::new();
+        for h in &picked {
+            let e = &ix.entries[h.entry];
+            rows.push(vec![e.key.clone(), cut(&e.what, WHAT_CHARS), e.place()]);
+            values.push(serde_json::json!({
+                "key": e.key,
+                "what": e.what,
+                "tab": e.tab,
+                "section": e.section,
+                "source": e.source,
+                "score": (f64::from(h.score) * 1000.0).round() / 1000.0,
+            }));
+        }
+        let text: String = crate::cli_out::table(&rows)
+            .chars()
+            .map(|c| {
+                if c == '\n' || (c.is_ascii() && !c.is_ascii_control()) {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        Out::data(cmd.json, serde_json::Value::Array(values), text)
+    };
+    if let Err(why) = &cos {
+        out.notes
+            .insert(0, format!("kludge: {}", help_keys::text_only_line(why)));
+    }
+    out
+}
+
+/// `s` on one line, cut to `max` characters (`...` included).
+fn cut(s: &str, max: usize) -> String {
+    let one: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one.chars().count() <= max {
+        return one;
+    }
+    let mut t: String = one.chars().take(max.saturating_sub(3)).collect();
+    t.push_str("...");
+    t
+}
+
+/// `kludge keys ...`.
+pub(crate) fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()> {
+    if matches!(
+        args.first().map(String::as_str),
+        Some("--help" | "-h" | "help")
+    ) {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    let mut cmd = match parse(args) {
+        Ok(c) => c,
+        Err(why) => return crate::cli_out::exit(Out::usage_error(USAGE, why).emit()),
+    };
+    if let Err(out) =
+        crate::stdin_query::resolve(&mut cmd.query, &mut crate::stdin_query::RealStdin)
+    {
+        return crate::cli_out::exit(out.emit());
+    }
+    let (config, warning) = crate::config_cmd::cli_config()?;
+    if let Some(w) = warning {
+        eprintln!("kludge: {w}");
+    }
+    let opened = crate::config_cmd::open_db()?;
+    let client = Arc::new(kludge_agents::embeddings::EmbeddingClient::new(
+        config.router.embeddings.clone(),
+    ));
+    let env = KeysEnv {
+        kv: opened.kv.clone(),
+        vec: opened.vec.clone(),
+        embedder: kludge_agents::embeddings::KgEmbedder::shared(client, rt),
+    };
+    let ix = KeyIndex::shipped();
+    if env.embedder.unavailable_reason().is_none()
+        && help_keys::table_current(env.kv.as_ref(), env.embedder.as_ref(), &ix).is_err()
+    {
+        eprintln!(
+            "kludge: keys: embedding the key index ({} texts) into {} - once per release",
+            ix.texts().len(),
+            help_keys::KEYS_TABLE
+        );
+    }
+    crate::cli_out::exit(exec(&env, &cmd).emit())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn w(s: &str) -> Vec<String> {
+        s.split_whitespace().map(String::from).collect()
+    }
+
+    #[test]
+    fn the_arguments_parse() {
+        let c = parse(&w("split the window --tab e -n 3 --json")).unwrap();
+        assert_eq!(c.query, "split the window");
+        assert_eq!(c.tab.as_deref(), Some("editor"));
+        assert_eq!((c.n, c.json), (3, true));
+        let c = parse(&w("gc")).unwrap();
+        assert_eq!(
+            (c.query.as_str(), c.tab, c.n, c.json),
+            ("gc", None, DEFAULT_N, false)
+        );
+        assert_eq!(parse(&w("-")).unwrap().query, "-");
+        assert_eq!(
+            parse(&w("x --tab git")).unwrap().tab.as_deref(),
+            Some("git")
+        );
+        assert_eq!(
+            parse(&w("x --tab Global")).unwrap().tab.as_deref(),
+            Some("global")
+        );
+        assert_eq!(
+            parse(&w("x --tab cli")).unwrap().tab.as_deref(),
+            Some("cli")
+        );
+        for bad in [
+            "",
+            "x --nope",
+            "x -n zero",
+            "x -n 0",
+            "x --tab zz",
+            "a - b",
+            "x --tab",
+        ] {
+            assert!(parse(&w(bad)).is_err(), "{bad}");
+        }
+    }
+}

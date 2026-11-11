@@ -865,6 +865,8 @@ impl Services {
         // `!why` reads note titles / bodies; `!design` saves decision
         // notes (both on their workers).
         chat.set_notes_vec(vec.clone());
+        // The key search's table (`help/keys`) lives beside the notes.
+        chat.set_keys_vec(vec.clone());
         #[cfg(feature = "tab-notes")]
         chat.set_note_writer(crate::notes_cmd::decision_writer(
             kv.clone(),

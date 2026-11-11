@@ -384,6 +384,44 @@ pub(crate) fn format_utc(ms: u64) -> String {
     format!("{y:04}-{mo:02}-{d:02} {h:02}:{m:02}:{s:02}")
 }
 
+/// Each `config` verb's usage and what it does (the key search reads it,
+/// as it reads the other areas' `VERBS`; `print_help` says the same).
+pub(crate) const VERBS: &[(&str, &str)] = &[
+    (
+        "list",
+        "kludge config list\n\
+         The documents: last saved, size, history depth.",
+    ),
+    (
+        "export",
+        "kludge config export [doc]\n\
+         Print a document (default: config) as TOML.",
+    ),
+    (
+        "import",
+        "kludge config import <doc> <file|->\n\
+         Validate a TOML file and save it as the document.",
+    ),
+    (
+        "edit",
+        "kludge config edit [doc]\n\
+         Edit a document: the Settings tab with a server running, else $VISUAL / $EDITOR.",
+    ),
+    (
+        "bundle export",
+        "kludge config bundle export <file|-> [--http]\n\
+         Save the whole setup - every document, overlay and profile (secrets\n\
+         included), --http adds the HTTP collections - in one TOML file, to\n\
+         move it to another machine.",
+    ),
+    (
+        "bundle import",
+        "kludge config bundle import <file|-> [--merge|--replace] [--only config|profiles|http]\n\
+         Restore a bundle on this machine: merge (default) or replace;\n\
+         a bad document imports nothing.",
+    ),
+];
+
 fn print_help() {
     eprintln!(
         "kludge config - the config documents (stored in ~/.kludge/kludge.db)\n\

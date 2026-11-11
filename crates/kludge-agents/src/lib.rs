@@ -350,10 +350,11 @@ impl AgentManager {
             .map(|a| a.roles.iter().any(|r| r == "help"))
             .unwrap_or(false);
         // A `retrieved` agent's help is the compact fixed text (its
-        // excerpts ride the turn as an attachment); a `full` one keeps
-        // 6.0's whole reference, byte for byte.
+        // excerpts ride the turn as an attachment); so is a `search` one's
+        // (only its turns that are not help questions reach the model); a
+        // `full` one keeps 6.0's whole reference, byte for byte.
         let retrieved = cfg_ref
-            .is_some_and(|a| a.help_mode() == kludge_config::HelpMode::Retrieved);
+            .is_some_and(|a| a.help_mode() != kludge_config::HelpMode::Full);
         let help = if retrieved {
             self.help_compact.as_deref()
         } else {

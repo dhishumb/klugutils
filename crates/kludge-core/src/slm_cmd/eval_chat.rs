@@ -106,9 +106,7 @@ pub(super) fn exec(env: &SlmEnv, a: &EvalArgs, json: bool, io: &mut Io) -> Out {
     mgr.set_help_compact(Arc::new(crate::help_corpus::compact_system_prompt_for(
         help_docs,
     )));
-    let retrieves = cfgs
-        .iter()
-        .any(|c| crate::chat::wants_help_excerpts(&env.config, &c.name));
+    let retrieves = cfgs.iter().any(|c| takes_excerpts(&env.config, &c.name));
     let (ix, lexical) = if retrieves {
         let _ = writeln!(io.display, "slm eval: building the help index...");
         let (ix, why) = sets::cli_index_with(env.embedder.as_ref(), &tools);
@@ -166,7 +164,7 @@ pub(super) fn exec(env: &SlmEnv, a: &EvalArgs, json: bool, io: &mut Io) -> Out {
         let mut texts: Vec<String> = Vec::new();
         for c in &cfgs {
             let mut atts = it.atts.clone();
-            let sent = excerpt.is_some() && crate::chat::wants_help_excerpts(&env.config, &c.name);
+            let sent = excerpt.is_some() && takes_excerpts(&env.config, &c.name);
             if let Some(p) = excerpt.as_ref().filter(|_| sent) {
                 atts.push(p.attachment.clone());
             }
@@ -887,4 +885,12 @@ fn rebuild_excerpts(chunks: &[serde_json::Value], tools: &sets::ToolsCorpus) -> 
         }
     }
     out
+}
+
+/// Whether the eval sends `agent` the retrieved excerpts: a `retrieved`
+/// agent, or a `search` one (7.6's local default) - the eval measures
+/// the model's answer, which a search agent's chat turn no longer asks
+/// for; its model is asked as a retrieved one would be.
+fn takes_excerpts(config: &kludge_config::Config, agent: &str) -> bool {
+    crate::chat::wants_help_excerpts(config, agent) || crate::chat::wants_key_search(config, agent)
 }

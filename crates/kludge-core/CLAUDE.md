@@ -2102,6 +2102,80 @@ in `cli_out::probe_cli_latency`: `kl kg symbol`, `kl kg show`,
 `__complete kg show` (the fixture adds `fixture_repo`: 100 files, 2,000
 symbols, indexed with the hash embedder).
 
+## The key search (`help_keys.rs`, `keys_cmd.rs`, 7.6)
+
+`docs/plans/help-search.md`. Help needs no model: `kludge keys <query|->
+[--tab <t>] [-n 8] [--json]` and every help question to a `help =
+"search"` agent (the `kind = "local"` default) answer from an index.
+
+- **Entries** (`KeyEntry { key, what, tab, tab_key, section, source,
+  context, questions }`, `entries_in(in_build)`): `help_corpus`'s shipped
+  corpus cut to one entry per key line - the reference's `- `key` - what`
+  lines (`help_corpus::binding`), the guides' `- `key` - what` / `- `key`:
+  what` / `- `key` (...)` list lines (indented continuation lines
+  joined), table rows whose first cell is backticked (`table_row`: spans
+  whole, `\|` kept), commented `kludge ...` / `kl ...` lines of fenced
+  blocks - plus every verb of the areas' `VERBS` (`kg`, `profile`, `db`,
+  `config` - its `VERBS` table is new in 7.6 -, `embeddings`, `slm`,
+  `keys`, and `http` / `notes` / `cloud` with their features), tab `CLI`.
+  Tabs the build lacks dropped as the corpus drops them
+  (`help_corpus::names_missing_tab`, `guide_in_build`,
+  `tab_key_of_title`). The question index (`help_corpus::question_lines`)
+  attaches by source to every entry of its section. `KeyIndex::shipped()`
+  builds once per process.
+- **Ranking** (`KeyIndex::rank` / `rank_with(KeyParams)`): BM25 over the
+  key (a command's literal words only: `command_words`), what, section,
+  context and tab, plus the questions' BM25 at `QUESTION_WEIGHT`;
+  `key_terms` = `help_corpus::query_terms` (made `Bm25::search_terms`)
+  plus `KEY_SYNONYMS` at half weight. With vectors: the entry texts'
+  cosine (`VEC_WEIGHT`) and each entry's best question cosine
+  (`QVEC_WEIGHT`), min-max over the top `FUSE_DEPTH`, the lexical side
+  the rest. An exact key (`key_alternatives`: `zo / zc`, a shared
+  prefix for `<leader> <leader> e / g`, `gc{motion}` = `gc`) goes first;
+  one entry per (key, what). The tunables are the middle of the plateau
+  `help_keys::tests::measure_key_search` swept (`KLUDGE_KEYS_SWEEP=1`).
+- **The table** `help/keys` (`KEYS_TABLE`): one row per distinct text
+  (entry text = `<what> (<last two headings>)`, the questions too), id =
+  the text's sha256 prefix; `vec/meta` records the model, KV `help/meta`
+  key `keys` the corpus hash (`KeyIndex::sha`). `table_current` checks
+  both; `build_table` drops a table of another model / dimension, embeds
+  only the texts it lacks, deletes rows no entry has, records last.
+  `cosines` embeds the query (`BGE_QUERY_PREFIX` when the model is BGE:
+  `query_text`) and reads `VEC_K` neighbours. The re-embed pass
+  (`reembed.rs`) rebuilds it for a new model like the other tables.
+- **The server** (`KeysSlot`, on `ChatPane::keys`, its vector store set
+  by `Services` with `set_keys_vec`): `search` checks the table (cached
+  per model); missing or stale, it starts one build on a
+  `kludge-help-keys` thread (`BUILD_RETRY` after a failure) and answers
+  text only meanwhile (`Found::text_only`). `prepare_turn` (the turn's
+  worker, never the chat lock) calls it for `chat::wants_key_search`
+  targets unless the turn carries context and only general words
+  (`is_about_kludge`), and `dispatch_prompt` writes
+  `help_keys::chat_answer` (five `` `key` - what (tab > section) `` lines
+  and `sources: ...`, ASCII) as that agent's answer with no model call; a
+  `help: vectors unavailable: ...; text matches only` line when it was
+  text only. `kludge-agents` gives a search agent the compact help
+  prompt for its other turns (`help_mode() != Full`); `slm eval --set
+  chat` sends a search agent the retrieved excerpts (it measures the
+  model).
+- **The CLI** (`keys_cmd.rs`, the `cli_out` contract): `parse` (pure;
+  `--tab` through `tab_filter`: a tab's name or letter, `global`, `cli`,
+  a guide's name) -> `exec(KeysEnv { kv, vec, embedder }, cmd)` (builds
+  the table when it is not current, then ranks; a failed embed is the
+  `kludge: vectors unavailable: <reason>; text matches only` note);
+  `run` opens the config and the store (writable) and prints a line
+  before a build. Nothing matching: exit 1. Completions: `keys` in
+  `DISPATCH_WORDS`, `--tab` the tabs + `global` / `cli`.
+
+Tests: `help_keys::tests` (entries of both shapes / the verbs / the
+questions / the slim build, alternatives, search with the hash
+embedder - an exact key, `split`, "make the database file smaller" ->
+`kludge db compact` -, the table built / reused / rebuilt per corpus and
+model, the text-only line, the CLI rows / JSON / `--tab` / stdin / exits,
+the chat answer, the slot's one build), `keys_cmd::tests`,
+`app_local_chat_tests::a_search_turn_is_answered_by_the_key_search_never_a_model`;
+measurement `measure_key_search` (`#[ignore]`, `KLUDGE_KEYS_MODEL_DIR`).
+
 ## `kludge ask` (`ask_cmd.rs`, core)
 
 The search modal's Ask from the shell (Pluck calls it): `kludge ask

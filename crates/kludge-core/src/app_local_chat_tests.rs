@@ -288,6 +288,7 @@ name = "local"
 kind = "local"
 model = "/nonexistent/kludge-test/model.gguf"
 roles = ["help"]
+help = "retrieved"
 
 [[agents]]
 name = "echo"
@@ -352,6 +353,7 @@ name = "local"
 kind = "local"
 model = "/nonexistent/kludge-test/model.gguf"
 roles = ["help"]
+help = "retrieved"
 
 [[agents]]
 name = "remote"
@@ -401,12 +403,14 @@ name = "local-a"
 kind = "local"
 model = "/nonexistent/kludge-test/a.gguf"
 roles = ["help"]
+help = "retrieved"
 
 [[agents]]
 name = "local-b"
 kind = "local"
 model = "/nonexistent/kludge-test/b.gguf"
 roles = ["help"]
+help = "retrieved"
 
 [routes]
 "contains:fold" = ["local-a"]
@@ -437,7 +441,9 @@ roles = ["help"]
 #[test]
 fn the_chat_dataset_prompt_is_the_live_prompt() {
     let services = test_services_with_help(
-        config("[[agents]]\nname = \"local\"\nkind = \"local\"\nroles = [\"help\"]\n"),
+        config(
+            "[[agents]]\nname = \"local\"\nkind = \"local\"\nroles = [\"help\"]\nhelp = \"retrieved\"\n",
+        ),
         Arc::new(Counting::default()),
     );
     let ix = services.help.index();
@@ -503,4 +509,98 @@ fn the_chat_dataset_prompt_is_the_live_prompt() {
         serde_json::from_str(&crate::slm_cmd::dataset_chat::line(ex)).unwrap();
     assert_eq!(line["messages"][0]["content"], live_system);
     assert_eq!(line["messages"][1]["content"], live_user);
+}
+
+/// help-search test "Chat": a help question to a `help = "search"` agent
+/// (and to a `kind = "local"` agent, whose default it is - with no model
+/// installed) is answered by the key search - entries as lines and a
+/// `sources:` line - and never reaches a generator: no echo, no local
+/// error, nothing in flight. A turn carrying a selection and only general
+/// programming words still goes to the model.
+#[test]
+fn a_search_turn_is_answered_by_the_key_search_never_a_model() {
+    let services = test_services_with(config(
+        r#"
+[[agents]]
+name = "helper"
+kind = "echo"
+env = { KLUDGE_ECHO_DELAY_MS = "0" }
+roles = ["help"]
+help = "search"
+
+[[agents]]
+name = "local"
+kind = "local"
+roles = ["help"]
+model = "/nonexistent/model.gguf"
+
+[routes]
+"contains:fold" = ["helper"]
+"contains:split" = ["local"]
+"contains:tests" = ["helper"]
+"#,
+    ));
+    // The table as a first search's build leaves it.
+    let emb = crate::help_keys::tests::Named::new("hash");
+    crate::help_keys::build_table(
+        services.kv.as_ref(),
+        services.vec.as_ref(),
+        emb.as_ref(),
+        &crate::help_keys::KeyIndex::shipped(),
+        &mut |_, _| {},
+    )
+    .unwrap();
+    let slot = crate::help_keys::KeysSlot::new(services.kv.clone(), emb);
+    slot.set_vec(services.vec.clone());
+    services
+        .chat
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .set_keys_slot(slot);
+    let mut app = test_app(
+        services.clone(),
+        crate::search::test_dir("local-chat-search"),
+    );
+
+    send(&mut app, "how do I close all folds");
+    assert!(pump(&mut app, |a| idle(a)
+        && lines(a, "").iter().any(|l| l.starts_with("helper> "))));
+    let all = lines(&app, "");
+    let answer = all
+        .iter()
+        .find(|l| l.starts_with("helper> "))
+        .expect("the answer")
+        .clone();
+    assert!(answer.contains("zM"), "{answer}");
+    assert!(!answer.contains("you said"), "never the echo: {answer}");
+    assert!(answer.contains("(Editor > "), "{answer}");
+    assert!(answer.contains("sources: "), "{answer}");
+
+    send(&mut app, "how do I split the window");
+    assert!(pump(&mut app, |a| idle(a)
+        && lines(a, "").iter().any(|l| l.starts_with("local> "))));
+    let all = lines(&app, "");
+    let local = all.iter().find(|l| l.starts_with("local> ")).unwrap();
+    assert!(local.to_lowercase().contains("split"), "{local}");
+    assert!(
+        !all.iter().any(|l| l.contains("model.gguf")),
+        "the local model was never asked: {all:?}"
+    );
+    assert!(
+        app.chat
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .in_flight_agents()
+            .is_empty()
+    );
+
+    // "write unit tests for this" with a selection: the model's turn.
+    app.chat_view
+        .queue_attachment(kludge_tab_api::Attachment::Text {
+            label: "selection".into(),
+            body: "def f(x):\n    return x + 1\n".into(),
+        });
+    send(&mut app, "write unit tests for this");
+    assert!(pump(&mut app, |a| idle(a)
+        && !lines(a, "you said: write unit tests").is_empty()));
 }

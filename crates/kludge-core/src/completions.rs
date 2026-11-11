@@ -14,8 +14,9 @@
 //!   areas this build lacks left out) and, under `kl`, the tabs;
 //! - an area's verb: its `VERBS` table (`http_cmd`, `notes_cmd`,
 //!   `cloud_cmd::quick`, `kg_cmd`, `db_cmd`) plus the area's older
-//!   subcommands; `ask` has no verbs, only the flags of
-//!   `ask_cmd::USAGE`;
+//!   subcommands; `ask` and `keys` have no verbs, only the flags of
+//!   `ask_cmd::USAGE` / `keys_cmd::USAGE` (`keys --tab`: the tabs,
+//!   `global`, `cli`);
 //! - a verb's flags (`-...`): read from that verb's usage line in the same
 //!   table, which also says which flags take a value;
 //! - live names, read from the store opened read-only
@@ -608,6 +609,25 @@ fn area_words(n: &Names, area: &str, rest: &[String], cur: &str) -> Vec<String> 
                 },
             ),
         },
+        // No verbs: its flags, from its usage line; `--tab` the tabs this
+        // build has, `global`, `cli`.
+        "keys" => after_verb(
+            crate::keys_cmd::USAGE,
+            rest,
+            cur,
+            |flag| match flag {
+                "--tab" => {
+                    let mut v = tabs();
+                    v.extend(["global", "cli"].map(String::from));
+                    v
+                }
+                _ => Vec::new(),
+            },
+            |i, _| match i {
+                0 => vec![crate::stdin_query::STDIN.to_string()],
+                _ => Vec::new(),
+            },
+        ),
         // No verbs: its flags, from its usage line.
         "ask" => after_verb(
             crate::ask_cmd::USAGE,
@@ -981,6 +1001,18 @@ mod tests {
         assert_eq!(candidates(&n, false, &w("db r")), ["rows", "recover"]);
         assert_eq!(candidates(&n, false, &w("embe")), ["embeddings"]);
         assert_eq!(candidates(&n, false, &w("as")), ["ask"]);
+        // `keys`: its flags, `--tab` the tabs, `global`, `cli`.
+        assert_eq!(candidates(&n, false, &w("ke")), ["keys"]);
+        assert_eq!(
+            candidates(&n, false, &w("keys split -")),
+            ["--tab", "-n", "--json"]
+        );
+        assert_eq!(candidates(&n, false, &w("keys -"))[0], "-");
+        let tabs = candidates(&n, false, &w("keys split --tab "));
+        for want in ["editor", "git", "files", "global", "cli"] {
+            assert!(tabs.iter().any(|t| t == want), "{want} in {tabs:?}");
+        }
+        assert_eq!(candidates(&n, false, &w("keys x --tab gl")), ["global"]);
         assert_eq!(
             candidates(&n, false, &w("ask how -")),
             [

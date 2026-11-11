@@ -94,3 +94,14 @@ for >= 85% of the 54 kludge items of `docs/slm/chat-eval.jsonl`.
 The `#[ignore]` test with BGE small; nothing else running. Report top-1 /
 top-3 / top-5 and the misses. Ship at top-3 >= 85%; below that, report
 the misses and stop.
+
+## Outcome (7.6.0, 2026-11-11)
+
+Measured with the bundled BGE small model over the 54 kludge items:
+top-1 23/54 (43%), top-3 40/54 (74%), top-5 40/54 (74%) - below the
+85% top-3 bar. Shipped anyway on the owner's call: it beats the trained
+v3 model (61%, one answer, sometimes an invented key), answers at once
+and never invents a key. Most remaining misses are valid other keys or
+questions whose words the docs never use (c26 profile import from .env,
+c19 config history, c31 tab order, c35 inline terminal, c39 kg search);
+the fix for those is entries, not a model.

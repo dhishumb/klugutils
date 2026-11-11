@@ -91,7 +91,8 @@ pub(crate) const VERBS: &[(&str, &str)] = &[
     (
         "compact",
         "kludge db compact [table]\n\
-         Give the space deleted rows held back (no table: VACUUM).",
+         Shrink the database file: give the space deleted rows held back\n\
+         (no table: VACUUM, the whole file rewritten).",
     ),
     (
         "clear-history",

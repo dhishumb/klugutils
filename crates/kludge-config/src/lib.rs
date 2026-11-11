@@ -1551,10 +1551,11 @@ pub struct AgentConfig {
     #[serde(default)]
     pub policy: AgentPolicy,
     /// How a `help`-role agent takes the key reference: `"full"` (the
-    /// whole reference in its system prompt) or `"retrieved"` (a short
-    /// fixed system prompt plus a few retrieved excerpts per turn). Unset:
-    /// `retrieved` for `kind = "local"`, `full` for every other kind
-    /// ([`AgentConfig::help_mode`]).
+    /// whole reference in its system prompt), `"retrieved"` (a short
+    /// fixed system prompt plus a few retrieved excerpts per turn) or
+    /// `"search"` (no model: a help question is answered by the key
+    /// search, `kludge keys`). Unset: `search` for `kind = "local"`,
+    /// `full` for every other kind ([`AgentConfig::help_mode`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub help: Option<String>,
     /// `kind = "local"`: a help turn whose reply is the fixed "excerpts
@@ -1626,6 +1627,9 @@ pub enum HelpMode {
     Full,
     /// A compact fixed system prompt; excerpts retrieved per turn.
     Retrieved,
+    /// No model for a help question: the key search's best entries are
+    /// the answer (7.6; the default for `kind = "local"`).
+    Search,
 }
 
 /// One model entry in `[[agents.models]]`. `multiplier` is the cost
@@ -1678,14 +1682,15 @@ pub struct AgentPolicy {
 
 impl AgentConfig {
     /// How this agent takes the key reference when it holds the `help`
-    /// role: an explicit `help = "full" | "retrieved"` wins; unset, a
-    /// `local` agent retrieves and every other kind gets it in full. An
-    /// unknown value counts as unset.
+    /// role: an explicit `help = "full" | "retrieved" | "search"` wins;
+    /// unset, a `local` agent searches and every other kind gets it in
+    /// full. An unknown value counts as unset.
     pub fn help_mode(&self) -> HelpMode {
         match self.help.as_deref().map(str::trim) {
             Some(h) if h.eq_ignore_ascii_case("full") => HelpMode::Full,
             Some(h) if h.eq_ignore_ascii_case("retrieved") => HelpMode::Retrieved,
-            _ if self.kind == "local" => HelpMode::Retrieved,
+            Some(h) if h.eq_ignore_ascii_case("search") => HelpMode::Search,
+            _ if self.kind == "local" => HelpMode::Search,
             _ => HelpMode::Full,
         }
     }
@@ -2110,13 +2115,16 @@ threads             = 4
 # the screen: the next holder drafts it once more (none: the local draft
 # with a warning). `commit_budget` caps the diff lines of the local
 # agent's commit prompt (Copilot's keeps 800).
-# Chat (6.3): a `help`-role local agent answers from a short fixed system
-# prompt plus excerpts of the key reference and the guides retrieved per
-# turn, at most `chat_budget_tokens` (characters / 3.5); a turn whose
-# message would pass `max_prompt_tokens` goes to `[router] fallback` with
-# the reason. `chat_rag_tokens` adds code RAG to a local turn (0 = none).
-# An agent's `help = "full" | "retrieved"` overrides the default
-# (`retrieved` for `kind = "local"`, `full` for every other kind).
+# Chat (7.6): a help question to a `help`-role local agent is answered by
+# the key search (`kludge keys`) - the best keybindings and commands, no
+# model call, no model needed. `help = "retrieved"` instead answers with
+# the model from a short fixed system prompt plus excerpts of the key
+# reference and the guides retrieved per turn, at most
+# `chat_budget_tokens` (characters / 3.5); a turn whose message would
+# pass `max_prompt_tokens` goes to `[router] fallback` with the reason.
+# `chat_rag_tokens` adds code RAG to a local turn (0 = none).
+# An agent's `help = "full" | "retrieved" | "search"` overrides the
+# default (`search` for `kind = "local"`, `full` for every other kind).
 # A local agent's `second_look = 3` (the default; 0 = off) asks a help
 # turn that answered "The excerpts I have don't cover that" once more over
 # only the best 3 sections of its excerpts; `second_look_guard = true`
@@ -3967,22 +3975,26 @@ mod tests {
     }
 
     #[test]
-    fn local_defaults_to_retrieved() {
+    fn local_defaults_to_search() {
         let parsed: Config = toml::from_str(
             "[[agents]]\nname = \"local\"\nkind = \"local\"\n\n\
              [[agents]]\nname = \"copilot\"\nkind = \"acp\"\n\n\
              [[agents]]\nname = \"o\"\nkind = \"ollama\"\n\n\
              [[agents]]\nname = \"big\"\nkind = \"acp\"\nhelp = \"retrieved\"\n\n\
-             [[agents]]\nname = \"small-full\"\nkind = \"local\"\nhelp = \"full\"\n",
+             [[agents]]\nname = \"small-full\"\nkind = \"local\"\nhelp = \"full\"\n\n\
+             [[agents]]\nname = \"gen\"\nkind = \"local\"\nhelp = \"retrieved\"\n\n\
+             [[agents]]\nname = \"s\"\nkind = \"acp\"\nhelp = \"Search\"\n",
         )
         .unwrap();
         let mode = |n: &str| parsed.agent(n).unwrap().help_mode();
-        assert_eq!(mode("local"), HelpMode::Retrieved);
+        assert_eq!(mode("local"), HelpMode::Search);
         assert_eq!(mode("copilot"), HelpMode::Full);
         assert_eq!(mode("o"), HelpMode::Full);
         // An explicit value wins, either way.
         assert_eq!(mode("big"), HelpMode::Retrieved);
         assert_eq!(mode("small-full"), HelpMode::Full);
+        assert_eq!(mode("gen"), HelpMode::Retrieved);
+        assert_eq!(mode("s"), HelpMode::Search);
         // Every kind of the shipped document keeps 6.0's behaviour.
         let shipped: Config = toml::from_str(DEFAULT_TOML).unwrap();
         for a in &shipped.agents {
@@ -3996,7 +4008,7 @@ mod tests {
             help: Some("sometimes".into()),
             ..Default::default()
         };
-        assert_eq!(bogus.help_mode(), HelpMode::Retrieved, "an unknown value counts as unset");
+        assert_eq!(bogus.help_mode(), HelpMode::Search, "an unknown value counts as unset");
     }
 
     /// Plan test 1: two `[[chat.help_docs]]` tables parse; a relative path,

@@ -27,6 +27,7 @@ mod glyph_probe;
 mod glyph_scan;
 mod help;
 mod help_corpus;
+mod help_keys;
 #[cfg(test)]
 mod key_scan;
 #[cfg(feature = "tab-http")]
@@ -34,6 +35,7 @@ mod http_cmd;
 mod index_upgrade;
 mod init;
 mod keymaps;
+mod keys_cmd;
 mod kg_cmd;
 mod legacy_store;
 mod models_cmd;
@@ -158,6 +160,10 @@ fn main() -> color_eyre::Result<()> {
         Some("kg") => {
             let runtime = Runtime::spawn();
             return kg_cmd::run(runtime.handle().clone(), &args[1..]);
+        }
+        Some("keys") => {
+            let runtime = Runtime::spawn();
+            return keys_cmd::run(runtime.handle().clone(), &args[1..]);
         }
         Some("ask") => {
             let runtime = Runtime::spawn();
@@ -471,6 +477,7 @@ fn help_text() -> String {
              kludge kg deps [--json]       Every `depends` edge between indexed repos.\n  \
              kludge kg links <repo:path#sym> [--json]  The notes linking to a symbol or file.\n  \
              kludge kg show <name|repo:path#sym> [--notes] [--json]  A symbol's source (its indexed lines), the linking notes.\n  \
+             kludge keys <query|-> [--tab <t>] [-n 8] [--json]  Find a keybinding or command by what it does (no model).\n  \
              kludge ask <question|-> [--agent <name>] [--profile <p>] [--repo <root>] [--k n] [--budget <tokens>] [--json]\n  \
              \x20                             A one-shot answer from the store (code, notes, HTTP history; secrets masked).\n  \
              kludge http import <path> [--link]  Import a Bruno folder / Postman v2.1 / OpenAPI 3 into the HTTP tab.\n  \

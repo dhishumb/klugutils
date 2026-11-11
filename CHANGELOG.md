@@ -6,6 +6,52 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [7.6.0] — 2026-11-11
+
+Upgrading: `git fetch --tags && git checkout v7.6.0 && ./scripts/install.sh --upgrade` (a data change that converts itself: the new vector table `help/keys` is built on first use - the server's first help search, or the first `kludge keys` - a few seconds with the bundled embedder, text matches only meanwhile; nothing else in the store changes. A `kind = "local"` agent with the `help` role now answers help questions with the key search instead of the model; set `help = "retrieved"` on it to keep the model's answers).
+
+Help needs no model: a search over one entry per keybinding and command
+answers it. Measured with the bundled BGE small on the 54 kludge items of
+`docs/slm/chat-eval.jsonl` (`help_keys::tests::measure_key_search`):
+the required key first 43%, in the top 3 74%, in the top 5 74% (text
+only: 35% / 57% / 65%); the three trained models were right 59-61%. The
+plan's bar was 85% in the top 3.
+
+### Added
+
+- **`kludge keys <query|-> [--tab <t>] [-n 8] [--json]`** (`kl keys`):
+  the keybindings and commands that match, best first, as `key  what
+  (tab > section)`; `--tab` a tab's name or letter, `global` or `cli`;
+  `--json` `[{key, what, tab, section, source, score}]`; `-` the query on
+  stdin. The `cli_out` contract (exit 1 when nothing matches, 2 on a
+  usage error); completions offer `--tab`'s values.
+- **The key search** (`help_keys.rs`): the shipped key reference and
+  guides cut to one entry per key line (list lines, backticked table
+  rows, commented `kludge ...` lines of fenced blocks) plus every CLI
+  verb of the areas' `VERBS` tables (a `config` one is new), the question
+  index on each entry of its section; BM25 fused with the embedder's
+  cosine of the entries and of the questions (the BGE query prefix for a
+  BGE model), an exact key first. The vectors live in the vector table
+  `help/keys` (its model recorded like every vector table's, the corpus
+  hash in `help/meta`), listed by `kludge server status` / `embeddings
+  check` / `db list`, rebuilt by the re-embed pass for another model.
+- **`help = "search"`** for `[[agents]]`, the default for `kind = "local"`
+  (was `retrieved`): a help question to that agent is answered by the key
+  search - the five best entries as `` `key` - what (tab > section) ``
+  lines and a `sources:` line - with no model call, so it needs no model
+  installed. A turn carrying a selection or file and only general
+  programming words ("write unit tests for this") still goes to the
+  model. `help = "retrieved"` and `full` are unchanged.
+- `docs/guides/keybindings.md`: "Finding a key: `kludge keys`".
+
+### Changed
+
+- `docs/guides/local-model.md`: the local model drafts commits and PRs;
+  help is the search. Training for help stops; the help datasets and
+  evals stay (`slm eval --set chat` sends a search agent the retrieved
+  excerpts, so it still measures the model).
+- `kludge db compact`'s usage says it shrinks the database file.
+
 ## [7.5.0] — 2026-11-10
 
 Upgrading: `git fetch --tags && git checkout v7.5.0 && ./scripts/install.sh --upgrade` (no data change; nothing changes until you opt in - to have v4 draft PR descriptions and review comments, add the `local-pr` agent below (`kludge config edit`) and run `kludge fetch-models --llm`).

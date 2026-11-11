@@ -18,6 +18,35 @@ row** - `Space ? keys` on the left, `profile:<name>` and the tab in
 front (`N name`, its digit) on the right. `[ui] tab_bar = true` brings
 the old bar back across the top (and drops the status row).
 
+## Finding a key: `kludge keys` (7.6)
+
+From a shell, `kludge keys <what it does>` (`kl keys`) prints the
+keybindings and commands that match, best first - one per line as
+`key  what  (tab > section)`. It searches this page, the key reference
+`?` shows, the other guides and the CLI's own commands, with no model:
+an index of the lines, matched by their words and by meaning (the
+bundled embedder), so "make the database file smaller" finds `kludge db
+compact` and a key itself (`kludge keys gc`) comes first.
+
+```sh
+kludge keys split the window          # the Editor's split keys
+kludge keys stage --tab g -n 3        # only the Git tab's, three rows
+echo "fold everything" | kludge keys -   # the query on stdin
+kludge keys push a tag --json         # [{key, what, tab, section, source, score}]
+```
+
+`--tab` takes a tab's name or letter (`editor` / `e`, `git` / `g`, ...),
+`global` or `cli`. Nothing matching is exit 1. The first search after an
+upgrade embeds the index once into the database (table `help/keys`, a
+few seconds; `kludge server status` lists it with the other vector
+tables); with no embedder it matches the words only and says so
+(`kludge: vectors unavailable: <reason>; text matches only`).
+
+The chat answers the same way: a help question to a local agent (`kind
+= "local"`, `help = "search"` by default) gets the five best lines and a
+`sources:` line from this search, with no model call - no model needs
+to be installed for it.
+
 ## Global (any tab, no widget capturing input)
 
 | Key            | Action                                              |

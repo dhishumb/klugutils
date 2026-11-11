@@ -121,10 +121,12 @@ no-op.
   table. Each carries `models[]`, `policy`, `roles`, weight. A `local`
   agent's `model` overrides `[router.local]`'s (a dir name or a `.gguf`
   path). `help` (6.3, `Option<String>`, serde default, never serialized
-  when unset): `"full"` / `"retrieved"`; `AgentConfig::help_mode()` ->
-  `HelpMode`, unset or unknown = `Retrieved` for `kind = "local"`, `Full`
-  for every other kind, so every 6.2 document keeps its behaviour. Test:
-  `local_defaults_to_retrieved`. `second_look` (`usize`,
+  when unset): `"full"` / `"retrieved"` / `"search"` (7.6);
+  `AgentConfig::help_mode()` -> `HelpMode`, unset or unknown = `Search`
+  for `kind = "local"` (7.6; it was `Retrieved`: a help question is
+  answered by kludge-core's key search, no model), `Full` for every other
+  kind, so every other agent keeps its behaviour. Test:
+  `local_defaults_to_search`. `second_look` (`usize`,
   `SECOND_LOOK_SECTIONS` 3; 0 = off) / `second_look_guard` (`bool`,
   `SECOND_LOOK_GUARD` true): a local help turn's second look before the
   "not covered" refusal (kludge-agents `local.rs`); read only by `kind =
