@@ -65,7 +65,9 @@ Work Mac: done 2026-11-06. The user upgraded each product by hand (not upgrade-a
 - **Pluck 3.19.0:** the note editor gets find/replace, line tools, JSON format, monospace, wrap, and open in Kludge or $EDITOR; a JSON viewer (fold, browse, find, copy value and path); Open in Kludge for requests; Issei › Token. Tagged and pushed; not installed.
 - **Kludge 7.4.0:** `--tab http --request`, and tests never seal to the real recovery.pub. Needs `kludge server restart` (protocol 20).
 - **Issei 2.2.0:** `issei token …` and `issei settings get|set`.
+- **Issei 2.2.1:** a uv workspace's `.venv` above the project root is found (up to the nearest `uv.lock` or `[tool.uv.workspace]`, never past $HOME), and `UV_PROJECT_ENVIRONMENT` is honoured. Fixes the work Mac's Streamlit app (`python server.py`, custom packages) launched from Pluck's Issei finding no venv. Pluck needs no change: the pane inherits plyd's HOME.
+- **Ply on the home Mac:** 3.2.1 → 3.4.1 hot-swapped 2026-11-10 (same daemon pid, every shell kept), from 22c48a4 (a session made while the state is locked keeps its saved tabs). Plyterm wasn't relaunched: the installer's `pgrep -x ply` missed the running window. Ply's to look at.
 - **Ply 3.4.1:** debug builds never read the real recovery.pub.
 - **Ermine:** checked read-only. Its unit tests read only `$DHISHUMB_RECOVERY_PUB` (None otherwise), so the only gap is a shell that exports it, as Kludge and Ply had. Optional fix for its session.
 - **Pluck 3.20.0:** kg search hits and code details coloured, with a code view (gutter, syntax colour, folds, find, copy line and path, open in Kludge at a line, Alt+Down/Up between hits).
-- **Install order (both Macs):** Ply 3.4.1, Kludge 7.4.0, Issei 2.2.0, Pluck 3.20.0.
+- **Install order (both Macs):** Ply 3.4.1, Kludge 7.4.0, Issei 2.2.1, Pluck 3.20.0.
