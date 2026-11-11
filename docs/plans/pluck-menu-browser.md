@@ -180,6 +180,11 @@ settings.
     the template under it.
   - Pluck never calls Confluence. Ermine opens the page, and SSO is
     Ermine's (docs/SSO.md there).
+  - The user's work Confluence is **self-hosted** (2026-11-10:
+    "self hosted … i go to confluence.xyz.com and search"), so the
+    Server/Data Center form is the one that must work first. The host is
+    entered in Settings on the work Mac, never written into Pluck's
+    defaults or tests (tests use `wiki.work.example`).
 - Each engine is a `Search <name>…` row. At the root, a query of 2+
   characters adds `Search <name>: <query>` rows after all other matches,
   one per engine.
