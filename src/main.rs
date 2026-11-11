@@ -290,6 +290,7 @@ fn run_daemon() {
 /// that the repaint we ask for actually happens.
 fn dispatch(tx: &mpsc::Sender<Event>, ctx: &egui::Context, event: Event) {
     let visible = app::VISIBLE.load(Ordering::Acquire);
+    let focused = app::FOCUSED.load(Ordering::Acquire);
     match event {
         Event::Copy => {
             // Never needs the panel; the hotkey thread can do it directly.
@@ -310,30 +311,74 @@ fn dispatch(tx: &mpsc::Sender<Event>, ctx: &egui::Context, event: Event) {
             // Visible: the app hides the panel so the window is not
             // behind it.
         }
-        Event::Toggle
-        | Event::Show
-        | Event::ShowMenu
-        | Event::ShowProcesses
-        | Event::NewNote
-        | Event::ShowTatami
-        | Event::ShowContainers
-        | Event::ShowKludge
-        | Event::ShowHttp
-        | Event::ShowIssei
-        | Event::ShowArtifactory
-        | Event::ShowBrowser
-        | Event::ImportCurl
-        | Event::Menu
-            if !visible =>
-        {
+        _ => {}
+    }
+    match wake_for(event, visible, focused) {
+        Wake::Present => {
             let cfg = config::get();
             let rows = app::rows_on_show(cfg.panel_rows, event);
             platform::present_window(cfg, rows);
         }
-        _ => {}
+        Wake::Raise { send } => {
+            // The event first: a frame that runs before the raise lands
+            // still sees the panel as behind another app.
+            if send && tx.send(event).is_ok() {
+                ctx.request_repaint();
+            }
+            say!("{event:?} while the panel is behind another app: raised");
+            platform::raise_window();
+            ctx.request_repaint();
+            return;
+        }
+        Wake::Send => {}
     }
     if tx.send(event).is_ok() {
         ctx.request_repaint();
+    }
+}
+
+/// What a hotkey or `pluck show` does to the window before its event
+/// reaches the app (3.22.1: the panel stays up when another app is
+/// clicked, so it can be up and not focused).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Wake {
+    /// Hidden (or tucked away): order the window front natively, sized
+    /// for what it will show, then send the event.
+    Present,
+    /// Up behind another app: raise it where it is (not moved, not
+    /// resized). `send`: the event then switches the view as it does on a
+    /// visible panel; the toggle sends nothing, so the view, a run in it,
+    /// stays as it was ("bring it back", not "close it").
+    Raise { send: bool },
+    /// Up and focused, or not a show: just send it (the toggle hides).
+    Send,
+}
+
+fn wake_for(event: Event, visible: bool, focused: bool) -> Wake {
+    let shows = matches!(
+        event,
+        Event::Toggle
+            | Event::Show
+            | Event::ShowMenu
+            | Event::ShowProcesses
+            | Event::NewNote
+            | Event::ShowTatami
+            | Event::ShowContainers
+            | Event::ShowKludge
+            | Event::ShowHttp
+            | Event::ShowIssei
+            | Event::ShowArtifactory
+            | Event::ShowBrowser
+            | Event::ImportCurl
+            | Event::Menu
+    );
+    match (shows, visible, focused) {
+        (false, _, _) => Wake::Send,
+        (true, false, _) => Wake::Present,
+        (true, true, false) => Wake::Raise {
+            send: event != Event::Toggle,
+        },
+        (true, true, true) => Wake::Send,
     }
 }
 
@@ -750,7 +795,59 @@ pub fn quit_now() -> ! {
 
 #[cfg(test)]
 mod tests {
-    use super::{Event, bindings, normalize_accel};
+    use super::{Event, Wake, bindings, normalize_accel, wake_for};
+
+    /// 3.22.1: hidden (tucked away too), a show orders the window front;
+    /// up behind another app, it is raised where it is, the toggle
+    /// sending nothing (the view stays) and the others switching; up and
+    /// focused, the event alone (the toggle hides).
+    #[test]
+    fn a_hotkey_raises_a_panel_behind_another_app_and_toggles_a_focused_one() {
+        let others = [
+            Event::Show,
+            Event::ShowMenu,
+            Event::ShowProcesses,
+            Event::NewNote,
+            Event::ShowTatami,
+            Event::ShowContainers,
+            Event::ShowKludge,
+            Event::ShowHttp,
+            Event::ShowIssei,
+            Event::ShowArtifactory,
+            Event::ShowBrowser,
+            Event::ImportCurl,
+            Event::Menu,
+        ];
+        // Hidden or tucked: FOCUSED is false whenever VISIBLE is.
+        for focused in [false, true] {
+            assert_eq!(wake_for(Event::Toggle, false, focused), Wake::Present);
+            for e in others {
+                assert_eq!(wake_for(e, false, focused), Wake::Present, "{e:?}");
+            }
+        }
+        assert_eq!(
+            wake_for(Event::Toggle, true, false),
+            Wake::Raise { send: false },
+            "behind another app: brought back as it is"
+        );
+        for e in others {
+            assert_eq!(
+                wake_for(e, true, false),
+                Wake::Raise { send: true },
+                "{e:?}"
+            );
+        }
+        assert_eq!(wake_for(Event::Toggle, true, true), Wake::Send, "hides");
+        for e in others {
+            assert_eq!(wake_for(e, true, true), Wake::Send, "{e:?}");
+        }
+        // Not shows: as before.
+        for e in [Event::ShowSettings, Event::PasteSlot(1), Event::Copy] {
+            for (v, f) in [(false, false), (true, false), (true, true)] {
+                assert_eq!(wake_for(e, v, f), Wake::Send, "{e:?}");
+            }
+        }
+    }
 
     #[test]
     fn the_browser_hotkey_registers_only_when_set() {

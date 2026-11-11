@@ -999,6 +999,12 @@ pub(in crate::sources) enum Payload {
     /// Whether this Kludge has `ask`, and its dry run's plan (6.12.0).
     AskVerb(bool, Option<Result<parse::AskPlan, String>>),
     Status(String),
+    /// A `ply run`'s footer line, and whether it started (3.22.1: Ply
+    /// raised its window, so the panel hides). Kept across an epoch.
+    InPly {
+        line: String,
+        went: bool,
+    },
     /// Tokens fetched (by preset prefix); `copied`: one, for `Ctrl+c`.
     Tokens {
         list: Vec<(String, Result<TokenInfo, String>)>,
@@ -1137,6 +1143,8 @@ pub struct KludgeSource {
     pub(in crate::sources) edit: Option<EnvEdit>,
     pub(in crate::sources) edit_seq: u64,
     pub(in crate::sources) status: Vec<String>,
+    /// A run (or a go-to) reached Ply's window (3.22.1, `take_handoff`).
+    pub(in crate::sources) handed_off: bool,
     /// Bumped when the profile changes or the tree resets: work started
     /// before is dropped when it comes back.
     pub(in crate::sources) epoch: u64,
@@ -1725,6 +1733,7 @@ impl KludgeSource {
             edit: None,
             edit_seq: 0,
             status: Vec::new(),
+            handed_off: false,
             epoch: 0,
             tx,
             rx,
@@ -2072,6 +2081,11 @@ impl KludgeSource {
                 if let Payload::EditShown(r) = d.payload {
                     self.edit_shown(seq, r);
                 }
+                continue;
+            }
+            if let Payload::InPly { line, went } = d.payload {
+                self.status.push(line);
+                self.handed_off |= went;
                 continue;
             }
             if d.epoch != self.epoch {
@@ -4869,15 +4883,18 @@ impl KludgeSource {
                     crate::outside::remove(&f);
                 }
             }
-            Payload::Status(match went {
-                Ok(w) => format!(
-                    "{title}: open in Ply {} · tab {}{}",
-                    w.started.session,
-                    w.started.tab + 1,
-                    w.aside()
-                ),
-                Err(e) => format!("Ply: {e}"),
-            })
+            Payload::InPly {
+                went: went.is_ok(),
+                line: match went {
+                    Ok(w) => format!(
+                        "{title}: open in Ply {} · tab {}{}",
+                        w.started.session,
+                        w.started.tab + 1,
+                        w.aside()
+                    ),
+                    Err(e) => format!("Ply: {e}"),
+                },
+            }
         });
         true
     }
@@ -5475,6 +5492,14 @@ impl Source for KludgeSource {
     fn on_hide(&mut self) {
         self.unreveal();
         self.edit = None;
+    }
+
+    fn on_tuck(&mut self) {
+        self.unreveal();
+    }
+
+    fn take_handoff(&mut self) -> bool {
+        std::mem::take(&mut self.handed_off)
     }
 
     /// A token view drops its token; a revealed `http show` or DB value

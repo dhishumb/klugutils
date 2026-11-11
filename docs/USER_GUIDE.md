@@ -44,8 +44,22 @@ Appearance → **Panel width** (default 640).
 explicit binding, slot 1 of the slot hotkeys `Ctrl+Shift+1`–`Ctrl+Shift+9` is the first
 pinned item, then recent items, then secrets.
 
-Clicking a row selects it, the same as `Enter`. `Esc` or clicking
-anywhere outside the panel hides it.
+Clicking a row selects it, the same as `Enter`.
+
+The panel stays open when you click somewhere else (3.22.1): a run in it
+keeps going and stays on screen. `Esc` closes it (in a view opened from
+another one, `Esc` goes back first), and so does `Ctrl+Shift+v`. When it
+is open behind another app, `Ctrl+Shift+v` (or any Pluck hotkey) brings
+it back where it is, as it was; clicking on it does too. A paste then
+goes to the app you were in last. To get it out of the way without
+closing anything, press `Ctrl+Shift+h`: the panel is tucked away with
+everything kept (the view, a run still going, what you typed, a pending
+`pluck menu`), and `Ctrl+Shift+v` brings it back exactly as it was, on
+the screen under the mouse. A run that ends while it is tucked away does
+not bring it back; its result waits for you. Any other Pluck hotkey opens
+its own view instead, as it would on a closed panel (a run view closes,
+the run keeps going: `Ctrl+o` on its row shows it again). Values shown
+with `Ctrl+e` are hidden again when the panel is tucked away.
 
 The panel never gets tiled by tatami, yabai or AeroSpace: it declares
 itself a floating window and stays above the tiles. Its window title is
@@ -308,8 +322,8 @@ deleting clips never touch them.
 | `Ctrl+l` (in the body) | Back to Label (`Shift+Tab` outdents since 3.19.0) |
 | `Ctrl+Enter` | Save and close (`Cmd+Enter` works too on macOS) |
 | `Esc` | Save and close; opened from the Notes list, save and go back to it |
-| `Ctrl+Shift+n` again | Save and close |
-| click elsewhere | Save and close |
+| `Ctrl+Shift+n` again | Save and close (with the panel behind another app: bring it back) |
+| `Ctrl+Shift+h` | Tuck the panel away; `Ctrl+Shift+v` brings the note back |
 
 The note is also saved one second after you stop typing, so nothing is
 lost if Pluck stops.
@@ -1336,7 +1350,9 @@ git branch --format='%(refname:short)' | pluck menu | xargs git switch
   `--prompt TEXT` (or `-p`) as the search field's hint (default
   `Search`). Typing filters (case-insensitive substring).
 - `Enter` prints the highlighted line plus a newline and exits **0**;
-  `Esc`, clicking elsewhere or `Ctrl+Shift+v` print nothing and exit **1**; any
+  `Esc` or `Ctrl+Shift+v` print nothing and exit **1** (clicking elsewhere
+  leaves the menu open, 3.22.1; `Ctrl+Shift+h` tucks it away, still
+  waiting); any
   error (no daemon, empty or non-UTF-8 input, too much input) exits
   **2**. Focus goes back to the terminal that ran it.
 - Lines are split on newlines; the final newline is dropped, empty
@@ -1353,7 +1369,7 @@ git branch --format='%(refname:short)' | pluck menu | xargs git switch
 | Key             | Action                                                                  |
 | --------------- | ----------------------------------------------------------------------- |
 | `Ctrl+Shift+c`   | Copy in the current app (sends Cmd+c / Ctrl+c for you), so the whole flow stays on Control |
-| `Ctrl+Shift+v`   | Toggle the panel, on the Clipboard (rebindable in Settings)             |
+| `Ctrl+Shift+v`   | Toggle the panel, on the Clipboard (rebindable in Settings); open behind another app, bring it back; tucked away, bring it back as it was |
 | `Ctrl+Shift+Space` | Open the launcher's root: Clipboard, Notes, Processes, Tatami, Containers (rebindable) |
 | `Ctrl+Shift+p`   | Open the panel straight into Processes (rebindable)                    |
 | `Ctrl+Shift+n`   | Open the note editor on a new note (rebindable)                        |
@@ -1369,6 +1385,7 @@ git branch --format='%(refname:short)' | pluck menu | xargs git switch
 | `Up` / `Down`   | Move selection within the filtered list                                 |
 | `Enter`         | Select the highlighted item: paste it into your app (without Accessibility: copy it; Cmd+v pastes) |
 | `Esc`           | Hide the panel                                                          |
+| `Ctrl+Shift+h`  | Tuck the panel away, everything kept (any view; 3.22.1); `Ctrl+Shift+v` brings it back as it was |
 | `Tab` / `Shift+Tab`  | Cycle through the Text, Media, Pinned and Secrets tabs                  |
 | `Ctrl+p`            | Pin / unpin the highlighted clip                                        |
 | `Ctrl+n`            | Name the highlighted clip / pinned item (rename a secret)               |

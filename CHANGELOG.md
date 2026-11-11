@@ -1,5 +1,39 @@
 # Changelog
 
+## v3.22.1 — 2026-11-11
+
+- **The panel stays open when you click somewhere else.** "when i run an
+  http call or anything as a matter of fact and click somewhere else the
+  pluck menu closes. i think it persisting and using escape for closing
+  is better". Losing the focus no longer hides it: a run keeps going and
+  stays on screen. `Esc` (back a level, then close) and `Ctrl+Shift+v`
+  close it, as do the actions that always did (a paste, a pick).
+  - **The hotkey brings it back.** With the panel open behind another
+    app, `Ctrl+Shift+v` raises it where it is, the view as it was (a run
+    still running); the other Pluck hotkeys raise it and open their view.
+    Clicking on it makes it the window you type into; that click selects
+    the row under it without running or pasting it. A paste then goes
+    to the app you were in last, not the one before the panel opened.
+  - **What used to close with the focus closes on purpose.** A run or a
+    go-to in a Ply pane (Open editor, a code hit, an Issei launch,
+    `Ctrl+g` on a Running in Ply row) and a note opened in its editor
+    (`Ctrl+Shift+e`) hide the panel once Ply or the editor has it; when
+    it could not open, the panel stays and says why. The note editor's
+    "click elsewhere: save and close" is gone; it still saves one second
+    after you stop typing. A `pluck menu` stays open too (clicking away
+    no longer cancels it).
+- **`Ctrl+Shift+h` tucks the panel away.** "can i get a keybind to move
+  it back? if i need". It hides with everything kept: the view, a run
+  (it keeps running, its output kept), what you typed, the highlight, a
+  pending `pluck menu`. `Ctrl+Shift+v` brings it back exactly as it was,
+  on the screen under the mouse; a run that ended meanwhile does not
+  bring it back by itself. Any other Pluck hotkey opens its own view
+  instead (a run view closes there; the run keeps going and `Ctrl+o` on
+  its row shows it). Values shown with `Ctrl+e` are hidden again when
+  it is tucked away. A run's footer says `Ctrl+Shift+h tuck away`. The
+  Settings example for the HTTP hotkey is now `Ctrl+Shift+u` (a global
+  `Ctrl+Shift+h` would take the key from the panel).
+
 ## v3.22.0 — 2026-11-11
 
 - **A grouped main menu, named by what things do.** "i also think it

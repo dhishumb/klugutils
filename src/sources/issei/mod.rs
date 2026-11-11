@@ -623,6 +623,8 @@ pub struct IsseiSource {
     edit: Option<KeyEdit<AppEnv>>,
     edit_seq: u64,
     status: Vec<String>,
+    /// A run (or a go-to) reached Ply's window (3.22.1, `take_handoff`).
+    handed_off: bool,
     /// Config `issei_path` (empty: `launch::launch_path` builds one).
     path_setting: String,
     /// What `ply --version` said (Enter on a launch opens the picker with
@@ -1280,6 +1282,7 @@ impl IsseiSource {
             edit: None,
             edit_seq: 0,
             status: Vec::new(),
+            handed_off: false,
             path_setting: String::new(),
             ply_probe: ply::Probe::default(),
             picker: None,
@@ -1493,6 +1496,7 @@ impl IsseiSource {
                         if let Some(r) = r {
                             r.focused(&st);
                         }
+                        self.handed_off = true;
                         self.status.push(format!(
                             "{title}: in Ply {} · tab {} · pane {}",
                             st.session,
@@ -1516,6 +1520,7 @@ impl IsseiSource {
             if let Payload::PlyStarted { title, track, got } = d.payload {
                 match got {
                     Ok(went) => {
+                        self.handed_off = true;
                         let st = &went.started;
                         self.status.push(format!(
                             "{title}: running in Ply {} · tab {}{}",
@@ -3832,6 +3837,14 @@ impl Source for IsseiSource {
         self.unreveal();
         self.edit = None;
         self.work_edit = None;
+    }
+
+    fn on_tuck(&mut self) {
+        self.unreveal();
+    }
+
+    fn take_handoff(&mut self) -> bool {
+        std::mem::take(&mut self.handed_off)
     }
 
     /// A story or the doctor's report is fetched again next time.

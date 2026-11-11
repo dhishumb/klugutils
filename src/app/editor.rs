@@ -149,7 +149,8 @@ Editing keys (Esc or {m}/ closes this)
   {m}z  undo        {m}Shift+z  redo         {m}a  select all
   {m}Shift+m  monospace (this note)       {m}Shift+w  wrap long lines
   {m}Shift+e  open in Kludge, or in $VISUAL / $EDITOR (saves come back)
-  {m}l  the label      {m}Enter  save and close      Esc  save and back"
+  {m}l  the label      {m}Enter  save and close      Esc  save and back
+  {m}Shift+h  tuck the panel away (the toggle hotkey brings it back as it was)"
     )
 }
 
@@ -484,7 +485,10 @@ impl PluckApp {
     /// `Ctrl+Shift+e`: the note to Kludge (or `$VISUAL` / `$EDITOR`, or
     /// TextEdit) through a private temp file whose saves come back
     /// (`crate::outside`). It goes where Open Kludge went last, in Ply
-    /// (`ply::preselect`; without a window open, a new session).
+    /// (`ply::preselect`; without a window open, a new session). Once it
+    /// is open there the panel hides (3.22.1: before, losing the focus to
+    /// that window hid it); when it could not open, the panel stays with
+    /// why.
     fn note_open_outside(&mut self, ctx: &egui::Context) {
         self.commit_note();
         let target = match self.view {
@@ -519,6 +523,7 @@ impl PluckApp {
         let said = self.outside_said.clone();
         say!("outside edit: {label}");
         self.say(format!("{label}…"));
+        self.handoff = true;
         std::thread::spawn(move || {
             let msg = open_outside(&editor, &file, kept.as_deref(), target, body, wake.clone());
             if let Ok(mut s) = said.lock() {
@@ -751,7 +756,8 @@ fn highlight_job(
 }
 
 /// Hand `file` to an editor (on a thread): a Ply pane where Open Kludge
-/// went last (`kept`), else TextEdit; then watch it. What the footer says.
+/// went last (`kept`), else TextEdit; then watch it. What the footer says,
+/// and whether the editor opened.
 fn open_outside(
     editor: &outside::Editor,
     file: &std::path::Path,
@@ -759,7 +765,7 @@ fn open_outside(
     target: outside::Target,
     wrote: String,
     wake: sources::Waker,
-) -> String {
+) -> (String, bool) {
     use crate::sources::cli::{Bin, Runner};
     let label = editor.label();
     let ply = terminal::Installed::detect()
@@ -773,11 +779,14 @@ fn open_outside(
         return match outside::open_text_edit(file) {
             Ok(exited) => {
                 outside::watch(file.to_path_buf(), target, wrote, Some(exited), wake);
-                "opened in TextEdit (no Ply): saves come back here".into()
+                (
+                    "opened in TextEdit (no Ply): saves come back here".into(),
+                    true,
+                )
             }
             Err(e) => {
                 outside::remove(file);
-                e
+                (e, false)
             }
         };
     };
@@ -785,7 +794,7 @@ fn open_outside(
         Ok(l) => l,
         Err(e) => {
             outside::remove(file);
-            return e;
+            return (e, false);
         }
     };
     let home = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf());
@@ -801,7 +810,7 @@ fn open_outside(
     let i = crate::ply::preselect(&choices, kept);
     let Some(place) = choices.get(i).map(|c| c.place.clone()) else {
         outside::remove(file);
-        return "no Ply session to open it in".into();
+        return ("no Ply session to open it in".into(), false);
     };
     let job = crate::ply::Job {
         place,
@@ -814,16 +823,17 @@ fn open_outside(
     match crate::ply::start_noted(r, "note", &job) {
         Ok(w) => {
             outside::watch(file.to_path_buf(), target, wrote, None, wake);
-            format!(
+            let said = format!(
                 "{label}: Ply {} · tab {}{}; saves come back here",
                 w.started.session,
                 w.started.tab + 1,
                 w.aside()
-            )
+            );
+            (said, true)
         }
         Err(e) => {
             outside::remove(file);
-            format!("Ply: {e}")
+            (format!("Ply: {e}"), false)
         }
     }
 }

@@ -385,7 +385,7 @@ command line.
 
 | Key | Where | Action |
 | --- | --- | --- |
-| `Ctrl+Shift+v` | anywhere | Toggle the panel (Clipboard) |
+| `Ctrl+Shift+v` | anywhere | Toggle the panel (Clipboard); open behind another app: bring it back; tucked away: back as it was |
 | `Ctrl+Shift+Space` | anywhere | Open the launcher: Clipboard, Notes, Browser, Code, Data & cloud, Run, System |
 | `Ctrl+Shift+p` | anywhere | Open Processes directly |
 | `Ctrl+Shift+n` | anywhere | New note (the panel as a note editor) |
@@ -397,7 +397,8 @@ command line.
 | `Ctrl+1`–`Ctrl+9` | panel | Bind the item to slot N |
 | `Ctrl+Backspace` | panel | Delete the item |
 | `Ctrl+,` | panel | Open Settings |
-| `Esc` | panel | Close (in a source opened from the launcher: back) |
+| `Esc` | panel | Close (in a source opened from the launcher: back). Clicking elsewhere leaves the panel open (3.22.1) |
+| `Ctrl+Shift+h` | panel, any view | Tuck it away with everything kept (a run keeps going); `Ctrl+Shift+v` brings it back as it was |
 | `Enter` / `Right` · `Left` | launcher | Open a source or a group · back one level |
 | `Enter` · `Ctrl+Backspace` | Processes | SIGTERM · SIGKILL the process; the panel stays open |
 | `Enter` / `Tab` · `Shift+Tab` | note editor | Label → body · body → label |

@@ -294,7 +294,7 @@ impl Form {
             "Show HTTP",
             &mut self.http,
             &cfg.http_hotkey,
-            "empty = off · Ctrl+Shift+h  (needs the kludge CLI)",
+            "empty = off · Ctrl+Shift+u  (needs the kludge CLI)",
             true,
         ) {
             cfg.http_hotkey = v.clone();
@@ -369,8 +369,10 @@ pub fn panel_keys_note() -> String {
         "In the panel: {MOD_LABEL}p pin · {MOD_LABEL}s save as secret · {MOD_LABEL}n name · \
          {MOD_LABEL}1–9 assign slot · {MOD_LABEL}Backspace delete · {MOD_LABEL}, settings · Tab switch tabs · \
          in the launcher: Enter or Right open, Left or Esc back · \
-         in a reading view: {} expanded or compact",
-        crate::app::EXPAND_KEY
+         in a reading view: {} expanded or compact · \
+         anywhere: {} tucks it away (the toggle hotkey brings it back as it was)",
+        crate::app::EXPAND_KEY,
+        crate::app::TUCK_KEY
     )
 }
 

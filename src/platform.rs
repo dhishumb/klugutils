@@ -338,6 +338,31 @@ mod imp {
         });
     }
 
+    /// Bring the panel back where it is (3.22.1): up behind another app,
+    /// a hotkey or a click on it makes it key again. Not moved, not
+    /// resized, its level and subrole untouched (Tatami skips it). The app
+    /// the user was in becomes the one a paste goes back to. From any
+    /// thread.
+    pub fn raise_window() {
+        if WINDOW.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        dispatch2::DispatchQueue::main().exec_async(move || {
+            let ptr = WINDOW.load(Ordering::Acquire);
+            let Some(mtm) = MainThreadMarker::new() else {
+                return;
+            };
+            // SAFETY: a retained NSWindow stored by configure_window; we
+            // are on the main thread (main dispatch queue).
+            let window: &NSWindow = unsafe { &*(ptr as *const NSWindow) };
+            if !window.isVisible() {
+                return;
+            }
+            crate::focus::capture_prev_app();
+            activate_and_key(window, mtm, 0);
+        });
+    }
+
     /// Make Pluck the active app and the panel its key window, and keep
     /// checking for a short while: on macOS 14+ activation is cooperative
     /// and a request can be refused, which leaves the panel visible but
@@ -539,6 +564,19 @@ mod imp {
         }
     }
 
+    /// Bring the panel back where it is (3.22.1; see the macOS version).
+    pub fn raise_window() {
+        let raw = HWND_PTR.load(Ordering::Acquire);
+        if raw == 0 {
+            return;
+        }
+        crate::focus::capture_prev_app();
+        // SAFETY: a plain Win32 call on a window handle we own.
+        unsafe {
+            let _ = SetForegroundWindow(HWND(raw as *mut _));
+        }
+    }
+
     pub fn key_is_down(vk: u16) -> bool {
         // SAFETY: plain Win32 query.
         unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 }
@@ -605,6 +643,7 @@ mod imp {
     }
     pub fn configure_window(_handle: &impl HasWindowHandle) {}
     pub fn present_window(_cfg: crate::config::Config, _rows: usize) {}
+    pub fn raise_window() {}
     pub fn key_is_down(_vk: u16) -> bool {
         false
     }

@@ -416,6 +416,16 @@ pub trait Source {
     /// The panel hid (3.9.0): drop what was shown revealed outside a
     /// detail view (Kludge's profile values) and any edit under way.
     fn on_hide(&mut self) {}
+    /// The panel was tucked away (3.22.1, `Ctrl+Shift+h`): only what is
+    /// shown revealed is masked again; an edit, a run, a level stay.
+    fn on_tuck(&mut self) {}
+    /// A run or a go-to handed to Ply's window landed there since the
+    /// last ask (3.22.1): the panel hides, as losing the focus to Ply
+    /// used to make it. Taken once; set when the source takes in its
+    /// workers' results (a visit, `take_status`), never by this call.
+    fn take_handoff(&mut self) -> bool {
+        false
+    }
     /// `Ctrl+e` in the detail of `id` (`on`: revealed). Masked spans need
     /// nothing from the source; a view Kludge masks itself (`http show`)
     /// is fetched again revealed.

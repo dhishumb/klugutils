@@ -15,7 +15,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
@@ -358,6 +358,29 @@ enum Thumb {
 /// whether they have to act without one (hidden).
 pub static VISIBLE: AtomicBool = AtomicBool::new(false);
 
+/// Mirrors the panel's window focus (3.22.1), for `main::dispatch`: a
+/// hotkey while the panel is up behind another app brings it back
+/// instead of closing it. True from a show; false once the window is seen
+/// unfocused, and on hide.
+pub static FOCUSED: AtomicBool = AtomicBool::new(false);
+
+// The last value this thread wrote to `FOCUSED`: tests run in parallel and
+// all write the one static.
+#[cfg(test)]
+thread_local! {
+    static FOCUSED_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// The rows of a panel tucked away (3.22.1, `TUCK_KEY`); 0: none is.
+/// The toggle brings it back at that size.
+static TUCKED_ROWS: AtomicUsize = AtomicUsize::new(0);
+
+/// The rows a tucked panel (`tucked`, its rows) comes back with: the
+/// toggle brings it back as it was; any other show opens its own view.
+fn tucked_rows(event: Event, tucked: Option<usize>) -> Option<usize> {
+    tucked.filter(|_| event == Event::Toggle)
+}
+
 /// The clipboard's current section (`Tab::index`): ⌃⇧v reopens it, and
 /// the native show path sizes the window for it.
 static CLIP_SECTION: AtomicU8 = AtomicU8::new(0);
@@ -371,6 +394,10 @@ fn clip_section() -> usize {
 /// ⌃⇧v / `pluck show`, one per source for the launcher, the lines of a
 /// `pluck menu`. Safe from any thread.
 pub fn rows_on_show(panel_rows: usize, event: Event) -> usize {
+    let tucked = TUCKED_ROWS.load(Ordering::Acquire);
+    if let Some(rows) = tucked_rows(event, (tucked > 0).then_some(tucked)) {
+        return rows;
+    }
     let n = match event {
         Event::ShowMenu => sources::root_len_on_show(),
         // Always more processes than rows; size for the full panel. The
@@ -517,6 +544,15 @@ fn fit_crumbs(crumbs: &[String], fits: impl Fn(&str) -> bool) -> String {
 /// monospace).
 pub const EXPAND_KEY: &str = "Ctrl+Shift+m";
 
+/// Tucks the panel away (3.22.1: "can i get a keybind to move it back? if
+/// i need", the user, now that it stays up over other windows): hidden
+/// with everything kept, the view, a run going on in it, the search, a
+/// pending `pluck menu`; the toggle hotkey brings it back as it was.
+/// Taken before every view's keys. (Settings suggested it once for the
+/// HTTP hotkey, a global chord that would take it from the panel; the
+/// example is now `Ctrl+Shift+u`.)
+pub const TUCK_KEY: &str = "Ctrl+Shift+h";
+
 /// A reading view's footer (3.22.0): compact, its keys in their order
 /// while they `fit`, then `Ctrl+Shift+m more room` (the full list is in
 /// each view's Help); expanded, every key and `Ctrl+Shift+m less room`.
@@ -538,8 +574,14 @@ fn fit_footer(text: &str, expanded: bool, fits: impl Fn(&str) -> bool) -> String
 }
 
 /// After showing, the window reports "unfocused" for a frame or two until
-/// the OS makes it key. Don't treat that as the user clicking away.
+/// the OS makes it key. Until it has been seen focused, and for this
+/// long, that is not taken as the user going to another app (3.22.1:
+/// which no longer hides the panel; it only marks it as behind one).
 const FOCUS_GRACE: Duration = Duration::from_millis(1000);
+/// A press this soon after the panel got the focus back from another app
+/// is the click that brought it back (AppKit can report the focus a frame
+/// before the press).
+const FOCUS_CLICK: Duration = Duration::from_millis(300);
 /// How often the Processes source re-runs `ps` while it is open.
 const PROCESS_REFRESH: Duration = Duration::from_secs(2);
 /// How long a signal's result stays in the footer.
@@ -613,6 +655,25 @@ pub struct PluckApp {
 
     visible: bool,
     shown_at: Option<Instant>,
+    /// The window has the focus (3.22.1, `FOCUSED`): set on show, then
+    /// what the viewport says once it is past the show's flicker
+    /// (`track_focus`).
+    focused: bool,
+    /// The viewport has said "focused" since the last show.
+    seen_focus: bool,
+    /// When the panel last got the focus back from another app.
+    regained_at: Option<Instant>,
+    /// The last press on the panel was the one that brought it back from
+    /// another app: its click selects a row but does not act on it, so
+    /// clicking back never pastes or sends.
+    focus_click: bool,
+    /// Something was handed to another app's window from this show (a
+    /// run in a Ply pane, a note in an editor, 3.22.1): when it lands
+    /// there, the panel hides, as losing the focus used to make it.
+    handoff: bool,
+    /// Tucked away (`TUCK_KEY`): hidden with its state kept; the toggle
+    /// brings it back as it was (`untuck`).
+    tucked: bool,
     window_configured: bool,
     /// Can we synthesize the paste keystroke? Re-checked on every show so
     /// the footer hint clears as soon as the grant lands (no restart).
@@ -664,8 +725,9 @@ pub struct PluckApp {
     /// The note editor's fields (meaningful in `View::Note`).
     note: NoteEdit,
     /// What handing a note to an outside editor said (3.19.0; from its
-    /// thread, shown in the footer).
-    outside_said: Arc<std::sync::Mutex<Option<String>>>,
+    /// thread, shown in the footer), and whether it opened there (3.22.1:
+    /// the panel then hides).
+    outside_said: Arc<std::sync::Mutex<Option<(String, bool)>>>,
     /// The open detail's JSON view (3.19.0, `jsonui`).
     json: jsonui::JsonCache,
     /// A code hit's preview beside the list (3.21.0, `preview`).
@@ -736,6 +798,12 @@ impl PluckApp {
             visible: false,
             accessibility_ok: platform::accessibility_trusted(false),
             shown_at: None,
+            focused: false,
+            seen_focus: false,
+            regained_at: None,
+            focus_click: false,
+            handoff: false,
+            tucked: false,
             window_configured: false,
             monitor: None,
             applied: None,
@@ -815,6 +883,12 @@ impl PluckApp {
             visible: true,
             accessibility_ok: true,
             shown_at: None,
+            focused: true,
+            seen_focus: true,
+            regained_at: None,
+            focus_click: false,
+            handoff: false,
+            tucked: false,
             window_configured: true,
             monitor: None,
             applied: None,
@@ -1307,6 +1381,20 @@ impl PluckApp {
             self.selected = row;
             self.scroll_to_selected = true;
         }
+        // A run or a go-to that reached Ply's window (3.22.1): the panel
+        // hides, as losing the focus to it used to make it. Every tree's
+        // flag is taken, so one from an earlier show never fires later.
+        let mut landed = false;
+        for id in [SourceId::Kludge, SourceId::Http, SourceId::Issei] {
+            if let Some(s) = self.registry.get_mut(id) {
+                landed |= s.take_handoff();
+            }
+        }
+        if landed && self.handoff {
+            say!("panel: handed off to Ply; hiding");
+            self.hide(ctx);
+            return;
+        }
         // A run view shown over another source still reports its end.
         if let Some(d) = &self.detail
             && Some(d.source) != self.open_source()
@@ -1456,13 +1544,16 @@ impl PluckApp {
                 self.drop_detail();
                 self.descend(sources::kludge::PICK);
             }
+            // `ply run` raises Ply's window: once it has, the panel hides.
             Op::RunIn(n) => {
                 if k.run_in(n, &wake) {
+                    self.handoff = true;
                     self.ascend();
                 }
             }
             Op::RunTyped { of, place } => {
                 if k.run_at(of, place, &wake) {
+                    self.handoff = true;
                     self.ascend();
                 }
             }
@@ -1587,7 +1678,9 @@ impl PluckApp {
         use sources::issei::RunIn;
         match r {
             RunIn::Wait => {}
+            // In Ply (a run, or a go to its pane): hides once Ply has it.
             RunIn::Started => {
+                self.handoff = true;
                 self.ascend();
             }
             RunIn::Here(of) => {
@@ -2122,8 +2215,27 @@ impl PluckApp {
         );
     }
 
-    /// Show the panel on `view` (or, already visible, switch to it).
+    /// Show the panel on `view` (or, already visible, switch to it). A
+    /// tucked panel switches as a visible one does (`enter_view`: a run
+    /// view closes, the run goes on).
     fn show(&mut self, ctx: &egui::Context, view: View) {
+        self.wake_up();
+        self.enter_view(view);
+        self.reveal_panel(ctx);
+    }
+
+    /// Ctrl+Shift+v on a tucked panel (3.22.1): back as it was, the view,
+    /// a run and its output, the search and the highlight, on the monitor
+    /// under the cursor.
+    fn untuck(&mut self, ctx: &egui::Context) {
+        say!("panel back from tucked away");
+        self.wake_up();
+        self.reveal_panel(ctx);
+    }
+
+    /// Before a hidden panel shows: the app to hand focus back to, the
+    /// Accessibility grant, the monitor under the cursor.
+    fn wake_up(&mut self) {
         if !self.visible {
             // Snapshot the frontmost app BEFORE we take focus, so paste
             // can hand focus back to it.
@@ -2131,7 +2243,23 @@ impl PluckApp {
             self.accessibility_ok = platform::accessibility_trusted(false);
             self.monitor = platform::cursor_monitor();
         }
-        self.enter_view(view);
+        self.set_tucked(false);
+    }
+
+    fn set_tucked(&mut self, on: bool) {
+        if self.tucked != on {
+            self.tucked = on;
+            let rows = if on {
+                self.applied.map_or(self.cfg.panel_rows, |a| a.1).max(1)
+            } else {
+                0
+            };
+            TUCKED_ROWS.store(rows, Ordering::Release);
+        }
+    }
+
+    /// Size the panel for its view, and make it visible and focused.
+    fn reveal_panel(&mut self, ctx: &egui::Context) {
         let rows = self.wanted_rows(self.list_len(self.rows().len()));
         self.reposition(ctx, rows);
         let what = match &self.view {
@@ -2149,12 +2277,70 @@ impl PluckApp {
             self.visible = true;
             VISIBLE.store(true, Ordering::Release);
             self.shown_at = Some(Instant::now());
+            self.set_focused(true);
+            self.seen_focus = false;
+        }
+    }
+
+    /// The window's focus as the panel knows it, and `FOCUSED` with it.
+    fn set_focused(&mut self, on: bool) {
+        self.focused = on;
+        FOCUSED.store(on, Ordering::Release);
+        #[cfg(test)]
+        FOCUSED_HERE.with(|f| f.set(Some(on)));
+    }
+
+    /// Follow the window's focus (3.22.1). Losing it no longer hides the
+    /// panel ("i think it persisting and using escape for closing is
+    /// better since today i was running an http call and work and while
+    /// it was running started doing something on other screen and the
+    /// run/window closed without me seeing what happened", the user): it
+    /// stays where it is, a run in it keeps going, until Esc, the hotkey
+    /// or an action closes it. On the way out the app the user went to
+    /// becomes the one a paste goes back to, once per change. A press on
+    /// the panel while it is not focused asks for the focus, so typing
+    /// lands here (AppKit makes a clicked window key; this is the backup),
+    /// and that click selects a row without acting on it (`focus_click`).
+    fn track_focus(&mut self, ctx: &egui::Context) {
+        if !self.visible {
+            return;
+        }
+        let (now, pressed) = ctx.input(|i| (i.viewport().focused, i.pointer.any_pressed()));
+        if pressed {
+            let just_back = self.regained_at.is_some_and(|t| t.elapsed() < FOCUS_CLICK);
+            self.focus_click = !self.focused || now != Some(true) || just_back;
+        }
+        match now {
+            Some(true) => {
+                self.seen_focus = true;
+                if !self.focused {
+                    say!("panel focused");
+                    if self.shown_at.is_some_and(|t| t.elapsed() > FOCUS_GRACE) {
+                        self.regained_at = Some(Instant::now());
+                    }
+                    self.set_focused(true);
+                }
+            }
+            Some(false) => {
+                let past_grace = self.shown_at.is_none_or(|t| t.elapsed() > FOCUS_GRACE);
+                if self.focused && (self.seen_focus || past_grace) {
+                    say!("panel behind another app; it stays open");
+                    self.set_focused(false);
+                    focus::capture_prev_app();
+                }
+                if pressed && !self.focused {
+                    say!("panel clicked while not focused; raising");
+                    platform::raise_window();
+                }
+            }
+            None => {}
         }
     }
 
     /// Hide the panel. A pending `pluck menu` is answered "cancelled".
     fn hide(&mut self, ctx: &egui::Context) {
-        // Every way out of the editor saves it (Esc, Ctrl+Enter, focus lost).
+        // Every way out of the editor saves it (Esc, Ctrl+Enter, the
+        // hotkey again, a handoff to an outside editor).
         self.commit_note();
         // A detail's token or secret does not outlive the panel; nor do
         // revealed profile values or a value being typed.
@@ -2195,6 +2381,50 @@ impl PluckApp {
         self.visible = false;
         VISIBLE.store(false, Ordering::Release);
         self.shown_at = None;
+        self.set_focused(false);
+        self.handoff = false;
+        self.set_tucked(false);
+    }
+
+    /// `TUCK_KEY` (3.22.1): out of the way, nothing closed. The window is
+    /// ordered out as on hide (its level and subrole stay: Tatami skips
+    /// it; nothing is put behind other windows), but the view, a detail
+    /// and a run in it (its output keeps arriving in its buffer: no frame
+    /// is needed), the search, a key being edited and a pending `pluck
+    /// menu` all stay. Only what is shown revealed is masked again. A run
+    /// that ends meanwhile does not bring it back: the toggle does.
+    fn tuck(&mut self, ctx: &egui::Context) {
+        if !self.visible {
+            return;
+        }
+        // The note is saved, as the autosave would.
+        if self.in_note() && self.note.changed_at.is_some() {
+            self.commit_note();
+        }
+        if self.revealed {
+            self.revealed = false;
+            if let Some(d) = self.detail.clone() {
+                let wake = self.waker(ctx);
+                if let Some(s) = self.registry.get_mut(d.source) {
+                    s.reveal(d.id, false, &wake);
+                }
+            }
+        }
+        self.value_shown = false;
+        for id in [SourceId::Kludge, SourceId::Http, SourceId::Issei] {
+            if let Some(s) = self.registry.get_mut(id) {
+                s.on_tuck();
+            }
+        }
+        say!("panel tucked away (its view kept)");
+        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        self.visible = false;
+        VISIBLE.store(false, Ordering::Release);
+        self.shown_at = None;
+        self.set_focused(false);
+        // A run handed to Ply meanwhile does not hide it later.
+        self.handoff = false;
+        self.set_tucked(true);
     }
 
     fn cancel_menu(&mut self) {
@@ -2219,6 +2449,8 @@ impl PluckApp {
             Event::Toggle => {
                 if self.visible {
                     self.hide(ctx);
+                } else if self.tucked {
+                    self.untuck(ctx);
                 } else {
                     self.show(ctx, clipboard_view());
                 }
@@ -2232,7 +2464,9 @@ impl PluckApp {
                 }
             }
             Event::ShowMenu => self.show(ctx, View::Root),
-            // Again while the editor is up: save and close.
+            // Again while the editor is up: save and close. Up behind
+            // another app (3.22.1), `main::dispatch` raised it: it stays.
+            Event::NewNote if self.visible && self.in_note() && !self.focused => {}
             Event::NewNote if self.visible && self.in_note() => self.hide(ctx),
             Event::NewNote => {
                 self.cancel_menu();
@@ -3897,7 +4131,8 @@ impl PluckApp {
         {
             self.status = Some((msg, Instant::now()));
         }
-        // A Running in Ply row's detail: Ctrl+g goes to its pane.
+        // A Running in Ply row's detail: Ctrl+g goes to its pane (and
+        // the panel hides once Ply is there, 3.22.1).
         if source == SourceId::Issei
             && chord(Key::G)
             && let Some(msg) = self
@@ -3906,6 +4141,7 @@ impl PluckApp {
                 .as_mut()
                 .and_then(|i| i.focus(id, &wake))
         {
+            self.handoff = true;
             self.status = Some((msg, Instant::now()));
         }
         if let Some(OpenDetail {
@@ -4138,6 +4374,7 @@ impl PluckApp {
                 .as_mut()
                 .and_then(|i| i.focus(id, &wake))
             {
+                self.handoff = true;
                 self.status = Some((msg, Instant::now()));
                 return true;
             }
@@ -4200,6 +4437,11 @@ impl PluckApp {
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context, items: &[Row]) {
+        // Ctrl+Shift+h (3.22.1, `TUCK_KEY`): tucked away, in every view.
+        if self.visible && editor::lead_key(ctx, Key::H, true) {
+            self.tuck(ctx);
+            return;
+        }
         // Ctrl+Shift+m (3.22.0): a reading view expanded or compact (in
         // the note editor, which is no reading view, it is monospace).
         if self.reading_kind().is_some()
@@ -4789,6 +5031,10 @@ impl PluckApp {
             } else {
                 vec![scroll.to_string()]
             };
+            // A run (3.22.1): it can be put out of the way and keep going.
+            if self.detail_run {
+                hints.push(format!("{TUCK_KEY} tuck away"));
+            }
             hints.push(format!("{m}c copy"));
             let src = self.registry.get(d.source);
             let secret = self.detail_content().is_some_and(|c| c.body.has_secret());
@@ -5626,14 +5872,10 @@ impl PluckApp {
             self.handle_event(&ctx, ev);
         }
 
-        if self.visible {
-            let focused = ctx.input(|i| i.viewport().focused);
-            let past_grace = self.shown_at.is_none_or(|t| t.elapsed() > FOCUS_GRACE);
-            if focused == Some(false) && past_grace {
-                say!("window lost focus");
-                self.hide(&ctx);
-            }
-        }
+        // After the events: one sent while the panel was behind another
+        // app is handled as such (the hotkey for the editor brings it
+        // back rather than closing it).
+        self.track_focus(&ctx);
 
         if self.processes_due() {
             self.refresh_processes(true);
@@ -5665,8 +5907,13 @@ impl PluckApp {
             self.note_reload();
         }
         self.sync_preview(&ctx, &items);
-        if let Some(msg) = self.outside_said.lock().ok().and_then(|mut s| s.take()) {
+        if let Some((msg, went)) = self.outside_said.lock().ok().and_then(|mut s| s.take()) {
             self.status = Some((msg, Instant::now()));
+            // The editor opened (a Ply pane, TextEdit): it has the user now.
+            if went && self.handoff && self.visible {
+                say!("panel: the note is in its editor; hiding");
+                self.hide(&ctx);
+            }
         }
         self.fit_to_content(&ctx, self.list_len(items.len()));
 
@@ -5756,7 +6003,11 @@ impl PluckApp {
                 );
                 if let Some(i) = clicked {
                     self.selected = i;
-                    self.activate_row(&ctx, items[i].clone());
+                    if std::mem::take(&mut self.focus_click) {
+                        say!("click brought the panel back: row selected, not run");
+                    } else {
+                        self.activate_row(&ctx, items[i].clone());
+                    }
                 }
             });
 
@@ -7272,7 +7523,8 @@ mod tests {
     /// 3.16.0: with Ply 2.7.0, Enter on a launch opens "where should this
     /// run?" with the place picked last highlighted (3.17.4: while its
     /// session has a window open), and Enter there runs it in a new Ply
-    /// tab and leaves the picker.
+    /// tab and leaves the picker (3.22.1: and the panel hides once it is
+    /// running there).
     #[test]
     fn an_issei_launch_asks_where_and_enter_twice_runs_it_in_ply() {
         let ctx = egui::Context::default();
@@ -7328,6 +7580,9 @@ mod tests {
             "--tab".into()
         ])));
         assert!(!f.calls.lock().unwrap().iter().any(|c| c[0] == "launch"));
+        // 3.22.1: Ply raised its window, so the panel hid (losing the
+        // focus to it no longer does).
+        assert!(!app.visible, "hidden once Ply has it");
     }
 
     /// Issei on a fake CLI: a key edited through the panel's key modes
@@ -8548,7 +8803,14 @@ mod tests {
         // Typing: the search rows, still no call until Enter.
         frame(&mut app, &ctx, vec![egui::Event::Text("ab".into())]);
         assert!(cli.calls.lock().unwrap().is_empty());
-        app.selected = app.rows().len() - 1;
+        // The root's hits include real processes (`ps`): one named like
+        // this test binary (`pluck-<hash>`) can hold "ab". List them now
+        // (not again for 2 s) and take the search row by its text.
+        app.refresh_processes(false);
+        app.selected = texts(&app)
+            .iter()
+            .position(|t| t == "Search Google: ab")
+            .unwrap();
         frame(
             &mut app,
             &ctx,
@@ -9007,5 +9269,427 @@ mod tests {
             .filter(|(_, t)| names_a_product(t).is_some())
             .collect();
         assert!(bad.is_empty(), "labels naming a product: {bad:#?}");
+    }
+
+    // ───────── 3.22.1: the panel stays up; Ctrl+Shift+h tucks it away ─────────
+
+    /// One whole frame with the window's focus as `focused` says (None:
+    /// the backend did not say, as in the other tests).
+    fn frame_focused(
+        app: &mut PluckApp,
+        ctx: &egui::Context,
+        focused: Option<bool>,
+        events: Vec<egui::Event>,
+    ) {
+        app.cfg_gen = config::generation();
+        app.snap_gen = store::generation();
+        app.notes_gen = notes::generation();
+        let mut input = egui::RawInput {
+            events,
+            ..Default::default()
+        };
+        if let Some(v) = input.viewports.get_mut(&egui::ViewportId::ROOT) {
+            v.focused = focused;
+        }
+        ctx.run_ui(input, |ui| app.frame_ui(ui))
+            .textures_delta
+            .clear();
+    }
+
+    /// Kludge's Index all roots started and shown in its run view: the
+    /// fake's `kg index --all` runs 2 s, then prints `indexed`.
+    fn running_index(app: &mut PluckApp, ctx: &egui::Context) -> u64 {
+        app.enter_view(View::open(SourceId::Kludge, 0, true));
+        let wake = app.waker(ctx);
+        let k = app.registry.kludge.as_mut().unwrap();
+        settle(k, &[0, 9], "", |k| {
+            k.rows_at(&[0, 9], 0, "")
+                .first()
+                .is_some_and(|r| matches!(r, Row::Node { text, .. } if text == "Index all roots"))
+        });
+        let row = k.rows_at(&[0, 9], 0, "")[0].clone();
+        let Action::Detail(n) = k.activate(&row) else {
+            panic!("Enter explains it")
+        };
+        let Some(sources::kludge::Op::Run(n)) = k.ctrl_enter(n) else {
+            panic!("Ctrl+Enter runs it")
+        };
+        let run = k.start_run(n, &wake).unwrap();
+        assert!(k.running(run));
+        app.open_detail(ctx, SourceId::Kludge, run);
+        assert!(app.detail_run, "a run view");
+        run
+    }
+
+    fn run_text(app: &PluckApp) -> String {
+        app.detail_content()
+            .and_then(|d| d.body.copy_text())
+            .map(|(t, _)| t)
+            .unwrap_or_default()
+    }
+
+    /// Clicking back on the panel from another app selects, never pastes
+    /// or sends: the press that brings it back is a `focus_click`.
+    #[test]
+    fn the_click_that_brings_the_panel_back_does_not_act_on_its_row() {
+        let ctx = egui::Context::default();
+        let (mut app, _f) = kludge_app();
+        app.shown_at = Some(Instant::now() - Duration::from_secs(5));
+        let press = |pressed| {
+            vec![egui::Event::PointerButton {
+                pos: egui::pos2(10.0, 10.0),
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            }]
+        };
+        frame_focused(&mut app, &ctx, Some(true), vec![]);
+        frame_focused(&mut app, &ctx, Some(false), vec![]);
+        assert!(!app.focused);
+        // Pressed while behind another app: that click only focuses.
+        frame_focused(&mut app, &ctx, Some(false), press(true));
+        assert!(app.focus_click);
+        // AppKit reporting the focus a frame before the press: the same.
+        frame_focused(&mut app, &ctx, Some(false), press(false));
+        frame_focused(&mut app, &ctx, Some(false), vec![]);
+        app.focus_click = false;
+        frame_focused(&mut app, &ctx, Some(true), vec![]);
+        frame_focused(&mut app, &ctx, Some(true), press(true));
+        assert!(app.focus_click, "a press just after the focus came back");
+        frame_focused(&mut app, &ctx, Some(true), press(false));
+        // Focused a while: a click acts again.
+        app.regained_at = Some(Instant::now() - Duration::from_secs(1));
+        frame_focused(&mut app, &ctx, Some(true), press(true));
+        assert!(!app.focus_click);
+    }
+
+    /// "when i run an http call … and click somewhere else the pluck menu
+    /// closes": the window losing the focus, well past the old 1 s grace
+    /// and mid-run, leaves the panel up with its run view; the focus is
+    /// followed (`FOCUSED`), and false again after a hide.
+    #[test]
+    fn losing_the_focus_leaves_the_panel_up_with_its_run() {
+        let ctx = egui::Context::default();
+        let (mut app, _f) = kludge_app();
+        let run = running_index(&mut app, &ctx);
+        app.shown_at = Some(Instant::now() - Duration::from_secs(5));
+        frame_focused(&mut app, &ctx, Some(true), vec![]);
+        assert!(app.focused);
+        for _ in 0..5 {
+            frame_focused(&mut app, &ctx, Some(false), vec![]);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(app.visible, "focus lost: still up");
+        assert!(!app.focused, "behind another app");
+        assert_eq!(FOCUSED_HERE.with(|f| f.get()), Some(false));
+        assert_eq!(
+            app.detail,
+            Some(OpenDetail {
+                source: SourceId::Kludge,
+                id: run
+            }),
+            "the run view is still there"
+        );
+        // A click on it while unfocused (the raise is a no-op without a
+        // window) changes nothing else; focused again, it says so.
+        frame_focused(
+            &mut app,
+            &ctx,
+            Some(false),
+            vec![egui::Event::PointerButton {
+                pos: egui::pos2(10.0, 10.0),
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(app.visible);
+        frame_focused(&mut app, &ctx, Some(true), vec![]);
+        assert!(app.focused && app.visible);
+        assert_eq!(FOCUSED_HERE.with(|f| f.get()), Some(true));
+        // Esc in the run view: back to its list, the run going on.
+        frame_focused(
+            &mut app,
+            &ctx,
+            Some(true),
+            vec![key_event(Key::Escape, Modifiers::NONE)],
+        );
+        assert!(app.detail.is_none() && app.visible);
+        app.hide(&ctx);
+        assert!(!app.focused);
+        assert_eq!(FOCUSED_HERE.with(|f| f.get()), Some(false), "false on hide");
+    }
+
+    /// Right after a show the window says "unfocused" until the OS makes
+    /// it key: before it has been focused, within the grace, that is not
+    /// the user going elsewhere.
+    #[test]
+    fn the_flicker_after_a_show_is_not_taken_as_going_elsewhere() {
+        let ctx = egui::Context::default();
+        let (mut app, _f) = kludge_app();
+        app.visible = false;
+        app.focused = false;
+        app.show(&ctx, View::Root);
+        assert!(app.focused && !app.seen_focus);
+        frame_focused(&mut app, &ctx, Some(false), vec![]);
+        assert!(app.visible && app.focused, "within the grace");
+        // Past it, unfocused is unfocused (and still up).
+        app.shown_at = Some(Instant::now() - FOCUS_GRACE * 2);
+        frame_focused(&mut app, &ctx, Some(false), vec![]);
+        assert!(app.visible && !app.focused);
+    }
+
+    /// The note hotkey on the open editor saves and closes it, but not
+    /// while the panel is behind another app (`main::dispatch` raised
+    /// it): the note stays as it is.
+    #[test]
+    fn the_note_hotkey_brings_a_note_behind_another_app_back() {
+        let ctx = egui::Context::default();
+        let mut app = PluckApp::for_test(registry());
+        app.enter_view(View::Note {
+            id: None,
+            from: NoteFrom::Hotkey,
+        });
+        app.focused = false;
+        app.handle_event(&ctx, Event::NewNote);
+        assert!(app.visible && app.in_note(), "raised, kept");
+        app.focused = true;
+        app.handle_event(&ctx, Event::NewNote);
+        assert!(!app.visible, "focused: saved and closed, as before");
+    }
+
+    /// A note handed to an outside editor (Ctrl+Shift+e) used to close
+    /// with the focus going to the editor's window; now the panel hides
+    /// once the editor says it opened, and stays (saying why) when it
+    /// did not, or when the handoff was from an earlier show.
+    #[test]
+    fn a_note_opened_in_its_editor_hides_the_panel_and_a_failure_stays() {
+        let ctx = egui::Context::default();
+        let mut app = PluckApp::for_test(registry());
+        let note = View::Note {
+            id: None,
+            from: NoteFrom::Hotkey,
+        };
+        app.enter_view(note.clone());
+        // As `note_open_outside` leaves it while its thread runs.
+        app.handoff = true;
+        *app.outside_said.lock().unwrap() = Some(("Ply: no daemon".into(), false));
+        frame(&mut app, &ctx, vec![]);
+        assert!(app.visible, "not opened: the panel stays");
+        assert_eq!(app.status.as_ref().unwrap().0, "Ply: no daemon");
+        *app.outside_said.lock().unwrap() = Some(("Kludge: Ply work · tab 2".into(), true));
+        frame(&mut app, &ctx, vec![]);
+        assert!(!app.visible, "opened: hidden");
+        assert_eq!(app.status.as_ref().unwrap().0, "Kludge: Ply work · tab 2");
+        assert!(!app.handoff, "a hide clears it");
+        // One landing after a later show (the panel was closed meanwhile).
+        app.show(&ctx, note);
+        *app.outside_said.lock().unwrap() = Some(("Kludge: Ply work · tab 3".into(), true));
+        frame(&mut app, &ctx, vec![]);
+        assert!(app.visible, "not this show's");
+    }
+
+    /// Open editor in a Ply pane (`ply run`): Ply raises its window, and
+    /// once it has, the panel hides (3.22.1; before, the focus going to
+    /// Ply's window closed it).
+    #[test]
+    fn open_editor_in_ply_hides_the_panel_once_ply_has_it() {
+        let ctx = egui::Context::default();
+        let (mut k, _f) = fake();
+        k.home = Some(std::path::PathBuf::from("/Users/me"));
+        let ply = Arc::new(crate::ply::tests::FakePly::new(
+            "ply 2.7.0\n",
+            crate::ply::tests::LS,
+        ));
+        k.ply = Some(ply.clone());
+        settle(&mut k, &[3], "", |k| k.rows_at(&[3], 0, "").len() > 1);
+        let row = k.rows_at(&[3], 0, "")[0].clone();
+        let Action::Kludge(op) = k.activate(&row) else {
+            panic!("a place row")
+        };
+        let mut reg = registry();
+        reg.kludge = Some(k);
+        let mut app = PluckApp::for_test(reg);
+        app.enter_view(View::open(SourceId::Kludge, 0, true));
+        app.kludge_op(&ctx, SourceId::Kludge, op);
+        assert!(app.handoff && app.visible);
+        settle_app(&mut app, &ctx, |a| !a.visible);
+        assert!(ply.calls().iter().any(|c| c[0] == "run"));
+        assert!(!app.visible, "hidden once Ply has it");
+        assert!(
+            app.status
+                .as_ref()
+                .is_some_and(|s| s.0.contains("open in Ply")),
+            "{:?}",
+            app.status
+        );
+    }
+
+    fn tuck_key() -> egui::Event {
+        key_event(Key::H, Modifiers::CTRL | Modifiers::SHIFT)
+    }
+
+    /// "can i get a keybind to move it back?": Ctrl+Shift+h mid-run hides
+    /// it with everything kept; the run ends meanwhile (no frame runs, the
+    /// panel does not come back by itself); the toggle brings it back to
+    /// the same run view, its whole output there.
+    #[test]
+    fn tucked_mid_run_the_toggle_brings_back_the_same_run_with_all_its_output() {
+        let ctx = egui::Context::default();
+        let (mut app, _f) = kludge_app();
+        let run = running_index(&mut app, &ctx);
+        let (view, selected) = (app.view.clone(), app.selected);
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            app.footer_text().contains("Ctrl+Shift+h tuck away"),
+            "{}",
+            app.footer_text()
+        );
+        assert!(
+            app.registry.kludge.as_ref().unwrap().running(run),
+            "mid-run"
+        );
+        frame(&mut app, &ctx, vec![tuck_key()]);
+        assert!(!app.visible && app.tucked);
+        // The run ends while it is tucked: nothing brings it back.
+        assert!(wait_run_end(&app, run).is_some(), "the run ended");
+        let all = run_text(&app);
+        assert!(
+            all.contains("indexed"),
+            "what came in while tucked: {all:?}"
+        );
+        assert!(!app.visible, "still tucked");
+        app.handle_event(&ctx, Event::Toggle);
+        assert!(app.visible && !app.tucked);
+        assert_eq!(app.view, view);
+        assert_eq!(app.selected, selected);
+        assert_eq!(
+            app.detail,
+            Some(OpenDetail {
+                source: SourceId::Kludge,
+                id: run
+            })
+        );
+        assert!(app.detail_run && app.detail_follow, "following its tail");
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(run_text(&app), all, "nothing lost");
+        // Another show while tucked opens its own view: the run view
+        // closes, the run is still listed (its last run).
+        frame(&mut app, &ctx, vec![tuck_key()]);
+        assert!(app.tucked);
+        app.handle_event(&ctx, Event::ShowMenu);
+        assert!(app.visible && !app.tucked);
+        assert_eq!(app.view, View::Root);
+        assert!(app.detail.is_none());
+    }
+
+    /// Ctrl+Shift+h mid-run, then another show hotkey: its view, as a
+    /// show does; the run is not stopped.
+    #[test]
+    fn another_show_on_a_tucked_run_switches_and_the_run_goes_on() {
+        let ctx = egui::Context::default();
+        let (mut app, f) = kludge_app();
+        let run = running_index(&mut app, &ctx);
+        frame(&mut app, &ctx, vec![tuck_key()]);
+        app.handle_event(&ctx, Event::ShowProcesses);
+        assert_eq!(app.open_source(), Some(SourceId::Processes));
+        assert!(app.detail.is_none());
+        let end = wait_run_end(&app, run).expect("the run went on to its end");
+        assert!(!end.contains("stop"), "not stopped: {end}");
+        assert!(
+            f.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c[..] == ["kg", "index", "--all"])
+        );
+        let k = app.registry.kludge.as_ref().unwrap();
+        assert!(
+            k.has_run((run & !sources::kludge::RUN_ID) as usize),
+            "its last run is kept"
+        );
+    }
+
+    /// How run `run` ended (its view's last line), waiting up to 3 s
+    /// without a frame: its output and its end come from its thread.
+    fn wait_run_end(app: &PluckApp, run: u64) -> Option<String> {
+        let t = Instant::now();
+        loop {
+            let d = app.registry.kludge.as_ref().and_then(|k| k.detail(run));
+            if let Some(sources::Detail {
+                body:
+                    sources::Body::Rich {
+                        run: Some(sources::RunState::Done(e)),
+                        ..
+                    },
+                ..
+            }) = d
+            {
+                return Some(e);
+            }
+            if t.elapsed() > Duration::from_secs(3) {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Tucking masks a revealed secret again (only that: the view stays).
+    #[test]
+    fn a_revealed_secret_is_masked_again_when_tucked() {
+        let ctx = egui::Context::default();
+        let mut app = tree_app();
+        app.enter_view(View::open(SourceId::Clipboard, 3, false));
+        app.registry
+            .clipboard
+            .view_with(7, "work token", "fake-secret-value-9876");
+        app.detail = Some(OpenDetail {
+            source: SourceId::Clipboard,
+            id: 7,
+        });
+        press(&mut app, &ctx, Key::E, Modifiers::CTRL);
+        assert!(app.revealed);
+        press(&mut app, &ctx, Key::H, Modifiers::CTRL | Modifiers::SHIFT);
+        assert!(app.tucked && !app.revealed, "masked again");
+        app.handle_event(&ctx, Event::Toggle);
+        assert!(app.visible && !app.revealed);
+        assert_eq!(app.detail.as_ref().map(|d| d.id), Some(7), "the view kept");
+        assert!(app.footer_text().contains("Ctrl+e reveal"));
+    }
+
+    /// A pending `pluck menu` is not answered when the panel is tucked;
+    /// the toggle brings it back; a hide still cancels it.
+    #[test]
+    fn a_tucked_menu_stays_pending() {
+        let ctx = egui::Context::default();
+        let mut reg = registry();
+        reg.menu = Some(MenuSource::new(
+            u64::MAX - 7,
+            vec!["alpha".into(), "beta".into()],
+            None,
+        ));
+        let mut app = PluckApp::for_test(reg);
+        app.enter_view(View::open(SourceId::Menu, 0, false));
+        app.query = "be".into();
+        frame(&mut app, &ctx, vec![tuck_key()]);
+        assert!(app.tucked);
+        assert!(app.registry.menu.is_some(), "not answered");
+        assert_eq!(app.query, "be", "the search kept");
+        app.handle_event(&ctx, Event::Toggle);
+        assert_eq!(app.open_source(), Some(SourceId::Menu));
+        assert_eq!(app.query, "be");
+        app.hide(&ctx);
+        assert!(app.registry.menu.is_none(), "a hide cancels it");
+    }
+
+    /// The native show path sizes a tucked panel's toggle for the rows it
+    /// had; any other show for its own view.
+    #[test]
+    fn a_tucked_panel_comes_back_at_its_size_on_the_toggle_only() {
+        assert_eq!(tucked_rows(Event::Toggle, Some(6)), Some(6));
+        assert_eq!(tucked_rows(Event::Toggle, None), None);
+        for e in [Event::Show, Event::ShowMenu, Event::NewNote, Event::Menu] {
+            assert_eq!(tucked_rows(e, Some(6)), None, "{e:?}");
+        }
     }
 }
