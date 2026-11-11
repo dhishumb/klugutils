@@ -71,4 +71,5 @@ Work Mac: done 2026-11-06. The user upgraded each product by hand (not upgrade-a
 - **Ermine:** checked read-only. Its unit tests read only `$DHISHUMB_RECOVERY_PUB` (None otherwise), so the only gap is a shell that exports it, as Kludge and Ply had. Optional fix for its session.
 - **Pluck 3.20.0:** kg search hits and code details coloured, with a code view (gutter, syntax colour, folds, find, copy line and path, open in Kludge at a line, Alt+Down/Up between hits).
 - **Pluck 3.21.0:** JSON formatted in every view (Cloud S3/Valkey/DynamoDB, DB values, Kludge notes; clipboard items and notes read-only with Ctrl+o), JSON inside JSON strings expanded with masks kept, kg search previews the hit's function and leads with the file name. Not seen rendered yet.
-- **Install order (both Macs):** Ply 3.4.1, Kludge 7.4.0, Issei 2.2.1, Pluck 3.21.0.
+- **Pluck 3.22.0:** the main menu grouped (Clipboard, Notes, Browser, Code, Data & cloud, Run, System) with generic names; a Browser entry driving Ermine through ermine-cli (Google, self-hosted Confluence set in Settings › Browser, tabs, panes, bookmarks, extras); reading views open expanded (Ctrl+Shift+m toggles). Ermine's JSON shapes are from its RPC.md, not a live read (Ermine wasn't running); not seen on screen yet.
+- **Install order (both Macs):** Ply 3.4.1, Kludge 7.4.0, Issei 2.2.1, Pluck 3.22.0.
