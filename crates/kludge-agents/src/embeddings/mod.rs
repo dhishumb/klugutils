@@ -577,6 +577,24 @@ fn build_http(net: &NetworkConfig, default_timeout_ms: u64) -> Result<reqwest::C
     b.build().map_err(|e| e.to_string())
 }
 
+/// `e` and each error in its `source` chain, joined by `: ` (a source
+/// whose text the line already holds is skipped): `error sending request
+/// for url (..): operation timed out` - reqwest's top line alone never
+/// says why.
+pub fn error_chain(e: &dyn std::error::Error) -> String {
+    let mut out = e.to_string();
+    let mut src = e.source();
+    while let Some(s) = src {
+        let t = s.to_string();
+        if !t.is_empty() && !out.contains(&t) {
+            out.push_str(": ");
+            out.push_str(&t);
+        }
+        src = s.source();
+    }
+    out
+}
+
 #[derive(Clone)]
 struct OllamaBackend {
     endpoint: String,
@@ -599,11 +617,11 @@ impl OllamaBackend {
         for (k, v) in &self.extra_headers {
             req = req.header(k, v);
         }
-        let resp = req.send().await.map_err(|e| e.to_string())?;
+        let resp = req.send().await.map_err(|e| error_chain(&e))?;
         if !resp.status().is_success() {
             return Err(format!("embed status {}", resp.status()));
         }
-        let parsed: OllamaEmbedResp = resp.json().await.map_err(|e| e.to_string())?;
+        let parsed: OllamaEmbedResp = resp.json().await.map_err(|e| error_chain(&e))?;
         if parsed.embedding.is_empty() {
             return Err("empty embedding".into());
         }
@@ -684,11 +702,11 @@ impl OpenAiCompatBackend {
         for (k, v) in &self.extra_headers {
             req = req.header(k, v);
         }
-        let resp = req.send().await.map_err(|e| e.to_string())?;
+        let resp = req.send().await.map_err(|e| error_chain(&e))?;
         if !resp.status().is_success() {
             return Err(format!("embed status {}", resp.status()));
         }
-        let parsed: OpenAiEmbedResp = resp.json().await.map_err(|e| e.to_string())?;
+        let parsed: OpenAiEmbedResp = resp.json().await.map_err(|e| error_chain(&e))?;
         let v = parsed
             .data
             .into_iter()
@@ -941,6 +959,58 @@ mod tests {
             .enable_all()
             .build()
             .unwrap()
+    }
+
+    /// An error chain joins every source; one a line already holds is
+    /// not repeated.
+    #[test]
+    fn the_error_chain_names_every_source() {
+        #[derive(Debug)]
+        struct E(&'static str, Option<Box<E>>);
+        impl std::fmt::Display for E {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.0)
+            }
+        }
+        impl std::error::Error for E {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                self.1.as_deref().map(|e| e as _)
+            }
+        }
+        let e = E(
+            "error sending request for url (http://x/api/embeddings)",
+            Some(Box::new(E(
+                "client error (SendRequest)",
+                Some(Box::new(E("operation timed out", None))),
+            ))),
+        );
+        assert_eq!(
+            error_chain(&e),
+            "error sending request for url (http://x/api/embeddings): client error \
+(SendRequest): operation timed out"
+        );
+        let e = E("a: b", Some(Box::new(E("b", None))));
+        assert_eq!(error_chain(&e), "a: b");
+    }
+
+    /// A failed ollama send says why, not only `error sending request`:
+    /// a loopback listener that closes every connection unanswered.
+    #[test]
+    fn a_failed_send_carries_its_cause() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                drop(conn);
+            }
+        });
+        let mut c = cfg(EmbeddingBackend::Ollama, "nomic-embed-text");
+        c.endpoint = format!("http://127.0.0.1:{port}");
+        c.timeout_ms = 60_000;
+        let client = EmbeddingClient::new(c);
+        let err = rt().block_on(client.embed("x")).unwrap_err();
+        assert!(err.starts_with("error sending request for url"), "{err}");
+        assert!(err.contains("/api/embeddings): "), "a cause follows: {err}");
     }
 
     fn cfg(backend: EmbeddingBackend, model: &str) -> EmbeddingsConfig {

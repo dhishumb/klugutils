@@ -62,6 +62,10 @@ const FUSE_DEPTH: usize = 60;
 const VEC_K: usize = 1000;
 /// Rows embedded per store write while the table is built.
 const BATCH: usize = 64;
+/// A failed embed during a build is tried again after each of these
+/// pauses (a shared HTTP embedder busy with a long generation answers
+/// late, and `[router.embeddings] timeout_ms` is a routing budget).
+const EMBED_RETRY: [Duration; 2] = [Duration::from_millis(500), Duration::from_secs(2)];
 
 /// BGE's query instruction: a short query against passages.
 pub(crate) const BGE_QUERY_PREFIX: &str =
@@ -965,17 +969,95 @@ pub(crate) fn table_current(
     }
 }
 
+/// What a build of the table starts from: the rows it keeps (the same
+/// model wrote them at the table's dimension - a build cut short included)
+/// or none, and whether a table is there to drop first.
+struct BuildStart {
+    /// The kept rows' ids (empty when starting over).
+    have: std::collections::HashSet<String>,
+    /// The kept rows' dimension.
+    dim: Option<usize>,
+    /// A table (of another model or dimension, or with no record) to drop.
+    drop_first: bool,
+}
+
+fn build_start(
+    kv: &dyn KvStore,
+    vec: &dyn VectorStore,
+    emb: &dyn kludge_kg::Embedder,
+) -> Result<BuildStart, String> {
+    let (backend, model) = embedder_name(emb);
+    let recorded = kludge_storage::vec_meta::recorded(kv, KEYS_TABLE);
+    let stored_dim = vec.dim(KEYS_TABLE).ok().flatten();
+    let same = recorded
+        .as_ref()
+        .is_some_and(|r| r.backend == backend && r.model == model && stored_dim == Some(r.dim));
+    if !same {
+        return Ok(BuildStart {
+            have: Default::default(),
+            dim: None,
+            drop_first: stored_dim.is_some(),
+        });
+    }
+    let have = vec
+        .list(KEYS_TABLE, usize::MAX)
+        .map_err(|e| format!("read {KEYS_TABLE}: {e}"))?
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    Ok(BuildStart {
+        have,
+        dim: stored_dim,
+        drop_first: false,
+    })
+}
+
+/// What a build would embed: `(left, total)` - the texts the table lacks
+/// (all of them when it is another model's or has none) of all `ix`'s
+/// texts. Reads only.
+pub(crate) fn pending(
+    kv: &dyn KvStore,
+    vec: &dyn VectorStore,
+    emb: &dyn kludge_kg::Embedder,
+    ix: &KeyIndex,
+) -> Result<(usize, usize), String> {
+    let start = build_start(kv, vec, emb)?;
+    let texts = ix.texts();
+    let left = texts
+        .iter()
+        .filter(|(id, _)| !start.have.contains(id))
+        .count();
+    Ok((left, texts.len()))
+}
+
 /// Build (or bring up to date) the table for `ix` with `emb`: a table of
 /// another model (or dimension) is dropped first; only texts it lacks are
-/// embedded; rows no entry has are removed; the model and the hash are
-/// recorded last. `progress(done, total)` after each batch. Returns how
-/// many texts were embedded. Blocking: a worker's or the CLI's.
+/// embedded; rows no entry has are removed. The model is recorded with
+/// the first vector, before any row is written, and every batch is
+/// written as it fills (a failure writes the rows embedded so far), so a
+/// build cut short resumes where it stopped; the corpus hash is recorded
+/// last (what [`table_current`] checks). A failed embed is tried again
+/// after each [`EMBED_RETRY`] pause. `progress(done, total)` after each
+/// batch. Returns how many texts were embedded. Blocking: a worker's or
+/// the CLI's.
 pub(crate) fn build_table(
     kv: &dyn KvStore,
     vec: &dyn VectorStore,
     emb: &dyn kludge_kg::Embedder,
     ix: &KeyIndex,
     progress: &mut dyn FnMut(usize, usize),
+) -> Result<usize, String> {
+    build_table_with(kv, vec, emb, ix, progress, &std::thread::sleep)
+}
+
+/// [`build_table`] with the retry pause injected (tests never sleep).
+pub(crate) fn build_table_with(
+    kv: &dyn KvStore,
+    vec: &dyn VectorStore,
+    emb: &dyn kludge_kg::Embedder,
+    ix: &KeyIndex,
+    progress: &mut dyn FnMut(usize, usize),
+    sleep: &dyn Fn(Duration),
 ) -> Result<usize, String> {
     if let Some(why) = emb.unavailable_reason() {
         return Err(why);
@@ -985,35 +1067,44 @@ pub(crate) fn build_table(
     if texts.is_empty() {
         return Ok(0);
     }
-    // The table's rows stay only when the same model wrote them at the
-    // dimension the table has; anything else starts over.
-    let recorded = kludge_storage::vec_meta::recorded(kv, KEYS_TABLE);
-    let stored_dim = vec.dim(KEYS_TABLE).ok().flatten();
-    let same = recorded
-        .as_ref()
-        .is_some_and(|r| r.backend == backend && r.model == model && stored_dim == Some(r.dim));
+    let start = build_start(kv, vec, emb)?;
     let _ = kv.delete(KEYS_META, META_KEY);
-    if !same && (recorded.is_some() || stored_dim.is_some()) {
+    if start.drop_first {
         kv.drop_table(KEYS_TABLE)
             .map_err(|e| format!("drop {KEYS_TABLE}: {e}"))?;
     }
-    let have: std::collections::HashSet<String> = if same {
-        vec.list(KEYS_TABLE, usize::MAX)
-            .map_err(|e| format!("read {KEYS_TABLE}: {e}"))?
-            .into_iter()
-            .map(|(id, _)| id)
-            .collect()
-    } else {
-        Default::default()
-    };
+    let have = start.have;
     let wanted: std::collections::HashSet<&str> = texts.iter().map(|(id, _)| id.as_str()).collect();
     let todo: Vec<&(String, String)> = texts.iter().filter(|(id, _)| !have.contains(id)).collect();
     let total = todo.len();
+    let kept = texts.len() - total;
     let mut done = 0;
     let mut batch: Vec<VectorRow> = Vec::with_capacity(BATCH);
-    let mut dim = recorded.as_ref().filter(|_| same).map(|r| r.dim);
+    let mut dim = start.dim;
+    let mut recorded = dim.is_some();
+    let write = |batch: &mut Vec<VectorRow>, done: &mut usize| -> Result<(), String> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        vec.upsert(KEYS_TABLE, batch)
+            .map_err(|e| format!("write {KEYS_TABLE}: {e}"))?;
+        *done += batch.len();
+        batch.clear();
+        Ok(())
+    };
     for (id, text) in &todo {
-        let embedding = emb.embed(text)?;
+        let embedding = match embed_retrying(emb, text, sleep) {
+            Ok(v) => v,
+            Err(e) => {
+                // Keep what this run embedded: the next build resumes.
+                let _ = write(&mut batch, &mut done);
+                return Err(format!(
+                    "{e} ({} of {} key texts embedded; the next build resumes)",
+                    kept + done,
+                    texts.len()
+                ));
+            }
+        };
         match dim {
             Some(d) if d != embedding.len() => {
                 return Err(format!(
@@ -1023,23 +1114,23 @@ pub(crate) fn build_table(
             }
             _ => dim = Some(embedding.len()),
         }
+        if !recorded {
+            let identity = kludge_storage::VecIdentity::new(&backend, &model, embedding.len());
+            kludge_storage::vec_meta::record(kv, KEYS_TABLE, &identity)?;
+            recorded = true;
+        }
         batch.push(VectorRow {
             id: id.clone(),
             embedding,
             payload: serde_json::json!({ "text": text }),
         });
         if batch.len() >= BATCH {
-            vec.upsert(KEYS_TABLE, &batch)
-                .map_err(|e| format!("write {KEYS_TABLE}: {e}"))?;
-            done += batch.len();
-            batch.clear();
+            write(&mut batch, &mut done)?;
             progress(done, total);
         }
     }
     if !batch.is_empty() {
-        vec.upsert(KEYS_TABLE, &batch)
-            .map_err(|e| format!("write {KEYS_TABLE}: {e}"))?;
-        done += batch.len();
+        write(&mut batch, &mut done)?;
         progress(done, total);
     }
     let stale: Vec<String> = have
@@ -1057,6 +1148,27 @@ pub(crate) fn build_table(
     kludge_storage::vec_meta::record(kv, KEYS_TABLE, &identity)?;
     kv.put(KEYS_META, META_KEY, ix.sha.as_bytes())?;
     Ok(total)
+}
+
+/// `emb.embed(text)`, tried again after each [`EMBED_RETRY`] pause; the
+/// last error when every try failed.
+fn embed_retrying(
+    emb: &dyn kludge_kg::Embedder,
+    text: &str,
+    sleep: &dyn Fn(Duration),
+) -> Result<Vec<f32>, String> {
+    let mut last = match emb.embed(text) {
+        Ok(v) => return Ok(v),
+        Err(e) => e,
+    };
+    for pause in EMBED_RETRY {
+        sleep(pause);
+        match emb.embed(text) {
+            Ok(v) => return Ok(v),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
 }
 
 /// The cosine of `query` with every entry text near it (entry id ->

@@ -218,13 +218,27 @@ pub(crate) fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Re
     if env.embedder.unavailable_reason().is_none()
         && help_keys::table_current(env.kv.as_ref(), env.embedder.as_ref(), &ix).is_err()
     {
-        eprintln!(
-            "kludge: keys: embedding the key index ({} texts) into {} - once per release",
-            ix.texts().len(),
-            help_keys::KEYS_TABLE
-        );
+        if let Ok((left, total)) = help_keys::pending(
+            env.kv.as_ref(),
+            env.vec.as_ref(),
+            env.embedder.as_ref(),
+            &ix,
+        ) {
+            eprintln!("kludge: {}", build_line(left, total));
+        }
     }
     crate::cli_out::exit(exec(&env, &cmd).emit())
+}
+
+/// The line before a build: a fresh one (`left == total`) says it happens
+/// once per release, a resumed one how much is left.
+pub(crate) fn build_line(left: usize, total: usize) -> String {
+    let table = help_keys::KEYS_TABLE;
+    if left >= total {
+        format!("keys: embedding the key index ({total} texts) into {table} - once per release")
+    } else {
+        format!("keys: resuming the key index: {left} of {total} texts left to embed into {table}")
+    }
 }
 
 #[cfg(test)]

@@ -6,6 +6,38 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [7.6.1] — 2026-11-11
+
+Upgrading: `git fetch --tags && git checkout v7.6.1 && ./scripts/install.sh --upgrade` (no data change; a `help/keys` table a 7.6.0 build left half built with no record of its model is built once more from the start, and from then on a cut-short build resumes).
+
+### Fixed
+
+- **`kludge keys` never finished its table on an HTTP embedder that
+  answered late.** The key index's 3152 texts are embedded one request
+  each with `[router.embeddings] timeout_ms` (1500 by default) as the
+  whole budget. On the owner's aalpaca a long generation on the same GPU
+  (a qwen3-30b turn with an 8,886-token prefill, 21:01:06-21:02:25 in
+  aalpaca's log) made single embeds take 0.3-1.5 s server side; one
+  passed 1.5 s and the build stopped (`error sending request for url
+  (...)` - reqwest's top line, the `operation timed out` under it was
+  dropped). The rows already written (about 1,400 of them) had no record of
+  their model - it was written last - so every later run dropped them,
+  started over, and died on its first slow request (1.6-2.5 s a run).
+  Now: a failed embed during a build is tried again after 0.5 s and 2 s;
+  the model is recorded with the first vector, before any row is written,
+  and the rows embedded before a failure (the partial batch too) are
+  written, so the next build - the CLI's or the server's - resumes with
+  only the texts left (`kludge: keys: resuming the key index: 1758 of
+  3152 texts left to embed into help/keys`; the "once per release" line
+  only for a fresh build), and the failure says so (`... (1394 of 3152
+  key texts embedded; the next build resumes)`). A record left with no
+  table starts over instead of failing on the drop.
+- **Embedder errors name their cause.** The ollama and openai-compatible
+  embedders report the whole error chain (`error sending request for url
+  (...): operation timed out`, `kludge_agents::embeddings::error_chain`),
+  wherever the line shows: `kludge keys`, `notes search --related`,
+  `kg search`, the chat's `rag:` line, `server status`.
+
 ## [7.6.0] — 2026-11-11
 
 Upgrading: `git fetch --tags && git checkout v7.6.0 && ./scripts/install.sh --upgrade` (a data change that converts itself: the new vector table `help/keys` is built on first use - the server's first help search, or the first `kludge keys` - a few seconds with the bundled embedder, text matches only meanwhile; nothing else in the store changes. A `kind = "local"` agent with the `help` role now answers help questions with the key search instead of the model; set `help = "retrieved"` on it to keep the model's answers).

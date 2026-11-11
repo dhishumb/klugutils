@@ -2139,7 +2139,20 @@ symbols, indexed with the hash embedder).
   the text's sha256 prefix; `vec/meta` records the model, KV `help/meta`
   key `keys` the corpus hash (`KeyIndex::sha`). `table_current` checks
   both; `build_table` drops a table of another model / dimension, embeds
-  only the texts it lacks, deletes rows no entry has, records last.
+  only the texts it lacks, deletes rows no entry has. **A build cut short
+  resumes** (7.6.1): the model is recorded with the first vector, before
+  any row is written, and a failure writes the rows embedded so far (the
+  partial batch too), so the next build (the CLI's or the slot's) keeps
+  them; only the corpus hash is recorded last. A failed embed is tried
+  again after each `EMBED_RETRY` pause (0.5 s, 2 s; `build_table_with`
+  takes the sleep, so tests never wait); the error ends `(n of m key texts
+  embedded; the next build resumes)`. `pending` (reads only) is `(left,
+  total)`: the CLI's line is `once per release` for a fresh build,
+  `resuming the key index: <left> of <total> texts left` otherwise
+  (`keys_cmd::build_line`). Why: 7.6.0 recorded the model last, so a
+  build that hit one slow HTTP embed (`timeout_ms` 1500 against an
+  aalpaca busy with a 30B prefill) left rows with no record, and every
+  rerun dropped them and died on its first slow request.
   `cosines` embeds the query (`BGE_QUERY_PREFIX` when the model is BGE:
   `query_text`) and reads `VEC_K` neighbours. The re-embed pass
   (`reembed.rs`) rebuilds it for a new model like the other tables.
@@ -2172,7 +2185,11 @@ questions / the slim build, alternatives, search with the hash
 embedder - an exact key, `split`, "make the database file smaller" ->
 `kludge db compact` -, the table built / reused / rebuilt per corpus and
 model, the text-only line, the CLI rows / JSON / `--tab` / stdin / exits,
-the chat answer, the slot's one build), `keys_cmd::tests`,
+the chat answer, the slot's one build,
+`a_build_cut_short_resumes_without_re_embedding_the_finished_rows`,
+`a_transient_embed_error_is_retried`,
+`a_record_without_its_table_starts_over` - a `Flaky` embedder failing
+chosen calls, the pauses recorded), `keys_cmd::tests`,
 `app_local_chat_tests::a_search_turn_is_answered_by_the_key_search_never_a_model`;
 measurement `measure_key_search` (`#[ignore]`, `KLUDGE_KEYS_MODEL_DIR`).
 

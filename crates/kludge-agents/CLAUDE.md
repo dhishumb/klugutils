@@ -259,6 +259,11 @@ stays delegated to the configured ACP agents.
 - `EmbeddingClient::unavailable_reason()` - the disabled backend's
   message or the lazy model's failed load (`LazyModel::failure`), for
   "embeddings unavailable: ..." lines.
+- An HTTP embed's error is `embeddings::error_chain` (7.6.1): reqwest's
+  line plus every `source` (`error sending request for url (..):
+  operation timed out`) - the top line alone hid a timeout. Tests
+  `the_error_chain_names_every_source`, `a_failed_send_carries_its_cause`
+  (a loopback listener that closes every connection).
 
 ## ChatContext
 

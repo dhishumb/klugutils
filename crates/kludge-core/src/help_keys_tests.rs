@@ -483,6 +483,177 @@ fn the_slot_builds_once_on_its_thread_and_answers_meanwhile() {
     assert_eq!(slot.build_count(), 1, "built once");
 }
 
+/// A hash embedder named `test`/`model` whose calls `fail_from..fail_until`
+/// (counted from 1) fail like a timed-out HTTP embed.
+struct Flaky {
+    model: String,
+    calls: AtomicU32,
+    fail_from: u32,
+    fail_until: u32,
+}
+
+const SEND_ERROR: &str =
+    "error sending request for url (http://127.0.0.1:9/api/embeddings): operation timed out";
+
+impl Flaky {
+    fn new(model: &str, fail_from: u32, fail_until: u32) -> Self {
+        Self {
+            model: model.into(),
+            calls: AtomicU32::new(0),
+            fail_from,
+            fail_until,
+        }
+    }
+    fn count(&self) -> u32 {
+        self.calls.load(Ordering::Relaxed)
+    }
+}
+
+impl kludge_kg::Embedder for Flaky {
+    fn embed(&self, text: &str) -> Result<Vec<f32>, String> {
+        let n = self.calls.fetch_add(1, Ordering::Relaxed) + 1;
+        if (self.fail_from..self.fail_until).contains(&n) {
+            return Err(SEND_ERROR.into());
+        }
+        Ok(kludge_kg::HashEmbedder::vector(text))
+    }
+    fn embed_if_resident(&self, text: &str) -> Result<Vec<f32>, String> {
+        self.embed(text)
+    }
+    fn is_resident(&self) -> bool {
+        true
+    }
+    fn unavailable_reason(&self) -> Option<String> {
+        None
+    }
+    fn name(&self) -> Option<(String, String)> {
+        Some(("test".into(), self.model.clone()))
+    }
+}
+
+/// `n` entries with distinct texts (more than one write batch).
+fn wide_index(n: usize) -> KeyIndex {
+    KeyIndex::new(
+        (0..n)
+            .map(|i| KeyEntry {
+                key: format!("k{i}"),
+                what: format!("action number {i}"),
+                tab: "Editor".into(),
+                tab_key: Some("editor"),
+                section: "Wide".into(),
+                source: "ref:Editor tab > Wide".into(),
+                context: "Editor tab > Wide".into(),
+                questions: Vec::new(),
+            })
+            .collect(),
+    )
+}
+
+/// A build cut short by a failing embedder keeps every row it embedded
+/// (the batches written, and the partial one), records the model, says
+/// the next build resumes; the next build embeds only the rest, and the
+/// CLI's line says how much is left.
+#[test]
+fn a_build_cut_short_resumes_without_re_embedding_the_finished_rows() {
+    let db = store("keys-resume");
+    let ix = wide_index(150);
+    assert_eq!(ix.texts().len(), 150);
+    let fresh = Flaky::new("f", u32::MAX, u32::MAX);
+    assert_eq!(
+        pending(db.as_ref(), db.as_ref(), &fresh, &ix).unwrap(),
+        (150, 150)
+    );
+    assert!(crate::keys_cmd::build_line(150, 150).ends_with("- once per release"));
+
+    // The 100th embed and every retry of it fail.
+    let flaky = Flaky::new("f", 100, u32::MAX);
+    let pauses = Mutex::new(Vec::new());
+    let sleep = |d: Duration| pauses.lock().unwrap().push(d);
+    let err = build_table_with(
+        db.as_ref(),
+        db.as_ref(),
+        &flaky,
+        &ix,
+        &mut |_, _| {},
+        &sleep,
+    )
+    .unwrap_err();
+    assert_eq!(
+        err,
+        format!("{SEND_ERROR} (99 of 150 key texts embedded; the next build resumes)")
+    );
+    assert_eq!(flaky.count(), 99 + 3, "the failing text tried three times");
+    assert_eq!(*pauses.lock().unwrap(), EMBED_RETRY.to_vec());
+    assert_eq!(db.count(KEYS_TABLE).unwrap(), 99, "the partial batch kept");
+    let id = kludge_storage::vec_meta::recorded(db.as_ref(), KEYS_TABLE).unwrap();
+    assert_eq!((id.model.as_str(), id.dim), ("f", 64), "recorded up front");
+    assert!(table_current(db.as_ref(), &flaky, &ix).is_err());
+    assert_eq!(
+        pending(db.as_ref(), db.as_ref(), &fresh, &ix).unwrap(),
+        (51, 150)
+    );
+    assert_eq!(
+        crate::keys_cmd::build_line(51, 150),
+        "keys: resuming the key index: 51 of 150 texts left to embed into help/keys"
+    );
+
+    // The next build: only the 51 left.
+    let n = build_table_with(
+        db.as_ref(),
+        db.as_ref(),
+        &fresh,
+        &ix,
+        &mut |_, _| {},
+        &|_| panic!("no retry"),
+    )
+    .unwrap();
+    assert_eq!((n, fresh.count()), (51, 51));
+    assert_eq!(db.count(KEYS_TABLE).unwrap(), 150);
+    assert!(table_current(db.as_ref(), &fresh, &ix).is_ok());
+    assert_eq!(
+        pending(db.as_ref(), db.as_ref(), &fresh, &ix).unwrap(),
+        (0, 150)
+    );
+
+    // Another model still starts over.
+    let other = Flaky::new("g", u32::MAX, u32::MAX);
+    assert_eq!(
+        pending(db.as_ref(), db.as_ref(), &other, &ix).unwrap(),
+        (150, 150)
+    );
+}
+
+/// A record left with no table (a build that stopped between the two)
+/// starts over without an error.
+#[test]
+fn a_record_without_its_table_starts_over() {
+    let db = store("keys-record-only");
+    let ix = small_index("");
+    let id = kludge_storage::VecIdentity::new("test", "f", 64);
+    kludge_storage::vec_meta::record(db.as_ref(), KEYS_TABLE, &id).unwrap();
+    let emb = Flaky::new("f", u32::MAX, u32::MAX);
+    let n = build_table_with(db.as_ref(), db.as_ref(), &emb, &ix, &mut |_, _| {}, &|_| {}).unwrap();
+    assert_eq!(n, 2);
+    assert!(table_current(db.as_ref(), &emb, &ix).is_ok());
+}
+
+/// A send error that clears on a retry costs a pause, not the build.
+#[test]
+fn a_transient_embed_error_is_retried() {
+    let db = store("keys-retry");
+    let ix = wide_index(70);
+    // The 10th embed and its first retry fail; the second retry answers.
+    let emb = Flaky::new("f", 10, 12);
+    let pauses = Mutex::new(Vec::new());
+    let sleep = |d: Duration| pauses.lock().unwrap().push(d);
+    let n = build_table_with(db.as_ref(), db.as_ref(), &emb, &ix, &mut |_, _| {}, &sleep).unwrap();
+    assert_eq!(n, 70);
+    assert_eq!(emb.count(), 72, "two failed tries");
+    assert_eq!(*pauses.lock().unwrap(), EMBED_RETRY.to_vec());
+    assert_eq!(db.count(KEYS_TABLE).unwrap(), 70);
+    assert!(table_current(db.as_ref(), &emb, &ix).is_ok());
+}
+
 // ------------------------------------------------------- measurement
 
 /// Whether `required` (an eval item's first key) is in `e`, whitespace
