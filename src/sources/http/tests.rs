@@ -1462,3 +1462,150 @@ fn a_json_files_pick_runs_kludge_on_it_and_a_new_one_drops_the_old() {
     assert!(b.exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ───────── 3.21.0: any view's JSON, as a send's body ─────────
+
+/// What a view shows: secrets masked.
+fn masked(spans: &[Span]) -> String {
+    spans
+        .iter()
+        .map(|s| {
+            if s.secret {
+                crate::sources::mask(&s.text)
+            } else {
+                s.text.clone()
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn json_text_formats_json_alone_and_says_so_for_a_json_string() {
+    use super::{FROM_STRING, json_text};
+    for not in [
+        "",
+        "hello",
+        "{broken",
+        "[1,]",
+        "42",
+        "\"just a string\"",
+        "\"[nope\"",
+    ] {
+        assert!(json_text(not, false).is_none(), "{not:?}");
+    }
+    let f = json_text("  {\"b\":1,\"a\":[true,null]}\n", false).unwrap();
+    assert_eq!(
+        masked(&f.spans),
+        "{\n  \"b\": 1,\n  \"a\": [\n    true,\n    null\n  ]\n}\n"
+    );
+    assert_eq!(f.raw, "  {\"b\":1,\"a\":[true,null]}\n", "copied as stored");
+    assert!(!f.secret);
+    // One JSON string that holds JSON: formatted, and said so.
+    let f = json_text(r#""{\"k\":[1,2]}""#, false).unwrap();
+    assert_eq!(
+        masked(&f.spans),
+        format!("{FROM_STRING}\n\n{{\n  \"k\": [\n    1,\n    2\n  ]\n}}\n")
+    );
+    assert!(f.spans[0].dim);
+    assert_eq!(
+        f.pretty.as_deref(),
+        Some("{\n  \"k\": [\n    1,\n    2\n  ]\n}")
+    );
+    // Over the cap: as it came.
+    let big = format!("[{}1]", "1,".repeat(super::PRETTY_CAP / 2));
+    assert!(json_text(&big, false).is_none());
+}
+
+#[test]
+fn json_strings_in_json_are_formatted_below_under_their_path() {
+    use super::{NESTED_MAX, json_text};
+    let src = r#"{"id":7,"empty":"{}","list":"[1,2]","text":"{ not json","deep":{"cfg":"{\"a\":{\"b\":1}}"}}"#;
+    let f = json_text(src, false).unwrap();
+    let text = masked(&f.spans);
+    assert!(
+        text.contains("\n.list: formatted from a JSON string\n[\n  1,\n  2\n]\n"),
+        "{text}"
+    );
+    assert!(text.contains(
+        "\n.deep.cfg: formatted from a JSON string\n{\n  \"a\": {\n    \"b\": 1\n  }\n}\n"
+    ));
+    assert!(
+        !text.contains(".empty:"),
+        "`{{}}` is one line: nothing to show"
+    );
+    assert!(!text.contains(".text:"), "not JSON");
+    // Each is a block of its own: the viewer folds and copies it.
+    let doc = super::jsonview::Doc::from_spans(&f.spans).unwrap();
+    let roots = (0..doc.len())
+        .filter(|&i| doc.path(i).as_deref() == Some("."))
+        .count();
+    assert_eq!(roots, 3, "the item and its two strings");
+    // At most NESTED_MAX of them.
+    let many: Vec<String> = (0..NESTED_MAX + 5)
+        .map(|i| format!("\"k{i}\":\"[{i},0]\""))
+        .collect();
+    let f = json_text(&format!("{{{}}}", many.join(",")), false).unwrap();
+    assert_eq!(
+        masked(&f.spans)
+            .matches("formatted from a JSON string")
+            .count(),
+        NESTED_MAX
+    );
+}
+
+#[test]
+fn a_secret_stays_masked_formatted_copied_and_exported() {
+    use super::json_text;
+    use super::jsonview::Doc;
+    // A Vault-like value: a field named secret, and a JSON string whose
+    // JSON holds a token (escaped: its own line cannot show it).
+    let src = r#"{"path":"secret/fake/app","data":{"db_password":"fake-vault-pass-0005","note":"ok"},"blob":"{\"api_token\":\"fake-vault-token-0006\"}"}"#;
+    let f = json_text(src, false).unwrap();
+    let shown = masked(&f.spans);
+    for fake in ["fake-vault-pass-0005", "fake-vault-token-0006"] {
+        assert!(!shown.contains(fake), "{fake} shown: {shown}");
+    }
+    assert!(f.secret, "Ctrl+c keeps it out of the clipboard history");
+    let doc = Doc::from_spans(&f.spans).unwrap();
+    for i in 0..doc.len() {
+        for copy in [doc.value(i), doc.block_text(i)].into_iter().flatten() {
+            assert!(
+                !copy.contains("fake-vault-pass-0005") && !copy.contains("fake-vault-token-0006"),
+                "line {i} copies {copy}"
+            );
+        }
+    }
+    // Open in Kludge writes the block as `block_text` gives it.
+    let dir = crate::paths::test_dir("json-export-masked");
+    let file =
+        crate::outside::write_private(&dir, "json", "json", &doc.block_text(0).unwrap()).unwrap();
+    let written = std::fs::read_to_string(&file).unwrap();
+    assert!(
+        written.contains("\"db_password\": \"••••••••0005\""),
+        "{written}"
+    );
+    assert!(!written.contains("fake-vault"));
+    let _ = std::fs::remove_dir_all(&dir);
+    // A secret as a whole (a revealed DB value): every piece secret, so
+    // the viewer masks every copy, and shows it only revealed.
+    let f = json_text(r#"{"user":"fake","pin":"fake-pin-000007"}"#, true).unwrap();
+    assert!(f.secret);
+    assert!(
+        f.spans
+            .iter()
+            .filter(|s| !s.text.trim().is_empty())
+            .all(|s| s.secret)
+    );
+    let doc = Doc::from_spans(&f.spans).unwrap();
+    for i in 0..doc.len() {
+        assert!(
+            !doc.shown(i, false).contains("fake"),
+            "hidden: {}",
+            doc.shown(i, false)
+        );
+        for copy in [doc.value(i), doc.block_text(i)].into_iter().flatten() {
+            assert!(!copy.contains("fake-pin"), "{copy}");
+        }
+    }
+    assert!(doc.shown(2, true).contains("fake-pin-000007"), "revealed");
+}

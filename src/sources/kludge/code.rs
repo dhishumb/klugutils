@@ -14,6 +14,14 @@
 //! The view (`app/jsonui.rs`) builds its document once per body, never
 //! per frame, and colours at most `COLOUR_CAP` lines: past that the code
 //! is plain monospace.
+//!
+//! 3.21.0: "for kg search i get the results of the line. can i get
+//! function preview or something. cause its tough to read the entire path
+//! of where i found without opening it" (the user). A hit's place reads
+//! file first (`place_spans`: `main.rs:20-28  repo › src/…/`, the repo by
+//! its name, never its path; the middle directories go first when the row
+//! is narrow, `dirs_label`), and a hit's preview (`Preview`, drawn by
+//! `app/preview.rs`) is its code coloured from what the search gave.
 
 use crate::sources::{Span, Tone};
 
@@ -924,32 +932,81 @@ fn kind_word(kind: &str) -> &str {
     }
 }
 
-/// `repo/dir/file.rs:20-28` as pieces: the directories dim, the file's
-/// name as text, `:20-28` a number.
-fn location(at: &str, out: &mut Vec<Span>) -> bool {
-    let Some((file, lines)) = at.rsplit_once(':') else {
-        return false;
-    };
+/// The separator between a repo's name and the directories under it.
+pub const UNDER: &str = " › ";
+
+/// Characters, not bytes (a path can hold any).
+fn width(s: &str) -> usize {
+    s.chars().count()
+}
+
+/// `s` in at most `room` characters, its end cut to `…`.
+fn cut(s: &str, room: usize) -> String {
+    if width(s) <= room {
+        return s.to_string();
+    }
+    if room == 0 {
+        return String::new();
+    }
+    let mut t: String = s.chars().take(room - 1).collect();
+    t.push('…');
+    t
+}
+
+/// Where a hit is, after its file's name (3.21.0): `repo › dir/sub/`, in
+/// at most `room` characters. The repo is the root's last segment, never
+/// its path. Narrower, the middle directories go first, one at a time
+/// (`src/…/kludge/sub/`, `src/…/sub/`), then all but the last (`…/sub/`),
+/// then the directories (`repo`); then the repo's name is cut.
+pub fn dirs_label(repo: &str, dirs: &str, room: usize) -> String {
+    let parts: Vec<&str> = dirs.split('/').filter(|p| !p.is_empty()).collect();
+    let mut tries = Vec::new();
+    if let Some((last, _)) = parts.split_last() {
+        tries.push(format!("{repo}{UNDER}{}/", parts.join("/")));
+        for keep in (1..parts.len().saturating_sub(1)).rev() {
+            let tail = parts[parts.len() - keep..].join("/");
+            tries.push(format!("{repo}{UNDER}{}/…/{tail}/", parts[0]));
+        }
+        if parts.len() > 1 {
+            tries.push(format!("{repo}{UNDER}…/{last}/"));
+        }
+    }
+    tries.push(repo.to_string());
+    tries
+        .into_iter()
+        .find(|t| width(t) <= room)
+        .unwrap_or_else(|| cut(repo, room))
+}
+
+/// A hit's place as pieces (3.21.0): what identifies it first, the
+/// file's name in the text colour and `:lines` a number, then
+/// `repo › dir/…/sub/` dim (`dirs_label`), all in about `room`
+/// characters. `at` is `repo/dir/file.rs:20-28`; None when it is not.
+pub fn place_spans(at: &str, room: usize) -> Option<Vec<Span>> {
+    let (file, lines) = at.rsplit_once(':')?;
     if lines.is_empty() || !lines.chars().all(|c| c.is_ascii_digit() || c == '-') {
-        return false;
+        return None;
     }
-    let (dir, name) = match file.rsplit_once('/') {
-        Some((d, n)) => (format!("{d}/"), n),
-        None => (String::new(), file),
-    };
-    if !dir.is_empty() {
-        out.push(Span::dim(dir));
+    let (repo, path) = file.split_once('/').unwrap_or(("", file));
+    let (dirs, name) = path.rsplit_once('/').unwrap_or(("", path));
+    let mut out = vec![
+        Span::plain(name),
+        Span::toned(format!(":{lines}"), Tone::Num),
+    ];
+    let left = room.saturating_sub(width(name) + width(lines) + 3);
+    let under = dirs_label(repo, dirs, left);
+    if !under.is_empty() {
+        out.push(Span::dim(format!("  {under}")));
     }
-    out.push(Span::plain(name));
-    out.push(Span::toned(format!(":{lines}"), Tone::Num));
-    true
+    Some(out)
 }
 
 /// A code hit's row (`kg search`, `kg symbol`): its text (the symbol) in
 /// the accent, its hint `kind  repo/path:start-end  score` as a dim
-/// `[fn]`, the path dim with the file's name as text, the lines a
-/// number and the score faint. None when the hint is not that shape.
-pub fn hit_row(text: &str, hint: &str) -> Option<(Vec<Span>, Vec<Span>)> {
+/// `[fn]`, then where it is (`place_spans`, 3.21.0: `main.rs:20-28  repo
+/// › src/…/`), the score faint, in about `room` characters. None when the
+/// hint is not that shape.
+pub fn hit_row(text: &str, hint: &str, room: usize) -> Option<(Vec<Span>, Vec<Span>)> {
     let mut parts = hint.split("  ");
     let kind = parts.next().filter(|k| !k.is_empty() && !k.contains(' '))?;
     let at = parts.next()?;
@@ -957,17 +1014,75 @@ pub fn hit_row(text: &str, hint: &str) -> Option<(Vec<Span>, Vec<Span>)> {
     if parts.next().is_some() {
         return None;
     }
-    let mut h = vec![
-        Span::dim(format!("[{}]", kind_word(kind))),
-        Span::plain("  "),
-    ];
-    if !location(at, &mut h) {
-        return None;
-    }
+    let kind = format!("[{}]", kind_word(kind));
+    let score = score.map(|s| format!("  {s}"));
+    let fixed = width(&kind) + 2 + score.as_deref().map_or(0, width);
+    let mut h = vec![Span::dim(kind), Span::plain("  ")];
+    h.extend(place_spans(at, room.saturating_sub(fixed))?);
     if let Some(s) = score {
-        h.push(Span::toned(format!("  {s}"), Tone::Faint));
+        h.push(Span::toned(s, Tone::Faint));
     }
     Some((vec![Span::toned(text, Tone::Key)], h))
+}
+
+// ───────────────────────── a hit's preview (3.21.0) ─────────────────────────
+
+/// Most lines of a preview coloured (the panel shows fewer).
+pub const PREVIEW_LINES: usize = 60;
+
+/// A code hit's preview (3.21.0): "for kg search i get the results of the
+/// line. can i get function preview or something. cause its tough to read
+/// the entire path of where i found without opening it" (the user). Built
+/// from what the hit already holds (`kg search`'s snippet, or `kg show`'s
+/// lines once fetched), never by a call of its own.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Preview {
+    /// The symbol the hit is (part of); empty for a chunk in none.
+    pub symbol: String,
+    /// Its kind as Kludge says it (`function`, `method`, `class`; empty
+    /// when Kludge said none).
+    pub kind: String,
+    /// `repo/dir/file.rs:20-28` (`place_spans`).
+    pub at: String,
+    /// `repo/dir/file.rs:20`: what `Ctrl+p` copies and a row's tooltip
+    /// says.
+    pub place: String,
+    /// The number of the first line.
+    pub first: u32,
+    /// The first `PREVIEW_LINES` lines, coloured by the file's language.
+    pub lines: Vec<Vec<Span>>,
+    /// How many lines there are in all.
+    pub total: usize,
+    /// The lines to light (the symbol a chunk holds).
+    pub lit: Option<(u32, u32)>,
+}
+
+impl Preview {
+    /// `code`'s first lines coloured as `file`'s language, and how many
+    /// lines it has.
+    pub fn code(file: &str, code: &str) -> (Vec<Vec<Span>>, usize) {
+        let all: Vec<&str> = code.lines().collect();
+        let n = all.len().min(PREVIEW_LINES);
+        (colour(lang_of(file), &all[..n]), all.len())
+    }
+
+    /// In `rows` rows: how many lines to show, and how many are left
+    /// for a dim `… N more lines` (which takes the last row).
+    pub fn fit(&self, rows: usize) -> (usize, usize) {
+        let shown = self.lines.len().min(self.total);
+        if self.total <= rows {
+            (shown, 0)
+        } else {
+            let n = rows.saturating_sub(1).min(shown);
+            (n, self.total - n)
+        }
+    }
+
+    /// Whether line `i` (0 the first) is lit.
+    pub fn is_lit(&self, i: usize) -> bool {
+        let n = self.first + i as u32;
+        self.lit.is_some_and(|(a, b)| (a..=b).contains(&n))
+    }
 }
 
 /// A hub's row (`kg hub --all`): its name in the accent, its hint
@@ -1453,31 +1568,124 @@ mod tests {
 
     #[test]
     fn hit_rows_are_coloured_by_part() {
-        let (t, h) = hit_row("main", "function  python/src/main.py:20-28  0.62").unwrap();
+        let wide = usize::MAX;
+        let (t, h) = hit_row("main", "function  python/src/main.py:20-28  0.62", wide).unwrap();
         assert_eq!(shown(&t), [("main".into(), Tone::Key, false)]);
+        // 3.21.0: the file first, then where it is, dim.
         assert_eq!(
             shown(&h),
             [
                 ("[fn]".into(), Tone::Text, true),
                 ("  ".into(), Tone::Text, false),
-                ("python/src/".into(), Tone::Text, true),
                 ("main.py".into(), Tone::Text, false),
                 (":20-28".into(), Tone::Num, false),
+                ("  python › src/".into(), Tone::Text, true),
                 ("  0.62".into(), Tone::Faint, false),
             ]
         );
-        // A symbol's row: no score; a fallback's `text`.
-        let (_, h) = hit_row("UserRepo.find", "method  python/users.py:4-5").unwrap();
-        assert_eq!(h.last().unwrap().text, ":4-5");
+        // A symbol's row: no score; a fallback's `text`; a file at the
+        // root of its repo: the repo alone.
+        let (_, h) = hit_row("UserRepo.find", "method  python/users.py:4-5", wide).unwrap();
+        assert_eq!(h.last().unwrap().text, "  python");
         assert_eq!(h[0].text, "[method]");
-        let (_, h) = hit_row("main.py", "chunk  python/main.py:31-32  text").unwrap();
+        let (_, h) = hit_row("main.py", "chunk  python/main.py:31-32  text", wide).unwrap();
         assert_eq!(h.last().unwrap().text, "  text");
         assert_eq!(h.last().unwrap().tone, Tone::Faint);
         // Not that shape: drawn as before.
-        assert_eq!(hit_row("x", ""), None);
-        assert_eq!(hit_row("x", "function  nowhere  0.5"), None);
-        assert_eq!(hit_row("x", "a b  python/main.py:1-2"), None);
-        assert_eq!(hit_row("x", "fn  a/b.rs:1-2  0.5  more"), None);
+        assert_eq!(hit_row("x", "", wide), None);
+        assert_eq!(hit_row("x", "function  nowhere  0.5", wide), None);
+        assert_eq!(hit_row("x", "a b  python/main.py:1-2", wide), None);
+        assert_eq!(hit_row("x", "fn  a/b.rs:1-2  0.5  more", wide), None);
+    }
+
+    fn joined(spans: &[Span]) -> String {
+        spans.iter().map(|s| s.text.as_str()).collect()
+    }
+
+    #[test]
+    fn a_long_path_loses_its_middle_directories_first_as_the_row_narrows() {
+        let dirs = "crates/kludge-core/src/search/vector";
+        let full = "kludge › crates/kludge-core/src/search/vector/";
+        assert_eq!(dirs_label("kludge", dirs, 200), full);
+        // Narrower: the middle goes a directory at a time, the first and
+        // the last kept.
+        assert_eq!(
+            dirs_label("kludge", dirs, width(full) - 1),
+            "kludge › crates/…/src/search/vector/"
+        );
+        assert_eq!(dirs_label("kludge", dirs, 30), "kludge › crates/…/vector/");
+        assert_eq!(dirs_label("kludge", dirs, 20), "kludge › …/vector/");
+        assert_eq!(dirs_label("kludge", dirs, 12), "kludge");
+        assert_eq!(dirs_label("kludge", dirs, 4), "klu…");
+        assert_eq!(dirs_label("kludge", dirs, 0), "");
+        // No directories: the repo alone.
+        assert_eq!(dirs_label("python", "", 40), "python");
+        // Each try fits its room, every width down to nothing.
+        for room in 0..60 {
+            assert!(width(&dirs_label("kludge", dirs, room)) <= room, "{room}");
+        }
+        // The row: the file's name and lines first, whatever the room.
+        let at = "kludge/crates/kludge-core/src/search/vector.rs:288-301";
+        let wide = place_spans(at, 200).unwrap();
+        assert_eq!(
+            joined(&wide),
+            "vector.rs:288-301  kludge › crates/kludge-core/src/search/"
+        );
+        let narrow = place_spans(at, 38).unwrap();
+        assert_eq!(joined(&narrow), "vector.rs:288-301  kludge › …/search/");
+        let tight = place_spans(at, 10).unwrap();
+        assert_eq!(joined(&tight), "vector.rs:288-301", "no room: no place");
+        // Not a place: none.
+        assert_eq!(place_spans("nowhere", 40), None);
+    }
+
+    #[test]
+    fn unicode_names_are_counted_in_characters() {
+        let dirs = "données/über/ünïcödé/深い/ディレクトリ";
+        for room in 0..60 {
+            let d = dirs_label("projét", dirs, room);
+            assert!(width(&d) <= room, "{room}: {d}");
+        }
+        assert_eq!(dirs_label("projét", dirs, 22), "projét › …/ディレクトリ/");
+        assert_eq!(dirs_label("projét", dirs, 3), "pr…");
+        let p = place_spans("projét/données/über/fichier-é.rs:3-4", 22).unwrap();
+        assert_eq!(joined(&p), "fichier-é.rs:3-4  pro…", "the repo's name cut");
+        let p = place_spans("projét/données/über/fichier-é.rs:3-4", 18).unwrap();
+        assert_eq!(joined(&p), "fichier-é.rs:3-4");
+        let p = place_spans("projét/données/über/fichier-é.rs:3-4", 40).unwrap();
+        assert_eq!(joined(&p), "fichier-é.rs:3-4  projét › données/über/");
+    }
+
+    #[test]
+    fn a_preview_colours_its_first_lines_and_fits_a_height() {
+        let code: String = (1..=100).map(|i| format!("let x{i} = {i};\n")).collect();
+        let (lines, total) = Preview::code("a.rs", &code);
+        assert_eq!((lines.len(), total), (PREVIEW_LINES, 100));
+        assert!(
+            lines[0]
+                .iter()
+                .any(|s| s.tone == Tone::Kw && s.text == "let")
+        );
+        let p = Preview {
+            first: 20,
+            lines,
+            total,
+            lit: Some((22, 23)),
+            ..Preview::default()
+        };
+        // 8 rows: 7 lines and `… 93 more lines`.
+        assert_eq!(p.fit(8), (7, 93));
+        assert_eq!(p.fit(1), (0, 100));
+        assert!(!p.is_lit(1) && p.is_lit(2) && p.is_lit(3) && !p.is_lit(4));
+        // All of it fits: no more lines.
+        let (lines, total) = Preview::code("a.py", "def f():\n    pass\n");
+        let p = Preview {
+            lines,
+            total,
+            ..Preview::default()
+        };
+        assert_eq!(p.fit(8), (2, 0));
+        assert!(!p.is_lit(0), "nothing said which lines: none lit");
     }
 
     #[test]

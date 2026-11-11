@@ -478,6 +478,8 @@ pub fn kg_scored(json: &str) -> Result<Vec<Scored>, String> {
         snippet: String,
         #[serde(default)]
         vectors: Option<bool>,
+        #[serde(default)]
+        symbol_lines: Option<(u32, u32)>,
     }
     let hits: Vec<Hit> = serde_json::from_str(json).map_err(|e| format!("kg search: {e}"))?;
     Ok(hits
@@ -502,6 +504,7 @@ pub fn kg_scored(json: &str) -> Result<Vec<Scored>, String> {
                     line: h.start,
                     show: h.symbol.map(|s| format!("{name}:{}#{s}", h.path)),
                     snippet: h.snippet,
+                    lit: h.symbol_lines,
                 },
             );
             Scored {
@@ -551,6 +554,7 @@ pub fn kg_symbols_scored(json: &str) -> Result<Vec<Scored>, String> {
                     line: s.start,
                     show: Some(format!("{name}:{}#{}", s.path, s.qualname)),
                     snippet: s.signature,
+                    lit: None,
                 },
             );
             Scored {
@@ -1248,6 +1252,7 @@ pub fn ask_source(src: &AskSource, roots: &[String]) -> Scored {
                         show: symbol.map(|s| format!("{name}:{path}#{s}")),
                         // Not code: its detail says where it is (3.20.0).
                         snippet: String::new(),
+                        lit: None,
                     },
                     (None, Some(s)) => Item::Run {
                         verb: RunVerb::Show,

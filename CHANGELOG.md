@@ -1,5 +1,71 @@
 # Changelog
 
+## v3.21.0 — 2026-11-10
+
+- **JSON is formatted wherever it shows.** "some of the json formatting
+  is missing on the cloud and other tabs that show json results". One
+  formatter, HTTP's (`http::json_text` over `body_spans` and
+  `json::pretty`: key order kept, two-space indent, 3.18.0's colours and
+  masks), for every view that shows JSON:
+  - **Kludge's Cloud**: an S3 object (`cloud s3 get --json`), a Valkey
+    value (`cloud valkey get`), a DynamoDB item (`cloud ddb scan`); a
+    **DB** value (`db get`); a Kludge note (`notes show --raw`) that is
+    JSON. Text that is not JSON shows as before. `Ctrl+c` copies it as
+    stored, `Ctrl+j` pretty (now offered on these too). Vault values are
+    still never read.
+  - **JSON inside JSON.** A string that holds a JSON object or array (a
+    DynamoDB attribute, a Valkey session) is formatted below the block,
+    under a grey `.payload: formatted from a JSON string`; a value that
+    is one JSON string holding JSON opens with `formatted from a JSON
+    string`. Each is a block of its own (fold, `Ctrl+y`, `Ctrl+p`,
+    `Ctrl+Shift+e`). At most 20, one level.
+  - **The JSON viewer is any source's** (`jsonui::print`; Kludge's and
+    HTTP's before), not while a run runs, under the 2 MB cap. A text
+    body that is JSON as a whole is formatted by the viewer itself, once
+    per body. `Ctrl+Shift+e` from outside Kludge opens Kludge's place
+    picker through its menu.
+  - **A clipboard item or a note, read-only** (`Ctrl+o`, `TextView`): the
+    text formatted when it is JSON (`Ctrl+o view JSON` in the footer when
+    it looks like it). What is stored, what `Enter` pastes and the note
+    are untouched; nothing goes through the note editor.
+  - **Masks hold.** A field whose name says secret is masked as in a
+    send. A JSON string whose JSON holds one (`"{\"password\":…}"`) is
+    masked on its own line too (`secret_span` cannot see inside the
+    escapes); a string masked on its line is never expanded. A revealed
+    DB value is formatted with every piece secret: every `Ctrl+y`,
+    `Ctrl+p` and Open in Kludge temp file (0600) is masked. A secret
+    that runs over lines (a clipboard secret, a value Kludge masked) is
+    no document while hidden: masked a line at a time it would show each
+    line's last four characters.
+  - Containers has no inspect or env view and Issei and Artifactory show
+    no raw JSON today; the viewer takes theirs if they ever do.
+- **A code hit's preview.** "for kg search i get the results of the line.
+  can i get function preview or something. cause its tough to read the
+  entire path of where i found without opening it".
+  - While a list holds code hits (`kg search`, `kg symbol`, an answer's
+    code sources) the hit under the cursor is previewed below the list
+    (the panel grows six rows; from 960 points wide, to its right): the
+    symbol in the accent and its kind, where it is, then its code
+    numbered from its first line and coloured (`code::colour`), as many
+    lines as fit and `… N more lines`. The lines of the symbol a chunk
+    holds (Kludge's `symbol_lines`) are lit; a chunk in no symbol says
+    `outside any symbol`.
+  - No process per cursor move: a search's hit already has its code (the
+    preview is built once per hit, `KludgeSource::hit_preview`). A
+    symbol's hit (a signature only) asks `kg show` once after the cursor
+    rests on it 400 ms (`wants_lines`); the lines are kept.
+  - Kludge's search gives the enclosing symbol's name and kind for a
+    chunk, not its signature line (that is `kg show`'s and `kg
+    symbol`'s), so the header shows the name and kind.
+  - **Paths read file first**: `main.rs:20-28` in the text colour, then
+    `repo › src/sources/` dim, the repo by its name (never its absolute
+    path); narrower, the middle directories go first (`src/…/kludge/`,
+    `…/kludge/`), then the directories (`code::dirs_label`, counted in
+    characters). In hit rows (`row_spans` now takes the room), the
+    preview and the code view's header. Hovering a hit row shows its
+    whole `repo/path:line`; `Ctrl+p` on it copies that.
+  - **Code index (kg) › Help** says all of it, keys spelled out.
+
 ## v3.20.0 — 2026-11-09
 
 - **The code index gets 3.19.0's treatment.** "can the kg search also

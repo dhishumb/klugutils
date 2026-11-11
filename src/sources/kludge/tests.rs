@@ -82,6 +82,13 @@ pub(crate) const IMPORT_EMPTY_FOLDER: &str =
 pub(crate) const NOTES_SEARCH: &str = include_str!("../testdata/kludge-notes-search.json");
 pub(crate) const NOTES_RELATED: &str = include_str!("../testdata/kludge-notes-related.json");
 pub(crate) const KG_SYMBOL: &str = include_str!("../testdata/kludge-kg-symbol.json");
+// 3.21.0: a chunk holding the symbol asked for (`symbol_lines`), and a
+// chunk in no symbol with no snippet; the Cloud's JSON (fake data).
+pub(crate) const KG_CONTAINED: &str = include_str!("../testdata/kludge-kg-search-contained.json");
+pub(crate) const S3_GET_JSON: &str = include_str!("../testdata/kludge-s3-get-json.json");
+pub(crate) const VALKEY_JSON: &str = include_str!("../testdata/kludge-valkey-get-json.txt");
+pub(crate) const VALKEY_STRING: &str = include_str!("../testdata/kludge-valkey-get-string.txt");
+pub(crate) const DDB_NESTED: &str = include_str!("../testdata/kludge-ddb-scan-nested.json");
 pub(crate) const KG_SEARCH_DOWN: &str = include_str!("../testdata/kludge-kg-search-embed-down.txt");
 pub(crate) const RELATED_DOWN: &str =
     include_str!("../testdata/kludge-notes-related-embed-down.txt");
@@ -657,6 +664,7 @@ impl Runner for Fake {
             ["kg", "search", "mismatch", ..] => usage(1, KG_SEARCH_DIMS),
             ["kg", "search", "upgrading", ..] => noted(KG_SEARCH, KG_SEARCH_UPGRADING),
             ["kg", "search", "zzzz", ..] => ok("[]"),
+            ["kg", "search", "contained", ..] => ok(KG_CONTAINED),
             ["kg", "search", ..] => ok(KG_SEARCH),
             ["kg", "symbol", "zzzz", ..] => ok("[]"),
             ["kg", "symbol", ..] => ok(KG_SYMBOL),
@@ -772,6 +780,10 @@ impl Runner for Fake {
                     stderr: format!("kludge {} - help", a[0]),
                 }),
             ),
+            ["cloud", "s3", "get", "fake-bucket/config/app.json", ..] => ok(S3_GET_JSON),
+            ["cloud", "valkey", "get", "session:7", ..] => ok(VALKEY_JSON),
+            ["cloud", "valkey", "get", "prefs:7", ..] => ok(VALKEY_STRING),
+            ["cloud", "valkey", "get", "motd", ..] => ok("hello {not json}\n"),
             ["cloud", ..] => (Some(1), Err(Failure::Exit(NO_CREDS.to_string()))),
             _ => ok(""),
         }
@@ -2355,8 +2367,15 @@ fn a_db_value_is_masked_until_ctrl_e_fetches_it_with_reveal() {
     let Body::Rich { spans, .. } = &d.body else {
         panic!("a secret span")
     };
-    assert!(spans.len() == 1 && spans[0].secret);
-    assert!(spans[0].text.contains("fake-api-token-1234"));
+    // 3.21.0: JSON, formatted; every piece of it still a secret.
+    assert!(spans.len() > 1, "formatted");
+    assert!(
+        spans
+            .iter()
+            .filter(|s| !s.text.trim().is_empty())
+            .all(|s| s.secret)
+    );
+    assert!(spans.iter().any(|s| s.text.contains("fake-api-token-1234")));
     assert!(calls(&f).contains(&args(&[
         "db",
         "get",
@@ -2385,8 +2404,15 @@ fn a_db_value_is_masked_until_ctrl_e_fetches_it_with_reveal() {
     };
     k.open_detail(plain, &waker());
     let d = loaded(&mut k, plain);
+    // 3.21.0: JSON, pretty and coloured; nothing in it a secret but what
+    // a send's body would mask.
+    let Body::Rich { spans, .. } = &d.body else {
+        panic!("formatted: {:?}", d.body)
+    };
     assert!(
-        matches!(&d.body, Body::Text { text, truncated: false } if text.contains("\"cookies\""))
+        spans
+            .iter()
+            .any(|s| s.text == "\"cookies\"" && s.tone == crate::sources::Tone::Key)
     );
     assert!(!k.can_reveal(plain));
     assert!(k.db_value_here(plain).is_some());
@@ -4461,22 +4487,24 @@ fn a_code_hits_lines_are_a_code_view_and_its_row_is_coloured() {
         _ => unreachable!(),
     };
     let (hit, chunk) = (node(&rows[0]), node(&rows[1]));
-    // The row: the symbol in the accent, `[fn]`, the path dim but the
-    // file's name, the lines a number, the score faint.
+    // The row: the symbol in the accent, `[fn]`, the file's name, the
+    // lines a number, the repo dim after them (3.21.0), the score faint.
     let Row::Node { text, hint, .. } = &rows[0] else {
         unreachable!()
     };
-    let (t, h) = k.row_spans(hit, text, hint).expect("a hit is coloured");
+    let (t, h) = k
+        .row_spans(hit, text, hint, usize::MAX)
+        .expect("a hit is coloured");
     assert_eq!((t[0].text.as_str(), t[0].tone), ("main", Tone::Key));
     assert_eq!((h[0].text.as_str(), h[0].dim), ("[fn]", true));
-    assert!(h.iter().any(|s| s.text == "python/" && s.dim));
+    assert!(h.iter().any(|s| s.text == "  python" && s.dim));
     assert!(h.iter().any(|s| s.text == "main.py" && !s.dim));
     assert!(h.iter().any(|s| s.text == ":20-28" && s.tone == Tone::Num));
     assert!(
         h.iter()
             .any(|s| s.text == "  0.62" && s.tone == Tone::Faint)
     );
-    assert_eq!(k.row_spans(INFO_ID, "x", "y"), None);
+    assert_eq!(k.row_spans(INFO_ID, "x", "y", usize::MAX), None);
     // Its lines: `kg show --json`, a code view once they are here.
     assert_eq!(k.code_view(hit), None, "not before its lines");
     k.open_detail(hit, &waker());
@@ -4549,4 +4577,217 @@ fn kg_show_json_with_notes_and_what_kludge_said() {
         stderr: String::new(),
     };
     assert!(matches!(code_payload(cut), Payload::Text(Ok((_, true)))));
+}
+
+// ───────── 3.21.0: JSON in every view, a code hit's preview ─────────
+
+/// A leaf for `item` in the tree, its detail opened and loaded.
+fn opened(k: &mut KludgeSource, text: &str, item: Item) -> (u64, Detail) {
+    let id = k.insert(Built::leaf(text, "", item)) as u64;
+    k.open_detail(id, &waker());
+    (id, loaded(k, id))
+}
+
+/// The detail's spans (a formatted one is `Body::Rich`).
+fn rich(d: &Detail) -> Vec<Span> {
+    match &d.body {
+        Body::Rich { spans, .. } => spans.clone(),
+        b => panic!("not formatted: {b:?}"),
+    }
+}
+
+/// A formatted body as the viewer finds it.
+fn doc_of(d: &Detail) -> crate::sources::http::jsonview::Doc {
+    crate::sources::http::jsonview::Doc::from_spans(&rich(d)).expect("a JSON block")
+}
+
+#[test]
+fn an_s3_object_and_a_valkey_value_that_are_json_are_formatted_and_copy_as_stored() {
+    use crate::sources::Tone;
+    let (mut k, f) = fake();
+    let (id, d) = opened(
+        &mut k,
+        "app.json",
+        Item::S3Key {
+            bucket: "fake-bucket".into(),
+            key: "config/app.json".into(),
+        },
+    );
+    assert!(calls(&f).iter().any(|c| c[..3] == ["cloud", "s3", "get"]));
+    let spans = rich(&d);
+    // Pretty, in the order it came, coloured as a send's body.
+    assert!(shown(&d).starts_with("{\n  \"service\": \"fake-orders\",\n  \"retries\": 3,"));
+    assert!(
+        spans
+            .iter()
+            .any(|s| s.text == "\"retries\"" && s.tone == Tone::Key)
+    );
+    assert!(spans.iter().any(|s| s.text == "3" && s.tone == Tone::Num));
+    // Its password masked, as HTTP masks one.
+    assert!(
+        spans
+            .iter()
+            .any(|s| s.secret && s.text == "fake-s3-password-0001")
+    );
+    assert!(!shown(&d).contains("fake-s3-password-0001"));
+    // The viewer browses it; what it copies stays masked.
+    let doc = doc_of(&d);
+    let pw = (0..doc.len())
+        .find(|&i| doc.path(i).as_deref() == Some(".db.password"))
+        .unwrap();
+    assert!(!doc.value(pw).unwrap().contains("fake-s3-password"));
+    assert!(!doc.block_text(0).unwrap().contains("fake-s3-password"));
+    // Ctrl+c: the object as stored; Ctrl+j: pretty. Both offered.
+    let f2 = k.formatted(id).unwrap();
+    assert!(f2.raw.starts_with("{\"service\":\"fake-orders\""));
+    assert!(
+        f2.secret,
+        "a masked field keeps the copy out of the history"
+    );
+    assert!(
+        k.detail_keys(id)
+            .iter()
+            .any(|h| h.ends_with("j copy pretty"))
+    );
+    // A Valkey value: its JSON string formatted below, under its path,
+    // its token masked there too.
+    let (_, d) = opened(
+        &mut k,
+        "session:7",
+        Item::ValkeyKey {
+            key: "session:7".into(),
+        },
+    );
+    let text = shown(&d);
+    assert!(text.contains("\n.session: formatted from a JSON string\n{\n  \"api_token\": "));
+    assert!(!text.contains("fake-valkey-token-0002"), "{text}");
+    assert!(
+        rich(&d)
+            .iter()
+            .any(|s| s.secret && s.text == "fake-valkey-token-0002")
+    );
+    let doc = doc_of(&d);
+    let inner = (0..doc.len())
+        .filter(|&i| doc.path(i).as_deref() == Some("."))
+        .nth(1)
+        .expect("the string's block is a block too");
+    assert!(!doc.block_text(inner).unwrap().contains("fake-valkey-token"));
+    assert!(doc.block_text(inner).unwrap().contains("\"scopes\""));
+    // A value that is one JSON string holding JSON: said so, formatted.
+    let (_, d) = opened(
+        &mut k,
+        "prefs:7",
+        Item::ValkeyKey {
+            key: "prefs:7".into(),
+        },
+    );
+    assert!(shown(&d).starts_with("formatted from a JSON string\n\n{\n  \"theme\": \"dark\","));
+    // Not JSON: as it came.
+    let (_, d) = opened(&mut k, "motd", Item::ValkeyKey { key: "motd".into() });
+    assert!(matches!(&d.body, Body::Text { text, .. } if text.starts_with("hello {not json}")));
+}
+
+#[test]
+fn a_dynamodb_item_is_formatted_with_its_json_attributes_expanded_and_secrets_masked() {
+    let (mut k, _) = fake();
+    let rows = parse::ddb_items(DDB_NESTED).unwrap();
+    let mut it = rows.into_iter();
+    let first = it.next().unwrap();
+    let (id, d) = opened(&mut k, &first.text, first.item.clone());
+    let text = shown(&d);
+    // The item, then its `payload` string's JSON below it.
+    assert!(text.starts_with("{\n  \"note\": \"plain text\","), "{text}");
+    assert!(text.contains(
+        "\n.payload: formatted from a JSON string\n{\n  \"items\": [\n    {\n      \"sku\": \"FAKE-1\""
+    ));
+    assert!(!text.contains(".note: formatted"), "plain text is no JSON");
+    // Ctrl+c copies the item as it came (no expansions in it).
+    let f = k.formatted(id).unwrap();
+    assert!(!f.raw.contains("formatted from"));
+    // The second: a secret in an expanded string, and a string whose name
+    // says secret, never expanded (its mask is no JSON) nor shown.
+    let second = it.next().unwrap();
+    let (_, d) = opened(&mut k, &second.text, second.item.clone());
+    let text = shown(&d);
+    assert!(text.contains(".payload: formatted from a JSON string"));
+    assert!(text.contains(".creds: formatted from a JSON string"));
+    for fake in ["fake-ddb-secret-0003", "fake-ddb-password-0004"] {
+        assert!(!text.contains(fake), "{fake} shown: {text}");
+        let doc = doc_of(&d);
+        for i in 0..doc.len() {
+            assert!(
+                !doc.value(i).unwrap_or_default().contains(fake),
+                "{fake} copied"
+            );
+            assert!(
+                !doc.block_text(i).unwrap_or_default().contains(fake),
+                "{fake} exported"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_hits_preview_is_built_from_its_snippet_with_no_call() {
+    use crate::sources::Tone;
+    let (mut k, f) = fake();
+    let search = [3, 0];
+    let rows = searched(&mut k, &search, "main");
+    let id = |r: &Row| match r {
+        Row::Node { id, .. } => *id,
+        _ => unreachable!(),
+    };
+    let before = calls(&f).len();
+    let p = k.hit_preview(id(&rows[0])).expect("a hit's preview");
+    assert_eq!(
+        (
+            p.symbol.as_str(),
+            p.kind.as_str(),
+            p.at.as_str(),
+            p.first,
+            p.total
+        ),
+        ("main", "function", "python/main.py:20-28", 20, 9)
+    );
+    assert_eq!(p.place, "python/main.py:20");
+    assert!(
+        p.lines[0]
+            .iter()
+            .any(|s| s.text == "def" && s.tone == Tone::Kw)
+    );
+    assert_eq!(p.lit, None, "nothing says which lines matched");
+    // A chunk in no symbol: no symbol, Pluck's word for its kind.
+    let p = k.hit_preview(id(&rows[1])).unwrap();
+    assert_eq!(
+        (p.symbol.as_str(), p.kind.as_str(), p.first),
+        ("", "chunk", 31)
+    );
+    assert_eq!(calls(&f).len(), before, "a preview is no call");
+    assert!(!k.wants_lines(id(&rows[0])) && !k.wants_lines(id(&rows[1])));
+    // A chunk holding the symbol asked for: its lines lit, its place the
+    // symbol's; a hit with no snippet: no lines.
+    let rows = searched(&mut k, &search, "contained");
+    let p = k.hit_preview(id(&rows[0])).unwrap();
+    assert_eq!(
+        (p.symbol.as_str(), p.kind.as_str()),
+        ("UserRepo.find", "method")
+    );
+    assert_eq!(p.at, "fakeproj/crates/fake-core/src/store/users.py:1-18");
+    assert_eq!(p.place, "fakeproj/crates/fake-core/src/store/users.py:8");
+    assert_eq!(k.hit_place(id(&rows[0])).as_deref(), Some(p.place.as_str()));
+    assert_eq!(p.lit, Some((8, 13)));
+    assert!(!p.is_lit(6) && p.is_lit(7) && p.is_lit(12) && !p.is_lit(13));
+    let empty = k.hit_preview(id(&rows[1])).unwrap();
+    assert!(empty.lines.is_empty() && empty.total == 0);
+    // A symbol's hit has its signature only: worth `kg show` at rest,
+    // once; its lines then are the preview's.
+    let rows = searched(&mut k, &[3, 1], "mai");
+    let sym = id(&rows[0]);
+    assert_eq!(k.hit_preview(sym).unwrap().total, 1, "the signature");
+    assert!(k.wants_lines(sym));
+    k.open_detail(sym, &waker());
+    loaded(&mut k, sym);
+    assert!(k.has_lines(sym) && !k.wants_lines(sym));
+    let p = k.hit_preview(sym).unwrap();
+    assert_eq!((p.first, p.total), (20, 9));
 }

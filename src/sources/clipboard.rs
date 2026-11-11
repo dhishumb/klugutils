@@ -6,10 +6,14 @@
 //! A secret's detail view (3.8.0, `Ctrl+o`): its value, fetched from the
 //! keychain on a thread, masked until `Ctrl+e`, dropped when the view
 //! closes.
+//!
+//! A text item's (3.21.0, `Ctrl+o`, id `ITEM_VIEW | id`): the item read-
+//! only, JSON pretty and coloured as HTTP's bodies are (`TextView`).
+//! Display only: what is stored and what Enter pastes stay as they are.
 
 use std::sync::{Arc, Mutex};
 
-use super::{Action, Body, Detail, Source, SourceId, Span, Waker};
+use super::{Action, Body, Detail, Source, SourceId, Span, TextView, Waker};
 use crate::app::Row;
 use crate::store::{self, Item, Kind, Snapshot};
 
@@ -59,16 +63,26 @@ const SECTIONS: [&str; 4] = ["TEXT", "MEDIA", "PINNED", "SECRETS"];
 
 /// The panel's copy of the store (`app.rs` refreshes it when
 /// `store::generation` moves).
+/// A text item's view id: the item's id with this bit (a secret's view
+/// is its id alone).
+pub const ITEM_VIEW: u64 = 1 << 62;
+
 #[derive(Default)]
 pub struct ClipboardSource {
     pub snap: Snapshot,
     view: Option<SecretView>,
+    /// The text item a view shows (3.21.0).
+    text: Option<TextView>,
 }
 
 impl ClipboardSource {
     #[cfg(test)]
     pub fn new(snap: Snapshot) -> ClipboardSource {
-        ClipboardSource { snap, view: None }
+        ClipboardSource {
+            snap,
+            view: None,
+            text: None,
+        }
     }
 
     /// The secret view of `id` with `value` already fetched (tests).
@@ -146,6 +160,13 @@ impl Source for ClipboardSource {
     }
 
     fn detail(&self, id: u64) -> Option<Detail> {
+        if id & ITEM_VIEW != 0 {
+            return self
+                .text
+                .as_ref()
+                .filter(|t| t.id == id)
+                .map(TextView::detail);
+        }
         let v = self.view.as_ref().filter(|v| v.id == id)?;
         let body = match &*v.value.lock().unwrap_or_else(|e| e.into_inner()) {
             None => Body::Loading,
@@ -163,6 +184,18 @@ impl Source for ClipboardSource {
     }
 
     fn open_detail(&mut self, id: u64, wake: &Waker) {
+        if id & ITEM_VIEW != 0 {
+            if self.text.as_ref().is_none_or(|t| t.id != id) {
+                self.text = self.snap.items.iter().find_map(|e| match &e.kind {
+                    Kind::Text(t) if e.id == id & !ITEM_VIEW => {
+                        let title = e.label.clone().unwrap_or_else(|| "Clipboard item".into());
+                        Some(TextView::new(id, title, t))
+                    }
+                    _ => None,
+                });
+            }
+            return;
+        }
         if self.view.as_ref().is_some_and(|v| v.id == id) {
             return;
         }
@@ -190,6 +223,24 @@ impl Source for ClipboardSource {
         if self.view.as_ref().is_some_and(|v| v.id == id) {
             self.view = None;
         }
+        if self.text.as_ref().is_some_and(|t| t.id == id) {
+            self.text = None;
+        }
+    }
+
+    /// A text item's view copies the item as stored (`Ctrl+c`).
+    fn copy_detail(&mut self, id: u64, _wake: &Waker) -> Option<String> {
+        self.text
+            .as_ref()
+            .filter(|t| t.id == id)
+            .map(|t| t.copy(false))
+    }
+
+    fn copy_pretty(&mut self, id: u64) -> Option<String> {
+        self.text
+            .as_ref()
+            .filter(|t| t.id == id && t.json.is_some())
+            .map(|t| t.copy(true))
     }
 
     fn activate(&self, row: &Row) -> Action {

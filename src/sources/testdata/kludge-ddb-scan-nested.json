@@ -1,0 +1,4 @@
+[
+  {"pk":"order#1001","sk":"meta","status":"shipped","payload":"{\"items\":[{\"sku\":\"FAKE-1\",\"qty\":2}],\"total\":19.5}","note":"plain text"},
+  {"pk":"order#1002","sk":"meta","status":"open","payload":"{\"client_secret\":\"fake-ddb-secret-0003\"}","creds":"{\"password\":\"fake-ddb-password-0004\",\"user\":\"fake\"}"}
+]

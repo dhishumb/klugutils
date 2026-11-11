@@ -104,10 +104,16 @@ short-lived clients that talk to it over a private Unix socket
   TOML, YAML and JSON, the hit's line lit, blocks folded by indent,
   `Ctrl+f` find, `Ctrl+y` copy the line, `Ctrl+p` copy
   `repo/path:line`, `Ctrl+Shift+e` open Kludge at the line, `Alt+Down`
-  the next hit), **Cloud** (Login, which only stores credentials,
-  Logout, S3, DynamoDB, Valkey, Vault, read-only), **DB** (each table's
-  rows, filtered by key prefix, and a row's value, Kludge's masked
-  secrets hidden until `Ctrl+e`; read-only), a
+  the next hit; 3.21.0: the hit under the cursor previewed below the
+  list, or beside it on a wide panel, its code numbered and coloured,
+  with no call per cursor move, and hit paths that read file first,
+  `main.rs:20-28  repo › src/…/`), **Cloud** (Login, which only stores
+  credentials, Logout, S3, DynamoDB, Valkey, Vault, read-only; 3.21.0:
+  an S3 object, a Valkey value and a DynamoDB item that are JSON shown
+  formatted, a JSON string inside them formatted below, masks kept),
+  **DB** (each table's rows, filtered by key prefix, and a row's value,
+  pretty JSON when it is JSON, Kludge's masked secrets hidden until
+  `Ctrl+e`; read-only), a
   **Help** row in each, and **Open Kludge** (with Ply 2.7.0, in a new
   tab of the Ply session you pick, or with Ply 3.3.0 in a new pane next
   to the project's Ply pane; a code hit's `Ctrl+Enter` opens it at
@@ -390,7 +396,7 @@ command line.
 | `Enter` | Containers, `podman machine` row | `podman machine ssh` into the VM |
 | `Enter` · `Ctrl+Enter` · `Ctrl+Shift+Enter` · `Ctrl+c` · `Ctrl+t` · `Ctrl+Shift+e` | HTTP, a request | Details (`http show`) · send, in the panel · Edit and send (Kludge 7.3.0) · copy as curl · copy its token · open it in Kludge (7.4.0: the request; before, the tab) |
 | `Ctrl+c` · `Ctrl+j` · `Ctrl+e` | HTTP, a send's view or a provider's body | Copy the body as received · copy it pretty-printed · show the masked values |
-| `Up` `Down` · `Left` `Right` · `Enter` · `Ctrl+-` `Ctrl+=` · `Ctrl+f` · `Ctrl+y` · `Ctrl+p` · `Ctrl+Shift+e` | a JSON body (HTTP, Kludge) | Move the cursor line · fold or go up, unfold or go down · fold or unfold · fold all, unfold all · find · copy the value (masked) · copy its jq path · open it in Kludge (masked) |
+| `Up` `Down` · `Left` `Right` · `Enter` · `Ctrl+-` `Ctrl+=` · `Ctrl+f` · `Ctrl+y` · `Ctrl+p` · `Ctrl+Shift+e` | a JSON body (any view since 3.21.0; `Ctrl+o` shows a clipboard item or a note read-only) | Move the cursor line · fold or go up, unfold or go down · fold or unfold · fold all, unfold all · find · copy the value (masked) · copy its jq path · open it in Kludge (masked) |
 | `Up` `Down` (`Shift`: select) · `Left` `Right` · `Ctrl+f` · `Ctrl+y` · `Ctrl+p` · `Ctrl+c` · `Ctrl+Shift+e` · `Alt+Down` `Alt+Up` | a code hit's lines (Kludge › Code index) | Move the cursor line · fold a block or go up, unfold or go in · find · copy the line (or the lines selected) · copy `repo/path:line` · copy all the code · open Kludge at the cursor's line · the next or previous hit |
 | `Tab` `Shift+Tab` · `Ctrl+n` · `Ctrl+Backspace` · `Ctrl+Enter` · `Esc` | Edit and send form | Next or previous field · add a header · remove the header · send once (nothing saved) · cancel |
 | `Enter` · `Ctrl+Enter` · `Ctrl+o` | HTTP › Providers, a provider | Its body, formatted · send the runprovider request with it · its last send |

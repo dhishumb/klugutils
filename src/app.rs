@@ -40,6 +40,7 @@ use crate::{Event, focus, notes, paste, terminal};
 
 mod editor;
 mod jsonui;
+mod preview;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
@@ -576,6 +577,8 @@ pub struct PluckApp {
     outside_said: Arc<std::sync::Mutex<Option<String>>>,
     /// The open detail's JSON view (3.19.0, `jsonui`).
     json: jsonui::JsonCache,
+    /// A code hit's preview beside the list (3.21.0, `preview`).
+    preview: Option<preview::PreviewState>,
     notes_gen: u64,
     /// The Import curl form's focus, and what Esc goes back to (None:
     /// it opened on a hidden panel, so Esc hides).
@@ -684,6 +687,7 @@ impl PluckApp {
             note: NoteEdit::new(String::new(), String::new()),
             outside_said: Arc::default(),
             json: None,
+            preview: None,
             notes_gen: u64::MAX,
             form_ui: FormUi::new(),
             form_back: None,
@@ -737,6 +741,7 @@ impl PluckApp {
             note: NoteEdit::new(String::new(), String::new()),
             outside_said: Arc::default(),
             json: None,
+            preview: None,
             notes_gen: u64::MAX,
             form_ui: FormUi::new(),
             form_back: None,
@@ -1751,7 +1756,9 @@ impl PluckApp {
                 .unwrap_or(most)
                 .clamp(RUN_MIN_ROWS.min(most), most);
         }
-        platform::visible_rows(items, self.cfg.panel_rows)
+        // A code hit's preview: below the list, or beside it (3.21.0).
+        let rows = platform::visible_rows(items, self.cfg.panel_rows);
+        self.preview_rows(rows).unwrap_or(rows)
     }
 
     /// Size the viewport for `rows` rows and centre it on the monitor it
@@ -3670,6 +3677,18 @@ impl PluckApp {
         if group {
             return false;
         }
+        // Ctrl+p on a code hit (3.21.0): its `repo/path:line`, as its code
+        // view copies it.
+        if let Some(place) = self.registry.kludge_of(sid).and_then(|k| k.hit_place(id))
+            && chord(Key::P)
+        {
+            let msg = match paste::copy_text(&place, true) {
+                Ok(()) => format!("copied {place}"),
+                Err(e) => e,
+            };
+            self.status = Some((msg, Instant::now()));
+            return true;
+        }
         for (key, token) in [(Key::C, false), (Key::T, true)] {
             if chord(key) {
                 if let Some(msg) = self
@@ -3906,11 +3925,18 @@ impl PluckApp {
                 return;
             }
             if self.open_source() == Some(SourceId::Clipboard) {
-                // Ctrl+o on a secret: its value, masked until Ctrl+e.
-                if let Some(Row::Secret(r)) = items.get(self.selected)
+                // Ctrl+o on a secret: its value, masked until Ctrl+e; on a
+                // text item (3.21.0): it read-only, JSON formatted.
+                let view = match items.get(self.selected) {
+                    Some(Row::Secret(r)) => Some(r.id),
+                    Some(Row::Item(e)) if matches!(e.kind, Kind::Text(_)) => {
+                        Some(sources::clipboard::ITEM_VIEW | e.id)
+                    }
+                    _ => None,
+                };
+                if let Some(id) = view
                     && chord(Key::O)
                 {
-                    let id = r.id;
                     self.open_detail(ctx, SourceId::Clipboard, id);
                     return;
                 }
@@ -3958,6 +3984,13 @@ impl PluckApp {
                 }
                 if self.open_source() == Some(SourceId::Notes) && chord(Key::N) {
                     self.new_note_from_list();
+                    return;
+                }
+                // Ctrl+o on a note (3.21.0): it read-only, JSON formatted.
+                if let Some(id) = selected.and_then(Row::note_id)
+                    && chord(Key::O)
+                {
+                    self.open_detail(ctx, SourceId::Notes, id);
                     return;
                 }
                 if let Some(id) = selected.and_then(Row::note_id)
@@ -4120,8 +4153,14 @@ impl PluckApp {
     /// 38 pt: the search field, then the open source's sections at the
     /// right (when it has any).
     fn draw_header(&mut self, ui: &mut Ui, pal: &Palette) {
-        // A detail view: its title in place of the search field.
+        // A detail view: its title in place of the search field; code's
+        // with where it is (3.21.0).
         if let Some(d) = self.detail_content() {
+            if let Some(cv) = self.code_view() {
+                let job = preview::code_title(ui, &d.title, &cv.label, cv.hit, pal);
+                ui.label(job);
+                return;
+            }
             let title = d.title;
             let job = LayoutJob {
                 wrap: TextWrapping::truncate_at_width(ui.available_width()),
@@ -4371,6 +4410,12 @@ impl PluckApp {
                         format!("{m}s secret"),
                         format!("{m}n name"),
                     ];
+                    // On JSON: its view, formatted (3.21.0).
+                    if self.rows().get(self.selected).is_some_and(|r| {
+                        matches!(r, Row::Item(e) if matches!(&e.kind, Kind::Text(t) if sources::looks_json(t)))
+                    }) {
+                        v.insert(1, format!("{m}o view JSON"));
+                    }
                     // Only on a curl command, and only with Kludge found.
                     if self.registry.http.is_some()
                         && self.rows().get(self.selected).and_then(curl_of).is_some()
@@ -4401,12 +4446,25 @@ impl PluckApp {
                 (Some(a), Some(row)) => a.keys(row),
                 _ => Vec::new(),
             },
-            Some(SourceId::Notes) => vec![
-                "Enter open".into(),
-                format!("{m}Enter paste"),
-                format!("{m}n new"),
-                format!("{m}Backspace delete"),
-            ],
+            Some(SourceId::Notes) => {
+                let mut v = vec![
+                    "Enter open".into(),
+                    format!("{m}Enter paste"),
+                    format!("{m}n new"),
+                    format!("{m}Backspace delete"),
+                ];
+                // On JSON: its view, formatted, the note untouched (3.21.0).
+                let json = self
+                    .rows()
+                    .get(self.selected)
+                    .and_then(Row::note_id)
+                    .and_then(|id| self.registry.notes.get(id))
+                    .is_some_and(|n| sources::looks_json(&n.text));
+                if json {
+                    v.insert(1, format!("{m}o view JSON"));
+                }
+                v
+            }
             Some(SourceId::Processes) => {
                 vec!["Enter TERM".into(), format!("{m}Backspace KILL")]
             }
@@ -4552,6 +4610,8 @@ impl PluckApp {
         }
         // Node rows of one list share a key column.
         let key_col = node_key_column(ui, items, &font, ui.available_width());
+        // A hit's path fits its row (3.21.0): the room in characters.
+        let char_w = preview::char_width(ui, &font, pal);
         area.show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             for (i, item) in items.iter().enumerate() {
@@ -4564,6 +4624,18 @@ impl PluckApp {
                     egui::vec2(ui.available_width(), ROW_HEIGHT),
                     Sense::click(),
                 );
+                // A code hit's whole `repo/path:line` on hover (3.21.0).
+                let resp = match item {
+                    Row::Node { source, id, .. } => match self
+                        .registry
+                        .kludge_of(*source)
+                        .and_then(|k| k.hit_place(*id))
+                    {
+                        Some(place) => resp.on_hover_text(place),
+                        None => resp,
+                    },
+                    _ => resp,
+                };
                 let bg = rect.shrink2(egui::vec2(6.0, 2.0));
                 if selected {
                     ui.painter().rect_filled(bg, 6.0, pal.selection);
@@ -4648,12 +4720,24 @@ impl PluckApp {
                         id,
                         ..
                     } => {
-                        // A code hit's row in colours (3.20.0).
+                        // Leaves line their hints up after the widest key
+                        // of the list (capped).
+                        let key_w = ui
+                            .fonts_mut(|f| f.layout_no_wrap(one_line(text), font.clone(), pal.fg))
+                            .size()
+                            .x;
+                        let pad = match (child, key_col) {
+                            (None, Some(col)) => (col - key_w).max(12.0),
+                            _ => 12.0,
+                        };
+                        // A code hit's row in colours (3.20.0), its path
+                        // fitted to the room left (3.21.0).
+                        let room = ((text_width - key_w - pad) / char_w).max(0.0) as usize;
                         let coloured = (!*note && child.is_none())
                             .then(|| {
                                 self.registry
                                     .get(*source)
-                                    .and_then(|s| s.row_spans(*id, text, hint))
+                                    .and_then(|s| s.row_spans(*id, text, hint, room))
                             })
                             .flatten();
                         if *note {
@@ -4667,24 +4751,6 @@ impl PluckApp {
                                 None => job.append(&one_line(text), 0.0, fg.clone()),
                             }
                             if !hint.is_empty() {
-                                // Leaves line their hints up after the
-                                // widest key of the list (capped).
-                                let pad = match (child, key_col) {
-                                    (None, Some(col)) => {
-                                        let w = ui
-                                            .fonts_mut(|f| {
-                                                f.layout_no_wrap(
-                                                    one_line(text),
-                                                    font.clone(),
-                                                    pal.fg,
-                                                )
-                                            })
-                                            .size()
-                                            .x;
-                                        (col - w).max(12.0)
-                                    }
-                                    _ => 12.0,
-                                };
                                 match &coloured {
                                     Some((_, h)) => append_spans(&mut job, h, pad, &font, pal),
                                     None => job.append(hint, pad, dim.clone()),
@@ -5133,6 +5199,7 @@ impl PluckApp {
             self.note_autosave(&ctx);
             self.note_reload();
         }
+        self.sync_preview(&ctx, &items);
         if let Some(msg) = self.outside_said.lock().ok().and_then(|mut s| s.take()) {
             self.status = Some((msg, Instant::now()));
         }
@@ -5196,6 +5263,16 @@ impl PluckApp {
                         } else if self.detail.is_some() {
                             self.draw_detail(ui, &pal);
                             None
+                        } else if let Some((rows, pane)) = self.preview_split(list) {
+                            let clicked = ui
+                                .scope_builder(UiBuilder::new().max_rect(rows), |ui| {
+                                    self.draw_list(ui, &pal, &items)
+                                })
+                                .inner;
+                            ui.scope_builder(UiBuilder::new().max_rect(pane), |ui| {
+                                self.draw_preview(ui, &pal)
+                            });
+                            clicked
                         } else {
                             self.draw_list(ui, &pal, &items)
                         }
@@ -7329,5 +7406,291 @@ mod tests {
                 ][..]
             )
         );
+    }
+
+    // ───────── 3.21.0: JSON in every view, a code hit's preview ─────────
+
+    /// The clipboard holding JSON with a fake password, open on it.
+    fn json_clipboard_app() -> (PluckApp, Arc<crate::sources::kludge::tests::Fake>) {
+        let (mut app, f) = kludge_app();
+        app.registry.clipboard = ClipboardSource::new(Snapshot {
+            items: vec![text_item(
+                9,
+                r#"{"svc":"fake","auth":{"password":"fake-clip-pass-0008"},"cfg":"{\"retries\":3}"}"#,
+            )],
+            secrets: Vec::new(),
+        });
+        app.visible = true;
+        app.enter_view(View::open(SourceId::Clipboard, 0, false));
+        (app, f)
+    }
+
+    #[test]
+    fn a_clipboard_items_json_is_viewed_formatted_and_its_store_is_untouched() {
+        let ctx = egui::Context::default();
+        let (mut app, _f) = json_clipboard_app();
+        let stored = app.registry.clipboard.snap.items[0].clone();
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            app.footer_text().contains("Ctrl+o view JSON"),
+            "{}",
+            app.footer_text()
+        );
+        frame(&mut app, &ctx, vec![key_event(Key::O, Modifiers::CTRL)]);
+        frame(&mut app, &ctx, vec![]);
+        let d = app.detail.clone().expect("Ctrl+o opened it");
+        assert_eq!(d.source, SourceId::Clipboard);
+        // The viewer (the gate is any source's now), a block per JSON.
+        let v = app.json_view().expect("browsed as JSON");
+        let doc = v.doc().clone();
+        assert_eq!(doc.lines[v.cursor()].pieces[0].text, "{");
+        let all: String = (0..doc.len()).map(|i| doc.shown(i, false) + "\n").collect();
+        assert!(all.contains("\"password\": \"••••••••0008\""), "{all}");
+        assert!(all.contains(".cfg: formatted from a JSON string"));
+        assert!(!all.contains("fake-clip-pass"));
+        // Ctrl+y on the password's line: masked.
+        let pw = (0..doc.len())
+            .find(|&i| doc.path(i).as_deref() == Some(".auth.password"))
+            .unwrap();
+        assert!(!doc.value(pw).unwrap().contains("fake-clip-pass"));
+        // Ctrl+c: the item as stored.
+        frame(&mut app, &ctx, vec![key_event(Key::C, Modifiers::CTRL)]);
+        assert_eq!(said(&app), "copied the body");
+        // Nothing stored changed; Esc back to the list, the item as it was.
+        frame(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::Escape, Modifiers::NONE)],
+        );
+        assert!(app.detail.is_none());
+        let now = &app.registry.clipboard.snap.items[0];
+        assert_eq!(
+            (now.id, &now.kind, &now.label),
+            (stored.id, &stored.kind, &stored.label)
+        );
+        assert_eq!(texts(&app), ["item"]);
+    }
+
+    #[test]
+    fn open_in_kludge_from_another_sources_json_writes_it_masked() {
+        let ctx = egui::Context::default();
+        let (mut app, _f) = json_clipboard_app();
+        frame(&mut app, &ctx, vec![key_event(Key::O, Modifiers::CTRL)]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(app.json_view().is_some());
+        frame(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::E, Modifiers::CTRL | Modifiers::SHIFT)],
+        );
+        // Kludge's place picker, on a private temp file of the block.
+        assert_eq!(app.open_source(), Some(SourceId::Kludge));
+        assert_eq!(path(&app), [sources::kludge::PICK]);
+        let argv = app
+            .registry
+            .kludge
+            .as_ref()
+            .unwrap()
+            .picker_argv()
+            .unwrap()
+            .to_vec();
+        assert_eq!(argv[0], "/x/kludge");
+        let file = std::path::PathBuf::from(&argv[1]);
+        let written = std::fs::read_to_string(&file).unwrap();
+        assert!(
+            written.contains("\"password\": \"••••••••0008\""),
+            "{written}"
+        );
+        assert!(!written.contains("fake-clip-pass"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        crate::outside::remove(&file);
+    }
+
+    #[test]
+    fn a_multiline_secret_is_no_json_view_until_revealed() {
+        let ctx = egui::Context::default();
+        let mut app = tree_app();
+        app.enter_view(View::open(SourceId::Clipboard, 3, false));
+        app.registry.clipboard.view_with(
+            7,
+            "service account",
+            "{\n  \"user\": \"fake\",\n  \"key\": \"fake-sa-key-000009\"\n}",
+        );
+        app.detail = Some(OpenDetail {
+            source: SourceId::Clipboard,
+            id: 7,
+        });
+        frame(&mut app, &ctx, vec![]);
+        // Masked a line at a time, each line would show its last four.
+        assert!(app.json_view().is_none(), "hidden: no document");
+        frame(&mut app, &ctx, vec![key_event(Key::E, Modifiers::CTRL)]);
+        assert!(app.revealed);
+        frame(&mut app, &ctx, vec![]);
+        let v = app.json_view().expect("revealed: browsed");
+        let doc = v.doc().clone();
+        // Copies stay masked, revealed or not.
+        for i in 0..doc.len() {
+            for copy in [doc.value(i), doc.block_text(i)].into_iter().flatten() {
+                assert!(!copy.contains("fake-sa-key"), "{copy}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_note_that_is_json_is_viewed_read_only() {
+        let ctx = egui::Context::default();
+        let mut app = tree_app();
+        app.registry.notes = NotesSource::new(
+            vec![Note {
+                id: 5,
+                label: "payload".into(),
+                text: "{\"a\":[1,2],\"token\":\"fake-note-token-0010\"}".into(),
+                created: 0,
+                updated: 0,
+                mono: false,
+            }],
+            Some(0),
+        );
+        app.enter_view(View::open(SourceId::Notes, 0, false));
+        frame(&mut app, &ctx, vec![]);
+        assert!(app.footer_text().contains("Ctrl+o view JSON"));
+        frame(&mut app, &ctx, vec![key_event(Key::O, Modifiers::CTRL)]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(!app.in_note(), "not the editor: nothing rewrites the note");
+        let v = app.json_view().expect("the note's JSON, browsed");
+        let all: String = (0..v.doc().len())
+            .map(|i| v.doc().shown(i, false))
+            .collect();
+        assert!(!all.contains("fake-note-token"), "{all}");
+        frame(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::Escape, Modifiers::NONE)],
+        );
+        assert_eq!(
+            app.registry.notes.get(5).unwrap().text,
+            "{\"a\":[1,2],\"token\":\"fake-note-token-0010\"}"
+        );
+    }
+
+    #[test]
+    fn a_hit_list_shows_a_preview_below_or_beside_it_and_ctrl_p_copies_the_place() {
+        let ctx = egui::Context::default();
+        let (mut app, _f) = kludge_app();
+        app.visible = true;
+        open_level(&mut app, &ctx, &[3, 0]);
+        assert!(!app.previewing(), "no hits yet: no pane");
+        type_in(&mut app, &ctx, "main");
+        frame(&mut app, &ctx, vec![]);
+        assert!(app.previewing());
+        let p = app.preview().expect("the first hit's");
+        assert_eq!((p.symbol.as_str(), p.first, p.total), ("main", 20, 9));
+        // 640 points: below the list, the panel 6 rows taller.
+        assert_eq!(app.cfg.panel_width, 640);
+        assert_eq!(app.wanted_rows(2), 2 + preview::PREVIEW_ROWS);
+        let band = Rect::from_min_size(egui::pos2(0.0, 38.0), egui::vec2(640.0, 240.0));
+        let (list, pane) = app.preview_split(band).unwrap();
+        assert!(pane.top() >= list.bottom() && pane.width() == 640.0);
+        // Two hits: their two rows, the preview's six.
+        assert_eq!(list.height(), 2.0 * ROW_HEIGHT);
+        assert_eq!(pane.height(), preview::PREVIEW_ROWS as f32 * ROW_HEIGHT);
+        // Wide: beside it.
+        app.cfg.panel_width = 1000;
+        let band = Rect::from_min_size(egui::pos2(0.0, 38.0), egui::vec2(1000.0, 240.0));
+        let (list, pane) = app.preview_split(band).unwrap();
+        assert!(pane.left() >= list.right() && pane.height() == 240.0);
+        assert_eq!(app.wanted_rows(2), preview::PREVIEW_ROWS);
+        app.cfg.panel_width = 640;
+        // Down: the chunk's preview, outside any symbol.
+        frame(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::ArrowDown, Modifiers::NONE)],
+        );
+        let p = app.preview().unwrap();
+        assert_eq!((p.symbol.as_str(), p.first), ("", 31));
+        // Ctrl+p on the row: `repo/path:line`.
+        frame(&mut app, &ctx, vec![key_event(Key::P, Modifiers::CTRL)]);
+        assert_eq!(said(&app), "copied python/main.py:31");
+        // Enter: the code view as in 3.20.0; no preview over a detail.
+        frame(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::ArrowUp, Modifiers::NONE)],
+        );
+        frame(&mut app, &ctx, vec![key_event(Key::Enter, Modifiers::NONE)]);
+        frames_until(&mut app, &ctx, |a| a.code_view().is_some());
+        assert!(!app.previewing());
+        frame(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::Escape, Modifiers::NONE)],
+        );
+        frame(&mut app, &ctx, vec![]);
+        assert!(app.previewing(), "back on the list");
+    }
+
+    #[test]
+    fn moving_through_hits_starts_no_process_and_a_symbol_at_rest_asks_once() {
+        let ctx = egui::Context::default();
+        let (mut app, f) = kludge_app();
+        app.visible = true;
+        open_level(&mut app, &ctx, &[3, 0]);
+        type_in(&mut app, &ctx, "main");
+        let count = |f: &crate::sources::kludge::tests::Fake| f.calls.lock().unwrap().len();
+        let before = count(&f);
+        // Up and down through the hits, a frame each, many times, and a
+        // rest: the search's hits have their code, nothing is asked.
+        for _ in 0..10 {
+            frame(
+                &mut app,
+                &ctx,
+                vec![key_event(Key::ArrowDown, Modifiers::NONE)],
+            );
+            frame(
+                &mut app,
+                &ctx,
+                vec![key_event(Key::ArrowUp, Modifiers::NONE)],
+            );
+        }
+        std::thread::sleep(preview::REST + Duration::from_millis(50));
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(count(&f), before, "no call per cursor move");
+        // Symbol: its hit is its signature; resting on it asks `kg show`
+        // once, and the preview becomes its lines.
+        app.enter_view(View::open(SourceId::Kludge, 0, true));
+        frame(&mut app, &ctx, vec![]);
+        open_level(&mut app, &ctx, &[3, 1]);
+        type_in(&mut app, &ctx, "mai");
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.preview().unwrap().total, 1, "the signature");
+        let shows = |f: &crate::sources::kludge::tests::Fake| {
+            f.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|c| c.len() > 1 && c[..2] == ["kg", "show"])
+                .count()
+        };
+        assert_eq!(shows(&f), 0, "not before it rests");
+        std::thread::sleep(preview::REST + Duration::from_millis(50));
+        frame(&mut app, &ctx, vec![]);
+        frames_until(&mut app, &ctx, |a| {
+            a.preview().is_some_and(|p| p.total == 9)
+        });
+        assert_eq!(shows(&f), 1);
+        for _ in 0..5 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        std::thread::sleep(preview::REST + Duration::from_millis(50));
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(shows(&f), 1, "kept: asked once");
+        assert_eq!(app.preview().unwrap().first, 20);
     }
 }

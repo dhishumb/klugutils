@@ -1,0 +1,26 @@
+[
+  {
+    "end": 18,
+    "fused": 1.0322580337524414,
+    "kind": "method",
+    "path": "crates/fake-core/src/store/users.py",
+    "repo": "/Users/fake/source/fakeproj",
+    "score": 0.61,
+    "snippet": "class UserRepo:\n    \"\"\"Fake users.\"\"\"\n\n    def __init__(self, db):\n        self.db = db\n\n    # the one asked for\n    def find(self, name):\n        for u in self.db:\n            if u.name == name:\n                return u\n        return None\n\n    def add(self, u):\n        self.db.append(u)\n\n    def size(self):\n        return len(self.db)\n",
+    "start": 1,
+    "symbol": "UserRepo.find",
+    "symbol_lines": [8, 13]
+  },
+  {
+    "end": 4,
+    "fused": 0.03,
+    "kind": null,
+    "path": "README.md",
+    "repo": "/Users/fake/source/fakeproj",
+    "score": 0.2,
+    "snippet": "",
+    "start": 1,
+    "symbol": null,
+    "symbol_lines": null
+  }
+]

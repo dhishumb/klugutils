@@ -649,6 +649,35 @@ The footer shows the main ones: `Ctrl+f find   Ctrl+y line   Ctrl+p
 path   Ctrl+Shift+e Kludge here   Alt+Down next hit   Ctrl+c copy`.
 **Code index (kg) › Help** lists them all before Kludge's own help.
 
+### The hit preview
+
+Since 3.21.0 a list of code hits (**Search**, **Symbol**, an answer's
+code sources) shows the hit under the cursor without opening it. At the
+usual width the preview sits below the list and the panel grows by six
+rows; from 960 points wide it sits to the right of the list. Its first
+line is the symbol in the accent, its kind in grey (`function`,
+`method`, `class`), then where it is. Below that is its code, numbered
+and coloured as in [Browsing code](#browsing-code), as many lines as
+fit, then a grey `… 12 more lines`. When Kludge says which lines of a
+chunk are the symbol you searched for (a method inside its class's
+chunk), those lines are lit. A chunk that is in no symbol says `outside
+any symbol`. `Enter` and the code view work as before.
+
+Nothing runs as you move the cursor: a search's hit already holds its
+code. A **Symbol** hit holds only its signature, so after the cursor has
+rested on it for a moment Pluck asks Kludge for its lines once
+(`kludge kg show`) and keeps them. Kludge's search does not give the
+signature of the function a chunk sits in, only its name and kind, so
+the header shows those.
+
+Hit rows read file first: `main.rs:20-28` in the text colour, then
+`repo › src/sources/` in grey, the repo by its name, never its full
+path. When the row is narrow, the middle directories go first
+(`src/…/kludge/`, then `…/kludge/`), then the directories, then the end
+of the repo's name. Hover a row for its whole `repo/path:line`, and
+`Ctrl+p` on it copies that (`Ctrl+c` still copies the full path on
+disk). The code view's header reads the same way.
+
 ## HTTP
 
 With Kludge installed, the launcher has an **HTTP** entry beside Kludge
@@ -733,6 +762,33 @@ are as above. A body over 2 MB is still shown as it came.
 A copied value or path is always masked where the view masks it, revealed
 or not: copying never shows a secret. (`Ctrl+c` and `Ctrl+j` copy the
 real body as before, kept out of the history.)
+
+Since 3.21.0 the same view is everywhere JSON shows, not only in HTTP:
+Kludge's **Cloud** (an S3 object, a Valkey value, a DynamoDB item), a
+**DB** value, a Kludge note, any detail whose text is JSON, and the
+read-only views below of a clipboard item and of a note. Each is pretty
+and coloured as a send's body, with the same masks, and `Ctrl+j` copies
+it pretty where the view offers it. A string inside the JSON that is JSON
+itself (a DynamoDB attribute, a Valkey value holding a JSON document) is
+shown formatted below the block, under a grey line naming it by its path:
+`.payload: formatted from a JSON string`. A value that is one JSON string
+holding JSON starts with `formatted from a JSON string`. Each is a block
+of its own: it folds, and `Ctrl+y`, `Ctrl+p` and `Ctrl+Shift+e` work on
+it. A string whose JSON holds a secret (a `password` or `token` field) is
+masked on its own line too, and a string whose name says secret is never
+expanded. A DB value you reveal with `Ctrl+e` is formatted with every
+piece of it secret: shown, but masked in every copy the view makes.
+Vault values are still never read. A secret that runs over several lines
+(a clipboard secret, a DB value Kludge masked) is shown whole and masked
+until `Ctrl+e`, and only then browsed. `Ctrl+Shift+e` from a view outside
+Kludge opens Kludge's place picker the same way.
+
+**A clipboard item or a note as JSON.** `Ctrl+o` on a text item in the
+clipboard, or on a note, shows it read-only in this view (the footer says
+`Ctrl+o view JSON` when it looks like JSON); text that is not JSON shows
+as it is. It is for reading only: what is stored, what `Enter` pastes and
+the note itself stay exactly as they were. `Ctrl+c` there copies the text
+as it is stored.
 
 `Ctrl+Shift+e` writes the JSON block at the cursor, pretty and masked, to
 a private temp `.json` file (as for a note above) and offers the places
@@ -1182,7 +1238,7 @@ git branch --format='%(refname:short)' | pluck menu | xargs git switch
 | `Ctrl+1`..`Ctrl+9`      | Bind the highlighted pinned item or secret to slot N (`Ctrl+Shift+N`)   |
 | `Ctrl+s`            | Convert the highlighted clip into a Secret (enter Save-Secret mode)     |
 | `Ctrl+Backspace`            | Delete the highlighted clip, pinned item or secret (also `Cmd+` + forward delete) |
-| `Ctrl+o`            | On a secret: view it, hidden until `Ctrl+e`                             |
+| `Ctrl+o`            | On a secret: view it, hidden until `Ctrl+e`; on a text item: view it read-only, JSON formatted (3.21.0) |
 | `Ctrl+i`            | On a curl command (with Kludge installed): the Import curl form on it   |
 | `Ctrl+,`            | Close the panel and open the Settings window                            |
 
@@ -1201,6 +1257,7 @@ Clipboard only; on macOS `Cmd` works in place of `Ctrl` for them.
 | `Ctrl+Backspace` (Processes)   | Send `SIGKILL`                                                      |
 | `Enter` · `Ctrl+Enter` (Notes) | Open the note · paste its body                                  |
 | `Ctrl+n` · `Ctrl+Backspace` (Notes) | New note · delete the note                                 |
+| `Ctrl+o` (Notes) | View the note read-only, JSON formatted; the note is not changed (3.21.0) |
 | `Enter` (Tatami) | Focus the window                                                      |
 | `Ctrl+1`..`Ctrl+9` · `Ctrl+Backspace` (Tatami) | Send the window to workspace N · close it     |
 | `Enter` (Containers) | Shell inside the container in a terminal; on a stopped one: start it; on `podman machine`: `podman machine ssh` |
@@ -1211,6 +1268,7 @@ Clipboard only; on macOS `Cmd` works in place of `Ctrl` for them.
 | `Left` · `Esc` (Kludge) | Up one level (`Left` with an empty search field)                |
 | `Ctrl+Enter` (Kludge) | Run the collection or folder / index, in a run view (`REAL AWS`: press twice within 3 s); on a code hit: pick where to open Kludge at the line (a new Ply tab, with Ply 2.7.0) |
 | `Ctrl+c` (Kludge) | Copy (note text, `path:line`, a detail's text) |
+| `Ctrl+p` (Kludge, a code hit) | Copy `repo/path:line` (3.21.0); hovering the row shows it |
 | `Ctrl+o` (Kludge) | The row's last run (token, Login, Logout, index) |
 | `Enter` · `Ctrl+Enter` · `Ctrl+Shift+Enter` · `Ctrl+c` · `Ctrl+t` · `Ctrl+Shift+e` (HTTP, a request) | Details (`http show`) · send, in the panel (`REAL AWS`: press twice within 3 s) · Edit and send (Kludge 7.3.0) · copy as curl · copy its token · open it in Kludge's HTTP tab |
 | `Up` `Down` · `Left` `Right` · `Ctrl+f` · `Ctrl+y` · `Ctrl+p` · `Ctrl+Shift+e` (a JSON body) | Move · fold or unfold · find · copy the value · copy its jq path · open it in Kludge (see Browsing JSON) |

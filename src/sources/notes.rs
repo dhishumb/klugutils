@@ -2,10 +2,14 @@
 //! change first. Enter opens the editor on a note; the panel adds
 //! `Ctrl+Enter` (paste the body), `Ctrl+n` (new) and `Ctrl+Backspace`
 //! (delete).
+//!
+//! 3.21.0: `Ctrl+o` shows a note read-only, JSON pretty and coloured as
+//! HTTP's bodies are (`TextView`): never through the editor, so the note
+//! is not rewritten.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::{Action, Source, SourceId};
+use super::{Action, Detail, Source, SourceId, TextView, Waker};
 use crate::app::Row;
 use crate::notes::{self, Note};
 
@@ -16,6 +20,8 @@ const HINT_CHARS: usize = 48;
 pub struct NotesSource {
     /// Sorted by `updated`, newest first.
     notes: Vec<Note>,
+    /// The note a read-only view shows (3.21.0).
+    view: Option<TextView>,
     /// "Now" for the ages; `None` reads the clock (tests pin it).
     now: Option<u64>,
 }
@@ -23,7 +29,11 @@ pub struct NotesSource {
 impl NotesSource {
     pub fn new(mut notes: Vec<Note>, now: Option<u64>) -> NotesSource {
         notes.sort_by(|a, b| b.updated.cmp(&a.updated).then(b.id.cmp(&a.id)));
-        NotesSource { notes, now }
+        NotesSource {
+            notes,
+            now,
+            view: None,
+        }
     }
 
     pub fn get(&self, id: u64) -> Option<&Note> {
@@ -105,6 +115,49 @@ impl Source for NotesSource {
                 }
             })
             .collect()
+    }
+
+    fn detail(&self, id: u64) -> Option<Detail> {
+        self.view
+            .as_ref()
+            .filter(|v| v.id == id)
+            .map(TextView::detail)
+    }
+
+    fn open_detail(&mut self, id: u64, _wake: &Waker) {
+        if self.view.as_ref().is_some_and(|v| v.id == id) {
+            return;
+        }
+        self.view = self.get(id).map(|n| {
+            let title = n.title();
+            let title = if title.is_empty() {
+                "(empty note)"
+            } else {
+                title
+            };
+            TextView::new(id, title.to_string(), &n.text)
+        });
+    }
+
+    fn close_detail(&mut self, id: u64) {
+        if self.view.as_ref().is_some_and(|v| v.id == id) {
+            self.view = None;
+        }
+    }
+
+    /// The note as it is written (`Ctrl+c`).
+    fn copy_detail(&mut self, id: u64, _wake: &Waker) -> Option<String> {
+        self.view
+            .as_ref()
+            .filter(|v| v.id == id)
+            .map(|v| v.copy(false))
+    }
+
+    fn copy_pretty(&mut self, id: u64) -> Option<String> {
+        self.view
+            .as_ref()
+            .filter(|v| v.id == id && v.json.is_some())
+            .map(|v| v.copy(true))
     }
 
     fn activate(&self, row: &Row) -> Action {

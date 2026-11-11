@@ -28,11 +28,24 @@
 //! line`, Ctrl+c all the code; Ctrl+Shift+e opens Kludge at the cursor's
 //! line (the place picker, as Ctrl+Enter does at the hit's); Alt+Down and
 //! Alt+Up go to the next or previous hit of the list it came from.
+//!
+//! 3.21.0: "some of the json formatting is missing on the cloud and other
+//! tabs that show json results" (the user). The view is any source's
+//! (`print`; Kludge's and HTTP's before): a body with a pretty block is
+//! browsed wherever it is, and a text body that is JSON as a whole is
+//! formatted here first (`http::json_text`). Not while a run runs, and
+//! never for a secret that runs over lines while it is hidden (masked a
+//! line at a time it would show each line's last four characters).
+//! Ctrl+Shift+e from another source's JSON opens it through Kludge's own
+//! menu (the place picker is a level of its tree).
 
 use super::*;
 use crate::outside;
 use crate::sources::CodeView;
-use crate::sources::http::jsonview::{self, Doc, Folds, Kind};
+use crate::sources::http::{
+    self,
+    jsonview::{self, Doc, Folds, Kind},
+};
 use crate::sources::kludge::code;
 
 /// Which body a `JsonView` was built from.
@@ -43,6 +56,7 @@ pub(super) struct Print {
     pieces: usize,
     bytes: usize,
     code: Option<CodeView>,
+    revealed: bool,
 }
 
 /// The JSON view of the open detail.
@@ -68,34 +82,58 @@ pub(super) type JsonCache = Option<(Print, Option<JsonView>)>;
 
 const FONT: f32 = 12.0;
 
-/// The body's pieces and fingerprint: Kludge's and HTTP's views only
-/// (where `http::json` formats), and not while a run is still running.
+/// The body's fingerprint: any source's (3.21.0; Kludge's and HTTP's
+/// before), not while a run is still running. A secret that runs over
+/// lines (a clipboard secret, a value Kludge masked) is no document
+/// while it is hidden: masked a line at a time, each line would show its
+/// last four characters.
 fn print(
     source: SourceId,
     id: u64,
     body: &sources::Body,
     code: Option<CodeView>,
-) -> Option<(Print, Vec<sources::Span>)> {
-    if !matches!(source, SourceId::Kludge | SourceId::Http) {
-        return None;
-    }
-    let spans = match body {
+    revealed: bool,
+) -> Option<Print> {
+    let (pieces, bytes) = match body {
         sources::Body::Rich {
             run: Some(sources::RunState::Running { .. }),
             ..
         } => return None,
-        sources::Body::Rich { spans, .. } => spans.clone(),
-        sources::Body::Text { text, .. } => vec![sources::Span::plain(text.clone())],
+        sources::Body::Rich { spans, .. } => {
+            let hidden = !revealed
+                && spans
+                    .iter()
+                    .any(|s| s.secret && s.text.trim_end().contains('\n'));
+            if hidden {
+                return None;
+            }
+            (spans.len(), spans.iter().map(|s| s.text.len()).sum())
+        }
+        sources::Body::Text { text, .. } => (1, text.len()),
         _ => return None,
     };
-    let p = Print {
+    Some(Print {
         source,
         id,
-        pieces: spans.len(),
-        bytes: spans.iter().map(|s| s.text.len()).sum(),
+        pieces,
+        bytes,
         code,
-    };
-    Some((p, spans))
+        revealed,
+    })
+}
+
+/// The body's pieces, once its fingerprint changed: a text body that is
+/// JSON as a whole formatted here (`http::json_text`, 3.21.0), as the
+/// sources that know their JSON do it themselves.
+fn spans_of(body: &sources::Body, code: bool) -> Vec<sources::Span> {
+    match body {
+        sources::Body::Rich { spans, .. } => spans.clone(),
+        sources::Body::Text { text, .. } => match http::json_text(text, false) {
+            Some(f) if !code => f.spans,
+            _ => vec![sources::Span::plain(text.clone())],
+        },
+        _ => Vec::new(),
+    }
 }
 
 /// A code body as a document (3.20.0): its code lines coloured by the
@@ -123,16 +161,19 @@ impl PluckApp {
             return;
         };
         let code = self.registry.get(d.source).and_then(|s| s.code_view(d.id));
-        let Some((p, spans)) = self
-            .detail_content()
-            .and_then(|c| print(d.source, d.id, &c.body, code.clone()))
-        else {
+        let revealed = self.revealed;
+        let Some(content) = self.detail_content() else {
+            self.json = None;
+            return;
+        };
+        let Some(p) = print(d.source, d.id, &content.body, code.clone(), revealed) else {
             self.json = None;
             return;
         };
         if self.json.as_ref().is_some_and(|(q, _)| *q == p) {
             return;
         }
+        let spans = spans_of(&content.body, code.is_some());
         let old = self
             .json
             .take()
@@ -483,10 +524,15 @@ impl PluckApp {
         else {
             return;
         };
-        if !matches!(d.source, SourceId::Kludge | SourceId::Http) {
-            self.say("Open in Kludge is for Kludge's and HTTP's views");
-            return;
-        }
+        // Another source's JSON (3.21.0) opens through Kludge's own menu.
+        let sid = match d.source {
+            SourceId::Kludge | SourceId::Http => d.source,
+            _ if self.registry.kludge.is_some() => SourceId::Kludge,
+            _ => {
+                self.say("Open in Kludge needs Kludge (kludge was not found)");
+                return;
+            }
+        };
         let file = match outside::dir()
             .and_then(|dir| outside::write_private(&dir, "json", "json", &format!("{text}\n")))
         {
@@ -497,16 +543,20 @@ impl PluckApp {
                 return;
             }
         };
+        // The picker is a level of Kludge's tree: go there first.
+        if sid != d.source {
+            self.enter_view(View::open(sid, 0, true));
+        }
         let Some(op) = self
             .registry
-            .kludge_of_mut(d.source)
+            .kludge_of_mut(sid)
             .map(|k| k.open_file(file.clone()))
         else {
             outside::remove(&file);
             return;
         };
         say!("json to kludge: {} bytes, masked", text.len());
-        self.kludge_op(ctx, d.source, op);
+        self.kludge_op(ctx, sid, op);
     }
 
     /// The detail's rows as JSON: a marker for each object and array, the
@@ -888,5 +938,65 @@ fn line_job(
             egui::TextFormat::simple(font.clone(), tone_color(sources::Tone::Punct, pal)),
         );
         job.append(&count, 0.0, egui::TextFormat::simple(font.clone(), pal.dim));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(t: &str) -> sources::Body {
+        sources::Body::Text {
+            text: t.into(),
+            truncated: false,
+        }
+    }
+
+    #[test]
+    fn any_sources_body_with_json_is_a_document_but_no_hidden_secret_over_lines() {
+        // 3.21.0: the gate is any source's, Issei's and Artifactory's too.
+        for source in [SourceId::Issei, SourceId::Artifactory, SourceId::Clipboard] {
+            let body = text("{\"ok\":true,\"n\":[1,2]}");
+            let p = print(source, 1, &body, None, false).expect("fingerprinted");
+            let spans = spans_of(&body, false);
+            let doc = Doc::from_spans(&spans).expect("a text body that is JSON is formatted");
+            assert_eq!(doc.shown(1, false), "  \"ok\": true,");
+            assert_eq!(spans[3].tone, sources::Tone::Key, "{spans:?}");
+            // The fingerprint is the body's, so a frame formats nothing.
+            assert_eq!(print(source, 1, &body, None, false), Some(p));
+        }
+        // Text that is not JSON stays as it is (no document).
+        assert!(Doc::from_spans(&spans_of(&text("plain {"), false)).is_none());
+        // Code (3.20.0) is never formatted as JSON.
+        assert_eq!(spans_of(&text("{\"a\":1}"), true).len(), 1);
+        // A run still running: none.
+        let running = sources::Body::Rich {
+            spans: vec![sources::Span::plain("{\n}\n")],
+            truncated: false,
+            run: Some(sources::RunState::Running {
+                since: std::time::Instant::now(),
+            }),
+        };
+        assert_eq!(print(SourceId::Kludge, 1, &running, None, false), None);
+        // A secret over lines: none while hidden, one revealed (and the
+        // reveal changes the fingerprint: the view is built again).
+        let secret = sources::Body::Rich {
+            spans: vec![sources::Span::secret("{\n  \"k\": \"fake-v-000011\"\n}")],
+            truncated: false,
+            run: None,
+        };
+        assert_eq!(print(SourceId::Clipboard, 7, &secret, None, false), None);
+        assert!(print(SourceId::Clipboard, 7, &secret, None, true).is_some());
+        // A secret on one line (a formatted body's masked piece): fine.
+        let piece = sources::Body::Rich {
+            spans: vec![
+                sources::Span::plain("{\n  \"token\": \""),
+                sources::Span::secret("fake-t-000012"),
+                sources::Span::plain("\"\n}\n"),
+            ],
+            truncated: false,
+            run: None,
+        };
+        assert!(print(SourceId::Http, 3, &piece, None, false).is_some());
     }
 }

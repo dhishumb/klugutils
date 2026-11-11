@@ -311,6 +311,108 @@ pub fn body_spans(body: &str, json_said: bool, out: &mut Formatted) {
     }
 }
 
+/// Most JSON strings holding JSON one view formats below its block.
+pub const NESTED_MAX: usize = 20;
+/// What a view formatted from a JSON string says above it.
+pub const FROM_STRING: &str = "formatted from a JSON string";
+
+/// Text another view shows, as JSON (3.21.0): "some of the json
+/// formatting is missing on the cloud and other tabs that show json
+/// results" (the user). An S3 object, a Valkey value, a DynamoDB item, a
+/// DB value, a Kludge note, a clipboard item, a note: `body_spans`'s
+/// pieces, pretty and coloured, its masks as a send's; None when it is
+/// not one JSON object or array (or over `PRETTY_CAP`), and the view
+/// shows it as before. A JSON string that holds JSON is formatted too,
+/// with a dim line saying so: the whole value (`"{\"a\":1}"`), or a
+/// string in it, below the block under its jq path (`NESTED_MAX` at
+/// most, one level; a masked one never). `secret`: the whole value is
+/// a secret (a revealed DB value): every piece is a secret span, shown
+/// only revealed and masked in every copy the viewer makes.
+pub fn json_text(text: &str, secret: bool) -> Option<Formatted> {
+    let t = text.trim();
+    if t.len() > PRETTY_CAP {
+        return None;
+    }
+    let mut f = Formatted::default();
+    match t.as_bytes().first()? {
+        b'{' | b'[' => body_spans(t, true, &mut f),
+        b'"' => {
+            let inner = serde_json::from_str::<String>(t).ok()?;
+            if !inner.trim_start().starts_with(['{', '[']) {
+                return None;
+            }
+            f.spans.push(Span::dim(format!("{FROM_STRING}\n\n")));
+            body_spans(inner.trim(), true, &mut f);
+        }
+        _ => return None,
+    }
+    f.pretty.as_ref()?;
+    f.raw = text.to_string();
+    nested(&mut f);
+    if secret {
+        for s in f.spans.iter_mut().filter(|s| !s.text.trim().is_empty()) {
+            s.secret = true;
+        }
+        f.secret = true;
+    }
+    f.truncated = cap_spans(&mut f.spans);
+    Some(f)
+}
+
+/// The strings in `f`'s block that hold a JSON object or array, each
+/// formatted below it: a dim `.path: formatted from a JSON string` line,
+/// then its block. A string masked on its line is skipped (its mask is
+/// not JSON). One whose JSON has a secret in it (`"{\"password\":…}"`:
+/// escaped, `secret_span` cannot see it on the string's line) is masked
+/// on its line as a whole too.
+fn nested(f: &mut Formatted) {
+    let Some(doc) = jsonview::Doc::from_spans(&f.spans) else {
+        return;
+    };
+    let (mut n, mut bytes) = (0, 0);
+    let mut hide = std::collections::BTreeSet::new();
+    for i in 0..doc.len() {
+        if n == NESTED_MAX || bytes > PRETTY_CAP {
+            break;
+        }
+        if doc.lines[i].kind != jsonview::Kind::Leaf {
+            continue;
+        }
+        // Only a string's value can start with a bracket (`{}` and `[]`
+        // are one line pretty: nothing to show).
+        let Some(v) = doc
+            .value(i)
+            .filter(|v| v.trim_start().starts_with(['{', '[']))
+        else {
+            continue;
+        };
+        let mut g = Formatted::default();
+        body_spans(v.trim(), true, &mut g);
+        if g.pretty.as_ref().is_none_or(|p| !p.contains('\n')) {
+            continue;
+        }
+        let path = doc.path(i).unwrap_or_default();
+        f.spans
+            .push(Span::dim(format!("\n{path}: {FROM_STRING}\n")));
+        f.spans.extend(g.spans);
+        if g.secret {
+            hide.insert(i);
+            f.secret = true;
+        }
+        n += 1;
+        bytes += v.len();
+    }
+    // The strings to mask, by line: a piece's line is the newlines before
+    // it (a block's pieces hold none).
+    let mut line = 0;
+    for s in f.spans.iter_mut() {
+        if hide.contains(&line) && s.tone == Tone::Str {
+            s.secret = true;
+        }
+        line += s.text.matches('\n').count();
+    }
+}
+
 /// `spans` cut to `CAP` bytes of text; whether anything was cut.
 fn cap_spans(spans: &mut Vec<Span>) -> bool {
     let mut total = 0;

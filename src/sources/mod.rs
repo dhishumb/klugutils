@@ -244,6 +244,72 @@ impl Span {
     }
 }
 
+/// A text shown read-only (3.21.0, `Ctrl+o` on a clipboard item or a
+/// note): JSON formatted as a send's body is (`http::json_text`), any
+/// other text as it is. Display only: `Ctrl+c` copies the text as it is
+/// stored, and nothing about the item or the note changes.
+#[derive(Clone, Debug)]
+pub struct TextView {
+    pub id: u64,
+    pub title: String,
+    pub text: String,
+    pub json: Option<http::Formatted>,
+}
+
+impl TextView {
+    pub fn new(id: u64, title: String, text: &str) -> TextView {
+        TextView {
+            id,
+            title,
+            text: text.to_string(),
+            json: http::json_text(text, false),
+        }
+    }
+
+    pub fn detail(&self) -> Detail {
+        let body = match &self.json {
+            Some(f) => Body::Rich {
+                spans: f.spans.clone(),
+                truncated: f.truncated,
+                run: None,
+            },
+            None => {
+                let mut end = self.text.len().min(cli::CAP);
+                while !self.text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                Body::Text {
+                    text: self.text[..end].to_string(),
+                    truncated: end < self.text.len(),
+                }
+            }
+        };
+        Detail {
+            title: self.title.clone(),
+            body,
+        }
+    }
+
+    /// `Ctrl+c` (`pretty`: `Ctrl+j`): the footer line.
+    pub fn copy(&self, pretty: bool) -> String {
+        match &self.json {
+            Some(f) => http::copy_body(f, pretty),
+            None if pretty => "not JSON: nothing to pretty-print".into(),
+            None => match crate::paste::copy_text(&self.text, true) {
+                Ok(()) => "copied".into(),
+                Err(e) => e,
+            },
+        }
+    }
+}
+
+/// Whether `t` may be JSON (3.21.0): its first character opens an object,
+/// an array or a string, a cheap look for the footer (`Ctrl+o` view).
+pub fn looks_json(t: &str) -> bool {
+    let t = t.trim_start();
+    t.starts_with(['{', '[']) || t.starts_with("\"{") || t.starts_with("\"[")
+}
+
 /// A run view's state: a spinner and the time so far, then the end line
 /// (`exit 0 · 1.2 s`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -365,8 +431,15 @@ pub trait Source {
         None
     }
     /// A row drawn in colours (3.20.0, a code hit's): the pieces of its
-    /// text and of its hint. None: drawn as text and a dim hint.
-    fn row_spans(&self, _id: u64, _text: &str, _hint: &str) -> Option<(Vec<Span>, Vec<Span>)> {
+    /// text and of its hint, the hint in about `room` characters (3.21.0:
+    /// a hit's path shortened to fit). None: drawn as text and a dim hint.
+    fn row_spans(
+        &self,
+        _id: u64,
+        _text: &str,
+        _hint: &str,
+        _room: usize,
+    ) -> Option<(Vec<Span>, Vec<Span>)> {
         None
     }
     /// Keys the detail of `id` adds to the footer (after `Ctrl+c copy`).

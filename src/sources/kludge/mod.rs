@@ -108,6 +108,17 @@
 //! `http_profile`). Kludge's menu no longer lists HTTP; for one release
 //! its old place is a dim `HTTP moved to the main menu` row that opens it.
 //!
+//! 3.21.0: "some of the json formatting is missing on the cloud and other
+//! tabs that show json results" and "for kg search i get the results of
+//! the line. can i get function preview or something" (the user). An S3
+//! object, a Valkey value, a DynamoDB item, a DB value and a note that are
+//! JSON are formatted as a send's body is (`http::json_text`: pretty,
+//! coloured, a JSON string in them formatted below it, masks kept; a DB
+//! value revealed is a secret in every piece). Vault values are still
+//! never read. A code hit keeps `kg search`'s `symbol_lines` (the symbol
+//! a chunk holds) and gives its preview (`hit_preview`, from its snippet,
+//! no call; `wants_lines`: one `kg show` for a symbol's hit at rest).
+//!
 //! The tree is an arena of nodes; a row's `id` is its node's index, so a
 //! detail view, a copy or a key can find what the row stands for.
 
@@ -208,15 +219,25 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
 const CHECK_FRESH: Duration = Duration::from_secs(60);
 pub const COSTS_MONEY: &str = "costs money: Ctrl+Enter again within 3 s to run";
 
-/// What the code index's Help row says before `kludge kg --help` (3.20.0):
-/// Pluck's keys for it, spelled out.
+/// What the code index's Help row says before `kludge kg --help` (3.20.0,
+/// 3.21.0's preview): Pluck's keys for it, spelled out.
 pub const KG_HELP: &str = "\
 The code index in Pluck (3.20.0): Kludge's kg verbs, the same kludge CLI.
 
   Search, Symbol   type, and the hits come back: the symbol, [its kind],
-                   repo/path:lines, the score
+                   the file's name and lines, then repo › its directories
+                   (the middle ones cut short when narrow), the score
                    Enter: its lines   Ctrl+Enter: open Kludge at the line
-                   Ctrl+c: copy path:line
+                   Ctrl+c: copy path:line   Ctrl+p: copy repo/path:line
+                   hover a hit: its whole repo/path:line
+  The preview      the hit under the cursor, below the list (to its right
+                   when the panel is 960 points wide or more): the symbol
+                   and its kind, where it is, then its code, numbered and
+                   coloured; the lines of the symbol a chunk holds lit;
+                   what does not fit is counted (... 12 more lines).
+                   A search's hit shows the code the search found; a
+                   symbol's hit, its signature until the cursor rests on
+                   it, then its lines (one kg show, kept)
   A hit's lines    a line number each, coloured by the file's language
                    (Rust, Python, JS and TS, Go, Java, Kotlin, C#, shell,
                    TOML, YAML, JSON); the hit's line lit and gone to
@@ -552,6 +573,9 @@ pub enum Item {
         line: u32,
         show: Option<String>,
         snippet: String,
+        /// The lines of the symbol a chunk holds (`kg search`'s
+        /// `symbol_lines`, 3.21.0): lit in its preview.
+        lit: Option<(u32, u32)>,
     },
     Run {
         verb: RunVerb,
@@ -824,8 +848,9 @@ pub(in crate::sources) enum DetailState {
     /// spans): `Ctrl+e` fetches it with `--reveal`.
     Masked(Vec<Span>, bool),
     Failed(String),
-    /// A `db get` answer (the whole value; the view shows `CAP` of it).
-    Value(parse::DbValue),
+    /// A `db get` answer (the whole value; the view shows `CAP` of it),
+    /// and it formatted when it is JSON and not masked (3.21.0).
+    Value(parse::DbValue, Option<super::http::Formatted>),
     /// A body shown formatted (a provider's, 3.18.0).
     Formatted(super::http::Formatted),
     /// A code hit's lines (`kg show --json`, 3.20.0): the pieces, cut,
@@ -1438,7 +1463,15 @@ fn real_db_value(v: parse::DbValue) -> Result<String, String> {
 /// A `db get` answer in the detail view: a masked one hidden (what
 /// Kludge masked is not here; `Ctrl+e` fetches it), a revealed one as a
 /// secret span (the panel shows it revealed), past `CAP` cut.
-fn value_body(v: &parse::DbValue, revealed: bool) -> Body {
+fn value_body(v: &parse::DbValue, json: Option<&super::http::Formatted>, revealed: bool) -> Body {
+    // JSON (3.21.0): pretty and coloured; revealed, every piece secret.
+    if let Some(f) = json.filter(|_| !v.masked) {
+        return Body::Rich {
+            spans: f.spans.clone(),
+            truncated: f.truncated,
+            run: None,
+        };
+    }
     let mut end = v.value.len().min(CAP);
     while !v.value.is_char_boundary(end) {
         end -= 1;
@@ -2204,7 +2237,14 @@ impl KludgeSource {
                 }
                 (Target::Detail(id), Payload::DbValue(r)) => {
                     let st = match r {
-                        Ok(v) => DetailState::Value(v),
+                        Ok(v) => {
+                            // Revealed (`--reveal`): the whole value is a
+                            // secret, its pieces too.
+                            let f = (!v.masked && v.value.len() <= CAP)
+                                .then(|| super::http::json_text(&v.value, id & REVEAL_ID != 0))
+                                .flatten();
+                            DetailState::Value(v, f)
+                        }
                         Err(e) => DetailState::Failed(e),
                     };
                     self.details.insert(id, st);
@@ -3403,6 +3443,7 @@ impl KludgeSource {
                 "Enter source".into(),
                 format!("{m}Enter open in Kludge"),
                 format!("{m}c copy path:line"),
+                format!("{m}p copy repo/path"),
             ],
             Item::IndexAll | Item::IndexRoot { .. } if self.runs.contains_key(&node.item) => {
                 vec!["Enter last run".into(), format!("{m}Enter index again")]
@@ -3490,6 +3531,105 @@ impl KludgeSource {
     /// them (3.20.0).
     pub fn is_hit(&self, id: u64) -> bool {
         matches!(self.node_of(id).map(|n| &n.item), Some(Item::Hit { .. }))
+    }
+
+    /// A code hit's `repo/path:line` (3.21.0): what `Ctrl+p` copies on
+    /// its row and the row's tooltip says (a chunk holding the symbol
+    /// asked for: the symbol's first line).
+    pub fn hit_place(&self, id: u64) -> Option<String> {
+        if id & (ERROR_ID | RUN_ID) != 0 {
+            return None;
+        }
+        let Some(Item::Hit {
+            file,
+            root,
+            line,
+            lit,
+            ..
+        }) = self.node_of(id).map(|n| &n.item)
+        else {
+            return None;
+        };
+        let at = lit.map_or(*line, |(a, _)| a);
+        Some(format!("{}:{at}", hit_label(root, file)))
+    }
+
+    /// A code hit's preview (3.21.0, `code::Preview`): its symbol, kind
+    /// and place, and its lines: `kg show`'s once they are here (Enter
+    /// fetched them, or `wants_lines` at rest), else the snippet the
+    /// search gave. Never a call of its own.
+    pub fn hit_preview(&self, id: u64) -> Option<code::Preview> {
+        if id & (ERROR_ID | RUN_ID) != 0 {
+            return None;
+        }
+        let node = self.node_of(id)?;
+        let Item::Hit {
+            file,
+            root,
+            line,
+            show,
+            snippet,
+            lit,
+        } = &node.item
+        else {
+            return None;
+        };
+        let label = hit_label(root, file);
+        // The hint of a search's or a symbol's row: `kind  repo/path:a-b`.
+        let mut parts = node.hint.split("  ");
+        let kind = parts.next().filter(|k| !k.is_empty() && !k.contains(' '));
+        let at = match (kind, parts.next()) {
+            (Some(_), Some(at)) if at.starts_with(&label) => at.to_string(),
+            _ => format!("{label}:{line}"),
+        };
+        let symbol = show
+            .as_deref()
+            .and_then(|s| s.rsplit_once('#'))
+            .map(|(_, s)| s.to_string())
+            .unwrap_or_default();
+        let ((lines, total), first) = match self.details.get(&id) {
+            Some(DetailState::Code {
+                spans,
+                first,
+                lines,
+                ..
+            }) => {
+                let text: String = spans.iter().map(|s| s.text.as_str()).collect();
+                let code: Vec<&str> = text.lines().take(*lines).collect();
+                (code::Preview::code(file, &code.join("\n")), *first)
+            }
+            _ => (code::Preview::code(file, snippet), *line),
+        };
+        Some(code::Preview {
+            symbol,
+            kind: kind.unwrap_or_default().to_string(),
+            at,
+            place: self.hit_place(id)?,
+            first,
+            lines,
+            total,
+            lit: *lit,
+        })
+    }
+
+    /// Whether `kg show`'s lines are here for hit `id` (its preview shows
+    /// them in place of the snippet).
+    pub fn has_lines(&self, id: u64) -> bool {
+        matches!(self.details.get(&id), Some(DetailState::Code { .. }))
+    }
+
+    /// Whether hit `id`, at rest under the cursor, is worth one `kg show`
+    /// (3.21.0): it names a symbol, it has a line of snippet at most (a
+    /// symbol's signature, an answer's source), and its lines were never
+    /// asked for. The panel asks once (`open_detail`), and they are kept.
+    pub fn wants_lines(&self, id: u64) -> bool {
+        if id & (ERROR_ID | RUN_ID) != 0 || self.details.contains_key(&id) {
+            return false;
+        }
+        matches!(
+            self.node_of(id).map(|n| &n.item),
+            Some(Item::Hit { show: Some(_), snippet, .. }) if snippet.lines().count() <= 1
+        )
     }
 
     /// `Ctrl+Shift+e` in a code view (3.20.0): `kludge <file>:<line>` in
@@ -4854,7 +4994,8 @@ impl Source for KludgeSource {
                 run: None,
             },
             Item::AskSource { text } => local(text.clone()),
-            Item::DynamoRow { json } => local(json.clone()),
+            // Formatted when it opened (3.21.0); as it came until then.
+            Item::DynamoRow { json } if !self.details.contains_key(&id) => local(json.clone()),
             Item::VaultPath { path } => local(format!(
                 "{path}\n\nVault values are never read here (Kludge's Vault view is read-only too)."
             )),
@@ -4875,6 +5016,7 @@ impl Source for KludgeSource {
                 file,
                 root,
                 line,
+                ..
             } if snippet.is_empty() => local(format!(
                 "{}:{line}\n\nCtrl+Enter opens it in Kludge.",
                 hit_label(root, file).replacen('/', ":", 1)
@@ -4901,7 +5043,9 @@ impl Source for KludgeSource {
                     }
                 }
                 Some(DetailState::Failed(e)) => Body::Failed(e.clone()),
-                Some(DetailState::Value(v)) => value_body(v, self.revealed == Some(id)),
+                Some(DetailState::Value(v, f)) => {
+                    value_body(v, f.as_ref(), self.revealed == Some(id))
+                }
                 Some(DetailState::Formatted(f)) => Body::Rich {
                     spans: f.spans.clone(),
                     truncated: f.truncated,
@@ -5056,6 +5200,13 @@ impl Source for KludgeSource {
             });
             return;
         }
+        // A DynamoDB item (3.21.0): formatted here, nothing to fetch.
+        if let Item::DynamoRow { json } = &node.item {
+            if let Some(f) = super::http::json_text(json, false) {
+                self.details.insert(id, DetailState::Formatted(f));
+            }
+            return;
+        }
         // A provider's body (3.18.0), formatted.
         if let Item::Provider { name, .. } = &node.item {
             let name = name.clone();
@@ -5081,6 +5232,12 @@ impl Source for KludgeSource {
         // A code hit's lines as JSON (3.20.0): where they start.
         let code_hit = matches!(node.item, Item::Hit { show: Some(_), .. });
         let hub = matches!(node.item, Item::Hub { .. } | Item::Root { .. });
+        // An S3 object, a Valkey value, a note that is JSON: formatted
+        // as a send's body is (3.21.0).
+        let json = matches!(
+            node.item,
+            Item::S3Key { .. } | Item::ValkeyKey { .. } | Item::Note { .. }
+        );
         // `kg show`'s symbol (typed, or a hit's): on stdin for 7.1.0.
         let show_arg = match &node.item {
             Item::Hit { show: Some(t), .. } => Some(t.clone()),
@@ -5182,7 +5339,7 @@ impl Source for KludgeSource {
                     (spans, cut)
                 }));
             }
-            Payload::Text(out.and_then(|o| {
+            let text = out.and_then(|o| {
                 if s3 {
                     if o.truncated {
                         return Err("over 1 MiB; use `kludge cloud s3 get -o`".into());
@@ -5195,7 +5352,14 @@ impl Source for KludgeSource {
                         None => (text, cut),
                     })
                 }
-            }))
+            });
+            match text {
+                Ok((t, false)) if json => match super::http::json_text(&t, false) {
+                    Some(f) => Payload::Formatted(Ok(f)),
+                    None => Payload::Text(Ok((t, false))),
+                },
+                r => Payload::Text(r),
+            }
         });
     }
 
@@ -5262,7 +5426,7 @@ impl Source for KludgeSource {
             }
             Some(Item::DbRow { .. }) => {
                 self.revealed == Some(id)
-                    || matches!(self.details.get(&id), Some(DetailState::Value(v)) if v.masked)
+                    || matches!(self.details.get(&id), Some(DetailState::Value(v, _)) if v.masked)
             }
             _ => false,
         }
@@ -5375,6 +5539,7 @@ impl Source for KludgeSource {
             line,
             show,
             snippet,
+            ..
         }) = self.node_of(id).map(|n| &n.item)
         else {
             return None;
@@ -5400,9 +5565,15 @@ impl Source for KludgeSource {
 
     /// A code hit's row (and a symbol's, a hub's, a dependency's) in
     /// 3.18.0's tones (3.20.0).
-    fn row_spans(&self, id: u64, text: &str, hint: &str) -> Option<(Vec<Span>, Vec<Span>)> {
+    fn row_spans(
+        &self,
+        id: u64,
+        text: &str,
+        hint: &str,
+        room: usize,
+    ) -> Option<(Vec<Span>, Vec<Span>)> {
         match &self.node_of(id)?.item {
-            Item::Hit { .. } => code::hit_row(text, hint),
+            Item::Hit { .. } => code::hit_row(text, hint, room),
             Item::Hub { .. } => code::hub_row(text, hint),
             Item::Dep { .. } => code::dep_row(text, hint),
             _ => None,
@@ -5482,7 +5653,8 @@ impl Source for KludgeSource {
         match self.node_of(id).map(|n| &n.item) {
             Some(Item::IndexAll | Item::IndexRoot { .. }) => vec![format!("{m}Enter index")],
             Some(Item::Hit { .. }) => vec![format!("{m}Enter open in Kludge")],
-            _ => Vec::new(),
+            // A Cloud value, a note, a DynamoDB item that is JSON (3.21.0).
+            _ => pretty,
         }
     }
 }
@@ -5537,7 +5709,7 @@ impl KludgeSource {
         [REVEAL_ID | id, id]
             .iter()
             .find_map(|k| match self.details.get(k) {
-                Some(DetailState::Value(v)) if !v.masked => Some(v.value.clone()),
+                Some(DetailState::Value(v, _)) if !v.masked => Some(v.value.clone()),
                 _ => None,
             })
     }

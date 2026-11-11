@@ -1,0 +1,1 @@
+{"bucket":"fake-bucket","key":"config/app.json","size":131,"content_type":"application/json","body":"{\"service\":\"fake-orders\",\"retries\":3,\"db\":{\"host\":\"db.example.test\",\"password\":\"fake-s3-password-0001\"},\"flags\":[\"a\",\"b\"]}"}
