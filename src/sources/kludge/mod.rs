@@ -3,17 +3,19 @@
 //! sometimes it is useful to have a menu driven thing."
 //!
 //! ```text
-//! Kludge
-//!   Profile: local      the profile HTTP and Cloud verbs use (`--profile`),
-//!                       and each profile's keys (`<name> env`)
-//!   HTTP                Tokens, Import curl, Import file…, the collections
-//!                       tree (`http ls`), Help
-//!   Notes               text / related search, the category tree, Help
-//!   Code index (kg)     the verbs of `kg --help`: Search … Index, Help
-//!   Cloud               Login, Logout, S3, DynamoDB, Valkey, Vault, Help
-//!   DB                  `db list`; each table its rows (`db rows`), Help
+//! Kludge (3.22.0: no longer a screen; each row is an entry of the main
+//! menu, `sources::root`, opened here with `enter_at`)
+//!   Search code         the verbs of `kg --help`: Search … Index, Help
+//!                       (Code › Search code)
+//!   Ask                 notes and code, by meaning and text (Code › Ask)
+//!   Knowledge notes     text / related search, the category tree, Help
+//!   Open editor         the Ply sessions to type `kludge` into
+//!   Cloud               S3, DynamoDB, Valkey, Vault, Account (Profile:
+//!                       the profile Cloud verbs use, and each profile's
+//!                       keys; Login, Logout), Help (Data & cloud › Cloud)
+//!   Databases           `db list`; each table its rows (`db rows`)
+//!   Check tools         Kludge's calls as Pluck makes them (System)
 //!   Help
-//!   Open Kludge         the Ply sessions to type `kludge` into
 //! ```
 //!
 //! Every call runs `kludge` (found like Tatami) on a thread, never through
@@ -119,6 +121,15 @@
 //! a chunk holds) and gives its preview (`hit_preview`, from its snippet,
 //! no call; `wants_lines`: one `kg show` for a symbol's hit at rest).
 //!
+//! 3.22.0 (plan `docs/plans/pluck-menu-browser.md`): "we should also maybe
+//! rename the items to more generic terms rather than products that i
+//! have" (the user). Kludge's top level, a grab bag of ten rows, is split
+//! into the main menu's entries: the panel opens the tree at one node
+//! (`start_at`, `base`) and its paths start there, so Code, Cloud,
+//! Databases and Check tools share one tree, its loads, runs and profile.
+//! The 3.18.0 "HTTP moved" row is gone. Labels are generic (`Open
+//! editor`, `Check tools`, `Ask`); hints and errors keep the product.
+//!
 //! The tree is an arena of nodes; a row's `id` is its node's index, so a
 //! detail view, a copy or a key can find what the row stands for.
 
@@ -139,6 +150,7 @@ pub use super::cli::Runner;
 use super::cli::{self, Armed, Bin, Tool, log_line, looks_secret, verb_of};
 use super::env::{EnvEntry, Envs, KeyEdit, KeyEditor};
 use super::http::{files, form};
+use super::root::Start;
 use super::{Action, Body, CodeView, Detail, RunState, Source, SourceId, Span, Waker};
 use crate::app::Row;
 use crate::command::{self, Failure, Output};
@@ -149,9 +161,7 @@ pub(in crate::sources) use run::lock;
 use run::{AskOut, Run, RunKind, RunOut, run_tag, run_thread};
 
 /// The root entry, the breadcrumb's first crumb, the root-search prefix.
-pub const NAME: &str = "Kludge";
-/// Kludge's top-level row where HTTP was (3.18.0, for one release).
-pub const HTTP_MOVED: &str = "HTTP moved to the main menu";
+pub const NAME: &str = "Code";
 
 /// Which menu a tree carries (3.18.0): Kludge's own, or HTTP's
 /// (`sources::http`). Each is its own `KludgeSource` over the same CLI.
@@ -160,8 +170,9 @@ pub enum Menu {
     Kludge,
     Http,
 }
-/// Rows of the top level (`top()`), for sizing the panel before it shows.
-pub const TOP_ROWS: usize = 10;
+/// Rows of the top level (`top()`; tests: 3.22.0's panel never shows it).
+#[cfg(test)]
+pub const TOP_ROWS: usize = 8;
 /// Listings and shows.
 pub(in crate::sources) const LIST_TIMEOUT: Duration = Duration::from_secs(5);
 /// A verb that embeds the query loads the bundled model on its first
@@ -191,7 +202,7 @@ pub(in crate::sources) const REVEAL_ID: u64 = 1 << 61;
 /// The root's `Ask Kludge` row (it opens Ask Kludge… with the root's text).
 pub const ASK_ID: u64 = 1 << 60;
 /// A searching part of Ask Kludge… (no node of its own).
-const ASK_ROW: &str = "Ask Kludge…";
+const ASK_ROW: &str = "Ask";
 /// The child index of the Ply session level a code hit opens (`Op::Pick`).
 pub const PICK: usize = usize::MAX;
 /// The Ply session level with nothing to pick.
@@ -483,8 +494,8 @@ pub enum Item {
     /// HTTP's collections (`http ls`): in HTTP's menu, its Collections
     /// level (3.18.0).
     Http,
-    /// Kludge's dim row where HTTP was (3.18.0): Enter opens HTTP.
-    HttpMoved,
+    /// Cloud's account (3.22.0): Profile, Login, Logout.
+    Account,
     /// HTTP's History level (3.18.0): `http history --json`, newest
     /// first; each row an `Item::History`.
     HttpHistory,
@@ -1060,6 +1071,10 @@ pub struct KludgeSource {
     /// Kludge's menu or HTTP's (3.18.0).
     pub(in crate::sources) menu: Menu,
     pub(in crate::sources) nodes: Vec<Node>,
+    /// The node the panel's paths start from (3.22.0): the top (0), or
+    /// where the main menu's entry opened Kludge (`enter_at`).
+    pub(in crate::sources) base: usize,
+    pub(in crate::sources) start: Option<Start>,
     /// Config `kludge_profile`, or `http_profile` for HTTP's menu ("" =
     /// Kludge's active one).
     pub(in crate::sources) profile: String,
@@ -1187,52 +1202,69 @@ fn top(bin: &str) -> Built {
         ),
         Built::help(Some("kg")),
     ];
-    let cloud = vec![
+    // 3.22.0: the account (the profile, login, logout) under Cloud, after
+    // the services.
+    let account = vec![
+        Built::lazy("Profile", "", Item::ProfileMenu),
         Built::leaf(
             "Login",
             "kludge cloud login: stores credentials, no AWS calls",
             Item::Login,
         ),
         Built::leaf("Logout", "kludge cloud logout", Item::Logout),
+    ];
+    let cloud = vec![
         Built::lazy("S3", "", Item::S3),
         Built::lazy("DynamoDB", "", Item::Ddb),
         Built::lazy("Valkey", "", Item::Valkey),
         Built::lazy("Vault", "", Item::Vault),
+        Built::group("Account", "profile, login, logout", Item::Account, account),
         Built::help(Some("cloud")),
     ];
+    // 3.22.0: no longer a screen. Each child is where an entry of the main
+    // menu opens Kludge (`Start`, `enter_at`); the order is `TOP`'s.
     Built::group(
         NAME,
         "",
         Item::Top,
         vec![
-            Built::lazy("Profile", "", Item::ProfileMenu),
-            // 3.18.0: HTTP is on the main menu; for one release its old
-            // place says so (and opens it).
-            Built::leaf("", HTTP_MOVED, Item::HttpMoved),
-            Built::lazy("Notes", "", Item::Notes),
-            Built::group("Code index (kg)", "", Item::Kg, kg),
-            Built::group("Cloud", "", Item::Cloud, cloud),
-            Built::lazy("DB", "", Item::Db),
-            Built::help(None),
+            Built::group("Search code", "", Item::Kg, kg),
+            Built {
+                hint: "notes and code, by meaning and text".into(),
+                ..Built::query(ASK_ROW, QueryKind::Ask)
+            },
+            Built::lazy("Knowledge notes", "", Item::Notes),
             Built::lazy(
-                "Open Kludge",
+                "Open editor",
                 "in one of your Ply sessions",
                 Item::Sessions {
                     argv: vec![bin.to_string()],
                     root: None,
                 },
             ),
-            Built {
-                hint: "notes and code, by meaning and text".into(),
-                ..Built::query(ASK_ROW, QueryKind::Ask)
-            },
+            Built::group("Cloud", "", Item::Cloud, cloud),
+            Built::lazy("Databases", "", Item::Db),
             Built::leaf(
-                "Check Kludge",
+                "Check tools",
                 "Kludge's calls as Pluck makes them: exit codes, times (Ctrl+c copies)",
                 Item::Doctor,
             ),
+            Built::help(None),
         ],
     )
+}
+
+/// Where each `Start` is among the top's children (`top()`'s order).
+fn start_child(start: Start) -> usize {
+    match start {
+        Start::KgTop => 0,
+        Start::Ask => 1,
+        Start::KludgeNotes => 2,
+        Start::OpenEditor => 3,
+        Start::Cloud => 4,
+        Start::Db => 5,
+        Start::Check => 6,
+    }
 }
 
 /// An ask's run view (3.14.0): Kludge's notes dim on top (`vectors
@@ -1660,6 +1692,8 @@ impl KludgeSource {
             bin,
             menu,
             nodes: Vec::new(),
+            base: 0,
+            start: None,
             profile: String::new(),
             active: None,
             details: HashMap::new(),
@@ -1778,7 +1812,7 @@ impl KludgeSource {
     /// The node at `path` (child indices from the top; `PICK` is the Ply
     /// session level a code hit opened).
     pub(in crate::sources) fn resolve(&self, path: &[usize]) -> Option<usize> {
-        let mut at = 0;
+        let mut at = self.base;
         for &i in path {
             at = self.child(at, i)?;
         }
@@ -1788,7 +1822,7 @@ impl KludgeSource {
     /// Whether `path` stops resolving at a level that is (about to be)
     /// loading.
     pub(in crate::sources) fn reloading(&self, path: &[usize]) -> bool {
-        let mut at = 0;
+        let mut at = self.base;
         for &i in path {
             match self.child(at, i) {
                 Some(c) => at = c,
@@ -1808,7 +1842,8 @@ impl KludgeSource {
         }
     }
 
-    /// Ask Kludge…'s child index in the top level.
+    /// Ask's child index in the top level (tests).
+    #[cfg(test)]
     pub fn ask_child(&self) -> Option<usize> {
         self.kids_of(0)?
             .iter()
@@ -1836,7 +1871,7 @@ impl KludgeSource {
 
     pub fn set_picker(&mut self, argv: Vec<String>, root: Option<String>) {
         let n = self.insert(Built::lazy(
-            "Open in Kludge",
+            "Open in editor",
             "",
             Item::Sessions { argv, root },
         ));
@@ -1859,20 +1894,52 @@ impl KludgeSource {
         }
     }
 
-    /// The node of `want` in the tree as it is now (two levels deep:
-    /// the top's groups and theirs). The arena keeps nodes of earlier
-    /// loads, so a plain scan could find an old one.
+    /// The node of `want` in the tree as it is now (four levels deep:
+    /// 3.22.0's Cloud › Account › Profile › a profile's keys). The arena
+    /// keeps nodes of earlier loads, so a plain scan could find an old
+    /// one.
     pub(in crate::sources) fn find(&self, want: &Item) -> Option<usize> {
-        let top = self.kids_of(0)?;
-        top.iter()
-            .copied()
-            .chain(
-                top.iter()
-                    .filter_map(|&c| self.kids_of(c))
-                    .flatten()
-                    .copied(),
-            )
-            .find(|&c| &self.nodes[c].item == want)
+        let mut level: Vec<usize> = self.kids_of(0)?.clone();
+        for _ in 0..4 {
+            if let Some(&c) = level.iter().find(|&&c| &self.nodes[c].item == want) {
+                return Some(c);
+            }
+            level = level
+                .iter()
+                .filter_map(|&c| self.kids_of(c))
+                .flatten()
+                .copied()
+                .collect();
+        }
+        None
+    }
+
+    /// Start at `start` (the main menu's entries, 3.22.0): the panel's paths
+    /// start from that node. False for HTTP's tree.
+    pub fn start_at(&mut self, start: Start) -> bool {
+        if self.menu != Menu::Kludge {
+            return false;
+        }
+        let Some(n) = self
+            .kids_of(0)
+            .and_then(|k| k.get(start_child(start)).copied())
+        else {
+            return false;
+        };
+        self.base = n;
+        self.start = Some(start);
+        true
+    }
+
+    /// Where `start_at` put the paths' start.
+    pub fn start(&self) -> Option<Start> {
+        self.start
+    }
+
+    /// The detail a leaf start shows at once (Check tools): its id.
+    pub fn start_detail(&self) -> Option<u64> {
+        (self.base != 0 && matches!(self.nodes[self.base].kids, Kids::Leaf))
+            .then_some(self.base as u64)
     }
 
     /// Drop loaded levels: all of them (`None`), or those loaded longer
@@ -2019,11 +2086,16 @@ impl KludgeSource {
                 (Target::Kids(n), Payload::Profiles(r)) => {
                     let r = r.map(|(list, active)| {
                         self.active = active.clone();
+                        // 3.22.0: the label generic, the product in the hint.
                         let follow = match &active {
-                            Some(a) => format!("Kludge's active ({a})"),
-                            None => "Kludge's active".into(),
+                            Some(a) => format!("Active profile ({a})"),
+                            None => "Active profile".into(),
                         };
-                        let mut v = vec![Built::leaf(&follow, "", Item::ProfileFollow)];
+                        let mut v = vec![Built::leaf(
+                            &follow,
+                            "Kludge's [profiles] active",
+                            Item::ProfileFollow,
+                        )];
                         let names: Vec<String> = list.iter().map(|(n, _)| n.clone()).collect();
                         v.extend(list.into_iter().map(|(name, hint)| {
                             Built::leaf(&name, &hint, Item::Profile(name.clone()))
@@ -3435,7 +3507,6 @@ impl KludgeSource {
             ],
             Item::Provider { .. } => vec!["Enter body".into(), format!("{m}Enter send")],
             Item::Runprovider { .. } => vec!["Enter use it".into()],
-            Item::HttpMoved => vec!["Enter open HTTP".into()],
             Item::Preset { .. } => vec!["Enter fetch and show".into(), format!("{m}c copy token")],
             Item::FetchAll => vec!["Enter fetch every token".into()],
             Item::Note { .. } => vec!["Enter details".into(), format!("{m}c copy text")],
@@ -3524,6 +3595,14 @@ impl KludgeSource {
             }),
             _ => None,
         }
+    }
+
+    /// Whether the detail `id` is an answer's run view (Ask's `Ask:` row,
+    /// 3.22.0: it opens expanded as its own kind).
+    pub fn is_answer(&self, id: u64) -> bool {
+        id & RUN_ID != 0
+            && id & ERROR_ID == 0
+            && matches!(self.node_of(id).map(|n| &n.item), Some(Item::Answer { .. }))
     }
 
     /// Whether row `id` is a code hit (a search's, a symbol, an answer's
@@ -3656,7 +3735,6 @@ impl KludgeSource {
     pub(in crate::sources) fn activate_node(&self, n: usize) -> Action {
         let item = &self.nodes[n].item;
         match item {
-            Item::HttpMoved => Action::Drill(SourceId::Http),
             Item::Runprovider { path } => self.act(Op::SetRunprovider(path.clone())),
 
             Item::Profile(p) => self.act(Op::SetProfile(p.clone())),
@@ -4364,7 +4442,7 @@ impl KludgeSource {
     /// The profile whose keys `path` is in (its `<name> env` level or
     /// below).
     pub fn env_scope(&self, path: &[usize]) -> Option<String> {
-        let mut at = 0;
+        let mut at = self.base;
         let mut found = None;
         for &i in path {
             at = self.child(at, i)?;
@@ -4840,7 +4918,7 @@ impl Source for KludgeSource {
         if self.menu == Menu::Kludge {
             out.push(Row::Node {
                 source: self.sid(),
-                text: "Ask Kludge".into(),
+                text: "Ask".into(),
                 hint: "search notes and code for this; Enter on Ask: there for an answer".into(),
                 tag: String::new(),
                 id: ASK_ID,
@@ -4942,13 +5020,24 @@ impl Source for KludgeSource {
         out
     }
 
+    fn enter_at(&mut self, start: Start) -> bool {
+        self.start_at(start)
+    }
+
     fn crumbs(&self, path: &[usize]) -> Vec<String> {
-        let name = self.label();
+        // 3.22.0: the entry's name (`Search code`, `Cloud`); the profile
+        // where its verbs use one (HTTP's top, Cloud).
+        let name = if self.base == 0 {
+            self.label()
+        } else {
+            self.nodes[self.base].text.as_str()
+        };
+        let profiled = self.base == 0 || self.start == Some(Start::Cloud);
         let mut v = vec![match self.effective_profile() {
-            Some(p) => format!("{name} ({p})"),
-            None => name.to_string(),
+            Some(p) if profiled => format!("{name} ({p})"),
+            _ => name.to_string(),
         }];
-        let mut at = 0;
+        let mut at = self.base;
         for &i in path {
             let Some(c) = self.child(at, i) else {
                 break;
@@ -5075,8 +5164,11 @@ impl Source for KludgeSource {
 
     fn visit(&mut self, path: &[usize], query: &str, wake: &Waker) {
         self.receive();
-        // The top level names the profile: list them once.
-        if let Some(pm) = self.find(&Item::ProfileMenu) {
+        // The top level (and Cloud, 3.22.0) names the profile: list them
+        // once.
+        if (self.base == 0 || self.start == Some(Start::Cloud))
+            && let Some(pm) = self.find(&Item::ProfileMenu)
+        {
             self.ensure(pm, wake);
         }
         // HTTP asks what this Kludge is once (Edit and send needs 7.3.0).
@@ -5085,7 +5177,7 @@ impl Source for KludgeSource {
         }
         // Every level along the path loads (one above the shown level can
         // be loading again: HTTP after an import, a profile after a save).
-        let mut n = 0;
+        let mut n = self.base;
         for &i in path {
             self.ensure(n, wake);
             let Some(c) = self.child(n, i) else {
@@ -5958,7 +6050,7 @@ fn nothing_indexed(r: &dyn Runner) -> Option<String> {
         .and_then(|o| read(&args, parse::kg_roots(&o.text)))
         .ok()?;
     (!roots.iter().any(|(_, indexed)| *indexed))
-        .then(|| "nothing indexed yet: Code index (kg) › Index".to_string())
+        .then(|| "nothing indexed yet: Search code › Index".to_string())
 }
 
 fn at_elapsed(k: &Kids) -> Duration {

@@ -135,7 +135,58 @@ pub struct Config {
     /// Path last registered as the login item, so `autostart::sync_on_startup`
     /// can re-register when the binary moves (e.g. ~/.cargo/bin → /Applications).
     pub autostart_path: String,
+    /// Opens the panel straight into Browser (3.22.0), on its first
+    /// search row. Empty (the default) means off, and a blank value stays
+    /// blank.
+    pub browser_hotkey: String,
+    /// The Browser's search engines (3.22.0): a `Search <name>…` row each,
+    /// and a `Search <name>: <query>` row at the root. Each `url` is an
+    /// `https://` template with `{}` once, where the query goes
+    /// (percent-encoded by Pluck, `sources::browser::search_url`).
+    pub browser_engines: Vec<Engine>,
+    /// The root said once (3.22.0) that the menu is grouped now.
+    pub seen_menu_322: bool,
+    /// The expanded viewer's size (3.22.0) as fractions of the visible
+    /// frame of the screen the panel is on (0.3–1.0), clamped to at least
+    /// the compact panel and at most 1400 × 1000 pt.
+    pub viewer_width: Frac,
+    pub viewer_height: Frac,
+    /// Per kind of reading view (`json`, `code`, `run`, `ask`, `preview`,
+    /// `text`, `detail`, `edit`): whether it opens expanded. Missing: yes.
+    /// `Ctrl+Shift+m` in the view flips and saves it.
+    pub viewer_expand: BTreeMap<String, bool>,
 }
+
+/// A search engine of the Browser entry (3.22.0): its row's name and its
+/// URL template.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Engine {
+    pub name: String,
+    pub url: String,
+}
+
+impl Engine {
+    pub fn google() -> Engine {
+        Engine {
+            name: "Google".into(),
+            url: "https://www.google.com/search?q={}".into(),
+        }
+    }
+}
+
+/// A fraction kept in config.json as a plain number (`0.72`). Compared by
+/// its bits, so `Config` stays `Eq`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Frac(pub f32);
+
+impl PartialEq for Frac {
+    fn eq(&self, other: &Frac) -> bool {
+        self.0.to_bits() == other.0.to_bits()
+    }
+}
+
+impl Eq for Frac {}
 
 /// 1 MiB. Plenty for any text you'd want to paste; keeps a stray 200 MB
 /// copy of a log file from living in RAM (and on disk, encrypted) forever.
@@ -185,6 +236,12 @@ impl Default for Config {
             paste_on_select: true,
             trim_newlines: true,
             autostart_path: String::new(),
+            browser_hotkey: String::new(),
+            browser_engines: vec![Engine::google()],
+            seen_menu_322: false,
+            viewer_width: Frac(0.72),
+            viewer_height: Frac(0.78),
+            viewer_expand: BTreeMap::new(),
         }
     }
 }
@@ -419,6 +476,31 @@ impl Config {
         if m.is_empty() || ["Alt", "CmdOrCtrl+Alt", "CmdOrCtrl+Shift"].contains(&m) {
             self.slot_modifier = d.slot_modifier;
         }
+        // An engine the Browser could not use (not `https://`, `{}` not
+        // there exactly once) is dropped, with a log line.
+        self.browser_engines.retain(|e| {
+            let ok = crate::sources::browser::check_template(&e.url).is_ok()
+                && !e.name.trim().is_empty();
+            if !ok {
+                say!(
+                    "browser_engines: {} dropped (not an https:// template with {{}} once)",
+                    e.name
+                );
+            }
+            ok
+        });
+        for e in &mut self.browser_engines {
+            e.name = e.name.trim().to_string();
+        }
+        let frac = |f: Frac, d: Frac| {
+            if f.0.is_finite() {
+                Frac(f.0.clamp(0.3, 1.0))
+            } else {
+                d
+            }
+        };
+        self.viewer_width = frac(self.viewer_width, d.viewer_width);
+        self.viewer_height = frac(self.viewer_height, d.viewer_height);
     }
 }
 
@@ -637,6 +719,57 @@ mod tests {
         assert_eq!(set.kludge_profile, "dev", "trimmed");
         let (last, _) = parse(r#"{"http_import_collection": " Orders "}"#).unwrap();
         assert_eq!(last.http_import_collection, "Orders", "trimmed");
+    }
+
+    #[test]
+    fn a_3_21_config_loads_with_google_and_the_new_keys_round_trip() {
+        // 3.21.0 wrote none of the 3.22.0 keys: they take their defaults
+        // and the file is not rewritten for it.
+        let (cfg, rewrite) =
+            parse(r#"{"toggle_hotkey": "Ctrl+Shift+v", "kludge_hotkey": "Ctrl+Shift+k"}"#).unwrap();
+        assert!(!rewrite);
+        assert_eq!(cfg.browser_engines, [Engine::google()], "Google, only");
+        assert_eq!(cfg.browser_hotkey, "", "off");
+        assert!(!cfg.seen_menu_322);
+        assert_eq!(
+            (cfg.viewer_width, cfg.viewer_height),
+            (Frac(0.72), Frac(0.78))
+        );
+        assert!(cfg.viewer_expand.is_empty(), "every kind expanded");
+        // With them: kept as written, and the same after a save.
+        let mut set = cfg.clone();
+        set.browser_hotkey = "Ctrl+Shift+b".into();
+        set.browser_engines.push(Engine {
+            name: "Confluence".into(),
+            url: "https://wiki.work.example/dosearchsite.action?queryString={}".into(),
+        });
+        set.seen_menu_322 = true;
+        set.viewer_width = Frac(0.6);
+        set.viewer_expand.insert("json".into(), false);
+        let text = serde_json::to_string_pretty(&set).unwrap();
+        assert!(text.contains("\"viewer_width\": 0.6"), "{text}");
+        let (again, rewrite) = parse(&text).unwrap();
+        assert_eq!(again, set);
+        assert!(!rewrite);
+        // A template Pluck could not use is dropped; fractions clamped.
+        let (bad, rewrite) = parse(
+            r#"{"browser_engines": [{"name": "Plain", "url": "http://x.example/?q={}"},
+                {"name": "Two", "url": "https://x.example/{}?q={}"},
+                {"name": "Ok", "url": "https://x.example/?q={}"}],
+                "viewer_width": 7, "viewer_height": 0.1}"#,
+        )
+        .unwrap();
+        assert!(rewrite);
+        let names: Vec<&str> = bad
+            .browser_engines
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(names, ["Ok"]);
+        assert_eq!(
+            (bad.viewer_width, bad.viewer_height),
+            (Frac(1.0), Frac(0.3))
+        );
     }
 
     #[test]

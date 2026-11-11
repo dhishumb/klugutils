@@ -1,5 +1,88 @@
 # Changelog
 
+## v3.22.0 — 2026-11-11
+
+- **A grouped main menu, named by what things do.** "i also think it
+  would be a good time to maybe organize the dmenu a little since it is
+  getting big. we should also maybe rename the items to more generic
+  terms rather than products that i have". The root was nine sources and
+  a pending menu in an eight-row panel; it is now seven rows, so nothing
+  scrolls: **Clipboard**, **Notes**, **Browser**, then the groups
+  **Code** (Search code, Ask, Knowledge notes, Open editor), **Data &
+  cloud** (Cloud, Databases, HTTP), **Run** (Projects, Containers,
+  Artifacts) and **System** (Windows, Processes, Settings, Check tools).
+  - **One table** (`sources::root`): groups, entries, their hints and
+    aliases. Sources keep their logic; Kludge's ten-row top level is
+    split into start nodes (`Source::enter_at`, `Start`), so Code, Cloud,
+    Databases and Check tools share one Kludge tree, its loads, runs and
+    profile. Cloud lists S3, DynamoDB, Valkey, Vault, then **Account**
+    (Profile, Login, Logout). The 3.18.0 "HTTP moved" row is gone.
+  - **Back goes up one menu level**: a member to its group, a group to
+    the root, where you came from highlighted. `Left` and `Esc` from
+    Kludge opened at Cloud land on Data & cloud, never Kludge's old top.
+  - **Old names still work**: typing `kludge` lists Code, Cloud and
+    Databases (`Cloud · kludge`), `issei` Projects, `tatami` Windows,
+    `artifactory` Artifacts, `ermine` Browser, `aws` and `s3` Cloud, `db`
+    and `sql` Databases. Root search through every source is unchanged.
+  - **Generic labels**: Open Kludge → Open editor, Check Kludge → Check
+    tools, Ask Kludge… → Ask, Open Issei → Open project runner, New Ply
+    session → New terminal session, Kludge's active → Active profile,
+    Projects' own list → All projects (so no `Projects › Projects`);
+    breadcrumbs follow the entries (`Search Cloud (local)`, `Search
+    Projects`). Hints, errors and version messages keep the product
+    (`kludge cloud logout`, `needs Kludge 7.4.0`). Config keys, the log's
+    names and the `pluck` commands are unchanged; `kludge_hotkey` opens
+    the Code group.
+  - The first root shown says once: "The menu is grouped now: type to
+    find anything, or Settings › Help for where things went."
+    (`seen_menu_322`). Settings › Help has the table.
+- **Browser.** "can i also get an entry for ermine browser, with submenu
+  to create tab, pane, maybe search something in google. if possibe
+  searching something on work confluence, maybe have shortcuts for
+  tools, extensions we have built". Ermine through `ermine-cli`:
+  `Search Google…`, `Search Confluence…`, `Open URL or search…`, New
+  tab, New pane, New window, Private window, **Tabs** (every tab, its
+  panes under it; `Enter` goes to it), **Bookmarks** (by folder; `Enter`
+  a new tab), **Extensions** (`:jump`, `:prs`, `:term`, when Ermine's
+  bundle has `ermine-extras` and `extras.enabled` is on), Help.
+  - `Enter` opens a new tab, `Shift+Enter` a new pane beside the page.
+    At the main menu, 2 characters or more add `Search Google: <what you
+    typed>` after every other match. `browser_hotkey` (off by default)
+    opens Browser ready to type: the hotkey, the words, `Enter`.
+  - **Pluck builds the search URL** (the query percent-encoded, RFC 3986's
+    unreserved characters kept), so Google is Google whatever Ermine's
+    default engine is. `browser_engines` holds Google and anything you
+    add; Settings › Browser's **Confluence address** picks Cloud's
+    `/wiki/search` for `atlassian.net` and Server and Data Center's
+    `/dosearchsite.action` otherwise (the work Confluence is self-hosted).
+    Pluck never calls Confluence: Ermine opens the page.
+  - **No shell, no input in a `:command`**: every value is its own
+    argument of `ermine-cli`, found in Ermine's bundle first (the
+    `~/.local/bin` copies are `/bin/sh` wrappers); the only `:command`s
+    are the fixed `:open -w`, `:open -p`, `:jump`, `:prs`, `:term`. The
+    log has the verb and the time, never a URL.
+  - **Not running** (`ermine-cli` exits 2, cannot connect): a search
+    starts `ermine <url>`; the other rows say "Ermine isn't running ·
+    Enter starts it". **Not installed**: searches open in the default
+    browser. The root runs no process; Tabs and Bookmarks run one call
+    each when opened.
+- **A bigger viewer.** "cant we increase the size of the viewing area.
+  sort of like a floating pane. something that is still keeps the spirit
+  and is easy on the eyes". Lists stay the compact panel; the JSON
+  viewer, a code hit's lines, a run, Ask's answer, a hit list with its
+  preview, a `Ctrl+o` view and Edit and send open **expanded**: the same
+  window grown in place and centred, 72 % × 78 % of the screen's visible
+  frame (`viewer_width`, `viewer_height`), at most 1400 × 1000, never
+  smaller than the panel. Still a floating window (only a move and a
+  resize: Tatami leaves it alone).
+  - 13 pt monospace, lines 1.35 high, 16 pt padding, the text column
+    about 110 characters and centred; the kg preview beside the list.
+    Measured: 14 lines visible compact, 35 expanded (1512 × 945).
+  - **`Ctrl+Shift+m`** flips a view between expanded and compact and the
+    choice sticks per kind (`viewer_expand`). (`Ctrl+Shift+f` formats
+    JSON in the note editor.) A compact footer keeps its first keys and
+    ends with `Ctrl+Shift+m more room`. Masks are unchanged.
+
 ## v3.21.0 — 2026-11-10
 
 - **JSON is formatted wherever it shows.** "some of the json formatting

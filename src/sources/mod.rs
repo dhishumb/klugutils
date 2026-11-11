@@ -11,9 +11,12 @@
 //! the same CLI: `http/`), Issei
 //! (3.12.0, a tree over Issei's CLI, only when `issei` is found),
 //! Artifactory (3.15.0, a tree over Artifactory's REST API through
-//! `/usr/bin/curl`, macOS) and a transient `pluck menu` (flat, lines from
-//! stdin, present only while one is pending). The panel's root lists them
-//! in `Registry` order.
+//! `/usr/bin/curl`, macOS), Browser (3.22.0, Ermine through `ermine-cli`,
+//! always present: without Ermine it searches in the default browser) and
+//! a transient `pluck menu` (flat, lines from stdin, present only while
+//! one is pending). Since 3.22.0 the root is `root.rs`'s table: three
+//! entries and four groups, named by what they do, not by the product
+//! behind them; `Registry` order is what root search walks.
 //!
 //! `cli.rs` and `env.rs` (3.12.0) are what the two tool sources share:
 //! running a tool and logging its calls, and a level of keys edited in
@@ -25,6 +28,7 @@
 //! depth one: the default `rows_at` is `rows` at the top and nothing below.
 
 pub mod artifactory;
+pub mod browser;
 pub mod cli;
 pub mod clipboard;
 pub mod containers;
@@ -35,11 +39,13 @@ pub mod kludge;
 pub mod menu;
 pub mod notes;
 pub mod processes;
+pub mod root;
 pub mod tatami;
 
 use crate::app::Row;
 
 pub use artifactory::ArtifactorySource;
+pub use browser::BrowserSource;
 pub use clipboard::ClipboardSource;
 pub use containers::{ContainerOp, ContainersSource};
 pub use http::HttpSource;
@@ -61,6 +67,7 @@ pub enum SourceId {
     Http,
     Issei,
     Artifactory,
+    Browser,
     Menu,
 }
 
@@ -77,6 +84,7 @@ impl SourceId {
             SourceId::Http => "http",
             SourceId::Issei => "issei",
             SourceId::Artifactory => "artifactory",
+            SourceId::Browser => "browser",
             SourceId::Menu => "menu",
         }
     }
@@ -89,8 +97,10 @@ pub enum Action {
     Paste,
     /// Answer the pending `pluck menu` with this line.
     Pick(String),
-    /// Open this source (a root row).
+    /// Open this source (a root row: the pending menu).
     Drill(SourceId),
+    /// Open an entry or a group of the main menu (3.22.0).
+    Menu(root::Node),
     /// Send SIGTERM (or SIGKILL with `force`) and stay open.
     Signal {
         pid: u32,
@@ -118,6 +128,8 @@ pub enum Action {
     Issei(issei::Op),
     /// Something only Artifactory does: the login's edit, a refresh.
     Artifactory(artifactory::Op),
+    /// Something only the Browser does (3.22.0): a search, a tab, a pane.
+    Browser(browser::Op),
     /// Stay open and rebuild the rows. Nothing returns it in phase one; a
     /// phase-two `Run` item with `keep_open` will.
     #[allow(dead_code)]
@@ -455,13 +467,18 @@ pub trait Source {
     fn take_preselect(&mut self, _path: &[usize]) -> Option<usize> {
         None
     }
+    /// Open at `start` (3.22.0: Kludge's nodes, one entry each on the main
+    /// menu). False: this source has no such place.
+    fn enter_at(&mut self, _start: root::Start) -> bool {
+        false
+    }
 }
 
 /// The sources in root order: Clipboard, Notes, Processes, Tatami (when its
 /// CLI was found), Containers (when Podman or Docker was found), Kludge,
 /// HTTP (both when `kludge` was found) and Issei (when its CLI was found),
-/// Artifactory (when curl was found;
-/// last of the launcher's entries), then Menu while one is pending.
+/// Artifactory (when curl was found), Browser (always; 3.22.0), then Menu
+/// while one is pending. The root shows `root.rs`'s table, not this order.
 /// The fields are typed because the panel drives a few
 /// source-specific things (the clipboard's snapshot, the process refresh,
 /// the menu's answer); everything else goes through `Source`.
@@ -475,6 +492,7 @@ pub struct Registry {
     pub http: Option<HttpSource>,
     pub issei: Option<IsseiSource>,
     pub artifactory: Option<ArtifactorySource>,
+    pub browser: Option<BrowserSource>,
     pub menu: Option<MenuSource>,
 }
 
@@ -485,6 +503,7 @@ impl Registry {
         r.http = kludge::detect().map(http::new);
         r.issei = issei::detect().map(IsseiSource::new);
         r.artifactory = artifactory::detect().map(ArtifactorySource::new);
+        r.browser = Some(BrowserSource::new(browser::detect()));
         r
     }
 
@@ -511,6 +530,7 @@ impl Registry {
             http: None,
             issei: None,
             artifactory: None,
+            browser: None,
             menu: None,
         }
     }
@@ -536,6 +556,9 @@ impl Registry {
         if let Some(a) = &self.artifactory {
             v.push(a);
         }
+        if let Some(b) = &self.browser {
+            v.push(b);
+        }
         if let Some(m) = &self.menu {
             v.push(m);
         }
@@ -557,6 +580,7 @@ impl Registry {
             SourceId::Http => self.http.as_mut().map(|s| s as &mut dyn Source),
             SourceId::Issei => self.issei.as_mut().map(|s| s as &mut dyn Source),
             SourceId::Artifactory => self.artifactory.as_mut().map(|s| s as &mut dyn Source),
+            SourceId::Browser => self.browser.as_mut().map(|s| s as &mut dyn Source),
             SourceId::Menu => self.menu.as_mut().map(|s| s as &mut dyn Source),
         }
     }
@@ -622,15 +646,24 @@ impl Registry {
     }
 }
 
-/// Rows the root lists when the panel opens on it (no query: one per
-/// source), for the native show path. Safe from any thread.
+/// Whether `id`'s tool was found (cached detection, no process): what the
+/// native show path sizes the root and a group by.
+pub fn detected(id: SourceId) -> bool {
+    match id {
+        SourceId::Clipboard | SourceId::Notes | SourceId::Processes | SourceId::Browser => true,
+        SourceId::Tatami => tatami::detect().is_some(),
+        SourceId::Containers => containers::detect().any(),
+        SourceId::Kludge | SourceId::Http => kludge::detect().is_some(),
+        SourceId::Issei => issei::detect().is_some(),
+        SourceId::Artifactory => artifactory::detect().is_some(),
+        SourceId::Menu => menu::pending_len().is_some(),
+    }
+}
+
+/// Rows the root lists when the panel opens on it (no query: its entries
+/// and groups, 3.22.0), for the native show path. Safe from any thread.
 pub fn root_len_on_show() -> usize {
-    3 + usize::from(tatami::detect().is_some())
-        + usize::from(containers::detect().any())
-        + 2 * usize::from(kludge::detect().is_some())
-        + usize::from(issei::detect().is_some())
-        + usize::from(artifactory::detect().is_some())
-        + usize::from(menu::pending_len().is_some())
+    root::len_on_show(detected, menu::pending_len().is_some())
 }
 
 /// Case-insensitive substring match; `q` is lowercased already.

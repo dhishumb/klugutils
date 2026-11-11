@@ -538,7 +538,7 @@ pub fn choices_for(
         .as_ref()
         .map_or_else(|| "~".to_string(), |r| tilde(&r.to_string_lossy(), home));
     out.push(Choice {
-        text: format!("New Ply session {name} in {at}"),
+        text: format!("New terminal session {name} in {at}"),
         hint: format!("or type a name · {OPENS_WINDOW}"),
         place: Place::New(name),
         window_open: false,
@@ -575,7 +575,7 @@ pub fn typed_choice(typed: &str, sessions: &[Session], at: &str) -> Option<Choic
         });
     }
     Some(Choice {
-        text: format!("New Ply session {name} in {at}"),
+        text: format!("New terminal session {name} in {at}"),
         hint: format!("the name typed · {OPENS_WINDOW}"),
         place: Place::New(name),
         window_open: false,
@@ -1676,7 +1676,7 @@ pub(crate) mod tests {
                 "demo · new tab",
                 "notes",
                 "old",
-                "New Ply session demo-2 in ~/src/demo",
+                "New terminal session demo-2 in ~/src/demo",
                 "Here in Pluck",
             ]
         );
@@ -1736,7 +1736,7 @@ pub(crate) mod tests {
         let c = choices(&all, None, "kludge", false, Some(home), now);
         assert_eq!(c[0].text, "work · new pane here");
         assert_eq!(c[2].hint, "beside its focused pane, in the window open");
-        assert_eq!(c.last().unwrap().text, "New Ply session kludge in ~");
+        assert_eq!(c.last().unwrap().text, "New terminal session kludge in ~");
         assert!(c.iter().all(|c| c.place != Place::Here));
         // Pluck's own sessions are never offered.
         let mut mine = all.clone();
@@ -2132,7 +2132,7 @@ pub(crate) mod tests {
                 "side · new tab",
                 "notes · tab 1 · ~/src/demo/docs · idle",
                 "old",
-                "New Ply session demo in ~/src/demo",
+                "New terminal session demo in ~/src/demo",
                 "Here in Pluck",
             ]
         );
@@ -2204,7 +2204,7 @@ pub(crate) mod tests {
                 "side · new tab",
                 "notes · tab 1 · ~/src/demo/docs · idle",
                 "old",
-                "New Ply session demo in ~/src/demo",
+                "New terminal session demo in ~/src/demo",
                 "Here in Pluck",
             ]
         );

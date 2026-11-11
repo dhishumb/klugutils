@@ -63,8 +63,11 @@ pub enum Event {
     ShowTatami,
     /// Open the panel straight into Containers (`containers_hotkey`).
     ShowContainers,
-    /// Open the panel straight into Kludge (`kludge_hotkey`).
+    /// Open the panel on the Code group (`kludge_hotkey`; 3.22.0: Kludge's
+    /// old top is gone).
     ShowKludge,
+    /// Open the panel straight into Browser (`browser_hotkey`, 3.22.0).
+    ShowBrowser,
     /// Open the panel straight into HTTP (`http_hotkey`, 3.18.0).
     ShowHttp,
     /// Open the panel straight into Issei (`issei_hotkey`, 3.12.0).
@@ -318,6 +321,7 @@ fn dispatch(tx: &mpsc::Sender<Event>, ctx: &egui::Context, event: Event) {
         | Event::ShowHttp
         | Event::ShowIssei
         | Event::ShowArtifactory
+        | Event::ShowBrowser
         | Event::ImportCurl
         | Event::Menu
             if !visible =>
@@ -391,6 +395,7 @@ pub fn reload_config() {
         || old.http_hotkey != new.http_hotkey
         || old.issei_hotkey != new.issei_hotkey
         || old.artifactory_hotkey != new.artifactory_hotkey
+        || old.browser_hotkey != new.browser_hotkey
         || old.copy_hotkey != new.copy_hotkey
         || old.slot_modifier != new.slot_modifier;
     // Also retry when registration had failed (another app held a chord).
@@ -604,6 +609,12 @@ fn bindings(cfg: &config::Config) -> Vec<(String, Event)> {
             say!("artifactory_hotkey {artifactory} not registered: no /usr/bin/curl was found");
         }
     }
+    // The Browser's (3.22.0): off unless set; always there (without Ermine
+    // it searches in the default browser).
+    let browser = cfg.browser_hotkey.trim();
+    if !browser.is_empty() {
+        out.push((normalize_accel(browser), Event::ShowBrowser));
+    }
     let slot_mod = normalize_accel(&cfg.slot_modifier);
     for n in 1..=9usize {
         out.push((format!("{slot_mod}+{n}"), Event::PasteSlot(n - 1)));
@@ -739,7 +750,24 @@ pub fn quit_now() -> ! {
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_accel;
+    use super::{Event, bindings, normalize_accel};
+
+    #[test]
+    fn the_browser_hotkey_registers_only_when_set() {
+        let mut cfg = crate::config::Config::default();
+        let has = |cfg: &crate::config::Config| {
+            bindings(cfg).iter().any(|(_, e)| *e == Event::ShowBrowser)
+        };
+        assert!(!has(&cfg), "unset: nothing registered");
+        cfg.browser_hotkey = "  ".into();
+        assert!(!has(&cfg), "blank: nothing registered");
+        cfg.browser_hotkey = "Ctrl+Shift+b".into();
+        let b = bindings(&cfg);
+        assert!(
+            b.contains(&("Ctrl+Shift+b".to_string(), Event::ShowBrowser)),
+            "{b:?}"
+        );
+    }
 
     #[test]
     fn cmd_or_ctrl_is_resolved() {

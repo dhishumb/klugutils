@@ -68,9 +68,11 @@ pub(super) struct JsonView {
     focus_find: bool,
     /// Bring the cursor line into view (centred for a match).
     scroll: Option<Align>,
-    /// Last frame's scroll offset and height of the rows.
+    /// Last frame's scroll offset and height of the rows, and a row's
+    /// height (3.22.0: taller expanded).
     offset: f32,
     height: f32,
+    row_h: f32,
     /// Code (3.20.0): where it is from; None for JSON.
     code: Option<CodeView>,
     /// Code: the other end of the lines selected (Shift with a move).
@@ -206,6 +208,7 @@ impl PluckApp {
                         scroll: Some(scroll),
                         offset: 0.0,
                         height: 0.0,
+                        row_h: 0.0,
                         code,
                         anchor: None,
                     }
@@ -563,6 +566,7 @@ impl PluckApp {
     /// cursor line, the matches; folded lines as `{…}  3 keys`.
     pub(super) fn draw_json(&mut self, ui: &mut Ui, pal: &Palette, truncated: bool) {
         let revealed = self.revealed;
+        let t = self.typo();
         let Some(v) = self.json_view_mut() else {
             return;
         };
@@ -616,8 +620,12 @@ impl PluckApp {
             .and_then(|f| f.1)
             .and_then(|i| hits.get(i).cloned());
         let shown = v.folds.visible(&doc);
-        let font = FontId::monospace(FONT);
-        let row_h = ui.fonts_mut(|f| f.row_height(&font)) + 2.0;
+        // Expanded (3.22.0): 13 pt, lines 1.35 high.
+        let font = FontId::monospace(if t.big { t.mono } else { FONT });
+        let row_h = match t.line {
+            Some(l) => l,
+            None => ui.fonts_mut(|f| f.row_height(&font)) + 2.0,
+        };
         let mut area = egui::ScrollArea::both()
             .auto_shrink([false, false])
             .id_salt("pluck-json");
@@ -731,6 +739,7 @@ impl PluckApp {
         });
         v.offset = out.state.offset.y;
         v.height = out.inner_rect.height();
+        v.row_h = row_h;
         if let Some((i, on_marker)) = clicked {
             v.folds.cursor = i;
             v.anchor = None;
@@ -762,6 +771,19 @@ impl PluckApp {
             format!("{m}f find"),
             format!("{m}y value"),
         ]
+    }
+}
+
+impl JsonView {
+    /// Whole lines the last frame showed without scrolling (3.22.0's
+    /// "room to read", measured in tests).
+    #[cfg(test)]
+    pub(super) fn lines_shown(&self) -> usize {
+        if self.row_h <= 0.0 {
+            0
+        } else {
+            (self.height / self.row_h).floor() as usize
+        }
     }
 }
 

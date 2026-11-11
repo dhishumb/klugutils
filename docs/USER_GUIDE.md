@@ -75,53 +75,190 @@ If you'd rather always paste yourself, turn off **Settings → General →
 ## The launcher
 
 `Ctrl+Shift+Space` (Settings → Hotkeys → **Show launcher**), or `pluck
-menu` typed in a terminal, opens the panel one level up, on the
-**root**: a list of sources. `Ctrl+Shift+p` (**Show processes**) skips
-the root and opens Processes directly; `Ctrl+Shift+n` (**New note**)
-opens the [note editor](#notes).
+menu` typed in a terminal, opens the panel one level up, on the **main
+menu**. `Ctrl+Shift+p` (**Show processes**) skips it and opens Processes
+directly; `Ctrl+Shift+n` (**New note**) opens the [note editor](#notes).
+
+Since 3.22.0 ("i also think it would be a good time to maybe organize
+the dmenu a little since it is getting big. we should also maybe rename
+the items to more generic terms rather than products that i have") the
+main menu is seven rows, named by what they do, four of them groups:
 
 ```
-┌──────────────────────────────┐
-│ Search                       │
-│ ▸  Clipboard                 │
-│ ▸  Notes                     │
-│ ▸  Processes                 │
-│ ▸  Tatami                    │
-│ ▸  Containers                │
-│ Enter open   Ctrl+, settings   Esc │
-└──────────────────────────────┘
+┌──────────────────────────────────────────────────────────┐
+│ Search                                                   │
+│ Clipboard      copy history                              │
+│ Notes          quick notes                               │
+│ Browser        tabs, panes, search the web               │
+│ Code           search code, ask, knowledge notes, …    › │
+│ Data & cloud   cloud storage, databases, HTTP requests  › │
+│ Run            projects, containers, artifacts         › │
+│ System         windows, processes, settings            › │
+│ Enter open   Ctrl+, settings   Esc                       │
+└──────────────────────────────────────────────────────────┘
 ```
 
-**Tatami** is listed only when the `tatami` command is installed (see
-[Tatami](#tatami)), **Containers** only when Podman or Docker is (see
-[Containers](#containers)), **Kludge** only when `kludge` is (see
-[Kludge](#kludge)), **HTTP** only when `kludge` is (see [HTTP](#http)),
-**Issei** only when `issei` is (see [Issei](#issei)),
-and **Artifactory**, the last one, on macOS (it calls Artifactory through
-`/usr/bin/curl`; see [Artifactory](#artifactory)).
+| Group | Holds |
+|---|---|
+| Code | Search code (Kludge's `kg`), Ask, Knowledge notes (Kludge's notes), Open editor (Kludge in one of your terminal sessions) |
+| Data & cloud | Cloud (S3, DynamoDB, Valkey, Vault, then Account: Profile, Login, Logout), Databases (Kludge's DB), HTTP |
+| Run | Projects (Issei), Containers, Artifacts (Artifactory's trash can) |
+| System | Windows (Tatami), Processes, Settings (`Ctrl+,`), Check tools (Kludge's check) |
 
-- `Enter` or `Right` opens the highlighted source; inside it the search
-  field says `Search Clipboard` (or `Search Processes`), and the footer
-  gains `Left back`.
+A member shows only when its tool is installed (Search code, Ask,
+Knowledge notes, Open editor, Cloud, Databases, HTTP and Check tools need
+`kludge`; Projects `issei`; Containers Podman or Docker; Artifacts
+`/usr/bin/curl`; Windows `tatami`), and a group with no member is not
+listed. Browser is always there (without Ermine it searches in your
+default browser). Labels are generic; the product shows in grey hints,
+errors and version messages (`kludge cloud logout`, `needs Kludge
+7.4.0`), where it says what to install.
+
+- `Enter` or `Right` opens the highlighted entry or group; inside it the
+  search field says where you are (`Search Cloud (local)`, `Search
+  Projects`), and the footer gains `Left back`.
 - `Left` (with an empty search field; otherwise it moves the cursor) or
-  `Esc` goes back to the root; `Esc` at the root closes the panel.
+  `Esc` goes back one level: an entry to its group, a group to the main
+  menu, with where you came from highlighted; `Esc` at the main menu
+  closes the panel.
 - A source can have levels of its own (Kludge's menus): `Enter` or
   `Right` opens a group, `Left` or `Esc` goes back up one level and puts
   the highlight back where it was. See [Kludge](#kludge).
 - The tab strip appears only for a source with sections: the Clipboard
   keeps `TEXT · MEDIA · PINNED · SECRETS`, Processes has none.
-- **Typing at the root searches every source**: the sources whose name
-  matches, then up to 20 matches from each (the clipboard's TEXT tab,
-  the notes, the processes, Tatami's windows, the containers), each
-  after its source's name in grey. `Enter` acts on a match directly: a
-  clip is pasted, a note opens in the editor, a process is sent
-  SIGTERM, a window is focused, a container's shell opens.
-- The clipboard's `Cmd+` keys (`Ctrl+p Ctrl+s Ctrl+n Ctrl+1–9 Ctrl+Backspace`) work only inside the
+- **Typing at the main menu still searches everything**: the entries
+  and groups whose name matches, then up to 20 matches from each source
+  (the clipboard's TEXT tab, the notes, the processes, Tatami's windows,
+  the containers, Kludge's notes, HTTP's requests), each after its
+  source's name in grey. `Enter` acts on a match directly: a clip is
+  pasted, a note opens in the editor, a process is sent SIGTERM, a
+  window is focused, a container's shell opens.
+- **The old names still work.** Each entry answers to the product names
+  and obvious synonyms: `kludge` lists Code, Cloud and Databases, `issei`
+  Projects, `tatami` Windows, `artifactory` Artifacts, `ermine` Browser,
+  `aws` and `s3` Cloud, `db` and `sql` Databases; the word you typed shows
+  grey after the entry (`Cloud · kludge`).
+- **Two or more characters typed add a web search** at the end of the
+  list: `Search Google: <what you typed>` (and one per engine you added,
+  such as Confluence). `Enter` opens the results in a new tab of Ermine,
+  `Shift+Enter` in a new pane. See [Browser](#browser).
+- The clipboard's `Ctrl+` keys (`Ctrl+p Ctrl+s Ctrl+n Ctrl+1–9 Ctrl+Backspace`) work only inside the
   Clipboard; `Ctrl+,` works everywhere.
+- The first time 3.22.0 opens the main menu its footer says once: "The
+  menu is grouped now: type to find anything, or Settings › Help for
+  where things went."
 
 `Ctrl+Shift+v` and `pluck show` still open straight into the Clipboard,
 with no root above it and no `Left back`: the everyday path has no extra
 step.
+
+### Where things went (3.22.0)
+
+| Before | Now |
+|---|---|
+| Processes | System › Processes |
+| Tatami | System › Windows |
+| Containers | Run › Containers |
+| Kludge › Code index (kg) | Code › Search code |
+| Kludge › Ask Kludge… | Code › Ask |
+| Kludge › Notes | Code › Knowledge notes |
+| Kludge › Open Kludge | Code › Open editor |
+| Kludge › Cloud | Data & cloud › Cloud |
+| Kludge › Profile | Data & cloud › Cloud › Account › Profile |
+| Kludge › DB | Data & cloud › Databases |
+| Kludge › Check Kludge | System › Check tools |
+| Kludge › "HTTP moved to the main menu" | gone (it was for 3.18.0 only) |
+| HTTP | Data & cloud › HTTP |
+| Issei | Run › Projects (its Open Issei row: Open project runner) |
+| Artifactory | Run › Artifacts |
+| `Ctrl+,` | still works; also System › Settings |
+
+The hotkeys follow: **Show Code** (`kludge_hotkey`) opens the Code
+group, **Show Projects** (`issei_hotkey`) Projects, **Show Artifacts**
+(`artifactory_hotkey`) Artifacts, **Show Windows** (`tatami_hotkey`)
+Windows. Config keys, the log's names and the `pluck` commands are
+unchanged.
+
+### The expanded viewer (3.22.0)
+
+"cant we increase the size of the viewing area. sort of like a floating
+pane. something that is still keeps the spirit and is easy on the eyes".
+Lists stay the compact panel. A reading view opens **expanded**: the
+same panel, grown in place and centred on its screen, 72 % × 78 % of the
+screen's visible area (Settings: `viewer_width`, `viewer_height`), at
+most 1400 × 1000 points and never smaller than the compact panel. The
+JSON viewer, a code hit's lines, a run's output, Ask's answer, the code
+search's list with its preview (the preview beside the list), a clipboard
+item or note opened with `Ctrl+o`, and Edit and send open this way.
+
+- 13 pt monospace with lines 1.35 high, 16 pt inside the frame, the text
+  column about 110 characters wide and centred.
+- Same theme, keys and search field; still a floating window, so a tiler
+  (Tatami) leaves it alone. Going back to a list shrinks it again.
+- **`Ctrl+Shift+m`** flips the view between expanded and compact, and the
+  choice sticks for that kind of view (`viewer_expand` in config.json):
+  keep the JSON viewer compact and the code view still opens expanded.
+  (`Ctrl+Shift+f`, the first choice, formats JSON in the note editor;
+  in the note editor `Ctrl+Shift+m` is still monospace.)
+- A compact reading view's footer shows its keys in order until they no
+  longer fit and ends with `Ctrl+Shift+m more room`; expanded, it has
+  room for all of them. Each view's Help lists them all.
+- Secrets are masked as before in both sizes: a multi-line secret is one
+  masked block until `Ctrl+e`.
+
+## Browser
+
+3.22.0: "can i also get an entry for ermine browser, with submenu to
+create tab, pane, maybe search something in google. if possibe
+searching something on work confluence, maybe have shortcuts for tools,
+extensions we have built". The **Browser** entry drives Ermine through
+`ermine-cli` (found in `/Applications/Ermine.app`, `PATH`,
+`~/.local/bin`, `/opt/homebrew/bin` or `/usr/local/bin`; once, so the
+main menu opens without starting anything):
+
+```
+Search Google…            type, Enter: new tab · Shift+Enter: new pane
+Search Confluence…        once its address is set (else Set up Confluence search)
+Open URL or search…       a URL, or words for Ermine's default engine
+New tab · New pane · New window · Private window
+Tabs                    › every tab, its panes under it; Enter goes to it
+Bookmarks               › Ermine's bookmarks by folder; Enter opens a new tab
+Extensions              › Jump to a tab or bookmark (:jump), Pull requests (:prs),
+                          Terminal for this repo (:term)
+Help
+```
+
+- **Searching.** Type in Browser's search field: the first rows are
+  `Search Google: <what you typed>` (one per engine) and `Open: <what you
+  typed>`. `Enter` opens it in a new tab, `Shift+Enter` in a new pane
+  beside the page. Pluck builds the address itself (your words
+  percent-encoded), so Google is Google whatever Ermine's own default
+  engine is. **Show Browser** (`browser_hotkey`, off by default) opens
+  Browser ready to type: the hotkey, the words, `Enter`.
+- **Confluence.** Settings › Browser › **Confluence address**: type the
+  address you open it at (`https://wiki.work.example`). A host ending in
+  `atlassian.net` gets Cloud's search (`/wiki/search?text=`), any other
+  the Server and Data Center one (`/dosearchsite.action?queryString=`);
+  the line under the field says which, and you can edit the template in
+  the engine list. Pluck never calls Confluence: Ermine opens the page
+  and signs in as it does. Any other `https://` address with `{}` where
+  the words go can be added as an engine (a Jira search, a docs site).
+- **Tabs and Bookmarks** list once each time you open them (`ermine-cli
+  --json tabs`, `--json bookmarks`), not on every key; typing filters
+  what was listed. A tab reads `title · host`, with its panes indented
+  under it when it has more than one.
+- **Extensions** appear when Ermine's bundle has `ermine-extras`; opening
+  them asks the running Ermine whether `extras.enabled` is on.
+- **Ermine not running:** a search or an address starts Ermine on it;
+  New pane, the windows, Tabs, Bookmarks and Extensions say `Ermine isn't
+  running · Enter starts it`.
+- **Ermine not installed:** searches and addresses open in your default
+  browser; the Ermine-only rows are replaced by a grey note.
+- Safety: every value goes to `ermine-cli` as its own argument, never
+  through a shell, and nothing you type becomes an Ermine `:command`
+  (the only ones Pluck sends are the fixed `:open -w`, `:open -p`,
+  `:jump`, `:prs` and `:term`). The log has the verb and the time, never
+  an address.
 
 ## Processes
 
@@ -1249,10 +1386,13 @@ Clipboard only; on macOS `Cmd` works in place of `Ctrl` for them.
 
 | Key             | Action                                                                  |
 | --------------- | ----------------------------------------------------------------------- |
-| Type text       | At the root: filter the sources and search every source at once         |
-| `Enter` / `Right` | Open the highlighted source (at the root) or group (a tree level); act on a search hit |
-| `Left`          | Up one level, then back to the root (with an empty search field)        |
-| `Esc`           | Back to the root from a source opened there; close at the root          |
+| Type text       | At the main menu: its entries, then every source's matches, then `Search Google: …` |
+| `Enter` / `Right` | Open the highlighted entry or group (main menu), or group (a tree level); act on a search hit |
+| `Left`          | Up one level: an entry to its group, a group to the main menu (with an empty search field) |
+| `Esc`           | The same; close at the main menu                                        |
+| `Enter` · `Shift+Enter` (Browser, a search, an address or a bookmark) | Open it in a new tab of Ermine · in a new pane beside the page |
+| `Enter` (Browser, Tabs) | Go to the tab or the pane                                       |
+| `Ctrl+Shift+m` (a reading view) | Expanded or compact, kept for that kind of view (3.22.0) |
 | `Enter` (Processes) | Send `SIGTERM` to the highlighted process; the panel stays open     |
 | `Ctrl+Backspace` (Processes)   | Send `SIGKILL`                                                      |
 | `Enter` · `Ctrl+Enter` (Notes) | Open the note · paste its body                                  |
@@ -1511,21 +1651,25 @@ window still edits `config.json`; the daemon reads it when it starts.
   [Processes](#processes).
 - **New note** — default `Ctrl+Shift+n`: the [note editor](#notes) on
   a new note.
-- **Show Tatami windows** — off (empty) by default: straight into
-  [Tatami](#tatami)'s window list. Set it to `Alt+o` once Tatami's own
+- **Show Windows** — off (empty) by default: straight into
+  [Tatami](#tatami)'s window list (System › Windows; `tatami_hotkey`). Set it to `Alt+o` once Tatami's own
   overview no longer uses that key; clear the field to turn it off.
 - **Show containers** — off (empty) by default: straight into
   [Containers](#containers). Registered only when Podman or Docker was
   found.
-- **Show Kludge** — off (empty) by default: straight into
-  [Kludge](#kludge). Registered only when `kludge` was found.
+- **Show Code** — off (empty) by default: the Code group (Search code,
+  Ask, Knowledge notes, Open editor; `kludge_hotkey`; before 3.22.0
+  Kludge's own top level). Registered only when `kludge` was found.
 - **Show HTTP** — off (empty) by default: straight into
   [HTTP](#http) (`http_hotkey`). Registered only when `kludge` was found.
-- **Show Issei** — off (empty) by default: straight into
-  [Issei](#issei). Registered only when `issei` was found.
-- **Show Artifactory** — off (empty) by default: straight into
-  [Artifactory](#artifactory). Registered only when `/usr/bin/curl` is
-  there (macOS).
+- **Show Projects** — off (empty) by default: straight into
+  [Issei](#issei) (Run › Projects; `issei_hotkey`). Registered only when
+  `issei` was found.
+- **Show Artifacts** — off (empty) by default: straight into
+  [Artifactory](#artifactory) (Run › Artifacts; `artifactory_hotkey`).
+  Registered only when `/usr/bin/curl` is there (macOS).
+- **Show Browser** — off (empty) by default: straight into
+  [Browser](#browser), ready to type a search (`browser_hotkey`).
 - **Copy chord** — default `Ctrl+Shift+c`. Pluck sends the OS copy
   keystroke to the app you're in; plain `Ctrl+c` is deliberately not
   used because it is the interrupt key in terminals.
@@ -1573,6 +1717,26 @@ quit hotkey (2.8.0).
 Each is saved when you leave its field or press Enter. The user ID and
 password are not here: set them in the panel (Artifactory › Update
 credentials). See [Artifactory](#artifactory).
+
+### Browser
+
+- **Confluence address** — the address you open your Confluence at
+  (`https://wiki.work.example`, or `https://work.atlassian.net`). Saving
+  it adds (or updates) a **Confluence** engine; the line under the field
+  says which search path it took (Cloud's `/wiki/search` for
+  `atlassian.net`, Server and Data Center's `/dosearchsite.action`
+  otherwise). `http://` is refused.
+- **The engines** — one field each (`browser_engines`): an `https://`
+  address with `{}` once, where the words go. Edit one in place, remove
+  it, or add another (a name and its address). Google is there by
+  default.
+- The Browser's hotkey is in Hotkeys (**Show Browser**). See
+  [Browser](#browser).
+
+### Help
+
+Where the main menu's entries went in 3.22.0 (the table in [Where things
+went](#where-things-went-3220)).
 
 ### Appearance
 

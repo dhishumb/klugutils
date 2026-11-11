@@ -110,9 +110,16 @@ impl PluckApp {
         }
     }
 
-    /// Whether the preview sits right of the list (a wide panel).
+    /// Whether the preview sits right of the list (a wide panel; 3.22.0:
+    /// the expanded viewer, which is wider than `WIDE` on any screen it
+    /// fits, or as wide as the compact panel where it does not).
     pub(super) fn preview_wide(&self) -> bool {
-        self.cfg.panel_width as f32 >= WIDE
+        let w = match (self.expanded(), self.frame_size) {
+            (true, Some((w, _))) => w,
+            (true, None) => WIDE,
+            (false, _) => self.cfg.panel_width as f32,
+        };
+        w >= WIDE
     }
 
     /// The rows the panel sizes for with a preview: the list's, then the
@@ -159,7 +166,8 @@ impl PluckApp {
         } else {
             ui.painter().hline(rect.x_range(), rect.top() + 0.5, line);
         }
-        let inner = rect.shrink2(egui::vec2(PAD, 6.0));
+        let t = self.typo();
+        let inner = rect.shrink2(egui::vec2(t.pad, if t.big { t.pad } else { 6.0 }));
         let painter = ui.painter().with_clip_rect(inner);
         let dim = |t: &str| {
             let job = LayoutJob::simple_singleline(t.into(), FontId::proportional(12.0), pal.dim);
@@ -204,8 +212,11 @@ impl PluckApp {
         let head_h = head.size().y;
         painter.galley(inner.min, head, pal.fg);
         // The code: numbered, the symbol's lines lit, clipped.
-        let mono = FontId::monospace(11.5);
-        let row_h = ui.fonts_mut(|f| f.row_height(&mono)) + 1.0;
+        let mono = FontId::monospace(if t.big { t.mono } else { 11.5 });
+        let row_h = match t.line {
+            Some(l) => l,
+            None => ui.fonts_mut(|f| f.row_height(&mono)) + 1.0,
+        };
         let top = inner.top() + head_h + 4.0;
         if p.lines.is_empty() {
             painter.galley(egui::pos2(inner.left(), top), dim("no preview"), pal.dim);

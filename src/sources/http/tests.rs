@@ -63,14 +63,16 @@ fn http_is_its_own_entry_with_its_levels_and_its_own_profile() {
     assert!(text.starts_with("HTTP in Pluck (3.18.0)"), "{text}");
     assert!(text.contains("Ctrl+j: copy it pretty"));
     assert!(text.ends_with("kludge http - help"), "{text}");
-    // Kludge's own menu: HTTP's old place says where it went, and opens it.
+    // Kludge's own tree: 3.22.0 drops HTTP's old place (it was for one
+    // release, 3.18.0).
     let (mut kl, _) = fake();
     settle(&mut kl, &[], "", |k| k.active.is_some());
     let top = kl.rows_at(&[], 0, "");
-    assert_eq!(texts(&top)[1], "");
-    assert_eq!(hint_of(&top[1]), HTTP_MOVED);
-    assert_eq!(kl.activate(&top[1]), Action::Drill(SourceId::Http));
-    assert_eq!(kl.keys(&top[1]), ["Enter open HTTP"]);
+    assert!(
+        texts(&top).iter().all(|t| !t.is_empty() && t != "HTTP"),
+        "{:?}",
+        texts(&top)
+    );
 }
 
 #[test]

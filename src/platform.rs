@@ -18,6 +18,10 @@ pub struct MonitorRect {
     pub w: f64,
     pub h: f64,
     pub scale: f64,
+    /// The part not under the menu bar or the Dock (macOS `visibleFrame`;
+    /// Windows: the work area, as the rest), `(x, y, w, h)` in the same
+    /// space: what the expanded viewer (3.22.0) is a fraction of.
+    pub visible: (f64, f64, f64, f64),
 }
 
 /// How the process appears to the OS: `Accessory` (the daemon: no Dock
@@ -98,6 +102,43 @@ fn native_unit_scale(_m: &MonitorRect) -> f64 {
 #[cfg(not(target_os = "macos"))]
 fn native_unit_scale(m: &MonitorRect) -> f64 {
     m.scale
+}
+
+/// The expanded viewer's largest size in points (3.22.0).
+pub const VIEWER_MAX: (f64, f64) = (1400.0, 1000.0);
+
+/// The expanded viewer's frame `(x, y, w, h)` on `monitor` (3.22.0), in
+/// its native units: `viewer_width` × `viewer_height` of the visible frame,
+/// rounded, at most `VIEWER_MAX`, at least the compact panel
+/// (`panel_width` × `panel_rows` rows), centred on the visible frame.
+pub fn expanded_frame(monitor: MonitorRect, cfg: &Config) -> (f64, f64, f64, f64) {
+    let unit = native_unit_scale(&monitor);
+    let (vx, vy, vw, vh) = monitor.visible;
+    let (min_w, min_h) = (cfg.panel_width as f64, panel_height(cfg.panel_rows));
+    let fit = |frac: f32, room: f64, most: f64, least: f64| {
+        (frac as f64 * room / unit).round().min(most).max(least)
+    };
+    let w = fit(cfg.viewer_width.0, vw, VIEWER_MAX.0, min_w) * unit;
+    let h = fit(cfg.viewer_height.0, vh, VIEWER_MAX.1, min_h) * unit;
+    (vx + (vw - w) / 2.0, vy + (vh - h) / 2.0, w, h)
+}
+
+/// Where the expanded viewer goes on `monitor`: an egui viewport position
+/// and inner size (as `panel_viewport_frame`). Only a move and a resize:
+/// the window keeps its floating subrole and level (Tatami skips it).
+pub fn expanded_viewport_frame(
+    monitor: MonitorRect,
+    cfg: &Config,
+    pixels_per_point: f32,
+) -> (egui::Pos2, egui::Vec2) {
+    let (x, y, w, h) = expanded_frame(monitor, cfg);
+    let unit = native_unit_scale(&monitor);
+    let (vx, vy) = native_to_viewport(x, y, pixels_per_point);
+    say!("expand panel to ({x:.0}, {y:.0}) size {w:.0}x{h:.0}");
+    (
+        egui::pos2(vx as f32, vy as f32),
+        egui::vec2((w / unit) as f32, (h / unit) as f32),
+    )
 }
 
 /// eframe turns `ViewportCommand::OuterPosition(p)` into a *physical*
@@ -379,6 +420,15 @@ mod imp {
         // of the screen that owns the menu bar (screens[0]); flip y around
         // its height to get a top-left origin.
         let origin_h = screens.firstObject()?.frame().size.height;
+        // A frame flipped to our top-left space.
+        let flip = |f: NSRect| {
+            (
+                f.origin.x,
+                origin_h - (f.origin.y + f.size.height),
+                f.size.width,
+                f.size.height,
+            )
+        };
         for screen in screens.iter() {
             let f = screen.frame();
             let contains = loc.x >= f.origin.x
@@ -392,17 +442,20 @@ mod imp {
                     w: f.size.width,
                     h: f.size.height,
                     scale: screen.backingScaleFactor(),
+                    visible: flip(screen.visibleFrame()),
                 });
             }
         }
         // Cursor on no screen (mid-reconfigure): fall back to the main one.
-        let f = screens.firstObject()?.frame();
+        let main = screens.firstObject()?;
+        let f = main.frame();
         Some(MonitorRect {
             x: f.origin.x,
             y: 0.0,
             w: f.size.width,
             h: f.size.height,
-            scale: screens.firstObject()?.backingScaleFactor(),
+            scale: main.backingScaleFactor(),
+            visible: flip(main.visibleFrame()),
         })
     }
 
@@ -515,12 +568,19 @@ mod imp {
             let _ = GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
             // rcWork excludes the taskbar.
             let r = info.rcWork;
+            let (x, y, w, h) = (
+                r.left as f64,
+                r.top as f64,
+                (r.right - r.left) as f64,
+                (r.bottom - r.top) as f64,
+            );
             Some(MonitorRect {
-                x: r.left as f64,
-                y: r.top as f64,
-                w: (r.right - r.left) as f64,
-                h: (r.bottom - r.top) as f64,
+                x,
+                y,
+                w,
+                h,
                 scale: dpi_x as f64 / 96.0,
+                visible: (x, y, w, h),
             })
         }
     }
@@ -649,7 +709,40 @@ pub const MOD_LABEL: &str = "Ctrl+";
 
 #[cfg(test)]
 mod tests {
-    use super::{MonitorRect, accel_label, center_panel_origin, visible_rows};
+    use super::{MonitorRect, accel_label, center_panel_origin, expanded_frame, visible_rows};
+    use crate::config::Config;
+
+    fn screen(x: f64, y: f64, w: f64, h: f64) -> MonitorRect {
+        MonitorRect {
+            x,
+            y: y - 33.0,
+            w,
+            h: h + 33.0,
+            scale: 1.0,
+            visible: (x, y, w, h),
+        }
+    }
+
+    #[test]
+    fn the_expanded_viewer_is_a_fraction_of_the_visible_frame_clamped_and_centred() {
+        let cfg = Config::default();
+        // A 14-inch laptop's visible frame: 0.72 × 0.78, centred.
+        let (x, y, w, h) = expanded_frame(screen(0.0, 33.0, 1512.0, 945.0), &cfg);
+        assert_eq!((w, h), (1089.0, 737.0));
+        assert_eq!(
+            (x, y),
+            ((1512.0 - 1089.0) / 2.0, 33.0 + (945.0 - 737.0) / 2.0)
+        );
+        // A large monitor: at most 1400 × 1000.
+        let (_, _, w, h) = expanded_frame(screen(0.0, 25.0, 3008.0, 1692.0), &cfg);
+        assert_eq!((w, h), (1400.0, 1000.0));
+        // Smaller than the compact panel: the compact panel.
+        let (_, _, w, h) = expanded_frame(screen(0.0, 0.0, 600.0, 250.0), &cfg);
+        assert_eq!((w, h), (640.0, 38.0 + 8.0 * 30.0 + 20.0));
+        // A second screen at a non-zero origin: centred on it.
+        let (x, y, w, h) = expanded_frame(screen(-1920.0, -400.0, 1920.0, 1055.0), &cfg);
+        assert_eq!((x + w / 2.0, y + h / 2.0), (-960.0, -400.0 + 1055.0 / 2.0));
+    }
 
     #[test]
     fn panel_is_centred_at_thirty_percent_of_the_cursor_monitor() {
@@ -659,6 +752,7 @@ mod tests {
             w: 2560.0,
             h: 1440.0,
             scale: 1.0,
+            visible: (3432.0, -163.0, 2560.0, 1440.0),
         };
         let (x, y, w, h) = center_panel_origin(m, 640.0, 8);
         assert_eq!(x, 3432.0 + (2560.0 - 640.0) / 2.0);

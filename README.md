@@ -17,8 +17,8 @@ pluck ls                   # index, kind, age, preview
 ```
 
 Press **`Ctrl+Shift+v`** anywhere for the panel: type to filter, `Up`/`Down`, `Enter` pastes.
-Press **`Ctrl+Shift+Space`** for the launcher (Clipboard, Notes, Processes,
-Tatami, Containers, Kludge, HTTP, Issei, Artifactory), **`Ctrl+Shift+n`** to jot a note, and pipe lines into **`pluck
+Press **`Ctrl+Shift+Space`** for the launcher (Clipboard, Notes, Browser, and
+the Code, Data & cloud, Run and System groups), **`Ctrl+Shift+n`** to jot a note, and pipe lines into **`pluck
 menu`** to pick one from a script, dmenu-style.
 
 ## How it works
@@ -35,11 +35,24 @@ short-lived clients that talk to it over a private Unix socket
   any Space. It is as tall as its matches (up to 8 rows by default),
   with `TEXT · MEDIA · PINNED · SECRETS` tabs (images and files have
   their own tab) and a one-line footer of keys.
-- **A launcher, too** — `Ctrl+Shift+Space` opens the panel one level up, on a
-  list of sources: **Clipboard** and **Processes** (your own, busiest
-  first; `Enter` sends SIGTERM, `Ctrl+Backspace` SIGKILL, the list refreshes every 2 s).
-  Typing there searches every source at once; `Enter`/`Right` opens one, `Left`/`Esc`
-  comes back. `Ctrl+Shift+v` still goes straight to the clipboard.
+- **A launcher, too** — `Ctrl+Shift+Space` opens the panel one level up, on the
+  main menu (3.22.0: grouped, named by what each entry does): **Clipboard**,
+  **Notes**, **Browser**, then **Code** (search code, ask, knowledge notes,
+  open the editor), **Data & cloud** (cloud storage, databases, HTTP),
+  **Run** (projects, containers, artifacts) and **System** (windows,
+  processes, settings). Typing there searches everything at once, the old
+  product names included (`kludge`, `issei`, `tatami`); `Enter`/`Right`
+  opens, `Left`/`Esc` comes back. `Ctrl+Shift+v` still goes straight to
+  the clipboard. Reading views (JSON, code, a run, an answer) open in an
+  expanded, floating viewer; `Ctrl+Shift+m` keeps a kind compact.
+- **Browser** — tabs, panes and web searches in
+  Ermine through `ermine-cli`:
+  `Search Google…`, `Search Confluence…` (its address in Settings),
+  open a URL, new tab, pane or window, every tab and pane, the
+  bookmarks by folder, and Ermine's extras (`:jump`, `:prs`, `:term`).
+  `Enter` opens a new tab, `Shift+Enter` a pane. Two characters typed
+  at the main menu add a `Search Google: …` row. Without Ermine,
+  searches open in the default browser.
 - **Notes** — `Ctrl+Shift+n` (or `pluck note`) opens the panel as a
   small editor: a label, `Enter`, the body; `Esc` or `Ctrl+Enter` saves,
   and it autosaves a second after you stop typing. The **Notes** source
@@ -373,7 +386,7 @@ command line.
 | Key | Where | Action |
 | --- | --- | --- |
 | `Ctrl+Shift+v` | anywhere | Toggle the panel (Clipboard) |
-| `Ctrl+Shift+Space` | anywhere | Open the launcher: Clipboard, Notes, Processes, Tatami, Containers, Kludge, Issei, Artifactory |
+| `Ctrl+Shift+Space` | anywhere | Open the launcher: Clipboard, Notes, Browser, Code, Data & cloud, Run, System |
 | `Ctrl+Shift+p` | anywhere | Open Processes directly |
 | `Ctrl+Shift+n` | anywhere | New note (the panel as a note editor) |
 | `Ctrl+Shift+c` | anywhere | Copy in the current app |

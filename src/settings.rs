@@ -1,5 +1,6 @@
-//! The Settings sections (decision 12): General, Capture, Hotkeys and
-//! Appearance, drawn by the Settings window (`settings_app.rs`). The
+//! The Settings sections (decision 12): General, Capture, Hotkeys, Browser
+//! (3.22.0), Appearance and Help (3.22.0: where the main menu's entries
+//! went), drawn by the Settings window (`settings_app.rs`). The
 //! Daemon and About sections need the socket and the LaunchAgent, so the
 //! window draws those itself.
 //!
@@ -45,6 +46,16 @@ pub struct Form {
     artifactory_alias: Option<String>,
     copy: Option<String>,
     slot: Option<String>,
+    browser: Option<String>,
+    /// Settings › Browser's Confluence address while typed, and what the
+    /// last one saved said (which search path, or why it was refused).
+    confluence: Option<String>,
+    confluence_said: Option<(bool, String)>,
+    /// An engine's template while typed, by its place in the list.
+    engine_drafts: std::collections::HashMap<usize, Option<String>>,
+    /// A new engine: its name and template, and why it was refused.
+    new_engine: (String, String),
+    engine_said: Option<String>,
 }
 
 /// Width of the label column.
@@ -215,7 +226,7 @@ impl Form {
             "Show launcher",
             &mut self.menu,
             &cfg.menu_hotkey,
-            "Ctrl+Shift+Space · Alt+Space  (lists Clipboard, Processes, …)",
+            "Ctrl+Shift+Space · Alt+Space  (the main menu: Clipboard, Notes, Browser, the groups)",
         ) {
             cfg.menu_hotkey = v.clone();
             commit_hotkey(e, |c| c.menu_hotkey = v);
@@ -242,10 +253,10 @@ impl Form {
         }
         if let Some(v) = hotkey_row_inner(
             ui,
-            "Show Tatami windows",
+            "Show Windows",
             &mut self.tatami,
             &cfg.tatami_hotkey,
-            "empty = off · Alt+o once Tatami's own overview is unbound",
+            "empty = off · Alt+o once Tatami's own overview is unbound  (System › Windows)",
             true,
         ) {
             cfg.tatami_hotkey = v.clone();
@@ -253,7 +264,7 @@ impl Form {
         }
         note(
             ui,
-            "Show Tatami windows is off until you set it. Alt+o is Tatami's overview \
+            "Show Windows (Tatami's windows) is off until you set it. Alt+o is Tatami's overview \
              until you remove \"alt+o\" = \"overview\" from Tatami's keymap; then set it here.",
         );
         if let Some(v) = hotkey_row_inner(
@@ -269,10 +280,10 @@ impl Form {
         }
         if let Some(v) = hotkey_row_inner(
             ui,
-            "Show Kludge",
+            "Show Code",
             &mut self.kludge,
             &cfg.kludge_hotkey,
-            "empty = off · Ctrl+Shift+k  (needs the kludge CLI)",
+            "empty = off · Ctrl+Shift+k  (the Code group; needs the kludge CLI)",
             true,
         ) {
             cfg.kludge_hotkey = v.clone();
@@ -291,10 +302,10 @@ impl Form {
         }
         if let Some(v) = hotkey_row_inner(
             ui,
-            "Show Issei",
+            "Show Projects",
             &mut self.issei,
             &cfg.issei_hotkey,
-            "empty = off · Ctrl+Shift+i  (needs the issei CLI)",
+            "empty = off · Ctrl+Shift+i  (Run › Projects; needs the issei CLI)",
             true,
         ) {
             cfg.issei_hotkey = v.clone();
@@ -302,14 +313,25 @@ impl Form {
         }
         if let Some(v) = hotkey_row_inner(
             ui,
-            "Show Artifactory",
+            "Show Artifacts",
             &mut self.artifactory,
             &cfg.artifactory_hotkey,
-            "empty = off · Ctrl+Shift+a  (the trash can under your alias)",
+            "empty = off · Ctrl+Shift+a  (Artifactory's trash can under your alias)",
             true,
         ) {
             cfg.artifactory_hotkey = v.clone();
             commit_hotkey(e, |c| c.artifactory_hotkey = v);
+        }
+        if let Some(v) = hotkey_row_inner(
+            ui,
+            "Show Browser",
+            &mut self.browser,
+            &cfg.browser_hotkey,
+            "empty = off · Ctrl+Shift+b  (type, Enter: a Google search)",
+            true,
+        ) {
+            cfg.browser_hotkey = v.clone();
+            commit_hotkey(e, |c| c.browser_hotkey = v);
         }
         if let Some(v) = hotkey_row(
             ui,
@@ -346,9 +368,187 @@ pub fn panel_keys_note() -> String {
     format!(
         "In the panel: {MOD_LABEL}p pin · {MOD_LABEL}s save as secret · {MOD_LABEL}n name · \
          {MOD_LABEL}1–9 assign slot · {MOD_LABEL}Backspace delete · {MOD_LABEL}, settings · Tab switch tabs · \
-         in the launcher: Enter or Right open, Left or Esc back"
+         in the launcher: Enter or Right open, Left or Esc back · \
+         in a reading view: {} expanded or compact",
+        crate::app::EXPAND_KEY
     )
 }
+
+impl Form {
+    /// Browser (3.22.0): its search engines, the Confluence helper. An
+    /// engine is `https://` with `{}` where the words go; Pluck builds the
+    /// URL (the words percent-encoded) and Ermine opens it.
+    pub fn browser(&mut self, ui: &mut Ui, cfg: &mut Config, e: &mut Edits) {
+        use crate::sources::browser::{check_template, confluence_template, with_confluence};
+        heading(ui, "Browser");
+        // Confluence: the address it is opened at; the search path follows.
+        let base = cfg
+            .browser_engines
+            .iter()
+            .find(|g| g.name == "Confluence")
+            .and_then(|g| {
+                g.url
+                    .split_once("/wiki/search")
+                    .or(g.url.split_once("/dosearchsite"))
+            })
+            .map(|(b, _)| b.to_string())
+            .unwrap_or_default();
+        if let Some(v) = hotkey_row_inner(
+            ui,
+            "Confluence address",
+            &mut self.confluence,
+            &base,
+            "https://wiki.work.example  or  https://work.atlassian.net",
+            false,
+        ) {
+            self.confluence_said = Some(match confluence_template(&v) {
+                Ok((t, form)) => {
+                    let all = with_confluence(&cfg.browser_engines, &t);
+                    cfg.browser_engines = all.clone();
+                    save(e, |c| c.browser_engines = all);
+                    (true, format!("{}: {t}", form.words()))
+                }
+                Err(why) => (false, why),
+            });
+        }
+        if let Some((ok, said)) = &self.confluence_said {
+            let c = if *ok {
+                ui.visuals().weak_text_color()
+            } else {
+                egui::Color32::from_rgb(220, 90, 80)
+            };
+            ui.label(RichText::new(said).size(10.5).color(c));
+        }
+        // The engines: each a `Search <name>…` row; the template edited
+        // in place (saved when the field is left), or removed.
+        let mut remove = None;
+        for (i, g) in cfg.browser_engines.clone().iter().enumerate() {
+            let draft = self.engine_drafts.entry(i).or_default();
+            let edited = hotkey_row_inner(ui, &g.name, draft, &g.url, "https://…{}…", false);
+            if let Some(v) = edited {
+                match check_template(&v) {
+                    Ok(()) => {
+                        cfg.browser_engines[i].url = v.clone();
+                        save(e, |c| {
+                            if let Some(x) = c.browser_engines.get_mut(i) {
+                                x.url = v;
+                            }
+                        });
+                        self.engine_said = None;
+                    }
+                    Err(why) => self.engine_said = Some(format!("{}: {why}", g.name)),
+                }
+            }
+            if ui.small_button(format!("Remove {}", g.name)).clicked() {
+                remove = Some(i);
+            }
+        }
+        if let Some(i) = remove {
+            cfg.browser_engines.remove(i);
+            let all = cfg.browser_engines.clone();
+            save(e, |c| c.browser_engines = all);
+            self.engine_drafts.clear();
+        }
+        ui.horizontal(|ui| {
+            label(ui, "Add an engine");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.new_engine.0)
+                    .hint_text("Jira")
+                    .desired_width(90.0),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut self.new_engine.1)
+                    .hint_text("https://jira.work.example/issues/?jql=text~\"{}\"")
+                    .desired_width(f32::INFINITY),
+            );
+        });
+        if ui.small_button("Add").clicked() {
+            let (name, url) = (self.new_engine.0.trim(), self.new_engine.1.trim());
+            match (name.is_empty(), check_template(url)) {
+                (true, _) => self.engine_said = Some("name the engine first".into()),
+                (false, Err(why)) => self.engine_said = Some(why),
+                (false, Ok(())) => {
+                    cfg.browser_engines.push(config::Engine {
+                        name: name.to_string(),
+                        url: url.to_string(),
+                    });
+                    let all = cfg.browser_engines.clone();
+                    save(e, |c| c.browser_engines = all);
+                    self.new_engine = Default::default();
+                    self.engine_said = None;
+                }
+            }
+        }
+        if let Some(said) = &self.engine_said {
+            ui.label(
+                RichText::new(said)
+                    .size(10.5)
+                    .color(egui::Color32::from_rgb(220, 90, 80)),
+            );
+        }
+        note(
+            ui,
+            "Each engine is a Search <name>… row in Browser, and at the main menu 2 or more \
+             characters typed add a Search <name>: <what you typed> row. Enter opens the results \
+             in a new tab of Ermine, Shift+Enter in a pane beside the page. Confluence: type the \
+             address you open it at; a host ending in atlassian.net takes Cloud's path \
+             (/wiki/search), any other Server's (/dosearchsite.action). Pluck never calls \
+             Confluence: Ermine opens the page, with Ermine's sign-in.",
+        );
+    }
+}
+
+/// Help (3.22.0): where the main menu's entries went.
+pub fn help(ui: &mut Ui) {
+    heading(ui, "Help");
+    note(
+        ui,
+        "Where things went (3.22.0): type a product's name at the main menu to find it.",
+    );
+    egui::Grid::new("pluck-where-things-went")
+        .num_columns(2)
+        .spacing([16.0, 2.0])
+        .show(ui, |ui| {
+            for (old, new) in WHERE_THINGS_WENT.iter().copied() {
+                ui.label(
+                    RichText::new(old)
+                        .size(11.0)
+                        .color(ui.visuals().weak_text_color()),
+                );
+                ui.label(RichText::new(new).size(11.0));
+                ui.end_row();
+            }
+        });
+}
+
+/// Old place → new place (3.22.0).
+pub const WHERE_THINGS_WENT: [(&str, &str); 16] = [
+    ("Processes", "System › Processes"),
+    ("Tatami", "System › Windows"),
+    ("Containers", "Run › Containers"),
+    ("Kludge › Code index (kg)", "Code › Search code"),
+    ("Kludge › Ask Kludge…", "Code › Ask"),
+    ("Kludge › Notes", "Code › Knowledge notes"),
+    ("Kludge › Open Kludge", "Code › Open editor"),
+    ("Kludge › Cloud", "Data & cloud › Cloud"),
+    (
+        "Kludge › Profile",
+        "Data & cloud › Cloud › Account › Profile",
+    ),
+    ("Kludge › DB", "Data & cloud › Databases"),
+    ("Kludge › Check Kludge", "System › Check tools"),
+    ("HTTP", "Data & cloud › HTTP"),
+    ("Issei", "Run › Projects"),
+    ("Artifactory", "Run › Artifacts"),
+    (
+        "Ctrl+, (Settings)",
+        "System › Settings (Ctrl+, still works)",
+    ),
+    (
+        "(new)",
+        "Browser: tabs, panes, Google and Confluence search",
+    ),
+];
 
 impl Form {
     /// Kludge: the profile its Cloud menu uses; HTTP's (3.18.0) its own.

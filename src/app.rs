@@ -34,6 +34,7 @@ use crate::sources::containers::{INFO_ROW, RowKind};
 use crate::sources::env::KeyEditor;
 use crate::sources::http::edit::{EditField, EditState};
 use crate::sources::http::form::{self, Field};
+use crate::sources::root::{self, GroupId, Node};
 use crate::sources::{self, Action, ContainerOp, Registry, Source, SourceId, TatamiThen, menu};
 use crate::store::{self, Item, Kind, SlotItem};
 use crate::{Event, focus, notes, paste, terminal};
@@ -64,10 +65,18 @@ enum Mode {
     KeyValue,
 }
 
-/// Where the panel is: the list of sources, or inside one.
+/// Where the panel is: the main menu, a group of it (3.22.0), or inside
+/// a source.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum View {
     Root,
+    /// A group of the main menu (3.22.0, `sources::root`): its members.
+    /// `from_root`: Left and Esc go back to the root (a hotkey's group
+    /// closes instead).
+    Group {
+        id: GroupId,
+        from_root: bool,
+    },
     In {
         source: SourceId,
         /// Index into the source's `sections()` (0 for a flat source).
@@ -76,6 +85,9 @@ enum View {
         from_root: bool,
         /// A tree source's level (empty for a flat source: its top).
         trail: Trail,
+        /// The group it was opened from (and whether that group was
+        /// reached from the root): where Left and Esc go back to.
+        group: Option<(GroupId, bool)>,
     },
     /// The note editor (3.5.0): a label field and a multi-line body.
     /// `id` is None until a new note has something in it.
@@ -101,6 +113,7 @@ impl View {
             section,
             from_root,
             trail: Trail::default(),
+            group: None,
         }
     }
 
@@ -242,8 +255,15 @@ pub enum Row {
         hint: String,
         id: u64,
     },
-    /// A source, at the root: Enter opens it.
+    /// A source, at the root: Enter opens it (since 3.22.0 only the
+    /// pending `pluck menu`).
     Source(SourceId),
+    /// An entry or a group of the main menu (3.22.0, `sources::root`);
+    /// `alias`: the alias a search matched, drawn dim after the label.
+    Menu {
+        node: Node,
+        alias: Option<&'static str>,
+    },
     /// A row of a tree source (3.7.0): a group when `child` is set (Enter
     /// or Right opens child `child` of the level), else a leaf that `id`
     /// names to its source. `tag` is drawn dim at the right (a group's
@@ -266,6 +286,14 @@ impl Row {
         match self {
             Row::Item(_) | Row::Secret(_) => SourceId::Clipboard,
             Row::Line { source, .. } | Row::Source(source) | Row::Node { source, .. } => *source,
+            // What the entry opens (a group or Settings: none of them).
+            Row::Menu { node, .. } => match node {
+                Node::Entry(id) => match root::entry_of(*id).target {
+                    root::Target::Source(s) | root::Target::At(s, _) => s,
+                    root::Target::Settings => SourceId::Menu,
+                },
+                Node::Group(_) => SourceId::Menu,
+            },
         }
     }
 
@@ -350,8 +378,10 @@ pub fn rows_on_show(panel_rows: usize, event: Event) -> usize {
         Event::ShowProcesses | Event::NewNote | Event::ShowTatami => usize::MAX,
         // One dim `loading…` line until the worker's first listing.
         Event::ShowContainers => 1,
-        // Kludge's top level: Profile … Open Kludge; Issei's: Projects …
-        Event::ShowKludge => sources::kludge::TOP_ROWS,
+        // 3.22.0: the Code group; Issei's top: Projects …
+        Event::ShowKludge => root::group_len_on_show(sources::detected, GroupId::Code),
+        // The Browser's top: its engines, Open, the Ermine rows, Help.
+        Event::ShowBrowser => usize::MAX,
         Event::ShowHttp => sources::http::TOP_ROWS,
         Event::ShowIssei => sources::issei::TOP_ROWS,
         Event::ShowArtifactory => sources::artifactory::TOP_ROWS,
@@ -373,31 +403,40 @@ pub fn rows_on_show(panel_rows: usize, event: Event) -> usize {
 
 /// At the root, each source contributes at most this many search hits.
 const ROOT_HITS: usize = 20;
+/// The root's footer the first time 3.22.0 shows it (`seen_menu_322`).
+pub const MENU_NOTE: &str =
+    "The menu is grouped now: type to find anything, or Settings › Help for where things went.";
 
-/// The root's rows. No query: one row per source, in registry order.
-/// A query: the sources whose name matches, then up to `ROOT_HITS`
-/// matching rows of each source's first section.
+/// The root's rows (3.22.0, `sources::root`). No query: the pending menu,
+/// then the entries and groups present. A query: the entries and groups
+/// it matches (by label, else by an alias), then up to `ROOT_HITS`
+/// matching rows of each source's first section, then the Browser's
+/// search rows (2 characters or more: `Search Google: <query>`).
 fn root_rows(reg: &Registry, query: &str) -> Vec<Row> {
     let q = query.trim().to_lowercase();
-    let all = reg.sources();
-    let mut out: Vec<Row> = all
-        .iter()
-        .filter(|s| sources::matches(s.name(), &q))
-        .map(|s| Row::Source(s.id()))
-        .collect();
-    if !q.is_empty() {
-        for s in &all {
-            out.extend(s.rows(0, &q).into_iter().take(ROOT_HITS));
-        }
+    if q.is_empty() {
+        return root::root_rows(reg);
+    }
+    let mut out = Vec::new();
+    if reg.menu.is_some() && sources::matches("Menu", &q) {
+        out.push(Row::Source(SourceId::Menu));
+    }
+    out.extend(root::search(reg, &q));
+    for s in reg.sources() {
+        out.extend(s.rows(0, &q).into_iter().take(ROOT_HITS));
+    }
+    if let Some(b) = &reg.browser {
+        out.extend(b.root_rows(query));
     }
     out
 }
 
-/// What picking `row` at the root does: open a source, or whatever its
-/// own source does with it.
+/// What picking `row` at the root does: open an entry or a group, or
+/// whatever a hit's own source does with it.
 fn root_action(reg: &Registry, row: &Row) -> Action {
     match row {
         Row::Source(id) => Action::Drill(*id),
+        Row::Menu { node, .. } => Action::Menu(*node),
         other => reg
             .get(other.source())
             .map_or(Action::Nothing, |s| s.activate(other)),
@@ -407,7 +446,12 @@ fn root_action(reg: &Registry, row: &Row) -> Action {
 /// A root search hit is drawn after its source's name, dim.
 fn root_prefix<'a>(reg: &'a Registry, row: &Row) -> Option<&'a str> {
     match row {
-        Row::Source(_) => None,
+        Row::Source(_) | Row::Menu { .. } => None,
+        // A search row says what it is itself (`Search Google: …`).
+        Row::Node {
+            source: SourceId::Browser,
+            ..
+        } => None,
         other => reg.get(other.source()).map(|s| s.name()),
     }
 }
@@ -432,6 +476,7 @@ fn hint_text(view: &View, reg: &Registry, mode: Mode) -> String {
         },
         Mode::Search => match view {
             View::Root => "Search".into(),
+            View::Group { id, .. } => format!("Search {}", root::group_of(*id).label),
             View::In { source, trail, .. } => match reg.get(*source) {
                 Some(s) if s.is_tree() => format!("Search {}", s.crumbs(&trail.path).join(" › ")),
                 Some(s) => s.hint(),
@@ -466,6 +511,32 @@ fn fit_crumbs(crumbs: &[String], fits: impl Fn(&str) -> bool) -> String {
     "Search …".into()
 }
 
+/// The expanded viewer's key (3.22.0). Ctrl+Shift+f, the plan's first
+/// pick, formats JSON in the note editor; Ctrl+Shift+m is the plan's
+/// second (in the note editor, which is no reading view, it stays
+/// monospace).
+pub const EXPAND_KEY: &str = "Ctrl+Shift+m";
+
+/// A reading view's footer (3.22.0): compact, its keys in their order
+/// while they `fit`, then `Ctrl+Shift+m more room` (the full list is in
+/// each view's Help); expanded, every key and `Ctrl+Shift+m less room`.
+fn fit_footer(text: &str, expanded: bool, fits: impl Fn(&str) -> bool) -> String {
+    let keys: Vec<&str> = text.split("   ").filter(|k| !k.is_empty()).collect();
+    if expanded {
+        return format!("{}   {EXPAND_KEY} less room", keys.join("   "));
+    }
+    let more = format!("{EXPAND_KEY} more room");
+    (0..=keys.len())
+        .rev()
+        .map(|n| {
+            let mut v = keys[..n].to_vec();
+            v.push(&more);
+            v.join("   ")
+        })
+        .find(|t| fits(t))
+        .unwrap_or(more)
+}
+
 /// After showing, the window reports "unfocused" for a frame or two until
 /// the OS makes it key. Don't treat that as the user clicking away.
 const FOCUS_GRACE: Duration = Duration::from_millis(1000);
@@ -488,6 +559,26 @@ const ROW_HEIGHT: f32 = platform::PANEL_ROW as f32;
 const FOOTER_HEIGHT: f32 = platform::PANEL_FOOTER as f32;
 /// Left/right padding inside the panel.
 const PAD: f32 = 12.0;
+/// The expanded viewer's type (3.22.0, "something that is still keeps the
+/// spirit and is easy on the eyes"): 13 pt monospace, lines 1.35 high,
+/// 16 pt inside the frame, the text column about 110 characters.
+const BIG_MONO: f32 = 13.0;
+const BIG_LINE: f32 = 1.35;
+const BIG_PAD: f32 = 16.0;
+const BIG_COLUMN: f32 = 110.0;
+
+/// How a reading view's text is set: compact, or expanded (`big`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Typo {
+    big: bool,
+    /// The monospace size (compact: 12, a run 11).
+    mono: f32,
+    /// A line's height (None: the font's own).
+    line: Option<f32>,
+    pad: f32,
+    /// The text column's most characters (None: the panel's width).
+    column: Option<f32>,
+}
 /// Thumbnail edge in points; decoded at 2× for Retina.
 const THUMB_PT: f32 = 24.0;
 const THUMB_PX: u32 = 48;
@@ -530,8 +621,8 @@ pub struct PluckApp {
     /// Resizes re-centre on it, so moving the mouse while typing never
     /// makes the panel jump screens.
     monitor: Option<MonitorRect>,
-    /// (width, rows) the viewport was last sized for.
-    applied: Option<(u32, usize)>,
+    /// (width, rows, expanded) the viewport was last sized for.
+    applied: Option<(u32, usize, bool)>,
 
     view: View,
     registry: Registry,
@@ -586,6 +677,11 @@ pub struct PluckApp {
     /// Where Esc in the Import curl or the Edit and send form goes.
     form_back: Option<(View, usize)>,
     edit_ui: EditUi,
+    /// The root's once-only footer (3.22.0) shows on this root.
+    menu_note: bool,
+    /// The viewport's last frame (3.22.0): the expanded viewer's or the
+    /// compact panel's, in points; what a resize compares against.
+    frame_size: Option<(f32, f32)>,
 
     snap_gen: u64,
     cfg: Config,
@@ -663,6 +759,9 @@ impl PluckApp {
                         &cfg.artifactory_alias,
                     );
                 }
+                if let Some(b) = r.browser.as_mut() {
+                    b.set_engines(&cfg.browser_engines);
+                }
                 r
             },
             mode: Mode::Search,
@@ -692,6 +791,8 @@ impl PluckApp {
             form_ui: FormUi::new(),
             form_back: None,
             edit_ui: EditUi::new(),
+            menu_note: false,
+            frame_size: None,
             snap_gen: u64::MAX,
             cfg_gen: config::generation(),
             cfg,
@@ -746,6 +847,8 @@ impl PluckApp {
             form_ui: FormUi::new(),
             form_back: None,
             edit_ui: EditUi::new(),
+            menu_note: false,
+            frame_size: None,
             snap_gen: u64::MAX,
             cfg_gen: 0,
             cfg: Config::default(),
@@ -784,6 +887,9 @@ impl PluckApp {
                     &self.cfg.artifactory_repo,
                     &self.cfg.artifactory_alias,
                 );
+            }
+            if let Some(b) = self.registry.browser.as_mut() {
+                b.set_engines(&self.cfg.browser_engines);
             }
         }
         let pref = match self.cfg.theme {
@@ -908,7 +1014,11 @@ impl PluckApp {
     /// The source open right now (None at the root).
     fn open_source(&self) -> Option<SourceId> {
         match self.view {
-            View::Root | View::Note { .. } | View::ImportCurl | View::EditSend => None,
+            View::Root
+            | View::Group { .. }
+            | View::Note { .. }
+            | View::ImportCurl
+            | View::EditSend => None,
             View::In { source, .. } => Some(source),
         }
     }
@@ -941,6 +1051,9 @@ impl PluckApp {
             View::In {
                 from_root: true,
                 ..
+            } | View::Group {
+                from_root: true,
+                ..
             }
         )
     }
@@ -961,6 +1074,7 @@ impl PluckApp {
         };
         match &self.view {
             View::Root => root_rows(&self.registry, q),
+            View::Group { id, .. } => root::group_rows(&self.registry, *id, q),
             View::In {
                 source,
                 section,
@@ -1021,6 +1135,13 @@ impl PluckApp {
         self.status = None;
         self.drop_detail();
         self.search_from = None;
+        // 3.22.0: the first root shown says once that the menu is grouped.
+        self.menu_note = self.view == View::Root && !self.cfg.seen_menu_322;
+        if self.menu_note {
+            self.cfg.seen_menu_322 = true;
+            config::try_update(|c| c.seen_menu_322 = true);
+            say!("panel: the grouped menu's note shown once");
+        }
         let opened = self.open_source();
         if opened == Some(SourceId::Processes) {
             self.refresh_processes(false);
@@ -1142,7 +1263,9 @@ impl PluckApp {
                 .map(|s| s.id())
                 .collect(),
             View::In { .. } => self.open_tree().into_iter().collect(),
-            View::Note { .. } | View::ImportCurl | View::EditSend => Vec::new(),
+            View::Group { .. } | View::Note { .. } | View::ImportCurl | View::EditSend => {
+                Vec::new()
+            }
         };
         let path = self
             .view
@@ -1223,7 +1346,7 @@ impl PluckApp {
         self.detail = Some(OpenDetail { source, id });
         self.detail_offset = 0.0;
         self.detail_max = 0.0;
-        self.detail_rows = self.applied.map(|(_, rows)| rows);
+        self.detail_rows = self.applied.map(|(_, rows, _)| rows);
         // A run view opens at its last line and follows it.
         self.detail_run = self
             .detail_content()
@@ -1235,6 +1358,23 @@ impl PluckApp {
     fn close_detail(&mut self) {
         self.drop_detail();
         self.focus_search = true;
+    }
+
+    /// Esc or Left in a detail: back to its list, or, for a view an entry
+    /// opened at once (3.22.0: Check tools), back to the menu.
+    fn leave_detail(&mut self, ctx: &egui::Context) {
+        let at_start = self.depth() == 0
+            && self.open_source() == Some(SourceId::Kludge)
+            && self.registry.kludge.as_ref().and_then(|k| k.start_detail())
+                == self.detail.as_ref().map(|d| d.id);
+        self.close_detail();
+        if at_start {
+            if self.opened_from_root() {
+                self.go_root();
+            } else {
+                self.hide(ctx);
+            }
+        }
     }
 
     /// The detail goes: masked again, and its source drops what it held
@@ -1303,15 +1443,9 @@ impl PluckApp {
             Op::FetchAll => k.fetch_all(&wake),
             Op::ImportForm => self.open_import_form(ctx, None),
             Op::Ask => {
-                // The root's row: Ask Kludge… on what was typed there.
-                let Some(child) = k.ask_child() else {
-                    return;
-                };
+                // The root's row: Code › Ask on what was typed there.
                 let typed = self.query.trim().to_string();
-                self.enter_view(View::open(SourceId::Kludge, 0, true));
-                if let View::In { trail, .. } = &mut self.view {
-                    trail.descend(child, child, String::new());
-                }
+                self.open_entry(ctx, root::EntryId::Ask, Some((GroupId::Code, true)));
                 self.query = typed;
                 self.search_from = None;
                 self.selected = 0;
@@ -1496,6 +1630,31 @@ impl PluckApp {
         }
     }
 
+    /// Something only the Browser does (3.22.0): a footer line, Settings,
+    /// or hide (no focus hand-back: Ermine raises its window) and run it
+    /// on a thread.
+    fn browser_op(&mut self, ctx: &egui::Context, op: sources::browser::Op) {
+        use sources::browser::Op;
+        let Some(b) = self.registry.browser.as_ref() else {
+            return;
+        };
+        match op {
+            Op::Say(msg) => self.status = Some((msg, Instant::now())),
+            Op::Settings => {
+                self.hide(ctx);
+                crate::open_settings();
+            }
+            op => {
+                let d = b.driver();
+                self.hide(ctx);
+                std::thread::spawn(move || match d.run(&op) {
+                    Ok(_) => {}
+                    Err(e) => say!("browser: {e}"),
+                });
+            }
+        }
+    }
+
     /// Ctrl+r in a tree source: load the level again.
     fn reload_level(&mut self) {
         let Some(id) = self.open_tree() else {
@@ -1521,15 +1680,108 @@ impl PluckApp {
         self.enter_view(View::open(id, section, true));
     }
 
-    /// Back up to the root, with the source we came from highlighted.
+    /// Enter on a main-menu row (3.22.0): a group's members, or what an
+    /// entry opens (from `group`, when it is in one).
+    fn open_node(&mut self, ctx: &egui::Context, node: Node) {
+        let from = match self.view {
+            View::Group { id, from_root } => Some((id, from_root)),
+            _ => None,
+        };
+        match node {
+            Node::Group(id) => self.enter_view(View::Group {
+                id,
+                from_root: true,
+            }),
+            Node::Entry(id) => {
+                // A search hit opens as if from its group.
+                let group = from.or_else(|| root::group_holding(id).map(|g| (g, true)));
+                self.open_entry(ctx, id, group);
+            }
+        }
+    }
+
+    /// Open entry `id`: its source (Kludge at its node), or Settings.
+    fn open_entry(
+        &mut self,
+        ctx: &egui::Context,
+        id: root::EntryId,
+        group: Option<(GroupId, bool)>,
+    ) {
+        let (source, start) = match root::entry_of(id).target {
+            root::Target::Settings => {
+                self.hide(ctx);
+                crate::open_settings();
+                return;
+            }
+            root::Target::Source(s) => (s, None),
+            root::Target::At(s, st) => (s, Some(st)),
+        };
+        if let Some(st) = start
+            && !self
+                .registry
+                .get_mut(source)
+                .is_some_and(|s| s.enter_at(st))
+        {
+            return;
+        }
+        let section = if source == SourceId::Clipboard {
+            clip_section()
+        } else {
+            0
+        };
+        self.enter_view(View::In {
+            source,
+            section,
+            from_root: true,
+            trail: Trail::default(),
+            group,
+        });
+        // Check tools is a view, not a list: shown at once.
+        if start.is_some()
+            && let Some(d) = self.registry.kludge.as_ref().and_then(|k| k.start_detail())
+        {
+            self.open_detail(ctx, source, d);
+        }
+    }
+
+    /// The main-menu row a view came from (its entry, or its group).
+    fn came_from(&self) -> Option<Node> {
+        match &self.view {
+            View::Group { id, .. } => Some(Node::Group(*id)),
+            View::In { source, .. } => {
+                let start = match source {
+                    SourceId::Kludge => self.registry.kludge.as_ref().and_then(|k| k.start()),
+                    _ => None,
+                };
+                root::entry_for(*source, start).map(Node::Entry)
+            }
+            _ => None,
+        }
+    }
+
+    /// Back up one menu level (3.22.0): a member to its group, a group or a
+    /// direct entry to the root, with where we came from highlighted.
     fn go_root(&mut self) {
-        let came_from = self.open_source();
-        self.enter_view(View::Root);
-        if let Some(id) = came_from {
+        let came = self.came_from();
+        let up = match &self.view {
+            View::In {
+                group: Some((g, from_root)),
+                ..
+            } => View::Group {
+                id: *g,
+                from_root: *from_root,
+            },
+            _ => View::Root,
+        };
+        self.enter_view(up);
+        if let Some(node) = came {
             self.selected = self
                 .rows()
                 .iter()
-                .position(|r| matches!(r, Row::Source(s) if *s == id))
+                .position(|r| match (r, node) {
+                    (Row::Menu { node: n, .. }, _) => *n == node,
+                    _ => false,
+                })
                 .unwrap_or(0);
         }
     }
@@ -1576,7 +1828,7 @@ impl PluckApp {
         let wanted = match self.view {
             View::Root => !self.query.trim().is_empty(),
             View::In { source, .. } => source == SourceId::Processes,
-            View::Note { .. } | View::ImportCurl | View::EditSend => false,
+            View::Group { .. } | View::Note { .. } | View::ImportCurl | View::EditSend => false,
         };
         self.visible
             && wanted
@@ -1613,7 +1865,7 @@ impl PluckApp {
         let wanted = match self.view {
             View::Root => !self.query.trim().is_empty(),
             View::In { source, .. } => source == SourceId::Tatami,
-            View::Note { .. } | View::ImportCurl | View::EditSend => false,
+            View::Group { .. } | View::Note { .. } | View::ImportCurl | View::EditSend => false,
         };
         self.visible
             && wanted
@@ -1649,7 +1901,7 @@ impl PluckApp {
         let shown = match self.view {
             View::Root => !self.query.trim().is_empty(),
             View::In { source, .. } => source == SourceId::Containers,
-            View::Note { .. } | View::ImportCurl | View::EditSend => false,
+            View::Group { .. } | View::Note { .. } | View::ImportCurl | View::EditSend => false,
         };
         let keep = if shown {
             self.rows().get(self.selected).and_then(Row::container_row)
@@ -1765,22 +2017,109 @@ impl PluckApp {
     /// opened on: `InnerSize` first, then the position (on macOS a resize
     /// keeps the bottom edge, so the top must be put back).
     fn reposition(&mut self, ctx: &egui::Context, rows: usize) {
-        self.applied = Some((self.cfg.panel_width, rows));
+        let expanded = self.expanded();
+        self.applied = Some((self.cfg.panel_width, rows, expanded));
         let Some(m) = self.monitor else {
             return;
         };
-        let (pos, size) =
-            platform::panel_viewport_frame(m, &self.cfg, rows, ctx.pixels_per_point());
+        // 3.22.0: a reading view expanded is the same window, moved and
+        // resized; nothing else about it changes (its floating subrole
+        // and level stay: Tatami skips it).
+        let (pos, size) = if expanded {
+            platform::expanded_viewport_frame(m, &self.cfg, ctx.pixels_per_point())
+        } else {
+            platform::panel_viewport_frame(m, &self.cfg, rows, ctx.pixels_per_point())
+        };
+        self.frame_size = Some((size.x, size.y));
         ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
         ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos));
     }
 
-    /// Resize when the filtered row count (or the width) changed.
+    /// Resize when the filtered row count (or the width, or expanded or
+    /// not) changed.
     fn fit_to_content(&mut self, ctx: &egui::Context, items: usize) {
         let rows = self.wanted_rows(items);
-        if self.visible && self.applied != Some((self.cfg.panel_width, rows)) {
+        if self.visible && self.applied != Some((self.cfg.panel_width, rows, self.expanded())) {
             self.reposition(ctx, rows);
         }
+    }
+
+    /// The reading view shown, by kind (3.22.0): `edit` (Edit and send),
+    /// `code`, `ask` (an answer), `run`, `json`, `text` (a clipboard item
+    /// or note opened with Ctrl+o), `detail` (any other view), `preview`
+    /// (a hit list with its preview). None: a list.
+    fn reading_kind(&self) -> Option<&'static str> {
+        if self.in_edit() {
+            return Some("edit");
+        }
+        if self.in_note() || self.in_form() {
+            return None;
+        }
+        if let Some(d) = &self.detail {
+            let answer = self
+                .registry
+                .kludge_of(d.source)
+                .is_some_and(|k| k.is_answer(d.id));
+            return Some(if self.code_view().is_some() {
+                "code"
+            } else if answer {
+                "ask"
+            } else if self.detail_run {
+                "run"
+            } else if self.json_view().is_some() {
+                "json"
+            } else if matches!(d.source, SourceId::Clipboard | SourceId::Notes) {
+                "text"
+            } else {
+                "detail"
+            });
+        }
+        self.preview.as_ref().map(|_| "preview")
+    }
+
+    /// Whether the panel is the expanded viewer now: a reading view whose
+    /// kind is not set compact (`viewer_expand`, Ctrl+Shift+m).
+    fn expanded(&self) -> bool {
+        self.reading_kind()
+            .is_some_and(|k| self.cfg.viewer_expand.get(k).copied().unwrap_or(true))
+    }
+
+    /// How the open reading view's text is set (3.22.0).
+    fn typo(&self) -> Typo {
+        if self.expanded() {
+            Typo {
+                big: true,
+                mono: BIG_MONO,
+                line: Some((BIG_MONO * BIG_LINE).round()),
+                pad: BIG_PAD,
+                column: Some(BIG_COLUMN),
+            }
+        } else {
+            Typo {
+                big: false,
+                mono: if self.detail_run { RUN_MONO } else { 12.0 },
+                line: None,
+                pad: PAD,
+                column: None,
+            }
+        }
+    }
+
+    /// Ctrl+Shift+m in a reading view: expanded or compact, kept for its
+    /// kind.
+    fn toggle_expanded(&mut self) {
+        let Some(kind) = self.reading_kind() else {
+            return;
+        };
+        let on = !self.expanded();
+        self.cfg.viewer_expand.insert(kind.to_string(), on);
+        config::try_update(|c| {
+            c.viewer_expand.insert(kind.to_string(), on);
+        });
+        say!(
+            "panel: {kind} views open {}",
+            if on { "expanded" } else { "compact" }
+        );
     }
 
     /// Show the panel on `view` (or, already visible, switch to it).
@@ -1797,6 +2136,7 @@ impl PluckApp {
         self.reposition(ctx, rows);
         let what = match &self.view {
             View::Root => "root",
+            View::Group { .. } => "group",
             View::In { source, .. } => source.log_name(),
             View::Note { .. } => "note",
             View::ImportCurl => "import curl",
@@ -1915,9 +2255,24 @@ impl PluckApp {
             Event::ShowKludge if self.registry.kludge.is_none() => {
                 say!("kludge hotkey: no kludge CLI was found; nothing to show");
             }
+            // 3.22.0: the Code group (Kludge's old top is gone).
             Event::ShowKludge => {
                 self.cancel_menu();
-                self.show(ctx, View::open(SourceId::Kludge, 0, false));
+                self.show(
+                    ctx,
+                    View::Group {
+                        id: GroupId::Code,
+                        from_root: false,
+                    },
+                );
+            }
+            Event::ShowBrowser if self.registry.browser.is_none() => {
+                say!("browser hotkey: no Browser source; nothing to show");
+            }
+            // On its first row: typing is a search (Enter: Google).
+            Event::ShowBrowser => {
+                self.cancel_menu();
+                self.show(ctx, View::open(SourceId::Browser, 0, false));
             }
             Event::ShowHttp if self.registry.http.is_none() => {
                 say!("http hotkey: no kludge CLI was found; nothing to show");
@@ -1977,7 +2332,7 @@ impl PluckApp {
     /// Enter (or a click) on `row`: ask its source what to do, then do it.
     fn activate_row(&mut self, ctx: &egui::Context, row: Row) {
         let action = match &self.view {
-            View::Root => root_action(&self.registry, &row),
+            View::Root | View::Group { .. } => root_action(&self.registry, &row),
             View::In { source, .. } => self
                 .registry
                 .get(*source)
@@ -1988,6 +2343,8 @@ impl PluckApp {
             Action::Paste => self.paste_item(ctx, row),
             Action::Pick(line) => self.finish_menu(ctx, Some(line)),
             Action::Drill(id) => self.drill(id),
+            Action::Menu(node) => self.open_node(ctx, node),
+            Action::Browser(op) => self.browser_op(ctx, op),
             Action::OpenNote(id) => {
                 let from = match self.view {
                     View::In { from_root, .. } => NoteFrom::List { from_root },
@@ -2255,7 +2612,20 @@ impl PluckApp {
             return;
         };
         let content = self.detail_content();
-        let rect = ui.max_rect().shrink2(egui::vec2(PAD, 6.0));
+        let t = self.typo();
+        let mut rect = ui
+            .max_rect()
+            .shrink2(egui::vec2(t.pad, if t.big { t.pad } else { 6.0 }));
+        // Expanded: the text column capped and centred (the gutter and
+        // the fold markers outside the cap).
+        if let Some(cols) = t.column {
+            let cw = preview::char_width(ui, &FontId::monospace(t.mono), pal);
+            let gutter = self.code_view().map_or(0.0, |cv| {
+                (cv.first as usize + cv.lines).to_string().len() as f32 + 2.0
+            });
+            let w = ((cols + gutter) * cw + 14.0).min(rect.width());
+            rect = Rect::from_center_size(rect.center(), egui::vec2(w, rect.height()));
+        }
         ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
             // A run's state stays above its output (which scrolls).
             if let Some(sources::Body::Rich { run: Some(st), .. }) =
@@ -2304,7 +2674,7 @@ impl PluckApp {
             }
             let out = area.show(ui, |ui| {
                 ui.set_width(rect.width());
-                let mono = FontId::monospace(12.0);
+                let mono = FontId::monospace(if t.big { t.mono } else { 12.0 });
                 match content.map(|c| c.body) {
                     None | Some(sources::Body::Loading) => {
                         ui.label(RichText::new("loading…").color(pal.dim));
@@ -2316,7 +2686,13 @@ impl PluckApp {
                             text
                         };
                         ui.add(
-                            egui::Label::new(RichText::new(text).font(mono).color(pal.fg)).wrap(),
+                            egui::Label::new(
+                                RichText::new(text)
+                                    .font(mono)
+                                    .line_height(t.line)
+                                    .color(pal.fg),
+                            )
+                            .wrap(),
                         );
                         if truncated {
                             ui.label(RichText::new("… truncated").color(pal.dim));
@@ -2331,8 +2707,15 @@ impl PluckApp {
                         run,
                     }) => {
                         if !spans.is_empty() {
-                            let size = if run.is_some() { RUN_MONO } else { 12.0 };
-                            let job = rich_job(&spans, self.revealed, pal, size);
+                            let size = match (t.big, run.is_some()) {
+                                (true, _) => t.mono,
+                                (false, true) => RUN_MONO,
+                                (false, false) => 12.0,
+                            };
+                            let mut job = rich_job(&spans, self.revealed, pal, size);
+                            for sec in &mut job.sections {
+                                sec.format.line_height = t.line;
+                            }
                             ui.add(egui::Label::new(job).wrap());
                         } else if run.is_none() {
                             ui.label(RichText::new("(no output)").color(pal.dim));
@@ -3318,7 +3701,7 @@ impl PluckApp {
                 Ok(v) => paste::paste_secret(v, true),
                 Err(e) => say!("secret fetch failed: {e}"),
             },
-            Row::Line { .. } | Row::Source(_) | Row::Node { .. } => {}
+            Row::Line { .. } | Row::Source(_) | Row::Node { .. } | Row::Menu { .. } => {}
         });
     }
 
@@ -3335,7 +3718,7 @@ impl PluckApp {
     /// close (a menu is answered "cancelled").
     fn back_or_close(&mut self, ctx: &egui::Context) {
         if self.detail.is_some() {
-            self.close_detail();
+            self.leave_detail(ctx);
             return;
         }
         if self.ascend() {
@@ -3343,6 +3726,9 @@ impl PluckApp {
         }
         match self.view {
             View::In {
+                from_root: true, ..
+            }
+            | View::Group {
                 from_root: true, ..
             } => self.go_root(),
             View::In {
@@ -3371,7 +3757,7 @@ impl PluckApp {
             return;
         }
         if consume(Modifiers::NONE, Key::Escape) || consume(Modifiers::NONE, Key::ArrowLeft) {
-            self.close_detail();
+            self.leave_detail(ctx);
             return;
         }
         // Ctrl+Shift+e on a request's detail: Open in Kludge (3.19.0).
@@ -3814,6 +4200,18 @@ impl PluckApp {
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context, items: &[Row]) {
+        // Ctrl+Shift+m (3.22.0): a reading view expanded or compact (in
+        // the note editor, which is no reading view, it is monospace).
+        if self.reading_kind().is_some()
+            && ctx.input_mut(|i| {
+                (cfg!(target_os = "macos")
+                    && i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::M))
+                    || i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::M)
+            })
+        {
+            self.toggle_expanded();
+            return;
+        }
         if self.in_note() {
             self.handle_note_keys(ctx);
             return;
@@ -3900,6 +4298,10 @@ impl PluckApp {
                     self.drill(*id);
                     return;
                 }
+                Some(Row::Menu { node, .. }) if consume(Modifiers::NONE, Key::ArrowRight) => {
+                    self.open_node(ctx, *node);
+                    return;
+                }
                 Some(Row::Node { child: Some(c), .. })
                     if consume(Modifiers::NONE, Key::ArrowRight) =>
                 {
@@ -3911,7 +4313,11 @@ impl PluckApp {
             let n = self.sections().len();
             let section = match self.view {
                 View::In { section, .. } => section,
-                View::Root | View::Note { .. } | View::ImportCurl | View::EditSend => 0,
+                View::Root
+                | View::Group { .. }
+                | View::Note { .. }
+                | View::ImportCurl
+                | View::EditSend => 0,
             };
             if consume(Modifiers::NONE, Key::Tab) && n > 0 {
                 self.switch_section((section + 1) % n);
@@ -4020,6 +4426,17 @@ impl PluckApp {
                     }
                 }
             }
+        }
+        // Shift+Enter on a Browser row (3.22.0): a new pane, not a tab.
+        // Before Enter, which matches it too (Shift is not checked).
+        if self.mode == Mode::Search
+            && let Some(op) = items
+                .get(self.selected)
+                .and_then(|r| self.registry.browser.as_ref()?.op(r, true))
+            && consume(Modifiers::SHIFT, Key::Enter)
+        {
+            self.browser_op(ctx, op);
+            return;
         }
         if consume(Modifiers::NONE, Key::Enter) {
             match self.mode {
@@ -4221,7 +4638,11 @@ impl PluckApp {
         }
         let current = match self.view {
             View::In { section, .. } => section,
-            View::Root | View::Note { .. } | View::ImportCurl | View::EditSend => 0,
+            View::Root
+            | View::Group { .. }
+            | View::Note { .. }
+            | View::ImportCurl
+            | View::EditSend => 0,
         };
         let labels: Vec<String> = self.sections().iter().map(|s| s.to_string()).collect();
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -4304,7 +4725,20 @@ impl PluckApp {
             });
             return;
         }
-        ui.label(RichText::new(self.footer_text()).size(11.0).color(pal.dim));
+        let mut text = self.footer_text();
+        // A reading view (3.22.0): compact, the keys that fit and how to
+        // get more room; expanded, all of them.
+        if self.reading_kind().is_some() && matches!(self.mode, Mode::Search) {
+            let width = ui.available_width();
+            let font = FontId::proportional(11.0);
+            text = fit_footer(&text, self.expanded(), |t| {
+                ui.fonts_mut(|f| f.layout_no_wrap(t.to_string(), font.clone(), pal.dim))
+                    .size()
+                    .x
+                    <= width
+            });
+        }
+        ui.label(RichText::new(text).size(11.0).color(pal.dim));
     }
 
     fn footer_text(&self) -> String {
@@ -4384,6 +4818,10 @@ impl PluckApp {
         {
             return line;
         }
+        // 3.22.0: once, on the first root shown.
+        if self.view == View::Root && self.menu_note && self.query.is_empty() {
+            return MENU_NOTE.to_string();
+        }
         let mut hints: Vec<String> = match self.open_source() {
             None => vec!["Enter open".into(), format!("{m}, settings")],
             Some(SourceId::Clipboard) => {
@@ -4427,6 +4865,12 @@ impl PluckApp {
                 }
             }
             Some(SourceId::Menu) => vec!["Enter pick".into()],
+            Some(SourceId::Browser) => self
+                .registry
+                .browser
+                .as_ref()
+                .map(|b| b.keys(self.rows().get(self.selected)))
+                .unwrap_or_default(),
             Some(id @ (SourceId::Kludge | SourceId::Http)) => {
                 match (self.registry.kludge_of(id), self.rows().get(self.selected)) {
                     (Some(k), Some(row)) => k.keys(row),
@@ -4519,9 +4963,11 @@ impl PluckApp {
 
     fn empty_message(&self) -> String {
         match self.view {
-            View::Root | View::Note { .. } | View::ImportCurl | View::EditSend => {
-                "No matches.".to_string()
-            }
+            View::Root
+            | View::Group { .. }
+            | View::Note { .. }
+            | View::ImportCurl
+            | View::EditSend => "No matches.".to_string(),
             // The store did not open (3.17.1: a new build the Keychain has
             // not allowed yet): its one line, not an empty history.
             View::In {
@@ -4645,7 +5091,9 @@ impl PluckApp {
                 let (label, slot, pinned) = match item {
                     Row::Item(e) => (e.label.as_deref(), e.slot, e.pinned),
                     Row::Secret(r) => (None, r.slot, false),
-                    Row::Line { .. } | Row::Source(_) | Row::Node { .. } => (None, None, false),
+                    Row::Line { .. } | Row::Source(_) | Row::Node { .. } | Row::Menu { .. } => {
+                        (None, None, false)
+                    }
                 };
                 let cy = rect.center().y;
                 // Pin marker column (TEXT and MEDIA tabs).
@@ -4686,6 +5134,13 @@ impl PluckApp {
                     Row::Node { tag, .. } if !tag.is_empty() => Some(ui.fonts_mut(|f| {
                         f.layout_no_wrap(tag.clone(), FontId::proportional(11.0), pal.dim)
                     })),
+                    // A group of the main menu (3.22.0).
+                    Row::Menu {
+                        node: Node::Group(_),
+                        ..
+                    } => Some(ui.fonts_mut(|f| {
+                        f.layout_no_wrap("›".into(), FontId::proportional(15.0), pal.dim)
+                    })),
                     _ => None,
                 };
                 let tag_width = tag.as_ref().map_or(0.0, |g| g.size().x.min(220.0) + 12.0);
@@ -4710,6 +5165,16 @@ impl PluckApp {
                         job.append("▸  ", 0.0, dim.clone());
                         let name = self.registry.get(*id).map_or("", |s| s.name());
                         job.append(name, 0.0, fg.clone());
+                    }
+                    // 3.22.0: an entry or a group (a `›` at its right), its
+                    // hint dim; a search's alias after the label.
+                    Row::Menu { node, alias } => {
+                        let (label, hint) = root::label(*node);
+                        job.append(label, 0.0, fg.clone());
+                        match alias {
+                            Some(a) => job.append(&format!(" · {a}"), 0.0, dim.clone()),
+                            None => job.append(hint, 12.0, dim.clone()),
+                        }
                     }
                     Row::Node {
                         source,
@@ -5101,7 +5566,7 @@ fn preview(row: &Row) -> String {
         },
         Row::Secret(s) => s.label.clone(),
         Row::Line { text, .. } | Row::Node { text, .. } => one_line(text),
-        Row::Source(_) => String::new(),
+        Row::Source(_) | Row::Menu { .. } => String::new(),
     }
 }
 
@@ -5378,6 +5843,7 @@ mod tests {
             http: None,
             issei: None,
             artifactory: None,
+            browser: None,
             menu: Some(MenuSource::new(
                 7,
                 vec!["alpha".into(), "beta".into()],
@@ -5389,23 +5855,30 @@ mod tests {
     #[test]
     fn root_rows() {
         let reg = registry();
-        // No query: one Drill row per source, in registry order.
+        // No query (3.22.0): the pending menu, then the main menu's rows
+        // present (no Browser in this registry; System for Processes).
         let rows = super::root_rows(&reg, "");
         let actions: Vec<Action> = rows.iter().map(|r| root_action(&reg, r)).collect();
         assert_eq!(
             actions,
             [
-                Action::Drill(SourceId::Clipboard),
-                Action::Drill(SourceId::Notes),
-                Action::Drill(SourceId::Processes),
                 Action::Drill(SourceId::Menu),
+                Action::Menu(Node::Entry(root::EntryId::Clipboard)),
+                Action::Menu(Node::Entry(root::EntryId::Notes)),
+                Action::Menu(Node::Group(GroupId::System)),
             ]
         );
         assert!(rows.iter().all(|r| root_prefix(&reg, r).is_none()));
-        // A source's name: only that source.
+        // An entry's name: only that entry.
         let rows = super::root_rows(&reg, "clip");
         assert_eq!(rows.len(), 1, "{rows:?}");
-        assert!(matches!(rows[0], Row::Source(SourceId::Clipboard)));
+        assert!(matches!(
+            rows[0],
+            Row::Menu {
+                node: Node::Entry(root::EntryId::Clipboard),
+                alias: None
+            }
+        ));
         // A clipboard item's text: that item, under the source's name.
         let rows = super::root_rows(&reg, "HELLO");
         assert_eq!(rows.len(), 1, "{rows:?}");
@@ -5539,6 +6012,10 @@ mod tests {
                 } if *dim => format!("({hint})"),
                 Row::Node { text, .. } | Row::Line { text, .. } => text.clone(),
                 Row::Source(id) => format!("[{}]", id.log_name()),
+                Row::Menu { node, alias } => match alias {
+                    Some(a) => format!("{} · {a}", root::label(*node).0),
+                    None => root::label(*node).0.to_string(),
+                },
                 Row::Item(_) | Row::Secret(_) => "item".into(),
             })
             .collect()
@@ -5562,15 +6039,15 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = tree_app();
         app.enter_view(View::Root);
-        let at = app
-            .rows()
+        // Data & cloud › HTTP (3.22.0).
+        let data = texts(&app)
             .iter()
-            .position(|r| matches!(r, Row::Source(SourceId::Http)))
+            .position(|t| t == "Data & cloud")
             .unwrap();
-        assert!(
-            matches!(app.rows()[at - 1], Row::Source(SourceId::Kludge)),
-            "HTTP sits beside Kludge"
-        );
+        app.selected = data;
+        key(&mut app, &ctx, Key::Enter);
+        assert_eq!(texts(&app), ["Cloud", "Databases", "HTTP"]);
+        let at = 2;
         app.selected = at;
         key(&mut app, &ctx, Key::Enter);
         assert_eq!(app.open_source(), Some(SourceId::Http));
@@ -5603,27 +6080,42 @@ mod tests {
         );
         key(&mut app, &ctx, Key::Escape); // back to the top
         assert_eq!((path(&app), app.selected), (vec![], 1), "Collections again");
-        key(&mut app, &ctx, Key::Escape); // opened from the root: back there
-        assert_eq!(app.view, View::Root);
+        key(&mut app, &ctx, Key::Escape); // opened from its group: back there
+        assert_eq!(
+            app.view,
+            View::Group {
+                id: GroupId::Data,
+                from_root: true
+            }
+        );
         assert_eq!(app.selected, at, "HTTP highlighted");
+        key(&mut app, &ctx, Key::Escape); // and the root, the group highlighted
+        assert_eq!(app.view, View::Root);
+        assert_eq!(app.selected, data);
         assert!(app.visible);
     }
 
     #[test]
-    fn kludges_old_http_row_opens_http_and_its_hotkey_opens_it_too() {
+    fn the_kludge_hotkey_opens_code_and_the_http_and_browser_hotkeys_their_entries() {
         let ctx = egui::Context::default();
         let mut app = tree_app();
-        app.enter_view(View::open(SourceId::Kludge, 0, true));
-        app.selected = 1;
-        assert!(
-            app.footer_text().contains("Enter open HTTP"),
-            "{}",
-            app.footer_text()
+        app.registry.browser = Some(crate::sources::browser::tests::absent().0);
+        app.visible = false;
+        // `kludge_hotkey`: the Code group (Kludge's old top is gone).
+        app.handle_event(&ctx, crate::Event::ShowKludge);
+        assert_eq!(
+            app.view,
+            View::Group {
+                id: GroupId::Code,
+                from_root: false
+            }
         );
-        key(&mut app, &ctx, Key::Enter);
-        assert_eq!(app.open_source(), Some(SourceId::Http));
-        assert!(app.opened_from_root(), "Esc goes back to the root");
-        app.hide(&ctx);
+        assert_eq!(
+            texts(&app),
+            ["Search code", "Ask", "Knowledge notes", "Open editor"]
+        );
+        key(&mut app, &ctx, Key::Escape);
+        assert!(!app.visible, "a hotkey's group closes on Esc");
         app.handle_event(&ctx, crate::Event::ShowHttp);
         assert_eq!(app.open_source(), Some(SourceId::Http));
         assert!(!app.opened_from_root());
@@ -5631,6 +6123,12 @@ mod tests {
             super::rows_on_show(20, crate::Event::ShowHttp),
             crate::sources::http::TOP_ROWS
         );
+        app.hide(&ctx);
+        // `browser_hotkey`: Browser, typing a search straight away.
+        app.handle_event(&ctx, crate::Event::ShowBrowser);
+        assert_eq!(app.open_source(), Some(SourceId::Browser));
+        app.query = "rust lifetimes".into();
+        assert_eq!(texts(&app)[0], "Search Google: rust lifetimes");
     }
 
     #[test]
@@ -5665,7 +6163,7 @@ mod tests {
         key(&mut app, &ctx, Key::Escape);
         app.selected = 4;
         key(&mut app, &ctx, Key::Enter); // Cloud
-        app.selected = 2;
+        app.selected = 0;
         key(&mut app, &ctx, Key::Enter); // S3: no credentials here
         settle_app(&mut app, &ctx, |a| texts(a) != ["(loading…)"]);
         let rows = texts(&app);
@@ -5684,7 +6182,7 @@ mod tests {
         );
         key(&mut app, &ctx, Key::Escape);
         assert!(app.detail.is_none());
-        assert_eq!(path(&app), [4, 2], "Esc leaves the detail, not the level");
+        assert_eq!(path(&app), [4, 0], "Esc leaves the detail, not the level");
     }
 
     #[test]
@@ -5728,11 +6226,9 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = tree_app();
         app.enter_view(View::Root);
-        app.selected = app
-            .rows()
-            .iter()
-            .position(|r| matches!(r, Row::Source(SourceId::Processes)))
-            .unwrap();
+        app.selected = texts(&app).iter().position(|t| t == "System").unwrap();
+        key(&mut app, &ctx, Key::ArrowRight);
+        app.selected = texts(&app).iter().position(|t| t == "Processes").unwrap();
         key(&mut app, &ctx, Key::ArrowRight);
         assert_eq!(app.open_source(), Some(SourceId::Processes));
         assert_eq!(path(&app), Vec::<usize>::new());
@@ -5750,6 +6246,14 @@ mod tests {
             Some(SourceId::Processes),
             "Right does nothing here"
         );
+        key(&mut app, &ctx, Key::ArrowLeft);
+        assert!(matches!(
+            app.view,
+            View::Group {
+                id: GroupId::System,
+                ..
+            }
+        ));
         key(&mut app, &ctx, Key::ArrowLeft);
         assert_eq!(app.view, View::Root);
         app.enter_view(View::open(SourceId::Processes, 0, false));
@@ -5834,13 +6338,14 @@ mod tests {
         app.enter_view(View::open(SourceId::Kludge, 0, true));
         for p in [
             vec![],
-            vec![0],
+            vec![4, 4, 0],
             vec![1],
             vec![1, 2],
             vec![1, 3],
             vec![1, 4, 0],
             vec![3],
             vec![4],
+            vec![4, 4],
         ] {
             if let View::In { trail, .. } = &mut app.view {
                 trail.path = p.clone();
@@ -5857,7 +6362,7 @@ mod tests {
         // A run view, running and done.
         let k = app.registry.kludge.as_mut().unwrap();
         let login = k
-            .rows_at(&[4], 0, "")
+            .rows_at(&[4, 4], 0, "")
             .iter()
             .find_map(|r| match r {
                 Row::Node { id, text, .. } if text == "Login" => Some(*id as usize),
@@ -5964,7 +6469,7 @@ mod tests {
         let mut app = tree_app();
         app.enter_view(View::open(SourceId::Kludge, 0, true));
         if let View::In { trail, .. } = &mut app.view {
-            trail.path = vec![3, 0];
+            trail.path = vec![0, 0];
         }
         app.query = "main".into();
         app.kludge_op(
@@ -5975,10 +6480,10 @@ mod tests {
                 root: None,
             },
         );
-        assert_eq!(path(&app), [3, 0, sources::kludge::PICK]);
+        assert_eq!(path(&app), [0, 0, sources::kludge::PICK]);
         assert!(app.query.is_empty());
         key(&mut app, &ctx, Key::Escape);
-        assert_eq!(path(&app), [3, 0]);
+        assert_eq!(path(&app), [0, 0]);
         assert_eq!(app.query, "main", "the search is back");
     }
 
@@ -6026,6 +6531,8 @@ mod tests {
             Modifiers::CTRL | Modifiers::SHIFT,
         );
         assert_eq!(app.view, View::EditSend);
+        assert_eq!(app.reading_kind(), Some("edit"));
+        assert!(app.expanded(), "Edit and send opens expanded (3.22.0)");
         assert!(
             app.detail.is_none(),
             "no send yet: Ctrl+Shift+Enter is not Ctrl+Enter"
@@ -6179,21 +6686,21 @@ mod tests {
                 "(type to search notes (by meaning))",
             ),
             (
-                vec![3, 0],
+                vec![0, 0],
                 &["kg", "search"][..],
                 "fibonacci",
                 "main",
                 "(type to search code)",
             ),
             (
-                vec![3, 1],
+                vec![0, 1],
                 &["kg", "symbol"][..],
                 "mai",
                 "main",
                 "(type to search code (a symbol name))",
             ),
             (
-                vec![8],
+                vec![1],
                 &["kg", "search"][..],
                 "fibonacci",
                 "main",
@@ -6218,7 +6725,7 @@ mod tests {
         let ctx = egui::Context::default();
         for (i, verb) in ["show", "why", "neighbourhood", "links"].iter().enumerate() {
             let (mut app, f) = kludge_app();
-            open_level(&mut app, &ctx, &[3, 2 + i]);
+            open_level(&mut app, &ctx, &[0, 2 + i]);
             type_in(&mut app, &ctx, "python:main.py#main");
             assert_eq!(
                 texts(&app),
@@ -6252,15 +6759,15 @@ mod tests {
         let t = texts(&app);
         assert!(t.contains(&"main".to_string()), "{t:?}");
         assert!(t.contains(&"repo: python".to_string()), "{t:?}");
-        // The root: a row that opens Ask Kludge… on the same text.
+        // The root: a row that opens Code › Ask on the same text.
         let (mut app, f) = kludge_app();
         app.enter_view(View::Root);
         frame(&mut app, &ctx, vec![]);
         frame(&mut app, &ctx, vec![egui::Event::Text("fibonacci".into())]);
         let at = texts(&app)
             .iter()
-            .position(|t| t == "Ask Kludge")
-            .expect("the Ask Kludge row");
+            .position(|t| t == "Ask")
+            .expect("the Ask row");
         assert!(
             !ran(&f, &["kg", "search"], "fibonacci"),
             "nothing runs at the root"
@@ -6269,7 +6776,11 @@ mod tests {
         app.search_from = None;
         frame(&mut app, &ctx, vec![key_event(Key::Enter, Modifiers::NONE)]);
         assert_eq!(app.open_source(), Some(SourceId::Kludge));
-        assert_eq!(path(&app), [8]);
+        assert_eq!(path(&app), Vec::<usize>::new(), "Kludge opened at Ask");
+        assert_eq!(
+            super::hint_text(&app.view, &app.registry, app.mode),
+            "Search Ask"
+        );
         assert_eq!(app.query, "fibonacci");
         frames_until(&mut app, &ctx, |a| settled(a) && texts(a).len() > 1);
         assert!(ran(&f, &["kg", "search"], "fibonacci"));
@@ -6291,6 +6802,8 @@ mod tests {
             })
         });
         assert_eq!(app.detail_content().unwrap().title, "Ask: fibonacci");
+        assert_eq!(app.reading_kind(), Some("ask"));
+        assert!(app.expanded());
         assert!(ran(&f, &["ask", "-"], "--json"));
         // Esc: back to the list, the sources under the Ask row.
         frame(
@@ -6301,13 +6814,20 @@ mod tests {
         assert!(app.detail.is_none());
         frame(&mut app, &ctx, vec![]);
         assert_eq!(texts(&app)[1], "Ping endpoint");
-        // Esc: Kludge's top, Ask Kludge… highlighted.
+        // Esc: the Code group, Ask highlighted (3.22.0).
         frame(
             &mut app,
             &ctx,
             vec![key_event(Key::Escape, Modifiers::NONE)],
         );
-        assert_eq!((path(&app), app.selected), (vec![], 8));
+        assert_eq!(
+            app.view,
+            View::Group {
+                id: GroupId::Code,
+                from_root: true
+            }
+        );
+        assert_eq!(texts(&app)[app.selected], "Ask");
     }
 
     /// The searches against the installed Kludge on a scratch store, typed
@@ -6357,9 +6877,9 @@ mod tests {
         for (path, typed) in [
             (vec![2, 0], q.as_str()),
             (vec![2, 1], q.as_str()),
-            (vec![3, 0], q.as_str()),
-            (vec![3, 1], "fib"),
-            (vec![8], q.as_str()),
+            (vec![0, 0], q.as_str()),
+            (vec![0, 1], "fib"),
+            (vec![1], q.as_str()),
             (vec![2, 1], "zzzz"),
         ] {
             let mut app = app_on();
@@ -6376,7 +6896,7 @@ mod tests {
         // The kg verbs, on Enter.
         for i in 2..6 {
             let mut app = app_on();
-            open_level(&mut app, &ctx, &[3, i]);
+            open_level(&mut app, &ctx, &[0, i]);
             type_in(&mut app, &ctx, "fibonacci");
             let t = Instant::now();
             frame(&mut app, &ctx, vec![key_event(Key::Enter, Modifiers::NONE)]);
@@ -6678,16 +7198,16 @@ mod tests {
                 .kludge
                 .as_ref()
                 .unwrap()
-                .rows_at(&[0], 0, "")
+                .rows_at(&[4, 4, 0], 0, "")
                 .len()
                 > 1
         });
         if let View::In { trail, .. } = &mut app.view {
-            trail.path = vec![0];
+            trail.path = vec![4, 4, 0];
         }
         settle_app(&mut app, &ctx, |a| texts(a).len() > 2);
         let i = texts(&app).iter().position(|t| t == "local env").unwrap();
-        let http = vec![0, i, 0];
+        let http = vec![4, 4, 0, i, 0];
         if let View::In { trail, .. } = &mut app.view {
             trail.path = http.clone();
         }
@@ -6723,7 +7243,7 @@ mod tests {
         // Ctrl+n in Env: a name, checked, then a value, saved over stdin.
         app.visible = true;
         if let View::In { trail, .. } = &mut app.view {
-            trail.path = vec![0, i, 1];
+            trail.path = vec![4, 4, 0, i, 1];
         }
         settle_app(&mut app, &ctx, |a| texts(a).len() == 3);
         press(&mut app, &ctx, Key::N, Modifiers::CTRL);
@@ -6789,7 +7309,7 @@ mod tests {
                 "demo · new tab",
                 "notes",
                 "old",
-                "New Ply session demo-shop in ~/src/demo-shop",
+                "New terminal session demo-shop in ~/src/demo-shop",
                 "Here in Pluck"
             ]
         );
@@ -7292,12 +7812,21 @@ mod tests {
         let ctx = egui::Context::default();
         let (mut app, _f) = kludge_app();
         app.visible = true;
-        open_level(&mut app, &ctx, &[3, 0]);
+        // 3.22.0: the JSON viewer set compact leaves the code view expanded.
+        app.cfg.viewer_expand.insert("json".into(), false);
+        open_level(&mut app, &ctx, &[0, 0]);
         type_in(&mut app, &ctx, "main");
         assert_eq!(texts(&app), ["main", "main.py"]);
+        assert_eq!(
+            app.reading_kind(),
+            Some("preview"),
+            "a hit list and its preview"
+        );
         app.selected = 0;
         frame(&mut app, &ctx, vec![key_event(Key::Enter, Modifiers::NONE)]);
         frames_until(&mut app, &ctx, |a| a.code_view().is_some());
+        assert_eq!(app.reading_kind(), Some("code"));
+        assert!(app.expanded(), "the code view opens expanded");
         let cv = app.code_view().expect("its lines are code").clone();
         assert_eq!((cv.first, cv.lines, cv.hit), (20, 9, 20));
         assert_eq!(app.json_view().unwrap().cursor(), 0, "on the hit's line");
@@ -7395,7 +7924,7 @@ mod tests {
             &ctx,
             vec![key_event(Key::E, Modifiers::CTRL | Modifiers::SHIFT)],
         );
-        assert_eq!(path(&app), [3, 0, sources::kludge::PICK]);
+        assert_eq!(path(&app), [0, 0, sources::kludge::PICK]);
         assert!(app.detail.is_none());
         assert_eq!(
             app.registry.kludge.as_ref().unwrap().picker_argv(),
@@ -7436,10 +7965,13 @@ mod tests {
             "{}",
             app.footer_text()
         );
+        assert!(!app.expanded(), "a list is compact");
         frame(&mut app, &ctx, vec![key_event(Key::O, Modifiers::CTRL)]);
         frame(&mut app, &ctx, vec![]);
         let d = app.detail.clone().expect("Ctrl+o opened it");
         assert_eq!(d.source, SourceId::Clipboard);
+        assert_eq!(app.reading_kind(), Some("json"));
+        assert!(app.expanded(), "the JSON viewer opens expanded (3.22.0)");
         // The viewer (the gate is any source's now), a block per JSON.
         let v = app.json_view().expect("browsed as JSON");
         let doc = v.doc().clone();
@@ -7463,6 +7995,7 @@ mod tests {
             vec![key_event(Key::Escape, Modifiers::NONE)],
         );
         assert!(app.detail.is_none());
+        assert!(!app.expanded(), "back to the list: compact");
         let now = &app.registry.clipboard.snap.items[0];
         assert_eq!(
             (now.id, &now.kind, &now.label),
@@ -7526,6 +8059,16 @@ mod tests {
             id: 7,
         });
         frame(&mut app, &ctx, vec![]);
+        // 3.22.0: expanded (a Ctrl+o view), and still one masked block.
+        assert_eq!(app.reading_kind(), Some("text"));
+        assert!(app.expanded());
+        let pal = app.palette(&ctx);
+        let Some(sources::Body::Rich { spans, .. }) = app.detail_content().map(|d| d.body) else {
+            panic!("a secret's view is spans")
+        };
+        let shown = rich_job(&spans, false, &pal, BIG_MONO).text;
+        assert_eq!(shown.matches("••••••••").count(), 1, "{shown}");
+        assert!(!shown.contains("fake-sa-key"), "{shown}");
         // Masked a line at a time, each line would show its last four.
         assert!(app.json_view().is_none(), "hidden: no document");
         frame(&mut app, &ctx, vec![key_event(Key::E, Modifiers::CTRL)]);
@@ -7583,7 +8126,9 @@ mod tests {
         let ctx = egui::Context::default();
         let (mut app, _f) = kludge_app();
         app.visible = true;
-        open_level(&mut app, &ctx, &[3, 0]);
+        // The compact panel's layout (3.22.0 opens a hit list expanded).
+        app.cfg.viewer_expand.insert("preview".into(), false);
+        open_level(&mut app, &ctx, &[0, 0]);
         assert!(!app.previewing(), "no hits yet: no pane");
         type_in(&mut app, &ctx, "main");
         frame(&mut app, &ctx, vec![]);
@@ -7640,7 +8185,7 @@ mod tests {
         let ctx = egui::Context::default();
         let (mut app, f) = kludge_app();
         app.visible = true;
-        open_level(&mut app, &ctx, &[3, 0]);
+        open_level(&mut app, &ctx, &[0, 0]);
         type_in(&mut app, &ctx, "main");
         let count = |f: &crate::sources::kludge::tests::Fake| f.calls.lock().unwrap().len();
         let before = count(&f);
@@ -7666,7 +8211,7 @@ mod tests {
         // once, and the preview becomes its lines.
         app.enter_view(View::open(SourceId::Kludge, 0, true));
         frame(&mut app, &ctx, vec![]);
-        open_level(&mut app, &ctx, &[3, 1]);
+        open_level(&mut app, &ctx, &[0, 1]);
         type_in(&mut app, &ctx, "mai");
         frame(&mut app, &ctx, vec![]);
         assert_eq!(app.preview().unwrap().total, 1, "the signature");
@@ -7692,5 +8237,775 @@ mod tests {
         frame(&mut app, &ctx, vec![]);
         assert_eq!(shows(&f), 1, "kept: asked once");
         assert_eq!(app.preview().unwrap().first, 20);
+    }
+
+    // ───────── 3.22.0: the grouped menu, Browser, the expanded viewer ─────────
+
+    use crate::sources::browser::tests::{FakeCli, FakeStart};
+
+    /// Every source there: Windows, Containers, Kludge, HTTP, Projects,
+    /// Artifacts (a scratch login store) and Browser, on fakes; no menu.
+    fn full_registry() -> (Registry, Arc<FakeCli>, Arc<FakeStart>) {
+        let mut reg = registry();
+        reg.menu = None;
+        reg.tatami = Some(crate::sources::TatamiSource::with_windows(Vec::new()));
+        reg.containers = Some(crate::sources::ContainersSource::new(
+            crate::sources::containers::Engines {
+                podman: Some("/x/podman".into()),
+                docker: None,
+            },
+        ));
+        let (k, _) = fake();
+        reg.kludge = Some(k);
+        let (h, _) = fake_http();
+        reg.http = Some(h);
+        let (i, _) = crate::sources::issei::tests::fake();
+        reg.issei = Some(i);
+        let dir = crate::paths::test_dir("menu-artifacts");
+        reg.artifactory = Some(crate::sources::ArtifactorySource::with_parts(
+            Arc::new(crate::sources::artifactory::api::Curl(
+                "/nonexistent/curl".into(),
+            )),
+            crate::sources::artifactory::creds::Store::at(dir.join("a.json"), [3u8; 32]),
+        ));
+        let (b, cli, start) = crate::sources::browser::tests::fake(false);
+        reg.browser = Some(b);
+        (reg, cli, start)
+    }
+
+    fn menu_texts(rows: &[Row]) -> Vec<String> {
+        rows.iter()
+            .map(|r| match r {
+                Row::Menu { node, alias } => match alias {
+                    Some(a) => format!("{} · {a}", root::label(*node).0),
+                    None => root::label(*node).0.to_string(),
+                },
+                Row::Source(id) => format!("[{}]", id.log_name()),
+                _ => "-".into(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_root_is_seven_entries_with_every_tool_and_four_with_none() {
+        let (mut reg, _, _) = full_registry();
+        let root = menu_texts(&super::root_rows(&reg, ""));
+        assert_eq!(
+            root,
+            [
+                "Clipboard",
+                "Notes",
+                "Browser",
+                "Code",
+                "Data & cloud",
+                "Run",
+                "System"
+            ]
+        );
+        // A pending `pluck menu`: its row first, 8 in all (panel_rows 8).
+        reg.menu = Some(MenuSource::new(1, vec!["x".into()], None));
+        let root = super::root_rows(&reg, "");
+        assert_eq!(menu_texts(&root)[0], "[menu]");
+        assert_eq!(root.len(), 8);
+        assert!(
+            root.len() <= Config::default().panel_rows,
+            "nothing scrolls"
+        );
+        // The native show path counts the same from detection.
+        assert_eq!(root::len_on_show(|_| true, false), 7);
+        assert_eq!(root::len_on_show(|_| true, true), 8);
+        // Nothing optional: Browser still shows (Ermine absent), System for
+        // Processes and Settings.
+        let mut bare = registry();
+        bare.menu = None;
+        bare.browser = Some(crate::sources::browser::tests::absent().0);
+        assert_eq!(
+            menu_texts(&super::root_rows(&bare, "")),
+            ["Clipboard", "Notes", "Browser", "System"]
+        );
+        let none = |id: SourceId| {
+            matches!(
+                id,
+                SourceId::Clipboard | SourceId::Notes | SourceId::Processes | SourceId::Browser
+            )
+        };
+        assert_eq!(root::len_on_show(none, false), 4);
+    }
+
+    #[test]
+    fn groups_list_their_members_in_order_and_hide_when_empty() {
+        let (reg, _, _) = full_registry();
+        let g = |reg: &Registry, id| menu_texts(&root::group_rows(reg, id, ""));
+        assert_eq!(
+            g(&reg, GroupId::Code),
+            ["Search code", "Ask", "Knowledge notes", "Open editor"]
+        );
+        assert_eq!(g(&reg, GroupId::Data), ["Cloud", "Databases", "HTTP"]);
+        assert_eq!(
+            g(&reg, GroupId::Run),
+            ["Projects", "Containers", "Artifacts"]
+        );
+        assert_eq!(
+            g(&reg, GroupId::System),
+            ["Windows", "Processes", "Settings", "Check tools"]
+        );
+        // A member whose tool is missing is absent; a group with none is
+        // hidden.
+        let mut some = registry();
+        some.menu = None;
+        let (i, _) = crate::sources::issei::tests::fake();
+        some.issei = Some(i);
+        assert_eq!(g(&some, GroupId::Run), ["Projects"]);
+        assert_eq!(g(&some, GroupId::System), ["Processes", "Settings"]);
+        let root = menu_texts(&super::root_rows(&some, ""));
+        assert_eq!(root, ["Clipboard", "Notes", "Run", "System"]);
+        assert!(!root.contains(&"Code".to_string()), "no Kludge: no Code");
+        // The hotkey's group sizes from detection too.
+        assert_eq!(root::group_len_on_show(|_| true, GroupId::Code), 4);
+    }
+
+    #[test]
+    fn back_from_kludge_at_cloud_goes_to_data_and_cloud_then_the_root() {
+        let ctx = egui::Context::default();
+        let (reg, _, _) = full_registry();
+        for back in [Key::ArrowLeft, Key::Escape] {
+            let mut app = PluckApp::for_test(registry_clone(&reg));
+            app.enter_view(View::Root);
+            app.selected = texts(&app)
+                .iter()
+                .position(|t| t == "Data & cloud")
+                .unwrap();
+            key(&mut app, &ctx, Key::Enter);
+            key(&mut app, &ctx, Key::Enter); // Cloud
+            assert_eq!(app.open_source(), Some(SourceId::Kludge));
+            settle_app(&mut app, &ctx, |a| {
+                texts(a).len() > 3
+                    && super::hint_text(&a.view, &a.registry, a.mode).ends_with("(local)")
+            });
+            assert_eq!(
+                texts(&app)[..5],
+                ["S3", "DynamoDB", "Valkey", "Vault", "Account"]
+            );
+            assert_eq!(
+                super::hint_text(&app.view, &app.registry, app.mode),
+                "Search Cloud (local)"
+            );
+            key(&mut app, &ctx, back);
+            assert_eq!(
+                app.view,
+                View::Group {
+                    id: GroupId::Data,
+                    from_root: true
+                },
+                "{back:?}: Data & cloud, never Kludge's old top"
+            );
+            assert_eq!(texts(&app)[app.selected], "Cloud");
+            key(&mut app, &ctx, back);
+            assert_eq!(app.view, View::Root);
+            assert_eq!(texts(&app)[app.selected], "Data & cloud");
+            key(&mut app, &ctx, back);
+            if back == Key::Escape {
+                assert!(!app.visible, "Esc closes at the root");
+            } else {
+                assert!(app.visible, "Left does nothing at the root");
+            }
+        }
+        // Check tools: its view at once; Esc back to System.
+        let mut app = PluckApp::for_test(registry_clone(&reg));
+        app.enter_view(View::Group {
+            id: GroupId::System,
+            from_root: true,
+        });
+        app.selected = texts(&app).iter().position(|t| t == "Check tools").unwrap();
+        key(&mut app, &ctx, Key::Enter);
+        assert_eq!(
+            app.detail_content().map(|d| d.title).as_deref(),
+            Some("Check tools")
+        );
+        key(&mut app, &ctx, Key::Escape);
+        assert!(matches!(
+            app.view,
+            View::Group {
+                id: GroupId::System,
+                ..
+            }
+        ));
+    }
+
+    /// A registry like `reg`, built again (sources are not Clone).
+    fn registry_clone(_reg: &Registry) -> Registry {
+        full_registry().0
+    }
+
+    #[test]
+    fn aliases_find_entries_by_product_and_synonym() {
+        let (reg, _, _) = full_registry();
+        let menu = |q: &str| {
+            menu_texts(
+                &super::root_rows(&reg, q)
+                    .into_iter()
+                    .filter(|r| matches!(r, Row::Menu { .. }))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(
+            menu("kludge"),
+            ["Code · kludge", "Cloud · kludge", "Databases · kludge"]
+        );
+        assert_eq!(menu("issei"), ["Projects · issei"]);
+        assert_eq!(menu("tatami"), ["Windows · tatami"]);
+        assert_eq!(menu("ermine"), ["Browser · ermine"]);
+        assert_eq!(menu("aws"), ["Cloud · aws"]);
+        assert_eq!(menu("artifactory"), ["Artifacts · artifactory"]);
+        // A label match shows no alias.
+        assert_eq!(menu("cloud")[..2], ["Data & cloud", "Cloud"]);
+        // Enter on an alias hit opens the entry, its group above it.
+        let ctx = egui::Context::default();
+        let mut app = PluckApp::for_test(full_registry().0);
+        app.enter_view(View::Root);
+        app.query = "issei".into();
+        app.selected = 0;
+        key(&mut app, &ctx, Key::Enter);
+        assert_eq!(app.open_source(), Some(SourceId::Issei));
+        key(&mut app, &ctx, Key::Escape);
+        assert!(matches!(
+            app.view,
+            View::Group {
+                id: GroupId::Run,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn root_search_ends_with_a_search_row_per_engine_from_two_characters() {
+        let (mut reg, cli, _) = full_registry();
+        let rows = super::root_rows(&reg, "ab");
+        let last = rows.last().unwrap();
+        assert!(
+            matches!(last, Row::Node { text, source: SourceId::Browser, .. } if text == "Search Google: ab"),
+            "{last:?}"
+        );
+        assert_eq!(root_prefix(&reg, last), None, "it says what it is");
+        assert!(
+            !super::root_rows(&reg, "a").iter().any(|r| matches!(
+                r,
+                Row::Node {
+                    source: SourceId::Browser,
+                    ..
+                }
+            )),
+            "one character: none"
+        );
+        // Confluence configured: a second row, last.
+        reg.browser.as_mut().unwrap().set_engines(&[
+            crate::config::Engine::google(),
+            crate::config::Engine {
+                name: "Confluence".into(),
+                url: "https://wiki.work.example/dosearchsite.action?queryString={}".into(),
+            },
+        ]);
+        let rows = super::root_rows(&reg, "Release Notes");
+        let n = rows.len();
+        let t: Vec<String> = rows[n - 2..]
+            .iter()
+            .map(|r| match r {
+                Row::Node { text, .. } => text.clone(),
+                _ => String::new(),
+            })
+            .collect();
+        assert_eq!(
+            t,
+            [
+                "Search Google: Release Notes",
+                "Search Confluence: Release Notes"
+            ]
+        );
+        assert!(matches!(
+            root_action(&reg, &rows[n - 1]),
+            Action::Browser(sources::browser::Op::Search { ref url, pane: false })
+                if url == "https://wiki.work.example/dosearchsite.action?queryString=Release%20Notes"
+        ),);
+        assert!(
+            cli.calls.lock().unwrap().is_empty(),
+            "a search row runs nothing"
+        );
+    }
+
+    #[test]
+    fn the_root_runs_no_ermine_cli_and_shift_enter_opens_a_pane() {
+        let ctx = egui::Context::default();
+        let (reg, cli, _) = full_registry();
+        let mut app = PluckApp::for_test(reg);
+        app.enter_view(View::Root);
+        for _ in 0..5 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(
+            cli.calls.lock().unwrap().is_empty(),
+            "showing the root: no call"
+        );
+        // Typing: the search rows, still no call until Enter.
+        frame(&mut app, &ctx, vec![egui::Event::Text("ab".into())]);
+        assert!(cli.calls.lock().unwrap().is_empty());
+        app.selected = app.rows().len() - 1;
+        frame(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::Enter, Modifiers::SHIFT)],
+        );
+        assert!(!app.visible, "an action hides the panel");
+        let t = Instant::now();
+        while cli.calls.lock().unwrap().is_empty() && t.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            cli.calls.lock().unwrap()[0],
+            ["pane-open", "https://www.google.com/search?q=ab"]
+        );
+    }
+
+    #[test]
+    fn the_grouped_menu_says_so_once() {
+        let ctx = egui::Context::default();
+        let (reg, _, _) = full_registry();
+        let mut app = PluckApp::for_test(reg);
+        app.visible = false;
+        app.handle_event(&ctx, crate::Event::ShowMenu);
+        assert_eq!(app.footer_text(), MENU_NOTE);
+        assert!(app.cfg.seen_menu_322);
+        assert!(MENU_NOTE.contains("Settings › Help"));
+        app.hide(&ctx);
+        app.handle_event(&ctx, crate::Event::ShowMenu);
+        assert_eq!(app.footer_text(), "Enter open   Ctrl+, settings   Esc");
+    }
+
+    #[test]
+    fn a_run_and_a_text_view_open_expanded_and_lists_compact() {
+        let ctx = egui::Context::default();
+        let (mut app, _f) = kludge_app();
+        app.visible = true;
+        app.registry
+            .kludge
+            .as_mut()
+            .unwrap()
+            .start_at(root::Start::Cloud);
+        app.enter_view(View::open(SourceId::Kludge, 0, true));
+        assert_eq!(app.reading_kind(), None);
+        assert!(!app.expanded());
+        let k = app.registry.kludge.as_ref().unwrap();
+        let login = k
+            .rows_at(&[4], 0, "")
+            .iter()
+            .find_map(|r| match r {
+                Row::Node {
+                    text, child: None, ..
+                } if text == "Login" => Some(r.clone()),
+                _ => None,
+            })
+            .unwrap();
+        app.activate_row(&ctx, login);
+        assert_eq!(app.reading_kind(), Some("run"));
+        assert!(app.expanded());
+        app.close_detail();
+        assert!(!app.expanded(), "back to a list: compact");
+        // A text item opened with Ctrl+o.
+        let mut app = tree_app();
+        app.registry.clipboard = ClipboardSource::new(Snapshot {
+            items: vec![text_item(4, "a plain line of text")],
+            secrets: Vec::new(),
+        });
+        app.enter_view(View::open(SourceId::Clipboard, 0, false));
+        press(&mut app, &ctx, Key::O, Modifiers::CTRL);
+        assert_eq!(app.reading_kind(), Some("text"));
+        assert!(app.expanded());
+    }
+
+    #[test]
+    fn the_expand_key_flips_a_kind_and_it_sticks() {
+        let ctx = egui::Context::default();
+        let (mut app, _f) = json_clipboard_app();
+        frame(&mut app, &ctx, vec![key_event(Key::O, Modifiers::CTRL)]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(app.expanded());
+        frame(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::M, Modifiers::CTRL | Modifiers::SHIFT)],
+        );
+        assert!(!app.expanded(), "{EXPAND_KEY}: compact");
+        assert_eq!(app.cfg.viewer_expand.get("json"), Some(&false));
+        frame(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::Escape, Modifiers::NONE)],
+        );
+        frame(&mut app, &ctx, vec![key_event(Key::O, Modifiers::CTRL)]);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.reading_kind(), Some("json"));
+        assert!(!app.expanded(), "the next JSON view opens compact");
+        // The code view is its own kind: `a_code_hits_lines_browse_…`
+        // opens it expanded with JSON set compact.
+        assert_eq!(app.cfg.viewer_expand.get("code"), None);
+    }
+
+    #[test]
+    fn expanding_moves_and_resizes_the_window_and_nothing_else() {
+        let ctx = egui::Context::default();
+        let (mut app, _f) = json_clipboard_app();
+        app.monitor = Some(MonitorRect {
+            x: 0.0,
+            y: 0.0,
+            w: 1512.0,
+            h: 982.0,
+            scale: 2.0,
+            visible: (0.0, 33.0, 1512.0, 945.0),
+        });
+        let run = |app: &mut PluckApp, events| {
+            app.cfg_gen = config::generation();
+            app.snap_gen = store::generation();
+            app.notes_gen = notes::generation();
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.frame_ui(ui),
+            );
+            out.textures_delta.clear();
+            out.viewport_output
+                .values()
+                .flat_map(|v| v.commands.clone())
+                .collect::<Vec<_>>()
+        };
+        // The first frame sets the theme (as any first frame does).
+        run(&mut app, vec![]);
+        let mut commands = run(&mut app, vec![key_event(Key::O, Modifiers::CTRL)]);
+        commands.extend(run(&mut app, vec![]));
+        assert!(app.expanded());
+        assert_eq!(app.frame_size, Some((1089.0, 737.0)));
+        commands.extend(run(&mut app, vec![key_event(Key::Escape, Modifiers::NONE)]));
+        assert_eq!(app.frame_size.map(|f| f.0), Some(640.0), "compact again");
+        assert!(!commands.is_empty());
+        for c in &commands {
+            assert!(
+                matches!(
+                    c,
+                    ViewportCommand::InnerSize(_) | ViewportCommand::OuterPosition(_)
+                ),
+                "the resize path sent {c:?}"
+            );
+        }
+    }
+
+    /// Frames in a window of `size` (the test context's screen), as the
+    /// viewport would be after `reposition`.
+    fn frame_in(
+        app: &mut PluckApp,
+        ctx: &egui::Context,
+        size: (f32, f32),
+        events: Vec<egui::Event>,
+    ) {
+        app.cfg_gen = config::generation();
+        app.snap_gen = store::generation();
+        app.notes_gen = notes::generation();
+        ctx.run_ui(
+            egui::RawInput {
+                events,
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(size.0, size.1),
+                )),
+                ..Default::default()
+            },
+            |ui| app.frame_ui(ui),
+        )
+        .textures_delta
+        .clear();
+    }
+
+    fn laptop() -> MonitorRect {
+        MonitorRect {
+            x: 0.0,
+            y: 0.0,
+            w: 1512.0,
+            h: 982.0,
+            scale: 2.0,
+            visible: (0.0, 33.0, 1512.0, 945.0),
+        }
+    }
+
+    /// Measurement (plan: "Room to read"): the lines of a fixture
+    /// function and of a fixture JSON document shown without scrolling,
+    /// compact vs expanded, at a 1512 × 945 visible frame; and the kg
+    /// preview beside the list once expanded. Printed with --nocapture.
+    #[test]
+    fn room_to_read_compact_vs_expanded() {
+        let ctx = egui::Context::default();
+        let mut seen = Vec::new();
+        for expand in [false, true] {
+            // A code hit's lines (kg show's fixture, a function).
+            let (mut app, _f) = kludge_app();
+            app.visible = true;
+            app.monitor = Some(laptop());
+            for k in ["code", "json", "preview"] {
+                app.cfg.viewer_expand.insert(k.into(), expand);
+            }
+            open_level(&mut app, &ctx, &[0, 0]);
+            type_in(&mut app, &ctx, "main");
+            frame(&mut app, &ctx, vec![]);
+            if expand {
+                assert!(app.preview_wide(), "expanded: the preview beside the list");
+                let band = Rect::from_min_size(egui::pos2(0.0, 38.0), egui::vec2(1089.0, 679.0));
+                let (list, pane) = app.preview_split(band).unwrap();
+                assert!(pane.left() >= list.right(), "side by side");
+            } else {
+                assert!(!app.preview_wide(), "compact: below the list");
+            }
+            app.selected = 0;
+            frame(&mut app, &ctx, vec![key_event(Key::Enter, Modifiers::NONE)]);
+            frames_until(&mut app, &ctx, |a| a.code_view().is_some());
+            let size = app.frame_size.unwrap();
+            for _ in 0..3 {
+                frame_in(&mut app, &ctx, size, vec![]);
+            }
+            let code = app.json_view().unwrap().lines_shown();
+            // A JSON document (a clipboard item, 60 lines formatted).
+            let (mut app, _f) = json_clipboard_app();
+            let body: Vec<String> = (0..58).map(|i| format!("\"k{i}\": {i}")).collect();
+            app.registry.clipboard = ClipboardSource::new(Snapshot {
+                items: vec![text_item(9, &format!("{{{}}}", body.join(",")))],
+                secrets: Vec::new(),
+            });
+            app.monitor = Some(laptop());
+            app.cfg.viewer_expand.insert("json".into(), expand);
+            frame(&mut app, &ctx, vec![key_event(Key::O, Modifiers::CTRL)]);
+            frame(&mut app, &ctx, vec![]);
+            let size = app.frame_size.unwrap();
+            for _ in 0..3 {
+                frame_in(&mut app, &ctx, size, vec![]);
+            }
+            let json = app.json_view().unwrap().lines_shown();
+            println!(
+                "room to read ({}): {}×{} pt, code view {code} lines, JSON viewer {json} lines",
+                if expand { "expanded" } else { "compact" },
+                size.0,
+                size.1
+            );
+            seen.push((code, json));
+        }
+        let ((c0, j0), (c1, j1)) = (seen[0], seen[1]);
+        // Measured 2026-11-11: 14 vs 35 lines, both views.
+        assert!(c1 >= 2 * c0 && j1 >= 2 * j0 && c1 >= 30, "{seen:?}");
+    }
+
+    /// Measurement (plan: "Keypresses"): keys from the hotkey to the
+    /// place, through the panel's key handler.
+    #[test]
+    fn keypresses_to_a_search_and_to_cloud_s3() {
+        let ctx = egui::Context::default();
+        let presses = std::cell::Cell::new(0);
+        let go = |app: &mut PluckApp, k: Key, m: Modifiers| {
+            presses.set(presses.get() + 1);
+            press(app, &ctx, k, m);
+        };
+        let typed = |app: &mut PluckApp, t: &str| {
+            presses.set(presses.get() + 1);
+            app.query = t.into();
+        };
+        let hotkey = |app: &mut PluckApp, e| {
+            presses.set(presses.get() + 1);
+            app.visible = false;
+            app.handle_event(&ctx, e);
+        };
+        // A Google search with `browser_hotkey`: hotkey, the query, Enter.
+        let (reg, cli, _) = full_registry();
+        let mut app = PluckApp::for_test(reg);
+        hotkey(&mut app, crate::Event::ShowBrowser);
+        typed(&mut app, "rust lifetimes");
+        go(&mut app, Key::Enter, Modifiers::NONE);
+        let t = Instant::now();
+        while cli.calls.lock().unwrap().is_empty() && t.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(cli.calls.lock().unwrap()[0][0], "open");
+        let browser_search = presses.replace(0);
+        // From the menu hotkey: the search row comes after the other hits.
+        let (reg, _, _) = full_registry();
+        let mut app = PluckApp::for_test(reg);
+        hotkey(&mut app, crate::Event::ShowMenu);
+        typed(&mut app, "rust lifetimes");
+        while !matches!(app.rows().get(app.selected), Some(Row::Node { text, .. }) if text.starts_with("Search Google"))
+        {
+            go(&mut app, Key::ArrowDown, Modifiers::NONE);
+        }
+        go(&mut app, Key::Enter, Modifiers::NONE);
+        assert!(!app.visible);
+        let menu_search = presses.replace(0);
+        // Cloud › S3 by browsing: hotkey, Down to Data & cloud, Enter,
+        // Enter (Cloud), Enter (S3).
+        let (reg, _, _) = full_registry();
+        let mut app = PluckApp::for_test(reg);
+        hotkey(&mut app, crate::Event::ShowMenu);
+        while texts(&app)[app.selected] != "Data & cloud" {
+            go(&mut app, Key::ArrowDown, Modifiers::NONE);
+        }
+        go(&mut app, Key::Enter, Modifiers::NONE);
+        go(&mut app, Key::Enter, Modifiers::NONE);
+        settle_app(&mut app, &ctx, |a| {
+            texts(a).first().map(String::as_str) == Some("S3")
+        });
+        go(&mut app, Key::Enter, Modifiers::NONE);
+        assert_eq!(path(&app), [0], "in S3");
+        let s3_browse = presses.replace(0);
+        // Cloud › S3 by typing: hotkey, `s3`, Enter (Cloud · s3), Enter.
+        let (reg, _, _) = full_registry();
+        let mut app = PluckApp::for_test(reg);
+        hotkey(&mut app, crate::Event::ShowMenu);
+        typed(&mut app, "s3");
+        assert_eq!(texts(&app)[0], "Cloud · s3");
+        go(&mut app, Key::Enter, Modifiers::NONE);
+        settle_app(&mut app, &ctx, |a| {
+            texts(a).first().map(String::as_str) == Some("S3")
+        });
+        go(&mut app, Key::Enter, Modifiers::NONE);
+        assert_eq!(path(&app), [0], "in S3");
+        let s3_typed = presses.replace(0);
+        // Clipboard, Notes, Browser: hotkey, then Enter on the row (Down
+        // for Notes and Browser), the same as 3.21.0's rows.
+        println!(
+            "keypresses: Google search {browser_search} (browser_hotkey), {menu_search} (menu \
+             hotkey); Cloud › S3 {s3_browse} browsing, {s3_typed} typing s3"
+        );
+        assert_eq!(browser_search, 3);
+        assert_eq!((s3_typed, s3_browse), (4, 8));
+        assert!(menu_search <= 4, "{menu_search}");
+    }
+
+    #[test]
+    fn a_compact_footer_keeps_its_first_keys_and_says_how_to_get_more_room() {
+        let keys = "Arrows browse   Ctrl+f find   Ctrl+y value   Ctrl+c copy   Ctrl+e reveal   \
+                    Ctrl+Shift+e open in Kludge   Ctrl+j copy pretty   Esc";
+        // About 6.2 points a character at 11 pt: 640 less the padding.
+        let fits = |t: &str| t.chars().count() as f32 * 6.2 <= 640.0 - 2.0 * PAD;
+        let compact = fit_footer(keys, false, fits);
+        assert!(
+            compact.starts_with("Arrows browse   Ctrl+f find"),
+            "{compact}"
+        );
+        assert!(compact.ends_with("Ctrl+Shift+m more room"), "{compact}");
+        assert!(fits(&compact));
+        assert!(!compact.contains("Esc"), "the last keys dropped: {compact}");
+        let expanded = fit_footer(keys, true, fits);
+        for k in keys.split("   ") {
+            assert!(expanded.contains(k), "{k} in {expanded}");
+        }
+        assert!(expanded.ends_with("Ctrl+Shift+m less room"));
+        // Room for all: all, and the key.
+        let all = fit_footer("Enter open   Esc", false, fits);
+        assert_eq!(all, "Enter open   Esc   Ctrl+Shift+m more room");
+    }
+
+    /// Product names a row's label must not carry (3.22.0: hints, errors and
+    /// version messages may).
+    const PRODUCTS: [&str; 6] = ["Kludge", "Issei", "Tatami", "Artifactory", "Ermine", "Ply"];
+
+    fn names_a_product(t: &str) -> Option<&'static str> {
+        let words: Vec<&str> = t.split(|c: char| !c.is_alphanumeric()).collect();
+        PRODUCTS.iter().find(|p| words.contains(p)).copied()
+    }
+
+    /// Every label of every level `s` shows from `path` down, `depth`
+    /// levels, each level loaded first.
+    fn walk(s: &mut dyn Source, path: Vec<usize>, depth: usize, out: &mut Vec<(String, String)>) {
+        let wake: sources::Waker = Arc::new(|| {});
+        let t = Instant::now();
+        loop {
+            s.visit(&path, "", &wake);
+            let rows = s.rows_at(&path, 0, "");
+            let loading = rows.iter().any(
+                |r| matches!(r, Row::Node { hint, dim: true, .. } if hint.contains("loading")),
+            );
+            if !loading || t.elapsed() > Duration::from_secs(2) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let crumb = s.crumbs(&path).join(" › ");
+        for r in s.rows_at(&path, 0, "") {
+            let (text, child) = match &r {
+                Row::Node {
+                    text, child, dim, ..
+                } if !*dim => (text.clone(), *child),
+                Row::Line { text, .. } => (text.clone(), None),
+                _ => continue,
+            };
+            out.push((crumb.clone(), text.clone()));
+            // Import file… lists the real ~/Downloads: not walked.
+            if let Some(c) = child
+                && depth > 0
+                && !text.starts_with("Import file")
+            {
+                let mut p = path.clone();
+                p.push(c);
+                walk(s, p, depth - 1, out);
+            }
+        }
+    }
+
+    #[test]
+    fn no_row_label_names_a_product() {
+        let (mut reg, _, _) = full_registry();
+        let mut labels: Vec<(String, String)> = Vec::new();
+        // The menu: the root and every group.
+        for r in super::root_rows(&reg, "") {
+            labels.push((
+                "root".into(),
+                menu_texts(std::slice::from_ref(&r))[0].clone(),
+            ));
+        }
+        for g in [GroupId::Code, GroupId::Data, GroupId::Run, GroupId::System] {
+            for r in root::group_rows(&reg, g, "") {
+                labels.push((
+                    root::group_of(g).label.into(),
+                    menu_texts(std::slice::from_ref(&r))[0].clone(),
+                ));
+            }
+        }
+        // Kludge at each of its entries, and every other source's levels.
+        for start in [
+            root::Start::KgTop,
+            root::Start::Ask,
+            root::Start::KludgeNotes,
+            root::Start::OpenEditor,
+            root::Start::Cloud,
+            root::Start::Db,
+        ] {
+            let k = reg.kludge.as_mut().unwrap();
+            k.start_at(start);
+            walk(k, Vec::new(), 2, &mut labels);
+        }
+        for id in [
+            SourceId::Http,
+            SourceId::Issei,
+            SourceId::Browser,
+            SourceId::Containers,
+            SourceId::Processes,
+            SourceId::Notes,
+        ] {
+            let s = reg.get_mut(id).unwrap();
+            s.on_open();
+            walk(s, Vec::new(), 2, &mut labels);
+        }
+        // And each source's own name (the breadcrumb, the search hint).
+        for s in reg.sources() {
+            labels.push(("name".into(), s.name().to_string()));
+        }
+        assert!(labels.len() > 80, "walked {} labels", labels.len());
+        let bad: Vec<_> = labels
+            .iter()
+            .filter(|(_, t)| names_a_product(t).is_some())
+            .collect();
+        assert!(bad.is_empty(), "labels naming a product: {bad:#?}");
     }
 }

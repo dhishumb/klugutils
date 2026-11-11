@@ -913,35 +913,96 @@ pub(crate) fn loading(k: &KludgeSource, path: &[usize]) -> bool {
 }
 
 #[test]
-fn the_top_level_names_the_profile_and_lists_the_groups() {
+fn the_top_level_is_the_main_menus_entries_and_cloud_holds_the_account() {
     let (mut k, _) = fake();
     settle(&mut k, &[], "", |k| k.active.is_some());
+    // 3.22.0: no longer a screen; no HTTP moved row.
     assert_eq!(
         texts(&k.rows_at(&[], 0, "")),
         [
-            "Profile: local",
-            // 3.18.0: HTTP's old place, a dim note (`HTTP_MOVED`).
-            "",
-            "Notes",
-            "Code index (kg)",
+            "Search code",
+            "Ask",
+            "Knowledge notes",
+            "Open editor",
             "Cloud",
-            "DB",
-            "Help",
-            "Open Kludge",
-            "Ask Kludge…",
-            "Check Kludge"
+            "Databases",
+            "Check tools",
+            "Help"
         ]
     );
-    assert_eq!(k.crumbs(&[]), ["Kludge (local)"]);
+    assert_eq!(k.crumbs(&[]), ["Code (local)"]);
     assert_eq!(k.rows_at(&[], 0, "").len(), TOP_ROWS);
+}
+
+#[test]
+fn each_start_node_opens_where_the_main_menu_says() {
+    use crate::sources::root::Start;
+    let (mut k, _) = fake();
+    let top = |k: &KludgeSource| texts(&k.rows_at(&[], 0, ""));
+    // Data & cloud › Cloud: the services, then the account.
+    assert!(k.enter_at(Start::Cloud));
+    settle(&mut k, &[], "", |k| k.active.is_some());
+    assert_eq!(
+        top(&k),
+        ["S3", "DynamoDB", "Valkey", "Vault", "Account", "Help"]
+    );
+    assert_eq!(k.crumbs(&[]), ["Cloud (local)"]);
+    let account = texts(&k.rows_at(&[4], 0, ""));
+    assert_eq!(account.len(), 3);
+    assert!(account[0].starts_with("Profile"), "{account:?}");
+    assert_eq!(account[1..], ["Login", "Logout"]);
+    assert_eq!(k.crumbs(&[4]), ["Cloud (local)", "Account"]);
+    // Code › Search code: the kg verbs.
+    assert!(k.enter_at(Start::KgTop));
+    assert_eq!(top(&k)[..2], ["Search", "Symbol"]);
+    assert_eq!(top(&k).last().map(String::as_str), Some("Help"));
+    assert_eq!(k.crumbs(&[]), ["Search code"]);
+    assert_eq!(k.crumbs(&[0]), ["Search code", "Search"]);
+    // Code › Knowledge notes.
+    assert!(k.enter_at(Start::KludgeNotes));
+    settle(&mut k, &[], "", |k| !loading(k, &[]));
+    assert_eq!(top(&k)[0], "Search text…");
+    assert_eq!(k.crumbs(&[]), ["Knowledge notes"]);
+    // Data & cloud › Databases: `db list`.
+    assert!(k.enter_at(Start::Db));
+    settle(&mut k, &[], "", |k| !loading(k, &[]));
+    assert!(!top(&k).is_empty());
+    assert_eq!(k.crumbs(&[]), ["Databases"]);
+    // Code › Ask: the question level itself.
+    assert!(k.enter_at(Start::Ask));
+    assert_eq!(k.crumbs(&[]), ["Ask"]);
+    assert!(k.start_detail().is_none());
+    // Code › Open editor: the Ply sessions.
+    assert!(k.enter_at(Start::OpenEditor));
+    assert_eq!(k.crumbs(&[]), ["Open editor"]);
+    // System › Check tools: a view, shown at once.
+    assert!(k.enter_at(Start::Check));
+    let id = k.start_detail().expect("Check tools is a view");
+    assert_eq!(
+        k.activate(&k.row(id as usize, None, String::new())),
+        Action::Detail(id)
+    );
+    assert_eq!(k.start(), Some(Start::Check));
+    // No row anywhere says HTTP moved (3.18.0's, for one release).
+    k.start_at(Start::Cloud);
+    for path in [vec![], vec![4], vec![5]] {
+        assert!(
+            texts(&k.rows_at(&path, 0, ""))
+                .iter()
+                .all(|t| !t.contains("moved")),
+        );
+    }
+    // HTTP's tree has no such places.
+    let (mut h, _) = fake_http();
+    assert!(!h.enter_at(Start::Cloud));
 }
 
 #[test]
 fn a_failed_level_shows_its_first_line_and_the_whole_error_on_enter() {
     let (mut k, _) = fake();
     // Cloud › S3
-    settle(&mut k, &[4, 2], "", |k| !loading(k, &[4, 2]));
-    let rows = k.rows_at(&[4, 2], 0, "");
+    settle(&mut k, &[4, 0], "", |k| !loading(k, &[4, 0]));
+    let rows = k.rows_at(&[4, 0], 0, "");
     assert_eq!(rows.len(), 1);
     let Row::Node { hint, dim, id, .. } = &rows[0] else {
         unreachable!()
@@ -976,17 +1037,13 @@ fn notes_have_the_search_rows_then_categories_then_notes() {
     );
     // Root search sees HTTP requests and note titles once loaded.
     let hits = texts(&k.rows(0, "codelldb"));
-    assert_eq!(
-        hits,
-        ["Ask Kludge", "# Rust — codelldb"],
-        "the Ask row first"
-    );
+    assert_eq!(hits, ["Ask", "# Rust — codelldb"], "the Ask row first");
 }
 
 #[test]
 fn a_query_level_debounces_and_drops_the_call_it_replaces() {
     let (mut k, f) = fake();
-    let search = [3, 0]; // Code index › Search
+    let search = [0, 0]; // Code index › Search
     let w = waker();
     assert_eq!(texts(&k.rows_at(&search, 0, "")), ["(type to search code)"]);
     k.visit(&search, "slow", &w);
@@ -1034,7 +1091,7 @@ fn a_query_level_debounces_and_drops_the_call_it_replaces() {
 #[test]
 fn run_verbs_wait_for_enter_and_profiles_reset_what_was_loaded() {
     let (mut k, f) = fake();
-    let show = [3, 2];
+    let show = [0, 2];
     let w = waker();
     k.visit(&show, "python:main.py#main", &w);
     let rows = k.rows_at(&show, 0, "python:main.py#main");
@@ -1052,12 +1109,12 @@ fn run_verbs_wait_for_enter_and_profiles_reset_what_was_loaded() {
         "nothing runs until Enter"
     );
     // Picking a profile passes --profile and reloads Cloud's S3.
-    settle(&mut k, &[4, 2], "", |k| !loading(k, &[4, 2]));
+    settle(&mut k, &[4, 0], "", |k| !loading(k, &[4, 0]));
     k.set_profile("dev");
-    assert_eq!(k.crumbs(&[]), ["Kludge (dev)"]);
-    k.visit(&[4, 2], "", &w);
-    assert!(loading(&k, &[4, 2]));
-    settle(&mut k, &[4, 2], "", |k| !loading(k, &[4, 2]));
+    assert_eq!(k.crumbs(&[]), ["Code (dev)"]);
+    k.visit(&[4, 0], "", &w);
+    assert!(loading(&k, &[4, 0]));
+    settle(&mut k, &[4, 0], "", |k| !loading(k, &[4, 0]));
     let last_ls = f
         .calls
         .lock()
@@ -1069,9 +1126,9 @@ fn run_verbs_wait_for_enter_and_profiles_reset_what_was_loaded() {
         .unwrap();
     assert_eq!(last_ls, ["cloud", "s3", "ls", "--json", "--profile", "dev"]);
     // Profile rows: Kludge's active first, then each profile.
-    settle(&mut k, &[0], "", |k| !loading(k, &[0]));
-    let p = k.rows_at(&[0], 0, "");
-    assert_eq!(texts(&p)[..3], ["Kludge's active (local)", "local", "dev"]);
+    settle(&mut k, &[4, 4, 0], "", |k| !loading(k, &[4, 4, 0]));
+    let p = k.rows_at(&[4, 4, 0], 0, "");
+    assert_eq!(texts(&p)[..3], ["Active profile (local)", "local", "dev"]);
     assert_eq!(
         k.activate(&p[2]),
         Action::Kludge(Op::SetProfile("dev".into()))
@@ -1082,14 +1139,14 @@ fn run_verbs_wait_for_enter_and_profiles_reset_what_was_loaded() {
 fn help_rows_show_what_kludge_prints_on_stderr() {
     let (mut k, _) = fake();
     // Code index › Help (the last row).
-    let rows = k.rows_at(&[3], 0, "");
+    let rows = k.rows_at(&[0], 0, "");
     let Action::Detail(id) = k.activate(rows.last().unwrap()) else {
         panic!("Help opens a detail")
     };
     k.open_detail(id, &waker());
     let t = Instant::now();
     while k.detail(id).unwrap().body == Body::Loading && t.elapsed() < Duration::from_secs(2) {
-        k.visit(&[3], "", &waker());
+        k.visit(&[0], "", &waker());
         std::thread::sleep(Duration::from_millis(5));
     }
     // 3.20.0: Pluck's keys for the code index first, spelled out.
@@ -1185,8 +1242,8 @@ fn an_older_kludge_says_so_and_login_never_falls_back_to_cloud_check() {
         Action::Nothing,
         "it does nothing else"
     );
-    // Cloud › Login
-    let rows = k.rows_at(&[4], 0, "");
+    // Cloud › Account › Login
+    let rows = &k.rows_at(&[4, 4], 0, "")[1..];
     let Action::Kludge(Op::Run(n)) = k.activate(&rows[0]) else {
         panic!("Enter logs in")
     };
@@ -1205,8 +1262,8 @@ fn login_stores_credentials_shows_who_and_reloads_cloud() {
     let (mut k, f) = fake();
     settle(&mut k, &[], "", |k| k.active.is_some());
     // S3 loaded (its credentials error), then a login.
-    settle(&mut k, &[4, 2], "", |k| !loading(k, &[4, 2]));
-    let rows = k.rows_at(&[4], 0, "");
+    settle(&mut k, &[4, 0], "", |k| !loading(k, &[4, 0]));
+    let rows = &k.rows_at(&[4, 4], 0, "")[1..];
     assert!(matches!(&rows[0], Row::Node { hint, .. } if hint.contains("no AWS calls")));
     let Action::Kludge(Op::Run(n)) = k.activate(&rows[0]) else {
         panic!()
@@ -1224,14 +1281,14 @@ fn login_stores_credentials_shows_who_and_reloads_cloud() {
         .filter(|c| c[0] == "cloud" && c[1] != "s3")
         .collect();
     assert_eq!(login, [["cloud", "login", "local", "--json"]]);
-    assert!(loading(&k, &[4, 2]), "Cloud reloads after a login");
+    assert!(loading(&k, &[4, 0]), "Cloud reloads after a login");
 }
 
 #[test]
 fn a_running_index_is_stopped_with_its_key_and_reports_it() {
     let (mut k, _) = fake();
-    settle(&mut k, &[3, 9], "", |k| !loading(k, &[3, 9]));
-    let rows = k.rows_at(&[3, 9], 0, "");
+    settle(&mut k, &[0, 9], "", |k| !loading(k, &[0, 9]));
+    let rows = k.rows_at(&[0, 9], 0, "");
     assert_eq!(texts(&rows)[0], "Index all roots");
     let Action::Detail(n) = k.activate(&rows[0]) else {
         panic!("Enter explains, with no run yet")
@@ -1254,7 +1311,7 @@ fn a_running_index_is_stopped_with_its_key_and_reports_it() {
     assert!(!k.running(id));
     assert_eq!(k.detail_keys(id), ["Ctrl+Enter run again"]);
     // Enter on the row now shows the last run.
-    let rows = k.rows_at(&[3, 9], 0, "");
+    let rows = k.rows_at(&[0, 9], 0, "");
     assert_eq!(k.activate(&rows[0]), Action::Kludge(Op::LastRun(n)));
 }
 
@@ -1262,8 +1319,8 @@ fn a_running_index_is_stopped_with_its_key_and_reports_it() {
 fn open_kludge_lists_ply_sessions_or_says_there_are_none() {
     let (mut k, _) = fake();
     // No ply: one dim row, nothing to open.
-    settle(&mut k, &[7], "", |k| !loading(k, &[7]));
-    let rows = k.rows_at(&[7], 0, "");
+    settle(&mut k, &[3], "", |k| !loading(k, &[3]));
+    let rows = k.rows_at(&[3], 0, "");
     assert_eq!(texts(&rows), [format!("({NO_SESSION})")]);
     assert_eq!(k.activate(&rows[0]), Action::Nothing);
     // Ply with sessions (Pluck's own left out); each is listed afresh when
@@ -1274,10 +1331,10 @@ fn open_kludge_lists_ply_sessions_or_says_there_are_none() {
     });
     k.ply = Some(ply.clone());
     k.visit(&[], "", &waker());
-    settle(&mut k, &[7], "", |k| {
-        texts(&k.rows_at(&[7], 0, "")).len() == 3
+    settle(&mut k, &[3], "", |k| {
+        texts(&k.rows_at(&[3], 0, "")).len() == 3
     });
-    let rows = k.rows_at(&[7], 0, "");
+    let rows = k.rows_at(&[3], 0, "");
     assert_eq!(
         texts(&rows),
         ["scratch", "other", &format!("({})", crate::ply::OLDER)]
@@ -1305,7 +1362,7 @@ fn open_kludge_lists_ply_sessions_or_says_there_are_none() {
     );
     assert_eq!(
         k.crumbs(&pick).last().map(String::as_str),
-        Some("Open in Kludge")
+        Some("Open in editor")
     );
     assert!(
         ply.calls
@@ -1329,8 +1386,8 @@ fn with_ply_2_7_open_kludge_and_a_hit_ask_where_and_open_a_new_pane() {
         crate::ply::tests::LS,
     ));
     k.ply = Some(ply.clone());
-    settle(&mut k, &[7], "", |k| !loading(k, &[7]));
-    let rows = k.rows_at(&[7], 0, "");
+    settle(&mut k, &[3], "", |k| !loading(k, &[3]));
+    let rows = k.rows_at(&[3], 0, "");
     assert_eq!(
         texts(&rows),
         [
@@ -1340,7 +1397,7 @@ fn with_ply_2_7_open_kludge_and_a_hit_ask_where_and_open_a_new_pane() {
             "demo · new tab",
             "notes",
             "old",
-            "New Ply session kludge in ~"
+            "New terminal session kludge in ~"
         ]
     );
     assert_eq!(k.keys(&rows[0]), ["Enter open it there"]);
@@ -1377,7 +1434,7 @@ fn with_ply_2_7_open_kludge_and_a_hit_ask_where_and_open_a_new_pane() {
     assert!(hint_of(&rows[2]).contains("in the project (tab 1, ~/src/demo)"));
     assert_eq!(
         texts(&rows).last().map(String::as_str),
-        Some("New Ply session demo-2 in ~/src/demo")
+        Some("New terminal session demo-2 in ~/src/demo")
     );
     assert!(
         texts(&rows).iter().all(|t| t != "Here in Pluck"),
@@ -1462,7 +1519,7 @@ fn with_ply_3_3_a_hit_opens_beside_the_roots_pane_or_says_where_it_went() {
             "demo · new tab",
             "notes",
             "old",
-            "New Ply session demo-2 in ~/src/demo",
+            "New terminal session demo-2 in ~/src/demo",
         ]
     );
     assert_eq!(k.take_preselect(&pick), Some(0));
@@ -1672,14 +1729,14 @@ pub(crate) fn scratch_home(name: &str) -> PathBuf {
 /// The Profile level's `<name> env` row for `name`: its path.
 pub(crate) fn env_level(k: &mut KludgeSource, name: &str) -> Vec<usize> {
     settle(k, &[], "", |k| k.active.is_some());
-    settle(k, &[0], "", |k| !loading(k, &[0]));
+    settle(k, &[4, 4, 0], "", |k| !loading(k, &[4, 4, 0]));
     let want = format!("{name} env");
-    let rows = k.rows_at(&[0], 0, "");
+    let rows = k.rows_at(&[4, 4, 0], 0, "");
     let i = rows
         .iter()
         .position(|r| texts(std::slice::from_ref(r))[0] == want)
         .expect("an env row per profile");
-    let path = vec![0, i];
+    let path = vec![4, 4, 0, i];
     settle(k, &path, "", |k| !loading(k, &path));
     path
 }
@@ -1736,7 +1793,7 @@ fn profile_env_lists_masked_keys_and_reveals_until_left() {
     assert_eq!(looks(&k), "fake-plain-but-looks-secret");
     assert!(k.real_value("local", "env", "MY_SECRET_THING").is_some());
     // Leaving the profile's keys masks them and drops the real values.
-    settle(&mut k, &[0], "", |_| true);
+    settle(&mut k, &[4, 4, 0], "", |_| true);
     assert!(k.env.revealing().is_none());
     let held = &k.env.get("local").unwrap().entries;
     assert!(
@@ -1954,7 +2011,7 @@ fn kludge_live_scratch_imports_a_run_and_profile_env() {
     eprintln!("imported: {:?}", imported_soon(&mut k).map(|i| i.path));
     // Import file…: what the scratch Downloads and Desktop offer.
     settle(&mut k, &[1], "", |k| !loading(k, &[1]));
-    let level = [6];
+    let level = [7];
     settle(&mut k, &level, "", |k| {
         !texts(&k.rows_at(&level, 0, ""))[0].starts_with("(looking")
     });
@@ -2050,7 +2107,7 @@ fn kludge_live_scratch_profile_env() {
     let token = k.real_value("pluck-scratch", "http", "API_TOKEN").unwrap();
     assert!(token.starts_with("fake-") && token != KLUDGE_MASK);
     // Leaving masks again.
-    settle(&mut k, &[0], "", |_| true);
+    settle(&mut k, &[4, 4, 0], "", |_| true);
     settle(&mut k, &http, "", |k| !loading(k, &http));
     eprintln!("left     HTTP {:?}", states(&k, &http));
     assert!(
@@ -2696,14 +2753,14 @@ fn every_search_level_runs_its_verb_on_the_typed_text_and_lists_the_hits() {
             "type to search notes (by meaning)",
         ),
         (
-            [3, 0],
+            [0, 0],
             ["kg", "search"],
             "fibonacci",
             "main",
             "type to search code",
         ),
         (
-            [3, 1],
+            [0, 1],
             ["kg", "symbol"],
             "mai",
             "main",
@@ -2782,7 +2839,7 @@ fn an_empty_or_failed_search_says_why_and_offers_the_embeddings_check() {
             ),
         ),
         (
-            [3, 0],
+            [0, 0],
             "mismatch",
             format!(
                 "(kludge: search failed: vec search: sqlite search: `coder/index/chunks` \
@@ -2791,15 +2848,15 @@ fn an_empty_or_failed_search_says_why_and_offers_the_embeddings_check() {
         ),
         // 6.6.0's code search when the embedder did not answer.
         (
-            [3, 0],
+            [0, 0],
             "down66",
             format!(
                 "(kludge: search failed: error sending request for url \
                  (http://localhost:11434/api/embeddings) (exit 1){check})"
             ),
         ),
-        ([3, 0], "zzzz", format!("(no hits{check})")),
-        ([3, 1], "zzzz", "(no hits)".to_string()),
+        ([0, 0], "zzzz", format!("(no hits{check})")),
+        ([0, 1], "zzzz", "(no hits)".to_string()),
     ] {
         let rows = searched(&mut k, &path, q);
         assert_eq!(texts(&rows), [want], "{path:?} {q}");
@@ -2831,10 +2888,10 @@ fn an_empty_or_failed_search_says_why_and_offers_the_embeddings_check() {
     );
     // Nothing indexed: the code search says so (`kg roots`).
     f.unindexed.store(true, Ordering::Relaxed);
-    k.reload(&[3, 0]);
+    k.reload(&[0, 0]);
     assert_eq!(
-        texts(&searched(&mut k, &[3, 0], "zzzz")),
-        ["(nothing indexed yet: Code index (kg) › Index)"]
+        texts(&searched(&mut k, &[0, 0], "zzzz")),
+        ["(nothing indexed yet: Search code › Index)"]
     );
     f.unindexed.store(false, Ordering::Relaxed);
     // Vectors unavailable (6.8.0's code search), the text hits instead:
@@ -2852,7 +2909,7 @@ fn an_empty_or_failed_search_says_why_and_offers_the_embeddings_check() {
             ),
         ),
     ] {
-        let rows = searched(&mut k, &[3, 0], q);
+        let rows = searched(&mut k, &[0, 0], q);
         let t = texts(&rows);
         assert_eq!(
             t[0],
@@ -2873,7 +2930,7 @@ fn an_empty_or_failed_search_says_why_and_offers_the_embeddings_check() {
         "then the hits: {t:?}"
     );
     // The code index re-embedding: Kludge's note, the hits it has.
-    let t = texts(&searched(&mut k, &[3, 0], "upgrading"));
+    let t = texts(&searched(&mut k, &[0, 0], "upgrading"));
     assert_eq!(
         t,
         [
@@ -2908,7 +2965,7 @@ fn a_reembed_in_progress_says_how_far_it_is() {
     assert!(t[0].starts_with("(re-embedding notes/items"), "{t:?}");
     assert!(!t[1].starts_with('('));
     // The code table is not the one being re-embedded: nothing said.
-    let t = texts(&searched(&mut k, &[3, 0], "fib"));
+    let t = texts(&searched(&mut k, &[0, 0], "fib"));
     assert!(!t[0].starts_with('('), "{t:?}");
     // Done: the next search says nothing more, and asks no more.
     *f.status.lock().unwrap() = STATUS_REEMBEDDED;
@@ -2946,7 +3003,7 @@ fn an_empty_vector_search_says_what_the_embeddings_check_found() {
          embeddings)"
     );
     // An empty code answer: the code table's line, from the same check.
-    let t = texts(&searched(&mut k, &[3, 0], "zzzz"));
+    let t = texts(&searched(&mut k, &[0, 0], "zzzz"));
     assert!(
         t[0].starts_with("(embeddings check: coder/index/chunks written by "),
         "{t:?}"
@@ -3063,7 +3120,7 @@ fn check_embeddings_shows_the_embedder_each_table_the_verdict_and_the_fix() {
 #[test]
 fn a_kg_verb_run_on_enter_shows_its_stderr_dim() {
     let (mut k, f) = fake();
-    let level = [3, 4]; // Neighbourhood
+    let level = [0, 4]; // Neighbourhood
     let rows = searched(&mut k, &level, "nothing");
     assert_eq!(texts(&rows), ["kludge kg neighbourhood nothing"]);
     assert!(
@@ -3093,8 +3150,8 @@ fn ask_kludge_runs_code_and_note_searches_side_by_side_and_merges_them() {
     // A Kludge without `ask`: the searches alone.
     f.old_ask.store(true, Ordering::Relaxed);
     let ask = [k.ask_child().unwrap()];
-    assert_eq!(ask, [8]);
-    assert_eq!(k.crumbs(&ask), ["Kludge", "Ask Kludge…"]);
+    assert_eq!(ask, [1]);
+    assert_eq!(k.crumbs(&ask), ["Code", "Ask"]);
     assert_eq!(
         texts(&k.rows_at(&ask, 0, "")),
         ["(type a question: notes and code as you type, Enter on Ask: for an answer)"]
@@ -3603,7 +3660,7 @@ fn the_top_level_search_asks_kludge_below_the_menu_rows_it_matches() {
     );
     // The root's row opens Ask Kludge… (the panel moves there).
     let root = k.rows(0, "anything");
-    assert_eq!(texts(&root)[0], "Ask Kludge");
+    assert_eq!(texts(&root)[0], "Ask");
     assert_eq!(k.activate(&root[0]), Action::Kludge(Op::Ask));
 }
 
@@ -3646,7 +3703,7 @@ fn an_answer_pluck_cannot_read_says_so_and_a_failure_its_exit_code() {
     for (http, path) in [
         (true, vec![1]),
         (false, vec![2]),
-        (false, vec![3, 6]),
+        (false, vec![0, 6]),
         (false, vec![5]),
     ] {
         let k = if http { &mut h } else { &mut k };
@@ -3658,15 +3715,15 @@ fn an_answer_pluck_cannot_read_says_so_and_a_failure_its_exit_code() {
             "{path:?}: {t:?}"
         );
     }
-    let t = texts(&searched(&mut k, &[3, 0], "x"));
+    let t = texts(&searched(&mut k, &[0, 0], "x"));
     assert!(
         t[0].starts_with("(couldn't read Kludge's answer (kg search: "),
         "{t:?}"
     );
     // A call that failed: its first line and its exit code.
     let (mut k, _) = fake();
-    settle(&mut k, &[4, 2], "", |k| !loading(k, &[4, 2]));
-    let t = texts(&k.rows_at(&[4, 2], 0, ""));
+    settle(&mut k, &[4, 0], "", |k| !loading(k, &[4, 0]));
+    let t = texts(&k.rows_at(&[4, 0], 0, ""));
     assert!(t[0].ends_with("(exit 1))"), "{t:?}");
 }
 
@@ -3677,11 +3734,11 @@ fn a_kludge_that_cannot_start_says_so_in_every_search() {
         PathBuf::from("/nonexistent/kludge"),
     );
     k.debounce_scale = 0.1;
-    for path in [[3, 0], [3, 1]] {
+    for path in [[0, 0], [0, 1]] {
         let t = texts(&searched(&mut k, &path, "fib"));
         assert!(t[0].starts_with("(kludge: "), "{path:?}: {t:?}");
     }
-    let t = texts(&searched(&mut k, &[8], "fib"));
+    let t = texts(&searched(&mut k, &[1], "fib"));
     assert!(t[0].starts_with("(Code: kludge: "), "{t:?}");
     assert!(t[1].starts_with("(Notes: kludge: "), "{t:?}");
 }
@@ -3690,7 +3747,7 @@ fn a_kludge_that_cannot_start_says_so_in_every_search() {
 fn check_kludge_reports_each_call_through_the_panels_runner() {
     let (mut k, f) = fake();
     let rows = k.rows_at(&[], 0, "");
-    let Action::Detail(id) = k.activate(&rows[9]) else {
+    let Action::Detail(id) = k.activate(&rows[6]) else {
         panic!("Enter shows the report")
     };
     k.open_detail(id, &waker());
@@ -3971,7 +4028,7 @@ fn kludge_live_scratch_embeddings() {
         }
     };
     settle(&mut k, &[2], "", |k| !loading(k, &[2]));
-    for (name, path) in [("code search", vec![3, 0]), ("related", vec![2, 1])] {
+    for (name, path) in [("code search", vec![0, 0]), ("related", vec![2, 1])] {
         let t = Instant::now();
         let rows = searched(&mut k, &path, &q);
         let (dim, n) = notes(&rows);
@@ -4305,7 +4362,7 @@ fn a_store_that_did_not_open_7_0_is_each_views_hint_never_an_empty_list() {
         assert!(notes.contains(&want[0]), "notes ls: {notes:?}");
         // A code search: the hint, no embeddings check offered, and the
         // server and the check never asked about it.
-        assert_eq!(texts(&searched(&mut k, &[3, 0], "fib")), want, "kg search");
+        assert_eq!(texts(&searched(&mut k, &[0, 0], "fib")), want, "kg search");
         assert!(calls_of(&f, ["embeddings", "check"]).is_empty());
         assert!(calls_of(&f, ["server", "status"]).is_empty());
         // A value: its detail says why.
@@ -4380,8 +4437,8 @@ fn kludge_7_1_gets_the_typed_text_on_stdin_and_older_ones_in_argv() {
     let levels: [([usize; 2], [&str; 2], &str, &str); 4] = [
         ([2, 0], ["notes", "search"], "codelldb", "# Rust — codelldb"),
         ([2, 1], ["notes", "search"], "debugger", "repo: python"),
-        ([3, 0], ["kg", "search"], "fibonacci", "main"),
-        ([3, 1], ["kg", "symbol"], "mai", "main"),
+        ([0, 0], ["kg", "search"], "fibonacci", "main"),
+        ([0, 1], ["kg", "symbol"], "mai", "main"),
     ];
     for version in [
         include_str!("../testdata/kludge-7.1-version.txt"),
@@ -4415,7 +4472,7 @@ fn kludge_7_1_gets_the_typed_text_on_stdin_and_older_ones_in_argv() {
             }
         }
         // `kg show`, typed (Run) and a hit's: the symbol the same way.
-        let show = [3, 2];
+        let show = [0, 2];
         let w = waker();
         k.visit(&show, "python:main.py#main", &w);
         let rows = k.rows_at(&show, 0, "python:main.py#main");
@@ -4479,7 +4536,7 @@ fn kludge_7_1_gets_the_typed_text_on_stdin_and_older_ones_in_argv() {
 fn a_code_hits_lines_are_a_code_view_and_its_row_is_coloured() {
     use crate::sources::Tone;
     let (mut k, f) = fake();
-    let search = [3, 0]; // Code index › Search
+    let search = [0, 0]; // Code index › Search
     let rows = searched(&mut k, &search, "main");
     assert_eq!(texts(&rows), ["main", "main.py"]);
     let node = |r: &Row| match r {
@@ -4731,7 +4788,7 @@ fn a_dynamodb_item_is_formatted_with_its_json_attributes_expanded_and_secrets_ma
 fn a_hits_preview_is_built_from_its_snippet_with_no_call() {
     use crate::sources::Tone;
     let (mut k, f) = fake();
-    let search = [3, 0];
+    let search = [0, 0];
     let rows = searched(&mut k, &search, "main");
     let id = |r: &Row| match r {
         Row::Node { id, .. } => *id,
@@ -4781,7 +4838,7 @@ fn a_hits_preview_is_built_from_its_snippet_with_no_call() {
     assert!(empty.lines.is_empty() && empty.total == 0);
     // A symbol's hit has its signature only: worth `kg show` at rest,
     // once; its lines then are the preview's.
-    let rows = searched(&mut k, &[3, 1], "mai");
+    let rows = searched(&mut k, &[0, 1], "mai");
     let sym = id(&rows[0]);
     assert_eq!(k.hit_preview(sym).unwrap().total, 1, "the signature");
     assert!(k.wants_lines(sym));

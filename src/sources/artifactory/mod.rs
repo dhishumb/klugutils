@@ -51,7 +51,7 @@ use creds::{Creds, Store};
 use names::Kind;
 
 /// The root entry, the breadcrumb's first crumb.
-pub const NAME: &str = "Artifactory";
+pub const NAME: &str = "Artifacts";
 /// Rows of the top level before it loads, for sizing the panel.
 pub const TOP_ROWS: usize = 5;
 /// A listing older than this is read again on the next open.

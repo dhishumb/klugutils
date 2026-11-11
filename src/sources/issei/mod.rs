@@ -102,7 +102,7 @@ use parse::{
 use token::{Clear, Secret, TOKEN, TOKEN_NEWER};
 
 /// The root entry, the breadcrumb's first crumb.
-pub const NAME: &str = "Issei";
+pub const NAME: &str = "Projects";
 /// Rows of the top level, for sizing the panel before it shows.
 pub const TOP_ROWS: usize = 9;
 /// `issei token`: it may fetch one from the token endpoint.
@@ -668,7 +668,7 @@ fn top(bin: &str) -> Built {
         "",
         Item::Top,
         vec![
-            Built::lazy("Projects", "", Item::Projects),
+            Built::lazy("All projects", "", Item::Projects),
             Built::lazy("Env", "each project's values per env", Item::Env),
             Built::lazy("Run", "profiles and launches", Item::Run),
             Built::lazy("Stories", "", Item::Stories),
@@ -685,7 +685,7 @@ fn top(bin: &str) -> Built {
             ),
             Built::help(None),
             Built::lazy(
-                "Open Issei",
+                "Open project runner",
                 "in one of your Ply sessions",
                 Item::Sessions {
                     argv: vec![bin.to_string()],

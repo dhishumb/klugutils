@@ -737,7 +737,7 @@ fn packages_and_versions_list_from_aql_with_basic_auth_and_typing_filters() {
         panic!("a group");
     };
     assert_eq!(a.activate(&rows[1]), Action::Descend(c));
-    assert_eq!(a.crumbs(&[c]), ["Artifactory", "xxx-xxxxxxx-billing"]);
+    assert_eq!(a.crumbs(&[c]), ["Artifacts", "xxx-xxxxxxx-billing"]);
     let vs = a.rows_at(&[c], 0, "");
     assert_eq!(texts(&vs), ["2.4.1", "2.4.0", "2.4.0", "2.3.0rc1"]);
     assert_eq!(

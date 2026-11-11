@@ -535,7 +535,7 @@ fn the_top_level_names_each_part_of_issei() {
     assert_eq!(
         texts(&k.rows_at(&[], 0, "")),
         [
-            "Projects",
+            "All projects",
             "Env",
             "Run",
             "Stories",
@@ -543,11 +543,11 @@ fn the_top_level_names_each_part_of_issei() {
             "Doctor",
             "Token",
             "Help",
-            "Open Issei"
+            "Open project runner"
         ]
     );
     assert_eq!(k.rows_at(&[], 0, "").len(), TOP_ROWS);
-    assert_eq!(k.crumbs(&[]), ["Issei"]);
+    assert_eq!(k.crumbs(&[]), ["Projects"]);
 }
 
 #[test]
@@ -565,7 +565,7 @@ fn projects_list_their_apps_and_an_app_shows_its_details() {
     let apps = level(&mut k, &[0, 0]);
     assert_eq!(texts(&apps), ["demo-api"]);
     assert_eq!(hint_of(&apps[0]), "node · service · 4517");
-    assert_eq!(k.crumbs(&[0, 0]), ["Issei", "Projects", "demo-shop"]);
+    assert_eq!(k.crumbs(&[0, 0]), ["Projects", "All projects", "demo-shop"]);
     let Action::Detail(id) = k.activate(&apps[0]) else {
         panic!("Enter shows the app")
     };
@@ -575,7 +575,7 @@ fn projects_list_their_apps_and_an_app_shows_its_details() {
     // The root's search finds an app.
     let hits = k.rows(0, "api");
     assert_eq!(texts(&hits), ["demo-api"]);
-    assert_eq!(tag_of(&hits[0]), "Projects › demo-shop");
+    assert_eq!(tag_of(&hits[0]), "All projects › demo-shop");
 }
 
 #[test]
@@ -584,7 +584,7 @@ fn a_projects_keys_are_masked_revealed_with_ctrl_e_and_masked_again() {
     let p = env_keys(&mut k, 0);
     assert_eq!(
         k.crumbs(&p),
-        ["Issei", "Env", "demo-shop", "local", "demo-api"]
+        ["Projects", "Env", "demo-shop", "local", "demo-api"]
     );
     let keys = k.rows_at(&p, 0, "");
     assert_eq!(
@@ -1920,7 +1920,7 @@ fn with_ply_2_7_a_launch_asks_where_and_runs_in_a_new_pane_of_the_window_open() 
             "demo · new pane here",
             "demo · new tab",
             "notes",
-            "New Ply session demo-shop in ~/src/demo-shop",
+            "New terminal session demo-shop in ~/src/demo-shop",
             "Here in Pluck",
         ]
     );
@@ -2120,7 +2120,7 @@ fn a_prod_launch_in_ply_asks_twice_and_a_typed_name_is_a_new_session() {
     let last = rows.last().unwrap();
     assert_eq!(
         texts(std::slice::from_ref(last)),
-        ["New Ply session my-proj in ~/src/demo-shop"]
+        ["New terminal session my-proj in ~/src/demo-shop"]
     );
     assert_eq!(k.keys(last), ["Enter run it there"]);
     let Action::Issei(Op::RunTyped { of, place }) = k.activate(last) else {
@@ -2167,7 +2167,7 @@ fn open_issei_with_ply_2_7_runs_issei_in_a_new_pane_of_the_window_open() {
             "demo · new pane here",
             "demo · new tab",
             "notes",
-            "New Ply session issei in ~"
+            "New terminal session issei in ~"
         ]
     );
     let Action::Issei(Op::RunIn(p)) = k.activate(&rows[0]) else {
@@ -3126,7 +3126,7 @@ fn ply_live_scratch_launch_in_a_tab_each_policy_and_close_pane() {
         print_rows("where", &rows);
         let row = if i == 0 {
             rows.iter()
-                .find(|r| texts(std::slice::from_ref(r))[0].starts_with("New Ply session"))
+                .find(|r| texts(std::slice::from_ref(r))[0].starts_with("New terminal session"))
         } else {
             rows.iter()
                 .find(|r| texts(std::slice::from_ref(r))[0].contains(" · idle"))
@@ -3735,7 +3735,7 @@ fn with_ply_3_2_ctrl_g_and_the_picker_go_to_the_running_one() {
             "demo · new pane here",
             "demo · new tab",
             "notes",
-            "New Ply session demo-shop in ~/src/demo-shop",
+            "New terminal session demo-shop in ~/src/demo-shop",
             "Here in Pluck",
         ]
     );
@@ -3845,7 +3845,7 @@ fn with_ply_3_3_a_launch_runs_beside_the_projects_pane_or_says_why_not() {
             "demo · new pane here",
             "demo · new tab",
             "notes",
-            "New Ply session demo-shop in ~/src/demo-shop",
+            "New terminal session demo-shop in ~/src/demo-shop",
             "Here in Pluck",
         ]
     );
@@ -3954,7 +3954,7 @@ fn issei_titles_its_ply_panes_as_pluck_named_says() {
         let t = IsseiSource::ply_title(&item).unwrap();
         assert!(crate::ply::pluck_named(&t), "{t}");
     }
-    assert!(crate::ply::pluck_named("issei"), "Open Issei");
+    assert!(crate::ply::pluck_named("issei"), "Open project runner");
 }
 
 // ───────── 3.19.0: Issei 2.2.0's Token level ─────────

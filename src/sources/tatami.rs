@@ -365,8 +365,9 @@ impl Source for TatamiSource {
         SourceId::Tatami
     }
 
+    /// "Windows" on the main menu (3.22.0, System › Windows).
     fn name(&self) -> &str {
-        "Tatami"
+        "Windows"
     }
 
     fn sections(&self) -> &[&str] {
