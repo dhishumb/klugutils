@@ -111,7 +111,19 @@ Pluck repo: /Users/vgupta/source/rust/clippro/pluck (Rust, egui). Current releas
 - The event channel is `issei launch … --events <0600 path>`, JSON lines to the file, text on the terminal. B3 is settled: use that.
 - launch.json names change from `pr: ` to `issei: `; match on `debug_ready.config`, never a prefix.
 
-**Step 2 (3.25.0): Part B.** Start only when I send the Ply contract (`--split left`, `--size`, `--new --tab`). Issei 3.0.0's contract (proposed, not built):
+**Ply 3.5.0's contract** (tagged and installed, protocol 23):
+- `--split right|down|left|up`; left and up put the new pane before `--at`.
+- `--size N%` (1–99, needs --split).
+- `--tab --tiling manual|master`: the debug tab MUST be created with `--tiling manual`, or dwm tiling ignores where splits go.
+- The sequence:
+  1. `ply run debug --new --tab --tiling manual --title "debug: <name>" --json -- issei launch …` returns `{"session","pane","tab"}`.
+  2. `ply run debug --split left --size 65% --at <pane> --at-title "debug: <name>" --title "kludge: <name>" --json -- kludge debug …`.
+  3. Optionally, `ply run debug --split down --at <pane> --json -- $SHELL`.
+- `--new` creates `debug` when missing, and the command is the session's only tab.
+- Finding the tab: in `ply ls --json`, session == "debug" and a pane whose `name` (not `title`) == "debug: <name>". Re-read ids from ls, never cache them (they restart on a cold plyd). Focus with `ply focus-pane <id> --session debug --title "debug: <name>"`.
+- Gate on Ply ≥ 3.5.0.
+
+**Step 2 (3.25.0): Part B.** Issei 3.0.0's contract (proposed, not built):
 - `issei launch … --debug-apps a,b`: ids as `planned.apps[].app`, bare in one project or `slug/app` across projects. Exit 2 when unknown, or when combined with `--mode debug|test`.
 - `--debug-wait`.
 - `planned.apps[]` gains `mode` and `adapter`.
