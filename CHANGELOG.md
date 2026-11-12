@@ -6,6 +6,8 @@ All notable changes to tatami will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [1.3.6] - 2026-11-12
+
 ### Fixed
 
 - **A window left in front of the workspace switched to is hidden
