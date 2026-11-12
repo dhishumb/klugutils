@@ -267,6 +267,14 @@ impl FakePlatform {
         }
     }
 
+    /// The window is somewhere else and its app never says so: no event,
+    /// and (`lie`) the app goes on answering with the frame it had.
+    pub fn move_silently(&self, w: WindowHandle, r: Rect) {
+        if let Ok(win) = self.st.borrow_mut().window(w) {
+            win.info.frame = r;
+        }
+    }
+
     pub fn user_set_frame(&self, w: WindowHandle, r: Rect) {
         self.st.borrow_mut().apply_frame(w, r);
     }
@@ -379,6 +387,7 @@ impl Platform for FakePlatform {
                 LiveWindow {
                     handle: w.info.handle,
                     pid: w.info.pid,
+                    frame: Some(f),
                     on_screen: !w.hidden && !w.info.minimized && !behind,
                     normal: true,
                 }
@@ -487,6 +496,10 @@ impl Platform for FakePlatform {
         let mut st = self.st.borrow_mut();
         st.calls.push(FakeCall::SetFullscreen(w, on));
         let win = st.window(w)?;
+        if win.behaviour.invalid > 0 {
+            win.behaviour.invalid -= 1;
+            return Err(PlatformError::NoWindow);
+        }
         if win.info.fullscreen != on {
             win.info.fullscreen = on;
             let f = win.info.frame;

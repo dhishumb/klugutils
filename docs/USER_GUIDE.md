@@ -235,7 +235,10 @@ direction key goes back to its workspace's tiles, and `alt+<n>` for
 that same workspace brings the desktop back. Switching to another
 workspace and back brings the fullscreen window back, and
 `alt+shift+<n>` takes it out of fullscreen and onto workspace `<n>` as
-a tile. A window that is hidden
+a tile. Restoring a profile, docking and undocking do the same for
+every fullscreen window: each comes back to the desktop as a tile in
+the pane it was saved with (a fullscreen window is saved as a tile of
+its workspace), and the app's own fullscreen key puts it back. A window that is hidden
 (Cmd-H, or put away by its app without closing, as Teams does) gives
 up its pane within a few seconds and gets it back when shown again.
 

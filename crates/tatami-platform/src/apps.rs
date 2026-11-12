@@ -94,6 +94,8 @@ pub fn front_window() -> Option<(i32, u32)> {
 pub struct ServerWindow {
     pub id: u32,
     pub pid: i32,
+    /// `kCGWindowBounds`: top-left origin, as AX has it.
+    pub frame: Option<tatami_protocol::Rect>,
     pub on_screen: bool,
     /// On the normal layer (0), where documents are; not a menu, panel
     /// or overlay.
@@ -103,8 +105,9 @@ pub struct ServerWindow {
 pub fn all_windows() -> Vec<ServerWindow> {
     use objc2_core_foundation::{CFBoolean, CFDictionary, CFString, CFType};
     use objc2_core_graphics::{
-        CGWindowListCopyWindowInfo, CGWindowListOption, kCGNullWindowID, kCGWindowIsOnscreen,
-        kCGWindowLayer, kCGWindowNumber, kCGWindowOwnerPID,
+        CGRectMakeWithDictionaryRepresentation, CGWindowListCopyWindowInfo, CGWindowListOption,
+        kCGNullWindowID, kCGWindowBounds, kCGWindowIsOnscreen, kCGWindowLayer, kCGWindowNumber,
+        kCGWindowOwnerPID,
     };
     let mut out = Vec::new();
     let Some(list) = CGWindowListCopyWindowInfo(
@@ -114,12 +117,13 @@ pub fn all_windows() -> Vec<ServerWindow> {
         return out;
     };
     // SAFETY: framework constants, valid for the process lifetime.
-    let (id_k, on_k, pid_k, layer_k) = unsafe {
+    let (id_k, on_k, pid_k, layer_k, bounds_k) = unsafe {
         (
             kCGWindowNumber,
             kCGWindowIsOnscreen,
             kCGWindowOwnerPID,
             kCGWindowLayer,
+            kCGWindowBounds,
         )
     };
     for i in 0..list.count() {
@@ -135,9 +139,20 @@ pub fn all_windows() -> Vec<ServerWindow> {
             && unsafe { &*(v as *const CFType) }
                 .downcast_ref::<CFBoolean>()
                 .is_some_and(|b| b.as_bool());
+        // SAFETY: the key is a valid CFString; a present value is a CFDictionary.
+        let b = unsafe { d.value(bounds_k as *const CFString as *const _) };
+        let mut cg = objc2_core_foundation::CGRect::default();
+        // SAFETY: `b` is null or a live CFDictionary owned by `d`; `cg` is a valid slot.
+        let frame = unsafe {
+            CGRectMakeWithDictionaryRepresentation((b as *const CFDictionary).as_ref(), &mut cg)
+        }
+        .then(|| {
+            tatami_protocol::Rect::new(cg.origin.x, cg.origin.y, cg.size.width, cg.size.height)
+        });
         out.push(ServerWindow {
             id: id as u32,
             pid: dict_num(d, pid_k).map_or(-1, |p| p as i32),
+            frame,
             on_screen: on,
             normal: dict_num(d, layer_k) == Some(0),
         });

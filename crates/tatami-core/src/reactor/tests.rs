@@ -4100,3 +4100,167 @@ fn an_app_is_asked_once_about_a_window_that_is_not_ours() {
     }
     assert_eq!(t.fake().window_scans() - before, 1);
 }
+
+// ---- the window server's word on where a window is ---------------------------
+
+#[test]
+fn a_window_back_on_screen_without_a_word_is_hidden_again() {
+    // Chrome in front of one of workspace 1's two tiles after a switch:
+    // its hide was answered and read back as done, and it was on screen
+    // all the same. Nothing looked again until the next switch.
+    let (mut t, h) = two_and_one();
+    t.ok("workspace 1");
+    let mons = [r(0.0, 0.0, W, H), r(W, 0.0, W, H)];
+    assert!(is_parked(&t.frame(h[2]), &mons));
+    t.fake().move_silently(h[2], r(0.0, 0.0, W, H));
+    t.elapse(super::APP_SCAN_EVERY);
+    t.settle();
+    assert!(
+        is_parked(&t.frame(h[2]), &mons),
+        "bruno is hidden again: {:?}",
+        t.frame(h[2])
+    );
+    // And the other way: a tile of the workspace showing that is parked.
+    let parked = t.frame(h[2]);
+    t.fake().move_silently(h[0], parked);
+    t.elapse(super::APP_SCAN_EVERY);
+    t.settle();
+    assert_eq!(t.frame(h[0]), r(0.0, 0.0, 500.0, H), "outlook is back");
+}
+
+// ---- native fullscreen across a save, a restore and a change of desk ---------
+
+fn saved_titles(s: &SavedState, ws: &str) -> Vec<String> {
+    fn walk(n: &SavedNode, out: &mut Vec<String>) {
+        match n {
+            SavedNode::Window { window, .. } => out.push(window.title.clone()),
+            SavedNode::Container { children, .. } => children.iter().for_each(|c| walk(c, out)),
+        }
+    }
+    let mut out = Vec::new();
+    for m in &s.monitors {
+        for w in m.workspaces.iter().filter(|w| w.name == ws) {
+            walk(&w.root, &mut out);
+        }
+    }
+    out
+}
+
+#[test]
+fn a_fullscreen_window_is_saved_and_a_restore_brings_it_out_into_its_slot() {
+    // Saved while a was in fullscreen, the profile had never heard of
+    // it; restored, a stayed on a Space of its own, wherever macOS had
+    // put that.
+    let (mut t, h) = native_fullscreen_on_ws1();
+    let snap = t.r.snapshot();
+    assert_eq!(saved_titles(&snap, "1"), ["b", "a"]);
+    t.ok("workspace 2");
+    t.calls();
+    let out = t.r.restore(snap, t.now);
+    t.out.extend(out);
+    t.settle();
+    assert!(t.calls().contains(&FakeCall::SetFullscreen(h[0], false)));
+    let id = t.r.by_handle[&h[0]];
+    assert_eq!(t.r.wins[id].w.kind, WindowKind::Tiled);
+    assert_eq!(t.visible_name("m1"), "1");
+    assert_eq!(t.frame(h[1]), r(0.0, 25.0, 500.0, H - 25.0));
+    assert_eq!(t.frame(h[0]), r(500.0, 25.0, 500.0, H - 25.0));
+    assert!(t.r.restore.is_none(), "nothing is still waited for");
+}
+
+#[test]
+fn a_change_of_desk_brings_fullscreen_windows_onto_the_desktop() {
+    // Undocked with c in fullscreen on the monitor that left: its Space
+    // went somewhere only Mission Control finds, and the desk's layout
+    // had no slot for it when the dock came back.
+    let (mut t, h) = setup(
+        vec![mon("m1", 0.0), mon("m2", W)],
+        &[win("com.a", "a", 0.0), win("com.c", "c", 1200.0)],
+    );
+    let home = tatami_state::desk_id_of(&["m1", "m2"]);
+    t.focus(h[1]);
+    // (Alone on a monitor with no menu bar its frame does not change;
+    // the rescan sees it.)
+    t.fake().set_native_fullscreen(h[1], true, r(W, 0.0, W, H));
+    t.elapse(super::APP_SCAN_EVERY);
+    t.settle();
+    let c = t.r.by_handle[&h[1]];
+    assert_eq!(t.r.wins[c].w.kind, WindowKind::NativeFullscreen);
+    t.calls();
+
+    t.elapse(super::DESK_FILE_AFTER);
+    t.replug(vec![mon("m1", 0.0)]);
+    assert!(t.calls().contains(&FakeCall::SetFullscreen(h[1], false)));
+    assert_eq!(t.r.wins[c].w.kind, WindowKind::Tiled);
+    assert_eq!(t.frame(h[0]), r(0.0, 0.0, 500.0, H));
+    assert_eq!(t.frame(h[1]), r(500.0, 0.0, 500.0, H), "c is a tile on m1");
+    let filed = t
+        .out
+        .iter()
+        .find_map(|o| match o {
+            Outcome::DeskChanged { from, saved, .. } if from == &home => saved.clone(),
+            _ => None,
+        })
+        .expect("desk change filed");
+    assert_eq!(filed.monitors[1].workspaces.len(), 1);
+    assert_eq!(
+        filed.monitors[1].workspaces[0].root.window_count(),
+        1,
+        "c is filed where it was"
+    );
+
+    // Docked again, in fullscreen again (on m1 this time), behind a lock:
+    // the first ask is not answered. The slot waits.
+    t.fake()
+        .set_native_fullscreen(h[1], true, r(0.0, 0.0, W, H));
+    t.settle();
+    assert_eq!(t.r.wins[c].w.kind, WindowKind::NativeFullscreen);
+    t.fake().set_behaviour(
+        h[1],
+        Behaviour {
+            invalid: 4,
+            ..Default::default()
+        },
+    );
+    t.replug(vec![mon("m1", 0.0), mon("m2", W)]);
+    let out = t.r.restore_desk(*filed, t.now);
+    t.out.extend(out);
+    t.settle();
+    assert_eq!(t.r.wins[c].w.kind, WindowKind::NativeFullscreen);
+    assert_eq!(t.frame(h[0]), r(0.0, 0.0, W, H), "a has m1");
+    assert!(t.r.restore.is_some(), "c's slot is kept");
+    for _ in 0..3 {
+        t.elapse(super::APP_SCAN_EVERY);
+        t.settle();
+    }
+    assert_eq!(t.r.wins[c].w.kind, WindowKind::Tiled);
+    assert_eq!(t.frame(h[1]), r(W, 0.0, W, H), "c is back on m2");
+    assert!(t.r.restore.is_none());
+}
+
+#[test]
+fn a_window_that_will_not_leave_fullscreen_gives_its_slot_up() {
+    let (mut t, h) = native_fullscreen_on_ws1();
+    let snap = t.r.snapshot();
+    t.fake().set_behaviour(
+        h[0],
+        Behaviour {
+            invalid: u8::MAX,
+            ..Default::default()
+        },
+    );
+    let out = t.r.restore(snap, t.now);
+    t.out.extend(out);
+    t.settle();
+    assert!(t.r.restore.is_some());
+    for _ in 0..=super::LEAVE_FULLSCREEN_TRIES {
+        t.elapse(super::APP_SCAN_EVERY);
+        t.settle();
+    }
+    assert!(t.r.restore.is_none(), "the slot is not kept for ever");
+    assert_eq!(
+        t.frame(h[1]),
+        r(0.0, 25.0, W, H - 25.0),
+        "b has the desktop"
+    );
+}

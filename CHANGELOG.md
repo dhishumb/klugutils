@@ -6,6 +6,35 @@ All notable changes to tatami will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Fixed
+
+- **A window left in front of the workspace switched to is hidden
+  within three seconds.** Switching from Chrome's workspace to one with
+  two tiles sometimes showed one tile raised and Chrome still covering
+  the other. Everything tatami knew about a window's place came from
+  its app: the write that answered success, the frame read back after
+  it, the move events. An app that reports a move it did not make, or
+  moves a window back without an event, was believed until the next
+  switch. The 3-second sweep now takes the window server's own frame
+  for every window: one on screen whose workspace is hidden, or parked
+  while its workspace shows, has that workspace laid out again, and
+  the log says so (`window is not where its app said`), with both
+  frames, the first time the two disagree.
+- **Windows in macOS fullscreen survive a profile and a change of
+  desk.** A window in native fullscreen is on no workspace tree, so a
+  saved profile or desk had never heard of it, a restore left it on a
+  Space of its own, and after undocking that Space was somewhere only
+  Mission Control found (Ermine and plyterm, fullscreen at work, every
+  evening at home). Such a window is now saved as a tile of its
+  workspace. `profile restore`, and any change of monitors, asks every
+  fullscreen window back onto the desktop and keeps its saved pane for
+  it until it arrives; one with no saved pane joins its workspace as a
+  tile. Behind a lock, where no window answers, it is asked again
+  every three seconds until it does. Fullscreen is not put back: the
+  window is where the layout says, and the app's own key takes it
+  fullscreen again. A start or a hot swap moves nothing, and leaves
+  fullscreen windows as they are.
+
 ## [1.3.5] - 2026-11-09
 
 ### Fixed

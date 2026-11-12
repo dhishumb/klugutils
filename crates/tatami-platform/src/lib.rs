@@ -294,6 +294,7 @@ impl Platform for MacPlatform {
             .map(|w| LiveWindow {
                 handle: WindowHandle(u64::from(w.id)),
                 pid: w.pid,
+                frame: w.frame,
                 on_screen: w.on_screen,
                 normal: w.normal,
             })

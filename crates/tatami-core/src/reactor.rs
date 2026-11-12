@@ -116,6 +116,11 @@ const SHAPE_RECHECK_FOR: Duration = Duration::from_secs(10);
 /// hidden. An app shows a new window a moment after creating it, and a
 /// Space switch takes a moment too; one look is not enough.
 const HIDDEN_AFTER: u8 = 2;
+/// How often a window in native fullscreen that a restore or a change of
+/// desk wants on the desktop is asked to leave it. A try the app did not
+/// answer (its element is invalid around a lock, which is when a laptop
+/// arrives at another desk) is not counted.
+const LEAVE_FULLSCREEN_TRIES: u8 = 5;
 /// How long the overview's highlight rests on a window before its hidden
 /// workspace is shown: long enough to arrow past, short enough to feel
 /// like a glance.
@@ -166,6 +171,9 @@ struct Managed {
     shape_until: Option<Instant>,
     /// Rescans in a row that found it off screen (`HIDDEN_AFTER`).
     off_screen: u8,
+    /// Asked to leave native fullscreen: the tries left
+    /// (`LEAVE_FULLSCREEN_TRIES`).
+    unfull: u8,
 }
 
 #[derive(Debug, Clone)]
@@ -587,7 +595,7 @@ impl<P: Platform> Reactor<P> {
         if let Some(id) = focus {
             r.note_focused(id);
         }
-        if !saved.is_some_and(|s| r.restore_inner(s, launch)) {
+        if !saved.is_some_and(|s| r.restore_inner(s, launch, false)) {
             r.relayout_all();
         }
         // Nobody is subscribed yet; the first `drain` sets the status.
@@ -2332,6 +2340,20 @@ impl<P: Platform> Reactor<P> {
         let saved = filing.then(|| Box::new(self.snapshot()));
         if changing {
             self.desk_since = self.now;
+            // Another desk: a window on a fullscreen Space of a monitor
+            // that left is somewhere only Mission Control finds. Each
+            // comes back to the desktop, onto its workspace, where the
+            // keys reach it; the desk's saved layout, if it has one,
+            // then gives it its slot.
+            let natives: Vec<WindowId> = self
+                .wins
+                .iter()
+                .filter(|(_, m)| m.w.kind == WindowKind::NativeFullscreen)
+                .map(|(id, _)| id)
+                .collect();
+            for id in natives {
+                self.leave_fullscreen(id);
+            }
         }
         self.sync_screens(screens);
         // A desk never saved has nothing for the daemon to hand back; it
@@ -2652,6 +2674,7 @@ impl<P: Platform> Reactor<P> {
             }
         }
         self.sweep_hidden_windows(&live);
+        self.sweep_misplaced(&live);
         self.sweep_native_fullscreen();
     }
 
@@ -2766,6 +2789,96 @@ impl<P: Platform> Reactor<P> {
         }
     }
 
+    /// A window on screen where its workspace says it is not: in view
+    /// with its workspace hidden, or parked with its workspace showing.
+    /// Everything else here believes the app: a frame write that
+    /// answered success, the frame read back after it, the move events.
+    /// An app that says it moved a window and did not, or moves one back
+    /// without an event, left it in front of the workspace switched to
+    /// (Chrome over one of two tiles, the other tile raised beside it)
+    /// until the next switch. The window server's own frame settles it,
+    /// on every rescan, and the workspace is laid out again from what is
+    /// true. Windows with a write still being checked, or in the user's
+    /// hand, are left to that.
+    fn sweep_misplaced(&mut self, live: &[LiveWindow]) {
+        if !self.enabled {
+            return;
+        }
+        let mons: Vec<Rect> = self.monitors.values().map(|m| m.info.frame).collect();
+        let mut again: Vec<WorkspaceId> = Vec::new();
+        for l in live.iter().filter(|l| l.on_screen) {
+            let (Some(at), Some(&id)) = (l.frame, self.by_handle.get(&l.handle)) else {
+                continue;
+            };
+            let m = &self.wins[id];
+            if m.w.away()
+                || !(m.w.kind.in_tree() || m.w.kind == WindowKind::Floating)
+                || self.txs.iter().any(|t| t.win == id)
+                || self.drag.is_some_and(|d| d.0 == id)
+            {
+                continue;
+            }
+            let shown = self.model.is_visible(m.ws);
+            if parking::is_parked(&at, &mons) != shown {
+                continue;
+            }
+            // Where we put it and still wrong: a hide that was given up
+            // on, asked again here without a word. Anywhere else is news.
+            if !at.approx_eq(&m.w.expected.unwrap_or(m.w.frame), MATCH_EPS) {
+                tracing::info!(
+                    app = %m.w.app_label(),
+                    window = ?m.w.handle,
+                    at = ?at,
+                    believed = ?m.w.frame,
+                    shown,
+                    "window is not where its app said; laying its workspace out again"
+                );
+            }
+            let m = &mut self.wins[id];
+            m.w.frame = at;
+            m.w.expected = None;
+            if !again.contains(&m.ws) {
+                again.push(m.ws);
+            }
+        }
+        for ws in again {
+            self.relayout(ws);
+        }
+    }
+
+    /// Ask a window in native fullscreen back onto the desktop (a
+    /// restore, a change of desk). Its Space does not survive a change of
+    /// monitors in any place the user finds again, and a layout cannot
+    /// hold a window that is not on the desktop; back on it, the window
+    /// takes the slot kept for it (`check_native_fullscreen`).
+    fn leave_fullscreen(&mut self, id: WindowId) {
+        let m = &mut self.wins[id];
+        if m.w.kind != WindowKind::NativeFullscreen {
+            return;
+        }
+        m.unfull = LEAVE_FULLSCREEN_TRIES;
+        self.ask_out_of_fullscreen(id);
+    }
+
+    fn ask_out_of_fullscreen(&mut self, id: WindowId) {
+        let m = &mut self.wins[id];
+        match self.p.set_fullscreen(m.w.handle, false) {
+            Ok(()) => {
+                tracing::info!(app = %m.w.app_label(), window = ?m.w.handle, "asked the window out of native fullscreen");
+                m.unfull = m.unfull.saturating_sub(1);
+            }
+            Err(e) => {
+                tracing::debug!(app = %m.w.app_label(), window = ?m.w.handle, "cannot leave fullscreen yet: {e}");
+                // A window that answers and still refuses will not be
+                // talked round; one that does not answer is behind a
+                // lock, and is asked for as long as that lasts.
+                if self.p.window_fullscreen(m.w.handle).is_some() {
+                    m.unfull = m.unfull.saturating_sub(1);
+                }
+            }
+        }
+    }
+
     /// A frame event is the usual sign of native fullscreen coming or
     /// going, but one can be missed (it arrives while a write of ours is
     /// in flight, or the app sends none); a tile filling its whole monitor,
@@ -2782,6 +2895,16 @@ impl<P: Platform> Reactor<P> {
             .collect();
         for id in due {
             self.check_native_fullscreen(id);
+            // Still there, and wanted on the desktop: asked again, and
+            // past the last try the slot kept for it is given up.
+            if self.wins[id].w.kind != WindowKind::NativeFullscreen {
+                continue;
+            }
+            if self.wins[id].unfull > 0 {
+                self.ask_out_of_fullscreen(id);
+            } else {
+                self.drop_held(id);
+            }
         }
     }
 
@@ -3007,6 +3130,7 @@ impl<P: Platform> Reactor<P> {
             last_refused: None,
             shape_until: on_word.then(|| self.now + SHAPE_RECHECK_FOR),
             off_screen: 0,
+            unfull: 0,
         });
         self.by_handle.insert(handle, id);
         self.dirty = true;
@@ -3125,6 +3249,7 @@ impl<P: Platform> Reactor<P> {
     }
 
     fn forget_window(&mut self, id: WindowId) {
+        self.drop_held(id);
         let ws = self.wins[id].ws;
         let next = self.detach(id);
         let m = self.wins.remove(id).expect("live window");
@@ -3889,9 +4014,14 @@ impl<P: Platform> Reactor<P> {
             self.relayout(ws);
             self.dirty = true;
         } else if !full && was {
-            self.wins[id].w.kind = WindowKind::Tiled;
-            self.attach(id, ws, true);
-            self.relayout(ws);
+            let m = &mut self.wins[id];
+            m.w.kind = WindowKind::Tiled;
+            m.unfull = 0;
+            // The slot a restore kept for it, else beside the focused tile.
+            if !self.try_restore_slot(id) {
+                self.attach(id, ws, true);
+                self.relayout(ws);
+            }
             self.dirty = true;
         }
         full

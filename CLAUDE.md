@@ -103,6 +103,16 @@ scripts/install.sh --upgrade                                                    
   is found only by `pick_up_missed` reading that same list. Lock and
   unlock also report screen changes with no screens, then the same
   screens; `on_screens_changed` does nothing for either.
+- An app's word on where a window is (the write's success, the frame
+  read back, move events) is not the last word: `sweep_misplaced`
+  checks the window server's frame on every rescan and lays out again
+  a workspace whose window is in view while hidden or parked while
+  shown. Don't drop it for "the verify already read the frame back".
+- A window in native fullscreen is saved as a tile, and a restore that
+  moves things (profile, desk; `restore_inner(.., out = true)`) or a
+  change of desk asks it out of fullscreen and holds its slot
+  (`Spec::held`, `Managed::unfull`). A start or hot swap must never
+  take a window out of fullscreen (`out = false`).
 - A new standard window is always a tile; a rule floats one, or the
   window's own word that it is a dialog (`Shape::dialog_like`: `AXModal`,
   or size not settable *and* the zoom button disabled or absent while

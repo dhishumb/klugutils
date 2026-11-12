@@ -48,11 +48,15 @@ pub struct WindowInfo {
 /// in on a Space being shown. A parked window is on screen; one whose app
 /// is hidden, one put away without being closed (Teams' close button),
 /// and every window behind a fullscreen Space are not.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LiveWindow {
     pub handle: WindowHandle,
     /// The owner; -1 when the window server does not say.
     pub pid: i32,
+    /// Where the window server has the window, in AX coordinates; `None`
+    /// when it does not say. Not the app's word: an app can answer a
+    /// frame write, and the read after it, for a window it never moved.
+    pub frame: Option<Rect>,
     pub on_screen: bool,
     /// On the normal window layer: not a menu, panel or overlay.
     pub normal: bool,

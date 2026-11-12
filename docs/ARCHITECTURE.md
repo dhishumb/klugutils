@@ -187,7 +187,19 @@ in place of the tiles, so switching back brings its Space back;
 focusing anything else of the workspace clears it.
 `move-node-to-workspace` takes it out of fullscreen
 (`Platform::set_fullscreen`) with its workspace already the target, and
-`check_native_fullscreen` tiles it there once it is back); a float
+`check_native_fullscreen` tiles it there once it is back. A snapshot
+saves it as a tile appended to its workspace's root. A restore that
+moves things (`restore_inner` with `out`: a profile, a desk) matches it
+like any window, marks the spec `held` for it (no other window takes
+the slot, no deadline prunes it), gives it the spec's workspace and
+asks it out with `leave_fullscreen`; so does a change of desk for
+every fullscreen window, before the monitors are synced. The ask is
+repeated by `sweep_native_fullscreen` while `Managed::unfull` has tries
+left (`LEAVE_FULLSCREEN_TRIES`; an unanswered try, behind a lock, is
+not counted), and back on the desktop the window takes the held slot
+through `try_restore_slot`. Past the last try, or when the window
+goes, `drop_held` prunes the slot. A start matches it too but only
+takes the workspace: nothing leaves fullscreen for a restart); a float
 rule floats, and so does a window no rule
 names whose `Shape` says dialog (`AXModal`, or size not settable with
 the zoom button disabled or absent while the close button answers; an
@@ -265,7 +277,12 @@ its app asked for its windows (`app_windows`), since nothing else
 would look again for a window whose create event never came or that a
 scan from a fullscreen Space could not see. What the app does not turn
 into a window of ours (`passed_over`) is not asked about again while
-it exists. A profile restore rescans every app before it matches.
+it exists. `sweep_misplaced` reads the list a third way, for its
+frames (`kCGWindowBounds`, the one account of a window's place that is
+not its app's): a window on screen that is in view with its workspace
+hidden, or parked with its workspace showing, and has no frame
+transaction or drag pending, gets that frame as its `frame` and its
+workspace laid out again. A profile restore rescans every app before it matches.
 A window coming back from hidden or minimized during a restore takes
 its slot (`try_restore_slot` in `set_away`).
 
@@ -550,7 +567,7 @@ tests with no permissions. The pure crates test logic directly (tree,
 layout, workspaces, parking, keymap, which-key clock, config, matcher,
 codec). `FakePlatform` misbehaves like real apps: `Behaviour {
 ignore_frames, min_size, grid }`, `set_resizable`, `user_set_frame` (a
-hand drag), `set_native_fullscreen`, `set_screens`, `set_mouse`. It
+hand drag), `set_native_fullscreen`, `move_silently`, `set_screens`, `set_mouse`. It
 logs every call (`FakeCall`) and queues the events macOS would send
 back. In `reactor/tests.rs`, `settle()` pumps events and runs every
 timer due within a second until quiet; `calls()` takes the log, so a
