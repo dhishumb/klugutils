@@ -590,30 +590,6 @@ pub const FIELDS: &[Field] = &[
         },
     },
     Field {
-        label: "work: branch template",
-        kind: Kind::Text,
-        help: "{key} {KEY} {slug} {type} {user}; e.g. feature/{key}-{slug}",
-        get: |c| c.work.branch_template.clone(),
-        set: |c, v| {
-            let t = v.trim();
-            if t.is_empty() || t.contains(' ') {
-                return Err("a branch name pattern without spaces".into());
-            }
-            c.work.branch_template = t.to_string();
-            Ok(())
-        },
-    },
-    Field {
-        label: "work: base branch",
-        kind: Kind::Text,
-        help: "the branch features start from; empty = the remote's default (origin/HEAD)",
-        get: |c| c.work.base_branch.clone(),
-        set: |c, v| {
-            c.work.base_branch = v.trim().to_string();
-            Ok(())
-        },
-    },
-    Field {
         label: "work: coding standards",
         kind: Kind::Text,
         help: "a markdown file (path) or the text itself; handed to the agent with every story",

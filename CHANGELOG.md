@@ -7,6 +7,114 @@ ships as one (see CLAUDE.md).
 
 ## [Unreleased]
 
+## [3.0.0] — 2026-11-11
+
+**3.0.0** (major: the story flow, keys and the store change). The story
+flow is four steps you move through, with no git: get the story (edit
+it in place), select the repos (suggested from your stored projects
+when a local model answers), answer four required questions, read and
+edit the plan in the Agent tab, then `s` starts the agent; `b` opens
+kludge's Git tab when the story is ready to test. Every app gets its
+own run profile, profiles start in order (each app once the one before
+it is up), and one launch can debug some apps and run the rest, with a
+`debug_ready` event once each debugger listens. `uv run` never syncs.
+
+### Upgrading
+
+`git fetch --tags && git checkout v3.0.0 && ./scripts/install.sh
+--upgrade`. Nothing to run: the store migrates itself (schema v11, kept
+as `issei.db.pre-3.0.0` first) and every existing app gets its default
+run profile once. `issei story prep` is gone (Pluck 3.25.0 stops
+offering it); the *branch template* and *base branch* settings are gone
+too (a stored value is ignored). launch.json entries are now named
+`issei: …`; the next debug run replaces the old `pr: …` ones.
+
+### Changed
+- **The story flow has no git.** Pick-up no longer fetches,
+  fast-forwards, checks out or cuts branches, refuses no dirty tree and
+  needs no git repo at all; the agent works in the repos as they are.
+  `issei story prep`, the story tab's old `b` (cut branches),
+  `work::git::prepare` and the *branch template* / *base branch*
+  settings are removed. The plan's rules say "work in the repos as they
+  are; never switch branches, commit or push unless asked".
+- **Four visible steps in the Agent tab.** Repos (a local model, when
+  one answers, suggests stored projects: Enter accepts; without one the
+  chat says so in one line), then the four planning questions, now all
+  required (an empty answer asks again; `s` no longer skips them), then
+  the plan written and shown in a plan pane, then `the agent has not
+  started — press s to start`. `s` starts the agent on the file as it
+  is on disk.
+- **The plan and the story text are edited inside the TUI.** A new
+  text area (`e`; Esc saves; no chords) replaces the jump to the
+  external editor for the plan (`w`, which now writes it and shows it
+  in the Agent tab) and for the story text (`e`, and `a` / `n` with
+  nothing to fetch). `r` (fetch again) asks before it replaces text that
+  differs from what is stored.
+- **`b` on the story tab opens kludge's Git tab** (`kludge --tab g`,
+  foreground, in the repo; a picker when the story has several). Without
+  kludge on `PATH` it says so.
+- **Every `uv run` issei spawns gets `--no-sync`** (run, test, debug,
+  pre-steps), so a launch never syncs against an index first.
+  `planned.argv` shows it; the stored command is unchanged.
+- **Run profiles start in order.** A profile keeps its apps' order
+  across projects, and a profile launch starts each app once the one
+  before it is up (a service) or has exited 0 (a task). In the Run
+  tab's picker the order apps are checked in is the set's order,
+  numbered beside each check; `p` saves it.
+- **launch.json entries are `issei: <app> (<env>)`** (was `pr: …`);
+  old `pr: ` entries are replaced on the next write. A debug launch
+  writes entries for its debugged apps only.
+- **`A` in the env grid opens one file** with `[local]` / `[dev]` /
+  `[qa]` / `[prod]` sections instead of four editor tabs. A section you
+  delete leaves that env alone; an unknown or duplicate section imports
+  nothing and says which line.
+- `done` events are now sent (they were documented and never emitted).
+
+### Added
+- **A default run profile per app**, made when the app is stored (named
+  after the app, or `<project>/<app>` when taken; local, run). Existing
+  apps get theirs once with the v11 migration; a profile you delete is
+  never made again, one you save over is yours. Removing an app or a
+  project drops it from profiles; renaming a project follows in them.
+  `issei profile list --json` gains `"default": true|false`.
+- **Mixed debug and run in one launch:** `issei launch … --debug-apps
+  api,web` (ids as `planned.apps[].app`; the others run). `--debug-wait`
+  holds debugged apps before their first line until a debugger attaches
+  (debugpy `--wait-for-client`, node `--inspect-brk`). `planned.apps[]`
+  gains `mode` and `adapter`.
+- **`debug_ready`** `{app, adapter, port, pid, root, cwd, launch_json,
+  config}` once a debugged app's debugger is listening (debugpy: its
+  LISTEN socket, never a connect, which would use up debugpy's one
+  client; node: `/json/version`; lldb: at spawn, `port` null), and
+  **`debug_fail`** `{app, adapter, port, reason}` when it never does,
+  followed by the usual `fail` and teardown. `all_up` waits for every
+  `debug_ready`. The Run tab shows a line for each.
+- **`issei launch --events <path>`:** the JSON event lines to a file
+  created `0600`, while the terminal gets text.
+- **debugpy without the index:** when the app's venv has debugpy, the
+  debug command runs the venv's python directly (no `uv run … --with
+  debugpy`); otherwise pre-flight says uv will fetch it. Every debugpy
+  command gets `-Xfrozen_modules=off` (no "frozen modules" warning).
+- **A debug command for hand-set apps:** an empty debug command is
+  derived from a Python run command (`python server.py`, `python -m
+  pkg`, `uv run python …`, `streamlit run x.py`, `uvicorn …`); one
+  that cannot be is a pre-flight error, never a run without the
+  debugger. Detection also guesses `server.py`.
+- **`issei app set <slug> <app> --run '<cmd>' --debug '<cmd>'`** (`--json`
+  gains `run`, `debug`).
+- **Run tab log: `y` copies** the shown log (`pbcopy`) and **`w` saves**
+  it to `logs/saved/<slug>-<app>-<stamp>.log` (`0600`); both work from
+  the app list, and the pane's title names them.
+- **The TUI sees outside writes:** a story, project, profile or setting
+  changed by the CLI or Pluck while the TUI is open shows within a
+  second (`PRAGMA data_version` plus a fingerprint of what the views
+  show), the selection kept.
+
+### Fixed
+- The plan file's `.issei/` is excluded in the git repo the root
+  actually sits in (walking up; worktrees followed), not only a `.git`
+  at the root; a root in no repo needs nothing.
+
 ## [2.2.1] — 2026-11-10
 
 **2.2.1** (patch): a uv project's venv is found where uv puts it. When

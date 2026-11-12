@@ -4,9 +4,9 @@
 
 Two halves in one TUI. **env**: one place for every project's `local` /
 `dev` / `qa` / `prod` env values, and a launcher that brings a set of
-apps up together or not at all. **work**: a Jira story in, its repos on
-feature branches, and a coding agent (over ACP) doing the story while
-you watch and steer.
+apps up together or not at all. **work**: a Jira story in, the repos
+it touches, a plan you can read and edit, and a coding agent (local
+model or ACP) doing the story while you watch and steer.
 
 ```
  issei   1 apps   2 env   3 run   │  4 story   5 agent   │  6 lint   7 settings   8 store   9 logs
@@ -45,8 +45,9 @@ Lint, settings, store and logs are global.
   local env (and, when there is no sample at all, supplies the keys:
   the review says so, and dev / qa / prod get them blank). Nothing is
   written into the repo.
-- **Edit** values in a grid (keys × envs), in your own editor, or one key
-  across many apps at once. `c` copies a column (dev → qa, then change
+- **Edit** values in a grid (keys × envs), in your own editor (`E` one
+  env; `A` all four in one file, a `[local]` / `[dev]` / `[qa]` /
+  `[prod]` section each), or one key across many apps at once. `c` copies a column (dev → qa, then change
   what differs); `I` imports a `.env`-style file from anywhere into the
   current column, merging over what is there. Secrets (by key name, or
   `#` to mark one) are masked until you press `*`, while editing too. Re-sync when the sample changes. Lint for
@@ -56,57 +57,65 @@ Lint, settings, store and logs are global.
   apps and Space checks an app or a whole project. Pre-flight checks
   ports, required values and commands first. Every service must open
   its port, every task must exit 0; if one fails, everything is torn
-  down and your original `.env` files are put back. A set you keep
-  coming back to (the three services of checkout against qa, in debug)
-  is a **run profile**: `p` saves the checked set with its env and
-  mode, and from then on it is one row at the top of the Run tab (Space
-  loads it, Enter starts it; `issei launch --profile checkout` from the
-  shell).
+  down and your original `.env` files are put back. Every app gets a
+  **run profile** of its own when it is added (named after the app, or
+  `project/app` when that name is taken): local, run mode, one row at
+  the top of the Run tab. A set you keep coming back to (db, then api,
+  then web, against qa) is a profile too: check the apps in the order
+  they should start (the number beside each check is its place), `p`
+  saves the set with its env and mode, Space loads it, Enter starts it,
+  `issei launch --profile checkout` from the shell. A profile starts
+  its apps in its order, each one once the one before it is up (a
+  service answers on its port, a task exited 0). In the Run tab's log
+  pane `y` copies the shown log (`pbcopy`) and `w` saves it to a file.
 - **Alias** a project (`e` in the projects list, or `issei alias`): the
   short name issei calls it in the list, in stories and on the CLI.
 - **Debug** with any editor. Apps start with inspector / debugpy listeners
   (Rust binaries are built with symbols and exposed by pid), and issei
-  writes `attach` entries into `.vscode/launch.json`. VS Code and nvim-dap
-  both read that file.
-- **Work a story** (tabs 4 and 5). `a` adds a story by Jira key or issue
-  URL and fetches it (the story API or Jira, set in Settings), or opens
-  your editor to paste the text when there is neither; `n` writes one
-  from scratch. As soon as the story has its text, the Agent tab opens
-  with the chat ready: issei asks which repos it touches and whether
-  you have anything to add. Type a project name, a directory or a git
-  URL, one per line (a directory issei does not know is scanned and
-  added to your projects, a URL is cloned under *clone dir*); anything
-  else is an instruction the agent gets. An empty line moves on to four
-  planning questions, one at a time: what should be true when it is
-  done, where the change goes, what must stay untouched, how it is
-  verified. Each answer becomes a line of the plan file's outline and
-  an empty line skips one; `s` skips them all. Then every repo goes on
-  a feature branch cut from an up-to-date base (`feature/{key}-{slug}`
-  by default; dirty trees are refused) and the coding agent starts on
-  the first repo with the plan file: the story, your instructions, the
-  outline, the repo list, the rules, your coding standards and, when
-  kludge has indexed the repo, the code that talks about the same
-  things. The chat continues with the agent: it proposes the steps
-  under your outline and waits for your yes (or follows the ones you
-  wrote with `w`), then every change it makes shows up in the chat as a line
-  (`± src/pay.rs (+12 −3)`) while the activity feed on the right has
-  the detail: its plan, each tool call as it runs, diffs, files
-  written, its stderr. Permission requests show up as a box (`y`
-  allow, `Y` always, `n` reject; or *auto approve* in Settings); `c`
-  cancels a turn mid-way, `i` types the next message. The transcript
-  is stored with the story, so it survives restarts and travels with
-  the database. `p` on the story tab still picks repos from a list and
-  `b` cuts the branches on their own.
+  writes `attach` entries (`issei: <app> (<env>)`) into
+  `.vscode/launch.json`. kludge (`F5`), VS Code and nvim-dap all read
+  that file. One launch can debug some apps and run the rest
+  (`--debug-apps`), and `--debug-wait` holds a debugged app before its
+  first line until a debugger attaches.
+- **Work a story** (tabs 4 and 5), in four steps you move through
+  yourself. *Get the story*: `a` adds one by Jira key or issue URL and
+  fetches it (the story API or Jira, set in Settings), `n` writes one
+  from scratch; `e` edits its text right there in the tab (Esc saves),
+  and `r` fetches again, asking first when that would replace text you
+  changed. *Select the repos*: `s` opens the Agent tab's chat, which
+  asks which of your projects the story touches; when a local model
+  answers, it suggests some from the projects you have stored (Enter
+  accepts, or type project names, directories or git URLs, one per
+  line; anything else is a note for the agent). Then four questions,
+  all required: what should be true when it is done, where the change
+  goes, what must stay untouched, how it is verified. *Write the plan*:
+  issei writes `.issei/<KEY>.md` in the first repo (the story, your
+  notes and answers, the repo list, the rules, your coding standards
+  and, when kludge has indexed the repo, the code that talks about the
+  same things) and shows it in the Agent tab, where `e` edits it in
+  place. *Move to the agent*: the tab says `the agent has not started —
+  press s to start`, and `s` starts it on the file as it is on disk.
+  No git happens on the way: the agent works in the repos as they are.
+  The chat continues with the agent: it proposes the steps and waits
+  for your yes, then every change it makes shows up in the chat as a
+  line (`± src/pay.rs (+12 −3)`) while the activity feed has the
+  detail: its plan, each tool call as it runs, diffs, files written,
+  its stderr. Permission requests show up as a box (`y` allow, `Y`
+  always, `n` reject; or *auto approve* in Settings); `c` cancels a
+  turn mid-way, `i` types the next message. The transcript is stored
+  with the story. When the story is ready to test, `b` on the story
+  tab opens kludge's Git tab on its repo (asking which one when there
+  are several) to make the branch there.
 
 ## Install
 
 ```sh
 git clone https://github.com/dhishumb/issei.git && cd issei
-git checkout v2.2.1             # optional: pin to the latest tagged release
+git checkout v3.0.0             # optional: pin to the latest tagged release
 ./scripts/install.sh            # cargo build --release → ~/.local/bin/issei
 ```
 
-To upgrade: `git fetch --tags && git checkout v2.2.1 && ./scripts/install.sh
+To upgrade: `git fetch --tags && git checkout v3.0.0 && ./scripts/install.sh
 --upgrade` (the binary only). `issei --version` says what is installed;
 [CHANGELOG.md](CHANGELOG.md) says what each version changed and whether
 anything has to be run after it (so far, nothing). See
@@ -146,9 +155,9 @@ fields.
 |---|---|
 | **1 apps** | the selected app's fields, one list, the debugger ones (debug command, pre-command, kind, program) as the last group: `Enter` edits a field or flips role / enabled, `Space` enables or disables the app, `r` re-syncs its sample. The tree on the left picks the app |
 | **2 env** | the selected app's keys × local / dev / qa / prod: `Enter` edits a cell, `a` adds a key, `d` deletes one, `c` copies a column, `E` / `A` open one env or all four in your editor, `I` imports a file, `S` sets a key across apps, `#` marks a secret, `*` reveals |
-| **3 run** | env and mode on top (`Space` cycles them: mode run / debug / test), the saved run profiles (`Space` or Enter loads one, `p` saves the checked set as one, `d` deletes the one under the cursor), then every project's apps (`Space` checks one or a whole project); Enter pre-flights then starts; in debug mode `w` writes the `launch.json` attach entries now (a debug run rewrites them with pids); then the running set (`l` into its log, `x` stops all, `r` relaunches, `n` a new launch) |
-| **4 story** | the selected story's text, your instructions, state and repos with their branches; `s` picks it up (the chat asks for repos and instructions, cuts the branches, starts the agent), `p` pick repos from a list, `b` branches only, `w` write the plan file and open it, `e` edit the text, `r` fetch again, `x` done |
-| **5 agent** | the chat (issei asking for repos, instructions and the planning questions, then the agent, with its changes as lines) and the activity feed; `i` type, an empty line moves on, `s` starts the agent now, `y`/`n` answer a permission request, `c` cancel the turn, `x` stop |
+| **3 run** | env and mode on top (`Space` cycles them: mode run / debug / test), the run profiles (one per app made for you, and yours: `Space` or Enter loads one, `p` saves the checked set as one, `d` deletes the one under the cursor), then every project's apps (`Space` checks one or a whole project; the number beside a check is its place in the start order); Enter pre-flights then starts; in debug mode `w` writes the `launch.json` attach entries now (a debug run rewrites them with pids); then the running set (`l` into its log, `y` copy the log, `w` save it, `x` stops all, `r` relaunches, `n` a new launch) |
+| **4 story** | the selected story's text, your notes, state and repos; `s` picks it up (the Agent tab asks for repos and the four questions, writes the plan, waits for `s`), `p` pick repos from a list, `e` edit the text in place (Esc saves), `w` write the plan and show it in the Agent tab, `b` open kludge's Git tab on a repo, `r` fetch again, `x` done |
+| **5 agent** | the chat (issei asking for repos and the planning questions, then the agent, with its changes as lines), the plan pane and the activity feed; `l` / `h` move between chat and plan, `e` edits the plan (Esc saves), `i` type, an empty line moves on (or accepts the suggested repos), `s` starts the agent, `y`/`n` answer a permission request, `c` cancel the turn, `x` stop |
 | **6 lint** | hygiene findings across every project; Enter jumps to the cell |
 | **7 settings** | everything else: timeouts, sample names, masking, and the story API / token / Jira / agent / git rules of the story tabs |
 | **8 store** | what issei keeps in its own SQLite store, read-only: every table with its row count, the selected table's rows (the first 500), Enter shows a row in full; secret env values and token / secret / password settings are masked; `r` reloads |
@@ -167,10 +176,13 @@ issei doctor                    # what the machine has for the agent; --apply pi
 issei launch payments --env local --mode run     # headless; Ctrl-C stops everything
 issei launch payments billing web --mode debug   # several projects as one set
 issei launch payments --env-policy project-wins  # keep the repo's own .env keys for this run
+issei launch --profile checkout --debug-apps api,web   # those two in debug, the rest run; --debug-wait holds them for a debugger
+issei launch payments --events /tmp/run.jsonl    # the JSON events to a 0600 file while the terminal gets text
 issei app set payments api --env-policy issei-wins   # that app's policy from now on (inherit = the setting)
 issei app set payments api --venv ../.venv           # the Python venv its commands run in (off | auto = look for one)
+issei app set payments api --run 'python server.py' --debug ''   # its run command; an empty debug = derive one from run
 issei profile save checkout payments billing web --env qa --mode debug
-issei launch --profile checkout                  # the saved set; issei profile list | rm checkout
+issei launch --profile checkout                  # the saved set, in its order; issei profile list | rm checkout
 issei alias payments-service-backend pay         # the name it goes by from now on
 issei restore                   # undo a run whose issei died: stop its apps, put back its .env files
 issei restore --dry-run         # say what that would do; --json on either; --run ID picks runs
@@ -180,7 +192,6 @@ issei store seal --check        # is the store key sealed to the recovery key? (
 issei store unlock              # after a rebuild: take the Keychain's one "Always Allow" by hand (install.sh does it)
 issei store check               # the dry run of the next open: what it would change, who has the store open (install.sh runs it first)
 issei story add PAY-12 --repos payments,web      # fetch from Jira (or --from-file story.txt)
-issei story prep PAY-12         # every repo onto its feature branch
 issei story plan PAY-12         # the plan file, with kludge's related code when it has an index
 issei story list | show PAY-12 | remove PAY-12
 issei token                     # the story API's bearer token: cached or fetched, how long it is good; --refresh, --json, --print (pipe only)
@@ -199,8 +210,13 @@ drives kludge): `list`, `env show`, `profile list`, `story list`,
 `app set`, `store export`, `store import`, `store seal`, `store
 recover` and `store check` take `--json` and print one JSON value with stable field names;
 `launch --json` prints one event per line (`type`: `preflight`,
-`planned`, `env`, `spawned`, `output`, `up`, `fail`, `all_up`,
-`stopping`, `down`). Data goes to stdout, messages to stderr; exit 0 is
+`planned`, `env`, `spawned`, `output`, `up`, `done`, `debug_ready`,
+`debug_fail`, `fail`, `all_up`, `stopping`, `teardown`, `down`), or
+writes them to a file with `--events <path>` while the terminal gets
+text. `debug_ready` comes once a debugged app's debugger is listening
+(`app`, `adapter`, `port`, `pid`, `root`, `cwd`, `launch_json`, `config`
+= the launch.json entry to pick); `profile list --json` marks the
+profiles issei made with `"default": true`. Data goes to stdout, messages to stderr; exit 0 is
 success, 1 the thing failed (not found, lint errors, an app that died),
 2 a usage error (an unknown verb or flag says `unrecognized`). `env
 set` reads the value from stdin and refuses a terminal, so a secret is
@@ -298,9 +314,13 @@ details and the list of everything that leaves issei.
    (`venv: <path> (found in <dir>)` or `(set)`) and warns when an app
    that runs Python has none; an exit on an import error names the
    venv, the `python` found, and the setting that fixes it. A Node app
-   gets its `node_modules/.bin` in front of `PATH`.
+   gets its `node_modules/.bin` in front of `PATH`. A `uv run` command
+   never syncs first: issei adds `--no-sync` (the venv is used as it
+   is; a sync against a private index is yours to run).
 3. Services are probed on their port; tasks must exit 0. When everything
-   is up, the Run tab says *all up*.
+   is up, the Run tab says *all up*. A profile's apps start in the
+   profile's order, each once the one before it is up (or, a task, has
+   exited 0); any other set starts together.
 4. The first failure, a `q`, or `x` in the Run tab sends SIGTERM to every
    group, SIGKILL after the grace period, then restores the `.env` files.
 
@@ -318,11 +338,24 @@ In debug mode issei starts:
 |---|---|---|
 | Node (`node`, `nodemon`, `tsx`, `ts-node` scripts) | `--inspect=127.0.0.1:<port>` | `node` attach by port |
 | Node (other scripts, e.g. `vite`) | `NODE_OPTIONS=--inspect=…` (warned) | `node` attach by port |
-| Python (uv) | `uv run --with debugpy python -m debugpy --listen …` | `debugpy` attach by port |
+| Python | `python -Xfrozen_modules=off -m debugpy --listen …` with the venv's own debugpy, else `uv run --no-sync --with debugpy python …` (uv fetches it: pre-flight says so) | `debugpy` attach by port |
 | Rust | `cargo build` then the dev binary | `lldb` attach by pid |
 
-Entries are named `pr: <app> (<env>)` plus a compound `pr: all (<env>)`;
-a later run replaces only those and keeps your own. A set that spans
+An app whose debug command is empty gets one from its run command when
+that runs Python (`python server.py`, `python -m pkg`, `uv run python …`,
+`streamlit run app.py`, `uvicorn …`); one that cannot be derived is a
+pre-flight error, never a run without the debugger. `--debug-apps a,b`
+debugs those apps and runs the rest in one launch; `--debug-wait`
+holds a debugged app before its first line until a debugger attaches
+(debugpy `--wait-for-client`, node `--inspect-brk`). A debugged app's
+debugger is reported once it listens (the Run tab's line, the
+`debug_ready` event), found without ever connecting to it.
+
+Entries are named `issei: <app> (<env>)` plus a compound `issei: all
+(<env>)` (entries named `pr: …` by issei before 3.0 are replaced too);
+a later run replaces only those and keeps your own. In kludge, `F5`
+lists them; `F9` sets a breakpoint, `F10` / `F11` step, `Shift-F5`
+detaches and leaves the app running. A set that spans
 projects writes each repo's own entries into its own `launch.json`. The Debug tab shows
 the entries and `w` writes them before any run (an lldb entry then asks
 the editor to pick the process), so the editor side is ready in advance. The same file works
@@ -340,7 +373,7 @@ On macOS, attaching lldb to a process needs Developer Tools access (the
 one-time prompt, or `DevToolsSecurity -enable`). If attach is refused,
 enable *rust launch fallback* in Settings to also get a `launch` entry.
 
-## The work half: Jira, branches, the agent
+## The work half: Jira, the plan, the agent
 
 **The story API.** Where Jira sits behind a work service, Settings →
 *work: story api url* names it, *story api method* (`POST`) and *story
@@ -354,7 +387,9 @@ the store until it expires (every call, and the next start, reuses it)
 and fetched again after a 401. The reply is read as a
 Jira issue document wherever it sits (top level, `issue`, `data`,
 `issues[0]`); anything else lands in the story's text as it came, so
-you can see what the API said. The token and secret are masked in
+you can see what the API said and tidy it with `e` (in the tab; Esc
+saves). `r` fetches again and asks before it replaces text you
+changed. The token and secret are masked in
 Settings and the store, never logged, and scrubbed from any error the
 endpoint echoes. From the shell, `issei token` says whether the token
 is cached or was fetched and how long it is good (never the token;
@@ -372,51 +407,50 @@ id.atlassian.com, or a Data Center personal access token with *jira
 auth* = `bearer`). issei calls the v2 REST API, which works on Cloud and
 Server alike, and keeps the summary, description, status and type. The
 story API wins when both are set. Without either a story is still a
-story: `a` stores the key and URL and opens your editor to paste the
-text.
+story: `a` stores the key and URL and opens the text for you to paste
+in, right in the tab.
 
-**Picking a story up.** The moment a story has its text (fetched, or
-saved from your editor) the Agent tab opens with the chat ready to
-type, and issei asks for the repos and anything you want the agent to
-know. Each line is one of four things: a stored project's name, a
-directory (`~/src/payments`; one issei does not know is scanned for
-apps and added to your projects, so the env half knows it too), a git
-URL (cloned under *clone dir*, then the same), or an instruction,
-which is kept with the story and goes into the brief under
-*Instructions from the developer*. Repos that kludge has indexed are
-said so. An empty line moves on to the planning questions: done when,
-where, do not touch, verify with. issei has no model of its own, so
-these are fixed, but they are the questions a reviewer asks, and the
-answers are what the agent plans against: they head the plan file's
-Plan section and the agent proposes the steps under them (the story
-tab shows them as *Your plan outline*). An empty answer skips a
-question; `s` at any point skips the rest, cuts the branches and
-starts the agent. The same `s` on the story tab does whatever is next
-(ask, cut, start), and `i` on the agent tab with nothing running
-starts asking.
+**Picking a story up.** `s` on the story (or the moment a fetched
+story lands) opens the Agent tab with the chat ready, and the steps
+follow one at a time; the chat's title says which of four it is on.
 
-**Branches.** Every repo a story touches is a stored project (the env
-half's list), so the same repo serves both halves. *branch template*
-takes `{key}` (lowercase), `{KEY}`, `{slug}` (from the summary),
-`{type}` (the issue type) and `{user}`; *base branch* is where features
-start from (empty = the remote's default). `b` fetches, fast-forwards the
-base and creates the branch, or checks it out if it exists; a dirty tree
-or a base that cannot fast-forward stops it with the reason. Missing
-repos are cloned under *clone dir* and onboarded on the spot.
+1. *Repos.* When a local model server answers, issei sends it the
+   story and the list of your stored projects (names, directory names,
+   app ids and kinds; no paths, notes or values) and asks which ones
+   the story touches; the chat shows the suggestion (`suggested:
+   payments, web — Enter accepts`). Without a model the chat says so
+   and you type them. Each line is a stored project's name, a
+   directory (`~/src/payments`; one issei does not know is scanned for
+   apps and added to your projects, so the env half knows it too), a
+   git URL (cloned under *clone dir*, then the same), or a note, which
+   is kept with the story and goes into the brief under *Instructions
+   from the developer*. An empty line moves on.
+2. *Four questions*, all required (an empty answer asks again): done
+   when, where, do not touch, verify with. They are the questions a
+   reviewer asks, and the answers head the plan file's Plan section.
+3. *The plan* is written and shown in the Agent tab's plan pane; `e`
+   edits it there (Esc saves), `l` / `h` move between chat and plan.
+4. *The agent* waits: `the agent has not started — press s to start`.
+   `s` starts it on the plan as it is on disk.
+
+No git is involved: issei never fetches, checks out or makes a branch,
+and a directory that is not a git repo is fine. When the story is ready
+to test, `b` on the story tab opens kludge's Git tab (`kludge --tab g`)
+in the story's repo, asking which one when there are several, and the
+branch is made there; without kludge on `PATH` issei says so.
 
 **The plan file.** The handover to the agent is a markdown file,
 `.issei/<KEY>.md` at the root of the story's first repo: the story, your
-instructions from the chat, the repos and their branches, the rules,
-your *coding standards*, related code from kludge's index when there
-is one, and a **Plan** section headed by your answers to the planning
-questions.
-`w` writes it from the story and opens it in your editor, so you can
-lay out the steps yourself before anything runs; `s` writes it if it is
-not there yet and hands the agent the file as it is on disk, telling it
-to propose a plan in that section and wait for a yes when you left it
-empty, or to follow yours when you did not. A second `w` asks before
-rewriting it (n opens it as it is). The directory is kept out of git
-through `.git/info/exclude`, so the team's repo is untouched;
+notes from the chat, the repos, the rules, your *coding standards*,
+related code from kludge's index when there is one, and a **Plan**
+section headed by your answers to the planning questions. `w` on the
+story tab writes it (asking before it rewrites one; n shows it as it
+is) and shows it in the Agent tab, so you can lay out the steps
+yourself before anything runs; `s` hands the agent the file as it is on
+disk, telling it to propose a plan in that section and wait for a yes
+when you left it empty, or to follow yours when you did not. The
+directory is kept out of git through the `info/exclude` of the repo the
+root sits in (found by walking up), so the team's repo is untouched;
 `issei story plan <KEY>` writes it from the shell.
 
 **The agent.** Two kinds, and *work: agent* = `auto` (the default)
@@ -458,9 +492,10 @@ asks the client for are done by issei, everything else arrives as
 permission requests you answer the same way. Extra `KEY=value` pairs go
 in *agent env*.
 
-Either way the first message carries the story, your instructions,
-every repo path and branch, a few rules (stay on the branch, do not
-commit or push unless asked, run the tests, report file by file), your
+Either way the first message carries the story, your notes, every
+repo path, a few rules (work in the repos as they are, do not switch
+branches, commit or push unless asked, run the tests, report file by
+file), your
 *coding standards* (a markdown file or text), and up to *index chunks*
 snippets from kludge's repo index. Every change the agent makes is a
 line in the chat (`± src/pay.rs (+12 −3)`, `wrote src/new.rs`), so the
@@ -485,9 +520,10 @@ written, never required.
 
 | Path | What |
 |---|---|
-| `issei.db` | the store: settings, projects, apps, env values, run history, stories, their repos and branches, agent transcripts |
+| `issei.db` | the store: settings, projects, apps, env values, run profiles, run history, stories, their repos, agent transcripts |
 | `launch/<project>.json` | the last generated attach configs |
 | `logs/issei.log` | the tool's own log (`ISSEI_LOG=debug` for more) |
+| `logs/saved/` | app logs you saved with `w` on the Run tab (never swept) |
 
 The *store* tab (`8`) shows every table in `issei.db` with its rows,
 secrets masked. The store is a 0600 file in a 0700 directory and prod

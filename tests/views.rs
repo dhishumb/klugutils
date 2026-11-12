@@ -1476,7 +1476,7 @@ fn settings_are_grouped_and_scroll_to_the_cursor() {
     assert!(
         text.contains("work: agent")
             || text.contains("work: clone dir")
-            || text.contains("work: branch template"),
+            || text.contains("work: coding standards"),
         "{text}"
     );
     assert!(

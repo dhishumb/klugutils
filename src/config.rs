@@ -83,11 +83,6 @@ pub struct WorkConfig {
     pub agent_env: Vec<String>,
     /// Where repos a story needs are cloned when missing.
     pub clone_dir: String,
-    /// Branch name; `{key}`, `{KEY}` (lowercase / as is), `{slug}` (from the
-    /// summary), `{type}` (issue type, lowercase), `{user}`.
-    pub branch_template: String,
-    /// The branch to start from; empty = the remote's default branch.
-    pub base_branch: String,
     /// Coding standards handed to the agent: a path to a markdown file,
     /// or the text itself.
     pub standards: String,
@@ -138,8 +133,6 @@ impl Default for WorkConfig {
             agent_command: vec!["copilot".into(), "--acp".into()],
             agent_env: Vec::new(),
             clone_dir: String::new(),
-            branch_template: "feature/{key}-{slug}".into(),
-            base_branch: String::new(),
             standards: String::new(),
             auto_approve: false,
             kludge_db: String::new(),
