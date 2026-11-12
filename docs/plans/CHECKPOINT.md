@@ -4,6 +4,16 @@ Plan: `docs/plans/road-to-1.0.md` (done). Now: 1.1.0, driven by the user's feedb
 
 ## State (2026-11-05)
 
+- **3.0.0** (2026-11-11): the user, directly: "i want ermine to always just have one
+  window. if that is a setting that should be on by default" and "private or odinary
+  should be inherited from where they start". `window.single` defaults to true (a frozen
+  interface changes meaning, hence the major). `open_tab` and `open_window_here` take the
+  current tab's privacy (typed `open -t`/`-b`/`-w`, `help -t`, marks, download view);
+  what starts outside a tab passes None (`instance.open`, RPC `tab.open`, sessions,
+  `:undo`). RPC unchanged, protocol 1. Open: from a private tab there is no command for
+  an ordinary tab (switch tabs, or `ermine-cli open URL`); `ermine://tabs` and the
+  `:tab-select` completion still do not mark private tabs. perf.py not run.
+
 - **2.2.0 published** (2026-11-11): private tabs instead of private windows and
   `window.single`, asked for through the Pluck session (pluck-a2; Pluck 3.23.0 gates on
   `version.features` `private-tabs`). A private pane holds an `Rc<Private>` (request
