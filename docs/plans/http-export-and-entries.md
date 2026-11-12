@@ -194,7 +194,11 @@ An entry never holds `Authorization`, `Cookie`, `Host` or
     request, exactly as today. `--entry` with no match: exit 1 `the curl
     matches no request of flows`.
   - `--dry-run`: the same decision, nothing saved, `created` / `updated`
-    false.
+    false, exit 0 for any match: `entry` = `--entry`, else the first
+    captured value, else `null` (no exit 2 for a match that captures
+    nothing), and a taken name is not checked (no `entry exists`). Pluck
+    runs it first without `--entry`, asks for the name prefilled with
+    `entry`, then runs it for real with `--entry`.
   - `--json`: `{"kind": "entry" | "request", collection, matched: <path> |
     null, entry: <name> | null, vars: {...}, headers: [names], dropped:
     [names], created: bool, updated: bool}` - for a request, the
