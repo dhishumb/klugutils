@@ -7,6 +7,37 @@ ships as one (see CLAUDE.md).
 
 ## [Unreleased]
 
+## [3.1.0] — 2026-11-12
+
+**3.1.0** (minor: a new verb). Look Jira issues up by key or by
+person; SQLCipher 4.20 for a SQLite advisory. *Upgrading:* nothing to
+run (the store's form is unchanged; 3.0.0 still opens it).
+
+### Added
+- `issei story find <query> [--all] [--json]`: a key in any case
+  (`proj-2134`), an issue URL, `@<userid>` (the assignee: the username
+  on Server / Data Center; the email, a name or the account id on
+  Cloud, looked up) or `@me`. A search lists open issues
+  (`statusCategory != Done`; `--all` adds done ones), newest updated
+  first, at most 50. `--json`: `[{key, summary, status, type, assignee,
+  updated, url, stored}]` (`updated` RFC 3339 UTC, `stored` = the store
+  has it). Nothing is stored. Exit 3 when there is no Jira URL / token
+  or Jira refuses it (401 / 403), 1 when the issue or user is not
+  found, 2 on a usage error. Cloud searches go to `/search/jql` (the
+  old `/search` is gone there).
+- `issei fake story --cloud`, and the fake Jira answers `serverInfo`,
+  `user/search` and a search, for the tests.
+
+### Security
+- rusqlite 0.42: SQLCipher 4.20.0 on SQLite 3.54.1, for RUSTSEC-2026-0502
+  (CVE-2026-119375 in C SQLite). Checked both ways: a store written by
+  3.0.0 opens under 3.1.0 and 3.0.0 reads one 3.1.0 wrote.
+
+### Changed
+- A story key is documented as `[A-Za-z][A-Za-z0-9_]*-[0-9]+` in any
+  case; `story add pay-12` stores `PAY-12` (it already did; now tested
+  and said).
+
 ## [3.0.0] — 2026-11-11
 
 **3.0.0** (major: the story flow, keys and the store change). The story

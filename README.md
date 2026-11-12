@@ -111,11 +111,11 @@ Lint, settings, store and logs are global.
 
 ```sh
 git clone https://github.com/dhishumb/issei.git && cd issei
-git checkout v3.0.0             # optional: pin to the latest tagged release
+git checkout v3.1.0             # optional: pin to the latest tagged release
 ./scripts/install.sh            # cargo build --release → ~/.local/bin/issei
 ```
 
-To upgrade: `git fetch --tags && git checkout v3.0.0 && ./scripts/install.sh
+To upgrade: `git fetch --tags && git checkout v3.1.0 && ./scripts/install.sh
 --upgrade` (the binary only). `issei --version` says what is installed;
 [CHANGELOG.md](CHANGELOG.md) says what each version changed and whether
 anything has to be run after it (so far, nothing). See
@@ -191,7 +191,8 @@ issei store import ~/issei.export --rewrite /Users/old=/Users/new   # on the new
 issei store seal --check        # is the store key sealed to the recovery key? (store recover puts it back)
 issei store unlock              # after a rebuild: take the Keychain's one "Always Allow" by hand (install.sh does it)
 issei store check               # the dry run of the next open: what it would change, who has the store open (install.sh runs it first)
-issei story add PAY-12 --repos payments,web      # fetch from Jira (or --from-file story.txt)
+issei story add pay-12 --repos payments,web      # fetch from Jira (or --from-file story.txt); any case, stored as PAY-12
+issei story find @sam          # Jira issues assigned to sam (@me: yours), open ones, newest first; a key or URL finds one; --all, --json; stores nothing
 issei story plan PAY-12         # the plan file, with kludge's related code when it has an index
 issei story list | show PAY-12 | remove PAY-12
 issei token                     # the story API's bearer token: cached or fetched, how long it is good; --refresh, --json, --print (pipe only)
@@ -206,7 +207,7 @@ issei env unset payments api qa OLD_KEY OTHER  # all or nothing
 
 **Driving issei from a program** (Pluck's launcher does, the way it
 drives kludge): `list`, `env show`, `profile list`, `story list`,
-`story show`, `lint`, `doctor`, `restore`, `env set`, `env unset`,
+`story show`, `story find`, `lint`, `doctor`, `restore`, `env set`, `env unset`,
 `app set`, `store export`, `store import`, `store seal`, `store
 recover` and `store check` take `--json` and print one JSON value with stable field names;
 `launch --json` prints one event per line (`type`: `preflight`,
@@ -409,6 +410,15 @@ Server alike, and keeps the summary, description, status and type. The
 story API wins when both are set. Without either a story is still a
 story: `a` stores the key and URL and opens the text for you to paste
 in, right in the tab.
+
+A key is letters, digits and `_`, a `-`, then the number (`PR_X9-21`),
+typed in any case and kept upper case. `issei story find` looks issues
+up without storing them: a key or URL finds that one, `@<userid>` the
+open issues assigned to that person (the username on Server / Data
+Center; on Cloud the email, a name or the account id, looked up for
+you), `@me` yours; `--all` adds done ones, at most 50, newest updated
+first. It needs Jira itself (a key alone also goes through the story
+API); exit 3 means no Jira URL / token or Jira refused it.
 
 **Picking a story up.** `s` on the story (or the moment a fetched
 story lands) opens the Agent tab with the chat ready, and the steps
