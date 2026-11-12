@@ -77,5 +77,5 @@ Work Mac: done 2026-11-06. The user upgraded each product by hand (not upgrade-a
 - **Pluck 3.24.0:** Run is one row per project or profile (Enter run, Ctrl+t test, Left/Right env, prod confirms); HTTP import from a link (Kludge 7.7.0; a token on stdin only) and an Auth row per send.
 - **Pluck 3.25.0:** Shift+Enter debugs in a new tab of Ply's `debug` session (Issei 3.0 `--debug-apps`/`--events`, Kludge 8.0 `debug --set` on the left at 65%, Ply 3.5 manual tiling); per-app run or debug chooser; stories branch in Kludge's Git tab. Events file 0600 in the outside dir. All against contracts and fakes; not run on the real stack. Ply passes PATH only; 3.25.1 sends UV_PROJECT_ENVIRONMENT as `env K=V` in front of issei.
 - **Ply 3.5.1** fixes the installer's relaunch miss (pgrep skipped the window as an ancestor).
-- **Install order (both Macs):** Ply 3.5.1, Kludge 7.7.0 (then 8.0.0 when tagged), Issei 3.0.0, Ermine 3.0.0, Pluck 3.25.1.
+- **Install order (both Macs):** Ply 3.5.1, Kludge 8.0.0, Issei 3.0.0, Ermine 3.0.0, Pluck 3.25.2.
 - **Home Mac, 2026-11-11 19:41:** Kludge 7.6.1 (already installed by its session), Issei 2.2.1 (store v9 → v10, copy at issei.db.pre-2.2.1), Pluck 3.17.3 → 3.22.1 (backup pre-3.22.1; daemon on 3.22.1, hotkeys ok). Work Mac: not yet.
