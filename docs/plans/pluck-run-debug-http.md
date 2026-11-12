@@ -105,6 +105,12 @@ Pluck repo: /Users/vgupta/source/rust/clippro/pluck (Rust, egui). Current releas
   - Gate on `kludge --version` ≥ 7.7.0, read once with the install.
   - Fixtures under src/sources/testdata/ named `kludge-7.7-spec-*.json`, each with a `_fixture` note that it follows the contract, not a live read.
 
+**Step 2 also covers Issei 3.0's other changes:**
+- `issei story prep` is removed. On a story row, replace it with "Branch in Kludge's Git tab": take the repo roots from `issei story show <key> --json`. With one root, run `ply run` (pane picker) `--cwd <root> -- kludge --tab g`; with several, ask which first. Gate it on issei ≥ 3.0; before 3.0, keep prep.
+- Profiles with `"default": true` (generated per app) are left out of the Run list.
+- The event channel is `issei launch … --events <0600 path>`, JSON lines to the file, text on the terminal. B3 is settled: use that.
+- launch.json names change from `pr: ` to `issei: `; match on `debug_ready.config`, never a prefix.
+
 **Step 2 (3.25.0): Part B.** Start only when I send the Ply contract (`--split left`, `--size`, `--new --tab`). Issei 3.0.0's contract (proposed, not built):
 - `issei launch … --debug-apps a,b`: ids as `planned.apps[].app`, bare in one project or `slug/app` across projects. Exit 2 when unknown, or when combined with `--mode debug|test`.
 - `--debug-wait`.
