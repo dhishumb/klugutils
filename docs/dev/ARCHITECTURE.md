@@ -319,7 +319,7 @@ Shell (the active window's fields) + others: Vec<WindowSlot>
 ### Windows
 
 The shell's own fields (`window`, `gfx`, `tabs`, `current`, `state`, `closing_panes`,
-`private`, `context`, ...) always describe the **active** window. Every other window is a
+...) always describe the **active** window. Every other window is a
 `WindowSlot` in `Shell::others` (`shell/windows.rs`). To handle an event for another window
 the shell swaps that slot in, runs the handler, and swaps back:
 
@@ -338,8 +338,17 @@ never keep an index across a swap.
 
 New windows (`:open -w`, session restore, `tab-give`) are requested with `open_window` /
 `open_window_tabs`, which push a `PendingWindow`; the free function `after()` creates them
-where the `ActiveEventLoop` is at hand (`take_pending_windows`, `add_window`). A private
-window owns its own CEF `RequestContext` and stays out of history and sessions.
+where the `ActiveEventLoop` is at hand (`take_pending_windows`, `add_window`). With `window.single`
+`take_pending_windows` hands the event loop nothing and opens each would-be window's tabs
+in the active window (`adopt_window`), so every path that asks for a window is covered
+at one place; `load_session_tabs` merges a session's windows itself, to keep their order.
+
+Privacy belongs to tabs, not windows: a private pane holds an `Rc<Private>` (an in-memory
+CEF `RequestContext` and a fingerprinting key), shared by the panes of its tab, the
+pop-ups they open and the tabs opened from their links, and dropped with the last of
+them. `create_pane` takes it; history, sessions, `closed_tabs`, passwords, discard and
+retention ask the pane (`pane_private`, `tab_private`). Panes never move between tabs of
+different privacy (`panes::same_privacy`).
 
 ### Tabs and panes
 

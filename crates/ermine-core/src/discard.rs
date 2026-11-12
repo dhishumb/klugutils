@@ -5,7 +5,7 @@
 //! it again loads the URL in a new one. This module decides which panes go, from facts the
 //! shell gathers ([`PaneFacts`]): a background pane unused for `tabs.discard.after` minutes,
 //! or, under memory pressure, the least recently used one, never a pane that is on screen,
-//! pinned, in a private window, capturing, downloading, has DevTools open, or that the page
+//! pinned, in a private tab, capturing, downloading, has DevTools open, or that the page
 //! probe found playing media or holding unsaved form edits.
 //!
 //! The memory-pressure reading on Linux ([`low_memory`]) is pure too: the shell passes the
@@ -27,7 +27,7 @@ pub struct PaneFacts {
     /// Its tab is pinned (Chrome does not exempt pinned tabs; qutebrowser users pin what
     /// matters to them).
     pub pinned: bool,
-    /// In a private window: its page cannot come back from anywhere.
+    /// In a private tab: its page cannot come back from anywhere.
     pub private: bool,
     /// The page has camera, microphone or screen access.
     pub capturing: bool,
@@ -60,7 +60,7 @@ pub fn protected(f: &PaneFacts) -> Option<&'static str> {
     } else if f.pinned {
         "pinned"
     } else if f.private {
-        "in a private window"
+        "in a private tab"
     } else if f.capturing {
         "using the camera, microphone or screen"
     } else if f.devtools {
@@ -146,7 +146,7 @@ mod tests {
             (|f| f.current = true, "in the current tab"),
             (|f| f.discarded = true, "already discarded"),
             (|f| f.pinned = true, "pinned"),
-            (|f| f.private = true, "in a private window"),
+            (|f| f.private = true, "in a private tab"),
             (
                 |f| f.capturing = true,
                 "using the camera, microphone or screen",

@@ -464,8 +464,9 @@ impl Shell {
         self.caret_call("selectedLink()", move |s, result| match result {
             Ok(serde_json::Value::String(url)) => {
                 if tab {
+                    let private = s.cur_private();
                     let pos = s.new_tab_index(true);
-                    s.open_tab(&url, false, pos);
+                    s.open_tab_in(&url, false, pos, private);
                 } else {
                     s.navigate(&url);
                 }

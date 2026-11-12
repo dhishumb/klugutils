@@ -917,7 +917,7 @@ Query parameters taken out of a page's or frame's URL before the request goes ou
 
 ### content.fingerprinting
 
-Disguise what a page can read to tell this browser apart from others, as Brave's fingerprinting protection does. `standard`: what a page reads back from a canvas (`toDataURL`, `toBlob`, `getImageData`), from WebGL (`readPixels`) and from Web Audio (an `AudioBuffer`'s samples, an analyser's data) carries a little noise no one sees or hears, the GPU's model is left out of WebGL's renderer string, `navigator.hardwareConcurrency` and `navigator.deviceMemory` report a value at or below the real one, and `navigator.userAgentData.getHighEntropyValues` reports versions without their minor numbers. The noise is the same for one site (registrable domain) in all its tabs and frames, different for every other site and new at every start (and in every private window), so sites cannot recognise you across sites or runs by it. `strict` also gives WebGL a generic vendor and renderer, reports the window's size as the screen's and the window at the screen's corner, removes `navigator.getBattery` and lists one media device per kind before a permission. `off` leaves pages alone. Takes URL patterns, matched against the page in the tab (its frames follow it) on scheme, host and port. Applies to pages loaded after a change. `ermine://security` shows the level of each open page.
+Disguise what a page can read to tell this browser apart from others, as Brave's fingerprinting protection does. `standard`: what a page reads back from a canvas (`toDataURL`, `toBlob`, `getImageData`), from WebGL (`readPixels`) and from Web Audio (an `AudioBuffer`'s samples, an analyser's data) carries a little noise no one sees or hears, the GPU's model is left out of WebGL's renderer string, `navigator.hardwareConcurrency` and `navigator.deviceMemory` report a value at or below the real one, and `navigator.userAgentData.getHighEntropyValues` reports versions without their minor numbers. The noise is the same for one site (registrable domain) in all its tabs and frames, different for every other site and new at every start (and in every private tab), so sites cannot recognise you across sites or runs by it. `strict` also gives WebGL a generic vendor and renderer, reports the window's size as the screen's and the window at the screen's corner, removes `navigator.getBattery` and lists one media device per kind before a permission. `off` leaves pages alone. Takes URL patterns, matched against the page in the tab (its frames follow it) on scheme, host and port. Applies to pages loaded after a change. `ermine://security` shows the level of each open page.
 
 - Type: `String`
 - Default: `"standard"`
@@ -950,7 +950,7 @@ Load a page asked for as `http://` (typed, a link, a bookmark, a redirect) over 
 
 ### content.retention.forget_after
 
-Minutes after a site's last page closed before Ermine forgets the site: its cookies, its site storage (local storage, IndexedDB, Cache Storage, service workers and the rest of what a site stores) and its history rows. A site is one registrable domain (`mail.example.com` and `www.example.com` are `example.com`); it stays while a page of it is open in a non-private window, and its clock starts again when it closes again. Cookies of sites that never had a page of their own (third-party frames) go once they have not been read for as long. Hosts on `content.retention.keep` are never forgotten. At startup, and when the setting is turned on, sites not kept and not open whose last visit is older are forgotten at once. `0` forgets nothing. The HTTP cache is shared by all sites and stays. `ermine://retention` lists what is pending and what was forgotten; `:retention-forget` forgets now.
+Minutes after a site's last page closed before Ermine forgets the site: its cookies, its site storage (local storage, IndexedDB, Cache Storage, service workers and the rest of what a site stores) and its history rows. A site is one registrable domain (`mail.example.com` and `www.example.com` are `example.com`); it stays while a page of it is open in a tab that is not private, and its clock starts again when it closes again. Cookies of sites that never had a page of their own (third-party frames) go once they have not been read for as long. Hosts on `content.retention.keep` are never forgotten. At startup, and when the setting is turned on, sites not kept and not open whose last visit is older are forgotten at once. `0` forgets nothing. The HTTP cache is shared by all sites and stays. `ermine://retention` lists what is pending and what was forgotten; `:retention-forget` forgets now.
 
 - Type: `Int`
 - Default: `0`
@@ -1950,7 +1950,7 @@ Show tooltips on tabs. Note this setting only affects windows opened after it ha
 
 ### tabs.discard.after
 
-**Ermine** · Minutes a background pane may go unused before Ermine discards it to give its memory back: its web view and renderer process close, it keeps its place, title and name in the tab bar (dimmed) and `ermine://tabs`, and showing it again reloads its URL. Under memory pressure the least recently used background pane goes at once. Never discarded: the panes of a window's current tab, pinned tabs, private windows, pages using the camera, microphone or screen, playing media or holding form edits, downloading, or with DevTools open. `0` never discards (also under pressure); takes URL patterns, so `0` for a site exempts it. Back/forward history does not survive a discard.
+**Ermine** · Minutes a background pane may go unused before Ermine discards it to give its memory back: its web view and renderer process close, it keeps its place, title and name in the tab bar (dimmed) and `ermine://tabs`, and showing it again reloads its URL. Under memory pressure the least recently used background pane goes at once. Never discarded: the panes of a window's current tab, pinned tabs, private tabs, pages using the camera, microphone or screen, playing media or holding form edits, downloading, or with DevTools open. `0` never discards (also under pressure); takes URL patterns, so `0` for a site exempts it. Back/forward history does not survive a discard.
 
 - Type: `Int`
 - Default: `30`
@@ -2041,7 +2041,14 @@ Set the main window background to transparent.
 
 ### window.fullscreen
 
-Open every window fullscreen: the first one at startup, new ones (`:open -w`, a restored session) and private windows. On macOS that is the system's full-screen mode, the window in its own Space. `:fullscreen` still toggles it; Escape does not leave it (`fullscreen --leave` leaves only fullscreen a page asked for). Applies to windows opened after a change.
+Open every window fullscreen: the first one at startup and new ones (`:open -w`, a restored session). On macOS that is the system's full-screen mode, the window in its own Space. `:fullscreen` still toggles it; Escape does not leave it (`fullscreen --leave` leaves only fullscreen a page asked for). Applies to windows opened after a change.
+
+- Type: `Bool`
+- Default: `false`
+
+### window.single
+
+Keep Ermine to one window: whatever would open another opens as a tab of it instead. That is `:open -w` and the other `-w`/`--window` flags (`tab-clone`, `undo`, `back`, `forward`, `navigate`, `help`, `bookmark-load`, `quickmark-load`), `new_instance_open_target = window` and `private-window` (a private tab), RPC `tab.open` with `window: "new"`, and `:tab-give` without a window id (the tab stays where it is). A session saved with several windows is restored into the one window: its active window's tabs first, then each other window's tabs in their saved order, none dropped; saved again, it is a one-window session. Windows that are open when the setting is turned on stay until they are closed.
 
 - Type: `Bool`
 - Default: `false`
@@ -3291,7 +3298,7 @@ Level for console (stdout/stderr) logs. Ignored if the `--loglevel` or `--debug`
 
 ### passwords.save
 
-Offer to save a login when a form with a password is submitted: Ermine asks "Save password for USER on HOST?" (`y` saves, `n` not now, `N` never for this site) and keeps the password in the operating system's secret store (the macOS Keychain, the Secret Service of GNOME Keyring or KWallet on Linux), with the origin (scheme, host and port of the form's frame) and the username. A known username with another password asks to update it. Only on https pages and http pages of this machine (`localhost`, `127.0.0.1`), never in private windows. `false` never asks; `:password-save` still saves the focused form. Takes URL patterns. Saved logins are filled only on a key press (`:password-fill`, `<Ctrl-Shift-L>`), into a frame of the login's exact origin; `ermine://passwords` lists and deletes them.
+Offer to save a login when a form with a password is submitted: Ermine asks "Save password for USER on HOST?" (`y` saves, `n` not now, `N` never for this site) and keeps the password in the operating system's secret store (the macOS Keychain, the Secret Service of GNOME Keyring or KWallet on Linux), with the origin (scheme, host and port of the form's frame) and the username. A known username with another password asks to update it. Only on https pages and http pages of this machine (`localhost`, `127.0.0.1`), never in private tabs. `false` never asks; `:password-save` still saves the focused form. Takes URL patterns. Saved logins are filled only on a key press (`:password-fill`, `<Ctrl-Shift-L>`), into a frame of the login's exact origin; `ermine://passwords` lists and deletes them.
 
 - Type: `Bool`
 - Default: `true`

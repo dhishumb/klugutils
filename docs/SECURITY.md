@@ -26,7 +26,7 @@ is mostly Chromium's; what Ermine adds must not open holes around it.
   down without it; [CONFIG.md](CONFIG.md#the-javascript-jit) has the recipes.
 - **Third-party cookies blocked.** The sites a page embeds (ad and analytics frames,
   scripts, pixels) get no cookies there, so they cannot follow you from site to site
-  (`content.cookies.accept = "no-3rdparty"`, Chromium's own blocking, in private windows
+  (`content.cookies.accept = "no-3rdparty"`, Chromium's own blocking, in private tabs
   too). A site whose sign-in needs them gets them on its pages by `[[pattern]]`;
   [CONFIG.md](CONFIG.md#third-party-cookies) has the recipe for Microsoft's web apps.
 - **Tracking parameters taken out of links.** The click ids ad networks and mail
@@ -253,7 +253,7 @@ Chrome's stable releases at every release (`RELEASING.md`).
 is a script that runs first in every document, frames of other sites included, and
 replaces the functions a fingerprinting script reads with versions that add noise to what
 they return. Its noise depends on a key that is new at every start (and per private
-window) and on the site of the page in the tab, so the same site sees the same values
+tab) and on the site of the page in the tab, so the same site sees the same values
 during a run and no two sites see the same ones. Cover Your Tracks
 (coveryourtracks.eff.org) reports "your browser has a randomized fingerprint" with it, "a
 unique fingerprint" without; browserleaks.com's canvas signature changes with the site
@@ -418,7 +418,7 @@ The origins you answered `N` (never) for are kept in the encrypted store (below;
 
 **When Ermine offers to save.** After a form with a filled password field is submitted,
 or after a click or Enter in a form-less login is followed by a request or by leaving the
-page. Never in a private window, never on an `http://` page of another machine (the
+page. Never in a private tab, never on an `http://` page of another machine (the
 password just went over the network unencrypted; a statusbar note says so; `http://`
 on `localhost` and loopback addresses is fine), never where `passwords.save` is false or
 for a site on the never list. A username that is saved with another password asks to

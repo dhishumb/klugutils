@@ -29,7 +29,7 @@ every key by what it does: type `back`, `find`, `copy` or `folder`.
 | Downloads (⌘⇧J) | the downloads bar under the tabs; `gd` downloads the page, `;d` a link, `:download-open` opens the last |
 | Zoom (⌘+ ⌘- ⌘0) | `+`, `-`, `=` |
 | Developer tools (⌘⌥I) | `wi` |
-| Private window (⌘⇧N) | `<Ctrl-Shift-n>` |
+| Private tab (Chrome's private window, ⌘⇧N) | `<Ctrl-Shift-n>` |
 | Click a link | `f` and the letters on its label; `F` opens it in a new tab |
 | Every shortcut | `F1` (or `<Space>?`, ⌘?): type to filter, `<Return>` runs one |
 
@@ -145,7 +145,7 @@ history, settings and their values, tabs, sessions. `<Up>`/`<Down>` walk the com
 
 | Command | Does |
 |---|---|
-| `:open URL` | open here; `-t` new tab, `-b` background tab, `-w` new window, `-p` private window, `-P` new pane |
+| `:open URL` | open here; `-t` new tab, `-b` background tab, `-w` new window, `-p` private tab, `-P` new pane |
 | `:open words` | search with the `DEFAULT` engine in `url.searchengines` |
 | `:open gh ermine` | search with the engine named `gh`, if you defined one |
 | `:back`, `:forward` | history of this page; `H`, `L`; with `-t` in a new tab (`th`, `tl`) |
@@ -258,8 +258,8 @@ When the system runs short of memory (macOS memory pressure; on Linux less than 
 memory available), the least recently used background tab goes at once, then the next,
 until the pressure eases.
 
-A tab is never discarded while it is the current tab of a window, pinned, in a private
-window, using the camera, microphone or screen, playing sound, holding form input you
+A tab is never discarded while it is the current tab of a window, pinned, a private
+tab, using the camera, microphone or screen, playing sound, holding form input you
 have typed, downloading, or with DevTools open. `:tab-discard [N]` discards a tab now
 (without N, the least recently used one the rules allow; with N even one they would
 keep); `:tab-discard --all` discards every background tab the rules allow. To keep a
@@ -309,12 +309,37 @@ What you can turn down (each in `config.toml`; the first two are read at start, 
 - `extras.enabled = false`: no `:jump`, `:prs` and `:term`, and never an `ermine-extras`
   process (which otherwise runs only while you use them).
 
-## Windows and private windows
+## Windows and private tabs
 
-`:open -w URL` (`wo`, `<Ctrl-n>`) opens a window, `:open -p URL` (`<Ctrl-Shift-n>`) a
-private one. A private window keeps cookies and storage in memory, records no history,
-and is left out of saved sessions unless `:session-save -p`. `:close` closes a window,
-`:tab-give` (`gD`) and `:tab-take` move tabs between windows.
+`:open -w URL` (`wo`, `<Ctrl-n>`) opens a window. `:close` closes a window, `:tab-give`
+(`gD`) and `:tab-take` move tabs between windows.
+
+`:open -p URL` (`<Ctrl-Shift-n>`) opens a private tab in the current window (with `-w`,
+in a new one). The tab bar and the statusbar mark it `[private]`. A private tab keeps its
+cookies, storage and cache in memory, apart from every other tab: a site you are signed
+in to elsewhere does not know you there, and two private tabs do not share a login.
+Closing the tab forgets all of it. Nothing it shows goes into the history, a saved
+session or `:undo`; no password is offered or saved; it is never discarded, and it has a
+fingerprinting key of its own.
+
+What belongs to a private tab is private with it and shares its cookies: its panes
+(`:open -P`, `:pane-open`), the pop-ups its pages open (a sign-in pop-up posts back to
+its opener as usual), links opened from it in a new tab (a hint with `F`, a ⌘-click,
+`:navigate -t`), and `:tab-clone`. A URL you type is not: `:open -t` from a private tab
+opens an ordinary tab, and `:open -p` another private tab with nothing shared. Panes do
+not move between a private tab and another tab (`:pane-move`, `:tab-merge` refuse);
+`:pane-break` gives a private tab.
+
+Until 2.2 privacy belonged to windows (`:open -p` opened a private window).
+
+### One window
+
+`:set window.single true` keeps Ermine to one window. Whatever would open another opens
+a tab instead: `:open -w` and the other `-w` flags, a second `ermine URL` with
+`new_instance_open_target = window`, and `:tab-give` without a window id leaves the tab
+where it is. A session saved with several windows comes back in the one window with
+every tab: the active window's tabs first, then the other windows' in their saved order.
+Windows already open when you turn it on stay until you close them.
 
 ## Bookmarks and quickmarks
 
@@ -378,7 +403,7 @@ What to know:
   for, to the scheme, host and port: a login for `https://example.com` is not offered on
   `https://login.example.com`. In a page that frames another site's login, the frame's
   own logins fill it.
-- Nothing is offered in private windows, nor on an `http://` page of another machine
+- Nothing is offered in private tabs, nor on an `http://` page of another machine
   (the password went over the network unencrypted; `localhost` is fine).
   `passwords.save = false` turns the question off, everywhere or per site with
   `[[pattern]]`; `:password-save` still saves.
@@ -397,7 +422,7 @@ cannot get a login of another site.
 
 ## History
 
-Every page you visit outside private windows goes into the encrypted store,
+Every page you visit outside private tabs goes into the encrypted store,
 `~/.ermine/store.db` (qutebrowser's schema, under a key in your keychain;
 [SECURITY.md](SECURITY.md#data-at-rest)). A qutebrowser `history.sqlite` copied into
 `~/.ermine/` is moved in at the next start. `:open` completion searches it; `Sh` (`:history`) shows it at

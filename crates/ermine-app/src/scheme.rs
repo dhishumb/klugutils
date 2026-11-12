@@ -98,9 +98,9 @@ pub fn register() {
     }
 }
 
-/// Register the factory on a private window's own request context: the global
+/// Register the factory on a private tab's own request context: the global
 /// registration covers only the global context, so `ermine://` pages failed there with
-/// `ERR_UNKNOWN_URL_SCHEME` (the start page of every private window included).
+/// `ERR_UNKNOWN_URL_SCHEME` (the start page of every private tab included).
 pub fn register_on(context: &RequestContext) {
     for scheme in SCHEMES {
         let mut factory = ErmineSchemeFactory::new();

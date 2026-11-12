@@ -1644,6 +1644,72 @@ else
     fail "window.open without a user gesture: got: $(cli eval 'document.title'); tabs: $(cli tabs)"
 fi
 
+# --- private tabs (2.2): `ermine-cli open URL --private` opens a private tab in this
+# window, with cookies of its own; its panes and the popup it opens share them; a second
+# private tab does not; panes do not move between it and a normal tab; nothing it showed
+# is in the history; `version` lists the features.
+cur_private() { [[ $(jcli current | pyj 'v["private"]') == "$1" ]]; }
+tab_kinds() { jcli tabs | pyj '"".join("p" if t["private"] else "n" for t in v)'; }
+cli ":open $pages/land/pt-normal" >/dev/null
+retry 15 eval_is 'location.pathname' /land/pt-normal
+cli eval 'document.cookie = "n=1; path=/"' >/dev/null
+pt_windows=$(jcli call window.list | pyj 'len(v)')
+pt_before=$(tab_count)
+pt_opened=$(jcli open "$pages/land/pt-one" --private | pyj 'str(v["private"]) + " " + str(v["window"])')
+if [[ $pt_opened == "True $(jcli call window.list | pyj '[w["id"] for w in v if w["active"]][0]')" ]] &&
+    retry 15 eval_is 'location.pathname + "[" + document.cookie + "]"' '/land/pt-one[]' &&
+    tab_count_is $((pt_before + 1)) && cur_private True &&
+    [[ $(jcli call window.list | pyj 'len(v)') == "$pt_windows" ]]; then
+    pass "private tab: open --private is a tab of this window with no cookies of the normal tabs"
+else
+    fail "private tab: opened '$pt_opened', $(cli eval 'location.pathname + "[" + document.cookie + "]"'), tabs $(tab_kinds)"
+fi
+cli eval 'document.cookie = "p=1; path=/"' >/dev/null
+cli pane-open "$pages/land/pt-pane" >/dev/null
+if retry 15 eval_is 'location.pathname + "[" + document.cookie + "]"' '/land/pt-pane[p=1]' && cur_private True; then
+    pass "private tab: its new pane shares its cookies"
+else
+    fail "private tab pane: $(cli eval 'location.pathname + "[" + document.cookie + "]"')"
+fi
+cli ":open $pages/popup.html?hold" >/dev/null
+retry 15 eval_is "location.pathname === '/popup.html' && document.readyState === 'complete'" true
+cli :click-element id open >/dev/null
+if retry 15 eval_is 'document.title + "[" + document.cookie + "]"' 'child with opener[p=1]' && cur_private True; then
+    pass "private tab: its popup is a private tab with its cookies and its opener"
+else
+    fail "private tab popup: $(cli eval 'document.title + "[" + document.cookie + "]"'), tabs $(tab_kinds)"
+fi
+cli :tab-close >/dev/null
+pt_blank=$(jcli open --private | pyj 'str(v["private"])')
+cli ":open $pages/land/pt-two" >/dev/null
+if [[ $pt_blank == True ]] && retry 15 eval_is 'location.pathname + "[" + document.cookie + "]"' '/land/pt-two[]'; then
+    pass "private tab: a second one (open --private without a URL) shares nothing with the first"
+else
+    fail "private tab: second: '$pt_blank' $(cli eval 'location.pathname + "[" + document.cookie + "]"')"
+fi
+pt_merge=$(cli ":tab-merge $(jcli tabs | pyj '[t["index"] for t in v if not t["private"]][0]')" 2>&1)
+if [[ $pt_merge == *"Panes can't move between a private tab and another tab"* ]]; then
+    pass "private tab: tab-merge with a normal tab is refused"
+else
+    fail "private tab: tab-merge said '$pt_merge', tabs $(tab_kinds)"
+fi
+cli :tab-close >/dev/null
+cli :tab-close >/dev/null
+cli ":open -t ermine://history" >/dev/null
+if retry 15 eval_is 'document.body.innerText.includes("/land/pt-normal")' true &&
+    eval_is 'document.body.innerText.includes("/land/pt-one") || document.body.innerText.includes("/land/pt-pane") || document.body.innerText.includes("/land/pt-two")' false &&
+    tab_count_is $((pt_before + 1)) && [[ $(tab_kinds) != *p* ]]; then
+    pass "private tab: nothing it showed is in the history"
+else
+    fail "private tab history: tabs $(tab_kinds) ($(tab_count) of $((pt_before + 1))); $(cli eval 'document.body.innerText.match(/\/land\/pt-[a-z]+/g)')"
+fi
+cli :tab-close >/dev/null
+if [[ $(jcli version | pyj '",".join(v["features"])') == "private-tabs,single-window" ]]; then
+    pass "version: features private-tabs, single-window"
+else
+    fail "version: features: $(jcli version)"
+fi
+
 # --- camera and microphone (fake devices, see the start line): the setting decides,
 # `ask` asks with a yes/no prompt, and the answer reaches getUserMedia.
 gum_title() { cli eval 'document.title' 2>/dev/null; }
@@ -2047,14 +2113,14 @@ else
 fi
 # Open pages follow a theme change without a reload (the shell replaces their
 # `<style id="ermine-theme">`): ermine://themes here, under Nord (#2e3440), and a private
-# window's start page. The theme is set from the private window, so the themes page is in
-# an inactive window; a marker set in each page before the change survives it.
+# tab's start page in a second window. The theme is set from that window, so the themes
+# page is in an inactive window; a marker set in each page before the change survives it.
 windows() { jcli call window.list | pyj 'len(v)'; }
 windows_are() { [[ $(windows) == "$1" ]]; }
 page_look() { cli eval "getComputedStyle(document.body).backgroundColor + '/' + window.__mark"; }
 look_is() { [[ $(page_look) == "$1" ]]; }
 cli eval "window.__mark = 1" >/dev/null
-if retry 5 look_is "rgb(46, 52, 64)/1" && cli :open -p ermine://start && retry 10 windows_are 2 &&
+if retry 5 look_is "rgb(46, 52, 64)/1" && cli :open -p -w ermine://start && retry 10 windows_are 2 &&
     retry 10 look_is "rgb(46, 52, 64)/undefined" && cli eval "window.__mark = 2" >/dev/null &&
     cli :set colors.theme gruvbox-dark && retry 5 look_is "rgb(40, 40, 40)/2"; then
     if cli :close && retry 10 windows_are 1 && retry 5 look_is "rgb(40, 40, 40)/1"; then
@@ -2452,6 +2518,34 @@ if [[ $ord_before == "3* 1 2" && $ord_after == "$ord_before" ]]; then
 else
     fail "session restore: windows (tab counts, * active) before '$ord_before', after '$ord_after'"
 fi
+
+# --- window.single: the same three-window session restored into one window, every tab
+# kept (6); `open -w` and `open -p -w` open tabs, and saving again gives one window.
+printf '"window.single" = true\n' >>"$ord_home/config.toml"
+ord_tabs() { ERMINE_DIR=$ord_home jcli tabs | pyj 'str(len(v)) + " " + str(len({t["window"] for t in v})) + " " + "".join("p" if t["private"] else "n" for t in v)'; }
+ord_tabs_are() { [[ $(ord_tabs) == "$1" ]]; }
+ord_run ':session-load order'
+if retry 15 ord_tabs_are "6 1 nnnnnn" && ord_windows 1; then
+    pass "window.single: a three-window session restores into one window, all 6 tabs"
+else
+    fail "window.single: restore: tabs/windows/kinds '$(ord_tabs)', windows $(ord_list)"
+fi
+ord_cli ":open -w about:blank" >/dev/null
+ord_cli ":open -p -w about:blank" >/dev/null
+if retry 10 ord_tabs_are "8 1 nnnnnnnp"; then
+    pass "window.single: open -w and open -p -w open tabs (one private), still one window"
+else
+    fail "window.single: open -w: '$(ord_tabs)'"
+fi
+ord_cli ':session-save order' >/dev/null
+ord_quit
+ord_run ':session-load order'
+if retry 15 ord_tabs_are "7 1 nnnnnnn"; then
+    pass "window.single: saved again it is one window without the private tab (7 tabs)"
+else
+    fail "window.single: second restore: '$(ord_tabs)'"
+fi
+ord_quit
 
 # window.fullscreen: the window opens fullscreen (the page as wide as the screen; X11 needs a
 # window manager for it, so openbox runs for this check only), `fullscreen --leave` (what
@@ -2902,7 +2996,7 @@ else
     fail "passwords: never: list '$never_now', file $([[ -e $ERMINE_DIR/passwords-never ]] && echo exists || echo none); $(grep -a 'passwords' "$pw_log" | tail -n 3)"
 fi
 
-# Nothing offered over http to another machine, nor in a private window.
+# Nothing offered over http to another machine, nor in a private tab.
 before=$(asked)
 cli ":open http://www.ermine-test.com/login.html" >/dev/null
 retry 20 pw_loaded "http://www.ermine-test.com/login.html"
@@ -2918,11 +3012,11 @@ retry 15 pw_loaded "$pw_top/login.html"
 set_fields "user='frank'" "pass=$pw"
 cli :click-element id go >/dev/null
 if retry 10 pw_loaded "$pw_top/land/login-ok" && no_prompt && [[ $(asked) -eq $before ]] && ! stored "$pw_top" frank; then
-    pass "passwords: a private window offers nothing"
+    pass "passwords: a private tab offers nothing"
 else
     fail "passwords: private: asked $(asked) (before $before); now on $(cli eval location.href)"
 fi
-cli :close >/dev/null
+cli :tab-close >/dev/null
 # Back in the first window (on the http page's landing).
 retry 10 eval_is 'location.pathname' /land/login-ok
 

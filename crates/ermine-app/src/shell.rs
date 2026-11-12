@@ -54,7 +54,7 @@ mod viewer;
 mod windows;
 mod world;
 use ermine_core::panes::{Layout, NewPosition, Removed};
-use panes::Tab;
+use panes::{Tab, tab_private};
 use std::collections::VecDeque;
 use std::{
     cell::RefCell,
@@ -279,11 +279,7 @@ fn after(event_loop: &ActiveEventLoop) {
     let fullscreen = with_shell(|s| s.core.config.get_bool("window.fullscreen")).unwrap_or(false);
     for p in pending {
         let mut attrs = Window::default_attributes()
-            .with_title(if p.private {
-                "Ermine (private)"
-            } else {
-                "Ermine"
-            })
+            .with_title("Ermine")
             .with_decorations(decorated)
             .with_active(!crate::test_background())
             .with_inner_size(winit::dpi::LogicalSize::new(1200.0, 800.0))
@@ -597,6 +593,18 @@ pub struct Pane {
     fp_next: Option<ermine_core::fingerprint::Plan>,
     /// The same for the document it shows: `fp_next` when its load started.
     fp_doc: Option<ermine_core::fingerprint::Plan>,
+    /// The pane is private: what its tab shares (`Private`). Every pane of a tab has the
+    /// same one, or none (`panes.rs`, `tab_private`).
+    private: Option<Rc<Private>>,
+}
+
+/// What makes a tab private: an in-memory CEF request context (cookies and storage that
+/// no other tab sees and that go when the last pane using it closes) and a fingerprinting
+/// key of its own. Shared by the tab's panes, the pop-ups they open and the tabs opened
+/// from their links.
+pub struct Private {
+    context: RequestContext,
+    fp_key: [u32; 4],
 }
 
 /// A popup CEF is creating as a child view of window `window` (`Shell::popup_parent`).
@@ -858,18 +866,14 @@ pub struct Shell {
     next_win_id: u32,
     others: Vec<WindowSlot>,
     pending_windows: Vec<PendingWindow>,
-    /// The active window is a private window (in-memory request context, no history).
-    private: bool,
-    context: Option<RequestContext>,
     /// The active window's tabs are closing; drop it once they are gone.
     window_closing: bool,
     /// The greasemonkey bundle (None when no scripts) and the user stylesheet CSS.
     greasemonkey: Option<String>,
     user_css: Option<String>,
-    /// The fingerprinting key of this run's normal windows and of each private window,
-    /// by window id, and the levels last installed (`scripts.rs`).
+    /// The fingerprinting key of this run's normal tabs (a private tab has its own,
+    /// `Private`), and the levels last installed (`scripts.rs`).
     fp_key: [u32; 4],
-    fp_private_keys: HashMap<u32, [u32; 4]>,
     fp_plan: Option<ermine_core::fingerprint::Plan>,
     /// `hints.dictionary` contents, keyed by path.
     word_hinter: Option<(String, WordHinter)>,
@@ -976,14 +980,11 @@ impl Shell {
             greasemonkey: None,
             user_css: None,
             fp_key: ermine_core::fingerprint::key_from_hex(&urlmarks::new_token()),
-            fp_private_keys: HashMap::new(),
             fp_plan: None,
             win_id: 1,
             next_win_id: 1,
             others: Vec::new(),
             pending_windows: Vec::new(),
-            private: false,
-            context: None,
             window_closing: false,
             pending_js: HashMap::new(),
             next_js_id: 0,
@@ -1216,7 +1217,7 @@ impl Shell {
                             t.url.clone()
                         });
                         if let Some(url) = url
-                            && !self.private
+                            && !self.pane_private(id)
                         {
                             self.history.set_title(&url, &title);
                         }
@@ -1238,7 +1239,7 @@ impl Shell {
                             })
                             .unzip();
                         if (changed == Some(true) || first == Some(true))
-                            && !self.private
+                            && !self.pane_private(id)
                             && !self.history_excluded(&url)
                         {
                             self.history.visit(&url, "");
@@ -1625,8 +1626,13 @@ impl Shell {
 
     /// Create a browser view for `url` in the active window, hidden unless `visible`; the
     /// caller puts it into a tab, installs its page scripts and lays it out. None while CEF
-    /// is not ready.
-    fn create_pane(&mut self, url: &str, visible: bool) -> Option<Pane> {
+    /// is not ready. With `private` the browser lives in that request context.
+    fn create_pane(
+        &mut self,
+        url: &str,
+        visible: bool,
+        private: Option<Rc<Private>>,
+    ) -> Option<Pane> {
         if !self.cef_ready {
             return None;
         }
@@ -1656,14 +1662,17 @@ impl Shell {
             Some(&cef_url),
             Some(&settings),
             None,
-            self.context.as_mut(),
+            private.as_ref().map(|p| p.context.clone()).as_mut(),
         ) else {
             self.error("failed to create a browser view".into());
             return None;
         };
         let id = browser.identifier();
-        tracing::info!(id, url, visible, elapsed = ?self.started.elapsed(), "pane opened");
-        Some(self.wrap_pane(browser, url, visible))
+        let is_private = private.is_some();
+        tracing::info!(id, url, visible, private = is_private, elapsed = ?self.started.elapsed(), "pane opened");
+        let mut pane = self.wrap_pane(browser, url, visible);
+        pane.private = private;
+        Some(pane)
     }
 
     /// The `Pane` for a new browser (ours or a popup CEF created): default zoom, hidden
@@ -1702,7 +1711,19 @@ impl Shell {
     /// Open a new tab with one pane for `url` at `position`. Foreground tabs are switched
     /// to; background tabs are created hidden. Returns false if CEF is not ready yet.
     fn open_tab(&mut self, url: &str, background: bool, position: usize) -> bool {
-        let Some(pane) = self.create_pane(url, !background) else {
+        self.open_tab_in(url, background, position, None)
+    }
+
+    /// `open_tab`, private with `private`: a new one (`new_private`) for a private tab of
+    /// its own, a tab's (`cur_private`) for a tab opened from it, which shares its logins.
+    fn open_tab_in(
+        &mut self,
+        url: &str,
+        background: bool,
+        position: usize,
+        private: Option<Rc<Private>>,
+    ) -> bool {
+        let Some(pane) = self.create_pane(url, !background, private) else {
             return false;
         };
         let tab = self.new_tab(pane);
@@ -1715,6 +1736,18 @@ impl Shell {
     /// pages load when it is first shown, so a session's background tabs cost no renderer
     /// and no startup time.
     fn open_session_tab(&mut self, saved: &SessionTab, background: bool, position: usize) -> bool {
+        self.open_session_tab_in(saved, background, position, None)
+    }
+
+    /// `open_session_tab` as a private tab (a tab moved between windows; sessions hold
+    /// none).
+    fn open_session_tab_in(
+        &mut self,
+        saved: &SessionTab,
+        background: bool,
+        position: usize,
+        private: Option<Rc<Private>>,
+    ) -> bool {
         if !self.cef_ready {
             return false;
         }
@@ -1723,9 +1756,10 @@ impl Shell {
             let pane = if background {
                 Some(Pane::discarded(&p.url))
             } else {
-                self.create_pane(&p.url, false)
+                self.create_pane(&p.url, false, private.clone())
             };
             if let Some(mut pane) = pane {
+                pane.private = private.clone();
                 pane.title = p.title.clone();
                 pane.name = p.name.clone();
                 panes.push(pane);
@@ -1877,7 +1911,8 @@ impl Shell {
             return false;
         }
         let tab = self.tabs.remove(idx);
-        if !self.quitting {
+        // A private tab is forgotten when it closes: `undo` does not bring it back.
+        if !self.quitting && !tab_private(&tab) {
             self.remember_closed(session_tab(&tab));
         }
         let tab_id = tab.id();
@@ -2065,7 +2100,8 @@ impl Shell {
             };
             self.page_close_kept = Some((url.clone(), since, count + 1));
             let what = if was_tab {
-                self.open_tab(&url, false, t.min(self.tabs.len()));
+                let private = pane.private.clone();
+                self.open_tab_in(&url, false, t.min(self.tabs.len()), private);
                 "tab"
             } else {
                 self.add_pane_to(t, &url, NewPosition::Stack);
@@ -2117,7 +2153,7 @@ impl Shell {
             self.relayout();
         }
         self.state.panes = self.pane_frames();
-        self.state.private = self.private;
+        self.state.private = self.cur_private().is_some();
         self.state.win_id = self.win_id;
         let cur = self.tabs.get(self.current).map(|t| t.focused_pane());
         self.state.title = cur.map(|t| t.title.clone()).unwrap_or_default();
@@ -2146,6 +2182,7 @@ impl Shell {
                     muted: t.panes().iter().any(|p| p.muted),
                     discarded: p.browser.is_none(),
                     panes: t.len(),
+                    private: p.private.is_some(),
                 }
             })
             .collect();
@@ -2408,7 +2445,14 @@ impl Shell {
 
     /// A page asked for a new window (`target=_blank`, `window.open`, modified clicks):
     /// open a tab instead.
-    fn popup_requested(&mut self, url: String, background: bool, user_gesture: bool) {
+    /// A private page's tab is private too, in the same context (`opener`: its browser).
+    fn popup_requested(
+        &mut self,
+        opener: Option<i32>,
+        url: String,
+        background: bool,
+        user_gesture: bool,
+    ) {
         if !user_gesture
             && !self
                 .core
@@ -2420,8 +2464,9 @@ impl Shell {
         }
         let background =
             background || (!user_gesture && self.core.config.get_bool("tabs.background"));
+        let private = self.private_of(opener);
         let pos = self.new_tab_index(true);
-        self.open_tab(&url, background, pos);
+        self.open_tab_in(&url, background, pos, private);
     }
 
     /// `on_before_popup` for a script popup (`window.open`, `target=_blank`): None blocks
@@ -2479,7 +2524,10 @@ impl Shell {
                 url = p.url,
                 "popup opened"
             );
-            let pane = s.wrap_pane(browser.clone(), &p.url, !p.background);
+            // CEF made it in its opener's request context: a private tab's popup is
+            // private, and its tab says so.
+            let mut pane = s.wrap_pane(browser.clone(), &p.url, !p.background);
+            pane.private = s.private_of_browser(&browser, p.opener);
             let tab = s.new_tab(pane);
             let pos = s.new_tab_index(true);
             s.insert_tab(tab, p.background, pos);
@@ -2973,8 +3021,16 @@ impl Shell {
                 if args.flag("secure") {
                     url = url.replacen("http://", "https://", 1);
                 }
-                if args.flag("window") || args.flag("private") {
+                if args.flag("window") {
                     self.open_window(vec![url], 0, args.flag("private"));
+                } else if args.flag("private") {
+                    // A private tab of its own: a new context, which its panes, its
+                    // pop-ups and the tabs opened from its links share.
+                    let private = self.new_private();
+                    if private.is_some() {
+                        let pos = self.new_tab_index(args.flag("related"));
+                        self.open_tab_in(&url, args.flag("bg"), pos, private);
+                    }
                 } else if args.flag("pane") {
                     self.add_pane(&url);
                 } else if args.flag("tab") || args.flag("bg") || args.flag("related") {
@@ -3294,13 +3350,22 @@ impl Shell {
                 }
             }
             "tab-clone" => {
+                // The copy of a private tab shares its context; `--private` gives the copy
+                // one of its own.
+                let private = match args.flag("private") {
+                    true => self.new_private(),
+                    false => self.cur_private(),
+                };
+                if args.flag("private") && private.is_none() {
+                    return;
+                }
                 if args.flag("window") {
                     let url = self.state.url.clone();
-                    self.open_window(vec![url], 0, self.private);
+                    self.open_window_in(vec![SessionTab::single(&url)], 0, private);
                 } else {
                     let url = self.state.url.clone();
                     let pos = self.new_tab_index(true);
-                    self.open_tab(&url, args.flag("bg"), pos);
+                    self.open_tab_in(&url, args.flag("bg"), pos, private);
                 }
             }
             "tab-pin" => {
@@ -3333,7 +3398,7 @@ impl Shell {
             "undo" => {
                 if args.flag("window") {
                     match self.closed_tabs.pop() {
-                        Some(tab) => self.open_window_tabs(vec![tab], 0, self.private),
+                        Some(tab) => self.open_window_tabs(vec![tab], 0, false),
                         None => self.error("Nothing to undo!".into()),
                     }
                 } else {
@@ -3658,7 +3723,7 @@ impl Shell {
                     },
                 };
                 if args.flag("window") {
-                    self.open_window(vec![url], 0, self.private);
+                    self.open_window(vec![url], 0, false);
                 } else if args.flag("tab") || args.flag("bg") {
                     let pos = self.new_tab_index(false);
                     self.open_tab(&url, args.flag("bg"), pos);
@@ -4284,31 +4349,35 @@ impl Shell {
         }
     }
 
-    /// Every non-private window: the active one first, the rest as `windows` in the order
-    /// they were opened.
+    /// Every window without its private tabs: the active one first, the rest as `windows`
+    /// in the order they were opened. A window with private tabs only is left out.
     fn snapshot_session(&self) -> Session {
-        fn tabs_of(tabs: &[Tab]) -> Vec<SessionTab> {
-            tabs.iter().map(session_tab).collect()
+        // The tabs a session keeps, and the place of the current tab among them (the
+        // nearest kept tab before a private current one).
+        fn window_of(tabs: &[Tab], current: usize, w: Option<&Window>) -> session::SessionWindow {
+            let kept = |t: &&Tab| !tab_private(t);
+            session::SessionWindow {
+                tabs: tabs.iter().filter(kept).map(session_tab).collect(),
+                current: tabs
+                    .iter()
+                    .take(current + 1)
+                    .filter(kept)
+                    .count()
+                    .saturating_sub(1),
+                geometry: w.and_then(windows::geometry_of),
+            }
         }
         let mut windows: Vec<session::SessionWindow> = Vec::new();
         let mut first: Option<session::SessionWindow> = None;
-        if !self.private {
-            first = Some(session::SessionWindow {
-                tabs: tabs_of(&self.tabs),
-                current: self.current,
-                geometry: self.window.as_deref().and_then(windows::geometry_of),
-            });
+        let here = window_of(&self.tabs, self.current, self.window.as_deref());
+        if !here.tabs.is_empty() {
+            first = Some(here);
         }
-        for o in self
-            .others_in_order()
-            .into_iter()
-            .filter(|o| !o.private && !o.closing)
-        {
-            let w = session::SessionWindow {
-                tabs: tabs_of(&o.tabs),
-                current: o.current,
-                geometry: o.window.as_deref().and_then(windows::geometry_of),
-            };
+        for o in self.others_in_order().into_iter().filter(|o| !o.closing) {
+            let w = window_of(&o.tabs, o.current, o.window.as_deref());
+            if w.tabs.is_empty() {
+                continue;
+            }
             if first.is_none() {
                 first = Some(w);
             } else {
@@ -4336,7 +4405,19 @@ impl Shell {
     fn load_session_tabs(&mut self, s: &Session, clear: bool) -> bool {
         let old = if clear { self.tabs.len() } else { 0 };
         let first = self.tabs.len();
-        let (here, windows) = if old == first {
+        let (here, windows) = if self.core.config.get_bool("window.single") {
+            // The session's other windows come back as tabs of this one, after its own, in
+            // their saved order (each window's tabs together); none is dropped.
+            let mut all = s.all_windows();
+            let mut one = all.remove(0);
+            one.tabs.extend(all.into_iter().flat_map(|w| w.tabs));
+            if old == first
+                && let (Some(g), Some(w)) = (one.geometry, self.window.clone())
+            {
+                windows::place_window(&w, g);
+            }
+            (one, Vec::new())
+        } else if old == first {
             let (here, windows) = s.restore_order();
             if let (Some(g), Some(w)) = (here.geometry, self.window.clone()) {
                 windows::place_window(&w, g);
@@ -5395,7 +5476,7 @@ wrap_life_span_handler! {
                 Some(None) => 1,
                 None => {
                     // The shell is busy (a re-entrant call): open a plain tab as before.
-                    shell_call(move |s| s.popup_requested(url, background, gesture));
+                    shell_call(move |s| s.popup_requested(Some(opener), url, background, gesture));
                     1
                 }
             }
@@ -5777,12 +5858,13 @@ wrap_request_handler! {
         /// as `on_before_popup` does.
         fn on_open_urlfrom_tab(
             &self,
-            _browser: Option<&mut Browser>,
+            browser: Option<&mut Browser>,
             _frame: Option<&mut Frame>,
             target_url: Option<&CefString>,
             target_disposition: WindowOpenDisposition,
             user_gesture: ::std::os::raw::c_int,
         ) -> ::std::os::raw::c_int {
+            let opener = browser.map(|b| b.identifier());
             let background = target_disposition == WindowOpenDisposition::NEW_BACKGROUND_TAB;
             let new_tab = background
                 || target_disposition == WindowOpenDisposition::NEW_FOREGROUND_TAB
@@ -5794,7 +5876,7 @@ wrap_request_handler! {
             let url = cef_str(target_url);
             let gesture = user_gesture != 0;
             tracing::debug!(url, background, gesture, "open url from tab");
-            shell_call(move |s| s.popup_requested(url, background, gesture));
+            shell_call(move |s| s.popup_requested(opener, url, background, gesture));
             1
         }
 

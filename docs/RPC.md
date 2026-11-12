@@ -63,7 +63,7 @@ pane unless they are given a `pane`.
 
 | Method | Params | Result |
 |---|---|---|
-| `version` | | `{ermine, chromium, cef, protocol, socket, store, chromium_stable?}`; `chromium` is the full version (`156.0.8078.88`); `store` (since 2.0) is `{state, error}`, `state` `open`, `closed` (`error` says why) or `opening` (the store opens while Chromium starts; `install.sh` waits for it after an upgrade); `chromium_stable` (since 1.5, once the daily update check has an answer, `chromium.update_check.enabled`) is `{latest, checked, behind, message}`: the newest Chrome stable release for the platform (`chromium` when none is newer), the Unix time of the check, whether Ermine's Chromium is behind, and the statusbar text for it (`null` when current) |
+| `version` | | `{ermine, chromium, cef, protocol, socket, features, store, chromium_stable?}`; `features` (since 2.2) lists what the build can do, for clients to check instead of comparing versions: `private-tabs` (`tab.open` takes `private` for a tab, see there) and `single-window` (the `window.single` setting exists); a name stays once listed, and a build without the key has neither; `chromium` is the full version (`156.0.8078.88`); `store` (since 2.0) is `{state, error}`, `state` `open`, `closed` (`error` says why) or `opening` (the store opens while Chromium starts; `install.sh` waits for it after an upgrade); `chromium_stable` (since 1.5, once the daily update check has an answer, `chromium.update_check.enabled`) is `{latest, checked, behind, message}`: the newest Chrome stable release for the platform (`chromium` when none is newer), the Unix time of the check, whether Ermine's Chromium is behind, and the statusbar text for it (`null` when current) |
 | `command.run` | `command` (the line as typed after `:`), `count?` | `{messages: [{level, text}]}`; error `-32000` with the same `data` when the command reported an error |
 | `instance.open` | `urls: []`, `commands: []`, `cwd?`, `target?` | what a second `ermine URL...` does: opens per `new_instance_open_target` (`tab`, `tab-bg`, `tab-silent`, `tab-bg-silent`, `window`, `private-window`), relative file paths against `cwd`, raises the window unless silent, runs the `:commands`; `{messages}` |
 | `config.get` | `name`, `url?` (apply per-site overrides for this URL) | `{name, value}` |
@@ -71,7 +71,7 @@ pane unless they are given a `pane`.
 | `config.unset` | `name`, `pattern?`, `temp?` | `{name, removed, value}` |
 | `tab.list` | | `[tab]` for every window, active window first, then the others in the order they were opened |
 | `tab.current` | | `tab` |
-| `tab.open` | `url`, `background?`, `related?`, `window?: "new"`, `private?` | `tab` (`null` for a new window) |
+| `tab.open` | `url`, `background?`, `related?`, `window?: "new"`, `private?` | `tab` (`null` for a new window). `private` (since 2.2, feature `private-tabs`) opens a private tab, here or with `window` in a new window, and `url` may then be left out (`url.default_page`); before 2.2 it applied only with `window` and was ignored without. Under `window.single`, `window: "new"` opens a tab (the answer is still `null`) |
 | `tab.close` | tab, `force?` | `{closed}`; every pane of the tab closes |
 | `tab.focus` | tab | `tab` (and raises its window) |
 | `js.eval` | `code`, tab, `pane?` | the value of the expression in `pane`, else in the tab's focused pane (DevTools `Runtime.evaluate`, by value, in the page's own JavaScript world: its globals, not Ermine's, which live in an isolated world); a thrown error is `-32603`, a discarded pane `-32602` |
@@ -90,7 +90,7 @@ pane unless they are given a `pane`.
 | `keys.unbind` | `key`, `mode?` | `{key, mode}` |
 | `events.subscribe` | `types?: []` (empty = all; `tab.*` matches every `tab.` event, `pane.*` every `pane.` event) | `null` |
 | `events.unsubscribe` | | `null` |
-| `window.list` | | `[{id, active, private, tabs, current}]`: the active window, then the others in the order they were opened (by `id`) |
+| `window.list` | | `[{id, active, private, private_tabs, tabs, current}]`: the active window, then the others in the order they were opened (by `id`). Since 2.2 privacy belongs to tabs: `private_tabs` counts the window's private tabs (among `tabs`), and `private` is true when it has no others |
 | `bookmark.list` | `folder?` (only that folder and its subfolders) | `[bookmark]` in file order |
 | `bookmark.add` | `url?` (default: the current page), `title?` (default: the page title, or empty with `url`), `folder?` (a path like `Work/Jira`, created when missing; default the top level), `toggle?` | `bookmark`, or `null` when `toggle` removed an existing one; `-32000` with qutebrowser's text (`Bookmark already exists!`) |
 | `window.raise` | | `null` |
@@ -98,7 +98,9 @@ pane unless they are given a `pane`.
 
 A `tab` is `{index, id, window, url, title, loading, discarded, pinned, current, private,
 name, layout, pane_count, panes}`: `url`, `title`, `loading` and `discarded` are its
-focused pane's, `name`
+focused pane's, `private` says whether it is a private tab (since 2.2 a tab's own; before,
+its window's; every pane of a private tab is private, and so is one `pane.open` adds),
+`name`
 is its `:tab-rename` name or `null`, `layout` is `tile` or `monocle`, and `panes` lists
 its panes as `pane` objects. A `pane` is `{id, tab, url, title, loading, focused, name,
 discarded}`: `id` is the pane id, `tab` its tab's id, `focused` whether it is the tab's

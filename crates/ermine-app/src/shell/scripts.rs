@@ -130,11 +130,11 @@ impl Shell {
             }
         );
         body.push_str("<table><tr><th>Page</th><th>Level</th></tr>");
-        let windows = std::iter::once((self.private, &self.tabs))
-            .chain(self.others.iter().map(|w| (w.private, &w.tabs)));
-        for (private, tabs) in windows {
+        let windows = std::iter::once(&self.tabs).chain(self.others.iter().map(|w| &w.tabs));
+        for tabs in windows {
             for tab in tabs {
                 for p in tab.panes() {
+                    let private = p.private.is_some();
                     let level = if p.browser.is_none() {
                         "not loaded".to_string()
                     } else {
@@ -155,16 +155,11 @@ impl Shell {
         body
     }
 
-    /// The fingerprinting key of the active window: the run's, or a private window's own.
-    fn fp_key(&mut self) -> [u32; 4] {
-        if self.private {
-            *self
-                .fp_private_keys
-                .entry(self.win_id)
-                .or_insert_with(|| fingerprint::key_from_hex(&super::urlmarks::new_token()))
-        } else {
-            self.fp_key
-        }
+    /// The fingerprinting key of pane `tab_id`: the run's, or its private tab's own.
+    fn fp_key(&self, tab_id: i32) -> [u32; 4] {
+        self.pane_by_id(tab_id)
+            .and_then(|p| p.private.as_ref())
+            .map_or(self.fp_key, |p| p.fp_key)
     }
 
     /// The scripts every new document in a tab gets, in order, and the fingerprinting
@@ -173,12 +168,12 @@ impl Shell {
     /// in one (a reinstall), its noise would be applied twice and cancel out. The clipboard
     /// guard also runs in new documents only: it wraps the page's functions, and a page
     /// must not be able to tell it is there (no global says it ran already).
-    fn page_script_sources(&mut self) -> (Vec<PageScript>, Option<Plan>) {
+    fn page_script_sources(&mut self, tab_id: i32) -> (Vec<PageScript>, Option<Plan>) {
         let plan = Plan::from_config(&self.core.config);
         let plan = plan.any_on().then_some(plan);
         let mut out = Vec::new();
         if let Some(plan) = &plan {
-            let key = self.fp_key();
+            let key = self.fp_key(tab_id);
             out.push(PageScript::page(farble_source(plan, key), false));
         }
         if self.safety.scripts.1 {
@@ -229,7 +224,7 @@ impl Shell {
     /// tab's own, which covers the main frame and the frames in its process; Some: a
     /// cross-site frame's) and note their identifiers.
     pub(super) fn install_scripts_in(&mut self, tab_id: i32, session: Option<&str>) {
-        let (sources, plan) = self.page_script_sources();
+        let (sources, plan) = self.page_script_sources(tab_id);
         if session.is_none()
             && let Some(pane) = self.pane_mut(tab_id)
         {

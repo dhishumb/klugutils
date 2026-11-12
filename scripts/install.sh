@@ -27,7 +27,7 @@
 # window to the session `_upgrade` and quit, waits for it to exit (15 s at most), moves the
 # old bundle aside (`.Ermine.app.prev`), moves the new one in and starts it detached from
 # this terminal with `:session-load _upgrade`: the same windows, where they were, with their
-# tabs, panes, layouts and current tabs. Private windows are never saved, so they close. It
+# tabs, panes, layouts and current tabs. Private tabs are never saved, so they close. It
 # then asks the new Ermine whether its store opened; if it did not (or the new Ermine does
 # not answer), it quits it, puts the old bundle back, starts the old Ermine on the same
 # windows and stops with an error. The old bundle is deleted once the check passed. If the
@@ -238,20 +238,24 @@ profile_pid() {
     done
 }
 
-# Windows, tabs and private windows from `window.list` (compact JSON, one flat object per
-# window), into SWAP_WINDOWS/SWAP_TABS/SWAP_PRIVATE.
+# The windows and tabs a session keeps, and what it does not keep, from `window.list`
+# (compact JSON, one flat object per window), into SWAP_WINDOWS/SWAP_TABS/SWAP_PRIVATE.
+# Since 2.2 privacy belongs to tabs: `private_tabs` counts a window's, and a window is
+# `private` when it has no other tab. Before 2.2 a private window says only `private`.
 count_windows() {
-    local json="$1" w tabs
+    local json="$1" w tabs priv
     SWAP_WINDOWS=0 SWAP_TABS=0 SWAP_PRIVATE=0
     while IFS= read -r w; do
         [[ -n "$w" ]] || continue
+        tabs="$(printf '%s' "$w" | sed -n 's/.*"tabs":\([0-9]*\).*/\1/p')"
+        priv="$(printf '%s' "$w" | sed -n 's/.*"private_tabs":\([0-9]*\).*/\1/p')"
         if [[ "$w" == *'"private":true'* ]]; then
-            SWAP_PRIVATE=$((SWAP_PRIVATE + 1))
+            SWAP_PRIVATE=$((SWAP_PRIVATE + ${priv:-${tabs:-1}}))
             continue
         fi
-        tabs="$(printf '%s' "$w" | sed -n 's/.*"tabs":\([0-9]*\).*/\1/p')"
+        SWAP_PRIVATE=$((SWAP_PRIVATE + ${priv:-0}))
         SWAP_WINDOWS=$((SWAP_WINDOWS + 1))
-        SWAP_TABS=$((SWAP_TABS + ${tabs:-0}))
+        SWAP_TABS=$((SWAP_TABS + ${tabs:-0} - ${priv:-0}))
     done < <(printf '%s' "$json" | grep -o '{[^{}]*}')
 }
 
@@ -366,7 +370,7 @@ swap_out() {
     count_windows "$list"
     info "Ermine ${SWAP_FROM:-?} is running (pid $pid, socket $sock): saving its windows to restart it after the upgrade"
     if [[ "$SWAP_PRIVATE" -gt 0 ]]; then
-        warn "$(plural "$SWAP_PRIVATE" "private window") will close: private windows are never saved."
+        warn "$(plural "$SWAP_PRIVATE" "private tab") will close: private tabs are never saved."
     fi
     # Before 2.0 the session is a file; since 2.0 it is in the encrypted store, and the
     # command's own answer (an error exits non-zero) is what tells.

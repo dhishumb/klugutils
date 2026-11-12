@@ -159,7 +159,7 @@ fn unix_ms(basetime_us: i64) -> i64 {
     basetime_us / 1000 - WINDOWS_TO_UNIX_MS
 }
 
-/// Visit the default profile's cookies (a private window's request context keeps its own)
+/// Visit the default profile's cookies (a private tab's request context keeps its own)
 /// and delete what `sweep` says. CEF visits asynchronously on its UI thread; `done` gets
 /// the report when the pass is over (also when there were no cookies at all).
 pub fn sweep(sweep: Sweep, done: impl FnOnce(SweepReport) + Send + 'static) {

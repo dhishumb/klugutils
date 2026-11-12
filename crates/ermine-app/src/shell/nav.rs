@@ -56,11 +56,13 @@ impl Shell {
     /// Open `url` per `target`: here, in a new (background) tab next to this one, or in a
     /// new window.
     fn open_target(&mut self, url: &str, target: Target) {
+        // What a private page leads to stays private, in its context.
+        let private = self.cur_private();
         if target.window {
-            self.open_window(vec![url.to_string()], 0, self.private);
+            self.open_window_in(vec![SessionTab::single(url)], 0, private);
         } else if target.tab || target.bg {
             let pos = self.new_tab_index(true);
-            self.open_tab(url, target.bg, pos);
+            self.open_tab_in(url, target.bg, pos, private);
         } else {
             self.navigate(url);
         }

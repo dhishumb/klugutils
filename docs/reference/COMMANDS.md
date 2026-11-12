@@ -569,7 +569,7 @@ Navigate to a url formed in an external editor.
 | `-b`, `--bg` | Open in a new background tab. |
 | `-t`, `--tab` | Open in a new tab. |
 | `-w`, `--window` | Open in a new window. |
-| `-p`, `--private` | Open a new window in private browsing mode. |
+| `-p`, `--private` | Open in a new private tab (with `--window`: in a new window). |
 | `-r`, `--related` | If opening a new tab, position the tab as related to the current one (like clicking on a link). |
 | `url` | URL to edit; defaults to the current page url. |
 
@@ -1011,7 +1011,7 @@ Open a URL in the current/[count]th tab.
 | `-t`, `--tab` | Open in a new tab. |
 | `-w`, `--window` | Open in a new window. |
 | `-s`, `--secure` | Force HTTPS. |
-| `-p`, `--private` | Open a new window in private browsing mode. |
+| `-p`, `--private` | Open in a new private tab (with `--window`: in a new window). |
 | `-P`, `--pane` | **Ermine** · Open in a new pane of the current tab. |
 | `url` | The URL to open. |
 
@@ -1611,7 +1611,7 @@ Save a session.
 | `-q`, `--quiet` | Don't show confirmation message. |
 | `-f`, `--force` | Force saving internal sessions (starting with an underline). |
 | `-o`, `--only-active-window` | Saves only tabs of the currently active window. |
-| `-p`, `--with-private` | Include private windows. |
+| `-p`, `--with-private` | Ignored: private tabs are never saved. |
 | `-n`, `--no-history` | Don't store tab history. |
 | `name` | The name of the session. If not given, the session configured in session.default_name is saved. |
 
@@ -1674,7 +1674,7 @@ Duplicate the current tab.
 |---|---|
 | `-b`, `--bg` | Open in a background tab. |
 | `-w`, `--window` | Open in a new window. |
-| `-p`, `--private` | Open in a new private window. |
+| `-p`, `--private` | Open the copy as a private tab. |
 
 ### :tab-close
 
@@ -1726,7 +1726,7 @@ Give the current tab to a new or existing window if win_id given.
 | Argument | Description |
 |---|---|
 | `-k`, `--keep` | If given, keep the old tab around. |
-| `-p`, `--private` | If the tab should be detached into a private instance. |
+| `-p`, `--private` | Make the tab a private tab where it goes. |
 | `win-id` | The window ID of the window to give the current tab to. |
 
 Takes a count.

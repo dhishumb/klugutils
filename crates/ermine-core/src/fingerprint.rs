@@ -16,7 +16,7 @@
 //!   site's hosts get different keys (harmless) or two sites share one: sites under a
 //!   public suffix the guess does not know, a hosting domain missing from
 //!   [`PRIVATE_SUFFIXES`] or a rare registry (`city.kawasaki.jp`).
-//! - The key is the shell's: new at every start, and one per private window.
+//! - The key is the shell's: new at every start, and one per private tab.
 //!
 //! [`Plan`] is the table for the script; [`Plan::level_for`] answers the same question
 //! as the script for `ermine://security`.

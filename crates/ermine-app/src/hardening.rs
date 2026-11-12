@@ -244,7 +244,7 @@ pub fn sync_jit(config: &Config) {
     }
 }
 
-/// CEF is up: write the default for the first time (private windows' contexts inherit it).
+/// CEF is up: write the default for the first time (private tabs' contexts inherit it).
 pub fn jit_ready() {
     let on = JIT_CONFIG
         .read()

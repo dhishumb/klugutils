@@ -17,6 +17,8 @@ pub struct TabLabel {
     pub discarded: bool,
     /// How many panes the tab has; more than one shows as ` ·N`.
     pub panes: usize,
+    /// A private tab: `[private]` before its title.
+    pub private: bool,
 }
 
 /// The completion menu as drawn: categories of rows (text, description, extra).
@@ -244,7 +246,7 @@ impl Palette {
     }
 
     /// The statusbar's colours in `chrome`'s mode: the mode's own (`command.private` in a
-    /// private window), the prompt's while one asks, else `private` or `normal`.
+    /// private tab), the prompt's while one asks, else `private` or `normal`.
     fn statusbar(&self, chrome: &ChromeState, prompting: bool) -> Pair {
         match chrome.mode {
             KeyMode::Command if chrome.private => self.status_command_private,
@@ -456,7 +458,7 @@ pub struct ChromeState {
     pub mode: KeyMode,
     /// Partially entered key chain (and count), shown at the right of the statusbar.
     pub keystring: String,
-    /// The window is a private window; shown in the statusbar.
+    /// The current tab is a private tab; shown in the statusbar.
     pub private: bool,
     pub win_id: u32,
     pub downloads: Vec<DownloadRow>,
@@ -1266,6 +1268,9 @@ fn draw_tabbar(
                 }
                 if tab.muted {
                     text.push_str("[M] ");
+                }
+                if tab.private {
+                    text.push_str("[private] ");
                 }
                 text.push_str(&truncate(title, 32));
                 if tab.panes > 1 {

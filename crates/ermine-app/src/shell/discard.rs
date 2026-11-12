@@ -85,6 +85,7 @@ impl Pane {
             worlds: Default::default(),
             fp_next: None,
             fp_doc: None,
+            private: None,
         }
     }
 }
@@ -149,7 +150,8 @@ impl Shell {
             return;
         }
         let url = pane.url.clone();
-        let Some(mut live) = self.create_pane(&url, false) else {
+        let private = pane.private.clone();
+        let Some(mut live) = self.create_pane(&url, false, private) else {
             return;
         };
         let Some(pane) = self.tabs[t].get_mut(p) else {
@@ -181,10 +183,10 @@ impl Shell {
 
     /// The facts `ermine_core::discard` decides on, for every pane of every window.
     fn discard_facts(&self, now: Instant) -> Vec<PaneFacts> {
-        let windows = std::iter::once((&self.tabs, self.current, self.private))
-            .chain(self.others.iter().map(|o| (&o.tabs, o.current, o.private)));
+        let windows = std::iter::once((&self.tabs, self.current))
+            .chain(self.others.iter().map(|o| (&o.tabs, o.current)));
         let mut out = Vec::new();
-        for (tabs, current, private) in windows {
+        for (tabs, current) in windows {
             for (ti, tab) in tabs.iter().enumerate() {
                 for p in tab.panes() {
                     let host = p.browser.as_ref().and_then(|b| b.host());
@@ -200,7 +202,7 @@ impl Shell {
                         current: ti == current,
                         discarded: p.browser.is_none(),
                         pinned: tab.pinned(),
-                        private,
+                        private: p.private.is_some(),
                         capturing: p.capturing,
                         devtools: host.is_some_and(|h| h.has_dev_tools() != 0),
                         downloading: self

@@ -213,11 +213,12 @@ class Ermine extends EventEmitter {
     const { background = false, related = false, window = false } = opts;
     // `private` is the RPC parameter's name; `priv` is the older spelling, still accepted.
     const isPrivate = opts.private ?? opts.priv ?? false;
-    const params = { url, background, related };
-    if (window) {
-      params.window = "new";
-      params.private = isPrivate;
-    }
+    // A private tab (Ermine 2.2, "private-tabs" in `version().features`; older builds
+    // ignore `private` without `window`) needs no url.
+    const params = { background, related };
+    if (url != null) params.url = url;
+    if (window) params.window = "new";
+    if (window || isPrivate) params.private = isPrivate;
     return this.call("tab.open", params);
   }
   async closeTab(tab = {}, force = false) {

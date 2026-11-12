@@ -13,7 +13,7 @@
 //!   `Target.getTargetInfo` of the frame's session. The page's own `location.origin`
 //!   only has to agree. A forged signal finds nothing, or the page's own form under the
 //!   page's own origin.
-//! - Nothing is offered in private windows, on plain-http pages of other machines, where
+//! - Nothing is offered in private tabs, on plain-http pages of other machines, where
 //!   `passwords.save` is false, or for a site on the never list.
 //! - Filling needs a key press. The shell finds the frame (the focused login field, else
 //!   the page's form, else a frame's), takes that frame's origin from the browser, picks a
@@ -271,7 +271,7 @@ impl Shell {
     /// login that was submitted.
     pub(super) fn password_submitted(&mut self, browser: i32) {
         let sessions = self.with_browser_window(Some(browser), |s| {
-            if s.private {
+            if s.pane_private(browser) {
                 return Vec::new();
             }
             s.pane_sessions(browser)
@@ -327,12 +327,15 @@ impl Shell {
     /// document of `origin` in pane `browser`.
     fn offer_save(&mut self, browser: i32, origin: String, c: Captured, manual: bool) {
         let (private, page) = self.with_browser_window(Some(browser), |s| {
-            (s.private, s.pane_by_id(browser).map(|p| p.url.clone()))
+            (
+                s.pane_private(browser),
+                s.pane_by_id(browser).map(|p| p.url.clone()),
+            )
         });
         let Some(page) = page else { return };
         if private {
             if manual {
-                self.error("Passwords are not saved in private windows".into());
+                self.error("Passwords are not saved in private tabs".into());
             }
             return;
         }

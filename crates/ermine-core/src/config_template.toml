@@ -15,6 +15,7 @@
 
 # --- Window and tabs ---------------------------------------------------------------
 # "window.fullscreen" = true         # open every window fullscreen
+# "window.single" = true             # one window: what would open another opens a tab
 # "tabs.show" = "switching"          # never | always | multiple | switching (shown briefly
 #                                    # when you change tabs); xt toggles always/never
 # "tabs.position" = "top"            # top | bottom | left | right

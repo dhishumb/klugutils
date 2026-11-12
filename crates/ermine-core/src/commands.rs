@@ -766,7 +766,7 @@ pub fn builtin_commands() -> CommandRegistry {
             .arg(ArgSpec::flag("bg", 'b', "Open in a new background tab."))
             .arg(ArgSpec::flag("tab", 't', "Open in a new tab."))
             .arg(ArgSpec::flag("window", 'w', "Open in a new window."))
-            .arg(ArgSpec::flag("private", 'p', "Open a new window in private browsing mode."))
+            .arg(ArgSpec::flag("private", 'p', "Open in a new private tab (with `--window`: in a new window)."))
             .arg(ArgSpec::flag("related", 'r', "If opening a new tab, position the tab as related to the current one (like clicking on a link)."))
             .arg(ArgSpec::optional("url", "URL to edit; defaults to the current page url.")),
     );
@@ -941,7 +941,7 @@ pub fn builtin_commands() -> CommandRegistry {
             .arg(ArgSpec::flag("tab", 't', "Open in a new tab."))
             .arg(ArgSpec::flag("window", 'w', "Open in a new window."))
             .arg(ArgSpec::flag("secure", 's', "Force HTTPS."))
-            .arg(ArgSpec::flag("private", 'p', "Open a new window in private browsing mode."))
+            .arg(ArgSpec::flag("private", 'p', "Open in a new private tab (with `--window`: in a new window)."))
             // Ermine-only: panes inside tabs.
             .arg(ArgSpec::flag("pane", 'P', "Open in a new pane of the current tab."))
             // Ermine-only end.
@@ -1187,7 +1187,7 @@ pub fn builtin_commands() -> CommandRegistry {
             .arg(ArgSpec::flag("quiet", 'q', "Don't show confirmation message."))
             .arg(ArgSpec::flag("force", 'f', "Force saving internal sessions (starting with an underline)."))
             .arg(ArgSpec::flag("only-active-window", 'o', "Saves only tabs of the currently active window."))
-            .arg(ArgSpec::flag("with-private", 'p', "Include private windows."))
+            .arg(ArgSpec::flag("with-private", 'p', "Ignored: private tabs are never saved."))
             .arg(ArgSpec::flag("no-history", 'n', "Don't store tab history."))
             .arg(ArgSpec::optional("name", "The name of the session. If not given, the session configured in session.default_name is saved.")),
     );
@@ -1241,7 +1241,7 @@ pub fn builtin_commands() -> CommandRegistry {
             .arg(ArgSpec::flag(
                 "private",
                 'p',
-                "Open in a new private window.",
+                "Open the copy as a private tab.",
             )),
     );
     r.register(
@@ -1271,7 +1271,7 @@ pub fn builtin_commands() -> CommandRegistry {
         .arg(ArgSpec::flag(
             "private",
             'p',
-            "If the tab should be detached into a private instance.",
+            "Make the tab a private tab where it goes.",
         ))
         .arg(ArgSpec::optional(
             "win-id",

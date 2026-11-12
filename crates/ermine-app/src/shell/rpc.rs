@@ -535,7 +535,7 @@ impl Shell {
 
     pub(super) fn rpc_tab(&self, idx: usize) -> Json {
         match self.tabs.get(idx) {
-            Some(tab) => tab_json(tab, idx, idx == self.current, self.win_id, self.private),
+            Some(tab) => tab_json(tab, idx, idx == self.current, self.win_id),
             None => Json::Null,
         }
     }
@@ -548,7 +548,7 @@ impl Shell {
         let mut out: Vec<Json> = (0..self.tabs.len()).map(|i| self.rpc_tab(i)).collect();
         for o in self.others_in_order() {
             for (i, tab) in o.tabs.iter().enumerate() {
-                out.push(tab_json(tab, i, i == o.current, o.win_id, o.private));
+                out.push(tab_json(tab, i, i == o.current, o.win_id));
             }
         }
         out
@@ -712,15 +712,21 @@ impl Shell {
     }
 
     fn rpc_windows(&self) -> Vec<Json> {
-        let mut out = vec![json!({
-            "id": self.win_id, "active": true, "private": self.private,
-            "tabs": self.tabs.len(), "current": self.current + 1,
-        })];
+        // Privacy belongs to tabs since 2.2: `private_tabs` counts them (a session keeps
+        // the others; `install.sh` reads it), and a window is `private` when all its
+        // tabs are.
+        let window = |id: u32, active: bool, tabs: &[Tab], current: usize| {
+            let private = tabs.iter().filter(|t| tab_private(t)).count();
+            json!({
+                "id": id, "active": active,
+                "private": private > 0 && private == tabs.len(),
+                "private_tabs": private,
+                "tabs": tabs.len(), "current": current + 1,
+            })
+        };
+        let mut out = vec![window(self.win_id, true, &self.tabs, self.current)];
         for o in self.others_in_order() {
-            out.push(json!({
-                "id": o.win_id, "active": false, "private": o.private,
-                "tabs": o.tabs.len(), "current": o.current + 1,
-            }));
+            out.push(window(o.win_id, false, &o.tabs, o.current));
         }
         out
     }
@@ -761,6 +767,7 @@ impl Shell {
                 };
                 match target.as_str() {
                     "window" => s.open_window(vec![url], 0, false),
+                    // A window whose tab is private (a private tab under `window.single`).
                     "private-window" => s.open_window(vec![url], 0, true),
                     "tab-bg" | "tab-bg-silent" | "tab-silent" => {
                         let pos = s.new_tab_index(false);
@@ -794,6 +801,9 @@ impl Shell {
                     "cef": String::from_utf8_lossy(cef::sys::CEF_VERSION).trim_end_matches('\0'),
                     "protocol": PROTOCOL_VERSION,
                     "socket": crate::rpc::socket().map(|p| p.display().to_string()),
+                    // Since 2.2: what this build can do, for clients that would otherwise
+                    // compare versions.
+                    "features": FEATURES,
                 });
                 // Since 1.5: the Chromium update check's last result, once there is one.
                 if let Some(c) = self.chromium_check_json() {
@@ -906,16 +916,27 @@ impl Shell {
                         "the browser is still starting",
                     ));
                 }
-                let url = str_of(&p, "url").ok_or_else(|| invalid("url required"))?;
-                let url = self.fuzzy_url(&url);
+                let private = bool_of(&p, "private");
+                // Since 2.2 a private tab needs no URL (the default page, as `:open -p`).
+                let url = match str_of(&p, "url") {
+                    Some(url) => self.fuzzy_url(&url),
+                    None if private => self.default_page(),
+                    None => return Err(invalid("url required")),
+                };
                 let background = bool_of(&p, "background");
                 let related = bool_of(&p, "related");
                 if str_of(&p, "window").as_deref() == Some("new") {
-                    self.open_window(vec![url], 0, bool_of(&p, "private"));
+                    self.open_window(vec![url], 0, private);
                     return Ok(Json::Null);
                 }
+                let private = match private {
+                    true => Some(self.new_private().ok_or_else(|| {
+                        RpcError::new(ERR_INTERNAL, "could not create a private context")
+                    })?),
+                    false => None,
+                };
                 let pos = self.new_tab_index(related);
-                if self.open_tab(&url, background, pos) {
+                if self.open_tab_in(&url, background, pos, private) {
                     Ok(self.rpc_tab(pos))
                 } else {
                     Err(RpcError::new(ERR_INTERNAL, "could not open the tab"))
@@ -1320,7 +1341,11 @@ impl Shell {
 
 /// A tab as RPC returns it: where it is, what its focused pane shows (`url`, `title`,
 /// `loading`, so single-pane scripts read a tab as a page) and its panes.
-fn tab_json(tab: &Tab, idx: usize, current: bool, window: u32, private: bool) -> Json {
+/// `version`'s `features`: names a client checks instead of comparing versions. A name
+/// stays once it is listed (`docs/RPC.md`).
+const FEATURES: &[&str] = &["private-tabs", "single-window"];
+
+fn tab_json(tab: &Tab, idx: usize, current: bool, window: u32) -> Json {
     let p = tab.focused_pane();
     json!({
         "index": idx + 1,
@@ -1331,7 +1356,7 @@ fn tab_json(tab: &Tab, idx: usize, current: bool, window: u32, private: bool) ->
         "loading": p.loading,
         "pinned": tab.pinned(),
         "current": current,
-        "private": private,
+        "private": tab_private(tab),
         "name": tab.name(),
         "layout": tab.layout().name(),
         "discarded": p.browser.is_none(),

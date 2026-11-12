@@ -72,7 +72,7 @@ persist_session = ["*://*.okta.com/*", "*://login.microsoftonline.com/*", "*://*
 
 With that, a sign-in lasts as long as the provider's own session policy allows (days to
 weeks); without it, until Ermine quits. Nothing else is stored: no passwords, and Kerberos
-tickets belong to the OS (`kinit`, `klist`). Private windows keep nothing.
+tickets belong to the OS (`kinit`, `klist`). Private tabs keep nothing.
 
 ## Proxies
 

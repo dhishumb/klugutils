@@ -240,7 +240,7 @@ pub(super) fn time_str(atime: i64) -> String {
 
 impl Shell {
     /// The pages' theme style changed (`Core::page_theme_changed`): every open Ermine page
-    /// in every window, private ones included, takes it without a reload. A discarded pane
+    /// in every window, private tabs included, takes it without a reload. A discarded pane
     /// has no browser and renders the new style when it loads again.
     pub(super) fn push_page_theme(&mut self) {
         if !std::mem::take(&mut self.core.page_theme_changed) {

@@ -476,7 +476,7 @@ pub fn navigation(ctx: &RequestContext, url: &str) {
     for (m, (global, here)) in MAPPED.iter().zip(values) {
         // A cookie exception never allows what the default allows: any exception counts
         // as the user's choice for that origin and lets its cookies through as a third
-        // party on every site (private windows wrote one for every page and frame).
+        // party on every site (private tabs wrote one for every page and frame).
         let cookies_default = m.ty == ContentSettingTypes::COOKIES && here && global;
         let setting = if (here == global && global_ctx) || cookies_default {
             ContentSettingValues::DEFAULT

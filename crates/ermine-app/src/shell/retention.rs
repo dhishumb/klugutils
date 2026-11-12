@@ -3,7 +3,7 @@
 //! `content.retention.keep` lists it. `ermine_core::retention` decides (the clock, the keep
 //! list, the cookie verdicts); this file gathers the facts and does the I/O:
 //!
-//! - the open sites come from every pane of every non-private window (and the windows still
+//! - the open sites come from every pane of every non-private tab (and the windows still
 //!   to be created), re-read whenever a pane's URL changes or a pane goes (`retention_sync`);
 //! - one timer, at the earliest expiry of a site's clock or of a cookie's last access
 //!   (`retention_schedule`), drives the wipes; nothing polls;
@@ -189,17 +189,19 @@ impl Shell {
         Keep::new(&self.core.config.get_str_list("content.retention.keep"))
     }
 
-    /// The URLs shown in non-private windows, including windows still to be created.
+    /// The URLs shown in tabs that are not private, including windows still to be created.
     fn retention_open_urls(&self) -> Vec<&str> {
         let mut urls = Vec::new();
-        let windows = std::iter::once((&self.tabs, self.private))
-            .chain(self.others.iter().map(|o| (&o.tabs, o.private)));
-        for (tabs, private) in windows {
-            if !private {
-                urls.extend(tabs.iter().flat_map(|t| t.panes()).map(|p| p.url.as_str()));
-            }
+        let windows = std::iter::once(&self.tabs).chain(self.others.iter().map(|o| &o.tabs));
+        for tabs in windows {
+            urls.extend(
+                tabs.iter()
+                    .flat_map(|t| t.panes())
+                    .filter(|p| p.private.is_none())
+                    .map(|p| p.url.as_str()),
+            );
         }
-        for w in self.pending_windows.iter().filter(|w| !w.private) {
+        for w in self.pending_windows.iter().filter(|w| !w.is_private()) {
             for t in &w.tabs {
                 urls.push(t.url.as_str());
                 urls.extend(t.panes.iter().map(|p| p.url.as_str()));
@@ -590,7 +592,7 @@ impl Shell {
             return;
         };
         self.with_browser_window(Some(id), |s| {
-            if s.private {
+            if s.pane_private(id) {
                 return;
             }
             let Some(top) = s.pane_mut(id).map(|p| p.url.clone()) else {
@@ -613,24 +615,16 @@ impl Shell {
         });
     }
 
-    /// A live pane of a non-private window, whose DevTools session reaches the default
+    /// A live pane of a non-private tab, whose DevTools session reaches the default
     /// profile's storage.
     fn retention_storage_pane(&self) -> Option<i32> {
         let live = |tabs: &Vec<Tab>| {
             tabs.iter()
                 .flat_map(|t| t.panes())
-                .find(|p| p.browser.is_some())
+                .find(|p| p.browser.is_some() && p.private.is_none())
                 .map(|p| p.id)
         };
-        if !self.private
-            && let Some(id) = live(&self.tabs)
-        {
-            return Some(id);
-        }
-        self.others
-            .iter()
-            .filter(|o| !o.private)
-            .find_map(|o| live(&o.tabs))
+        live(&self.tabs).or_else(|| self.others.iter().find_map(|o| live(&o.tabs)))
     }
 
     /// One answer for wipe `id`; the last one finishes it: a log line per site, the

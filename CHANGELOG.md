@@ -9,6 +9,68 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+## [2.2.0] — 2026-11-11
+
+### Upgrading
+
+- `:open -p` (`<Ctrl-Shift-n>`) opens a private **tab** in the current window, where it
+  opened a private window. `:open -p -w` opens a new window with a private tab. The same
+  goes for `edit-url -p`, and `new_instance_open_target = private-window` now means a new
+  window whose tab is private. Nothing was renamed or removed.
+- RPC: a tab's `private` is the tab's own (it was its window's). `tab.open` with `private`
+  and no `window: "new"` opens a private tab; before 2.2 `private` was ignored there, so
+  check `version`'s new `features` for `private-tabs` before relying on it.
+  `window.list`'s `private` is true for a window whose tabs are all private, and
+  `private_tabs` counts them. The protocol version stays 1: everything added is optional.
+- Sessions: a private tab is never saved, as a private window never was. A window that
+  has ordinary tabs too is saved without its private ones.
+- `:undo` no longer brings back a tab that was private (in a private window it did):
+  closing a private tab forgets it.
+- `:session-save --with-private` is still accepted and still saves nothing private.
+- With `window.single` (off by default), a session that was saved with several windows
+  loads into one window: the saved active window's tabs first, then each other window's
+  tabs in their saved order, the active window's current tab in front. No tab is dropped.
+  The session file is not rewritten by loading it; the next save (`:session-save`, the
+  autosave, `:restart`, an upgrade) writes one window, and turning `window.single` off
+  again does not split it back.
+
+### Added
+
+- Private tabs. Privacy used to belong to a window, so one private page meant a second
+  window to keep track of. A private tab (`:open -p`, `ermine-cli open [URL] --private`)
+  lives in the window you are in, marked `[private]` in the tab bar and the statusbar. It
+  has an in-memory Chromium context of its own: its cookies, storage and cache are apart
+  from every other tab, two private tabs do not share a login, and closing the tab
+  forgets all of it. Its panes, the pop-ups its pages open (a sign-in pop-up still posts
+  back to its opener) and the tabs opened from its links (hints, ⌘-click, `navigate -t`,
+  `tab-clone`) are private with it and share its cookies; a URL typed with `:open -t` is
+  an ordinary tab. As for private windows before: no history, no session, no password
+  offer or `:password-save`, never discarded, not counted as open for
+  `content.retention.forget_after`, and a fingerprinting key of its own. Panes do not
+  move between a private tab and another tab (`pane-move` and `tab-merge` say so);
+  `tab-give` and `tab-take` keep a private tab private, with its logins. `tab-clone -p`
+  (accepted but ignored until now) opens the copy as a private tab of its own.
+- `window.single`: one Ermine window. With it on, whatever would open a second window
+  opens a tab in the one you have: `:open -w` and every other `-w` flag,
+  `new_instance_open_target = window`, RPC `tab.open` with `window: "new"`; `:tab-give`
+  without a window id leaves the tab where it is. Sessions with several windows restore
+  into the one window (see Upgrading). Off by default, because `-w` opening a window is
+  what INTERFACES.md promises; `:set window.single true` turns it on for good.
+- `ermine-cli open [URL] [-b] [--private]`: `--private` opens a private tab, with no URL
+  at `url.default_page`. `ermine-cli --json tabs` already had `private` per tab; it is now
+  the tab's own. RPC `version` (and `ermine-cli --json version`) gains
+  `features: ["private-tabs", "single-window"]`, so a script can ask what the build does
+  instead of comparing version numbers. The Python and Node SDKs' `open` take `private`
+  without `window`.
+
+### Changed
+
+- `scripts/install.sh --upgrade` counts private tabs (`window.list`'s `private_tabs`)
+  where it counted private windows: it warns that they will close, and no longer expects
+  them back when it compares the tabs before and after the restart.
+- A hint with `--add-history` in a private tab adds nothing to the history. In a private
+  window it did.
+
 ## [2.1.1] — 2026-11-11
 
 ### Upgrading

@@ -142,7 +142,7 @@ directory, the installer swaps it:
 Before a migration moves the plain 1.x files in and deletes them, Ermine keeps them,
 encrypted with the store's key, as `~/.ermine/store.db.pre-2.0.0`.
 
-Private windows are never saved, so they close (the installer says so). Pages reload, so
+Private tabs are never saved, so they close (the installer says so). Pages reload, so
 form input that was not submitted is lost, as with `:restart`. Window positions and sizes
 are restored when the running version saved them, which 1.4 and later do; upgrading from
 1.3 restores the windows and tabs at default positions. If the running Ermine does not

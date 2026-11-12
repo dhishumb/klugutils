@@ -156,7 +156,7 @@ match = "*://*.github.com/*"
 ```
 
 Chromium decides it when a page gets its renderer process, so a change applies to pages
-loaded after it; `:reload` applies it to an open page. It holds in private windows too.
+loaded after it; `:reload` applies it to an open page. It holds in private tabs too.
 
 ### Third-party cookies
 
@@ -282,8 +282,8 @@ site, so the site sees a stable browser and two sites cannot match their notes.
 The noise is keyed on the site (the registrable domain: `mail.example.com` and
 `www.example.com` are one site) of the page in the tab, and its frames follow the page: an
 embedded frame from another site reads what the page would. The key is new at every
-start, and every private window has its own, so a site cannot link your visits across
-runs or across a private window by these values. Repeated reads agree, and reading a
+start, and every private tab has its own, so a site cannot link your visits across
+runs or into a private tab by these values. Repeated reads agree, and reading a
 canvas in pieces gives what reading it whole gives.
 
 Per site, or off:
@@ -478,11 +478,11 @@ What "forgotten" covers, per site (a registrable domain: `mail.example.com` and
   stop showing it.
 
 The HTTP cache is shared by all sites and stays (`:history-clear` does not empty it
-either). Private windows are not affected: they keep nothing past the window anyway.
+either). Private tabs are not affected: they keep nothing past the tab anyway.
 
 When:
 
-- a site counts as open while a tab or pane of a non-private window shows one of its
+- a site counts as open while a tab or pane that is not private shows one of its
   pages (a discarded tab counts); its clock starts when the last one closes or navigates
   away, and opening it again stops the clock;
 - cookies of sites you never opened as a page (the trackers in other sites' frames) go
@@ -701,7 +701,7 @@ What each setting colours in Ermine:
 |---|---|
 | `colors.tabs.bar.bg` | the tab bar |
 | `colors.tabs.{odd,even}.{fg,bg}`, `.selected.*`, `.pinned.*`, `.pinned.selected.*` | a tab's title and background (odd and even count from tab 1) |
-| `colors.statusbar.<mode>.bg` | the status bar in that mode: `normal`, `insert`, `passthrough`, `caret`, `caret.selection`, `command`, `private` (a private window), `command.private` |
+| `colors.statusbar.<mode>.bg` | the status bar in that mode: `normal`, `insert`, `passthrough`, `caret`, `caret.selection`, `command`, `private` (a private tab), `command.private` |
 | `colors.statusbar.<mode>.fg` | the mode's label (`-- INSERT MODE --`); `command.fg` the typed text, `private.fg` the `[private]` mark, `normal.fg` the tab counter and pending keys |
 | `colors.statusbar.url.fg`, `url.success.https.fg`, `url.success.http.fg` | the URL while loading, and once loaded over https or anything else |
 | `colors.completion.fg` | the three columns: one colour, or a list of three |

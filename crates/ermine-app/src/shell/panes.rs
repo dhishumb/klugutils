@@ -69,7 +69,96 @@ fn from_core(r: model::Rect) -> Rect {
     }
 }
 
+/// Whether `tab` is a private tab. Its panes are all private or none is: a pane added to
+/// a tab takes the tab's context, and panes do not move between private and other tabs.
+pub(super) fn tab_private(tab: &Tab) -> bool {
+    tab.focused_pane().private.is_some()
+}
+
+/// A private pane keeps its cookies apart from every other tab's, so it stays in a tab
+/// that is private with it.
+const MIXED: &str = "Panes can't move between a private tab and another tab";
+
+/// Whether two tabs may exchange panes: both normal, or private in the same context.
+fn same_privacy(a: &Tab, b: &Tab) -> bool {
+    match (&a.focused_pane().private, &b.focused_pane().private) {
+        (None, None) => true,
+        (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+        _ => false,
+    }
+}
+
 impl Shell {
+    // --- private tabs ------------------------------------------------------------------------
+
+    /// What a new private tab is private with: an in-memory request context of its own
+    /// (cookies, storage and cache that no other tab sees and that go with its last
+    /// pane) and a fingerprinting key of its own.
+    pub(super) fn new_private(&mut self) -> Option<Rc<Private>> {
+        let settings = RequestContextSettings {
+            size: std::mem::size_of::<RequestContextSettings>(),
+            persist_session_cookies: 0,
+            accept_language_list: CefString::from(
+                crate::site_settings::accept_languages(
+                    &self
+                        .core
+                        .config
+                        .get_string("content.headers.accept_language"),
+                )
+                .as_str(),
+            ),
+            ..Default::default()
+        };
+        let Some(context) = request_context_create_context(Some(&settings), None) else {
+            self.error("failed to create a private browsing context".into());
+            return None;
+        };
+        crate::scheme::register_on(&context);
+        Some(Rc::new(Private {
+            context,
+            fp_key: ermine_core::fingerprint::key_from_hex(&super::urlmarks::new_token()),
+        }))
+    }
+
+    /// The current tab's privacy, for what is opened from its page.
+    pub(super) fn cur_private(&self) -> Option<Rc<Private>> {
+        self.cur_pane().and_then(|p| p.private.clone())
+    }
+
+    /// Whether browser `id` (in the active window) belongs to a private tab.
+    pub(super) fn pane_private(&self, id: i32) -> bool {
+        self.pane_by_id(id).is_some_and(|p| p.private.is_some())
+    }
+
+    /// The privacy of browser `id`'s pane, in whichever window it is; the current tab's
+    /// without an id.
+    pub(super) fn private_of(&mut self, id: Option<i32>) -> Option<Rc<Private>> {
+        match id {
+            Some(id) => self.with_browser_window(Some(id), |s| {
+                s.pane_by_id(id).and_then(|p| p.private.clone())
+            }),
+            None => self.cur_private(),
+        }
+    }
+
+    /// The privacy of a popup CEF created: its opener's, or that of whichever pane of the
+    /// active window shares its request context (a popup reported without its opener).
+    pub(super) fn private_of_browser(&self, browser: &Browser, opener: i32) -> Option<Rc<Private>> {
+        if let Some(p) = self.pane_by_id(opener) {
+            return p.private.clone();
+        }
+        let ctx = browser.host()?.request_context()?;
+        if ctx.is_global() != 0 {
+            return None;
+        }
+        self.tabs
+            .iter()
+            .flat_map(|t| t.panes())
+            .filter_map(|p| p.private.as_ref())
+            .find(|p| ctx.is_same(Some(&mut p.context.clone())) != 0)
+            .cloned()
+    }
+
     // --- lookup ------------------------------------------------------------------------------
 
     /// `(tab, pane)` of browser `id` in the active window. CEF events carry the browser id;
@@ -289,7 +378,9 @@ impl Shell {
         if t >= self.tabs.len() {
             return None;
         }
-        let pane = self.create_pane(url, false)?;
+        // A pane of a private tab is private with it.
+        let private = self.tabs[t].focused_pane().private.clone();
+        let pane = self.create_pane(url, false, private)?;
         let id = pane.id;
         let from = self.current_id();
         self.tabs[t].add(pane, at);
@@ -367,6 +458,11 @@ impl Shell {
     /// the receiving tab's index.
     pub(super) fn move_pane(&mut self, to: usize) -> Result<usize, String> {
         let cur = self.current;
+        if let (Some(a), Some(b)) = (self.tabs.get(cur), self.tabs.get(to))
+            && !same_privacy(a, b)
+        {
+            return Err(MIXED.into());
+        }
         let src_id = self.tabs.get(cur).map(|t| t.id());
         let out = model::move_pane(&mut self.tabs, cur, to).map_err(|e| e.to_string())?;
         if let (Some(_), Some(id)) = (out.removed, src_id) {
@@ -379,6 +475,11 @@ impl Shell {
     /// `tab-merge INDEX` (0-based here): every pane of tab `from` joins the current tab.
     fn merge_tab(&mut self, from: usize) {
         let cur = self.current;
+        if let (Some(a), Some(b)) = (self.tabs.get(cur), self.tabs.get(from))
+            && !same_privacy(a, b)
+        {
+            return self.error(MIXED.into());
+        }
         let from_id = self.tabs.get(from).map(|t| t.id());
         match model::merge(&mut self.tabs, cur, from) {
             Ok(out) => {

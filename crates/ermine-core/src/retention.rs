@@ -7,7 +7,7 @@
 //! computes sites with the public-suffix list it already carries (the adblock engine's);
 //! this module takes them as plain strings.
 //!
-//! - A site is *open* while a page of it is shown in a non-private window. Its clock starts
+//! - A site is *open* while a page of it is shown in a non-private tab. Its clock starts
 //!   when it stops being open ([`Clock::set_open`]); at startup, a site in the history
 //!   that is not open starts from its last visit ([`Clock::seen`]).
 //! - A site is *due* `forget_after` after its clock started ([`Clock::due`]); the shell

@@ -148,7 +148,7 @@ folder; **rename** renames or nests one (`Work` to `Archive/Work`).
 | Key or command | Does |
 |---|---|
 | `<Ctrl-n>` `wo` | new window, open a URL in one |
-| `<Ctrl-Shift-n>`, `:open -p` | private window |
+| `<Ctrl-Shift-n>`, `:open -p` | private tab |
 | `<Ctrl-Shift-w>`, `:close` | close the window |
 | `gD`, `:tab-give` | move the tab to another window |
 | `:tab-take`, `:window-only` | take a tab from another window, close the other windows |

@@ -2,8 +2,9 @@
 //! describe the *active* window; every other window lives in a `WindowSlot` in `others`.
 //! Events for another window are handled by swapping its slot in, running the handler, and
 //! swapping back (`with_window`), so the rest of the shell keeps its single-window shape.
-//! Focus and key events activate a window for good. Private windows own an in-memory CEF
-//! request context and never touch history or sessions.
+//! Focus and key events activate a window for good. Privacy belongs to tabs (`panes.rs`,
+//! `Private`), not to windows. With `window.single` there is one window: what would open
+//! another opens as tabs of it (`take_pending_windows`).
 
 use super::*;
 
@@ -18,8 +19,6 @@ pub struct WindowSlot {
     pub closed_tabs: Vec<SessionTab>,
     pub closing_panes: Vec<Pane>,
     pub state: ui::ChromeState,
-    pub private: bool,
-    pub context: Option<RequestContext>,
     /// All tabs were asked to close; the slot goes away once their browsers are gone.
     pub closing: bool,
     /// The window's find in page (`search.rs`): each window has its own, as each has its
@@ -32,9 +31,19 @@ pub struct WindowSlot {
 pub struct PendingWindow {
     pub tabs: Vec<SessionTab>,
     pub current: usize,
+    /// The tabs open private, each in a context of its own.
     pub private: bool,
+    /// The tabs open private in this context: tabs that were private already (a clone, a
+    /// tab given to another window) keep their logins.
+    pub share: Option<Rc<Private>>,
     /// Where a restored window was.
     pub geometry: Option<session::Geometry>,
+}
+
+impl PendingWindow {
+    pub(super) fn is_private(&self) -> bool {
+        self.private || self.share.is_some()
+    }
 }
 
 thread_local! {
@@ -136,8 +145,6 @@ impl Shell {
         std::mem::swap(&mut self.closed_tabs, &mut o.closed_tabs);
         std::mem::swap(&mut self.closing_panes, &mut o.closing_panes);
         std::mem::swap(&mut self.state, &mut o.state);
-        std::mem::swap(&mut self.private, &mut o.private);
-        std::mem::swap(&mut self.context, &mut o.context);
         std::mem::swap(&mut self.window_closing, &mut o.closing);
         std::mem::swap(&mut self.search, &mut o.search);
     }
@@ -280,6 +287,27 @@ impl Shell {
             tabs,
             current,
             private,
+            share: None,
+            geometry: None,
+        });
+    }
+
+    /// `open_window_tabs` with the tabs in `private`'s context (None: normal tabs): what
+    /// a private tab's page opens in a new window, or a private tab moving to one.
+    pub(super) fn open_window_in(
+        &mut self,
+        tabs: Vec<SessionTab>,
+        current: usize,
+        private: Option<Rc<Private>>,
+    ) {
+        if tabs.is_empty() {
+            return;
+        }
+        self.pending_windows.push(PendingWindow {
+            tabs,
+            current,
+            private: false,
+            share: private,
             geometry: None,
         });
     }
@@ -294,40 +322,62 @@ impl Shell {
             tabs: w.tabs.clone(),
             current: w.current,
             private: false,
+            share: None,
             geometry: w.geometry,
         });
     }
 
+    /// The windows the event loop is to create now. With `window.single` there are none:
+    /// what asked for a window (`open -w`, `tab-clone -w`, `undo -w`, `tab-give`, a second
+    /// `ermine URL` with `new_instance_open_target = window`) gets tabs in the one window.
     pub(super) fn take_pending_windows(&mut self) -> Vec<PendingWindow> {
-        std::mem::take(&mut self.pending_windows)
+        let pending = std::mem::take(&mut self.pending_windows);
+        if pending.is_empty()
+            || self.window.is_none()
+            || !self.cef_ready
+            || !self.core.config.get_bool("window.single")
+        {
+            return pending;
+        }
+        for p in pending {
+            self.adopt_window(p);
+        }
+        Vec::new()
+    }
+
+    /// The privacy of tab `n` of a window to open: the shared context, or one of its own.
+    fn pending_private(&mut self, p: &PendingWindow) -> Option<Rc<Private>> {
+        match &p.share {
+            Some(share) => Some(share.clone()),
+            None if p.private => self.new_private(),
+            None => None,
+        }
+    }
+
+    /// `window.single`: open a would-be window's tabs here, where `open -t` would put
+    /// them, its current tab in front.
+    fn adopt_window(&mut self, p: PendingWindow) {
+        tracing::debug!(tabs = p.tabs.len(), "window.single: a window opens as tabs");
+        let first = self.new_tab_index(false).min(self.tabs.len());
+        let mut opened = 0;
+        for (n, tab) in p.tabs.iter().enumerate() {
+            let private = self.pending_private(&p);
+            if p.is_private() && private.is_none() {
+                continue; // no context: never open a private tab as a normal one
+            }
+            let background = n != p.current.min(p.tabs.len() - 1);
+            if self.open_session_tab_in(tab, background, first + opened, private) {
+                opened += 1;
+            }
+        }
+        self.relayout();
+        self.sync_chrome();
+        self.request_redraw();
     }
 
     /// The event loop created the window: park the active one and open the tabs in it.
     pub(super) fn add_window(&mut self, window: Arc<Window>, gfx: ui::Gfx, p: PendingWindow) {
         self.next_win_id += 1;
-        let context = if p.private {
-            let settings = RequestContextSettings {
-                size: std::mem::size_of::<RequestContextSettings>(),
-                persist_session_cookies: 0,
-                accept_language_list: CefString::from(
-                    crate::site_settings::accept_languages(
-                        &self
-                            .core
-                            .config
-                            .get_string("content.headers.accept_language"),
-                    )
-                    .as_str(),
-                ),
-                ..Default::default()
-            };
-            let context = request_context_create_context(Some(&settings), None);
-            if let Some(context) = &context {
-                crate::scheme::register_on(context);
-            }
-            context
-        } else {
-            None
-        };
         let mut chrome = std::mem::take(&mut self.state);
         let slot = WindowSlot {
             win_id: self.next_win_id,
@@ -340,8 +390,6 @@ impl Shell {
             closed_tabs: Vec::new(),
             closing_panes: Vec::new(),
             state: ui::ChromeState::default(),
-            private: p.private,
-            context,
             closing: false,
             search: None,
         };
@@ -350,19 +398,16 @@ impl Shell {
         self.swap_slot(i);
         carry_chrome(&mut chrome, &mut self.state);
         self.others[i].state = chrome;
-        if let Some(w) = &self.window {
-            w.set_title(if self.private {
-                "Ermine (private)"
-            } else {
-                "Ermine"
-            });
-        }
-        tracing::info!(win = self.win_id, private = self.private, "window opened");
+        tracing::info!(win = self.win_id, private = p.is_private(), "window opened");
         self.restoring = true;
         for (n, tab) in p.tabs.iter().enumerate() {
+            let private = self.pending_private(&p);
+            if p.is_private() && private.is_none() {
+                continue; // no context: never open a private tab as a normal one
+            }
             let background = n != p.current;
             let pos = self.tabs.len();
-            self.open_session_tab(tab, background, pos);
+            self.open_session_tab_in(tab, background, pos, private);
         }
         self.restoring = false;
         self.relayout();
@@ -466,16 +511,27 @@ impl Shell {
     }
 
     /// `tab-give [win_id] [--private]`: move the current tab to another window (a new one
-    /// without `win_id`). The page is reopened there; CEF views cannot change parent.
+    /// without `win_id`). The page is reopened there; CEF views cannot change parent. A
+    /// private tab stays private, in its context (its logins survive the move);
+    /// `--private` makes a normal tab private, in a new one.
     pub(super) fn cmd_tab_give(&mut self, win_id: Option<&str>, private: bool) {
         let Some(tab) = self.tabs.get(self.current) else {
             return self.error("No tab to give".into());
         };
         // Views cannot change their parent window: the tab is reopened there, panes and all.
         let saved = session_tab(tab);
+        let share = tab.focused_pane().private.clone();
         match win_id {
             None => {
-                self.open_window_tabs(vec![saved], 0, private);
+                // `window.single`: there is no other window to give it to. Reopening the
+                // tab in place would only reload it, unless it is to become private.
+                if self.core.config.get_bool("window.single") && (share.is_some() || !private) {
+                    return self.info("window.single: the tab stays in this window".into());
+                }
+                match share {
+                    Some(share) => self.open_window_in(vec![saved], 0, Some(share)),
+                    None => self.open_window_tabs(vec![saved], 0, private),
+                }
                 self.close_tab(self.current, true);
             }
             Some(w) => {
@@ -491,7 +547,7 @@ impl Shell {
                 self.close_tab(self.current, true);
                 self.swap_slot(i);
                 let pos = self.tabs.len();
-                self.open_session_tab(&saved, true, pos);
+                self.open_session_tab_in(&saved, true, pos, share);
                 self.swap_slot(i);
             }
         }
@@ -510,7 +566,10 @@ impl Shell {
         };
         let saved = {
             self.swap_slot(i);
-            let saved = self.tabs.get(idx.wrapping_sub(1)).map(session_tab);
+            let saved = self
+                .tabs
+                .get(idx.wrapping_sub(1))
+                .map(|t| (session_tab(t), t.focused_pane().private.clone()));
             if saved.is_some() {
                 self.close_tab(idx - 1, true);
             }
@@ -518,9 +577,9 @@ impl Shell {
             saved
         };
         match saved {
-            Some(saved) => {
+            Some((saved, private)) => {
                 let pos = self.new_tab_index(false);
-                self.open_session_tab(&saved, false, pos);
+                self.open_session_tab_in(&saved, false, pos, private);
             }
             None => self.error(format!("There's no tab with index {idx} in window {w}!")),
         }

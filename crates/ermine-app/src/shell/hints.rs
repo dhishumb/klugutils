@@ -262,7 +262,8 @@ impl Shell {
             target,
             rapid,
             first: args.flag("first"),
-            add_history: args.flag("add-history"),
+            // Nothing a private tab shows goes into the history.
+            add_history: args.flag("add-history") && self.cur_private().is_none(),
             args: extra,
             baseurl: url,
         };
@@ -1113,15 +1114,16 @@ impl Shell {
             match url {
                 // A covered `target=_blank` link: `click()` would be popup-blocked.
                 Some(url) if elem.attr("target") == Some("_blank") => {
-                    self.popup_requested(url, false, true)
+                    self.popup_requested(Some(tab), url, false, true)
                 }
                 _ => self.hint_elem_js(tab, &frame, elem.id, |id| format!("click({id})")),
             }
         } else {
             match url {
                 Some(url) => {
+                    let private = self.private_of(Some(tab));
                     let pos = self.new_tab_index(true);
-                    self.open_tab(&url, modifiers & MOD_SHIFT == 0, pos);
+                    self.open_tab_in(&url, modifiers & MOD_SHIFT == 0, pos, private);
                 }
                 None => self.hint_elem_js(tab, &frame, elem.id, |id| {
                     format!(

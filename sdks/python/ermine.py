@@ -239,11 +239,17 @@ class Ermine:
     def current(self) -> dict:
         return self.call("tab.current")
 
-    def open(self, url: str, background: bool = False, related: bool = False,
+    def open(self, url: str | None = None, background: bool = False, related: bool = False,
              window: bool = False, private: bool = False) -> dict | None:
-        params: dict[str, Any] = {"url": url, "background": background, "related": related}
+        """Open a tab. `private` (Ermine 2.2, `"private-tabs"` in `version()["features"]`;
+        older builds ignore it without `window`) makes it a private tab, which needs no
+        `url`."""
+        params: dict[str, Any] = {"background": background, "related": related}
+        if url is not None:
+            params["url"] = url
         if window:
             params["window"] = "new"
+        if window or private:
             params["private"] = private
         return self.call("tab.open", **params)
 

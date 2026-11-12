@@ -133,9 +133,18 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
 - `crates/ermine-app/src/shell/windows.rs` — windows: the shell's fields describe the *active*
   window, other windows are `WindowSlot`s swapped in to handle their events (`with_window`,
   `with_browser_window`); focus/key/mouse events activate a window; windows are created in
-  `after()` from `pending_windows`; private windows own a CEF `RequestContext`. `:close` and the
-  title bar's close button go through `close_window_or_quit` (the window closes; Ermine quits
-  only with the last one).
+  `after()` from `pending_windows`. `:close` and the title bar's close button go through
+  `close_window_or_quit` (the window closes; Ermine quits only with the last one). With
+  `window.single`, `take_pending_windows` gives the event loop nothing and opens each
+  would-be window's tabs in the active window (`adopt_window`), and `load_session_tabs`
+  merges a session's windows into one. Privacy belongs to tabs since 2.2 (no window flag):
+  a private pane holds an `Rc<Private>` (in-memory `RequestContext` + fingerprinting key,
+  `panes.rs` `new_private`), shared by its tab's panes, their popups and the tabs opened
+  from their links (`open_tab_in`, `private_of`), dropped with the last pane. History,
+  sessions, `closed_tabs`, passwords, discard and retention ask the pane (`pane_private`,
+  `tab_private`); panes never move between tabs of different privacy (`same_privacy`).
+  A typed `open -t` from a private tab is a normal tab. RPC `version.features` names what
+  clients (Pluck) check.
 - `crates/ermine-app/src/shell/panes.rs` — panes inside tabs (plyterm's model): a window
   has tabs, a tab (`ermine_core::panes::Tab<Pane>`, the core keeps order, focus, layout
   `tile`/`monocle`, ratio, masters, name, pin) has one or more panes, each a `Pane` (one CEF

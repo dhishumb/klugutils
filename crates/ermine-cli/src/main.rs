@@ -30,7 +30,9 @@ usage: ermine-cli [-s SOCKET] [--json] <what> ...
   pane-move ID INDEX|id:ID|new
                              move a pane into another tab, or into a new one
   bookmarks [FOLDER]         list bookmarks (folder, url, title), or those in FOLDER
-  open URL [-b]              open a tab (-b: in the background)
+  open [URL] [-b] [--private]
+                             open a tab (-b: in the background; --private: a private
+                             tab, which needs no URL)
   close [INDEX|id:ID]        close the current tab (or the given one)
   focus INDEX|id:ID          focus a tab
   eval JS                    evaluate JavaScript in the current pane, print the value
@@ -340,11 +342,27 @@ fn dispatch(
             }
         }
         "open" => {
-            let Some(url) = rest.first() else {
-                usage_error("open needs a URL");
-            };
+            let url = rest.iter().find(|a| !a.starts_with('-'));
             let background = rest.iter().any(|a| a == "-b");
-            let v = client.call("tab.open", json!({"url": url, "background": background}))?;
+            let private = rest.iter().any(|a| a == "--private");
+            if let Some(bad) = rest
+                .iter()
+                .find(|a| a.starts_with('-') && *a != "-b" && *a != "--private")
+            {
+                usage_error(&format!("open: unknown option {bad}"));
+            }
+            let mut params = json!({"background": background});
+            if let Some(url) = url {
+                params["url"] = json!(url);
+            } else if !private {
+                usage_error("open needs a URL");
+            }
+            // Only sent when asked for: an Ermine before 2.2 ignores it and would open an
+            // ordinary tab (check `version`'s `features` for "private-tabs").
+            if private {
+                params["private"] = json!(true);
+            }
+            let v = client.call("tab.open", params)?;
             if raw {
                 print(raw, &v);
             } else {

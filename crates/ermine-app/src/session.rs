@@ -20,7 +20,7 @@ pub struct Session {
     /// The first (or only) window's tabs.
     pub tabs: Vec<SessionTab>,
     pub current: usize,
-    /// Further windows (`[[windows]]`), each with its own tabs; private windows are never saved.
+    /// Further windows (`[[windows]]`), each with its own tabs; private tabs are never saved.
     pub windows: Vec<SessionWindow>,
     /// Where the first window was.
     pub geometry: Option<Geometry>,
