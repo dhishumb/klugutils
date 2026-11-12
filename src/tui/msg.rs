@@ -55,6 +55,9 @@ pub enum Msg {
     /// A story is being picked up: the Agent tab opens with the chat
     /// ready to type (repos and instructions, then the agent).
     PickUp(i64),
+    /// The Run tab's `y` (copy) or `w` (save) of a log finished off the
+    /// UI thread: the notice to show, or the error.
+    LogExported(Result<String, String>),
 }
 
 /// What a picked file is for.

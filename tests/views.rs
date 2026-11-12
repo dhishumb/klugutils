@@ -598,6 +598,126 @@ fn dashboard_applies_run_events_and_guards_quit() {
     );
 }
 
+/// Feed the view messages off the bus until one matches (or 10 s pass).
+fn pump_until(bus: &EventBus<Msg>, view: &mut dyn View<Msg>, done: impl Fn(&Msg) -> bool) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::time::Instant::now() < until {
+        while let Some(ev) = bus.try_recv() {
+            if let UiEvent::App(m) = ev {
+                view.on_msg(&m);
+                if done(&m) {
+                    return;
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("timed out waiting for a message");
+}
+
+#[test]
+fn dashboard_copies_and_saves_the_shown_log() {
+    use issei::launch::{AppSummary, RunEvent, RunState, Stream};
+    use issei::tui::views::dashboard::DashboardView;
+    use std::os::unix::fs::PermissionsExt;
+    let (d, ws) = workspace();
+    // A pbcopy that writes what it is given beside it.
+    let bin = d.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let clip = d.path().join("clip.txt");
+    let fake = bin.join("pbcopy");
+    std::fs::write(
+        &fake,
+        format!(
+            "#!/bin/sh\ncat > '{}.tmp' && mv '{0}.tmp' '{0}'\n",
+            clip.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let bus: EventBus<Msg> = EventBus::new();
+    let mut v = DashboardView::new(ws.clone(), bus.sender()).search_path(&bin);
+
+    ws.borrow_mut().run = Some(RunState::new(
+        "node-single".into(),
+        EnvName::Local,
+        issei::model::Mode::Run,
+        100,
+    ));
+    let summary = |id: &str| AppSummary {
+        app_id: id.into(),
+        kind: issei::model::AppKind::Node,
+        role: issei::model::AppRole::Service,
+        port: None,
+        debug_port: None,
+        argv: vec!["npm".into()],
+        venv: None,
+    };
+    v.on_msg(&Msg::Run(RunEvent::Planned {
+        apps: vec![summary("web"), summary("worker")],
+    }));
+    for (app, line) in [
+        ("web", "GET / 200"),
+        ("worker", "job 1"),
+        ("web", "GET /x 404"),
+    ] {
+        v.on_msg(&Msg::Run(RunEvent::Output {
+            app_id: app.into(),
+            stream: Stream::Stdout,
+            line: line.into(),
+        }));
+    }
+    // The keys are in the pane's title before going in.
+    let text = frame(&mut v, 120, 12);
+    assert!(text.contains("l to scroll · y copy · w save"), "{text}");
+
+    // `y` from the app list: the selected app's log, filter applied.
+    v.on_key(key('/'));
+    type_str(&mut v, "GET");
+    v.on_key(code(KeyCode::Enter));
+    v.on_key(key('y'));
+    pump_until(&bus, &mut v, |m| matches!(m, Msg::LogExported(_)));
+    assert_eq!(
+        ws.borrow().notice.as_deref(),
+        Some("copied 2 line(s) to the clipboard")
+    );
+    assert_eq!(
+        std::fs::read_to_string(&clip).unwrap(),
+        "GET / 200\nGET /x 404\n"
+    );
+
+    // `w` on the merged log: a 0600 file under the store's logs dir.
+    v.on_key(key('/'));
+    v.on_key(code(KeyCode::Esc));
+    v.on_key(key('a'));
+    v.on_key(key('w'));
+    pump_until(&bus, &mut v, |m| matches!(m, Msg::LogExported(_)));
+    let notice = ws.borrow().notice.clone().unwrap();
+    let path = notice
+        .strip_prefix("saved 3 line(s) to ")
+        .unwrap_or_else(|| panic!("{notice}"));
+    let path = Path::new(path);
+    assert_eq!(path.parent().unwrap(), d.path().join("logs/saved"));
+    let name = path.file_name().unwrap().to_string_lossy().to_string();
+    assert!(
+        name.starts_with("node-single-all-") && name.ends_with(".log"),
+        "{name}"
+    );
+    let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    assert_eq!(
+        std::fs::read_to_string(path).unwrap(),
+        "web: GET / 200\nworker: job 1\nweb: GET /x 404\n"
+    );
+
+    // Without pbcopy on the path, `y` says so.
+    let mut v = DashboardView::new(ws.clone(), bus.sender()).search_path(d.path());
+    v.on_key(key('y'));
+    pump_until(&bus, &mut v, |m| matches!(m, Msg::LogExported(_)));
+    let notice = ws.borrow().notice.clone().unwrap();
+    assert!(notice.contains("pbcopy is not on PATH"), "{notice}");
+}
+
 #[test]
 fn launch_view_preflights_a_plan() {
     use issei::tui::views::launch::LaunchView;
