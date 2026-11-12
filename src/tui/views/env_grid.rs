@@ -308,6 +308,9 @@ impl EnvGridView {
                     .map_err(|e| anyhow::anyhow!("nothing imported: {e}")),
             };
             match done {
+                Ok(counts) if counts.is_empty() => {
+                    ws.notice("no [env] section in the file: every env left as it was")
+                }
                 Ok(counts) => {
                     for (env, c) in counts {
                         summary.push(format!(
