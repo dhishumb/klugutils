@@ -273,7 +273,7 @@ impl Session {
 
     fn system_prompt(&self) -> String {
         let mut s = String::from(
-            "You are a careful coding agent working inside a git checkout, already on its feature branch.\n\
+            "You are a careful coding agent working in the story's repositories, as they are.\n\
              Use the tools: read_file, list_files, search, write_file, run. Read before you change.\n\
              Make small, verified changes; run the repo's own tests with `run`; never switch branches, commit or push.\n\
              Relative paths are from the working directory below. When done, say what you changed, file by file.\n\n",

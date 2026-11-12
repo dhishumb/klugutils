@@ -1,5 +1,5 @@
 //! The brief for an agent session: the story, where the code is, the
-//! branch rules, the team's coding standards, whatever the repo index
+//! rules, the team's coding standards, whatever the repo index
 //! knows that sounds related, and a plan section. [`initial`] is that
 //! document (written to the story's plan file, see [`super::plan`]);
 //! [`handover`] is the first message, which hands the agent the file
@@ -50,23 +50,12 @@ pub fn initial(story: &Story, repos: &[StoryRepo], standards: &str, chunks: &[Ch
         out.push_str("No repository was chosen; ask before touching files.\n");
     }
     for r in repos {
-        match &r.branch {
-            Some(b) => out.push_str(&format!(
-                "- {} — {} (branch `{b}`, already checked out)\n",
-                r.slug,
-                r.root.display()
-            )),
-            None => out.push_str(&format!(
-                "- {} — {} (no feature branch yet)\n",
-                r.slug,
-                r.root.display()
-            )),
-        }
+        out.push_str(&format!("- {} — {}\n", r.slug, r.root.display()));
     }
     out.push_str(
         "\n## Rules\n\n\
-         - Work only on the feature branch of each repo above; never switch branches or push.\n\
-         - Do not commit unless asked; leave the tree ready for review.\n\
+         - Work in the repos as they are; never switch branches, commit or push unless asked.\n\
+         - Leave the tree ready for review.\n\
          - Run the repo's own tests for what you change and report the result.\n\
          - Say what you changed, file by file, when you finish.\n",
     );
@@ -152,14 +141,18 @@ mod tests {
             "# PAY-12: Add refunds",
             "Tracker: https://j/browse/PAY-12",
             "Money back.",
-            "- api — /r/api (branch `feature/pay-12-add-refunds`",
+            "## Where the code is\n\n- api — /r/api\n\n## Rules",
             "## Coding standards\n\n- rustfmt",
             "## Instructions from the developer\n\n- keep the schema\n- use the retry helper\n",
             "### src/x.rs:1-9",
-            "never switch branches",
+            "Work in the repos as they are; never switch branches, commit or push unless asked.",
         ] {
             assert!(p.contains(want), "missing {want:?} in:\n{p}");
         }
+        assert!(
+            !p.contains("feature branch") && !p.contains("feature/"),
+            "{p}"
+        );
         assert!(p.ends_with("## Plan\n\n_Steps, files, checks. Fill this in before starting, or leave it: the agent reads the code, proposes one here and waits for a yes._\n\n1. \n"), "{p}");
         let h = handover(
             "PAY-12",

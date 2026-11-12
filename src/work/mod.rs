@@ -1,9 +1,11 @@
-//! The work half: a story (Jira or pasted) → the repos it touches, each
-//! on a feature branch → a coding agent driven from the TUI.
+//! The work half: a story (Jira or pasted) → the repos it touches (a
+//! local model may suggest them: `suggest`) → the planning questions and
+//! the plan file → a coding agent driven from the TUI. issei makes no
+//! branches: the repos are worked in as they are.
 //!
 //! Everything here is standalone: the story from a work API with an
 //! OAuth token (`story_api`, `oauth`) or from Jira over its REST API
-//! (`jira`), git through the `git` binary, the agent either on a local
+//! (`jira`), a clone through the `git` binary, the agent either on a local
 //! model server (aalpaca, Ollama: `local`) or as an ACP child on stdio
 //! (`acp`, e.g. `copilot --acp`). kludge's store is read for its repo
 //! index and, once, its agents (`kludge`) when it exists; it is never
@@ -23,6 +25,7 @@ pub mod plan;
 pub mod prompt;
 pub mod session;
 pub mod story_api;
+pub mod suggest;
 
 use std::path::PathBuf;
 
@@ -121,18 +124,12 @@ pub enum WorkEvent {
         path: PathBuf,
         result: Result<crate::detect::Draft, String>,
     },
-    /// One thing done while preparing a repo's branch.
-    PrepStep {
+    /// The local model's repo suggestion for a story with none (see
+    /// [`suggest`]): `Ok` = the stored slugs it named (maybe none),
+    /// `Err` = why there is none, one plain line.
+    Suggested {
         story_id: i64,
-        slug: String,
-        line: String,
-    },
-    /// A repo is on its branch (or could not be put there).
-    Prepared {
-        story_id: i64,
-        slug: String,
-        branch: String,
-        result: Result<(), String>,
+        result: Result<Vec<String>, String>,
     },
     /// The brief for a story was built (the plan document, with
     /// kludge's context when there is any); `used` says how it was
@@ -153,9 +150,8 @@ pub enum WorkEvent {
 /// Why a brief was asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BriefPurpose {
-    /// `s`: write the plan file when it is missing, then start the agent.
-    Start,
-    /// `w`: write the plan file (`force` = over an existing one), then
-    /// open it in the editor.
+    /// The pick-up (after the planning questions) or `w`: write the
+    /// plan file (`force` = over an existing one), then show it in the
+    /// Agent tab.
     Write { force: bool },
 }

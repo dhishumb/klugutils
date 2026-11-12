@@ -41,11 +41,6 @@ pub struct Workspace {
     pub wside: SideState,
     /// The agent session (one at a time), for whichever story started it.
     pub agent: Option<AgentState>,
-    /// Repos still being prepared for a story: (story id, slug).
-    pub preparing: Vec<(i64, String)>,
-    /// Start the agent on this story as soon as its repos are on their
-    /// branches (the pick-up flow's `s` while branches are being cut).
-    pub autostart: Option<i64>,
 }
 
 /// Where the keyboard is on a project tab and what the sidebar cursor
@@ -97,8 +92,6 @@ impl Workspace {
             sel_story: 0,
             wside: SideState::default(),
             agent: None,
-            preparing: Vec::new(),
-            autostart: None,
         };
         ws.reload()?;
         Ok(ws)

@@ -145,6 +145,10 @@ mod tests {
             "verify with: cargo test"
         );
         assert!(answers("").is_empty() && instructions("").is_empty());
+        assert_eq!(first_missing(notes), Some(2));
+        assert_eq!(first_missing(""), Some(0));
+        let all = "done when: a\nwhere: b\ndo not touch: c\nverify with: d\n";
+        assert_eq!(first_missing(all), None);
     }
 }
 
@@ -157,35 +161,50 @@ pub struct Question {
     pub ask: &'static str,
     /// Its heading in the plan file.
     pub heading: &'static str,
+    /// What the chat adds when the answer was empty (every question
+    /// needs one).
+    pub hint: &'static str,
 }
 
-/// The planning questions, in order. An empty answer skips one.
+/// The planning questions, in order. Every one needs an answer before
+/// the plan is written.
 pub const QUESTIONS: [Question; 4] = [
     Question {
         key: "done when",
         ask: "What should be true when this is done? One or two lines; what you would check before calling it finished.",
         heading: "Done when",
+        hint: "e.g. the endpoint answers with the result and its tests pass",
     },
     Question {
         key: "where",
-        ask: "Where does the change go? Files, modules or areas you already know (empty: the agent finds them).",
+        ask: "Where does the change go? Files, modules or areas you already know, or `the agent finds them`.",
         heading: "Where",
+        hint: "e.g. app/services/text.py, or `the agent finds them`",
     },
     Question {
         key: "do not touch",
-        ask: "What must stay as it is? Schema, public APIs, other teams' code, anything off limits.",
+        ask: "What must stay as it is? Schema, public APIs, other teams' code, anything off limits, or `nothing`.",
         heading: "Do not touch",
+        hint: "e.g. the schema and the public API, or `nothing`",
     },
     Question {
         key: "verify with",
         ask: "How is it verified? Commands to run, tests to add, something to check by hand.",
         heading: "Verify with",
+        hint: "e.g. pytest tests/test_text.py, or a request to try by hand",
     },
 ];
 
 /// The notes line for an answer.
 pub fn answer_line(q: &Question, text: &str) -> String {
     format!("{}: {}", q.key, text.trim())
+}
+
+/// The first question `notes` has no answer to.
+pub fn first_missing(notes: &str) -> Option<usize> {
+    QUESTIONS
+        .iter()
+        .position(|q| !notes.lines().any(|l| answer_of(l, q).is_some()))
 }
 
 /// The answered questions in `notes`, in question order: (heading, answer).

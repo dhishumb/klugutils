@@ -1,12 +1,10 @@
 //! The background runtime behind the UI: owns the tokio runtime and the
 //! launch supervisor, forwards every [`RunEvent`] to the bus, and runs
-//! the work half's jobs (Jira, git, the agent) as tasks that post
+//! the work half's jobs (Jira, a clone, the repo suggestion, the brief,
+//! the agent) as tasks that post
 //! [`WorkEvent`]s.
 
-use std::{
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use std::{path::PathBuf, time::Duration};
 
 use crate::{
     config::{Config, WorkConfig},
@@ -79,36 +77,19 @@ impl Engine {
         });
     }
 
-    /// Put `root` on `branch` (see `work::git::prepare`), one `PrepStep`
-    /// per thing done, then `Prepared`.
-    pub fn prepare_repo(
+    /// Ask the local model servers which of `cands` the story touches
+    /// (see `work::suggest`); arrives as `WorkEvent::Suggested`.
+    pub fn suggest_repos(
         &self,
+        servers: crate::work::local::LocalSpec,
         story_id: i64,
-        slug: String,
-        root: &Path,
-        base: Option<String>,
-        branch: String,
+        story: String,
+        cands: Vec<crate::work::suggest::Candidate>,
     ) {
         let tx = self.tx.clone();
-        let root = root.to_path_buf();
         self.rt.spawn(async move {
-            let tx2 = tx.clone();
-            let slug2 = slug.clone();
-            let result = crate::work::git::prepare(&root, base.as_deref(), &branch, move |line| {
-                tx2.app(Msg::Work(WorkEvent::PrepStep {
-                    story_id,
-                    slug: slug2.clone(),
-                    line,
-                }));
-            })
-            .await
-            .map_err(|e| format!("{e:#}"));
-            tx.app(Msg::Work(WorkEvent::Prepared {
-                story_id,
-                slug,
-                branch,
-                result,
-            }));
+            let result = crate::work::suggest::ask(&servers, &story, &cands).await;
+            tx.app(Msg::Work(WorkEvent::Suggested { story_id, result }));
         });
     }
 

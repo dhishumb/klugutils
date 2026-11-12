@@ -1,11 +1,12 @@
-//! Work tab 1: the selected story — its text, your instructions, the
-//! repos it is worked on in with their branches, and the keys that
-//! move it along: `s` pick it up (the chat asks for repos and
-//! instructions, cuts the branches, starts the agent: see
-//! [`super::pickup`]), `p` pick repos from a list (or clone one), `b`
-//! branches only, `w` write the plan file (`.issei/<KEY>.md` in the
-//! first repo) and open it, `e` edit the text, `r` fetch it again, `x`
-//! mark done.
+//! Work tab 1: the selected story — its text, your plan outline and
+//! instructions, the repos it is worked on in, and the keys that move
+//! it along: `s` pick it up (the Agent tab's chat asks for the repos
+//! and the planning questions, writes the plan, then `s` starts the
+//! agent: see [`super::pickup`]), `p` pick repos from a list (or clone
+//! one), `w` write the plan file (`.issei/<KEY>.md` in the first repo)
+//! and show it in the Agent tab, `e` edit the text here (Esc saves),
+//! `r` fetch it again, `b` open kludge's Git tab on a repo (where
+//! branches are made), `x` mark done.
 
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
@@ -23,16 +24,16 @@ use crate::{
         event::UiSender,
         msg::{ConfirmId, Msg, PickId, PromptId},
         theme::Theme,
-        widgets::{Confirm, Picker, Prompt, plain},
+        widgets::{Confirm, Picker, Prompt, TextArea, plain},
         workspace::Shared,
     },
-    work::{BriefPurpose, WorkEvent, knowledge::Used, plan},
+    work::{BriefPurpose, WorkEvent, kludge_cli, plan},
 };
 
 use super::{
     AGENT, Nav, PAGE, empty_hint, nav,
     pickup::{self, Step},
-    stories::{editor_job, fetch_selected},
+    stories::{fetch_selected, split_story_text, story_text},
     with_notice,
 };
 
@@ -41,8 +42,11 @@ pub struct StoryView {
     tx: UiSender<Msg>,
     scroll: u16,
     pending: Option<Box<dyn View<Msg>>>,
-    /// An editor job opened from a message handler (the plan file).
+    /// A foreground job opened from a message handler (kludge's Git
+    /// tab on the repo a picker chose).
     suspend: Option<SuspendJob<Msg>>,
+    /// The story's text being edited: (story id, the field).
+    editing: Option<(i64, TextArea)>,
 }
 
 impl StoryView {
@@ -53,6 +57,7 @@ impl StoryView {
             scroll: 0,
             pending: None,
             suspend: None,
+            editing: None,
         }
     }
 
@@ -146,10 +151,10 @@ impl StoryView {
             return;
         };
         let next = if s.state == StoryState::Done {
-            if s.repos.iter().all(|r| r.branch.is_some()) && !s.repos.is_empty() {
-                StoryState::Prepared
-            } else {
+            if s.repos.is_empty() {
                 StoryState::New
+            } else {
+                StoryState::Prepared
             }
         } else {
             StoryState::Done
@@ -157,6 +162,121 @@ impl StoryView {
         let _ = ws.db.set_story_state(s.id.unwrap_or_default(), next);
         let _ = ws.reload();
         ws.notice(format!("{}: {}", s.key, next.as_str()));
+    }
+
+    /// `e` (or a story just added by hand): its text in the field.
+    fn edit_text(&mut self, story_id: i64) {
+        let mut ws = self.ws.borrow_mut();
+        let Some(i) = ws.stories.iter().position(|s| s.id == Some(story_id)) else {
+            return;
+        };
+        ws.select_story(i);
+        ws.wside.focus = false;
+        let text = story_text(&ws.stories[i]);
+        let key = ws.stories[i].key.clone();
+        ws.notice(format!(
+            "{key}: first line = summary, the rest = description; Esc saves"
+        ));
+        self.editing = Some((story_id, TextArea::new(&text)));
+    }
+
+    /// Esc while editing: the field's text goes to the store; a story
+    /// that just got its text is picked up.
+    fn save_text(&mut self) {
+        let Some((story_id, area)) = self.editing.take() else {
+            return;
+        };
+        let mut ws = self.ws.borrow_mut();
+        let Some(mut story) = ws.stories.iter().find(|s| s.id == Some(story_id)).cloned() else {
+            return;
+        };
+        let (summary, description) = split_story_text(&area.text());
+        if summary.is_empty() && description.is_empty() {
+            ws.notice(format!(
+                "{}: story text unchanged (nothing written)",
+                story.key
+            ));
+            return;
+        }
+        if summary == story.summary && description == story.description {
+            ws.notice(format!("{}: story unchanged", story.key));
+            return;
+        }
+        story.summary = summary;
+        story.description = description;
+        let saved = ws.db.update_story(&story);
+        match &saved {
+            Ok(()) => ws.notice(format!("{}: story saved", story.key)),
+            Err(e) => ws.error(e.to_string()),
+        }
+        let _ = ws.reload();
+        drop(ws);
+        self.tx.app(Msg::Reload);
+        if saved.is_ok() {
+            pickup::offer(&self.ws, &self.tx, story_id);
+        }
+    }
+
+    /// `b`: kludge's Git tab on the story's repo (a picker first when
+    /// there are several).
+    fn branches(&mut self) -> KeyOutcome<Msg> {
+        let story = self.ws.borrow().story().cloned();
+        let Some(story) = story else {
+            return KeyOutcome::Consumed;
+        };
+        match story.repos.len() {
+            0 => {
+                self.ws
+                    .borrow_mut()
+                    .error("no repos yet (s asks for them, p picks them)");
+                KeyOutcome::Consumed
+            }
+            1 => match self.git_tab(&story.repos[0]) {
+                Some(job) => KeyOutcome::Suspend(job),
+                None => KeyOutcome::Consumed,
+            },
+            _ => {
+                let story_id = story.id.unwrap_or_default();
+                let items = story
+                    .repos
+                    .iter()
+                    .map(|r| format!("{:<16} {}", r.slug, r.root.display()))
+                    .collect();
+                KeyOutcome::Overlay(Box::new(
+                    Picker::new(
+                        "kludge's Git tab on which repo?",
+                        items,
+                        Vec::new(),
+                        self.tx.clone(),
+                        move |picked| Some(Msg::Picked(PickId::KludgeRepo { story_id }, picked)),
+                    )
+                    .single(),
+                ))
+            }
+        }
+    }
+
+    /// The job that runs kludge's Git tab in `repo`, or `None` with a
+    /// notice (kludge not on PATH). A repo dir in no git repo is said
+    /// so, and opened all the same.
+    fn git_tab(&self, repo: &StoryRepo) -> Option<SuspendJob<Msg>> {
+        let command = kludge_cli::command(&self.ws.borrow().cfg.work);
+        let tab = match kludge_cli::git_tab(&command, &repo.root) {
+            Ok(t) => t,
+            Err(why) => {
+                self.ws.borrow_mut().notice(why);
+                return None;
+            }
+        };
+        if crate::work::git::dirs(&repo.root).is_none() {
+            self.ws.borrow_mut().notice(format!(
+                "{} is not in a git repo; kludge's Git tab has nothing to show there",
+                repo.root.display()
+            ));
+        }
+        Some(Box::new(move || Msg::KludgeDone {
+            error: kludge_cli::run_git_tab(&tab),
+        }))
     }
 }
 
@@ -166,16 +286,27 @@ impl View<Msg> for StoryView {
     }
 
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
+        if self.editing.is_some() {
+            return vec![
+                ("Esc", "save the text, stop editing"),
+                ("arrows Home End PgUp PgDn", "move"),
+                ("Enter", "new line"),
+            ];
+        }
         vec![
-            ("s", "pick up: repos, branches, agent"),
+            ("s", "pick up: repos, questions, plan, agent"),
             ("p", "pick repos"),
-            ("b", "branches"),
-            ("w", "write plan"),
-            ("e", "edit text"),
-            ("r", "fetch again"),
+            ("w", "write the plan, show it in the Agent tab"),
+            ("e", "edit the text here (Esc saves)"),
+            ("r", "fetch again (asks before replacing your edits)"),
+            ("b", "kludge's Git tab on a repo: make branches there"),
             ("x", "done"),
             ("j/k", "scroll"),
         ]
+    }
+
+    fn captures_input(&self) -> bool {
+        self.editing.is_some()
     }
 
     fn take_overlay(&mut self) -> Option<Box<dyn View<Msg>>> {
@@ -253,39 +384,50 @@ impl View<Msg> for StoryView {
         ));
         f.render_widget(Paragraph::new(vec![Line::from(meta), url_line]), head);
 
-        let mut text = if story.description.trim().is_empty() {
-            "no description yet: e opens it in your editor, r fetches it again".to_string()
+        if let Some((id, area)) = self.editing.as_mut()
+            && story.id == Some(*id)
+        {
+            let block = Block::bordered()
+                .title(" editing: first line = summary, the rest = description; Esc saves ")
+                .border_style(Style::default().fg(theme.accent));
+            let ed = block.inner(body);
+            f.render_widget(block, body);
+            area.render(f, ed, Style::default(), true);
         } else {
-            story.description.clone()
-        };
-        let answers = crate::work::intake::answers(&story.notes);
-        if !answers.is_empty() {
-            text.push_str("\n\nYour plan outline:\n");
-            for (h, a) in &answers {
-                text.push_str(&format!("{h}: {a}\n"));
+            let mut text = if story.description.trim().is_empty() {
+                "no description yet: e writes it here, r fetches it again".to_string()
+            } else {
+                story.description.clone()
+            };
+            let answers = crate::work::intake::answers(&story.notes);
+            if !answers.is_empty() {
+                text.push_str("\n\nYour plan outline:\n");
+                for (h, a) in &answers {
+                    text.push_str(&format!("{h}: {a}\n"));
+                }
             }
-        }
-        let instructions = crate::work::intake::instructions(&story.notes);
-        if !instructions.is_empty() {
-            text.push_str("\n\nYour instructions:\n");
-            for l in &instructions {
-                text.push_str(&format!("- {l}\n"));
+            let instructions = crate::work::intake::instructions(&story.notes);
+            if !instructions.is_empty() {
+                text.push_str("\n\nYour instructions:\n");
+                for l in &instructions {
+                    text.push_str(&format!("- {l}\n"));
+                }
             }
+            let desc_block = Block::bordered().title(" description ").border_style(muted);
+            let desc_inner = desc_block.inner(body);
+            f.render_widget(desc_block, body);
+            let lines = super::wrap_words(&text, desc_inner.width as usize).len() as u16;
+            let max_scroll = lines.saturating_sub(desc_inner.height);
+            if self.scroll > max_scroll {
+                self.scroll = max_scroll;
+            }
+            f.render_widget(
+                Paragraph::new(text)
+                    .wrap(Wrap { trim: false })
+                    .scroll((self.scroll, 0)),
+                desc_inner,
+            );
         }
-        let desc_block = Block::bordered().title(" description ").border_style(muted);
-        let desc_inner = desc_block.inner(body);
-        f.render_widget(desc_block, body);
-        let lines = super::wrap_words(&text, desc_inner.width as usize).len() as u16;
-        let max_scroll = lines.saturating_sub(desc_inner.height);
-        if self.scroll > max_scroll {
-            self.scroll = max_scroll;
-        }
-        f.render_widget(
-            Paragraph::new(text)
-                .wrap(Wrap { trim: false })
-                .scroll((self.scroll, 0)),
-            desc_inner,
-        );
 
         let repo_block = Block::bordered()
             .title(format!(" repos ({}) ", story.repos.len()))
@@ -301,44 +443,23 @@ impl View<Msg> for StoryView {
                 repo_inner,
             );
         } else {
-            let preparing: Vec<&String> = ws
-                .preparing
-                .iter()
-                .filter(|(id, _)| Some(*id) == story.id)
-                .map(|(_, s)| s)
-                .collect();
             let w = repo_inner.width as usize;
             let lines: Vec<Line> = story
                 .repos
                 .iter()
                 .map(|r| {
-                    let branch = match &r.branch {
-                        _ if preparing.contains(&&r.slug) => "preparing…".to_string(),
-                        Some(b) => b.clone(),
-                        None => "— (b)".to_string(),
-                    };
-                    let style = if r.branch.is_some() {
-                        Style::default().fg(theme.ok)
-                    } else {
-                        muted
-                    };
                     Line::from(vec![
                         Span::styled(
                             format!("{:<14} ", crate::tui::text::truncate(&r.slug, 14)),
                             Style::default().add_modifier(Modifier::BOLD),
                         ),
                         Span::styled(
-                            format!(
-                                "{:<w$} ",
-                                crate::tui::text::truncate_middle(
-                                    &r.root.display().to_string(),
-                                    (w / 2).max(8)
-                                ),
-                                w = (w / 2).max(8)
+                            crate::tui::text::truncate_middle(
+                                &r.root.display().to_string(),
+                                w.saturating_sub(15).max(8),
                             ),
                             muted,
                         ),
-                        Span::styled(branch, style),
                     ])
                 })
                 .collect();
@@ -347,6 +468,14 @@ impl View<Msg> for StoryView {
     }
 
     fn on_key(&mut self, key: KeyEvent) -> KeyOutcome<Msg> {
+        if let Some((_, area)) = self.editing.as_mut() {
+            if key.code == KeyCode::Esc {
+                self.save_text();
+            } else {
+                area.on_key(key);
+            }
+            return KeyOutcome::Consumed;
+        }
         if !plain(&key) {
             return KeyOutcome::Pass;
         }
@@ -364,13 +493,9 @@ impl View<Msg> for StoryView {
         }
         match key.code {
             KeyCode::Char('p') => return self.pick_repos(),
-            KeyCode::Char('b') => {
-                if let Err(e) = pickup::prepare_branches(&self.ws) {
-                    self.ws.borrow_mut().error(e);
-                }
-            }
+            KeyCode::Char('b') => return self.branches(),
             KeyCode::Char('s') => {
-                return match pickup::pick_up(&self.ws) {
+                return match pickup::pick_up(&self.ws, &self.tx) {
                     Ok(step) => {
                         if step == Step::Intake
                             && let Some(id) = self.ws.borrow().story().and_then(|s| s.id)
@@ -386,11 +511,9 @@ impl View<Msg> for StoryView {
                 };
             }
             KeyCode::Char('e') => {
-                let story = self.ws.borrow().story().cloned();
-                if let Some(s) = story
-                    && let Some(job) = super::stories::edit_story_job(&self.ws, &s)
-                {
-                    return KeyOutcome::Suspend(job);
+                let id = self.ws.borrow().story().and_then(|s| s.id);
+                if let Some(id) = id {
+                    self.edit_text(id);
                 }
             }
             KeyCode::Char('w') => return self.write_plan(),
@@ -399,6 +522,14 @@ impl View<Msg> for StoryView {
             _ => return KeyOutcome::Pass,
         }
         KeyOutcome::Consumed
+    }
+
+    fn on_paste(&mut self, s: &str) -> bool {
+        if let Some((_, area)) = self.editing.as_mut() {
+            area.insert(s);
+            return true;
+        }
+        false
     }
 
     fn on_msg(&mut self, msg: &Msg) -> bool {
@@ -411,6 +542,29 @@ impl View<Msg> for StoryView {
                 Some(picked),
             ) => {
                 self.repos_picked(*story_id, project_ids, picked);
+                true
+            }
+            Msg::Picked(PickId::KludgeRepo { story_id }, Some(picked)) => {
+                let repo = self
+                    .ws
+                    .borrow()
+                    .stories
+                    .iter()
+                    .find(|s| s.id == Some(*story_id))
+                    .and_then(|s| picked.first().and_then(|&i| s.repos.get(i).cloned()));
+                if let Some(r) = repo {
+                    self.suspend = self.git_tab(&r);
+                }
+                true
+            }
+            Msg::KludgeDone { error } => {
+                if let Some(e) = error {
+                    self.ws.borrow_mut().error(e.clone());
+                }
+                true
+            }
+            Msg::EditStory(id) => {
+                self.edit_text(*id);
                 true
             }
             Msg::Prompt(PromptId::CloneUrl { story_id }, Some(url)) if !url.trim().is_empty() => {
@@ -442,69 +596,24 @@ impl View<Msg> for StoryView {
                 self.ws.borrow_mut().kludge_roots = Some(roots.clone());
                 true
             }
-            Msg::Work(WorkEvent::PrepStep { slug, line, .. }) => {
-                self.ws.borrow_mut().notice(format!("{slug}: {line}"));
-                true
-            }
-            Msg::Work(WorkEvent::Prepared {
-                story_id,
-                slug,
-                branch,
-                result,
-            }) => {
-                pickup::prepared(&self.ws, &self.tx, *story_id, slug, branch, result);
-                true
-            }
             Msg::Confirm(ConfirmId::OverwritePlan(story_id), yes) => {
-                // Yes: rewrite from the story, then open; no: open as is.
-                let story = self.ws.borrow().story().cloned();
-                if let Some(s) = story.filter(|s| s.id == Some(*story_id)) {
-                    if *yes {
-                        if let KeyOutcome::Suspend(job) = self.build_plan(*story_id, true) {
-                            self.suspend = Some(job);
-                        }
-                    } else {
-                        let root = s.repos[0].root.clone();
-                        self.suspend = self.open_plan_job(&root, &s.key, *story_id);
+                // Yes: rewrite from the story; no: show it as it is.
+                if *yes {
+                    if let Err(e) = pickup::write_plan(&self.ws, &self.tx, *story_id, true) {
+                        self.ws.borrow_mut().error(e);
                     }
+                } else {
+                    self.tx.app(Msg::PlanReady(*story_id));
                 }
                 true
             }
             Msg::Work(WorkEvent::Brief {
                 story_id,
-                purpose,
+                purpose: BriefPurpose::Write { force },
                 doc,
                 used,
             }) => {
-                match purpose {
-                    BriefPurpose::Start => pickup::briefed(&self.ws, *story_id, doc, used),
-                    BriefPurpose::Write { force } => {
-                        self.suspend = self.plan_written(*story_id, *force, doc, used);
-                    }
-                }
-                true
-            }
-            Msg::PlanEdited {
-                story_id,
-                path,
-                error,
-            } => {
-                let mut ws = self.ws.borrow_mut();
-                match error {
-                    Some(e) => ws.error(format!("{}: {e}", path.display())),
-                    None => {
-                        let key = ws
-                            .stories
-                            .iter()
-                            .find(|s| s.id == Some(*story_id))
-                            .map(|s| s.key.clone())
-                            .unwrap_or_default();
-                        ws.notice(format!(
-                            "{} saved; s hands it to the agent",
-                            plan::rel(&key)
-                        ));
-                    }
-                }
+                pickup::plan_written(&self.ws, &self.tx, *story_id, *force, doc, used);
                 true
             }
             Msg::Reload => {
@@ -518,8 +627,8 @@ impl View<Msg> for StoryView {
 
 impl StoryView {
     /// `w`: the plan file for the selected story — written from the
-    /// story when it is not there (then opened in the editor), else a
-    /// Confirm: rewrite it, or open it as it is.
+    /// story when it is not there, else a Confirm: rewrite it, or show
+    /// it as it is. Either way the Agent tab shows it.
     fn write_plan(&mut self) -> KeyOutcome<Msg> {
         let story = self.ws.borrow().story().cloned();
         let Some(story) = story else {
@@ -528,26 +637,15 @@ impl StoryView {
         let Some(story_id) = story.id else {
             return KeyOutcome::Consumed;
         };
-        let Some(first) = story.repos.first() else {
-            self.ws
-                .borrow_mut()
-                .error("no repos yet (s asks for them): the plan file lives in the first one");
-            return KeyOutcome::Consumed;
-        };
-        let root = first.root.clone();
-        if !root.is_dir() {
-            self.ws
-                .borrow_mut()
-                .error(format!("{} is not a directory", root.display()));
-            return KeyOutcome::Consumed;
-        }
-        let rel = plan::rel(&story.key);
-        if plan::exists(&root, &story.key) {
+        if let Some(first) = story.repos.first()
+            && plan::exists(&first.root, &story.key)
+        {
+            let rel = plan::rel(&story.key);
             let tx = self.tx.clone();
             return KeyOutcome::Overlay(Box::new(Confirm::new(
                 "plan file",
                 format!(
-                    "`{rel}` exists in {}. Rewrite it from the story? Your edits there are lost; n opens it as it is.",
+                    "`{rel}` exists in {}. Rewrite it from the story? Your edits there are lost; n shows it as it is.",
                     first.slug
                 ),
                 true,
@@ -555,107 +653,9 @@ impl StoryView {
                 move |yes| Some(Msg::Confirm(ConfirmId::OverwritePlan(story_id), yes)),
             )));
         }
-        self.build_plan(story_id, false)
-    }
-
-    /// Build the brief and write the plan file (`force` = over an
-    /// existing one), then open it: through the engine when there is
-    /// one (kludge's index by vectors), else here and now (by terms).
-    fn build_plan(&mut self, story_id: i64, force: bool) -> KeyOutcome<Msg> {
-        let (story, cfg, has_engine) = {
-            let w = self.ws.borrow();
-            (
-                w.stories.iter().find(|s| s.id == Some(story_id)).cloned(),
-                w.cfg.work.clone(),
-                w.engine.is_some(),
-            )
-        };
-        let Some(story) = story else {
-            return KeyOutcome::Consumed;
-        };
-        if has_engine {
-            let mut w = self.ws.borrow_mut();
-            w.notice(format!("{}: building the brief…", story.key));
-            if let Some(e) = &w.engine {
-                e.brief(cfg, story, BriefPurpose::Write { force });
-            }
-            return KeyOutcome::Consumed;
+        if let Err(e) = pickup::write_plan(&self.ws, &self.tx, story_id, false) {
+            self.ws.borrow_mut().error(e);
         }
-        let doc = plan::document(&cfg, &story);
-        match self.plan_written(story_id, force, &doc, &Used::Terms("no engine".into())) {
-            Some(job) => KeyOutcome::Suspend(job),
-            None => KeyOutcome::Consumed,
-        }
-    }
-
-    /// The brief for `w` came back: write the file (unless it exists
-    /// and `force` is off), then the editor job.
-    fn plan_written(
-        &mut self,
-        story_id: i64,
-        force: bool,
-        doc: &str,
-        used: &Used,
-    ) -> Option<SuspendJob<Msg>> {
-        let story = self
-            .ws
-            .borrow()
-            .stories
-            .iter()
-            .find(|s| s.id == Some(story_id))
-            .cloned()?;
-        let root = story.repos.first()?.root.clone();
-        let rel = plan::rel(&story.key);
-        let written = if force {
-            plan::write(&root, &story.key, doc).map(|_| true)
-        } else {
-            plan::ensure(&root, &story.key, || doc.to_string()).map(|(_, fresh)| fresh)
-        };
-        match written {
-            Ok(fresh) => {
-                let how = match used {
-                    Used::Vectors(e) => format!(" (related code by vectors: {e})"),
-                    Used::Kludge(b) => format!(" (related code from kludge: {b})"),
-                    Used::Terms(_) => String::new(),
-                };
-                self.ws.borrow_mut().notice(if fresh {
-                    format!("{rel} written in {}{how}", story.repos[0].slug)
-                } else {
-                    format!("{rel} kept as you left it")
-                });
-            }
-            Err(e) => {
-                self.ws.borrow_mut().error(format!("{e:#}"));
-                return None;
-            }
-        }
-        self.open_plan_job(&root, &story.key, story_id)
-    }
-
-    /// The editor on the plan file; `None` when the editor is not set.
-    fn open_plan_job(
-        &self,
-        root: &std::path::Path,
-        key: &str,
-        story_id: i64,
-    ) -> Option<SuspendJob<Msg>> {
-        let path = plan::path(root, key);
-        let argv = self
-            .ws
-            .borrow()
-            .cfg
-            .editor_argv(root, std::slice::from_ref(&path));
-        if argv.first().is_none_or(|c| c.trim().is_empty()) {
-            self.ws.borrow_mut().notice(format!(
-                "{} written; no editor set (Settings → editor)",
-                plan::rel(key)
-            ));
-            return None;
-        }
-        Some(editor_job(argv, move |error| Msg::PlanEdited {
-            story_id,
-            path,
-            error,
-        }))
+        KeyOutcome::Consumed
     }
 }

@@ -77,6 +77,10 @@ pub struct AgentState {
     /// In intake: the planning question being asked (an index into
     /// `intake::QUESTIONS`); `None` while the repos are being named.
     pub intake_q: Option<usize>,
+    /// In intake: the stored projects a local model suggested for a
+    /// story with no repos, offered until accepted (an empty line) or
+    /// replaced (a typed repo).
+    pub suggested: Vec<String>,
     pub handle: Option<AgentHandle>,
     pub agent_name: String,
     /// Handshake done.
@@ -109,6 +113,7 @@ impl AgentState {
             story_id,
             stage: Stage::Agent,
             intake_q: None,
+            suggested: Vec::new(),
             handle: None,
             agent_name: String::new(),
             started: false,

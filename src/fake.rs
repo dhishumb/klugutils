@@ -38,7 +38,9 @@ pub enum Fake {
     /// A scripted model server on the Ollama chat wire: lists one
     /// model; the first ask of a turn thinks and calls `write_file`
     /// on `ISSEI_FAKE.txt`, the ask after the tool result answers in
-    /// text. Prints `fake: listening on <port>` first (`--port 0` picks
+    /// text. A repo suggestion (`work::suggest`: no tools, the slug
+    /// array asked for) is answered with the listed slugs the story
+    /// names, plus `ghost-repo`, which no store has. Prints `fake: listening on <port>` first (`--port 0` picks
     /// a free one). `--slow-ms` pauses inside the final answer so a
     /// cancel can land.
     Ollama {
@@ -399,6 +401,20 @@ mod ollama {
                     b.len()
                 )?;
             }
+            "/api/chat" if is_suggestion(&req) => {
+                let b = json!({
+                    "model": "fake-model",
+                    "message": {"role": "assistant", "content": suggestion(&req)},
+                    "done": true,
+                    "done_reason": "stop",
+                })
+                .to_string();
+                write!(
+                    conn,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+                    b.len()
+                )?;
+            }
             "/api/chat" => {
                 write!(
                     conn,
@@ -457,6 +473,32 @@ mod ollama {
         }
         conn.flush()?;
         Ok(())
+    }
+
+    /// A `work::suggest` request: no tools, the system message asks for
+    /// the slug array.
+    fn is_suggestion(req: &Value) -> bool {
+        req["tools"].as_array().is_none_or(|t| t.is_empty())
+            && req["messages"][0]["content"]
+                .as_str()
+                .is_some_and(|c| c.contains(crate::work::suggest::MARKER))
+    }
+
+    /// The slugs of the listed projects whose slug the story mentions,
+    /// then one that is not listed (issei must drop it).
+    fn suggestion(req: &Value) -> String {
+        let user = req["messages"][1]["content"].as_str().unwrap_or("");
+        let (story, projects) = user.split_once("Projects (JSON):").unwrap_or((user, "[]"));
+        let story = story.to_ascii_lowercase();
+        let listed: Vec<Value> = serde_json::from_str(projects.trim()).unwrap_or_default();
+        let mut out: Vec<String> = listed
+            .iter()
+            .filter_map(|p| p["slug"].as_str())
+            .filter(|slug| story.contains(&slug.to_ascii_lowercase()))
+            .map(String::from)
+            .collect();
+        out.push("ghost-repo".into());
+        format!("Here you go: {}", json!(out))
     }
 
     fn chunk(conn: &mut TcpStream, v: &Value) -> std::io::Result<()> {

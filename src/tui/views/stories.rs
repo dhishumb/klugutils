@@ -4,8 +4,6 @@
 //! swaps focus with the content, and one wrapper (the `primary`, the
 //! Story tab) owns the story bookkeeping messages.
 
-use std::path::PathBuf;
-
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
     Frame,
@@ -38,8 +36,10 @@ pub struct StoryTab {
     inner: Box<dyn View<Msg>>,
     primary: bool,
     pending: Option<Box<dyn View<Msg>>>,
-    suspend: Option<SuspendJob<Msg>>,
     fetching: Vec<String>,
+    /// A fetch whose text differs from the stored (maybe edited) one,
+    /// waiting for the Confirm that replaces it.
+    refetched: Option<jira::Fetched>,
 }
 
 impl StoryTab {
@@ -50,8 +50,8 @@ impl StoryTab {
             inner,
             primary,
             pending: None,
-            suspend: None,
             fetching: Vec::new(),
+            refetched: None,
         }
     }
 
@@ -103,7 +103,7 @@ impl StoryTab {
                 let hint = if has_api {
                     "the issue is fetched (the story API, else Jira)"
                 } else {
-                    "no story API or Jira token in Settings: the story is added empty and your editor opens to paste its text"
+                    "no story API or Jira token in Settings: the story is added empty and you write or paste its text here"
                 };
                 return KeyOutcome::Overlay(Box::new(
                     Prompt::new("add story: Jira key or issue URL", "", tx, |v| {
@@ -118,7 +118,7 @@ impl StoryTab {
                     Prompt::new("new story: a key for it", "", tx, |v| {
                         Some(Msg::Prompt(PromptId::NewStoryKey, v))
                     })
-                    .hint("e.g. PAY-123 or LOCAL-1; your editor then opens for the text"),
+                    .hint("e.g. PAY-123 or LOCAL-1; then you write its text here"),
                 ));
             }
             KeyCode::Char('d') => {
@@ -291,12 +291,10 @@ impl StoryTab {
                 }
             }
             Err(why) => {
-                ws.notice(format!(
-                    "{} added; {why}: paste its text in the editor",
-                    r.key
-                ));
-                drop(ws);
-                self.suspend = edit_story_job(&self.ws, &story);
+                ws.notice(format!("{} added; {why}: write or paste its text", r.key));
+                if let Some(id) = story.id {
+                    self.tx.app(Msg::EditStory(id));
+                }
             }
         }
         self.tx.app(Msg::Reload);
@@ -320,107 +318,91 @@ impl StoryTab {
         if let Some(i) = ws.stories.iter().position(|s| s.key == key) {
             ws.select_story(i);
         }
-        ws.notice(format!("{key} added; write its text in the editor"));
+        ws.notice(format!("{key} added; write its text"));
         drop(ws);
-        self.suspend = edit_story_job(&self.ws, &story);
+        if let Some(id) = story.id {
+            self.tx.app(Msg::EditStory(id));
+        }
         self.tx.app(Msg::Reload);
     }
 
     fn fetched(&mut self, key: &str, result: &Result<jira::Fetched, String>) {
         self.fetching.retain(|k| k != key);
-        let mut ws = self.ws.borrow_mut();
-        let Some(mut story) = ws.stories.iter().find(|s| s.key == key).cloned() else {
-            return;
-        };
-        match result {
-            Ok(f) => {
-                story.summary = f.summary.clone();
-                story.description = f.description.clone();
-                story.status = f.status.clone();
-                story.issue_type = f.issue_type.clone();
-                story.url = Some(f.url.clone());
-                story.source = StorySource::Jira;
-                story.fetched_at = Some(crate::db::now());
-                match ws.db.update_story(&story) {
-                    Ok(()) => ws.notice(format!("{key}: {}", story.summary)),
-                    Err(e) => ws.error(e.to_string()),
-                }
-            }
-            Err(e) => ws.error(format!("{key}: {e}")),
-        }
-        let _ = ws.reload();
-        drop(ws);
-        self.tx.app(Msg::Reload);
-        if result.is_ok() {
-            self.pick_up(&story);
-        }
-    }
-
-    /// A story that just got its text and has no repos yet goes
-    /// straight to the chat: the Agent tab asks for repos and
-    /// instructions (see [`super::pickup`]).
-    fn pick_up(&mut self, story: &Story) {
-        let Some(id) = story.id else {
-            return;
-        };
-        let fresh = {
-            let ws = self.ws.borrow();
-            ws.stories
-                .iter()
-                .find(|s| s.id == Some(id))
-                .is_some_and(|s| s.repos.is_empty() && s.state == StoryState::New)
-        };
-        if !fresh {
-            return;
-        }
-        {
-            let mut ws = self.ws.borrow_mut();
-            if let Some(i) = ws.stories.iter().position(|s| s.id == Some(id)) {
-                ws.select_story(i);
-            }
-        }
-        match super::pickup::begin(&self.ws, id) {
-            Ok(()) => self.tx.app(Msg::PickUp(id)),
-            Err(e) => self.ws.borrow_mut().error(e),
-        }
-    }
-
-    fn edited(&mut self, story_id: i64, path: &PathBuf, error: &Option<String>) {
-        let mut ws = self.ws.borrow_mut();
-        let text = std::fs::read_to_string(path);
-        let _ = std::fs::remove_file(path);
-        if let Some(e) = error {
-            ws.error(format!("editor: {e} (story text not changed)"));
-            return;
-        }
-        let text = match text {
-            Ok(t) => t,
+        let f = match result {
+            Ok(f) => f,
             Err(e) => {
-                ws.error(format!("{}: {e}", path.display()));
+                self.ws.borrow_mut().error(format!("{key}: {e}"));
                 return;
             }
         };
-        let Some(mut story) = ws.stories.iter().find(|s| s.id == Some(story_id)).cloned() else {
+        let stored = {
+            let ws = self.ws.borrow();
+            ws.stories.iter().find(|s| s.key == key).cloned()
+        };
+        let Some(story) = stored else {
             return;
         };
-        let (summary, description) = parse_story_text(&text);
-        if summary.is_empty() && description.is_empty() {
-            ws.notice("story text unchanged (nothing written)");
+        let has_text = !story.summary.trim().is_empty() || !story.description.trim().is_empty();
+        let differs = story.summary.trim() != f.summary.trim()
+            || story.description.trim() != f.description.trim();
+        if has_text && differs {
+            // The stored text may be the user's edit: ask first.
+            let label = {
+                let ws = self.ws.borrow();
+                let r = jira::parse_ref(&f.url).unwrap_or(jira::JiraRef {
+                    base: None,
+                    key: key.to_string(),
+                });
+                story_api::source(&ws.cfg.work, &r)
+                    .map(|s| s.label())
+                    .unwrap_or("the fetch")
+            };
+            let tx = self.tx.clone();
+            let id = ConfirmId::ReplaceStoryText(key.to_string());
+            self.refetched = Some(f.clone());
+            self.pending = Some(Box::new(Confirm::new(
+                "fetched again",
+                format!(
+                    "Replace {key}'s text with what {label} returned? Your edits will be lost; n keeps your text."
+                ),
+                false,
+                tx,
+                move |yes| Some(Msg::Confirm(id.clone(), yes)),
+            )));
             return;
         }
-        story.summary = summary;
-        story.description = description;
-        story.source = StorySource::Manual;
+        self.apply_fetch(f, true);
+    }
+
+    /// Store a fetch: the tracker's status, type and URL always, its
+    /// text when `text` (a fresh story, the same text, or a yes).
+    fn apply_fetch(&mut self, f: &jira::Fetched, text: bool) {
+        let mut ws = self.ws.borrow_mut();
+        let Some(mut story) = ws.stories.iter().find(|s| s.key == f.key).cloned() else {
+            return;
+        };
+        if text {
+            story.summary = f.summary.clone();
+            story.description = f.description.clone();
+        }
+        story.status = f.status.clone();
+        story.issue_type = f.issue_type.clone();
+        story.url = Some(f.url.clone());
+        story.source = StorySource::Jira;
+        story.fetched_at = Some(crate::db::now());
         let saved = ws.db.update_story(&story);
         match &saved {
-            Ok(()) => ws.notice(format!("{}: text saved", story.key)),
+            Ok(()) if text => ws.notice(format!("{}: {}", story.key, story.summary)),
+            Ok(()) => ws.notice(format!("{}: your text is kept", story.key)),
             Err(e) => ws.error(e.to_string()),
         }
         let _ = ws.reload();
         drop(ws);
         self.tx.app(Msg::Reload);
-        if saved.is_ok() {
-            self.pick_up(&story);
+        if saved.is_ok()
+            && let Some(id) = story.id
+        {
+            super::pickup::offer(&self.ws, &self.tx, id);
         }
     }
 }
@@ -471,16 +453,10 @@ pub(crate) fn fetch_selected(ws: &Shared) {
     }
 }
 
-/// The editor template for a story's text and its parse.
-pub(crate) fn story_template(story: &Story) -> String {
-    let mut t = format!(
-        "# {}: first line = summary, the rest = description. Lines starting with # are dropped.\n",
-        story.key
-    );
-    if let Some(u) = &story.url {
-        t.push_str(&format!("# {u}\n"));
-    }
-    t.push_str(&story.summary);
+/// A story's text in the edit field: the summary, a blank line, the
+/// description.
+pub(crate) fn story_text(story: &Story) -> String {
+    let mut t = story.summary.clone();
     t.push('\n');
     if !story.description.trim().is_empty() {
         t.push('\n');
@@ -490,6 +466,18 @@ pub(crate) fn story_template(story: &Story) -> String {
     t
 }
 
+/// The edit field's text back: the first non-empty line is the
+/// summary, the rest the description (every line kept, `#` ones too).
+pub(crate) fn split_story_text(text: &str) -> (String, String) {
+    let mut lines = text.lines().skip_while(|l| l.trim().is_empty());
+    let summary = lines.next().unwrap_or("").trim().to_string();
+    let rest: Vec<&str> = lines.collect();
+    (summary, rest.join("\n").trim().to_string())
+}
+
+/// A text file's story (`story add --from-file`): lines starting with
+/// `#` are dropped, then the first line is the summary and the rest
+/// the description.
 pub(crate) fn parse_story_text(text: &str) -> (String, String) {
     let mut lines = text
         .lines()
@@ -499,53 +487,6 @@ pub(crate) fn parse_story_text(text: &str) -> (String, String) {
     let rest: Vec<&str> = lines.collect();
     let description = rest.join("\n").trim().to_string();
     (summary, description)
-}
-
-/// A job that opens the editor on the story's text and reports back
-/// with `Msg::StoryEdited`.
-pub(crate) fn edit_story_job(ws: &Shared, story: &Story) -> Option<SuspendJob<Msg>> {
-    let w = ws.borrow();
-    let story_id = story.id?;
-    let dir = match w.tmp_dir() {
-        Ok(d) => d,
-        Err(e) => {
-            drop(w);
-            ws.borrow_mut().error(e.to_string());
-            return None;
-        }
-    };
-    let path = dir.join(format!("{}.story.md", story.key));
-    if let Err(e) = std::fs::write(&path, story_template(story)) {
-        drop(w);
-        ws.borrow_mut().error(format!("{}: {e}", path.display()));
-        return None;
-    }
-    let argv = w.cfg.editor_argv(&dir, std::slice::from_ref(&path));
-    drop(w);
-    Some(editor_job(argv, move |error| Msg::StoryEdited {
-        story_id,
-        path,
-        error,
-    }))
-}
-
-/// A suspend job that runs the editor command and turns its exit into a
-/// message (`None` = it exited cleanly).
-pub(crate) fn editor_job(
-    argv: Vec<String>,
-    done: impl FnOnce(Option<String>) -> Msg + Send + 'static,
-) -> SuspendJob<Msg> {
-    Box::new(move || {
-        let error = match argv.split_first() {
-            Some((cmd, args)) => match std::process::Command::new(cmd).args(args).status() {
-                Ok(s) if s.success() => None,
-                Ok(s) => Some(format!("{cmd} exited with {s}")),
-                Err(e) => Some(format!("{cmd}: {e}")),
-            },
-            None => Some("no editor configured (Settings → editor)".into()),
-        };
-        done(error)
-    })
 }
 
 impl View<Msg> for StoryTab {
@@ -582,7 +523,7 @@ impl View<Msg> for StoryTab {
     }
 
     fn take_suspend(&mut self) -> Option<SuspendJob<Msg>> {
-        self.suspend.take().or_else(|| self.inner.take_suspend())
+        self.inner.take_suspend()
     }
 
     fn take_goto(&mut self) -> Option<usize> {
@@ -664,12 +605,10 @@ impl View<Msg> for StoryTab {
                 self.fetched(key, result);
                 true
             }
-            Msg::StoryEdited {
-                story_id,
-                path,
-                error,
-            } => {
-                self.edited(*story_id, path, error);
+            Msg::Confirm(ConfirmId::ReplaceStoryText(key), yes) => {
+                if let Some(f) = self.refetched.take().filter(|f| &f.key == key) {
+                    self.apply_fetch(&f, *yes);
+                }
                 true
             }
             Msg::Confirm(ConfirmId::DeleteStory(key), true) => {
@@ -701,16 +640,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn story_text_round_trips_through_the_template() {
+    fn story_text_round_trips_through_the_field() {
         let mut s = Story::new("PAY-1");
         s.summary = "Add refunds".into();
-        s.description = "Why:\n- money\n\nHow: carefully".into();
-        s.url = Some("https://j/browse/PAY-1".into());
-        let t = story_template(&s);
-        assert!(t.starts_with("# PAY-1:"));
+        s.description = "Why:\n- money\n\n# How\ncarefully".into();
+        let t = story_text(&s);
+        assert!(t.starts_with("Add refunds\n\nWhy:"), "{t}");
         assert_eq!(
-            parse_story_text(&t),
+            split_story_text(&t),
             (s.summary.clone(), s.description.clone())
+        );
+        assert_eq!(split_story_text("\n\n"), (String::new(), String::new()));
+        assert_eq!(
+            split_story_text("\n  Title  \nbody\n"),
+            ("Title".into(), "body".into())
+        );
+        // A file for `story add --from-file` drops its `#` lines.
+        assert_eq!(
+            parse_story_text("# PAY-1\nTitle\n\nbody"),
+            ("Title".into(), "body".into())
         );
         assert_eq!(
             parse_story_text("# only comments\n\n"),

@@ -146,7 +146,7 @@ pub enum Command {
         runs: Vec<i64>,
     },
     /// Stories (the work half): add from Jira or a file, list, show,
-    /// put their repos on feature branches.
+    /// write the plan file, remove.
     Story {
         #[command(subcommand)]
         cmd: StoryCmd,
@@ -346,13 +346,6 @@ pub enum StoryCmd {
         /// The story as one JSON object (with its text and notes).
         #[arg(long)]
         json: bool,
-    },
-    /// Put every repo of the story on its feature branch.
-    Prep {
-        key: String,
-        /// The branch to start from (default: the setting, else origin/HEAD).
-        #[arg(long)]
-        base: Option<String>,
     },
     /// Write the plan file (`.issei/<KEY>.md` in the story's first repo)
     /// when it is not there yet, and print its path.
@@ -1516,8 +1509,8 @@ fn profile(cmd: ProfileCmd) -> anyhow::Result<()> {
 
 fn story(cmd: StoryCmd) -> anyhow::Result<()> {
     use crate::{
-        model::{Story, StoryRepo, StorySource, StoryState},
-        work::{git, jira},
+        model::{Story, StoryRepo, StorySource},
+        work::jira,
     };
     let db = Db::open_default()?;
     let cfg = Config::load(&db)?;
@@ -1684,49 +1677,6 @@ fn story(cmd: StoryCmd) -> anyhow::Result<()> {
             if !s.description.is_empty() {
                 println!("\n{}", s.description);
             }
-            Ok(())
-        }
-        StoryCmd::Prep { key, base } => {
-            let s = db
-                .get_story(&key)?
-                .ok_or_else(|| anyhow::anyhow!("no story `{key}`"))?;
-            if s.repos.is_empty() {
-                anyhow::bail!("{key} has no repos (story add --repos, or r in the TUI)");
-            }
-            let base = base.or_else(|| {
-                let b = cfg.work.base_branch.trim();
-                (!b.is_empty()).then(|| b.to_string())
-            });
-            let rt = tokio::runtime::Runtime::new()?;
-            let mut failed = false;
-            for r in &s.repos {
-                let branch = r.branch.clone().unwrap_or_else(|| {
-                    git::branch_name(
-                        &cfg.work.branch_template,
-                        &s.key,
-                        &s.summary,
-                        s.issue_type.as_deref(),
-                    )
-                });
-                let slug = r.slug.clone();
-                let res = rt.block_on(git::prepare(&r.root, base.as_deref(), &branch, |line| {
-                    println!("{slug}: {line}");
-                }));
-                match res {
-                    Ok(()) => {
-                        db.set_story_branch(s.id.unwrap_or_default(), r.project_id, Some(&branch))?
-                    }
-                    Err(e) => {
-                        eprintln!("{}: {e:#}", r.slug);
-                        failed = true;
-                    }
-                }
-            }
-            if failed {
-                std::process::exit(1);
-            }
-            db.set_story_state(s.id.unwrap_or_default(), StoryState::Prepared)?;
-            println!("{key}: every repo is on its branch");
             Ok(())
         }
         StoryCmd::Remove { key } => {

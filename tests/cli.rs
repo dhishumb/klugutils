@@ -178,8 +178,8 @@ fn version_prints() {
         .stdout(predicates::str::contains("issei "));
 }
 
-/// A git repo made from the node-single fixture, committed on `main`.
-fn git_fixture(dir: &Path) -> std::path::PathBuf {
+/// A copy of the node-single fixture (no git: a story needs none).
+fn plain_fixture(dir: &Path) -> std::path::PathBuf {
     let repo = dir.join("payments-web");
     let src = fixture("node-single");
     fn copy(from: &Path, to: &Path) {
@@ -195,33 +195,14 @@ fn git_fixture(dir: &Path) -> std::path::PathBuf {
         }
     }
     copy(&src, &repo);
-    let git = |args: &[&str]| {
-        let st = std::process::Command::new("git")
-            .args(args)
-            .current_dir(&repo)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .output()
-            .unwrap();
-        assert!(
-            st.status.success(),
-            "git {args:?}: {}",
-            String::from_utf8_lossy(&st.stderr)
-        );
-        String::from_utf8_lossy(&st.stdout).trim().to_string()
-    };
-    git(&["init", "-q", "-b", "main"]);
-    git(&["config", "user.email", "t@t"]);
-    git(&["config", "user.name", "t"]);
-    git(&["add", "."]);
-    git(&["commit", "-q", "-m", "init"]);
     repo
 }
 
 #[test]
-fn story_add_from_file_then_prep_cuts_the_branch() {
+fn story_add_from_file_show_and_remove() {
     let home = tempfile::tempdir().unwrap();
     let work = tempfile::tempdir().unwrap();
-    let repo = git_fixture(work.path());
+    let repo = plain_fixture(work.path());
     let issei = || {
         let mut c = Command::cargo_bin("issei").unwrap();
         c.env("ISSEI_HOME", home.path());
@@ -269,32 +250,20 @@ fn story_add_from_file_then_prep_cuts_the_branch() {
         "{s}"
     );
 
-    let out = issei().args(["story", "prep", "PAY-7"]).assert().success();
-    let s = String::from_utf8_lossy(&out.get_output().stdout).to_string();
-    assert!(
-        s.contains("created feature/pay-7-add-refunds-to-checkout from main"),
-        "{s}"
-    );
-    let head = std::process::Command::new("git")
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .current_dir(&repo)
-        .output()
-        .unwrap();
-    assert_eq!(
-        String::from_utf8_lossy(&head.stdout).trim(),
-        "feature/pay-7-add-refunds-to-checkout"
-    );
+    // `story prep` is gone (issei makes no branches since 3.0).
+    issei()
+        .args(["story", "prep", "PAY-7"])
+        .assert()
+        .failure()
+        .code(2);
     let out = issei().args(["story", "show", "PAY-7"]).assert().success();
     let s = String::from_utf8_lossy(&out.get_output().stdout).to_string();
-    assert!(s.contains("state: prepared"), "{s}");
+    assert!(s.contains("state: new"), "{s}");
     assert!(
-        s.contains("repo: payments-web") && s.contains("feature/pay-7-add-refunds-to-checkout"),
+        s.contains("repo: payments-web") && s.contains("(no branch)"),
         "{s}"
     );
     assert!(s.contains("As a shopper"), "{s}");
-
-    // A dirty tree refuses a second prep of a new story in the same repo.
-    std::fs::write(repo.join("dirty.txt"), "x").unwrap();
     let text2 = work.path().join("s2.txt");
     std::fs::write(&text2, "Second\n").unwrap();
     issei()
@@ -309,11 +278,6 @@ fn story_add_from_file_then_prep_cuts_the_branch() {
         .arg(&text2)
         .assert()
         .success();
-    issei()
-        .args(["story", "prep", "PAY-8"])
-        .assert()
-        .failure()
-        .stderr(predicates::str::contains("uncommitted"));
     issei()
         .args(["story", "remove", "PAY-8"])
         .assert()

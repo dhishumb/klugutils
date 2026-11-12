@@ -39,19 +39,15 @@ pub enum Msg {
     Run(crate::launch::RunEvent),
     /// Something happened in the work half (Jira, git, the agent).
     Work(crate::work::WorkEvent),
-    /// The external editor returned from a story's text.
-    StoryEdited {
-        story_id: i64,
-        path: PathBuf,
-        error: Option<String>,
-    },
-    /// The external editor returned from a story's plan file
-    /// (`.issei/<KEY>.md` in its first repo); nothing to read back.
-    PlanEdited {
-        story_id: i64,
-        path: PathBuf,
-        error: Option<String>,
-    },
+    /// A story's text is to be edited in the Story tab (a story just
+    /// added by hand, or with nothing to fetch it from).
+    EditStory(i64),
+    /// A story's plan file (`.issei/<KEY>.md` in its first repo) was
+    /// written or asked for: the Agent tab shows it.
+    PlanReady(i64),
+    /// kludge's Git tab (the Story tab's `b`) returned; `Some` = how it
+    /// failed.
+    KludgeDone { error: Option<String> },
     /// A story is being picked up: the Agent tab opens with the chat
     /// ready to type (repos and instructions, then the agent).
     PickUp(i64),
@@ -107,6 +103,9 @@ pub enum ConfirmId {
     StopAgent,
     /// Rewrite this story's plan file from the story (its edits lost).
     OverwritePlan(i64),
+    /// Replace the text of the story with this key by what a fetch
+    /// returned (its edits lost).
+    ReplaceStoryText(String),
     /// Delete the run profile of this name.
     DeleteProfile(String),
 }
@@ -127,6 +126,9 @@ pub enum PickId {
         story_id: i64,
         project_ids: Vec<i64>,
     },
+    /// Which of story `story_id`'s repos (an index into its repos)
+    /// kludge's Git tab opens on.
+    KludgeRepo { story_id: i64 },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
