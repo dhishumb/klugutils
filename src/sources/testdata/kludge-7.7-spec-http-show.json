@@ -1,0 +1,18 @@
+{
+  "_fixture": "Kludge 7.7.0's contract for `http show <path> --json` with `edit.auth` (as briefed), not a live read",
+  "method": "GET",
+  "url": "http://localhost:8000/orders",
+  "headers": [["Authorization", "Bearer ********"], ["Accept", "application/json"]],
+  "body": "",
+  "edit": {
+    "method": "GET",
+    "url": "{{BASE}}/orders",
+    "headers": [
+      {"name": "Accept", "value": "application/json", "enabled": true},
+      {"name": "Authorization", "value": "Bearer ********", "enabled": true}
+    ],
+    "body": null,
+    "body_kind": "none",
+    "auth": {"type": "bearer", "preset": "QA", "from": "collection Orders API", "token": "********"}
+  }
+}

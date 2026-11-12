@@ -348,6 +348,9 @@ pub enum QueryKind {
     /// `Ask Kludge…` (3.11.1): the `AskPart`s on the typed text, side by
     /// side, and the Answer row.
     Ask,
+    /// HTTP's `Import from a link…` (3.24.0, `http::link`): a typed link,
+    /// imported on Enter only.
+    ImportLink,
 }
 
 /// What Ask Kludge… runs on the typed text, in parallel, in the order its
@@ -399,6 +402,7 @@ impl QueryKind {
             QueryKind::ImportFile => {
                 "type a path (~ works), or copy a collection to ~/Downloads or ~/Desktop"
             }
+            QueryKind::ImportLink => super::http::link::PROMPT,
         }
     }
 
@@ -443,8 +447,8 @@ impl QueryKind {
             QueryKind::KgSymbol => v(&["kg", "symbol", q, "--json"]),
             QueryKind::Run(verb) => parse::run_args(verb, q),
             QueryKind::ImportFile => v(&["http", "import", q]),
-            // Its parts' calls, each its own.
-            QueryKind::Ask => Vec::new(),
+            // Its parts' calls, each its own; a link's runs on Enter.
+            QueryKind::Ask | QueryKind::ImportLink => Vec::new(),
         }
     }
 
@@ -678,6 +682,23 @@ pub enum Item {
     Place {
         of: usize,
         place: ply::Place,
+    },
+    /// Import from a link… (3.24.0, `http::link`): Enter imports `url`.
+    LinkUrl {
+        url: String,
+    },
+    /// After a 401 or 403: import `url` again with this token preset.
+    LinkPreset {
+        url: String,
+        prefix: String,
+    },
+    /// After a 401 or 403: paste a token for `url` (hidden, on stdin).
+    LinkPaste {
+        url: String,
+    },
+    /// What the import made: Enter opens the collection.
+    LinkDone {
+        collection: String,
     },
 }
 
@@ -936,6 +957,12 @@ pub enum Op {
         attached: bool,
         argv: Vec<String>,
     },
+    /// Import from a link (3.24.0): node `n`'s link (or a preset's retry).
+    ImportLink(usize),
+    /// Paste a token for the link of node `n`: the value field, hidden.
+    LinkToken(usize),
+    /// Open HTTP's collection of this name (an import from a link's).
+    OpenCollection(String),
 }
 
 pub(in crate::sources) enum Target {
@@ -970,6 +997,12 @@ pub(in crate::sources) enum Target {
     Version,
     /// `http show --json` for the Edit and send form `seq`.
     EditShown(u64),
+    /// An import from a link (`LinkState::seq`), and the presets its 401
+    /// offers (3.24.0).
+    Link(u64),
+    LinkPresets(u64),
+    /// `http presets --json` for the Edit and send form `seq`'s Auth row.
+    EditPresets(u64),
 }
 
 /// `profile list`: (name, hint) per profile, and Kludge's active one.
@@ -1046,6 +1079,10 @@ pub(in crate::sources) enum Payload {
     Formatted(Result<super::http::Formatted, String>),
     /// What the Edit and send form starts from.
     EditShown(Result<super::http::edit::Original, String>),
+    /// How an import from a link ended (3.24.0).
+    LinkDone(super::http::link::Outcome),
+    /// `http presets --json` as choices (a 401's, the Auth row's).
+    Choices(super::http::link::Choices),
 }
 
 /// Where a profile key being added or edited goes.
@@ -1120,6 +1157,19 @@ pub struct KludgeSource {
     /// The newest curl command on the clipboard (the panel keeps it
     /// current): what the Import curl form starts with.
     pub(in crate::sources) clip_curl: Option<String>,
+    /// The newest token-like clip (3.24.0): what a token field starts
+    /// with, hidden.
+    pub(in crate::sources) clip_token: Option<super::http::link::ClipToken>,
+    /// Import from a link…: the link imported last and how it went, its
+    /// rows' nodes, a token being pasted for it (3.24.0).
+    pub(in crate::sources) link: Option<super::http::link::LinkState>,
+    pub(in crate::sources) link_nodes: HashMap<Item, usize>,
+    pub(in crate::sources) link_token: Option<super::http::link::TokenEdit>,
+    pub(in crate::sources) link_seq: u64,
+    /// The 401's presets were asked for (its `LinkState::seq`).
+    pub(in crate::sources) link_presets_asked: u64,
+    /// The link typed before the token field took the search text.
+    pub(in crate::sources) link_query: Option<String>,
     /// The Import curl form while it is open, and what `http import`
     /// takes (asked once per run).
     pub(in crate::sources) form: Option<form::ImportForm>,
@@ -1721,6 +1771,13 @@ impl KludgeSource {
             revealed: None,
             last_level: None,
             clip_curl: None,
+            clip_token: None,
+            link: None,
+            link_nodes: HashMap::new(),
+            link_token: None,
+            link_seq: 0,
+            link_presets_asked: 0,
+            link_query: None,
             form: None,
             support: None,
             form_seq: 0,
@@ -2080,6 +2137,20 @@ impl KludgeSource {
                 let seq = *seq;
                 if let Payload::EditShown(r) = d.payload {
                     self.edit_shown(seq, r);
+                }
+                continue;
+            }
+            // An import from a link, and the presets a 401 offers (3.24.0).
+            if let Target::Link(seq) | Target::LinkPresets(seq) | Target::EditPresets(seq) =
+                d.target
+            {
+                match d.payload {
+                    Payload::LinkDone(out) => self.link_done(seq, out),
+                    Payload::Choices(got) if matches!(d.target, Target::LinkPresets(_)) => {
+                        self.link_presets(seq, got)
+                    }
+                    Payload::Choices(got) => self.edit_presets(seq, got),
+                    _ => {}
                 }
                 continue;
             }
@@ -2746,6 +2817,10 @@ impl KludgeSource {
             self.drive_import(node, q);
             return;
         }
+        if kind == QueryKind::ImportLink {
+            self.drive_link(q, wake);
+            return;
+        }
         if let QueryKind::Run(verb) = kind {
             let have = self
                 .queries
@@ -3132,6 +3207,10 @@ impl KludgeSource {
                 profile, part, key, ..
             } => self.env_hint(profile, part, key),
             Item::Answer { .. } => self.ask_hint(),
+            Item::Query(QueryKind::ImportLink) => match self.link_ok() {
+                Some(false) => super::http::link::LINK_OLDER.into(),
+                _ => "an OpenAPI or Swagger link: kludge http import <url>".into(),
+            },
             _ => node.hint.clone(),
         };
         // A leaf (or a collection) with a run says how it is going.
@@ -3246,6 +3325,9 @@ impl KludgeSource {
     pub(in crate::sources) fn query_rows(&self, n: usize, kind: QueryKind, q: &str) -> Vec<Row> {
         if kind == QueryKind::ImportFile {
             return self.import_rows(n, q);
+        }
+        if kind == QueryKind::ImportLink {
+            return self.link_rows(q);
         }
         if q.is_empty() {
             let mut out = vec![self.info(kind.prompt(), INFO_ID)];
@@ -3556,6 +3638,10 @@ impl KludgeSource {
                 format!("{m}Enter import linked (--link)"),
             ],
             Item::ImportPath { .. } => vec!["Enter import".into()],
+            Item::LinkUrl { .. } => vec!["Enter import".into()],
+            Item::LinkPreset { .. } => vec!["Enter import with this preset".into()],
+            Item::LinkPaste { .. } => vec!["Enter paste a token (hidden, on stdin)".into()],
+            Item::LinkDone { .. } => vec!["Enter open the collection".into()],
             Item::DbRow { .. } => vec!["Enter value".into(), format!("{m}c copy key")],
             Item::DbMore { .. } => vec!["Enter load more".into()],
             Item::EnvKey { profile, .. } => vec![
@@ -3757,6 +3843,9 @@ impl KludgeSource {
                 self.act(Op::Run(n))
             }
             Item::ImportCurl => self.act(Op::ImportForm),
+            Item::LinkUrl { .. } | Item::LinkPreset { .. } => self.act(Op::ImportLink(n)),
+            Item::LinkPaste { .. } => self.act(Op::LinkToken(n)),
+            Item::LinkDone { collection } => self.act(Op::OpenCollection(collection.clone())),
             Item::EnvKey { .. } => self.act(Op::EditKey(n)),
             Item::FetchAll => self.act(Op::FetchAll),
             Item::DbMore { table } => self.act(Op::More(*table)),
@@ -3866,6 +3955,8 @@ impl KludgeSource {
         for (i, &c) in kids.iter().enumerate() {
             match &self.nodes[c].item {
                 Item::Request { path } if path == want => return Some((Vec::new(), i)),
+                // A collection (an import from a link's, 3.24.0): opened.
+                Item::Folder { path } if path == want => return Some((vec![i], 0)),
                 Item::Folder { .. } => {
                     if let Some((mut p, row)) = self.request_at(c, want) {
                         p.insert(0, i);
@@ -4547,6 +4638,10 @@ impl KludgeSource {
 /// A profile's keys, edited in the panel's search field (3.9.0).
 impl KeyEditor for KludgeSource {
     fn edit_hint(&self, naming: bool) -> Option<String> {
+        // A token pasted for an import from a link (3.24.0).
+        if let Some(h) = self.link_token_hint() {
+            return Some(h);
+        }
         let e = self.edit.as_ref()?;
         let part = if e.at.part == "http" { "HTTP" } else { "Env" };
         let new = if e.new { "new " } else { "" };
@@ -4561,13 +4656,47 @@ impl KeyEditor for KludgeSource {
     }
 
     fn edit_secret(&self) -> Option<bool> {
+        if self.link_token.is_some() {
+            return Some(true);
+        }
         self.edit.as_ref().map(|e| e.secret)
     }
 
+    /// A pasted token is always a secret.
+    fn secret_fixed(&self) -> bool {
+        self.link_token.is_some()
+    }
+
+    fn save_words(&self) -> &'static str {
+        if self.link_token.is_some() {
+            "Enter import with it"
+        } else {
+            "Enter save"
+        }
+    }
+
+    /// The link typed at Import from a link…: back in the field after the
+    /// token (its level shows that link's rows again).
+    fn keep_query(&mut self, typed: String) {
+        if self.link_token.is_some() {
+            self.link_query = Some(typed);
+        }
+    }
+
+    fn take_query_back(&mut self) -> Option<String> {
+        if self.link_token.is_some() {
+            return None;
+        }
+        self.link_query.take()
+    }
+
     /// The fetched value an edit starts from, once (the panel puts it in
-    /// its field); an error ends the edit.
+    /// its field); an error ends the edit. A token's: the clip, hidden.
     fn take_edit_value(&mut self) -> Option<Result<String, String>> {
         self.receive();
+        if let Some(t) = self.link_token.as_mut() {
+            return t.prefill.take().map(|v| Ok(v.to_string()));
+        }
         super::env::take_value(&mut self.edit)
     }
 
@@ -4584,11 +4713,16 @@ impl KeyEditor for KludgeSource {
 
     fn cancel_edit(&mut self) {
         self.edit = None;
+        self.link_token = None;
     }
 
     /// Enter in the value field: `profile set` with the value on stdin
-    /// and the part always named. The footer line.
+    /// and the part always named (a token for a link: its import, the
+    /// token on stdin). The footer line.
     fn save_edit(&mut self, value: &str, wake: &Waker) -> Option<String> {
+        if self.link_token.is_some() {
+            return Some(self.save_link_token(value, wake));
+        }
         let e = self.edit.take()?;
         if e.key.is_empty() {
             return None;

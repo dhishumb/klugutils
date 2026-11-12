@@ -1,0 +1,5 @@
+[
+  {"_fixture": "Kludge's confirmed shape of `http presets --json` (since 7.0), not a live read; JWT does not resolve (its reason is on stderr)", "prefix": "QA", "name": "Qa", "grant": "client_credentials", "host": "login.example.com", "expires_at": 1762900000},
+  {"prefix": "OKTA_DEV", "name": "Okta dev", "grant": "password", "host": "dev.okta.example", "expires_at": 0},
+  {"prefix": "JWT", "name": "JWT", "grant": "", "host": "", "expires_at": 0}
+]

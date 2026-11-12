@@ -60,8 +60,6 @@ pub const RESTORE_NEWER: &str =
 pub const ISSEI_MASK: &str = "********";
 /// The envs, in Issei's order.
 pub const ENVS: [&str; 4] = ["local", "dev", "qa", "prod"];
-/// The launch modes, in the order the Run level offers them.
-pub const MODES: [&str; 3] = ["run", "debug", "test"];
 /// How Issei 2.1.0's pre-flight warning for a Python app with no venv
 /// begins (the rest names where it looked and the fix). 2.0.7's began
 /// `python app: no .venv (or venv) found` and is just a warning here.
@@ -1230,6 +1228,10 @@ pub struct Profile {
     pub mode: String,
     #[serde(default)]
     pub apps: Vec<Value>,
+    /// Issei 3.0.0's profile made for each app (`"default": true`): the
+    /// app's own project row already launches it, so Run leaves it out.
+    #[serde(default)]
+    pub default: bool,
 }
 
 pub fn profiles(json: &str) -> Result<Vec<Profile>, String> {
@@ -1237,15 +1239,9 @@ pub fn profiles(json: &str) -> Result<Vec<Profile>, String> {
 }
 
 impl Profile {
-    /// `local · run · 1 app`.
-    pub fn hint(&self) -> String {
-        let n = self.apps.len();
-        format!(
-            "{} · {} · {n} app{}",
-            self.env,
-            self.mode,
-            if n == 1 { "" } else { "s" }
-        )
+    /// Made by Issei for one app (3.0.0): not listed in Run.
+    pub fn generated(&self) -> bool {
+        self.default
     }
 }
 
@@ -2015,7 +2011,8 @@ mod tests {
     fn profiles_stories_lint_and_doctor_read() {
         let p = profiles(PROFILES).unwrap();
         assert_eq!(p[1].name, "shop-local");
-        assert_eq!(p[1].hint(), "local · run · 1 app");
+        assert_eq!((p[1].env.as_str(), p[1].mode.as_str()), ("local", "run"));
+        assert!(!p[1].generated(), "no `default` field: listed as before");
         let s = stories(STORIES).unwrap();
         assert_eq!((s[0].key.as_str(), s[0].hint().as_str()), ("DEMO-1", "new"));
         let full = story(STORY).unwrap();

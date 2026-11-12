@@ -701,6 +701,14 @@ impl Armed {
         self.0 = None;
     }
 
+    /// What a first press still waiting (within `CONFIRM`) was for.
+    pub fn pending(&self) -> Option<&str> {
+        self.0
+            .as_ref()
+            .filter(|(_, at)| at.elapsed() < CONFIRM)
+            .map(|(w, _)| w.as_str())
+    }
+
     /// What the first press waiting was for.
     #[cfg(test)]
     pub fn what(&self) -> Option<&str> {

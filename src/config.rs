@@ -95,6 +95,11 @@ pub struct Config {
     /// for Open Kludge) → `ply:<session>` or `here`. The picker highlights
     /// it, so Enter twice runs it there again. Written by the panel.
     pub run_places: BTreeMap<String, String>,
+    /// The env on each Run row of Issei (3.24.0), by what it is for:
+    /// `issei:<slug>`, `issei-profile:<name>` → `local`, `dev`, `qa` or
+    /// `prod`. Left and Right on the row change it. None: `local` (a
+    /// profile: its own env). Written by the panel.
+    pub run_envs: BTreeMap<String, String>,
     /// The collection the Import curl form (3.11.0) last imported into:
     /// what it offers next time. Empty: none yet (the form asks). Before
     /// 3.18.0 `kludge_import_collection`, which still loads.
@@ -220,6 +225,7 @@ impl Default for Config {
             http_runprovider: BTreeMap::new(),
             http_import_collection: String::new(),
             run_places: BTreeMap::new(),
+            run_envs: BTreeMap::new(),
             issei_hotkey: String::new(),
             issei_path: String::new(),
             artifactory_url: String::new(),

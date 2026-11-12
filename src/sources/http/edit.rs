@@ -18,10 +18,24 @@
 //! multipart body is read-only. Kludge's refusal (exit 2, `kludge: http
 //! send --edit: …`) shows under the form, which stays open; nothing is
 //! saved to Kludge, and the form's footer says so.
+//!
+//! 3.24.0 (Kludge 7.7.0): "when i use a preset token it shows up ans
+//! authorization with token on call. what if i want to manually change it
+//! to a different type at run time?" The form's first row is Auth, Left
+//! and Right cycling: As saved (`edit.auth`: `bearer (preset QA, from
+//! collection Orders)`), each other usable token preset (`http presets
+//! --json`), or Paste a token (a password field, the token-like clip
+//! copied last already in it). Its choice goes in the patch as `"auth":
+//! {"preset": P}` or `{"bearer": T}`, for this one send, never saved; the
+//! token is in the stdin patch only. Off As saved, a hand edit of the
+//! `Authorization` header is moot (Kludge's auth wins): that row is dim,
+//! "set by Auth". Before 7.7.0 there is no Auth row.
 
 use serde::Deserialize;
+use zeroize::Zeroizing;
 
 use super::json;
+use super::link::{self, ClipToken, PresetChoice};
 use crate::sources::Waker;
 use crate::sources::kludge::{
     Item, KLUDGE_MASK, KludgeSource, LIST_TIMEOUT, Payload, RUN_ID, Target, call, lock, read,
@@ -37,6 +51,10 @@ pub const REFUSED: &str = "kludge: http send --edit:";
 /// What a header row or the form's text fields are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum EditField {
+    /// The Auth row (Kludge 7.7.0): Left and Right pick; no text.
+    Auth,
+    /// The token pasted for this send (Auth: Paste a token), hidden.
+    AuthToken,
     Method,
     Url,
     HeaderName(usize),
@@ -75,6 +93,64 @@ pub struct Original {
     /// The headers a collection or folder adds (as sent, masked): shown
     /// read-only.
     pub inherited: Vec<(String, String)>,
+    /// How it authenticates as saved (Kludge 7.7.0's `edit.auth`).
+    pub auth: Option<SavedAuth>,
+}
+
+/// `edit.auth` (Kludge 7.7.0): the auth as saved, and where it comes
+/// from. Its `token` (always `********` or null) is not read.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct SavedAuth {
+    /// none, bearer, basic, api_key, oauth2, digest, ntlm, awsv4.
+    #[serde(rename = "type", default)]
+    pub kind: String,
+    #[serde(default)]
+    pub preset: Option<String>,
+    /// `request`, `folder <path>`, `collection <name>`.
+    #[serde(default)]
+    pub from: String,
+}
+
+impl SavedAuth {
+    /// `bearer (preset QA, from collection Orders)`.
+    pub fn words(&self) -> String {
+        let kind = if self.kind.is_empty() {
+            "none"
+        } else {
+            &self.kind
+        };
+        match (&self.preset, self.from.is_empty()) {
+            (Some(p), false) => format!("{kind} (preset {p}, from {})", self.from),
+            (Some(p), true) => format!("{kind} (preset {p})"),
+            (None, false) => format!("{kind} (from {})", self.from),
+            (None, true) => kind.to_string(),
+        }
+    }
+}
+
+/// The Auth row's choice for this send.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AuthPick {
+    /// As saved: nothing in the patch.
+    Saved,
+    /// `{"auth": {"preset": P}}`.
+    Preset(String),
+    /// `{"auth": {"bearer": T}}`, T pasted.
+    Paste,
+}
+
+/// A token typed for one send: wiped when dropped, never printed.
+#[derive(Clone, Default)]
+pub struct TokenField(pub Zeroizing<String>);
+
+impl std::fmt::Debug for TokenField {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_empty() {
+            "\"\""
+        } else {
+            "********"
+        })
+    }
 }
 
 impl Original {
@@ -121,6 +197,14 @@ pub struct EditSend {
     pub body_start: String,
     /// What is wrong, under the field it is about (None: the form's).
     pub error: Option<(Option<EditField>, String)>,
+    /// Kludge 7.7.0: the Auth row is there.
+    pub auth_shown: bool,
+    pub auth: AuthPick,
+    pub token: TokenField,
+    /// `http presets --json` (None: on its way).
+    pub presets: Option<Result<Vec<PresetChoice>, String>>,
+    /// The token-like clip copied last (what Paste a token starts with).
+    pub clip: Option<ClipToken>,
 }
 
 impl EditSend {
@@ -137,7 +221,100 @@ impl EditSend {
             body: String::new(),
             body_start: String::new(),
             error: None,
+            auth_shown: false,
+            auth: AuthPick::Saved,
+            token: TokenField::default(),
+            presets: None,
+            clip: None,
         }
+    }
+
+    /// The Auth row's choices: As saved, each usable preset (not the one
+    /// saved), Paste a token.
+    pub fn auth_choices(&self) -> Vec<AuthPick> {
+        let saved = self.orig.auth.as_ref().and_then(|a| a.preset.clone());
+        let mut v = vec![AuthPick::Saved];
+        if let Some(Ok(list)) = &self.presets {
+            v.extend(
+                list.iter()
+                    .filter(|p| p.unusable.is_none() && Some(&p.prefix) != saved.as_ref())
+                    .map(|p| AuthPick::Preset(p.prefix.clone())),
+            );
+        }
+        v.push(AuthPick::Paste);
+        v
+    }
+
+    /// Left (`back`) or Right on the Auth row. Paste a token starts with
+    /// the token-like clip copied last (hidden) when the field is empty.
+    pub fn cycle_auth(&mut self, back: bool) {
+        if !self.auth_shown {
+            return;
+        }
+        let c = self.auth_choices();
+        let i = c.iter().position(|a| *a == self.auth).unwrap_or(0);
+        let n = c.len();
+        self.auth = c[if back { (i + n - 1) % n } else { (i + 1) % n }].clone();
+        if self.auth == AuthPick::Paste
+            && self.token.0.is_empty()
+            && let Some(clip) = &self.clip
+        {
+            self.token = TokenField(clip.value.clone());
+        }
+        if matches!(
+            self.error,
+            Some((Some(EditField::AuthToken | EditField::Auth), _))
+        ) {
+            self.error = None;
+        }
+    }
+
+    /// The token field holds the clip (its words go under it).
+    pub fn token_is_clip(&self) -> bool {
+        !self.token.0.is_empty()
+            && self
+                .clip
+                .as_ref()
+                .is_some_and(|c| *c.value == *self.token.0)
+    }
+
+    /// The Auth row's words for its choice.
+    pub fn auth_words(&self) -> String {
+        match &self.auth {
+            AuthPick::Saved => format!(
+                "As saved: {}",
+                self.orig
+                    .auth
+                    .as_ref()
+                    .map_or_else(|| "as Kludge has it".to_string(), SavedAuth::words)
+            ),
+            AuthPick::Preset(p) => {
+                let choice = match &self.presets {
+                    Some(Ok(list)) => list.iter().find(|c| &c.prefix == p),
+                    _ => None,
+                };
+                match choice {
+                    Some(c) => format!("Preset {} ({}): {}", c.name, c.prefix, c.words),
+                    None => format!("Preset {p}"),
+                }
+            }
+            AuthPick::Paste => "Paste a token (bearer, this send only)".into(),
+        }
+    }
+
+    /// The Auth row picks something else than as saved: Kludge's auth
+    /// wins over an `Authorization` header typed here.
+    pub fn auth_overrides(&self) -> bool {
+        self.auth_shown && self.auth != AuthPick::Saved
+    }
+
+    /// Header row `i` is the `Authorization` header Auth sets.
+    pub fn set_by_auth(&self, i: usize) -> bool {
+        self.auth_overrides()
+            && self
+                .headers
+                .get(i)
+                .is_some_and(|h| h.name.trim().eq_ignore_ascii_case("authorization"))
     }
 
     /// Fill the form from what Kludge showed.
@@ -164,7 +341,14 @@ impl EditSend {
 
     /// The fields top to bottom (a fixed body is not one).
     pub fn fields(&self) -> Vec<EditField> {
-        let mut v = vec![EditField::Method, EditField::Url];
+        let mut v = Vec::new();
+        if self.auth_shown {
+            v.push(EditField::Auth);
+            if self.auth == AuthPick::Paste {
+                v.push(EditField::AuthToken);
+            }
+        }
+        v.extend([EditField::Method, EditField::Url]);
         for i in 0..self.headers.len() {
             v.push(EditField::HeaderName(i));
             v.push(EditField::HeaderValue(i));
@@ -177,6 +361,8 @@ impl EditSend {
 
     pub fn text(&self, f: EditField) -> &str {
         match f {
+            EditField::Auth => "",
+            EditField::AuthToken => &self.token.0,
             EditField::Method => &self.method,
             EditField::Url => &self.url,
             EditField::HeaderName(i) => self.headers.get(i).map_or("", |h| &h.name),
@@ -187,6 +373,8 @@ impl EditSend {
 
     pub fn text_mut(&mut self, f: EditField) -> Option<&mut String> {
         Some(match f {
+            EditField::Auth => return None,
+            EditField::AuthToken => &mut *self.token.0,
             EditField::Method => &mut self.method,
             EditField::Url => &mut self.url,
             EditField::HeaderName(i) => &mut self.headers.get_mut(i)?.name,
@@ -236,6 +424,26 @@ impl EditSend {
             }
         };
         let mut parts: Vec<String> = Vec::new();
+        // Auth first (Kludge 7.7.0): for this send only.
+        if self.auth_shown {
+            match &self.auth {
+                AuthPick::Saved => {}
+                AuthPick::Preset(p) => parts.push(format!("\"auth\":{{\"preset\":{}}}", q(p))),
+                AuthPick::Paste => {
+                    let t = self.token.0.trim();
+                    if t.is_empty() {
+                        return Err((
+                            Some(EditField::AuthToken),
+                            "paste a token, or Left/Right on Auth for another choice".into(),
+                        ));
+                    }
+                    if t.contains(KLUDGE_MASK) {
+                        return Err((Some(EditField::AuthToken), link::MASKED_TOKEN.into()));
+                    }
+                    parts.push(format!("\"auth\":{{\"bearer\":{}}}", q(t)));
+                }
+            }
+        }
         let method = self.method.trim();
         if method != self.orig.method {
             if !METHODS.iter().any(|m| m.eq_ignore_ascii_case(method)) {
@@ -331,6 +539,8 @@ pub fn shown(text: &str) -> Result<Original, String> {
         body: Option<String>,
         #[serde(default)]
         body_kind: String,
+        #[serde(default)]
+        auth: Option<SavedAuth>,
     }
     #[derive(Deserialize)]
     struct Show {
@@ -361,6 +571,7 @@ pub fn shown(text: &str) -> Result<Original, String> {
                 body: e.body,
                 body_kind: e.body_kind,
                 inherited,
+                auth: e.auth,
             }
         }
         None => Original {
@@ -370,6 +581,7 @@ pub fn shown(text: &str) -> Result<Original, String> {
             body: (!s.body.is_empty()).then_some(s.body),
             body_kind: String::new(),
             inherited: Vec::new(),
+            auth: None,
         },
     })
 }
@@ -387,7 +599,17 @@ impl KludgeSource {
         self.edit_send_seq += 1;
         let seq = self.edit_send_seq;
         let title = self.nodes[n].text.clone();
-        self.edit_send = Some(EditSend::new(n, title, seq));
+        let mut form = EditSend::new(n, title, seq);
+        // Kludge 7.7.0: the Auth row, its presets listed now.
+        if self.link_ok() == Some(true) {
+            form.auth_shown = true;
+            form.clip = self.clip_token.clone();
+            let profile = self.pflag();
+            self.spawn(Target::EditPresets(seq), wake, move |r| {
+                Payload::Choices(link::presets_call(r, &profile))
+            });
+        }
+        self.edit_send = Some(form);
         let mut args: Vec<String> = ["http", "show", &path, "--json"]
             .iter()
             .map(|s| s.to_string())
@@ -481,6 +703,13 @@ impl KludgeSource {
         }
         debug_assert!(id & RUN_ID != 0);
         Ok(())
+    }
+
+    /// `http presets --json` for the form `seq`'s Auth row.
+    pub(in crate::sources) fn edit_presets(&mut self, seq: u64, got: link::Choices) {
+        if let Some(f) = self.edit_send.as_mut().filter(|f| f.seq == seq) {
+            f.presets = Some(got.map(|(list, _)| list));
+        }
     }
 
     /// `http show`'s answer for the form `seq`.

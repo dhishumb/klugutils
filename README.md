@@ -151,7 +151,11 @@ short-lived clients that talk to it over a private Unix socket
   Kludge will store, the collection, folder and request name, then
   `Ctrl+Enter` imports it and the panel shows the new request), **Import
   file…** (a Postman, Insomnia, OpenAPI, HAR or Bruno export, offering
-  the recent ones in Downloads and Desktop) and **Help**.
+  the recent ones in Downloads and Desktop), **Import from a link…**
+  (3.24.0, Kludge 7.7.0: an OpenAPI or Swagger link such as
+  `http://localhost:8000/docs`; a 401 or 403 offers your token presets or
+  Paste a token, hidden, sent on stdin and never saved; then `Enter` opens
+  the collection) and **Help**.
   A send's view lists the status line, then each response header on its
   own line, then the body: JSON (by its content type, or because it
   parses) is pretty-printed with two-space indent, keys in the order
@@ -170,7 +174,10 @@ short-lived clients that talk to it over a private Unix socket
   to Kludge. A secret stays `********`: left as it is, Kludge keeps the
   saved one; a field that still holds a mask cannot be edited here
   ("this field holds a secret; edit it in Kludge"). Kludge's refusal
-  shows under the form.
+  shows under the form. With Kludge 7.7.0 its first row is **Auth**:
+  `Left` and `Right` pick as saved, another token preset, or Paste a
+  token (hidden; the token you copied last is already in it), for this
+  send only; the `Authorization` header is then dim, "set by Auth".
   **Providers** (Kludge's "adapt" runprovider bodies, from Valkey; needs
   the Cloud addon): type to filter the names; `Enter` shows the body
   Kludge would fill, formatted; `Ctrl+Enter` sends the runprovider
@@ -189,8 +196,10 @@ short-lived clients that talk to it over a private Unix socket
   keys, masked until `Ctrl+e`; `Enter` edits a value in the search
   field, `Ctrl+n` adds a key, `Ctrl+Backspace` twice deletes one, `Ctrl+c`
   copies the real value; values go to Issei on stdin, never on a command
-  line), **Run** (your saved profiles, then each project's launches in
-  each env and mode: with Ply 2.7.0, `Enter` asks **where should this
+  line), **Run** (3.24.0: a row per saved profile and per project, the
+  env on the row as its tag; `Left` and `Right` change it, `local → dev
+  → qa → prod`, remembered per row; `Enter` runs it, `Ctrl+t` tests it,
+  `Shift+Enter` will debug it in 3.25.0: with Ply 2.7.0, `Enter` asks **where should this
   run?** (with Ply 3.3.0, first a new pane next to each Ply pane
   already in the project, the default one in a window open; then a new
   pane or a new tab in each Ply window already open; then the Ply
@@ -206,7 +215,7 @@ short-lived clients that talk to it over a private Unix socket
   keeps going when you leave it or hide the panel; the row says `running
   3 m · 3 up`, `stopped` or `failed`; `Ctrl+k` stops it with one SIGTERM,
   so Issei stops the apps and puts the `.env` files back; prod asks for a
-  second `Enter`; pre-flight warnings offer `Ctrl+Enter` to launch with
+  second `Enter` (`Esc` cancels); pre-flight warnings offer `Ctrl+Enter` to launch with
   `--force`; with Issei 2.1.0 the view names each app's venv (dim
   `venv ~/src/app/.venv (found in ~/src/app)`, `venv none` for a Python
   app without one) and an import error's reason whole, with the `issei
@@ -414,11 +423,12 @@ command line.
 | `Ctrl+c` · `Ctrl+j` · `Ctrl+e` | HTTP, a send's view or a provider's body | Copy the body as received · copy it pretty-printed · show the masked values |
 | `Up` `Down` · `Left` `Right` · `Enter` · `Ctrl+-` `Ctrl+=` · `Ctrl+f` · `Ctrl+y` · `Ctrl+p` · `Ctrl+Shift+e` | a JSON body (any view since 3.21.0; `Ctrl+o` shows a clipboard item or a note read-only) | Move the cursor line · fold or go up, unfold or go down · fold or unfold · fold all, unfold all · find · copy the value (masked) · copy its jq path · open it in Kludge (masked) |
 | `Up` `Down` (`Shift`: select) · `Left` `Right` · `Ctrl+f` · `Ctrl+y` · `Ctrl+p` · `Ctrl+c` · `Ctrl+Shift+e` · `Alt+Down` `Alt+Up` | a code hit's lines (Kludge › Code index) | Move the cursor line · fold a block or go up, unfold or go in · find · copy the line (or the lines selected) · copy `repo/path:line` · copy all the code · open Kludge at the cursor's line · the next or previous hit |
-| `Tab` `Shift+Tab` · `Ctrl+n` · `Ctrl+Backspace` · `Ctrl+Enter` · `Esc` | Edit and send form | Next or previous field · add a header · remove the header · send once (nothing saved) · cancel |
+| `Tab` `Shift+Tab` · `Left` `Right` · `Ctrl+n` · `Ctrl+Backspace` · `Ctrl+Enter` · `Esc` | Edit and send form | Next or previous field · on Auth, its choice (Kludge 7.7.0) · add a header · remove the header · send once (nothing saved) · cancel |
 | `Enter` · `Ctrl+Enter` · `Ctrl+o` | HTTP › Providers, a provider | Its body, formatted · send the runprovider request with it · its last send |
 | `Enter` · `Ctrl+c` | HTTP › Token presets, a preset | Fetch it and show it (hidden) · fetch and copy it |
 | `Ctrl+Enter` · `Ctrl+o` | HTTP, a collection or folder | Run it (`http run`), in the panel · its last run |
 | `Enter` · `Ctrl+Enter` | HTTP › Import file… | Import the file or folder · a Bruno folder, kept linked |
+| `Enter` | HTTP › Import from a link… | Import the link; after a 401 or 403, with the preset picked or a pasted token (hidden, on stdin); on the result, open the collection |
 | `Ctrl+i` | Clipboard, a curl command | The Import curl form, on it |
 | `Tab` `Shift+Tab` · `Up` `Down` · `Enter` · `Ctrl+Enter` · `Esc` | Import curl form | Next or previous field · a suggestion (`Tab` picks it) · newline in the command, next field elsewhere · import · cancel |
 | `Enter` · `Ctrl+c` · `Ctrl+e` · `Ctrl+n` · `Ctrl+Backspace` | Kludge, a profile's key | Edit its value · copy the value · reveal or hide the values · new key · delete (press twice) |
@@ -430,7 +440,8 @@ command line.
 | `Ctrl+o` | Kludge row · Clipboard secret | The row's last run · view the secret (hidden) |
 | `Enter` · `Ctrl+c` | Issei, a project · an app | Open it · copy the project's root · (an app) its details |
 | `Enter` · `Ctrl+c` · `Ctrl+e` · `Ctrl+n` · `Ctrl+Backspace` | Issei, Env › a key | Edit its value · copy the value · reveal or hide the project's values · new key · delete (press twice) |
-| `Enter` · `Ctrl+Enter` · `Ctrl+o` · `Ctrl+p` | Issei, Run › a profile or a launch | Pick where it runs (Ply 2.7.0), or launch it in the panel (prod: press twice) · launch with `--force` after pre-flight warnings · its last run · a one-off env policy for the next launch |
+| `Enter` · `Ctrl+t` · `Shift+Enter` · `Left` `Right` | Issei, Run › a project or a profile | Run it in the env on the row: pick where (Ply 2.7.0), or in the panel (prod: press twice, `Esc` cancels) · test it · debug it (3.25.0; for now it says so) · the env, remembered |
+| `Ctrl+Enter` · `Ctrl+o` · `Ctrl+p` | Issei, Run › a project or a profile | Launch with `--force` after pre-flight warnings · its last run · a one-off env policy for the next launch |
 | `Enter` | Issei, Where should this run? | Run it there (a new pane beside that pane, Ply 3.3.0; prod: press twice); type a name for a new Ply session |
 | `Enter` · `Ctrl+g` · `Ctrl+k` | Issei, Run › Running in Ply | Where it runs · go to its pane (Ply 3.2.0) · stop it through Ply (SIGHUP; Issei puts the `.env` back) |
 | `Enter` · `Ctrl+Enter` · `Ctrl+c` | Issei, a story | `story show` · `story prep` in the panel · copy its URL |

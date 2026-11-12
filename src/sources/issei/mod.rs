@@ -6,7 +6,7 @@
 //! Issei
 //!   Projects       each project's apps (Enter: an app's details)
 //!   Env            project › local | dev | qa | prod › app › its keys
-//!   Run            the saved profiles, each project's Launch rows,
+//!   Run            a row per saved profile and per project (3.24.0),
 //!                  Restore after a crash (1.6.0: the open runs first)
 //!   Stories        `story show` (Enter), `story prep` (Ctrl+Enter)
 //!   Lint           the findings, errors first
@@ -71,6 +71,12 @@
 //! --json`'s work keys; each edited in the value field, a secret one on
 //! stdin, `********` until then). Never `--print`: Pluck has no use for
 //! the bare token. Below 2.2.0 the level is one dim row.
+//!
+//! 3.24.0 (plan `docs/plans/pluck-run-debug-http.md`): "i think the run
+//! debug menu options could be cleaned up". Run is one row per project
+//! and per profile, the env on the row (Left and Right, config
+//! `run_envs`); Enter runs, `Ctrl+t` tests, Shift+Enter debugs in 3.25.0.
+//! Issei 3.0.0's per-app profiles (`"default": true`) are left out.
 
 pub mod inply;
 pub mod launch;
@@ -96,7 +102,7 @@ use inply::PlyRun;
 use launch::{Run, RunKind, RunOut, lock, run_tag, run_thread};
 pub use parse::NEEDS_NEWER;
 use parse::{
-    ENVS, ISSEI_MASK, MODES, OUTCOMES, OWNER_AWARE, POLICIES, POLICY, POLICY_NEWER, Project,
+    ENVS, ISSEI_MASK, OUTCOMES, OWNER_AWARE, POLICIES, POLICY, POLICY_NEWER, Project,
     RESTORE_BY_RUN, RestorePlan,
 };
 use token::{Clear, Secret, TOKEN, TOKEN_NEWER};
@@ -200,17 +206,33 @@ pub enum Item {
         secret: bool,
     },
     Run,
-    /// A saved run profile (`launch --profile`); `project`: its first
-    /// app's (where its Ply tab opens).
+    /// A saved run profile's launch (`launch --profile`): `env` the one it
+    /// runs in, `saved` its own (`--env` only when they differ), `mode`
+    /// a one-off one (`test`; empty: its own); `project`: its first app's
+    /// (where its Ply tab opens). Never a row (3.24.0): a node of its own
+    /// that the profile's row launches (`IsseiSource::launch_node`).
     Profile {
         name: String,
         env: String,
+        saved: String,
+        mode: String,
         project: String,
     },
-    /// A project's Launch rows.
+    /// A project's row in Run (3.24.0): Enter runs it in the env on the
+    /// row, `Ctrl+t` tests, Left and Right change the env.
     RunProject {
         slug: String,
     },
+    /// A saved profile's row in Run (3.24.0): its own env and mode.
+    RunProfile {
+        name: String,
+        env: String,
+        mode: String,
+        project: String,
+        apps: usize,
+    },
+    /// A project's launch in an env and a mode: never a row (3.24.0), a
+    /// node of its own that the project's row launches.
     Launch {
         slug: String,
         env: String,
@@ -325,7 +347,7 @@ impl Item {
                 | Item::App { .. }
                 | Item::EnvProject { .. }
                 | Item::EnvKey { .. }
-                | Item::Profile { .. }
+                | Item::RunProfile { .. }
                 | Item::RunProject { .. }
                 | Item::Story { .. }
                 | Item::Finding { .. }
@@ -363,6 +385,11 @@ impl Item {
     /// A launch into prod (asks twice).
     fn prod(&self) -> bool {
         matches!(self, Item::Launch { env, .. } | Item::Profile { env, .. } if env == "prod")
+    }
+
+    /// A row of Run that launches (a project, a profile; 3.24.0).
+    fn run_row(&self) -> bool {
+        matches!(self, Item::RunProject { .. } | Item::RunProfile { .. })
     }
 }
 
@@ -481,6 +508,20 @@ pub enum Op {
     RunTyped { of: usize, place: ply::Place },
     /// Set an app's env policy (a `PolicyPick` row).
     SetPolicy(usize),
+    /// Enter (`test`: `Ctrl+t`) on Run's row `row` (3.24.0): its launch
+    /// in the env on the row (`IsseiSource::launch_row`).
+    Launch { row: usize, test: bool },
+}
+
+/// What Enter or `Ctrl+t` on a Run row did (3.24.0).
+#[derive(Debug, PartialEq, Eq)]
+pub enum RowLaunch {
+    /// "Where should this run?" for launch node `n` (`Op::Pick`).
+    Pick(usize),
+    /// Show run view `id` (it runs here, or it just started here).
+    Show(u64),
+    /// Nothing yet (prod's first press, an error said).
+    Wait,
 }
 
 /// What Enter on a place did.
@@ -646,8 +687,21 @@ pub struct IsseiSource {
     /// When `ply ls` was last asked for them, and whether it is out.
     ply_poll: Option<Instant>,
     polling: bool,
-    /// A one-off `--env-policy` for a launch row's next launch (`Ctrl+p`).
-    policy_once: HashMap<Item, String>,
+    /// A one-off `--env-policy` for a Run row's next launch (`Ctrl+p`),
+    /// by the row's key (`row_key`).
+    policy_once: HashMap<String, String>,
+    /// Config `run_envs` (3.24.0): the env on each Run row, by its key
+    /// (`issei:<slug>`, `issei-profile:<name>`); none: `local`, or a
+    /// profile's own.
+    envs: BTreeMap<String, String>,
+    /// The node of each launch a Run row made (`launch_node`).
+    launch_nodes: HashMap<Item, usize>,
+    /// Each Run row's launch started last, by the row's key: what its
+    /// tag, `Ctrl+Enter` and `Ctrl+o` are about.
+    last_launch: HashMap<String, usize>,
+    /// A prod launch confirmed on its row (the second Enter), and when:
+    /// the picker's place does not ask a third time.
+    prod_ok: Option<(Item, Instant)>,
     /// What `token --json` (or `--refresh`) said last.
     token_status: Option<Result<token::Status, String>>,
     /// A token secret or a work setting being typed (`edit` is a project
@@ -992,51 +1046,42 @@ fn env_project(slug: &str, apps: &[String], entries: &[EnvEntry]) -> Vec<Built> 
         .collect()
 }
 
-/// Run: the saved profiles, each project's Launch rows (`local · run`
-/// first), Restore after a crash (`preview`, Issei 1.6.0: the open runs
-/// listed first), Help.
+/// Run (3.24.0): a row per saved profile, then a row per project (the
+/// env on the row, Enter runs it: "i think the run debug menu options
+/// could be cleaned up"); Restore after a crash (`preview`, Issei 1.6.0:
+/// the open runs listed first), Help. A profile Issei made for one app
+/// (3.0.0, `"default": true`) is left out: the app's project is there.
 fn run_level(profiles: &[parse::Profile], list: &[Project], preview: bool) -> Vec<Built> {
     let mut v: Vec<Built> = profiles
         .iter()
+        .filter(|p| !p.generated())
         .map(|p| {
+            let mode = if p.mode.is_empty() { "run" } else { &p.mode };
             Built::leaf(
                 &p.name,
-                &p.hint(),
-                Item::Profile {
+                &format!("(profile) · {mode} · {}", apps_words(p.apps.len())),
+                Item::RunProfile {
                     name: p.name.clone(),
                     env: p.env.clone(),
+                    mode: p.mode.clone(),
                     project: p
                         .apps
                         .first()
                         .and_then(|a| a["project"].as_str())
                         .unwrap_or("")
                         .to_string(),
+                    apps: p.apps.len(),
                 },
             )
         })
         .collect();
     for p in list {
-        let mut rows = Vec::new();
-        for env in ENVS {
-            for mode in MODES {
-                rows.push(Built::leaf(
-                    &format!("{env} · {mode}"),
-                    &format!("issei launch {} --env {env} --mode {mode}", p.slug),
-                    Item::Launch {
-                        slug: p.slug.clone(),
-                        env: env.into(),
-                        mode: mode.into(),
-                    },
-                ));
-            }
-        }
-        v.push(Built::group(
+        v.push(Built::leaf(
             &p.slug,
-            &format!("{}: launch in an env and a mode", apps_words(p.apps.len())),
+            &apps_words(p.apps.len()),
             Item::RunProject {
                 slug: p.slug.clone(),
             },
-            rows,
         ));
     }
     v.push(if preview {
@@ -1294,6 +1339,10 @@ impl IsseiSource {
             ply_poll: None,
             polling: false,
             policy_once: HashMap::new(),
+            envs: BTreeMap::new(),
+            launch_nodes: HashMap::new(),
+            last_launch: HashMap::new(),
+            prod_ok: None,
             token_status: None,
             work_edit: None,
             setting_errors: HashMap::new(),
@@ -1315,6 +1364,11 @@ impl IsseiSource {
     /// Config `run_places` (the place picked last, by project).
     pub fn set_places(&mut self, p: &BTreeMap<String, String>) {
         self.places.clone_from(p);
+    }
+
+    /// Config `run_envs` (3.24.0: the env on each Run row).
+    pub fn set_envs(&mut self, e: &BTreeMap<String, String>) {
+        self.envs.clone_from(e);
     }
 
     /// The PATH a launch gets (`launch::launch_path`).
@@ -2019,7 +2073,7 @@ impl IsseiSource {
                 key,
                 ..
             } => self.env.hint(slug, &parse::part(env, app), key),
-            item @ (Item::Launch { .. } | Item::Profile { .. }) => {
+            item @ (Item::RunProject { .. } | Item::RunProfile { .. }) => {
                 self.launch_hint(item, &node.hint)
             }
             Item::Setting { key, .. } => self
@@ -2037,6 +2091,19 @@ impl IsseiSource {
             },
             _ => node.text.clone(),
         };
+        // A Run row: its env, then how its launch is doing.
+        if node.item.run_row() {
+            let tag = self.row_tag(n);
+            return Row::Node {
+                source: SourceId::Issei,
+                text,
+                hint,
+                tag,
+                id: n as u64,
+                child,
+                dim: false,
+            };
+        }
         // A launch running in a Ply tab of Pluck's.
         let in_ply = Self::ply_title(&node.item).and_then(|t| {
             self.ply_runs
@@ -2063,14 +2130,6 @@ impl IsseiSource {
             (Item::OpenRun { restore, .. }, None) => {
                 if *restore { "restore" } else { "skip" }.into()
             }
-            // A project in Run: its launch that is running.
-            (Item::RunProject { .. }, None) => self
-                .kids_of(n)
-                .into_iter()
-                .flatten()
-                .filter_map(|c| self.runs.get(&self.nodes[*c].item))
-                .find(|r| r.running())
-                .map_or(String::new(), run_tag),
             _ => tag,
         };
         Row::Node {
@@ -2214,9 +2273,7 @@ impl IsseiSource {
         if child.is_some() {
             let mut v = vec!["Enter open".to_string()];
             match &node.item {
-                Item::Project { .. } | Item::RunProject { .. } => {
-                    v.push(format!("{m}c copy the root"))
-                }
+                Item::Project { .. } => v.push(format!("{m}c copy the root")),
                 Item::EnvApp { .. } => v.push(format!("{m}n new key")),
                 Item::EnvProject { slug } | Item::EnvName { slug, .. } => {
                     v.push(self.env.reveal_key(slug))
@@ -2227,8 +2284,6 @@ impl IsseiSource {
             return v;
         }
         let run = self.runs.get(&node.item);
-        let running = run.is_some_and(Run::running);
-        let force = run.is_some_and(|r| lock(&r.out).needs_force);
         let mut v: Vec<String> = match &node.item {
             Item::App { .. } | Item::Finding { .. } | Item::OpenRun { .. } => {
                 vec!["Enter details".into()]
@@ -2240,27 +2295,46 @@ impl IsseiSource {
                 format!("{m}n new key"),
                 format!("{m}Backspace delete"),
             ],
-            Item::Launch { .. } | Item::Profile { .. } if running => {
-                vec!["Enter show it".into()]
-            }
-            item @ (Item::Launch { .. } | Item::Profile { .. }) => {
-                let pick = self.ply.is_some() && self.ply_probe.runs() != Some(false);
-                let mut v = vec![match (pick, item.prod()) {
-                    (true, _) => "Enter where to run it".to_string(),
-                    (false, true) => "Enter launch (twice: prod)".to_string(),
-                    (false, false) => "Enter launch".to_string(),
-                }];
+            // 3.24.0: "Enter run   Shift+Enter debug   Ctrl+t test   Left/Right
+            // env", then what its last launch offers.
+            Item::RunProject { .. } | Item::RunProfile { .. } => {
+                let n = *id as usize;
+                let last = self.row_launch(n);
+                let shown = last.filter(|&l| self.runs.contains_key(&self.nodes[l].item));
+                let running = self.row_running(n).is_some();
+                let force = shown.is_some_and(|l| {
+                    self.runs
+                        .get(&self.nodes[l].item)
+                        .is_some_and(|r| lock(&r.out).needs_force)
+                });
+                let mut v = vec![
+                    if running {
+                        "Enter show it"
+                    } else {
+                        "Enter run"
+                    }
+                    .to_string(),
+                    "Shift+Enter debug".into(),
+                    format!("{m}t test"),
+                    "Left/Right env".into(),
+                ];
                 if force {
                     v.push(format!("{m}Enter launch with --force"));
+                }
+                if shown.is_some() {
+                    v.push(format!("{m}o last run"));
                 }
                 if self.at_least(POLICY) {
                     v.push(format!("{m}p env policy"));
                 }
-                v
+                return v;
             }
             Item::GoTo { .. } => vec!["Enter go to it".into()],
             Item::Place { of, .. } => {
-                let prod = self.nodes.get(*of).is_some_and(|n| n.item.prod());
+                let prod = self
+                    .nodes
+                    .get(*of)
+                    .is_some_and(|n| n.item.prod() && !self.prod_confirmed(&n.item));
                 vec![if prod {
                     "Enter run it there (twice: prod)".into()
                 } else {
@@ -2298,6 +2372,12 @@ impl IsseiSource {
     pub fn ctrl_enter(&self, id: u64) -> Option<Op> {
         let n = self.node_index(id)?;
         let item = &self.nodes[n].item;
+        // A Run row: its last launch.
+        if item.run_row() {
+            let l = self.row_launch(n)?;
+            let r = self.runs.get(&self.nodes[l].item)?;
+            return lock(&r.out).needs_force.then_some(Op::Force(l));
+        }
         let run = self.runs.get(item);
         match item {
             Item::Story { .. } => Some(Op::Run(n)),
@@ -2313,6 +2393,12 @@ impl IsseiSource {
     /// `Ctrl+o` on a row: its last run.
     pub fn ctrl_o(&self, id: u64) -> Option<Op> {
         let n = self.node_index(id)?;
+        // A Run row: its last launch's.
+        let n = if self.nodes[n].item.run_row() {
+            self.row_launch(n)?
+        } else {
+            n
+        };
         self.has_run(n).then_some(Op::LastRun(n))
     }
 
@@ -2320,6 +2406,10 @@ impl IsseiSource {
         let item = &self.nodes[n].item;
         let running = self.runs.get(item).is_some_and(Run::running);
         match item {
+            Item::RunProject { .. } | Item::RunProfile { .. } => Action::Issei(Op::Launch {
+                row: n,
+                test: false,
+            }),
             // Ply 2.7.0 (or not known yet): where should it run?
             Item::Launch { .. } | Item::Profile { .. }
                 if !running && self.ply.is_some() && self.ply_probe.runs() != Some(false) =>
@@ -2433,7 +2523,7 @@ impl IsseiSource {
                 });
                 return None;
             }
-        } else if item.prod() {
+        } else if item.prod() && !self.prod_confirmed(&item) {
             if !self.armed.confirm(format!("launch {title} {force}")) {
                 self.status
                     .push("prod: Enter again within 3 s to launch".into());
@@ -2442,14 +2532,17 @@ impl IsseiSource {
         } else {
             self.armed.clear();
         }
+        self.prod_ok = None;
         let title = if force {
             format!("{title} --force")
         } else {
             title
         };
         let env = vec![("PATH".to_string(), self.launch_path())];
-        if kind == RunKind::Launch {
-            self.policy_once.remove(&item);
+        if kind == RunKind::Launch
+            && let Some(k) = row_key(&item)
+        {
+            self.policy_once.remove(&k);
         }
         // Below Ply 2.7.0 (or without it) a launch runs here; its view
         // says what 2.7.0 would do.
@@ -2817,6 +2910,284 @@ impl IsseiSource {
 
 // ───────── where a run goes (`crate::ply`) ─────────
 
+/// The key a Run row (or a launch of one) is kept under in config
+/// `run_envs` and `run_places`, and `policy_once`: `issei:<slug>`,
+/// `issei-profile:<name>`.
+fn row_key(item: &Item) -> Option<String> {
+    match item {
+        Item::RunProject { slug } | Item::Launch { slug, .. } => Some(format!("issei:{slug}")),
+        Item::RunProfile { name, .. } | Item::Profile { name, .. } => {
+            Some(format!("issei-profile:{name}"))
+        }
+        _ => None,
+    }
+}
+
+/// What the Run row's footer says Shift+Enter does until 3.25.0.
+pub const DEBUG_NEXT: &str = "Debug comes in the next release";
+/// A prod launch's first press on its row (3.24.0).
+pub const PROD_AGAIN: &str = "Enter again runs on prod · Esc cancels";
+/// How long a prod launch confirmed on its row skips the picker's own
+/// press-twice.
+const PROD_OK: Duration = Duration::from_secs(60);
+
+/// 3.24.0, "i think the run debug menu options could be cleaned up": Run
+/// is a row per project and per profile. Enter runs it in the env on the
+/// row (through the place picker, as a launch did), `Ctrl+t` tests it,
+/// Left and Right change the env (`local → dev → qa → prod`, kept in
+/// config `run_envs`), Shift+Enter will debug it (3.25.0). Each launch is
+/// a node of its own (`launch_node`), so its run view, its Ply tab and
+/// `Ctrl+Enter --force` work as before.
+impl IsseiSource {
+    /// Whether `id` is a Run row (a project's or a profile's).
+    pub fn is_run_row(&self, id: u64) -> bool {
+        self.node_of(id).is_some_and(|n| n.item.run_row())
+    }
+
+    /// The env on Run row `n`: the one Left and Right set, else `local`
+    /// (a profile: its own).
+    fn row_env(&self, n: usize) -> String {
+        let item = &self.nodes[n].item;
+        let own = match item {
+            Item::RunProfile { env, .. } if !env.is_empty() => env.clone(),
+            _ => "local".to_string(),
+        };
+        row_key(item)
+            .and_then(|k| self.envs.get(&k))
+            .filter(|e| ENVS.contains(&e.as_str()))
+            .cloned()
+            .unwrap_or(own)
+    }
+
+    /// Left (`back`) or Right on a Run row: the env before or after the
+    /// one on it, kept in config `run_envs`. The footer line; None when
+    /// `id` is no Run row.
+    pub fn cycle_env(&mut self, id: u64, back: bool) -> Option<String> {
+        let n = self.node_index(id)?;
+        if !self.nodes[n].item.run_row() {
+            return None;
+        }
+        let key = row_key(&self.nodes[n].item)?;
+        let now = self.row_env(n);
+        let next = match ENVS.iter().position(|e| *e == now) {
+            Some(i) if back => ENVS[(i + ENVS.len() - 1) % ENVS.len()],
+            Some(i) => ENVS[(i + 1) % ENVS.len()],
+            None => ENVS[0],
+        };
+        // A prod press waiting is for the env it was made on.
+        self.armed.clear();
+        self.prod_ok = None;
+        self.envs.insert(key.clone(), next.to_string());
+        crate::config::try_update(|c| {
+            c.run_envs.insert(key, next.to_string());
+        });
+        let prod = if next == "prod" {
+            " (Enter asks twice)"
+        } else {
+            ""
+        };
+        Some(format!("{}: {next}{prod}", self.nodes[n].text))
+    }
+
+    /// What Run row `n` launches now: its env, run (`test`: test). A
+    /// profile runs in its own mode, tests with `--mode test`.
+    fn launch_item(&self, n: usize, test: bool) -> Option<Item> {
+        let env = self.row_env(n);
+        match &self.nodes.get(n)?.item {
+            Item::RunProject { slug } => Some(Item::Launch {
+                slug: slug.clone(),
+                env,
+                mode: if test { "test" } else { "run" }.into(),
+            }),
+            Item::RunProfile {
+                name,
+                env: saved,
+                project,
+                ..
+            } => Some(Item::Profile {
+                name: name.clone(),
+                env,
+                saved: saved.clone(),
+                mode: if test { "test".into() } else { String::new() },
+                project: project.clone(),
+            }),
+            _ => None,
+        }
+    }
+
+    /// The node of launch `item` (made once; outside any level).
+    fn launch_node(&mut self, item: Item) -> usize {
+        if let Some(&n) = self.launch_nodes.get(&item) {
+            return n;
+        }
+        let text = Self::ply_title(&item).unwrap_or_default();
+        let n = self.insert(Built::leaf(&text, "", item.clone()));
+        self.launch_nodes.insert(item, n);
+        n
+    }
+
+    /// The launches Run row `n` has made.
+    fn row_launches(&self, n: usize) -> Vec<usize> {
+        let Some(key) = self.nodes.get(n).and_then(|x| row_key(&x.item)) else {
+            return Vec::new();
+        };
+        let mut v: Vec<usize> = self
+            .launch_nodes
+            .iter()
+            .filter(|(item, _)| row_key(item).as_ref() == Some(&key))
+            .map(|(_, &l)| l)
+            .collect();
+        v.sort_unstable();
+        v
+    }
+
+    /// Run row `n`'s launch started last.
+    fn row_launch(&self, n: usize) -> Option<usize> {
+        let item = &self.nodes.get(n)?.item;
+        if !item.run_row() {
+            return None;
+        }
+        self.last_launch.get(&row_key(item)?).copied()
+    }
+
+    /// Run row `n`'s launch running here (in Pluck), the last one first.
+    fn row_running(&self, n: usize) -> Option<usize> {
+        let running = |l: &usize| {
+            self.runs
+                .get(&self.nodes[*l].item)
+                .is_some_and(Run::running)
+        };
+        self.row_launch(n)
+            .filter(running)
+            .or_else(|| self.row_launches(n).into_iter().find(running))
+    }
+
+    /// Launch node `l` as Run row `n`'s tag names it, beside the env on
+    /// the row: its env when another, `test` when it tests.
+    fn launch_label(&self, l: usize, env: &str) -> String {
+        let (e, mode) = match &self.nodes[l].item {
+            Item::Launch { env, mode, .. } => (env, mode.as_str()),
+            Item::Profile { env, mode, .. } => (env, mode.as_str()),
+            _ => return String::new(),
+        };
+        let mut v = Vec::new();
+        if e != env {
+            v.push(e.as_str());
+        }
+        if !mode.is_empty() && mode != "run" {
+            v.push(mode);
+        }
+        v.join(" ")
+    }
+
+    /// Run row `n`'s tag: the env on it, then how its launch is doing (a
+    /// run here, a tab in Ply, the last one's end in this env).
+    fn row_tag(&self, n: usize) -> String {
+        let env = self.row_env(n);
+        let mine = self.row_launches(n);
+        let in_ply = || {
+            mine.iter().find_map(|&l| {
+                let t = Self::ply_title(&self.nodes[l].item)?;
+                let r = self
+                    .ply_runs
+                    .iter()
+                    .rev()
+                    .find(|r| r.title == t && r.running())?;
+                Some((l, format!("in Ply · {}", r.tag())))
+            })
+        };
+        let last = || {
+            let l = self.row_launch(n)?;
+            let r = self.runs.get(&self.nodes[l].item)?;
+            let same = matches!(
+                &self.nodes[l].item,
+                Item::Launch { env: e, .. } | Item::Profile { env: e, .. } if *e == env
+            );
+            same.then(|| (l, run_tag(r)))
+        };
+        let state = self
+            .row_running(n)
+            .map(|l| (l, run_tag(&self.runs[&self.nodes[l].item])))
+            .or_else(in_ply)
+            .or_else(last);
+        match state {
+            None => env,
+            Some((l, said)) => match self.launch_label(l, &env) {
+                label if label.is_empty() => format!("{env} · {said}"),
+                label => format!("{env} · {label}: {said}"),
+            },
+        }
+    }
+
+    /// Enter (`test`: `Ctrl+t`) on Run row `n`: its launch in the env on
+    /// the row. Running here: its view. Prod: a second Enter first ("Enter
+    /// again runs on prod · Esc cancels"), then not asked again at the
+    /// picker. With Ply 2.7.0 (or not known yet) the picker; else here.
+    pub fn launch_row(&mut self, n: usize, test: bool, wake: &Waker) -> RowLaunch {
+        let Some(item) = self.launch_item(n, test) else {
+            return RowLaunch::Wait;
+        };
+        let Some(key) = row_key(&item) else {
+            return RowLaunch::Wait;
+        };
+        let l = self.launch_node(item.clone());
+        if self.runs.get(&item).is_some_and(Run::running) {
+            self.last_launch.insert(key, l);
+            return RowLaunch::Show(RUN_ID | l as u64);
+        }
+        if item.prod() {
+            if !self.armed.confirm(format!("prod {key} {test}")) {
+                self.status.push(PROD_AGAIN.into());
+                return RowLaunch::Wait;
+            }
+            self.prod_ok = Some((item.clone(), Instant::now()));
+        } else {
+            self.armed.clear();
+            self.prod_ok = None;
+        }
+        self.last_launch.insert(key, l);
+        if self.ply.is_some() && self.ply_probe.runs() != Some(false) {
+            return RowLaunch::Pick(l);
+        }
+        match self.start_run(l, false, wake) {
+            Some(id) => RowLaunch::Show(id),
+            None => RowLaunch::Wait,
+        }
+    }
+
+    /// Whether prod launch `item` was confirmed on its row just now.
+    fn prod_confirmed(&self, item: &Item) -> bool {
+        matches!(&self.prod_ok, Some((i, at)) if i == item && at.elapsed() < PROD_OK)
+    }
+
+    /// Esc while a prod launch waits for its second Enter: it is
+    /// forgotten, nothing runs. False when none waits (Esc goes back).
+    pub fn cancel_prod(&mut self) -> bool {
+        if !self.armed.pending().is_some_and(|w| w.starts_with("prod ")) {
+            return false;
+        }
+        self.armed.clear();
+        self.prod_ok = None;
+        self.status.push("prod: cancelled, nothing ran".into());
+        true
+    }
+
+    /// `Ctrl+t` on a Run row: its test launch.
+    pub fn test_op(&self, id: u64) -> Option<Op> {
+        let n = self.node_index(id)?;
+        self.nodes[n]
+            .item
+            .run_row()
+            .then_some(Op::Launch { row: n, test: true })
+    }
+
+    /// Shift+Enter on a Run row (3.24.0): nothing runs yet. The footer
+    /// line; None when `id` is no Run row.
+    pub fn debug_row(&self, id: u64) -> Option<String> {
+        self.is_run_row(id).then(|| DEBUG_NEXT.to_string())
+    }
+}
+
 impl IsseiSource {
     /// What picker node `n` runs: node `of` (a launch, a profile, or the
     /// Open Issei level itself).
@@ -2837,10 +3208,12 @@ impl IsseiSource {
                 .map(|p| PathBuf::from(&p.root))
                 .filter(|r| !r.as_os_str().is_empty())
         };
-        match self.nodes.get(of).map(|n| &n.item) {
-            Some(Item::Launch { slug, .. }) => (root(slug), slug.clone(), format!("issei:{slug}")),
-            Some(Item::Profile { name, project, .. }) => {
-                (root(project), name.clone(), format!("issei-profile:{name}"))
+        let item = self.nodes.get(of).map(|n| &n.item);
+        let key = item.and_then(row_key);
+        match (item, key) {
+            (Some(Item::Launch { slug, .. }), Some(key)) => (root(slug), slug.clone(), key),
+            (Some(Item::Profile { name, project, .. }), Some(key)) => {
+                (root(project), name.clone(), key)
             }
             _ => (None, "issei".into(), "issei:open".into()),
         }
@@ -2979,24 +3352,47 @@ impl IsseiSource {
         self.go_to(session, pane, title, wake)
     }
 
-    /// The tab's title for a launch or a profile (`demo · local · run`).
+    /// The tab's title for a launch or a profile (`demo · local · run`,
+    /// `shop · dev · profile`; a profile's test `shop · dev · test`).
     fn ply_title(item: &Item) -> Option<String> {
         match item {
             Item::Launch { slug, env, mode } => Some(format!("{slug} · {env} · {mode}")),
-            Item::Profile { name, env, .. } => Some(format!("{name} · {env} · profile")),
+            Item::Profile {
+                name, env, mode, ..
+            } if mode.is_empty() => Some(format!("{name} · {env} · profile")),
+            Item::Profile {
+                name, env, mode, ..
+            } => Some(format!("{name} · {env} · {mode}")),
             _ => None,
         }
     }
 
     /// A launch's `issei` arguments (after the binary): its one-off env
-    /// policy added (1.8.0).
+    /// policy added (1.8.0). A profile's `--env` only off its own env
+    /// (Issei: "`--env` / `--mode` override"), so one on its own env is
+    /// 3.23.0's `launch --profile <name>` exactly.
     fn launch_args(&self, item: &Item) -> Option<Vec<String>> {
         let mut a = match item {
             Item::Launch { slug, env, mode } => s(&["launch", slug, "--env", env, "--mode", mode]),
-            Item::Profile { name, .. } => s(&["launch", "--profile", name]),
+            Item::Profile {
+                name,
+                env,
+                saved,
+                mode,
+                ..
+            } => {
+                let mut a = s(&["launch", "--profile", name]);
+                if env != saved {
+                    a.extend(s(&["--env", env]));
+                }
+                if !mode.is_empty() {
+                    a.extend(s(&["--mode", mode]));
+                }
+                a
+            }
             _ => return None,
         };
-        if let Some(p) = self.policy_once.get(item)
+        if let Some(p) = row_key(item).and_then(|k| self.policy_once.get(&k))
             && self.at_least(POLICY)
         {
             a.extend(["--env-policy".to_string(), p.clone()]);
@@ -3080,7 +3476,7 @@ impl IsseiSource {
         let Some((job, track)) = self.job_for(of, &place) else {
             return RunIn::Wait;
         };
-        if item.prod() {
+        if item.prod() && !self.prod_confirmed(&item) {
             if !self
                 .armed
                 .confirm(format!("ply {} {}", job.title, place.key()))
@@ -3092,8 +3488,9 @@ impl IsseiSource {
         } else {
             self.armed.clear();
         }
-        self.remember(key, &place);
-        self.policy_once.remove(&item);
+        self.prod_ok = None;
+        self.remember(key.clone(), &place);
+        self.policy_once.remove(&key);
         let title = job.title.clone();
         self.status.push(format!("{title}: starting in Ply…"));
         self.spawn_with(ply, Target::Status, wake, move |r| Payload::PlyStarted {
@@ -3188,14 +3585,12 @@ impl IsseiSource {
         Some("stopping…".into())
     }
 
-    /// `Ctrl+p` on a launch or a profile: its next launch's one-off env
-    /// policy, round the three and back to the apps' own. The footer line.
+    /// `Ctrl+p` on a project's or a profile's row: its next launch's
+    /// one-off env policy, round the three and back to the apps' own. The
+    /// footer line.
     pub fn cycle_policy(&mut self, id: u64) -> Option<String> {
         let n = self.node_index(id)?;
-        let item = self.nodes[n].item.clone();
-        if !matches!(item, Item::Launch { .. } | Item::Profile { .. }) {
-            return None;
-        }
+        let item = row_key(&self.nodes[n].item)?;
         if !self.at_least(POLICY) {
             return Some(POLICY_NEWER.into());
         }
@@ -3247,17 +3642,17 @@ impl IsseiSource {
             .find(|a| a.id == id)
     }
 
-    /// A launch row's hint: what it runs, then the env policy it will use
-    /// (its one-off one, or the project's apps'; 1.8.0).
+    /// A Run row's hint: what it is, then the env policy its launch will
+    /// use (its one-off one, or the project's apps'; 1.8.0).
     fn launch_hint(&self, item: &Item, base: &str) -> String {
         if !self.at_least(POLICY) {
             return base.to_string();
         }
-        if let Some(p) = self.policy_once.get(item) {
+        if let Some(p) = row_key(item).and_then(|k| self.policy_once.get(&k)) {
             return format!("{base} · env policy {p} (one-off)");
         }
         let project = match item {
-            Item::Launch { slug, .. } => self.projects.iter().find(|p| &p.slug == slug),
+            Item::RunProject { slug } => self.projects.iter().find(|p| &p.slug == slug),
             _ => None,
         };
         match project.and_then(Project::policy) {

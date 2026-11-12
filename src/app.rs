@@ -33,7 +33,7 @@ use crate::sources::browser::Where;
 use crate::sources::clipboard::Tab;
 use crate::sources::containers::{INFO_ROW, RowKind};
 use crate::sources::env::KeyEditor;
-use crate::sources::http::edit::{EditField, EditState};
+use crate::sources::http::edit::{AuthPick, EditField, EditState};
 use crate::sources::http::form::{self, Field};
 use crate::sources::root::{self, GroupId, Node};
 use crate::sources::{self, Action, ContainerOp, Registry, Source, SourceId, TatamiThen, menu};
@@ -829,6 +829,7 @@ impl PluckApp {
                 }
                 if let Some(i) = r.issei.as_mut() {
                     i.set_path(&cfg.issei_path);
+                    i.set_envs(&cfg.run_envs);
                 }
                 if let Some(a) = r.artifactory.as_mut() {
                     a.set_config(
@@ -964,6 +965,7 @@ impl PluckApp {
             if let Some(i) = self.registry.issei.as_mut() {
                 i.set_path(&self.cfg.issei_path);
                 i.set_places(&self.cfg.run_places);
+                i.set_envs(&self.cfg.run_envs);
             }
             if let Some(a) = self.registry.artifactory.as_mut() {
                 a.set_config(
@@ -1005,8 +1007,10 @@ impl PluckApp {
                     snap.items.iter().map(|i| i.id).collect();
                 self.thumbs.retain(|id, _| live.contains(id));
                 let curl = newest_curl(&snap.items);
+                let token = newest_token(&snap.items);
                 if let Some(h) = self.registry.http.as_mut() {
                     h.set_clipboard_curl(curl);
+                    h.set_clipboard_token(token);
                 }
             }
         }
@@ -1421,8 +1425,12 @@ impl PluckApp {
         {
             match got {
                 Ok(v) => {
+                    // What was typed goes back after (a link, 3.24.0).
+                    let typed = std::mem::replace(&mut self.query, v);
+                    if let Some(e) = self.editor_mut() {
+                        e.keep_query(typed);
+                    }
                     self.mode = Mode::KeyValue;
-                    self.query = v;
                     self.value_shown = false;
                     self.focus_search = true;
                     self.status = None;
@@ -1540,6 +1548,30 @@ impl PluckApp {
             }
             Op::FetchAll => k.fetch_all(&wake),
             Op::ImportForm => self.open_import_form(ctx, None),
+            // 3.24.0: Import from a link…
+            Op::ImportLink(n) => {
+                if let Some(msg) = k.import_link(n, &wake) {
+                    self.status = Some((msg, Instant::now()));
+                }
+            }
+            Op::LinkToken(n) => {
+                k.begin_link_token(n);
+            }
+            Op::OpenCollection(c) => {
+                k.jump_to(c);
+                // HTTP's Collections (loading again) until it is found.
+                if let Some(h) = k.http_index()
+                    && let View::In { trail, .. } = &mut self.view
+                {
+                    *trail = Trail {
+                        path: vec![h],
+                        above: vec![(h, String::new())],
+                    };
+                }
+                self.query.clear();
+                self.search_from = None;
+                self.selected = 0;
+            }
             Op::Ask => {
                 // The root's row: Code › Ask on what was typed there.
                 let typed = self.query.trim().to_string();
@@ -1679,6 +1711,16 @@ impl PluckApp {
                     self.status = Some((msg, Instant::now()));
                 }
             }
+            // 3.24.0: Enter or Ctrl+t on a Run row.
+            Op::Launch { row, test } => match i.launch_row(row, test, &wake) {
+                sources::issei::RowLaunch::Pick(n) => {
+                    i.set_picker(n);
+                    self.drop_detail();
+                    self.descend(sources::issei::PICK);
+                }
+                sources::issei::RowLaunch::Show(id) => self.open_detail(ctx, SourceId::Issei, id),
+                sources::issei::RowLaunch::Wait => {}
+            },
         }
     }
 
@@ -3572,6 +3614,16 @@ impl PluckApp {
             return;
         }
         let field = self.edit_ui.field;
+        // Left and Right on the Auth row (3.24.0): its choice.
+        if field == EditField::Auth {
+            for (k, back) in [(Key::ArrowLeft, true), (Key::ArrowRight, false)] {
+                if consume(Modifiers::NONE, k)
+                    && let Some(f) = self.registry.http.as_mut().and_then(|h| h.edit_form_mut())
+                {
+                    f.cycle_auth(back);
+                }
+            }
+        }
         // Ctrl+n a header row; Ctrl+Backspace removes the one with focus.
         if chord(Key::N)
             && let Some(f) = self.registry.http.as_mut().and_then(|h| h.edit_form_mut())
@@ -3611,6 +3663,10 @@ impl PluckApp {
             Some((before, ev))
         });
         if let Some((before, ev)) = found {
+            // The form moves focus itself: egui's own Tab move (read from
+            // the pass's input before this) is cancelled, or Tab skipped a
+            // field (3.24.0).
+            ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
             let back =
                 matches!(&ev, egui::Event::Key { key: Key::Tab, modifiers, .. } if modifiers.shift);
             if let Some(t) = self
@@ -3746,6 +3802,55 @@ impl PluckApp {
                             }
                         });
                     };
+                    // 3.24.0 (Kludge 7.7.0): Auth for this send.
+                    if form.auth_shown {
+                        label(ui, "Auth", "Left/Right: as saved, a preset, or a token, this send only");
+                        // A field like the others (Tab, focus), its text a
+                        // copy: Left and Right are taken before it draws.
+                        let mut shown = format!("‹  {}  ›", form.auth_words());
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut shown)
+                                .id(edit_field_id(EditField::Auth))
+                                .font(FontId::monospace(12.5))
+                                .text_color(pal.fg)
+                                .frame(frame(EditField::Auth))
+                                .desired_width(f32::INFINITY),
+                        );
+                        if resp.has_focus() {
+                            has_focus = Some(EditField::Auth);
+                        }
+                        said(ui, Some(EditField::Auth));
+                        if form.auth == AuthPick::Paste {
+                            let f = EditField::AuthToken;
+                            if let Some(t) = form.text_mut(f) {
+                                let resp = ui.add(
+                                    egui::TextEdit::singleline(t)
+                                        .id(edit_field_id(f))
+                                        .password(true)
+                                        .hint_text("paste the token (hidden, sent on stdin)")
+                                        .font(FontId::monospace(12.5))
+                                        .text_color(pal.fg)
+                                        .frame(frame(f))
+                                        .desired_width(f32::INFINITY),
+                                );
+                                if resp.has_focus() {
+                                    has_focus = Some(f);
+                                }
+                            }
+                            if let Some(c) = form.clip.as_ref().filter(|_| form.token_is_clip()) {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} is in it, hidden; type over it to send another",
+                                        c.words(std::time::SystemTime::now())
+                                    ))
+                                    .size(10.5)
+                                    .color(pal.dim),
+                                );
+                            }
+                            said(ui, Some(f));
+                        }
+                        ui.add_space(4.0);
+                    }
                     for f in [EditField::Method, EditField::Url] {
                         let (name, tag) = match f {
                             EditField::Method => ("Method", "GET POST PUT PATCH DELETE HEAD OPTIONS"),
@@ -3774,7 +3879,9 @@ impl PluckApp {
                     for i in 0..form.headers.len() {
                         let (nf, vf) = (EditField::HeaderName(i), EditField::HeaderValue(i));
                         let masked = form.masked(vf);
-                        let off = form.headers[i].off;
+                        // Off As saved, Auth sets it (3.24.0): dim.
+                        let by_auth = form.set_by_auth(i);
+                        let off = form.headers[i].off || by_auth;
                         ui.horizontal(|ui| {
                             let resp = ui.add(
                                 egui::TextEdit::singleline(&mut form.headers[i].name)
@@ -3798,7 +3905,9 @@ impl PluckApp {
                             if resp.has_focus() {
                                 has_focus = Some(vf);
                             }
-                            if off {
+                            if by_auth {
+                                ui.label(RichText::new("set by Auth").size(10.5).color(pal.dim));
+                            } else if off {
                                 ui.label(RichText::new("off").size(10.5).color(pal.dim));
                             }
                             if ui
@@ -3909,6 +4018,9 @@ impl PluckApp {
     fn edit_footer_text(&self) -> String {
         let m = MOD_LABEL;
         let mut v: Vec<String> = vec!["Tab next field".into()];
+        if self.edit_ui.field == EditField::Auth {
+            v.insert(0, "Left/Right auth".into());
+        }
         if self.edit_ui.field.single_line() {
             v.push("Enter next field".into());
         }
@@ -4393,7 +4505,14 @@ impl PluckApp {
             }
             return true;
         }
-        // Ctrl+p on a launch row: its next launch's one-off env policy.
+        // Ctrl+t on a Run row (3.24.0): test it.
+        if let Some(op) = self.registry.issei.as_ref().and_then(|i| i.test_op(id))
+            && chord(Key::T)
+        {
+            self.issei_op(ctx, op);
+            return true;
+        }
+        // Ctrl+p on a Run row: its next launch's one-off env policy.
         if chord(Key::P) {
             if let Some(msg) = self
                 .registry
@@ -4491,15 +4610,32 @@ impl PluckApp {
         };
 
         let in_save = !matches!(self.mode, Mode::Search);
+        // Esc while a prod launch waits for its second Enter (3.24.0):
+        // forgotten, nothing runs, the level stays.
+        if !in_save
+            && self.open_source() == Some(SourceId::Issei)
+            && ctx.input(|i| i.key_pressed(Key::Escape))
+            && self
+                .registry
+                .issei
+                .as_mut()
+                .is_some_and(|i| i.cancel_prod())
+        {
+            consume(Modifiers::NONE, Key::Escape);
+            return;
+        }
         if consume(Modifiers::NONE, Key::Escape) {
             if in_save {
+                let mut back = None;
                 if matches!(self.mode, Mode::KeyName | Mode::KeyValue)
                     && let Some(e) = self.editor_mut()
                 {
                     e.cancel_edit();
+                    back = e.take_query_back();
                 }
                 self.mode = Mode::Search;
-                self.query.clear();
+                // What was typed before the field took it (a link, 3.24.0).
+                self.query = back.unwrap_or_default();
                 self.value_shown = false;
             } else {
                 self.back_or_close(ctx);
@@ -4526,6 +4662,36 @@ impl PluckApp {
             if consume(Modifiers::NONE, Key::ArrowUp) && self.selected > 0 {
                 self.selected -= 1;
                 self.scroll_to_selected = true;
+            }
+            // Left and Right on an Issei Run row (3.24.0): its env, with an
+            // empty search (otherwise they move the caret).
+            if self.query.is_empty()
+                && let Some(Row::Node {
+                    source: SourceId::Issei,
+                    id,
+                    dim: false,
+                    ..
+                }) = items.get(self.selected)
+                && self
+                    .registry
+                    .issei
+                    .as_ref()
+                    .is_some_and(|i| i.is_run_row(*id))
+            {
+                let id = *id;
+                for (key, back) in [(Key::ArrowLeft, true), (Key::ArrowRight, false)] {
+                    if consume(Modifiers::NONE, key) {
+                        if let Some(msg) = self
+                            .registry
+                            .issei
+                            .as_mut()
+                            .and_then(|i| i.cycle_env(id, back))
+                        {
+                            self.status = Some((msg, Instant::now()));
+                        }
+                        return;
+                    }
+                }
             }
             // Left goes back up (a tree level, then the root), but only with
             // an empty search: otherwise it moves the caret, as in any text
@@ -4687,6 +4853,23 @@ impl PluckApp {
             self.browser_op(ctx, op);
             return;
         }
+        // Shift+Enter on an Issei Run row (3.24.0): debug, in 3.25.0; for
+        // now it says so and runs nothing. Before Enter, which matches it.
+        if self.mode == Mode::Search
+            && let Some(msg) = match items.get(self.selected) {
+                Some(Row::Node {
+                    source: SourceId::Issei,
+                    id,
+                    dim: false,
+                    ..
+                }) => self.registry.issei.as_ref().and_then(|i| i.debug_row(*id)),
+                _ => None,
+            }
+            && consume(Modifiers::SHIFT, Key::Enter)
+        {
+            self.status = Some((msg, Instant::now()));
+            return;
+        }
         // Shift+Enter on a Browser row (3.22.0): a new pane, not a tab.
         // Before Enter, which matches it too (Shift is not checked).
         if self.mode == Mode::Search
@@ -4732,6 +4915,9 @@ impl PluckApp {
                     let value = std::mem::take(&mut self.query);
                     let wake = self.waker(ctx);
                     let msg = self.editor_mut().and_then(|e| e.save_edit(&value, &wake));
+                    if let Some(q) = self.editor_mut().and_then(|e| e.take_query_back()) {
+                        self.query = q;
+                    }
                     self.mode = Mode::Search;
                     self.value_shown = false;
                     self.focus_search = true;
@@ -5025,7 +5211,11 @@ impl PluckApp {
             Mode::KeyName => return "Enter next: its value   Esc cancel".to_string(),
             Mode::KeyValue => {
                 let secret = self.editor().and_then(|e| e.edit_secret()) == Some(true);
-                let mut v = vec!["Enter save".to_string()];
+                let mut v = vec![
+                    self.editor()
+                        .map_or("Enter save", |e| e.save_words())
+                        .to_string(),
+                ];
                 // Artifactory's login: the password is always secret.
                 if !self.editor().is_some_and(|e| e.secret_fixed()) {
                     v.push(format!(
@@ -5779,6 +5969,25 @@ fn newest_curl(items: &[Item]) -> Option<String> {
         })
         .max_by_key(|(at, _)| *at)
         .map(|(_, c)| c)
+}
+
+/// The newest text item on the clipboard that looks like a token (a
+/// JWT, a long one with no spaces; `http::link::token_like`), 3.24.0.
+fn newest_token(items: &[Item]) -> Option<sources::http::link::ClipToken> {
+    let newest = items
+        .iter()
+        .filter_map(|e| match &e.kind {
+            Kind::Text(t) => Some((e.captured_at, t)),
+            _ => None,
+        })
+        .filter_map(|(at, t)| sources::http::link::token_like(t).map(|(tok, kind)| (at, tok, kind)))
+        .max_by_key(|(at, _, _)| *at)?;
+    let (at, tok, kind) = newest;
+    Some(sources::http::link::ClipToken {
+        value: zeroize::Zeroizing::new(tok.to_string()),
+        kind,
+        at,
+    })
 }
 
 fn clipboard_view() -> View {
@@ -6784,6 +6993,178 @@ mod tests {
 
     // ───────── 3.18.0: HTTP's Edit and send ─────────
 
+    /// 3.24.0 (Kludge 7.7.0): the form's Auth row is first; Left and
+    /// Right on it pick as saved, a preset or Paste a token (its own
+    /// hidden field), and dim the Authorization header off As saved.
+    #[test]
+    fn the_edit_forms_auth_row_takes_left_and_right() {
+        use crate::sources::http::edit::AuthPick;
+        let ctx = egui::Context::default();
+        let mut reg = registry();
+        let (mut h, f) = fake_http();
+        f.v77.store(true, std::sync::atomic::Ordering::Relaxed);
+        settle(&mut h, &[1], "", |k| k.rows_at(&[1], 0, "").len() > 1);
+        h.set_version((7, 7, 0));
+        reg.http = Some(h);
+        let mut app = PluckApp::for_test(reg);
+        app.visible = true;
+        app.enter_view(View::open(SourceId::Http, 0, true));
+        if let View::In { trail, .. } = &mut app.view {
+            trail.path = vec![1, 1, 0];
+            trail.above = vec![(1, String::new()), (1, String::new()), (0, String::new())];
+        }
+        app.selected = 0;
+        press(
+            &mut app,
+            &ctx,
+            Key::Enter,
+            Modifiers::CTRL | Modifiers::SHIFT,
+        );
+        assert_eq!(app.view, View::EditSend);
+        frames_until(&mut app, &ctx, |a| {
+            a.registry
+                .http
+                .as_ref()
+                .and_then(|h| h.edit_form())
+                .is_some_and(|f| f.state == EditState::Ready && f.presets.is_some())
+        });
+        let form = |a: &PluckApp| {
+            a.registry
+                .http
+                .as_ref()
+                .unwrap()
+                .edit_form()
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(form(&app).fields()[0], EditField::Auth);
+        // Shift+Tab from Method: the Auth row.
+        frame(&mut app, &ctx, vec![key_event(Key::Tab, Modifiers::SHIFT)]);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.edit_ui.field, EditField::Auth);
+        assert!(
+            app.footer_text()
+                .starts_with("Left/Right auth   Tab next field")
+        );
+        frame(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::ArrowRight, Modifiers::NONE)],
+        );
+        assert_eq!(form(&app).auth, AuthPick::Preset("OKTA_DEV".into()));
+        assert!(form(&app).set_by_auth(1), "Authorization: set by Auth");
+        frame(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::ArrowRight, Modifiers::NONE)],
+        );
+        assert_eq!(form(&app).auth, AuthPick::Paste);
+        assert!(form(&app).fields().contains(&EditField::AuthToken));
+        frame(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::ArrowLeft, Modifiers::NONE)],
+        );
+        frame(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::ArrowLeft, Modifiers::NONE)],
+        );
+        assert_eq!(form(&app).auth, AuthPick::Saved);
+        // Left and Right in a text field still move its caret.
+        frame(&mut app, &ctx, vec![key_event(Key::Tab, Modifiers::NONE)]);
+        frame(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::ArrowLeft, Modifiers::NONE)],
+        );
+        assert_eq!(app.edit_ui.field, EditField::Method);
+        assert_eq!(form(&app).auth, AuthPick::Saved);
+    }
+
+    /// 3.24.0: Import from a link… in the panel: a 401, Paste a token in
+    /// the search field (hidden, the clip copied last in it), Enter
+    /// imports with it on stdin, and the link is back in the field with
+    /// its result; Enter on that opens HTTP's Collections.
+    #[test]
+    fn a_link_import_takes_a_pasted_token_in_the_field_and_gives_the_link_back() {
+        use crate::sources::kludge::tests::{PASTED_TOKEN, calls as kcalls};
+        let ctx = egui::Context::default();
+        let mut reg = registry();
+        let (mut h, f) = fake_http();
+        f.v77.store(true, std::sync::atomic::Ordering::Relaxed);
+        h.set_version((7, 7, 0));
+        reg.http = Some(h);
+        let mut app = PluckApp::for_test(reg);
+        app.visible = true;
+        app.enter_view(View::open(SourceId::Http, 0, true));
+        if let View::In { trail, .. } = &mut app.view {
+            trail.path = vec![7];
+            trail.above = vec![(7, String::new())];
+        }
+        let url = "http://localhost:8000/secured/docs";
+        app.query = url.into();
+        frames_until(&mut app, &ctx, |a| {
+            texts(a).first().is_some_and(|t| t.starts_with("Import "))
+        });
+        app.selected = 0;
+        key(&mut app, &ctx, Key::Enter);
+        frames_until(&mut app, &ctx, |a| {
+            texts(a).iter().any(|t| t == "Paste a token")
+        });
+        app.selected = texts(&app)
+            .iter()
+            .position(|t| t == "Paste a token")
+            .unwrap();
+        key(&mut app, &ctx, Key::Enter);
+        frames_until(&mut app, &ctx, |a| a.mode == Mode::KeyValue);
+        assert!(app.footer_text().starts_with("Enter import with it"));
+        assert!(!app.footer_text().contains("Ctrl+s"), "always secret");
+        assert_eq!(app.query, "", "no token-like clip: an empty field");
+        app.query = PASTED_TOKEN.into();
+        key(&mut app, &ctx, Key::Enter);
+        assert_eq!(app.mode, Mode::Search);
+        assert_eq!(app.query, url, "the link is back");
+        frames_until(&mut app, &ctx, |a| {
+            texts(a).first().is_some_and(|t| t.starts_with("Imported"))
+        });
+        assert!(
+            kcalls(&f)
+                .iter()
+                .all(|c| !c.iter().any(|a| a.contains(PASTED_TOKEN)))
+        );
+        app.selected = 0;
+        key(&mut app, &ctx, Key::Enter);
+        assert_eq!(path(&app), [1], "HTTP's Collections, looking for it");
+        assert!(app.query.is_empty());
+    }
+
+    /// 3.24.0: the newest clip that looks like a token is what a token
+    /// field starts with; ordinary text is not one.
+    #[test]
+    fn the_newest_token_like_clip_is_offered_and_ordinary_text_is_not() {
+        let at = |s: u64| std::time::UNIX_EPOCH + Duration::from_secs(s);
+        let text = |id: u64, t: &str, s: u64| Item {
+            id,
+            kind: Kind::Text(t.into()),
+            captured_at: at(s),
+            label: None,
+            slot: None,
+            pinned: false,
+        };
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJmYWtlIn0.c2lnbmF0dXJlLWZha2U";
+        let items = vec![
+            text(1, jwt, 100),
+            text(2, "an ordinary sentence copied later", 300),
+            text(3, "fake_older_tok_1a2b3c4d5e6f7a8b9c", 50),
+        ];
+        let got = newest_token(&items).unwrap();
+        assert_eq!(*got.value, jwt);
+        assert_eq!(got.kind, crate::sources::http::link::TokenKind::Jwt);
+        assert_eq!(got.at, at(100));
+        assert!(newest_token(&items[1..2]).is_none());
+    }
+
     #[test]
     fn ctrl_shift_enter_opens_edit_and_send_esc_comes_back_and_ctrl_enter_sends_once() {
         let ctx = egui::Context::default();
@@ -6825,6 +7206,13 @@ mod tests {
             app.footer_text(),
             "Tab next field   Enter next field   Ctrl+n add header   Ctrl+Enter send once (not saved)   Esc cancel"
         );
+        // Tab goes to the next field, not the one after (3.24.0).
+        frame(&mut app, &ctx, vec![key_event(Key::Tab, Modifiers::NONE)]);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.edit_ui.field, EditField::Url);
+        frame(&mut app, &ctx, vec![key_event(Key::Tab, Modifiers::SHIFT)]);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.edit_ui.field, EditField::Method);
         // Ctrl+n adds a header row, focused.
         frame(&mut app, &ctx, vec![key_event(Key::N, Modifiers::CTRL)]);
         frame(&mut app, &ctx, vec![]);
@@ -7569,14 +7957,17 @@ mod tests {
         let mut app = PluckApp::for_test(reg);
         app.enter_view(View::open(SourceId::Issei, 0, true));
         if let View::In { trail, .. } = &mut app.view {
-            trail.path = vec![2, 2];
+            trail.path = vec![2];
         }
-        settle_app(&mut app, &ctx, |a| {
-            texts(a).len() == 12 && a.footer_text().starts_with("Enter where to run it")
-        });
-        app.selected = 0;
+        settle_app(&mut app, &ctx, |a| texts(a).len() == 7);
+        app.selected = 2;
+        assert_eq!(texts(&app)[2], "demo-shop");
+        assert!(
+            app.footer_text()
+                .starts_with("Enter run   Shift+Enter debug   Ctrl+t test   Left/Right env")
+        );
         key(&mut app, &ctx, Key::Enter);
-        assert_eq!(path(&app), [2, 2, crate::sources::issei::PICK]);
+        assert_eq!(path(&app), [2, crate::sources::issei::PICK]);
         settle_app(&mut app, &ctx, |a| a.selected == 3);
         assert_eq!(
             texts(&app),
@@ -7593,7 +7984,7 @@ mod tests {
         );
         assert_eq!(app.selected, 3, "the place picked last, its window open");
         key(&mut app, &ctx, Key::Enter);
-        assert_eq!(path(&app), [2, 2], "out of the picker");
+        assert_eq!(path(&app), [2], "out of the picker");
         assert!(app.detail.is_none());
         settle_app(&mut app, &ctx, |a| {
             a.status
@@ -7609,6 +8000,90 @@ mod tests {
         // 3.22.1: Ply raised its window, so the panel hid (losing the
         // focus to it no longer does).
         assert!(!app.visible, "hidden once Ply has it");
+    }
+
+    /// 3.24.0: a Run row's keys in the panel. Left and Right change its
+    /// env (not back up a level), Shift+Enter says debug comes next and
+    /// runs nothing, Ctrl+t tests, and on prod Enter asks again and Esc
+    /// cancels (the level stays, nothing runs).
+    #[test]
+    fn issei_run_rows_take_left_right_shift_enter_ctrl_t_and_esc() {
+        let ctx = egui::Context::default();
+        let mut reg = registry();
+        let (i, f) = crate::sources::issei::tests::fake();
+        reg.issei = Some(i);
+        let mut app = PluckApp::for_test(reg);
+        app.enter_view(View::open(SourceId::Issei, 0, true));
+        if let View::In { trail, .. } = &mut app.view {
+            trail.path = vec![2];
+        }
+        settle_app(&mut app, &ctx, |a| texts(a).len() == 7);
+        app.selected = 2;
+        let tag = |a: &PluckApp| match a.rows().get(2) {
+            Some(Row::Node { tag, .. }) => tag.clone(),
+            _ => String::new(),
+        };
+        assert_eq!(tag(&app), "local");
+        key(&mut app, &ctx, Key::ArrowRight);
+        assert_eq!(tag(&app), "dev");
+        key(&mut app, &ctx, Key::ArrowLeft);
+        key(&mut app, &ctx, Key::ArrowLeft);
+        assert_eq!(tag(&app), "prod");
+        assert_eq!(path(&app), [2], "Left changed the env, not the level");
+        let launches = |f: &crate::sources::issei::tests::Fake| {
+            f.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|c| c[0] == "launch")
+                .count()
+        };
+        // Shift+Enter: the footer says so, nothing runs.
+        press(&mut app, &ctx, Key::Enter, Modifiers::SHIFT);
+        assert_eq!(
+            app.status.as_ref().map(|s| s.0.as_str()),
+            Some(crate::sources::issei::DEBUG_NEXT)
+        );
+        assert!(app.detail.is_none());
+        assert_eq!(launches(&f), 0);
+        // Prod: Enter asks again; Esc cancels and stays.
+        key(&mut app, &ctx, Key::Enter);
+        settle_app(&mut app, &ctx, |a| {
+            a.status
+                .as_ref()
+                .is_some_and(|s| s.0 == crate::sources::issei::PROD_AGAIN)
+        });
+        assert!(app.detail.is_none());
+        key(&mut app, &ctx, Key::Escape);
+        assert_eq!(path(&app), [2], "Esc cancelled the prod launch only");
+        assert!(app.visible);
+        settle_app(&mut app, &ctx, |a| {
+            a.status.as_ref().is_some_and(|s| s.0.contains("cancelled"))
+        });
+        assert_eq!(launches(&f), 0);
+        // Ctrl+t on local: the test launch, in its run view.
+        key(&mut app, &ctx, Key::ArrowRight);
+        assert_eq!(tag(&app), "local");
+        press(&mut app, &ctx, Key::T, Modifiers::CTRL);
+        assert!(app.detail.is_some(), "the test's run view");
+        let t = Instant::now();
+        while launches(&f) == 0 && t.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(f.calls.lock().unwrap().iter().any(|c| c
+            == &[
+                "launch",
+                "demo-shop",
+                "--env",
+                "local",
+                "--mode",
+                "test",
+                "--json"
+            ]));
+        press(&mut app, &ctx, Key::K, Modifiers::CTRL);
+        settle_app(&mut app, &ctx, |a| {
+            a.status.as_ref().is_some_and(|s| s.0.contains("torn down"))
+        });
     }
 
     /// Issei on a fake CLI: a key edited through the panel's key modes
@@ -7678,13 +8153,13 @@ mod tests {
         assert_eq!(app.mode, Mode::KeyName);
         key(&mut app, &ctx, Key::Escape);
         assert_eq!(app.mode, Mode::Search);
-        // Run › demo-shop › local · run: Enter shows the launch.
+        // Run › demo-shop (local): Enter shows the launch.
         if let View::In { trail, .. } = &mut app.view {
-            trail.path = vec![2, 2];
+            trail.path = vec![2];
         }
-        settle_app(&mut app, &ctx, |a| rows_of(a).len() == 12);
-        app.selected = 0;
-        assert!(app.footer_text().starts_with("Enter launch"));
+        settle_app(&mut app, &ctx, |a| rows_of(a).len() == 7);
+        app.selected = 2;
+        assert!(app.footer_text().starts_with("Enter run"));
         key(&mut app, &ctx, Key::Enter);
         assert!(app.detail.is_some(), "the run view");
         // 3.16.0: a run view keeps the panel's height (at least

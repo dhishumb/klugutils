@@ -285,6 +285,17 @@ pub trait KeyEditor {
     fn secret_fixed(&self) -> bool {
         false
     }
+    /// What Enter in the value field does, for the footer.
+    fn save_words(&self) -> &'static str {
+        "Enter save"
+    }
+    /// The search field's text before the value took it: kept by an edit
+    /// that wants it back after (HTTP's link, 3.24.0); dropped by others.
+    fn keep_query(&mut self, _typed: String) {}
+    /// That text, once, when the edit ends (saved or cancelled).
+    fn take_query_back(&mut self) -> Option<String> {
+        None
+    }
     /// The fetched value an edit starts from, once; an error ends it.
     fn take_edit_value(&mut self) -> Option<Result<String, String>>;
     /// The new key's name, typed. Err: why it is refused.

@@ -262,7 +262,24 @@ pub struct Fake {
     /// so queries stay in argv). `kludge-7.1-version.txt`: 7.1.0, whose
     /// searches take `-` and read the query from stdin.
     pub version: Mutex<&'static str>,
+    /// Kludge 7.7.0's contract (3.24.0): `http presets --json` lists an
+    /// unusable preset with its reason on stderr, `http show --json` has
+    /// `edit.auth`.
+    pub v77: AtomicBool,
 }
+
+/// Kludge 7.7.0's import from a link (its contract, not a live read).
+pub const LINK_IMPORT: &str = include_str!("../testdata/kludge-7.7-spec-http-import.json");
+pub const PRESETS_77: &str = include_str!("../testdata/kludge-7.7-spec-http-presets.json");
+pub const PRESETS_77_STDERR: &str =
+    "http presets: preset JWT: set JWT_OAUTH_CLIENT_ID in the HTTP profile\n";
+pub const SHOW_77: &str = include_str!("../testdata/kludge-7.7-spec-http-show.json");
+/// Exit 3's one line (its words are Pluck's guess; the contract says one
+/// stderr line).
+pub const LINK_401: &str =
+    "kludge: http import: http://localhost:8000/secured/docs answered 401 Unauthorized\n";
+/// The token the link tests paste (fake).
+pub const PASTED_TOKEN: &str = "fake_pasted_tok_9a8b7c6d5e4f3a2b1c0d";
 
 /// The verbs Kludge 7.1.0 reads a `-` query for, and where the `-` is.
 pub(crate) fn stdin_query_at(a: &[&str]) -> Option<usize> {
@@ -470,6 +487,29 @@ impl Runner for Fake {
             let v612 = self.v612.lock().unwrap().is_some();
             return ask_answer(q.trim(), cancel, v612);
         }
+        // 3.24.0: `http import <url> … --json` (Kludge 7.7.0). A link with
+        // `secured` in it answers 401 (exit 3) unless a preset or the
+        // pasted token (on stdin) comes with it.
+        if let ["http", "import", url, rest @ ..] = a.as_slice()
+            && url.starts_with("http")
+            && rest.contains(&"--json")
+        {
+            self.calls.lock().unwrap().push(args.to_vec());
+            let preset = rest.windows(2).any(|w| w == ["--preset", "QA"]);
+            let token = rest.windows(2).any(|w| w == ["--token", "-"])
+                && input.is_some_and(|i| i == PASTED_TOKEN.as_bytes());
+            if url.contains("secured") && !preset && !token {
+                return (Some(3), Err(Failure::Exit(LINK_401.to_string())));
+            }
+            return (
+                Some(0),
+                Ok(Output {
+                    text: LINK_IMPORT.to_string(),
+                    truncated: false,
+                    stderr: String::new(),
+                }),
+            );
+        }
         self.run(args, timeout, cancel)
     }
 
@@ -590,6 +630,9 @@ impl Runner for Fake {
             ["http", "presets", ..] if self.old => usage(1, OLD_PRESETS),
             ["cloud", "login", ..] if self.old => usage(1, OLD_LOGIN),
             ["http", "token", "--preset", ..] if self.old => usage(2, OLD_TOKEN),
+            ["http", "presets", ..] if self.v77.load(Ordering::Relaxed) => {
+                noted(PRESETS_77, PRESETS_77_STDERR)
+            }
             ["http", "presets", ..] => ok(PRESETS),
             ["http", "token", "--preset", ..] => ok(TOKEN_PRESET),
             // 3.18.0: `--json`, the status line on stderr; `--provider`
@@ -624,6 +667,7 @@ impl Runner for Fake {
             }
             ["http", "providers", ..] => ok(PROVIDERS),
             ["http", "history", "-n", ..] => ok(HISTORY_LIST),
+            ["http", "show", _, "--json", ..] if self.v77.load(Ordering::Relaxed) => ok(SHOW_77),
             ["http", "show", _, "--json", ..] => ok(SHOW_JSON),
             ["cloud", "login", ..] => ok(LOGIN),
             ["cloud", "logout", ..] => ok(""),
@@ -871,6 +915,7 @@ pub fn fake_runner(old: bool) -> Arc<Fake> {
         no_cloud: AtomicBool::new(false),
         refuse_edit: AtomicBool::new(false),
         version: Mutex::new(""),
+        v77: AtomicBool::new(false),
     })
 }
 

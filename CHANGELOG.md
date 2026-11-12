@@ -1,5 +1,59 @@
 # Changelog
 
+## v3.24.0 — 2026-11-11
+
+- **Run is one row per project and per profile.** "i think the run debug
+  menu options could be cleaned up". Issei › Run listed twelve rows per
+  project (four envs times run, debug and test); it now lists each saved
+  profile (`(profile) · run · 1 app`) and each project (`2 apps`) once,
+  with the env it launches in as its tag (`local`).
+  - **Keys tied to the row**, as in Browser: `Enter` runs it (through
+    the same "where should this run?" picker, or here in Pluck),
+    `Ctrl+t` tests it, `Shift+Enter` debugs it (Pluck 3.25.0; for now it
+    says `Debug comes in the next release` and runs nothing). The footer
+    reads `Enter run   Shift+Enter debug   Ctrl+t test   Left/Right env`.
+  - **The env on the row**: `Left` and `Right` cycle `local → dev → qa →
+    prod`, remembered per project and per profile (`run_envs` in
+    config.json). A profile starts on its own env and launches as before
+    (`issei launch --profile <name>`), with `--env` only when you changed
+    it; a project's `Enter` is exactly 3.23.0's `local · run` launch
+    (`issei launch <slug> --env local --mode run`).
+  - **Prod asks on the row**: `Enter again runs on prod · Esc cancels`.
+    The second `Enter` goes on, and the place picker then runs it on one
+    press; `Esc` forgets it and stays on the row.
+  - The tag says how the launch is doing (`local · running 3 m · 3 up`,
+    `local · test: stopped`, `qa · local: failed` for a run in another
+    env). **Running in Ply** keeps its rows, `Ctrl+g` and go-to.
+  - Issei 3.0.0 makes a profile for every app; those (`"default": true`)
+    are left out of Run, as the app's project row launches it already.
+- **HTTP: Import from a link…** (Kludge 7.7.0). "on the http tab can we
+  get a way to import a colletion using swagger link?
+  http://localhost:8000/docs example". Type or paste the link, then
+  `Enter`: `kludge http import <url> --json`, the URL its own argument.
+  The row reads `Imported Orders API: 12 added, 3 updated, 1 removed, 4
+  kept`, and `Enter` opens the collection.
+  - A link that answers 401 or 403 offers your token presets, each with
+    `cached, 12m left` or `fetches a token` (one that does not resolve is
+    dim, with Kludge's reason), and **Paste a token**. A preset imports
+    again with `--preset <PREFIX>`. A pasted token is typed into a hidden
+    field that already holds the token you copied last (a JWT, or a long
+    string with no spaces), and goes to Kludge on stdin (`--token -`):
+    never on a command line, never in the log, never saved.
+  - With an older Kludge the row says `needs Kludge 7.7.0`.
+- **Edit and send: Auth for this send.** "when i use a preset token it
+  shows up ans authorization with token on call. what if i want to
+  manually change it to a different type at run time?" With Kludge 7.7.0
+  the form's first row is **Auth**: `Left` and `Right` pick As saved
+  (`bearer (preset QA, from collection Orders API)`), another token
+  preset, or Paste a token (hidden, the token you copied last already in
+  it). The choice goes to Kludge in the edit on stdin, for this send
+  only; nothing is saved. Off As saved, the `Authorization` header row is
+  dim, `set by Auth`. A token still holding `********` is refused before
+  anything is sent. No Auth row before Kludge 7.7.0.
+- **Fix: `Tab` in Edit and send skipped a field** (Method went to the
+  first header, not URL), as egui moved the focus a second time. It now
+  goes to the next field.
+
 ## v3.23.0 — 2026-11-11
 
 - **Browser opens on five rows, and the keys say where a page opens.**

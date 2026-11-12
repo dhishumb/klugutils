@@ -31,6 +31,7 @@ fn http_is_its_own_entry_with_its_levels_and_its_own_profile() {
             "Providers",
             "Import curl",
             "Import file…",
+            "Import from a link…",
             "Help"
         ]
     );
@@ -51,7 +52,7 @@ fn http_is_its_own_entry_with_its_levels_and_its_own_profile() {
     k.set_profile("dev");
     assert!(hint_of(&k.rows_at(&[], 0, "")[0]).contains("config http_profile"));
     // Help: Pluck's keys for HTTP, then what Kludge prints.
-    let help = k.rows_at(&[], 0, "").remove(7);
+    let help = k.rows_at(&[], 0, "").remove(8);
     let Action::Detail(id) = k.activate(&help) else {
         panic!("Help opens a detail")
     };
@@ -1610,4 +1611,420 @@ fn a_secret_stays_masked_formatted_copied_and_exported() {
         }
     }
     assert!(doc.shown(2, true).contains("fake-pin-000007"), "revealed");
+}
+
+// ───────── 3.24.0: Import from a link…, and Auth in Edit and send ─────────
+
+/// The Import from a link… level (HTTP's 8th row).
+const LINK_AT: usize = 7;
+
+/// The link level's rows for `q`, once `done` holds.
+fn link_rows(k: &mut KludgeSource, q: &str, done: impl Fn(&[Row]) -> bool) -> Vec<Row> {
+    let t = Instant::now();
+    loop {
+        k.visit(&[LINK_AT], q, &waker());
+        k.receive();
+        let rows = k.rows_at(&[LINK_AT], 0, q);
+        if done(&rows) || t.elapsed() > Duration::from_secs(2) {
+            return rows;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The fake Kludge says it is 7.7.0, and the source has asked.
+fn on_77(k: &mut KludgeSource, f: &Fake) {
+    *f.version.lock().unwrap() = "kludge 7.7.0";
+    settle(k, &[], "", |k| k.version == Some((7, 7, 0)));
+}
+
+fn has(rows: &[Row], t: &str) -> bool {
+    texts(rows).iter().any(|x| x == t)
+}
+
+/// A dim row's words (its hint), as `texts` shows them.
+fn dim(t: &str) -> String {
+    format!("({t})")
+}
+
+/// Kludge's status lines until one starts with `want`.
+fn status_starting(k: &mut KludgeSource, want: &str) -> String {
+    let t = Instant::now();
+    let mut seen = Vec::new();
+    while t.elapsed() < Duration::from_secs(2) {
+        k.receive();
+        while let Some(s) = k.take_status() {
+            if s.starts_with(want) {
+                return s;
+            }
+            seen.push(s);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("no status {want:?} in {seen:?}")
+}
+
+#[test]
+fn import_from_a_link_needs_kludge_7_7_and_passes_the_url_as_its_own_argument() {
+    let (mut k, f) = fake_http();
+    *f.version.lock().unwrap() = "kludge 7.6.0";
+    settle(&mut k, &[], "", |k| k.version.is_some());
+    let top = k.rows_at(&[], 0, "");
+    assert_eq!(texts(&top)[LINK_AT], "Import from a link…");
+    let row = &top[LINK_AT];
+    assert_eq!(hint_of(row), super::link::LINK_OLDER);
+    assert_eq!(k.activate(row), Action::Descend(LINK_AT));
+    let at = [LINK_AT];
+    k.visit(&at, "http://localhost:8000/docs", &waker());
+    assert_eq!(
+        texts(&k.rows_at(&at, 0, "http://localhost:8000/docs")),
+        [dim(super::link::LINK_OLDER)]
+    );
+    assert!(
+        !calls(&f)
+            .iter()
+            .any(|c| c.starts_with(&args(&["http", "import"])))
+    );
+    // 7.7.0: the prompt, then the link's row.
+    k.version_asked = false;
+    on_77(&mut k, &f);
+    let rows = link_rows(&mut k, "", |_| true);
+    assert_eq!(texts(&rows), [dim(super::link::PROMPT)]);
+    let url = "http://localhost:8000/docs";
+    let rows = link_rows(&mut k, url, |r| has(r, &format!("Import {url}")));
+    assert_eq!(
+        hint_of(&rows[0]),
+        format!("Enter imports it: kludge http import {url} --json")
+    );
+    let n = id_of(&rows[0]) as usize;
+    assert_eq!(k.activate(&rows[0]), Action::Http(Op::ImportLink(n)));
+    // Typing makes no call; Enter imports, once.
+    assert!(
+        !calls(&f)
+            .iter()
+            .any(|c| c.starts_with(&args(&["http", "import"])))
+    );
+    assert_eq!(
+        k.import_link(n, &waker()).as_deref(),
+        Some("importing http://localhost:8000/docs…")
+    );
+    assert_eq!(
+        status_starting(&mut k, "Imported"),
+        "Imported Orders API: 12 added, 3 updated, 1 removed, 4 kept"
+    );
+    let imports: Vec<Vec<String>> = calls(&f)
+        .into_iter()
+        .filter(|c| c.starts_with(&args(&["http", "import"])))
+        .collect();
+    assert_eq!(imports, [args(&["http", "import", url, "--json"])]);
+    // The result, and Enter opens the collection.
+    let rows = link_rows(&mut k, url, |r| texts(r)[0].starts_with("Imported"));
+    assert_eq!(
+        texts(&rows),
+        ["Imported Orders API: 12 added, 3 updated, 1 removed, 4 kept"]
+    );
+    assert_eq!(k.keys(&rows[0]), ["Enter open the collection"]);
+    assert_eq!(
+        k.activate(&rows[0]),
+        Action::Http(Op::OpenCollection("Orders API".into()))
+    );
+    // Not a link: said, nothing runs.
+    let rows = link_rows(&mut k, "localhost:8000/docs", |r| !r.is_empty());
+    assert_eq!(hint_of(&rows[0]), "a link starts with http:// or https://");
+    let n = id_of(&rows[0]) as usize;
+    assert_eq!(
+        k.import_link(n, &waker()).as_deref(),
+        Some("a link starts with http:// or https://")
+    );
+    assert_eq!(
+        calls(&f)
+            .iter()
+            .filter(|c| c.starts_with(&args(&["http", "import"])))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn opening_a_collection_lands_inside_it_once_http_is_listed() {
+    let (mut k, _) = fake_http();
+    k.jump_to("MyTestCollection".into());
+    settle(&mut k, &[1], "", |k| !loading(k, &[1]));
+    assert_eq!(k.take_jump(), Some((vec![1, 2], 0)));
+}
+
+#[test]
+fn a_401_offers_the_presets_and_paste_a_token_and_a_preset_retries() {
+    let (mut k, f) = fake_http();
+    f.v77.store(true, Ordering::Relaxed);
+    on_77(&mut k, &f);
+    let url = "http://localhost:8000/secured/docs";
+    let rows = link_rows(&mut k, url, |r| !r.is_empty() && !loading_rows(r));
+    let n = id_of(&rows[0]) as usize;
+    k.import_link(n, &waker());
+    assert_eq!(
+        status_starting(&mut k, "kludge: http import"),
+        "kludge: http import: http://localhost:8000/secured/docs answered 401 Unauthorized: pick \
+         a token preset, or paste a token"
+    );
+    // The presets, listed once; one that does not resolve dim with its
+    // reason; Paste a token last.
+    let rows = link_rows(&mut k, url, |r| has(r, "Qa"));
+    assert_eq!(
+        texts(&rows),
+        [
+            dim(
+                "kludge: http import: http://localhost:8000/secured/docs answered 401 \
+                 Unauthorized · pick a token for it"
+            ),
+            "Qa".into(),
+            "Okta dev".into(),
+            dim("JWT: set JWT_OAUTH_CLIENT_ID in the HTTP profile"),
+            "Paste a token".into(),
+        ]
+    );
+    assert!(
+        ["cached, ", "fetches a token"]
+            .iter()
+            .any(|w| hint_of(&rows[1]).starts_with(w))
+    );
+    assert_eq!(hint_of(&rows[2]), "fetches a token");
+    assert_eq!(k.activate(&rows[3]), Action::Nothing, "not picked");
+    for _ in 0..5 {
+        link_rows(&mut k, url, |_| true);
+    }
+    assert_eq!(
+        calls(&f)
+            .iter()
+            .filter(|c| c.starts_with(&args(&["http", "presets"])))
+            .count(),
+        1,
+        "listed once, not per frame"
+    );
+    // A preset: the same import with `--preset QA`.
+    let n = id_of(&rows[1]) as usize;
+    assert_eq!(k.keys(&rows[1]), ["Enter import with this preset"]);
+    assert_eq!(k.activate(&rows[1]), Action::Http(Op::ImportLink(n)));
+    assert_eq!(
+        k.import_link(n, &waker()).as_deref(),
+        Some("importing http://localhost:8000/secured/docs with preset QA…")
+    );
+    status_starting(&mut k, "Imported Orders API");
+    assert!(
+        calls(&f)
+            .iter()
+            .any(|c| c == &args(&["http", "import", url, "--preset", "QA", "--json"]))
+    );
+}
+
+fn loading_rows(r: &[Row]) -> bool {
+    texts(r).iter().any(|t| t.contains("asking Kludge"))
+}
+
+#[test]
+fn a_pasted_token_goes_on_stdin_only_and_starts_as_the_clip_copied_last() {
+    use super::link::{ClipToken, TokenKind};
+    use crate::sources::env::KeyEditor;
+    let (mut k, f) = fake_http();
+    f.v77.store(true, Ordering::Relaxed);
+    on_77(&mut k, &f);
+    let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJmYWtlIn0.c2lnbmF0dXJlLWZha2U";
+    k.set_clipboard_token(Some(ClipToken {
+        value: zeroize::Zeroizing::new(jwt.into()),
+        kind: TokenKind::Jwt,
+        at: std::time::SystemTime::now(),
+    }));
+    let url = "http://localhost:8000/secured/docs";
+    let rows = link_rows(&mut k, url, |r| !r.is_empty() && !loading_rows(r));
+    k.import_link(id_of(&rows[0]) as usize, &waker());
+    let rows = link_rows(&mut k, url, |r| has(r, "Paste a token"));
+    let paste = rows
+        .iter()
+        .find(|r| texts(std::slice::from_ref(r))[0] == "Paste a token")
+        .unwrap();
+    assert_eq!(
+        hint_of(paste),
+        "hidden, sent on stdin, never saved; a JWT copied just now is in it"
+    );
+    let n = id_of(paste) as usize;
+    assert_eq!(k.activate(paste), Action::Http(Op::LinkToken(n)));
+    k.begin_link_token(n);
+    // The panel's value field: a password, starting as the clip.
+    assert_eq!(k.edit_secret(), Some(true));
+    assert!(k.secret_fixed());
+    assert_eq!(k.save_words(), "Enter import with it");
+    let hint = k.edit_hint(false).unwrap();
+    assert!(
+        hint.contains("a JWT copied just now is in it, hidden"),
+        "{hint}"
+    );
+    assert!(!hint.contains("eyJ"), "the hint never holds the token");
+    assert_eq!(k.take_edit_value(), Some(Ok(jwt.to_string())));
+    assert_eq!(k.take_edit_value(), None, "once");
+    // Kludge's mask is refused before anything runs.
+    assert_eq!(
+        k.save_edit("Bearer ********", &waker()).as_deref(),
+        Some(super::link::MASKED_TOKEN)
+    );
+    // The token typed over it: `--token -`, the token on stdin only.
+    k.begin_link_token(n);
+    let said = k.save_edit(PASTED_TOKEN, &waker()).unwrap();
+    assert_eq!(said, format!("importing {url} with the token pasted…"));
+    assert!(!said.contains(PASTED_TOKEN));
+    status_starting(&mut k, "Imported Orders API");
+    let (sent, input) = f
+        .inputs
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(a, _)| a.contains(&"--token".into()))
+        .cloned()
+        .unwrap();
+    assert_eq!(
+        sent,
+        args(&["http", "import", url, "--token", "-", "--json"])
+    );
+    assert_eq!(input, PASTED_TOKEN);
+    // In no argv, and not in what the log says of any call (its verb and
+    // Kludge's stderr: `import_call`, `cli::call`).
+    for c in calls(&f) {
+        assert!(
+            !c.iter()
+                .any(|a| a.contains(PASTED_TOKEN) || a.contains(jwt)),
+            "{c:?}"
+        );
+        assert!(!crate::sources::cli::verb_of(&c).contains(PASTED_TOKEN));
+    }
+    assert!(!LINK_401.contains(PASTED_TOKEN));
+    // Esc on the field drops it.
+    k.begin_link_token(n);
+    k.cancel_edit();
+    assert_eq!(k.edit_secret(), None);
+}
+
+#[test]
+fn the_auth_row_picks_as_saved_a_preset_or_a_pasted_token_for_one_send() {
+    use super::edit::{AuthPick, EditField, EditState};
+    let (mut k, f) = fake_http();
+    f.v77.store(true, Ordering::Relaxed);
+    *f.version.lock().unwrap() = "kludge 7.6.0";
+    settle(&mut k, &[1], "", |k| {
+        !loading(k, &[1]) && k.version.is_some()
+    });
+    let row = k.rows_at(&[1, 1, 0], 0, "").remove(0);
+    let n = id_of(&row) as usize;
+    // 7.6.0: no Auth row.
+    k.begin_edit_send(n, &waker()).unwrap();
+    drive_edit(&mut k, |k| {
+        k.edit_form().unwrap().state != EditState::Loading
+    });
+    let form = k.edit_form().unwrap();
+    assert!(!form.auth_shown);
+    assert!(!form.fields().contains(&EditField::Auth));
+    assert!(
+        !calls(&f)
+            .iter()
+            .any(|c| c.starts_with(&args(&["http", "presets"])))
+    );
+    // 7.7.0: Auth first, as saved; its presets listed.
+    k.version = Some((7, 7, 0));
+    k.set_clipboard_token(Some(super::link::ClipToken {
+        value: zeroize::Zeroizing::new("fake_clip_tok_1a2b3c4d5e6f7a8b".into()),
+        kind: super::link::TokenKind::Opaque,
+        at: std::time::SystemTime::now(),
+    }));
+    k.begin_edit_send(n, &waker()).unwrap();
+    drive_edit(&mut k, |k| {
+        let f = k.edit_form().unwrap();
+        f.state != EditState::Loading && f.presets.is_some()
+    });
+    let form = k.edit_form_mut().unwrap();
+    assert_eq!(form.fields()[0], EditField::Auth);
+    assert_eq!(
+        form.auth_words(),
+        "As saved: bearer (preset QA, from collection Orders API)"
+    );
+    // The saved preset is not offered again; JWT does not resolve.
+    assert_eq!(
+        form.auth_choices(),
+        [
+            AuthPick::Saved,
+            AuthPick::Preset("OKTA_DEV".into()),
+            AuthPick::Paste
+        ]
+    );
+    assert_eq!(form.patch().as_deref(), Ok("{}"));
+    assert!(!form.set_by_auth(1));
+    form.cycle_auth(false);
+    assert_eq!(form.auth, AuthPick::Preset("OKTA_DEV".into()));
+    assert_eq!(
+        form.auth_words(),
+        "Preset Okta dev (OKTA_DEV): fetches a token"
+    );
+    assert_eq!(
+        form.patch().as_deref(),
+        Ok(r#"{"auth":{"preset":"OKTA_DEV"}}"#)
+    );
+    // The Authorization header is Auth's now: dim, "set by Auth".
+    assert_eq!(form.headers[1].name, "Authorization");
+    assert!(form.set_by_auth(1) && !form.set_by_auth(0));
+    // Paste a token: a field of its own, the clip in it.
+    form.cycle_auth(false);
+    assert_eq!(form.auth, AuthPick::Paste);
+    assert_eq!(form.fields()[..2], [EditField::Auth, EditField::AuthToken]);
+    assert!(form.token_is_clip());
+    assert!(
+        !format!("{form:?}").contains("fake_clip_tok"),
+        "never printed"
+    );
+    // Merged with the other edits, auth first.
+    form.method = "POST".into();
+    assert_eq!(
+        form.patch().as_deref(),
+        Ok(r#"{"auth":{"bearer":"fake_clip_tok_1a2b3c4d5e6f7a8b"},"method":"POST"}"#)
+    );
+    *form.text_mut(EditField::AuthToken).unwrap() = "Bearer ********".into();
+    assert_eq!(
+        form.patch().unwrap_err(),
+        (Some(EditField::AuthToken), super::link::MASKED_TOKEN.into())
+    );
+    form.text_mut(EditField::AuthToken).unwrap().clear();
+    assert_eq!(form.patch().unwrap_err().0, Some(EditField::AuthToken));
+    // Back round to As saved.
+    form.cycle_auth(false);
+    assert_eq!(form.auth, AuthPick::Saved);
+    form.cycle_auth(true);
+    assert_eq!(form.auth, AuthPick::Paste);
+    // A masked token is refused before anything is sent.
+    *form.text_mut(EditField::AuthToken).unwrap() = "********".into();
+    let before = f.inputs.lock().unwrap().len();
+    assert_eq!(
+        k.submit_edit_send(&waker()),
+        Err(super::link::MASKED_TOKEN.into())
+    );
+    assert_eq!(f.inputs.lock().unwrap().len(), before);
+    // The pasted one goes on stdin only.
+    let form = k.edit_form_mut().unwrap();
+    *form.text_mut(EditField::AuthToken).unwrap() = PASTED_TOKEN.into();
+    form.method = "GET".into();
+    k.submit_edit_send(&waker()).unwrap();
+    drive_edit(&mut k, |_| false).expect("it went");
+    let (_, patch) = f
+        .inputs
+        .lock()
+        .unwrap()
+        .iter()
+        .rfind(|(a, _)| a.contains(&"--edit".into()))
+        .cloned()
+        .unwrap();
+    assert_eq!(
+        patch,
+        format!(r#"{{"auth":{{"bearer":"{PASTED_TOKEN}"}}}}"#)
+    );
+    assert!(
+        calls(&f)
+            .iter()
+            .flatten()
+            .all(|a| !a.contains(PASTED_TOKEN))
+    );
 }

@@ -12,6 +12,7 @@
 //!   Providers           `http providers --json`: the runprovider bodies
 //!   Import curl         the form (`form.rs`)
 //!   Import file…        `files.rs`
+//!   Import from a link… `link.rs` (3.24.0): an OpenAPI or Swagger URL
 //!   Help                `kludge http --help`
 //! ```
 //!
@@ -46,6 +47,7 @@ pub mod files;
 pub mod form;
 pub mod json;
 pub mod jsonview;
+pub mod link;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -64,7 +66,7 @@ use super::{Span, Tone, Waker};
 /// The root entry, the breadcrumb's first crumb.
 pub const NAME: &str = "HTTP";
 /// Rows of the top level (`top()`), for sizing the panel before it shows.
-pub const TOP_ROWS: usize = 8;
+pub const TOP_ROWS: usize = 9;
 /// Sends the History level lists.
 pub const HISTORY_N: &str = "50";
 /// The first Kludge whose `http send` takes `--edit -` (Edit and send).
@@ -117,6 +119,9 @@ HTTP in Pluck (3.18.0): Kludge's HTTP verbs, the same kludge CLI.
                  with more than one runprovider request, the first row picks it
   Import curl    the form: the curl command you copied last, then where it goes
   Import file…   a Postman, Insomnia, OpenAPI, HAR or Bruno export
+  Import from a link…  an OpenAPI or Swagger URL (http://localhost:8000/docs;
+                 Kludge 7.7.0); a 401 or 403 offers the token presets or
+                 Paste a token (hidden, sent on stdin, never saved)
 
   Profile        HTTP's own (config http_profile); http_hotkey opens HTTP
 ";
@@ -153,6 +158,7 @@ pub(in crate::sources) fn top() -> Built {
             ),
             Built::leaf("Import curl", "", Item::ImportCurl),
             Built::query("Import file…", QueryKind::ImportFile),
+            Built::query("Import from a link…", QueryKind::ImportLink),
             Built::help(Some("http")),
         ],
     )

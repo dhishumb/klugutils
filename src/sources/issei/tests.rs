@@ -2,6 +2,7 @@
 //! answers from the fixtures measured on a scratch store, and the live
 //! tests against the real Issei on a scratch store (`#[ignore]`).
 
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 
@@ -105,6 +106,8 @@ pub struct Fake {
     pub forced: Mutex<Option<&'static str>>,
     /// `token --json` fails with this on stderr, exit 1 (2.2.0).
     pub token_fail: Mutex<Option<&'static str>>,
+    /// `profile list --json`'s answer in place of `PROFILES`.
+    pub profiles: Mutex<Option<&'static str>>,
 }
 
 /// 1.8.0's `list --json` with `demo-api`'s policy `own` (None: inherit).
@@ -214,7 +217,9 @@ impl Runner for Fake {
             ["app", "set", slug, app, ..] => {
                 fail(1, &format!("issei: no app `{app}` in `{slug}`\n"))
             }
-            ["profile", "list", "--json"] => out(0, PROFILES),
+            ["profile", "list", "--json"] => {
+                out(0, self.profiles.lock().unwrap().unwrap_or(PROFILES))
+            }
             ["story", "list", "--json"] => out(0, STORIES),
             ["story", "show", "DEMO-1", "--json"] => out(0, STORY),
             ["story", "show", k, ..] => fail(1, &format!("issei: no story `{k}`\n")),
@@ -404,6 +409,7 @@ pub fn fake_with(old: bool, version: &'static str) -> (IsseiSource, Arc<Fake>) {
         scripted: Mutex::new(None),
         forced: Mutex::new(None),
         token_fail: Mutex::new(None),
+        profiles: Mutex::new(None),
     });
     let mut k = IsseiSource::with_runner(f.clone(), PathBuf::from("/x/issei"));
     k.home = Some(PathBuf::from("/Users/me"));
@@ -796,7 +802,7 @@ fn ctrl_n_names_a_new_key_and_ctrl_backspace_deletes_on_a_second_press() {
 }
 
 #[test]
-fn run_lists_profiles_then_each_projects_launch_rows() {
+fn run_lists_a_row_per_profile_and_per_project_and_no_env_by_mode_rows() {
     let (mut k, _) = fake();
     let rows = level(&mut k, &[2]);
     assert_eq!(
@@ -811,27 +817,233 @@ fn run_lists_profiles_then_each_projects_launch_rows() {
             "Help: profiles"
         ]
     );
-    assert_eq!(hint_of(&rows[1]), "local · run · 1 app");
-    let launches = level(&mut k, &[2, 2]);
-    assert_eq!(launches.len(), 12);
+    assert_eq!(hint_of(&rows[0]), "(profile) · debug · 1 app");
+    assert_eq!(hint_of(&rows[1]), "(profile) · run · 1 app");
+    assert_eq!(hint_of(&rows[2]), "1 app");
+    // The env is the row's tag: a project starts on local, a profile on
+    // its own.
     assert_eq!(
-        texts(&launches)[..3],
-        ["local · run", "local · debug", "local · test"]
+        rows[..4].iter().map(tag_of).collect::<Vec<_>>(),
+        ["dev", "local", "local", "local"]
+    );
+    // Leaves: no env × mode level under a project any more.
+    for r in &rows[..4] {
+        assert!(matches!(r, Row::Node { child: None, .. }), "{r:?}");
+    }
+    assert!(
+        rows.iter()
+            .all(|r| !texts(std::slice::from_ref(r))[0].contains(" · ")),
+        "no `local · run` rows"
     );
     assert_eq!(
-        hint_of(&launches[0]),
-        "issei launch demo-shop --env local --mode run"
+        k.keys(&rows[2]),
+        [
+            "Enter run",
+            "Shift+Enter debug",
+            "Ctrl+t test",
+            "Left/Right env"
+        ]
     );
-    assert_eq!(texts(&launches)[9], "prod · run");
-    assert_eq!(k.keys(&launches[9])[0], "Enter launch (twice: prod)");
+    // The level's count: the four rows.
+    assert_eq!(tag_of(&k.rows_at(&[], 0, "")[2]), "4");
+}
+
+/// Issei 3.0.0 makes a profile per app (`"default": true`): Run leaves it
+/// out, the app's project row launches it already.
+#[test]
+fn run_leaves_out_the_profiles_issei_made_for_each_app() {
+    let (mut k, f) = fake();
+    *f.profiles.lock().unwrap() = Some(include_str!(
+        "../testdata/issei-3.0-spec-profile-list-default.json"
+    ));
+    let rows = level(&mut k, &[2]);
+    assert_eq!(
+        texts(&rows)[..4],
+        ["shop-dev-debug", "shop-local", "demo-shop", "demo-web"]
+    );
+    assert!(!texts(&rows).contains(&"demo-api".to_string()));
+}
+
+/// The Run row named `name` (a project's, a profile's), loaded.
+fn run_row(k: &mut IsseiSource, name: &str) -> Row {
+    let rows = level(k, &[2]);
+    row_named(&rows, name).clone()
+}
+
+/// demo-shop's Run row.
+fn shop(k: &mut IsseiSource) -> Row {
+    run_row(k, "demo-shop")
+}
+
+/// The launch node demo-shop's row makes now (in its env; `test`).
+fn shop_launch(k: &mut IsseiSource, test: bool) -> usize {
+    let r = shop(k);
+    let item = k.launch_item(node_of_row(&r), test).unwrap();
+    k.launch_node(item)
+}
+
+/// Enter on `row` (demo-shop's) with Ply 2.7.0: the picker of its
+/// launch, set up as the panel does; the launch's node.
+fn pick_shop(k: &mut IsseiSource, row: &Row) -> usize {
+    let Action::Issei(Op::Launch {
+        row: r,
+        test: false,
+    }) = k.activate(row)
+    else {
+        panic!("Enter launches the row")
+    };
+    let RowLaunch::Pick(n) = k.launch_row(r, false, &waker()) else {
+        panic!("with Ply: the picker")
+    };
+    assert_eq!(n, shop_launch(k, false));
+    k.set_picker(n);
+    n
+}
+
+/// Right on `name`'s Run row until its env is `env`.
+fn set_env(k: &mut IsseiSource, name: &str, env: &str) {
+    for _ in 0..4 {
+        let r = run_row(k, name);
+        if tag_of(&r).split(" · ").next() == Some(env) {
+            return;
+        }
+        k.cycle_env(id_of(&r), false);
+    }
+    panic!("no env {env}");
+}
+
+#[test]
+fn left_and_right_cycle_the_env_on_the_row_and_it_is_kept() {
+    let (mut k, f) = fake();
+    let r = shop(&mut k);
+    let id = id_of(&r);
+    let before = calls(&f).len();
+    assert_eq!(k.cycle_env(id, false).as_deref(), Some("demo-shop: dev"));
+    assert_eq!(k.cycle_env(id, false).as_deref(), Some("demo-shop: qa"));
+    assert_eq!(
+        k.cycle_env(id, false).as_deref(),
+        Some("demo-shop: prod (Enter asks twice)")
+    );
+    assert_eq!(k.cycle_env(id, false).as_deref(), Some("demo-shop: local"));
+    assert_eq!(
+        k.cycle_env(id, true).as_deref(),
+        Some("demo-shop: prod (Enter asks twice)")
+    );
+    assert_eq!(k.cycle_env(id, true).as_deref(), Some("demo-shop: qa"));
+    assert_eq!(calls(&f).len(), before, "no process per key");
+    assert_eq!(tag_of(&shop(&mut k)), "qa");
+    // Only a Run row has an env.
+    let restore = id_of(&run_row(&mut k, "Restore after a crash"));
+    assert_eq!(k.cycle_env(restore, false), None);
+    assert!(!k.is_run_row(restore) && k.is_run_row(id));
+    // What config `run_envs` keeps, by the row's key; a source made again
+    // from it (the panel at its next start) has it on the row.
+    assert_eq!(
+        k.envs,
+        BTreeMap::from([("issei:demo-shop".to_string(), "qa".to_string())])
+    );
+    let mut cfg = crate::config::Config::default();
+    cfg.run_envs.clone_from(&k.envs);
+    let json = serde_json::to_string(&cfg).unwrap();
+    let back: crate::config::Config = serde_json::from_str(&json).unwrap();
+    let (mut again, _) = fake();
+    again.set_envs(&back.run_envs);
+    assert_eq!(tag_of(&shop(&mut again)), "qa");
+    assert_eq!(tag_of(&run_row(&mut again, "demo-web")), "local");
+    // A profile starts on its own env and launches with `--env` only off
+    // it.
+    let p = run_row(&mut again, "shop-dev-debug");
+    assert_eq!(tag_of(&p), "dev");
+    let n = node_of_row(&p);
+    let own = again.launch_item(n, false).unwrap();
+    assert_eq!(
+        again.launch_args(&own).unwrap(),
+        ["launch", "--profile", "shop-dev-debug"]
+    );
+    again.cycle_env(id_of(&p), false);
+    let qa = again.launch_item(n, false).unwrap();
+    assert_eq!(
+        again.launch_args(&qa).unwrap(),
+        ["launch", "--profile", "shop-dev-debug", "--env", "qa"]
+    );
+    let test = again.launch_item(n, true).unwrap();
+    assert_eq!(
+        again.launch_args(&test).unwrap(),
+        [
+            "launch",
+            "--profile",
+            "shop-dev-debug",
+            "--env",
+            "qa",
+            "--mode",
+            "test"
+        ]
+    );
+}
+
+#[test]
+fn enter_runs_ctrl_t_tests_and_shift_enter_runs_nothing_yet() {
+    let (mut k, f) = fake();
+    let r = shop(&mut k);
+    let id = start(&mut k, &r).expect("a run view");
+    k.stop(id, &waker());
+    status_soon(&mut k);
+    // 3.23's `local · run` row's argv, exactly.
+    assert!(called(
+        &f,
+        &[
+            "launch",
+            "demo-shop",
+            "--env",
+            "local",
+            "--mode",
+            "run",
+            "--json"
+        ]
+    ));
+    let Some(Op::Launch { row, test: true }) = k.test_op(id_of(&r)) else {
+        panic!("Ctrl+t tests")
+    };
+    let RowLaunch::Show(tid) = k.launch_row(row, true, &waker()) else {
+        panic!("no Ply: here")
+    };
+    assert_ne!(tid, id, "a run of its own");
+    k.stop(tid, &waker());
+    status_soon(&mut k);
+    assert!(called(
+        &f,
+        &[
+            "launch",
+            "demo-shop",
+            "--env",
+            "local",
+            "--mode",
+            "test",
+            "--json"
+        ]
+    ));
+    assert!(tag_of(&shop(&mut k)).starts_with("local · test: "));
+    // Shift+Enter: it says so, nothing runs.
+    let before = calls(&f).len();
+    assert_eq!(k.debug_row(id_of(&r)).as_deref(), Some(DEBUG_NEXT));
+    assert_eq!(calls(&f).len(), before);
+    let help = id_of(&run_row(&mut k, "Help"));
+    assert_eq!(k.debug_row(help), None);
+    assert_eq!(k.test_op(help), None);
 }
 
 /// Start the run of `row` (Enter) and return its view's id.
 fn start(k: &mut IsseiSource, row: &Row) -> Option<u64> {
-    let Action::Issei(Op::Run(n)) = k.activate(row) else {
-        panic!("Enter runs it")
-    };
-    k.start_run(n, false, &waker())
+    match k.activate(row) {
+        Action::Issei(Op::Run(n)) => k.start_run(n, false, &waker()),
+        // A Run row (3.24.0), with no Ply: here.
+        Action::Issei(Op::Launch { row, test }) => match k.launch_row(row, test, &waker()) {
+            RowLaunch::Show(id) => Some(id),
+            RowLaunch::Wait => None,
+            RowLaunch::Pick(_) => panic!("no Ply: it runs here"),
+        },
+        other => panic!("Enter runs it: {other:?}"),
+    }
 }
 
 fn view_text(k: &IsseiSource, id: u64) -> String {
@@ -844,7 +1056,7 @@ fn view_text(k: &IsseiSource, id: u64) -> String {
 #[test]
 fn a_launch_streams_into_its_view_and_ctrl_k_stops_it_with_sigterm() {
     let (mut k, f) = fake();
-    let launches = level(&mut k, &[2, 2]);
+    let launches = [shop(&mut k)];
     let id = start(&mut k, &launches[0]).expect("a run view");
     assert!(k.running(id));
     let t = Instant::now();
@@ -859,8 +1071,8 @@ fn a_launch_streams_into_its_view_and_ctrl_k_stops_it_with_sigterm() {
     );
     assert!(v.contains("demo-api | demo api listening on 127.0.0.1:4517\n"));
     assert!(v.contains("demo-api  up\n"));
-    let row = |k: &mut IsseiSource| level(k, &[2, 2]).remove(0);
-    assert_eq!(tag_of(&row(&mut k)), "running 0 s · 1 up");
+    let row = |k: &mut IsseiSource| shop(k);
+    assert_eq!(tag_of(&row(&mut k)), "local · running 0 s · 1 up");
     let r = row(&mut k);
     assert_eq!(k.keys(&r)[0], "Enter show it");
     assert_eq!(k.detail_keys(id), ["Ctrl+k stop"]);
@@ -885,7 +1097,7 @@ fn a_launch_streams_into_its_view_and_ctrl_k_stops_it_with_sigterm() {
     );
     assert!(!k.running(id));
     assert!(view_text(&k, id).ends_with("torn down · 1 file restored\n"));
-    assert_eq!(tag_of(&row(&mut k)), "stopped");
+    assert_eq!(tag_of(&row(&mut k)), "local · stopped");
     match k.detail(id).map(|d| d.body) {
         Some(Body::Rich {
             run: Some(RunState::Done(e)),
@@ -919,7 +1131,7 @@ fn a_launch_streams_into_its_view_and_ctrl_k_stops_it_with_sigterm() {
 #[test]
 fn pre_flight_warnings_offer_ctrl_enter_with_force() {
     let (mut k, f) = fake();
-    let web = level(&mut k, &[2, 3]);
+    let web = [run_row(&mut k, "demo-web")];
     let id = start(&mut k, &web[0]).unwrap();
     let status = status_soon(&mut k).unwrap();
     assert_eq!(
@@ -935,8 +1147,8 @@ fn pre_flight_warnings_offer_ctrl_enter_with_force() {
     assert!(v.contains("issei: pre-flight has warnings; pass --force to start anyway"));
     assert!(v.contains("Ctrl+Enter launches with --force"));
     assert_eq!(k.detail_keys(id), ["Ctrl+Enter launch with --force"]);
-    let row = level(&mut k, &[2, 3]).remove(0);
-    assert_eq!(tag_of(&row), "failed");
+    let row = run_row(&mut k, "demo-web");
+    assert_eq!(tag_of(&row), "local · failed");
     assert!(
         k.keys(&row)
             .contains(&"Ctrl+Enter launch with --force".to_string())
@@ -966,50 +1178,49 @@ fn pre_flight_warnings_offer_ctrl_enter_with_force() {
 #[test]
 fn a_dying_app_fails_the_launch_and_a_prod_launch_asks_twice() {
     let (mut k, f) = fake();
-    let launches = level(&mut k, &[2, 2]);
-    let qa = &launches[6];
-    assert_eq!(texts(std::slice::from_ref(qa)), ["qa · run"]);
-    let id = start(&mut k, qa).unwrap();
+    set_env(&mut k, "demo-shop", "qa");
+    let qa = shop(&mut k);
+    assert_eq!(tag_of(&qa), "qa");
+    let id = start(&mut k, &qa).unwrap();
     assert_eq!(
         status_soon(&mut k).as_deref(),
         Some("issei launch demo-shop --env qa --mode run: fail demo-api: service exited (code 3)")
     );
     assert!(view_text(&k, id).contains("tearing down: service exited (demo-api)"));
-    assert_eq!(tag_of(&level(&mut k, &[2, 2])[6]), "failed");
+    assert_eq!(tag_of(&shop(&mut k)), "qa · failed");
+    // Another env: the row says its env, and the last run's end only in
+    // that env.
+    set_env(&mut k, "demo-shop", "prod");
+    let prod = shop(&mut k);
+    assert_eq!(tag_of(&prod), "prod");
     // Prod: the first Enter only arms it.
-    let prod = &launches[9];
-    assert_eq!(start(&mut k, prod), None);
+    assert_eq!(start(&mut k, &prod), None);
+    assert_eq!(k.take_status().as_deref(), Some(PROD_AGAIN));
+    let prod_run = [
+        "launch",
+        "demo-shop",
+        "--env",
+        "prod",
+        "--mode",
+        "run",
+        "--json",
+    ];
+    assert!(!called(&f, &prod_run));
+    // Esc cancels it: the next Enter asks again, nothing ran.
+    assert!(k.cancel_prod());
     assert_eq!(
         k.take_status().as_deref(),
-        Some("prod: Enter again within 3 s to launch")
+        Some("prod: cancelled, nothing ran")
     );
-    assert!(!called(
-        &f,
-        &[
-            "launch",
-            "demo-shop",
-            "--env",
-            "prod",
-            "--mode",
-            "run",
-            "--json"
-        ]
-    ));
-    let id = start(&mut k, prod).expect("the second press launches");
+    assert!(!k.cancel_prod(), "nothing waits: Esc goes back");
+    assert_eq!(start(&mut k, &prod), None);
+    assert_eq!(k.take_status().as_deref(), Some(PROD_AGAIN));
+    assert!(!called(&f, &prod_run));
+    // The second Enter runs it, once (not asked a third time).
+    let id = start(&mut k, &prod).expect("the second press launches");
     k.stop(id, &waker());
     status_soon(&mut k);
-    assert!(called(
-        &f,
-        &[
-            "launch",
-            "demo-shop",
-            "--env",
-            "prod",
-            "--mode",
-            "run",
-            "--json"
-        ]
-    ));
+    assert!(called(&f, &prod_run));
 }
 
 #[test]
@@ -1046,7 +1257,7 @@ fn restore_runs_on_a_second_press_and_never_beside_a_launch_of_ours() {
     );
     assert!(view_text(&k, id).contains("nothing to restore"));
     // While a launch of Pluck's runs, it is refused.
-    let launches = level(&mut k, &[2, 2]);
+    let launches = [shop(&mut k)];
     let lid = start(&mut k, &launches[0]).unwrap();
     let rows = level(&mut k, &[2]);
     assert_eq!(start(&mut k, &rows[4]), None);
@@ -1171,7 +1382,7 @@ fn restore_lists_nothing_open_and_stays_refused_beside_a_launch_of_ours() {
     *f.dry.lock().unwrap() = RESTORE_DRY;
     k.reload(&[2, 4]);
     let rows = level(&mut k, &[2, 4]);
-    let launches = level(&mut k, &[2, 2]);
+    let launches = [shop(&mut k)];
     let lid = start(&mut k, &launches[0]).unwrap();
     assert_eq!(start(&mut k, &rows[2]), None);
     assert_eq!(
@@ -1907,12 +2118,10 @@ fn status_with(k: &mut IsseiSource, want: &str) -> String {
 #[test]
 fn with_ply_2_7_a_launch_asks_where_and_runs_in_a_new_pane_of_the_window_open() {
     let (mut k, f, ply) = with_ply("issei 1.5.0\n", "ply 2.7.0\n", PLY_LS);
-    let launches = level(&mut k, &[2, 2]);
-    assert_eq!(k.keys(&launches[0])[0], "Enter where to run it");
-    let n = node_of_row(&launches[0]);
-    assert_eq!(k.activate(&launches[0]), Action::Issei(Op::Pick(n)));
-    k.set_picker(n);
-    let pick = [2, 2, PICK];
+    let launches = [shop(&mut k)];
+    assert_eq!(k.keys(&launches[0])[0], "Enter run");
+    pick_shop(&mut k, &launches[0]);
+    let pick = [2, PICK];
     let rows = level(&mut k, &pick);
     assert_eq!(
         texts(&rows),
@@ -1985,8 +2194,8 @@ fn with_ply_2_7_a_launch_asks_where_and_runs_in_a_new_pane_of_the_window_open() 
     assert_eq!(k.keys(&top[0]), ["Enter details", "Ctrl+k stop (SIGHUP)"]);
     assert_eq!(k.activate(&top[0]), Action::Detail(id_of(&top[0])));
     assert!(detail_text(&mut k, id_of(&top[0])).contains("SIGHUP"));
-    let launches = level(&mut k, &[2, 2]);
-    assert!(tag_of(&launches[0]).starts_with("in Ply · running "));
+    let launches = [shop(&mut k)];
+    assert!(tag_of(&launches[0]).starts_with("local · in Ply · running "));
     // Ctrl+k: close-pane for that pane, once ls shows it is ours.
     assert_eq!(
         k.stop(id_of(&top[0]), &waker()).as_deref(),
@@ -2022,9 +2231,9 @@ fn with_ply_2_8_ctrl_k_closes_the_pane_checked_and_says_a_mismatch_plainly() {
         let mut fake = crate::ply::tests::FakePly::new("ply 2.8.0\n", PLY_LS);
         fake.close_err = refusal;
         let (mut k, _f, ply) = with_fake_ply("issei 1.5.0\n", fake);
-        let launches = level(&mut k, &[2, 2]);
-        k.set_picker(node_of_row(&launches[0]));
-        let rows = level(&mut k, &[2, 2, PICK]);
+        let n = shop_launch(&mut k, false);
+        k.set_picker(n);
+        let rows = level(&mut k, &[2, PICK]);
         let Action::Issei(Op::RunIn(place)) = k.activate(&rows[0]) else {
             panic!("a place")
         };
@@ -2056,10 +2265,9 @@ fn with_ply_2_8_ctrl_k_closes_the_pane_checked_and_says_a_mismatch_plainly() {
 #[test]
 fn the_place_picked_last_is_highlighted_and_here_runs_in_the_panel() {
     let (mut k, f, _ply) = with_ply("issei 1.5.0\n", "ply 2.7.0\n", PLY_LS);
-    let launches = level(&mut k, &[2, 2]);
-    let n = node_of_row(&launches[0]);
+    let n = shop_launch(&mut k, false);
     k.set_picker(n);
-    let pick = [2, 2, PICK];
+    let pick = [2, PICK];
     let rows = level(&mut k, &pick);
     assert_eq!(texts(&rows)[4], "Here in Pluck");
     let Action::Issei(Op::RunIn(here)) = k.activate(&rows[4]) else {
@@ -2088,17 +2296,40 @@ fn the_place_picked_last_is_highlighted_and_here_runs_in_the_panel() {
 #[test]
 fn a_prod_launch_in_ply_asks_twice_and_a_typed_name_is_a_new_session() {
     let (mut k, _f, ply) = with_ply("issei 1.5.0\n", "ply 2.7.0\n", PLY_LS);
-    let launches = level(&mut k, &[2, 2]);
-    let prod = launches
-        .iter()
-        .find(|r| matches!(r, Row::Node { text, .. } if text == "prod · run"))
-        .unwrap();
-    let n = node_of_row(prod);
+    set_env(&mut k, "demo-shop", "prod");
+    let row = shop(&mut k);
+    let Action::Issei(Op::Launch {
+        row: r,
+        test: false,
+    }) = k.activate(&row)
+    else {
+        panic!("Enter launches the row")
+    };
+    // The row asks: the first Enter only arms it, nothing opens.
+    assert_eq!(k.launch_row(r, false, &waker()), RowLaunch::Wait);
+    assert_eq!(k.take_status().as_deref(), Some(PROD_AGAIN));
+    let RowLaunch::Pick(n) = k.launch_row(r, false, &waker()) else {
+        panic!("the second Enter: where to run it")
+    };
     k.set_picker(n);
-    let pick = [2, 2, PICK];
+    let pick = [2, PICK];
+    let rows = level(&mut k, &pick);
+    // Confirmed on the row: the place runs it on one Enter.
+    assert_eq!(k.keys(&rows[0]), ["Enter run it there"]);
+    assert_eq!(texts(&rows)[2], "notes");
+    let Action::Issei(Op::RunIn(p)) = k.activate(&rows[2]) else {
+        panic!()
+    };
+    assert_eq!(k.run_in(p, &waker()), RunIn::Started);
+    status_with(&mut k, "running in Ply");
+    assert!(ply.calls().iter().any(|c| c[0] == "run" && c[1] == "notes"));
+    // Its confirm used up (or a picker reached another way): the place
+    // asks twice itself, as before.
+    let runs = |p: &crate::ply::tests::FakePly| p.calls().iter().filter(|c| c[0] == "run").count();
+    let before = runs(&ply);
+    k.set_picker(n);
     let rows = level(&mut k, &pick);
     assert_eq!(k.keys(&rows[0]), ["Enter run it there (twice: prod)"]);
-    assert_eq!(texts(&rows)[2], "notes");
     let Action::Issei(Op::RunIn(p)) = k.activate(&rows[2]) else {
         panic!()
     };
@@ -2107,13 +2338,13 @@ fn a_prod_launch_in_ply_asks_twice_and_a_typed_name_is_a_new_session() {
         status_soon(&mut k).as_deref(),
         Some("prod: Enter again within 3 s to launch in Ply")
     );
-    assert!(!ply.calls().iter().any(|c| c[0] == "run"));
+    assert_eq!(runs(&ply), before);
     assert_eq!(k.run_in(p, &waker()), RunIn::Started);
     status_with(&mut k, "running in Ply");
-    assert!(ply.calls().iter().any(|c| c[0] == "run" && c[1] == "notes"));
     // A name typed at the picker: a new session of that name.
-    let launches = level(&mut k, &[2, 2]);
-    k.set_picker(node_of_row(&launches[0]));
+    set_env(&mut k, "demo-shop", "local");
+    let n = shop_launch(&mut k, false);
+    k.set_picker(n);
     level(&mut k, &pick);
     k.visit(&pick, "my proj", &waker());
     let rows = k.rows_at(&pick, 0, "my proj");
@@ -2136,11 +2367,9 @@ fn a_prod_launch_in_ply_asks_twice_and_a_typed_name_is_a_new_session() {
 #[test]
 fn below_ply_2_7_a_launch_runs_here_and_its_view_says_so() {
     let (mut k, f, ply) = with_ply("issei 1.5.0\n", "ply 2.6.1\n", "");
-    let launches = level(&mut k, &[2, 2]);
-    let n = node_of_row(&launches[0]);
-    assert_eq!(k.activate(&launches[0]), Action::Issei(Op::Run(n)));
-    assert_eq!(k.keys(&launches[0])[0], "Enter launch");
-    let id = k.start_run(n, false, &waker()).unwrap();
+    let r = shop(&mut k);
+    assert_eq!(k.keys(&r)[0], "Enter run");
+    let id = start(&mut k, &r).unwrap();
     let t = Instant::now();
     while !view_text(&k, id).contains("all up") && t.elapsed() < Duration::from_secs(2) {
         std::thread::sleep(Duration::from_millis(5));
@@ -2151,8 +2380,9 @@ fn below_ply_2_7_a_launch_runs_here_and_its_view_says_so() {
     assert!(calls(&f).iter().any(|c| c[0] == "launch"));
     assert!(!ply.calls().iter().any(|c| c[0] == "run"));
     // A picker opened before the version was known: Here in Pluck only.
+    let n = shop_launch(&mut k, false);
     k.set_picker(n);
-    let rows = level(&mut k, &[2, 2, PICK]);
+    let rows = level(&mut k, &[2, PICK]);
     assert_eq!(texts(&rows), ["Here in Pluck"]);
     assert_eq!(hint_of(&rows[0]), crate::ply::OLDER);
 }
@@ -2242,7 +2472,7 @@ fn issei_1_8_an_apps_env_policy_is_set_and_a_one_off_one_reaches_the_launch() {
     );
     // The launch row (Run › demo, after the two profiles): the policy it
     // will use; Ctrl+p a one-off one.
-    let launches = level(&mut k, &[2, 2]);
+    let launches = [run_row(&mut k, "demo")];
     assert!(
         hint_of(&launches[0]).ends_with(" · env policy project-wins"),
         "{}",
@@ -2258,9 +2488,9 @@ fn issei_1_8_an_apps_env_policy_is_set_and_a_one_off_one_reaches_the_launch() {
         Some("next launch: --env-policy replace (Ctrl+p again for the next one)")
     );
     k.cycle_policy(id);
-    let launches = level(&mut k, &[2, 2]);
+    let launches = [run_row(&mut k, "demo")];
     assert!(hint_of(&launches[0]).ends_with(" · env policy issei-wins (one-off)"));
-    let run = k.start_run(id as usize, false, &waker()).unwrap();
+    let run = start(&mut k, &launches[0]).unwrap();
     k.stop(run, &waker());
     status_soon(&mut k);
     assert!(called(
@@ -2277,7 +2507,7 @@ fn issei_1_8_an_apps_env_policy_is_set_and_a_one_off_one_reaches_the_launch() {
             "--json"
         ]
     ));
-    let launches = level(&mut k, &[2, 2]);
+    let launches = [run_row(&mut k, "demo")];
     assert!(!hint_of(&launches[0]).contains("one-off"), "used up");
     // Round the three and back to the apps' own.
     for _ in 0..3 {
@@ -2297,7 +2527,7 @@ fn before_issei_1_8_there_is_no_env_policy() {
         matches!(&apps[0], Row::Node { child: None, .. }),
         "a leaf, as before"
     );
-    let launches = level(&mut k, &[2, 2]);
+    let launches = [shop(&mut k)];
     assert!(!hint_of(&launches[0]).contains("env policy"));
     assert_eq!(
         k.cycle_policy(id_of(&launches[0])).as_deref(),
@@ -2354,7 +2584,7 @@ fn a_store_closed_meanwhile_says_its_line_in_the_footer() {
     let (mut k, f) = fake();
     let p = env_keys(&mut k, 1);
     let keys = k.rows_at(&p, 0, "");
-    let launches = level(&mut k, &[2, 2]);
+    let launches = [shop(&mut k)];
     let line = STORE_NO_KEY.trim_end();
     *f.broken.lock().unwrap() = Some(STORE_NO_KEY);
     // Ctrl+e: revealing the project's values.
@@ -2390,7 +2620,7 @@ fn a_store_closed_meanwhile_says_its_line_in_the_footer() {
     let id = start(&mut k, &launches[0]).expect("a run view");
     assert_eq!(status_soon(&mut k).as_deref(), Some(line));
     assert!(view_text(&k, id).contains(line), "{}", view_text(&k, id));
-    assert_eq!(tag_of(&k.rows_at(&[2, 2], 0, "")[0]), "failed");
+    assert_eq!(tag_of(&shop(&mut k)), "local · failed");
 }
 
 #[test]
@@ -2398,7 +2628,7 @@ fn another_failure_reads_as_before() {
     let (mut k, f) = fake();
     let p = env_keys(&mut k, 1);
     let keys = k.rows_at(&p, 0, "");
-    let launches = level(&mut k, &[2, 2]);
+    let launches = [shop(&mut k)];
     *f.broken.lock().unwrap() = Some("issei: database is locked\n");
     k.delete_key(id_of(&keys[1]), &waker());
     k.delete_key(id_of(&keys[1]), &waker());
@@ -3099,7 +3329,7 @@ fn ply_live_scratch_launch_in_a_tab_each_policy_and_close_pane() {
             }
             eprintln!("{what}: {} ms", t.elapsed().as_millis());
         };
-    let launches = live_level(&mut k, &[2, 0]);
+    let launches = live_level(&mut k, &[2]);
     wait("ply's version", 5, &mut k, &|k| {
         k.ply_probe.runs() == Some(true)
     });
@@ -3113,13 +3343,18 @@ fn ply_live_scratch_launch_in_a_tab_each_policy_and_close_pane() {
         k.ply_probe.version().flatten()
     );
     print_rows("demo", &launches[..1]);
-    let n = id_of(&launches[0]) as usize;
-    let item = k.nodes[n].item.clone();
-    assert_eq!(k.activate(&launches[0]), Action::Issei(Op::Pick(n)));
-    let pick = [2, 0, PICK];
+    // demo's Run row (3.24.0): Enter opens its launch's picker.
+    let Action::Issei(Op::Launch { row, test: false }) = k.activate(&launches[0]) else {
+        panic!("Enter launches the row")
+    };
+    let RowLaunch::Pick(n) = k.launch_row(row, false, &w) else {
+        panic!("the picker")
+    };
+    let key = row_key(&k.nodes[n].item).unwrap();
+    let pick = [2, PICK];
     for (i, policy) in ["replace", "issei-wins", "project-wins"].iter().enumerate() {
-        while k.policy_once.get(&item).map(String::as_str) != Some(*policy) {
-            k.cycle_policy(n as u64);
+        while k.policy_once.get(&key).map(String::as_str) != Some(*policy) {
+            k.cycle_policy(row as u64);
         }
         k.set_picker(n);
         let rows = live_level(&mut k, &pick);
@@ -3293,10 +3528,9 @@ fn a_locked_ply_still_lists_the_places_and_says_what_unlocks_it() {
     let mut fake = crate::ply::tests::FakePly::new("ply 3.0.2\n", PLY_LS);
     fake.store_status = Some(include_str!("../testdata/ply-3.0-store-status-locked.json"));
     let (mut k, _f, ply) = with_fake_ply("issei 1.5.0\n", fake);
-    let launches = level(&mut k, &[2, 2]);
-    let n = node_of_row(&launches[0]);
+    let n = shop_launch(&mut k, false);
     k.set_picker(n);
-    let rows = level(&mut k, &[2, 2, PICK]);
+    let rows = level(&mut k, &[2, PICK]);
     assert_eq!(texts(&rows)[0], "demo · new pane here");
     for r in &rows {
         let Row::Node { hint, .. } = r else { panic!() };
@@ -3379,7 +3613,7 @@ fn issei_2_0_7_env_refusals_are_the_runs_error_in_full() {
     ] {
         let (mut k, f) = fake();
         *f.scripted.lock().unwrap() = Some((fixture, ""));
-        let launches = level(&mut k, &[2, 2]);
+        let launches = [shop(&mut k)];
         let id = start(&mut k, &launches[0]).unwrap();
         let status = status_soon(&mut k).unwrap();
         assert_eq!(
@@ -3392,8 +3626,8 @@ fn issei_2_0_7_env_refusals_are_the_runs_error_in_full() {
             !v.contains("Ctrl+Enter launches with --force"),
             "a refusal, not a warning"
         );
-        let row = level(&mut k, &[2, 2]).remove(0);
-        assert_eq!(tag_of(&row), "failed");
+        let row = shop(&mut k);
+        assert_eq!(tag_of(&row), "local · failed");
     }
 }
 
@@ -3403,7 +3637,7 @@ fn issei_2_0_7_env_refusals_are_the_runs_error_in_full() {
 fn issei_2_0_7_a_missing_venv_warns_and_offers_ctrl_enter_with_force() {
     let (mut k, f) = fake();
     *f.scripted.lock().unwrap() = Some((PREFLIGHT_VENV, LAUNCH_WARN_ERR));
-    let launches = level(&mut k, &[2, 2]);
+    let launches = [shop(&mut k)];
     let id = start(&mut k, &launches[0]).unwrap();
     let status = status_soon(&mut k).unwrap();
     assert_eq!(
@@ -3461,7 +3695,7 @@ fn view_spans(k: &IsseiSource, id: u64) -> Vec<(String, bool)> {
 fn issei_2_1_info_lines_are_dim_and_an_import_error_is_the_runs_error_in_full() {
     let (mut k, f) = fake();
     *f.scripted.lock().unwrap() = Some((IMPORT_FAIL, ""));
-    let launches = level(&mut k, &[2, 2]);
+    let launches = [shop(&mut k)];
     let id = start(&mut k, &launches[0]).unwrap();
     let status = status_soon(&mut k).unwrap();
     let reason = "service exited (code 1); python could not import a package \
@@ -3512,7 +3746,7 @@ fn issei_2_1_info_lines_are_dim_and_an_import_error_is_the_runs_error_in_full() 
         k.ctrl_enter(id),
         Some(Op::Run(id as usize & !(RUN_ID as usize)))
     );
-    assert_eq!(tag_of(&level(&mut k, &[2, 2]).remove(0)), "failed");
+    assert_eq!(tag_of(&shop(&mut k)), "local · failed");
 }
 
 /// 3.18.0, Issei 2.1.0: the no-venv warning's new text shows whole and
@@ -3523,7 +3757,7 @@ fn issei_2_1_the_no_venv_warning_shows_whole_and_a_forced_plan_says_venv_none() 
     let (mut k, f) = fake();
     *f.scripted.lock().unwrap() = Some((NO_VENV_WARN, LAUNCH_WARN_ERR));
     *f.forced.lock().unwrap() = Some(FORCED_21);
-    let launches = level(&mut k, &[2, 2]);
+    let launches = [shop(&mut k)];
     let id = start(&mut k, &launches[0]).unwrap();
     let status = status_soon(&mut k).unwrap();
     assert_eq!(
@@ -3583,7 +3817,7 @@ fn issei_2_1_the_no_venv_warning_shows_whole_and_a_forced_plan_says_venv_none() 
 fn issei_2_1_a_bad_venv_is_an_error_and_an_unknown_level_refuses_nothing() {
     let (mut k, f) = fake();
     *f.scripted.lock().unwrap() = Some((BAD_VENV, PREFLIGHT_FAILED));
-    let launches = level(&mut k, &[2, 2]);
+    let launches = [shop(&mut k)];
     let id = start(&mut k, &launches[0]).unwrap();
     let status = status_soon(&mut k).unwrap();
     assert_eq!(
@@ -3609,7 +3843,7 @@ fn issei_2_1_a_bad_venv_is_an_error_and_an_unknown_level_refuses_nothing() {
 
     let (mut k, f) = fake();
     *f.scripted.lock().unwrap() = Some((UNKNOWN_LEVEL, ""));
-    let launches = level(&mut k, &[2, 2]);
+    let launches = [shop(&mut k)];
     let id = start(&mut k, &launches[0]).unwrap();
     let status = status_soon(&mut k).unwrap();
     assert!(!status.contains("--force"), "{status}");
@@ -3675,10 +3909,9 @@ fn issei_2_1_an_apps_venv_setting_reads_in_its_details() {
 /// Start the first launch in Ply (a new pane of `demo`), tracked as a
 /// Running in Ply row; that row.
 fn launched_in_ply(k: &mut IsseiSource) -> Row {
-    let launches = level(k, &[2, 2]);
-    let n = node_of_row(&launches[0]);
+    let n = shop_launch(k, false);
     k.set_picker(n);
-    let rows = level(k, &[2, 2, PICK]);
+    let rows = level(k, &[2, PICK]);
     let Action::Issei(Op::RunIn(p)) = k.activate(&rows[0]) else {
         panic!("a place")
     };
@@ -3723,10 +3956,9 @@ fn with_ply_3_2_ctrl_g_and_the_picker_go_to_the_running_one() {
     };
     assert_eq!(focuses(), std::slice::from_ref(&want));
     // The same launch again: going to it comes first, highlighted.
-    let launches = level(&mut k, &[2, 2]);
-    let n = node_of_row(&launches[0]);
+    let n = shop_launch(&mut k, false);
     k.set_picker(n);
-    let pick = [2, 2, PICK];
+    let pick = [2, PICK];
     let rows = level(&mut k, &pick);
     assert_eq!(
         texts(&rows),
@@ -3753,12 +3985,9 @@ fn with_ply_3_2_ctrl_g_and_the_picker_go_to_the_running_one() {
         runs,
         "nothing launched again"
     );
-    // Another launch (another title) is not offered it.
-    let other = launches
-        .iter()
-        .find(|r| matches!(r, Row::Node { text, .. } if text == "prod · run"))
-        .unwrap();
-    k.set_picker(node_of_row(other));
+    // Another launch (another title: its test) is not offered it.
+    let other = shop_launch(&mut k, true);
+    k.set_picker(other);
     let rows = level(&mut k, &pick);
     assert!(!texts(&rows)[0].starts_with("Go to"), "{:?}", texts(&rows));
 }
@@ -3818,9 +4047,9 @@ fn below_ply_3_2_there_is_no_going_to_the_running_one() {
     let (t, _) = k.detail(id).unwrap().body.copy_text().unwrap();
     assert!(!t.contains("Ctrl+g"), "{t}");
     assert_eq!(k.focus(id, &waker()), None);
-    let launches = level(&mut k, &[2, 2]);
-    k.set_picker(node_of_row(&launches[0]));
-    let rows = level(&mut k, &[2, 2, PICK]);
+    let n = shop_launch(&mut k, false);
+    k.set_picker(n);
+    let rows = level(&mut k, &[2, PICK]);
     assert_eq!(texts(&rows)[0], "demo · new pane here");
     assert!(!ply.calls().iter().any(|c| c[0] == "focus-pane"));
 }
@@ -3833,9 +4062,9 @@ fn below_ply_3_2_there_is_no_going_to_the_running_one() {
 #[test]
 fn with_ply_3_3_a_launch_runs_beside_the_projects_pane_or_says_why_not() {
     let (mut k, _f, ply) = with_ply("issei 1.5.0\n", "ply 3.3.0\n", PLY_LS);
-    let launches = level(&mut k, &[2, 2]);
-    k.set_picker(node_of_row(&launches[0]));
-    let pick = [2, 2, PICK];
+    let n = shop_launch(&mut k, false);
+    k.set_picker(n);
+    let pick = [2, PICK];
     let rows = level(&mut k, &pick);
     assert_eq!(
         texts(&rows),
@@ -3878,8 +4107,8 @@ fn with_ply_3_3_a_launch_runs_beside_the_projects_pane_or_says_why_not() {
         Some("ply-at:demo")
     );
     // It runs now: going to it first, then the panes.
-    let launches = level(&mut k, &[2, 2]);
-    k.set_picker(node_of_row(&launches[0]));
+    let n = shop_launch(&mut k, false);
+    k.set_picker(n);
     let rows = level(&mut k, &pick);
     assert_eq!(
         texts(&rows)[..3],
@@ -3906,8 +4135,8 @@ fn with_ply_3_3_a_launch_runs_beside_the_projects_pane_or_says_why_not() {
         let fake = crate::ply::tests::FakePly::new("ply 3.3.0\n", PLY_LS);
         fake.at_errs.lock().unwrap().push(err);
         let (mut k, _f, ply) = with_fake_ply("issei 1.5.0\n", fake);
-        let launches = level(&mut k, &[2, 2]);
-        k.set_picker(node_of_row(&launches[0]));
+        let n = shop_launch(&mut k, false);
+        k.set_picker(n);
         let rows = level(&mut k, &pick);
         let Action::Issei(Op::RunIn(p)) = k.activate(&rows[0]) else {
             panic!("a place")
@@ -3948,6 +4177,15 @@ fn issei_titles_its_ply_panes_as_pluck_named_says() {
         Item::Profile {
             name: "shop".into(),
             env: "prod".into(),
+            saved: "dev".into(),
+            mode: String::new(),
+            project: "demo-shop".into(),
+        },
+        Item::Profile {
+            name: "shop".into(),
+            env: "prod".into(),
+            saved: "dev".into(),
+            mode: "test".into(),
             project: "demo-shop".into(),
         },
     ] {
