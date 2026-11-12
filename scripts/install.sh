@@ -207,6 +207,18 @@ plyd_pids() {
     fi
 }
 
+# Every running window, the same way. The window that started plyd is
+# its parent, and so an ancestor of every shell in a pane: after a cold
+# start, `pgrep -x ply` from inside plyterm missed it, and the install
+# said nothing about the window and never relaunched it.
+ply_pids() {
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+        pgrep -a -x ply 2>/dev/null || true
+    else
+        pgrep -x ply 2>/dev/null || true
+    fi
+}
+
 # A plyd that was running when a different plyd was installed keeps
 # running the old code until it restarts, and the *next* install may
 # find plyd unchanged against its record. Remember those daemons by pid
@@ -655,12 +667,13 @@ hot_swap_daemon() {
 # running in dies with the old window. The relaunch therefore happens in
 # a nohup'd helper that outlives this shell: SIGTERM the window, wait
 # for it to go, and `open` the app — via launchd, so the Dock keeps the
-# real icon.
+# real icon. The helper's `-a` is `ply_pids`'s: the window can be its
+# ancestor, and macOS pkill would spare it.
 relaunch_running_app() {
     if [[ "$(uname -s)" != "Darwin" ]]; then return; fi
     if [[ -n "${PLY_NO_RELAUNCH:-}" ]]; then return; fi
     local gui=0 daemon=0
-    if pgrep -x ply >/dev/null 2>&1; then gui=1; fi
+    if [[ -n "$(ply_pids)" ]]; then gui=1; fi
     if [[ -n "$(plyd_pids)" ]]; then daemon=1; fi
     if [[ "$gui" == "0" && "$daemon" == "0" ]]; then
         return   # nothing running; the next launch picks up the new binaries
@@ -718,9 +731,9 @@ relaunch_running_app() {
     echo "  (PLY_NO_RELAUNCH=1 skips this.)"
     nohup /bin/sh -c '
         sleep 1
-        pkill -TERM -x ply 2>/dev/null
+        pkill -TERM -a -x ply 2>/dev/null
         for _ in $(seq 1 40); do
-            pgrep -x ply >/dev/null 2>&1 || break
+            pgrep -a -x ply >/dev/null 2>&1 || break
             sleep 0.25
         done
         exec /usr/bin/open -a "$0"

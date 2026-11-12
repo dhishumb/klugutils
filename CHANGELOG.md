@@ -6,6 +6,17 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Fixed
+
+- **The installer relaunches a window that started its own daemon.**
+  After a cold start, the window that started plyd is plyd's parent,
+  and so an ancestor of every shell in a pane. macOS `pgrep` and
+  `pkill` leave out their caller's ancestors, so an install run inside
+  plyterm found no window, swapped the daemon and never relaunched
+  the window: it stayed on the old build until you quit it yourself.
+  The installer now counts and closes ancestor windows too, the way it
+  already found the daemon.
+
 ## [3.5.0] — 2026-11-11
 
 ### Added
