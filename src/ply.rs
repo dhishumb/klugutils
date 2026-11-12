@@ -655,6 +655,33 @@ pub(crate) fn no_window() -> bool {
         .any(|k| std::env::var(k).is_ok_and(|v| v == "1"))
 }
 
+/// What a pane needs that Ply doesn't pass on (3.25.1): `ply run`
+/// forwards the caller's PATH and nothing else; the pane gets plyd's
+/// environment. Issei reads `UV_PROJECT_ENVIRONMENT` to find a uv venv
+/// outside the project, so it goes as `env K=V` in front of the command
+/// (Ply execs argv with no shell: exact, no quoting; `env` execs the
+/// command in place, so the pane's process is still the command).
+pub const PANE_VARS: [&str; 1] = ["UV_PROJECT_ENVIRONMENT"];
+
+/// `PANE_VARS` that Pluck's own environment has.
+pub fn pane_vars() -> Vec<(String, String)> {
+    PANE_VARS
+        .iter()
+        .filter_map(|k| std::env::var(k).ok().map(|v| (k.to_string(), v)))
+        .collect()
+}
+
+/// `argv` with `env K=V …` in front when there is anything to pass.
+pub fn with_pane_env(argv: Vec<String>, vars: &[(String, String)]) -> Vec<String> {
+    if vars.is_empty() {
+        return argv;
+    }
+    let mut a = vec!["env".to_string()];
+    a.extend(vars.iter().map(|(k, v)| format!("{k}={v}")));
+    a.extend(argv);
+    a
+}
+
 /// A run to start in Ply: where, from which directory, the tab's title,
 /// whether `--keep` holds the pane when it ends, the command (argv, no
 /// shell) and the PATH it gets (Ply hands the caller's on).
@@ -1296,6 +1323,29 @@ pub(crate) mod tests {
     /// Ply 3.2.0's `focus-pane --json` (its contract), and its refusals.
     pub const FOCUSED: &str = include_str!("sources/testdata/ply-3.2-focus-pane.json");
     pub const FOCUS_GONE: &str = "Error: no such pane: 1\n";
+
+    /// Ply hands a pane PATH only: `UV_PROJECT_ENVIRONMENT` goes as
+    /// `env K=V` in front (a value with spaces stays one argument), and
+    /// nothing is added when there is nothing to pass.
+    #[test]
+    fn a_pane_gets_the_venv_variable_through_env() {
+        let argv = vec!["issei".to_string(), "launch".into(), "shop".into()];
+        assert_eq!(with_pane_env(argv.clone(), &[]), argv);
+        let vars = [(
+            "UV_PROJECT_ENVIRONMENT".to_string(),
+            "/Users/me/my venvs/shop".to_string(),
+        )];
+        assert_eq!(
+            with_pane_env(argv, &vars),
+            [
+                "env",
+                "UV_PROJECT_ENVIRONMENT=/Users/me/my venvs/shop",
+                "issei",
+                "launch",
+                "shop"
+            ]
+        );
+    }
     pub const FOCUS_OTHER_SESSION: &str = "Error: pane 1 is in session work, not demo\n";
     pub const FOCUS_OTHER_TITLE: &str =
         "Error: pane 1 is named \"job\", not \"demo-shop · local · run\"\n";

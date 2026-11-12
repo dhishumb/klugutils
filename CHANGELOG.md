@@ -1,5 +1,15 @@
 # Changelog
 
+## v3.25.1 — 2026-11-11
+
+- **`UV_PROJECT_ENVIRONMENT` reaches Issei in Ply.** `ply run` hands a
+  pane the caller's PATH and nothing else (Ply's session confirmed: the
+  rest is plyd's environment), so a venv outside the project named by
+  `UV_PROJECT_ENVIRONMENT` never reached Issei, in Run or in the debug
+  tab. It now goes as `env UV_PROJECT_ENVIRONMENT=…` in front of
+  `issei launch` (no shell; `env` execs Issei in place, so the pane's
+  process is still Issei). Only when Pluck's own environment has it.
+
 ## v3.25.0 — 2026-11-11
 
 - **The Debug tab.** "since debugger usually requres a terminal and an

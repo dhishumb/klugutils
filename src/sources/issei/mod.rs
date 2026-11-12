@@ -3552,6 +3552,7 @@ impl IsseiSource {
             _ => {
                 let mut argv = vec![bin];
                 argv.extend(self.launch_args(item)?);
+                let argv = ply::with_pane_env(argv, &ply::pane_vars());
                 (Self::ply_title(item)?, argv, true, true)
             }
         };

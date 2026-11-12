@@ -131,7 +131,7 @@ pub struct Job {
     /// `issei launch …` (the binary first), `--events` added here.
     pub issei: Vec<String>,
     pub kludge: PathBuf,
-    /// Set on `ply` (PATH, HOME, UV_PROJECT_ENVIRONMENT; Ply hands them on).
+    /// Set on `ply` (PATH: the one variable Ply hands on to the pane).
     pub env: Vec<(String, String)>,
     /// The 0600 events file.
     pub events: PathBuf,
@@ -832,12 +832,9 @@ impl super::IsseiSource {
             .filter(|r| r.is_dir())
             .or_else(|| self.home.clone())
             .unwrap_or_else(|| PathBuf::from("/"));
-        let mut env = vec![("PATH".to_string(), self.launch_path())];
-        for k in ["HOME", "UV_PROJECT_ENVIRONMENT"] {
-            if let Ok(v) = std::env::var(k) {
-                env.push((k.to_string(), v));
-            }
-        }
+        // Ply passes on PATH only; the rest goes through `env`.
+        let env = vec![("PATH".to_string(), self.launch_path())];
+        let issei = ply::with_pane_env(issei, &ply::pane_vars());
         let job = Job {
             name: name.clone(),
             cwd,
