@@ -6,6 +6,8 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [3.5.1] — 2026-11-11
+
 ### Fixed
 
 - **The installer relaunches a window that started its own daemon.**
