@@ -305,6 +305,21 @@ Help                      the keys; setting up Confluence search
   the engine list. Pluck never calls Confluence: Ermine opens the page
   and signs in as it does. Any other `https://` address with `{}` where
   the words go can be added as an engine (a Jira search, a docs site).
+- **Jira** (3.26.0): "jira needs a little more help our tickets have
+  format like PR....-21... the text and number with a - in the middle. i
+  also want to pull up stories by userid." Type a Jira key, in any case
+  (`proj-2134`): the first row is **Open PROJ-2134 in Jira**
+  (`<jira>/browse/PROJ-2134`). Type `@userid` (or `@me`): **Jira:
+  assigned to userid**, their issues newest first
+  (`<jira>/issues/?jql=assignee = "userid" ORDER BY updated DESC`,
+  encoded; `@me` is `assignee = currentUser()`). Both take `Enter`,
+  `Shift+Enter` and `Ctrl+Enter` as any page, and the search rows follow.
+  A key is letters, digits or `_` starting with a letter, a `-`, then
+  digits, and nothing else typed (`PROJ-` or `2134-PROJ` is not one).
+  The Jira address is Settings › Browser › **Jira address**; left empty,
+  it is Issei's `jira-url` (`issei settings get jira-url`, Issei 3.1.0),
+  read once per run in the background, never on a key. With neither,
+  there are no Jira rows.
 - **Tabs and Bookmarks** list once each time you open them (`ermine-cli
   --json tabs`, `--json bookmarks`), not on every key; typing filters
   what was listed. A tab reads `title · host`, with its panes indented
@@ -902,6 +917,7 @@ work as described under [Kludge](#kludge).
 │   Import curl                                                  │
 │ ▸ Import file…                                                 │
 │ ▸ Import from a link… an OpenAPI or Swagger link               │
+│ ▸ Export a collection… Postman or curl, into ~/Downloads       │
 │   Help                kludge http --help                       │
 │ Enter open   Ctrl+r reload   Left back   Esc                   │
 └──────────────────────────────────────────────────────────────┘
@@ -917,8 +933,42 @@ work as described under [Kludge](#kludge).
 | **Import curl** | Opens the **Import curl form** (below). Its grey text names the newest curl command on your clipboard by method and URL only (`from the clipboard: POST https://api.example.com/items?…`; headers and body can hold tokens, so they are never shown). A curl command is text that starts with `curl ` once trimmed (a `$ ` prompt in front is fine); clipboard Secrets are never offered. In the **Clipboard**, `Ctrl+i` on such an item opens the form on that one (the footer shows the key only on a curl command, and only with Kludge installed); `pluck import-curl` opens it from a terminal. |
 | **Import file…** | Type a path (`~` works) for an **Import …** row, or pick one of the files offered below: what `kludge http import` takes in `~/Downloads` and `~/Desktop` (and one folder level below), changed in the last 30 days, newest first — `.json` exports from Postman or Insomnia, OpenAPI `.yaml`/`.yml`, `.har`, and Bruno folders (with a `bruno.json`). A `.json` or `.yaml` is offered only when its start looks like such an export. Typing filters them. `Enter` imports into a run view (`imported Fake API (OpenAPI 3): 4 request(s), 1 folder(s)`), then HTTP loads again with the new collection; on a Bruno folder `Ctrl+Enter` imports it linked (`--link`: Kludge re-reads it later). The first time, macOS may ask whether Pluck may read Downloads and Desktop. |
 | **Import from a link…** | (3.24.0, Kludge 7.7.0) Type or paste a link to an API's definition, such as `http://localhost:8000/docs`, then `Enter` on **Import …**: `kludge http import <link> --json`, the link passed as it is, never through a shell. Typing runs nothing. The row then reads `Imported Orders API: 12 added, 3 updated, 1 removed, 4 kept`, and `Enter` on it opens the collection. When the link answers 401 or 403, the level shows Kludge's line and offers your token presets (`kludge http presets`), each with `cached, 12m left` or `fetches a token`; a preset that does not resolve shows dim with Kludge's reason and cannot be picked; with none, the level says the profile has none. `Enter` on a preset imports again with `--preset <PREFIX>`. **Paste a token** turns the search field into a hidden field (`Ctrl+e` shows it); the token you copied last (a JWT, or a long string with no spaces) is already in it, still hidden, and the hint says so. Type over it to use another. `Enter` imports with `--token -`: the token goes on stdin, never on a command line, never in Pluck's log, and is never saved. A link must start with `http://` or `https://`. With an older Kludge the row says `needs Kludge 7.7.0`. |
+| **Export a collection…** | (3.26.0, Kludge 8.1.0) "now that i have an import i need export :)". Pick a collection, then **Postman** (a Postman v2.1 `.postman_collection.json`) or **curl** (a `.sh` with one commented curl per request). Pluck runs `kludge http export <collection> --format postman\|curl --out <path> --json`, where `<path>` is a free name in `~/Downloads`: `flows.postman_collection.json`, then `flows-2.postman_collection.json`, `-3` and so on. It never overwrites (never `--force`); if another app takes the name meanwhile, the next one is tried once. The footer says `exported 2 requests (2 entries) to /Users/you/Downloads/…` and, when Kludge left secrets out (they are written as `{{NAME}}` with no value), `left out: API_KEY, OKTA_TOKEN (set them after importing)`. The path is copied to the clipboard. With an older Kludge the row says `Export needs Kludge 8.1.0 (this is 8.0.0)` and nothing runs. |
 | **Profile › *name* env** | After the profiles, one level per profile with its keys (`kludge profile show`, Kludge 5.19.0 or newer), in two groups, **HTTP** (the HTTP tab's `{{KEY}}`s) and **Env** (the environment of what a Kludge session starts). Each row is `KEY  value`; a secret value, or one Kludge hides because its name looks secret, shows as `••••••••` until `Ctrl+e`, which fetches the real values for that profile and hides them again on a second press, when you leave the profile's levels or when the panel closes. `Ctrl+c` copies a key's real value, kept out of Pluck's history. `Enter` edits a value: the search field becomes the value (dots for a secret until `Ctrl+e`), filled with the real value; `Ctrl+s` turns secret on or off; `Enter` saves it (`kludge profile set`, the value on stdin, never on a command line), `Esc` cancels. `Ctrl+n` in **HTTP** or **Env** adds a key: type its name (letters, digits and `_`, not starting with a digit), `Enter`, then its value as above. `Ctrl+Backspace` deletes a key once you press it a second time within 3 s (`kludge profile unset`). With an older Kludge the level says `needs a newer Kludge (update Kludge)` and nothing else. |
 | **Help** | `kludge http --help`. |
+
+### Flows (3.26.0)
+
+"i have a collection to run workflows. the endpoints are two
+excuteFlow/{{flowid}} and previewFlowid{{flowid}}. i need a way to
+persist something like name of flow/ flowid, requestbody and headers.
+... selecting each of them would give me a list of flow names that i
+have selected." With Kludge 8.1.0 a collection can keep **flows**
+(Kludge's entries): a name, vars (`FLOW_ID=1234`), a body and extra
+headers, kept beside the collection, never as a request.
+
+- **Which requests.** When you open a collection, Pluck asks Kludge once
+  which flows it has (`kludge http entries <collection> --json`; again
+  only after HTTP lists again). With any, each of its requests opens a
+  level (its grey tag reads `flows`) instead of its details. Kludge
+  decides which flows apply to a request (those whose vars its URL
+  uses), so `executeFlow/{{FLOW_ID}}` and `previewFlow{{FLOW_ID}}` list
+  the same ones. A collection without flows is as before.
+- **The level** (`kludge http entries <request> --json`, once when you
+  open it): **As saved** first, then a row per flow, its vars in grey.
+
+  | Key | On a flow | On **As saved** |
+  | --- | --- | --- |
+  | `Enter` | send it with the flow (`kludge http send <request> --entry <name>`), into a run view, as any send | send the request as saved |
+  | `Shift+Enter` | Edit and send, filled from the flow (`http show <request> --entry <name>`), sent with `--entry <name> --edit -`; the Auth row as always | Edit and send the request |
+  | `Ctrl+Backspace` twice | delete the flow (`kludge http entries delete <collection> <name>`) | — |
+
+  On the request's own row `Ctrl+Enter` still sends it as saved, and
+  `Ctrl+Shift+Enter`, `Ctrl+c` and `Ctrl+Shift+e` work as before. A value
+  Kludge masks (`********`) stays masked; Pluck never asks for
+  `--reveal`.
+- **Adding one** is importing a curl into the collection (see the Import
+  curl form).
 
 ### Sends, formatted
 
@@ -1097,6 +1147,21 @@ sits under that field; for a taken name, `Ctrl+Enter again replaces it`
 command goes to Kludge on stdin, never on a command line or in the log,
 and closing the panel drops it.
 
+**A curl that matches a request** (3.26.0, Kludge 8.1.0): "uploading a
+curl to this collection would just create entries for flowname and not
+add anymore endpoints to collections". The preview names the collection
+(`--collection <c> --dry-run`). When Kludge says the curl matches one of
+its requests, the form becomes Curl command, Collection and **Flow
+name**: the preview says what it matched, the vars it captured, the
+headers the flow keeps and those it drops (Authorization, Cookie, Host,
+Content-Length, and any the request has already). The flow name starts
+as Kludge's (the first value captured; empty, `required`, when it
+captured none). `Ctrl+Enter` adds it (`--entry <name>`), and the footer
+says `added flow 9012 to executeFlow`; the panel opens at that request.
+A name the collection has already is said under the field, and
+`Ctrl+Enter` again replaces it (`--replace`), or type another name. A
+curl that matches no request imports as a request, as before.
+
 Naming the collection and request, the preview and `--replace` need a
 Kludge 6.4.0 or newer. With 6.3.1 or older the form has the
 command and its method and URL only, says `needs a newer Kludge to name
@@ -1134,7 +1199,7 @@ or later)`.
 | **Env** | Each project › **local**, **dev**, **qa**, **prod** › each app › its keys (`issei env show`), each row `KEY  value`. Exactly like a [Kludge profile's keys](#kludge): a secret shows as `••••••••` until `Ctrl+e`, which fetches the project's values with the secrets and hides them again on a second press, when you leave the project's levels or when the panel closes. `Ctrl+c` copies a key's real value (never the dots), kept out of Pluck's history. `Enter` edits a value in the search field (dots for a secret until `Ctrl+e`), filled with the real value; `Ctrl+s` turns secret on or off; `Enter` saves it (`issei env set`, the value on stdin, never on a command line); Issei's own line says what happened (`demo-shop/demo-api local API_TOKEN: set (secret)`). Secret on or off is passed only when you changed it, because Issei applies it to the key in every env of the app; a new key is otherwise marked secret by its name, as Issei does. `Ctrl+n` in an app's keys (or on an app in an env) adds a key: its name, `Enter`, then its value. `Ctrl+Backspace` pressed twice within 3 s deletes a key (`issei env unset`). |
 | **Run** | Launches running in Ply tabs first (**Running in Ply**, below). Then one row per saved run profile (`(profile) · run · 3 apps`) and one per project (`2 apps`); the env each one launches in is its grey tag (`local`). Profiles that Issei 3.0 makes for each app on its own are left out (the app's project row already launches it). `Left` and `Right` change the env on the row, `local → dev → qa → prod` and round; Pluck remembers it per project and per profile (`run_envs` in config.json), and a profile starts on its own env. `Enter` runs it: `issei launch <project> --env <env> --mode run`, or for a profile `issei launch --profile <name>` (its own env and mode; `--env <env>` added when you changed the env). `Ctrl+t` tests it (`--mode test`). `Shift+Enter` debugs it in a Debug tab (**The Debug tab**, below). With Issei 1.8.0 the row's hint ends with the env policy its launch will use (`· env policy replace`). With Ply 2.7.0 `Enter` first asks where it should run (**Where a launch runs**, below); **Here in Pluck** is what follows: a run view, `starting api:8000 web:3000`, each app's output as `web  \| <line>` (its stderr dim, `!`), `api  up`, `all up`, a failure as `fail api: …`, and at the end `torn down · 2 files restored`. A launch keeps going when you leave the view (`Esc`) or close the panel: it belongs to Pluck's daemon. Its row's tag adds how it is going (`local · running 3 m · 3 up`, `local · test: stopped`, `qa · local: failed` when the run is in another env than the one now on the row); `Enter` on a running one shows it, `Ctrl+o` shows the last one. `Ctrl+k` in the view stops it with one SIGTERM, never a kill: Issei stops every app and puts each `.env` back, and the view says `stopping…`, then `still stopping…` after 20 s (Pluck still sends nothing more; Issei's own grace kills what does not stop). On **prod** the first `Enter` (or `Ctrl+t`) says `Enter again runs on prod · Esc cancels`; the second within 3 s goes on (the place picker then runs it on one `Enter`), and `Esc` forgets it and stays on the row. When pre-flight warnings refuse a launch (a `.env.local` next to the `.env`, say), the view lists them and `Ctrl+Enter` (on the row or in the view) launches it with `--force`; pre-flight errors (a port in use, a blank required value) cannot be forced. Of the apps' output the last 1 MiB is kept (the oldest lines go first); Issei's own lines are always kept. |
 | **Run › Restore after a crash** | With Issei 1.6.0 or later, opening it lists what `issei restore --dry-run` finds open, one row per run: `run 2 · demo-web`, then when it started, its owner (`owner dead (pid 4569)`: the issei that ran it is gone; `owner alive`: a launch running now, in Issei's TUI, a terminal or Pluck; `owner unknown`: a run from before Issei 1.6.0), how many files and apps, and `restore` or `skip`. `Enter` on a run shows its `.env` files and their backups and its apps. The last row, **Restore 2 runs**, pressed twice within 3 s, restores exactly the runs listed as `restore` (`issei restore --run 1 --run 4` with Issei 1.6.1): it stops the apps they left and puts their `.env` files back. A running launch is always skipped. A run with `owner unknown` is restored too, and its hint says so: if it is in fact a launch running now, it is stopped. The view has a line per run, then Issei's summary (`restored 1 file(s), stopped 0 app(s), skipped 1 run(s) still running`) and each error on its own line; the log keeps the counts. With Issei 1.6.2, a restore that could not put a file back (its `.env.issei.bak` is gone, or its directory cannot be written) ends with its errors listed and a summary like `no file put back, stopped 0 app(s), 1 error`. Issei keeps that run open with just that file, and its row then starts with `1 file could not be put back: fix it by hand, then restore again` (`Enter` shows the error). Fix the file by hand, then restore again: that closes the run. With Issei 1.6.3 the list itself says so before any restore: a run whose `.env.issei.bak` is gone while its `.env` still holds what issei wrote starts with `1 file LOST (backup gone): fix it by hand, then restore again`, a run with files back already says `1 file (1 back already)`, and `Enter` shows each file's state (`backup`: its backup goes back over it; `delete`: there was no original, so issei's file is deleted; `resolved`: back already, nothing to do; `LOST`). The summaries count those files (`would restore 2 file(s), 1 back already, 1 LOST (backup gone), stop 0 app(s)`; after a restore `… 1 not put back …`), and a restore that put nothing back never says `restored`. A file in a directory Issei could not write is listed as `backup` again; its row keeps `1 file could not be put back` from the last restore. With Issei 1.7.0 Issei says itself why: the row starts with `last restore failed: Permission denied: fix it, then restore again` (also after Pluck's daemon restarts, or after a restore in Issei's TUI), `Enter` shows the whole message under the file, and a restore's summary counts each outcome on its own (`put back 1 file(s), deleted 1 (no original), 1 back already, 1 LOST (backup gone), 1 error, stopped 0 app(s)`): LOST is a lost backup, an error anything else, such as a directory it cannot write. If a run closed between the list and the restore, the list is simply read again. It is refused while one of Pluck's own launches runs. With Issei 1.4 or 1.5 it is one row: `issei restore` on a second `Enter`, which treats every launch that is not over as crashed (use it when none is running). |
-| **Stories** | `issei story list`: `KEY  summary`, its state and status in grey. `Enter` shows the story (`issei story show`): state, status, type, source, URL, its repos and their branches, the text, the notes. `Ctrl+Enter` (Issei 3.0.0) is **Branch in Kludge's Git tab**: Pluck reads the story's repos (`issei story show --json`), asks which one when there are several, then where to open it (the place picker), and runs `kludge --tab g` there; before Issei 3.0.0 it puts every repo on its feature branch (`issei story prep`) in a run view. `Ctrl+c` copies the story's URL. |
+| **Stories** | (3.26.0) Type a Jira key in any case (`proj-2134`): **Add story PROJ-2134** comes first, and `Enter` runs `issei story add PROJ-2134` and lists your stories again; a key you have already is just its row. Type `@userid` (or `@me`): **Find @userid's open Jira issues**; `Enter` (never a key you type) lists them (`issei story find @userid --json`, Issei 3.1.0): `KEY  status  summary  assignee`, a grey `stored` on the ones you have. `Enter` adds one, or opens one you have, as below; **Include done** lists them with `--all`. When Issei has no Jira address or token (or Jira says 401 or 403), the level says to set them in Run › Projects › Token (Settings › Jira URL, then Set Jira token); an unknown user shows Issei's line; none says `no open issues for @userid`. Before Issei 3.1.0 the `@` row says it needs 3.1.0. `issei story list`: `KEY  summary`, its state and status in grey. `Enter` shows the story (`issei story show`): state, status, type, source, URL, its repos and their branches, the text, the notes. `Ctrl+Enter` (Issei 3.0.0) is **Branch in Kludge's Git tab**: Pluck reads the story's repos (`issei story show --json`), asks which one when there are several, then where to open it (the place picker), and runs `kludge --tab g` there; before Issei 3.0.0 it puts every repo on its feature branch (`issei story prep`) in a run view. `Ctrl+c` copies the story's URL. |
 | **Lint** | Opening it runs `issei lint`: errors first (`error  demo-shop/demo-api/qa PORT: duplicate port (…)`), then warnings; its row says how many (`6 errors · 9 warnings`, `clean`); `no findings` when there are none. `Enter` shows a finding in full and where to edit it. `Ctrl+r` runs it again. |
 | **Doctor** | `issei doctor`: the local model servers and their model counts, the ACP command, Kludge's store, the agent setting and the verdict. |
 | **Token** | (Issei 2.2.0, Pluck 3.19.0.) The first row says where Issei's work token came from and when it expires (`token: cached, expires in 42m · auth.example.com`), or the line Issei said when it could not get one (`issei: no token endpoint set (Settings › token: url)`); `Enter` on it shows the details, `Ctrl+r` checks again. **Refresh** fetches a new one. **Test** runs `issei token test`: type a story KEY first to test with it (the row becomes **Test with KEY**), then `Enter`; the view shows a line per step (the token, the call and its status, what was found) and Issei's error when it failed. **Set Jira token** and **Set client secret** open the value field, typed hidden; the value goes to Issei on stdin only, never on a command line or into Pluck's log. **Clear…** lists the Jira token, the client secret and the cached token; `Enter` twice within 3 s clears one. **Settings** lists the work settings (Jira, the story API, the token endpoint) with their values, a secret one as `********`; `Enter` edits one in the value field (a secret one starts empty and goes on stdin), and what Issei refused (`issei: jira-auth: basic or bearer`) shows under the setting. Pluck never asks Issei for the token itself. With an Issei before 2.2.0 the level says `needs Issei 2.2.0`. |
@@ -1836,6 +1901,10 @@ credentials). See [Artifactory](#artifactory).
   says which search path it took (Cloud's `/wiki/search` for
   `atlassian.net`, Server and Data Center's `/dosearchsite.action`
   otherwise). `http://` is refused.
+- **Jira address** (3.26.0, `browser_jira`) — where a typed key
+  (`PROJ-2134`) or `@userid` opens (`https://jira.work.example`). Saving
+  it empty means Issei's `jira-url`, read once per run; the line under
+  the field says which.
 - **The engines** — one field each (`browser_engines`): an `https://`
   address with `{}` once, where the words go. Edit one in place, remove
   it, or add another (a name and its address). Google is there by

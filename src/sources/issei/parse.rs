@@ -1289,6 +1289,60 @@ pub fn story(json: &str) -> Result<Story, String> {
     serde_json::from_str(json).map_err(|e| format!("story show: {e}"))
 }
 
+// ───────── 3.26.0: Issei 3.1.0's `story find` ─────────
+
+/// The first Issei with `story find <query> [--all] --json` (and whose
+/// `story add` takes a lower-case key).
+pub const STORY_FIND: (u32, u32, u32) = (3, 1, 0);
+/// What `story find` exit 3 (no Jira URL, no token, a 401 or 403) says:
+/// where Pluck sets them (Run › Projects › Token).
+pub const JIRA_UNSET: &str = "set the Jira address and token in Run › Projects › Token \
+     (Settings › Jira URL, then Set Jira token)";
+
+/// An issue of `story find --json` (Issei 3.1.0): `stored` when it is one
+/// of your stories already.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Issue {
+    pub key: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(rename = "type", default)]
+    pub kind: Option<String>,
+    /// The display name.
+    #[serde(default)]
+    pub assignee: Option<String>,
+    #[serde(default)]
+    pub updated: Option<String>,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub stored: bool,
+}
+
+impl Issue {
+    /// `KEY  status  summary  assignee`, what is missing left out.
+    pub fn line(&self) -> String {
+        [
+            Some(self.key.as_str()),
+            self.status.as_deref(),
+            Some(self.summary.as_str()),
+            self.assignee.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("  ")
+    }
+}
+
+pub fn issues(json: &str) -> Result<Vec<Issue>, String> {
+    serde_json::from_str(json).map_err(|e| format!("story find: {e}"))
+}
+
 impl Story {
     /// The row's hint: `state · status` (the state alone without one).
     pub fn hint(&self) -> String {

@@ -266,6 +266,9 @@ pub struct Fake {
     /// unusable preset with its reason on stderr, `http show --json` has
     /// `edit.auth`.
     pub v77: AtomicBool,
+    /// 3.26.0: `http export --out <path>` says these exist (another app
+    /// took the name after Pluck looked).
+    pub export_taken: Mutex<Vec<String>>,
 }
 
 /// Kludge 7.7.0's import from a link (its contract, not a live read).
@@ -280,6 +283,42 @@ pub const LINK_401: &str =
     "kludge: http import: http://localhost:8000/secured/docs answered 401 Unauthorized\n";
 /// The token the link tests paste (fake).
 pub const PASTED_TOKEN: &str = "fake_pasted_tok_9a8b7c6d5e4f3a2b1c0d";
+
+/// Kludge 8.1.0's flows and export as pinned by Kludge (its plan
+/// docs/plans/http-export-and-entries.md, 70213c4 and db28e36): spec
+/// fixtures, not a live read (8.1.0 is being built).
+pub const ENTRIES_81: &str = include_str!("../testdata/kludge-8.1-spec-http-entries.json");
+pub const ENTRIES_DELETE_81: &str =
+    include_str!("../testdata/kludge-8.1-spec-http-entries-delete.json");
+pub const EXPORT_81: &str = include_str!("../testdata/kludge-8.1-spec-http-export.json");
+pub const EXPORT_EXISTS_81: &str =
+    include_str!("../testdata/kludge-8.1-spec-http-export-exists-stderr.txt");
+pub const DRY_ENTRY_81: &str =
+    include_str!("../testdata/kludge-8.1-spec-http-import-dry-entry.json");
+pub const DRY_UNNAMED_81: &str =
+    include_str!("../testdata/kludge-8.1-spec-http-import-dry-entry-unnamed.json");
+pub const DRY_REQUEST_81: &str =
+    include_str!("../testdata/kludge-8.1-spec-http-import-dry-request.json");
+pub const IMPORT_ENTRY_81: &str =
+    include_str!("../testdata/kludge-8.1-spec-http-import-entry.json");
+pub const ENTRY_EXISTS_81: &str =
+    include_str!("../testdata/kludge-8.1-spec-http-import-entry-exists-stderr.txt");
+pub const SHOW_ENTRY_81: &str = include_str!("../testdata/kludge-8.1-spec-http-show-entry.json");
+
+/// The `flows` collection 8.1.0's tests add to `http ls`.
+pub fn flows_collection(f: &Fake) {
+    let mut v = f.imported.lock().unwrap();
+    for (method, name, url) in [
+        ("POST", "executeFlow", "{{BASE}}/executeFlow/{{FLOW_ID}}"),
+        ("GET", "previewFlow", "{{BASE}}/previewFlow{{FLOW_ID}}"),
+        ("GET", "listFlows", "{{BASE}}/listFlows"),
+    ] {
+        v.push(serde_json::json!({
+            "collection": "flows", "name": name, "method": method,
+            "path": format!("flows/{name}"), "url": url
+        }));
+    }
+}
 
 /// The verbs Kludge 7.1.0 reads a `-` query for, and where the `-` is.
 pub(crate) fn stdin_query_at(a: &[&str]) -> Option<usize> {
@@ -334,6 +373,38 @@ impl Fake {
                 "method": "GET", "path": "curl/GET /ping", "url": "http://127.0.0.1:8080/ping"
             }));
             return ok(String::new(), IMPORT_CURL);
+        }
+        // 3.26.0: Kludge 8.1.0 matches the curl against the collection's
+        // requests: `executeFlow/…` is a flow (named `9012`, taken unless
+        // `--replace`), `listFlows` one that captures nothing.
+        if self.version.lock().unwrap().contains("8.1") && flag("--collection").is_some() {
+            if a.contains(&"--dry-run") {
+                return ok(
+                    if cmd.contains("executeFlow") {
+                        DRY_ENTRY_81
+                    } else if cmd.contains("listFlows") {
+                        DRY_UNNAMED_81
+                    } else {
+                        DRY_REQUEST_81
+                    }
+                    .to_string(),
+                    "",
+                );
+            }
+            if let Some(name) = flag("--entry") {
+                let replace = a.contains(&"--replace");
+                if *name == "9012" && !replace {
+                    return fail(1, ENTRY_EXISTS_81);
+                }
+                let mut v: serde_json::Value = serde_json::from_str(IMPORT_ENTRY_81).unwrap();
+                v["entry"] = (*name).into();
+                if cmd.contains("listFlows") {
+                    v["matched"] = "flows/listFlows".into();
+                }
+                v["created"] = (!replace).into();
+                v["updated"] = replace.into();
+                return ok(v.to_string(), "");
+            }
         }
         if a.contains(&"--dry-run") {
             return ok(DRY_RUN.to_string(), "");
@@ -667,6 +738,30 @@ impl Runner for Fake {
             }
             ["http", "providers", ..] => ok(PROVIDERS),
             ["http", "history", "-n", ..] => ok(HISTORY_LIST),
+            // 3.26.0 (Kludge 8.1.0): flows and export.
+            ["http", "entries", "delete", _, name, "--json"] => {
+                let mut v: serde_json::Value = serde_json::from_str(ENTRIES_DELETE_81).unwrap();
+                v["entry"] = (*name).into();
+                ok(&v.to_string())
+            }
+            ["http", "entries", "flows", "--json"] => ok(ENTRIES_81),
+            ["http", "entries", p, "--json"] if p.starts_with("flows/") => ok(ENTRIES_81),
+            ["http", "entries", _, "--json"] => ok("[]"),
+            ["http", "export", c, "--format", format, "--out", out, ..] => {
+                if self.export_taken.lock().unwrap().iter().any(|t| t == out) {
+                    return usage(
+                        1,
+                        &EXPORT_EXISTS_81
+                            .replace("/Users/me/Downloads/flows.postman_collection.json", out),
+                    );
+                }
+                let mut v: serde_json::Value = serde_json::from_str(EXPORT_81).unwrap();
+                v["collection"] = (*c).into();
+                v["format"] = (*format).into();
+                v["path"] = (*out).into();
+                ok(&v.to_string())
+            }
+            ["http", "show", _, "--entry", _, "--json", ..] => ok(SHOW_ENTRY_81),
             ["http", "show", _, "--json", ..] if self.v77.load(Ordering::Relaxed) => ok(SHOW_77),
             ["http", "show", _, "--json", ..] => ok(SHOW_JSON),
             ["cloud", "login", ..] => ok(LOGIN),
@@ -916,6 +1011,7 @@ pub fn fake_runner(old: bool) -> Arc<Fake> {
         refuse_edit: AtomicBool::new(false),
         version: Mutex::new(""),
         v77: AtomicBool::new(false),
+        export_taken: Mutex::new(Vec::new()),
     })
 }
 

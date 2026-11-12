@@ -8,7 +8,8 @@
 //!   Env            project › local | dev | qa | prod › app › its keys
 //!   Run            a row per saved profile and per project (3.24.0),
 //!                  Restore after a crash (1.6.0: the open runs first)
-//!   Stories        `story show` (Enter), `story prep` (Ctrl+Enter)
+//!   Stories        `story show` (Enter), branch (Ctrl+Enter); a typed key
+//!                  adds one, `@userid` finds theirs in Jira (3.26.0)
 //!   Lint           the findings, errors first
 //!   Doctor
 //!   Help
@@ -77,6 +78,22 @@
 //! and per profile, the env on the row (Left and Right, config
 //! `run_envs`); Enter runs, `Ctrl+t` tests, Shift+Enter debugs in 3.25.0.
 //! Issei 3.0.0's per-app profiles (`"default": true`) are left out.
+//!
+//! 3.26.0 (plan `docs/plans/pluck-flows-export-jira.md`): "jira needs a
+//! little more help our tickets have format like PR....-21... the text
+//! and number with a - in the middle. i also want to pull up stories by
+//! userid." At Stories, a Jira key typed whole (`browser::jira_key`, any
+//! case) that is not stored yet is `Add story PROJ-2134`, first: `issei
+//! story add PROJ-2134` (upper case), then Stories lists again; a stored
+//! one is just its row. `@userid` (`@me`) is `Find @userid's open Jira
+//! issues`: Enter (never a keypress) opens its level (child `FIND`), `issei
+//! story find @userid --json` on a thread (Issei 3.1.0; before, the row
+//! says what it needs). Each issue reads `KEY  status  summary
+//! assignee`; a stored one is tagged `stored` and opens as a story, any
+//! other is added on Enter. `Include done` lists them with `--all`. Exit
+//! 3 (no Jira URL or token, a 401 or 403) says where Pluck sets them
+//! (Token › Settings, Set Jira token), exit 1 Issei's line, `[]` `no open
+//! issues for @userid`.
 
 pub mod debug;
 pub mod inply;
@@ -92,6 +109,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use super::browser::{jira_key, jira_person};
 use super::cli::{self, Armed, Bin, Runner, Tool};
 use super::env::{EnvEntry, Envs, KeyEdit, KeyEditor};
 use super::{Action, Body, Detail, RunState, Source, SourceId, Span, Waker};
@@ -136,6 +154,8 @@ pub const PICK: usize = usize::MAX;
 /// The child index of a chooser (3.25.0: the debug chooser, a story's
 /// repos), before any picker.
 pub const CHOOSE: usize = usize::MAX - 1;
+/// The child index of a person's Jira issues (3.26.0: `Op::Find`).
+pub const FIND: usize = usize::MAX - 2;
 
 /// Issei's calls in the log and in what a failure says.
 pub const TOOL: Tool = Tool {
@@ -282,6 +302,17 @@ pub enum Item {
         key: String,
         url: Option<String>,
     },
+    /// 3.26.0: `Add story KEY` (a key typed at Stories), or an issue `story
+    /// find` listed that is not stored yet: Enter runs `story add KEY`.
+    StoryAdd {
+        key: String,
+    },
+    /// 3.26.0 (Issei 3.1.0): `who`'s Jira issues (`story find @who
+    /// --json`; `all`: `--all`, done ones too), a level loaded on Enter.
+    StoryFind {
+        who: String,
+        all: bool,
+    },
     Lint,
     /// A lint finding: its detail's text.
     Finding {
@@ -394,6 +425,7 @@ impl Item {
                 | Item::Places { .. }
                 | Item::AppPolicy { .. }
                 | Item::Token
+                | Item::StoryFind { .. }
         )
     }
 
@@ -548,6 +580,11 @@ pub enum Op {
     /// `Ctrl+Enter` on a story with Issei 3.0.0: Branch in Kludge's Git
     /// tab (its repos read first).
     Branch(usize),
+    /// Enter on `Find @who's open Jira issues` (3.26.0): the level of
+    /// node `n`, reached as child `FIND`.
+    Find(usize),
+    /// Enter on `Add story KEY` or an issue not stored yet: `story add`.
+    AddStory(usize),
 }
 
 /// What Shift+Enter (or Enter in the chooser) did (3.25.0).
@@ -673,6 +710,14 @@ enum Payload {
     Refreshed(Result<token::Status, String>),
     /// The Settings level: `settings get --json`'s work keys.
     Settings(Result<Vec<token::Setting>, String>),
+    /// A person's issues (`story find --json`, 3.26.0).
+    Found(Result<Vec<parse::Issue>, String>),
+    /// `story add KEY` ended (node `n`'s row); Err: Issei's line.
+    StoryAdded {
+        key: String,
+        node: usize,
+        got: Result<(), String>,
+    },
     /// A `token set` or `settings set` ended: the footer line; `key`: the
     /// setting (its row says a refusal, and the level lists again).
     WorkSaved {
@@ -789,6 +834,14 @@ pub struct IsseiSource {
     setting_errors: HashMap<String, String>,
     /// What is typed at the Token level: Test's KEY.
     test_key: String,
+    /// 3.26.0: the person's issues shown (child `FIND`), the nodes of the
+    /// rows typing makes at Stories (`Add story KEY`, `Find @who…`), the
+    /// stored issues `story find` listed (their `stored` tag), and the
+    /// keys added here (stored, as Stories lists again).
+    finder: Option<usize>,
+    story_nodes: HashMap<Item, usize>,
+    found_stored: std::collections::HashSet<usize>,
+    added: std::collections::HashSet<String>,
     /// Bumped when the tree resets: work started before is dropped.
     epoch: u64,
     tx: Sender<Done>,
@@ -1382,6 +1435,84 @@ fn s(v: &[&str]) -> Vec<String> {
     v.iter().map(|x| x.to_string()).collect()
 }
 
+// ───────── 3.26.0: Jira keys and people in Stories ─────────
+
+/// What a person's empty issues level says.
+fn no_issues(who: &str, all: bool) -> String {
+    if all {
+        format!("no issues for @{who}")
+    } else {
+        format!("no open issues for @{who}")
+    }
+}
+
+/// A person's issues (`story find`): `Include done` first (open ones
+/// only), then a row per issue, `KEY  status  summary  assignee`; a
+/// stored one is a story (Enter opens it, as Stories), any other adds it.
+fn found_level(item: &Item, list: &[parse::Issue]) -> Vec<Built> {
+    let mut v = Vec::new();
+    if let Item::StoryFind { who, all: false } = item {
+        v.push(Built::lazy(
+            "Include done",
+            &format!("issei story find @{who} --all"),
+            Item::StoryFind {
+                who: who.clone(),
+                all: true,
+            },
+        ));
+    }
+    v.extend(list.iter().map(|i| {
+        if i.stored {
+            Built::leaf(
+                &i.line(),
+                "stored · Enter details",
+                Item::Story {
+                    key: i.key.clone(),
+                    url: Some(i.url.clone()).filter(|u| !u.is_empty()),
+                },
+            )
+        } else {
+            Built::leaf(
+                &i.line(),
+                &format!("Enter adds it: issei story add {}", i.key),
+                Item::StoryAdd { key: i.key.clone() },
+            )
+        }
+    }));
+    v
+}
+
+/// `story find … --json` (Issei 3.1.0): the issues, or what to say. Exit
+/// 3 (no Jira URL or token, a 401 or 403) says where to set them; exit 1
+/// (not found, an unknown user) is Issei's line. Logged as `call` is.
+fn find_call(r: &dyn Runner, args: &[String]) -> Result<Vec<parse::Issue>, String> {
+    let t = Instant::now();
+    let (code, res) = r.run(args, TOKEN_TIMEOUT, None);
+    let said = match &res {
+        Err(command::Failure::Exit(err)) => Some(err.clone()),
+        _ => None,
+    };
+    let out = cli::reported(&TOOL, args, TOKEN_TIMEOUT, t, code, res);
+    match (out, code, said) {
+        (Ok(o), _, _) => read(args, parse::issues(&o.text)),
+        (Err(_), _, Some(err)) if parse::store_closed(&err).is_some() => {
+            Err(parse::store_closed(&err).unwrap_or_default())
+        }
+        (Err(_), Some(3), Some(err)) => {
+            let line = cli::error_text(&err);
+            let first = line.lines().next().unwrap_or("");
+            Err(format!("{}\n{first}", parse::JIRA_UNSET))
+        }
+        (Err(_), Some(1), Some(err)) => Err(err
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("story find failed")
+            .to_string()),
+        (Err(e), _, _) => Err(e),
+    }
+}
+
 impl IsseiSource {
     pub fn new(bin: PathBuf) -> IsseiSource {
         let mut k = IsseiSource::with_runner(Arc::new(Bin(bin.clone())), bin);
@@ -1442,6 +1573,10 @@ impl IsseiSource {
             work_edit: None,
             setting_errors: HashMap::new(),
             test_key: String::new(),
+            finder: None,
+            story_nodes: HashMap::new(),
+            found_stored: std::collections::HashSet::new(),
+            added: std::collections::HashSet::new(),
             epoch: 0,
             tx,
             rx,
@@ -1521,6 +1656,8 @@ impl IsseiSource {
             self.picker
         } else if i == CHOOSE {
             self.chooser
+        } else if i == FIND {
+            self.finder
         } else {
             self.kids_of(at)?.get(i).copied()
         }
@@ -1843,6 +1980,42 @@ impl IsseiSource {
                     let kids = got.map(|l| settings_level(&l));
                     self.loaded(n, kids);
                 }
+                (Target::Kids(n), Payload::Found(got)) => {
+                    let kids = got.map(|list| found_level(&self.nodes[n].item, &list));
+                    self.loaded(n, kids);
+                    let stored: Vec<usize> = self
+                        .kids_of(n)
+                        .into_iter()
+                        .flatten()
+                        .copied()
+                        .filter(|&c| matches!(self.nodes[c].item, Item::Story { .. }))
+                        .collect();
+                    self.found_stored.extend(stored);
+                }
+                (_, Payload::StoryAdded { key, node, got }) => match got {
+                    Ok(()) => {
+                        say!("issei: added story {key}");
+                        self.status.push(format!("added {key} to your stories"));
+                        self.added.insert(key.clone());
+                        // An issue `story find` listed is stored now.
+                        if let Some(nd) = self.nodes.get_mut(node)
+                            && matches!(nd.item, Item::StoryAdd { .. })
+                        {
+                            nd.item = Item::Story {
+                                key: key.clone(),
+                                url: None,
+                            };
+                            nd.hint = "stored · Enter details".into();
+                            self.found_stored.insert(node);
+                        }
+                        if let Some(st) = self.find(&Item::Stories) {
+                            self.idle_below(st);
+                        }
+                    }
+                    Err(e) => self
+                        .status
+                        .push(format!("{key}: {}", e.lines().next().unwrap_or(""))),
+                },
                 (_, Payload::WorkSaved { key, ok, msg }) => {
                     if let Some(k) = key {
                         if ok {
@@ -2035,6 +2208,14 @@ impl IsseiSource {
                     }
                 });
             }
+            Item::StoryFind { who, all } => self.spawn(target, wake, move |r| {
+                let mut args = s(&["story", "find", &format!("@{who}")]);
+                if all {
+                    args.push("--all".into());
+                }
+                args.push("--json".into());
+                Payload::Found(find_call(r, &args))
+            }),
             Item::Stories => self.spawn(target, wake, |r| {
                 let args = s(&["story", "list", "--json"]);
                 Payload::Kids {
@@ -2230,6 +2411,7 @@ impl IsseiSource {
                 }
             }
             (Item::Lint, None) => self.lint_tally.clone().unwrap_or(tag),
+            (Item::Story { .. }, None) if self.found_stored.contains(&n) => "stored".into(),
             (Item::DebugApp { .. }, None) => self.debug_tag(n),
             (Item::OpenRun { restore, .. }, None) => {
                 if *restore { "restore" } else { "skip" }.into()
@@ -2283,6 +2465,20 @@ impl IsseiSource {
         };
         if kids.is_empty() {
             rows.push(Self::info(empty_line(&self.nodes[n].item), INFO_ID));
+            return rows;
+        }
+        // A person's issues: none (the level is only `Include done`).
+        if let Item::StoryFind { who, all } = &self.nodes[n].item
+            && kids
+                .iter()
+                .all(|&c| matches!(self.nodes[c].item, Item::StoryFind { .. }))
+        {
+            rows.extend(
+                kids.iter()
+                    .enumerate()
+                    .map(|(i, &c)| self.row(c, Some(i), String::new())),
+            );
+            rows.push(Self::info(&no_issues(who, *all), INFO_ID));
             return rows;
         }
         rows.extend(kids.iter().enumerate().map(|(i, &c)| {
@@ -2460,6 +2656,8 @@ impl IsseiSource {
                 format!("{m}c copy URL"),
             ],
             Item::Session { .. } => vec!["Enter type it there".into()],
+            Item::StoryAdd { .. } => vec!["Enter add it to your stories".into()],
+            Item::StoryFind { .. } => vec!["Enter find them (issei story find)".into()],
             Item::TokenStatus => vec!["Enter details".into(), format!("{m}r check again")],
             Item::TokenRefresh => vec!["Enter refresh".into()],
             Item::TokenTest => vec!["type a KEY (optional)".into(), "Enter test".into()],
@@ -2533,6 +2731,8 @@ impl IsseiSource {
             Item::Place { .. } | Item::GoTo { .. } => Action::Issei(Op::RunIn(n)),
             Item::DebugApp { row, .. } => Action::Issei(Op::DebugStart { row: *row }),
             Item::Branch { .. } => Action::Issei(Op::Pick(n)),
+            Item::StoryAdd { .. } => Action::Issei(Op::AddStory(n)),
+            Item::StoryFind { .. } => Action::Issei(Op::Find(n)),
             Item::PolicyPick { .. } => Action::Issei(Op::SetPolicy(n)),
             Item::EnvKey { .. } | Item::TokenSet { .. } | Item::Setting { .. } => {
                 Action::Issei(Op::EditKey(n))
@@ -2905,6 +3105,95 @@ impl IsseiSource {
 }
 
 // ───────── Issei 2.2.0's token (`token.rs`) ─────────
+
+impl IsseiSource {
+    /// The rows typing makes at Stories (`visit`): `Add story KEY` for a
+    /// Jira key, the find row for `@who` (Issei 3.1.0), their nodes kept.
+    fn story_typed(&mut self, q: &str) {
+        let item = if let Some(key) = jira_key(q) {
+            Item::StoryAdd { key }
+        } else if let Some(who) = jira_person(q) {
+            Item::StoryFind { who, all: false }
+        } else {
+            return;
+        };
+        if self.story_nodes.contains_key(&item) {
+            return;
+        }
+        let b = match &item {
+            Item::StoryAdd { key } => Built::leaf(
+                &format!("Add story {key}"),
+                &format!("issei story add {key}"),
+                item.clone(),
+            ),
+            Item::StoryFind { who, .. } => Built::lazy(
+                &format!("Find @{who}'s open Jira issues"),
+                &format!("issei story find @{who} --json"),
+                item.clone(),
+            ),
+            _ => return,
+        };
+        let n = self.insert(b);
+        self.story_nodes.insert(item, n);
+    }
+
+    /// Stories' rows for what is typed, before its matches: `Add story
+    /// KEY` (a key that is not stored: a stored one is its own row, as
+    /// typing filters), the find row for `@who` (before Issei 3.1.0, what
+    /// it needs).
+    fn story_rows(&self, stories: usize, q: &str) -> Vec<Row> {
+        if let Some(key) = jira_key(q) {
+            let stored = self.added.contains(&key)
+                || self.kids_of(stories).into_iter().flatten().any(|&c| {
+                    matches!(&self.nodes[c].item, Item::Story { key: k, .. } if k.eq_ignore_ascii_case(&key))
+                });
+            return match self.story_nodes.get(&Item::StoryAdd { key }) {
+                Some(&n) if !stored => vec![self.row(n, None, String::new())],
+                _ => Vec::new(),
+            };
+        }
+        let Some(who) = jira_person(q) else {
+            return Vec::new();
+        };
+        if let Version::Known(Ok(Some(v)), _) = &self.version
+            && *v < parse::STORY_FIND
+        {
+            let (a, b, c) = parse::STORY_FIND;
+            return vec![Self::info(
+                &format!(
+                    "Find @{who}'s open Jira issues needs Issei {a}.{b}.{c} (this is {}.{}.{})",
+                    v.0, v.1, v.2
+                ),
+                INFO_ID,
+            )];
+        }
+        match self.story_nodes.get(&Item::StoryFind { who, all: false }) {
+            Some(&n) => vec![self.row(n, None, String::new())],
+            None => Vec::new(),
+        }
+    }
+
+    /// Enter on the find row: the level shown as child `FIND`.
+    pub fn set_finder(&mut self, n: usize) {
+        self.finder = Some(n);
+    }
+
+    /// Enter on `Add story KEY` or an issue not stored: `story add KEY`
+    /// on a thread; Stories lists again once it is in. The footer line.
+    pub fn add_story(&mut self, n: usize, wake: &Waker) -> Option<String> {
+        let Item::StoryAdd { key } = self.nodes.get(n)?.item.clone() else {
+            return None;
+        };
+        let args = s(&["story", "add", &key]);
+        let k = key.clone();
+        self.spawn(Target::Status, wake, move |r| Payload::StoryAdded {
+            got: call(r, &args, LIST_TIMEOUT).map(|_| ()),
+            key: k,
+            node: n,
+        });
+        Some(format!("adding {key}…"))
+    }
+}
 
 impl IsseiSource {
     /// Refresh, or a Clear row (on a second Enter within 3 s): the call,
@@ -4109,6 +4398,11 @@ impl Source for IsseiSource {
             return self.level_rows(n);
         }
         let mut out = Vec::new();
+        // Stories (3.26.0): a Jira key not stored is `Add story KEY`, an
+        // `@who` is `Find @who's open Jira issues`, first.
+        if self.nodes[n].item == Item::Stories {
+            out.extend(self.story_rows(n, q));
+        }
         // The Token level: what is typed is Test's KEY.
         if self.nodes[n].item == Item::Token
             && let Some(&t) = self
@@ -4267,6 +4561,9 @@ impl Source for IsseiSource {
         let q = query.trim();
         if self.nodes[n].item == Item::Token {
             self.test_key = q.to_string();
+        }
+        if self.nodes[n].item == Item::Stories {
+            self.story_typed(q);
         }
         self.typed = match self.picked.get(&n) {
             Some((sessions, at)) if !q.is_empty() => {

@@ -1960,11 +1960,15 @@ pub struct BodyPreview {
 /// Kludge would give it; `auth` `bearer`, `basic` or null.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct CurlPreview {
+    #[serde(default)]
     pub method: String,
+    #[serde(default)]
     pub url: String,
     #[serde(default)]
     pub name: String,
-    #[serde(default)]
+    /// A request's headers; with `kind: "entry"` (Kludge 8.1.0) the
+    /// names the flow would carry (each a `Pair` with no value).
+    #[serde(default, deserialize_with = "pairs_or_names")]
     pub headers: Vec<Pair>,
     #[serde(default)]
     pub query: Vec<Pair>,
@@ -1972,6 +1976,56 @@ pub struct CurlPreview {
     pub body: Option<BodyPreview>,
     #[serde(default)]
     pub auth: Option<String>,
+    /// 3.26.0 (Kludge 8.1.0, `--collection` given): `entry` when the
+    /// curl matches a request of the collection (it becomes a flow on
+    /// it), `request` when it does not; None before 8.1.0.
+    #[serde(default)]
+    pub kind: Option<String>,
+    /// The request it matched (`http ls` path).
+    #[serde(default)]
+    pub matched: Option<String>,
+    /// The flow's name: the first value captured (None: nothing was).
+    #[serde(default)]
+    pub entry: Option<String>,
+    #[serde(default)]
+    pub vars: BTreeMap<String, String>,
+    /// The headers left out of the flow (Authorization, Cookie, Host,
+    /// Content-Length, and those the request has already).
+    #[serde(default)]
+    pub dropped: Vec<String>,
+}
+
+impl CurlPreview {
+    /// The curl matched a request: a flow on it (Kludge 8.1.0).
+    pub fn is_flow(&self) -> bool {
+        self.kind.as_deref() == Some("entry")
+    }
+}
+
+/// `headers` as a dry run gives them: `[{key, value, masked}]`, or (a
+/// flow's, Kludge 8.1.0) `["Name"]`.
+fn pairs_or_names<'de, D>(d: D) -> Result<Vec<Pair>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum One {
+        Pair(Pair),
+        Name(String),
+    }
+    let v: Option<Vec<One>> = Option::deserialize(d)?;
+    Ok(v.unwrap_or_default()
+        .into_iter()
+        .map(|o| match o {
+            One::Pair(p) => p,
+            One::Name(key) => Pair {
+                key,
+                value: String::new(),
+                masked: false,
+            },
+        })
+        .collect())
 }
 
 pub fn curl_preview(json: &str) -> Result<CurlPreview, String> {
@@ -1980,15 +2034,50 @@ pub fn curl_preview(json: &str) -> Result<CurlPreview, String> {
 
 /// A real import's `--json` answer: where the request went. `path` is
 /// as `http ls` prints it; the panel finds the row by it.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 pub struct Imported {
     pub collection: String,
     #[serde(default)]
     pub folder: Option<String>,
+    #[serde(default)]
     pub name: String,
+    #[serde(default)]
     pub path: String,
     #[serde(default)]
     pub created_collection: bool,
+    /// 3.26.0 (Kludge 8.1.0): `entry` when it became a flow `entry` on
+    /// request `matched` (no request was added); `updated`: one of that
+    /// name was replaced.
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub entry: Option<String>,
+    #[serde(default)]
+    pub matched: Option<String>,
+    #[serde(default)]
+    pub updated: bool,
+}
+
+impl Imported {
+    /// It became a flow on a request (Kludge 8.1.0).
+    pub fn is_flow(&self) -> bool {
+        self.kind.as_deref() == Some("entry")
+    }
+
+    /// `added flow <name> to <request>`: the request as its collection
+    /// names it (`flows/executeFlow` is `executeFlow`).
+    pub fn flow_line(&self) -> String {
+        let name = self.entry.as_deref().unwrap_or("");
+        let matched = self.matched.as_deref().unwrap_or("");
+        let short = matched
+            .strip_prefix(&format!("{}/", self.collection))
+            .unwrap_or(matched);
+        if self.updated {
+            format!("replaced flow {name} on {short}")
+        } else {
+            format!("added flow {name} to {short}")
+        }
+    }
 }
 
 pub fn imported(json: &str) -> Result<Imported, String> {
@@ -2013,6 +2102,10 @@ pub fn added_request(stderr: &str) -> Option<Imported> {
         name: name.to_string(),
         path: format!("{collection}/{name}"),
         created_collection: false,
+        kind: None,
+        entry: None,
+        matched: None,
+        updated: false,
     })
 }
 
@@ -2037,6 +2130,8 @@ pub enum About {
     Collection,
     Folder,
     Name,
+    /// The flow's name (3.26.0).
+    Flow,
     /// Nothing in particular (a protocol mismatch, a timeout).
     Form,
 }
@@ -2053,6 +2148,8 @@ pub fn refusal_about(msg: &str) -> About {
         About::Collection
     } else if t.starts_with("--folder") {
         About::Folder
+    } else if t.starts_with("--entry") || entry_taken(t) {
+        About::Flow
     } else if t.starts_with("--name") || name_taken(t) {
         About::Name
     } else if t.starts_with("--curl") {
@@ -2067,6 +2164,13 @@ pub fn refusal_about(msg: &str) -> About {
 /// overwrite it.
 pub fn name_taken(msg: &str) -> bool {
     msg.contains("already exists in") && msg.contains("--replace")
+}
+
+/// A flow's name already taken in the collection (Kludge 8.1.0, exit 1:
+/// ``entry `x` exists in <c> (--replace overwrites)``): `--replace`
+/// would overwrite it.
+pub fn entry_taken(msg: &str) -> bool {
+    msg.contains("entry `") && msg.contains(" exists in ") && msg.contains("--replace")
 }
 
 /// The line `http run` ends with (`run Fake: 1 passed, 1 failed | 5

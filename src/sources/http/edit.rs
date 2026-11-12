@@ -593,12 +593,19 @@ impl KludgeSource {
         if let Some(why) = self.edit_refused() {
             return Err(why);
         }
-        let Some(Item::Request { path }) = self.nodes.get(n).map(|x| x.item.clone()) else {
-            return Err("only a saved request can be edited before it is sent".into());
+        // 3.26.0: a flow's form starts from the request as the flow makes
+        // it (`http show <path> --entry <name>`), and sends with it.
+        let (path, entry) = match self.nodes.get(n).map(|x| x.item.clone()) {
+            Some(Item::Request { path }) => (path, None),
+            Some(Item::Entry { path, name, .. }) => (path, Some(name)),
+            _ => return Err("only a saved request can be edited before it is sent".into()),
         };
         self.edit_send_seq += 1;
         let seq = self.edit_send_seq;
-        let title = self.nodes[n].text.clone();
+        let title = match &entry {
+            Some(name) => format!("{path} · flow {name}"),
+            None => self.nodes[n].text.clone(),
+        };
         let mut form = EditSend::new(n, title, seq);
         // Kludge 7.7.0: the Auth row, its presets listed now.
         if self.link_ok() == Some(true) {
@@ -610,10 +617,14 @@ impl KludgeSource {
             });
         }
         self.edit_send = Some(form);
-        let mut args: Vec<String> = ["http", "show", &path, "--json"]
+        let mut args: Vec<String> = ["http", "show", &path]
             .iter()
             .map(|s| s.to_string())
             .collect();
+        if let Some(name) = entry {
+            args.extend(["--entry".to_string(), name]);
+        }
+        args.push("--json".into());
         args.extend(self.pflag());
         self.spawn(Target::EditShown(seq), wake, move |r| {
             Payload::EditShown(

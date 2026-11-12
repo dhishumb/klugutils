@@ -923,6 +923,7 @@ impl PluckApp {
                 }
                 if let Some(b) = r.browser.as_mut() {
                     b.set_engines(&cfg.browser_engines);
+                    b.set_jira(&cfg.browser_jira);
                 }
                 r
             },
@@ -1063,6 +1064,7 @@ impl PluckApp {
             }
             if let Some(b) = self.registry.browser.as_mut() {
                 b.set_engines(&self.cfg.browser_engines);
+                b.set_jira(&self.cfg.browser_jira);
             }
         }
         let pref = match self.cfg.theme {
@@ -1684,6 +1686,12 @@ impl PluckApp {
                 self.selected = 0;
             }
             Op::More(n) => k.more_rows(n, &wake),
+            // 3.26.0: Export a collection…
+            Op::Export(n) => {
+                if let Some(msg) = k.export(n, &wake) {
+                    self.status = Some((msg, Instant::now()));
+                }
+            }
             Op::Pick { argv, root } => {
                 k.set_picker(argv, root);
                 self.drop_detail();
@@ -1831,6 +1839,17 @@ impl PluckApp {
             }
             Op::Branch(n) => {
                 if let Some(msg) = i.branch(n, &wake) {
+                    self.status = Some((msg, Instant::now()));
+                }
+            }
+            // 3.26.0: a person's Jira issues, a key added to Stories.
+            Op::Find(n) => {
+                i.set_finder(n);
+                self.drop_detail();
+                self.descend(sources::issei::FIND);
+            }
+            Op::AddStory(n) => {
+                if let Some(msg) = i.add_story(n, &wake) {
                     self.status = Some((msg, Instant::now()));
                 }
             }
@@ -3395,11 +3414,15 @@ impl PluckApp {
             .as_ref()
             .and_then(|k| k.import_support())
             .is_some_and(|s| s.newer());
-        if newer {
-            Field::ALL.to_vec()
-        } else {
-            vec![Field::Curl]
+        if !newer {
+            return vec![Field::Curl];
         }
+        // 3.26.0: a curl that matches a request is a flow on it.
+        self.registry
+            .http
+            .as_ref()
+            .and_then(|k| k.form())
+            .map_or_else(|| Field::REQUEST.to_vec(), |f| f.fields())
     }
 
     fn form_suggestions(&self, f: Field) -> Vec<String> {
@@ -3475,7 +3498,8 @@ impl PluckApp {
 
     /// The import went through: HTTP › Collections › its collection › folder,
     /// the new request highlighted once HTTP is listed again
-    /// (`take_jump`), and the footer says where it went.
+    /// (`take_jump`), and the footer says where it went. A flow (3.26.0):
+    /// the request it was added to, `added flow <name> to <request>`.
     fn form_imported(&mut self, imp: sources::kludge::Imported, newer: bool) {
         let from_root = matches!(
             self.form_back,
@@ -3496,8 +3520,13 @@ impl PluckApp {
         }
         self.form_back = None;
         self.enter_view(View::open(SourceId::Http, 0, from_root));
+        let path = if imp.is_flow() {
+            imp.matched.clone().unwrap_or_default()
+        } else {
+            imp.path.clone()
+        };
         if let Some(k) = self.registry.http.as_mut() {
-            k.jump_to(imp.path.clone());
+            k.jump_to(path);
             // HTTP's level (loading again) until the request is found.
             if let Some(h) = k.http_index()
                 && let View::In { trail, .. } = &mut self.view
@@ -3508,10 +3537,12 @@ impl PluckApp {
                 };
             }
         }
-        self.status = Some((
-            format!("added {} to {}", imp.name, imp.collection),
-            Instant::now(),
-        ));
+        let said = if imp.is_flow() {
+            imp.flow_line()
+        } else {
+            format!("added {} to {}", imp.name, imp.collection)
+        };
+        self.status = Some((said, Instant::now()));
     }
 
     /// The form's keys, consumed before its fields are drawn.
@@ -3700,6 +3731,12 @@ impl PluckApp {
                         "Kludge's name for it; type your own".into()
                     }
                     Field::Name if form.name.trim().is_empty() => "required".into(),
+                    Field::Flow if form.flow.trim().is_empty() => {
+                        "required: Kludge captured no value to name it".into()
+                    }
+                    Field::Flow if !form.flow_typed => {
+                        "Kludge's name for it (the first value it captured); type your own".into()
+                    }
                     _ => String::new(),
                 };
                 (f, tag)
@@ -3774,7 +3811,7 @@ impl PluckApp {
                                 egui::Label::new(RichText::new(msg).size(11.0).color(error)).wrap(),
                             );
                         }
-                        if f == Field::Name && replace {
+                        if matches!(f, Field::Name | Field::Flow) && replace {
                             ui.label(
                                 RichText::new(format!("{MOD_LABEL}Enter again replaces it"))
                                     .size(11.0)
@@ -4742,6 +4779,14 @@ impl PluckApp {
             return false;
         };
         let (sid, id, group) = (*sid, *id, child.is_some());
+        // A request with flows (3.26.0) is a level, and still a request.
+        let request = sid == SourceId::Http
+            && self
+                .registry
+                .http
+                .as_ref()
+                .is_some_and(|k| k.is_request(id));
+        let group = group && !request;
         // Ctrl+Shift+e on a request: Open in Kludge (3.19.0).
         if sid == SourceId::Http && !group && shift_chord(Key::E) {
             self.open_request_in_kludge(ctx, id);
@@ -5262,6 +5307,21 @@ impl PluckApp {
             {
                 self.status = Some((msg, Instant::now()));
             }
+            return;
+        }
+        // Shift+Enter on a flow (3.26.0): Edit and send, filled from it;
+        // on `As saved`, the request's. Before Enter, which matches it.
+        if self.mode == Mode::Search
+            && let Some(Row::Node {
+                source: SourceId::Http,
+                id,
+                dim: false,
+                ..
+            }) = items.get(self.selected)
+            && let Some(op) = self.registry.http.as_ref().and_then(|k| k.shift_enter(*id))
+            && consume(Modifiers::SHIFT, Key::Enter)
+        {
+            self.kludge_op(ctx, SourceId::Http, op);
             return;
         }
         // Shift+Enter on a Browser row (3.22.0): a new pane, not a tab.
@@ -6270,6 +6330,54 @@ fn preview_job(p: &form::Preview, older: bool, pal: &Palette) -> LayoutJob {
                 job.append("\nheaders and body as the command says", 0.0, dim);
             }
         }
+        // 3.26.0: a flow on the request it matched.
+        form::Preview::Ready(p) if p.is_flow() => {
+            job.append(&format!("{} {}", p.method, p.url), 0.0, fg.clone());
+            let line = |job: &mut LayoutJob, what: &str, text: &str| {
+                job.append(&format!("\n{what:<9}"), 0.0, dim.clone());
+                job.append(text, 0.0, fg.clone());
+            };
+            line(
+                &mut job,
+                "matches",
+                &format!(
+                    "{} (a flow on it; no request is added)",
+                    p.matched.as_deref().unwrap_or("")
+                ),
+            );
+            let vars: Vec<String> = p.vars.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            line(
+                &mut job,
+                "vars",
+                &if vars.is_empty() {
+                    "none captured".to_string()
+                } else {
+                    vars.join(" ")
+                },
+            );
+            let names: Vec<&str> = p.headers.iter().map(|h| h.key.as_str()).collect();
+            line(
+                &mut job,
+                "headers",
+                &if names.is_empty() {
+                    "none".to_string()
+                } else {
+                    names.join(", ")
+                },
+            );
+            if !p.dropped.is_empty() {
+                line(&mut job, "dropped", &p.dropped.join(", "));
+            }
+            if let Some(b) = p
+                .body
+                .as_ref()
+                .filter(|b| b.kind != "none" && !b.kind.is_empty())
+            {
+                job.append(&format!("\n{:<9}", "body"), 0.0, dim.clone());
+                job.append(&format!("{} · ", b.kind), 0.0, dim);
+                job.append(&parse_one_line(&b.preview), 0.0, fg);
+            }
+        }
         form::Preview::Ready(p) => {
             job.append(&format!("{} {}", p.method, p.url), 0.0, fg.clone());
             let pairs = |job: &mut LayoutJob, what: &str, list: &[sources::kludge::Pair]| {
@@ -6315,6 +6423,7 @@ fn form_field_id(f: Field) -> egui::Id {
         Field::Collection => "pluck-form-collection",
         Field::Folder => "pluck-form-folder",
         Field::Name => "pluck-form-name",
+        Field::Flow => "pluck-form-flow",
     })
 }
 
@@ -8094,7 +8203,7 @@ mod tests {
         );
         assert_eq!(app.wanted_rows(0), FORM_ROWS);
         settle_form(&mut app, &ctx, known);
-        assert_eq!(app.form_fields(), Field::ALL);
+        assert_eq!(app.form_fields(), Field::REQUEST);
         assert_eq!(form(&app).name, "POST /v1/login");
         let footer = app.footer_text();
         assert_eq!(
@@ -8115,6 +8224,102 @@ mod tests {
         app.handle_event(&ctx, Event::ImportCurl);
         app.hide(&ctx);
         assert!(app.registry.http.as_ref().unwrap().form().is_none());
+    }
+
+    /// HTTP on Kludge 8.1.0 (its spec), the `flows` collection listed.
+    fn flows_app() -> (PluckApp, Arc<crate::sources::kludge::tests::Fake>) {
+        let (mut app, f) = form_app(false);
+        *f.version.lock().unwrap() = "kludge 8.1.0";
+        crate::sources::kludge::tests::flows_collection(&f);
+        app.visible = true;
+        (app, f)
+    }
+
+    #[test]
+    fn in_a_collection_with_flows_enter_lists_them_and_shift_enter_edits_one() {
+        let ctx = egui::Context::default();
+        let (mut app, f) = flows_app();
+        app.enter_view(View::open(SourceId::Http, 0, true));
+        settle_app(&mut app, &ctx, |a| {
+            a.registry.http.as_ref().unwrap().version_known() == Some((8, 1, 0))
+        });
+        if let View::In { trail, .. } = &mut app.view {
+            trail.path = vec![1, 3];
+        }
+        settle_app(&mut app, &ctx, |a| {
+            a.rows()
+                .iter()
+                .any(|r| matches!(r, Row::Node { tag, .. } if tag == "flows"))
+        });
+        assert_eq!(
+            texts(&app),
+            ["POST executeFlow", "GET previewFlow", "GET listFlows"]
+        );
+        app.selected = 0;
+        assert!(app.footer_text().contains("Enter its flows"));
+        key(&mut app, &ctx, Key::Enter);
+        assert_eq!(path(&app), [1, 3, 0]);
+        settle_app(&mut app, &ctx, |a| texts(a).len() == 3);
+        assert_eq!(texts(&app), ["As saved", "nightly-sync", "5678"]);
+        // Shift+Enter on a flow: Edit and send, filled from it.
+        app.selected = 1;
+        press(&mut app, &ctx, Key::Enter, Modifiers::SHIFT);
+        assert_eq!(app.view, View::EditSend);
+        settle_app(&mut app, &ctx, |a| {
+            a.registry
+                .http
+                .as_ref()
+                .and_then(|k| k.edit_form())
+                .is_some_and(|f| f.state != crate::sources::http::edit::EditState::Loading)
+        });
+        assert!(
+            crate::sources::kludge::tests::calls(&f).iter().any(|c| c
+                .contains(&"--entry".to_string())
+                && c.get(1).is_some_and(|v| v == "show"))
+        );
+        key(&mut app, &ctx, Key::Escape);
+        assert_eq!(path(&app), [1, 3, 0], "back on the flows");
+        // Enter on a flow: its send, in a run view.
+        app.selected = 1;
+        key(&mut app, &ctx, Key::Enter);
+        assert!(app.detail.is_some(), "the send's run view");
+        let sent = |f: &crate::sources::kludge::tests::Fake| {
+            crate::sources::kludge::tests::calls(f).iter().any(|c| {
+                c.starts_with(&["http".to_string(), "send".to_string()])
+                    && c.windows(2).any(|w| w == ["--entry", "nightly-sync"])
+            })
+        };
+        let t = Instant::now();
+        while !sent(&f) && t.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(sent(&f));
+    }
+
+    #[test]
+    fn a_curl_that_becomes_a_flow_says_added_flow_to_its_request() {
+        let ctx = egui::Context::default();
+        let (mut app, _) = flows_app();
+        app.enter_view(View::open(SourceId::Http, 0, true));
+        settle_app(&mut app, &ctx, |a| {
+            a.registry.http.as_ref().unwrap().version_known() == Some((8, 1, 0))
+        });
+        app.cfg.http_import_collection = "flows".into();
+        app.open_import_form(
+            &ctx,
+            Some("curl -X POST https://flows.example.test/executeFlow/77 -d '{}'".into()),
+        );
+        settle_form(&mut app, &ctx, |a| known(a) && form(a).is_flow());
+        assert_eq!(app.form_fields(), Field::FLOW);
+        let f = app.registry.http.as_mut().unwrap().form_mut().unwrap();
+        f.flow = "nightly".into();
+        f.edited(Field::Flow);
+        press(&mut app, &ctx, Key::Enter, Modifiers::CTRL);
+        settle_form(&mut app, &ctx, |a| !a.in_form());
+        assert_eq!(
+            app.status.as_ref().map(|s| s.0.as_str()),
+            Some("added flow nightly to executeFlow")
+        );
     }
 
     #[test]

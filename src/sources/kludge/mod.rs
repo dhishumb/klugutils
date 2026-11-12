@@ -700,6 +700,28 @@ pub enum Item {
     LinkDone {
         collection: String,
     },
+    /// Export a collection… (3.26.0, `http::export`): the collections.
+    Export,
+    /// One collection there: its formats below.
+    ExportCollection {
+        collection: String,
+    },
+    /// Postman or curl: Enter exports `collection` so.
+    ExportAs {
+        collection: String,
+        format: &'static str,
+    },
+    /// A flow (3.26.0): an entry of `collection` applying to request
+    /// `path` (`http entries <path>`); Enter sends with it (`--entry`).
+    Entry {
+        collection: String,
+        path: String,
+        name: String,
+    },
+    /// A request's flows' first row: send request node `of` as saved.
+    AsSaved {
+        of: usize,
+    },
 }
 
 impl Item {
@@ -709,6 +731,7 @@ impl Item {
         matches!(
             self,
             Item::Request { .. }
+                | Item::Entry { .. }
                 | Item::Note { .. }
                 | Item::Hub { .. }
                 | Item::Dep { .. }
@@ -733,6 +756,7 @@ impl Item {
                 | Item::HttpHistory
                 | Item::Providers
                 | Item::RunproviderMenu
+                | Item::Export
         )
     }
 }
@@ -963,6 +987,8 @@ pub enum Op {
     LinkToken(usize),
     /// Open HTTP's collection of this name (an import from a link's).
     OpenCollection(String),
+    /// Export a collection (3.26.0): node `n`'s format.
+    Export(usize),
 }
 
 pub(in crate::sources) enum Target {
@@ -1003,6 +1029,10 @@ pub(in crate::sources) enum Target {
     LinkPresets(u64),
     /// `http presets --json` for the Edit and send form `seq`'s Auth row.
     EditPresets(u64),
+    /// 3.26.0: `http entries <collection> --json` (which requests have
+    /// flows), an export, a flow deleted.
+    Flows(String),
+    Export,
 }
 
 /// `profile list`: (name, hint) per profile, and Kludge's active one.
@@ -1083,6 +1113,20 @@ pub(in crate::sources) enum Payload {
     LinkDone(super::http::link::Outcome),
     /// `http presets --json` as choices (a 401's, the Auth row's).
     Choices(super::http::link::Choices),
+    /// How many flows a collection has (3.26.0).
+    Flows(Result<usize, String>),
+    /// What exporting node `node`'s format said.
+    Exported {
+        node: usize,
+        got: Result<super::http::export::Exported, String>,
+    },
+    /// `http entries delete` ended: the footer line; request `path` and
+    /// `collection` list their flows again.
+    FlowDeleted {
+        collection: String,
+        path: String,
+        status: String,
+    },
 }
 
 /// Where a profile key being added or edited goes.
@@ -1107,6 +1151,9 @@ pub(in crate::sources) struct Done {
     target: Target,
     payload: Payload,
 }
+
+/// What copies a value (`KludgeSource::copier`).
+pub(crate) type Copier = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 
 pub struct KludgeSource {
     pub(in crate::sources) runner: Arc<dyn Runner>,
@@ -1239,6 +1286,12 @@ pub struct KludgeSource {
     /// The Edit and send form while it is open (3.18.0).
     pub(in crate::sources) edit_send: Option<super::http::edit::EditSend>,
     pub(in crate::sources) edit_send_seq: u64,
+    /// 3.26.0: how many flows each collection has (`http entries <c>`,
+    /// once per `http ls`; None while it is asked).
+    pub(in crate::sources) flows: HashMap<String, Option<usize>>,
+    /// Copies a value Pluck shows (an export's path): `paste::copy_text`,
+    /// a fake in tests.
+    pub(crate) copier: Copier,
     pub debounce_scale: f32,
 }
 
@@ -1811,6 +1864,8 @@ impl KludgeSource {
             runprovider: std::collections::BTreeMap::new(),
             edit_send: None,
             edit_send_seq: 0,
+            flows: HashMap::new(),
+            copier: Arc::new(|t: &str| crate::paste::copy_text(t, true)),
             debounce_scale: 1.0,
         };
         let top = match menu {
@@ -2159,6 +2214,20 @@ impl KludgeSource {
                 self.handed_off |= went;
                 continue;
             }
+            // 3.26.0: an export, a flow deleted, whatever happened since.
+            if let Payload::Exported { node, got } = d.payload {
+                self.exported(node, got);
+                continue;
+            }
+            if let Payload::FlowDeleted {
+                collection,
+                path,
+                status,
+            } = d.payload
+            {
+                self.flow_deleted(collection, path, status);
+                continue;
+            }
             if d.epoch != self.epoch {
                 continue;
             }
@@ -2407,6 +2476,7 @@ impl KludgeSource {
                     self.details.insert(id, st);
                 }
                 (_, Payload::Status(msg)) => self.status.push(msg),
+                (Target::Flows(c), Payload::Flows(r)) => self.flows_known(c, r),
                 (_, Payload::Tokens { list, copied }) => {
                     let (mut ok, mut bad, mut newer) = (0, 0, false);
                     let mut closed = None;
@@ -2507,6 +2577,10 @@ impl KludgeSource {
             return;
         }
         let item = self.nodes[n].item.clone();
+        // A new `http ls`: which requests have flows is asked again.
+        if item == Item::Http {
+            self.flows.clear();
+        }
         let load = match r {
             Ok(mut v) => {
                 // The menu's own rows around what was listed (HTTP's,
@@ -2572,6 +2646,18 @@ impl KludgeSource {
                 wake,
                 list(with_p(a(&["http", "ls", "--json"])), parse::http_tree),
             ),
+            // 3.26.0: a request with flows lists them (Kludge's rule for
+            // which apply), `As saved` first; Export its collections.
+            Item::Request { path } => {
+                let args = a(&["http", "entries", &path, "--json"]);
+                self.spawn(target, wake, move |r| {
+                    Payload::Kids(
+                        call(r, &args, LIST_TIMEOUT, None)
+                            .and_then(|o| read(&args, super::http::flow_rows(n, &path, &o.text))),
+                    )
+                })
+            }
+            Item::Export => self.export_kids(n, wake),
             // HTTP's History and Providers (3.18.0, `sources::http`).
             Item::HttpHistory => self.spawn(
                 target,
@@ -3211,6 +3297,10 @@ impl KludgeSource {
                 Some(false) => super::http::link::LINK_OLDER.into(),
                 _ => "an OpenAPI or Swagger link: kludge http import <url>".into(),
             },
+            Item::Export => match self.export_ok() {
+                Some(false) => super::http::export::older(self.version),
+                _ => "Postman or curl, into ~/Downloads".into(),
+            },
             _ => node.hint.clone(),
         };
         // A leaf (or a collection) with a run says how it is going.
@@ -3266,7 +3356,12 @@ impl KludgeSource {
             .map(|(i, &c)| {
                 let group = !matches!(self.nodes[c].kids, Kids::Leaf);
                 let tag = if group && !self.nodes[c].item.aside() {
-                    self.count(c).map_or(String::new(), |n| n.to_string())
+                    match self.count(c) {
+                        Some(n) => n.to_string(),
+                        // A request with flows, before they are listed.
+                        None if self.has_flows(c) => "flows".into(),
+                        None => String::new(),
+                    }
                 } else {
                     String::new()
                 };
@@ -3300,6 +3395,12 @@ impl KludgeSource {
             let hit = super::matches(&node.text, q) || super::matches(&node.hint, q);
             match node.kids {
                 Kids::Leaf => {
+                    if hit {
+                        out.push(self.row(c, None, path.join(" › ")));
+                    }
+                }
+                // A request with flows (3.26.0) is a hit itself.
+                _ if matches!(node.item, Item::Request { .. }) => {
                     if hit {
                         out.push(self.row(c, None, path.join(" › ")));
                     }
@@ -3547,6 +3648,13 @@ impl KludgeSource {
         let Row::Node { id, child, dim, .. } = row else {
             return Vec::new();
         };
+        // 3.26.0: a request with flows, a flow, `As saved`, an export.
+        if !*dim
+            && let Some(n) = self.node_index(*id)
+            && let Some(v) = self.flow_keys(n)
+        {
+            return v;
+        }
         if child.is_some() {
             let mut v = vec!["Enter open".to_string()];
             match self.node_of(*id).map(|n| &n.item) {
@@ -3681,7 +3789,9 @@ impl KludgeSource {
             | Item::Folder { .. }
             | Item::Answer { .. }
             | Item::EmbedCheck
-            | Item::ImportPath { bruno: false, .. } => Some(Op::Run(n)),
+            | Item::ImportPath { bruno: false, .. }
+            | Item::Entry { .. } => Some(Op::Run(n)),
+            Item::AsSaved { of } => Some(Op::Run(*of)),
             Item::ImportCurl => Some(Op::ImportForm),
             Item::ImportPath { bruno: true, .. } => Some(Op::Link(n)),
             Item::Hit {
@@ -3846,6 +3956,10 @@ impl KludgeSource {
             Item::LinkUrl { .. } | Item::LinkPreset { .. } => self.act(Op::ImportLink(n)),
             Item::LinkPaste { .. } => self.act(Op::LinkToken(n)),
             Item::LinkDone { collection } => self.act(Op::OpenCollection(collection.clone())),
+            // 3.26.0: a flow sends with it, `As saved` without; an export.
+            Item::Entry { .. } => self.act(Op::Run(n)),
+            Item::AsSaved { of } => self.act(Op::Run(*of)),
+            Item::ExportAs { .. } => self.act(Op::Export(n)),
             Item::EnvKey { .. } => self.act(Op::EditKey(n)),
             Item::FetchAll => self.act(Op::FetchAll),
             Item::DbMore { table } => self.act(Op::More(*table)),
@@ -4050,6 +4164,24 @@ impl KludgeSource {
                     SEND_TIMEOUT,
                 )
             }
+            // 3.26.0: with a flow (`--entry`; the edit after it).
+            Item::Entry { path, name, .. } => {
+                let mut a = s(&["http", "send", path, "-i", "--json", "--entry", name]);
+                if edit.is_some() {
+                    a.extend(s(&["--edit", "-"]));
+                }
+                let edited = match edit.as_deref() {
+                    Some("{}") => " (as the flow has it: nothing changed)",
+                    Some(_) => " (edited)",
+                    None => "",
+                };
+                (
+                    RunKind::Send,
+                    format!("kludge http send {path} --entry {name}{edited}"),
+                    a,
+                    SEND_TIMEOUT,
+                )
+            }
             Item::Provider { name, .. } => {
                 let path = runprovider.clone().unwrap_or_default();
                 (
@@ -4149,7 +4281,7 @@ impl KludgeSource {
         let input = match (&item, edit) {
             (Item::Answer { q }, _) => Some(q.clone().into_bytes()),
             // The patch on stdin, never in argv (`ps`) or the log.
-            (Item::Request { .. }, Some(p)) => Some(p.into_bytes()),
+            (Item::Request { .. } | Item::Entry { .. }, Some(p)) => Some(p.into_bytes()),
             _ => None,
         };
         if matches!(kind, RunKind::Send | RunKind::Token | RunKind::Ask) {
@@ -4162,7 +4294,9 @@ impl KludgeSource {
         }
         // A REAL AWS collection: the first press only arms it.
         let money = match &item {
-            Item::Request { path } | Item::Folder { path } => costs_money(path),
+            Item::Request { path } | Item::Folder { path } | Item::Entry { path, .. } => {
+                costs_money(path)
+            }
             Item::Provider { .. } => runprovider.as_deref().is_some_and(costs_money),
             _ => false,
         };
@@ -4803,6 +4937,10 @@ impl KeyEditor for KludgeSource {
     /// `Ctrl+Backspace` on a key: a second press within `CONFIRM`
     /// deletes it (`profile unset`, the part named). The footer line.
     fn delete_key(&mut self, id: u64, wake: &Waker) -> Option<String> {
+        // 3.26.0: a flow, the same way.
+        if matches!(self.node_of(id)?.item, Item::Entry { .. }) {
+            return self.delete_flow(id, wake);
+        }
         let Item::EnvKey {
             profile, part, key, ..
         } = self.node_of(id)?.item.clone()
@@ -5141,6 +5279,10 @@ impl Source for KludgeSource {
         if matches!(self.nodes[n].item, Item::DbTable { .. }) {
             return self.table_rows(n, q);
         }
+        // Export a collection… before Kludge 8.1.0 (3.26.0).
+        if let Some(rows) = self.export_rows(n) {
+            return rows;
+        }
         if q.is_empty() {
             return self.level_rows(n);
         }
@@ -5342,6 +5484,8 @@ impl Source for KludgeSource {
         {
             self.unreveal();
         }
+        // 3.26.0: in a collection, which of its requests have flows.
+        self.ask_flows(path, wake);
         // The Ply sessions are listed afresh each time the level is
         // entered; `Import file…` looks for files again.
         if self.last_level != Some(n) {
@@ -5847,9 +5991,12 @@ impl Source for KludgeSource {
         }
         if id & ERROR_ID == 0
             && id & RUN_ID != 0
-            && self
-                .node_of(id)
-                .is_some_and(|n| matches!(n.item, Item::Request { .. } | Item::Provider { .. }))
+            && self.node_of(id).is_some_and(|n| {
+                matches!(
+                    n.item,
+                    Item::Request { .. } | Item::Provider { .. } | Item::Entry { .. }
+                )
+            })
         {
             let mut v = if self.running(id) {
                 vec![format!("{m}k stop")]

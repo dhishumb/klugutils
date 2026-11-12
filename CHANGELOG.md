@@ -1,5 +1,65 @@
 # Changelog
 
+## v3.26.0 — 2026-11-12
+
+- **Jira keys and people in Browser.** "jira needs a little more help our
+  tickets have format like PR....-21... the text and number with a - in
+  the middle. i also want to pull up stories by userid." Type a Jira key
+  in any case (`proj-2134`) and the first row is `Open PROJ-2134 in
+  Jira` (`<jira>/browse/PROJ-2134`); type `@userid` (or `@me`) for
+  `Jira: assigned to userid` (`<jira>/issues/?jql=` and `assignee =
+  "userid" ORDER BY updated DESC`, encoded; `@me` is `assignee =
+  currentUser()`). Both take `Enter`, `Shift+Enter` and `Ctrl+Enter`, the
+  URL its own argument; the search rows follow. A key is
+  `[A-Za-z][A-Za-z0-9_]*-[0-9]+`, the whole of what is typed.
+  - **The Jira address** is Settings › Browser › **Jira address**
+    (`browser_jira`). Empty, it is Issei's `jira-url` (`issei settings
+    get jira-url --json`, Issei 3.1.0), read once per run on a thread,
+    never per keypress; with neither, no Jira rows.
+- **Jira in Run › Stories** (Issei 3.1.0). A typed key not stored yet is
+  `Add story PROJ-2134`, first: `issei story add PROJ-2134`, then Stories
+  lists again. `@userid` (`@me`) is `Find @userid's open Jira issues`:
+  `Enter` (never a keypress) runs `issei story find @userid --json` on a
+  thread and lists `KEY  status  summary  assignee`, a dim `stored` on
+  yours; `Enter` adds one or opens a stored one, `Include done` lists
+  them with `--all`. Exit 3 says to set the Jira address and token in
+  Run › Projects › Token; exit 1 shows Issei's line; none says `no open
+  issues for @userid`. Before Issei 3.1.0 the `@` row says what it needs.
+- **HTTP: Export a collection…** (Kludge 8.1.0). "now that i have an
+  import i need export :)". A collection, then Postman
+  (`.postman_collection.json`) or curl (`.sh`): `kludge http export <c>
+  --format postman|curl --out <path> --json`, `<path>` a free name in
+  `~/Downloads` (`flows.sh`, `flows-2.sh` …), never `--force`; should
+  Kludge say it exists (a race), the next name once. The footer reads
+  `exported 2 requests (2 entries) to <path>`, with `left out: API_KEY,
+  OKTA_TOKEN (set them after importing)` when secrets were left out, and
+  the path is copied. Before 8.1.0 the row says `Export needs Kludge
+  8.1.0 (this is 8.0.0)`.
+- **HTTP: flows** (Kludge 8.1.0). "i have a collection to run workflows
+  … selecting each of them would give me a list of flow names that i
+  have selected. selecting whatever would replace my FLOW_ID variable and
+  requestbody and append headers to token which comes from presets."
+  - Entering a collection asks `kludge http entries <collection> --json`
+    once (per `http ls`). With any, its requests open a level (tag
+    `flows`): `http entries <path> --json` (Kludge's rule for which
+    apply), `As saved` first, then each flow, its vars dim
+    (`FLOW_ID=1234`). A collection with none is as before.
+  - On a flow: `Enter` sends `kludge http send <path> --entry <name>`
+    (run view, history); `Shift+Enter` is Edit and send filled from `http
+    show <path> --entry <name> --json`, sent with `--entry <name> --edit
+    -`; `Ctrl+Backspace` twice deletes it (`http entries delete
+    <collection> <name> --json`). Masked values stay masked; never
+    `--reveal`. On the request itself `Ctrl+Enter` still sends as saved.
+  - **Import curl into a collection**: the dry run names the collection
+    (`--collection <c> --dry-run --json`, no `--entry`). When Kludge says
+    `kind: "entry"`, the form asks for the flow's name (Kludge's, the
+    first value captured; empty when none) and shows what matched, the
+    vars, the headers kept and dropped; `Ctrl+Enter` adds it (`--entry
+    <name>`) and says `added flow <name> to executeFlow`. A name taken
+    offers `Ctrl+Enter` again to replace it (`--replace`), or another
+    name. `kind: "request"` imports as before; so does any Kludge before
+    8.1.0.
+
 ## v3.25.3 — 2026-11-12
 
 - **Reading views open compact; only code search opens expanded.** "the

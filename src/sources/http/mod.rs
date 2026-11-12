@@ -13,6 +13,7 @@
 //!   Import curl         the form (`form.rs`)
 //!   Import file…        `files.rs`
 //!   Import from a link… `link.rs` (3.24.0): an OpenAPI or Swagger URL
+//!   Export a collection… `export.rs` (3.26.0): Postman or curl
 //!   Help                `kludge http --help`
 //! ```
 //!
@@ -41,8 +42,41 @@
 //! the request's method, URL, headers and body; only what changed goes,
 //! as a JSON patch on stdin; masked values stay masked and are never
 //! sent back changed; nothing is saved to Kludge.
+//!
+//! Flows (3.26.0, Kludge 8.1.0, plan `docs/plans/pluck-flows-export-jira.md`):
+//! "i have a collection to run workflows. the endpoints are two
+//! excuteFlow/{{flowid}} and previewFlowid{{flowid}}. i need a way to
+//! persist something like name of flow/ flowid, requestbody and headers.
+//! ... selecting each of them would give me a list of flow names that i
+//! have selected. selecting whatever would replace my FLOW_ID variable and
+//! requestbody and append headers to token which comes from presets.
+//! uploading a curl to this collection would just create entries for
+//! flowname and not add anymore endpoints to collections." (the user).
+//! Kludge keeps named entries beside a collection (vars, a body, extra
+//! headers; never Authorization or Cookie); Pluck lists and sends them:
+//!
+//! - Entering a collection asks `http entries <collection> --json` once
+//!   (per `http ls`, never per keypress). With any, each of its requests
+//!   is a level (tag `flows`): Enter on it runs `http entries <path>
+//!   --json`, Kludge's own rule for which apply (a var of its URL), and
+//!   lists `As saved` (the request's send) then a row per flow, its vars
+//!   dim (`FLOW_ID=1234`). A collection with none is as before; so is
+//!   every collection before Kludge 8.1.0.
+//! - A flow: Enter sends `http send <path> -i --json --entry <name>` (the
+//!   run view and history as any send); Shift+Enter is Edit and send,
+//!   filled from `http show <path> --entry <name> --json` and sent with
+//!   `--entry <name> --edit -` (its Auth row as before); Ctrl+Backspace
+//!   twice deletes it (`http entries delete <collection> <name> --json`).
+//!   A masked value (`********`) stays masked: never `--reveal`.
+//! - Import curl (`form.rs`) into a collection: when Kludge's dry run says
+//!   the curl matches one of its requests, it becomes a flow on it.
+//!
+//! Export a collection… (`export.rs`): "now that i have an import i need
+//! export :)" (the user). `http export <c> --format postman|curl --out
+//! <free name in ~/Downloads> --json`, never `--force`; the path copied.
 
 pub mod edit;
+pub mod export;
 pub mod files;
 pub mod form;
 pub mod json;
@@ -51,6 +85,7 @@ pub mod link;
 #[cfg(test)]
 pub(crate) mod tests;
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -62,11 +97,12 @@ use super::kludge::{
     Payload, QueryKind, RUN_ID, Target, call, lock, parse, read,
 };
 use super::{Span, Tone, Waker};
+use crate::app::Row;
 
 /// The root entry, the breadcrumb's first crumb.
 pub const NAME: &str = "HTTP";
 /// Rows of the top level (`top()`), for sizing the panel before it shows.
-pub const TOP_ROWS: usize = 9;
+pub const TOP_ROWS: usize = 10;
 /// Sends the History level lists.
 pub const HISTORY_N: &str = "50";
 /// The first Kludge whose `http send` takes `--edit -` (Edit and send).
@@ -125,6 +161,23 @@ HTTP in Pluck (3.18.0): Kludge's HTTP verbs, the same kludge CLI.
   Import from a link…  an OpenAPI or Swagger URL (http://localhost:8000/docs;
                  Kludge 7.7.0); a 401 or 403 offers the token presets or
                  Paste a token (hidden, sent on stdin, never saved)
+  Export a collection…  (Kludge 8.1.0) a collection, then Postman
+                 (.postman_collection.json) or curl (.sh): written to a free
+                 name in ~/Downloads (flows.sh, then flows-2.sh …), never
+                 over a file; the path is copied. Secrets are never written:
+                 they stay {{NAME}}, and the footer says which to set
+  Flows          (Kludge 8.1.0) a collection with flows (named entries: vars,
+                 a body, extra headers) lists them under each request they
+                 apply to (tag flows). Enter on the request: As saved, then
+                 each flow, its vars dim (FLOW_ID=1234)
+                 Enter: send with it (--entry)   Shift+Enter: edit and send
+                 Ctrl+Backspace twice: delete it   As saved: no flow
+                 Ctrl+Enter on the request still sends it as saved
+  Import curl into a collection  (Kludge 8.1.0) a curl that matches one of its
+                 requests becomes a flow on it: the form asks for its name
+                 (Kludge's, the first value it captured), shows what matched,
+                 the vars and headers it keeps and drops; a name taken offers
+                 Ctrl+Enter again to replace it
 
   Profile        HTTP's own (config http_profile); http_hotkey opens HTTP
 ";
@@ -162,6 +215,7 @@ pub(in crate::sources) fn top() -> Built {
             Built::leaf("Import curl", "", Item::ImportCurl),
             Built::query("Import file…", QueryKind::ImportFile),
             Built::query("Import from a link…", QueryKind::ImportLink),
+            Built::lazy("Export a collection…", "", Item::Export),
             Built::help(Some("http")),
         ],
     )
@@ -575,7 +629,11 @@ impl KludgeSource {
     /// send.
     pub fn ctrl_shift_enter(&self, id: u64) -> Option<Op> {
         let n = self.node_index(id)?;
-        matches!(self.nodes[n].item, Item::Request { .. }).then_some(Op::EditSend(n))
+        if matches!(self.nodes[n].item, Item::Request { .. }) {
+            return Some(Op::EditSend(n));
+        }
+        // 3.26.0: a flow, `As saved` (as Shift+Enter there).
+        self.shift_enter(id)
     }
 
     /// Config `http_runprovider` (the runprovider request picked, by
@@ -711,6 +769,12 @@ impl KludgeSource {
         self.version_asked = true;
     }
 
+    /// What `kludge --version` said (the panel's tests).
+    #[cfg(test)]
+    pub fn version_known(&self) -> Option<(u32, u32, u32)> {
+        self.version
+    }
+
     /// Why Edit and send cannot run with this Kludge (None: it can).
     pub fn edit_refused(&self) -> Option<String> {
         let (a, b, c) = EDIT;
@@ -772,5 +836,278 @@ impl KludgeSource {
                 });
         }
         matches!(self.details.get(&id), Some(DetailState::Formatted(f)) if f.pretty.is_some())
+    }
+}
+
+// ───────── 3.26.0: flows, named entries on a collection ─────────
+
+/// An entry of `http entries --json` (Kludge 8.1.0): its name, the vars
+/// it sets (`FLOW_ID=…`), the rest as Kludge keeps it.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct Flow {
+    pub name: String,
+    #[serde(default)]
+    pub collection: Option<String>,
+    #[serde(default)]
+    pub request: Option<String>,
+    #[serde(default)]
+    pub vars: BTreeMap<String, String>,
+    #[serde(default)]
+    pub masked: bool,
+}
+
+impl Flow {
+    /// `FLOW_ID=1234 REGION=us-east-1` (a masked value as Kludge gave it).
+    pub fn vars_words(&self) -> String {
+        self.vars
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
+pub fn flows(json: &str) -> Result<Vec<Flow>, String> {
+    serde_json::from_str(json).map_err(|e| format!("http entries: {e}"))
+}
+
+/// The level of request node `of` (`path`): `As saved`, then a row per
+/// flow that applies to it, its vars dim beside its name.
+pub fn flow_rows(of: usize, path: &str, json: &str) -> Result<Vec<Built>, String> {
+    let collection = path.split('/').next().unwrap_or("").to_string();
+    let mut v = vec![Built::leaf(
+        "As saved",
+        "send it without a flow",
+        Item::AsSaved { of },
+    )];
+    v.extend(flows(json)?.into_iter().map(|f| {
+        Built::leaf(
+            &f.name,
+            &f.vars_words(),
+            Item::Entry {
+                collection: f.collection.clone().unwrap_or_else(|| collection.clone()),
+                path: path.to_string(),
+                name: f.name.clone(),
+            },
+        )
+    }));
+    Ok(v)
+}
+
+/// What `Ctrl+Backspace` on a flow says first.
+pub fn delete_again(name: &str) -> String {
+    format!("Ctrl+Backspace again within 3 s to delete flow {name}")
+}
+
+impl KludgeSource {
+    /// A collection's level was entered (or a level under it): which of
+    /// its requests have flows, `http entries <collection> --json`, once
+    /// per `http ls` (Kludge 8.1.0). Never per keypress.
+    pub(in crate::sources) fn ask_flows(&mut self, path: &[usize], wake: &Waker) {
+        if self.menu != Menu::Http || self.export_ok() != Some(true) || path.len() < 2 {
+            return;
+        }
+        let in_http = self
+            .resolve(&path[..1])
+            .is_some_and(|h| self.nodes[h].item == Item::Http);
+        let Some(Item::Folder { path: c }) = self
+            .resolve(&path[..2])
+            .filter(|_| in_http)
+            .map(|n| self.nodes[n].item.clone())
+        else {
+            return;
+        };
+        if self.flows.contains_key(&c) {
+            return;
+        }
+        self.flows.insert(c.clone(), None);
+        let args: Vec<String> = ["http", "entries", &c, "--json"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        self.spawn(Target::Flows(c), wake, move |r| {
+            Payload::Flows(
+                call(r, &args, LIST_TIMEOUT, None)
+                    .and_then(|o| read(&args, flows(&o.text)))
+                    .map(|v| v.len()),
+            )
+        });
+    }
+
+    /// How many flows collection `c` has: with any, its requests open a
+    /// level (Kludge says which flows apply to each); with none (or a
+    /// failure, logged), it is as before.
+    pub(in crate::sources) fn flows_known(&mut self, c: String, r: Result<usize, String>) {
+        let n = match r {
+            Ok(n) => n,
+            Err(e) => {
+                say!(
+                    "kludge: http entries {c}: {}",
+                    e.lines().next().unwrap_or("")
+                );
+                0
+            }
+        };
+        self.flows.insert(c.clone(), Some(n));
+        if n == 0 {
+            return;
+        }
+        let Some(http) = self.find(&Item::Http) else {
+            return;
+        };
+        let top = self.kids_of(http).cloned().unwrap_or_default();
+        let mut stack: Vec<usize> = top
+            .into_iter()
+            .filter(|&k| matches!(&self.nodes[k].item, Item::Folder { path } if *path == c))
+            .collect();
+        while let Some(at) = stack.pop() {
+            for k in self.kids_of(at).cloned().unwrap_or_default() {
+                match &self.nodes[k].item {
+                    Item::Folder { .. } => stack.push(k),
+                    Item::Request { .. } if matches!(self.nodes[k].kids, Kids::Leaf) => {
+                        self.nodes[k].kids = Kids::Lazy(Load::Idle);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Whether row `id` is a saved request (also one with flows).
+    pub fn is_request(&self, id: u64) -> bool {
+        id & ERROR_ID == 0
+            && self
+                .node_of(id)
+                .is_some_and(|n| matches!(n.item, Item::Request { .. }))
+    }
+
+    /// Whether request node `n` lists flows (a level of them).
+    pub(in crate::sources) fn has_flows(&self, n: usize) -> bool {
+        matches!(self.nodes[n].item, Item::Request { .. })
+            && matches!(self.nodes[n].kids, Kids::Lazy(_))
+    }
+
+    /// Shift+Enter on a flow (3.26.0): Edit and send, filled from `http
+    /// show <path> --entry <name> --json`; on `As saved`, the request's.
+    pub fn shift_enter(&self, id: u64) -> Option<Op> {
+        let n = self.node_index(id)?;
+        match &self.nodes[n].item {
+            Item::Entry { .. } => Some(Op::EditSend(n)),
+            Item::AsSaved { of } => Some(Op::EditSend(*of)),
+            _ => None,
+        }
+    }
+
+    /// `Ctrl+Backspace` on a flow: a second press within `CONFIRM`
+    /// deletes it (`http entries delete <collection> <name> --json`). The
+    /// footer line.
+    pub(in crate::sources) fn delete_flow(&mut self, id: u64, wake: &Waker) -> Option<String> {
+        let Item::Entry {
+            collection,
+            path,
+            name,
+        } = self.node_of(id)?.item.clone()
+        else {
+            return None;
+        };
+        if !self.confirm(format!("delete flow {collection} {name}")) {
+            return Some(delete_again(&name));
+        }
+        let args: Vec<String> = ["http", "entries", "delete", &collection, &name, "--json"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        self.spawn(Target::Status, wake, move |r| {
+            let status = match call(r, &args, LIST_TIMEOUT, None) {
+                Ok(_) => format!("deleted flow {name}"),
+                Err(e) => format!("{name}: {}", e.lines().next().unwrap_or("")),
+            };
+            Payload::FlowDeleted {
+                collection,
+                path,
+                status,
+            }
+        });
+        Some("deleting…".into())
+    }
+
+    /// A flow was deleted (or refused): the footer says so; the request
+    /// lists its flows again and the collection is asked again.
+    pub(in crate::sources) fn flow_deleted(
+        &mut self,
+        collection: String,
+        path: String,
+        status: String,
+    ) {
+        self.status.push(status);
+        self.flows.remove(&collection);
+        if let Some(n) = self.request_node(&path)
+            && matches!(self.nodes[n].kids, Kids::Lazy(_))
+        {
+            self.nodes[n].kids = Kids::Lazy(Load::Idle);
+        }
+    }
+
+    /// The node of request `path` in HTTP's tree as it is now (any depth
+    /// of folders).
+    pub(in crate::sources) fn request_node(&self, path: &str) -> Option<usize> {
+        let mut stack = vec![self.find(&Item::Http)?];
+        while let Some(at) = stack.pop() {
+            for &k in self.kids_of(at).into_iter().flatten() {
+                match &self.nodes[k].item {
+                    Item::Request { path: p } if p == path => return Some(k),
+                    Item::Folder { .. } => stack.push(k),
+                    _ => {}
+                }
+            }
+        }
+        None
+    }
+
+    /// The footer's keys for a request that lists flows, a flow, `As
+    /// saved` (None: another row).
+    pub(in crate::sources) fn flow_keys(&self, n: usize) -> Option<Vec<String>> {
+        let m = crate::platform::MOD_LABEL;
+        let mut v = self.flow_keys_only(n)?;
+        if self.runs.contains_key(&self.nodes[n].item) {
+            v.push(format!("{m}o last send"));
+        }
+        Some(v)
+    }
+
+    fn flow_keys_only(&self, n: usize) -> Option<Vec<String>> {
+        let m = crate::platform::MOD_LABEL;
+        Some(match &self.nodes[n].item {
+            Item::Request { path } if self.has_flows(n) => vec![
+                "Enter its flows".into(),
+                if super::kludge::costs_money(path) {
+                    format!("{m}Enter send as saved (twice: costs money)")
+                } else {
+                    format!("{m}Enter send as saved")
+                },
+                format!("{m}Shift+Enter edit and send"),
+                format!("{m}c copy curl"),
+                format!("{m}Shift+e open in Kludge"),
+            ],
+            Item::Entry { .. } => vec![
+                "Enter send with it".into(),
+                "Shift+Enter edit and send".into(),
+                format!("{m}Backspace delete"),
+            ],
+            Item::AsSaved { .. } => vec![
+                "Enter send as saved".into(),
+                "Shift+Enter edit and send".into(),
+            ],
+            Item::ExportAs { .. } => vec!["Enter export it to ~/Downloads".into()],
+            _ => return None,
+        })
+    }
+
+    /// A row of a level that has none (the Export level before 8.1.0).
+    pub(in crate::sources) fn export_rows(&self, n: usize) -> Option<Vec<Row>> {
+        (self.nodes[n].item == Item::Export)
+            .then(|| self.export_info())
+            .flatten()
+            .map(|r| vec![r])
     }
 }

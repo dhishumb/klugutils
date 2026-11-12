@@ -1,0 +1,20 @@
+{
+  "_fixture": "Kludge 8.1.0's contract for `http show <path> --entry <name> --json` (7.7.0's shape plus \"entry\"), not a live read; a secret header stays masked",
+  "entry": "nightly-sync",
+  "method": "POST",
+  "url": "https://flows.example.test/executeFlow/1234",
+  "headers": [["Authorization", "Bearer ********"], ["X-Tenant", "acme"]],
+  "body": "{\"mode\":\"full\"}",
+  "edit": {
+    "method": "POST",
+    "url": "{{BASE}}/executeFlow/{{FLOW_ID}}",
+    "headers": [
+      {"name": "Content-Type", "value": "application/json", "enabled": true},
+      {"name": "X-Tenant", "value": "acme", "enabled": true},
+      {"name": "X-Api-Key", "value": "********", "enabled": true}
+    ],
+    "body": "{\"mode\":\"full\"}",
+    "body_kind": "json",
+    "auth": {"type": "bearer", "preset": "OKTA", "from": "collection flows", "token": "********"}
+  }
+}

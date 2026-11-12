@@ -51,6 +51,10 @@ pub struct Form {
     /// last one saved said (which search path, or why it was refused).
     confluence: Option<String>,
     confluence_said: Option<(bool, String)>,
+    /// Settings › Browser's Jira address while typed (3.26.0), and what
+    /// the last one saved said.
+    jira: Option<String>,
+    jira_said: Option<(bool, String)>,
     /// An engine's template while typed, by its place in the list.
     engine_drafts: std::collections::HashMap<usize, Option<String>>,
     /// A new engine: its name and template, and why it was refused.
@@ -422,6 +426,38 @@ impl Form {
             };
             ui.label(RichText::new(said).size(10.5).color(c));
         }
+        // Jira (3.26.0): where a typed key or `@person` opens; empty is
+        // Issei's `jira-url`.
+        if let Some(v) = hotkey_row_inner(
+            ui,
+            "Jira address",
+            &mut self.jira,
+            &cfg.browser_jira,
+            "empty = Issei's jira-url · https://jira.work.example",
+            true,
+        ) {
+            self.jira_said = Some(match crate::sources::browser::jira_address(&v) {
+                Ok(a) => {
+                    cfg.browser_jira = a.clone();
+                    let said = if a.is_empty() {
+                        "empty: Issei's jira-url is used (issei settings get jira-url)".to_string()
+                    } else {
+                        format!("PROJ-2134 opens {a}/browse/PROJ-2134")
+                    };
+                    save(e, |c| c.browser_jira = a);
+                    (true, said)
+                }
+                Err(why) => (false, why),
+            });
+        }
+        if let Some((ok, said)) = &self.jira_said {
+            let c = if *ok {
+                ui.visuals().weak_text_color()
+            } else {
+                egui::Color32::from_rgb(220, 90, 80)
+            };
+            ui.label(RichText::new(said).size(10.5).color(c));
+        }
         // The engines: each a `Search <name>…` row; the template edited
         // in place (saved when the field is left), or removed.
         let mut remove = None;
@@ -497,7 +533,9 @@ impl Form {
              Confluence: type the \
              address you open it at; a host ending in atlassian.net takes Cloud's path \
              (/wiki/search), any other Server's (/dosearchsite.action). Pluck never calls \
-             Confluence: Ermine opens the page, with Ermine's sign-in.",
+             Confluence: Ermine opens the page, with Ermine's sign-in. Jira: a key typed in \
+             Browser (proj-2134) is Open PROJ-2134 in Jira, first; @userid (or @me) is Jira: \
+             assigned to userid. Left empty, Issei's jira-url is used.",
         );
     }
 }

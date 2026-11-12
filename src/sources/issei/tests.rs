@@ -70,6 +70,12 @@ const NO_ENDPOINT: &str = include_str!("../testdata/issei-2.2-token-no-endpoint-
 const SETTINGS_GET: &str = include_str!("../testdata/issei-2.2-settings-get.json");
 const SETTINGS_SET: &str = include_str!("../testdata/issei-2.2-settings-set.json");
 const BAD_AUTH: &str = include_str!("../testdata/issei-2.2-settings-bad-auth-stderr.txt");
+/// Issei 3.1.0's `story find` as shipped (tag v3.1.0, 68c1f2b): spec
+/// fixtures, not a live read (3.1.0 is not installed here).
+const STORY_FIND: &str = include_str!("../testdata/issei-3.1-spec-story-find.json");
+const STORY_FIND_ALL: &str = include_str!("../testdata/issei-3.1-spec-story-find-all.json");
+const FIND_NO_JIRA: &str = include_str!("../testdata/issei-3.1-spec-story-find-no-jira-stderr.txt");
+const FIND_UNKNOWN: &str = include_str!("../testdata/issei-3.1-spec-story-find-unknown-stderr.txt");
 
 /// Answers by the call's first words; records every call, what went to
 /// stdin and a launch's environment. `old`: an Issei that knows none of
@@ -229,6 +235,14 @@ impl Runner for Fake {
             ["story", "show", "DEMO-1", "--json"] => out(0, STORY),
             ["story", "show", k, ..] => fail(1, &format!("issei: no story `{k}`\n")),
             ["story", "prep", k] => out(0, &format!("{k}: demo-shop on feature/fake-branch\n")),
+            // 3.26.0: Issei 3.1.0's `story find` (exit 3: no Jira; 1: an
+            // unknown user) and `story add`.
+            ["story", "find", "@nojira", ..] => fail(3, FIND_NO_JIRA),
+            ["story", "find", "@nobody", ..] => fail(1, FIND_UNKNOWN),
+            ["story", "find", "@quiet", ..] => out(0, "[]"),
+            ["story", "find", _, "--all", "--json"] => out(0, STORY_FIND_ALL),
+            ["story", "find", _, "--json"] => out(0, STORY_FIND),
+            ["story", "add", _] => out(0, ""),
             ["lint", "--json"] if self.clean.load(Ordering::Relaxed) => {
                 out(0, r#"{"findings": [], "errors": 0}"#)
             }
@@ -4946,4 +4960,183 @@ fn issei_3_branches_a_story_in_kludges_git_tab_where_you_pick() {
         old.ctrl_enter(id_of(&stories[0])),
         Some(Op::Run(node_of_row(&stories[0])))
     );
+}
+
+// ───────── 3.26.0: Jira keys and people in Stories (Issei 3.1.0) ─────────
+
+/// Stories' place in the top level.
+const STORIES_AT: usize = 3;
+
+/// Issei 3.1.0, Stories loaded.
+fn stories_31(version: &'static str) -> (IsseiSource, Arc<Fake>) {
+    let (mut k, f) = fake_with(false, version);
+    level(&mut k, &[STORIES_AT]);
+    (k, f)
+}
+
+/// What typing `q` at Stories lists, a keypress at a time.
+fn typed(k: &mut IsseiSource, q: &str) -> Vec<Row> {
+    let mut s = String::new();
+    for c in q.chars() {
+        s.push(c);
+        k.visit(&[STORIES_AT], &s, &waker());
+    }
+    k.rows_at(&[STORIES_AT], 0, q)
+}
+
+fn finds(f: &Fake) -> usize {
+    calls(f)
+        .iter()
+        .filter(|c| c.starts_with(&s(&["story", "find"])))
+        .count()
+}
+
+/// The person's issues once loaded (Enter on the find row, `Op::Find`).
+fn find_level(k: &mut IsseiSource, row: &Row) -> Vec<Row> {
+    let Action::Issei(Op::Find(n)) = k.activate(row) else {
+        panic!("the find row finds: {row:?}")
+    };
+    k.set_finder(n);
+    level(k, &[STORIES_AT, FIND])
+}
+
+#[test]
+fn a_typed_key_offers_add_story_upper_case_and_a_stored_one_is_its_own_row() {
+    let (mut k, f) = stories_31("issei 3.1.0\n");
+    let rows = typed(&mut k, "proj-2134");
+    assert_eq!(texts(&rows), ["Add story PROJ-2134"]);
+    assert_eq!(hint_of(&rows[0]), "issei story add PROJ-2134");
+    assert_eq!(k.keys(&rows[0]), ["Enter add it to your stories"]);
+    let n = id_of(&rows[0]) as usize;
+    assert_eq!(k.activate(&rows[0]), Action::Issei(Op::AddStory(n)));
+    let lists = |f: &Fake| {
+        calls(f)
+            .iter()
+            .filter(|c| *c == &s(&["story", "list", "--json"]))
+            .count()
+    };
+    assert_eq!(lists(&f), 1);
+    assert_eq!(
+        k.add_story(n, &waker()).as_deref(),
+        Some("adding PROJ-2134…")
+    );
+    assert_eq!(
+        status_soon(&mut k).as_deref(),
+        Some("added PROJ-2134 to your stories")
+    );
+    assert!(called(&f, &["story", "add", "PROJ-2134"]));
+    // Stories lists again; the key is stored now: no Add row.
+    level(&mut k, &[STORIES_AT]);
+    assert_eq!(lists(&f), 2);
+    assert!(!texts(&typed(&mut k, "proj-2134")).contains(&"Add story PROJ-2134".into()));
+    // A key already stored is just its row, as typing filters.
+    assert_eq!(
+        texts(&typed(&mut k, "demo-1")),
+        ["DEMO-1  Add a fake refund endpoint"]
+    );
+    // Not a key: no Add row.
+    for q in ["PROJ-", "2134-PROJ", "a b-1"] {
+        assert!(
+            !texts(&typed(&mut k, q))
+                .iter()
+                .any(|t| t.starts_with("Add story")),
+            "{q}"
+        );
+    }
+    assert_eq!(finds(&f), 0);
+}
+
+#[test]
+fn at_person_finds_their_open_issues_on_enter_only_and_enter_adds_or_opens() {
+    let (mut k, f) = stories_31("issei 3.1.0\n");
+    let rows = typed(&mut k, "@vgupta");
+    assert_eq!(texts(&rows)[0], "Find @vgupta's open Jira issues");
+    // Typing ran nothing; neither did drawing the row's keys.
+    let _ = k.keys(&rows[0]);
+    std::thread::sleep(Duration::from_millis(20));
+    k.receive();
+    assert_eq!(finds(&f), 0, "never per keypress");
+    let found = find_level(&mut k, &rows[0]);
+    assert!(called(&f, &["story", "find", "@vgupta", "--json"]));
+    assert_eq!(
+        texts(&found),
+        [
+            "Include done",
+            "PROJ-2134  In Progress  Retry the nightly flow sync  Fake User",
+            "DEMO-1  To Do  Add a fake refund endpoint  Fake User",
+            "PROJ-77  No status yet",
+        ]
+    );
+    assert_eq!(
+        k.crumbs(&[STORIES_AT, FIND]),
+        ["Projects", "Stories", "Find @vgupta's open Jira issues"]
+    );
+    // A stored one says so, and Enter opens it as Stories does.
+    assert_eq!(tag_of(&found[2]), "stored");
+    assert_eq!(tag_of(&found[1]), "");
+    let stored = id_of(&found[2]);
+    assert_eq!(k.activate(&found[2]), Action::Detail(stored));
+    assert!(detail_text(&mut k, stored).contains("refund"));
+    // Any other adds it.
+    let n = id_of(&found[1]) as usize;
+    assert_eq!(k.activate(&found[1]), Action::Issei(Op::AddStory(n)));
+    k.add_story(n, &waker());
+    assert_eq!(
+        status_soon(&mut k).as_deref(),
+        Some("added PROJ-2134 to your stories")
+    );
+    let again = level(&mut k, &[STORIES_AT, FIND]);
+    assert_eq!(tag_of(&again[1]), "stored");
+    assert_eq!(finds(&f), 1, "adding ran no find");
+    // Include done: `--all`, a level of its own.
+    assert_eq!(k.activate(&again[0]), Action::Descend(0));
+    let all = level(&mut k, &[STORIES_AT, FIND, 0]);
+    assert!(called(&f, &["story", "find", "@vgupta", "--all", "--json"]));
+    assert_eq!(
+        texts(&all),
+        [
+            "PROJ-2134  In Progress  Retry the nightly flow sync  Fake User",
+            "PROJ-12  Done  Shipped last week  Fake User",
+        ]
+    );
+    // @me is the signed-in user: `@me` as typed.
+    let rows = typed(&mut k, "@me");
+    assert_eq!(texts(&rows)[0], "Find @me's open Jira issues");
+    find_level(&mut k, &rows[0]);
+    assert!(called(&f, &["story", "find", "@me", "--json"]));
+}
+
+#[test]
+fn story_find_exit_3_points_at_the_jira_token_exit_1_says_issei_and_none_says_so() {
+    let (mut k, _) = stories_31("issei 3.1.0\n");
+    let rows = typed(&mut k, "@nojira");
+    let got = find_level(&mut k, &rows[0]);
+    assert_eq!(texts(&got), [format!("({})", parse::JIRA_UNSET)]);
+    assert!(parse::JIRA_UNSET.contains("Run › Projects › Token"));
+    let detail = detail_text(&mut k, id_of(&got[0]));
+    assert!(detail.contains("no Jira token"), "{detail}");
+    let rows = typed(&mut k, "@nobody");
+    let got = find_level(&mut k, &rows[0]);
+    assert_eq!(
+        texts(&got),
+        ["(issei: story find: no Jira user matches `nobody`)"]
+    );
+    let rows = typed(&mut k, "@quiet");
+    let got = find_level(&mut k, &rows[0]);
+    assert_eq!(texts(&got), ["Include done", "(no open issues for @quiet)"]);
+}
+
+#[test]
+fn before_issei_3_1_the_at_row_says_it_needs_3_1_and_runs_nothing() {
+    let (mut k, f) = stories_31("issei 3.0.0\n");
+    let rows = typed(&mut k, "@vgupta");
+    assert_eq!(
+        texts(&rows),
+        ["(Find @vgupta's open Jira issues needs Issei 3.1.0 (this is 3.0.0))"]
+    );
+    assert_eq!(k.activate(&rows[0]), Action::Nothing);
+    // A key still adds (Pluck writes it upper case itself).
+    assert_eq!(texts(&typed(&mut k, "proj-9")), ["Add story PROJ-9"]);
+    std::thread::sleep(Duration::from_millis(20));
+    assert_eq!(finds(&f), 0);
 }

@@ -14,6 +14,22 @@
 //! only that. Either way the
 //! panel then opens at the new request (`KludgeSource::jump_to`).
 //!
+//! 3.26.0 (Kludge 8.1.0, plan `docs/plans/pluck-flows-export-jira.md`):
+//! "uploading a curl to this collection would just create entries for
+//! flowname and not add anymore endpoints to collections" (the user). The
+//! preview names the collection (`http import --curl - --collection <c>
+//! --dry-run --json`, never `--entry`: it must not be passed blindly).
+//! When Kludge says `kind: "entry"`, the curl matches a request of the
+//! collection: the form asks for the flow's name instead of a folder and
+//! a request name, filled with Kludge's (`entry`: the first value it
+//! captured; empty when it captured none), and shows what matched, the
+//! vars, the headers the flow keeps and those it drops. `Ctrl+Enter`
+//! adds the flow (`--collection <c> --entry <name> --json`) and says
+//! `added flow <name> to <request>`; a name taken in the collection
+//! (exit 1, ``entry `x` exists in c``) offers `Ctrl+Enter` again to
+//! replace it (`--replace`), or another name. `kind: "request"` imports
+//! as before. Before 8.1.0 the form is as before.
+//!
 //! The text fields live here, with the preview and Kludge's refusals;
 //! which field has the keyboard is the panel's.
 
@@ -43,10 +59,22 @@ pub enum Field {
     Collection,
     Folder,
     Name,
+    /// The flow's name (3.26.0: the curl matches a request).
+    Flow,
 }
 
 impl Field {
-    pub const ALL: [Field; 4] = [Field::Curl, Field::Collection, Field::Folder, Field::Name];
+    pub const ALL: [Field; 5] = [
+        Field::Curl,
+        Field::Collection,
+        Field::Folder,
+        Field::Name,
+        Field::Flow,
+    ];
+    /// A request's import (and every one before Kludge 8.1.0).
+    pub const REQUEST: [Field; 4] = [Field::Curl, Field::Collection, Field::Folder, Field::Name];
+    /// A flow's (3.26.0).
+    pub const FLOW: [Field; 3] = [Field::Curl, Field::Collection, Field::Flow];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -54,6 +82,7 @@ impl Field {
             Field::Collection => "Collection",
             Field::Folder => "Folder",
             Field::Name => "Request name",
+            Field::Flow => "Flow name",
         }
     }
 
@@ -64,6 +93,7 @@ impl Field {
             Field::Collection => About::Collection,
             Field::Folder => About::Folder,
             Field::Name => About::Name,
+            Field::Flow => About::Flow,
         }
     }
 
@@ -103,7 +133,7 @@ pub enum Preview {
     /// No command typed yet.
     Empty,
     Waiting,
-    Ready(CurlPreview),
+    Ready(Box<CurlPreview>),
     /// Kludge's message (not a curl command, a bad flag).
     Failed(String),
     /// An older Kludge: the method and URL Pluck reads itself.
@@ -118,12 +148,18 @@ pub struct ImportForm {
     pub name: String,
     /// The user typed the name; until then it is the preview's.
     pub name_typed: bool,
+    /// The flow's name (3.26.0), and whether the user typed it.
+    pub flow: String,
+    pub flow_typed: bool,
     pub preview: Preview,
-    /// The command of the preview shown or on its way, its call's cancel
-    /// flag, and the command as last seen (the debounce).
+    /// The command (and, with Kludge 8.1.0, the collection) of the
+    /// preview shown or on its way, its call's cancel flag, and the
+    /// command as last seen (the debounce).
     previewed: Option<String>,
     preview_cancel: Option<Arc<AtomicBool>>,
     seen: String,
+    /// Not driven yet: what it opened with is previewed at once.
+    fresh: bool,
     changed: Instant,
     /// The preview call that counts (`Target::Form`).
     preview_seq: u64,
@@ -146,9 +182,12 @@ impl ImportForm {
             folder: String::new(),
             name: String::new(),
             name_typed: false,
+            flow: String::new(),
+            flow_typed: false,
             preview: Preview::Empty,
             previewed: None,
             preview_cancel: None,
+            fresh: true,
             // The first preview runs at once.
             changed: Instant::now() - PREVIEW_DEBOUNCE,
             preview_seq: 0,
@@ -165,6 +204,7 @@ impl ImportForm {
             Field::Collection => &self.collection,
             Field::Folder => &self.folder,
             Field::Name => &self.name,
+            Field::Flow => &self.flow,
         }
     }
 
@@ -174,6 +214,22 @@ impl ImportForm {
             Field::Collection => &mut self.collection,
             Field::Folder => &mut self.folder,
             Field::Name => &mut self.name,
+            Field::Flow => &mut self.flow,
+        }
+    }
+
+    /// The preview says the curl matches a request of the collection: it
+    /// is a flow on it (Kludge 8.1.0).
+    pub fn is_flow(&self) -> bool {
+        matches!(&self.preview, Preview::Ready(p) if p.is_flow())
+    }
+
+    /// The fields shown: a flow's, or a request's.
+    pub fn fields(&self) -> Vec<Field> {
+        if self.is_flow() {
+            Field::FLOW.to_vec()
+        } else {
+            Field::REQUEST.to_vec()
         }
     }
 
@@ -183,6 +239,9 @@ impl ImportForm {
     pub fn edited(&mut self, f: Field) {
         if f == Field::Name {
             self.name_typed = !self.name.trim().is_empty();
+        }
+        if f == Field::Flow {
+            self.flow_typed = !self.flow.trim().is_empty();
         }
         if f != Field::Curl {
             self.replace_for = None;
@@ -208,6 +267,14 @@ impl ImportForm {
     }
 
     fn target(&self) -> (String, String, String) {
+        if self.is_flow() {
+            // A flow's name, never a folder (`/` can be in neither).
+            return (
+                self.collection.trim().to_string(),
+                "/flow".into(),
+                self.flow.trim().to_string(),
+            );
+        }
         (
             self.collection.trim().to_string(),
             clean_folder(&self.folder),
@@ -263,6 +330,45 @@ pub fn import_args(collection: &str, folder: &str, name: &str, replace: bool) ->
     if replace {
         a.push("--replace".into());
     }
+    a
+}
+
+/// `http import --curl - --collection <c> --entry <name> --json
+/// [--replace]` (Kludge 8.1.0): the curl becomes a flow on the request it
+/// matches.
+pub fn flow_args(collection: &str, name: &str, replace: bool) -> Vec<String> {
+    let mut a: Vec<String> = [
+        "http",
+        "import",
+        "--curl",
+        "-",
+        "--collection",
+        collection,
+        "--entry",
+        name,
+        "--json",
+    ]
+    .iter()
+    .map(|x| x.to_string())
+    .collect();
+    if replace {
+        a.push("--replace".into());
+    }
+    a
+}
+
+/// The dry run (`--json`): with Kludge 8.1.0 and a collection named,
+/// `--collection <c>` (never `--entry`), so Kludge says whether the curl
+/// matches one of its requests.
+pub fn dry_run_args(collection: Option<&str>) -> Vec<String> {
+    let mut a: Vec<String> = ["http", "import", "--curl", "-"]
+        .iter()
+        .map(|x| x.to_string())
+        .collect();
+    if let Some(c) = collection {
+        a.extend(["--collection".to_string(), c.to_string()]);
+    }
+    a.extend(["--dry-run".to_string(), "--json".to_string()]);
     a
 }
 
@@ -352,11 +458,21 @@ impl KludgeSource {
             self.ensure(h, wake);
         }
         let support = self.support;
+        // Kludge 8.1.0: the dry run names the collection typed.
+        let flows = self.export_ok() == Some(true);
         let Some(f) = self.form.as_mut() else {
             return;
         };
-        if f.curl != f.seen {
-            f.seen = f.curl.clone();
+        let c = f.collection.trim().to_string();
+        let named = (flows && !c.is_empty() && collection_problem(&c).is_none()).then_some(c);
+        let seen = match &named {
+            Some(c) => format!("{c}\n{}", f.curl),
+            None => f.curl.clone(),
+        };
+        if std::mem::take(&mut f.fresh) {
+            f.seen = seen;
+        } else if seen != f.seen {
+            f.seen = seen;
             f.changed = Instant::now();
             let w = wake.clone();
             std::thread::spawn(move || {
@@ -387,7 +503,11 @@ impl KludgeSource {
             }
             Some(Support::Newer { .. }) => {}
         }
-        if f.previewed.as_deref() == Some(cmd.as_str()) || f.changed.elapsed() < PREVIEW_DEBOUNCE {
+        let key = match &named {
+            Some(c) => format!("{c}\n{cmd}"),
+            None => cmd.clone(),
+        };
+        if f.previewed.as_deref() == Some(key.as_str()) || f.changed.elapsed() < PREVIEW_DEBOUNCE {
             return;
         }
         if let Some(c) = f.preview_cancel.take() {
@@ -395,15 +515,12 @@ impl KludgeSource {
         }
         let flag = Arc::new(AtomicBool::new(false));
         f.preview_cancel = Some(flag.clone());
-        f.previewed = Some(cmd.clone());
+        f.previewed = Some(key);
         f.preview = Preview::Waiting;
         self.form_seq += 1;
         let seq = self.form_seq;
         f.preview_seq = seq;
-        let args: Vec<String> = ["http", "import", "--curl", "-", "--dry-run", "--json"]
-            .iter()
-            .map(|x| x.to_string())
-            .collect();
+        let args = dry_run_args(named.as_deref());
         self.spawn(Target::Form(seq), wake, move |r| {
             let t = Instant::now();
             let (code, out) = r.run_in(&args, Some(cmd.as_bytes()), LIST_TIMEOUT, Some(&flag));
@@ -510,6 +627,8 @@ impl KludgeSource {
     pub fn submit_form(&mut self, wake: &Waker) -> Result<(), Field> {
         self.receive();
         let support = self.support;
+        // 3.26.0: Kludge 8.1.0 makes a curl that matches a request a flow.
+        let flows = self.export_ok() == Some(true);
         let Some(f) = self.form.as_mut() else {
             return Ok(());
         };
@@ -525,6 +644,27 @@ impl KludgeSource {
             return missing(f, Field::Curl, "paste a curl command first");
         }
         let (args, newer) = match support {
+            Some(Support::Newer { .. }) if flows && f.is_flow() => {
+                if !f.flow_typed
+                    && f.flow.trim().is_empty()
+                    && let Preview::Ready(p) = &f.preview
+                {
+                    f.flow = p.entry.clone().unwrap_or_default();
+                }
+                let (c, _, name) = f.target();
+                if c.is_empty() {
+                    return missing(f, Field::Collection, "name the collection it goes in");
+                }
+                if name.is_empty() {
+                    return missing(f, Field::Flow, "name the flow");
+                }
+                if name.chars().count() > 80 {
+                    return missing(f, Field::Flow, "a flow's name is 80 characters at most");
+                }
+                // Kludge 8.1.0 takes `--replace` for a flow.
+                let again = f.offers_replace();
+                (flow_args(&c, &name, again), true)
+            }
             Some(Support::Newer { replace }) => {
                 if !f.name_typed
                     && f.name.trim().is_empty()
@@ -607,7 +747,12 @@ impl KludgeSource {
                         if !f.name_typed {
                             f.name = p.name.clone();
                         }
-                        f.preview = Preview::Ready(p);
+                        // A flow: Kludge's name for it (none captured:
+                        // empty, to be typed).
+                        if p.is_flow() && !f.flow_typed {
+                            f.flow = p.entry.clone().unwrap_or_default();
+                        }
+                        f.preview = Preview::Ready(Box::new(p));
                     }
                     // `--help` said more than the verb takes: the old way.
                     Err(e) if e == NEEDS_NEWER => {
@@ -644,7 +789,11 @@ impl KludgeSource {
                         let about = parse::refusal_about(&e);
                         let replace =
                             matches!(self.support, Some(Support::Newer { replace: true }));
-                        f.replace_for = (replace && parse::name_taken(&e)).then(|| f.target());
+                        // A flow's name taken (Kludge 8.1.0 takes
+                        // `--replace` for it): Ctrl+Enter again replaces.
+                        let taken = (replace && parse::name_taken(&e))
+                            || (f.is_flow() && parse::entry_taken(&e));
+                        f.replace_for = taken.then(|| f.target());
                         f.refused = Some((about, e));
                     }
                 }

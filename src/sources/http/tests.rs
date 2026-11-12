@@ -32,6 +32,7 @@ fn http_is_its_own_entry_with_its_levels_and_its_own_profile() {
             "Import curl",
             "Import file…",
             "Import from a link…",
+            "Export a collection…",
             "Help"
         ]
     );
@@ -52,7 +53,7 @@ fn http_is_its_own_entry_with_its_levels_and_its_own_profile() {
     k.set_profile("dev");
     assert!(hint_of(&k.rows_at(&[], 0, "")[0]).contains("config http_profile"));
     // Help: Pluck's keys for HTTP, then what Kludge prints.
-    let help = k.rows_at(&[], 0, "").remove(8);
+    let help = k.rows_at(&[], 0, "").remove(9);
     let Action::Detail(id) = k.activate(&help) else {
         panic!("Help opens a detail")
     };
@@ -2027,4 +2028,605 @@ fn the_auth_row_picks_as_saved_a_preset_or_a_pasted_token_for_one_send() {
             .flatten()
             .all(|a| !a.contains(PASTED_TOKEN))
     );
+}
+
+// ───────── 3.26.0: flows, export, the curl import that adds a flow ─────────
+
+/// Collections, and `flows` (the 8.1.0 tests' collection) in it.
+const COLLECTIONS: usize = 1;
+const FLOWS: usize = 3;
+/// HTTP's Export a collection… row.
+const EXPORT_AT: usize = 8;
+
+/// The fake Kludge says it is `version`, the `flows` collection is in
+/// `http ls`, and the source has asked and listed.
+fn on_version(k: &mut KludgeSource, f: &Fake, version: &'static str) {
+    *f.version.lock().unwrap() = version;
+    flows_collection(f);
+    let want = parse::version(version);
+    settle(k, &[COLLECTIONS], "", |k| {
+        k.version == want && !loading(k, &[COLLECTIONS])
+    });
+}
+
+fn entries_calls(f: &Fake) -> Vec<Vec<String>> {
+    calls(f)
+        .into_iter()
+        .filter(|c| c.len() >= 2 && c[..2] == ["http", "entries"])
+        .collect()
+}
+
+/// The `flows` collection's level once Kludge said which requests have
+/// flows.
+fn flows_level(k: &mut KludgeSource) -> Vec<Row> {
+    let at = [COLLECTIONS, FLOWS];
+    settle(k, &at, "", |k| {
+        k.rows_at(&at, 0, "")
+            .iter()
+            .any(|r| matches!(r, Row::Node { tag, .. } if tag == "flows"))
+    });
+    k.rows_at(&at, 0, "")
+}
+
+/// The flows of `flows/executeFlow` (its level loaded).
+fn execute_flows(k: &mut KludgeSource) -> (Vec<usize>, Vec<Row>) {
+    let rows = flows_level(k);
+    let i = texts(&rows)
+        .iter()
+        .position(|t| t == "POST executeFlow")
+        .unwrap();
+    let Action::Descend(c) = k.activate(&rows[i]) else {
+        panic!("a request with flows opens a level: {:?}", rows[i])
+    };
+    let at = vec![COLLECTIONS, FLOWS, c];
+    settle(k, &at, "", |k| !loading(k, &at));
+    let rows = k.rows_at(&at, 0, "");
+    (at, rows)
+}
+
+#[test]
+fn only_a_collection_with_flows_opens_a_request_and_one_call_per_level() {
+    let (mut k, f) = fake_http();
+    on_version(&mut k, &f, "kludge 8.1.0");
+    assert_eq!(
+        texts(&k.rows_at(&[COLLECTIONS], 0, ""))[FLOWS],
+        "flows",
+        "the collection"
+    );
+    assert!(entries_calls(&f).is_empty(), "Collections asks nothing");
+    // Entering `flows`: `http entries flows --json`, once, however often
+    // the level is visited or typed in.
+    let rows = flows_level(&mut k);
+    for q in ["e", "ex", "exe"] {
+        k.visit(&[COLLECTIONS, FLOWS], q, &waker());
+        let _ = k.rows_at(&[COLLECTIONS, FLOWS], 0, q);
+    }
+    assert_eq!(
+        entries_calls(&f),
+        [args(&["http", "entries", "flows", "--json"])]
+    );
+    assert_eq!(
+        texts(&rows),
+        ["POST executeFlow", "GET previewFlow", "GET listFlows"]
+    );
+    for r in &rows {
+        assert!(
+            matches!(r, Row::Node { child: Some(_), tag, .. } if tag == "flows"),
+            "{r:?}"
+        );
+    }
+    assert_eq!(
+        k.keys(&rows[0]),
+        [
+            "Enter its flows",
+            "Ctrl+Enter send as saved",
+            "Ctrl+Shift+Enter edit and send",
+            "Ctrl+c copy curl",
+            "Ctrl+Shift+e open in Kludge"
+        ]
+    );
+    // Still a request: Ctrl+Enter sends it as saved.
+    assert_eq!(
+        k.ctrl_enter(id_of(&rows[0])),
+        Some(Op::Run(id_of(&rows[0]) as usize))
+    );
+    // A search still finds it as a request.
+    let hits = k.rows_at(&[COLLECTIONS], 0, "executeflow");
+    assert_eq!(texts(&hits), ["POST executeFlow"]);
+    // Its level: `As saved`, then the flows that apply (Kludge's rule),
+    // their vars dim beside them: one call when it is entered.
+    let (at, flows) = execute_flows(&mut k);
+    assert_eq!(texts(&flows), ["As saved", "nightly-sync", "5678"]);
+    assert_eq!(
+        flows.iter().map(hint_of).collect::<Vec<_>>(),
+        [
+            "send it without a flow",
+            "FLOW_ID=1234",
+            "FLOW_ID=5678 REGION=us-east-1"
+        ]
+    );
+    for q in ["n", "ni"] {
+        k.visit(&at, q, &waker());
+    }
+    assert_eq!(
+        entries_calls(&f),
+        [
+            args(&["http", "entries", "flows", "--json"]),
+            args(&["http", "entries", "flows/executeFlow", "--json"])
+        ]
+    );
+    // A collection with none is as before: its requests show their
+    // details on Enter.
+    settle(&mut k, &[COLLECTIONS, 1], "", |_| {
+        entries_calls(&f).len() == 3
+    });
+    settle(&mut k, &[COLLECTIONS, 1, 0], "", |k| {
+        !loading(k, &[COLLECTIONS, 1, 0])
+    });
+    std::thread::sleep(Duration::from_millis(20));
+    k.receive();
+    assert_eq!(
+        entries_calls(&f)[2],
+        args(&["http", "entries", "cfaas-local (no AWS)", "--json"])
+    );
+    let ping = k.rows_at(&[COLLECTIONS, 1, 0], 0, "").remove(0);
+    assert!(matches!(&ping, Row::Node { child: None, .. }));
+    assert_eq!(k.activate(&ping), Action::Detail(id_of(&ping)));
+    // `http ls` again (an import): asked again on the next entry.
+    k.reload_http();
+    flows_level(&mut k);
+    assert_eq!(entries_calls(&f).len(), 4);
+}
+
+#[test]
+fn before_kludge_8_1_no_request_lists_flows_and_nothing_is_asked() {
+    let (mut k, f) = fake_http();
+    on_version(&mut k, &f, "kludge 8.0.0");
+    settle(&mut k, &[COLLECTIONS, FLOWS], "", |k| {
+        !loading(k, &[COLLECTIONS, FLOWS])
+    });
+    std::thread::sleep(Duration::from_millis(20));
+    k.visit(&[COLLECTIONS, FLOWS], "", &waker());
+    let rows = k.rows_at(&[COLLECTIONS, FLOWS], 0, "");
+    assert!(
+        rows.iter()
+            .all(|r| matches!(r, Row::Node { child: None, .. }))
+    );
+    assert!(entries_calls(&f).is_empty());
+}
+
+#[test]
+fn a_flow_sends_with_entry_shift_enter_edits_it_and_as_saved_sends_without() {
+    let (mut k, f) = fake_http();
+    on_version(&mut k, &f, "kludge 8.1.0");
+    let (_, rows) = execute_flows(&mut k);
+    let (saved, flow) = (&rows[0], &rows[1]);
+    assert_eq!(
+        k.keys(flow),
+        [
+            "Enter send with it",
+            "Shift+Enter edit and send",
+            "Ctrl+Backspace delete"
+        ]
+    );
+    // Enter: `http send <path> --entry <name>`, in a run view.
+    let n = id_of(flow) as usize;
+    assert_eq!(k.activate(flow), Action::Http(Op::Run(n)));
+    assert_eq!(k.ctrl_enter(n as u64), Some(Op::Run(n)));
+    let id = k.start_run(n, &waker()).unwrap();
+    let d = finished(&mut k, id);
+    assert_eq!(
+        d.title,
+        "kludge http send flows/executeFlow --entry nightly-sync"
+    );
+    let sends = calls_of(&f, ["http", "send"]);
+    assert_eq!(
+        sends.last().unwrap(),
+        &args(&[
+            "http",
+            "send",
+            "flows/executeFlow",
+            "-i",
+            "--json",
+            "--entry",
+            "nightly-sync"
+        ])
+    );
+    // As saved: the request's own send, no `--entry`.
+    let Action::Http(Op::Run(of)) = k.activate(saved) else {
+        panic!("As saved sends")
+    };
+    assert_eq!(
+        k.nodes[of].item,
+        Item::Request {
+            path: "flows/executeFlow".into()
+        }
+    );
+    let id = k.start_run(of, &waker()).unwrap();
+    finished(&mut k, id);
+    assert_eq!(
+        calls_of(&f, ["http", "send"]).last().unwrap(),
+        &args(&["http", "send", "flows/executeFlow", "-i", "--json"])
+    );
+    // Shift+Enter: Edit and send, filled from `http show --entry`; sent
+    // with the flow and the edit; a masked value stays masked.
+    assert_eq!(k.shift_enter(n as u64), Some(Op::EditSend(n)));
+    assert_eq!(k.ctrl_shift_enter(n as u64), Some(Op::EditSend(n)));
+    assert_eq!(k.shift_enter(id_of(saved)), Some(Op::EditSend(of)));
+    k.begin_edit_send(n, &waker()).unwrap();
+    drive_edit(&mut k, |k| {
+        k.edit_form().unwrap().state != super::edit::EditState::Loading
+    });
+    assert!(calls(&f).contains(&args(&[
+        "http",
+        "show",
+        "flows/executeFlow",
+        "--entry",
+        "nightly-sync",
+        "--json"
+    ])));
+    let form = k.edit_form().unwrap();
+    assert_eq!(form.title, "flows/executeFlow · flow nightly-sync");
+    assert!(
+        form.headers
+            .iter()
+            .any(|h| h.name == "X-Api-Key" && h.value == "********")
+    );
+    k.submit_edit_send(&waker()).unwrap();
+    let id = drive_edit(&mut k, |_| false).expect("it went");
+    let d = finished(&mut k, id);
+    assert_eq!(
+        d.title,
+        "kludge http send flows/executeFlow --entry nightly-sync (as the flow has it: nothing changed)"
+    );
+    let (sent, patch) = f.inputs.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(
+        sent[..9],
+        args(&[
+            "http",
+            "send",
+            "flows/executeFlow",
+            "-i",
+            "--json",
+            "--entry",
+            "nightly-sync",
+            "--edit",
+            "-"
+        ])[..]
+    );
+    assert_eq!(patch, "{}");
+    // Never `--reveal`.
+    assert!(calls(&f).iter().flatten().all(|a| a != "--reveal"));
+}
+
+#[test]
+fn ctrl_backspace_twice_deletes_a_flow_and_its_request_lists_them_again() {
+    use crate::sources::env::KeyEditor;
+    let (mut k, f) = fake_http();
+    on_version(&mut k, &f, "kludge 8.1.0");
+    let (at, rows) = execute_flows(&mut k);
+    let id = id_of(&rows[1]);
+    assert_eq!(
+        k.delete_key(id, &waker()).as_deref(),
+        Some("Ctrl+Backspace again within 3 s to delete flow nightly-sync")
+    );
+    assert!(
+        !calls(&f)
+            .iter()
+            .any(|c| c.get(2).map(String::as_str) == Some("delete"))
+    );
+    assert_eq!(k.delete_key(id, &waker()).as_deref(), Some("deleting…"));
+    assert_eq!(
+        status_starting(&mut k, "deleted"),
+        "deleted flow nightly-sync"
+    );
+    assert!(calls(&f).contains(&args(&[
+        "http",
+        "entries",
+        "delete",
+        "flows",
+        "nightly-sync",
+        "--json"
+    ])));
+    // The request lists its flows again (once).
+    let before = entries_calls(&f).len();
+    settle(&mut k, &at, "", |k| !loading(k, &at));
+    assert!(entries_calls(&f).len() > before);
+    // `As saved` is no flow: nothing to delete.
+    assert_eq!(k.delete_key(id_of(&rows[0]), &waker()), None);
+}
+
+#[test]
+fn export_needs_kludge_8_1_and_writes_a_free_name_in_downloads_never_forced() {
+    let (mut k, f) = fake_http();
+    on_version(&mut k, &f, "kludge 8.0.0");
+    let top = k.rows_at(&[], 0, "");
+    assert_eq!(texts(&top)[EXPORT_AT], "Export a collection…");
+    assert_eq!(
+        hint_of(&top[EXPORT_AT]),
+        "Export needs Kludge 8.1.0 (this is 8.0.0)"
+    );
+    assert_eq!(k.activate(&top[EXPORT_AT]), Action::Descend(EXPORT_AT));
+    settle(&mut k, &[EXPORT_AT], "", |_| true);
+    assert_eq!(
+        texts(&k.rows_at(&[EXPORT_AT], 0, "")),
+        [dim("Export needs Kludge 8.1.0 (this is 8.0.0)")]
+    );
+    // 8.1.0: the collections, each Postman or curl.
+    k.version_asked = false;
+    *f.version.lock().unwrap() = "kludge 8.1.0";
+    settle(&mut k, &[], "", |k| k.version == Some((8, 1, 0)));
+    assert_eq!(
+        hint_of(&k.rows_at(&[], 0, "")[EXPORT_AT]),
+        "Postman or curl, into ~/Downloads"
+    );
+    let home = scratch_home("export");
+    k.home = Some(home.clone());
+    let copied = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let c2 = copied.clone();
+    k.copier = std::sync::Arc::new(move |t: &str| {
+        c2.lock().unwrap().push(t.to_string());
+        Ok(())
+    });
+    settle(&mut k, &[EXPORT_AT], "", |k| !loading(k, &[EXPORT_AT]));
+    let rows = k.rows_at(&[EXPORT_AT], 0, "");
+    assert_eq!(texts(&rows)[FLOWS], "flows");
+    let formats = k.rows_at(&[EXPORT_AT, FLOWS], 0, "");
+    assert_eq!(texts(&formats), ["Postman", "curl"]);
+    assert_eq!(
+        hint_of(&formats[0]),
+        "~/Downloads/flows.postman_collection.json"
+    );
+    // flows.postman_collection.json is there already; Kludge says -2 is
+    // too (another app took it after Pluck looked): -3, once.
+    let dl = home.join("Downloads");
+    std::fs::write(dl.join("flows.postman_collection.json"), "{}").unwrap();
+    let two = dl.join("flows-2.postman_collection.json");
+    f.export_taken
+        .lock()
+        .unwrap()
+        .push(two.to_string_lossy().into_owned());
+    let n = id_of(&formats[0]) as usize;
+    assert_eq!(k.activate(&formats[0]), Action::Http(Op::Export(n)));
+    assert_eq!(
+        k.export(n, &waker()).as_deref(),
+        Some("exporting flows (postman)…")
+    );
+    let three = dl.join("flows-3.postman_collection.json");
+    let said = status_starting(&mut k, "exported");
+    assert_eq!(
+        said,
+        format!(
+            "exported 2 requests (2 entries) to {}; left out: API_KEY, OKTA_TOKEN (set them after importing) · path copied",
+            three.display()
+        )
+    );
+    assert_eq!(
+        *copied.lock().unwrap(),
+        [three.to_string_lossy().into_owned()]
+    );
+    let exports = calls_of(&f, ["http", "export"]);
+    let out = |p: &Path| p.to_string_lossy().into_owned();
+    assert_eq!(
+        exports,
+        [
+            args(&[
+                "http",
+                "export",
+                "flows",
+                "--format",
+                "postman",
+                "--out",
+                &out(&two),
+                "--json"
+            ]),
+            args(&[
+                "http",
+                "export",
+                "flows",
+                "--format",
+                "postman",
+                "--out",
+                &out(&three),
+                "--json"
+            ]),
+        ]
+    );
+    assert!(exports.iter().flatten().all(|a| a != "--force"));
+    assert_eq!(hint_of(&k.rows_at(&[EXPORT_AT, FLOWS], 0, "")[0]), said);
+    // curl: `flows.sh`, free.
+    let n = id_of(&formats[1]) as usize;
+    k.export(n, &waker());
+    let said = status_starting(&mut k, "exported");
+    assert!(
+        said.contains(&format!("to {}", dl.join("flows.sh").display())),
+        "{said}"
+    );
+    assert_eq!(
+        calls_of(&f, ["http", "export"]).last().unwrap()[..5],
+        args(&["http", "export", "flows", "--format", "curl"])[..]
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A curl of the `flows` collection's executeFlow (a captured FLOW_ID).
+const EXEC_CURL: &str = "curl -X POST https://flows.example.test/executeFlow/9012 \
+    -H 'Authorization: Bearer fake-token-8101' -H 'X-Tenant: acme' -d '{\"mode\":\"delta\"}'";
+
+fn dry_runs(f: &Fake) -> Vec<Vec<String>> {
+    f.inputs
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(a, _)| a.contains(&"--dry-run".to_string()))
+        .map(|(a, _)| a.clone())
+        .collect()
+}
+
+#[test]
+fn a_curl_that_matches_a_request_asks_for_the_flow_name_and_replaces_on_a_second_press() {
+    let (mut k, f) = fake_http();
+    on_version(&mut k, &f, "kludge 8.1.0");
+    open_form(&mut k, Some(EXEC_CURL), "flows");
+    // The dry run names the collection, never `--entry`.
+    assert_eq!(
+        dry_runs(&f).last().unwrap(),
+        &args(&[
+            "http",
+            "import",
+            "--curl",
+            "-",
+            "--collection",
+            "flows",
+            "--dry-run",
+            "--json"
+        ])
+    );
+    let form = k.form().unwrap();
+    assert!(form.is_flow());
+    assert_eq!(form.fields(), form::Field::FLOW);
+    assert_eq!(form.flow, "9012", "Kludge's name: the first value captured");
+    let form::Preview::Ready(p) = &form.preview else {
+        panic!("{:?}", form.preview)
+    };
+    assert_eq!(p.matched.as_deref(), Some("flows/executeFlow"));
+    assert_eq!(p.vars.get("FLOW_ID").map(String::as_str), Some("9012"));
+    assert_eq!(p.headers[0].key, "X-Tenant");
+    assert_eq!(p.dropped, ["Authorization", "Cookie", "Content-Length"]);
+    // Taken: Kludge's line under the name; Ctrl+Enter again replaces.
+    k.submit_form(&waker()).unwrap();
+    assert!(imported_soon(&mut k).is_none());
+    let form = k.form().unwrap();
+    assert_eq!(
+        form.refusal(About::Flow),
+        Some("kludge: http import: entry `9012` exists in flows (--replace overwrites)")
+    );
+    assert!(form.offers_replace());
+    k.submit_form(&waker()).unwrap();
+    let imp = imported_soon(&mut k).expect("replaced");
+    assert!(imp.is_flow());
+    assert_eq!(imp.flow_line(), "replaced flow 9012 on executeFlow");
+    let runs = form_imports(&f);
+    assert_eq!(
+        runs.iter().map(|(a, _)| a.clone()).collect::<Vec<_>>(),
+        [
+            args(&[
+                "http",
+                "import",
+                "--curl",
+                "-",
+                "--collection",
+                "flows",
+                "--entry",
+                "9012",
+                "--json"
+            ]),
+            args(&[
+                "http",
+                "import",
+                "--curl",
+                "-",
+                "--collection",
+                "flows",
+                "--entry",
+                "9012",
+                "--json",
+                "--replace"
+            ]),
+        ]
+    );
+    assert!(
+        runs.iter().all(|(_, cmd)| cmd == EXEC_CURL),
+        "the curl on stdin"
+    );
+    // Or another name: `added flow <name> to <request>`.
+    open_form(&mut k, Some(EXEC_CURL), "flows");
+    k.submit_form(&waker()).unwrap();
+    assert!(imported_soon(&mut k).is_none());
+    let fm = k.form_mut().unwrap();
+    fm.flow = "nightly".into();
+    fm.edited(form::Field::Flow);
+    assert!(
+        !k.form().unwrap().offers_replace(),
+        "a new name, no replace"
+    );
+    k.submit_form(&waker()).unwrap();
+    let imp = imported_soon(&mut k).expect("added");
+    assert_eq!(imp.flow_line(), "added flow nightly to executeFlow");
+    assert_eq!(imp.matched.as_deref(), Some("flows/executeFlow"));
+}
+
+#[test]
+fn a_match_that_captures_nothing_asks_for_a_name_and_no_match_imports_a_request() {
+    let (mut k, f) = fake_http();
+    on_version(&mut k, &f, "kludge 8.1.0");
+    open_form(
+        &mut k,
+        Some("curl https://flows.example.test/listFlows"),
+        "flows",
+    );
+    let form = k.form().unwrap();
+    assert!(form.is_flow());
+    assert_eq!(form.flow, "", "entry null: an empty field");
+    assert_eq!(k.submit_form(&waker()), Err(form::Field::Flow));
+    assert_eq!(
+        k.form().unwrap().refusal(About::Flow),
+        Some("name the flow")
+    );
+    assert!(form_imports(&f).is_empty(), "nothing ran");
+    let fm = k.form_mut().unwrap();
+    fm.flow = "all".into();
+    fm.edited(form::Field::Flow);
+    k.submit_form(&waker()).unwrap();
+    let imp = imported_soon(&mut k).expect("added");
+    assert_eq!(imp.flow_line(), "added flow all to listFlows");
+    assert_eq!(
+        form_imports(&f).last().unwrap().0,
+        args(&[
+            "http",
+            "import",
+            "--curl",
+            "-",
+            "--collection",
+            "flows",
+            "--entry",
+            "all",
+            "--json"
+        ])
+    );
+    // No match: `kind: request`, imported as before (`--name`).
+    open_form(
+        &mut k,
+        Some("curl https://flows.example.test/health"),
+        "flows",
+    );
+    let form = k.form().unwrap();
+    assert!(!form.is_flow());
+    assert_eq!(form.fields(), form::Field::REQUEST);
+    assert_eq!(form.name, "GET /health");
+    k.submit_form(&waker()).unwrap();
+    let imp = imported_soon(&mut k).expect("imported");
+    assert!(!imp.is_flow());
+    assert_eq!(imp.path, "flows/GET /health");
+    assert!(
+        !form_imports(&f)
+            .last()
+            .unwrap()
+            .0
+            .contains(&"--entry".to_string())
+    );
+}
+
+#[test]
+fn before_kludge_8_1_the_curl_form_is_as_before() {
+    let (mut k, f) = fake_http();
+    on_version(&mut k, &f, "kludge 8.0.0");
+    open_form(&mut k, Some(EXEC_CURL), "flows");
+    assert_eq!(
+        dry_runs(&f).last().unwrap(),
+        &args(&["http", "import", "--curl", "-", "--dry-run", "--json"])
+    );
+    let form = k.form().unwrap();
+    assert!(!form.is_flow());
+    assert_eq!(form.fields(), form::Field::REQUEST);
 }

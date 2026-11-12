@@ -23,6 +23,8 @@
 //!                           then the rows above that it matches
 //! typed "docs.rs/serde"     Open: docs.rs/serde       (an address: first)
 //!                           Search Google: docs.rs/serde …
+//! typed "proj-2134"         Open PROJ-2134 in Jira    (a Jira key: first)
+//! typed "@vgupta"           Jira: assigned to vgupta  (a person: first)
 //! ```
 //!
 //! A row that opens a page (New tab, a search, Open, a bookmark, and the
@@ -46,6 +48,22 @@
 //! private window (the fixed `:open -p`) and a page says "private tabs
 //! need a newer Ermine" and runs nothing: typed text never goes through
 //! a `:command`.
+//!
+//! 3.26.0 (plan `docs/plans/pluck-flows-export-jira.md`): "jira needs a
+//! little more help our tickets have format like PR....-21... the text
+//! and number with a - in the middle. i also want to pull up stories by
+//! userid." (the user). A Jira key typed whole (`jira_key`: any case,
+//! written upper case) is `Open PROJ-2134 in Jira`, the first row,
+//! opening `<jira>/browse/PROJ-2134`; `@userid` (`@me`) is `Jira:
+//! assigned to userid`, opening `<jira>/issues/?jql=` and the encoded
+//! `assignee = "userid" ORDER BY updated DESC` (`assignee =
+//! currentUser()`). Both open a page, so Enter, Shift+Enter and
+//! Ctrl+Enter work as on a search, the URL its own argument; the engine
+//! rows follow. The Jira address is Settings › Browser's
+//! (`browser_jira`), else Issei's `jira-url` (`issei settings get
+//! jira-url --json`, Issei 3.1.0), read once per run on a thread the
+//! first time Browser's top shows, never per keypress. Neither: no Jira
+//! rows.
 //!
 //! Ermine is found like Tatami, the bundle first
 //! (`/Applications/Ermine.app/Contents/MacOS`: `~/.local/bin`'s `ermine`
@@ -134,21 +152,30 @@ const TAB_ID: u64 = 1 << 59;
 const PANE_ID: u64 = 1 << 60;
 const MARK_ID: u64 = 1 << 61;
 const EXTRA_ID: u64 = 1 << 62;
+/// 3.26.0: `Open KEY in Jira` (low bit 0) and `Jira: assigned to …` (1).
+const JIRA_ID: u64 = 1 << 55;
 /// A dim note: nothing to do.
 pub const INFO_ID: u64 = u64::MAX;
 /// The Help row's detail.
 const HELP_ID: u64 = TOP_ID | 0xFFFF;
-const KINDS: u64 = TOP_ID | ENGINE_ID | OPEN_ID | TAB_ID | PANE_ID | MARK_ID | EXTRA_ID;
+const KINDS: u64 = TOP_ID | ENGINE_ID | OPEN_ID | TAB_ID | PANE_ID | MARK_ID | EXTRA_ID | JIRA_ID;
+/// `issei settings get jira-url --json`: the store opens without the
+/// Keychain asking.
+const JIRA_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// What the Browser's Help row says.
 pub const HELP: &str = "\
-Browser (3.23.0): Ermine from the panel, through ermine-cli.
+Browser (3.23.0; Jira 3.26.0): Ermine from the panel, through ermine-cli.
 
   Type               a Search <engine>: <what you typed> row per engine;
                      an address (https://…, docs.rs/serde, localhost:3000)
                      adds Open: <it>, first. At the main menu, 2 or more
                      characters typed add the Search rows at the end
-  On a row that opens a page (New tab, a search, Open, a bookmark):
+  A Jira key         proj-2134 or PROJ-2134 (3.26.0): Open PROJ-2134 in
+                     Jira, first (<jira>/browse/PROJ-2134)
+  @userid, @me       Jira: assigned to userid: their issues, newest first
+                     (<jira>/issues/?jql=assignee = \"userid\" …)
+  On a row that opens a page (New tab, a search, Open, a bookmark, Jira):
     Enter            a new tab
     Shift+Enter      a new pane beside the page, in the current tab
     Ctrl+Enter       private: a private tab with an Ermine that has them;
@@ -163,6 +190,8 @@ Browser (3.23.0): Ermine from the panel, through ermine-cli.
                      you open Confluence at (Pluck picks the search path
                      for Cloud or Server); any https:// template with {}
                      for the query can be an engine too
+  Jira address       Settings › Browser; empty is Issei's jira-url (read
+                     once). Without either, no Jira rows
   Not running        a search starts Ermine on its page; the rest start it
   Not installed      searches and addresses open in the default browser
 ";
@@ -493,6 +522,86 @@ fn refused(t: &str) -> bool {
     t.starts_with(':') || t.starts_with('-')
 }
 
+// ───────────────────────── Jira (3.26.0) ─────────────────────────
+
+/// A Jira key typed whole (`[A-Za-z][A-Za-z0-9_]*-[0-9]+`, the query
+/// trimmed), written upper case: `proj-2134` is `PROJ-2134`. "our tickets
+/// have format like PR....-21... the text and number with a - in the
+/// middle" (the user). Also Run › Stories' (`issei`).
+pub fn jira_key(q: &str) -> Option<String> {
+    let (project, number) = q.trim().split_once('-')?;
+    let mut p = project.chars();
+    let ok = p.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && p.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !number.is_empty()
+        && number.bytes().all(|b| b.is_ascii_digit());
+    ok.then(|| q.trim().to_ascii_uppercase())
+}
+
+/// A person typed as `@<userid>` (`@me`: the signed-in user): the userid
+/// (`me` for `@me`). One word, nothing after it.
+pub fn jira_person(q: &str) -> Option<String> {
+    let who = q.trim().strip_prefix('@')?;
+    (!who.is_empty() && !who.contains(char::is_whitespace) && !who.starts_with('@'))
+        .then(|| who.to_string())
+}
+
+/// Whether `who` (what `jira_person` gave) is the signed-in user.
+pub fn is_me(who: &str) -> bool {
+    who.eq_ignore_ascii_case("me")
+}
+
+/// A Jira address as Pluck keeps it: `https://` (or `http://`) and a
+/// host, no `/` at the end; "" stays "" (Issei's is used). Err: why it
+/// is refused, for Settings.
+pub fn jira_address(a: &str) -> Result<String, String> {
+    let a = a.trim().trim_end_matches('/');
+    if a.is_empty() {
+        return Ok(String::new());
+    }
+    let lower = a.to_ascii_lowercase();
+    let Some(rest) = lower
+        .strip_prefix("https://")
+        .or(lower.strip_prefix("http://"))
+    else {
+        return Err("type the address with https:// (https://jira.work.example)".into());
+    };
+    let host = rest.split(['/', ':', '?', '#']).next().unwrap_or("");
+    if host.is_empty() || a.contains(char::is_whitespace) || a.contains(['?', '#']) {
+        return Err("type the address you open Jira at (https://jira.work.example)".into());
+    }
+    Ok(a.to_string())
+}
+
+/// `<jira>/browse/KEY`.
+pub fn jira_issue_url(base: &str, key: &str) -> String {
+    format!("{base}/browse/{key}")
+}
+
+/// The JQL of `who`'s issues: `assignee = currentUser()` for `@me`, else
+/// `assignee = "<who>" ORDER BY updated DESC` (a `"` or `\` in it
+/// escaped).
+pub fn jira_jql(who: &str) -> String {
+    if is_me(who) {
+        return "assignee = currentUser()".into();
+    }
+    let quoted = who.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("assignee = \"{quoted}\" ORDER BY updated DESC")
+}
+
+/// `<jira>/issues/?jql=` and `who`'s JQL, percent-encoded.
+pub fn jira_person_url(base: &str, who: &str) -> String {
+    format!("{base}/issues/?jql={}", encode(&jira_jql(who)))
+}
+
+/// `issei settings get jira-url --json`'s `value` (Issei 3.1.0): the
+/// address, None when it is "" or unreadable.
+pub fn parse_jira_url(s: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(s).ok()?;
+    let a = jira_address(v.get("value")?.as_str()?).ok()?;
+    (!a.is_empty()).then_some(a)
+}
+
 // ───────────────────────── Ermine's JSON ─────────────────────────
 
 /// A tab of `ermine-cli --json tabs` (`tab.list`).
@@ -778,6 +887,11 @@ pub enum Op {
         url: String,
         to: Where,
     },
+    /// A Jira issue or a person's issues (3.26.0): the URL Pluck built.
+    Jira {
+        url: String,
+        to: Where,
+    },
     /// One of the extras' fixed commands.
     Extra(&'static str),
     /// Ermine is not running: start it.
@@ -917,7 +1031,7 @@ impl Driver {
     pub fn run(&self, op: &Op) -> Result<String, String> {
         let installed = self.cli.is_some();
         match op {
-            Op::Search { url, to } | Op::Bookmark { url, to } => {
+            Op::Search { url, to } | Op::Bookmark { url, to } | Op::Jira { url, to } => {
                 if !installed {
                     return match to {
                         Where::Private => Err(PRIVATE_NO_ERMINE.into()),
@@ -991,6 +1105,8 @@ enum Done {
     Bookmarks(Result<Vec<Bookmark>, Called>),
     Extras(Result<bool, Called>),
     Features(Result<Features, Called>),
+    /// Issei's `jira-url` (3.26.0): None, no default.
+    JiraDefault(Option<String>),
 }
 
 /// A row of the top level.
@@ -1043,6 +1159,13 @@ pub struct BrowserSource {
     /// The read of `features` this source started; a failed one is tried
     /// again on the next entry.
     asked: Load<()>,
+    /// Config `browser_jira` (3.26.0): "" means Issei's `jira-url`.
+    jira: String,
+    /// `issei`, which says its `jira-url` (None: not installed).
+    issei: Option<Arc<dyn Runner>>,
+    /// Issei's `jira-url`, read once per run off the UI thread: Ready(None)
+    /// when it has none (empty, exit 1, no answer).
+    jira_default: Load<Option<String>>,
     status: Vec<String>,
     tx: Sender<Done>,
     rx: Receiver<Done>,
@@ -1057,7 +1180,9 @@ impl BrowserSource {
                 socket: socket_path(),
             }) as Arc<dyn Runner>
         });
-        BrowserSource::with(found, cli, Arc::new(Spawn), Arc::new(listening))
+        let mut b = BrowserSource::with(found, cli, Arc::new(Spawn), Arc::new(listening));
+        b.issei = super::issei::detect().map(|p| Arc::new(super::cli::Bin(p)) as Arc<dyn Runner>);
+        b
     }
 
     /// The Browser over `cli` and `start` (fakes in tests), `probe` saying
@@ -1081,6 +1206,9 @@ impl BrowserSource {
             extras_on: Load::Idle,
             features: Arc::new(Mutex::new(None)),
             asked: Load::Idle,
+            jira: String::new(),
+            issei: None,
+            jira_default: Load::Idle,
             status: Vec::new(),
             tx,
             rx,
@@ -1090,6 +1218,57 @@ impl BrowserSource {
     /// Config `browser_engines` changed.
     pub fn set_engines(&mut self, e: &[Engine]) {
         self.engines = e.to_vec();
+    }
+
+    /// Config `browser_jira` changed ("": Issei's `jira-url`).
+    pub fn set_jira(&mut self, a: &str) {
+        self.jira = jira_address(a).unwrap_or_default();
+    }
+
+    /// The `issei` that says its `jira-url` (a fake in tests).
+    #[cfg(test)]
+    pub fn set_issei(&mut self, r: Option<Arc<dyn Runner>>) {
+        self.issei = r;
+    }
+
+    /// The Jira address the Jira rows open at: config's, else Issei's
+    /// once it said; None, no Jira rows.
+    pub fn jira_base(&self) -> Option<&str> {
+        if !self.jira.is_empty() {
+            return Some(&self.jira);
+        }
+        match &self.jira_default {
+            Load::Ready(Some(a)) => Some(a),
+            _ => None,
+        }
+    }
+
+    /// The Jira rows for `q` (3.26.0), first in the top level: `Open KEY
+    /// in Jira` for a key, `Jira: assigned to <who>` for `@who`.
+    fn jira_rows(&self, q: &str) -> Vec<Row> {
+        if self.jira_base().is_none() {
+            return Vec::new();
+        }
+        let hint = self.open_hint();
+        if let Some(key) = jira_key(q) {
+            return vec![self.node(&format!("Open {key} in Jira"), hint, JIRA_ID, None)];
+        }
+        if let Some(who) = jira_person(q) {
+            return vec![self.node(&format!("Jira: assigned to {who}"), hint, JIRA_ID | 1, None)];
+        }
+        Vec::new()
+    }
+
+    /// A Jira row's URL, from its text.
+    fn jira_url(&self, id: u64, text: &str) -> Option<String> {
+        let base = self.jira_base()?;
+        if id & 1 == 0 {
+            let key = text.strip_prefix("Open ")?.strip_suffix(" in Jira")?;
+            Some(jira_issue_url(base, &jira_key(key)?))
+        } else {
+            let who = text.strip_prefix("Jira: assigned to ")?;
+            Some(jira_person_url(base, who))
+        }
     }
 
     pub fn installed(&self) -> bool {
@@ -1219,6 +1398,8 @@ impl BrowserSource {
         let mut out = Vec::new();
         let q = q.trim();
         if !q.is_empty() {
+            // 3.26.0: a Jira key or `@person` first.
+            out.extend(self.jira_rows(q));
             if looks_url(q) {
                 out.push(self.node(&format!("Open: {q}"), self.open_hint(), OPEN_ID, None));
             }
@@ -1476,6 +1657,13 @@ impl BrowserSource {
                         Err(c) => Load::Failed(failed(c)),
                     };
                 }
+                Done::JiraDefault(a) => {
+                    say!(
+                        "browser: Issei's jira-url {}",
+                        if a.is_some() { "read" } else { "unset" }
+                    );
+                    self.jira_default = Load::Ready(a);
+                }
                 Done::Features(r) => {
                     self.note_running(&r);
                     self.asked = match r {
@@ -1525,7 +1713,7 @@ impl BrowserSource {
 
     /// Whether `id` is a row that opens a page.
     fn opens(&self, id: u64) -> bool {
-        id & (ENGINE_ID | MARK_ID) != 0
+        id & (ENGINE_ID | MARK_ID | JIRA_ID) != 0
             || id == OPEN_ID
             || (id & TOP_ID != 0
                 && !self.down()
@@ -1556,6 +1744,10 @@ impl BrowserSource {
                 Some(url) => self.page(to, Op::Search { url, to }),
                 None => Op::Say(format!("type what to search {} for", e.name)),
             });
+        }
+        if id & JIRA_ID != 0 {
+            let url = self.jira_url(id, text)?;
+            return Some(self.page(to, Op::Jira { url, to }));
         }
         if id == OPEN_ID {
             let t = text.strip_prefix("Open: ")?;
@@ -1739,6 +1931,7 @@ impl Source for BrowserSource {
     fn visit(&mut self, path: &[usize], _query: &str, wake: &Waker) {
         self.receive();
         let Some(&first) = path.first() else {
+            self.ask_jira(wake);
             if self.asked == Load::Idle
                 && self.running == Some(true)
                 && known(&self.features).is_none()
@@ -1800,6 +1993,36 @@ impl Source for BrowserSource {
 
     fn take_status(&mut self) -> Option<String> {
         (!self.status.is_empty()).then(|| self.status.remove(0))
+    }
+}
+
+impl BrowserSource {
+    /// Issei's `jira-url`, once per run on a thread (3.26.0): only when
+    /// config has no Jira address. Never per keypress.
+    fn ask_jira(&mut self, wake: &Waker) {
+        if !self.jira.is_empty() || self.jira_default != Load::Idle {
+            return;
+        }
+        let Some(r) = self.issei.clone() else {
+            self.jira_default = Load::Ready(None);
+            return;
+        };
+        self.jira_default = Load::Loading;
+        let tx = self.tx.clone();
+        let wake = wake.clone();
+        std::thread::spawn(move || {
+            let a = args(&["settings", "get", "jira-url", "--json"]);
+            let t = Instant::now();
+            let (code, out) = r.run(&a, JIRA_TIMEOUT, None);
+            say!(
+                "issei: settings get jira-url exit {} in {} ms",
+                code.map_or("-".to_string(), |c| c.to_string()),
+                t.elapsed().as_millis()
+            );
+            let got = out.ok().and_then(|o| parse_jira_url(&o.text));
+            let _ = tx.send(Done::JiraDefault(got));
+            wake();
+        });
     }
 }
 
@@ -2832,5 +3055,274 @@ pub(crate) mod tests {
         );
         assert_eq!(fnv1a64(b""), 0xcbf2_9ce4_8422_2325);
         assert_eq!(host_of("https://u@a.example:8080/x?y"), "a.example");
+    }
+
+    // ───────── 3.26.0: Jira keys and people ─────────
+
+    /// Issei 3.1.0's `settings get jira-url --json` as shipped (spec
+    /// fixtures, not a live read).
+    const JIRA_URL: &str = include_str!("testdata/issei-3.1-spec-settings-get-jira-url.json");
+    const JIRA_URL_UNSET: &str =
+        include_str!("testdata/issei-3.1-spec-settings-get-jira-url-unset.json");
+
+    /// A fake `issei` for the Jira default: `settings get jira-url --json`
+    /// answers `answer` (None: exit 1, the store did not open); every call
+    /// recorded.
+    pub struct FakeIssei {
+        pub calls: Mutex<Vec<Vec<String>>>,
+        pub answer: Option<&'static str>,
+    }
+
+    impl Runner for FakeIssei {
+        fn run(
+            &self,
+            args: &[String],
+            _timeout: Duration,
+            _cancel: Option<&AtomicBool>,
+        ) -> (Option<i32>, Result<Output, Failure>) {
+            self.calls.lock().unwrap().push(args.to_vec());
+            match self.answer {
+                Some(t) => (
+                    Some(0),
+                    Ok(Output {
+                        text: t.to_string(),
+                        truncated: false,
+                        stderr: String::new(),
+                    }),
+                ),
+                None => (
+                    Some(1),
+                    Err(Failure::Exit("issei: the store is locked\n".into())),
+                ),
+            }
+        }
+    }
+
+    fn with_issei(b: &mut BrowserSource, answer: Option<&'static str>) -> Arc<FakeIssei> {
+        let f = Arc::new(FakeIssei {
+            calls: Mutex::new(Vec::new()),
+            answer,
+        });
+        b.set_issei(Some(f.clone() as Arc<dyn Runner>));
+        f
+    }
+
+    /// Visit the top until Issei's default is in (2 s at most).
+    fn settle_jira(b: &mut BrowserSource) {
+        let wake: Waker = Arc::new(|| {});
+        let t = Instant::now();
+        b.visit(&[], "", &wake);
+        while !matches!(b.jira_default, Load::Ready(_)) && t.elapsed() < Duration::from_secs(2) {
+            b.visit(&[], "", &wake);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_jira_key_is_letters_then_a_dash_then_digits_in_any_case() {
+        for (q, key) in [
+            ("proj-2134", "PROJ-2134"),
+            ("PROJ-2134", "PROJ-2134"),
+            ("  Pr_9x-21 ", "PR_9X-21"),
+            ("a-1", "A-1"),
+        ] {
+            assert_eq!(jira_key(q).as_deref(), Some(key), "{q}");
+        }
+        for q in [
+            "PROJ-",
+            "-12",
+            "2134-PROJ",
+            "a b-1",
+            "PROJ-12a",
+            "PROJ-1-2",
+            "_A-1",
+            "PROJ 12",
+            "",
+        ] {
+            assert_eq!(jira_key(q), None, "{q}");
+        }
+        assert_eq!(jira_person("@vgupta").as_deref(), Some("vgupta"));
+        assert_eq!(
+            jira_person(" @fake.user@example.test ").as_deref(),
+            Some("fake.user@example.test")
+        );
+        assert_eq!(jira_person("@me").as_deref(), Some("me"));
+        for q in ["@", "vgupta", "@a b", "@@x"] {
+            assert_eq!(jira_person(q), None, "{q}");
+        }
+        assert_eq!(
+            jira_address(" https://jira.work.example/ ").as_deref(),
+            Ok("https://jira.work.example")
+        );
+        assert_eq!(jira_address("").as_deref(), Ok(""));
+        assert!(jira_address("jira.work.example").is_err());
+        assert!(jira_address("https://").is_err());
+    }
+
+    #[test]
+    fn a_typed_key_puts_open_in_jira_first_and_a_person_builds_the_encoded_jql() {
+        let (mut b, _, _) = fake(false);
+        b.set_jira("https://jira.work.example/");
+        b.on_open();
+        for q in ["proj-2134", "PROJ-2134", " Proj-2134 "] {
+            let rows = b.rows_at(&[], 0, q);
+            assert_eq!(texts(&rows)[0], "Open PROJ-2134 in Jira", "{q}");
+            // The engine rows still follow.
+            assert!(texts(&rows).contains(&format!("Search Google: {}", q.trim())));
+            assert_eq!(
+                b.op(&rows[0], Where::Tab),
+                Some(Op::Jira {
+                    url: "https://jira.work.example/browse/PROJ-2134".into(),
+                    to: Where::Tab
+                })
+            );
+            assert_eq!(b.keys(Some(&rows[0])).len(), 3, "the three keys");
+        }
+        let rows = b.rows_at(&[], 0, "@vgupta");
+        assert_eq!(texts(&rows)[0], "Jira: assigned to vgupta");
+        let Some(Op::Jira { url, .. }) = b.op(&rows[0], Where::Tab) else {
+            panic!("a page")
+        };
+        assert_eq!(
+            url,
+            "https://jira.work.example/issues/?jql=assignee%20%3D%20%22vgupta%22%20ORDER%20BY%20updated%20DESC"
+        );
+        let rows = b.rows_at(&[], 0, "@me");
+        assert_eq!(texts(&rows)[0], "Jira: assigned to me");
+        let Some(Op::Jira { url, .. }) = b.op(&rows[0], Where::Tab) else {
+            panic!("a page")
+        };
+        assert_eq!(
+            url,
+            "https://jira.work.example/issues/?jql=assignee%20%3D%20currentUser%28%29"
+        );
+        // Words, an address: no Jira row.
+        for q in ["rust lifetimes", "docs.rs/serde", "PROJ-"] {
+            assert!(
+                !texts(&b.rows_at(&[], 0, q))
+                    .iter()
+                    .any(|t| t.contains("Jira")),
+                "{q}"
+            );
+        }
+    }
+
+    #[test]
+    fn each_key_on_a_jira_row_runs_its_argv_the_url_one_argument() {
+        let raise: &[&str] = &["call", "window.raise"];
+        let version: &[&str] = &["--json", "version"];
+        let issue = "https://jira.work.example/browse/PROJ-2134";
+        let person = "https://jira.work.example/issues/?jql=assignee%20%3D%20%22a%3Bb%22%20ORDER%20BY%20updated%20DESC";
+        for (q, text, url) in [
+            ("proj-2134", "Open PROJ-2134 in Jira", issue),
+            ("@a;b", "Jira: assigned to a;b", person),
+        ] {
+            let got: Vec<Vec<Vec<String>>> = Where::ALL
+                .iter()
+                .map(|&to| {
+                    let (mut b, cli, start) = fake(false);
+                    cli.private_tabs
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                    b.set_jira("https://jira.work.example");
+                    b.on_open();
+                    let op = b.op(&row(&b, &[], q, text), to).unwrap();
+                    cli.calls.lock().unwrap().clear();
+                    b.driver().run(&op).unwrap();
+                    assert!(start.started.lock().unwrap().is_empty());
+                    cli.calls.lock().unwrap().clone()
+                })
+                .collect();
+            assert_eq!(
+                got,
+                [
+                    argv(&[&["open", url], raise]),
+                    argv(&[&["pane-open", url], raise]),
+                    argv(&[version, &["open", url, "--private"], raise]),
+                ],
+                "{text}"
+            );
+        }
+        // Without Ermine: the default browser, the URL its own argument.
+        let (mut b, start) = absent();
+        b.set_jira("https://jira.work.example");
+        let op = b
+            .op(
+                &row(&b, &[], "proj-2134", "Open PROJ-2134 in Jira"),
+                Where::Tab,
+            )
+            .unwrap();
+        b.driver().run(&op).unwrap();
+        assert_eq!(
+            start.started.lock().unwrap().clone(),
+            [(PathBuf::from("/usr/bin/open"), vec![issue.to_string()])]
+        );
+    }
+
+    #[test]
+    fn without_a_jira_address_neither_row_shows_and_issei_is_asked_once() {
+        // No config, no Issei: nothing to open at.
+        let (mut b, _, _) = fake(false);
+        b.on_open();
+        settle_jira(&mut b);
+        for q in ["proj-2134", "@vgupta"] {
+            let t = texts(&b.rows_at(&[], 0, q));
+            assert!(!t.iter().any(|x| x.contains("Jira")), "{q}: {t:?}");
+            assert!(t[0].starts_with("Search Google"), "{t:?}");
+        }
+        // Issei says "" or exit 1: no default either.
+        for answer in [Some(JIRA_URL_UNSET), None] {
+            let (mut b, _, _) = fake(false);
+            let f = with_issei(&mut b, answer);
+            b.on_open();
+            settle_jira(&mut b);
+            assert_eq!(b.jira_base(), None);
+            assert!(!texts(&b.rows_at(&[], 0, "proj-2134"))[0].contains("Jira"));
+            assert_eq!(f.calls.lock().unwrap().len(), 1);
+        }
+        // Issei's jira-url: the default, read once on a thread, never per
+        // keypress; a Jira address in config wins and asks nothing.
+        let (mut b, cli, _) = fake(false);
+        let f = with_issei(&mut b, Some(JIRA_URL));
+        b.on_open();
+        settle_jira(&mut b);
+        settle_top(&mut b);
+        let wake: Waker = Arc::new(|| {});
+        let mut q = String::new();
+        for c in "@vgupta proj-2134".chars() {
+            q.push(c);
+            b.visit(&[], &q, &wake);
+            for r in b.rows_at(&[], 0, &q) {
+                let _ = b.keys(Some(&r));
+                for to in Where::ALL {
+                    let _ = b.op(&r, to);
+                }
+            }
+        }
+        b.on_open();
+        settle_jira(&mut b);
+        assert_eq!(
+            texts(&b.rows_at(&[], 0, "proj-2134"))[0],
+            "Open PROJ-2134 in Jira"
+        );
+        assert_eq!(b.jira_base(), Some("https://jira.work.example"));
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(
+            f.calls.lock().unwrap().clone(),
+            argv(&[&["settings", "get", "jira-url", "--json"]]),
+            "once"
+        );
+        assert_eq!(
+            cli.calls.lock().unwrap().clone(),
+            argv(&[&["--json", "version"]]),
+            "Ermine: the features once, nothing per key"
+        );
+        let (mut b, _, _) = fake(false);
+        let f = with_issei(&mut b, Some(JIRA_URL));
+        b.set_jira("https://other.example");
+        b.on_open();
+        settle_jira(&mut b);
+        b.visit(&[], "proj-2134", &wake);
+        assert_eq!(b.jira_base(), Some("https://other.example"));
+        assert!(f.calls.lock().unwrap().is_empty());
     }
 }

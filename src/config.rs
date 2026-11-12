@@ -154,6 +154,10 @@ pub struct Config {
     /// `https://` template with `{}` once, where the query goes
     /// (percent-encoded by Pluck, `sources::browser::search_url`).
     pub browser_engines: Vec<Engine>,
+    /// The Jira address the Browser opens a typed key or `@person` at
+    /// (3.26.0: `https://jira.work.example`). Empty (the default) means
+    /// Issei's `jira-url`, read once per run.
+    pub browser_jira: String,
     /// The root said once (3.22.0) that the menu is grouped now.
     pub seen_menu_322: bool,
     /// The expanded viewer's size (3.22.0) as fractions of the visible
@@ -260,6 +264,7 @@ impl Default for Config {
             autostart_path: String::new(),
             browser_hotkey: String::new(),
             browser_engines: vec![Engine::google()],
+            browser_jira: String::new(),
             seen_menu_322: false,
             viewer_width: Frac(0.72),
             viewer_height: Frac(0.78),
@@ -523,6 +528,15 @@ impl Config {
         for e in &mut self.browser_engines {
             e.name = e.name.trim().to_string();
         }
+        // A Jira address the Browser could not open: dropped (Issei's is
+        // used then), with a log line.
+        self.browser_jira = match crate::sources::browser::jira_address(&self.browser_jira) {
+            Ok(a) => a,
+            Err(why) => {
+                say!("browser_jira dropped ({why}); Issei's jira-url is used");
+                String::new()
+            }
+        };
         let frac = |f: Frac, d: Frac| {
             if f.0.is_finite() {
                 Frac(f.0.clamp(0.3, 1.0))

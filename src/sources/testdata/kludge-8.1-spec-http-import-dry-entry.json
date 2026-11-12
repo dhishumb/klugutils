@@ -1,0 +1,16 @@
+{
+  "_fixture": "Kludge 8.1.0's contract for `http import --curl - --collection flows --dry-run --json` matching a request (as pinned by Kludge, db28e36), not a live read",
+  "kind": "entry",
+  "collection": "flows",
+  "matched": "flows/executeFlow",
+  "entry": "9012",
+  "vars": {"FLOW_ID": "9012"},
+  "headers": ["X-Tenant"],
+  "dropped": ["Authorization", "Cookie", "Content-Length"],
+  "created": false,
+  "updated": false,
+  "method": "POST",
+  "url": "https://flows.example.test/executeFlow/9012",
+  "name": "POST executeFlow/9012",
+  "body": {"kind": "json", "preview": "{\"mode\":\"delta\"}"}
+}
