@@ -384,6 +384,70 @@ fn env_grid_external_editor_round_trip() {
 }
 
 #[test]
+fn env_grid_all_four_envs_open_as_one_sectioned_file() {
+    let (d, ws) = workspace();
+    let seen = d.path().join("seen.env");
+    let set_editor = |script: String| {
+        let mut w = ws.borrow_mut();
+        w.cfg.editor.command = "sh".into();
+        w.cfg.editor.args = vec!["-c".into(), script, "{files}".into()];
+    };
+    let bus: EventBus<Msg> = EventBus::new();
+    let mut v = EnvGridView::new(ws.clone(), bus.sender());
+    frame(&mut v, 100, 12);
+    let app_id = ws.borrow().app().unwrap().id.unwrap();
+    let get = |env: EnvName, k: &str| {
+        ws.borrow()
+            .db
+            .env_get(app_id, env, k)
+            .unwrap()
+            .map(|v| v.value)
+    };
+    let tmp = ws.borrow().tmp_dir().unwrap();
+
+    // One file: copied aside as the editor saw it, then qa rewritten.
+    set_editor(format!(
+        "[ $# -eq 0 ] || exit 3; cp \"$0\" '{}'; printf '# top\\n[qa]\\nPORT=4000\\n' > \"$0\"",
+        seen.display()
+    ));
+    let KeyOutcome::Suspend(job) = v.on_key(key('A')) else {
+        panic!("expected a suspend job");
+    };
+    let msg = job();
+    v.on_msg(&msg);
+    let text = std::fs::read_to_string(&seen).unwrap();
+    assert!(text.starts_with("# issei: node-single / web"), "{text}");
+    let headers: Vec<&str> = text.lines().filter(|l| l.starts_with('[')).collect();
+    assert_eq!(headers, ["[local]", "[dev]", "[qa]", "[prod]"], "{text}");
+    assert!(text.contains("PORT=3000"), "{text}");
+    let notice = ws.borrow().notice.clone().unwrap();
+    assert!(notice.starts_with("imported qa: +0 ~1 -"), "{notice}");
+    assert_eq!(get(EnvName::Qa, "PORT").as_deref(), Some("4000"));
+    assert_eq!(get(EnvName::Qa, "NODE_ENV"), None, "qa mirrors its section");
+    assert_eq!(get(EnvName::Dev, "PORT").as_deref(), Some("3000"));
+    assert_eq!(
+        get(EnvName::Dev, "NODE_ENV").as_deref(),
+        Some("development")
+    );
+    assert!(std::fs::read_dir(&tmp).unwrap().next().is_none());
+
+    // An unknown section: nothing imported, the reason said, file gone.
+    set_editor("printf '[local]\\nPORT=1\\n[staging]\\nPORT=2\\n' > \"$0\"".into());
+    let KeyOutcome::Suspend(job) = v.on_key(key('A')) else {
+        panic!("expected a suspend job");
+    };
+    let msg = job();
+    v.on_msg(&msg);
+    let notice = ws.borrow().notice.clone().unwrap();
+    assert!(
+        notice.contains("nothing imported") && notice.contains("[staging]"),
+        "{notice}"
+    );
+    assert_eq!(get(EnvName::Local, "PORT").as_deref(), Some("3000"));
+    assert!(std::fs::read_dir(&tmp).unwrap().next().is_none());
+}
+
+#[test]
 fn settings_edit_persists() {
     let (_d, ws) = workspace();
     let bus: EventBus<Msg> = EventBus::new();
@@ -534,6 +598,126 @@ fn dashboard_applies_run_events_and_guards_quit() {
     );
 }
 
+/// Feed the view messages off the bus until one matches (or 10 s pass).
+fn pump_until(bus: &EventBus<Msg>, view: &mut dyn View<Msg>, done: impl Fn(&Msg) -> bool) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::time::Instant::now() < until {
+        while let Some(ev) = bus.try_recv() {
+            if let UiEvent::App(m) = ev {
+                view.on_msg(&m);
+                if done(&m) {
+                    return;
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("timed out waiting for a message");
+}
+
+#[test]
+fn dashboard_copies_and_saves_the_shown_log() {
+    use issei::launch::{AppSummary, RunEvent, RunState, Stream};
+    use issei::tui::views::dashboard::DashboardView;
+    use std::os::unix::fs::PermissionsExt;
+    let (d, ws) = workspace();
+    // A pbcopy that writes what it is given beside it.
+    let bin = d.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let clip = d.path().join("clip.txt");
+    let fake = bin.join("pbcopy");
+    std::fs::write(
+        &fake,
+        format!(
+            "#!/bin/sh\ncat > '{}.tmp' && mv '{0}.tmp' '{0}'\n",
+            clip.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let bus: EventBus<Msg> = EventBus::new();
+    let mut v = DashboardView::new(ws.clone(), bus.sender()).search_path(&bin);
+
+    ws.borrow_mut().run = Some(RunState::new(
+        "node-single".into(),
+        EnvName::Local,
+        issei::model::Mode::Run,
+        100,
+    ));
+    let summary = |id: &str| AppSummary {
+        app_id: id.into(),
+        kind: issei::model::AppKind::Node,
+        role: issei::model::AppRole::Service,
+        port: None,
+        debug_port: None,
+        argv: vec!["npm".into()],
+        venv: None,
+    };
+    v.on_msg(&Msg::Run(RunEvent::Planned {
+        apps: vec![summary("web"), summary("worker")],
+    }));
+    for (app, line) in [
+        ("web", "GET / 200"),
+        ("worker", "job 1"),
+        ("web", "GET /x 404"),
+    ] {
+        v.on_msg(&Msg::Run(RunEvent::Output {
+            app_id: app.into(),
+            stream: Stream::Stdout,
+            line: line.into(),
+        }));
+    }
+    // The keys are in the pane's title before going in.
+    let text = frame(&mut v, 120, 12);
+    assert!(text.contains("l to scroll · y copy · w save"), "{text}");
+
+    // `y` from the app list: the selected app's log, filter applied.
+    v.on_key(key('/'));
+    type_str(&mut v, "GET");
+    v.on_key(code(KeyCode::Enter));
+    v.on_key(key('y'));
+    pump_until(&bus, &mut v, |m| matches!(m, Msg::LogExported(_)));
+    assert_eq!(
+        ws.borrow().notice.as_deref(),
+        Some("copied 2 line(s) to the clipboard")
+    );
+    assert_eq!(
+        std::fs::read_to_string(&clip).unwrap(),
+        "GET / 200\nGET /x 404\n"
+    );
+
+    // `w` on the merged log: a 0600 file under the store's logs dir.
+    v.on_key(key('/'));
+    v.on_key(code(KeyCode::Esc));
+    v.on_key(key('a'));
+    v.on_key(key('w'));
+    pump_until(&bus, &mut v, |m| matches!(m, Msg::LogExported(_)));
+    let notice = ws.borrow().notice.clone().unwrap();
+    let path = notice
+        .strip_prefix("saved 3 line(s) to ")
+        .unwrap_or_else(|| panic!("{notice}"));
+    let path = Path::new(path);
+    assert_eq!(path.parent().unwrap(), d.path().join("logs/saved"));
+    let name = path.file_name().unwrap().to_string_lossy().to_string();
+    assert!(
+        name.starts_with("node-single-all-") && name.ends_with(".log"),
+        "{name}"
+    );
+    let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    assert_eq!(
+        std::fs::read_to_string(path).unwrap(),
+        "web: GET / 200\nworker: job 1\nweb: GET /x 404\n"
+    );
+
+    // Without pbcopy on the path, `y` says so.
+    let mut v = DashboardView::new(ws.clone(), bus.sender()).search_path(d.path());
+    v.on_key(key('y'));
+    pump_until(&bus, &mut v, |m| matches!(m, Msg::LogExported(_)));
+    let notice = ws.borrow().notice.clone().unwrap();
+    assert!(notice.contains("pbcopy is not on PATH"), "{notice}");
+}
+
 #[test]
 fn launch_view_preflights_a_plan() {
     use issei::tui::views::launch::LaunchView;
@@ -635,7 +819,7 @@ mod browse {
         // Down to mixed-mono (entries are sorted: locust, mixed-mono, …).
         v.on_key(key('j'));
         v.on_key(key('l'));
-        let text = frame(&mut v, 120, 24);
+        let text = frame(&mut v, 200, 24);
         assert!(text.contains("backend/"), "{text}");
         assert!(text.contains("frontend/"), "{text}");
         assert!(text.contains("mixed-mono"), "{text}");
@@ -754,6 +938,75 @@ mod layout {
         let inner = Box::new(ProjectView::new(ws.clone(), bus.sender()));
         let tab = ProjectTab::new(ws.clone(), bus.sender(), inner, true);
         (dir, ws, bus, tab)
+    }
+
+    #[test]
+    fn writes_from_another_connection_reach_the_views_on_the_tick() {
+        let (d, ws, bus, mut tab) = two_projects();
+        let reloads = |bus: &EventBus<Msg>| {
+            let mut n = 0;
+            while let Some(ev) = bus.try_recv() {
+                n += matches!(ev, UiEvent::App(Msg::Reload)) as usize;
+            }
+            n
+        };
+        // rust-ws selected, on its second app.
+        ws.borrow_mut().select_project(1);
+        ws.borrow_mut().select_app(1);
+        let (slug, app) = {
+            let w = ws.borrow();
+            (
+                w.project().unwrap().slug.clone(),
+                w.app().unwrap().app_id.clone(),
+            )
+        };
+        assert_eq!(slug, "rust-ws");
+        // Nothing changed: a tick posts nothing.
+        tab.on_tick();
+        assert_eq!(reloads(&bus), 0);
+        // The CLI, say: another connection adds a project that sorts
+        // first, and a story.
+        let other = Db::open(d.path()).unwrap();
+        let draft = detect::scan(&fixture("mixed-mono"), &Config::default()).unwrap();
+        issei::onboard::onboard(&other, draft).unwrap();
+        other
+            .insert_story(&mut issei::model::Story::new("DEMO-1"))
+            .unwrap();
+        // Within a second of the last look the store is not asked.
+        tab.on_tick();
+        assert_eq!(reloads(&bus), 0);
+        std::thread::sleep(issei::tui::workspace::WATCH_EVERY);
+        tab.on_tick();
+        assert_eq!(reloads(&bus), 1, "one Reload for every view");
+        {
+            let w = ws.borrow();
+            assert_eq!(w.projects.len(), 3);
+            assert!(w.stories.iter().any(|s| s.key == "DEMO-1"));
+            // The same project and app, though their index moved.
+            assert_eq!(w.project().unwrap().slug, slug);
+            assert_eq!(w.app().unwrap().app_id, app);
+        }
+        // A write the views do not show (a token, a run journal) moves
+        // the version but reloads nothing.
+        let mut at = std::time::Instant::now();
+        let mut next = || {
+            at += std::time::Duration::from_secs(2);
+            at
+        };
+        other
+            .conn()
+            .execute(
+                "INSERT INTO tokens (key, value, expires_at, fetched_at) VALUES ('k', 'v', 0, 0)",
+                [],
+            )
+            .unwrap();
+        assert!(!ws.borrow_mut().poll_store(next()));
+        // Removed elsewhere: gone here, the selection still on rust-ws.
+        other.delete_project("mixed-mono").unwrap();
+        assert!(ws.borrow_mut().poll_store(next()));
+        assert_eq!(ws.borrow().projects.len(), 2);
+        assert_eq!(ws.borrow().project().unwrap().slug, slug);
+        assert_eq!(ws.borrow().app().unwrap().app_id, app);
     }
 
     #[test]
@@ -1403,12 +1656,31 @@ fn sidebar_letters_follow_the_row_and_one_cursor_shows() {
 }
 
 #[test]
+fn an_onboarded_app_has_its_default_profile_in_the_picker() {
+    use issei::tui::views::launch::LaunchView;
+    let (_d, ws) = workspace();
+    let p = ws.borrow().db.get_profile("web").unwrap().unwrap();
+    assert!(p.default);
+    assert_eq!(p.apps, vec![("node-single".to_string(), "web".to_string())]);
+    let bus: EventBus<Msg> = EventBus::new();
+    let mut v = LaunchView::new(ws.clone(), bus.sender());
+    let text = frame(&mut v, 120, 30);
+    assert!(
+        text.contains("web             local run   1 app(s)"),
+        "{text}"
+    );
+}
+
+#[test]
 fn run_picker_saves_loads_and_deletes_profiles() {
     use issei::{
         model::EnvName,
         tui::{msg::ConfirmId, views::launch::LaunchView},
     };
     let (_d, ws) = workspace();
+    // The app's default profile (its own test below) is out of the way
+    // here, so the rows and counts are the saved ones.
+    assert!(ws.borrow().db.delete_profile("web").unwrap());
     let bus: EventBus<Msg> = EventBus::new();
     let mut v = LaunchView::new(ws.clone(), bus.sender());
     let text = frame(&mut v, 120, 30);

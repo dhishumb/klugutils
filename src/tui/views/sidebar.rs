@@ -518,6 +518,11 @@ impl View<Msg> for ProjectTab {
 
     fn on_tick(&mut self) {
         self.inner.on_tick();
+        // Writes from outside (the CLI, Pluck): the primary tab alone
+        // asks, every view reloads on the message.
+        if self.primary && self.ws.borrow_mut().poll_store(std::time::Instant::now()) {
+            self.tx.app(Msg::Reload);
+        }
     }
 
     fn poll(&mut self) -> bool {

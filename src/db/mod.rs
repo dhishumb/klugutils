@@ -19,6 +19,9 @@ mod stories;
 mod tokens;
 pub mod transfer;
 pub mod upgrade;
+mod watch;
+
+pub use watch::Fingerprint;
 
 use std::{
     os::unix::fs::{DirBuilderExt, PermissionsExt},
@@ -34,7 +37,7 @@ pub use tokens::{CachedToken, EARLY_SECS, NO_EXPIRY_REUSE_SECS, now_secs};
 
 /// Schema version this binary writes. Bump with every entry added to
 /// [`MIGRATIONS`].
-pub const SCHEMA_VERSION: i32 = 10;
+pub const SCHEMA_VERSION: i32 = 11;
 
 /// One SQL script per schema version, applied in order on open.
 const MIGRATIONS: &[&str] = &[
@@ -206,6 +209,26 @@ ALTER TABLE apps ADD COLUMN env_policy TEXT;
     r#"
 ALTER TABLE apps ADD COLUMN venv TEXT;
 ALTER TABLE apps ADD COLUMN venv_activate INTEGER NOT NULL DEFAULT 0;
+"#,
+    // v11: a default run profile per app (named after the app, else
+    // `slug/app` when that name is taken; local, run), marked so a
+    // program can tell it from one the user saved. Every app stored
+    // before this gets its own here, once: one deleted later is not
+    // made again (new apps get theirs in `projects::insert_*`).
+    r#"
+ALTER TABLE profiles ADD COLUMN is_default INTEGER NOT NULL DEFAULT 0;
+INSERT OR IGNORE INTO profiles (name, env, mode, apps_json, created_at, is_default)
+SELECT CASE
+         WHEN rn = 1 AND NOT EXISTS (SELECT 1 FROM profiles q WHERE q.name = app_id COLLATE NOCASE)
+         THEN app_id
+         ELSE slug || '/' || app_id
+       END,
+       'local', 'run', json_array(json_array(slug, app_id)),
+       strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), 1
+FROM (SELECT p.slug AS slug, a.app_id AS app_id,
+             row_number() OVER (PARTITION BY lower(a.app_id)
+                                ORDER BY p.id, a.position, a.id) AS rn
+      FROM apps a JOIN projects p ON p.id = a.project_id);
 "#,
 ];
 
@@ -876,7 +899,8 @@ mod tests {
         db.conn()
             .execute_batch(
                 "ALTER TABLE apps DROP COLUMN env_policy; ALTER TABLE apps DROP COLUMN venv;
-                 ALTER TABLE apps DROP COLUMN venv_activate; PRAGMA user_version = 8;",
+                 ALTER TABLE apps DROP COLUMN venv_activate;
+                 ALTER TABLE profiles DROP COLUMN is_default; PRAGMA user_version = 8;",
             )
             .unwrap();
         let want = table_counts(db.conn()).unwrap();

@@ -109,6 +109,7 @@ pub fn profile_json(p: &Profile) -> Value {
         "mode": p.mode.to_string(),
         "apps": p.apps.iter().map(|(s, a)| json!({"project": s, "app": a})).collect::<Vec<_>>(),
         "created_at": p.created_at,
+        "default": p.default,
     })
 }
 

@@ -36,6 +36,8 @@ pub struct DashboardView {
     filter_edit: Option<String>,
     /// `true`: the keyboard scrolls the log (`l` from the app list).
     log_pane: bool,
+    /// Where `y` looks for `pbcopy`; `None` = `$PATH`.
+    search_path: Option<std::ffi::OsString>,
 }
 
 impl DashboardView {
@@ -48,7 +50,148 @@ impl DashboardView {
             merged: false,
             filter_edit: None,
             log_pane: false,
+            search_path: None,
         }
+    }
+
+    /// Look for `pbcopy` (the `y` key) on this path instead of `$PATH`.
+    pub fn search_path(mut self, path: impl Into<std::ffi::OsString>) -> Self {
+        self.search_path = Some(path.into());
+        self
+    }
+
+    /// The log as the pane shows it (the selected app's, or every
+    /// app's merged with each line's app in front), filter applied,
+    /// all of the ring rather than the screenful: a file-name stem and
+    /// the lines. `None` with nothing running.
+    fn shown_log(&self) -> Option<(String, Vec<String>)> {
+        let ws = self.ws.borrow();
+        let run = ws.run.as_ref()?;
+        let merged = self.merged || run.apps.is_empty();
+        let (stem, mut lines): (String, Vec<&LogLine>) = if merged {
+            (
+                format!("{}-all", run.project_slug),
+                run.apps.iter().flat_map(|a| a.logs.iter()).collect(),
+            )
+        } else {
+            let a = &run.apps[self.sel.min(run.apps.len() - 1)];
+            let stem = if a.app_id.contains('/') {
+                a.app_id.clone()
+            } else {
+                format!("{}-{}", run.project_slug, a.app_id)
+            };
+            (stem, a.logs.iter().collect())
+        };
+        if merged {
+            lines.sort_by_key(|l| l.at);
+        }
+        let text = lines
+            .into_iter()
+            .filter(|l| self.tail.matches(l))
+            .map(|l| {
+                if merged {
+                    format!("{}: {}", l.target, l.text)
+                } else {
+                    l.text.clone()
+                }
+            })
+            .collect();
+        let stem = stem
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        Some((stem, text))
+    }
+
+    /// `y`: the shown log to the clipboard through `pbcopy`, on a
+    /// thread; `Msg::LogExported` says how it went.
+    fn copy_log(&self) {
+        let Some((_, lines)) = self.shown_log() else {
+            self.ws
+                .borrow_mut()
+                .notice("nothing running — no log to copy");
+            return;
+        };
+        let path = self
+            .search_path
+            .clone()
+            .or_else(|| std::env::var_os("PATH"))
+            .unwrap_or_default();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let n = lines.len();
+            let res = (|| -> Result<(), String> {
+                let cwd = std::env::temp_dir();
+                let bin = which::which_in("pbcopy", Some(&path), &cwd)
+                    .map_err(|_| "pbcopy is not on PATH — w saves the log to a file".to_string())?;
+                let mut child = std::process::Command::new(&bin)
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .map_err(|e| format!("pbcopy: {e}"))?;
+                if let Some(mut stdin) = child.stdin.take() {
+                    use std::io::Write;
+                    let mut text = lines.join("\n");
+                    text.push('\n');
+                    stdin
+                        .write_all(text.as_bytes())
+                        .map_err(|e| format!("pbcopy: {e}"))?;
+                }
+                match child.wait() {
+                    Ok(s) if s.success() => Ok(()),
+                    Ok(s) => Err(format!("pbcopy exited with {s}")),
+                    Err(e) => Err(format!("pbcopy: {e}")),
+                }
+            })();
+            tx.app(Msg::LogExported(
+                res.map(|()| format!("copied {n} line(s) to the clipboard")),
+            ));
+        });
+    }
+
+    /// `w`: the shown log to `<store>/logs/saved/<slug>-<app>-<stamp>.log`
+    /// (0600; `saved/` because `logs::sweep` deletes any file directly
+    /// under `logs/` but issei.log after a day), on a thread;
+    /// `Msg::LogExported` names the file.
+    fn save_log(&self) {
+        let Some((stem, lines)) = self.shown_log() else {
+            self.ws
+                .borrow_mut()
+                .notice("nothing running — no log to save");
+            return;
+        };
+        let dir = self.ws.borrow().db.root().join("logs").join("saved");
+        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+        let path = dir.join(format!("{stem}-{stamp}.log"));
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let n = lines.len();
+            let res = (|| -> anyhow::Result<()> {
+                use std::{io::Write, os::unix::fs::OpenOptionsExt};
+                crate::db::private_dir(&dir)?;
+                let mut f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .mode(0o600)
+                    .open(&path)?;
+                for l in &lines {
+                    writeln!(f, "{l}")?;
+                }
+                Ok(())
+            })();
+            tx.app(Msg::LogExported(
+                res.map(|()| format!("saved {n} line(s) to {}", path.display()))
+                    .map_err(|e| format!("save log {}: {e:#}", path.display())),
+            ));
+        });
     }
 
     fn attach_hint(&self) -> String {
@@ -132,6 +275,8 @@ impl View<Msg> for DashboardView {
                 ("j/k", "scroll"),
                 ("G", "follow"),
                 ("/", "filter"),
+                ("y", "copy the log (pbcopy)"),
+                ("w", "save the log to a file"),
                 ("h", "back to the apps"),
             ];
         }
@@ -139,6 +284,8 @@ impl View<Msg> for DashboardView {
             ("j/k", "app"),
             ("l", "its log"),
             ("/", "filter"),
+            ("y", "copy the log (pbcopy)"),
+            ("w", "save the log to a file"),
             ("a", "merged"),
             ("x", "stop all"),
             ("r", "relaunch"),
@@ -247,6 +394,14 @@ impl View<Msg> for DashboardView {
             (None, None) if self.tail.following() => title,
             (None, None) => format!("{title}(G to follow) "),
         };
+        // The pane's keys, where the eye already is.
+        let title = if self.filter_edit.is_some() {
+            title
+        } else if self.log_pane {
+            format!("{title}— y copy · w save · h back ")
+        } else {
+            format!("{title}— l to scroll · y copy · w save ")
+        };
         let block = Block::bordered()
             .title(title)
             .border_style(Style::default().fg(if self.log_pane {
@@ -343,6 +498,8 @@ impl View<Msg> for DashboardView {
                 self.filter_edit = Some(self.tail.filter().unwrap_or_default().to_string())
             }
             KeyCode::Char('a') => self.merged = !self.merged,
+            KeyCode::Char('y') => self.copy_log(),
+            KeyCode::Char('w') => self.save_log(),
             KeyCode::Char('x') => {
                 let active = self.ws.borrow().run.as_ref().is_some_and(|r| r.is_active());
                 if !active {
@@ -446,6 +603,14 @@ impl View<Msg> for DashboardView {
                 let ws = self.ws.borrow();
                 if let Some(e) = &ws.engine {
                     e.stop();
+                }
+                true
+            }
+            Msg::LogExported(res) => {
+                let mut ws = self.ws.borrow_mut();
+                match res {
+                    Ok(s) => ws.notice(s.clone()),
+                    Err(e) => ws.error(e.clone()),
                 }
                 true
             }

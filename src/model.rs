@@ -646,4 +646,9 @@ pub struct Profile {
     pub apps: Vec<(String, String)>,
     #[serde(default)]
     pub created_at: String,
+    /// Made by issei for one app when it was stored (named after it),
+    /// not saved by the user. A save under its name makes it the
+    /// user's (`false`).
+    #[serde(default)]
+    pub default: bool,
 }
