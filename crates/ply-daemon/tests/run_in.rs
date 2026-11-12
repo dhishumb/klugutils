@@ -4,15 +4,16 @@
 // `ListSessions` reports what each pane runs, closing a pane gives its
 // process time to tidy up on SIGHUP before anything harsher,
 // `FocusPaneById` (`ply focus-pane`) goes back to a running pane,
-// `RunPlace::SplitAt` (`ply run --at`) splits beside the pane named, and
-// `StopDaemon` (`ply daemon stop`) won't end running shells unforced.
+// `RunPlace::SplitAt` (`ply run --at`) splits beside the pane named, on
+// the side and at the share asked for in a manual tab, and `StopDaemon`
+// (`ply daemon stop`) won't end running shells unforced.
 
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use ply_protocol::{
-    ClientMsg, Hello, PROTOCOL_VERSION, PaneId, RunPlace, ServerMsg, SessionInfo, read_frame,
-    write_frame,
+    ClientMsg, Hello, PROTOCOL_VERSION, PaneId, RunPlace, RunSplit, ServerMsg, SessionInfo,
+    SplitDir, TreeNode, read_frame, write_frame,
 };
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
@@ -60,7 +61,7 @@ fn run(session: &str, create: bool, cwd: &std::path::Path, script: &str) -> Clie
     ClientMsg::RunIn {
         session: session.into(),
         create,
-        place: RunPlace::Tab,
+        place: RunPlace::Tab { master: None },
         cwd: Some(cwd.to_string_lossy().into_owned()),
         title: Some("job".into()),
         cmd: vec!["/bin/sh".into(), "-c".into(), script.into()],
@@ -144,7 +145,8 @@ async fn run_in_a_session_then_close_the_pane_gently() {
             "a refused run created the session"
         );
 
-        // 2. With `create`: a shell in `cwd` as tab 1, the command in tab 2.
+        // 2. With `create`: the command is the new session's only tab, not
+        //    a second one beside a shell nobody asked for.
         let (pane, window) = match ask(&sock, run("proj", true, &work, &script)).await {
             ServerMsg::Spawned {
                 pane,
@@ -157,21 +159,22 @@ async fn run_in_a_session_then_close_the_pane_gently() {
             }
             other => panic!("expected Spawned, got {other:?}"),
         };
-        assert_eq!(window, 1);
+        assert_eq!(window, 0);
 
         // 3. ListSessions says where it runs and that it isn't a shell at
-        //    a prompt; the first tab's shell is (once it has started).
+        //    a prompt.
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         loop {
             let list = sessions(&sock).await;
             let s = list.iter().find(|s| s.name == "proj").expect("session");
-            let shell = &s.windows[0].panes[0];
-            let job = &s.windows[1].panes[0];
+            assert_eq!(s.windows.len(), 1, "one tab: {s:?}");
+            assert_eq!(s.windows[0].panes.len(), 1, "one pane: {s:?}");
+            let job = &s.windows[0].panes[0];
             assert_eq!(job.id, pane);
             assert_eq!(job.name, "job");
             assert!(job.focused, "the new pane is the session's focus");
             assert!(!job.idle, "a ply run pane is never idle");
-            if job.cwd == work.to_string_lossy() && shell.idle && shell.cwd == job.cwd {
+            if job.cwd == work.to_string_lossy() {
                 assert!(!job.process.is_empty());
                 break;
             }
@@ -321,7 +324,7 @@ async fn focus_pane_goes_back_to_a_running_pane() {
             ServerMsg::Spawned { pane, window, .. } => (pane, window),
             other => panic!("expected Spawned, got {other:?}"),
         };
-        // Tab 1 a shell, tab 2 the job, tab 3 something else.
+        // Tab 1 the job, tab 2 something else.
         let (job, job_tab) = spawned(ask(&sock, run("proj", true, &work, "sleep 30")).await);
         let mut other_run = run("proj", false, &work, "sleep 30");
         if let ClientMsg::RunIn { title, .. } = &mut other_run {
@@ -339,7 +342,7 @@ async fn focus_pane_goes_back_to_a_running_pane() {
                 .map(|p| p.id);
             (active, focused)
         };
-        assert_eq!(focus_of(&sessions(&sock).await), (Some(2), Some(other)));
+        assert_eq!(focus_of(&sessions(&sock).await), (Some(1), Some(other)));
 
         // A wrong session, a wrong label, a pane that isn't there: refused,
         // and the focus stays where it was.
@@ -363,7 +366,7 @@ async fn focus_pane_goes_back_to_a_running_pane() {
                 other => panic!("expected Error, got {other:?}"),
             }
         }
-        assert_eq!(focus_of(&sessions(&sock).await), (Some(2), Some(other)));
+        assert_eq!(focus_of(&sessions(&sock).await), (Some(1), Some(other)));
 
         // No window open: the job becomes the session's focus, and the
         // reply says nobody is looking, so the caller opens a window.
@@ -447,8 +450,8 @@ async fn run_at_splits_beside_the_pane_named() {
             }
             m
         };
-        // proj: tab 1 a shell, tab 2 the job, tab 3 something else (and
-        // the focus). side: a session of its own.
+        // proj: tab 1 the job, tab 2 something else (and the focus).
+        // side: a session of its own.
         let (job, job_tab) = spawned(ask(&sock, run("proj", true, &work, "sleep 30")).await);
         let (other, _) = spawned(ask(&sock, titled("proj", false, "other")).await);
         let (stranger, _) = spawned(ask(&sock, titled("side", true, "job")).await);
@@ -456,7 +459,7 @@ async fn run_at_splits_beside_the_pane_named() {
             let mut m = titled(session, create, "beside");
             if let ClientMsg::RunIn { place, .. } = &mut m {
                 *place = RunPlace::SplitAt {
-                    dir: ply_protocol::SplitDir::Vertical,
+                    split: RunSplit::new(SplitDir::Vertical),
                     pane,
                     name: name.map(String::from),
                 };
@@ -580,6 +583,111 @@ async fn run_at_splits_beside_the_pane_named() {
             .map(|p| (p.id, p.floating))
             .collect();
         assert_eq!(floats, [(job, false), (new, true)]);
+    })
+    .await;
+    res.expect("test timed out");
+}
+
+/// Pluck's debug tab: the app's output opens a manual tab in a `debug`
+/// session made for it, the debugger goes to its left at 65%, a shell
+/// below the output. A dwm tab ignores the side and the share, as it
+/// always ignored the direction.
+#[tokio::test]
+async fn run_split_left_at_a_share_in_a_manual_tab() {
+    let plyd = Plyd::start("rl").await;
+    let sock = plyd.sock.clone();
+    let work = std::fs::canonicalize(&plyd.tmp).unwrap();
+
+    let res = timeout(Duration::from_secs(40), async {
+        let spawned = |m: ServerMsg| match m {
+            ServerMsg::Spawned { pane, window, .. } => (pane, window),
+            other => panic!("expected Spawned, got {other:?}"),
+        };
+        let place = |place: RunPlace, create: bool| {
+            let mut m = run("debug", create, &work, "sleep 30");
+            if let ClientMsg::RunIn { place: p, .. } = &mut m {
+                *p = place;
+            }
+            m
+        };
+        let split = |dir, before, size| RunSplit { dir, before, size };
+        let tab = |master| RunPlace::Tab {
+            master: Some(master),
+        };
+        let at = |pane, s| RunPlace::SplitAt {
+            split: s,
+            pane,
+            name: None,
+        };
+        let (app, _) = spawned(ask(&sock, place(tab(false), true)).await);
+        let left = split(SplitDir::Vertical, true, Some(65));
+        let (kludge, t) = spawned(ask(&sock, place(at(app, left), false)).await);
+        let below = split(SplitDir::Horizontal, false, None);
+        let (shell, _) = spawned(ask(&sock, place(at(app, below), false)).await);
+        assert_eq!(t, 0);
+
+        // The layout an attached window is sent says where each pane is.
+        let (mut r, mut w) = connect(&sock).await;
+        write_frame(
+            &mut w,
+            &ClientMsg::Attach {
+                session: "debug".into(),
+                cols: 100,
+                rows: 40,
+            },
+        )
+        .await
+        .unwrap();
+        let layout = loop {
+            let m = timeout(Duration::from_secs(10), read_frame::<_, ServerMsg>(&mut r))
+                .await
+                .expect("no layout")
+                .unwrap();
+            if let ServerMsg::Layout(l) = m {
+                break l;
+            }
+        };
+        // Kludge | (app over shell), the left side 65% of the width.
+        let win = &layout.windows[0];
+        assert!(!win.master, "--tiling manual");
+        let TreeNode::Split {
+            dir: SplitDir::Vertical,
+            ratio,
+            a,
+            b,
+        } = &win.tree
+        else {
+            panic!("expected a side-by-side split: {:?}", win.tree)
+        };
+        assert!((ratio - 0.65).abs() < 1e-4, "debugger share {ratio}");
+        assert!(matches!(**a, TreeNode::Leaf(p) if p == kludge), "{a:?}");
+        let TreeNode::Split {
+            dir: SplitDir::Horizontal,
+            a: top,
+            b: bottom,
+            ..
+        } = &**b
+        else {
+            panic!("expected the app over the shell: {b:?}")
+        };
+        assert!(matches!(**top, TreeNode::Leaf(p) if p == app), "{top:?}");
+        assert!(
+            matches!(**bottom, TreeNode::Leaf(p) if p == shell),
+            "{bottom:?}"
+        );
+
+        // A dwm tab puts an arrival in dwm order: `left` doesn't move it
+        // in front of the master.
+        let (master, dwm_tab) = spawned(ask(&sock, place(tab(true), false)).await);
+        let (extra, _) = spawned(ask(&sock, place(at(master, left), false)).await);
+        let list = sessions(&sock).await;
+        let d = list.iter().find(|s| s.name == "debug").unwrap();
+        let ids: Vec<PaneId> = d.windows[dwm_tab as usize]
+            .panes
+            .iter()
+            .map(|p| p.id)
+            .collect();
+        assert_eq!(ids, [master, extra]);
     })
     .await;
     res.expect("test timed out");

@@ -6,8 +6,8 @@
 
 use anyhow::{Context, Result, bail};
 use ply_protocol::{
-    ClientMsg, PaneId, RunPlace, Secret, ServerMsg, SessionInfo, SplitDir, StoreOp, StoreReply,
-    StoreStatus,
+    ClientMsg, PaneId, RunPlace, RunSplit, Secret, ServerMsg, SessionInfo, SplitDir, StoreOp,
+    StoreReply, StoreStatus,
 };
 use ply_protocol::{read_frame, write_frame};
 use serde_json::json;
@@ -74,9 +74,9 @@ pub fn ls_json(list: &[SessionInfo]) -> serde_json::Value {
     serde_json::Value::Array(sessions)
 }
 
-const RUN_USAGE: &str = "usage: ply run <session> [--tab | --split right|down \
-[--at <pane id> [--at-title T]]] [--cwd DIR] [--title T] [--keep] [--new] [--no-window] [--json] \
--- <cmd> [args…]";
+const RUN_USAGE: &str = "usage: ply run <session> [--tab [--tiling master|manual] | \
+--split right|down|left|up [--size N%] [--at <pane id> [--at-title T]]] [--cwd DIR] [--title T] \
+[--keep] [--new] [--no-window] [--json] -- <cmd> [args…]";
 
 /// `ply run`, parsed.
 #[derive(Debug, PartialEq)]
@@ -96,9 +96,10 @@ fn parse_run(args: &[String]) -> Result<RunArgs> {
     let mut it = args.iter();
     let mut session = None;
     let (mut at, mut at_title) = (None, None);
+    let (mut split, mut size, mut tiling) = (None, None, None);
     let mut out = RunArgs {
         session: String::new(),
-        place: RunPlace::Tab,
+        place: RunPlace::Tab { master: None },
         cwd: None,
         title: None,
         keep: false,
@@ -113,13 +114,44 @@ fn parse_run(args: &[String]) -> Result<RunArgs> {
                 out.cmd = it.by_ref().cloned().collect();
                 break;
             }
-            "--tab" => out.place = RunPlace::Tab,
+            "--tab" => split = None,
+            // left / up put the new pane first: Pluck starts the program
+            // a debugger attaches to, then adds the debugger to its left.
             "--split" => {
-                out.place = match it.next().map(String::as_str) {
-                    Some("right") => RunPlace::Split(SplitDir::Vertical),
-                    Some("down") => RunPlace::Split(SplitDir::Horizontal),
-                    _ => bail!("--split takes right or down\n{RUN_USAGE}"),
-                }
+                let (dir, before) = match it.next().map(String::as_str) {
+                    Some("right") => (SplitDir::Vertical, false),
+                    Some("down") => (SplitDir::Horizontal, false),
+                    Some("left") => (SplitDir::Vertical, true),
+                    Some("up") => (SplitDir::Horizontal, true),
+                    _ => bail!("--split takes right, down, left or up\n{RUN_USAGE}"),
+                };
+                split = Some(RunSplit {
+                    dir,
+                    before,
+                    size: None,
+                });
+            }
+            "--size" => {
+                let n = it.next().context(RUN_USAGE)?;
+                size = Some(
+                    n.strip_suffix('%')
+                        .unwrap_or(n)
+                        .parse::<u8>()
+                        .ok()
+                        .filter(|p| (1..=99).contains(p))
+                        .with_context(|| {
+                            format!("--size takes a share from 1% to 99%, not {n}\n{RUN_USAGE}")
+                        })?,
+                );
+            }
+            // The new tab's tiling, whatever `[layout] tiling` says: a
+            // manual tab keeps later splits where `--split` puts them.
+            "--tiling" => {
+                tiling = Some(match it.next().map(String::as_str) {
+                    Some("master") => true,
+                    Some("manual") => false,
+                    _ => bail!("--tiling takes master or manual\n{RUN_USAGE}"),
+                })
             }
             // Split beside this pane instead of the session's focused one;
             // `--at-title` is the label it must carry (`name` in `ls --json`).
@@ -153,18 +185,27 @@ fn parse_run(args: &[String]) -> Result<RunArgs> {
         }
     }
     out.session = session.context(RUN_USAGE)?;
-    match (at, &out.place) {
-        (Some(pane), RunPlace::Split(dir)) => {
-            out.place = RunPlace::SplitAt {
-                dir: *dir,
-                pane: PaneId(pane),
-                name: at_title,
+    out.place = match (split, at) {
+        (Some(mut split), at) => {
+            if tiling.is_some() {
+                bail!("--tiling is for a new tab, not --split\n{RUN_USAGE}");
+            }
+            split.size = size;
+            match at {
+                Some(pane) => RunPlace::SplitAt {
+                    split,
+                    pane: PaneId(pane),
+                    name: at_title,
+                },
+                None if at_title.is_some() => bail!("--at-title needs --at\n{RUN_USAGE}"),
+                None => RunPlace::Split(split),
             }
         }
-        (Some(_), _) => bail!("--at needs --split right|down\n{RUN_USAGE}"),
-        (None, _) if at_title.is_some() => bail!("--at-title needs --at\n{RUN_USAGE}"),
-        (None, _) => {}
-    }
+        (None, Some(_)) => bail!("--at needs --split\n{RUN_USAGE}"),
+        (None, None) if size.is_some() => bail!("--size needs --split\n{RUN_USAGE}"),
+        (None, None) if at_title.is_some() => bail!("--at-title needs --at\n{RUN_USAGE}"),
+        (None, None) => RunPlace::Tab { master: tiling },
+    };
     if out.cmd.is_empty() {
         bail!("nothing to run\n{RUN_USAGE}");
     }
@@ -650,7 +691,10 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(a.session, "work");
-        assert_eq!(a.place, RunPlace::Split(SplitDir::Horizontal));
+        assert_eq!(
+            a.place,
+            RunPlace::Split(RunSplit::new(SplitDir::Horizontal))
+        );
         assert!(a.keep && !a.create && a.window);
         assert_eq!(a.title.as_deref(), Some("logs"));
         assert_eq!(a.cmd, ["tail", "-f", "x.log"]);
@@ -661,7 +705,65 @@ mod tests {
         assert_eq!(a.cmd, ["nvim", "+42", "-R", "f.py"]);
         assert!(parse_run(&args("work --")).is_err(), "nothing to run");
         assert!(parse_run(&args("--tab -- ls")).is_err(), "no session");
-        assert!(parse_run(&args("work --split left -- ls")).is_err());
+        assert!(parse_run(&args("work --split sideways -- ls")).is_err());
+    }
+
+    #[test]
+    fn run_split_left_or_up_at_a_size() {
+        // Pluck's debug tab: Kludge to the left of the app's output, 65%.
+        let a = parse_run(&args(
+            "debug --split left --size 65% --at 7 --title kludge -- kludge",
+        ))
+        .unwrap();
+        assert_eq!(
+            a.place,
+            RunPlace::SplitAt {
+                split: RunSplit {
+                    dir: SplitDir::Vertical,
+                    before: true,
+                    size: Some(65),
+                },
+                pane: PaneId(7),
+                name: None,
+            }
+        );
+        let a = parse_run(&args("work --size 30 --split up -- ls")).unwrap();
+        assert_eq!(
+            a.place,
+            RunPlace::Split(RunSplit {
+                dir: SplitDir::Horizontal,
+                before: true,
+                size: Some(30),
+            })
+        );
+        for bad in ["0%", "100", "-5", "half", "65.5%"] {
+            let line = format!("work --split up --size {bad} -- ls");
+            assert!(parse_run(&args(&line)).is_err(), "{bad}");
+        }
+        assert!(
+            parse_run(&args("work --size 50% -- ls")).is_err(),
+            "no --split"
+        );
+        assert!(parse_run(&args("work --tab --size 50% -- ls")).is_err());
+    }
+
+    #[test]
+    fn run_tab_tiling() {
+        let a = parse_run(&args("debug --new --tab --tiling manual -- issei")).unwrap();
+        assert_eq!(
+            a.place,
+            RunPlace::Tab {
+                master: Some(false)
+            }
+        );
+        let a = parse_run(&args("debug --tiling master -- issei")).unwrap();
+        assert_eq!(a.place, RunPlace::Tab { master: Some(true) });
+        assert_eq!(
+            parse_run(&args("debug -- issei")).unwrap().place,
+            RunPlace::Tab { master: None }
+        );
+        assert!(parse_run(&args("w --tiling manual --split right -- ls")).is_err());
+        assert!(parse_run(&args("w --tiling grid -- ls")).is_err());
     }
 
     #[test]
@@ -711,7 +813,7 @@ mod tests {
         assert_eq!(
             a.place,
             RunPlace::SplitAt {
-                dir: SplitDir::Vertical,
+                split: RunSplit::new(SplitDir::Vertical),
                 pane: PaneId(7),
                 name: Some("build".into()),
             }
@@ -721,7 +823,7 @@ mod tests {
         assert_eq!(
             a.place,
             RunPlace::SplitAt {
-                dir: SplitDir::Horizontal,
+                split: RunSplit::new(SplitDir::Horizontal),
                 pane: PaneId(7),
                 name: None,
             }

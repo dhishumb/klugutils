@@ -23,8 +23,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// `ClosePaneById`'s session and name checks, `StopDaemon`. 19 = `Store`
 /// (the encrypted state: status, unlock, export, import, recover, seal).
 /// 20 = `FocusPaneById`. 21 = `RunPlace::SplitAt`. 22 =
-/// `PaneSummary::floating`.
-pub const PROTOCOL_VERSION: u32 = 22;
+/// `PaneSummary::floating`. 23 = `RunSplit` (before / size) and
+/// `RunPlace::Tab`'s tiling.
+pub const PROTOCOL_VERSION: u32 = 23;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -266,18 +267,44 @@ pub struct SessionInfo {
 /// Where `ClientMsg::RunIn` puts the new pane.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum RunPlace {
-    /// A new tab of its own.
-    Tab,
+    /// A new tab of its own. `master` overrides `[layout] tiling` for
+    /// that tab: `Some(false)` makes a manually tiled tab, where later
+    /// splits land exactly where they are asked to.
+    Tab { master: Option<bool> },
     /// Split off the session's focused pane.
-    Split(SplitDir),
+    Split(RunSplit),
     /// Split off `pane`, in whatever tab holds it. It must be in the
     /// `RunIn` session and, with `name`, carry that label (the checks of
     /// `ClosePaneById`), or nothing is created.
     SplitAt {
-        dir: SplitDir,
+        split: RunSplit,
         pane: PaneId,
         name: Option<String>,
     },
+}
+
+/// How `ply run --split` cuts the pane it goes beside. In a dwm-tiled
+/// tab the new pane joins the dwm order instead and all of this is
+/// ignored, as `dir` always was there.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunSplit {
+    pub dir: SplitDir,
+    /// The new pane goes first: left of, or above, the pane it splits.
+    pub before: bool,
+    /// The new pane's share of the split, in percent (1–99); half when
+    /// unset.
+    pub size: Option<u8>,
+}
+
+impl RunSplit {
+    /// A plain split: the new pane after, half the space.
+    pub fn new(dir: SplitDir) -> Self {
+        Self {
+            dir,
+            before: false,
+            size: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -484,9 +511,10 @@ pub enum ClientMsg {
     /// Run `cmd` in a new pane of `session` — a tab of its own or a split
     /// of the focused pane — without attaching (`ply run`). The command is
     /// spawned directly, not through a shell, in `cwd` (else the focused
-    /// pane's). With `create` a missing session is made first, its first
-    /// tab a shell in `cwd`; without it a missing session is an error and
-    /// nothing is created. `title` labels the pane. The new pane takes the
+    /// pane's). With `create` a missing session is made first: for a tab,
+    /// one whose only tab is the command; for a split, its first tab a
+    /// shell in `cwd` to split. Without it a missing session is an error
+    /// and nothing is created. `title` labels the pane. The new pane takes the
     /// focus of every window attached to the session, and those windows
     /// are asked to come forward (`ServerMsg::Raise`). Replies `Spawned`.
     RunIn {

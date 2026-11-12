@@ -88,32 +88,52 @@ impl PaneTree {
     /// Replace the leaf with id `from` by a Split of (from, new) in `dir`.
     /// Returns true if a replacement happened.
     pub fn split(&mut self, from: PaneId, new: PaneId, dir: SplitDir) -> bool {
-        match self {
-            PaneTree::Leaf(id) if *id == from => {
-                let old = std::mem::replace(self, PaneTree::Leaf(from));
-                *self = PaneTree::Split {
-                    dir,
-                    ratio: 0.5,
-                    a: Box::new(old),
-                    b: Box::new(PaneTree::Leaf(new)),
-                };
-                true
-            }
-            PaneTree::Leaf(_) => false,
-            PaneTree::Split { a, b, .. } => a.split(from, new, dir) || b.split(from, new, dir),
+        self.split_placed(from, new, dir, false, None)
+    }
+
+    /// `split`, with `new` first — left of or above `from` — when
+    /// `before`, and taking `share` of the space (clamped the way a
+    /// resize is) instead of half.
+    pub fn split_placed(
+        &mut self,
+        from: PaneId,
+        new: PaneId,
+        dir: SplitDir,
+        before: bool,
+        share: Option<f32>,
+    ) -> bool {
+        let hit = match self {
+            PaneTree::Leaf(id) => *id == from,
             // Splitting from a stacked pane splits the whole stack slot.
-            PaneTree::Stack { panes, .. } if panes.contains(&from) => {
-                let old = std::mem::replace(self, PaneTree::Leaf(from));
-                *self = PaneTree::Split {
-                    dir,
-                    ratio: 0.5,
-                    a: Box::new(old),
-                    b: Box::new(PaneTree::Leaf(new)),
-                };
-                true
+            PaneTree::Stack { panes, .. } => panes.contains(&from),
+            PaneTree::Split { a, b, .. } => {
+                return a.split_placed(from, new, dir, before, share)
+                    || b.split_placed(from, new, dir, before, share);
             }
-            PaneTree::Stack { .. } => false,
+        };
+        if !hit {
+            return false;
         }
+        let share = share.unwrap_or(0.5).clamp(0.05, 0.95);
+        let old = Box::new(std::mem::replace(self, PaneTree::Leaf(from)));
+        let new = Box::new(PaneTree::Leaf(new));
+        // `ratio` is the first child's share.
+        *self = if before {
+            PaneTree::Split {
+                dir,
+                ratio: share,
+                a: new,
+                b: old,
+            }
+        } else {
+            PaneTree::Split {
+                dir,
+                ratio: 1.0 - share,
+                a: old,
+                b: new,
+            }
+        };
+        true
     }
 
     /// The stack holding `pane`: its members and the active index.
@@ -901,5 +921,30 @@ mod tests {
         }
         // No matching split direction: nothing to resize.
         assert!(!t.resize(p(2), SplitDir::Horizontal, 0.10));
+    }
+
+    #[test]
+    fn split_placed_puts_the_new_pane_first_at_its_share() {
+        // Pluck's debug tab: the app's output first, the debugger split
+        // off to its left at 65%, a shell below the output.
+        let r = Rect::new(0, 0, 100, 40);
+        let mut t = PaneTree::single(PaneId(1));
+        assert!(t.split_placed(PaneId(1), PaneId(2), SplitDir::Vertical, true, Some(0.65)));
+        assert!(t.split_placed(PaneId(1), PaneId(3), SplitDir::Horizontal, false, None));
+        let got = t.layout(r);
+        let at = |id| got.iter().find(|(p, _)| *p == PaneId(id)).unwrap().1;
+        assert_eq!((at(2).x, at(2).w), (0, 65));
+        assert_eq!((at(1).x, at(1).y, at(1).h), (65, 0, 20));
+        assert_eq!((at(3).x, at(3).y), (65, 20));
+        // `up` and a share after: the new pane above, at 25%.
+        let mut t = PaneTree::single(PaneId(1));
+        assert!(t.split_placed(PaneId(1), PaneId(2), SplitDir::Horizontal, true, Some(0.25)));
+        let got = t.layout(r);
+        assert_eq!(got.iter().find(|(p, _)| *p == PaneId(2)).unwrap().1.h, 10);
+        // `right` at 30%: the new pane gets 30, not the old one.
+        let mut t = PaneTree::single(PaneId(1));
+        assert!(t.split_placed(PaneId(1), PaneId(2), SplitDir::Vertical, false, Some(0.3)));
+        let got = t.layout(r);
+        assert_eq!(got.iter().find(|(p, _)| *p == PaneId(2)).unwrap().1.w, 30);
     }
 }

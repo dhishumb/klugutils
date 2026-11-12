@@ -6,7 +6,27 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Added
+
+- **`ply run` can build a fixed layout.** `--split` took only `right`
+  and `down`, always at half, so a launcher that has to start a program
+  first and then put its debugger beside it, on the left, at two
+  thirds of the width, had no way to say so. `--split left` and
+  `--split up` now put the new pane before the one it splits, and
+  `--size N%` gives the new pane that share. dwm tiling, the default,
+  puts every new pane in dwm order and ignores where it was asked to
+  go, so `--tab --tiling manual` opens a tab that keeps splits where
+  `--split` puts them (`--tiling master` forces dwm instead), whatever
+  `[layout] tiling` says. Pluck's debug tab is built this way.
+
 ### Fixed
+
+- **`ply run --new --tab` makes a session holding just the command.**
+  A session `ply run` had to create came with a shell as its first tab,
+  and the command opened in a second one, so every fresh session started
+  with a shell nobody asked for. The command is now the session's only
+  tab. With `--split`, the shell is still made, since there has to be a
+  pane to split.
 
 - **A session opened while the state is locked no longer erases its
   saved tabs.** When plyd starts cold and the keychain won't hand it the

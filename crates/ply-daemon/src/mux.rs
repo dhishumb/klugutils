@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 use ply_mux::{PaneTree, Rect, leaves, to_wire};
-use ply_protocol::{LayoutSnapshot, PROTOCOL_VERSION, PaneId, RunPlace, SplitDir};
+use ply_protocol::{LayoutSnapshot, PROTOCOL_VERSION, PaneId, RunPlace, RunSplit, SplitDir};
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use tokio::sync::{Mutex, broadcast};
 
@@ -854,6 +854,18 @@ impl Window {
         }
     }
 
+    /// `place` for `ply run --split`: in a manually tiled window the new
+    /// pane goes on the side and at the share asked for; a dwm window
+    /// puts it in dwm order, as it does every arrival.
+    fn place_run(&mut self, anchor: PaneId, new: PaneId, split: RunSplit) -> bool {
+        if self.master {
+            return self.place(anchor, new, split.dir);
+        }
+        let share = split.size.map(|pct| f32::from(pct) / 100.0);
+        self.tree
+            .split_placed(anchor, new, split.dir, split.before, share)
+    }
+
     /// Tiled panes only.
     fn leaves(&self) -> Vec<PaneId> {
         leaves(&self.tree)
@@ -1465,7 +1477,7 @@ impl Mux {
         let session = if let Some(saved) = saved {
             self.recreate_from_saved(name, &saved, rows, cols, events_tx.clone())?
         } else {
-            self.create_fresh(name, rows, cols, None, events_tx.clone())?
+            self.create_fresh(name, rows, cols, SpawnOpts::default(), events_tx.clone())?
         };
         Ok(self.install_session(session, sup_rx))
     }
@@ -1494,8 +1506,27 @@ impl Mux {
         cols: u16,
         cwd: Option<std::path::PathBuf>,
     ) -> Result<Arc<Mutex<Session>>> {
+        self.create_with(
+            name,
+            rows,
+            cols,
+            SpawnOpts {
+                cwd,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// A new session `name` whose one pane runs what `first` says.
+    pub fn create_with(
+        &mut self,
+        name: &str,
+        rows: u16,
+        cols: u16,
+        first: SpawnOpts<'_>,
+    ) -> Result<Arc<Mutex<Session>>> {
         let (events_tx, sup_rx) = broadcast::channel::<SessionEvent>(SESSION_EVENT_CAPACITY);
-        let session = self.create_fresh(name, rows, cols, cwd, events_tx)?;
+        let session = self.create_fresh(name, rows, cols, first, events_tx)?;
         Ok(self.install_session(session, sup_rx))
     }
 
@@ -1532,11 +1563,11 @@ impl Mux {
         name: &str,
         rows: u16,
         cols: u16,
-        cwd: Option<std::path::PathBuf>,
+        first: SpawnOpts<'_>,
         events_tx: broadcast::Sender<SessionEvent>,
     ) -> Result<Session> {
         let pane_id = self.alloc_pane_id();
-        let pane = Pane::spawn_in(pane_id, rows, cols, events_tx.clone(), cwd)?;
+        let pane = Pane::spawn_with(pane_id, rows, cols, events_tx.clone(), first)?;
         let mut panes = HashMap::new();
         panes.insert(pane_id, Arc::new(pane));
         // Locked, "nothing saved" only means nothing could be read.
@@ -2867,7 +2898,7 @@ pub struct RunSpec {
 }
 
 /// `ply run`: start `spec.cmd` in a new tab of `spec.session`, or a split
-/// of its focused pane, without a client attached. Returns the new pane
+/// of its focused pane or of a named one, without a client attached. Returns the new pane
 /// the tab it is in, and how many windows are attached.
 ///
 /// The new pane takes every attached window's focus and those windows are
@@ -2889,15 +2920,75 @@ pub async fn run_in(mux: &Arc<Mutex<Mux>>, spec: RunSpec) -> Result<(PaneId, usi
     if let RunPlace::SplitAt { pane, name, .. } = &spec.place {
         check_split_target(mux, *pane, &spec.session, name.as_deref()).await?;
     }
-    let (session, storage, new_id) = {
+    // A missing session made for a tab is made *as* that tab: the command
+    // is its only pane, not a second tab beside a shell nobody asked for.
+    let make_tab = matches!(spec.place, RunPlace::Tab { .. });
+    let (session, storage, made) = {
         let mut m = mux.lock().await;
-        let session = match m.get_existing(&spec.session, 24, 80)? {
-            Some(s) => s,
-            None if spec.create => m.create_in(&spec.session, 24, 80, spec.cwd.clone())?,
-            None => anyhow::bail!("no such session: {}", spec.session),
-        };
-        (session, m.storage(), m.alloc_pane_id())
+        let storage = m.storage();
+        match m.get_existing(&spec.session, 24, 80)? {
+            Some(s) => (s, storage, false),
+            None if !spec.create => anyhow::bail!("no such session: {}", spec.session),
+            None if make_tab => {
+                let opts = SpawnOpts {
+                    argv_override: Some(spec.cmd.clone()),
+                    extra_env: &spec.env,
+                    cwd: spec.cwd.clone(),
+                    ..Default::default()
+                };
+                (m.create_with(&spec.session, 24, 80, opts)?, storage, true)
+            }
+            None => (
+                m.create_in(&spec.session, 24, 80, spec.cwd.clone())?,
+                storage,
+                false,
+            ),
+        }
     };
+    let (new_id, wi, mut s) = if made {
+        let mut s = session.lock().await;
+        // A command that died at once may have taken the session with it.
+        let gone = s.deleted;
+        let Some(w) = s.windows.first_mut().filter(|_| !gone) else {
+            anyhow::bail!("{} exited at once", spec.cmd[0]);
+        };
+        if let RunPlace::Tab {
+            master: Some(master),
+        } = &spec.place
+        {
+            w.master = *master;
+        }
+        let first = w.focused;
+        (first, 0, s)
+    } else {
+        place_run(mux, &session, &spec).await?
+    };
+    if let Some(title) = spec.title.filter(|t| !t.is_empty()) {
+        s.pane_names.insert(new_id, title);
+    }
+    let clients: Vec<u64> = s.client_sizes.keys().copied().collect();
+    let attached = clients.len();
+    if clients.is_empty() {
+        s.active = wi;
+        s.windows[wi].focused = new_id;
+    }
+    for conn in clients {
+        s.set_focus(conn, new_id);
+    }
+    layout_changed(&mut s, &storage).await;
+    let _ = s.events_tx.send(SessionEvent::Raise);
+    Ok((new_id, wi, attached))
+}
+
+/// `run_in` into a session that was already there: spawn with no lock
+/// held, then put the pane in place under the session lock, which it
+/// returns still held.
+async fn place_run<'a>(
+    mux: &Arc<Mutex<Mux>>,
+    session: &'a Arc<Mutex<Session>>,
+    spec: &RunSpec,
+) -> Result<(PaneId, usize, tokio::sync::MutexGuard<'a, Session>)> {
+    let new_id = mux.lock().await.alloc_pane_id();
     let (rows, cols, events_tx, cwd) = {
         let s = session.lock().await;
         if let RunPlace::Split(_) = spec.place
@@ -2922,20 +3013,24 @@ pub async fn run_in(mux: &Arc<Mutex<Mux>>, spec: RunSpec) -> Result<(PaneId, usi
         cols,
         events_tx,
         SpawnOpts {
-            argv_override: Some(spec.cmd),
+            argv_override: Some(spec.cmd.clone()),
             extra_env: &spec.env,
             cwd,
             ..Default::default()
         },
     )?;
     let mut s = session.lock().await;
-    let wi = match spec.place {
-        RunPlace::Tab => {
+    let wi = match &spec.place {
+        RunPlace::Tab { master } => {
             let name = s.next_window_name();
-            s.windows.push(Window::new(name, new_id));
+            let mut w = Window::new(name, new_id);
+            if let Some(master) = master {
+                w.master = *master;
+            }
+            s.windows.push(w);
             s.windows.len() - 1
         }
-        RunPlace::Split(dir) | RunPlace::SplitAt { dir, .. } => {
+        RunPlace::Split(split) | RunPlace::SplitAt { split, .. } => {
             let from = match &spec.place {
                 RunPlace::SplitAt { pane, .. } => *pane,
                 _ => s.focused(),
@@ -2944,7 +3039,7 @@ pub async fn run_in(mux: &Arc<Mutex<Mux>>, spec: RunSpec) -> Result<(PaneId, usi
                 .window_of(from)
                 .filter(|&wi| !s.windows[wi].is_floating(from));
             match wi {
-                Some(wi) if s.windows[wi].place(from, new_id, dir) => {
+                Some(wi) if s.windows[wi].place_run(from, new_id, *split) => {
                     s.windows[wi].zoomed = None;
                     wi
                 }
@@ -2963,21 +3058,7 @@ pub async fn run_in(mux: &Arc<Mutex<Mux>>, spec: RunSpec) -> Result<(PaneId, usi
         }
     };
     s.panes.insert(new_id, Arc::new(pane));
-    if let Some(title) = spec.title.filter(|t| !t.is_empty()) {
-        s.pane_names.insert(new_id, title);
-    }
-    let clients: Vec<u64> = s.client_sizes.keys().copied().collect();
-    let attached = clients.len();
-    if clients.is_empty() {
-        s.active = wi;
-        s.windows[wi].focused = new_id;
-    }
-    for conn in clients {
-        s.set_focus(conn, new_id);
-    }
-    layout_changed(&mut s, &storage).await;
-    let _ = s.events_tx.send(SessionEvent::Raise);
-    Ok((new_id, wi, attached))
+    Ok((new_id, wi, s))
 }
 
 /// `ply run --at`: is `pane` one to split beside? It must exist, be in

@@ -97,7 +97,8 @@ For launchers and scripts that start a long-running job where the user
 can watch it, without typing into whatever pane has focus:
 
 ```sh
-ply run <name> [--tab | --split right|down [--at <id> [--at-title T]]] \
+ply run <name> [--tab [--tiling master|manual] | \
+        --split right|down|left|up [--size N%] [--at <id> [--at-title T]]] \
         [--cwd DIR] [--title T] [--keep] [--new] [--no-window] [--json] \
         -- <cmd> [args…]
 ply ls --json
@@ -115,8 +116,9 @@ ply daemon stop [--force]
   The new pane takes the focus of every window on that session and
   those windows come forward; with none open, a window is opened on the
   session (`--no-window` skips that). A missing session is an error and
-  nothing is created, unless `--new`: then the session is made with a
-  shell in `--cwd` as its first tab, and the command goes after it.
+  nothing is created, unless `--new`: then the session is made with the
+  command as its only tab (for `--split`, with a shell in `--cwd` as its
+  first tab, which the command splits).
   `--keep` leaves the pane open after the command exits, on a
   `[… exited N — press any key to close]` line, so its last output can
   be read.
@@ -128,6 +130,18 @@ ply daemon stop [--force]
   `run: pane 7 is in session work, not main`,
   `run: pane 7 is named "", not "build"`, `run: pane 7 is floating;
   split a tiled pane`.
+  `--split left|up` puts the new pane before the one it splits, and
+  `--size N%` gives it that share of the split (half without it). Both,
+  like the direction itself, apply in a manually tiled tab only: a dwm
+  tab puts every new pane in dwm order. `--tab --tiling manual` (or
+  `master`) makes the new tab tile that way whatever `[layout] tiling`
+  says, so a launcher can build a fixed layout in it:
+
+  ```sh
+  app=$(ply run debug --new --tab --tiling manual --title "debug: web" --json -- app | jq .pane)
+  ply run debug --split left --size 65% --at "$app" --title kludge -- kludge
+  ply run debug --split down --at "$app" -- zsh
+  ```
 - **`ply ls --json`** lists every session with its tabs and panes. A
   session has `name`, `live` (running, rather than only on disk),
   `windows_open` (windows attached now), `last_used` (unix seconds of
