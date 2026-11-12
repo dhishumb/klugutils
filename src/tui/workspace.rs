@@ -46,6 +46,20 @@ pub struct Workspace {
     /// Start the agent on this story as soon as its repos are on their
     /// branches (the pick-up flow's `s` while branches are being cut).
     pub autostart: Option<i64>,
+    /// What [`Workspace::poll_store`] last saw of the store.
+    watch: StoreWatch,
+}
+
+/// How often [`Workspace::poll_store`] asks the store at most.
+pub const WATCH_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The store as last seen: its `data_version`, when that was asked,
+/// and the fingerprint of what the views show.
+#[derive(Clone, Copy, Debug, Default)]
+struct StoreWatch {
+    version: Option<i64>,
+    at: Option<std::time::Instant>,
+    seen: crate::db::Fingerprint,
 }
 
 /// Where the keyboard is on a project tab and what the sidebar cursor
@@ -99,38 +113,97 @@ impl Workspace {
             agent: None,
             preparing: Vec::new(),
             autostart: None,
+            watch: StoreWatch::default(),
         };
         ws.reload()?;
+        ws.watch.version = ws.db.data_version().ok();
+        ws.watch.seen = ws.db.fingerprint().unwrap_or_default();
         Ok(ws)
+    }
+
+    /// Whether another connection (`issei story add`, Pluck, the launch
+    /// engine) changed what the views show since the last look; asks
+    /// `data_version` at most once per [`WATCH_EVERY`] and fingerprints
+    /// the shown tables only when it moved. On `true` the workspace has
+    /// reloaded (the settings too, when they changed) and the caller
+    /// posts `Msg::Reload` so the views drop their caches.
+    pub fn poll_store(&mut self, now: std::time::Instant) -> bool {
+        if self
+            .watch
+            .at
+            .is_some_and(|at| now.saturating_duration_since(at) < WATCH_EVERY)
+        {
+            return false;
+        }
+        self.watch.at = Some(now);
+        let Ok(v) = self.db.data_version() else {
+            return false;
+        };
+        if self.watch.version == Some(v) {
+            return false;
+        }
+        self.watch.version = Some(v);
+        let Ok(f) = self.db.fingerprint() else {
+            return false;
+        };
+        let seen = std::mem::replace(&mut self.watch.seen, f);
+        if f == seen {
+            return false;
+        }
+        if f.settings != seen.settings {
+            match Config::load(&self.db) {
+                Ok(cfg) => self.cfg = cfg,
+                Err(e) => tracing::warn!("settings changed outside; not reloaded: {e:#}"),
+            }
+        }
+        if let Err(e) = self.reload() {
+            tracing::warn!("store changed outside; reload failed: {e:#}");
+        }
+        tracing::info!("store changed outside this issei; reloaded");
+        true
     }
 
     pub fn shared(self) -> Shared {
         Rc::new(RefCell::new(self))
     }
 
-    /// Re-read projects from the store, keeping the selection by slug.
+    /// Re-read projects and stories from the store, keeping the
+    /// selection on the same rows (by row id, so a project renamed
+    /// elsewhere stays selected) where they still exist.
     pub fn reload(&mut self) -> anyhow::Result<()> {
-        let slug = self.project().map(|p| p.slug.clone());
-        let app_id = self.app().map(|a| a.app_id.clone());
+        let project = self.project().map(|p| (p.id, p.slug.clone()));
+        let app = self.app().map(|a| (a.id, a.app_id.clone()));
         self.projects = self.db.list_projects()?;
-        if let Some(s) = slug
-            && let Some(i) = self.projects.iter().position(|p| p.slug == s)
+        if let Some((id, slug)) = project
+            && let Some(i) = self
+                .projects
+                .iter()
+                .position(|p| p.id == id && id.is_some())
+                .or_else(|| self.projects.iter().position(|p| p.slug == slug))
         {
             self.sel_project = i;
         }
         self.sel_project = self.sel_project.min(self.projects.len().saturating_sub(1));
-        if let Some(a) = app_id
+        if let Some((id, app_id)) = app
             && let Some(p) = self.projects.get(self.sel_project)
-            && let Some(i) = p.apps.iter().position(|x| x.app_id == a)
+            && let Some(i) = p
+                .apps
+                .iter()
+                .position(|x| x.id == id && id.is_some())
+                .or_else(|| p.apps.iter().position(|x| x.app_id == app_id))
         {
             self.sel_app = i;
         }
         let n_apps = self.project().map(|p| p.apps.len()).unwrap_or(0);
         self.sel_app = self.sel_app.min(n_apps.saturating_sub(1));
-        let key = self.story().map(|s| s.key.clone());
+        let story = self.story().map(|s| (s.id, s.key.clone()));
         self.stories = self.db.list_stories()?;
-        if let Some(k) = key
-            && let Some(i) = self.stories.iter().position(|s| s.key == k)
+        if let Some((id, key)) = story
+            && let Some(i) = self
+                .stories
+                .iter()
+                .position(|s| s.id == id && id.is_some())
+                .or_else(|| self.stories.iter().position(|s| s.key == key))
         {
             self.sel_story = i;
         }

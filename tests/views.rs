@@ -941,6 +941,75 @@ mod layout {
     }
 
     #[test]
+    fn writes_from_another_connection_reach_the_views_on_the_tick() {
+        let (d, ws, bus, mut tab) = two_projects();
+        let reloads = |bus: &EventBus<Msg>| {
+            let mut n = 0;
+            while let Some(ev) = bus.try_recv() {
+                n += matches!(ev, UiEvent::App(Msg::Reload)) as usize;
+            }
+            n
+        };
+        // rust-ws selected, on its second app.
+        ws.borrow_mut().select_project(1);
+        ws.borrow_mut().select_app(1);
+        let (slug, app) = {
+            let w = ws.borrow();
+            (
+                w.project().unwrap().slug.clone(),
+                w.app().unwrap().app_id.clone(),
+            )
+        };
+        assert_eq!(slug, "rust-ws");
+        // Nothing changed: a tick posts nothing.
+        tab.on_tick();
+        assert_eq!(reloads(&bus), 0);
+        // The CLI, say: another connection adds a project that sorts
+        // first, and a story.
+        let other = Db::open(d.path()).unwrap();
+        let draft = detect::scan(&fixture("mixed-mono"), &Config::default()).unwrap();
+        issei::onboard::onboard(&other, draft).unwrap();
+        other
+            .insert_story(&mut issei::model::Story::new("DEMO-1"))
+            .unwrap();
+        // Within a second of the last look the store is not asked.
+        tab.on_tick();
+        assert_eq!(reloads(&bus), 0);
+        std::thread::sleep(issei::tui::workspace::WATCH_EVERY);
+        tab.on_tick();
+        assert_eq!(reloads(&bus), 1, "one Reload for every view");
+        {
+            let w = ws.borrow();
+            assert_eq!(w.projects.len(), 3);
+            assert!(w.stories.iter().any(|s| s.key == "DEMO-1"));
+            // The same project and app, though their index moved.
+            assert_eq!(w.project().unwrap().slug, slug);
+            assert_eq!(w.app().unwrap().app_id, app);
+        }
+        // A write the views do not show (a token, a run journal) moves
+        // the version but reloads nothing.
+        let mut at = std::time::Instant::now();
+        let mut next = || {
+            at += std::time::Duration::from_secs(2);
+            at
+        };
+        other
+            .conn()
+            .execute(
+                "INSERT INTO tokens (key, value, expires_at, fetched_at) VALUES ('k', 'v', 0, 0)",
+                [],
+            )
+            .unwrap();
+        assert!(!ws.borrow_mut().poll_store(next()));
+        // Removed elsewhere: gone here, the selection still on rust-ws.
+        other.delete_project("mixed-mono").unwrap();
+        assert!(ws.borrow_mut().poll_store(next()));
+        assert_eq!(ws.borrow().projects.len(), 2);
+        assert_eq!(ws.borrow().project().unwrap().slug, slug);
+        assert_eq!(ws.borrow().app().unwrap().app_id, app);
+    }
+
+    #[test]
     fn sidebar_tree_moves_the_selection_and_shares_focus() {
         let (_d, ws, _bus, mut tab) = two_projects();
         let text = frame(&mut tab, 120, 24);

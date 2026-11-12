@@ -19,6 +19,9 @@ mod stories;
 mod tokens;
 pub mod transfer;
 pub mod upgrade;
+mod watch;
+
+pub use watch::Fingerprint;
 
 use std::{
     os::unix::fs::{DirBuilderExt, PermissionsExt},
