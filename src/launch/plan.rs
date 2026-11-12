@@ -535,7 +535,12 @@ fn build_app(
             debugcmd::drop_uv_prefix(&mut argv);
         } else {
             if derived && debugcmd::is_uv_run(&argv) && !debugcmd::uv_with_debugpy(&argv) {
-                argv.splice(2..2, ["--with".to_string(), "debugpy".to_string()]);
+                let at = if argv.get(2).is_some_and(|t| t == "--no-sync") {
+                    3
+                } else {
+                    2
+                };
+                argv.splice(at..at, ["--with".to_string(), "debugpy".to_string()]);
             }
             let where_ = match &venv {
                 Some(v) => format!("the venv {}", v.path.display()),
@@ -1215,5 +1220,283 @@ mod tests {
             a.env.iter().any(|(k, v)| k == "FOO" && v == "bar"),
             "argv token wins"
         );
+    }
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
+    fn opts_build(db: &Db, p: &Project, mode: Mode, opts: &Opts) -> LaunchPlan {
+        let sel: Vec<(&Project, &[String])> = vec![(p, &[][..])];
+        build_many_opts(
+            db,
+            &Config::default(),
+            &sel,
+            EnvName::Local,
+            mode,
+            opts,
+            &|_| true,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn uv_never_syncs_and_debugpy_runs_with_frozen_modules_off() {
+        // No venv: uv fetches debugpy for the run, and pre-flight says so.
+        let (_d, db, p) = stored("py-uv-fastapi");
+        let run = opts_build(&db, &p, Mode::Run, &Opts::default());
+        assert_eq!(
+            run.apps[0].argv[..4],
+            s(&["uv", "run", "--no-sync", "uvicorn"])
+        );
+        assert!(run.apps[0].notes.is_empty());
+        let stored_run = &p.apps[0].run;
+        assert_eq!(
+            &stored_run[..3],
+            &s(&["uv", "run", "uvicorn"]),
+            "the store is untouched"
+        );
+        let dbg = opts_build(&db, &p, Mode::Debug, &Opts::default());
+        let a = &dbg.apps[0];
+        assert_eq!(
+            a.argv[..10],
+            s(&[
+                "uv",
+                "run",
+                "--no-sync",
+                "--with",
+                "debugpy",
+                "python",
+                "-Xfrozen_modules=off",
+                "-m",
+                "debugpy",
+                "--listen"
+            ])
+        );
+        assert_eq!(a.argv[10], "127.0.0.1:5678");
+        assert_eq!(
+            (a.mode, a.adapter()),
+            (Mode::Debug, Some(DebugKind::Debugpy))
+        );
+        assert_eq!(a.notes.len(), 1, "{:?}", a.notes);
+        assert!(
+            a.notes[0].contains("uv fetches it for the run (needs index access)")
+                && a.notes[0].contains("uv add --dev debugpy"),
+            "{}",
+            a.notes[0]
+        );
+        // The venv has debugpy: no uv, no index; its own python.
+        let (_d, db, p) = stored("py-uv-debugpy");
+        let a = opts_build(&db, &p, Mode::Debug, &Opts::default())
+            .apps
+            .remove(0);
+        assert!(a.venv.is_some());
+        assert_eq!(
+            a.argv[..6],
+            s(&[
+                "python",
+                "-Xfrozen_modules=off",
+                "-m",
+                "debugpy",
+                "--listen",
+                "127.0.0.1:5678"
+            ])
+        );
+        assert_eq!(a.argv[6..8], s(&["-m", "uvicorn"]));
+        assert!(a.notes.is_empty() && a.warnings.is_empty(), "{a:?}");
+        // `--debug-wait`: debugpy waits for the client.
+        let a = opts_build(
+            &db,
+            &p,
+            Mode::Debug,
+            &Opts {
+                debug_wait: true,
+                ..Opts::default()
+            },
+        )
+        .apps
+        .remove(0);
+        assert_eq!(a.argv[5..7], s(&["127.0.0.1:5678", "--wait-for-client"]));
+        assert!(a.debug_wait);
+        // A run is never asked to wait.
+        let a = opts_build(
+            &db,
+            &p,
+            Mode::Run,
+            &Opts {
+                debug_wait: true,
+                ..Opts::default()
+            },
+        )
+        .apps
+        .remove(0);
+        assert!(!a.debug_wait && !a.argv.contains(&"--wait-for-client".to_string()));
+    }
+
+    #[test]
+    fn a_python_run_command_gives_the_debug_command_and_nothing_else_is_an_error() {
+        let (_d, db, mut p) = stored("py-uv-debugpy");
+        let mut tool = App::new("tool", ".", AppKind::Custom);
+        tool.role = AppRole::Task;
+        tool.run = s(&["python", "server.py", "--port", "1"]);
+        db.insert_app(p.id.unwrap(), &mut tool).unwrap();
+        let mut uvt = App::new("uvt", ".", AppKind::Custom);
+        uvt.role = AppRole::Task;
+        uvt.run = s(&["uv", "run", "streamlit", "run", "ui.py"]);
+        db.insert_app(p.id.unwrap(), &mut uvt).unwrap();
+        let mut sh = App::new("sh", ".", AppKind::Custom);
+        sh.role = AppRole::Task;
+        sh.run = s(&["sh", "-c", "true"]);
+        db.insert_app(p.id.unwrap(), &mut sh).unwrap();
+        p = db.get_project(&p.slug).unwrap().unwrap();
+        let plan = opts_build(&db, &p, Mode::Debug, &Opts::default());
+        let get = |id: &str| plan.apps.iter().find(|a| a.app_id == id).unwrap();
+        let tool = get("tool");
+        assert_eq!(tool.adapter(), Some(DebugKind::Debugpy), "{tool:?}");
+        let port = tool
+            .debug_port
+            .expect("a port for a derived debugpy")
+            .to_string();
+        assert_eq!(
+            tool.argv,
+            s(&[
+                "python",
+                "-Xfrozen_modules=off",
+                "-m",
+                "debugpy",
+                "--listen",
+                &format!("127.0.0.1:{port}"),
+                "server.py",
+                "--port",
+                "1"
+            ])
+        );
+        assert!(
+            tool.errors.is_empty() && tool.warnings.is_empty(),
+            "{tool:?}"
+        );
+        // A `uv run` prefix stays (never syncing); the venv has debugpy,
+        // so uv is not asked for it.
+        let uvt = get("uvt");
+        assert_eq!(
+            uvt.argv[..7],
+            s(&[
+                "uv",
+                "run",
+                "--no-sync",
+                "python",
+                "-Xfrozen_modules=off",
+                "-m",
+                "debugpy"
+            ])
+        );
+        assert_eq!(uvt.argv[9..12], s(&["-m", "streamlit", "run"]));
+        assert!(uvt.notes.is_empty(), "{:?}", uvt.notes);
+        let sh = get("sh");
+        assert_eq!(
+            sh.errors,
+            vec![format!(
+                "no debug command for sh; set one: issei app set {} sh --debug '<cmd>'",
+                p.slug
+            )]
+        );
+        assert_eq!(sh.adapter(), None);
+        // Without debugpy in the venv, a derived `uv run` asks uv for it.
+        let t = tempfile::tempdir().unwrap();
+        let mut q = Project {
+            id: None,
+            slug: "q".into(),
+            name: "q".into(),
+            root: t.path().to_path_buf(),
+            apps: Vec::new(),
+            added_at: String::new(),
+        };
+        let mut a = App::new("a", ".", AppKind::Custom);
+        a.role = AppRole::Task;
+        a.venv = crate::model::VenvSetting::Off;
+        a.run = s(&["uv", "run", "python", "x.py"]);
+        q.apps.push(a);
+        db.insert_project(&mut q).unwrap();
+        let q = db.get_project("q").unwrap().unwrap();
+        let a = opts_build(&db, &q, Mode::Debug, &Opts::default())
+            .apps
+            .remove(0);
+        assert_eq!(
+            a.argv[..6],
+            s(&["uv", "run", "--no-sync", "--with", "debugpy", "python"])
+        );
+        assert_eq!(a.notes.len(), 1, "{:?}", a.notes);
+    }
+
+    #[test]
+    fn debug_apps_mix_modes_and_a_profile_s_order_is_kept() {
+        let (_d, db, p) = stored("node-pnpm-mono");
+        let opts = Opts {
+            debug_apps: vec!["web".into()],
+            debug_wait: true,
+            ..Opts::default()
+        };
+        let plan = opts_build(&db, &p, Mode::Run, &opts);
+        let api = plan.apps.iter().find(|a| a.app_id == "api").unwrap();
+        let web = plan.apps.iter().find(|a| a.app_id == "web").unwrap();
+        assert_eq!(
+            (api.mode, api.adapter(), api.debug_port),
+            (Mode::Run, None, None)
+        );
+        assert!(
+            !api.argv.iter().any(|t| t.contains("inspect"))
+                && !api.env.iter().any(|(k, _)| k == "NODE_OPTIONS"),
+            "{api:?}"
+        );
+        assert_eq!(
+            (web.mode, web.adapter()),
+            (Mode::Debug, Some(DebugKind::Node))
+        );
+        assert_eq!(web.debug_port, Some(9229));
+        assert!(plan.debugs() && !plan.ordered);
+        // `--debug-wait`: node breaks on the first line, in NODE_OPTIONS too.
+        assert!(
+            web.env
+                .iter()
+                .any(|(k, v)| k == "NODE_OPTIONS" && v == "--inspect-brk=127.0.0.1:9229"),
+            "{:?}",
+            web.env
+        );
+        // A profile's order, across projects, interleaved as given.
+        let cfg = Config::default();
+        let draft = detect::scan(&detect::fixture("node-single"), &cfg).unwrap();
+        let (single, _) = onboard::onboard(&db, draft).unwrap();
+        let single = db.get_project(&single.slug).unwrap().unwrap();
+        let order = vec![
+            (p.slug.clone(), "web".to_string()),
+            (single.slug.clone(), "web".to_string()),
+            (p.slug.clone(), "api".to_string()),
+        ];
+        let web_ids = ["web".to_string()];
+        let mono_ids = ["api".to_string(), "web".to_string()];
+        let sel: Vec<(&Project, &[String])> = vec![(&p, &mono_ids[..]), (&single, &web_ids[..])];
+        let plan = build_many_opts(
+            &db,
+            &cfg,
+            &sel,
+            EnvName::Local,
+            Mode::Run,
+            &Opts {
+                order: Some(order),
+                ..Opts::default()
+            },
+            &|_| true,
+        )
+        .unwrap();
+        let ids: Vec<&str> = plan.apps.iter().map(|a| a.app_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                format!("{}/web", p.slug),
+                format!("{}/web", single.slug),
+                format!("{}/api", p.slug)
+            ]
+        );
+        assert!(plan.ordered);
     }
 }

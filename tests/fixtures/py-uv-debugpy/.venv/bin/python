@@ -1,0 +1,8 @@
+#!/bin/sh
+# A stand-in interpreter for the tests: prints what a python in this
+# venv sees (`bin/activate`'s effect), then exits 0 (a task).
+echo "python=$0"
+echo "VIRTUAL_ENV=${VIRTUAL_ENV-unset}"
+echo "PYTHONHOME=${PYTHONHOME-unset}"
+echo "PATH=$PATH"
+exit 0

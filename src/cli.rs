@@ -987,7 +987,9 @@ fn app_cmd(cmd: AppCmd) -> anyhow::Result<()> {
                 );
                 println!("{slug}/{app}: run {}", shell_join(&a.run));
                 if a.debug.is_empty() {
-                    println!("{slug}/{app}: debug (none; a debug launch derives one from a Python run command)");
+                    println!(
+                        "{slug}/{app}: debug (none; a debug launch derives one from a Python run command)"
+                    );
                 } else {
                     println!("{slug}/{app}: debug {}", shell_join(&a.debug));
                 }

@@ -110,7 +110,8 @@ pub enum RunEvent {
         port: Option<u16>,
         reason: String,
     },
-    /// Every service is up and every task has finished.
+    /// Every service is up, every task has finished and every debugger
+    /// listens.
     AllReady,
     LaunchJsonWritten(PathBuf),
     Teardown {
@@ -340,6 +341,7 @@ fn handle(
             if let Some(a) = r.app(&app_id).cloned() {
                 emit(debug_ready(r, &a));
             }
+            check_all_ready(r, emit);
             None
         }
         Internal::DebugTimeout(app_id, reason) => {
@@ -379,7 +381,8 @@ fn handle(
                 (Some(a), Some(line)) => import_hint(a, line),
                 _ => String::new(),
             };
-            let ok_task = app.as_ref().map(|a| a.ready) == Some(ReadyCheck::Exit0) && code == Some(0);
+            let ok_task =
+                app.as_ref().map(|a| a.ready) == Some(ReadyCheck::Exit0) && code == Some(0);
             let reason = match app.as_ref().map(|a| a.ready) {
                 Some(ReadyCheck::Exit0) if ok_task => {
                     "finished before its debugger was seen listening".to_string()
@@ -527,7 +530,8 @@ fn check_all_ready(r: &mut Running, emit: &(dyn Fn(RunEvent) + Sync)) {
         ReadyCheck::Tcp(_) => r.ready.contains(&a.app_id),
         ReadyCheck::Exit0 => r.done.contains(&a.app_id),
     });
-    if all {
+    // Every debugger listens too: `all_up` comes after each `debug_ready`.
+    if all && r.debug_pending.is_empty() {
         r.all_ready_sent = true;
         emit(RunEvent::AllReady);
     }
@@ -948,6 +952,7 @@ fn after_spawn(r: &mut Running, ids: &[String], emit: &(dyn Fn(RunEvent) + Sync)
             emit(debug_ready(r, &a));
         }
     }
+    check_all_ready(r, emit);
 }
 
 async fn run_pre(
