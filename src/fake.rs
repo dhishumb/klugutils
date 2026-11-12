@@ -9,10 +9,14 @@ use clap::Subcommand;
 #[derive(Subcommand, Debug)]
 pub enum Fake {
     /// Open a TCP port (after an optional delay) and serve forever.
+    /// `--debug-port` opens a debugger's port first (in this process, so
+    /// in the app's group) that answers node's `GET /json/version`.
     Listen {
         port: u16,
         #[arg(long, default_value_t = 0)]
         after: u64,
+        #[arg(long)]
+        debug_port: Option<u16>,
     },
     /// Exit with `code` after an optional delay.
     Exit {
@@ -77,7 +81,30 @@ pub enum Fake {
 
 pub fn run(cmd: Fake) -> anyhow::Result<()> {
     match cmd {
-        Fake::Listen { port, after } => {
+        Fake::Listen {
+            port,
+            after,
+            debug_port,
+        } => {
+            if let Some(dp) = debug_port {
+                let l = TcpListener::bind(("127.0.0.1", dp))?;
+                println!("fake: debugger listening on {dp}");
+                thread::spawn(move || {
+                    use std::io::{Read, Write};
+                    for mut conn in l.incoming().flatten() {
+                        let mut buf = [0u8; 512];
+                        let n = conn.read(&mut buf).unwrap_or(0);
+                        if buf[..n].starts_with(b"GET /json/version") {
+                            let body = r#"{"Browser":"node.js/fake","Protocol-Version":"1.1"}"#;
+                            let _ = write!(
+                                conn,
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                                body.len()
+                            );
+                        }
+                    }
+                });
+            }
             println!("fake: starting (listen on {port} after {after}ms)");
             thread::sleep(Duration::from_millis(after));
             let l = TcpListener::bind(("127.0.0.1", port))?;

@@ -1,7 +1,7 @@
 //! `.vscode/launch.json` attach entries for a debug run.
 //!
 //! One `attach` configuration per app (js-debug by port, debugpy by
-//! port, codelldb by pid) plus a compound, all named `pr: …` so a later
+//! port, codelldb by pid) plus a compound, all named `issei: …` so a later
 //! run replaces exactly ours and leaves the team's own entries alone.
 //! The file is merged, JSONC-tolerant (comments and trailing commas in
 //! the existing file are accepted; comments are not preserved).
@@ -20,25 +20,40 @@ use crate::{
 };
 
 /// The prefix every issei-owned entry name carries.
-pub const PREFIX: &str = "pr: ";
+pub const PREFIX: &str = "issei: ";
 
-fn name(app_id: &str, env: EnvName) -> String {
+/// The prefix issei's entries carried before 2.3 (from the old
+/// projectrunner name): a merge replaces them too, so they go on the
+/// next write.
+pub const OLD_PREFIX: &str = "pr: ";
+
+/// The name of an app's attach configuration (the `config` of a
+/// `debug_ready` event).
+pub fn config_name(app_id: &str, env: EnvName) -> String {
     format!("{PREFIX}{app_id} ({env})")
 }
 
-/// The configurations and compound for `plan` (apps with a debug
-/// kind only).
+/// Whether a configuration or compound name is issei's.
+fn ours(name: &str) -> bool {
+    name.starts_with(PREFIX) || name.starts_with(OLD_PREFIX)
+}
+
+/// The configurations and compound for `plan` (apps that run in debug
+/// mode with a debug kind only).
 pub fn render(plan: &LaunchPlan, pids: &HashMap<String, u32>, rust_launch_fallback: bool) -> Value {
     let mut configs = Vec::new();
     let mut names = Vec::new();
     for a in &plan.apps {
+        if a.mode != crate::model::Mode::Debug {
+            continue;
+        }
         let rel = a.cwd.strip_prefix(&a.root).unwrap_or(&a.cwd);
         let cwd = if rel.as_os_str().is_empty() {
             "${workspaceFolder}".to_string()
         } else {
             format!("${{workspaceFolder}}/{}", rel.display())
         };
-        let n = name(&a.app_id, plan.env);
+        let n = config_name(&a.app_id, plan.env);
         let cfg = match a.debug_kind {
             DebugKind::Node => {
                 let Some(port) = a.debug_port else { continue };
@@ -116,7 +131,8 @@ pub fn render(plan: &LaunchPlan, pids: &HashMap<String, u32>, rust_launch_fallba
 }
 
 /// Merge `generated` into an existing launch.json text: entries whose
-/// name starts with [`PREFIX`] are replaced, everything else is kept.
+/// name starts with [`PREFIX`] (or the old [`OLD_PREFIX`]) are
+/// replaced, everything else is kept.
 pub fn merge_into(existing: Option<&str>, generated: &Value) -> Result<String, String> {
     let mut base = match existing {
         Some(text) if !text.trim().is_empty() => parse_jsonc(text)?,
@@ -132,11 +148,7 @@ pub fn merge_into(existing: Option<&str>, generated: &Value) -> Result<String, S
             .cloned()
             .unwrap_or_default()
             .into_iter()
-            .filter(|c| {
-                !c.get("name")
-                    .and_then(Value::as_str)
-                    .is_some_and(|n| n.starts_with(PREFIX))
-            })
+            .filter(|c| !c.get("name").and_then(Value::as_str).is_some_and(ours))
             .collect();
         if let Some(new) = generated.get(key).and_then(Value::as_array) {
             kept.extend(new.iter().cloned());
@@ -157,7 +169,8 @@ pub fn merge_into(existing: Option<&str>, generated: &Value) -> Result<String, S
 
 /// Write the merged file into every project's `<root>/.vscode/launch.json`
 /// (a plan may span projects; each repo gets its own apps) and a copy
-/// under the store's `launch/<slug>.json`. Returns the first repo path.
+/// under the store's `launch/<slug>.json`; a project none of whose apps
+/// runs in debug mode is left alone. Returns the first repo path.
 pub fn write(
     plan: &LaunchPlan,
     pids: &HashMap<String, u32>,
@@ -168,18 +181,23 @@ pub fn write(
     crate::db::private_dir(&copy_dir)?;
     let mut first = None;
     for (slug, root) in plan.projects() {
+        let apps: Vec<_> = plan
+            .apps
+            .iter()
+            .filter(|a| a.project_slug == slug)
+            .cloned()
+            .collect();
+        if !apps.iter().any(|a| a.mode == crate::model::Mode::Debug) {
+            continue;
+        }
         let sub = LaunchPlan {
             project_slug: slug.clone(),
             project_id: None,
             root: root.clone(),
             env: plan.env,
             mode: plan.mode,
-            apps: plan
-                .apps
-                .iter()
-                .filter(|a| a.project_slug == slug)
-                .cloned()
-                .collect(),
+            apps,
+            ordered: plan.ordered,
         };
         let generated = render(&sub, pids, rust_launch_fallback);
         let dir = root.join(".vscode");
@@ -331,6 +349,9 @@ mod tests {
             blank_required: Vec::new(),
             warnings: Vec::new(),
             errors: Vec::new(),
+            notes: Vec::new(),
+            mode: Mode::Debug,
+            debug_wait: false,
         }
     }
 
@@ -347,6 +368,7 @@ mod tests {
                 app("gw", "", DebugKind::Lldb, None),
                 app("e2e", "e2e", DebugKind::None, None),
             ],
+            ordered: false,
         }
     }
 
@@ -365,7 +387,7 @@ mod tests {
         assert_eq!(configs[2]["pid"], 4242);
         assert_eq!(configs[2]["program"], "/repo/target/debug/gw");
         let compound = &v["compounds"][0];
-        assert_eq!(compound["name"], "pr: all (local)");
+        assert_eq!(compound["name"], "issei: all (local)");
         assert_eq!(compound["configurations"].as_array().unwrap().len(), 3);
         // Fallback adds a launch config carrying env.
         let v = render(&plan(), &pids, true);
@@ -386,9 +408,13 @@ mod tests {
   "configurations": [
     { "name": "Run tests", "type": "node", "request": "launch", },
     { "name": "pr: stale (local)", "type": "node", "request": "attach" },
+    { "name": "issei: older (local)", "type": "node", "request": "attach" },
+    { "name": "prod: theirs", "type": "node", "request": "attach" },
   ],
   "compounds": [ { "name": "pr: all (local)", "configurations": ["pr: stale (local)"] } ]
 }"#;
+        // Both issei's old `pr: ` entries and its `issei: ` ones are
+        // replaced; a name that merely starts with `pr` is not ours.
         let pids = HashMap::new();
         let generated = render(&plan(), &pids, false);
         let merged = merge_into(Some(existing), &generated).unwrap();
@@ -404,13 +430,14 @@ mod tests {
             names,
             vec![
                 "Run tests",
-                "pr: api (local)",
-                "pr: worker (local)",
-                "pr: gw (local)"
+                "prod: theirs",
+                "issei: api (local)",
+                "issei: worker (local)",
+                "issei: gw (local)"
             ]
         );
         assert_eq!(
-            v["configurations"][3]["pid"],
+            v["configurations"][4]["pid"],
             Value::String("${command:pickProcess}".into())
         );
         assert_eq!(v["compounds"].as_array().unwrap().len(), 1);
@@ -451,5 +478,21 @@ mod tests {
         write(&p, &pids, store.path(), false).unwrap();
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(v["configurations"].as_array().unwrap().len(), 3);
+        // A mixed run: only the debugged apps get entries.
+        for a in &mut p.apps {
+            if a.app_id != "worker" {
+                a.mode = Mode::Run;
+            }
+        }
+        write(&p, &pids, store.path(), false).unwrap();
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let names: Vec<&str> = v["configurations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["issei: worker (local)"]);
+        assert!(v.get("compounds").is_none(), "{v}");
     }
 }

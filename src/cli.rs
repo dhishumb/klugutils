@@ -111,11 +111,27 @@ pub enum Command {
         /// non-blank keys kept); over the apps' own and the setting.
         #[arg(long, value_name = "POLICY")]
         env_policy: Option<crate::model::EnvPolicy>,
+        /// Comma-separated app ids, as `planned` names them (`api`, or
+        /// `slug/api` when the launch spans projects): these run in
+        /// debug mode, the rest in run mode, in one launch. Not with
+        /// `--mode debug` (every app) or `--mode test`.
+        #[arg(long, value_delimiter = ',', value_name = "IDS")]
+        debug_apps: Vec<String>,
+        /// Debugged apps wait for a debugger before their first line
+        /// (debugpy `--wait-for-client`, node `--inspect-brk`); their
+        /// port may open after the ready timeout without failing it.
+        #[arg(long)]
+        debug_wait: bool,
         /// One JSON event per line instead of text (`type`: preflight,
         /// planned, env, pre, spawned, output, up, done, exited, fail,
-        /// all_up, teardown, down).
+        /// debug_ready, debug_fail, all_up, launch_json, teardown, down).
         #[arg(long)]
         json: bool,
+        /// The same JSON event lines as `--json`, written to this file
+        /// (created or truncated, mode 0600); stdout keeps the text
+        /// unless `--json` is given too.
+        #[arg(long, value_name = "PATH")]
+        events: Option<PathBuf>,
     },
     /// Run profiles: a named set of apps with an env and a mode, started
     /// with one pick on the Run tab or `issei launch --profile`.
@@ -400,17 +416,23 @@ pub fn main() -> anyhow::Result<()> {
             apps,
             force,
             env_policy,
+            debug_apps,
+            debug_wait,
             json,
-        }) => launch(
-            &slugs,
-            profile.as_deref(),
+            events,
+        }) => launch(LaunchArgs {
+            slugs,
+            profile,
             env,
             mode,
-            &apps,
+            apps,
             force,
             env_policy,
+            debug_apps,
+            debug_wait,
             json,
-        ),
+            events,
+        }),
         Some(Command::App { cmd }) => app_cmd(cmd),
         Some(Command::Store { cmd }) => store_cmd(cmd),
         Some(Command::Profile { cmd }) => profile(cmd),
@@ -820,8 +842,9 @@ fn kludge(apply: bool) -> anyhow::Result<()> {
 
 #[derive(Subcommand, Debug)]
 pub enum AppCmd {
-    /// Change an app's settings; prints the app's env policy (the
-    /// stored one and the one a launch would use) and its venv setting.
+    /// Change an app's settings (its env policy, venv, run and debug
+    /// commands); prints the app's env policy (the stored one and the
+    /// one a launch would use), its venv setting and its commands.
     Set {
         slug: String,
         app: String,
@@ -841,7 +864,16 @@ pub enum AppCmd {
         /// pyvenv.cfg (the default).
         #[arg(long, value_name = "on|off")]
         venv_activate: Option<String>,
-        /// `{"project","app","env_policy","env_policy_effective","venv","venv_activate"}`.
+        /// The run command, one shell-style line (`'python server.py
+        /// --port {port}'`; quotes group, no shell runs it).
+        #[arg(long, value_name = "CMD", allow_hyphen_values = true)]
+        run: Option<String>,
+        /// The debug command, the same way (`{debug_port}` is the port
+        /// issei picks); `''` clears it, so a debug launch derives one
+        /// from a Python run command.
+        #[arg(long, value_name = "CMD", allow_hyphen_values = true)]
+        debug: Option<String>,
+        /// `{"project","app","env_policy","env_policy_effective","venv","venv_activate","run","debug"}`.
         #[arg(long)]
         json: bool,
     },
@@ -857,8 +889,16 @@ fn app_cmd(cmd: AppCmd) -> anyhow::Result<()> {
             env_policy,
             venv,
             venv_activate,
+            run,
+            debug,
             json,
         } => {
+            use crate::model::{DebugKind, shell_join, shell_split};
+            let run = run.map(|r| shell_split(&r));
+            if run.as_ref().is_some_and(|r| r.is_empty()) {
+                cli_out::usage("--run: an empty command (name the program and its arguments)");
+            }
+            let debug = debug.map(|d| shell_split(&d));
             let venv_activate = match venv_activate.as_deref().map(str::trim) {
                 None => None,
                 Some("on" | "true" | "yes" | "1") => Some(true),
@@ -896,6 +936,18 @@ fn app_cmd(cmd: AppCmd) -> anyhow::Result<()> {
                 a.venv_activate = on;
                 changed = true;
             }
+            if let Some(r) = run {
+                a.run = r;
+                changed = true;
+            }
+            if let Some(d) = debug {
+                // The adapter follows the command when none is set.
+                if a.debug_kind == DebugKind::None {
+                    a.debug_kind = crate::launch::debugcmd::infer_kind(&d);
+                }
+                a.debug = d;
+                changed = true;
+            }
             if changed {
                 db.update_app(&a)?;
             }
@@ -909,6 +961,8 @@ fn app_cmd(cmd: AppCmd) -> anyhow::Result<()> {
                     "env_policy_effective": effective.to_string(),
                     "venv": a.venv.to_string(),
                     "venv_activate": a.venv_activate,
+                    "run": a.run,
+                    "debug": a.debug,
                 }));
             } else {
                 match a.env_policy {
@@ -924,6 +978,14 @@ fn app_cmd(cmd: AppCmd) -> anyhow::Result<()> {
                         ""
                     }
                 );
+                println!("{slug}/{app}: run {}", shell_join(&a.run));
+                if a.debug.is_empty() {
+                    println!(
+                        "{slug}/{app}: debug (none; a debug launch derives one from a Python run command)"
+                    );
+                } else {
+                    println!("{slug}/{app}: debug {}", shell_join(&a.debug));
+                }
             }
             Ok(())
         }
@@ -1240,23 +1302,117 @@ fn launch_selection(
     Ok(out)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn launch(
-    slugs: &[String],
-    profile: Option<&str>,
+/// `issei launch`'s flags.
+struct LaunchArgs {
+    slugs: Vec<String>,
+    profile: Option<String>,
     env: Option<crate::model::EnvName>,
     mode: Option<crate::model::Mode>,
-    apps: &[String],
+    apps: Vec<String>,
     force: bool,
     env_policy: Option<crate::model::EnvPolicy>,
+    debug_apps: Vec<String>,
+    debug_wait: bool,
     json: bool,
-) -> anyhow::Result<()> {
+    events: Option<PathBuf>,
+}
+
+/// Where a headless launch's lines go: stdout (text, or JSON with
+/// `--json`) and, with `--events`, the JSON lines to a 0600 file too.
+struct Sink {
+    json: bool,
+    tty: bool,
+    file: Option<(PathBuf, std::fs::File)>,
+}
+
+impl Sink {
+    /// Open the events file: created or truncated, 0600 from its
+    /// creation (and set so when it was there, before a line is in it).
+    fn open_events(path: &std::path::Path) -> anyhow::Result<std::fs::File> {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|e| anyhow::anyhow!("--events {}: {e}", path.display()))?;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| anyhow::anyhow!("--events {}: {e}", path.display()))?;
+        Ok(f)
+    }
+
+    /// One line: `text` on stdout unless `--json`, `value` on stdout
+    /// with `--json` and in the events file. Only stdout's error comes
+    /// back (its reader went away); the file's is said once on stderr
+    /// and the file is dropped, the run goes on.
+    fn line(&mut self, value: &serde_json::Value, text: &str) -> std::io::Result<()> {
+        use std::io::Write;
+        if let Some((path, f)) = &mut self.file
+            && let Err(e) = writeln!(f, "{value}")
+        {
+            eprintln!(
+                "issei: --events {}: {e}; no more events are written there",
+                path.display()
+            );
+            self.file = None;
+        }
+        let mut out = std::io::stdout().lock();
+        if self.json {
+            writeln!(out, "{value}")
+        } else {
+            writeln!(out, "{text}")
+        }
+    }
+
+    fn event(&mut self, ev: &crate::launch::RunEvent) -> std::io::Result<()> {
+        let text = if self.json {
+            String::new()
+        } else {
+            cli_out::run_event_text(ev, self.tty)
+        };
+        self.line(&cli_out::run_event_json(ev), &text)
+    }
+
+    fn stopping(&mut self, sig: &str) {
+        let _ = self.line(
+            &serde_json::json!({"type": "stopping", "signal": sig}),
+            &format!("issei: {sig}: stopping…"),
+        );
+    }
+}
+
+fn launch(args: LaunchArgs) -> anyhow::Result<()> {
     use std::io::IsTerminal;
 
     use crate::launch::{RunEvent, plan, ports, preflight};
+    use crate::model::Mode;
+    let LaunchArgs {
+        slugs,
+        profile,
+        env,
+        mode,
+        apps,
+        force,
+        env_policy,
+        debug_apps,
+        debug_wait,
+        json,
+        events,
+    } = args;
+    let debug_apps: Vec<String> = debug_apps
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !debug_apps.is_empty() && matches!(mode, Some(Mode::Debug | Mode::Test)) {
+        cli_out::usage(
+            "--debug-apps picks the debugged apps of a run; not with --mode debug (every app) or --mode test",
+        );
+    }
     let db = Db::open_default()?;
     let cfg = Config::load(&db)?;
-    let profile = match profile {
+    let profile = match profile.as_deref() {
         Some(name) => Some(
             db.get_profile(name)?
                 .ok_or_else(|| anyhow::anyhow!("no profile `{name}` (issei profile list)"))?,
@@ -1266,35 +1422,63 @@ fn launch(
     let env = env
         .or(profile.as_ref().map(|p| p.env))
         .unwrap_or(crate::model::EnvName::Local);
-    let mode = mode
-        .or(profile.as_ref().map(|p| p.mode))
-        .unwrap_or(crate::model::Mode::Run);
-    let projects = launch_selection(&db, slugs, profile.as_ref(), apps)?;
+    // With `--debug-apps` the rest run; else the flag, the profile's, run.
+    let mode = if debug_apps.is_empty() {
+        mode.or(profile.as_ref().map(|p| p.mode))
+            .unwrap_or(Mode::Run)
+    } else {
+        Mode::Run
+    };
+    let projects = launch_selection(&db, &slugs, profile.as_ref(), &apps)?;
     let selection: Vec<(&crate::model::Project, &[String])> = projects
         .iter()
         .map(|(p, ids)| (p, ids.as_slice()))
         .collect();
-    let plan = plan::build_many_with(
-        &db,
-        &cfg,
-        &selection,
-        env,
-        mode,
-        env_policy,
-        &ports::is_free,
-    )?;
+    let opts = plan::Opts {
+        policy: env_policy,
+        debug_apps: debug_apps.clone(),
+        debug_wait,
+        // A run profile starts in its order, each app once the one
+        // before it is up.
+        order: profile.as_ref().map(|p| p.apps.clone()),
+    };
+    let plan = plan::build_many_opts(&db, &cfg, &selection, env, mode, &opts, &ports::is_free)?;
+    let unknown: Vec<&String> = debug_apps
+        .iter()
+        .filter(|id| !plan.apps.iter().any(|a| &a.app_id == *id))
+        .collect();
+    if !unknown.is_empty() {
+        cli_out::usage(&format!(
+            "--debug-apps: no app {} in this launch (its apps: {})",
+            unknown
+                .iter()
+                .map(|s| format!("`{s}`"))
+                .collect::<Vec<_>>()
+                .join(", "),
+            plan.apps
+                .iter()
+                .map(|a| a.app_id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    let mut sink = Sink {
+        json,
+        tty: std::io::stdout().is_terminal(),
+        file: match &events {
+            Some(p) => Some((p.clone(), Sink::open_events(p)?)),
+            None => None,
+        },
+    };
     let findings = preflight::check(&plan, &ports::is_free);
     for f in &findings {
-        if json {
-            println!("{}", cli_out::preflight_json(f));
-        } else {
-            println!(
-                "{:<5} {:<16} {}",
-                f.level.as_str(),
-                f.app_id.clone().unwrap_or_default(),
-                f.text
-            );
-        }
+        let text = format!(
+            "{:<5} {:<16} {}",
+            f.level.as_str(),
+            f.app_id.clone().unwrap_or_default(),
+            f.text
+        );
+        let _ = sink.line(&cli_out::preflight_json(f), &text);
     }
     if preflight::has_errors(&findings) {
         anyhow::bail!("pre-flight failed");
@@ -1302,18 +1486,7 @@ fn launch(
     if preflight::has_warnings(&findings) && !force {
         anyhow::bail!("pre-flight has warnings; pass --force to start anyway");
     }
-    let tty = std::io::stdout().is_terminal();
-    // Written, not printed: a reader that went away (EPIPE) must tear
-    // the run down, not panic past the restore.
-    let say = move |ev: &RunEvent| -> std::io::Result<()> {
-        use std::io::Write;
-        let mut out = std::io::stdout().lock();
-        if json {
-            writeln!(out, "{}", cli_out::run_event_json(ev))
-        } else {
-            writeln!(out, "{}", cli_out::run_event_text(ev, tty))
-        }
-    };
+    let tty = sink.tty;
     let root = db.root().to_path_buf();
     drop(db);
     let rt = tokio::runtime::Runtime::new()?;
@@ -1334,58 +1507,48 @@ fn launch(
         sup.launch(plan, cfg);
         let mut failed = false;
         let mut stopping = false;
-        let stop_line = |sig: &str| {
-            use std::io::Write;
-            let mut out = std::io::stdout().lock();
-            let _ = if json {
-                writeln!(
-                    out,
-                    "{}",
-                    serde_json::json!({"type": "stopping", "signal": sig})
-                )
-            } else {
-                writeln!(out, "issei: {sig}: stopping…")
-            };
-        };
         loop {
             tokio::select! {
                 _ = watch.tick(), if !stopping => {
                     if nix::unistd::getppid() != parent {
-                        stop_line("parent exited");
+                        sink.stopping("parent exited");
                         stopping = true;
                         sup.stop();
                     } else if !tty && stdout_closed() {
-                        stop_line("stdout closed");
+                        sink.stopping("stdout closed");
                         stopping = true;
                         sup.stop();
                     }
                 }
                 _ = tokio::signal::ctrl_c(), if !stopping => {
-                    stop_line("SIGINT");
+                    sink.stopping("SIGINT");
                     stopping = true;
                     sup.stop();
                 }
                 _ = term.recv(), if !stopping => {
-                    stop_line("SIGTERM");
+                    sink.stopping("SIGTERM");
                     stopping = true;
                     sup.stop();
                 }
                 _ = hup.recv(), if !stopping => {
-                    stop_line("SIGHUP");
+                    sink.stopping("SIGHUP");
                     stopping = true;
                     sup.stop();
                 }
                 ev = rx.recv() => {
                     let Some(ev) = ev else { break };
-                    if say(&ev).is_err() && !stopping {
-                        stop_line("stdout closed");
+                    // Written, not printed: a reader that went away
+                    // (EPIPE) must tear the run down, not panic past
+                    // the restore.
+                    if sink.event(&ev).is_err() && !stopping {
+                        sink.stopping("stdout closed");
                         stopping = true;
                         sup.stop();
                     }
                     match &ev {
                         RunEvent::Failed { .. } => failed = true,
                         RunEvent::AllReady => {
-                            if mode == crate::model::Mode::Test {
+                            if mode == Mode::Test {
                                 sup.stop();
                                 stopping = true;
                             }

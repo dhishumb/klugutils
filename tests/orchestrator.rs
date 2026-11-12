@@ -71,6 +71,9 @@ fn app(id: &str, role: AppRole, port: Option<u16>, args: &[String], dir: &Path) 
         blank_required: Vec::new(),
         warnings: Vec::new(),
         errors: Vec::new(),
+        notes: Vec::new(),
+        mode: Mode::Run,
+        debug_wait: false,
     }
 }
 
@@ -104,7 +107,10 @@ fn exit(id: &str, code: i32, after_ms: u64, dir: &Path) -> AppLaunch {
     )
 }
 
-fn plan(apps: Vec<AppLaunch>, root: &Path, mode: Mode) -> LaunchPlan {
+fn plan(mut apps: Vec<AppLaunch>, root: &Path, mode: Mode) -> LaunchPlan {
+    for a in &mut apps {
+        a.mode = mode;
+    }
     LaunchPlan {
         project_slug: "t".into(),
         project_id: None,
@@ -112,6 +118,7 @@ fn plan(apps: Vec<AppLaunch>, root: &Path, mode: Mode) -> LaunchPlan {
         env: EnvName::Local,
         mode,
         apps,
+        ordered: false,
     }
 }
 
@@ -648,6 +655,289 @@ async fn an_import_error_names_the_venv_and_the_fix() {
     assert!(
         reason.contains("issei app set shop job --venv <path>"),
         "{reason}"
+    );
+    sup.shutdown().await.unwrap();
+}
+
+/// A service in debug mode whose fake opens a debugger port first.
+fn debugged(id: &str, port: u16, debug: Option<u16>, kind: DebugKind, dir: &Path) -> AppLaunch {
+    let mut args = vec!["listen".to_string(), port.to_string()];
+    if let Some(d) = debug {
+        args.extend(["--debug-port".to_string(), d.to_string()]);
+    }
+    let mut a = app(id, AppRole::Service, Some(port), &args, dir);
+    a.root = dir.to_path_buf();
+    a.mode = Mode::Debug;
+    a.debug_kind = kind;
+    a.debug_port = (kind != DebugKind::Lldb).then(|| debug.unwrap_or_else(free_port));
+    a
+}
+
+/// `plan` with `apps` as given (their own modes kept).
+fn mixed(apps: Vec<AppLaunch>, root: &Path) -> LaunchPlan {
+    let mut p = plan(Vec::new(), root, Mode::Run);
+    p.apps = apps;
+    p
+}
+
+#[tokio::test]
+async fn debug_ready_comes_once_each_debugger_listens() {
+    let store = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sup = spawn_supervisor(store.path().to_path_buf(), tx);
+    let (py, pyd, nd, ndd, ll) = (
+        free_port(),
+        free_port(),
+        free_port(),
+        free_port(),
+        free_port(),
+    );
+    let mut run = listen("plain", free_port(), 0, work.path());
+    run.root = work.path().to_path_buf();
+    let p = mixed(
+        vec![
+            debugged("py", py, Some(pyd), DebugKind::Debugpy, work.path()),
+            debugged("nd", nd, Some(ndd), DebugKind::Node, work.path()),
+            debugged("ll", ll, None, DebugKind::Lldb, work.path()),
+            run,
+        ],
+        work.path(),
+    );
+    sup.launch(p, cfg(10, 2));
+    let evs = collect(&mut rx, |e| matches!(e, RunEvent::AllReady)).await;
+    type Ready = (
+        DebugKind,
+        Option<u16>,
+        u32,
+        PathBuf,
+        PathBuf,
+        Option<PathBuf>,
+        String,
+    );
+    let ready = |id: &str| -> Ready {
+        evs.iter()
+            .find_map(|e| match e {
+                RunEvent::DebugReady {
+                    app_id,
+                    adapter,
+                    port,
+                    pid,
+                    root,
+                    cwd,
+                    launch_json,
+                    config,
+                } if app_id == id => Some((
+                    *adapter,
+                    *port,
+                    *pid,
+                    root.clone(),
+                    cwd.clone(),
+                    launch_json.clone(),
+                    config.clone(),
+                )),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no debug_ready for {id}: {evs:?}"))
+    };
+    let spawned = |id: &str| {
+        evs.iter()
+            .find_map(|e| match e {
+                RunEvent::Spawned { app_id, pid } if app_id == id => Some(*pid),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let lj = work.path().join(".vscode/launch.json");
+    let (k, port, pid, root, cwd, j, config) = ready("py");
+    assert_eq!(
+        (k, port, pid),
+        (DebugKind::Debugpy, Some(pyd), spawned("py"))
+    );
+    assert_eq!(
+        (root, cwd),
+        (work.path().to_path_buf(), work.path().to_path_buf())
+    );
+    assert_eq!(j.as_deref(), Some(lj.as_path()));
+    assert_eq!(config, "issei: py (local)");
+    let (k, port, ..) = ready("nd");
+    assert_eq!((k, port), (DebugKind::Node, Some(ndd)));
+    // lldb: by pid, right after the spawn.
+    let (k, port, pid, ..) = ready("ll");
+    assert_eq!((k, port, pid), (DebugKind::Lldb, None, spawned("ll")));
+    assert!(
+        !has(
+            &evs,
+            |e| matches!(e, RunEvent::DebugReady { app_id, .. } if app_id == "plain")
+        ),
+        "a run-mode app has no debugger"
+    );
+    // The launch.json holds the debugged apps only, each by the name
+    // its debug_ready gave.
+    let v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&lj).unwrap()).unwrap();
+    let names: Vec<&str> = v["configurations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "issei: py (local)",
+            "issei: nd (local)",
+            "issei: ll (local)"
+        ]
+    );
+    assert_eq!(v["configurations"][2]["pid"], spawned("ll"));
+    // Order: spawned, then its debug_ready.
+    let at = |f: &dyn Fn(&RunEvent) -> bool| evs.iter().position(f).unwrap();
+    assert!(
+        at(&|e| matches!(e, RunEvent::Spawned { app_id, .. } if app_id == "py"))
+            < at(&|e| matches!(e, RunEvent::DebugReady { app_id, .. } if app_id == "py"))
+    );
+    sup.stop();
+    collect(&mut rx, |e| matches!(e, RunEvent::Stopped { .. })).await;
+    sup.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_debugger_that_never_listens_fails_the_run() {
+    let store = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sup = spawn_supervisor(store.path().to_path_buf(), tx);
+    // The app runs; its debugger's port never opens.
+    let mut a = debugged("py", free_port(), None, DebugKind::Debugpy, work.path());
+    a.role = AppRole::Task;
+    a.ready = ReadyCheck::Exit0;
+    a.argv = vec![bin(), "fake".into(), "hang".into()];
+    sup.launch(mixed(vec![a], work.path()), cfg(1, 2));
+    let evs = collect(&mut rx, |e| matches!(e, RunEvent::Stopped { .. })).await;
+    let fail = evs
+        .iter()
+        .position(|e| {
+            matches!(e, RunEvent::DebugFailed { app_id, adapter: DebugKind::Debugpy, .. } if app_id == "py")
+        })
+        .unwrap_or_else(|| panic!("{evs:?}"));
+    let (RunEvent::DebugFailed { reason, .. }, RunEvent::Failed { reason: r2, .. }) =
+        (&evs[fail], &evs[fail + 1])
+    else {
+        panic!("debug_fail then fail: {evs:?}");
+    };
+    assert_eq!(reason, r2);
+    assert!(reason.contains("did not listen within 1s"), "{reason}");
+    assert!(has(
+        &evs,
+        |e| matches!(e, RunEvent::Teardown { culprits, .. } if culprits == &["py".to_string()])
+    ));
+    // An app that exits before its debugger listens: debug_fail with
+    // the exit's reason, then the fail.
+    let mut b = debugged("dies", free_port(), None, DebugKind::Node, work.path());
+    b.argv = vec![bin(), "fake".into(), "exit".into(), "3".into()];
+    sup.launch(mixed(vec![b], work.path()), cfg(10, 2));
+    let evs = collect(&mut rx, |e| matches!(e, RunEvent::Stopped { .. })).await;
+    let reasons: Vec<&str> = evs
+        .iter()
+        .filter_map(|e| match e {
+            RunEvent::DebugFailed { reason, .. } | RunEvent::Failed { reason, .. } => {
+                Some(reason.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        reasons,
+        ["service exited (code 3)", "service exited (code 3)"],
+        "{evs:?}"
+    );
+    sup.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_waiting_app_s_port_may_open_after_the_ready_timeout() {
+    let store = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sup = spawn_supervisor(store.path().to_path_buf(), tx);
+    let port = free_port();
+    let mut a = debugged(
+        "py",
+        port,
+        Some(free_port()),
+        DebugKind::Debugpy,
+        work.path(),
+    );
+    a.debug_wait = true;
+    a.argv.extend(["--after".into(), "2500".into()]);
+    sup.launch(mixed(vec![a], work.path()), cfg(1, 2));
+    let evs = collect(&mut rx, |e| {
+        matches!(e, RunEvent::AllReady | RunEvent::Failed { .. })
+    })
+    .await;
+    assert!(matches!(evs.last(), Some(RunEvent::AllReady)), "{evs:?}");
+    assert!(has(
+        &evs,
+        |e| matches!(e, RunEvent::DebugReady { app_id, .. } if app_id == "py")
+    ));
+    sup.stop();
+    collect(&mut rx, |e| matches!(e, RunEvent::Stopped { .. })).await;
+    sup.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_ordered_run_starts_each_app_once_the_one_before_is_up() {
+    let store = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sup = spawn_supervisor(store.path().to_path_buf(), tx);
+    let mut p = plan(
+        vec![
+            listen("first", free_port(), 800, work.path()),
+            exit("task", 0, 300, work.path()),
+            listen("last", free_port(), 0, work.path()),
+        ],
+        work.path(),
+        Mode::Run,
+    );
+    p.ordered = true;
+    sup.launch(p, cfg(10, 2));
+    let evs = collect(&mut rx, |e| matches!(e, RunEvent::AllReady)).await;
+    let at =
+        |f: &dyn Fn(&RunEvent) -> bool| evs.iter().position(f).unwrap_or_else(|| panic!("{evs:?}"));
+    let spawned = |id: &'static str| move |e: &RunEvent| matches!(e, RunEvent::Spawned { app_id, .. } if app_id == id);
+    assert!(
+        at(&|e| matches!(e, RunEvent::Ready { app_id } if app_id == "first"))
+            < at(&spawned("task"))
+    );
+    assert!(
+        at(&|e| matches!(e, RunEvent::Done { app_id } if app_id == "task")) < at(&spawned("last"))
+    );
+    sup.stop();
+    collect(&mut rx, |e| matches!(e, RunEvent::Stopped { .. })).await;
+    // An earlier app failing tears down; the later ones never start.
+    let mut p = plan(
+        vec![
+            exit("broken", 1, 0, work.path()),
+            listen("never", free_port(), 0, work.path()),
+        ],
+        work.path(),
+        Mode::Run,
+    );
+    p.ordered = true;
+    sup.launch(p, cfg(10, 2));
+    let evs = collect(&mut rx, |e| matches!(e, RunEvent::Stopped { .. })).await;
+    assert!(has(
+        &evs,
+        |e| matches!(e, RunEvent::Failed { app_id, .. } if app_id == "broken")
+    ));
+    assert!(
+        !has(
+            &evs,
+            |e| matches!(e, RunEvent::Spawned { app_id, .. } if app_id == "never")
+        ),
+        "{evs:?}"
     );
     sup.shutdown().await.unwrap();
 }

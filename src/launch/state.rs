@@ -3,11 +3,21 @@
 use std::{collections::VecDeque, time::Instant};
 
 use crate::{
-    model::{AppKind, AppRole, EnvName, Mode},
+    model::{AppKind, AppRole, DebugKind, EnvName, Mode},
     tui::event::LogLine,
 };
 
 use super::{AppSummary, RunEvent, Stream};
+
+/// The line a `debug_ready` makes, on the dashboard and in the text
+/// output: `debugger listening on 127.0.0.1:5678 (debugpy)`, or for
+/// lldb `debugger can attach to pid 4242 (lldb)`.
+pub fn debug_line(adapter: DebugKind, port: Option<u16>, pid: u32) -> String {
+    match port {
+        Some(p) => format!("debugger listening on 127.0.0.1:{p} ({adapter})"),
+        None => format!("debugger can attach to pid {pid} ({adapter})"),
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AppStatus {
@@ -41,6 +51,8 @@ pub struct AppRun {
     pub status: AppStatus,
     pub logs: VecDeque<LogLine>,
     pub ready_at: Option<Instant>,
+    /// The debug adapter attached to it in this run (debug mode only).
+    pub adapter: Option<DebugKind>,
 }
 
 #[derive(Clone, Debug)]
@@ -108,6 +120,7 @@ impl RunState {
                         status: AppStatus::Pending,
                         logs: VecDeque::new(),
                         ready_at: None,
+                        adapter: s.adapter,
                     })
                     .collect();
             }
@@ -201,6 +214,31 @@ impl RunState {
                     self.push_log(app_id, tracing::Level::ERROR, reason.clone());
                 }
             }
+            RunEvent::DebugReady {
+                app_id,
+                adapter,
+                port,
+                pid,
+                ..
+            } => {
+                self.push_log(
+                    app_id,
+                    tracing::Level::INFO,
+                    debug_line(*adapter, *port, *pid),
+                );
+            }
+            RunEvent::DebugFailed {
+                app_id,
+                adapter,
+                reason,
+                ..
+            } => {
+                self.push_log(
+                    app_id,
+                    tracing::Level::ERROR,
+                    format!("debugger ({adapter}) not listening: {reason}"),
+                );
+            }
             RunEvent::AllReady => self.phase = Phase::Ready,
             RunEvent::LaunchJsonWritten(p) => self.launch_json = Some(p.clone()),
             RunEvent::Teardown { reason, culprits } => {
@@ -249,6 +287,8 @@ mod tests {
                     debug_port: None,
                     argv: vec!["x".into()],
                     venv: None,
+                    mode: Mode::Run,
+                    adapter: None,
                 },
                 AppSummary {
                     app_id: "job".into(),
@@ -258,6 +298,8 @@ mod tests {
                     debug_port: None,
                     argv: vec!["y".into()],
                     venv: None,
+                    mode: Mode::Run,
+                    adapter: None,
                 },
             ],
         });

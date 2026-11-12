@@ -532,6 +532,8 @@ fn dashboard_applies_run_events_and_guards_quit() {
             debug_port: Some(9229),
             argv: vec!["npm".into(), "run".into(), "dev".into()],
             venv: None,
+            mode: issei::model::Mode::Debug,
+            adapter: Some(issei::model::DebugKind::Node),
         }],
     }));
     v.on_msg(&Msg::Run(RunEvent::Spawned {
@@ -638,6 +640,8 @@ fn dashboard_copies_and_saves_the_shown_log() {
         debug_port: None,
         argv: vec!["npm".into()],
         venv: None,
+        mode: issei::model::Mode::Run,
+        adapter: None,
     };
     v.on_msg(&Msg::Run(RunEvent::Planned {
         apps: vec![summary("web"), summary("worker")],
@@ -1112,6 +1116,46 @@ mod layout {
     }
 
     #[test]
+    fn the_picker_s_set_keeps_the_order_apps_were_checked_in() {
+        use issei::tui::views::launch::LaunchView;
+        let (_d, ws, bus, _tab) = two_projects();
+        let mut v = LaunchView::new(ws.clone(), bus.sender());
+        frame(&mut v, 120, 24);
+        // Uncheck all (a: all, a: none), check rust-ws's apps, then
+        // web: web is last.
+        v.on_key(key('a'));
+        v.on_key(key('a'));
+        v.on_key(key('j'));
+        v.on_key(key('j'));
+        v.on_key(key(' '));
+        let rust_apps: Vec<String> = ws.borrow().projects[1]
+            .apps
+            .iter()
+            .map(|a| a.app_id.clone())
+            .collect();
+        let n = rust_apps.len();
+        v.on_key(key('k'));
+        v.on_key(key(' '));
+        let text = frame(&mut v, 120, 24);
+        assert!(
+            text.contains(&format!("{:>2}[x] web", n + 1)),
+            "web is number {}: {text}",
+            n + 1
+        );
+        assert!(text.contains(" 1[x] "), "{text}");
+        // p saves that order.
+        assert!(matches!(v.on_key(key('p')), KeyOutcome::Overlay(_)));
+        v.on_msg(&Msg::Prompt(PromptId::ProfileName, Some("ord".into())));
+        let p = ws.borrow().db.get_profile("ord").unwrap().unwrap();
+        let mut want: Vec<(String, String)> = rust_apps
+            .iter()
+            .map(|a| ("rust-ws".to_string(), a.clone()))
+            .collect();
+        want.push(("node-single".into(), "web".into()));
+        assert_eq!(p.apps, want);
+    }
+
+    #[test]
     fn non_primary_tab_leaves_project_messages_alone() {
         let (_d, ws, bus, _tab) = two_projects();
         let inner = Box::new(ProjectView::new(ws.clone(), bus.sender()));
@@ -1159,7 +1203,7 @@ mod layout {
         assert!(path.exists(), "{:?}", ws.borrow().notice);
         let json: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(json["configurations"][0]["name"], "pr: web (local)");
+        assert_eq!(json["configurations"][0]["name"], "issei: web (local)");
         let slug = ws.borrow().project().unwrap().slug.clone();
         assert!(store.path().join(format!("launch/{slug}.json")).exists());
     }
