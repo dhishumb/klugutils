@@ -2336,9 +2336,14 @@ impl Drop for FakeStory {
 }
 
 fn fake_story() -> FakeStory {
+    fake_story_with(&[])
+}
+
+fn fake_story_with(extra: &[&str]) -> FakeStory {
     use std::io::{BufRead, BufReader};
     let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_issei"))
         .args(["fake", "story", "--port", "0"])
+        .args(extra)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
@@ -3113,4 +3118,179 @@ fn a_profile_starts_in_its_order_each_app_after_the_one_before_is_up() {
     )
     .unwrap();
     wait_exit(&mut child, deadline, "SIGTERM");
+}
+
+/// `story find` against the fake Jira, as Server and as Cloud: keys in
+/// any case, `@me`, `@user` (username, email, account id), open only
+/// unless `--all`, `stored` set for a story the store has, and the exit
+/// codes (3 no token / refused, 1 not found, 2 usage).
+#[test]
+fn story_find_looks_issues_up_by_key_and_assignee_without_storing() {
+    for cloud in [false, true] {
+        let home = tempfile::tempdir().unwrap();
+        let fake = if cloud {
+            fake_story_with(&["--cloud"])
+        } else {
+            fake_story()
+        };
+        let url = fake.url.clone();
+        let issei = || {
+            let mut c = Command::cargo_bin("issei").unwrap();
+            c.env("ISSEI_HOME", home.path());
+            c
+        };
+        let keys = |v: &serde_json::Value| -> Vec<String> {
+            v.as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["key"].as_str().unwrap().to_string())
+                .collect()
+        };
+        // No Jira at all: exit 3, and nothing on stdout.
+        issei()
+            .args(["story", "find", "@me", "--json"])
+            .assert()
+            .code(3)
+            .stdout("")
+            .stderr(predicates::str::contains("no Jira URL"));
+        issei()
+            .args(["settings", "set", "jira-url"])
+            .arg(&url)
+            .assert()
+            .success();
+        issei()
+            .args(["story", "find", "pay-1"])
+            .assert()
+            .code(3)
+            .stderr(predicates::str::contains("no Jira token"));
+        issei()
+            .args(["settings", "set", "jira-user", "fake-user"])
+            .assert()
+            .success();
+        issei()
+            .args(["token", "set", "--jira", "-"])
+            .write_stdin("fake-jira-token")
+            .assert()
+            .success();
+        // Usage: not a key, an @ with nothing after it.
+        for bad in ["2134", "@", "proj 21"] {
+            issei().args(["story", "find", bad]).assert().code(2);
+        }
+
+        // A key in any case: one row, every field.
+        let v = json_of(
+            &issei()
+                .args(["story", "find", "pr_x9-21", "--json"])
+                .assert()
+                .success(),
+        );
+        assert_eq!(
+            v,
+            serde_json::json!([{
+                "key": "PR_X9-21",
+                "summary": "Story PR_X9-21 from the fake Jira",
+                "status": "In Progress",
+                "type": "Bug",
+                "assignee": "Fake User",
+                "updated": "2026-11-10T09:00:00Z",
+                "url": format!("{url}/browse/PR_X9-21"),
+                "stored": false
+            }])
+        );
+        issei()
+            .args(["story", "find", "nope-1", "--json"])
+            .assert()
+            .code(1)
+            .stdout("")
+            .stderr(predicates::str::contains("no issue NOPE-1"));
+
+        // @me: open issues, newest updated first; --all adds the done one.
+        let v = json_of(
+            &issei()
+                .args(["story", "find", "@me", "--json"])
+                .assert()
+                .success(),
+        );
+        assert_eq!(keys(&v), ["PAY-4", "PAY-1"], "cloud={cloud}");
+        let v = json_of(
+            &issei()
+                .args(["story", "find", "@me", "--all", "--json"])
+                .assert()
+                .success(),
+        );
+        assert_eq!(keys(&v), ["PAY-4", "PAY-2", "PAY-1"], "cloud={cloud}");
+
+        // @user by name, by email, and (Cloud) by account id.
+        let mut whos = vec!["@sam", "@SAM@example.com"];
+        if cloud {
+            whos.push("@712020:0e6c5b7a-sam");
+        }
+        for who in whos {
+            let v = json_of(
+                &issei()
+                    .args(["story", "find", who, "--json"])
+                    .assert()
+                    .success(),
+            );
+            assert_eq!(keys(&v), ["PAY-3"], "{who} cloud={cloud}");
+            assert_eq!(v[0]["assignee"], "Sam Lee");
+            assert_eq!(v[0]["status"], "To Do");
+        }
+        // An unknown user is not found; Server says so in Jira's words.
+        issei()
+            .args(["story", "find", "@nobody", "--json"])
+            .assert()
+            .code(1)
+            .stdout("");
+        // Two users match a fragment and neither exactly: not found, named.
+        if cloud {
+            issei()
+                .args(["story", "find", "@example.com"])
+                .assert()
+                .code(1)
+                .stderr(predicates::str::contains("2 Jira users match"));
+        }
+
+        // A story in the store is `stored`; find stored nothing itself.
+        issei()
+            .args(["story", "add", "pay-1"])
+            .assert()
+            .success()
+            .stdout(predicates::str::contains(
+                "PAY-1: Story PAY-1 from the fake Jira",
+            ));
+        let v = json_of(
+            &issei()
+                .args(["story", "find", "@me", "--json"])
+                .assert()
+                .success(),
+        );
+        assert_eq!(v[0]["stored"], false);
+        assert_eq!(v[1]["stored"], true);
+        let v = json_of(&issei().args(["story", "list", "--json"]).assert().success());
+        assert_eq!(keys(&v), ["PAY-1"]);
+        let out = issei().args(["story", "find", "@me"]).assert().success();
+        let text = String::from_utf8_lossy(&out.get_output().stdout).to_string();
+        assert!(
+            text.lines().nth(1).unwrap().starts_with("PAY-1 ")
+                && text
+                    .lines()
+                    .nth(1)
+                    .unwrap()
+                    .ends_with("Fake User  (stored)"),
+            "{text}"
+        );
+
+        // Refused credentials: exit 3.
+        issei()
+            .args(["token", "set", "--jira", "-"])
+            .write_stdin("wrong")
+            .assert()
+            .success();
+        issei()
+            .args(["story", "find", "@me", "--json"])
+            .assert()
+            .code(3)
+            .stderr(predicates::str::contains("Jira refused the credentials"));
+    }
 }

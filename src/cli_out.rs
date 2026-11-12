@@ -142,6 +142,21 @@ pub fn story_json(s: &Story, transcript: Option<usize>, full: bool) -> Value {
     v
 }
 
+/// One row of `issei story find --json`. `stored`: the store has a
+/// story with this key.
+pub fn find_row_json(f: &crate::work::find::Found, stored: bool) -> Value {
+    json!({
+        "key": f.key,
+        "summary": f.summary,
+        "status": f.status,
+        "type": f.issue_type,
+        "assignee": f.assignee,
+        "updated": f.updated,
+        "url": f.url,
+        "stored": stored,
+    })
+}
+
 /// One row of `issei env show`.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct EnvRow {

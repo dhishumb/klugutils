@@ -59,11 +59,17 @@ pub enum Fake {
     /// answers a Jira issue document for it; `GET /tokens` says how many
     /// tokens were issued. It is a Jira too: `GET /rest/api/2/myself`
     /// and `/rest/api/2/issue/<KEY>` under basic auth `fake-user` /
-    /// `fake-jira-token` or bearer `fake-pat`. Prints `fake: listening
-    /// on <port>` first.
+    /// `fake-jira-token` or bearer `fake-pat`; the issue `NOPE-<n>` is
+    /// 404. For `story find`: `/serverInfo`, `/user/search` (users
+    /// `fake-user` and `sam`) and a search over four issues (PAY-1..4),
+    /// at `/search` as Server, or with `--cloud` at `/search/jql` (the
+    /// old `/search` then answers 410) with account ids for assignees.
+    /// Prints `fake: listening on <port>` first.
     Story {
         #[arg(long, default_value_t = 0)]
         port: u16,
+        #[arg(long)]
+        cloud: bool,
     },
     /// A scripted `kludge` CLI: `kg roots --json` lists
     /// `$ISSEI_FAKE_KLUDGE_ROOTS` (paths, `:`-separated) as indexed;
@@ -122,7 +128,7 @@ pub fn run(cmd: Fake) -> anyhow::Result<()> {
         }
         Fake::Acp { ask, slow_ms } => acp::run(ask, slow_ms),
         Fake::Ollama { port, slow_ms } => ollama::run(port, slow_ms),
-        Fake::Story { port } => story::run(port),
+        Fake::Story { port, cloud } => story::run(port, cloud),
         Fake::Kludge { args } => kludge::run(&args),
         Fake::Hang { ignore_term } => {
             if ignore_term {
@@ -548,7 +554,7 @@ mod story {
 
     use serde_json::{Value, json};
 
-    pub fn run(port: u16) -> anyhow::Result<()> {
+    pub fn run(port: u16, cloud: bool) -> anyhow::Result<()> {
         let l = TcpListener::bind(("127.0.0.1", port))?;
         println!("fake: listening on {}", l.local_addr()?.port());
         let tokens = Arc::new(AtomicUsize::new(0));
@@ -556,10 +562,144 @@ mod story {
             let conn = conn?;
             let tokens = tokens.clone();
             thread::spawn(move || {
-                let _ = serve(conn, &tokens);
+                let _ = serve(conn, &tokens, cloud);
             });
         }
         Ok(())
+    }
+
+    /// `(username, account id, display name, email)`.
+    const USERS: &[(&str, &str, &str, &str)] = &[
+        (
+            "fake-user",
+            "5b10ac8d82e05b22cc7d4ef5",
+            "Fake User",
+            "fake-user@example.com",
+        ),
+        ("sam", "712020:0e6c5b7a-sam", "Sam Lee", "sam@example.com"),
+    ];
+
+    /// `(key, assignee username, status, done, updated)`.
+    const ISSUES: &[(&str, &str, &str, bool, &str)] = &[
+        (
+            "PAY-1",
+            "fake-user",
+            "In Progress",
+            false,
+            "2026-11-10T09:00:00.000+0000",
+        ),
+        (
+            "PAY-2",
+            "fake-user",
+            "Done",
+            true,
+            "2026-11-11T09:00:00.000+0000",
+        ),
+        (
+            "PAY-3",
+            "sam",
+            "To Do",
+            false,
+            "2026-11-09T09:00:00.000+0000",
+        ),
+        (
+            "PAY-4",
+            "fake-user",
+            "To Do",
+            false,
+            "2026-11-12T09:00:00.000+0000",
+        ),
+    ];
+
+    /// `a%20b+c` → `a b c`.
+    fn decode(s: &str) -> String {
+        let b = s.as_bytes();
+        let mut out = Vec::with_capacity(b.len());
+        let mut i = 0;
+        while i < b.len() {
+            match b[i] {
+                b'+' => out.push(b' '),
+                b'%' if i + 2 < b.len() => {
+                    let h = std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or("");
+                    match u8::from_str_radix(h, 16) {
+                        Ok(v) => {
+                            out.push(v);
+                            i += 2;
+                        }
+                        Err(_) => out.push(b'%'),
+                    }
+                }
+                c => out.push(c),
+            }
+            i += 1;
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    fn param(query: &str, name: &str) -> Option<String> {
+        query
+            .split('&')
+            .filter_map(|p| p.split_once('='))
+            .find(|(k, _)| *k == name)
+            .map(|(_, v)| decode(v))
+    }
+
+    fn user_json(u: &(&str, &str, &str, &str), cloud: bool) -> Value {
+        if cloud {
+            json!({"accountId": u.1, "displayName": u.2, "emailAddress": u.3})
+        } else {
+            json!({"name": u.0, "key": u.0, "displayName": u.2, "emailAddress": u.3})
+        }
+    }
+
+    /// The search: `assignee = currentUser()` or `assignee = "<id>"`
+    /// (the username on Server, the account id on Cloud), `statusCategory
+    /// != Done` when asked, newest updated first.
+    fn search(jql: &str, cloud: bool) -> Result<Value, String> {
+        let rest = jql
+            .strip_prefix("assignee = ")
+            .ok_or_else(|| format!("fake: cannot read `{jql}`"))?;
+        let who = if rest.starts_with("currentUser()") {
+            "fake-user".to_string()
+        } else {
+            let r = rest.strip_prefix('"').ok_or("fake: unquoted assignee")?;
+            let id = &r[..r.find('"').ok_or("fake: unterminated")?];
+            match USERS
+                .iter()
+                .find(|u| if cloud { u.1 == id } else { u.0 == id })
+            {
+                Some(u) => u.0.to_string(),
+                None if cloud => String::new(),
+                None => {
+                    return Err(format!(
+                        "The value '{id}' does not exist for the field 'assignee'."
+                    ));
+                }
+            }
+        };
+        let open = jql.contains("statusCategory != Done");
+        let mut rows: Vec<_> = ISSUES
+            .iter()
+            .filter(|i| i.1 == who && !(open && i.3))
+            .collect();
+        rows.sort_by(|a, b| b.4.cmp(a.4));
+        let issues: Vec<Value> = rows
+            .iter()
+            .map(|i| {
+                let u = USERS.iter().find(|u| u.0 == i.1).unwrap();
+                json!({
+                    "key": i.0,
+                    "fields": {
+                        "summary": format!("Issue {} from the fake Jira", i.0),
+                        "status": {"name": i.2},
+                        "issuetype": {"name": "Story"},
+                        "assignee": user_json(u, cloud),
+                        "updated": i.4
+                    }
+                })
+            })
+            .collect();
+        Ok(json!({"issues": issues}))
     }
 
     fn reply(conn: &mut TcpStream, status: &str, body: &str) -> std::io::Result<()> {
@@ -571,12 +711,13 @@ mod story {
         conn.flush()
     }
 
-    fn serve(mut conn: TcpStream, tokens: &AtomicUsize) -> anyhow::Result<()> {
+    fn serve(mut conn: TcpStream, tokens: &AtomicUsize, cloud: bool) -> anyhow::Result<()> {
         let mut rd = BufReader::new(conn.try_clone()?);
         let mut line = String::new();
         rd.read_line(&mut line)?;
-        let path = line.split_whitespace().nth(1).unwrap_or("/").to_string();
-        let path = path.split('?').next().unwrap_or("/").to_string();
+        let full = line.split_whitespace().nth(1).unwrap_or("/").to_string();
+        let (path, query) = full.split_once('?').unwrap_or((&full, ""));
+        let (path, query) = (path.to_string(), query.to_string());
         let mut len = 0usize;
         let mut auth = String::new();
         loop {
@@ -671,14 +812,61 @@ mod story {
                         "200 OK",
                         &json!({"displayName": "Fake User", "name": "fake-user", "emailAddress": "fake-user@example.com"}).to_string(),
                     )?;
+                } else if p == "/rest/api/2/serverInfo" {
+                    let kind = if cloud { "Cloud" } else { "Server" };
+                    reply(
+                        &mut conn,
+                        "200 OK",
+                        &json!({"deploymentType": kind, "version": "9.12.0"}).to_string(),
+                    )?;
+                } else if p == "/rest/api/2/user/search" {
+                    let q = param(&query, if cloud { "query" } else { "username" })
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    let found: Vec<Value> = USERS
+                        .iter()
+                        .filter(|u| {
+                            !q.is_empty()
+                                && [u.0, u.2, u.3]
+                                    .iter()
+                                    .any(|f| f.to_ascii_lowercase().contains(&q))
+                        })
+                        .map(|u| user_json(u, cloud))
+                        .collect();
+                    reply(&mut conn, "200 OK", &Value::Array(found).to_string())?;
+                } else if p == "/rest/api/2/search" && cloud {
+                    reply(
+                        &mut conn,
+                        "410 Gone",
+                        r#"{"errorMessages": ["use /rest/api/2/search/jql"]}"#,
+                    )?;
+                } else if p == "/rest/api/2/search" || (p == "/rest/api/2/search/jql" && cloud) {
+                    match search(&param(&query, "jql").unwrap_or_default(), cloud) {
+                        Ok(v) => reply(&mut conn, "200 OK", &v.to_string())?,
+                        Err(m) => reply(
+                            &mut conn,
+                            "400 Bad Request",
+                            &json!({"errorMessages": [m]}).to_string(),
+                        )?,
+                    }
                 } else if let Some(key) = p.strip_prefix("/rest/api/2/issue/") {
+                    if key.starts_with("NOPE-") {
+                        reply(
+                            &mut conn,
+                            "404 Not Found",
+                            r#"{"errorMessages": ["Issue does not exist or you do not have permission to see it."]}"#,
+                        )?;
+                        return Ok(());
+                    }
                     let doc = json!({
                         "key": key,
                         "fields": {
                             "summary": format!("Story {key} from the fake Jira"),
                             "description": "h1. Goal\nDo the thing.",
                             "status": {"name": "In Progress"},
-                            "issuetype": {"name": "Bug"}
+                            "issuetype": {"name": "Bug"},
+                            "assignee": {"displayName": "Fake User", "name": "fake-user"},
+                            "updated": "2026-11-10T09:00:00.000+0000"
                         }
                     });
                     reply(&mut conn, "200 OK", &doc.to_string())?;

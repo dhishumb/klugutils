@@ -161,8 +161,8 @@ pub enum Command {
         #[arg(long = "run", value_name = "ID")]
         runs: Vec<i64>,
     },
-    /// Stories (the work half): add from Jira or a file, list, show,
-    /// write the plan file, remove.
+    /// Stories (the work half): add from Jira or a file, find in Jira,
+    /// list, show, write the plan file, remove.
     Story {
         #[command(subcommand)]
         cmd: StoryCmd,
@@ -349,6 +349,23 @@ pub enum StoryCmd {
         /// Comma-separated project slugs the story is worked on in.
         #[arg(long, value_delimiter = ',')]
         repos: Vec<String>,
+    },
+    /// Look issues up in Jira without storing them: a key in any case
+    /// (`proj-2134`), an issue URL, `@<userid>` (the assignee: the
+    /// username on Server / Data Center, the email, name or account id
+    /// on Cloud) or `@me`. A search lists open issues (`--all` adds
+    /// done ones), newest updated first, at most 50; a known user with
+    /// none is an empty list. Exit 3 when there is no Jira URL / token
+    /// or Jira refuses it, 1 when the issue or user is not found.
+    Find {
+        query: String,
+        /// Include done issues in a search.
+        #[arg(long)]
+        all: bool,
+        /// One JSON array: `[{key, summary, status, type, assignee,
+        /// updated, url, stored}]`.
+        #[arg(long)]
+        json: bool,
     },
     /// List stored stories with their state, repos and branches.
     List {
@@ -1739,6 +1756,45 @@ fn story(cmd: StoryCmd) -> anyhow::Result<()> {
                 },
                 s.repos.len()
             );
+            Ok(())
+        }
+        StoryCmd::Find { query, all, json } => {
+            use crate::work::find;
+            let q = find::parse_query(&query).unwrap_or_else(|| {
+                cli_out::usage(&format!(
+                    "`{query}` is not a Jira key (PROJ-2134, any case), an issue URL, @<userid> or @me"
+                ))
+            });
+            let rt = tokio::runtime::Runtime::new()?;
+            let rows = match rt.block_on(find::find(&cfg.work, &q, all, Some(db.root()))) {
+                Ok(rows) => rows,
+                Err(e) => {
+                    eprintln!("issei: {e}");
+                    std::process::exit(e.code());
+                }
+            };
+            let stored = |k: &str| db.get_story(k).ok().flatten().is_some();
+            if json {
+                print_json(&serde_json::Value::Array(
+                    rows.iter()
+                        .map(|f| cli_out::find_row_json(f, stored(&f.key)))
+                        .collect(),
+                ));
+                return Ok(());
+            }
+            if rows.is_empty() {
+                eprintln!("issei: no {}", if all { "issues" } else { "open issues" });
+            }
+            for f in &rows {
+                println!(
+                    "{:<12} {:<14} {:<50} {}{}",
+                    f.key,
+                    crate::tui::text::truncate(f.status.as_deref().unwrap_or("-"), 14),
+                    crate::tui::text::truncate(&f.summary, 50),
+                    f.assignee.as_deref().unwrap_or("-"),
+                    if stored(&f.key) { "  (stored)" } else { "" }
+                );
+            }
             Ok(())
         }
         StoryCmd::List { json } => {

@@ -5,7 +5,8 @@
 //!
 //! Everything here is standalone: the story from a work API with an
 //! OAuth token (`story_api`, `oauth`) or from Jira over its REST API
-//! (`jira`), a clone through the `git` binary, the agent either on a local
+//! (`jira`; `find` looks issues up by key or assignee without storing
+//! them), a clone through the `git` binary, the agent either on a local
 //! model server (aalpaca, Ollama: `local`) or as an ACP child on stdio
 //! (`acp`, e.g. `copilot --acp`). kludge's store is read for its repo
 //! index and, once, its agents (`kludge`) when it exists; it is never
@@ -13,6 +14,7 @@
 
 pub mod acp;
 pub mod doctor;
+pub mod find;
 pub mod git;
 pub mod intake;
 pub mod jira;
