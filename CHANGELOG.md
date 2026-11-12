@@ -9,6 +9,42 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+## [3.0.0] — 2026-11-11
+
+### Upgrading
+
+- `window.single` is on by default: Ermine has one window. `:open -w` and every other
+  `-w`/`--window` flag (`tab-clone`, `undo`, `back`, `forward`, `navigate`, `help`,
+  `bookmark-load`, `quickmark-load`), `new_instance_open_target = window` and
+  `private-window`, and RPC `tab.open` with `window: "new"` open a tab in the window you
+  have; `:tab-give` without a window id leaves the tab where it is. That changes what a
+  frozen interface does, which is why this is a major release. For the old behaviour put
+  `"window.single" = false` in config.toml (or `:set window.single false`); nothing else
+  changed for you then.
+- A session saved with several windows (your autosave, if you had more than one open)
+  loads into the one window: the saved active window's tabs first, then each other
+  window's tabs in their saved order, the active window's current tab in front. No tab is
+  dropped. The next save writes one window.
+- A tab or window opened from a private tab is private: `:open -t`, `:open -b`,
+  `:open -w`, `:help -t`, `bookmark-load -t`, `quickmark-load -t` and the tab a download
+  is viewed in now share the private tab's context, as its hinted and ⌘-clicked links
+  already did. In 2.2.0 a typed `:open -t` there opened an ordinary tab. For an ordinary
+  tab, switch to an ordinary tab first. What starts outside a tab is ordinary as before:
+  `ermine URL` and links from other apps, RPC `tab.open` and `ermine-cli open` without
+  `private`, session loads and `:undo`.
+- RPC is unchanged and the protocol version stays 1. A client that asked for
+  `window: "new"` gets `null` as before and finds the tab in the existing window.
+
+### Changed
+
+- One window is the default (`window.single = true`). 2.2.0 added the setting off,
+  because `-w` opening a window was promised; the owner of that promise wants one window,
+  always, so the default moves and the major version with it.
+- Private or ordinary is inherited from where a tab starts. 2.2.0 drew the line at "what
+  the page opens is private, what you type is not", which meant a `:open -t` in the
+  middle of private browsing quietly left it. Now the current tab decides for everything
+  opened from it, and `:open -p` is the one way to a fresh private context.
+
 ## [2.2.0] — 2026-11-11
 
 ### Upgrading

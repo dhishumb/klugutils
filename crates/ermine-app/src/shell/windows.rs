@@ -272,6 +272,13 @@ impl Shell {
         self.open_window_tabs(tabs, current, private);
     }
 
+    /// A new window for `url` opened from the current tab (`open -w`, `help -w`): private
+    /// with it when that tab is private, sharing its logins, as `open -t` is.
+    pub(super) fn open_window_here(&mut self, url: String) {
+        let private = self.cur_private();
+        self.open_window_in(vec![SessionTab::single(&url)], 0, private);
+    }
+
     /// Ask the event loop for a new window with these tabs, panes included (`tab-give`,
     /// `undo -w`, session restore).
     pub(super) fn open_window_tabs(

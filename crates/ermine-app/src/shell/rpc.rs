@@ -771,11 +771,12 @@ impl Shell {
                     "private-window" => s.open_window(vec![url], 0, true),
                     "tab-bg" | "tab-bg-silent" | "tab-silent" => {
                         let pos = s.new_tab_index(false);
-                        s.open_tab(&url, true, pos);
+                        s.open_tab_in(&url, true, pos, None);
                     }
                     _ => {
+                        // From outside: a normal tab, whatever the current tab is.
                         let pos = s.new_tab_index(false);
-                        s.open_tab(&url, false, pos);
+                        s.open_tab_in(&url, false, pos, None);
                     }
                 }
             }

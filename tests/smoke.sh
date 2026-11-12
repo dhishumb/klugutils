@@ -93,6 +93,7 @@ mkdir -p "$ERMINE_DIR"
 # spellcheck.languages, so the spell check names en-US.
 cat >"$ERMINE_DIR/config.toml" <<'TOML'
 "content.safety.lists" = []
+"window.single" = false
 "spellcheck.languages" = ["en-US"]
 "auth.netrc" = false
 "tabs.layout" = "tile"
@@ -2482,7 +2483,7 @@ done
 # others used to come back rotated.
 ord_home=$work/order
 mkdir -p "$ord_home"
-printf '"content.safety.lists" = []\n"extras.enabled" = false\n' >"$ord_home/config.toml"
+printf '"content.safety.lists" = []\n"extras.enabled" = false\n"window.single" = false\n' >"$ord_home/config.toml"
 ord_cli() { ERMINE_DIR=$ord_home cli "$@"; }
 ord_list() { ERMINE_DIR=$ord_home jcli call window.list | pyj '" ".join(str(w["tabs"]) + ("*" if w["active"] else "") for w in v)'; }
 ord_windows() { [[ $(ERMINE_DIR=$ord_home jcli call window.list | pyj 'len(v)') == "$1" ]]; }
@@ -2521,7 +2522,8 @@ fi
 
 # --- window.single: the same three-window session restored into one window, every tab
 # kept (6); `open -w` and `open -p -w` open tabs, and saving again gives one window.
-printf '"window.single" = true\n' >>"$ord_home/config.toml"
+# The setting is on by default (3.0.0): the config no longer turns it off.
+printf '"content.safety.lists" = []\n"extras.enabled" = false\n' >"$ord_home/config.toml"
 ord_tabs() { ERMINE_DIR=$ord_home jcli tabs | pyj 'str(len(v)) + " " + str(len({t["window"] for t in v})) + " " + "".join("p" if t["private"] else "n" for t in v)'; }
 ord_tabs_are() { [[ $(ord_tabs) == "$1" ]]; }
 ord_run ':session-load order'
@@ -2537,11 +2539,27 @@ if retry 10 ord_tabs_are "8 1 nnnnnnnp"; then
 else
     fail "window.single: open -w: '$(ord_tabs)'"
 fi
+# Private or ordinary is inherited from where a tab starts (3.0.0): a typed `open -t` and
+# `open -w` from the private tab are private with it; `ermine-cli open` (RPC, from outside)
+# is ordinary.
+ord_cli ":open -t about:blank" >/dev/null
+ord_cli ":open -w about:blank" >/dev/null
+if retry 10 ord_tabs_are "10 1 nnnnnnnppp"; then
+    pass "a tab opened from a private tab is private (open -t, open -w)"
+else
+    fail "private inheritance: '$(ord_tabs)'"
+fi
+ERMINE_DIR=$ord_home jcli open about:blank >/dev/null
+if retry 10 ord_tabs_are "11 1 nnnnnnnpppn"; then
+    pass "a tab opened from outside (ermine-cli open) is ordinary, in front of a private tab"
+else
+    fail "outside open: '$(ord_tabs)'"
+fi
 ord_cli ':session-save order' >/dev/null
 ord_quit
 ord_run ':session-load order'
-if retry 15 ord_tabs_are "7 1 nnnnnnn"; then
-    pass "window.single: saved again it is one window without the private tab (7 tabs)"
+if retry 15 ord_tabs_are "8 1 nnnnnnnn"; then
+    pass "window.single: saved again it is one window without the private tabs (8 tabs)"
 else
     fail "window.single: second restore: '$(ord_tabs)'"
 fi

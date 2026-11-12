@@ -1710,8 +1710,12 @@ impl Shell {
 
     /// Open a new tab with one pane for `url` at `position`. Foreground tabs are switched
     /// to; background tabs are created hidden. Returns false if CEF is not ready yet.
+    /// The tab is what the current tab is: opened from a private tab it is private and
+    /// shares that tab's logins. What starts outside any tab (another app, RPC `tab.open`,
+    /// a restored tab) goes through `open_tab_in` with None.
     fn open_tab(&mut self, url: &str, background: bool, position: usize) -> bool {
-        self.open_tab_in(url, background, position, None)
+        let private = self.cur_private();
+        self.open_tab_in(url, background, position, private)
     }
 
     /// `open_tab`, private with `private`: a new one (`new_private`) for a private tab of
@@ -3022,7 +3026,10 @@ impl Shell {
                     url = url.replacen("http://", "https://", 1);
                 }
                 if args.flag("window") {
-                    self.open_window(vec![url], 0, args.flag("private"));
+                    match args.flag("private") {
+                        true => self.open_window(vec![url], 0, true),
+                        false => self.open_window_here(url),
+                    }
                 } else if args.flag("private") {
                     // A private tab of its own: a new context, which its panes, its
                     // pop-ups and the tabs opened from its links share.
@@ -3723,7 +3730,7 @@ impl Shell {
                     },
                 };
                 if args.flag("window") {
-                    self.open_window(vec![url], 0, false);
+                    self.open_window_here(url);
                 } else if args.flag("tab") || args.flag("bg") {
                     let pos = self.new_tab_index(false);
                     self.open_tab(&url, args.flag("bg"), pos);

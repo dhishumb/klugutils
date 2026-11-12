@@ -187,8 +187,8 @@ EXTRA = {
         "desc": "Open every window fullscreen: the first one at startup and new ones (`:open -w`, a restored session). On macOS that is the system's full-screen mode, the window in its own Space. `:fullscreen` still toggles it; Escape does not leave it (`fullscreen --leave` leaves only fullscreen a page asked for). Applies to windows opened after a change.",
     },
     "window.single": {
-        "type": "Bool", "default": False,
-        "desc": "Keep Ermine to one window: whatever would open another opens as a tab of it instead. That is `:open -w` and the other `-w`/`--window` flags (`tab-clone`, `undo`, `back`, `forward`, `navigate`, `help`, `bookmark-load`, `quickmark-load`), `new_instance_open_target = window` and `private-window` (a private tab), RPC `tab.open` with `window: \"new\"`, and `:tab-give` without a window id (the tab stays where it is). A session saved with several windows is restored into the one window: its active window's tabs first, then each other window's tabs in their saved order, none dropped; saved again, it is a one-window session. Windows that are open when the setting is turned on stay until they are closed.",
+        "type": "Bool", "default": True,
+        "desc": "Keep Ermine to one window: whatever would open another opens as a tab of it instead. That is `:open -w` and the other `-w`/`--window` flags (`tab-clone`, `undo`, `back`, `forward`, `navigate`, `help`, `bookmark-load`, `quickmark-load`), `new_instance_open_target = window` and `private-window` (a private tab), RPC `tab.open` with `window: \"new\"`, and `:tab-give` without a window id (the tab stays where it is). A session saved with several windows is restored into the one window: its active window's tabs first, then each other window's tabs in their saved order, none dropped; saved again, it is a one-window session. On by default since 3.0.0; with it off `-w` opens windows again. Windows that are open when the setting is turned on stay until they are closed.",
     },
     "colors.theme": {
         # The names are `THEMES` in crates/ermine-core/src/themes.rs (a test compares them).

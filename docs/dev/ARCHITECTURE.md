@@ -338,7 +338,7 @@ never keep an index across a swap.
 
 New windows (`:open -w`, session restore, `tab-give`) are requested with `open_window` /
 `open_window_tabs`, which push a `PendingWindow`; the free function `after()` creates them
-where the `ActiveEventLoop` is at hand (`take_pending_windows`, `add_window`). With `window.single`
+where the `ActiveEventLoop` is at hand (`take_pending_windows`, `add_window`). With `window.single` (the default)
 `take_pending_windows` hands the event loop nothing and opens each would-be window's tabs
 in the active window (`adopt_window`), so every path that asks for a window is covered
 at one place; `load_session_tabs` merges a session's windows itself, to keep their order.

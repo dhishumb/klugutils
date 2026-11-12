@@ -325,8 +325,11 @@ fingerprinting key of its own.
 What belongs to a private tab is private with it and shares its cookies: its panes
 (`:open -P`, `:pane-open`), the pop-ups its pages open (a sign-in pop-up posts back to
 its opener as usual), links opened from it in a new tab (a hint with `F`, a ⌘-click,
-`:navigate -t`), and `:tab-clone`. A URL you type is not: `:open -t` from a private tab
-opens an ordinary tab, and `:open -p` another private tab with nothing shared. Panes do
+`:navigate -t`), `:tab-clone`, and the tabs you open while it is the current tab
+(`:open -t`, `:help -t`, a bookmark with `-t`). A tab is what the tab it was opened from
+is: for an ordinary tab, switch to an ordinary tab first. `:open -p` always opens another
+private tab with nothing shared, and what comes from outside (a link from another app,
+`ermine URL`, `ermine-cli open` without `--private`) opens ordinary. Panes do
 not move between a private tab and another tab (`:pane-move`, `:tab-merge` refuse);
 `:pane-break` gives a private tab.
 
@@ -334,12 +337,12 @@ Until 2.2 privacy belonged to windows (`:open -p` opened a private window).
 
 ### One window
 
-`:set window.single true` keeps Ermine to one window. Whatever would open another opens
+Ermine has one window (`window.single`, on since 3.0). Whatever would open another opens
 a tab instead: `:open -w` and the other `-w` flags, a second `ermine URL` with
 `new_instance_open_target = window`, and `:tab-give` without a window id leaves the tab
 where it is. A session saved with several windows comes back in the one window with
 every tab: the active window's tabs first, then the other windows' in their saved order.
-Windows already open when you turn it on stay until you close them.
+`:set window.single false` brings windows back: `-w` opens one again.
 
 ## Bookmarks and quickmarks
 

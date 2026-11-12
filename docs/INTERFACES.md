@@ -114,7 +114,7 @@ Ermine's own settings (`EXTRA` in `tools/gen-settings.py`):
 | `content.safety.clipboard` | bool, per-site (clipboard writes only with user activation; a command copied for the Run box or a terminal is taken back with a warning) | `true` |
 | `content.safety.allow` | list of domains (each with its subdomains, no warning stops them) | `[]` |
 | `window.fullscreen` | bool (every window opens fullscreen) | `false` |
-| `window.single` | bool (one window: what would open another opens a tab; a multi-window session restores into it) | `false` |
+| `window.single` | bool (one window: what would open another opens a tab; a multi-window session restores into it; on by default since 3.0.0) | `true` |
 | `passwords.save` | bool, per-site (offer to save a login after a sign-in; the password goes into the OS secret store) | `true` |
 | `colors.theme` | `ermine`, `light`, `catppuccin-mocha`, `catppuccin-latte`, `gruvbox-dark`, `gruvbox-light`, `nord` or `tokyo-night` (the chrome's and the `ermine://` pages' colours; `colors.*` values you set win) | `ermine` |
 

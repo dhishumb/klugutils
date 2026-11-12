@@ -4658,7 +4658,7 @@ pub static SETTINGS: &[SettingSpec] = &[
         none_ok: false,
         supports_pattern: false,
         restart: false,
-        desc: "Keep Ermine to one window: whatever would open another opens as a tab of it instead. That is `:open -w` and the other `-w`/`--window` flags (`tab-clone`, `undo`, `back`, `forward`, `navigate`, `help`, `bookmark-load`, `quickmark-load`), `new_instance_open_target = window` and `private-window` (a private tab), RPC `tab.open` with `window: \"new\"`, and `:tab-give` without a window id (the tab stays where it is). A session saved with several windows is restored into the one window: its active window's tabs first, then each other window's tabs in their saved order, none dropped; saved again, it is a one-window session. Windows that are open when the setting is turned on stay until they are closed.",
+        desc: "Keep Ermine to one window: whatever would open another opens as a tab of it instead. That is `:open -w` and the other `-w`/`--window` flags (`tab-clone`, `undo`, `back`, `forward`, `navigate`, `help`, `bookmark-load`, `quickmark-load`), `new_instance_open_target = window` and `private-window` (a private tab), RPC `tab.open` with `window: \"new\"`, and `:tab-give` without a window id (the tab stays where it is). A session saved with several windows is restored into the one window: its active window's tabs first, then each other window's tabs in their saved order, none dropped; saved again, it is a one-window session. On by default since 3.0.0; with it off `-w` opens windows again. Windows that are open when the setting is turned on stay until they are closed.",
     },
     SettingSpec {
         name: "colors.theme",
@@ -5140,7 +5140,7 @@ pub fn default_value(name: &str) -> Option<Value> {
         "content.retention.forget_after" => Value::Int(0),
         "content.retention.keep" => Value::List(vec![]),
         "window.fullscreen" => Value::Bool(false),
-        "window.single" => Value::Bool(false),
+        "window.single" => Value::Bool(true),
         "colors.theme" => Value::Str("ermine".into()),
         "content.safety.lists" => Value::List(vec![Value::Str("https://malware-filter.gitlab.io/malware-filter/phishing-filter.txt".into()), Value::Str("https://malware-filter.gitlab.io/malware-filter/urlhaus-filter-online.txt".into())]),
         "content.safety.lookalike" => Value::Bool(true),

@@ -405,7 +405,7 @@ impl Shell {
     fn open_mark(&mut self, url: &str, tab: bool, bg: bool, window: bool, name: &str) {
         if window {
             let _ = name;
-            return self.open_window(vec![url.to_string()], 0, false);
+            return self.open_window_here(url.to_string());
         }
         if tab || bg {
             let pos = self.new_tab_index(false);
