@@ -6,6 +6,8 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [3.5.0] — 2026-11-11
+
 ### Added
 
 - **`ply run` can build a fixed layout.** `--split` took only `right`
