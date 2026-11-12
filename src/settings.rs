@@ -490,9 +490,10 @@ impl Form {
         }
         note(
             ui,
-            "Each engine is a Search <name>… row in Browser, and at the main menu 2 or more \
-             characters typed add a Search <name>: <what you typed> row. Enter opens the results \
-             in a new tab of Ermine, Shift+Enter in a pane beside the page. Confluence: type the \
+            "Each engine is a Search <name>: <what you typed> row when you type in Browser, and \
+             at the main menu once 2 or more characters are typed. Enter opens the results in a \
+             new tab of Ermine, Shift+Enter in a pane beside the page, Ctrl+Enter private. \
+             Confluence: type the \
              address you open it at; a host ending in atlassian.net takes Cloud's path \
              (/wiki/search), any other Server's (/dosearchsite.action). Pluck never calls \
              Confluence: Ermine opens the page, with Ermine's sign-in.",

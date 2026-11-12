@@ -155,7 +155,8 @@ errors and version messages (`kludge cloud logout`, `needs Kludge
 - **Two or more characters typed add a web search** at the end of the
   list: `Search Google: <what you typed>` (and one per engine you added,
   such as Confluence). `Enter` opens the results in a new tab of Ermine,
-  `Shift+Enter` in a new pane. See [Browser](#browser).
+  `Shift+Enter` in a new pane, `Ctrl+Enter` private. See
+  [Browser](#browser).
 - The clipboard's `Ctrl+` keys (`Ctrl+p Ctrl+s Ctrl+n Ctrl+1–9 Ctrl+Backspace`) work only inside the
   Clipboard; `Ctrl+,` works everywhere.
 - The first time 3.22.0 opens the main menu its footer says once: "The
@@ -230,25 +231,50 @@ extensions we have built". The **Browser** entry drives Ermine through
 `~/.local/bin`, `/opt/homebrew/bin` or `/usr/local/bin`; once, so the
 main menu opens without starting anything):
 
+3.23.0: "the browser has too many entries for blank opening. i think
+maybe they can be oraganized a little better. maybe we keep a key bind
+for new tab/pane and it is just tied to each entry where its opened".
+Browser opens on at most five rows, and the search field says what
+typing does (`type to search Google / Confluence, or a URL`):
+
 ```
-Search Google…            type, Enter: new tab · Shift+Enter: new pane
-Search Confluence…        once its address is set (else Set up Confluence search)
-Open URL or search…       a URL, or words for Ermine's default engine
-New tab · New pane · New window · Private window
+New tab                   Enter: new tab · Shift+Enter: new pane · Ctrl+Enter: private
 Tabs                    › every tab, its panes under it; Enter goes to it
-Bookmarks               › Ermine's bookmarks by folder; Enter opens a new tab
+Bookmarks               › Ermine's bookmarks by folder
 Extensions              › Jump to a tab or bookmark (:jump), Pull requests (:prs),
                           Terminal for this repo (:term)
-Help
+Help                      the keys; setting up Confluence search
 ```
 
-- **Searching.** Type in Browser's search field: the first rows are
-  `Search Google: <what you typed>` (one per engine) and `Open: <what you
-  typed>`. `Enter` opens it in a new tab, `Shift+Enter` in a new pane
-  beside the page. Pluck builds the address itself (your words
-  percent-encoded), so Google is Google whatever Ermine's own default
-  engine is. **Show Browser** (`browser_hotkey`, off by default) opens
-  Browser ready to type: the hotkey, the words, `Enter`.
+- **Where a page opens.** On every row that opens a page (New tab, a
+  search, Open, a bookmark, and the main menu's `Search Google: …`
+  rows) the keys are the same:
+
+  | Key           | Opens it                                  |
+  | ------------- | ----------------------------------------- |
+  | `Enter`       | in a new tab                              |
+  | `Shift+Enter` | in a new pane beside the page, in the current tab |
+  | `Ctrl+Enter`  | private                                   |
+
+  The footer shows them while such a row is selected. On a tab, `Enter`
+  goes to it, and on an extension it runs it; `Shift+Enter` and
+  `Ctrl+Enter` there only say they do nothing.
+- **Searching.** Type in Browser's search field: the rows are
+  `Search Google: <what you typed>` (one per engine), then the rows above
+  that match. When what you typed is an address (it starts with a scheme
+  such as `https://`, or has no space and a dot, `localhost` or a
+  `:port`: `docs.rs/serde`, `localhost:3000`), `Open: <it>` comes first.
+  Words always go to the Search rows. Pluck builds the address itself
+  (your words percent-encoded), so Google is Google whatever Ermine's
+  own default engine is. **Show Browser** (`browser_hotkey`, off by
+  default) opens Browser ready to type: the hotkey, the words, `Enter`.
+- **Private.** With an Ermine that has private tabs (its `ermine-cli
+  --json version` lists `private-tabs`), `Ctrl+Enter` opens the page in
+  a private tab; Tabs tags a private tab `private`. With an older Ermine,
+  `Ctrl+Enter` on New tab opens Ermine's private window, and on a page
+  the footer says `private tabs need a newer Ermine` and nothing opens.
+  Pluck asks Ermine once per run (the first time Browser shows with
+  Ermine running), not on every key.
 - **Confluence.** Settings › Browser › **Confluence address**: type the
   address you open it at (`https://wiki.work.example`). A host ending in
   `atlassian.net` gets Cloud's search (`/wiki/search?text=`), any other
@@ -264,15 +290,16 @@ Help
 - **Extensions** appear when Ermine's bundle has `ermine-extras`; opening
   them asks the running Ermine whether `extras.enabled` is on.
 - **Ermine not running:** a search or an address starts Ermine on it;
-  New pane, the windows, Tabs, Bookmarks and Extensions say `Ermine isn't
-  running · Enter starts it`.
+  New tab, Tabs, Bookmarks and Extensions say `Ermine isn't running ·
+  Enter starts it`. `Ctrl+Enter` on a page says to start Ermine first: a
+  page meant to be private is never opened as a normal one.
 - **Ermine not installed:** searches and addresses open in your default
-  browser; the Ermine-only rows are replaced by a grey note.
+  browser (`Enter`); the Ermine-only rows are replaced by a grey note,
+  and `Ctrl+Enter` says private needs Ermine.
 - Safety: every value goes to `ermine-cli` as its own argument, never
   through a shell, and nothing you type becomes an Ermine `:command`
-  (the only ones Pluck sends are the fixed `:open -w`, `:open -p`,
-  `:jump`, `:prs` and `:term`). The log has the verb and the time, never
-  an address.
+  (the only ones Pluck sends are the fixed `:open -p`, `:jump`, `:prs`
+  and `:term`). The log has the verb and the time, never an address.
 
 ## Processes
 
@@ -1407,7 +1434,7 @@ Clipboard only; on macOS `Cmd` works in place of `Ctrl` for them.
 | `Enter` / `Right` | Open the highlighted entry or group (main menu), or group (a tree level); act on a search hit |
 | `Left`          | Up one level: an entry to its group, a group to the main menu (with an empty search field) |
 | `Esc`           | The same; close at the main menu                                        |
-| `Enter` · `Shift+Enter` (Browser, a search, an address or a bookmark) | Open it in a new tab of Ermine · in a new pane beside the page |
+| `Enter` · `Shift+Enter` · `Ctrl+Enter` (Browser: New tab, a search, an address or a bookmark) | Open it in a new tab of Ermine · in a new pane beside the page · private |
 | `Enter` (Browser, Tabs) | Go to the tab or the pane                                       |
 | `Ctrl+Shift+m` (a reading view) | Expanded or compact, kept for that kind of view (3.22.0) |
 | `Enter` (Processes) | Send `SIGTERM` to the highlighted process; the panel stays open     |

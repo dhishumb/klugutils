@@ -1,5 +1,48 @@
 # Changelog
 
+## v3.23.0 — 2026-11-11
+
+- **Browser opens on five rows, and the keys say where a page opens.**
+  "the browser has too many entries for blank opening. i think maybe they
+  can be oraganized a little better. maybe we keep a key bind for new
+  tab/pane and it is just tied to each entry where its opened". The
+  blank Browser was eleven rows in an eight-row panel; it is now **New
+  tab**, **Tabs**, **Bookmarks**, **Extensions** (when Ermine's extras
+  are there) and **Help**. The search field says what typing does:
+  `type to search Google / Confluence, or a URL`.
+  - **Typing** gives a `Search Google: <what you typed>` row per engine,
+    then the rows it matches. An address (a scheme, or no space and a
+    dot, `localhost` or a `:port`: `docs.rs/serde`, `localhost:3000`)
+    adds `Open: <it>`, first. Words always go to the engines' rows,
+    never to Ermine's own default engine.
+  - **One set of keys** on every row that opens a page (New tab, a
+    search, Open, a bookmark, and the main menu's `Search Google: …`
+    rows): `Enter` a new tab, `Shift+Enter` a new pane in the current
+    tab, `Ctrl+Enter` private. The footer shows the three while such a
+    row is selected. On a tab `Enter` still goes to it and on an
+    extension it runs it; `Shift+Enter` and `Ctrl+Enter` there say they
+    do nothing.
+  - **Gone from the list**: Search Google…, Search Confluence…, Set up
+    Confluence search (now in Help; the address is still set in
+    Settings › Browser), Open URL or search…, New pane (`Shift+Enter`
+    on New tab), Private window (`Ctrl+Enter` on New tab) and New window
+    (Ermine is asked for a single window).
+  - **Private.** Ermine's session is asked for `ermine-cli open [URL]
+    --private` (a private tab), `"private"` in `--json tabs` and
+    `"features"` in `--json version`. Pluck reads the features once per
+    run (the first time Browser shows with Ermine running, or on the
+    first `Ctrl+Enter` before that), never per key; a missing field is
+    none. With `private-tabs`, `Ctrl+Enter` runs `open [URL] --private`,
+    the URL its own argument. Without it, `Ctrl+Enter` on New tab opens
+    Ermine's private window (the fixed `:open -p`, as the old row did)
+    and on a page says `private tabs need a newer Ermine` and runs
+    nothing: typed text never goes through a `:command`. A private tab
+    is tagged `private` in Tabs.
+  - Ermine not running or not installed: as before, on the shorter list.
+    `Ctrl+Enter` on a page says to start Ermine first (a page meant to
+    be private is never opened as a normal one); without Ermine it says
+    private needs Ermine.
+
 ## v3.22.1 — 2026-11-11
 
 - **The panel stays open when you click somewhere else.** "when i run an

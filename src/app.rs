@@ -29,6 +29,7 @@ use crate::color;
 use crate::config::{self, Config, Theme};
 use crate::platform::{self, MOD_LABEL, MonitorRect};
 use crate::secrets::SecretRef;
+use crate::sources::browser::Where;
 use crate::sources::clipboard::Tab;
 use crate::sources::containers::{INFO_ROW, RowKind};
 use crate::sources::env::KeyEditor;
@@ -407,8 +408,8 @@ pub fn rows_on_show(panel_rows: usize, event: Event) -> usize {
         Event::ShowContainers => 1,
         // 3.22.0: the Code group; Issei's top: Projects …
         Event::ShowKludge => root::group_len_on_show(sources::detected, GroupId::Code),
-        // The Browser's top: its engines, Open, the Ermine rows, Help.
-        Event::ShowBrowser => usize::MAX,
+        // The Browser's top (3.23.0: at most five rows), from detection.
+        Event::ShowBrowser => sources::browser::top_len_on_show(),
         Event::ShowHttp => sources::http::TOP_ROWS,
         Event::ShowIssei => sources::issei::TOP_ROWS,
         Event::ShowArtifactory => sources::artifactory::TOP_ROWS,
@@ -503,6 +504,15 @@ fn hint_text(view: &View, reg: &Registry, mode: Mode) -> String {
         },
         Mode::Search => match view {
             View::Root => "Search".into(),
+            // The Browser's top (3.23.0): what typing does.
+            View::In {
+                source: SourceId::Browser,
+                trail,
+                ..
+            } if trail.path.is_empty() => reg
+                .browser
+                .as_ref()
+                .map_or_else(|| "Search".into(), |b| b.search_hint()),
             View::Group { id, .. } => format!("Search {}", root::group_of(*id).label),
             View::In { source, trail, .. } => match reg.get(*source) {
                 Some(s) if s.is_tree() => format!("Search {}", s.crumbs(&trail.path).join(" › ")),
@@ -1723,9 +1733,9 @@ impl PluckApp {
         }
     }
 
-    /// Something only the Browser does (3.22.0): a footer line, Settings,
-    /// or hide (no focus hand-back: Ermine raises its window) and run it
-    /// on a thread.
+    /// Something only the Browser does (3.22.0): a footer line, or hide
+    /// (no focus hand-back: Ermine raises its window) and run it on a
+    /// thread.
     fn browser_op(&mut self, ctx: &egui::Context, op: sources::browser::Op) {
         use sources::browser::Op;
         let Some(b) = self.registry.browser.as_ref() else {
@@ -1733,10 +1743,6 @@ impl PluckApp {
         };
         match op {
             Op::Say(msg) => self.status = Some((msg, Instant::now())),
-            Op::Settings => {
-                self.hide(ctx);
-                crate::open_settings();
-            }
             op => {
                 let d = b.driver();
                 self.hide(ctx);
@@ -4669,12 +4675,24 @@ impl PluckApp {
                 }
             }
         }
+        // Ctrl+Enter on a Browser row (3.23.0): private. Nothing else in
+        // a Browser view or on its root rows takes it (a note's paste is
+        // on a note row).
+        if self.mode == Mode::Search
+            && let Some(op) = items
+                .get(self.selected)
+                .and_then(|r| self.registry.browser.as_ref()?.op(r, Where::Private))
+            && chord(Key::Enter)
+        {
+            self.browser_op(ctx, op);
+            return;
+        }
         // Shift+Enter on a Browser row (3.22.0): a new pane, not a tab.
         // Before Enter, which matches it too (Shift is not checked).
         if self.mode == Mode::Search
             && let Some(op) = items
                 .get(self.selected)
-                .and_then(|r| self.registry.browser.as_ref()?.op(r, true))
+                .and_then(|r| self.registry.browser.as_ref()?.op(r, Where::Pane))
             && consume(Modifiers::SHIFT, Key::Enter)
         {
             self.browser_op(ctx, op);
@@ -4838,6 +4856,14 @@ impl PluckApp {
             ui.available_width()
         };
         let hint = match (&self.view, self.mode) {
+            (
+                View::In {
+                    source: SourceId::Browser,
+                    trail,
+                    ..
+                },
+                Mode::Search,
+            ) if trail.path.is_empty() => hint_text(&self.view, &self.registry, self.mode),
             (View::In { source, trail, .. }, Mode::Search)
                 if self.registry.get(*source).is_some_and(|s| s.is_tree()) =>
             {
@@ -8778,7 +8804,7 @@ mod tests {
         );
         assert!(matches!(
             root_action(&reg, &rows[n - 1]),
-            Action::Browser(sources::browser::Op::Search { ref url, pane: false })
+            Action::Browser(sources::browser::Op::Search { ref url, to: Where::Tab })
                 if url == "https://wiki.work.example/dosearchsite.action?queryString=Release%20Notes"
         ),);
         assert!(
@@ -8825,6 +8851,113 @@ mod tests {
             cli.calls.lock().unwrap()[0],
             ["pane-open", "https://www.google.com/search?q=ab"]
         );
+    }
+
+    /// The Browser by its hotkey, frames run until Ermine's features
+    /// were read (one `--json version`).
+    fn browser_app(private_tabs: bool) -> (PluckApp, Arc<FakeCli>, egui::Context) {
+        let ctx = egui::Context::default();
+        let (reg, cli, _) = full_registry();
+        cli.private_tabs
+            .store(private_tabs, std::sync::atomic::Ordering::Relaxed);
+        let mut app = PluckApp::for_test(reg);
+        app.visible = false;
+        app.handle_event(&ctx, crate::Event::ShowBrowser);
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(2) {
+            frame(&mut app, &ctx, vec![]);
+            if !cli.calls.lock().unwrap().is_empty() {
+                std::thread::sleep(Duration::from_millis(20));
+                frame(&mut app, &ctx, vec![]);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(cli.calls.lock().unwrap().clone(), [["--json", "version"]]);
+        (app, cli, ctx)
+    }
+
+    #[test]
+    fn in_browser_ctrl_enter_opens_private_and_the_footer_says_the_keys() {
+        let (mut app, cli, ctx) = browser_app(true);
+        assert_eq!(
+            super::hint_text(&app.view, &app.registry, app.mode),
+            "type to search Google, or a URL"
+        );
+        assert_eq!(
+            texts(&app),
+            ["New tab", "Tabs", "Bookmarks", "Extensions", "Help"]
+        );
+        assert!(
+            sources::browser::top_len_on_show() <= 5,
+            "the show path sizes for it"
+        );
+        let footer = app.footer_text();
+        assert!(
+            footer.starts_with("Enter new tab   Shift+Enter new pane   Ctrl+Enter private"),
+            "{footer}"
+        );
+        // Ctrl+Enter on a tab: Enter only there, said in the footer.
+        app.selected = 1;
+        key(&mut app, &ctx, Key::Enter);
+        settle_app(&mut app, &ctx, |a| {
+            texts(a).first().map(String::as_str) == Some("Example Docs · docs.example.com")
+        });
+        assert_eq!(app.footer_text(), "Enter go to it   Left back   Esc");
+        frame(&mut app, &ctx, vec![key_event(Key::Enter, Modifiers::CTRL)]);
+        assert!(app.visible);
+        assert_eq!(
+            app.status.as_ref().map(|s| s.0.as_str()),
+            Some("Ctrl+Enter does nothing here: Enter goes to it")
+        );
+        assert!(
+            !cli.calls.lock().unwrap().iter().any(|c| c[0] == "focus"),
+            "nothing ran"
+        );
+        key(&mut app, &ctx, Key::Escape);
+        assert_eq!(texts(&app)[0], "New tab");
+        // Typed words: the search row; Ctrl+Enter, a private tab.
+        app.query = "rust".into();
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(texts(&app)[0], "Search Google: rust");
+        app.selected = 0;
+        frame(&mut app, &ctx, vec![key_event(Key::Enter, Modifiers::CTRL)]);
+        assert!(!app.visible, "an action hides the panel");
+        let t = Instant::now();
+        let private = || {
+            cli.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c == &["open", "https://www.google.com/search?q=rust", "--private"])
+        };
+        while !private() && t.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(private(), "{:?}", cli.calls.lock().unwrap());
+    }
+
+    #[test]
+    fn in_browser_ctrl_enter_on_a_page_with_an_older_ermine_says_so_and_runs_nothing() {
+        let (mut app, cli, ctx) = browser_app(false);
+        frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::Text("docs.rs/serde".into())],
+        );
+        assert_eq!(
+            texts(&app)[..2],
+            ["Open: docs.rs/serde", "Search Google: docs.rs/serde"]
+        );
+        app.selected = 0;
+        frame(&mut app, &ctx, vec![key_event(Key::Enter, Modifiers::CTRL)]);
+        assert!(app.visible);
+        assert_eq!(
+            app.status.as_ref().map(|s| s.0.as_str()),
+            Some(crate::sources::browser::NEEDS_NEWER)
+        );
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(cli.calls.lock().unwrap().len(), 1, "only the version read");
     }
 
     #[test]
@@ -9086,11 +9219,21 @@ mod tests {
         hotkey(&mut app, crate::Event::ShowBrowser);
         typed(&mut app, "rust lifetimes");
         go(&mut app, Key::Enter, Modifiers::NONE);
+        // The open, after the one read of Ermine's features (3.23.0) if
+        // a frame started it.
+        let opened = || cli.calls.lock().unwrap().iter().any(|c| c[0] == "open");
         let t = Instant::now();
-        while cli.calls.lock().unwrap().is_empty() && t.elapsed() < Duration::from_secs(2) {
+        while !opened() && t.elapsed() < Duration::from_secs(2) {
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(cli.calls.lock().unwrap()[0][0], "open");
+        assert!(opened());
+        assert!(
+            cli.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|c| c[0] == "open" || c[..] == ["--json", "version"] || c[0] == "call"),
+        );
         let browser_search = presses.replace(0);
         // From the menu hotkey: the search row comes after the other hits.
         let (reg, _, _) = full_registry();

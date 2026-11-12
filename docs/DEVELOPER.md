@@ -1584,6 +1584,20 @@ each:
     when the bundle has `ermine-extras` and ask `--json get
     extras.enabled` once. The log has `ermine: <verb> exit N in M ms`,
     never a URL. Not installed: `/usr/bin/open <url>`.
+    3.23.0: the top is `tops` (New tab, Tabs, Bookmarks, Extensions,
+    Help; `top_len_on_show` sizes the show path from `detect`), typing
+    adds a `Search <engine>: q` row each and `Open: q` first only when
+    `looks_url` (a scheme, or no space and a dot, `localhost` or a
+    `:port`). `op(row, Where)`: `Where::Tab | Pane | Private` is Enter,
+    Shift+Enter, Ctrl+Enter, the same on every row that opens a page
+    (the panel takes Ctrl+Enter before Shift+Enter, both before Enter).
+    `Features` is `--json version`'s `features`, read once per run
+    (`visit` at the top with Ermine up, or `Driver::private_tabs` on the
+    worker), shared in `Known`; `private-tabs` makes Ctrl+Enter `open
+    [url] --private`, without it New tab is `:open -p` and a page is
+    `Op::Say(NEEDS_NEWER)` before any process. `:open -w` (New window) is
+    gone; fixtures `ermine-spec-*.json` follow the spec asked of Ermine,
+    not a live read.
 40. **The expanded viewer (3.22.0).** "cant we increase the size of the
     viewing area. sort of like a floating pane." One window, resized: a
     reading view (`reading_kind`: `edit`, `code`, `ask`, `run`, `json`,

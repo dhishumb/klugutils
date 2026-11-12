@@ -47,12 +47,14 @@ short-lived clients that talk to it over a private Unix socket
   expanded, floating viewer; `Ctrl+Shift+m` keeps a kind compact.
 - **Browser** — tabs, panes and web searches in
   Ermine through `ermine-cli`:
-  `Search Google…`, `Search Confluence…` (its address in Settings),
-  open a URL, new tab, pane or window, every tab and pane, the
-  bookmarks by folder, and Ermine's extras (`:jump`, `:prs`, `:term`).
-  `Enter` opens a new tab, `Shift+Enter` a pane. Two characters typed
-  at the main menu add a `Search Google: …` row. Without Ermine,
-  searches open in the default browser.
+  five rows (New tab, Tabs, Bookmarks, Extensions, Help); typing gives a
+  `Search Google: …` row per engine (Confluence once its address is in
+  Settings) and, for an address, `Open: …` first. On every row that
+  opens a page `Enter` is a new tab, `Shift+Enter` a pane, `Ctrl+Enter`
+  private. Tabs lists every tab and pane, Bookmarks go by folder, and
+  Ermine's extras (`:jump`, `:prs`, `:term`). Two characters typed at
+  the main menu add a `Search Google: …` row. Without Ermine, searches
+  open in the default browser.
 - **Notes** — `Ctrl+Shift+n` (or `pluck note`) opens the panel as a
   small editor: a label, `Enter`, the body; `Esc` or `Ctrl+Enter` saves,
   and it autosaves a second after you stop typing. The **Notes** source

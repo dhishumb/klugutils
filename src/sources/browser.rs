@@ -4,17 +4,48 @@
 //! confluence, maybe have shortcuts for tools, extensions we have built"
 //! (the user).
 //!
+//! 3.23.0: "the browser has too many entries for blank opening. i think
+//! maybe they can be oraganized a little better. maybe we keep a key bind
+//! for new tab/pane and it is just tied to each entry where its opened"
+//! (the user). Eleven rows became at most five, and one set of keys says
+//! where a page opens, on every row that opens one.
+//!
 //! ```text
-//! Browser
-//!   Search Google…          type, Enter: new tab · Shift+Enter: new pane
-//!   Search Confluence…      once its address is set (Settings › Browser)
-//!   Open URL or search…     Ermine's own: a URL, or its default engine
-//!   New tab, New pane, New window, Private window
-//!   Tabs                    every tab and pane; Enter focuses it
-//!   Bookmarks               Ermine's, by folder; Enter opens a new tab
+//! Browser                   the field: "type to search Google / Confluence, or a URL"
+//!   New tab                 Enter: new tab · Shift+Enter: new pane · Ctrl+Enter: private
+//!   Tabs                    every tab and pane; Enter goes to it
+//!   Bookmarks               Ermine's, by folder
 //!   Extensions              :jump, :prs, :term (Ermine's bundled extras)
-//!   Help
+//!   Help                    the keys; setting up Confluence search
+//!
+//! typed "rust lifetimes"    Search Google: rust lifetimes
+//!                           Search Confluence: rust lifetimes
+//!                           then the rows above that it matches
+//! typed "docs.rs/serde"     Open: docs.rs/serde       (an address: first)
+//!                           Search Google: docs.rs/serde …
 //! ```
+//!
+//! A row that opens a page (New tab, a search, Open, a bookmark, and the
+//! root's search rows): Enter a new tab, Shift+Enter a new pane in the
+//! current tab, Ctrl+Enter private (`Where`). Tabs rows go to the tab and
+//! Extensions run; Shift+Enter and Ctrl+Enter there only say so. Words
+//! go to the engines' rows: `Open: <q>` is there only for an address (a
+//! scheme, or no space and a dot, `localhost` or a `:port`), never for
+//! Ermine's own default engine. New window and Private window are gone
+//! (Ermine is asked for a single window), Open URL or search and the
+//! `Search <engine>…` rows are what typing does, and setting up
+//! Confluence is in Help and Settings › Browser.
+//!
+//! Private (`Features`): Ermine's session is asked for `open [URL]
+//! --private` (a private tab), `"private"` in `--json tabs` and
+//! `"features"` in `--json version` with `"private-tabs"`. The features
+//! are read once per run (the first time Browser shows with Ermine up,
+//! or by the worker on a Ctrl+Enter before that), never per keypress; a
+//! missing field is none. With `private-tabs`, Ctrl+Enter is `open [URL]
+//! --private`, the URL its own argument. Without, New tab opens Ermine's
+//! private window (the fixed `:open -p`) and a page says "private tabs
+//! need a newer Ermine" and runs nothing: typed text never goes through
+//! a `:command`.
 //!
 //! Ermine is found like Tatami, the bundle first
 //! (`/Applications/Ermine.app/Contents/MacOS`: `~/.local/bin`'s `ermine`
@@ -22,9 +53,9 @@
 //! for Ermine), once per run, so the root opens without a process. Every
 //! call is `ermine-cli` with each value its own argument: a URL is one
 //! argument of `open` or `pane-open`, and the only `:command`s are fixed
-//! strings (`:open -w`, `:open -p`, `:jump`, `:prs`, `:term`), so typed
-//! text never reaches Ermine's command line (where `;;` chains commands).
-//! The log has the verb, the exit code and the time, never a URL.
+//! strings (`:open -p`, `:jump`, `:prs`, `:term`), so typed text never
+//! reaches Ermine's command line (where `;;` chains commands). The log
+//! has the verb, the exit code and the time, never a URL.
 //!
 //! Pluck builds a search's URL itself (`search_url`: the engine's template,
 //! `{}` the query percent-encoded), so "Search Google" does not depend on
@@ -33,11 +64,14 @@
 //!
 //! Ermine not running (`ermine-cli` cannot connect: exit 2): a search or
 //! a URL starts it with `ermine <url>`; the other rows say so and start it
-//! bare. Ermine not installed: searches and URLs go to the default browser
-//! (`/usr/bin/open <url>`) and the Ermine-only rows are a dim note.
+//! bare, and Ctrl+Enter on a page says to start it first (a private page
+//! is never opened as a normal one). Ermine not installed: searches and
+//! URLs go to the default browser (`/usr/bin/open <url>`) and the
+//! Ermine-only rows are a dim note.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
@@ -56,6 +90,19 @@ pub const NAME: &str = "Browser";
 pub const NOT_RUNNING: &str = "Ermine isn't running · Enter starts it";
 /// The dim row without Ermine.
 pub const NOT_INSTALLED: &str = "Ermine adds tabs, panes, bookmarks and extensions here";
+/// The hint of a row that opens a page (3.23.0).
+pub const OPEN_KEYS: &str = "Enter: new tab · Shift+Enter: new pane · Ctrl+Enter: private";
+/// The same without Ermine.
+const DEFAULT_BROWSER: &str = "Enter: in the default browser";
+/// Ctrl+Enter on a page when Ermine has no private tabs: nothing runs.
+pub const NEEDS_NEWER: &str = "private tabs need a newer Ermine";
+/// Ctrl+Enter on a page while Ermine is not running.
+pub const PRIVATE_DOWN: &str =
+    "Ermine isn't running · Enter on New tab starts it, then Ctrl+Enter opens this private";
+/// Ctrl+Enter on a page without Ermine.
+pub const PRIVATE_NO_ERMINE: &str = "private needs Ermine · Enter opens it in the default browser";
+/// The feature `--json version` names for `open --private`.
+pub const PRIVATE_TABS: &str = "private-tabs";
 /// The extensions' rows: label, what it does, the fixed command.
 pub const EXTRAS: [(&str, &str, &str); 3] = [
     (
@@ -95,24 +142,29 @@ const KINDS: u64 = TOP_ID | ENGINE_ID | OPEN_ID | TAB_ID | PANE_ID | MARK_ID | E
 
 /// What the Browser's Help row says.
 pub const HELP: &str = "\
-Browser (3.22.0): Ermine from the panel, through ermine-cli.
+Browser (3.23.0): Ermine from the panel, through ermine-cli.
 
-  Search <engine>…   type, then Enter: the results in a new tab
-                     Shift+Enter: in a new pane beside the page
-                     At the main menu, 2 or more characters typed add a
-                     Search <engine>: <what you typed> row at the end
-  Open URL or search type a URL (or words: Ermine's default engine), Enter
-  New tab, New pane  the default page (url.default_page)
-  New window, Private window
-  Tabs               every tab, its panes under it; Enter goes to it
-  Bookmarks          by folder; Enter opens one in a new tab,
-                     Shift+Enter in a new pane
+  Type               a Search <engine>: <what you typed> row per engine;
+                     an address (https://…, docs.rs/serde, localhost:3000)
+                     adds Open: <it>, first. At the main menu, 2 or more
+                     characters typed add the Search rows at the end
+  On a row that opens a page (New tab, a search, Open, a bookmark):
+    Enter            a new tab
+    Shift+Enter      a new pane beside the page, in the current tab
+    Ctrl+Enter       private: a private tab with an Ermine that has them;
+                     with an older one New tab opens a private window and
+                     a page says \"private tabs need a newer Ermine\"
+  New tab            the default page (url.default_page)
+  Tabs               every tab, its panes under it; Enter goes to it;
+                     a private tab says private
+  Bookmarks          by folder
   Extensions         Ermine's bundled extras: :jump, :prs, :term
-  Engines            Settings › Browser: Google, Confluence (its address;
-                     Pluck picks the search path for Cloud or Server),
-                     any https:// template with {} for the query
+  Confluence search  set it up in Settings › Browser: type the address
+                     you open Confluence at (Pluck picks the search path
+                     for Cloud or Server); any https:// template with {}
+                     for the query can be an engine too
   Not running        a search starts Ermine on its page; the rest start it
-  Not installed      searches open in the default browser
+  Not installed      searches and addresses open in the default browser
 ";
 
 // ───────────────────────── finding Ermine ─────────────────────────
@@ -397,11 +449,42 @@ pub fn host_of(url: &str) -> &str {
     host.split(':').next().unwrap_or(host)
 }
 
-/// Whether typed text is a URL (a scheme, or a dotted word with no space)
-/// rather than words to search for.
-fn looks_url(t: &str) -> bool {
+/// Whether `t` starts with a scheme (`https://`, `ermine://`).
+fn has_scheme(t: &str) -> bool {
+    t.split_once("://").is_some_and(|(s, _)| {
+        s.starts_with(|c: char| c.is_ascii_alphabetic())
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
+    })
+}
+
+/// Whether typed text is an address (3.23.0: `Open: <q>` is offered only
+/// then) rather than words to search for: a scheme, or no space and a
+/// host with a dot (`docs.rs/serde`), `localhost` or a `:port`.
+pub fn looks_url(t: &str) -> bool {
     let t = t.trim();
-    t.contains("://") || (!t.contains(char::is_whitespace) && t.contains('.') && !t.ends_with('.'))
+    if t.is_empty() || refused(t) {
+        return false;
+    }
+    if has_scheme(t) {
+        return true;
+    }
+    if t.contains(char::is_whitespace) {
+        return false;
+    }
+    let host = t.split(['/', '?', '#']).next().unwrap_or("");
+    let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
+    let (name, port) = match host.rsplit_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (host, None),
+    };
+    let port_ok = port.is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    if name.is_empty() || (port.is_some() && !port_ok) {
+        return false;
+    }
+    port_ok
+        || name.eq_ignore_ascii_case("localhost")
+        || (name.contains('.') && !name.starts_with('.') && !name.ends_with('.'))
 }
 
 /// Typed text that would read as an option or a command to Ermine.
@@ -471,6 +554,58 @@ pub fn parse_panes(s: &str) -> Result<Vec<Pane>, String> {
 
 pub fn parse_bookmarks(s: &str) -> Result<Vec<Bookmark>, String> {
     serde_json::from_str(s).map_err(|e| format!("couldn't read Ermine's bookmarks ({e})"))
+}
+
+/// What the running Ermine says it can do (3.23.0): `features` in
+/// `ermine-cli --json version`, asked of Ermine's session (`private-tabs`,
+/// `single-window`). A missing field is none.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Features(pub Vec<String>);
+
+impl Features {
+    /// `open [URL] --private` opens a private tab.
+    pub fn private_tabs(&self) -> bool {
+        self.0.iter().any(|f| f == PRIVATE_TABS)
+    }
+}
+
+/// The features of `--json version`'s answer. Unreadable: none, so
+/// nothing private is ever opened as a normal page.
+pub fn parse_features(s: &str) -> Features {
+    #[derive(Deserialize)]
+    struct Version {
+        #[serde(default)]
+        features: Option<Vec<String>>,
+    }
+    match serde_json::from_str::<Version>(s) {
+        Ok(v) => Features(v.features.unwrap_or_default()),
+        Err(e) => {
+            say!("ermine: couldn't read its version ({e}); no private tabs");
+            Features::default()
+        }
+    }
+}
+
+/// What Ermine said it can do, kept for the run (shared by the source
+/// and the worker's `Driver`). None until it answered.
+type Known = Arc<Mutex<Option<Features>>>;
+
+fn known(k: &Known) -> Option<Features> {
+    k.lock().ok().and_then(|g| g.clone())
+}
+
+fn remember(k: &Known, f: Features) {
+    say!(
+        "ermine: features {}",
+        if f.0.is_empty() {
+            "none".to_string()
+        } else {
+            f.0.join(", ")
+        }
+    );
+    if let Ok(mut g) = k.lock() {
+        *g = Some(f);
+    }
 }
 
 /// `title · host`, the title (or the name it was given) falling back to
@@ -592,37 +727,61 @@ pub fn call(r: &dyn Runner, args: &[String], timeout: Duration) -> Called {
     }
 }
 
-/// What Enter (or Shift+Enter) on a Browser row does, after the panel hid.
+/// Where a page opens: the key pressed on its row (3.23.0), the same on
+/// every row that opens one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Where {
+    /// Enter: a new tab.
+    Tab,
+    /// Shift+Enter: a new pane beside the page, in the current tab.
+    Pane,
+    /// Ctrl+Enter: private.
+    Private,
+}
+
+impl Where {
+    pub const ALL: [Where; 3] = [Where::Tab, Where::Pane, Where::Private];
+
+    /// The key, spelled out.
+    pub fn key(self) -> &'static str {
+        match self {
+            Where::Tab => "Enter",
+            Where::Pane => "Shift+Enter",
+            Where::Private => "Ctrl+Enter",
+        }
+    }
+}
+
+/// What Enter, Shift+Enter or Ctrl+Enter on a Browser row does, after
+/// the panel hid.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Op {
-    /// A search's URL (Pluck built it), in a new tab or a pane.
+    /// A search's URL (Pluck built it).
     Search {
         url: String,
-        pane: bool,
+        to: Where,
     },
-    /// Open URL or search: typed text Ermine opens (a URL, or its own
-    /// default engine).
+    /// Open: a typed address, as typed (Ermine reads `docs.rs/serde`).
     Open {
         text: String,
-        pane: bool,
+        to: Where,
     },
     NewTab,
     NewPane,
-    NewWindow,
-    PrivateWindow,
+    /// Ctrl+Enter on New tab: a private tab (`open --private`) with an
+    /// Ermine that has them, else its private window (`:open -p`).
+    NewPrivate,
     FocusTab(i64),
     FocusPane(i64),
     /// A bookmark's URL.
     Bookmark {
         url: String,
-        pane: bool,
+        to: Where,
     },
     /// One of the extras' fixed commands.
     Extra(&'static str),
     /// Ermine is not running: start it.
     Start,
-    /// Set up Confluence search: Settings.
-    Settings,
     /// Nothing to run: this footer line.
     Say(String),
 }
@@ -634,8 +793,8 @@ pub struct Driver {
     pub cli: Option<Arc<dyn Runner>>,
     pub app: Option<PathBuf>,
     pub start: Arc<dyn Starter>,
-    /// The first engine (`Open URL or search` without Ermine).
-    pub fallback: Option<String>,
+    /// What Ermine said it can do, shared with the source.
+    features: Known,
 }
 
 impl Driver {
@@ -674,64 +833,121 @@ impl Driver {
         let _ = self.cli(&["call", "window.raise"]);
     }
 
+    /// An open: `ermine-cli <verb> <url>`; not running, `ermine <url>`.
+    fn open(&self, verb: &str, url: &str) -> Result<String, String> {
+        match self.cli(&[verb, url]) {
+            Called::Ok(_) => {
+                self.raise();
+                Ok("opened".into())
+            }
+            Called::Down => self.start_ermine(Some(url)),
+            Called::Failed(e) => Err(e),
+        }
+    }
+
+    /// A row that needs a running Ermine; not running, start it bare.
+    fn live(&self, args: &[&str], raise: bool) -> Result<String, String> {
+        match self.cli(args) {
+            Called::Ok(_) => {
+                if raise {
+                    self.raise();
+                }
+                Ok("done".into())
+            }
+            Called::Down => self.start_ermine(None),
+            Called::Failed(e) => Err(e),
+        }
+    }
+
+    /// `url` where `to` says.
+    fn open_at(&self, url: &str, to: Where) -> Result<String, String> {
+        match to {
+            Where::Tab => self.open("open", url),
+            Where::Pane => self.open("pane-open", url),
+            Where::Private => self.private(Some(url)),
+        }
+    }
+
+    /// Whether Ermine opens private tabs: what it said (on entering
+    /// Browser), else asked now, on this worker thread, and kept for the
+    /// run. Err: the call's answer (not running, or why it failed).
+    fn private_tabs(&self) -> Result<bool, Called> {
+        if let Some(f) = known(&self.features) {
+            return Ok(f.private_tabs());
+        }
+        match self.cli(&["--json", "version"]) {
+            Called::Ok(out) => {
+                let f = parse_features(&out);
+                let p = f.private_tabs();
+                remember(&self.features, f);
+                Ok(p)
+            }
+            c => Err(c),
+        }
+    }
+
+    /// Ctrl+Enter: `open [url] --private` (the URL its own argument) with
+    /// an Ermine that has private tabs. Without: New tab (no `url`) is
+    /// the fixed `:open -p`, a page is refused and nothing runs. Not
+    /// running: Ermine starts bare, never on the page.
+    fn private(&self, url: Option<&str>) -> Result<String, String> {
+        match self.private_tabs() {
+            Ok(true) => {
+                let mut a = vec!["open"];
+                a.extend(url);
+                a.push("--private");
+                match self.cli(&a) {
+                    Called::Ok(_) => {
+                        self.raise();
+                        Ok("opened private".into())
+                    }
+                    Called::Down => self.start_ermine(None),
+                    Called::Failed(e) => Err(e),
+                }
+            }
+            Ok(false) if url.is_some() => Err(NEEDS_NEWER.into()),
+            Ok(false) => self.live(&[":open", "-p"], true),
+            Err(Called::Down) => self.start_ermine(None),
+            Err(Called::Failed(e)) => Err(e),
+            Err(Called::Ok(_)) => Err(String::new()),
+        }
+    }
+
     /// Run `op`: Ok with a line for the log, or why it failed.
     pub fn run(&self, op: &Op) -> Result<String, String> {
         let installed = self.cli.is_some();
-        // An open: `ermine-cli <verb> <url>`; not running, `ermine <url>`.
-        let open = |verb: &str, url: &str| -> Result<String, String> {
-            match self.cli(&[verb, url]) {
-                Called::Ok(_) => {
-                    self.raise();
-                    Ok("opened".into())
-                }
-                Called::Down => self.start_ermine(Some(url)),
-                Called::Failed(e) => Err(e),
-            }
-        };
-        // A row that needs a running Ermine; not running, start it bare.
-        let live = |args: &[&str], raise: bool| -> Result<String, String> {
-            match self.cli(args) {
-                Called::Ok(_) => {
-                    if raise {
-                        self.raise();
-                    }
-                    Ok("done".into())
-                }
-                Called::Down => self.start_ermine(None),
-                Called::Failed(e) => Err(e),
-            }
-        };
         match op {
-            Op::Search { url, pane } | Op::Bookmark { url, pane } => {
+            Op::Search { url, to } | Op::Bookmark { url, to } => {
                 if !installed {
-                    return self.open_default(url);
+                    return match to {
+                        Where::Private => Err(PRIVATE_NO_ERMINE.into()),
+                        _ => self.open_default(url),
+                    };
                 }
-                open(if *pane { "pane-open" } else { "open" }, url)
+                self.open_at(url, *to)
             }
-            Op::Open { text, pane } => {
+            Op::Open { text, to } => {
                 let text = text.trim();
-                if text.is_empty() {
-                    return Err("type a URL or what to search for".into());
-                }
                 if refused(text) {
-                    return Err("type a URL or words (not a :command or -option)".into());
+                    return Err("type an address (not a :command or -option)".into());
+                }
+                if !looks_url(text) {
+                    return Err("type an address; words go to the Search rows".into());
                 }
                 if !installed {
-                    let url = if looks_url(text) {
-                        if text.contains("://") {
-                            text.to_string()
-                        } else {
-                            format!("https://{text}")
-                        }
+                    if *to == Where::Private {
+                        return Err(PRIVATE_NO_ERMINE.into());
+                    }
+                    let url = if has_scheme(text) {
+                        text.to_string()
+                    } else if host_of(text).eq_ignore_ascii_case("localhost") {
+                        format!("http://{text}")
                     } else {
-                        match self.fallback.as_deref().and_then(|t| search_url(t, text)) {
-                            Some(u) => u,
-                            None => return Err("no search engine set (Settings › Browser)".into()),
-                        }
+                        format!("https://{text}")
                     };
                     return self.open_default(&url);
                 }
-                open(if *pane { "pane-open" } else { "open" }, text)
+                self.open_at(text, *to)
             }
             Op::NewTab => {
                 // `open` with Ermine's default page: no `:command`.
@@ -742,20 +958,19 @@ impl Driver {
                             .and_then(|v| v.get("value")?.as_str().map(str::to_string))
                             .filter(|p| !p.is_empty() && !refused(p))
                             .unwrap_or_else(|| "ermine://start".into());
-                        open("open", &page)
+                        self.open("open", &page)
                     }
                     Called::Down => self.start_ermine(None),
                     Called::Failed(e) => Err(e),
                 }
             }
-            Op::NewPane => live(&["pane-open"], true),
-            Op::NewWindow => live(&[":open", "-w"], true),
-            Op::PrivateWindow => live(&[":open", "-p"], true),
-            Op::FocusTab(id) => live(&["focus", &format!("id:{id}")], false),
-            Op::FocusPane(id) => live(&["pane-focus", &id.to_string()], false),
-            Op::Extra(cmd) => live(&[cmd], true),
+            Op::NewPane => self.live(&["pane-open"], true),
+            Op::NewPrivate => self.private(None),
+            Op::FocusTab(id) => self.live(&["focus", &format!("id:{id}")], false),
+            Op::FocusPane(id) => self.live(&["pane-focus", &id.to_string()], false),
+            Op::Extra(cmd) => self.live(&[cmd], true),
             Op::Start => self.start_ermine(None),
-            Op::Settings | Op::Say(_) => Ok(String::new()),
+            Op::Say(_) => Ok(String::new()),
         }
     }
 }
@@ -775,23 +990,40 @@ enum Done {
     Tabs(Result<Vec<Tab>, Called>),
     Bookmarks(Result<Vec<Bookmark>, Called>),
     Extras(Result<bool, Called>),
+    Features(Result<Features, Called>),
 }
 
 /// A row of the top level.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Top {
-    Engine(usize),
-    SetUpConfluence,
-    Open,
     NewTab,
-    NewPane,
-    NewWindow,
-    Private,
     Tabs,
     Bookmarks,
     Extensions,
     NoErmine,
     Help,
+}
+
+/// The top level's rows (3.23.0: at most five) for what `find` found.
+fn tops(found: Option<&Found>) -> Vec<Top> {
+    let mut v = Vec::new();
+    match found {
+        Some(f) => {
+            v.extend([Top::NewTab, Top::Tabs, Top::Bookmarks]);
+            if f.extras {
+                v.push(Top::Extensions);
+            }
+        }
+        None => v.push(Top::NoErmine),
+    }
+    v.push(Top::Help);
+    v
+}
+
+/// How many rows the top level has, from `detect` (no process): the
+/// native show path sizes the panel with it. Safe from any thread.
+pub fn top_len_on_show() -> usize {
+    tops(detect().as_ref()).len()
 }
 
 pub struct BrowserSource {
@@ -806,6 +1038,11 @@ pub struct BrowserSource {
     tabs: Load<Vec<Tab>>,
     bookmarks: Load<Vec<Bookmark>>,
     extras_on: Load<bool>,
+    /// What Ermine can do (`--json version`), once per run.
+    features: Known,
+    /// The read of `features` this source started; a failed one is tried
+    /// again on the next entry.
+    asked: Load<()>,
     status: Vec<String>,
     tx: Sender<Done>,
     rx: Receiver<Done>,
@@ -842,6 +1079,8 @@ impl BrowserSource {
             tabs: Load::Idle,
             bookmarks: Load::Idle,
             extras_on: Load::Idle,
+            features: Arc::new(Mutex::new(None)),
+            asked: Load::Idle,
             status: Vec::new(),
             tx,
             rx,
@@ -863,7 +1102,7 @@ impl BrowserSource {
             cli: self.cli.clone(),
             app: self.found.as_ref().and_then(|f| f.app.clone()),
             start: self.start.clone(),
-            fallback: self.engines.first().map(|e| e.url.clone()),
+            features: self.features.clone(),
         }
     }
 
@@ -872,28 +1111,26 @@ impl BrowserSource {
     }
 
     fn top(&self) -> Vec<Top> {
-        let mut v: Vec<Top> = (0..self.engines.len()).map(Top::Engine).collect();
-        if !self.engines.iter().any(|e| e.name == "Confluence") {
-            v.push(Top::SetUpConfluence);
-        }
-        v.push(Top::Open);
-        if self.installed() {
-            v.extend([
-                Top::NewTab,
-                Top::NewPane,
-                Top::NewWindow,
-                Top::Private,
-                Top::Tabs,
-                Top::Bookmarks,
-            ]);
-            if self.found.as_ref().is_some_and(|f| f.extras) {
-                v.push(Top::Extensions);
-            }
+        tops(self.found.as_ref())
+    }
+
+    /// The search field's hint at the top (3.23.0): what typing does.
+    pub fn search_hint(&self) -> String {
+        let names: Vec<&str> = self.engines.iter().map(|e| e.name.as_str()).collect();
+        if names.is_empty() {
+            "type a URL".into()
         } else {
-            v.push(Top::NoErmine);
+            format!("type to search {}, or a URL", names.join(" / "))
         }
-        v.push(Top::Help);
-        v
+    }
+
+    /// The hint of a row that opens a page.
+    fn open_hint(&self) -> &'static str {
+        if self.installed() {
+            OPEN_KEYS
+        } else {
+            DEFAULT_BROWSER
+        }
     }
 
     /// A search row for engine `i` and the typed `q` (also the root's).
@@ -902,7 +1139,7 @@ impl BrowserSource {
         Some(Row::Node {
             source: SourceId::Browser,
             text: format!("Search {}: {}", e.name, q.trim()),
-            hint: "Enter: new tab · Shift+Enter: new pane".into(),
+            hint: self.open_hint().into(),
             tag: String::new(),
             id: ENGINE_ID | i as u64,
             child: None,
@@ -949,91 +1186,45 @@ impl BrowserSource {
     fn top_row(&self, i: usize, t: Top) -> Row {
         let id = TOP_ID | i as u64;
         let down = self.down();
-        let needs = |hint: &str| {
+        let group = |text: &str, hint: &str| {
             if down {
-                NOT_RUNNING.to_string()
+                self.node(text, NOT_RUNNING, id, None)
             } else {
-                hint.to_string()
-            }
-        };
-        let group = |hint: &str| {
-            if down {
-                self.node_owned(NOT_RUNNING, id, None)
-            } else {
-                self.node_owned(hint, id, Some(i))
+                self.node(text, hint, id, Some(i))
             }
         };
         match t {
-            Top::Engine(e) => self.node(
-                &format!("Search {}…", self.engines[e].name),
-                "type, Enter: new tab · Shift+Enter: new pane",
+            Top::NewTab => self.node(
+                "New tab",
+                if down { NOT_RUNNING } else { OPEN_KEYS },
                 id,
                 None,
             ),
-            Top::SetUpConfluence => self.node(
-                "Set up Confluence search",
-                "its address in Settings › Browser",
-                id,
-                None,
-            ),
-            Top::Open => self.node(
-                "Open URL or search…",
-                if self.installed() {
-                    "type a URL, or words for Ermine's default engine"
-                } else {
-                    "type a URL or words: the default browser opens it"
-                },
-                id,
-                None,
-            ),
-            Top::NewTab => self.node("New tab", &needs("the default page, via Ermine"), id, None),
-            Top::NewPane => self.node(
-                "New pane",
-                &needs("beside the page in the current tab"),
-                id,
-                None,
-            ),
-            Top::NewWindow => self.node("New window", &needs(""), id, None),
-            Top::Private => self.node("Private window", &needs(""), id, None),
-            Top::Tabs => self.with_text(group("every tab and pane; Enter goes to it"), "Tabs"),
-            Top::Bookmarks => self.with_text(
-                group("Ermine's bookmarks, by folder; Enter opens a new tab"),
-                "Bookmarks",
-            ),
-            Top::Extensions => {
-                self.with_text(group("Ermine's extras: :jump, :prs, :term"), "Extensions")
-            }
+            Top::Tabs => group("Tabs", "every tab and pane; Enter goes to it"),
+            Top::Bookmarks => group("Bookmarks", "Ermine's bookmarks, by folder"),
+            Top::Extensions => group("Extensions", "Ermine's extras: :jump, :prs, :term"),
             Top::NoErmine => self.info(NOT_INSTALLED),
-            Top::Help => self.node("Help", "the Browser's keys", HELP_ID, None),
+            Top::Help => self.node(
+                "Help",
+                "the keys; setting up Confluence search",
+                HELP_ID,
+                None,
+            ),
         }
     }
 
-    fn node_owned(&self, hint: &str, id: u64, child: Option<usize>) -> Row {
-        self.node("", hint, id, child)
-    }
-
-    fn with_text(&self, mut r: Row, t: &str) -> Row {
-        if let Row::Node { text, .. } = &mut r {
-            *text = t.into();
-        }
-        r
-    }
-
-    /// The top level for `q`: with text typed, a search row per engine and
-    /// `Open: <q>` first, then the rows it matches.
+    /// The top level for `q`: with text typed, `Open: <q>` first for an
+    /// address, a search row per engine, then the rows it matches.
     fn top_rows(&self, q: &str) -> Vec<Row> {
         let mut out = Vec::new();
         let q = q.trim();
         if !q.is_empty() {
+            if looks_url(q) {
+                out.push(self.node(&format!("Open: {q}"), self.open_hint(), OPEN_ID, None));
+            }
             for i in 0..self.engines.len() {
                 out.extend(self.engine_row(i, q));
             }
-            out.push(self.node(
-                &format!("Open: {q}"),
-                "a URL, or words for the default engine",
-                OPEN_ID,
-                None,
-            ));
         }
         let low = q.to_lowercase();
         for (i, t) in self.top().into_iter().enumerate() {
@@ -1285,6 +1476,16 @@ impl BrowserSource {
                         Err(c) => Load::Failed(failed(c)),
                     };
                 }
+                Done::Features(r) => {
+                    self.note_running(&r);
+                    self.asked = match r {
+                        Ok(f) => {
+                            remember(&self.features, f);
+                            Load::Ready(())
+                        }
+                        Err(c) => Load::Failed(failed(c)),
+                    };
+                }
             }
         }
     }
@@ -1297,8 +1498,42 @@ impl BrowserSource {
         }
     }
 
-    /// Enter (`pane`: Shift+Enter) on `row`: what to run.
-    pub fn op(&self, row: &Row, pane: bool) -> Option<Op> {
+    /// Why Ctrl+Enter on a page runs nothing, said before any process: no
+    /// Ermine, Ermine not running, or an Ermine that said it has no
+    /// private tabs. None: it goes to the worker.
+    fn private_refused(&self) -> Option<&'static str> {
+        if !self.installed() {
+            return Some(PRIVATE_NO_ERMINE);
+        }
+        if self.down() {
+            return Some(PRIVATE_DOWN);
+        }
+        match known(&self.features) {
+            Some(f) if !f.private_tabs() => Some(NEEDS_NEWER),
+            _ => None,
+        }
+    }
+
+    /// A page's op, `to` where the key says (Ctrl+Enter refused first
+    /// when it can be told without a process).
+    fn page(&self, to: Where, op: Op) -> Op {
+        match self.private_refused() {
+            Some(why) if to == Where::Private => Op::Say(why.into()),
+            _ => op,
+        }
+    }
+
+    /// Whether `id` is a row that opens a page.
+    fn opens(&self, id: u64) -> bool {
+        id & (ENGINE_ID | MARK_ID) != 0
+            || id == OPEN_ID
+            || (id & TOP_ID != 0
+                && !self.down()
+                && self.top_at((id & !KINDS) as usize) == Some(Top::NewTab))
+    }
+
+    /// Enter, Shift+Enter or Ctrl+Enter (`to`) on `row`: what to run.
+    pub fn op(&self, row: &Row, to: Where) -> Option<Op> {
         let Row::Node {
             source: SourceId::Browser,
             id,
@@ -1318,49 +1553,51 @@ impl BrowserSource {
             let e = self.engines.get(low as usize)?;
             let q = text.strip_prefix(&format!("Search {}: ", e.name))?;
             return Some(match search_url(&e.url, q) {
-                Some(url) => Op::Search { url, pane },
+                Some(url) => self.page(to, Op::Search { url, to }),
                 None => Op::Say(format!("type what to search {} for", e.name)),
             });
         }
         if id == OPEN_ID {
             let t = text.strip_prefix("Open: ")?;
-            return Some(Op::Open {
-                text: t.to_string(),
-                pane,
-            });
+            return Some(self.page(
+                to,
+                Op::Open {
+                    text: t.to_string(),
+                    to,
+                },
+            ));
         }
+        // Tabs and Extensions: Enter only.
+        let enter_only = |what: &str, op: Op| match to {
+            Where::Tab => op,
+            _ => Op::Say(format!("{} does nothing here: Enter {what}", to.key())),
+        };
         if id & TAB_ID != 0 {
-            return Some(Op::FocusTab(low as i64));
+            return Some(enter_only("goes to it", Op::FocusTab(low as i64)));
         }
         if id & PANE_ID != 0 {
-            return Some(Op::FocusPane(low as i64));
+            return Some(enter_only("goes to it", Op::FocusPane(low as i64)));
         }
         if id & MARK_ID != 0 {
             let Load::Ready(m) = &self.bookmarks else {
                 return None;
             };
-            return Some(Op::Bookmark {
-                url: m.get(low as usize)?.url.clone(),
-                pane,
-            });
+            let url = m.get(low as usize)?.url.clone();
+            return Some(self.page(to, Op::Bookmark { url, to }));
         }
         if id & EXTRA_ID != 0 {
-            return EXTRAS.get(low as usize).map(|e| Op::Extra(e.2));
+            let e = EXTRAS.get(low as usize)?;
+            return Some(enter_only("runs it", Op::Extra(e.2)));
         }
         if id & TOP_ID != 0 && id != HELP_ID {
             let down = self.down();
             return Some(match self.top_at(low as usize)? {
-                Top::Engine(e) => Op::Say(format!(
-                    "type what to search {} for, then Enter",
-                    self.engines[e].name
-                )),
-                Top::Open => Op::Say("type a URL or words, then Enter".into()),
-                Top::SetUpConfluence => Op::Settings,
                 _ if down => Op::Start,
-                Top::NewTab => Op::NewTab,
-                Top::NewPane => Op::NewPane,
-                Top::NewWindow => Op::NewWindow,
-                Top::Private => Op::PrivateWindow,
+                Top::NewTab => match to {
+                    Where::Tab => Op::NewTab,
+                    Where::Pane => Op::NewPane,
+                    Where::Private => Op::NewPrivate,
+                },
                 Top::Tabs | Top::Bookmarks | Top::Extensions | Top::NoErmine | Top::Help => {
                     return None;
                 }
@@ -1369,19 +1606,30 @@ impl BrowserSource {
         None
     }
 
-    /// The footer's keys for `row`.
+    /// The footer's keys for `row`: the three on a row that opens a page.
     pub fn keys(&self, row: Option<&Row>) -> Vec<String> {
         match row {
             Some(Row::Node {
                 id, child: None, ..
-            }) if *id & (ENGINE_ID | MARK_ID) != 0 || *id == OPEN_ID => {
-                vec!["Enter new tab".into(), "Shift+Enter new pane".into()]
+            }) if self.opens(*id) => {
+                if self.installed() {
+                    Where::ALL
+                        .iter()
+                        .zip(["new tab", "new pane", "private"])
+                        .map(|(w, what)| format!("{} {what}", w.key()))
+                        .collect()
+                } else {
+                    vec!["Enter open in the default browser".into()]
+                }
             }
             Some(Row::Node {
                 id, child: None, ..
             }) if *id & (TAB_ID | PANE_ID) != 0 => {
                 vec!["Enter go to it".into()]
             }
+            Some(Row::Node {
+                id, child: None, ..
+            }) if *id & EXTRA_ID != 0 => vec!["Enter run it".into()],
             Some(Row::Node { child: Some(_), .. }) => vec!["Enter open".into()],
             Some(Row::Node { id, .. }) if *id != INFO_ID => vec!["Enter".into()],
             _ => Vec::new(),
@@ -1419,7 +1667,9 @@ impl Source for BrowserSource {
                 id: HELP_ID,
                 ..
             } => Action::Detail(HELP_ID),
-            _ => self.op(row, false).map_or(Action::Nothing, Action::Browser),
+            _ => self
+                .op(row, Where::Tab)
+                .map_or(Action::Nothing, Action::Browser),
         }
     }
 
@@ -1468,21 +1718,39 @@ impl Source for BrowserSource {
     }
 
     /// Entered: the levels are listed afresh, and whether Ermine listens is
-    /// asked (a connect to its socket: no process).
+    /// asked (a connect to its socket: no process). A read of the features
+    /// that failed is tried again; one that answered is kept for the run.
     fn on_open(&mut self) {
         self.receive();
         self.tabs = Load::Idle;
         self.bookmarks = Load::Idle;
         self.extras_on = Load::Idle;
+        if matches!(self.asked, Load::Failed(_)) {
+            self.asked = Load::Idle;
+        }
         if self.installed() {
             self.running = Some((self.probe)());
         }
     }
 
     /// One call per level when it is first shown, never per keystroke.
+    /// The top (3.23.0): what the running Ermine can do, once per run
+    /// (`--json version`), so Ctrl+Enter is told without a process.
     fn visit(&mut self, path: &[usize], _query: &str, wake: &Waker) {
         self.receive();
         let Some(&first) = path.first() else {
+            if self.asked == Load::Idle
+                && self.running == Some(true)
+                && known(&self.features).is_none()
+            {
+                self.asked = Load::Loading;
+                self.spawn(wake, args(&["--json", "version"]), |c| {
+                    Done::Features(match c {
+                        Called::Ok(out) => Ok(parse_features(&out)),
+                        e => Err(e),
+                    })
+                });
+            }
             return;
         };
         match self.top_at(first) {
@@ -1547,6 +1815,13 @@ pub(crate) mod tests {
     const TABS: &str = include_str!("testdata/ermine-2.0-tabs.json");
     const PANES: &str = include_str!("testdata/ermine-2.0-panes.json");
     const BOOKMARKS: &str = include_str!("testdata/ermine-2.0-bookmarks.json");
+    /// `--json version` with `features`, and a tab with `private`: the
+    /// spec asked of Ermine's session (3.23.0), not a live read.
+    const VERSION_FEATURES: &str = include_str!("testdata/ermine-spec-version-features.json");
+    const TABS_PRIVATE: &str = include_str!("testdata/ermine-spec-tabs-private.json");
+    /// An Ermine from before `features`: the documented fields of
+    /// `version` (Ermine's docs/RPC.md), not a live read.
+    const VERSION_OLD: &str = r#"{"ermine":"2.0.3","chromium":"156.0.8078.80","cef":"156.0.0","protocol":1,"socket":"/tmp/ermine-501/0000000000000000.sock","store":{"state":"open","error":null}}"#;
 
     /// A fake `ermine-cli`: answers from the fixtures, or as a missing
     /// socket does (exit 2); every call recorded.
@@ -1554,6 +1829,8 @@ pub(crate) mod tests {
         pub calls: Mutex<Vec<Vec<String>>>,
         pub down: AtomicBool,
         pub extras: bool,
+        /// `--json version` names `private-tabs` (3.23.0's spec).
+        pub private_tabs: AtomicBool,
     }
 
     impl Runner for FakeCli {
@@ -1583,6 +1860,13 @@ pub(crate) mod tests {
                 }
                 ["--json", "get", "url.default_page"] => {
                     r#"{"name":"url.default_page","value":"ermine://start"}"#.to_string()
+                }
+                ["--json", "version"] => {
+                    if self.private_tabs.load(std::sync::atomic::Ordering::Relaxed) {
+                        VERSION_FEATURES.to_string()
+                    } else {
+                        VERSION_OLD.to_string()
+                    }
                 }
                 _ => String::new(),
             };
@@ -1626,6 +1910,7 @@ pub(crate) mod tests {
             calls: Mutex::new(Vec::new()),
             down: AtomicBool::new(down),
             extras: true,
+            private_tabs: AtomicBool::new(false),
         });
         let start = Arc::new(FakeStart::default());
         let b = BrowserSource::with(
@@ -1751,8 +2036,8 @@ pub(crate) mod tests {
         b.set_engines(&[Engine::google()]);
         let rows = b.rows_at(&[], 0, "rust lifetimes; :quit");
         assert_eq!(texts(&rows)[0], "Search Google: rust lifetimes; :quit");
-        let tab = b.op(&rows[0], false).unwrap();
-        let pane = b.op(&rows[0], true).unwrap();
+        let tab = b.op(&rows[0], Where::Tab).unwrap();
+        let pane = b.op(&rows[0], Where::Pane).unwrap();
         let d = b.driver();
         d.run(&tab).unwrap();
         d.run(&pane).unwrap();
@@ -1782,14 +2067,20 @@ pub(crate) mod tests {
         ]);
         let d = b.driver();
         let typed = ":open -w ;; :quit";
-        for row in b.rows_at(&[], 0, typed) {
-            for pane in [false, true] {
-                if let Some(op) = b.op(&row, pane) {
-                    let _ = d.run(&op);
+        // Every key on every row, with and without private tabs.
+        for private_tabs in [false, true] {
+            cli.private_tabs
+                .store(private_tabs, std::sync::atomic::Ordering::Relaxed);
+            *b.features.lock().unwrap() = None;
+            for row in [b.rows_at(&[], 0, typed), b.rows_at(&[], 0, "")].concat() {
+                for to in Where::ALL {
+                    if let Some(op) = b.op(&row, to) {
+                        let _ = d.run(&op);
+                    }
                 }
             }
         }
-        // Every row of every level, both keys.
+        // Every row of every level, every key.
         let (tabs, marks, extras) = (
             position(&b, "Tabs"),
             position(&b, "Bookmarks"),
@@ -1801,8 +2092,8 @@ pub(crate) mod tests {
         let levels = [vec![], vec![tabs], vec![marks], vec![extras]];
         for p in &levels {
             for row in b.rows_at(p, 0, "") {
-                for pane in [false, true] {
-                    if let Some(op) = b.op(&row, pane) {
+                for to in Where::ALL {
+                    if let Some(op) = b.op(&row, to) {
                         let _ = d.run(&op);
                     }
                 }
@@ -1810,7 +2101,6 @@ pub(crate) mod tests {
         }
         let calls = cli.calls.lock().unwrap().clone();
         let allowed = [
-            vec![":open", "-w"],
             vec![":open", "-p"],
             vec![":jump"],
             vec![":prs"],
@@ -1830,94 +2120,31 @@ pub(crate) mod tests {
             );
         }
         // The typed text went as one argument of `open`, percent-encoded
-        // in a search, as it is in Open.
-        assert!(
-            calls
-                .iter()
-                .any(|c| c[0] == "open" && c[1].contains("%3Aopen%20-w"))
-        );
-        assert!(calls.iter().any(|c| c == &[":open", "-w"]));
-        assert!(calls.iter().any(|c| c == &[":jump"]));
-        // Open with text that reads as a command is refused, not sent.
-        let open = b
-            .rows_at(&[], 0, typed)
-            .into_iter()
-            .find(|r| matches!(r, Row::Node { text, .. } if text.starts_with("Open: ")));
-        let op = b.op(&open.unwrap(), false).unwrap();
-        assert!(d.run(&op).unwrap_err().contains(":command"));
-    }
-
-    #[test]
-    fn not_running_a_search_starts_ermine_on_it_and_the_rest_say_so() {
-        let (mut b, cli, start) = fake(true);
-        let rows = b.rows_at(&[], 0, "ab");
-        let op = b.op(&rows[0], false).unwrap();
-        let said = b.driver().run(&op).unwrap();
-        assert_eq!(said, "starting Ermine…");
-        assert_eq!(cli.calls.lock().unwrap()[0][0], "open");
-        assert_eq!(
-            start.started.lock().unwrap().clone(),
-            [(
-                PathBuf::from("/x/Ermine.app/Contents/MacOS/ermine"),
-                vec!["https://www.google.com/search?q=ab".to_string()]
-            )]
-        );
-        // The probe on entering (a connect, no process) says so too.
-        b.on_open();
-        let rows = b.rows_at(&[], 0, "");
-        let pane = rows
-            .iter()
-            .find(|r| matches!(r, Row::Node { text, .. } if text == "New pane"))
-            .unwrap();
-        assert!(matches!(pane, Row::Node { hint, .. } if hint == NOT_RUNNING));
-        assert_eq!(b.op(pane, false), Some(Op::Start));
-        let tabs = &rows[position(&b, "Tabs")];
-        assert!(matches!(tabs, Row::Node { hint, child: None, .. } if hint == NOT_RUNNING));
-        assert_eq!(b.activate(tabs), Action::Browser(Op::Start));
-        b.driver().run(&Op::Start).unwrap();
-        assert_eq!(
-            start.started.lock().unwrap()[1].1,
-            Vec::<String>::new(),
-            "bare"
-        );
-    }
-
-    #[test]
-    fn without_ermine_a_search_opens_the_default_browser_and_ermines_rows_are_gone() {
-        let (b, start) = absent();
-        let all = texts(&b.rows_at(&[], 0, ""));
-        for gone in [
-            "New tab",
-            "New pane",
-            "New window",
-            "Private window",
-            "Tabs",
-            "Bookmarks",
-            "Extensions",
-        ] {
-            assert!(!all.contains(&gone.to_string()), "{gone} in {all:?}");
+        // in a search, in a new tab, a pane and a private tab.
+        for verb in [&["open"][..], &["pane-open"], &["open", "--private"]] {
+            assert!(
+                calls.iter().any(|c| c[0] == verb[0]
+                    && c[1].contains("%3Aopen%20-w")
+                    && c[2..] == verb[1..]),
+                "{verb:?} in {calls:?}"
+            );
         }
-        assert!(all.contains(&format!("({NOT_INSTALLED})")), "{all:?}");
-        let rows = b.rows_at(&[], 0, "rust");
-        b.driver().run(&b.op(&rows[0], false).unwrap()).unwrap();
-        let open = rows
-            .iter()
-            .find(|r| matches!(r, Row::Node { text, .. } if text == "Open: rust"))
-            .unwrap();
-        b.driver().run(&b.op(open, false).unwrap()).unwrap();
-        assert_eq!(
-            start.started.lock().unwrap().clone(),
-            [
-                (
-                    PathBuf::from("/usr/bin/open"),
-                    vec!["https://www.google.com/search?q=rust".to_string()]
-                ),
-                (
-                    PathBuf::from("/usr/bin/open"),
-                    vec!["https://www.google.com/search?q=rust".to_string()]
-                ),
-            ]
+        assert!(calls.iter().any(|c| c == &[":open", "-p"]));
+        assert!(calls.iter().any(|c| c == &[":jump"]));
+        // Text that reads as a command is no address: no Open row, and
+        // Open refuses it if asked.
+        assert!(
+            !texts(&b.rows_at(&[], 0, typed))
+                .iter()
+                .any(|t| t.starts_with("Open: ")),
         );
+        for text in [":open -w", "-x.example", ":jump"] {
+            let op = Op::Open {
+                text: text.into(),
+                to: Where::Tab,
+            };
+            assert!(d.run(&op).unwrap_err().contains(":command"), "{text}");
+        }
     }
 
     #[test]
@@ -1946,8 +2173,8 @@ pub(crate) mod tests {
                 "Start page · start.example.net",
             ]
         );
-        assert_eq!(b.op(&rows[0], false), Some(Op::FocusTab(3)));
-        assert_eq!(b.op(&rows[3], false), Some(Op::FocusPane(9)));
+        assert_eq!(b.op(&rows[0], Where::Tab), Some(Op::FocusTab(3)));
+        assert_eq!(b.op(&rows[3], Where::Tab), Some(Op::FocusPane(9)));
         b.driver().run(&Op::FocusTab(3)).unwrap();
         b.driver().run(&Op::FocusPane(9)).unwrap();
         let marks = position(&b, "Bookmarks");
@@ -1966,12 +2193,12 @@ pub(crate) mod tests {
         );
         let wiki = b.rows_at(&[marks, 1, 0], 0, "");
         assert_eq!(texts(&wiki), ["Team space · wiki.work.example"]);
-        let op = b.op(&wiki[0], false).unwrap();
+        let op = b.op(&wiki[0], Where::Tab).unwrap();
         assert_eq!(
             op,
             Op::Bookmark {
                 url: "https://wiki.work.example/display/TEAM".into(),
-                pane: false
+                to: Where::Tab
             }
         );
         b.driver().run(&op).unwrap();
@@ -2009,15 +2236,568 @@ pub(crate) mod tests {
             ["Search Google: Ab Cd", "Search Confluence: Ab Cd"]
         );
         let rows = b.root_rows("Ab Cd");
+        let url = "https://wiki.work.example/dosearchsite.action?queryString=Ab%20Cd";
+        for to in Where::ALL {
+            assert_eq!(
+                b.op(&rows[1], to),
+                Some(Op::Search {
+                    url: url.into(),
+                    to
+                }),
+                "{to:?}: Ermine's features not read yet, the worker asks"
+            );
+        }
+        // A root row has the three keys too.
         assert_eq!(
-            b.op(&rows[1], false),
-            Some(Op::Search {
-                url: "https://wiki.work.example/dosearchsite.action?queryString=Ab%20Cd".into(),
-                pane: false
-            })
+            b.keys(Some(&rows[0])),
+            [
+                "Enter new tab",
+                "Shift+Enter new pane",
+                "Ctrl+Enter private"
+            ]
         );
-        // With Confluence set, the set-up row goes.
-        assert!(!texts(&b.rows_at(&[], 0, "")).contains(&"Set up Confluence search".to_string()));
+        // Set up or not, Confluence has no row of its own: Help says how.
+        for engines in [vec![Engine::google()], b.engines.clone()] {
+            b.set_engines(&engines);
+            assert!(
+                !texts(&b.rows_at(&[], 0, ""))
+                    .iter()
+                    .any(|t| t.contains("Confluence"))
+            );
+        }
+        assert!(HELP.contains("Settings › Browser"));
+    }
+
+    /// `rows` as (text, hint).
+    fn hints(rows: &[Row]) -> Vec<(String, String)> {
+        rows.iter()
+            .map(|r| match r {
+                Row::Node { text, hint, .. } => (text.clone(), hint.clone()),
+                _ => Default::default(),
+            })
+            .collect()
+    }
+
+    fn row(b: &BrowserSource, path: &[usize], q: &str, t: &str) -> Row {
+        b.rows_at(path, 0, q)
+            .into_iter()
+            .find(|r| matches!(r, Row::Node { text, .. } if text == t))
+            .unwrap_or_else(|| panic!("no {t} row for {q:?}"))
+    }
+
+    #[test]
+    fn the_blank_top_is_five_rows_at_most() {
+        let (mut b, _, _) = fake(false);
+        b.set_engines(&with_confluence(
+            &[Engine::google()],
+            "https://wiki.work.example/dosearchsite.action?queryString={}",
+        ));
+        b.on_open();
+        let rows = b.rows_at(&[], 0, "");
+        assert_eq!(
+            hints(&rows),
+            [
+                ("New tab".to_string(), OPEN_KEYS.to_string()),
+                ("Tabs".into(), "every tab and pane; Enter goes to it".into()),
+                ("Bookmarks".into(), "Ermine's bookmarks, by folder".into()),
+                (
+                    "Extensions".into(),
+                    "Ermine's extras: :jump, :prs, :term".into()
+                ),
+                (
+                    "Help".into(),
+                    "the keys; setting up Confluence search".into()
+                ),
+            ]
+        );
+        assert_eq!(rows.len(), tops(Some(&found())).len());
+        assert_eq!(
+            b.search_hint(),
+            "type to search Google / Confluence, or a URL"
+        );
+        b.set_engines(&[Engine::google()]);
+        assert_eq!(b.search_hint(), "type to search Google, or a URL");
+        // Without Ermine's extras: four.
+        let no_extras = Found {
+            extras: false,
+            ..found()
+        };
+        assert_eq!(tops(Some(&no_extras)).len(), 4);
+        let b = BrowserSource::with(
+            Some(no_extras),
+            None,
+            Arc::new(FakeStart::default()),
+            Arc::new(|| true),
+        );
+        assert_eq!(
+            texts(&b.rows_at(&[], 0, "")),
+            ["New tab", "Tabs", "Bookmarks", "Help"]
+        );
+        // Every gone row stays gone.
+        let (b, _, _) = fake(false);
+        let all = texts(&b.rows_at(&[], 0, ""));
+        for gone in [
+            "Search Google…",
+            "Search Confluence…",
+            "Set up Confluence search",
+            "Open URL or search…",
+            "New pane",
+            "New window",
+            "Private window",
+        ] {
+            assert!(!all.contains(&gone.to_string()), "{gone} in {all:?}");
+        }
+    }
+
+    #[test]
+    fn typed_words_go_to_the_engines_and_an_address_is_opened_first() {
+        let (mut b, _, _) = fake(false);
+        b.set_engines(&with_confluence(
+            &[Engine::google()],
+            "https://wiki.work.example/dosearchsite.action?queryString={}",
+        ));
+        assert_eq!(
+            texts(&b.rows_at(&[], 0, "rust lifetimes")),
+            [
+                "Search Google: rust lifetimes",
+                "Search Confluence: rust lifetimes"
+            ]
+        );
+        // The rows it matches come after.
+        assert_eq!(
+            texts(&b.rows_at(&[], 0, "tab")),
+            [
+                "Search Google: tab",
+                "Search Confluence: tab",
+                "New tab",
+                "Tabs"
+            ]
+        );
+        for url in [
+            "docs.rs/serde",
+            "https://x.example/a b",
+            "ermine://start",
+            "localhost",
+            "localhost:3000/api",
+            "devbox:8080",
+            "user@wiki.work.example/x",
+        ] {
+            assert_eq!(
+                texts(&b.rows_at(&[], 0, url)),
+                [
+                    format!("Open: {url}"),
+                    format!("Search Google: {url}"),
+                    format!("Search Confluence: {url}"),
+                ],
+                "{url}"
+            );
+        }
+        for words in [
+            "rust lifetimes",
+            "what is docs.rs",
+            "serde",
+            "e.g.",
+            "foo:bar",
+            ":open -w",
+            "-x.example",
+            ".hidden",
+            "a.b c",
+        ] {
+            assert!(!looks_url(words), "{words}");
+            assert!(
+                !texts(&b.rows_at(&[], 0, words))
+                    .iter()
+                    .any(|t| t.starts_with("Open: ")),
+                "{words}"
+            );
+        }
+        // Words are searched by Pluck's engine, never Ermine's default.
+        let op = b
+            .op(
+                &row(&b, &[], "rust lifetimes", "Search Google: rust lifetimes"),
+                Where::Tab,
+            )
+            .unwrap();
+        assert_eq!(
+            op,
+            Op::Search {
+                url: "https://www.google.com/search?q=rust%20lifetimes".into(),
+                to: Where::Tab
+            }
+        );
+    }
+
+    /// Every key on `row`, each run on a fresh fake: the argv each ran.
+    fn argv_per_key(q: &str, text: &str, private_tabs: bool) -> Vec<Vec<Vec<String>>> {
+        Where::ALL
+            .iter()
+            .map(|&to| {
+                let (mut b, cli, start) = fake(false);
+                cli.private_tabs
+                    .store(private_tabs, std::sync::atomic::Ordering::Relaxed);
+                b.on_open();
+                let path = if text.contains(" · ") {
+                    let marks = position(&b, "Bookmarks");
+                    settle(&mut b, &[marks]);
+                    vec![marks, 1, 0]
+                } else {
+                    vec![]
+                };
+                let op = b.op(&row(&b, &path, q, text), to).unwrap();
+                cli.calls.lock().unwrap().clear();
+                b.driver().run(&op).unwrap();
+                assert!(start.started.lock().unwrap().is_empty());
+                cli.calls.lock().unwrap().clone()
+            })
+            .collect()
+    }
+
+    fn argv(v: &[&[&str]]) -> Vec<Vec<String>> {
+        v.iter()
+            .map(|c| c.iter().map(|a| a.to_string()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn each_key_on_each_opening_row_runs_its_argv_the_url_one_argument() {
+        let raise: &[&str] = &["call", "window.raise"];
+        let version: &[&str] = &["--json", "version"];
+        // New tab: the default page; a pane; a private tab.
+        assert_eq!(
+            argv_per_key("", "New tab", true),
+            [
+                argv(&[
+                    &["--json", "get", "url.default_page"],
+                    &["open", "ermine://start"],
+                    raise
+                ]),
+                argv(&[&["pane-open"], raise]),
+                argv(&[version, &["open", "--private"], raise]),
+            ]
+        );
+        // A search, Open and a bookmark: the URL its own argument.
+        let g = "https://www.google.com/search?q=a%20b%3B%3B%20c";
+        let team = "https://wiki.work.example/display/TEAM";
+        for (q, text, url) in [
+            ("a b;; c", "Search Google: a b;; c", g),
+            ("docs.rs/serde", "Open: docs.rs/serde", "docs.rs/serde"),
+            ("", "Team space · wiki.work.example", team),
+        ] {
+            assert_eq!(
+                argv_per_key(q, text, true),
+                [
+                    argv(&[&["open", url], raise]),
+                    argv(&[&["pane-open", url], raise]),
+                    argv(&[version, &["open", url, "--private"], raise]),
+                ],
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn ctrl_enter_without_private_tabs_runs_nothing_on_a_page() {
+        // Ermine said it has no private tabs (on entering Browser): a
+        // page's Ctrl+Enter is a footer line, and no process runs.
+        let (mut b, cli, start) = fake(false);
+        b.on_open();
+        let wake: Waker = Arc::new(|| {});
+        let t = Instant::now();
+        while known(&b.features).is_none() && t.elapsed() < Duration::from_secs(2) {
+            b.visit(&[], "", &wake);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(known(&b.features), Some(Features::default()));
+        cli.calls.lock().unwrap().clear();
+        let marks = position(&b, "Bookmarks");
+        settle(&mut b, &[marks]);
+        cli.calls.lock().unwrap().clear();
+        let pages = [
+            row(&b, &[], "rust", "Search Google: rust"),
+            row(&b, &[], "docs.rs", "Open: docs.rs"),
+            row(&b, &[marks, 1, 0], "", "Team space · wiki.work.example"),
+        ];
+        for r in &pages {
+            let op = b.op(r, Where::Private).unwrap();
+            assert_eq!(op, Op::Say(NEEDS_NEWER.into()));
+            b.driver().run(&op).unwrap();
+        }
+        assert!(cli.calls.lock().unwrap().is_empty(), "no process");
+        // New tab: Ermine's private window, the fixed :open -p.
+        let op = b.op(&row(&b, &[], "", "New tab"), Where::Private).unwrap();
+        assert_eq!(op, Op::NewPrivate);
+        b.driver().run(&op).unwrap();
+        assert_eq!(
+            cli.calls.lock().unwrap().clone(),
+            argv(&[&[":open", "-p"], &["call", "window.raise"]])
+        );
+        // Not read yet (a root row before Browser was entered): the
+        // worker asks once, then refuses the page without opening it.
+        let (b, cli, start2) = fake(false);
+        let r = &b.root_rows("rust")[0];
+        let op = b.op(r, Where::Private).unwrap();
+        assert_eq!(
+            b.driver().run(&op).unwrap_err(),
+            NEEDS_NEWER,
+            "never opened as a normal page"
+        );
+        assert_eq!(
+            cli.calls.lock().unwrap().clone(),
+            argv(&[&["--json", "version"]])
+        );
+        // Kept for the run: the next one asks nothing.
+        assert_eq!(b.op(r, Where::Private), Some(Op::Say(NEEDS_NEWER.into())));
+        let _ = b.driver().run(&op);
+        assert_eq!(cli.calls.lock().unwrap().len(), 1);
+        assert!(start.started.lock().unwrap().is_empty());
+        assert!(start2.started.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn ctrl_enter_with_private_tabs_opens_a_private_tab() {
+        let (mut b, cli, _) = fake(false);
+        cli.private_tabs
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        b.on_open();
+        settle_top(&mut b);
+        assert!(known(&b.features).unwrap().private_tabs());
+        let feats = parse_features(VERSION_FEATURES);
+        assert_eq!(feats.0, ["private-tabs", "single-window"]);
+        assert_eq!(
+            parse_features(VERSION_OLD),
+            Features::default(),
+            "missing: none"
+        );
+        assert_eq!(parse_features("not json"), Features::default());
+        cli.calls.lock().unwrap().clear();
+        let r = row(&b, &[], "rust", "Search Google: rust");
+        let op = b.op(&r, Where::Private).unwrap();
+        b.driver().run(&op).unwrap();
+        assert_eq!(
+            cli.calls.lock().unwrap()[0],
+            ["open", "https://www.google.com/search?q=rust", "--private"]
+        );
+        // The footer has the three keys on every row that opens a page,
+        // Enter alone elsewhere.
+        let open3 = [
+            "Enter new tab",
+            "Shift+Enter new pane",
+            "Ctrl+Enter private",
+        ];
+        for (q, t) in [
+            ("", "New tab"),
+            ("rust", "Search Google: rust"),
+            ("x.example", "Open: x.example"),
+        ] {
+            assert_eq!(b.keys(Some(&row(&b, &[], q, t))), open3, "{t}");
+        }
+        assert_eq!(b.keys(Some(&row(&b, &[], "", "Tabs"))), ["Enter open"]);
+        assert_eq!(b.keys(Some(&row(&b, &[], "", "Help"))), ["Enter"]);
+    }
+
+    /// Visit the top until the features are read.
+    fn settle_top(b: &mut BrowserSource) {
+        let wake: Waker = Arc::new(|| {});
+        let t = Instant::now();
+        while known(&b.features).is_none() && t.elapsed() < Duration::from_secs(2) {
+            b.visit(&[], "", &wake);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn tabs_and_extensions_take_enter_only_and_a_private_tab_says_so() {
+        let (mut b, cli, _) = fake(false);
+        b.on_open();
+        let tabs = position(&b, "Tabs");
+        b.tabs = Load::Ready(parse_tabs(TABS_PRIVATE).unwrap());
+        let rows = b.rows_at(&[tabs], 0, "");
+        let tags: Vec<String> = rows
+            .iter()
+            .map(|r| match r {
+                Row::Node { tag, .. } => tag.clone(),
+                _ => String::new(),
+            })
+            .collect();
+        assert_eq!(
+            texts(&rows),
+            ["Example Docs · docs.example.com", "Bank · bank.example.com"]
+        );
+        assert_eq!(tags, ["current", "private"]);
+        assert_eq!(b.op(&rows[1], Where::Tab), Some(Op::FocusTab(11)));
+        for to in [Where::Pane, Where::Private] {
+            let Some(Op::Say(said)) = b.op(&rows[1], to) else {
+                panic!("{to:?}");
+            };
+            assert_eq!(
+                said,
+                format!("{} does nothing here: Enter goes to it", to.key())
+            );
+        }
+        assert_eq!(b.keys(Some(&rows[1])), ["Enter go to it"]);
+        let extras = position(&b, "Extensions");
+        settle(&mut b, &[extras]);
+        let jump = &b.rows_at(&[extras], 0, "")[0];
+        assert_eq!(b.op(jump, Where::Tab), Some(Op::Extra(":jump")));
+        assert!(
+            matches!(b.op(jump, Where::Private), Some(Op::Say(s)) if s.contains("Enter runs it"))
+        );
+        assert_eq!(b.keys(Some(jump)), ["Enter run it"]);
+        // Saying so ran nothing.
+        assert!(
+            !cli.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c[0] == "focus" || c[0] == ":jump")
+        );
+    }
+
+    #[test]
+    fn no_process_per_keypress_or_query_change() {
+        let (mut b, cli, _) = fake(false);
+        cli.private_tabs
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        b.set_engines(&with_confluence(
+            &[Engine::google()],
+            "https://wiki.work.example/dosearchsite.action?queryString={}",
+        ));
+        b.on_open();
+        settle_top(&mut b);
+        let wake: Waker = Arc::new(|| {});
+        let mut q = String::new();
+        for c in "docs.rs/serde lifetimes".chars() {
+            q.push(c);
+            b.visit(&[], &q, &wake);
+            for r in b.rows_at(&[], 0, &q) {
+                let _ = b.keys(Some(&r));
+                for to in Where::ALL {
+                    let _ = b.op(&r, to);
+                }
+            }
+            let _ = b.root_rows(&q);
+        }
+        // Entering again keeps what Ermine said.
+        b.on_open();
+        settle_top(&mut b);
+        b.visit(&[], "", &wake);
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(
+            cli.calls.lock().unwrap().clone(),
+            argv(&[&["--json", "version"]]),
+            "the features once, nothing per key"
+        );
+    }
+
+    #[test]
+    fn not_running_a_search_starts_ermine_on_it_and_the_rest_say_so() {
+        let (mut b, cli, start) = fake(true);
+        let rows = b.rows_at(&[], 0, "ab");
+        let op = b.op(&rows[0], Where::Tab).unwrap();
+        let said = b.driver().run(&op).unwrap();
+        assert_eq!(said, "starting Ermine…");
+        assert_eq!(cli.calls.lock().unwrap()[0][0], "open");
+        assert_eq!(
+            start.started.lock().unwrap().clone(),
+            [(
+                PathBuf::from("/x/Ermine.app/Contents/MacOS/ermine"),
+                vec!["https://www.google.com/search?q=ab".to_string()]
+            )]
+        );
+        // The probe on entering (a connect, no process) says so too, and
+        // the top is the same five rows.
+        b.on_open();
+        let rows = b.rows_at(&[], 0, "");
+        assert_eq!(
+            texts(&rows),
+            ["New tab", "Tabs", "Bookmarks", "Extensions", "Help"]
+        );
+        let new_tab = &rows[0];
+        assert!(matches!(new_tab, Row::Node { hint, .. } if hint == NOT_RUNNING));
+        for to in Where::ALL {
+            assert_eq!(b.op(new_tab, to), Some(Op::Start), "{to:?}");
+        }
+        let tabs = &rows[position(&b, "Tabs")];
+        assert!(matches!(tabs, Row::Node { hint, child: None, .. } if hint == NOT_RUNNING));
+        assert_eq!(b.activate(tabs), Action::Browser(Op::Start));
+        b.driver().run(&Op::Start).unwrap();
+        assert_eq!(
+            start.started.lock().unwrap()[1].1,
+            Vec::<String>::new(),
+            "bare"
+        );
+        // No features read while it is down; Ctrl+Enter on a page says to
+        // start it first, and nothing runs.
+        let wake: Waker = Arc::new(|| {});
+        for _ in 0..3 {
+            b.visit(&[], "", &wake);
+        }
+        let n = cli.calls.lock().unwrap().len();
+        let r = row(&b, &[], "ab", "Search Google: ab");
+        assert_eq!(b.op(&r, Where::Private), Some(Op::Say(PRIVATE_DOWN.into())));
+        assert_eq!(cli.calls.lock().unwrap().len(), n);
+        // A root row (no probe there) reaches the worker: Ermine starts
+        // bare, never on the page.
+        let (b, _, start) = fake(true);
+        let op = b.op(&b.root_rows("ab")[0], Where::Private).unwrap();
+        b.driver().run(&op).unwrap();
+        assert_eq!(
+            start.started.lock().unwrap()[0].1,
+            Vec::<String>::new(),
+            "bare"
+        );
+    }
+
+    #[test]
+    fn without_ermine_a_search_opens_the_default_browser_and_ermines_rows_are_gone() {
+        let (b, start) = absent();
+        let all = texts(&b.rows_at(&[], 0, ""));
+        assert_eq!(all, [format!("({NOT_INSTALLED})"), "Help".into()]);
+        assert_eq!(tops(None).len(), 2);
+        let rows = b.rows_at(&[], 0, "rust");
+        assert_eq!(texts(&rows)[..1], ["Search Google: rust"]);
+        assert!(!texts(&rows).iter().any(|t| t.starts_with("Open: ")));
+        b.driver()
+            .run(&b.op(&rows[0], Where::Tab).unwrap())
+            .unwrap();
+        b.driver()
+            .run(&b.op(&rows[0], Where::Pane).unwrap())
+            .unwrap();
+        for q in ["docs.rs/serde", "localhost:3000"] {
+            let open = row(&b, &[], q, &format!("Open: {q}"));
+            b.driver().run(&b.op(&open, Where::Tab).unwrap()).unwrap();
+            assert_eq!(
+                b.op(&open, Where::Private),
+                Some(Op::Say(PRIVATE_NO_ERMINE.into()))
+            );
+        }
+        assert_eq!(
+            b.op(&rows[0], Where::Private),
+            Some(Op::Say(PRIVATE_NO_ERMINE.into()))
+        );
+        assert_eq!(
+            b.keys(Some(&rows[0])),
+            ["Enter open in the default browser"]
+        );
+        let opened: Vec<String> = start
+            .started
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(p, a)| {
+                assert_eq!(p, Path::new("/usr/bin/open"));
+                a[0].clone()
+            })
+            .collect();
+        assert_eq!(
+            opened,
+            [
+                "https://www.google.com/search?q=rust",
+                "https://www.google.com/search?q=rust",
+                "https://docs.rs/serde",
+                "http://localhost:3000",
+            ]
+        );
     }
 
     #[test]
