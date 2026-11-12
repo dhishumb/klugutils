@@ -412,7 +412,8 @@ command line.
 | `Ctrl+Backspace` | panel | Delete the item |
 | `Ctrl+,` | panel | Open Settings |
 | `Esc` | panel | Close (in a source opened from the launcher: back). Clicking elsewhere leaves the panel open (3.22.1) |
-| `Ctrl+Shift+h` | panel, any view | Tuck it away with everything kept (a run keeps going); `Ctrl+Shift+v` brings it back as it was |
+| `Ctrl+Shift+h` | panel, any view | Tuck it away with everything kept (a run keeps going); `Ctrl+Shift+h` again or `Ctrl+Shift+v` brings it back as it was |
+| `Ctrl+Shift+h` | anywhere, only while something is tucked | Bring it back as it was, even after another view opened meanwhile (3.25.3) |
 | `Enter` / `Right` · `Left` | launcher | Open a source or a group · back one level |
 | `Enter` · `Ctrl+Backspace` | Processes | SIGTERM · SIGKILL the process; the panel stays open |
 | `Enter` / `Tab` · `Shift+Tab` | note editor | Label → body · body → label |

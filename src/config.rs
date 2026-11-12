@@ -162,10 +162,20 @@ pub struct Config {
     pub viewer_width: Frac,
     pub viewer_height: Frac,
     /// Per kind of reading view (`json`, `code`, `run`, `ask`, `preview`,
-    /// `text`, `detail`, `edit`): whether it opens expanded. Missing: yes.
+    /// `text`, `detail`, `edit`): whether it opens expanded. Missing:
+    /// `EXPANDED_KINDS` only (3.25.3; every kind before).
     /// `Ctrl+Shift+m` in the view flips and saves it.
     pub viewer_expand: BTreeMap<String, bool>,
 }
+
+/// The reading views that open expanded until `Ctrl+Shift+m` says
+/// otherwise (3.25.3): code search's, a code hit's lines (`code`) and the
+/// hit list with its preview (`preview`). "the pane that opens for
+/// response is really large. i think it might be too large for most
+/// things that require pluck. code search yes but rest of them its too
+/// much" (the user): `ask`, `run`, `json`, `text`, `detail` and `edit`
+/// open compact.
+pub const EXPANDED_KINDS: [&str; 2] = ["code", "preview"];
 
 /// A search engine of the Browser entry (3.22.0): its row's name and its
 /// URL template.
@@ -432,6 +442,15 @@ fn load_from(p: &std::path::Path) -> Option<Config> {
 }
 
 impl Config {
+    /// Whether a reading view of `kind` opens expanded: the user's choice
+    /// for it (`viewer_expand`), else `EXPANDED_KINDS`.
+    pub fn expands(&self, kind: &str) -> bool {
+        self.viewer_expand
+            .get(kind)
+            .copied()
+            .unwrap_or(EXPANDED_KINDS.contains(&kind))
+    }
+
     /// Clamp hand-edited values into the ranges the Settings panel enforces,
     /// so a `history_size` of 0 or a 4 GB `max_entry_bytes` can't slip in
     /// through config.json.
@@ -747,7 +766,7 @@ mod tests {
             (cfg.viewer_width, cfg.viewer_height),
             (Frac(0.72), Frac(0.78))
         );
-        assert!(cfg.viewer_expand.is_empty(), "every kind expanded");
+        assert!(cfg.viewer_expand.is_empty(), "nothing set: the defaults");
         // With them: kept as written, and the same after a save.
         let mut set = cfg.clone();
         set.browser_hotkey = "Ctrl+Shift+b".into();
@@ -837,5 +856,30 @@ mod tests {
         assert_eq!(again, cfg);
         assert!(!rewrite, "a clean file is not rewritten again");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 3.25.3: a fresh config opens only code search expanded; a kind the
+    /// user set with Ctrl+Shift+m keeps the user's value, either way, and
+    /// a 3.22 config that set some kinds keeps them.
+    #[test]
+    fn only_code_search_opens_expanded_and_a_kind_set_keeps_its_value() {
+        let cfg = Config::default();
+        for k in ["json", "run", "text", "detail", "ask", "edit"] {
+            assert!(!cfg.expands(k), "{k} opens compact");
+        }
+        assert!(cfg.expands("code"), "a code hit's lines open expanded");
+        assert!(cfg.expands("preview"), "code search's hit list too");
+        let (set, rewrite) =
+            parse(r#"{"viewer_expand": {"json": true, "code": false, "run": true}}"#).unwrap();
+        assert!(!rewrite);
+        assert!(
+            set.expands("json") && set.expands("run"),
+            "set expanded: kept"
+        );
+        assert!(!set.expands("code"), "set compact: kept");
+        assert!(
+            !set.expands("ask") && set.expands("preview"),
+            "the rest: defaults"
+        );
     }
 }

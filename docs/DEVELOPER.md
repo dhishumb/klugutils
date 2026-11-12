@@ -418,7 +418,22 @@ reads the item again without a dialog, since its cdhash was allowed.
    search, an edit, a pending menu); only revealed values are masked
    (`Source::on_tuck`). The toggle then calls `untuck` (no `enter_view`),
    sized by `rows_on_show` from `TUCKED_ROWS`; any other show goes through
-   `show` and switches as on a visible panel.
+   `show` and switches as on a visible panel. 3.25.3: `show` first calls
+   `set_aside`, which moves the tucked view-level state (view, Kludge's
+   `start`, mode, search, highlight, detail and its run flags and scroll,
+   the JSON cache) into `PluckApp::aside` (`Aside`) instead of letting
+   `enter_view` replace it; nothing is closed, so a run keeps writing its
+   source's buffer. A pending menu is not set aside; a form sets aside
+   its `form_back`. `back_from_aside` puts it back through `enter_view`
+   (and `Source::enter_at`, `open_detail` again) and overwrites the
+   fields. `has_tucked` (`tucked || aside`) drives `sync_tuck_key`:
+   `main::tuck_hotkey` registers `TUCK_KEY` as a global hotkey
+   (`Event::Untuck`, `Hotkeys::set_tuck`, kept across `apply`) only
+   while something is tucked; a failure is logged and said once in the
+   footer (`tuck_key_note`). In the panel `TUCK_KEY` goes back to an
+   aside rather than tucking over it; `tuck` with one (a direct call)
+   replaces it and logs so. `footer_text` prefixes `Ctrl+Shift+h back to
+   <what>` (`label_of`) while there is an aside.
 
 ### Paste path
 
@@ -1690,7 +1705,10 @@ each:
     reading view's keys in order while they fit, then `Ctrl+Shift+m more
     room`. Measured headless 2026-11-11 (`room_to_read_compact_vs_expanded`,
     1512 × 945 visible frame): 14 lines compact, 35 expanded, in the JSON
-    viewer and the code view.
+    viewer and the code view. 3.25.3: a kind with no `viewer_expand`
+    entry opens expanded only if it is in `config::EXPANDED_KINDS`
+    (`code`, `preview`: code search); `Config::expands` is the one rule
+    `PluckApp::expanded` asks.
 
 ## Gotchas, in the order we hit them
 

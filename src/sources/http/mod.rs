@@ -101,6 +101,9 @@ HTTP in Pluck (3.18.0): Kludge's HTTP verbs, the same kludge CLI.
                  coloured; over 2 MB or not JSON: as it came)
                  Ctrl+c: copy the body as received   Ctrl+j: copy it pretty
                  Ctrl+e: show what is masked   Ctrl+k: stop it
+                 opens compact (3.25.3); Ctrl+Shift+m: more room (kept for runs)
+                 Ctrl+Shift+h: tuck it away, still running; Ctrl+Shift+h again,
+                   from any app, brings it back as it was
   JSON           a send's body, a provider's, a history entry's (3.19.0):
                  Up Down PageUp PageDown Home End: the cursor line
                  Left: fold, or up to the parent (nothing to do: back)

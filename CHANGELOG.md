@@ -1,5 +1,35 @@
 # Changelog
 
+## v3.25.3 — 2026-11-12
+
+- **Reading views open compact; only code search opens expanded.** "the
+  pane that opens for response is really large. i think it might be too
+  large for most things that require pluck. code search yes but rest of
+  them its too much." A code hit's lines and the code search's list with
+  its preview open expanded, as before. An HTTP reply and any other run,
+  Ask's answer, the JSON viewer, a clipboard item or note opened with
+  `Ctrl+o`, any other detail, and Edit and send open compact.
+  `Ctrl+Shift+m` still gives a view more room and keeps it for its kind;
+  a kind you already set keeps your setting.
+- **What is tucked away is kept.** "the tuck away works great but when i
+  bring it back its a new start i have lost what i was tucking away."
+  Only `Ctrl+Shift+v` brought a tucked panel back; any other hotkey (the
+  launcher, Browser, HTTP …), `pluck show` or a menu replaced it with
+  its own view. Now that view opens as usual and what was tucked waits
+  beside it: a run keeps going and keeps all it prints.
+  - **`Ctrl+Shift+h` brings it back** as it was: the view, a run and its
+    output, the search and the highlight. While something is tucked it
+    is a global hotkey, from any app; it is registered only then, so
+    other apps keep `Ctrl+Shift+h` the rest of the time. In the panel,
+    with nothing waiting, it still tucks. If another app holds it, the
+    footer says so once and `Ctrl+Shift+v` still brings it back.
+  - **The footer** of every view starts with `Ctrl+Shift+h back to
+    <what>` while something waits, e.g. `Ctrl+Shift+h back to HTTP run:
+    kludge http send get-items`.
+  - A pending `pluck menu` is still answered by the other view, and the
+    Import curl and Edit and send forms still close (what is typed can
+    hold a token); the view a form was opened from waits instead.
+
 ## v3.25.2 — 2026-11-11
 
 - **Debug set and app names Kludge 8.0 takes.** Kludge names a debug

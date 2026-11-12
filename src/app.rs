@@ -156,6 +156,32 @@ struct OpenDetail {
     id: u64,
 }
 
+/// What was tucked away, set aside while another view shows (3.25.3:
+/// "the tuck away works great but when i bring it back its a new start i
+/// have lost what i was tucking away", the user). The view-level state
+/// `enter_view` would replace; a run's output is its source's (its thread
+/// keeps writing it), so a run set aside keeps going and keeps all it
+/// says. `TUCK_KEY` (or the toggle, on a closed panel) brings it back.
+struct Aside {
+    /// What the footer names: `Ctrl+Shift+h back to <what>`.
+    what: String,
+    view: View,
+    /// Kludge's entry (`Source::enter_at`) when the view is in Kludge:
+    /// another view may open Kludge at another.
+    start: Option<root::Start>,
+    mode: Mode,
+    query: String,
+    selected: usize,
+    search_from: Option<usize>,
+    detail: Option<OpenDetail>,
+    detail_run: bool,
+    detail_follow: bool,
+    detail_rows: Option<usize>,
+    detail_offset: f32,
+    /// The JSON view's folds and cursor (the highlight in a reading view).
+    json: jsonui::JsonCache,
+}
+
 /// Where the note editor was opened from, which decides where Esc goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NoteFrom {
@@ -373,13 +399,51 @@ thread_local! {
 }
 
 /// The rows of a panel tucked away (3.22.1, `TUCK_KEY`); 0: none is.
-/// The toggle brings it back at that size.
+/// The toggle (3.25.3: and the global `TUCK_KEY`) brings it back at that
+/// size, set aside or not.
 static TUCKED_ROWS: AtomicUsize = AtomicUsize::new(0);
 
 /// The rows a tucked panel (`tucked`, its rows) comes back with: the
-/// toggle brings it back as it was; any other show opens its own view.
+/// toggle and `Event::Untuck` bring it back as it was; any other show
+/// opens its own view.
 fn tucked_rows(event: Event, tucked: Option<usize>) -> Option<usize> {
-    tucked.filter(|_| event == Event::Toggle)
+    tucked.filter(|_| matches!(event, Event::Toggle | Event::Untuck))
+}
+
+/// The global `TUCK_KEY` on or off (3.25.3, `main::tuck_hotkey`); tests
+/// only note what was asked (`TUCK_KEY_ASKED`).
+#[cfg(not(test))]
+fn register_tuck_key(on: bool) -> Result<(), String> {
+    crate::tuck_hotkey(on)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What this test thread asked of the global `TUCK_KEY`, in order.
+    static TUCK_KEY_ASKED: std::cell::RefCell<Vec<bool>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The next registration fails with this.
+    static TUCK_KEY_FAILS: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn register_tuck_key(on: bool) -> Result<(), String> {
+    TUCK_KEY_ASKED.with(|a| a.borrow_mut().push(on));
+    match TUCK_KEY_FAILS.with(|f| f.borrow_mut().take()) {
+        Some(e) if on => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// A tucked view's name cut for the footer (3.25.3): at most 40
+/// characters, `…` for the rest.
+fn cut_label(s: &str) -> String {
+    const MOST: usize = 40;
+    if s.chars().count() <= MOST {
+        return s.to_string();
+    }
+    let mut t: String = s.chars().take(MOST - 1).collect();
+    t.push('…');
+    t
 }
 
 /// The clipboard's current section (`Tab::index`): ⌃⇧v reopens it, and
@@ -551,7 +615,8 @@ fn fit_crumbs(crumbs: &[String], fits: impl Fn(&str) -> bool) -> String {
 /// The expanded viewer's key (3.22.0). Ctrl+Shift+f, the plan's first
 /// pick, formats JSON in the note editor; Ctrl+Shift+m is the plan's
 /// second (in the note editor, which is no reading view, it stays
-/// monospace).
+/// monospace). 3.25.3: only code search's views open expanded until it
+/// is pressed (`config::EXPANDED_KINDS`); the rest open compact.
 pub const EXPAND_KEY: &str = "Ctrl+Shift+m";
 
 /// Tucks the panel away (3.22.1: "can i get a keybind to move it back? if
@@ -561,6 +626,11 @@ pub const EXPAND_KEY: &str = "Ctrl+Shift+m";
 /// Taken before every view's keys. (Settings suggested it once for the
 /// HTTP hotkey, a global chord that would take it from the panel; the
 /// example is now `Ctrl+Shift+u`.)
+///
+/// 3.25.3: while something is tucked it is also a global hotkey
+/// (`Event::Untuck`, registered only then, so other apps keep it the rest
+/// of the time) that brings it back; and another show sets the tucked
+/// view aside (`Aside`) instead of replacing it.
 pub const TUCK_KEY: &str = "Ctrl+Shift+h";
 
 /// A reading view's footer (3.22.0): compact, its keys in their order
@@ -684,6 +754,15 @@ pub struct PluckApp {
     /// Tucked away (`TUCK_KEY`): hidden with its state kept; the toggle
     /// brings it back as it was (`untuck`).
     tucked: bool,
+    /// What was tucked, set aside while another view shows (3.25.3):
+    /// `TUCK_KEY` brings it back (`back_from_aside`).
+    aside: Option<Box<Aside>>,
+    /// The global `TUCK_KEY` was last asked on (3.25.3): while something
+    /// is tucked (`has_tucked`).
+    tuck_key: bool,
+    /// Why the global `TUCK_KEY` could not be registered: said once in
+    /// the footer the next time the panel shows.
+    tuck_key_note: Option<String>,
     window_configured: bool,
     /// Can we synthesize the paste keystroke? Re-checked on every show so
     /// the footer hint clears as soon as the grant lands (no restart).
@@ -814,6 +893,9 @@ impl PluckApp {
             focus_click: false,
             handoff: false,
             tucked: false,
+            aside: None,
+            tuck_key: false,
+            tuck_key_note: None,
             window_configured: false,
             monitor: None,
             applied: None,
@@ -901,6 +983,9 @@ impl PluckApp {
             focus_click: false,
             handoff: false,
             tucked: false,
+            aside: None,
+            tuck_key: false,
+            tuck_key_note: None,
             window_configured: true,
             monitor: None,
             applied: None,
@@ -2257,10 +2342,10 @@ impl PluckApp {
     }
 
     /// Whether the panel is the expanded viewer now: a reading view whose
-    /// kind is not set compact (`viewer_expand`, Ctrl+Shift+m).
+    /// kind opens expanded (3.25.3: code search's, `config::EXPANDED_KINDS`,
+    /// unless the user set it otherwise with Ctrl+Shift+m, `viewer_expand`).
     fn expanded(&self) -> bool {
-        self.reading_kind()
-            .is_some_and(|k| self.cfg.viewer_expand.get(k).copied().unwrap_or(true))
+        self.reading_kind().is_some_and(|k| self.cfg.expands(k))
     }
 
     /// How the open reading view's text is set (3.22.0).
@@ -2302,9 +2387,10 @@ impl PluckApp {
     }
 
     /// Show the panel on `view` (or, already visible, switch to it). A
-    /// tucked panel switches as a visible one does (`enter_view`: a run
-    /// view closes, the run goes on).
+    /// tucked panel's view is set aside first (3.25.3, `set_aside`), not
+    /// replaced: `TUCK_KEY` brings it back.
     fn show(&mut self, ctx: &egui::Context, view: View) {
+        self.set_aside();
         self.wake_up();
         self.enter_view(view);
         self.reveal_panel(ctx);
@@ -2316,7 +2402,204 @@ impl PluckApp {
     fn untuck(&mut self, ctx: &egui::Context) {
         say!("panel back from tucked away");
         self.wake_up();
+        self.set_tucked(false);
         self.reveal_panel(ctx);
+    }
+
+    /// Something is tucked (3.25.3): the panel hidden with its view
+    /// (`tucked`), or that view set aside while another shows (`aside`).
+    fn has_tucked(&self) -> bool {
+        self.tucked || self.aside.is_some()
+    }
+
+    /// The global `TUCK_KEY`, the toggle on a closed panel, or `TUCK_KEY`
+    /// in the panel while something is set aside (3.25.3): back to what
+    /// is tucked, as it was.
+    fn back_to_tucked(&mut self, ctx: &egui::Context) {
+        if self.tucked {
+            self.untuck(ctx);
+        } else if self.aside.is_some() {
+            self.back_from_aside(ctx);
+        } else {
+            // The key was let go of meanwhile; `main::dispatch` may have
+            // put the window up for it.
+            say!("{TUCK_KEY}: nothing is tucked");
+            if !self.visible {
+                self.hide(ctx);
+            }
+        }
+    }
+
+    /// Another show on a tucked panel (3.25.3): its view goes aside
+    /// (`Aside`) instead of being replaced, a run and its output, the
+    /// search and the highlight; the show then opens its own view. What
+    /// cannot wait there goes as a show always made it go: a pending
+    /// `pluck menu` (the show answers or replaces it) and a form (what is
+    /// typed in it can hold a token, and HTTP has one form: the view it
+    /// was opened from is set aside instead).
+    fn set_aside(&mut self) {
+        if !self.tucked {
+            return;
+        }
+        self.tucked = false;
+        // The note is saved, as leaving the editor does.
+        self.commit_note();
+        let form = matches!(self.view, View::ImportCurl | View::EditSend);
+        let aside = if self.open_source() == Some(SourceId::Menu) {
+            say!("panel: a tucked pluck menu is not set aside (the show answers it)");
+            None
+        } else if form {
+            // `enter_view` closes the form; where it came from waits.
+            self.form_back.take().map(|(view, selected)| Aside {
+                what: self.label_of(&view, None),
+                start: self.start_of(&view),
+                view,
+                mode: Mode::Search,
+                query: String::new(),
+                selected,
+                search_from: None,
+                detail: None,
+                detail_run: false,
+                detail_follow: false,
+                detail_rows: None,
+                detail_offset: 0.0,
+                json: None,
+            })
+        } else {
+            // A key being edited goes, as on any other view change (and a
+            // value typed for it with it: it can be a secret).
+            let editing = matches!(self.mode, Mode::KeyName | Mode::KeyValue);
+            let detail = self.detail.take();
+            let view = std::mem::replace(&mut self.view, View::Root);
+            Some(Aside {
+                what: self.label_of(&view, detail.as_ref()),
+                start: self.start_of(&view),
+                view,
+                mode: if editing { Mode::Search } else { self.mode },
+                query: if editing {
+                    String::new()
+                } else {
+                    std::mem::take(&mut self.query)
+                },
+                selected: self.selected,
+                search_from: self.search_from.take(),
+                detail,
+                detail_run: self.detail_run,
+                detail_follow: self.detail_follow,
+                detail_rows: self.detail_rows,
+                detail_offset: self.detail_offset,
+                json: self.json.take(),
+            })
+        };
+        if let Some(a) = aside {
+            say!("panel: what was tucked is set aside ({})", a.what);
+            self.aside = Some(Box::new(a));
+        }
+        // Nothing set aside: nothing tucked any more.
+        self.set_tucked(false);
+    }
+
+    /// `TUCK_KEY` while what was tucked is set aside (3.25.3): the view it
+    /// was in, a run and its output (all of it, and what came in
+    /// meanwhile), the search and the highlight; the view shown now
+    /// closes, as on any show.
+    fn back_from_aside(&mut self, ctx: &egui::Context) {
+        let Some(a) = self.aside.take() else {
+            return;
+        };
+        say!("panel back to what was tucked ({})", a.what);
+        self.wake_up();
+        if let Some(st) = a.start
+            && let Some(k) = self.registry.get_mut(SourceId::Kludge)
+        {
+            k.enter_at(st);
+        }
+        self.enter_view(a.view);
+        self.mode = a.mode;
+        self.query = a.query;
+        self.selected = a.selected;
+        self.search_from = a.search_from;
+        if let Some(d) = a.detail {
+            // Fetched again if the source dropped it meanwhile (a run's is
+            // its output, kept); a run is watched again.
+            let wake = self.waker(ctx);
+            if let Some(s) = self.registry.get_mut(d.source) {
+                s.open_detail(d.id, &wake);
+            }
+            self.detail = Some(d);
+            self.detail_run = a.detail_run;
+            self.detail_follow = a.detail_follow;
+            self.detail_rows = a.detail_rows;
+            self.detail_offset = a.detail_offset;
+            self.detail_max = 0.0;
+            self.detail_scroll = (!a.detail_follow).then_some(a.detail_offset);
+            self.json = a.json;
+        }
+        self.set_tucked(false);
+        self.reveal_panel(ctx);
+    }
+
+    /// What was set aside goes for good (3.25.3): its detail is closed as
+    /// a show would have closed it (a token view drops its token).
+    fn drop_aside(&mut self) {
+        if let Some(a) = self.aside.take()
+            && let Some(d) = a.detail
+            && let Some(s) = self.registry.get_mut(d.source)
+        {
+            s.close_detail(d.id);
+        }
+    }
+
+    /// Kludge's entry when `view` is in Kludge (`Aside::start`).
+    fn start_of(&self, view: &View) -> Option<root::Start> {
+        match view {
+            View::In {
+                source: SourceId::Kludge,
+                ..
+            } => self.registry.kludge.as_ref().and_then(|k| k.start()),
+            _ => None,
+        }
+    }
+
+    /// What the footer calls a tucked view (3.25.3, `Ctrl+Shift+h back to
+    /// <what>`): a run by its source and what it runs (`HTTP run: kludge
+    /// http send get-items`), a detail by its title, a tree level by its
+    /// breadcrumb, anything else by its name.
+    fn label_of(&self, view: &View, detail: Option<&OpenDetail>) -> String {
+        let name = |id: SourceId| {
+            self.registry
+                .get(id)
+                .map_or_else(|| id.log_name().to_string(), |s| s.name().to_string())
+        };
+        if let Some(d) = detail {
+            let title = self
+                .registry
+                .get(d.source)
+                .and_then(|s| s.detail(d.id))
+                .map(|c| c.title)
+                .unwrap_or_default();
+            let title = cut_label(&title);
+            return match (self.detail_run, title.is_empty()) {
+                (true, true) => format!("{} run", name(d.source)),
+                (true, false) => format!("{} run: {title}", name(d.source)),
+                (false, true) => name(d.source),
+                (false, false) => title,
+            };
+        }
+        match view {
+            View::Root => "the launcher".into(),
+            View::Group { id, .. } => root::group_of(*id).label.to_string(),
+            View::In { source, trail, .. } => match self.registry.get(*source) {
+                Some(s) if s.is_tree() && !trail.path.is_empty() => {
+                    cut_label(&s.crumbs(&trail.path).join(" › "))
+                }
+                _ => name(*source),
+            },
+            View::Note { .. } if self.note.label.trim().is_empty() => "a note".into(),
+            View::Note { .. } => format!("note: {}", cut_label(self.note.label.trim())),
+            View::ImportCurl => "Import curl".into(),
+            View::EditSend => "Edit and send".into(),
+        }
     }
 
     /// Before a hidden panel shows: the app to hand focus back to, the
@@ -2329,18 +2612,42 @@ impl PluckApp {
             self.accessibility_ok = platform::accessibility_trusted(false);
             self.monitor = platform::cursor_monitor();
         }
-        self.set_tucked(false);
     }
 
     fn set_tucked(&mut self, on: bool) {
         if self.tucked != on {
             self.tucked = on;
-            let rows = if on {
-                self.applied.map_or(self.cfg.panel_rows, |a| a.1).max(1)
-            } else {
-                0
-            };
-            TUCKED_ROWS.store(rows, Ordering::Release);
+            if on {
+                let rows = self.applied.map_or(self.cfg.panel_rows, |a| a.1).max(1);
+                TUCKED_ROWS.store(rows, Ordering::Release);
+            }
+        }
+        // Set aside, it keeps its rows (and the key) until it is back.
+        if !self.has_tucked() {
+            TUCKED_ROWS.store(0, Ordering::Release);
+        }
+        self.sync_tuck_key();
+    }
+
+    /// The global `TUCK_KEY` (3.25.3): registered while something is
+    /// tucked, unregistered once nothing is, so other apps keep it the
+    /// rest of the time. A failure is logged (by `main`) and said once in
+    /// the footer; the toggle and the key in the panel still bring it
+    /// back.
+    fn sync_tuck_key(&mut self) {
+        let want = self.has_tucked();
+        if want == self.tuck_key {
+            return;
+        }
+        self.tuck_key = want;
+        if let Err(e) = register_tuck_key(want)
+            && want
+        {
+            say!("panel: {TUCK_KEY} is not global while tucked: {e}");
+            self.tuck_key_note = Some(format!(
+                "{TUCK_KEY} could not be taken from other apps ({e}); {} brings it back",
+                self.cfg.toggle_hotkey
+            ));
         }
     }
 
@@ -2348,6 +2655,10 @@ impl PluckApp {
     fn reveal_panel(&mut self, ctx: &egui::Context) {
         let rows = self.wanted_rows(self.list_len(self.rows().len()));
         self.reposition(ctx, rows);
+        // Said once (3.25.3): the tuck key could not be made global.
+        if let Some(note) = self.tuck_key_note.take() {
+            self.status = Some((note, Instant::now()));
+        }
         let what = match &self.view {
             View::Root => "root",
             View::Group { .. } => "group",
@@ -2479,9 +2790,17 @@ impl PluckApp {
     /// is needed), the search, a key being edited and a pending `pluck
     /// menu` all stay. Only what is shown revealed is masked again. A run
     /// that ends meanwhile does not bring it back: the toggle does.
+    ///
+    /// 3.25.3: what was tucked before and set aside is replaced (said in
+    /// the log). `TUCK_KEY` in the panel brings that back instead
+    /// (`back_to_tucked`), so only a direct call gets here with one.
     fn tuck(&mut self, ctx: &egui::Context) {
         if !self.visible {
             return;
+        }
+        if let Some(what) = self.aside.as_ref().map(|a| a.what.clone()) {
+            say!("panel: tucking replaces what was tucked before ({what})");
+            self.drop_aside();
         }
         // The note is saved, as the autosave would.
         if self.in_note() && self.note.changed_at.is_some() {
@@ -2535,12 +2854,15 @@ impl PluckApp {
             Event::Toggle => {
                 if self.visible {
                     self.hide(ctx);
-                } else if self.tucked {
-                    self.untuck(ctx);
+                } else if self.has_tucked() {
+                    self.back_to_tucked(ctx);
                 } else {
                     self.show(ctx, clipboard_view());
                 }
             }
+            // The global `TUCK_KEY` (3.25.3), registered while something
+            // is tucked.
+            Event::Untuck => self.back_to_tucked(ctx),
             // `pluck show`: open on the clipboard; if the panel is up on
             // another view (a menu, the launcher), switch to it.
             Event::Show => {
@@ -4600,9 +4922,15 @@ impl PluckApp {
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context, items: &[Row]) {
-        // Ctrl+Shift+h (3.22.1, `TUCK_KEY`): tucked away, in every view.
+        // Ctrl+Shift+h (3.22.1, `TUCK_KEY`): tucked away, in every view;
+        // 3.25.3: with something set aside, back to it (the footer says
+        // so), never over it.
         if self.visible && editor::lead_key(ctx, Key::H, true) {
-            self.tuck(ctx);
+            if self.aside.is_some() {
+                self.back_to_tucked(ctx);
+            } else {
+                self.tuck(ctx);
+            }
             return;
         }
         // Ctrl+Shift+m (3.22.0): a reading view expanded or compact (in
@@ -5261,7 +5589,17 @@ impl PluckApp {
         ui.label(RichText::new(text).size(11.0).color(pal.dim));
     }
 
+    /// The view's keys; while something is set aside (3.25.3), first
+    /// `Ctrl+Shift+h back to <what>`, in every view.
     fn footer_text(&self) -> String {
+        let text = self.view_footer_text();
+        match &self.aside {
+            Some(a) => format!("{TUCK_KEY} back to {}   {text}", a.what),
+            None => text,
+        }
+    }
+
+    fn view_footer_text(&self) -> String {
         if self.in_note() {
             return self.note_footer_text();
         }
@@ -5313,8 +5651,9 @@ impl PluckApp {
             } else {
                 vec![scroll.to_string()]
             };
-            // A run (3.22.1): it can be put out of the way and keep going.
-            if self.detail_run {
+            // A run (3.22.1): it can be put out of the way and keep going
+            // (3.25.3: with something set aside, the key goes back to it).
+            if self.detail_run && self.aside.is_none() {
                 hints.push(format!("{TUCK_KEY} tuck away"));
             }
             hints.push(format!("{m}c copy"));
@@ -7256,7 +7595,7 @@ mod tests {
         );
         assert_eq!(app.view, View::EditSend);
         assert_eq!(app.reading_kind(), Some("edit"));
-        assert!(app.expanded(), "Edit and send opens expanded (3.22.0)");
+        assert!(!app.expanded(), "Edit and send opens compact (3.25.3)");
         assert!(
             app.detail.is_none(),
             "no send yet: Ctrl+Shift+Enter is not Ctrl+Enter"
@@ -7534,7 +7873,7 @@ mod tests {
         });
         assert_eq!(app.detail_content().unwrap().title, "Ask: fibonacci");
         assert_eq!(app.reading_kind(), Some("ask"));
-        assert!(app.expanded());
+        assert!(!app.expanded(), "an answer opens compact (3.25.3)");
         assert!(ran(&f, &["ask", "-"], "--json"));
         // Esc: back to the list, the sources under the Ask row.
         frame(
@@ -8859,7 +9198,7 @@ mod tests {
         let d = app.detail.clone().expect("Ctrl+o opened it");
         assert_eq!(d.source, SourceId::Clipboard);
         assert_eq!(app.reading_kind(), Some("json"));
-        assert!(app.expanded(), "the JSON viewer opens expanded (3.22.0)");
+        assert!(!app.expanded(), "the JSON viewer opens compact (3.25.3)");
         // The viewer (the gate is any source's now), a block per JSON.
         let v = app.json_view().expect("browsed as JSON");
         let doc = v.doc().clone();
@@ -8947,9 +9286,9 @@ mod tests {
             id: 7,
         });
         frame(&mut app, &ctx, vec![]);
-        // 3.22.0: expanded (a Ctrl+o view), and still one masked block.
+        // 3.22.0: a Ctrl+o view (3.25.3: compact), still one masked block.
         assert_eq!(app.reading_kind(), Some("text"));
-        assert!(app.expanded());
+        assert!(!app.expanded());
         let pal = app.palette(&ctx);
         let Some(sources::Body::Rich { spans, .. }) = app.detail_content().map(|d| d.body) else {
             panic!("a secret's view is spans")
@@ -9582,8 +9921,10 @@ mod tests {
         assert_eq!(app.footer_text(), "Enter open   Ctrl+, settings   Esc");
     }
 
+    /// 3.25.3: a run and a text view open compact (3.22.0 opened them
+    /// expanded); set expanded with Ctrl+Shift+m, they open so.
     #[test]
-    fn a_run_and_a_text_view_open_expanded_and_lists_compact() {
+    fn a_run_and_a_text_view_open_compact_unless_set_and_lists_compact() {
         let ctx = egui::Context::default();
         let (mut app, _f) = kludge_app();
         app.visible = true;
@@ -9606,9 +9947,14 @@ mod tests {
                 _ => None,
             })
             .unwrap();
+        app.activate_row(&ctx, login.clone());
+        assert_eq!(app.reading_kind(), Some("run"));
+        assert!(!app.expanded(), "a run opens compact (3.25.3)");
+        app.close_detail();
+        app.cfg.viewer_expand.insert("run".into(), true);
         app.activate_row(&ctx, login);
         assert_eq!(app.reading_kind(), Some("run"));
-        assert!(app.expanded());
+        assert!(app.expanded(), "set expanded: kept");
         app.close_detail();
         assert!(!app.expanded(), "back to a list: compact");
         // A text item opened with Ctrl+o.
@@ -9620,7 +9966,7 @@ mod tests {
         app.enter_view(View::open(SourceId::Clipboard, 0, false));
         press(&mut app, &ctx, Key::O, Modifiers::CTRL);
         assert_eq!(app.reading_kind(), Some("text"));
-        assert!(app.expanded());
+        assert!(!app.expanded(), "a text view opens compact (3.25.3)");
     }
 
     #[test]
@@ -9629,14 +9975,14 @@ mod tests {
         let (mut app, _f) = json_clipboard_app();
         frame(&mut app, &ctx, vec![key_event(Key::O, Modifiers::CTRL)]);
         frame(&mut app, &ctx, vec![]);
-        assert!(app.expanded());
+        assert!(!app.expanded(), "JSON opens compact (3.25.3)");
         frame(
             &mut app,
             &ctx,
             vec![key_event(Key::M, Modifiers::CTRL | Modifiers::SHIFT)],
         );
-        assert!(!app.expanded(), "{EXPAND_KEY}: compact");
-        assert_eq!(app.cfg.viewer_expand.get("json"), Some(&false));
+        assert!(app.expanded(), "{EXPAND_KEY}: expanded");
+        assert_eq!(app.cfg.viewer_expand.get("json"), Some(&true));
         frame(
             &mut app,
             &ctx,
@@ -9645,7 +9991,14 @@ mod tests {
         frame(&mut app, &ctx, vec![key_event(Key::O, Modifiers::CTRL)]);
         frame(&mut app, &ctx, vec![]);
         assert_eq!(app.reading_kind(), Some("json"));
-        assert!(!app.expanded(), "the next JSON view opens compact");
+        assert!(app.expanded(), "the next JSON view opens expanded");
+        frame(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::M, Modifiers::CTRL | Modifiers::SHIFT)],
+        );
+        assert!(!app.expanded(), "{EXPAND_KEY} again: compact");
+        assert_eq!(app.cfg.viewer_expand.get("json"), Some(&false));
         // The code view is its own kind: `a_code_hits_lines_browse_…`
         // opens it expanded with JSON set compact.
         assert_eq!(app.cfg.viewer_expand.get("code"), None);
@@ -9655,6 +10008,8 @@ mod tests {
     fn expanding_moves_and_resizes_the_window_and_nothing_else() {
         let ctx = egui::Context::default();
         let (mut app, _f) = json_clipboard_app();
+        // JSON set expanded (3.25.3: it opens compact otherwise).
+        app.cfg.viewer_expand.insert("json".into(), true);
         app.monitor = Some(MonitorRect {
             x: 0.0,
             y: 0.0,
@@ -10438,8 +10793,242 @@ mod tests {
     fn a_tucked_panel_comes_back_at_its_size_on_the_toggle_only() {
         assert_eq!(tucked_rows(Event::Toggle, Some(6)), Some(6));
         assert_eq!(tucked_rows(Event::Toggle, None), None);
+        // 3.25.3: and on the global tuck key.
+        assert_eq!(tucked_rows(Event::Untuck, Some(6)), Some(6));
+        assert_eq!(tucked_rows(Event::Untuck, None), None);
         for e in [Event::Show, Event::ShowMenu, Event::NewNote, Event::Menu] {
             assert_eq!(tucked_rows(e, Some(6)), None, "{e:?}");
         }
+    }
+
+    // ───────── 3.25.3: what was tucked is kept; Ctrl+Shift+h brings it back ─────────
+
+    /// What this test thread asked of the global tuck key so far.
+    fn tuck_key_asked() -> Vec<bool> {
+        TUCK_KEY_ASKED.with(|a| a.borrow().clone())
+    }
+
+    /// "when i bring it back its a new start i have lost what i was
+    /// tucking away": tucked mid-run, then the launcher hotkey: the
+    /// launcher opens and the run is set aside (it keeps going and keeps
+    /// what it says); Esc closes the launcher; the global Ctrl+Shift+h
+    /// brings back the run view with all its output.
+    #[test]
+    fn tuck_then_the_launcher_then_esc_and_the_tuck_key_brings_the_run_back() {
+        let ctx = egui::Context::default();
+        let (mut app, _f) = kludge_app();
+        let run = running_index(&mut app, &ctx);
+        let (view, selected) = (app.view.clone(), app.selected);
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![tuck_key()]);
+        assert!(app.tucked && !app.visible);
+        app.handle_event(&ctx, Event::ShowMenu);
+        assert!(app.visible && !app.tucked);
+        assert_eq!(app.view, View::Root, "the launcher, as before");
+        assert!(app.detail.is_none());
+        assert!(app.aside.is_some(), "the run view is set aside");
+        frame(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::Escape, Modifiers::NONE)],
+        );
+        assert!(!app.visible, "Esc closed the launcher");
+        assert!(app.aside.is_some(), "what was tucked still waits");
+        // The run goes on set aside and ends; its output is kept.
+        assert!(wait_run_end(&app, run).is_some(), "the run ended");
+        app.handle_event(&ctx, Event::Untuck);
+        assert!(app.visible && !app.tucked && app.aside.is_none());
+        assert_eq!(app.view, view);
+        assert_eq!(app.selected, selected);
+        assert_eq!(
+            app.detail,
+            Some(OpenDetail {
+                source: SourceId::Kludge,
+                id: run
+            })
+        );
+        assert!(app.detail_run && app.detail_follow, "following its tail");
+        frame(&mut app, &ctx, vec![]);
+        let all = run_text(&app);
+        assert!(all.contains("indexed"), "what came in set aside: {all:?}");
+        assert_eq!(tuck_key_asked(), [true, false], "on while tucked, then off");
+    }
+
+    /// The search and the highlight come back too, from any other show
+    /// (Processes here), and a JSON view's cursor with its detail.
+    #[test]
+    fn the_search_and_the_highlight_come_back_from_another_show() {
+        let ctx = egui::Context::default();
+        let mut app = PluckApp::for_test(registry());
+        app.enter_view(View::open(SourceId::Clipboard, 0, false));
+        app.query = "o".into();
+        frame(&mut app, &ctx, vec![]);
+        app.selected = 1;
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(texts(&app).len(), 2, "{:?}", texts(&app));
+        frame(&mut app, &ctx, vec![tuck_key()]);
+        app.handle_event(&ctx, Event::ShowProcesses);
+        assert_eq!(app.open_source(), Some(SourceId::Processes));
+        assert!(app.query.is_empty(), "the other view starts afresh");
+        app.hide(&ctx);
+        assert!(app.aside.is_some(), "a hide leaves it waiting");
+        app.handle_event(&ctx, Event::Untuck);
+        assert_eq!(app.open_source(), Some(SourceId::Clipboard));
+        assert_eq!(app.query, "o");
+        assert_eq!(app.selected, 1);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.selected, 1, "the highlight stays");
+    }
+
+    /// The global key is registered only while something is tucked:
+    /// tucked, then set aside, it stays; back, it goes; a tucked view
+    /// that cannot wait (a pending `pluck menu`, answered by the show)
+    /// lets it go too. A failure is said once, the next time the panel
+    /// shows.
+    #[test]
+    fn the_global_tuck_key_is_registered_only_while_something_is_tucked() {
+        let ctx = egui::Context::default();
+        let mut app = PluckApp::for_test(registry());
+        app.enter_view(View::open(SourceId::Clipboard, 0, false));
+        frame(&mut app, &ctx, vec![]);
+        assert!(tuck_key_asked().is_empty(), "nothing tucked: not taken");
+        frame(&mut app, &ctx, vec![tuck_key()]);
+        assert_eq!(tuck_key_asked(), [true]);
+        app.handle_event(&ctx, Event::ShowMenu);
+        frame(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::Escape, Modifiers::NONE)],
+        );
+        assert_eq!(tuck_key_asked(), [true], "set aside: still on");
+        app.handle_event(&ctx, Event::Untuck);
+        assert_eq!(tuck_key_asked(), [true, false], "back: off");
+        // A tucked menu is answered by the next show: nothing waits.
+        app.registry.menu = Some(MenuSource::new(
+            u64::MAX - 9,
+            vec!["alpha".into(), "beta".into()],
+            None,
+        ));
+        app.enter_view(View::open(SourceId::Menu, 0, false));
+        frame(&mut app, &ctx, vec![tuck_key()]);
+        assert_eq!(tuck_key_asked(), [true, false, true]);
+        app.handle_event(&ctx, Event::ShowProcesses);
+        assert!(app.aside.is_none() && !app.tucked);
+        assert_eq!(tuck_key_asked(), [true, false, true, false], "closed: off");
+        // It could not be taken: said once, when the panel shows next.
+        TUCK_KEY_FAILS.with(|f| *f.borrow_mut() = Some("taken by another app".into()));
+        frame(&mut app, &ctx, vec![tuck_key()]);
+        assert!(app.tucked);
+        assert!(app.status.is_none(), "hidden: not said yet");
+        app.handle_event(&ctx, Event::Toggle);
+        let said = app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        assert!(
+            said.contains("Ctrl+Shift+h could not be taken from other apps (taken by another app)"),
+            "{said}"
+        );
+        assert!(
+            !said.contains('⌃') && !said.contains('⇧'),
+            "spelled out: {said}"
+        );
+        app.status = None;
+        frame(&mut app, &ctx, vec![tuck_key()]);
+        app.handle_event(&ctx, Event::Toggle);
+        assert!(app.status.is_none(), "once");
+    }
+
+    /// Ctrl+Shift+v still brings a tucked panel back, and what was set
+    /// aside too when the panel is closed.
+    #[test]
+    fn the_toggle_still_brings_back_what_is_tucked() {
+        let ctx = egui::Context::default();
+        let mut app = PluckApp::for_test(registry());
+        app.enter_view(View::open(SourceId::Notes, 0, false));
+        frame(&mut app, &ctx, vec![tuck_key()]);
+        app.handle_event(&ctx, Event::Toggle);
+        assert!(app.visible && !app.tucked);
+        assert_eq!(app.open_source(), Some(SourceId::Notes), "in place");
+        frame(&mut app, &ctx, vec![tuck_key()]);
+        app.handle_event(&ctx, Event::ShowProcesses);
+        app.handle_event(&ctx, Event::Toggle);
+        assert!(!app.visible, "up: the toggle hides, as ever");
+        assert!(app.aside.is_some());
+        app.handle_event(&ctx, Event::Toggle);
+        assert!(app.visible && app.aside.is_none());
+        assert_eq!(app.open_source(), Some(SourceId::Notes), "set aside");
+        assert_eq!(tuck_key_asked(), [true, false, true, false]);
+        // Nothing tucked: the toggle opens the clipboard, as ever.
+        app.hide(&ctx);
+        app.handle_event(&ctx, Event::Toggle);
+        assert_eq!(app.open_source(), Some(SourceId::Clipboard));
+    }
+
+    /// The footer of any view says `Ctrl+Shift+h back to <what>` while
+    /// something is set aside, and only then; in the panel the key goes
+    /// back to it (never tucks over it).
+    #[test]
+    fn the_footer_says_ctrl_shift_h_back_only_while_something_is_tucked() {
+        let ctx = egui::Context::default();
+        let (mut app, _f) = kludge_app();
+        running_index(&mut app, &ctx);
+        frame(&mut app, &ctx, vec![]);
+        let before = app.footer_text();
+        assert!(!before.contains("back to"), "{before}");
+        assert!(before.contains("Ctrl+Shift+h tuck away"), "{before}");
+        frame(&mut app, &ctx, vec![tuck_key()]);
+        app.handle_event(&ctx, Event::ShowMenu);
+        let root = app.footer_text();
+        assert!(
+            root.starts_with("Ctrl+Shift+h back to Code run: kludge kg index --all   "),
+            "{root}"
+        );
+        // Another view still says it.
+        app.handle_event(&ctx, Event::ShowProcesses);
+        assert!(
+            app.footer_text()
+                .starts_with("Ctrl+Shift+h back to Code run"),
+            "{}",
+            app.footer_text()
+        );
+        // The key in the panel goes back to it.
+        frame(&mut app, &ctx, vec![tuck_key()]);
+        assert!(app.visible && !app.tucked && app.aside.is_none());
+        assert!(app.detail_run, "the run view");
+        let after = app.footer_text();
+        assert!(!after.contains("back to"), "{after}");
+        assert!(after.contains("Ctrl+Shift+h tuck away"), "{after}");
+        // Tucked in place (the panel hidden), no footer is shown at all.
+        frame(&mut app, &ctx, vec![tuck_key()]);
+        assert!(app.tucked && !app.visible && app.aside.is_none());
+    }
+
+    /// Tucking while something is already set aside replaces it: the
+    /// earlier one's detail is closed (a token view drops its token), and
+    /// the key stays on for the new one.
+    #[test]
+    fn tucking_again_replaces_what_was_tucked() {
+        let ctx = egui::Context::default();
+        let mut app = tree_app();
+        app.enter_view(View::open(SourceId::Clipboard, 3, false));
+        app.registry
+            .clipboard
+            .view_with(7, "work token", "fake-secret-value-9876");
+        app.detail = Some(OpenDetail {
+            source: SourceId::Clipboard,
+            id: 7,
+        });
+        frame(&mut app, &ctx, vec![tuck_key()]);
+        app.handle_event(&ctx, Event::ShowProcesses);
+        assert_eq!(
+            app.aside.as_ref().map(|a| a.what.as_str()),
+            Some("work token")
+        );
+        assert!(app.registry.clipboard.holds_secret(), "kept aside");
+        app.tuck(&ctx);
+        assert!(app.tucked && app.aside.is_none(), "replaced");
+        assert!(!app.registry.clipboard.holds_secret(), "its detail closed");
+        assert_eq!(tuck_key_asked(), [true], "on throughout");
+        app.handle_event(&ctx, Event::Untuck);
+        assert_eq!(app.open_source(), Some(SourceId::Processes), "the new one");
+        assert_eq!(tuck_key_asked(), [true, false]);
     }
 }

@@ -150,7 +150,8 @@ Editing keys (Esc or {m}/ closes this)
   {m}Shift+m  monospace (this note)       {m}Shift+w  wrap long lines
   {m}Shift+e  open in Kludge, or in $VISUAL / $EDITOR (saves come back)
   {m}l  the label      {m}Enter  save and close      Esc  save and back
-  {m}Shift+h  tuck the panel away (the toggle hotkey brings it back as it was)"
+  {m}Shift+h  tuck the panel away (Ctrl+Shift+h again from any app, or the toggle
+            hotkey, brings it back as it was)"
     )
 }
 

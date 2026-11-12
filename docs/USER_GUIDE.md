@@ -54,12 +54,27 @@ it back where it is, as it was; clicking on it does too. A paste then
 goes to the app you were in last. To get it out of the way without
 closing anything, press `Ctrl+Shift+h`: the panel is tucked away with
 everything kept (the view, a run still going, what you typed, a pending
-`pluck menu`), and `Ctrl+Shift+v` brings it back exactly as it was, on
-the screen under the mouse. A run that ends while it is tucked away does
-not bring it back; its result waits for you. Any other Pluck hotkey opens
-its own view instead, as it would on a closed panel (a run view closes,
-the run keeps going: `Ctrl+o` on its row shows it again). Values shown
-with `Ctrl+e` are hidden again when the panel is tucked away.
+`pluck menu`), and `Ctrl+Shift+h` again, from any app, or `Ctrl+Shift+v`
+brings it back exactly as it was, on the screen under the mouse. A run
+that ends while it is tucked away does not bring it back; its result
+waits for you. Values shown with `Ctrl+e` are hidden again when the panel
+is tucked away.
+
+What is tucked is kept until you bring it back (3.25.3: "the tuck away
+works great but when i bring it back its a new start i have lost what i
+was tucking away"). Any other Pluck hotkey (the launcher, Browser, HTTP
+…), `pluck show` or a menu opens its own view as usual, and what was
+tucked waits beside it: a run keeps going and keeps all it prints. Every
+view's footer then starts with `Ctrl+Shift+h back to <what>` (for
+example `Ctrl+Shift+h back to HTTP run: kludge http send get-items`),
+and `Ctrl+Shift+h` brings it back, in the panel or, after `Esc`, from
+any app. Only what cannot wait goes as before: a pending `pluck menu` is
+answered by the other view, and the Import curl or Edit and send form
+closes (what is typed in it can hold a token); the view it was opened
+from waits instead. `Ctrl+Shift+h` is taken from other apps only while
+something is tucked; the rest of the time it is theirs. If another app
+holds it, the footer says so once, and `Ctrl+Shift+v` still brings it
+back.
 
 The panel never gets tiled by tatami, yabai or AeroSpace: it declares
 itself a floating window and stays above the tiles. Its window title is
@@ -198,13 +213,20 @@ unchanged.
 
 "cant we increase the size of the viewing area. sort of like a floating
 pane. something that is still keeps the spirit and is easy on the eyes".
-Lists stay the compact panel. A reading view opens **expanded**: the
-same panel, grown in place and centred on its screen, 72 % × 78 % of the
-screen's visible area (Settings: `viewer_width`, `viewer_height`), at
-most 1400 × 1000 points and never smaller than the compact panel. The
-JSON viewer, a code hit's lines, a run's output, Ask's answer, the code
-search's list with its preview (the preview beside the list), a clipboard
-item or note opened with `Ctrl+o`, and Edit and send open this way.
+Lists stay the compact panel. The expanded viewer is the same panel,
+grown in place and centred on its screen, 72 % × 78 % of the screen's
+visible area (Settings: `viewer_width`, `viewer_height`), at most
+1400 × 1000 points and never smaller than the compact panel.
+
+Since 3.25.3 only code search opens expanded: a code hit's lines and the
+code search's list with its preview (the preview beside the list) ("the
+pane that opens for response is really large. i think it might be too
+large for most things that require pluck. code search yes but rest of
+them its too much"). The JSON viewer, a run's output (an HTTP send
+too), Ask's answer, a clipboard item or note opened with `Ctrl+o`, any
+other detail, and Edit and send open compact; `Ctrl+Shift+m` gives one
+more room, and that kind opens expanded from then on. A kind you set
+before 3.25.3 keeps your setting.
 
 - 13 pt monospace with lines 1.35 high, 16 pt inside the frame, the text
   column about 110 characters wide and centred.
@@ -212,7 +234,7 @@ item or note opened with `Ctrl+o`, and Edit and send open this way.
   (Tatami) leaves it alone. Going back to a list shrinks it again.
 - **`Ctrl+Shift+m`** flips the view between expanded and compact, and the
   choice sticks for that kind of view (`viewer_expand` in config.json):
-  keep the JSON viewer compact and the code view still opens expanded.
+  expand the JSON viewer and a run's output still opens compact.
   (`Ctrl+Shift+f`, the first choice, formats JSON in the note editor;
   in the note editor `Ctrl+Shift+m` is still monospace.)
 - A compact reading view's footer shows its keys in order until they no
@@ -350,7 +372,7 @@ deleting clips never touch them.
 | `Ctrl+Enter` | Save and close (`Cmd+Enter` works too on macOS) |
 | `Esc` | Save and close; opened from the Notes list, save and go back to it |
 | `Ctrl+Shift+n` again | Save and close (with the panel behind another app: bring it back) |
-| `Ctrl+Shift+h` | Tuck the panel away; `Ctrl+Shift+v` brings the note back |
+| `Ctrl+Shift+h` | Tuck the panel away; `Ctrl+Shift+h` again (from any app) or `Ctrl+Shift+v` brings the note back |
 
 The note is also saved one second after you stop typing, so nothing is
 lost if Pluck stops.
@@ -1437,6 +1459,7 @@ git branch --format='%(refname:short)' | pluck menu | xargs git switch
 | --------------- | ----------------------------------------------------------------------- |
 | `Ctrl+Shift+c`   | Copy in the current app (sends Cmd+c / Ctrl+c for you), so the whole flow stays on Control |
 | `Ctrl+Shift+v`   | Toggle the panel, on the Clipboard (rebindable in Settings); open behind another app, bring it back; tucked away, bring it back as it was |
+| `Ctrl+Shift+h`   | Only while something is tucked away (3.25.3): bring it back as it was; the rest of the time other apps keep it |
 | `Ctrl+Shift+Space` | Open the launcher's root: Clipboard, Notes, Processes, Tatami, Containers (rebindable) |
 | `Ctrl+Shift+p`   | Open the panel straight into Processes (rebindable)                    |
 | `Ctrl+Shift+n`   | Open the note editor on a new note (rebindable)                        |
@@ -1452,7 +1475,7 @@ git branch --format='%(refname:short)' | pluck menu | xargs git switch
 | `Up` / `Down`   | Move selection within the filtered list                                 |
 | `Enter`         | Select the highlighted item: paste it into your app (without Accessibility: copy it; Cmd+v pastes) |
 | `Esc`           | Hide the panel                                                          |
-| `Ctrl+Shift+h`  | Tuck the panel away, everything kept (any view; 3.22.1); `Ctrl+Shift+v` brings it back as it was |
+| `Ctrl+Shift+h`  | Tuck the panel away, everything kept (any view; 3.22.1); `Ctrl+Shift+h` again or `Ctrl+Shift+v` brings it back as it was. With something tucked while another view shows (3.25.3), back to it |
 | `Tab` / `Shift+Tab`  | Cycle through the Text, Media, Pinned and Secrets tabs                  |
 | `Ctrl+p`            | Pin / unpin the highlighted clip                                        |
 | `Ctrl+n`            | Name the highlighted clip / pinned item (rename a secret)               |
@@ -1476,7 +1499,7 @@ Clipboard only; on macOS `Cmd` works in place of `Ctrl` for them.
 | `Esc`           | The same; close at the main menu                                        |
 | `Enter` · `Shift+Enter` · `Ctrl+Enter` (Browser: New tab, a search, an address or a bookmark) | Open it in a new tab of Ermine · in a new pane beside the page · private |
 | `Enter` (Browser, Tabs) | Go to the tab or the pane                                       |
-| `Ctrl+Shift+m` (a reading view) | Expanded or compact, kept for that kind of view (3.22.0) |
+| `Ctrl+Shift+m` (a reading view) | Expanded or compact, kept for that kind of view (3.22.0; 3.25.3: only code search opens expanded until then) |
 | `Enter` (Processes) | Send `SIGTERM` to the highlighted process; the panel stays open     |
 | `Ctrl+Backspace` (Processes)   | Send `SIGKILL`                                                      |
 | `Enter` · `Ctrl+Enter` (Notes) | Open the note · paste its body                                  |

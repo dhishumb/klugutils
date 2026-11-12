@@ -81,6 +81,9 @@ pub enum Event {
     /// Open the pending `pluck menu` (`sources::menu::submit` holds it).
     Menu,
     ShowSettings,
+    /// Bring back what is tucked away (3.25.3): `app::TUCK_KEY`, a global
+    /// hotkey only while something is tucked (`tuck_hotkey`).
+    Untuck,
     PasteSlot(usize),
     /// Perform the OS copy in the frontmost app (global copy chord).
     Copy,
@@ -371,6 +374,7 @@ fn wake_for(event: Event, visible: bool, focused: bool) -> Wake {
             | Event::ShowBrowser
             | Event::ImportCurl
             | Event::Menu
+            | Event::Untuck
     );
     match (shows, visible, focused) {
         (false, _, _) => Wake::Send,
@@ -555,6 +559,9 @@ fn acquire_instance_lock(wait: bool) -> bool {
 pub struct Hotkeys {
     manager: Option<GlobalHotKeyManager>,
     registered: Vec<(HotKey, String)>,
+    /// `app::TUCK_KEY` while something is tucked (3.25.3, `set_tuck`);
+    /// `apply` leaves it registered.
+    tuck: Option<HotKey>,
 }
 
 /// Hotkey id → what it does, read by the listener thread. Rebuilt by
@@ -674,6 +681,7 @@ impl Hotkeys {
             return Hotkeys {
                 manager: None,
                 registered: Vec::new(),
+                tuck: None,
             };
         }
         let manager = match GlobalHotKeyManager::new() {
@@ -687,7 +695,59 @@ impl Hotkeys {
         Hotkeys {
             manager,
             registered: Vec::new(),
+            tuck: None,
         }
+    }
+
+    /// `app::TUCK_KEY` as a global hotkey, on or off (3.25.3). Each step
+    /// is logged; a failure is the caller's to say.
+    fn set_tuck(&mut self, on: bool) -> Result<(), String> {
+        if store::isolated() {
+            say!(
+                "{} is set; {} stays the panel's own",
+                brand::ISOLATED_ENV,
+                app::TUCK_KEY
+            );
+            return Ok(());
+        }
+        let Some(manager) = &self.manager else {
+            return Err("no global hotkey manager".into());
+        };
+        let accel = normalize_accel(app::TUCK_KEY);
+        match (on, self.tuck) {
+            (true, None) => {
+                let hotkey = HotKey::from_str(&accel).map_err(|e| {
+                    say!("FAILED to parse hotkey {accel:?}: {e}");
+                    e.to_string()
+                })?;
+                if let Err(e) = manager.register(hotkey) {
+                    say!("FAILED to register global shortcut {accel} (something is tucked): {e}");
+                    return Err(e.to_string());
+                }
+                say!("registered global shortcut {accel} (something is tucked)");
+                self.tuck = Some(hotkey);
+                HOTKEY_TABLE
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push((hotkey.id(), Event::Untuck));
+            }
+            (false, Some(hotkey)) => {
+                self.tuck = None;
+                HOTKEY_TABLE
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .retain(|(id, _)| *id != hotkey.id());
+                match manager.unregister(hotkey) {
+                    Ok(()) => say!("unregistered global shortcut {accel} (nothing is tucked)"),
+                    Err(e) => {
+                        say!("FAILED to unregister global shortcut {accel}: {e}");
+                        return Err(e.to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     /// Unregister every shortcut, then register the ones in `cfg` and
@@ -733,6 +793,10 @@ impl Hotkeys {
             table.iter().any(|(_, e)| *e == Event::Toggle),
             Ordering::Relaxed,
         );
+        // The tuck key (3.25.3) is not the config's: it stays as it was.
+        if let Some(t) = self.tuck {
+            table.push((t.id(), Event::Untuck));
+        }
         *HOTKEY_TABLE.write().unwrap_or_else(|p| p.into_inner()) = table;
     }
 }
@@ -783,6 +847,22 @@ pub fn reload_hotkeys() {
     });
 }
 
+/// `app::TUCK_KEY` as a global hotkey while something is tucked (3.25.3:
+/// "the tuck away works great but when i bring it back its a new start i
+/// have lost what i was tucking away", the user), off again once nothing
+/// is, so other apps keep the chord the rest of the time. Called by the
+/// panel on the UI thread; registration happens there (`HOTKEYS`).
+pub fn tuck_hotkey(on: bool) -> Result<(), String> {
+    let mut out = Err("the global hotkeys are not set up".to_string());
+    platform::on_main_thread(|| {
+        out = HOTKEYS.with(|h| match h.borrow_mut().as_mut() {
+            Some(hotkeys) => hotkeys.set_tuck(on),
+            None => Err("the global hotkeys are not set up".into()),
+        });
+    });
+    out
+}
+
 /// Terminate the process unconditionally.
 pub fn quit_now() -> ! {
     say!("quit_now");
@@ -817,6 +897,8 @@ mod tests {
             Event::ShowBrowser,
             Event::ImportCurl,
             Event::Menu,
+            // 3.25.3: the tuck key, global while something is tucked.
+            Event::Untuck,
         ];
         // Hidden or tucked: FOCUSED is false whenever VISIBLE is.
         for focused in [false, true] {
