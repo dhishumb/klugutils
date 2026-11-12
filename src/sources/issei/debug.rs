@@ -157,6 +157,22 @@ pub fn tab_args(job: &Job) -> Vec<String> {
     a
 }
 
+/// A name Kludge 8.0 takes for a set or an app: `[a-z0-9_-]` (any case;
+/// it names the workspaces `<set>/<app>`), anything else a `-`. Always,
+/// not only on a clash: the name keys what Kludge remembers, so Issei's
+/// `shop/api` is `shop-api` in every run.
+pub fn set_name(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
 /// What `debug_ready` says of an app (the contract's fields Pluck uses).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ready {
@@ -170,7 +186,8 @@ impl Ready {
     /// Kludge's `--app <app>=<root>:<port>:<adapter>` (read from the
     /// right, so a root holding `:` is passed as it is).
     pub fn spec(&self) -> String {
-        format!("{}={}:{}:{}", self.app, self.cwd, self.port, self.adapter)
+        let app = set_name(&self.app);
+        format!("{app}={}:{}:{}", self.cwd, self.port, self.adapter)
     }
 }
 
@@ -203,7 +220,7 @@ pub fn kludge_args(job: &Job, pane: u64, ready: &[Ready]) -> Vec<String> {
     }
     a.extend(["--json".into(), "--".into()]);
     a.push(job.kludge.to_string_lossy().into_owned());
-    a.extend(["debug".into(), "--set".into(), job.name.clone()]);
+    a.extend(["debug".into(), "--set".into(), set_name(&job.name)]);
     for r in ready {
         a.extend(["--app".into(), r.spec()]);
     }
@@ -979,6 +996,21 @@ impl super::IsseiSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Kludge 8.0 takes `[a-z0-9_-]` names for sets and apps.
+    #[test]
+    fn a_set_name_never_holds_a_slash() {
+        assert_eq!(set_name("demo-shop"), "demo-shop");
+        assert_eq!(set_name("shop/api"), "shop-api");
+        assert_eq!(set_name("my shop.v2"), "my-shop-v2");
+        let r = Ready {
+            app: "shop/api".into(),
+            cwd: "/a:b/api".into(),
+            port: 5678,
+            adapter: "debugpy".into(),
+        };
+        assert_eq!(r.spec(), "shop-api=/a:b/api:5678:debugpy");
+    }
 
     /// Issei 3.0.0's example: `--debug-apps api --debug-wait`.
     const EVENTS: &str = include_str!("../testdata/issei-3.0-spec-debug-events.jsonl");

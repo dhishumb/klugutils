@@ -1,5 +1,14 @@
 # Changelog
 
+## v3.25.2 — 2026-11-11
+
+- **Debug set and app names Kludge 8.0 takes.** Kludge names a debug
+  set's workspaces `<set>/<app>` and takes only letters, digits, `_` and
+  `-` in either name. A profile spanning projects has app ids like
+  `shop/api`; Pluck now sends `shop-api` (and a profile `my shop` is the
+  set `my-shop`), always the same way, so Kludge's remembered workspace
+  for an app survives another project joining the profile.
+
 ## v3.25.1 — 2026-11-11
 
 - **`UV_PROJECT_ENVIRONMENT` reaches Issei in Ply.** `ply run` hands a
