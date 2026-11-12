@@ -79,3 +79,4 @@ Work Mac: done 2026-11-06. The user upgraded each product by hand (not upgrade-a
 - **Ply 3.5.1** fixes the installer's relaunch miss (pgrep skipped the window as an ancestor).
 - **Install order (both Macs):** Ply 3.5.1, Kludge 8.0.0, Issei 3.0.0, Ermine 3.0.0, Pluck 3.25.2.
 - **Home Mac, 2026-11-11 19:41:** Kludge 7.6.1 (already installed by its session), Issei 2.2.1 (store v9 → v10, copy at issei.db.pre-2.2.1), Pluck 3.17.3 → 3.22.1 (backup pre-3.22.1; daemon on 3.22.1, hotkeys ok). Work Mac: not yet.
+- **Home Mac, 2026-11-12 08:25:** Ply 3.5.1 (plyd hot-swapped in place, same pid, shells kept), Kludge 8.0.0 (installed by its session; store encrypted, new server answers), Issei 3.0.0 (store v10 → v11, copy at issei.db.pre-3.0.0; its Keychain prompt waited ~9 min for the user), Ermine 3.0.0 (release tarball, sha256 checked; wasn't running, nothing swapped), Pluck 3.25.2 (backup pre-3.25.2; daemon on 3.25.2, hotkeys ok). Build dirs removed. Work Mac: not yet.
