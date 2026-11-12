@@ -251,3 +251,7 @@ See Design 1-2 and the 3.25.3 tests; the rules are as for 3.23.0.
 3. On `kind: request`, import as today.
 
 **Export from Pluck:** always `--out <free path in ~/Downloads> --json`, never `--force`.
+- **Dry run (Kludge plan db28e36):**
+  - A match gives `kind: "entry"`, with `entry` set to the first captured value, and exits 0.
+  - A match that captures nothing gives `entry: null` and still exits 0. Pluck then asks for a name with an empty field, and the real run needs `--entry`.
+  - The dry run never checks whether the name is taken. "entry exists" comes only on the real run, and that is where Pluck offers `--replace`.
