@@ -4,6 +4,24 @@ Plan: `docs/plans/road-to-1.0.md` (done). Now: 1.1.0, driven by the user's feedb
 
 ## State (2026-11-05)
 
+- **2.2.0 published** (2026-11-11): private tabs instead of private windows and
+  `window.single`, asked for through the Pluck session (pluck-a2; Pluck 3.23.0 gates on
+  `version.features` `private-tabs`). A private pane holds an `Rc<Private>` (request
+  context + fingerprint key, `panes.rs`), shared by its tab's panes, popups and
+  link-opened tabs; no window-level private flag is left. `window.single` (default
+  false: `-w` opening a window is a frozen interface; the user turns it on) adopts
+  pending windows as tabs (`windows.rs` `adopt_window`) and merges session windows in
+  `load_session_tabs`. `ermine-cli open [URL] --private`, `window.list.private_tabs`
+  (install.sh counts with it). megabox 231/231 vk+gl. Not measured with perf.py (no
+  hot path changed; macOS perf needs a throwaway keychain and takes the focus). Open:
+  `ermine://tabs` and the `:tab-select` completion do not mark private tabs; a typed
+  `:open -t` from a private tab is an ordinary tab (documented, the user may want it
+  the other way). Install pending (user runs install.sh).
+
+- **2.1.1 published** (2026-11-11, v2.1.1 = 570882b): CEF 156.0.26 / Chromium
+  156.0.8078.88 (`cef` 156.4.0), on its own before 2.2.0 as RELEASING.md asks. CEF
+  156.0.28 (same Chromium) has no `cef` crate yet. megabox 221/221 vk+gl.
+
 - **2.1.0 published** (2026-11-09, v2.1.0 = d7abb6e): `ermine-extras` on demand
   (`ermine_core::ondemand`, `shell/ondemand.rs`, bundle manifest `ermine-extras.json`
   from `ermine-extras --manifest`; idle exit 10 min, `ERMINE_EXTRAS_IDLE_SECS`). Helpers
