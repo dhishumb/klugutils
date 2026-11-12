@@ -95,10 +95,10 @@ pub async fn listeners(port: u16) -> std::io::Result<Vec<(u32, u32)>> {
     for line in String::from_utf8_lossy(&out.stdout).lines() {
         if let Some(p) = line.strip_prefix('p') {
             pid = p.parse::<u32>().ok();
-        } else if let (Some(g), Some(p)) = (line.strip_prefix('g'), pid) {
-            if let Ok(g) = g.parse::<u32>() {
-                found.push((p, g));
-            }
+        } else if let (Some(g), Some(p)) = (line.strip_prefix('g'), pid)
+            && let Ok(g) = g.parse::<u32>()
+        {
+            found.push((p, g));
         }
     }
     Ok(found)

@@ -10,6 +10,9 @@
 //!   failure, put the `.env` files back.
 //! - [`state`]: the UI's mirror of a run, fed by [`RunEvent`]s.
 //! - [`venv`]: the Python venv an app's commands run in.
+//! - [`debugcmd`]: the plan-time rewrites of an app's commands (`uv
+//!   run --no-sync`, debugpy's flags, a debug command derived from a
+//!   Python run command, `--debug-wait`).
 
 pub mod child;
 pub mod debugcmd;

@@ -6,6 +6,7 @@ use std::{
 };
 
 use assert_cmd::Command;
+use serde_json::json;
 
 fn fixture(name: &str) -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -2649,4 +2650,492 @@ fn token_and_settings_verbs_drive_the_work_half_without_showing_a_secret() {
         .assert()
         .code(1)
         .stderr("issei: no Jira token in Settings (work: jira token)\n");
+}
+
+/// A project `p` (in a temp repo) of `fake listen` services: `(id,
+/// port, debug kind, after_ms)`; a debug-kind app gets the fake's
+/// debugger port as its debug command.
+fn debug_fixture(
+    apps: &[(&str, u16, issei::model::DebugKind, u64)],
+) -> (tempfile::TempDir, tempfile::TempDir) {
+    use issei::model::{App, AppKind, AppRole, DebugKind, Project};
+    let home = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let bin = env!("CARGO_BIN_EXE_issei").to_string();
+    let mut list = Vec::new();
+    for (id, port, kind, after) in apps {
+        let mut app = App::new(*id, ".", AppKind::Custom);
+        app.role = AppRole::Service;
+        app.default_port = Some(*port);
+        app.env_target = format!("{id}.env").into();
+        app.run = vec![
+            bin.clone(),
+            "fake".into(),
+            "listen".into(),
+            "{port}".into(),
+            "--after".into(),
+            after.to_string(),
+        ];
+        if *kind != DebugKind::None {
+            app.debug_kind = *kind;
+            app.debug = app.run.clone();
+            app.debug
+                .extend(["--debug-port".to_string(), "{debug_port}".to_string()]);
+        }
+        list.push(app);
+    }
+    let mut p = Project {
+        id: None,
+        slug: "p".into(),
+        name: "p".into(),
+        root: repo.path().to_path_buf(),
+        apps: list,
+        added_at: String::new(),
+    };
+    issei::db::Db::open(home.path())
+        .unwrap()
+        .insert_project(&mut p)
+        .unwrap();
+    (home, repo)
+}
+
+/// Read JSON lines from `path` until one has `type` == `until`; then
+/// every line must be JSON (before that the file may still be the one
+/// that was there, or have a line half written).
+fn wait_file_for(path: &Path, until: &str, deadline: Instant) -> Vec<serde_json::Value> {
+    loop {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        let parsed: Vec<Result<serde_json::Value, _>> =
+            text.lines().map(serde_json::from_str).collect();
+        if parsed
+            .iter()
+            .any(|e| e.as_ref().is_ok_and(|e| e["type"] == until))
+        {
+            return text
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{e}: {l}")))
+                .collect();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no {until} in {}: {text}",
+            path.display()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// `--debug-apps`: the named apps run in debug mode, the rest in run
+/// mode, in one launch; `--events` writes the JSON lines to a 0600 file
+/// while stdout keeps the text.
+#[test]
+fn debug_apps_mix_modes_in_one_launch_and_events_go_to_a_file() {
+    use issei::model::DebugKind;
+    use std::os::unix::fs::PermissionsExt;
+    let (home, repo) = debug_fixture(&[
+        ("svc", free_port(), DebugKind::None, 0),
+        ("dbg", free_port(), DebugKind::Debugpy, 0),
+    ]);
+    let events = home.path().join("events.jsonl");
+    // Already there, wider and full: truncated and narrowed.
+    std::fs::write(&events, "old\n").unwrap();
+    std::fs::set_permissions(&events, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_issei"));
+    cmd.args(["launch", "p", "--debug-apps", "dbg", "--force", "--events"])
+        .arg(&events);
+    let (mut child, rx, errs, _stop, _reader) = spawn_launch_with(home.path(), cmd);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let seen = wait_file_for(&events, "all_up", deadline);
+    assert_eq!(
+        std::fs::metadata(&events).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let planned = seen.iter().find(|e| e["type"] == "planned").unwrap();
+    let apps = planned["apps"].as_array().unwrap();
+    let svc = apps.iter().find(|a| a["app"] == "svc").unwrap();
+    let dbg = apps.iter().find(|a| a["app"] == "dbg").unwrap();
+    assert_eq!(
+        (&svc["mode"], &svc["adapter"]),
+        (&json!("run"), &json!(null))
+    );
+    assert_eq!(svc["debug_port"], json!(null));
+    assert_eq!(
+        (&dbg["mode"], &dbg["adapter"]),
+        (&json!("debug"), &json!("debugpy"))
+    );
+    let dp = dbg["debug_port"].as_u64().expect("a debug port");
+    assert!(
+        dbg["argv"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(dp.to_string()))
+    );
+    let ready = seen
+        .iter()
+        .find(|e| e["type"] == "debug_ready")
+        .unwrap_or_else(|| panic!("{seen:?}"));
+    let lj = repo.path().join(".vscode/launch.json");
+    assert_eq!(
+        *ready,
+        json!({"type": "debug_ready", "app": "dbg", "adapter": "debugpy",
+               "port": dp, "pid": ready["pid"], "root": repo.path(),
+               "cwd": repo.path(), "launch_json": lj,
+               "config": "issei: dbg (local)"})
+    );
+    let spawned = seen
+        .iter()
+        .find(|e| e["type"] == "spawned" && e["app"] == "dbg")
+        .unwrap();
+    assert_eq!(ready["pid"], spawned["pid"]);
+    let at = |t: &str| seen.iter().position(|e| e["type"] == t).unwrap();
+    assert!(at("debug_ready") < at("all_up"));
+    assert_eq!(
+        seen.iter().filter(|e| e["type"] == "debug_ready").count(),
+        1
+    );
+    // Only the debugged app is in launch.json.
+    let v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&lj).unwrap()).unwrap();
+    assert_eq!(v["configurations"].as_array().unwrap().len(), 1, "{v}");
+    assert_eq!(v["configurations"][0]["name"], "issei: dbg (local)");
+    // stdout: the text, a line for the debugger among it.
+    let mut text = Vec::new();
+    while let Ok(l) = rx.recv_timeout(Duration::from_millis(300)) {
+        text.push(l);
+    }
+    assert!(
+        text.iter().any(|l| l
+            == &format!(
+                "issei: dbg: debugger listening on 127.0.0.1:{dp} (debugpy) (attach: \"issei: dbg (local)\" in {})",
+                lj.display()
+            )),
+        "{text:?}; stderr: {}",
+        errs.lock().unwrap()
+    );
+    assert!(
+        !text.iter().any(|l| l.starts_with('{')),
+        "no JSON on stdout without --json: {text:?}"
+    );
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(child.id() as i32),
+        nix::sys::signal::Signal::SIGTERM,
+    )
+    .unwrap();
+    let status = wait_exit(&mut child, deadline, "SIGTERM");
+    assert!(status.success(), "{status:?}; {}", errs.lock().unwrap());
+    let all = wait_file_for(&events, "down", deadline);
+    assert!(
+        all.iter()
+            .any(|e| e["type"] == "stopping" && e["signal"] == "SIGTERM")
+    );
+    assert!(
+        !std::fs::read_to_string(&events)
+            .unwrap()
+            .lines()
+            .any(|l| l == "old")
+    );
+}
+
+#[test]
+fn debug_apps_names_known_apps_and_never_goes_with_debug_or_test_mode() {
+    use issei::model::DebugKind;
+    let (home, _repo) = debug_fixture(&[("svc", free_port(), DebugKind::Debugpy, 0)]);
+    let issei = || {
+        let mut c = Command::cargo_bin("issei").unwrap();
+        c.env("ISSEI_HOME", home.path());
+        c
+    };
+    for (args, says) in [
+        (
+            vec!["--debug-apps", "nope"],
+            "--debug-apps: no app `nope` in this launch (its apps: svc)",
+        ),
+        (vec!["--debug-apps", "p/svc"], "no app `p/svc`"),
+        (
+            vec!["--debug-apps", "svc", "--mode", "debug"],
+            "not with --mode debug",
+        ),
+        (
+            vec!["--debug-apps", "svc", "--mode", "test"],
+            "not with --mode debug",
+        ),
+    ] {
+        let out = issei()
+            .args(["launch", "p", "--force", "--json"])
+            .args(&args)
+            .assert()
+            .failure();
+        assert_eq!(out.get_output().status.code(), Some(2), "{args:?}");
+        let err = String::from_utf8_lossy(&out.get_output().stderr).to_string();
+        assert!(err.contains(says), "{args:?}: {err}");
+        assert!(
+            out.get_output().stdout.is_empty(),
+            "nothing starts: {args:?}"
+        );
+    }
+}
+
+/// `app set --run/--debug` take one shell-style line each; `--json`
+/// shows both, and a debugpy command sets the adapter of an app that
+/// had none.
+#[test]
+fn app_set_takes_the_run_and_debug_commands() {
+    let (home, _repo, _port) = launch_fixture();
+    let issei = || {
+        let mut c = Command::cargo_bin("issei").unwrap();
+        c.env("ISSEI_HOME", home.path());
+        c
+    };
+    let v = json_of(
+        &issei()
+            .args([
+                "app",
+                "set",
+                "p",
+                "svc",
+                "--run",
+                "python \"my server.py\" --port {port}",
+                "--debug",
+                "python -m debugpy --listen 127.0.0.1:{debug_port} 'my server.py' --port {port}",
+                "--json",
+            ])
+            .assert()
+            .success(),
+    );
+    assert_eq!(
+        v["run"],
+        json!(["python", "my server.py", "--port", "{port}"])
+    );
+    assert_eq!(
+        v["debug"],
+        json!([
+            "python",
+            "-m",
+            "debugpy",
+            "--listen",
+            "127.0.0.1:{debug_port}",
+            "my server.py",
+            "--port",
+            "{port}"
+        ])
+    );
+    let list = json_of(&issei().args(["list", "--json"]).assert().success());
+    assert_eq!(list[0]["apps"][0]["debug_kind"], "debugpy", "{list}");
+    assert_eq!(list[0]["apps"][0]["run"], v["run"]);
+    // `''` clears the debug command; an empty run is a usage error.
+    let v = json_of(
+        &issei()
+            .args(["app", "set", "p", "svc", "--debug", "", "--json"])
+            .assert()
+            .success(),
+    );
+    assert_eq!(v["debug"], json!([]));
+    let out = issei()
+        .args(["app", "set", "p", "svc", "--run", "  "])
+        .assert()
+        .failure();
+    assert_eq!(out.get_output().status.code(), Some(2));
+}
+
+/// At plan time: a Python app with no debug command gets one derived
+/// from its run command (debugpy, a port, frozen modules off; the
+/// venv's own debugpy, no uv); an app nothing can be derived from is a
+/// pre-flight error, never a run without the debugger; `uv run` gets
+/// `--no-sync`. The stored commands stay as they were.
+#[test]
+fn debug_commands_are_derived_and_rewritten_and_uv_never_syncs() {
+    let home = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("py-uv-debugpy");
+    assert!(
+        std::process::Command::new("cp")
+            .arg("-R")
+            .arg(fixture("py-uv-debugpy"))
+            .arg(&repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let repo = repo.canonicalize().unwrap();
+    // A stand-in `uv` in the venv's bin (first on the app's PATH): it
+    // says how it was called.
+    let uv = repo.join(".venv/bin/uv");
+    std::fs::write(&uv, "#!/bin/sh\necho \"uv $*\"\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&uv, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let issei = || {
+        let mut c = Command::cargo_bin("issei").unwrap();
+        c.env("ISSEI_HOME", home.path());
+        c
+    };
+    issei().arg("add").arg(&repo).assert().success();
+    let slug = json_of(&issei().args(["list", "--json"]).assert().success())[0]["slug"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    {
+        use issei::model::{App, AppKind, AppRole};
+        let db = issei::db::Db::open(home.path()).unwrap();
+        let pid = db.get_project(&slug).unwrap().unwrap().id.unwrap();
+        for (id, run) in [
+            ("tool", vec!["python", "server.py"]),
+            ("sync", vec!["uv", "run", "python", "x.py"]),
+            ("plain", vec!["sh", "-c", "true"]),
+        ] {
+            let mut a = App::new(id, ".", AppKind::Custom);
+            a.role = AppRole::Task;
+            a.run = run.iter().map(|s| s.to_string()).collect();
+            db.insert_app(pid, &mut a).unwrap();
+        }
+    }
+    // Nothing to derive: a pre-flight error, exit 1, nothing started.
+    let out = issei()
+        .args([
+            "launch",
+            &slug,
+            "--apps",
+            "plain",
+            "--debug-apps",
+            "plain",
+            "--json",
+            "--force",
+        ])
+        .assert()
+        .failure();
+    assert_eq!(out.get_output().status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&out.get_output().stdout).to_string();
+    let lines: Vec<serde_json::Value> = stdout
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(
+        lines.iter().any(|e| e["type"] == "preflight"
+            && e["level"] == "error"
+            && e["text"]
+                == format!(
+                    "no debug command for plain; set one: issei app set {slug} plain --debug '<cmd>'"
+                )),
+        "{stdout}"
+    );
+    assert!(!lines.iter().any(|e| e["type"] == "planned"), "{stdout}");
+    // Derived: `python server.py` under the venv's debugpy; the other
+    // app runs, through uv that never syncs.
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_issei"));
+    cmd.args([
+        "launch",
+        &slug,
+        "--apps",
+        "tool,sync",
+        "--debug-apps",
+        "tool",
+        "--json",
+    ]);
+    let (mut child, rx, errs, _stop, _reader) = spawn_launch_with(home.path(), cmd);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let seen = wait_all_up(&rx, &errs, deadline);
+    assert!(
+        !seen
+            .iter()
+            .any(|e| e["type"] == "preflight" && e["level"] != "info"),
+        "{seen:?}"
+    );
+    let planned = seen.iter().find(|e| e["type"] == "planned").unwrap();
+    let tool = &planned["apps"][0];
+    let dp = tool["debug_port"]
+        .as_u64()
+        .expect("a port for a derived command");
+    assert_eq!(
+        (&tool["app"], &tool["mode"], &tool["adapter"]),
+        (&json!("tool"), &json!("debug"), &json!("debugpy"))
+    );
+    assert_eq!(
+        tool["argv"],
+        json!([
+            "python",
+            "-Xfrozen_modules=off",
+            "-m",
+            "debugpy",
+            "--listen",
+            format!("127.0.0.1:{dp}"),
+            "server.py"
+        ])
+    );
+    let sync = &planned["apps"][1];
+    assert_eq!(sync["mode"], "run");
+    assert_eq!(
+        sync["argv"],
+        json!(["uv", "run", "--no-sync", "python", "x.py"])
+    );
+    assert!(
+        seen.iter().any(|e| e["type"] == "output"
+            && e["app"] == "sync"
+            && e["line"] == "uv run --no-sync python x.py"),
+        "{seen:?}"
+    );
+    // The stand-in python exits 0 at once: its debugger was never seen,
+    // which is said, and the run goes on (a task that finished).
+    assert!(
+        seen.iter()
+            .any(|e| e["type"] == "debug_fail" && e["app"] == "tool"),
+        "{seen:?}"
+    );
+    assert!(!seen.iter().any(|e| e["type"] == "fail"), "{seen:?}");
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(child.id() as i32),
+        nix::sys::signal::Signal::SIGTERM,
+    )
+    .unwrap();
+    wait_exit(&mut child, deadline, "SIGTERM");
+    // The store is untouched.
+    let v = json_of(&issei().args(["list", "--json"]).assert().success());
+    let apps = v[0]["apps"].as_array().unwrap();
+    let get = |id: &str| apps.iter().find(|a| a["id"] == id).unwrap().clone();
+    assert_eq!(get("tool")["debug"], json!([]));
+    assert_eq!(get("sync")["run"], json!(["uv", "run", "python", "x.py"]));
+}
+
+/// A run profile starts in its order (not the project's), each app once
+/// the one before it is up.
+#[test]
+fn a_profile_starts_in_its_order_each_app_after_the_one_before_is_up() {
+    use issei::model::DebugKind;
+    // The project lists `b` first; the profile says `a` then `b`, and
+    // `a` takes a while to open its port.
+    let (home, _repo) = debug_fixture(&[
+        ("b", free_port(), DebugKind::None, 0),
+        ("a", free_port(), DebugKind::None, 1200),
+    ]);
+    Command::cargo_bin("issei")
+        .unwrap()
+        .env("ISSEI_HOME", home.path())
+        .args(["profile", "save", "ord", "p", "--apps", "a,b"])
+        .assert()
+        .success();
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_issei"));
+    cmd.args(["launch", "--profile", "ord", "--json", "--force"]);
+    let (mut child, rx, errs, _stop, _reader) = spawn_launch_with(home.path(), cmd);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let seen = wait_all_up(&rx, &errs, deadline);
+    let planned = seen.iter().find(|e| e["type"] == "planned").unwrap();
+    let order: Vec<&str> = planned["apps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["app"].as_str().unwrap())
+        .collect();
+    assert_eq!(order, ["a", "b"]);
+    let at = |t: &str, app: &str| {
+        seen.iter()
+            .position(|e| e["type"] == t && e["app"] == app)
+            .unwrap_or_else(|| panic!("no {t} {app}: {seen:?}"))
+    };
+    assert!(at("up", "a") < at("spawned", "b"), "{seen:?}");
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(child.id() as i32),
+        nix::sys::signal::Signal::SIGTERM,
+    )
+    .unwrap();
+    wait_exit(&mut child, deadline, "SIGTERM");
 }
