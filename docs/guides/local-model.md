@@ -15,6 +15,9 @@ help eval; the search puts the right key in its top three for 74% of
 the same questions, instantly, and never invents one. Training for help
 has stopped; the help datasets and evals stay in the tree.
 
+**Setting it up at work:** the four steps alone are in
+[local-model-work-setup.md](local-model-work-setup.md).
+
 This page is the work part: fetch the model, configure it, route to it,
 rate it, and roll back. (Building and training the model happens at home;
 see `docs/plans/local-model.md`.)
