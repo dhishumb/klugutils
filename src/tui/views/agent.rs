@@ -146,7 +146,7 @@ impl AgentView {
     }
 
     /// Where the selected story is in the pick-up, for the chat's title.
-    fn stage(&self, story: &Story, alive: bool) -> String {
+    fn stage(&self, story: &Story) -> String {
         if story.repos.is_empty() {
             return "step 1 of 4: which repos".into();
         }
@@ -160,11 +160,8 @@ impl AgentView {
         if self.plan.is_none() {
             return "step 3 of 4: the plan".into();
         }
-        if alive {
-            "step 4 of 4: the agent".into()
-        } else {
-            format!("step 4 of 4: {}", pickup::NOT_STARTED)
-        }
+        // Not started yet: the input line says so (`ready`).
+        "step 4 of 4: the agent".into()
     }
 
     /// The plan is written and nothing runs: `s` starts the agent.
@@ -308,10 +305,7 @@ impl AgentView {
         let ws = self.ws.borrow();
         let agent = ws.agent_for_selected();
         let key = ws.story().map(|s| s.key.clone()).unwrap_or_default();
-        let stage = ws
-            .story()
-            .map(|s| self.stage(s, agent.is_some_and(|a| a.alive)))
-            .unwrap_or_default();
+        let stage = ws.story().map(|s| self.stage(s)).unwrap_or_default();
         let (chat, title): (&[ChatLine], String) = match agent {
             Some(a) if a.stage == Stage::Intake => {
                 (&a.chat, format!(" picking up {key} — {stage} "))
