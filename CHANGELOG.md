@@ -1,5 +1,41 @@
 # Changelog
 
+## v3.25.0 — 2026-11-11
+
+- **The Debug tab.** "since debugger usually requres a terminal and an
+  editor for it to be useful. issei starts debugger but how should
+  editors or debuggers be handled". `Shift+Enter` on a project or a
+  profile in Issei › Run opens a new tab in the Ply session `debug` (made
+  when missing): Issei on the right, Kludge on the left (65%), attached
+  to each app's debugger. Needs Issei 3.0.0, Kludge 8.0.0 and Ply 3.5.0;
+  with an older one the footer names what to update (`Debug needs Kludge
+  8.0.0 (this is 7.7.0)`) and nothing runs.
+  - **Which apps.** A profile, or a project with several apps, shows a
+    chooser first: each app `debug`, `run`, or `run (no debugger)`.
+    `Space` flips it, `Enter` starts. The first time, every app with a
+    debugger (debugpy or node) is debugged; the choice is kept per
+    project or profile (`debug_apps` in config.json). A project with one
+    app starts at once.
+  - **The launch** is `issei launch … --mode debug` (every app) or
+    `--debug-apps api,web` (some) in a `--tiling manual` tab titled
+    `debug: <name>`. Issei shows its usual text in the pane and writes
+    its events to a 0600 file of Pluck's, which Pluck reads on a worker
+    thread and removes when the launch ends (or at its next start).
+  - **Kludge** opens once every debugged app's debugger listens or
+    failed: `kludge debug --set <name> --app <app>=<dir>:<port>:<adapter>`,
+    left of Issei. A failed debugger is named in the footer with Issei's
+    reason, and Kludge opens with the others; an lldb app runs ("no
+    debugger Kludge can attach"). Pluck never connects to a debug port.
+  - A `debug: <name>` tab already running is gone to (`ply focus-pane`),
+    never started twice. The tab is a **Running in Ply** row. Prod asks
+    twice.
+- **Stories: Branch in Kludge's Git tab** (Issei 3.0.0, which drops
+  `story prep`). `Ctrl+Enter` on a story reads its repos (`issei story
+  show --json`), asks which one when there are several, then where to
+  open it, and runs `kludge --tab g` there. Before Issei 3.0.0 it is
+  `story prep`, as before.
+- **Shift+Enter no longer says "Debug comes in the next release".**
+
 ## v3.24.0 — 2026-11-11
 
 - **Run is one row per project and per profile.** "i think the run debug

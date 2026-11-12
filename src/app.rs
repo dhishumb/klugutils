@@ -830,6 +830,7 @@ impl PluckApp {
                 if let Some(i) = r.issei.as_mut() {
                     i.set_path(&cfg.issei_path);
                     i.set_envs(&cfg.run_envs);
+                    i.set_debug_apps(&cfg.debug_apps);
                 }
                 if let Some(a) = r.artifactory.as_mut() {
                     a.set_config(
@@ -966,6 +967,7 @@ impl PluckApp {
                 i.set_path(&self.cfg.issei_path);
                 i.set_places(&self.cfg.run_places);
                 i.set_envs(&self.cfg.run_envs);
+                i.set_debug_apps(&self.cfg.debug_apps);
             }
             if let Some(a) = self.registry.artifactory.as_mut() {
                 a.set_config(
@@ -1381,6 +1383,22 @@ impl PluckApp {
                 self.status = Some((msg, Instant::now()));
             }
         }
+        // Issei's answer is in (3.25.0: a story's repos): its picker, or
+        // the chooser.
+        if self.open_source() == Some(SourceId::Issei)
+            && self.detail.is_none()
+            && let Some(nav) = self.registry.issei.as_mut().and_then(|i| i.take_nav())
+        {
+            match nav {
+                sources::issei::Nav::Pick(n) => {
+                    if let Some(i) = self.registry.issei.as_mut() {
+                        i.set_picker(n);
+                    }
+                    self.descend(sources::issei::PICK);
+                }
+                sources::issei::Nav::Choose => self.descend(sources::issei::CHOOSE),
+            }
+        }
         // An import just went through: open the levels down to it.
         if self.open_source() == Some(SourceId::Http)
             && let Some((path, row)) = self.registry.http.as_mut().and_then(|k| k.take_jump())
@@ -1708,6 +1726,26 @@ impl PluckApp {
             }
             Op::SetPolicy(n) => {
                 if let Some(msg) = i.set_policy(n, &wake) {
+                    self.status = Some((msg, Instant::now()));
+                }
+            }
+            // 3.25.0: Shift+Enter on a Run row, Enter in its chooser.
+            Op::Debug { row } => match i.debug(row, &wake) {
+                sources::issei::DebugGo::Choose => {
+                    self.drop_detail();
+                    self.descend(sources::issei::CHOOSE);
+                }
+                sources::issei::DebugGo::Started => self.handoff = true,
+                sources::issei::DebugGo::Wait => {}
+            },
+            Op::DebugStart { row } => {
+                if i.debug_start(row, &wake) == sources::issei::DebugGo::Started {
+                    self.handoff = true;
+                    self.ascend();
+                }
+            }
+            Op::Branch(n) => {
+                if let Some(msg) = i.branch(n, &wake) {
                     self.status = Some((msg, Instant::now()));
                 }
             }
@@ -4853,21 +4891,49 @@ impl PluckApp {
             self.browser_op(ctx, op);
             return;
         }
-        // Shift+Enter on an Issei Run row (3.24.0): debug, in 3.25.0; for
-        // now it says so and runs nothing. Before Enter, which matches it.
+        // Shift+Enter on an Issei Run row (3.25.0): debug it (the
+        // chooser, or the debug tab). Before Enter, which matches it.
+        let issei_row = match items.get(self.selected) {
+            Some(Row::Node {
+                source: SourceId::Issei,
+                id,
+                dim: false,
+                ..
+            }) => Some(*id),
+            _ => None,
+        };
         if self.mode == Mode::Search
-            && let Some(msg) = match items.get(self.selected) {
-                Some(Row::Node {
-                    source: SourceId::Issei,
-                    id,
-                    dim: false,
-                    ..
-                }) => self.registry.issei.as_ref().and_then(|i| i.debug_row(*id)),
-                _ => None,
-            }
+            && let Some(op) = issei_row.and_then(|id| self.registry.issei.as_ref()?.debug_op(id))
             && consume(Modifiers::SHIFT, Key::Enter)
         {
-            self.status = Some((msg, Instant::now()));
+            self.issei_op(ctx, op);
+            return;
+        }
+        // Space on a row of the debug chooser (3.25.0): debug or run.
+        // Taken from the input, so the search field never gets it.
+        if self.mode == Mode::Search
+            && self.query.is_empty()
+            && let Some(id) = issei_row.filter(|&id| {
+                self.registry
+                    .issei
+                    .as_ref()
+                    .is_some_and(|i| i.is_debug_app(id))
+            })
+            && ctx.input_mut(|i| {
+                let had = i.consume_key(Modifiers::NONE, Key::Space);
+                i.events
+                    .retain(|e| !matches!(e, egui::Event::Text(t) if t == " "));
+                had
+            })
+        {
+            if let Some(msg) = self
+                .registry
+                .issei
+                .as_mut()
+                .and_then(|i| i.toggle_debug(id))
+            {
+                self.status = Some((msg, Instant::now()));
+            }
             return;
         }
         // Shift+Enter on a Browser row (3.22.0): a new pane, not a tab.
@@ -8038,12 +8104,14 @@ mod tests {
                 .filter(|c| c[0] == "launch")
                 .count()
         };
-        // Shift+Enter: the footer says so, nothing runs.
+        // Shift+Enter with Issei 1.5.0 (no Kludge, no Ply): it says what
+        // needs updating and runs nothing.
         press(&mut app, &ctx, Key::Enter, Modifiers::SHIFT);
-        assert_eq!(
-            app.status.as_ref().map(|s| s.0.as_str()),
-            Some(crate::sources::issei::DEBUG_NEXT)
-        );
+        settle_app(&mut app, &ctx, |a| {
+            a.status
+                .as_ref()
+                .is_some_and(|s| s.0.starts_with("Debug needs Issei 3.0.0"))
+        });
         assert!(app.detail.is_none());
         assert_eq!(launches(&f), 0);
         // Prod: Enter asks again; Esc cancels and stays.
@@ -8084,6 +8152,70 @@ mod tests {
         settle_app(&mut app, &ctx, |a| {
             a.status.as_ref().is_some_and(|s| s.0.contains("torn down"))
         });
+    }
+
+    /// 3.25.0: Shift+Enter on a project with several apps opens the debug
+    /// chooser; Space flips an app (never typed into the search field);
+    /// Enter opens the debug tab in Ply and leaves the chooser.
+    #[test]
+    fn shift_enter_opens_the_debug_chooser_and_space_flips_an_app() {
+        use crate::sources::issei::tests::{PLY_LS_PUB, debug_source, ply_runs};
+        let ctx = egui::Context::default();
+        let mut reg = registry();
+        let (i, _f, p) = debug_source(
+            "issei 3.0.0\n",
+            "kludge 8.0.0",
+            "ply 3.5.0\n",
+            PLY_LS_PUB,
+            "panel",
+        );
+        let dir = i.events_dir.clone().unwrap();
+        reg.issei = Some(i);
+        let mut app = PluckApp::for_test(reg);
+        app.visible = true;
+        app.enter_view(View::open(SourceId::Issei, 0, true));
+        if let View::In { trail, .. } = &mut app.view {
+            trail.path = vec![2];
+        }
+        settle_app(&mut app, &ctx, |a| texts(a).len() == 7);
+        app.selected = texts(&app).iter().position(|t| t == "demo-shop").unwrap();
+        press(&mut app, &ctx, Key::Enter, Modifiers::SHIFT);
+        assert_eq!(path(&app), [2, crate::sources::issei::CHOOSE]);
+        assert_eq!(texts(&app), ["api", "web", "worker", "cli"]);
+        assert!(
+            app.footer_text()
+                .starts_with("Enter start   Space debug or run")
+        );
+        app.selected = 1;
+        frame(
+            &mut app,
+            &ctx,
+            vec![
+                key_event(Key::Space, Modifiers::NONE),
+                egui::Event::Text(" ".into()),
+            ],
+        );
+        assert_eq!(app.query, "", "Space is not typed");
+        assert_eq!(app.status.as_ref().map(|s| s.0.as_str()), Some("web: run"));
+        key(&mut app, &ctx, Key::Enter);
+        assert_eq!(path(&app), [2], "out of the chooser");
+        let t = Instant::now();
+        while !ply_runs(&p).iter().any(|c| c.contains(&"--tiling".into())) {
+            assert!(t.elapsed() < Duration::from_secs(2));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let tab = ply_runs(&p)
+            .into_iter()
+            .find(|c| c.contains(&"--tiling".into()))
+            .unwrap();
+        assert!(tab.windows(2).any(|w| w == ["--debug-apps", "api"]));
+        let at = tab.iter().position(|a| a == "--events").unwrap();
+        std::fs::write(&tab[at + 1], "{\"type\":\"down\"}\n").unwrap();
+        let t = Instant::now();
+        while std::path::Path::new(&tab[at + 1]).exists() && t.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Issei on a fake CLI: a key edited through the panel's key modes

@@ -108,6 +108,8 @@ pub struct Fake {
     pub token_fail: Mutex<Option<&'static str>>,
     /// `profile list --json`'s answer in place of `PROFILES`.
     pub profiles: Mutex<Option<&'static str>>,
+    /// `list --json`'s answer in place of `LIST`.
+    pub list: Mutex<Option<&'static str>>,
 }
 
 /// 1.8.0's `list --json` with `demo-api`'s policy `own` (None: inherit).
@@ -185,7 +187,10 @@ impl Runner for Fake {
         }
         let policy = parse::version(self.version) >= Some(POLICY);
         let venv = parse::version(self.version) >= Some((2, 1, 0));
+        let list = *self.list.lock().unwrap();
         match a.as_slice() {
+            // A test's own list (3.25.0: the debug chooser's).
+            ["list", "--json"] if list.is_some() => out(0, list.unwrap_or(LIST)),
             // 2.1.0: one Python project whose apps have a venv setting.
             ["list", "--json"] if venv => out(0, LIST_21),
             // 1.8.0: one project (`demo`) whose app has an env policy.
@@ -410,6 +415,7 @@ pub fn fake_with(old: bool, version: &'static str) -> (IsseiSource, Arc<Fake>) {
         forced: Mutex::new(None),
         token_fail: Mutex::new(None),
         profiles: Mutex::new(None),
+        list: Mutex::new(None),
     });
     let mut k = IsseiSource::with_runner(f.clone(), PathBuf::from("/x/issei"));
     k.home = Some(PathBuf::from("/Users/me"));
@@ -1023,12 +1029,15 @@ fn enter_runs_ctrl_t_tests_and_shift_enter_runs_nothing_yet() {
         ]
     ));
     assert!(tag_of(&shop(&mut k)).starts_with("local · test: "));
-    // Shift+Enter: it says so, nothing runs.
-    let before = calls(&f).len();
-    assert_eq!(k.debug_row(id_of(&r)).as_deref(), Some(DEBUG_NEXT));
-    assert_eq!(calls(&f).len(), before);
+    // Shift+Enter: the row's debug (3.25.0); not on Help.
+    assert_eq!(
+        k.debug_op(id_of(&r)),
+        Some(Op::Debug {
+            row: node_of_row(&r)
+        })
+    );
     let help = id_of(&run_row(&mut k, "Help"));
-    assert_eq!(k.debug_row(help), None);
+    assert_eq!(k.debug_op(help), None);
     assert_eq!(k.test_op(help), None);
 }
 
@@ -4494,4 +4503,447 @@ fn work_settings_edit_in_the_field_a_secret_one_on_stdin() {
     k.begin_edit(n, &waker());
     k.cancel_edit();
     assert_eq!(k.edit_secret(), None);
+}
+
+// ───────── 3.25.0: the Debug tab (Issei 3.0.0, Kludge 8.0.0, Ply 3.5.0) ─────────
+
+const LIST_DEBUG: &str = include_str!("../testdata/issei-3.0-spec-list-debug.json");
+const EVENTS_TWO: &str = include_str!("../testdata/issei-3.0-spec-debug-events-two.jsonl");
+const PLY_LS_DEBUG: &str = include_str!("../testdata/ply-3.5-spec-ls-debug.json");
+
+/// `kludge --version` and nothing else.
+struct KludgeVersion(&'static str);
+
+impl Runner for KludgeVersion {
+    fn run(
+        &self,
+        _args: &[String],
+        _timeout: Duration,
+        _cancel: Option<&AtomicBool>,
+    ) -> (Option<i32>, Result<Output, Failure>) {
+        (
+            Some(0),
+            Ok(Output {
+                text: self.0.into(),
+                truncated: false,
+                stderr: String::new(),
+            }),
+        )
+    }
+}
+
+/// A scratch directory for events files, never Pluck's own.
+fn scratch_events(tag: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("pluck-test-debug-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    d
+}
+
+/// Issei, Kludge and Ply at these versions, the debug list, Run loaded
+/// and every version read.
+pub(crate) const PLY_LS_PUB: &str = PLY_LS;
+
+pub(crate) fn debug_source(
+    issei: &'static str,
+    kludge: &'static str,
+    ply: &'static str,
+    ls: &str,
+    tag: &str,
+) -> (IsseiSource, Arc<Fake>, Arc<crate::ply::tests::FakePly>) {
+    let (mut k, f, p) = with_ply(issei, ply, ls);
+    *f.list.lock().unwrap() = Some(LIST_DEBUG);
+    k.kludge = Some((PathBuf::from("/x/kludge"), Arc::new(KludgeVersion(kludge))));
+    // Asked again with this Kludge (the first visit had none).
+    *k.kludge_version.lock().unwrap() = None;
+    k.debug_alive = Duration::from_secs(60);
+    k.events_dir = Some(scratch_events(tag));
+    settle(&mut k, &[2], |k| {
+        !loading(k, &[2]) && k.debug_gate() != Err(debug::CHECKING.to_string())
+    });
+    (k, f, p)
+}
+
+pub(crate) fn ply_runs(p: &crate::ply::tests::FakePly) -> Vec<Vec<String>> {
+    p.calls().into_iter().filter(|c| c[0] == "run").collect()
+}
+
+#[test]
+fn shift_enter_names_what_needs_updating_and_runs_nothing() {
+    for (issei, kludge, ply, want) in [
+        (
+            "issei 2.2.1\n",
+            "kludge 8.0.0",
+            "ply 3.5.0\n",
+            "Debug needs Issei 3.0.0 (this is 2.2.1)",
+        ),
+        (
+            "issei 3.0.0\n",
+            "kludge 7.7.0",
+            "ply 3.4.0\n",
+            "Debug needs Kludge 8.0.0 (this is 7.7.0), Ply 3.5.0 (this is 3.4.0)",
+        ),
+    ] {
+        let (mut k, f, p) = debug_source(issei, kludge, ply, PLY_LS, "gate");
+        let r = shop(&mut k);
+        let Some(Op::Debug { row }) = k.debug_op(id_of(&r)) else {
+            panic!("Shift+Enter debugs the row")
+        };
+        let before = (calls(&f).len(), p.calls().len());
+        assert_eq!(k.debug(row, &waker()), DebugGo::Wait);
+        assert_eq!(k.take_status().as_deref(), Some(want));
+        assert_eq!(
+            (calls(&f).len(), p.calls().len()),
+            before,
+            "nothing spawned"
+        );
+    }
+    // No Kludge, no Ply at all.
+    let (mut k, _f) = fake_with(false, "issei 3.0.0\n");
+    settle(&mut k, &[2], |k| !loading(k, &[2]));
+    let r = run_row(&mut k, "demo-py");
+    k.debug(node_of_row(&r), &waker());
+    assert_eq!(
+        k.take_status().as_deref(),
+        Some("Debug needs Kludge 8.0.0 (not installed), Ply 3.5.0 (not installed)")
+    );
+}
+
+#[test]
+fn the_chooser_starts_from_the_adapters_and_keeps_the_choice_per_row() {
+    let (mut k, _f, p) = debug_source(
+        "issei 3.0.0\n",
+        "kludge 8.0.0",
+        "ply 3.5.0\n",
+        PLY_LS,
+        "chooser",
+    );
+    let r = shop(&mut k);
+    assert_eq!(k.debug(node_of_row(&r), &waker()), DebugGo::Choose);
+    let at = [2, CHOOSE];
+    let rows = level(&mut k, &at);
+    assert_eq!(texts(&rows), ["api", "web", "worker", "cli"]);
+    assert_eq!(
+        rows.iter().map(tag_of).collect::<Vec<_>>(),
+        ["debug", "debug", "run (no debugger)", "run (no debugger)"],
+        "every app with a debugger Kludge takes is debugged the first time"
+    );
+    assert_eq!(
+        k.crumbs(&at).last().map(String::as_str),
+        Some("Debug demo-shop")
+    );
+    assert_eq!(k.keys(&rows[0]), ["Enter start", "Space debug or run"]);
+    assert!(k.is_debug_app(id_of(&rows[1])));
+    assert_eq!(k.toggle_debug(id_of(&rows[1])).as_deref(), Some("web: run"));
+    assert_eq!(
+        k.toggle_debug(id_of(&rows[2])).as_deref(),
+        Some("worker has no debugger Kludge attaches to: it runs")
+    );
+    assert_eq!(tag_of(&level(&mut k, &at)[1]), "run");
+    assert_eq!(
+        k.debug_sel,
+        BTreeMap::from([("issei:demo-shop".to_string(), vec!["api".to_string()])])
+    );
+    assert!(
+        p.calls().iter().all(|c| c[0] != "run"),
+        "Space spawns nothing"
+    );
+    // Config `debug_apps` through a reload: the next source has it.
+    let mut cfg = crate::config::Config::default();
+    cfg.debug_apps.clone_from(&k.debug_sel);
+    let back: crate::config::Config =
+        serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+    let (mut again, _f2, _p2) = debug_source(
+        "issei 3.0.0\n",
+        "kludge 8.0.0",
+        "ply 3.5.0\n",
+        PLY_LS,
+        "chooser2",
+    );
+    again.set_debug_apps(&back.debug_apps);
+    let r = shop(&mut again);
+    again.debug(node_of_row(&r), &waker());
+    assert_eq!(
+        level(&mut again, &at)
+            .iter()
+            .map(tag_of)
+            .collect::<Vec<_>>(),
+        ["debug", "run", "run (no debugger)", "run (no debugger)"]
+    );
+    // A profile always asks; a project with one app does not.
+    let pr = run_row(&mut again, "shop-local");
+    assert_eq!(again.debug(node_of_row(&pr), &waker()), DebugGo::Choose);
+}
+
+/// The `ply run` that opened the debug tab, and its events file.
+fn debug_tab(p: &crate::ply::tests::FakePly) -> (Vec<String>, PathBuf) {
+    let t = Instant::now();
+    loop {
+        if let Some(c) = ply_runs(p)
+            .into_iter()
+            .find(|c| c.contains(&"--tiling".into()))
+        {
+            let at = c.iter().position(|a| a == "--events").unwrap();
+            let path = PathBuf::from(&c[at + 1]);
+            return (c, path);
+        }
+        assert!(t.elapsed() < Duration::from_secs(2), "no debug tab");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn the_debug_tab_then_kludge_once_beside_it_from_the_events() {
+    let (mut k, f, p) = debug_source(
+        "issei 3.0.0\n",
+        "kludge 8.0.0",
+        "ply 3.5.0\n",
+        PLY_LS,
+        "tab",
+    );
+    let r = shop(&mut k);
+    k.debug(node_of_row(&r), &waker());
+    let rows = level(&mut k, &[2, CHOOSE]);
+    let Action::Issei(Op::DebugStart { row }) = k.activate(&rows[0]) else {
+        panic!("Enter starts")
+    };
+    assert_eq!(k.debug_start(row, &waker()), DebugGo::Started);
+    let (tab, events) = debug_tab(&p);
+    let dash = tab.iter().position(|a| a == "--").unwrap();
+    assert_eq!(
+        tab[..dash],
+        [
+            "run",
+            "debug",
+            "--new",
+            "--tab",
+            "--tiling",
+            "manual",
+            "--cwd",
+            "/Users/me",
+            "--title",
+            "debug: demo-shop",
+            "--json"
+        ]
+    );
+    assert_eq!(
+        tab[dash + 1..dash + 8],
+        [
+            "/x/issei",
+            "launch",
+            "demo-shop",
+            "--env",
+            "local",
+            "--debug-apps",
+            "api,web"
+        ]
+    );
+    // The events file: Pluck's, 0600, in its own directory.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let m = std::fs::metadata(&events).unwrap();
+        assert_eq!(m.permissions().mode() & 0o777, 0o600);
+    }
+    let env = p.envs.lock().unwrap().last().unwrap().clone();
+    assert!(env.iter().any(|(k, _)| k == "PATH"));
+    assert!(
+        !calls(&f).iter().any(|c| c[0] == "launch"),
+        "Ply runs Issei"
+    );
+    // Issei writes the events: two debug_ready, then Kludge, once.
+    std::fs::write(&events, EVENTS_TWO).unwrap();
+    let t = Instant::now();
+    let kludge = loop {
+        if let Some(c) = ply_runs(&p)
+            .into_iter()
+            .find(|c| c.contains(&"left".into()))
+        {
+            break c;
+        }
+        assert!(t.elapsed() < Duration::from_secs(2), "Kludge never opened");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(
+        kludge[..10],
+        [
+            "run",
+            "debug",
+            "--split",
+            "left",
+            "--size",
+            "65%",
+            "--at",
+            "1",
+            "--at-title",
+            "debug: demo-shop"
+        ]
+    );
+    let dash = kludge.iter().position(|a| a == "--").unwrap();
+    assert_eq!(
+        kludge[dash + 1..],
+        [
+            "/x/kludge",
+            "debug",
+            "--set",
+            "demo-shop",
+            "--app",
+            "api=/Users/me/src/demo-shop/api:5678:debugpy",
+            "--app",
+            "web=/Users/me/src/demo:shop/web:9229:node"
+        ]
+    );
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(
+        ply_runs(&p)
+            .iter()
+            .filter(|c| c.contains(&"left".into()))
+            .count(),
+        1,
+        "once"
+    );
+    assert_eq!(
+        status_with(&mut k, "kludge: demo-shop"),
+        "kludge: demo-shop: attached, left of Issei (Ply demo · tab 2)"
+    );
+    // The tab is a Running in Ply row.
+    assert!(k.ply_runs.iter().any(|r| r.title == "debug: demo-shop"));
+    // `down`: the file goes.
+    let mut f2 = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&events)
+        .unwrap();
+    std::io::Write::write_all(&mut f2, b"{\"type\":\"down\"}\n").unwrap();
+    let t = Instant::now();
+    while events.exists() {
+        assert!(
+            t.elapsed() < Duration::from_secs(2),
+            "the events file stays"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let _ = std::fs::remove_dir_all(k.events_dir.clone().unwrap());
+}
+
+#[test]
+fn all_apps_debugged_is_mode_debug_and_a_running_tab_is_gone_to() {
+    // demo-web has one app (node): no chooser, `--mode debug`.
+    let (mut k, _f, p) = debug_source(
+        "issei 3.0.0\n",
+        "kludge 8.0.0",
+        "ply 3.5.0\n",
+        PLY_LS,
+        "mode",
+    );
+    let r = run_row(&mut k, "demo-web");
+    assert_eq!(k.debug(node_of_row(&r), &waker()), DebugGo::Started);
+    let (tab, events) = debug_tab(&p);
+    let dash = tab.iter().position(|a| a == "--").unwrap();
+    assert_eq!(
+        tab[dash + 1..dash + 8],
+        [
+            "/x/issei", "launch", "demo-web", "--env", "local", "--mode", "debug"
+        ]
+    );
+    std::fs::write(&events, "{\"type\":\"down\"}\n").unwrap();
+    // Already running (`debug: demo-shop` in `ply ls`): focus-pane, by
+    // the id ls gives now, never a second launch.
+    let (mut k, _f, p) = debug_source(
+        "issei 3.0.0\n",
+        "kludge 8.0.0",
+        "ply 3.5.0\n",
+        PLY_LS_DEBUG,
+        "focus",
+    );
+    let r = shop(&mut k);
+    k.debug(node_of_row(&r), &waker());
+    let rows = level(&mut k, &[2, CHOOSE]);
+    k.debug_start(node_of_row(&r), &waker());
+    let want = crate::ply::focus_args("debug", 12, "debug: demo-shop");
+    let t = Instant::now();
+    while !p.calls().contains(&want) {
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", p.calls());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    status_with(&mut k, "debug: demo-shop");
+    assert!(ply_runs(&p).is_empty(), "no second launch");
+    assert!(!rows.is_empty());
+    let dir = k.events_dir.clone().unwrap();
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "its file went");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(scratch_events("mode"));
+}
+
+#[test]
+fn issei_3_branches_a_story_in_kludges_git_tab_where_you_pick() {
+    let (mut k, f, p) = debug_source(
+        "issei 3.0.0\n",
+        "kludge 8.0.0",
+        "ply 3.5.0\n",
+        PLY_LS,
+        "branch",
+    );
+    let stories = level(&mut k, &[3]);
+    let n = node_of_row(&stories[0]);
+    assert_eq!(k.ctrl_enter(id_of(&stories[0])), Some(Op::Branch(n)));
+    assert!(
+        k.keys(&stories[0])
+            .contains(&"Ctrl+Enter branch in Kludge's Git tab".to_string())
+    );
+    assert_eq!(
+        k.branch(n, &waker()).as_deref(),
+        Some("DEMO-1: reading its repos…")
+    );
+    let t = Instant::now();
+    let nav = loop {
+        if let Some(nav) = k.take_nav() {
+            break nav;
+        }
+        assert!(t.elapsed() < Duration::from_secs(2));
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert!(called(&f, &["story", "show", "DEMO-1", "--json"]));
+    let Nav::Pick(b) = nav else {
+        panic!("one repo: the picker")
+    };
+    k.set_picker(b);
+    let rows = level(&mut k, &[3, PICK]);
+    let notes = rows
+        .iter()
+        .find(|r| texts(std::slice::from_ref(r))[0] == "notes")
+        .unwrap();
+    let Action::Issei(Op::RunIn(place)) = k.activate(notes) else {
+        panic!("a place")
+    };
+    assert_eq!(k.run_in(place, &waker()), RunIn::Started);
+    status_with(&mut k, "running in Ply");
+    let run = ply_runs(&p).pop().unwrap();
+    let title = run.iter().position(|a| a == "--title").unwrap();
+    assert_eq!(run[title + 1], "kludge · demo-shop");
+    let dash = run.iter().position(|a| a == "--").unwrap();
+    assert_eq!(run[dash + 1..], ["/x/kludge", "--tab", "g"]);
+    assert!(
+        !calls(&f)
+            .iter()
+            .any(|c| c.starts_with(&s(&["story", "prep"])))
+    );
+    // Several repos: which one, first.
+    k.branch_roots(
+        "DEMO-2".into(),
+        Ok(vec![
+            ("demo-shop".into(), "/Users/me/src/demo-shop".into()),
+            ("demo-web".into(), "/Users/me/src/demo-web".into()),
+        ]),
+    );
+    assert_eq!(k.take_nav(), Some(Nav::Choose));
+    assert_eq!(
+        texts(&k.rows_at(&[3, CHOOSE], 0, "")),
+        ["~/src/demo-shop", "~/src/demo-web"]
+    );
+    // Before Issei 3.0.0: story prep, as before.
+    let (mut old, _) = fake();
+    let stories = level(&mut old, &[3]);
+    assert_eq!(
+        old.ctrl_enter(id_of(&stories[0])),
+        Some(Op::Run(node_of_row(&stories[0])))
+    );
 }

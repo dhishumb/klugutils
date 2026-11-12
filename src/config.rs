@@ -100,6 +100,11 @@ pub struct Config {
     /// `prod`. Left and Right on the row change it. None: `local` (a
     /// profile: its own env). Written by the panel.
     pub run_envs: BTreeMap<String, String>,
+    /// The apps a debug launch debugs (3.25.0), by Run row (the
+    /// `run_envs` keys) → app ids as Issei plans them; the others run.
+    /// None for a row: every app with a debugger. Written by the panel
+    /// (the debug chooser's Space).
+    pub debug_apps: BTreeMap<String, Vec<String>>,
     /// The collection the Import curl form (3.11.0) last imported into:
     /// what it offers next time. Empty: none yet (the form asks). Before
     /// 3.18.0 `kludge_import_collection`, which still loads.
@@ -226,6 +231,7 @@ impl Default for Config {
             http_import_collection: String::new(),
             run_places: BTreeMap::new(),
             run_envs: BTreeMap::new(),
+            debug_apps: BTreeMap::new(),
             issei_hotkey: String::new(),
             issei_path: String::new(),
             artifactory_url: String::new(),

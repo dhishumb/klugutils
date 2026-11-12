@@ -78,6 +78,7 @@
 //! `run_envs`); Enter runs, `Ctrl+t` tests, Shift+Enter debugs in 3.25.0.
 //! Issei 3.0.0's per-app profiles (`"default": true`) are left out.
 
+pub mod debug;
 pub mod inply;
 pub mod launch;
 pub mod parse;
@@ -132,6 +133,9 @@ pub const PLY_ID: u64 = 1 << 61;
 const TYPED_ID: u64 = 1 << 60;
 /// The child index of the picker level a launch opens (`Op::Pick`).
 pub const PICK: usize = usize::MAX;
+/// The child index of a chooser (3.25.0: the debug chooser, a story's
+/// repos), before any picker.
+pub const CHOOSE: usize = usize::MAX - 1;
 
 /// Issei's calls in the log and in what a failure says.
 pub const TOOL: Tool = Tool {
@@ -223,13 +227,38 @@ pub enum Item {
     RunProject {
         slug: String,
     },
-    /// A saved profile's row in Run (3.24.0): its own env and mode.
+    /// A saved profile's row in Run (3.24.0): its own env and mode;
+    /// `members` its apps as (project, app) (3.25.0: the debug chooser).
     RunProfile {
         name: String,
         env: String,
         mode: String,
         project: String,
         apps: usize,
+        members: Vec<(String, String)>,
+    },
+    /// The debug chooser of Run row `row` (3.25.0): its apps, each debug
+    /// or run, reached as child `CHOOSE`.
+    DebugApps {
+        row: usize,
+    },
+    /// One app of it: `app` as `planned.apps[].app` has it; `adapter`
+    /// None: it runs (no debugger Kludge attaches to).
+    DebugApp {
+        row: usize,
+        app: String,
+        adapter: Option<String>,
+    },
+    /// A story's repos to branch in (Issei 3.0.0, several), reached as
+    /// child `CHOOSE`.
+    BranchRoots {
+        key: String,
+    },
+    /// Branch in Kludge's Git tab: `kludge --tab g` in `root`, in the
+    /// place picked (Issei 3.0.0; it replaces `story prep`).
+    Branch {
+        key: String,
+        root: String,
     },
     /// A project's launch in an env and a mode: never a row (3.24.0), a
     /// node of its own that the project's row launches.
@@ -511,6 +540,34 @@ pub enum Op {
     /// Enter (`test`: `Ctrl+t`) on Run's row `row` (3.24.0): its launch
     /// in the env on the row (`IsseiSource::launch_row`).
     Launch { row: usize, test: bool },
+    /// Shift+Enter on Run's row `row` (3.25.0): debug it
+    /// (`IsseiSource::debug`).
+    Debug { row: usize },
+    /// Enter in its chooser: start the debug tab for row `row`.
+    DebugStart { row: usize },
+    /// `Ctrl+Enter` on a story with Issei 3.0.0: Branch in Kludge's Git
+    /// tab (its repos read first).
+    Branch(usize),
+}
+
+/// What Shift+Enter (or Enter in the chooser) did (3.25.0).
+#[derive(Debug, PartialEq, Eq)]
+pub enum DebugGo {
+    /// The chooser: the panel goes to child `CHOOSE`.
+    Choose,
+    /// The debug tab is on its way to Ply.
+    Started,
+    /// Nothing (a version said, prod's first press, nothing to debug).
+    Wait,
+}
+
+/// Where the panel goes once an answer is in (3.25.0, `take_nav`).
+#[derive(Debug, PartialEq, Eq)]
+pub enum Nav {
+    /// The picker of node `n` (child `PICK`).
+    Pick(usize),
+    /// The chooser (child `CHOOSE`).
+    Choose,
 }
 
 /// What Enter or `Ctrl+t` on a Run row did (3.24.0).
@@ -605,6 +662,11 @@ enum Payload {
     },
     /// `app set … --env-policy … --json` answered.
     PolicySet(Result<parse::AppPolicy, String>),
+    /// A story's repo roots (`story show --json`), to branch in.
+    BranchRoots {
+        key: String,
+        got: Result<Vec<(String, String)>, String>,
+    },
     /// The Token level: what `token --json` said (an error: its line).
     Token(Result<token::Status, String>),
     /// `token --refresh --json` answered.
@@ -702,6 +764,21 @@ pub struct IsseiSource {
     /// A prod launch confirmed on its row (the second Enter), and when:
     /// the picker's place does not ask a third time.
     prod_ok: Option<(Item, Instant)>,
+    /// `kludge` (3.25.0: the debug tab's left pane, Branch's Git tab), and
+    /// what `kludge --version` said, asked once per run.
+    pub(crate) kludge: Option<(PathBuf, Arc<dyn Runner>)>,
+    kludge_version: Arc<Mutex<debug::Known>>,
+    kludge_asking: Arc<AtomicBool>,
+    /// Config `debug_apps`: the apps debugged, by Run row key.
+    debug_sel: BTreeMap<String, Vec<String>>,
+    /// The chooser level shown (child `CHOOSE`).
+    chooser: Option<usize>,
+    /// Where the panel goes once an answer is in (`take_nav`).
+    nav: Option<Nav>,
+    /// How often a debug launch asks `ply ls` whether its tab is there.
+    pub(crate) debug_alive: Duration,
+    /// Where events files go (None: `outside::dir`; a test's scratch).
+    pub(crate) events_dir: Option<PathBuf>,
     /// What `token --json` (or `--refresh`) said last.
     token_status: Option<Result<token::Status, String>>,
     /// A token secret or a work setting being typed (`edit` is a project
@@ -1071,6 +1148,14 @@ fn run_level(profiles: &[parse::Profile], list: &[Project], preview: bool) -> Ve
                         .unwrap_or("")
                         .to_string(),
                     apps: p.apps.len(),
+                    members: p
+                        .apps
+                        .iter()
+                        .map(|a| {
+                            let f = |k: &str| a[k].as_str().unwrap_or("").to_string();
+                            (f("project"), f("app"))
+                        })
+                        .collect(),
                 },
             )
         })
@@ -1303,6 +1388,8 @@ impl IsseiSource {
         k.ply = crate::terminal::Installed::detect()
             .ply
             .map(|p| Arc::new(Bin(p)) as Arc<dyn Runner>);
+        k.kludge =
+            super::kludge::detect().map(|p| (p.clone(), Arc::new(Bin(p)) as Arc<dyn Runner>));
         k
     }
 
@@ -1343,6 +1430,14 @@ impl IsseiSource {
             launch_nodes: HashMap::new(),
             last_launch: HashMap::new(),
             prod_ok: None,
+            kludge: None,
+            kludge_version: Arc::new(Mutex::new(None)),
+            kludge_asking: Arc::new(AtomicBool::new(false)),
+            debug_sel: BTreeMap::new(),
+            chooser: None,
+            nav: None,
+            debug_alive: debug::ALIVE,
+            events_dir: None,
             token_status: None,
             work_edit: None,
             setting_errors: HashMap::new(),
@@ -1369,6 +1464,11 @@ impl IsseiSource {
     /// Config `run_envs` (3.24.0: the env on each Run row).
     pub fn set_envs(&mut self, e: &BTreeMap<String, String>) {
         self.envs.clone_from(e);
+    }
+
+    /// Config `debug_apps` (3.25.0: the apps debugged, by Run row).
+    pub fn set_debug_apps(&mut self, d: &BTreeMap<String, Vec<String>>) {
+        self.debug_sel.clone_from(d);
     }
 
     /// The PATH a launch gets (`launch::launch_path`).
@@ -1419,6 +1519,8 @@ impl IsseiSource {
     fn child(&self, at: usize, i: usize) -> Option<usize> {
         if i == PICK {
             self.picker
+        } else if i == CHOOSE {
+            self.chooser
         } else {
             self.kids_of(at)?.get(i).copied()
         }
@@ -1651,6 +1753,7 @@ impl IsseiSource {
                         }
                     }
                 }
+                (_, Payload::BranchRoots { key, got }) => self.branch_roots(key, got),
                 (_, Payload::PolicySet(got)) => match got {
                     Ok(p) => {
                         let words = match &p.env_policy {
@@ -2127,6 +2230,7 @@ impl IsseiSource {
                 }
             }
             (Item::Lint, None) => self.lint_tally.clone().unwrap_or(tag),
+            (Item::DebugApp { .. }, None) => self.debug_tag(n),
             (Item::OpenRun { restore, .. }, None) => {
                 if *restore { "restore" } else { "skip" }.into()
             }
@@ -2330,6 +2434,8 @@ impl IsseiSource {
                 return v;
             }
             Item::GoTo { .. } => vec!["Enter go to it".into()],
+            Item::DebugApp { .. } => vec!["Enter start".into(), "Space debug or run".into()],
+            Item::Branch { .. } => vec!["Enter where to open Kludge's Git tab".into()],
             Item::Place { of, .. } => {
                 let prod = self
                     .nodes
@@ -2346,7 +2452,11 @@ impl IsseiSource {
             Item::Restore | Item::RestoreNow => vec!["Enter restore (twice)".into()],
             Item::Story { .. } => vec![
                 "Enter details".into(),
-                format!("{m}Enter prep branches"),
+                if self.at_least(debug::ISSEI_DEBUG) {
+                    format!("{m}Enter branch in Kludge's Git tab")
+                } else {
+                    format!("{m}Enter prep branches")
+                },
                 format!("{m}c copy URL"),
             ],
             Item::Session { .. } => vec!["Enter type it there".into()],
@@ -2380,6 +2490,10 @@ impl IsseiSource {
         }
         let run = self.runs.get(item);
         match item {
+            // Issei 3.0.0: no `story prep`; Branch in Kludge's Git tab.
+            Item::Story { .. } if id & RUN_ID == 0 && self.at_least(debug::ISSEI_DEBUG) => {
+                Some(Op::Branch(n))
+            }
             Item::Story { .. } => Some(Op::Run(n)),
             Item::Launch { .. } | Item::Profile { .. } => match run {
                 Some(r) if lock(&r.out).needs_force => Some(Op::Force(n)),
@@ -2417,6 +2531,8 @@ impl IsseiSource {
                 Action::Issei(Op::Pick(n))
             }
             Item::Place { .. } | Item::GoTo { .. } => Action::Issei(Op::RunIn(n)),
+            Item::DebugApp { row, .. } => Action::Issei(Op::DebugStart { row: *row }),
+            Item::Branch { .. } => Action::Issei(Op::Pick(n)),
             Item::PolicyPick { .. } => Action::Issei(Op::SetPolicy(n)),
             Item::EnvKey { .. } | Item::TokenSet { .. } | Item::Setting { .. } => {
                 Action::Issei(Op::EditKey(n))
@@ -2923,8 +3039,6 @@ fn row_key(item: &Item) -> Option<String> {
     }
 }
 
-/// What the Run row's footer says Shift+Enter does until 3.25.0.
-pub const DEBUG_NEXT: &str = "Debug comes in the next release";
 /// A prod launch's first press on its row (3.24.0).
 pub const PROD_AGAIN: &str = "Enter again runs on prod · Esc cancels";
 /// How long a prod launch confirmed on its row skips the picker's own
@@ -2935,7 +3049,7 @@ const PROD_OK: Duration = Duration::from_secs(60);
 /// is a row per project and per profile. Enter runs it in the env on the
 /// row (through the place picker, as a launch did), `Ctrl+t` tests it,
 /// Left and Right change the env (`local → dev → qa → prod`, kept in
-/// config `run_envs`), Shift+Enter will debug it (3.25.0). Each launch is
+/// config `run_envs`), Shift+Enter debugs it (3.25.0, `debug.rs`). Each launch is
 /// a node of its own (`launch_node`), so its run view, its Ply tab and
 /// `Ctrl+Enter --force` work as before.
 impl IsseiSource {
@@ -3181,10 +3295,11 @@ impl IsseiSource {
             .then_some(Op::Launch { row: n, test: true })
     }
 
-    /// Shift+Enter on a Run row (3.24.0): nothing runs yet. The footer
-    /// line; None when `id` is no Run row.
-    pub fn debug_row(&self, id: u64) -> Option<String> {
-        self.is_run_row(id).then(|| DEBUG_NEXT.to_string())
+    /// Shift+Enter on a Run row (3.25.0): its debug (`debug.rs`). None
+    /// when `id` is no Run row.
+    pub fn debug_op(&self, id: u64) -> Option<Op> {
+        let n = self.node_index(id)?;
+        self.nodes[n].item.run_row().then_some(Op::Debug { row: n })
     }
 }
 
@@ -3215,6 +3330,15 @@ impl IsseiSource {
             (Some(Item::Profile { name, project, .. }), Some(key)) => {
                 (root(project), name.clone(), key)
             }
+            // Issei 3.0.0: Kludge's Git tab in a story's repo (as Kludge's
+            // own runs keep it, by root).
+            (Some(Item::Branch { root, .. }), _) => (
+                Some(PathBuf::from(root)),
+                Path::new(root)
+                    .file_name()
+                    .map_or("kludge".into(), |f| f.to_string_lossy().into_owned()),
+                format!("kludge:{root}"),
+            ),
             _ => (None, "issei".into(), "issei:open".into()),
         }
     }
@@ -3413,6 +3537,18 @@ impl IsseiSource {
         let bin = self.bin.to_string_lossy().into_owned();
         let (title, argv, keep, track) = match item {
             Item::Sessions { argv } => ("issei".to_string(), argv.clone(), false, false),
+            Item::Branch { root, .. } => {
+                let (k, _) = self.kludge.as_ref()?;
+                let dir = Path::new(root)
+                    .file_name()
+                    .map_or_else(|| root.clone(), |f| f.to_string_lossy().into_owned());
+                (
+                    format!("kludge · {dir}"),
+                    vec![k.to_string_lossy().into_owned(), "--tab".into(), "g".into()],
+                    false,
+                    false,
+                )
+            }
             _ => {
                 let mut argv = vec![bin];
                 argv.extend(self.launch_args(item)?);
@@ -4097,6 +4233,8 @@ impl Source for IsseiSource {
     fn visit(&mut self, path: &[usize], query: &str, wake: &Waker) {
         self.receive();
         self.ask_version(wake);
+        // Kludge's version, once per run (Shift+Enter's gate, 3.25.0).
+        self.ask_kludge(wake);
         self.ply_probe.ask(self.ply.clone(), TOOL.log, wake);
         self.poll_ply(wake);
         let mut n = 0;
@@ -4289,6 +4427,9 @@ impl Source for IsseiSource {
             };
         }
         match item {
+            Item::Story { .. } if self.at_least(debug::ISSEI_DEBUG) => {
+                vec![format!("{m}Enter branch in Kludge's Git tab")]
+            }
             Item::Story { .. } => vec![format!("{m}Enter prep branches")],
             _ => Vec::new(),
         }

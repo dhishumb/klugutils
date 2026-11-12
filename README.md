@@ -199,7 +199,10 @@ short-lived clients that talk to it over a private Unix socket
   line), **Run** (3.24.0: a row per saved profile and per project, the
   env on the row as its tag; `Left` and `Right` change it, `local → dev
   → qa → prod`, remembered per row; `Enter` runs it, `Ctrl+t` tests it,
-  `Shift+Enter` will debug it in 3.25.0: with Ply 2.7.0, `Enter` asks **where should this
+  `Shift+Enter` debugs it (3.25.0, Issei 3.0.0, Kludge 8.0.0 and Ply 3.5.0: a
+  tab in the Ply session `debug`, Issei on the right, Kludge on the left
+  attached to each app's debugger; a chooser picks which apps, `Space`
+  debug or run): with Ply 2.7.0, `Enter` asks **where should this
   run?** (with Ply 3.3.0, first a new pane next to each Ply pane
   already in the project, the default one in a window open; then a new
   pane or a new tab in each Ply window already open; then the Ply
@@ -440,11 +443,12 @@ command line.
 | `Ctrl+o` | Kludge row · Clipboard secret | The row's last run · view the secret (hidden) |
 | `Enter` · `Ctrl+c` | Issei, a project · an app | Open it · copy the project's root · (an app) its details |
 | `Enter` · `Ctrl+c` · `Ctrl+e` · `Ctrl+n` · `Ctrl+Backspace` | Issei, Env › a key | Edit its value · copy the value · reveal or hide the project's values · new key · delete (press twice) |
-| `Enter` · `Ctrl+t` · `Shift+Enter` · `Left` `Right` | Issei, Run › a project or a profile | Run it in the env on the row: pick where (Ply 2.7.0), or in the panel (prod: press twice, `Esc` cancels) · test it · debug it (3.25.0; for now it says so) · the env, remembered |
+| `Enter` · `Ctrl+t` · `Shift+Enter` · `Left` `Right` | Issei, Run › a project or a profile | Run it in the env on the row: pick where (Ply 2.7.0), or in the panel (prod: press twice, `Esc` cancels) · test it · debug it in a Debug tab (Issei 3.0.0, Kludge 8.0.0, Ply 3.5.0) · the env, remembered |
+| `Space` · `Enter` | Issei, the debug chooser | Debug or run the app · start the Debug tab |
 | `Ctrl+Enter` · `Ctrl+o` · `Ctrl+p` | Issei, Run › a project or a profile | Launch with `--force` after pre-flight warnings · its last run · a one-off env policy for the next launch |
 | `Enter` | Issei, Where should this run? | Run it there (a new pane beside that pane, Ply 3.3.0; prod: press twice); type a name for a new Ply session |
 | `Enter` · `Ctrl+g` · `Ctrl+k` | Issei, Run › Running in Ply | Where it runs · go to its pane (Ply 3.2.0) · stop it through Ply (SIGHUP; Issei puts the `.env` back) |
-| `Enter` · `Ctrl+Enter` · `Ctrl+c` | Issei, a story | `story show` · `story prep` in the panel · copy its URL |
+| `Enter` · `Ctrl+Enter` · `Ctrl+c` | Issei, a story | `story show` · Branch in Kludge's Git tab (Issei 3.0.0; before, `story prep` in the panel) · copy its URL |
 | `Enter` · `Ctrl+Enter` | Artifactory, a deleted version (or its detail) | Its files: original path, size, deleted time · restore that version only (press twice within 3 s) |
 | `Enter` | Artifactory, Update credentials | Your user ID, then your password or API key, in the search field |
 | `Up` `Down` `PageUp` `PageDown` `Home` `End` · `Ctrl+c` · `Left`/`Esc` | detail view | Scroll (`End` in a run view: follow its output) · copy the text (the real values) · back |

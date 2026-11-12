@@ -1,0 +1,18 @@
+{"type":"_fixture","_fixture":"Issei 3.0.0's example stream for `launch … --debug-apps api --debug-wait --events` (as Issei's session gave it), not a live read"}
+{"type":"planned","apps":[{"app":"api","kind":"python","role":"service","port":8000,"debug_port":5678,"argv":["uv","run","python","-m","api"],"venv":null,"mode":"debug","adapter":"debugpy"},{"app":"worker","kind":"python","role":"worker","port":null,"debug_port":null,"argv":["uv","run","python","-m","worker"],"venv":null,"mode":"run","adapter":null}]}
+{"type":"env","app":"api","policy":"replace","kept":[]}
+{"type":"env","app":"worker","policy":"replace","kept":[]}
+{"type":"spawned","app":"api","pid":4101}
+{"type":"spawned","app":"worker","pid":4102}
+{"type":"launch_json","path":"/Users/me/src/demo-shop/.vscode/launch.json"}
+{"type":"output","app":"worker","stream":"stdout","line":"worker started"}
+{"type":"up","app":"worker"}
+{"type":"debug_ready","app":"api","adapter":"debugpy","port":5678,"pid":4101,"root":"/Users/me/src/demo-shop","cwd":"/Users/me/src/demo-shop/api","launch_json":"/Users/me/src/demo-shop/.vscode/launch.json","config":"issei: api (local)"}
+{"type":"output","app":"api","stream":"stdout","line":"listening on 127.0.0.1:8000"}
+{"type":"up","app":"api"}
+{"type":"all_up"}
+{"type":"stopping"}
+{"type":"teardown"}
+{"type":"exited","app":"api","code":0}
+{"type":"exited","app":"worker","code":0}
+{"type":"down"}

@@ -2583,7 +2583,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "pluck"
-version = "3.24.0"
+version = "3.25.0"
 dependencies = [
  "age",
  "apple-native-keyring-store",

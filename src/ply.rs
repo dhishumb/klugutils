@@ -91,6 +91,10 @@ pub const FOCUS: (u32, u32, u32) = (3, 2, 0);
 /// The first Ply whose `run --split` takes `--at <pane>` (split beside
 /// that pane, in its tab) and `--at-title`.
 pub const SPLIT_AT: (u32, u32, u32) = (3, 3, 0);
+/// The first Ply with `run --split left|up`, `--size N%` and `--tab
+/// --tiling manual` (3.25.0: the debug tab, Issei on the right, Kludge
+/// on the left).
+pub const DEBUG_TABS: (u32, u32, u32) = (3, 5, 0);
 /// What a Ply before `FOCUS` gets said when asked to go to a pane.
 pub const FOCUS_OLDER: &str = "going to a running launch needs Ply 3.2.0 or later";
 /// What an older Ply (or none) gets said.
@@ -645,7 +649,7 @@ pub fn preselect(choices: &[Choice], remembered: Option<&str>) -> usize {
 /// Whether `ply run` should leave windows alone (`--no-window`): a
 /// scratch Pluck (`PLUCK_ISOLATED=1`) or a test (`PLUCK_PLY_NO_WINDOW=1`).
 /// A window opened from either would attach to the user's own daemon.
-fn no_window() -> bool {
+pub(crate) fn no_window() -> bool {
     ["PLUCK_ISOLATED", "PLUCK_PLY_NO_WINDOW"]
         .iter()
         .any(|k| std::env::var(k).is_ok_and(|v| v == "1"))
@@ -887,6 +891,52 @@ fn start_once(ply: &dyn Runner, log: &str, job: &Job) -> Result<Started, Refused
         ),
     }
     got
+}
+
+/// `ply run <args>` as given (3.25.0: the debug tab and the Kludge pane
+/// beside it, `issei::debug`), with `env` set on `ply` (it hands PATH
+/// on). Logged as the session, `how` and the pane, never the command.
+/// Blocking; run it on a thread.
+pub fn run_given(
+    ply: &dyn Runner,
+    log: &str,
+    args: &[String],
+    env: &[(String, String)],
+    how: &str,
+) -> Result<Started, String> {
+    let t = Instant::now();
+    let (code, r) = ply.run_env(args, env, TIMEOUT);
+    let ms = t.elapsed().as_millis();
+    let session = args.get(1).map_or("", String::as_str);
+    let got = match r {
+        Ok(o) => started(&o.text),
+        Err(Failure::Exit(e)) => Err(said(&e)),
+        Err(f) => Err(format!("ply run: {f}")),
+    };
+    match &got {
+        Ok(s) => say!(
+            "{log}: ply run {session} ({how}) in {ms} ms: pane {} tab {}",
+            s.pane,
+            s.tab + 1
+        ),
+        Err(e) => say!(
+            "{log}: ply run {session} ({how}) exit {} in {ms} ms: {}",
+            code.map_or("-".into(), |c| c.to_string()),
+            log_line(e)
+        ),
+    }
+    got
+}
+
+/// The pane of live session `session` that Pluck named `name` (`ls
+/// --json`'s `name`, never the terminal's `title`), as `ls` lists it now.
+pub fn named_pane(sessions: &[Session], session: &str, name: &str) -> Option<u64> {
+    sessions
+        .iter()
+        .filter(|s| s.live && s.name == session)
+        .flat_map(|s| s.tabs.iter().flat_map(|t| &t.panes))
+        .find(|p| p.name == name)
+        .map(|p| p.id)
 }
 
 /// `ply focus-pane`'s arguments: the pane, and the session and title it
