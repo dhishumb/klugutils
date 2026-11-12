@@ -209,3 +209,45 @@ It is kept beside the collection, not as a request.
 
 ## Builder brief (3.25.3)
 See Design 1-2 and the 3.25.3 tests; the rules are as for 3.23.0.
+
+## Kludge 8.1.0 as pinned by Kludge (2026-11-12, its plan docs/plans/http-export-and-entries.md, 70213c4)
+- **Export:**
+  - `--format` defaults to postman, and `--out` defaults to `-`.
+  - `--json` needs `--out <path>`; with stdout it exits 2.
+  - An existing path without `--force` exits 1: `kludge: http export: <path> exists (--force overwrites)`.
+  - JSON: `{collection, format, path (absolute), requests, folders, entries, vars:[names], secrets_omitted:[names]}`, with both lists sorted and unique.
+  - How secrets are written: a preset P becomes `{{P_TOKEN}}`; literal credentials become `{{KLUDGE_TOKEN}}`, `{{KLUDGE_PASSWORD}}` and the like; a secret header, query value or body field becomes `{{NAME}}`; a secret var gets an empty value. All of them are listed in `secrets_omitted`.
+  - Postman: each entry becomes a `response` example (`code` 0, `"_kludge": {"entry", "vars"}`).
+  - curl: `# Needs: A B C`, `set -eu`, `# folder/name`, then one block per entry.
+- **An entry row:** `{name, collection, request:<path>|null, vars, body|null, body_kind|null, headers, saved_at:<unix s>, masked: bool}`.
+  - Masking follows Kludge's secret rules, not every header; `********` unless `--reveal`.
+  - An entry applies to a request whose path or query uses one of its vars, and to its own `request`.
+- **`http entries <collection|path>`:**
+  - A path is tried first, then a collection.
+  - Unknown exits 1; none is `[]` with exit 0.
+- **`entries delete`:**
+  - It returns `{collection, entry, deleted:true}`.
+  - A missing entry exits 1.
+- **`--entry`:**
+  - Vars resolve as profile/collection, then entry, then `--var`, then `--edit`.
+  - Headers replace by name (any case).
+  - Unknown, or not applicable, exits 1; with `--provider` it exits 2.
+  - `show --json` adds `"entry"`.
+- **Names:** 1-80 characters, unique per collection, ignoring case.
+- **Curl import match:**
+  - The method must be the same.
+  - Segments are compared from the right; `{{BASE}}` absorbs the origin.
+  - The most literal segments wins, and a tie exits 1.
+  - The entry body is null when it equals the saved body.
+  - The name is `--entry`, else the first captured value; no captures and no `--entry` exits 2.
+  - **`--entry` with no match exits 1**: `the curl matches no request of <c>`. `--name` forces a request import.
+  - A taken name exits 1: ``entry `x` exists in <c> (--replace overwrites)``.
+  - JSON: `{"kind":"entry"|"request", collection, matched, entry, vars, headers, dropped, created, updated}`, plus the existing request-import fields.
+- **Protocol:** 22 → 23.
+
+**Pluck's curl import (3.26.0), because `--entry` must not be passed blindly:**
+1. Run `import --curl - --collection c --dry-run --json` without `--entry`.
+2. On `kind: entry`, ask for the flow name, prefilled with the `entry` value. Then run it again with `--entry <name>`; on "exists", offer replace (`--replace`).
+3. On `kind: request`, import as today.
+
+**Export from Pluck:** always `--out <free path in ~/Downloads> --json`, never `--force`.
