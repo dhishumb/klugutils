@@ -533,7 +533,8 @@ impl WireFrontend {
                 | ClientMsg::NotesAdd { .. }
                 | ClientMsg::HttpImport { .. }
                 | ClientMsg::HttpCurlImport(_)
-                | ClientMsg::HttpUrlImport(_),
+                | ClientMsg::HttpUrlImport(_)
+                | ClientMsg::HttpEntryDelete { .. },
             ) => None,
         }
     }

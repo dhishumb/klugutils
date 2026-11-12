@@ -201,6 +201,14 @@ mod tests {
                 path: "shop/a/b/POST /v1/items".into(),
                 created_collection: true,
                 replaced: false,
+                kind: "request".into(),
+                matched: None,
+                entry: None,
+                vars: Vec::new(),
+                headers: Vec::new(),
+                dropped: Vec::new(),
+                body: false,
+                updated: false,
             }),
             ServerMsg::HttpCurlImported(crate::proto::CurlImported {
                 collection: "curl".into(),
@@ -209,7 +217,35 @@ mod tests {
                 path: "curl/GET /".into(),
                 created_collection: false,
                 replaced: true,
+                kind: "request".into(),
+                matched: None,
+                entry: None,
+                vars: Vec::new(),
+                headers: Vec::new(),
+                dropped: Vec::new(),
+                body: false,
+                updated: false,
             }),
+            ServerMsg::HttpCurlImported(crate::proto::CurlImported {
+                collection: "flows".into(),
+                folder: None,
+                name: "nightly".into(),
+                path: "flows/executeFlow".into(),
+                created_collection: false,
+                replaced: false,
+                kind: "entry".into(),
+                matched: Some("flows/executeFlow".into()),
+                entry: Some("nightly".into()),
+                vars: vec![("FLOW_ID".into(), "1234".into())],
+                headers: vec!["X-Tenant".into()],
+                dropped: vec!["Authorization".into()],
+                body: true,
+                updated: true,
+            }),
+            ServerMsg::HttpEntryDeleted {
+                collection: "flows".into(),
+                entry: "nightly".into(),
+            },
             ServerMsg::HttpUrlImported(crate::proto::UrlImported {
                 collection: "Shop API".into(),
                 source: "http://127.0.0.1:8000/docs".into(),
@@ -317,6 +353,8 @@ mod tests {
                 folder: Some("a/b".into()),
                 name: Some("POST /v1/items".into()),
                 replace: true,
+                entry: None,
+                profile: Some("dev".into()),
             }),
             ClientMsg::HttpCurlImport(crate::proto::CurlImport {
                 text: "curl https://h.test/".into(),
@@ -324,12 +362,18 @@ mod tests {
                 folder: None,
                 name: None,
                 replace: false,
+                entry: Some("nightly".into()),
+                profile: None,
             }),
             ClientMsg::HttpUrlImport(crate::proto::UrlImport {
                 text: "{\"openapi\": \"3.0.0\"}".into(),
                 definition: "http://127.0.0.1:8000/openapi.json".into(),
                 source: "http://127.0.0.1:8000/docs".into(),
             }),
+            ClientMsg::HttpEntryDelete {
+                collection: "flows".into(),
+                name: "nightly".into(),
+            },
         ] {
             let mut buf = Vec::new();
             write_msg(&mut buf, &msg).unwrap();
@@ -613,11 +657,50 @@ mod tests {
             folder: None,
             name: Some("list".into()),
             replace: false,
+            entry: Some("nightly".into()),
+            profile: Some("dev".into()),
         });
         let shown = format!("{msg:?}");
         assert!(shown.contains("shop") && shown.contains("list"), "{shown}");
+        assert!(shown.contains("nightly") && shown.contains("dev"), "{shown}");
         assert!(!shown.contains("hunter2"), "{shown}");
         assert!(!shown.contains("h.test"), "{shown}");
+    }
+
+    /// An entry's captured vars can be credentials: the reply's `Debug`
+    /// names them, never their values; the delete names only names.
+    #[test]
+    fn a_curl_import_debug_never_shows_a_value() {
+        let reply = ServerMsg::HttpCurlImported(crate::proto::CurlImported {
+            collection: "flows".into(),
+            folder: None,
+            name: "nightly".into(),
+            path: "flows/executeFlow".into(),
+            created_collection: false,
+            replaced: false,
+            kind: "entry".into(),
+            matched: Some("flows/executeFlow".into()),
+            entry: Some("nightly".into()),
+            vars: vec![("API_TOKEN".into(), "hunter2-token".into())],
+            headers: vec!["X-Tenant".into()],
+            dropped: vec!["Authorization".into()],
+            body: true,
+            updated: false,
+        });
+        let shown = format!("{reply:?}");
+        assert!(
+            shown.contains("API_TOKEN") && shown.contains("X-Tenant") && shown.contains("nightly"),
+            "{shown}"
+        );
+        assert!(!shown.contains("hunter2"), "{shown}");
+        let del = format!(
+            "{:?}",
+            ClientMsg::HttpEntryDelete {
+                collection: "flows".into(),
+                name: "nightly".into(),
+            }
+        );
+        assert!(del.contains("flows") && del.contains("nightly"), "{del}");
     }
 
     /// A fetched definition can hold examples with credentials: a `Debug`
@@ -640,10 +723,12 @@ mod tests {
     /// `ClientMsg::HttpUrlImport` / `ServerMsg::HttpUrlImported` (7.7,
     /// `kludge http import <url>`) made it 21; the editor's
     /// `debug-set:<json>` target (`kludge debug --set`, 8.0) is 22, so an
-    /// older server does not drop the set silently.
+    /// older server does not drop the set silently; `CurlImport.entry` /
+    /// `profile`, `CurlImported`'s entry result and `HttpEntryDelete` /
+    /// `HttpEntryDeleted` (8.1, HTTP entries) are 23.
     #[test]
-    fn the_protocol_is_22() {
-        assert_eq!(crate::proto::PROTOCOL_VERSION, 22);
+    fn the_protocol_is_23() {
+        assert_eq!(crate::proto::PROTOCOL_VERSION, 23);
     }
 
     /// `kludge --tab http --request <path> --profile <p>`: the tab and its

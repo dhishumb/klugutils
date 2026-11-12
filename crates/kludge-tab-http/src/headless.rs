@@ -45,6 +45,10 @@ pub struct HeadlessReq {
     pub vars: Vec<(String, String)>,
     /// `[http] history_body_kb` (`None`: the tab's default).
     pub history_body_kb: Option<usize>,
+    /// `--entry <name>` (8.1): the collection's entry applied to the
+    /// request once it is loaded - its vars over the profile's (under
+    /// `--var`), its body and headers - before `--edit`.
+    pub entry: Option<String>,
 }
 
 /// A tab over `kv` with `req`'s profile loaded (and made the session's
@@ -75,6 +79,8 @@ pub(crate) fn open_tab(
     if let Some(kb) = req.history_body_kb {
         tab.history_body_kb = kb;
     }
+    tab.cli_entry = req.entry.clone();
+    tab.cli_var_keys = req.vars.iter().map(|(k, _)| k.clone()).collect();
     if let Some(e) = tab.active_env.and_then(|i| tab.envs.get_mut(i)) {
         for (k, v) in &req.vars {
             match e.http.iter_mut().find(|x| x.key == *k) {
@@ -119,10 +125,15 @@ impl HttpTab {
         }
     }
 
-    /// Put request `path` in the live fields, as `Enter` in the tree does.
-    fn load_path(&mut self, path: &str) -> Result<(usize, usize), String> {
+    /// Put request `path` in the live fields, as `Enter` in the tree does,
+    /// then the `--entry` (when one was given) over it.
+    pub(crate) fn load_path(&mut self, path: &str) -> Result<(usize, usize), String> {
         let (col, req) = self.request_of_path(path)?;
         self.load_request(col, req);
+        if let Some(name) = self.cli_entry.clone() {
+            let e = self.entry_for(col, req, &name)?;
+            self.apply_entry_live(&e);
+        }
         Ok((col, req))
     }
 
@@ -147,6 +158,12 @@ impl HttpTab {
                 }
             }
         }
+        // An entry's secret vars (8.1).
+        for (k, v) in &self.entry_vars {
+            if is_secret_key(k) && !v.is_empty() {
+                out.push(v.clone());
+            }
+        }
         out.sort_by_key(|s| std::cmp::Reverse(s.len()));
         out.dedup();
         out
@@ -165,6 +182,46 @@ pub(crate) fn request_rel(r: &crate::SavedRequest) -> String {
         r.name.clone()
     } else {
         format!("{}/{}", r.folder, r.name)
+    }
+}
+
+/// `kludge http entries <collection|path>` (8.1): a request path
+/// (resolved as `http show` resolves it, tried first) gives the entries
+/// that apply to it, a collection (exact, then any case) all of its
+/// entries, by name. No profile is read.
+pub fn entries_headless(
+    kv: Arc<dyn KvStore>,
+    rt: Handle,
+    target: &str,
+) -> Result<Vec<crate::entries::Entry>, String> {
+    let tab = HttpTab::new(kv.clone(), rt, &SessionCtx::default());
+    let t = target.trim().trim_matches('/');
+    let as_request = tab.request_of_path(t);
+    if let Ok((col, req)) = as_request {
+        let c = &tab.collections[col];
+        let r = &c.requests[req];
+        let path = format!("{}/{}", c.name, request_rel(r));
+        return Ok(crate::entries::load_for(&*kv, &c.name)
+            .into_iter()
+            .filter(|e| e.applies_to(r, &path))
+            .collect());
+    }
+    let col = tab
+        .collections
+        .iter()
+        .position(|c| c.name == t)
+        .or_else(|| {
+            tab.collections
+                .iter()
+                .position(|c| c.name.eq_ignore_ascii_case(t))
+        });
+    match (col, as_request) {
+        (Some(i), _) => Ok(crate::entries::load_for(&*kv, &tab.collections[i].name)),
+        (None, Err(e)) if t.contains('/') && !e.starts_with("no collection") => Err(e),
+        (None, _) => {
+            let names: Vec<&str> = tab.collections.iter().map(|c| c.name.as_str()).collect();
+            Err(format!("no collection `{t}` (there are: {})", names.join(", ")))
+        }
     }
 }
 
@@ -242,6 +299,9 @@ pub struct ShownRequest {
     /// The fields `send --edit -` reads, unresolved (`{{KEY}}` kept) and
     /// masked unless `reveal` (7.3): what Pluck edits.
     pub edit: crate::request_edit::EditableRequest,
+    /// The `--entry` applied (8.1); left out of the JSON without one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entry: Option<String>,
 }
 
 /// What a mask leaves of a secret.
@@ -279,6 +339,7 @@ pub fn show_headless(
         profile: tab.active_env_name().to_string(),
         masked: !reveal,
         edit,
+        entry: req.entry.clone(),
     };
     if !reveal {
         let m = |s: &str| mask_values(s, &secrets);
@@ -420,7 +481,7 @@ fn hidden_strings(original: &serde_json::Value, masked: &serde_json::Value, out:
 /// `text` (JSON) with every `enc` (a JSON string token, quotes included)
 /// that is a value - not an object key, followed by `:` - replaced by
 /// `with`; `None` when no value occurrence is there.
-fn replace_json_values(text: &str, enc: &str, with: &str) -> Option<String> {
+pub(crate) fn replace_json_values(text: &str, enc: &str, with: &str) -> Option<String> {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     let mut found = false;

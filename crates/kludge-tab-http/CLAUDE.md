@@ -31,6 +31,9 @@ underneath.
   configs' refreshed ones (`manual:<sha256>`). Masked in the DB view.
   Expired rows are pruned (a refresh token's row keeps only that). See
   [Auth](#auth).
+- `http/entries` (8.1) - entries: key `<collection>\x1f<name>`, value
+  `{v: 1, name, collection, request, vars, body, body_kind, headers,
+  saved_at}`. See [Entries and the safe export](#entries-and-the-safe-export-81).
 - `http/providers` - the providers checkbox's entries, one row per
   provider (key = its name): `{v: 1, name, body, header, saved_at}`. See
   [Providers](#providers-providersrs-httpproviders).
@@ -74,7 +77,7 @@ Collections view:
 | `J` / `K` | swap the request (or folder) with its next / previous sibling |
 | `y` / `p` | yank the request into an in-tab slot / paste it at the cursor |
 | `I` | import (form: path, link y/n) - Bruno, Postman, OpenAPI, Insomnia v4, HAR 1.2, curl |
-| `X` | export: a picker (`export::Format`: Bruno folder / Postman v2.1 / OpenAPI 3 / hurl), then the path |
+| `X` | export: a picker (`export::Format`: Bruno folder / Postman v2.1 / OpenAPI 3 / hurl), then the path; Postman is the safe copy since 8.1 (no secret value, the entries as `_kludge` examples) |
 | `C` | the Cookies view (`cookies.rs`) |
 | `R` | re-read a linked collection |
 | `v` | the collection's vars grid (below) |
@@ -1669,3 +1672,129 @@ and request pane's Here rows and the help section. Tests:
 `import::url::tests`; kludge-core `http_cmd::url_tests`,
 `server::tests::http_url_import_is_saved_before_the_reply`, the glyph
 guard's `http:send-auth-picker` / `http:send-auth-token-form`.
+
+## Entries and the safe export (8.1)
+
+Plan `docs/plans/http-export-and-entries.md` (a contract with Pluck: the
+flags, exits, stderr lines and JSON names are fixed).
+
+**Entries** (`entries.rs`, KV `http/entries`, key `<collection>\x1f
+<name>`): `Entry { v, name, collection, request, vars: BTreeMap, body:
+Option, body_kind: Option (BODY_KIND_NAMES: none json text xml form
+multipart graphql), headers: BTreeMap, saved_at }`, a hand-written
+`Debug` (names, the body's length). `save(kv, e, replace)` checks the
+name (`check_name`: 1-80 characters, no `\x1f` / line break), refuses a
+`NEVER_HELD` header (`Authorization`, `Cookie`, `Host`,
+`Content-Length`: ``an entry never holds ...``) and a taken name in any
+case unless `replace` (``entry `x` exists in flows (--replace
+overwrites)``); `delete` / `find` (exact, then any case) / `load_for` (by
+name) / `load_all`; `no_entry` is the ``no entry `x` in flows (there are:
+...)`` line. Every write bumps `entries_generation()`. `move_collection`
+(the tree's collection rename, its `request` paths too) and
+`drop_collection` (the tree's delete, `import::remove_collection`).
+`Entry::applies_to(r, path)`: a `{{K}}` of its vars in the request's URL
+or an enabled param's value (`url_vars`, `placeholders`), or `request ==
+path`. `apply_to(r)`: the body (`apply_body`: the kind's name to a
+`BodyKind` - `text` / `xml` are `Raw`, a form `k=v&...`, multipart
+`name=value` / `name=@file` lines) and each header by name in any case
+(`set_header`: the first row set and enabled, later ones dropped, else
+added). `json(reveal)` / `row(reveal)` mask `is_secret_key` vars,
+`is_secret_header` headers and the body's `mask_value` fields.
+`profile_vars(kv, profile)` is `active_env_vars_map` over the store
+(`shared` under it), for the curl match.
+
+**Applied** through `HttpTab::entry_vars` (a layer of `vars_map_for` over
+the profile's, under the request's own `vars:pre-request`) and the live
+fields: `apply_entry_live(e)` (`request_of!` -> `apply_to` ->
+`fill_from_request!`, the vars minus `cli_var_keys` - `--var` wins).
+Headless: `HeadlessReq::entry` -> `open_tab` sets `cli_entry` /
+`cli_var_keys`, `load_path` (`pub(crate)`) applies it after
+`load_request` through `entry_for(col, req, name)` (``... does not apply to
+flows/x (it sets FLOW_ID)`` / `no_entry`), before `apply_edit`;
+`ShownRequest::entry` (skipped when `None`); `secret_values` adds the
+entry's secret vars. `entries_headless(kv, rt, target)` answers `kludge
+http entries`: a request path first (`request_of_path`), then a
+collection.
+
+**The curl match** (`import/curl_match.rs`, `import_curl_matched(kv, text,
+opts, dry_run) -> Result<CurlDone, CurlError>` in `curl_import.rs`;
+`CurlImportOpts` gained `entry` / `profile`): `matches` per request of
+the collection (`requests_in_order`): the same method; the URL with `:id`
+params filled, resolved over `inherit::vars_for` + the profile's;
+`Url::parse` keeps the origin (scheme, host, port - default by scheme -
+lower-cased) or, for a URL still starting `{{VAR}}`, none (it absorbs the
+curl's origin and leading segments); segments from the right - literal
+equal (counted in `literals`), else `glob` over `pieces` (each var one or
+more characters, the shortest first) capturing; query params that are
+one `{{VAR}}` capture the curl's value of that name, a literal one must
+equal; a var captured twice must agree. `best`: the most `literals`, a
+tie names the first two (`CurlError::Failed`). A match ->
+`entry_of_match`: vars = the captures (URL order), the body when it is
+not `same_body` (JSON-equal or trimmed) as the request's with the vars
+substituted (a `text` body that parses as JSON is `json`), the headers
+minus `NEVER_HELD`, a `-u` (`Authorization`), any equal (name any case,
+value exact after the vars) to the request's effective headers
+(`inherit::effective`) and a JSON body's own `Content-Type` - each named
+in `dropped`; the name `--entry`, else the first capture (`check_name`),
+else `CurlError::Usage` (a dry run: `None`). `CurlDone::{Request,
+WouldAddRequest { collection, created_collection }, Entry(EntryImported)}`;
+`CurlError::{Usage (exit 2), Failed (exit 1, kludge: prefix), Request (the
+pre-8.1 refusals, http import: prefix)}`. `--name` skips the match;
+`--entry` with `--name` is a usage error (`checked`).
+
+**The safe export** (`export/safe.rs`): `safe(c, entries, profile_vars)
+-> Safe { collection, entries, profile, secrets_omitted }` - the module
+doc's table, applied to the collection's, each folder's and each
+request's auth (`safe_auth`: a preset at any level is Bearer
+`{{P_TOKEN}}`, OAuth 2.0 Bearer `{{KLUDGE_TOKEN}}`), headers
+(`is_secret_header`), query / form / multipart rows and `vars:pre-request`
+(`is_secret_key` or flagged), a URL's userinfo password, JSON / raw /
+GraphQL-variables bodies (`safe_body`: `mask_value`'s hidden strings with
+the key they sit under - a `{key, value}` row named by its `key` -
+replaced in place through `headless::replace_json_values`; a body that
+does not parse by its `"key": "value"` pairs; other text `mask_text`),
+and examples (`********`). `only_placeholders` keeps a value that is only
+`{{X}}`s (a scheme word allowed). `Safe::vars()` = every `{{NAME}}` in the
+copy and its entries plus the defined names; `with_profile_vars()` adds
+the profile's the file reads. `applied(r, e)` / `plain_vars(e)`: the
+request an entry sends (its non-secret vars substituted). Writers:
+`postman::export_with(c, entries)` (`entry_example`: `originalRequest`,
+`code` 0, `_kludge`) and `curl_sh::write(safe, now) -> Script` (see its
+module doc). `export::export_collection_headless(kv, rt, req, name,
+CollectionFormat) -> CollectionExport` is the CLI's; the tab's `X` >
+Postman goes through `safe_of(col)` (`profile_var_list`: `shared`, then
+the active profile, `env` then `http`), and `write_file`'s Postman arm
+through `safe` with no entries. Import: `import/postman.rs` turns a
+`response` with `_kludge.entry` into an `Imported::entries` entry
+(`entry_of`: non-empty vars, body / headers of `originalRequest` that
+differ from the request's with the vars substituted, minus `NEVER_HELD`;
+`request` = `folder/name`), one per name; `import_into_store` saves them
+under the stored collection's name.
+
+**The picker** (`entries_picker.rs`, `n` in the URL bar / request pane,
+the `w` picker's slot: `Popup::Entries(Box<EntriesPicker>)`, so it takes
+every key, draws last over the tab and holds a tree reload): the saved
+request's entries that apply to the live URL (`reload_entries_into`,
+again on `poll` when `entries_generation` moved). Keys (`HTTP_ENTRIES_HERE`,
+the `Here: entries` section and the `HTTP - entries` help section; the
+URL bar's / request pane's rows gained `n entries`): `j k g G`, `Enter`
+(`send_once_with_entry`: snapshot `request_of!`, `apply_entry_live`,
+`send_request`, put the fields and `dirty` back, `entry_vars` cleared;
+`As saved` a plain send), `o` (`fill_with_entry`: vars into
+`vars_pre`, body, headers; `dirty`, the strip touched), `d` then `y`
+(anything else keeps it), `s` (a `Form` name prompt -> `save_tab_as_entry`:
+the tab's request vars, its body when it differs from the saved
+request's, its headers that differ, `NEVER_HELD` left out and named on the
+status line; a taken name refused in the form), `/` (filter by name or
+var; `Enter` keeps, `Esc` clears), `Esc` / `q` close. A tab without a
+saved request says `S` saves it first. Tests: `entries::tests`,
+`import::curl_match::tests`, `import::curl_import::tests::{a_matching_curl_is_an_entry_with_its_dropped_headers,
+dry_runs_refusals_and_the_request_fallback}`, `export::safe::tests`,
+`export::curl_sh::tests`, `entries_tests` (the export holds none of the
+fixture's secrets, imports back, `sh -n`; the apply order; the picker's
+keys and the screen ASCII); kludge-core `http_cmd::entries_tests`,
+`server::tests::http_curl_entries_are_saved_and_deleted_through_the_server`,
+`completions::tests::http_entry_and_format_complete_the_entries_and_the_formats`,
+`cli_out::tests` rows, the glyph guard's `http:entries-picker` /
+`http:entries-save-form`; `kludge-ipc`
+`a_curl_import_debug_never_shows_a_value`, `the_protocol_is_23`.

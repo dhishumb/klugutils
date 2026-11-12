@@ -1122,6 +1122,8 @@ impl HttpTab {
                 }
                 let _ = self.kv.delete(TREE_COLLECTIONS, old.as_bytes());
                 let _ = self.kv.flush();
+                // 8.1: its entries move with it.
+                crate::entries::move_collection(&*self.kv, &old, new);
                 self.note_own_write();
                 self.tree.collapsed = std::mem::take(&mut self.tree.collapsed)
                     .into_iter()
@@ -1351,6 +1353,8 @@ impl HttpTab {
                 let keys = self.capture_refs();
                 let _ = self.kv.delete(TREE_COLLECTIONS, name.as_bytes());
                 let _ = self.kv.flush();
+                // 8.1: its entries go too.
+                crate::entries::drop_collection(&*self.kv, &name);
                 self.note_own_write();
                 self.collections.remove(col);
                 self.expanded.remove(col);

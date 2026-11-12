@@ -517,7 +517,26 @@ mod tests {
                     "a/b",
                 ],
             ),
+            // 8.1: export, entries, entries delete.
+            (
+                &["export", "api", "--out", "api.json", "--json"],
+                &["export", "api", "--json"],
+            ),
+            (&["entries", "api", "--json"], &["entries"]),
+            (
+                &["entries", "delete", "api", "n1", "--json"],
+                &["entries", "delete", "api"],
+            ),
+            (
+                &["show", "api/users/list", "--entry", "n2", "--json"],
+                &["show", "api/users/list", "--entry", ""],
+            ),
         ];
+        for (col, name) in [("api", "n1"), ("api", "n2")] {
+            let mut e = kludge_tab_http::entries::Entry::new(col, name);
+            e.request = Some("api/users/list".into());
+            kludge_tab_http::entries::save(&*fx.kv, e, false).unwrap();
+        }
         for (ok, bad) in rows {
             let out = run(ok);
             assert_eq!(out.code(), EXIT_OK, "{ok:?}: {:?}", out.notes);

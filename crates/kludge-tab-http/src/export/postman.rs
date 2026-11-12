@@ -10,6 +10,7 @@
 
 use serde_json::{Value, json};
 
+use crate::entries::Entry;
 use crate::inherit::FolderSettings;
 use crate::{ApiKeyLocation, Auth, AuthKind, BodyKind, Collection, KvPair, SavedRequest};
 
@@ -288,13 +289,14 @@ fn folder_extras(item: &mut Value, s: Option<&FolderSettings>) {
 }
 
 /// The items under `parent` (`""` = the root): its subfolders (in
-/// `folders` order), then its requests.
-fn items(c: &Collection, parent: &str) -> Vec<Value> {
+/// `folders` order), then its requests - each with the `entries` that
+/// apply to it as `response` examples marked `_kludge` (8.1).
+fn items(c: &Collection, parent: &str, entries: &[Entry]) -> Vec<Value> {
     let mut out = Vec::new();
     for f in &c.folders {
         if crate::tree::parent_of(f) == parent {
             let leaf = f.rsplit('/').next().unwrap_or(f);
-            let mut it = json!({ "name": leaf, "item": items(c, f) });
+            let mut it = json!({ "name": leaf, "item": items(c, f, entries) });
             folder_extras(&mut it, c.folder_settings.get(f));
             out.push(it);
         }
@@ -303,13 +305,47 @@ fn items(c: &Collection, parent: &str) -> Vec<Value> {
         if r.method.eq_ignore_ascii_case("WS") {
             continue;
         }
-        out.push(request(c, r));
+        let mut item = request(c, r);
+        let path = format!("{}/{}", c.name, crate::headless::request_rel(r));
+        let ex: Vec<Value> = entries
+            .iter()
+            .filter(|e| e.applies_to(r, &path))
+            .map(|e| entry_example(c, r, e))
+            .collect();
+        if !ex.is_empty() {
+            match item.get_mut("response").and_then(Value::as_array_mut) {
+                Some(list) => list.extend(ex),
+                None => item["response"] = Value::Array(ex),
+            }
+        }
+        out.push(item);
     }
     out
 }
 
+/// Entry `e` of request `r` as a Postman `response` example: its name, the
+/// request with the entry applied (its plain vars substituted, its body,
+/// its headers) as `originalRequest`, code 0, an empty body and
+/// `"_kludge": {"entry", "vars"}` - what `import/postman.rs` reads back.
+fn entry_example(c: &Collection, r: &SavedRequest, e: &Entry) -> Value {
+    let applied = crate::export::safe::applied(r, e);
+    json!({
+        "name": e.name,
+        "originalRequest": request(c, &applied)["request"].clone(),
+        "code": 0,
+        "body": "",
+        "_kludge": { "entry": e.name, "vars": e.vars },
+    })
+}
+
 /// `c` as Postman v2.1 JSON.
 pub fn export(c: &Collection) -> String {
+    export_with(c, &[])
+}
+
+/// `c` as Postman v2.1 JSON with `entries` as examples on the requests
+/// they apply to (the safe export passes [`crate::export::safe::Safe`]'s).
+pub fn export_with(c: &Collection, entries: &[Entry]) -> String {
     let id = kludge_sigv4::sha256_hex(c.name.as_bytes());
     let mut v = json!({
         "info": {
@@ -317,7 +353,7 @@ pub fn export(c: &Collection) -> String {
             "name": c.name,
             "schema": SCHEMA,
         },
-        "item": items(c, ""),
+        "item": items(c, "", entries),
     });
     if !c.vars.is_empty() {
         v["variable"] = rows(&c.vars);

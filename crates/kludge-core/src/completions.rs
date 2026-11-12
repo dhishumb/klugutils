@@ -429,6 +429,38 @@ impl Names {
             .collect()
     }
 
+    /// The HTTP entries' names (8.1): of `collection` (any case) when one
+    /// is named, else every collection's, each once.
+    #[cfg(feature = "tab-http")]
+    fn entries(&self, collection: Option<&str>) -> Vec<String> {
+        let Some(kv) = self.kv() else {
+            return Vec::new();
+        };
+        let mut out: Vec<String> = Vec::new();
+        for e in kludge_tab_http::entries::load_all(&*kv) {
+            if collection.is_some_and(|c| !c.eq_ignore_ascii_case(&e.collection)) {
+                continue;
+            }
+            if !out.contains(&e.name) {
+                out.push(e.name);
+            }
+        }
+        out
+    }
+
+    /// The collection a request path on the line starts with (the
+    /// longest stored name that prefixes it).
+    #[cfg(feature = "tab-http")]
+    fn collection_of(&self, path: &str) -> Option<String> {
+        self.collections()
+            .into_iter()
+            .filter(|c| {
+                let (p, c) = (path.to_lowercase(), c.to_lowercase());
+                p == c || p.starts_with(&format!("{c}/"))
+            })
+            .max_by_key(|c| c.len())
+    }
+
     /// The saved provider entries' names (never the Valkey listing).
     #[cfg(feature = "tab-http")]
     fn providers(&self) -> Vec<String> {
@@ -872,6 +904,18 @@ fn http_words(n: &Names, rest: &[String], cur: &str) -> Vec<String> {
         return v;
     };
     let profile = profile_in(rest);
+    // The collection `--entry` names an entry of: `--collection`'s, else
+    // the request path's (the first word that is not a flag).
+    let entry_collection = rest
+        .windows(2)
+        .rev()
+        .find(|w| w[0] == "--collection")
+        .map(|w| w[1].clone())
+        .or_else(|| {
+            rest.iter()
+                .find(|a| !a.starts_with('-'))
+                .and_then(|p| n.collection_of(p))
+        });
     after_verb(
         crate::http_cmd::usage_of(verb),
         rest,
@@ -882,6 +926,8 @@ fn http_words(n: &Names, rest: &[String], cur: &str) -> Vec<String> {
                 .iter()
                 .map(|s| s.to_string())
                 .collect(),
+            "--entry" => n.entries(entry_collection.as_deref()),
+            "--format" => ["postman", "curl"].map(String::from).to_vec(),
             "--provider" => n.providers(),
             "--preset" => n.presets(profile),
             "--collection" => n.collections(),
@@ -904,6 +950,15 @@ fn http_words(n: &Names, rest: &[String], cur: &str) -> Vec<String> {
             ("history", 0) => vec!["show".into(), crate::stdin_query::STDIN.into()],
             ("providers", 0) => vec!["show".into()],
             ("providers", 1) if pos[0] == "show" => n.providers(),
+            ("export", 0) => n.collections(),
+            ("entries", 0) => {
+                let mut v = vec!["delete".to_string()];
+                v.extend(n.collections());
+                v.extend(n.requests());
+                v
+            }
+            ("entries", 1) if pos[0] == "delete" => n.collections(),
+            ("entries", 2) if pos[0] == "delete" => n.entries(Some(pos[1])),
             _ => Vec::new(),
         },
     )
@@ -1241,6 +1296,66 @@ mod tests {
             ["dev"]
         );
         assert_eq!(candidates(&n, false, &w("http open -")), ["--profile"]);
+    }
+
+    /// 8.1: `--entry` offers the entries (of the path's collection, or
+    /// `--collection`'s), `--format` the two formats, `export` the
+    /// collections, `entries delete <c>` that collection's entries.
+    #[cfg(feature = "tab-http")]
+    #[test]
+    fn http_entry_and_format_complete_the_entries_and_the_formats() {
+        let fx = crate::http_cmd::tests::Fixture::new();
+        for (col, name) in [("api", "nightly"), ("api", "weekly"), ("providers", "p1")] {
+            let mut e = kludge_tab_http::entries::Entry::new(col, name);
+            e.vars.insert("ID".into(), "1".into());
+            kludge_tab_http::entries::save(&*fx.kv, e, false).unwrap();
+        }
+        let ro = Arc::new(
+            kludge_storage::SqliteStore::open_read_only(fx.dir.join("kludge.db")).unwrap(),
+        );
+        let n = Names::over(ro.clone(), ro);
+        assert_eq!(
+            candidates(&n, false, &w("http send api/ping --entry ")),
+            ["nightly", "weekly"]
+        );
+        assert_eq!(
+            candidates(&n, false, &w("http show api/users/list --entry n")),
+            ["nightly"]
+        );
+        assert_eq!(
+            candidates(
+                &n,
+                false,
+                &w("http import --curl x --collection providers --entry ")
+            ),
+            ["p1"]
+        );
+        assert_eq!(
+            candidates(&n, false, &w("http export api --format ")),
+            ["postman", "curl"]
+        );
+        assert_eq!(
+            candidates(&n, false, &w("http export ")),
+            ["api", "providers"]
+        );
+        assert_eq!(
+            candidates(&n, false, &w("http entries delete api ")),
+            ["nightly", "weekly"]
+        );
+        let v = candidates(&n, false, &w("http "));
+        assert!(v.iter().any(|x| x == "export") && v.iter().any(|x| x == "entries"));
+        let f = flags_of(crate::http_cmd::usage_of("export"));
+        for (flag, takes) in [
+            ("--format", true),
+            ("--out", true),
+            ("--force", false),
+            ("--profile", true),
+            ("--json", false),
+        ] {
+            assert!(f.contains(&(flag.to_string(), takes)), "{flag} in {f:?}");
+        }
+        assert!(flags_of(crate::http_cmd::usage_of("send")).contains(&("--entry".into(), true)));
+        assert!(flags_of(crate::http_cmd::usage_of("import")).contains(&("--entry".into(), true)));
     }
 
     /// `http import` completes `--curl`'s flags (from its usage line),

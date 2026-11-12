@@ -6314,6 +6314,27 @@ mod glyph_guard_tests {
                 out.push((name.into(), buf));
                 press(&mut app, KeyCode::Esc, NONE);
             }
+            // 8.1: the entries picker (`n`), and its `s` name prompt; the
+            // sample entry's secret var is masked on screen.
+            for (which, name, want) in [
+                ("list", "http:entries-picker", "entries of guard/executeFlow"),
+                ("save", "http:entries-save-form", "save this tab as an entry"),
+            ] {
+                let tab = app.tab_mut(http).as_any_mut().unwrap();
+                let h = tab.downcast_mut::<HttpTab>().unwrap();
+                h.show_entries_sample(which);
+                let buf = snapshot(&mut app, W, H);
+                let t = screen_text(&buf);
+                assert!(
+                    t.contains(want)
+                        && (which != "list" || t.contains("FLOW_ID=1234"))
+                        && !t.contains("sample-secret"),
+                    "{name}: {t}"
+                );
+                out.push((name.into(), buf));
+                let tab = app.tab_mut(http).as_any_mut().unwrap();
+                tab.downcast_mut::<HttpTab>().unwrap().show_entries_sample("close");
+            }
             // The providers checkbox, over a mock Valkey reader.
             for (which, want) in [
                 ("off", "[ ] providers"),
@@ -7763,6 +7784,7 @@ mod glyph_guard_tests {
             "http:codegen-picker",
             "http:export-picker",
             "http:send-auth-picker",
+            "http:entries-picker",
             "help",
             "profile-picker",
             "session-switch",

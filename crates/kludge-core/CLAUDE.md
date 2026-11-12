@@ -1911,6 +1911,40 @@ through the running server` on stderr when it was. `run_verb_in` routes
 `completions::tests::http_import_completes_the_curl_flags_collections_and_folders`
 (`--preset` / `--token` / `--profile`).
 
+**8.1: `export`, `entries`, `--entry`, the curl match** (`http_cmd.rs`;
+the contract sent to Pluck, `docs/plans/http-export-and-entries.md`).
+`export` and `entries` are `VERBS` rows (`parse_verb`: `--format` /
+`--out` / `--force`, `--json` without a file is exit 2; `entries
+<target>` / `entries delete <c> <n>`; `--entry` on `show` / `send` only,
+with `--provider` exit 2, carried as `Cmd::entry` -> `HeadlessReq::entry`).
+`export_out` calls `kludge_tab_http::export::export_collection_headless`
+and writes through `write_export` (a temp file beside the target,
+`0644`, then `rename` with `--force`, else `hard_link`, the temp removed
+either way); every failure line starts `kludge: http export: ` /
+`kludge: http entries: `. `entries delete` goes through the server when
+`CliEnv::server` (`client::http_entry_delete`, `ClientMsg::HttpEntryDelete`
+-> `server::http_entry_delete`, protocol 23; tests build `CliEnv` with
+`server: false`), else `entries::delete` on the store here. `import
+--curl` (`parse_curl_import` gained `--entry`, `--profile`) runs
+`curl_import_out(cmd, text, run)` over `run_curl`: the decision first
+over a read-only open (`curl_store_ro`: the store and `[profiles]
+active`; no store = nothing to match) - a dry run stops there, a
+nameless match is exit 2 - then the server (`CurlImport { entry, profile
+}`; `server::http_curl_import` -> `import_curl_matched`, the reply
+`curl_entry_wire` / `curl_request_wire`, mapped back by `from_wire`) or
+the store here. `CurlError::Usage` is exit 2 and `Failed` exit 1 (`kludge:
+http import: `), `Request` keeps the 7.x `http import: ` lines. The entry's
+stdout is `added entry <n> to <c> (matches ...)` (`EntryImported::detail`),
+`entry_json` its `--json`; a dry run's request keeps the 7.x preview fields
+and adds the decision's. Completions: `--entry` the entries of the path's
+collection or `--collection`'s (`Names::entries`, `collection_of`),
+`--format` `postman` / `curl`, `export` the collections, `entries
+delete <c>` its entries. Tests: `http_cmd::entries_tests` (the curl match,
+`entries` / `delete`, `show` / `send --entry`, `export` - no secret, 0644,
+`--force`, `sh -n`, the re-import), `cli_out::tests` rows,
+`server::tests::http_curl_entries_are_saved_and_deleted_through_the_server`,
+`completions::tests::http_entry_and_format_complete_the_entries_and_the_formats`.
+
 **HTTP verbs** (`http_cmd.rs`, feature `tab-http`): `ls`, `show`, `send`,
 `token`, `curl`, `code`, `hurl`, `history [show]`, `providers [show]` over the
 `kludge_tab_http::*_headless` functions (the tab driven without a

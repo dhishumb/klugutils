@@ -220,6 +220,9 @@ fn handle_control(msg: ClientMsg, services: &Services, registry: &Registry) -> S
         ClientMsg::HttpImport { path, link } => http_import(services, &path, link),
         ClientMsg::HttpCurlImport(req) => http_curl_import(services, &req),
         ClientMsg::HttpUrlImport(req) => http_url_import(services, &req),
+        ClientMsg::HttpEntryDelete { collection, name } => {
+            http_entry_delete(services, &collection, &name)
+        }
         ClientMsg::BundleImport { text, mode, only } => bundle_import(services, &text, &mode, only),
         ClientMsg::DbOp(op) => match crate::db_cmd::perform(&*services.kv, &op) {
             Ok(lines) => {
@@ -234,7 +237,7 @@ fn handle_control(msg: ClientMsg, services: &Services, registry: &Registry) -> S
         ClientMsg::NotesAdd { note } => notes_add(services, note),
         _ => ServerMsg::Refused {
             reason:
-                "expected a control request (EndSession / EndDetached / Status / ConfigPut / EnvPut / EnvEdit / BundleImport / DbOp / KgIndex / HttpImport / HttpCurlImport / HttpUrlImport / NotesAdd)"
+                "expected a control request (EndSession / EndDetached / Status / ConfigPut / EnvPut / EnvEdit / BundleImport / DbOp / KgIndex / HttpImport / HttpCurlImport / HttpUrlImport / HttpEntryDelete / NotesAdd)"
                     .into(),
         },
     }
@@ -418,14 +421,35 @@ fn http_url_import(_: &Services, _: &kludge_ipc::UrlImport) -> ServerMsg {
 /// path only - never the command, which may hold a credential.
 #[cfg(feature = "tab-http")]
 fn http_curl_import(services: &Services, req: &kludge_ipc::CurlImport) -> ServerMsg {
+    use kludge_tab_http::import::{CurlDone, import_curl_matched};
     let opts = kludge_tab_http::import::CurlImportOpts {
         collection: req.collection.clone(),
         folder: req.folder.clone(),
         name: req.name.clone(),
         replace: req.replace,
+        entry: req.entry.clone(),
+        // 8.1: the match resolves URLs over this profile's vars.
+        profile: Some(req.profile.clone().unwrap_or_else(|| {
+            services
+                .hub
+                .config()
+                .profiles
+                .starting_profile()
+                .to_string()
+        })),
     };
-    match kludge_tab_http::import::import_curl(&services.kv, &req.text, &opts) {
-        Ok(done) => {
+    match import_curl_matched(&services.kv, &req.text, &opts, false) {
+        Ok(CurlDone::Entry(e)) => {
+            eprintln!(
+                "kludge server: {} entry `{}` of {} (`kludge http import --curl`, matches {})",
+                if e.updated { "replaced" } else { "added" },
+                e.entry.as_deref().unwrap_or(""),
+                e.collection,
+                e.matched
+            );
+            ServerMsg::HttpCurlImported(curl_entry_wire(e))
+        }
+        Ok(CurlDone::Request(done)) => {
             eprintln!(
                 "kludge server: {} `{}` (`kludge http import --curl`)",
                 if done.replaced {
@@ -435,16 +459,89 @@ fn http_curl_import(services: &Services, req: &kludge_ipc::CurlImport) -> Server
                 },
                 done.path
             );
-            ServerMsg::HttpCurlImported(kludge_ipc::CurlImported {
-                collection: done.collection,
-                folder: done.folder,
-                name: done.name,
-                path: done.path,
-                created_collection: done.created_collection,
-                replaced: done.replaced,
-            })
+            ServerMsg::HttpCurlImported(curl_request_wire(done))
+        }
+        Ok(CurlDone::WouldAddRequest { .. }) => ServerMsg::Refused {
+            // Never: the server is never asked for a dry run.
+            reason: "a dry run reached the server".into(),
+        },
+        Err(e) => ServerMsg::Refused {
+            reason: e.message().to_string(),
+        },
+    }
+}
+
+/// A saved curl request as the wire carries it (`kind` `request`).
+#[cfg(feature = "tab-http")]
+pub(crate) fn curl_request_wire(
+    done: kludge_tab_http::import::CurlImported,
+) -> kludge_ipc::CurlImported {
+    kludge_ipc::CurlImported {
+        collection: done.collection,
+        folder: done.folder,
+        name: done.name,
+        path: done.path,
+        created_collection: done.created_collection,
+        replaced: done.replaced,
+        kind: "request".into(),
+        matched: None,
+        entry: None,
+        vars: Vec::new(),
+        headers: Vec::new(),
+        dropped: Vec::new(),
+        body: false,
+        updated: false,
+    }
+}
+
+/// A curl import's entry as the wire carries it (`kind` `entry`: `name`
+/// the entry's, `path` the matched request's).
+#[cfg(feature = "tab-http")]
+pub(crate) fn curl_entry_wire(
+    e: kludge_tab_http::import::EntryImported,
+) -> kludge_ipc::CurlImported {
+    kludge_ipc::CurlImported {
+        collection: e.collection,
+        folder: None,
+        name: e.entry.clone().unwrap_or_default(),
+        path: e.matched.clone(),
+        created_collection: false,
+        replaced: e.updated,
+        kind: "entry".into(),
+        matched: Some(e.matched),
+        entry: e.entry,
+        vars: e.vars,
+        headers: e.headers,
+        dropped: e.dropped,
+        body: e.body,
+        updated: e.updated,
+    }
+}
+
+/// `ClientMsg::HttpEntryDelete`: `kludge http entries delete` against a
+/// running server; every session's entries picker re-reads on its next
+/// poll (`entries_generation`). The log names the entry only.
+#[cfg(feature = "tab-http")]
+fn http_entry_delete(services: &Services, collection: &str, name: &str) -> ServerMsg {
+    match kludge_tab_http::entries::delete(&*services.kv, collection, name) {
+        Ok(e) => {
+            eprintln!(
+                "kludge server: deleted entry `{}` of {} (`kludge http entries delete`)",
+                e.name, e.collection
+            );
+            ServerMsg::HttpEntryDeleted {
+                collection: e.collection,
+                entry: e.name,
+            }
         }
         Err(reason) => ServerMsg::Refused { reason },
+    }
+}
+
+#[cfg(not(feature = "tab-http"))]
+fn http_entry_delete(_: &Services, _: &str, _: &str) -> ServerMsg {
+    ServerMsg::Refused {
+        reason: "this kludge was built without the HTTP tab (feature tab-http)".into(),
     }
 }
 
@@ -2079,6 +2176,8 @@ mod tests {
                 folder: Some("orders/new".into()),
                 name: name.map(String::from),
                 replace,
+                entry: None,
+                profile: None,
             })
         };
         let g = kludge_tab_http::import::collections_generation();
@@ -2096,6 +2195,14 @@ mod tests {
                 path: "shop/orders/new/list items".into(),
                 created_collection: true,
                 replaced: false,
+                kind: "request".into(),
+                matched: None,
+                entry: None,
+                vars: Vec::new(),
+                headers: Vec::new(),
+                dropped: Vec::new(),
+                body: false,
+                updated: false,
             }
         );
         assert!(kludge_tab_http::import::collections_generation() > g);
@@ -2125,6 +2232,91 @@ mod tests {
         );
         match handle_control(req(Some("list items"), true), &services, &registry) {
             ServerMsg::HttpCurlImported(d) => assert!(d.replaced && !d.created_collection),
+            other => panic!("{other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 8.1: a curl that matches a request of the collection is saved as an
+    /// entry before the reply (`kind` `entry`, the captured var, the
+    /// dropped credential), no request added; `HttpEntryDelete` deletes it
+    /// and moves the entries generation (the tabs' pickers re-read); an
+    /// unknown entry is refused with the names.
+    #[cfg(feature = "tab-http")]
+    #[test]
+    fn http_curl_entries_are_saved_and_deleted_through_the_server() {
+        let dir = crate::search::test_dir("curl-entry-server");
+        let services = crate::app::test_support::test_services_in(&dir);
+        let registry = Arc::new(Registry::new());
+        let mut c = kludge_tab_http::Collection {
+            name: "flows".into(),
+            ..Default::default()
+        };
+        let mut r = kludge_tab_http::SavedRequest {
+            name: "executeFlow".into(),
+            method: "POST".into(),
+            url: "{{BASE}}/executeFlow/{{FLOW_ID}}".into(),
+            ..Default::default()
+        };
+        r.timeout_ms = 1000;
+        c.requests.push(r);
+        kludge_tab_http::import::put_collection(&*services.kv, &c).unwrap();
+        let reply = handle_control(
+            ClientMsg::HttpCurlImport(kludge_ipc::CurlImport {
+                text: "curl -X POST https://h.test/executeFlow/1234 -H 'Authorization: Bearer tok-SECRET' -H 'X-Tenant: acme'".into(),
+                collection: Some("flows".into()),
+                folder: None,
+                name: None,
+                replace: false,
+                entry: Some("nightly".into()),
+                profile: Some("dev".into()),
+            }),
+            &services,
+            &registry,
+        );
+        let done = match reply {
+            ServerMsg::HttpCurlImported(d) => d,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            (done.kind.as_str(), done.entry.as_deref(), done.matched.as_deref()),
+            ("entry", Some("nightly"), Some("flows/executeFlow"))
+        );
+        assert_eq!(done.vars, [("FLOW_ID".to_string(), "1234".to_string())]);
+        assert_eq!((done.headers.clone(), done.dropped.clone()), (vec!["X-Tenant".to_string()], vec!["Authorization".to_string()]));
+        let ro = kludge_storage::SqliteStore::open_read_only(dir.join("kludge.db")).unwrap();
+        assert_eq!(kludge_tab_http::entries::load_for(&ro, "flows").len(), 1);
+        assert_eq!(
+            kludge_tab_http::import::collections_json(&*services.kv).unwrap().len(),
+            1
+        );
+        let g = kludge_tab_http::entries::entries_generation();
+        match handle_control(
+            ClientMsg::HttpEntryDelete {
+                collection: "flows".into(),
+                name: "NIGHTLY".into(),
+            },
+            &services,
+            &registry,
+        ) {
+            ServerMsg::HttpEntryDeleted { collection, entry } => {
+                assert_eq!((collection.as_str(), entry.as_str()), ("flows", "nightly"))
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(kludge_tab_http::entries::entries_generation() > g);
+        assert!(kludge_tab_http::entries::load_for(&*services.kv, "flows").is_empty());
+        match handle_control(
+            ClientMsg::HttpEntryDelete {
+                collection: "flows".into(),
+                name: "nightly".into(),
+            },
+            &services,
+            &registry,
+        ) {
+            ServerMsg::Refused { reason } => {
+                assert_eq!(reason, "no entry `nightly` in flows (there are: none)")
+            }
             other => panic!("{other:?}"),
         }
         let _ = std::fs::remove_dir_all(dir);

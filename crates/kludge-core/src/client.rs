@@ -260,6 +260,19 @@ pub fn http_curl_import(
     }
 }
 
+/// Delete one HTTP entry through the running server (8.1): `(collection,
+/// entry)` as stored. `Err` carries the server's reason.
+#[cfg(feature = "tab-http")]
+pub fn http_entry_delete(collection: &str, name: &str) -> color_eyre::Result<(String, String)> {
+    match control(ClientMsg::HttpEntryDelete {
+        collection: collection.to_string(),
+        name: name.to_string(),
+    })? {
+        ServerMsg::HttpEntryDeleted { collection, entry } => Ok((collection, entry)),
+        other => Err(color_eyre::eyre::eyre!("unexpected reply: {other:?}")),
+    }
+}
+
 /// Store a definition `kludge http import <url>` fetched through the
 /// running server (saved before it replies). `Err` carries the server's
 /// reason.
@@ -507,6 +520,7 @@ fn paint_loop(
                 | Ok(ServerMsg::HttpImportOk { .. })
                 | Ok(ServerMsg::HttpCurlImported(_))
                 | Ok(ServerMsg::HttpUrlImported(_))
+                | Ok(ServerMsg::HttpEntryDeleted { .. })
                 | Ok(ServerMsg::NoteAdded { .. }) => {}
                 Err(TryRecvError::Empty) => break,
                 // Server went away.

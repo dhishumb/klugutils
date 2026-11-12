@@ -23,6 +23,7 @@
 
 pub mod bruno;
 pub mod curl_import;
+mod curl_match;
 pub mod har;
 pub mod insomnia;
 pub mod openapi;
@@ -38,8 +39,8 @@ use kludge_storage::{EnvProfile, EnvStore, EnvVar, KvStore, Section, is_valid_pr
 use crate::{Collection, KvPair, SavedRequest, TREE_COLLECTIONS};
 
 pub use curl_import::{
-    CurlImportOpts, CurlImported, CurlPreview, PreviewBody, PreviewVar, curl_request, import_curl,
-    is_curl_command, preview_curl,
+    CurlDone, CurlError, CurlImportOpts, CurlImported, CurlPreview, EntryImported, PreviewBody,
+    PreviewVar, curl_request, import_curl, import_curl_matched, is_curl_command, preview_curl,
 };
 
 /// Files larger than this are refused (a collection export, not a dump).
@@ -104,6 +105,10 @@ pub struct Imported {
     pub envs: Vec<ImportedEnv>,
     /// Log lines: skipped files, blocks not imported, and so on.
     pub notes: Vec<String>,
+    /// Entries a kludge Postman export carried (`response`s marked
+    /// `_kludge`, 8.1): `collection` empty and `request` the request's
+    /// `folder/name` until the store step names the collection.
+    pub entries: Vec<crate::entries::Entry>,
 }
 
 /// `+a ~u -d` of a linked refresh.
@@ -341,6 +346,20 @@ pub fn import_into_store(
     c.name = unique_name(&c.name, &taken);
     c.normalize();
     save_row(&**kv, &c)?;
+    // 8.1: a kludge Postman export's entries come back as entries.
+    let mut saved = 0;
+    for mut e in std::mem::take(&mut imp.entries) {
+        e.collection = c.name.clone();
+        e.request = e.request.map(|rel| format!("{}/{rel}", c.name));
+        let name = e.name.clone();
+        match crate::entries::save(&**kv, e, false) {
+            Ok(_) => saved += 1,
+            Err(why) => lines.push(format!("entry `{name}` skipped: {why}")),
+        }
+    }
+    if saved > 0 {
+        lines.push(format!("{saved} entr{} imported", if saved == 1 { "y" } else { "ies" }));
+    }
     Ok(ImportReport {
         collection: c.name.clone(),
         format: format.label(),
@@ -436,9 +455,11 @@ pub fn put_collection(kv: &dyn KvStore, c: &Collection) -> Result<(), String> {
     save_row(kv, c)
 }
 
-/// Remove the collection called `name` (a no-op when there is none).
+/// Remove the collection called `name` (a no-op when there is none), and
+/// its entries.
 pub fn remove_collection(kv: &dyn KvStore, name: &str) -> Result<(), String> {
     kv.delete(TREE_COLLECTIONS, name.as_bytes())?;
+    crate::entries::drop_collection(kv, name);
     bump_generation();
     Ok(())
 }

@@ -2,6 +2,16 @@
 //! and folder ([`import_curl`]), and the parse-only preview the CLI's
 //! `--dry-run` prints ([`preview_curl`]).
 //!
+//! **Matched first** (8.1, [`import_curl_matched`]): when the collection
+//! exists and has requests, a command that is one of them
+//! (`curl_match.rs`) becomes an **entry** of the collection - vars = what
+//! the match captured, the body when it differs from the request's,
+//! the headers minus `Authorization` / `Cookie` / `Host` /
+//! `Content-Length` and minus those equal to the request's own (or its
+//! folders' / collection's) - and no request is added. Several matching
+//! with as many literal segments is a refusal; no match (or `--name`) is
+//! a new request as before.
+//!
 //! Placement ([`place_request`], shared with a path import of a file
 //! holding a curl command): the collection is `--collection` (default
 //! [`CURL_COLLECTION`]; an existing one matched exactly, then in any
@@ -15,6 +25,7 @@
 //! a `{key, value}` pair by `is_masked_var`, the credential headers, a
 //! secret-looking JSON field), so a dry run never prints a credential.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use kludge_storage::{KvStore, MASK, Shown, mask_value};
@@ -35,8 +46,15 @@ pub struct CurlImportOpts {
     pub folder: Option<String>,
     /// `None` = `METHOD /path`.
     pub name: Option<String>,
-    /// Overwrite a request of that name in that folder.
+    /// Overwrite a request of that name in that folder (or an entry of
+    /// that name).
     pub replace: bool,
+    /// `--entry <name>`: the entry's name when the command matches a
+    /// request (8.1).
+    pub entry: Option<String>,
+    /// The profile whose vars resolve the requests' URLs for the match;
+    /// `None` = `local`.
+    pub profile: Option<String>,
 }
 
 impl CurlImportOpts {
@@ -68,13 +86,313 @@ impl CurlImportOpts {
             Some("") => return Err("--name: a name, not empty".into()),
             Some(n) => Some(n.to_string()),
         };
+        let entry = match self.entry.as_deref() {
+            None => None,
+            Some(e) => Some(
+                crate::entries::check_name(e).map_err(|why| format!("--entry: {why}"))?,
+            ),
+        };
+        if entry.is_some() && name.is_some() {
+            return Err("--entry names an entry, --name a new request: give one".into());
+        }
         Ok(CurlImportOpts {
             collection,
             folder,
             name,
             replace: self.replace,
+            entry,
+            profile: self
+                .profile
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(str::to_string),
         })
     }
+}
+
+/// Why a curl import did nothing, the message without a prefix: a usage
+/// error (exit 2), a refusal of the 8.1 match (exit 1: a tie, a taken
+/// entry name, `--entry` with no match), or a request import's refusal
+/// as before 8.1 (exit 1: a taken `--name`, no URL).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CurlError {
+    Usage(String),
+    Failed(String),
+    Request(String),
+}
+
+impl CurlError {
+    /// The message, whichever it is.
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Usage(m) | Self::Failed(m) | Self::Request(m) => m,
+        }
+    }
+}
+
+/// An entry a curl command made (or, dry run, would make).
+#[derive(Clone, PartialEq, Eq, Serialize)]
+pub struct EntryImported {
+    /// The collection's name as stored.
+    pub collection: String,
+    /// The request it matched (`collection/folder/name`).
+    pub matched: String,
+    /// `None`: a dry run with no `--entry` and nothing captured.
+    pub entry: Option<String>,
+    /// What the match captured, in URL order.
+    pub vars: Vec<(String, String)>,
+    /// The entry's header names.
+    pub headers: Vec<String>,
+    /// The command's header names left out.
+    pub dropped: Vec<String>,
+    /// The entry carries a body.
+    pub body: bool,
+    /// A new entry was saved.
+    pub created: bool,
+    /// An entry of that name was overwritten (`replace`).
+    pub updated: bool,
+}
+
+impl std::fmt::Debug for EntryImported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EntryImported")
+            .field("collection", &self.collection)
+            .field("matched", &self.matched)
+            .field("entry", &self.entry)
+            .field("vars", &self.vars.iter().map(|(k, _)| k).collect::<Vec<_>>())
+            .field("headers", &self.headers)
+            .field("dropped", &self.dropped)
+            .field("body", &self.body)
+            .field("created", &self.created)
+            .field("updated", &self.updated)
+            .finish()
+    }
+}
+
+impl EntryImported {
+    /// `(matches flows/executeFlow; FLOW_ID=1234; 1 header, body)`, a
+    /// secret var's value masked (`is_secret_key`).
+    pub fn detail(&self) -> String {
+        let vars: Vec<String> = self
+            .vars
+            .iter()
+            .map(|(k, v)| {
+                let v = if kludge_storage::is_secret_key(k) && !v.is_empty() {
+                    MASK
+                } else {
+                    v.as_str()
+                };
+                format!("{k}={v}")
+            })
+            .collect();
+        format!(
+            "(matches {}; {}; {})",
+            self.matched,
+            if vars.is_empty() {
+                "no vars".to_string()
+            } else {
+                vars.join(" ")
+            },
+            crate::entries::what_it_holds(self.headers.len(), self.body)
+        )
+    }
+}
+
+/// What [`import_curl_matched`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CurlDone {
+    /// No match (or `--name`): a new request, saved.
+    Request(CurlImported),
+    /// A dry run with no match: a new request into this collection would
+    /// be made (the CLI prints [`preview_curl`]'s); `created_collection`:
+    /// the collection is not there yet.
+    WouldAddRequest {
+        collection: String,
+        created_collection: bool,
+    },
+    /// A match: an entry.
+    Entry(EntryImported),
+}
+
+/// `kludge http import --curl` (8.1): matched first (see the module doc),
+/// else a new request as [`import_curl`] makes it. `dry_run` saves
+/// nothing: a match answers what it would save (its name `--entry`, else
+/// the first captured value, else `None`; a taken name is not checked).
+pub fn import_curl_matched(
+    kv: &Arc<dyn KvStore>,
+    text: &str,
+    opts: &CurlImportOpts,
+    dry_run: bool,
+) -> Result<CurlDone, CurlError> {
+    let opts = opts.checked().map_err(CurlError::Usage)?;
+    let curl = curl_request(text).map_err(CurlError::Request)?;
+    let want = opts.collection.as_deref().unwrap_or(CURL_COLLECTION);
+    let found = if opts.name.is_some() {
+        None
+    } else {
+        let all = crate::load_collections(&**kv);
+        all.iter()
+            .position(|c| c.name == want)
+            .or_else(|| all.iter().position(|c| c.name.eq_ignore_ascii_case(want)))
+            .map(|i| all[i].clone())
+    };
+    if let Some(c) = found.filter(|c| !c.requests.is_empty()) {
+        let profile = crate::entries::profile_vars(
+            kv,
+            opts.profile
+                .as_deref()
+                .unwrap_or(kludge_storage::DEFAULT_PROFILES[0]),
+        );
+        let all = super::curl_match::matches(&c, &profile, &curl);
+        let best = super::curl_match::best(&all).map_err(|(a, b)| {
+            CurlError::Failed(format!(
+                "the curl matches {a} and {b} - pass --name to import it as a request"
+            ))
+        })?;
+        if let Some(m) = best {
+            return entry_of_match(kv, &c, m, &curl, &opts, dry_run).map(CurlDone::Entry);
+        }
+        if opts.entry.is_some() {
+            return Err(CurlError::Failed(format!(
+                "the curl matches no request of {}",
+                c.name
+            )));
+        }
+    } else if opts.entry.is_some() {
+        return Err(CurlError::Failed(format!(
+            "the curl matches no request of {want}"
+        )));
+    }
+    if dry_run {
+        let all = crate::load_collections(&**kv);
+        let found = all
+            .iter()
+            .find(|c| c.name == want)
+            .or_else(|| all.iter().find(|c| c.name.eq_ignore_ascii_case(want)));
+        return Ok(CurlDone::WouldAddRequest {
+            collection: found.map_or_else(|| want.to_string(), |c| c.name.clone()),
+            created_collection: found.is_none(),
+        });
+    }
+    place_request(kv, curl, &opts)
+        .map(CurlDone::Request)
+        .map_err(CurlError::Request)
+}
+
+/// The entry `curl` makes of match `m` of `c` (saved unless `dry_run`).
+fn entry_of_match(
+    kv: &Arc<dyn KvStore>,
+    c: &Collection,
+    m: &super::curl_match::Match,
+    curl: &SavedRequest,
+    opts: &CurlImportOpts,
+    dry_run: bool,
+) -> Result<EntryImported, CurlError> {
+    use crate::entries::{self, Entry};
+    let r = &c.requests[m.req];
+    let vars: BTreeMap<String, String> = m.captures.iter().cloned().collect();
+    // The body when it has one and it is not the request's (its vars
+    // substituted).
+    let theirs = entries::body_text(curl);
+    let ours = crate::apply_vars(&entries::body_text(r), &vars);
+    let (body, body_kind) = if theirs.trim().is_empty() || entries::same_body(&theirs, &ours) {
+        (None, None)
+    } else {
+        let mut kind = entries::kind_name(curl).unwrap_or("text");
+        if kind == "text"
+            && serde_json::from_str::<serde_json::Value>(theirs.trim())
+                .is_ok_and(|v| v.is_object() || v.is_array())
+        {
+            kind = "json";
+        }
+        (Some(theirs), Some(kind.to_string()))
+    };
+    // Headers: never the credentials, never what the request sends anyway.
+    let (inherited, _) = crate::inherit::effective(Some(c), &r.folder, &r.headers, &r.auth);
+    let mut headers: BTreeMap<String, String> = BTreeMap::new();
+    let mut dropped: Vec<String> = Vec::new();
+    if curl.auth.kind == crate::AuthKind::Basic {
+        dropped.push("Authorization".into());
+    }
+    let json_body = matches!(body_kind.as_deref(), Some("json"))
+        || (body_kind.is_none() && r.body_kind == crate::BodyKind::Json);
+    for h in curl.headers.iter().filter(|h| h.enabled && !h.key.trim().is_empty()) {
+        let name = h.key.trim();
+        let never = entries::NEVER_HELD
+            .iter()
+            .any(|n| name.eq_ignore_ascii_case(n));
+        let same = inherited.iter().any(|x| {
+            x.enabled
+                && x.key.trim().eq_ignore_ascii_case(name)
+                && crate::apply_vars(&x.value, &vars) == h.value
+        });
+        // The JSON body's own `Content-Type` is the request's already.
+        let implied = json_body
+            && name.eq_ignore_ascii_case("content-type")
+            && h.value
+                .split(';')
+                .next()
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json"));
+        if never || same || implied {
+            if !dropped.iter().any(|d| d.eq_ignore_ascii_case(name)) {
+                dropped.push(name.to_string());
+            }
+            continue;
+        }
+        headers.retain(|k, _| !k.eq_ignore_ascii_case(name));
+        headers.insert(name.to_string(), h.value.clone());
+    }
+    let name = match (&opts.entry, m.captures.first()) {
+        (Some(n), _) => Some(n.clone()),
+        (None, Some((_, v))) if dry_run => Some(v.clone()),
+        (None, Some((_, v))) => Some(
+            entries::check_name(v).map_err(|why| {
+                CurlError::Usage(format!(
+                    "the curl matches {} but its first captured value is no entry name ({why}) - name it with --entry",
+                    m.path
+                ))
+            })?,
+        ),
+        (None, None) if dry_run => None,
+        (None, None) => {
+            return Err(CurlError::Usage(format!(
+                "the curl matches {} but captures nothing - name it with --entry",
+                m.path
+            )));
+        }
+    };
+    let mut done = EntryImported {
+        collection: c.name.clone(),
+        matched: m.path.clone(),
+        entry: name.clone(),
+        vars: m.captures.clone(),
+        headers: headers.keys().cloned().collect(),
+        dropped,
+        body: body.is_some(),
+        created: false,
+        updated: false,
+    };
+    if dry_run {
+        return Ok(done);
+    }
+    let name = name.unwrap_or_default();
+    let mut e = Entry::new(&c.name, &name);
+    e.request = Some(m.path.clone());
+    e.vars = vars;
+    e.body = body;
+    e.body_kind = body_kind;
+    e.headers = headers;
+    if !opts.replace && let Some(old) = entries::find(&**kv, &c.name, &name) {
+        return Err(CurlError::Failed(format!(
+            "entry `{}` exists in {} (--replace overwrites)",
+            old.name, c.name
+        )));
+    }
+    let replaced = entries::save(&**kv, e, opts.replace).map_err(CurlError::Failed)?;
+    done.created = !replaced;
+    done.updated = replaced;
+    Ok(done)
 }
 
 /// What a curl import saved.
@@ -458,6 +776,7 @@ mod tests {
             folder: f.map(String::from),
             name: n.map(String::from),
             replace,
+            ..CurlImportOpts::default()
         }
     }
 
@@ -607,5 +926,172 @@ mod tests {
         assert_eq!(p.body.preview.chars().count(), PREVIEW_CHARS);
         assert!(p.body.preview.ends_with("..."));
         assert!(preview_curl("curl -s", None).is_err());
+    }
+
+    /// The `flows` collection: `executeFlow/{{FLOW_ID}}` and
+    /// `previewFlow{{FLOW_ID}}` (POST, a JSON body and an `X-Tenant`
+    /// header of their own), and a GET.
+    fn flows(kv: &Arc<dyn KvStore>) {
+        let mut c = Collection {
+            name: "flows".into(),
+            ..Collection::default()
+        };
+        for (name, method, url) in [
+            ("executeFlow", "POST", "{{BASE}}/executeFlow/{{FLOW_ID}}"),
+            ("previewFlow", "POST", "{{BASE}}/previewFlow{{FLOW_ID}}"),
+            ("health", "GET", "{{BASE}}/health"),
+        ] {
+            let mut r = crate::import::blank_request(name, method);
+            r.url = url.into();
+            if method == "POST" {
+                r.body_kind = BodyKind::Json;
+                r.body = "{\"flow\": \"{{FLOW_ID}}\"}".into();
+                r.headers = vec![crate::import::kv("X-Tenant", "acme", true)];
+            }
+            c.requests.push(r);
+        }
+        save_row(&**kv, &c).unwrap();
+    }
+
+    fn mopts(entry: Option<&str>, replace: bool) -> CurlImportOpts {
+        CurlImportOpts {
+            collection: Some("flows".into()),
+            entry: entry.map(String::from),
+            replace,
+            ..CurlImportOpts::default()
+        }
+    }
+
+    const EXEC: &str = "curl -X POST https://h.test/api/executeFlow/1234 \
+        -H 'Authorization: Bearer t0k' -H 'X-Tenant: acme' -H 'X-Trace: on' \
+        -H 'Content-Type: application/json' -H 'Cookie: a=b' \
+        -d '{\"flow\":\"1234\",\"mode\":\"nightly\"}'";
+
+    /// A matching curl is an entry, not a request: the captured var, the
+    /// body that differs, the headers minus the credentials and the ones
+    /// the request sends anyway (named in `dropped`); a second curl of
+    /// the other request with the same value; `--replace`.
+    #[test]
+    fn a_matching_curl_is_an_entry_with_its_dropped_headers() {
+        let (dir, kv) = store();
+        flows(&kv);
+        let CurlDone::Entry(e) = import_curl_matched(&kv, EXEC, &mopts(None, false), false).unwrap()
+        else {
+            panic!("not an entry")
+        };
+        assert_eq!(e.matched, "flows/executeFlow");
+        assert_eq!(e.entry.as_deref(), Some("1234"));
+        assert_eq!(e.vars, [("FLOW_ID".to_string(), "1234".to_string())]);
+        assert_eq!(e.headers, ["X-Trace"]);
+        assert_eq!(e.dropped, ["Authorization", "X-Tenant", "Content-Type", "Cookie"]);
+        assert!(e.body && e.created && !e.updated);
+        assert_eq!(
+            e.detail(),
+            "(matches flows/executeFlow; FLOW_ID=1234; 1 header, body)"
+        );
+        // Same body as the request (its var substituted): no body.
+        let same = "curl -X POST https://h.test/previewFlow1234 -d '{\"flow\":\"1234\"}'";
+        let CurlDone::Entry(p) =
+            import_curl_matched(&kv, same, &mopts(Some("nightly"), false), false).unwrap()
+        else {
+            panic!("not an entry")
+        };
+        assert_eq!(p.matched, "flows/previewFlow");
+        assert!(!p.body && p.headers.is_empty());
+        // No request was added; both are entries of flows.
+        let c = &crate::load_collections(&*kv)[0];
+        assert_eq!(c.requests.len(), 3);
+        let names: Vec<String> = crate::entries::load_for(&*kv, "flows")
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert_eq!(names, ["1234", "nightly"]);
+        // A taken name: exit 1 unless --replace.
+        assert_eq!(
+            import_curl_matched(&kv, EXEC, &mopts(Some("NIGHTLY"), false), false).unwrap_err(),
+            CurlError::Failed("entry `nightly` exists in flows (--replace overwrites)".into())
+        );
+        let CurlDone::Entry(r) =
+            import_curl_matched(&kv, EXEC, &mopts(Some("nightly"), true), false).unwrap()
+        else {
+            panic!("not an entry")
+        };
+        assert!(r.updated && !r.created);
+        let saved = crate::entries::find(&*kv, "flows", "nightly").unwrap();
+        assert!(saved.body.unwrap().contains("nightly"));
+        assert_eq!(saved.request.as_deref(), Some("flows/executeFlow"));
+        assert!(!saved.headers.contains_key("Authorization"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// No captures and no `--entry`: exit 2 for real, but a dry run
+    /// answers with no name (exit 0); a dry run never checks a taken name
+    /// and saves nothing; `--entry` with no match is exit 1; another
+    /// method is a new request; a tie is exit 1, nothing changed.
+    #[test]
+    fn dry_runs_refusals_and_the_request_fallback() {
+        let (dir, kv) = store();
+        flows(&kv);
+        let health = "curl https://h.test/health";
+        assert_eq!(
+            import_curl_matched(&kv, health, &mopts(None, false), false).unwrap_err(),
+            CurlError::Usage(
+                "the curl matches flows/health but captures nothing - name it with --entry".into()
+            )
+        );
+        let CurlDone::Entry(d) = import_curl_matched(&kv, health, &mopts(None, false), true).unwrap()
+        else {
+            panic!("not an entry")
+        };
+        assert_eq!((d.entry, d.created, d.updated), (None, false, false));
+        // Dry run with a taken name: no `entry exists`, nothing saved.
+        import_curl_matched(&kv, EXEC, &mopts(Some("n"), false), false).unwrap();
+        let CurlDone::Entry(d) =
+            import_curl_matched(&kv, EXEC, &mopts(Some("n"), false), true).unwrap()
+        else {
+            panic!("not an entry")
+        };
+        assert_eq!(d.entry.as_deref(), Some("n"));
+        let CurlDone::Entry(d) = import_curl_matched(&kv, EXEC, &mopts(None, false), true).unwrap()
+        else {
+            panic!("not an entry")
+        };
+        assert_eq!(d.entry.as_deref(), Some("1234"));
+        assert_eq!(crate::entries::load_for(&*kv, "flows").len(), 1);
+        // `--entry` with no match.
+        assert_eq!(
+            import_curl_matched(&kv, "curl https://h.test/nope/1", &mopts(Some("x"), false), false)
+                .unwrap_err(),
+            CurlError::Failed("the curl matches no request of flows".into())
+        );
+        // Another method: a request, as before (a dry run says so).
+        let put = "curl -X PUT https://h.test/executeFlow/1";
+        assert_eq!(
+            import_curl_matched(&kv, put, &mopts(None, false), true).unwrap(),
+            CurlDone::WouldAddRequest {
+                collection: "flows".into(),
+                created_collection: false,
+            }
+        );
+        let CurlDone::Request(r) = import_curl_matched(&kv, put, &mopts(None, false), false).unwrap()
+        else {
+            panic!("not a request")
+        };
+        assert_eq!(r.path, "flows/PUT /executeFlow/1");
+        // A tie.
+        let mut c = crate::load_collections(&*kv).remove(0);
+        let mut twin = c.requests[0].clone();
+        twin.name = "twin".into();
+        twin.url = "{{BASE}}/executeFlow/{{OTHER}}".into();
+        c.requests.push(twin);
+        save_row(&*kv, &c).unwrap();
+        assert_eq!(
+            import_curl_matched(&kv, EXEC, &mopts(None, false), false).unwrap_err(),
+            CurlError::Failed(
+                "the curl matches flows/executeFlow and flows/twin - pass --name to import it as a request"
+                    .into()
+            )
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

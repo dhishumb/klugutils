@@ -165,8 +165,21 @@ fn items_into(items: &[Value], folder: &str, inherited: &Auth, depth: usize, imp
         r.pre_script = pre;
         r.post_script = post;
         if let Some(resps) = it.get("response").and_then(Value::as_array) {
+            // 8.1: a `response` marked `_kludge.entry` is an entry, not an
+            // example (one per name; a later duplicate is skipped).
+            for x in resps.iter().filter(|x| kludge_entry_name(x).is_some()) {
+                let e = entry_of(&r, x, &mut imp.notes);
+                if !imp
+                    .entries
+                    .iter()
+                    .any(|o| o.name.eq_ignore_ascii_case(&e.name))
+                {
+                    imp.entries.push(e);
+                }
+            }
             r.examples = resps
                 .iter()
+                .filter(|x| kludge_entry_name(x).is_none())
                 .map(|x| crate::Example {
                     name: s(x, "name").to_string(),
                     status: x.get("code").and_then(Value::as_u64).unwrap_or(0) as u16,
@@ -191,6 +204,73 @@ fn items_into(items: &[Value], folder: &str, inherited: &Auth, depth: usize, imp
         };
         imp.collection.requests.push(r);
     }
+}
+
+/// A `response`'s `_kludge.entry` name (a kludge export's entry).
+fn kludge_entry_name(x: &Value) -> Option<&str> {
+    x.pointer("/_kludge/entry")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+}
+
+/// The entry a kludge export wrote as `x` on request `r`: its name, its
+/// non-empty `_kludge.vars` (an empty one was a secret the export left
+/// out: the profile's value applies), and from `originalRequest` the body
+/// and headers that differ from `r`'s (its vars substituted), minus the
+/// headers an entry never holds. `request` is `r`'s `folder/name`.
+fn entry_of(
+    r: &crate::SavedRequest,
+    x: &Value,
+    notes: &mut Vec<String>,
+) -> crate::entries::Entry {
+    use crate::entries::{self, Entry};
+    let name = kludge_entry_name(x).unwrap_or_default();
+    let mut e = Entry::new("", name);
+    e.request = Some(crate::headless::request_rel(r));
+    if let Some(vars) = x.pointer("/_kludge/vars").and_then(Value::as_object) {
+        for (k, v) in vars {
+            let v = value_str(v);
+            if !k.is_empty() && !v.is_empty() {
+                e.vars.insert(k.clone(), v);
+            }
+        }
+    }
+    let Some(orig) = x.get("originalRequest").filter(|o| o.is_object()) else {
+        return e;
+    };
+    let mut theirs = blank_request(name, "GET");
+    if let Some(b) = orig.get("body") {
+        body_into(b, &mut theirs, notes);
+    }
+    let vars = e.vars.clone();
+    let body = entries::body_text(&theirs);
+    let ours = crate::apply_vars(&entries::body_text(r), &vars);
+    if !body.trim().is_empty() && !entries::same_body(&body, &ours) {
+        e.body_kind = entries::kind_name(&theirs).map(str::to_string);
+        e.body = Some(body);
+    }
+    for h in orig
+        .get("header")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|h| !disabled(h))
+    {
+        let (k, v) = (s(h, "key").trim(), value_str(&h["value"]));
+        if k.is_empty() || entries::NEVER_HELD.iter().any(|n| k.eq_ignore_ascii_case(n)) {
+            continue;
+        }
+        let same = r.headers.iter().any(|o| {
+            o.enabled
+                && o.key.trim().eq_ignore_ascii_case(k)
+                && crate::apply_vars(&o.value, &vars) == v
+        });
+        if !same {
+            e.headers.insert(k.to_string(), v);
+        }
+    }
+    e
 }
 
 /// An item's (or the collection's) `prerequest` and `test` scripts.

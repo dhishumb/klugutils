@@ -679,6 +679,15 @@ You are an assistant embedded in `kludge`, a Ratatui-based terminal app with mul
 - `D` - Swap the two sides
 - `f` - The diff over the whole tab
 - `q / Esc` - Back to the response
+### HTTP - entries
+- `n` - Open the entries of the request in front (URL bar / request pane)
+- `j / k` - Rows: As saved, then each entry that applies to this request
+- `Enter` - Send the request with the entry under the cursor (its vars, body, headers) - this send only, the tab is not changed; As saved sends it as it is
+- `o` - Fill the tab with the entry: its vars as request vars, its body, its headers; the tab is marked modified, nothing is saved (S saves)
+- `s` - Save the open tab as an entry (asks a name): its request vars, its body when it differs from the saved request's, its headers that differ; Authorization / Cookie / Host / Content-Length are left out
+- `d` - Delete the entry under the cursor (y confirms, any other key keeps it)
+- `/` - Narrow the rows by name or var (any case); Enter keeps the filter, Esc clears it
+- `Esc / q` - Close the picker
 ### HTTP - sidebar profiles
 - `j / k` - (list) Move between profiles (@ = app profile, * = HTTP-only pin)
 - `Enter` - (list) Set the app profile (tab bar profile:<name>, spawned env); HTTP follows unless pinned

@@ -205,6 +205,7 @@ client-side copy.
 | Notes vault (`[notes] vault`) | `<vault>/<category>/<slug>.md`, both ways | umask |
 | Notes `O` | `$TMPDIR/kludge-notes/<slug>.md` (kept) | umask |
 | Exports: HTTP `s` / `X`, `kludge http run --report`, Cloud `s`, `kl cloud s3 get -o` (overwrites), `kl http hurl -o`, notes export | the path given | umask; `create_new` except `s3 get -o` / `--report` |
+| `kludge http export <collection> --out <path>` (8.1; Postman v2.1 or a curl `sh` script), the HTTP tab's `X` > Postman | the path given (relative to the CLI's cwd / the session's directory); without `--out`, stdout | `0644` (the tab's `X`: umask): **no secret value in it** - written from the safe copy (`kludge_tab_http::export::safe`): a token preset as `{{P_TOKEN}}`, a literal credential / secret header / query / form / JSON field as a `{{NAME}}` variable, secret vars (the collection's, the profile's it reads, an entry's) with no value, every such name listed in `secrets_omitted`; the profile's vars the file does not read are not written. The CLI writes a temp file beside it, then renames it (`--force`) or hard-links it into place (never over an existing file, even racing); the tab's `X` uses `create_new`. Tests: `kludge-tab-http` `entries_tests::the_export_holds_no_secret_and_imports_back_with_its_entries`, kludge-core `http_cmd::entries_tests::export_writes_no_secret_and_never_clobbers` (every fixture secret searched for in both texts) |
 | `kludge config bundle export <file>` | the path given | `0600` (it holds secrets) |
 | `kludge profile export` | stdout | - (real values) |
 | `kl http hurl --run` variables | `$TMPDIR/kludge-hurl-<pid>-<n>/variables` | dir `0700`, file `0600`, removed after |
@@ -261,8 +262,10 @@ are created `0600` (and every file and directory is tightened on the server's st
   password hidden), `OpenAiCompatEmbedConfig` (no `api_key`),
   `AgentConfig` (env keys only), `ClientMsg` / `ServerMsg` / `ClientOp`
   / `NoteDraft` (no document / profile / bundle text, paste, typed key,
-  child-env value, note body or screen cells). Each has a test that its
-  `Debug` never shows the value.
+  child-env value, note body or screen cells), and since 8.1 the HTTP
+  entries' `CurlImported` (protocol 23), `EntryImported` and `Entry`
+  (var and header names, the body's length - never a value). Each has a
+  test that its `Debug` never shows the value.
 - **The chat transcript** (shared by every attached terminal): an ACP
   agent's spawn line names the program only, never its arguments, and
   an agent stderr line that holds a secret shape is replaced by `(agent

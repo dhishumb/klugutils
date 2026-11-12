@@ -6,6 +6,90 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [8.1.0] — 2026-11-12
+
+Upgrading: `git fetch --tags && git checkout v8.1.0 && ./scripts/install.sh --upgrade` (a data change that needs nothing: the new KV table `http/entries` is written the first time an entry is saved; the client/server protocol is now 23, so restart the server: `kludge server restart`).
+
+HTTP: export from the shell (Postman, curl) and **entries** on a
+collection (`docs/plans/http-export-and-entries.md`; the CLI flags, exit
+codes, stderr lines and JSON shapes are the contract Pluck builds on).
+
+### Docs
+
+- `docs/guides/local-model-work-setup.md`: the local model at work in four steps (upgrade, install v3 and v4 from `gh`-downloaded tarballs, the agents in role order, check), linked from `local-model.md`.
+
+### Added
+
+- **`kludge http export <collection> [--format postman|curl] [--out <path>|-] [--force] [--profile p] [--json]`**:
+  the collection as a file to share, **no secret value in it** - written
+  from a safe copy (`kludge_tab_http::export::safe`): `{{KEY}}` kept
+  (`${KEY}` in curl), a token preset `P` as Bearer `{{P_TOKEN}}`, a literal
+  Bearer / Basic / API key / Digest / NTLM / SigV4 credential as
+  `{{KLUDGE_TOKEN}}` / `{{KLUDGE_PASSWORD}}` / `{{KLUDGE_API_KEY}}` /
+  `{{KLUDGE_AWS_SECRET}}` / `{{KLUDGE_AWS_SESSION}}`, OAuth 2.0 as Bearer
+  `{{KLUDGE_TOKEN}}`, a secret header / query / form value or JSON field as
+  `{{NAME}}` (upper-snaked), secret vars with no value; the profile's vars
+  only when the file reads them. Postman v2.1 (default; each entry that
+  applies to a request is a `response` example marked `"_kludge":
+  {"entry", "vars"}`) or a POSIX `sh` script of curl commands (`Needs:`
+  the variables, defaults for the known non-secret ones, a block per
+  request then per entry; `{{$uuid}}` -> `$(uuidgen)`, `{{$timestamp}}` ->
+  `$(date +%s)`). `--out` writes `0644` through a temp file renamed
+  (`--force`) or hard-linked into place (an existing file is exit 1:
+  `kludge: http export: <path> exists (--force overwrites)`); stderr
+  `exported <c>: N requests, F folders, E entries -> <path>`; `--json`
+  (needs `--out`, else exit 2) `{collection, format, path, requests,
+  folders, entries, vars, secrets_omitted}`. Reads the store directly.
+- **Entries** (KV `http/entries`, key `<collection>\x1f<name>`): a named
+  set of vars, a body and headers for a collection's requests - one
+  applies to a request whose URL holds `{{K}}` for one of its vars, or to
+  the request it was made from. Applied: its vars over the profile's and
+  the collection's (under `--var`), its body, its headers by name (any
+  case); never `Authorization` / `Cookie` / `Host` / `Content-Length`. A
+  collection rename moves them, a delete removes them.
+  - `kludge http entries <collection|path> [--reveal] [--json]` and
+    `kludge http entries delete <collection> <name> [--json]` (through the
+    running server when there is one).
+  - `kludge http send|show <path> --entry <name>` (`show --json` adds
+    `"entry"`; with `--provider` exit 2; one that does not apply is exit 1,
+    `... does not apply to flows/x (it sets FLOW_ID)`).
+  - `kludge http import <postman file>` reads a kludge export's
+    `_kludge` examples back as entries.
+- **The HTTP tab's entries picker** (`n` in a request tab's URL bar or
+  request pane): `As saved`, then each entry that applies (secrets
+  masked); `Enter` sends once with it (the tab unchanged), `o` fills the
+  tab (modified, nothing saved), `s` saves the open tab as an entry (a
+  name prompt; credential headers left out and named), `d` then `y`
+  deletes, `/` filters, `Esc` closes. Its Here table, the request pane's
+  `n` row, the help section `HTTP - entries`.
+
+### Changed
+
+- **`kludge http import --curl` matches first**: when `--collection`
+  exists and has requests, a curl that is one of them (same method; URL
+  segments compared from the right, an unresolved `{{BASE}}` absorbing
+  the origin, `{{VAR}}` capturing whole segments, the middle of
+  `previewFlow{{FLOW_ID}}`, and `{{VAR}}` query values) becomes an
+  **entry** of that collection, not a request: `--entry <name>` (else the
+  first captured value; none is exit 2), `--replace`, `--profile`; a tie
+  or `--entry` with no match is exit 1; `--dry-run` decides the same and
+  saves nothing (exit 0 for any match, the name `null` when there is
+  none). `--json` is `{kind, collection, matched, entry, vars, headers,
+  dropped, created, updated}` (a request adds `folder, name, path,
+  created_collection`; a dry run's request keeps the 7.x preview fields).
+- **The HTTP tab's `X` > Postman export writes the safe copy** (with the
+  collection's entries and the profile's vars it reads): before 8.1 it
+  wrote literal credentials. The Bruno, OpenAPI and hurl exports are
+  unchanged.
+- **Protocol 23**: `ClientMsg::HttpCurlImport`'s `CurlImport` gains
+  `entry` and `profile`; `ServerMsg::HttpCurlImported`'s `CurlImported`
+  gains the entry result (`kind`, `matched`, `entry`, `vars`, `headers`,
+  `dropped`, `body`, `updated`; its `Debug` names vars, never values);
+  new `ClientMsg::HttpEntryDelete { collection, name }` ->
+  `ServerMsg::HttpEntryDeleted { collection, entry }` / `Refused`. An
+  older server refuses a new client at the handshake: `kludge server
+  restart`.
+
 ## [8.0.0] — 2026-11-11
 
 Upgrading: `git fetch --tags && git checkout v8.0.0 && ./scripts/install.sh --upgrade` (a data change that needs nothing: the new KV table `editor/debug_sets` is written the first time a debug set opens, and workspace rows gain each buffer's cursor - an older row loads with cursors at the top; the client/server protocol is now 22, so restart the server: `kludge server restart`).

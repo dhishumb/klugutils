@@ -5,11 +5,19 @@
 //! collection's send jobs: `{{KEY}}` kept, no profile value). Written on a
 //! `kludge-http-tree` thread, never over an existing file, relative to the
 //! session's directory.
+//!
+//! Since 8.1 the Postman file is written from the safe copy (`safe.rs`:
+//! no secret value, the collection's entries as `_kludge` examples), as is
+//! `kludge http export` ([`export_collection_headless`], Postman or the
+//! curl script of `curl_sh.rs`).
 
+pub mod curl_sh;
 pub(crate) mod hurl;
 pub mod openapi;
 pub mod postman;
+pub mod safe;
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use kludge_tab_api::Form;
@@ -72,7 +80,11 @@ impl Format {
 /// send jobs (`HttpTab::hurl_of`, then [`write_new`]), not from here.
 pub fn write_file(c: &Collection, format: Format, path: &Path) -> Result<usize, String> {
     let text = match format {
-        Format::Postman => postman::export(c),
+        // 8.1: the safe copy, never a literal credential.
+        Format::Postman => {
+            let s = safe::safe(c, &[], &[]);
+            postman::export_with(&s.with_profile_vars(), &s.entries)
+        }
         Format::OpenApi => openapi::export(c),
         Format::Bruno => return crate::import::bruno::export_folder(c, path),
         Format::Hurl => return Err("hurl is written from the tab's send jobs".into()),
@@ -153,6 +165,29 @@ impl HttpTab {
             .get(col)
             .cloned()
             .ok_or("the collection is gone")?;
+        if format == Format::Postman {
+            // 8.1: the safe copy (no secret value), with the collection's
+            // entries and the profile's vars it reads.
+            let s = self.safe_of(col);
+            let n = s
+                .collection
+                .requests
+                .iter()
+                .filter(|r| !r.method.eq_ignore_ascii_case("WS"))
+                .count();
+            let text = postman::export_with(&s.with_profile_vars(), &s.entries);
+            let omitted = s.secrets_omitted.len();
+            self.spawn_tree_job(move || TreeIo::Exported {
+                result: write_new(&path, &text).map(|()| n),
+                path,
+                warnings: if omitted > 0 {
+                    vec![format!("{omitted} secret value(s) left out")]
+                } else {
+                    Vec::new()
+                },
+            });
+            return Ok(());
+        }
         if format == Format::Hurl {
             let picks: Vec<(usize, usize)> = crate::runner::requests_in_order(&c, "")
                 .into_iter()
@@ -180,6 +215,163 @@ impl HttpTab {
         });
         Ok(())
     }
+}
+
+impl HttpTab {
+    /// The safe copy of collection `col` (`safe::safe`): its entries and
+    /// this tab's HTTP profile's vars (`shared` under it, `env` then
+    /// `http` part each).
+    pub(crate) fn safe_of(&self, col: usize) -> safe::Safe {
+        let Some(c) = self.collections.get(col) else {
+            return safe::Safe::default();
+        };
+        let entries = crate::entries::load_for(&*self.kv, &c.name);
+        safe::safe(c, &entries, &self.profile_var_list())
+    }
+
+    /// The active HTTP profile's vars with their secret flags, later
+    /// winning by key (the `{{KEY}}` order).
+    fn profile_var_list(&self) -> Vec<safe::ProfileVar> {
+        let mut by_key: BTreeMap<String, safe::ProfileVar> = BTreeMap::new();
+        let mut add = |e: &crate::Env| {
+            for v in e.env.iter().chain(e.http.iter()).filter(|v| !v.key.is_empty()) {
+                by_key.insert(
+                    v.key.clone(),
+                    safe::ProfileVar {
+                        key: v.key.clone(),
+                        value: v.value.clone(),
+                        secret: v.secret,
+                    },
+                );
+            }
+        };
+        if self.env_active != kludge_storage::SHARED_PROFILE
+            && let Some(s) = self
+                .envs
+                .iter()
+                .find(|e| e.name == kludge_storage::SHARED_PROFILE)
+        {
+            add(s);
+        }
+        if let Some(e) = self.active_env.and_then(|i| self.envs.get(i)) {
+            add(e);
+        }
+        by_key.into_values().collect()
+    }
+}
+
+/// `kludge http export`'s format.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CollectionFormat {
+    Postman,
+    Curl,
+}
+
+impl CollectionFormat {
+    /// `postman` / `curl`.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "postman" => Some(Self::Postman),
+            "curl" => Some(Self::Curl),
+            _ => None,
+        }
+    }
+
+    /// The name `--format` takes.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Postman => "postman",
+            Self::Curl => "curl",
+        }
+    }
+}
+
+/// A collection exported (`kludge http export`): the text and the
+/// counts and names `--json` prints.
+#[derive(Clone, Debug)]
+pub struct CollectionExport {
+    pub text: String,
+    /// The collection's name as stored.
+    pub collection: String,
+    pub requests: usize,
+    pub folders: usize,
+    /// Entries written (each once, however many requests it applies to).
+    pub entries: usize,
+    /// Every variable name the file reads or defines (sorted, unique).
+    pub vars: Vec<String>,
+    /// The names whose value was left out (sorted, unique).
+    pub secrets_omitted: Vec<String>,
+}
+
+/// Collection `name` (exact, then any case) as `format`, from its safe
+/// copy with `req`'s profile; nothing is written. An unknown collection
+/// names the ones there are.
+pub fn export_collection_headless(
+    kv: std::sync::Arc<dyn kludge_storage::KvStore>,
+    rt: tokio::runtime::Handle,
+    req: &crate::HeadlessReq,
+    name: &str,
+    format: CollectionFormat,
+) -> Result<CollectionExport, String> {
+    let tab = crate::headless::open_tab(kv, rt, req)?;
+    let want = name.trim();
+    let col = tab
+        .collections
+        .iter()
+        .position(|c| c.name == want)
+        .or_else(|| {
+            tab.collections
+                .iter()
+                .position(|c| c.name.eq_ignore_ascii_case(want))
+        })
+        .ok_or_else(|| {
+            let names: Vec<&str> = tab.collections.iter().map(|c| c.name.as_str()).collect();
+            format!("no collection `{want}` (there are: {})", names.join(", "))
+        })?;
+    let s = tab.safe_of(col);
+    let c = &s.collection;
+    let requests = c
+        .requests
+        .iter()
+        .filter(|r| !r.method.eq_ignore_ascii_case("WS"))
+        .count();
+    let entries = s
+        .entries
+        .iter()
+        .filter(|e| {
+            c.requests.iter().any(|r| {
+                !r.method.eq_ignore_ascii_case("WS")
+                    && e.applies_to(
+                        r,
+                        &format!("{}/{}", c.name, crate::headless::request_rel(r)),
+                    )
+            })
+        })
+        .count();
+    let (text, vars, secrets_omitted) = match format {
+        CollectionFormat::Postman => (
+            postman::export_with(&s.with_profile_vars(), &s.entries),
+            s.vars().into_iter().collect(),
+            s.secrets_omitted.iter().cloned().collect(),
+        ),
+        CollectionFormat::Curl => {
+            let script = curl_sh::write(&s, crate::now_secs());
+            (
+                script.text,
+                script.vars.into_iter().collect(),
+                script.secrets_omitted.into_iter().collect(),
+            )
+        }
+    };
+    Ok(CollectionExport {
+        text,
+        collection: c.name.clone(),
+        requests,
+        folders: c.folders.len(),
+        entries,
+        vars,
+        secrets_omitted,
+    })
 }
 
 /// The auth a request goes out with: its own unless `Inherit`, then the

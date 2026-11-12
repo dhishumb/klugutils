@@ -102,6 +102,10 @@ mod conn;
 mod cookies;
 mod curl;
 mod dynvars;
+pub mod entries;
+mod entries_picker;
+#[cfg(test)]
+mod entries_tests;
 pub mod export;
 #[cfg(test)]
 mod extras_tests;
@@ -143,6 +147,7 @@ pub use headless::{
     provider_body_headless, providers_headless, saved_provider_names, send_edited_headless,
     send_headless, show_headless, token_headless, token_preset_headless,
 };
+pub use headless::entries_headless;
 pub use request_edit::{AuthOverride, EditableAuth, EditableHeader, EditableRequest, RequestEdit};
 pub use oauth::{Pruned, prune_expired};
 pub use runner::{HeadlessOutcome, HeadlessRun, run_headless};
@@ -1472,6 +1477,14 @@ pub struct HttpTab {
     /// What the history row of the send in flight records as its auth
     /// (`AuthOverride::recorded`: the preset, or `Bearer ********`).
     pub(crate) sent_auth: Option<Auth>,
+    /// An entry's vars (8.1): over the profile's and the collection's in
+    /// the `{{KEY}}` map (`vars_map_for`), under the request's own; set
+    /// for one send / show (`--entry`, the picker's `Enter`), else empty.
+    pub(crate) entry_vars: BTreeMap<String, String>,
+    /// `--entry <name>` of a headless call: applied by `load_path`.
+    pub(crate) cli_entry: Option<String>,
+    /// `--var` keys of a headless call: an entry never overrides them.
+    pub(crate) cli_var_keys: Vec<String>,
     /// The key / value tables' column cursor (`Left` / `Right`); `e` /
     /// `Enter` edit that cell.
     kv_col: KvColumn,
@@ -1753,6 +1766,9 @@ impl HttpTab {
             g_pending: false,
             send_auth: None,
             sent_auth: None,
+            entry_vars: BTreeMap::new(),
+            cli_entry: None,
+            cli_var_keys: Vec::new(),
             kv_col: KvColumn::Key,
             strip_touched: None,
             prompt: None,
@@ -2302,6 +2318,12 @@ impl HttpTab {
     /// This state's "Here" title and where its rows come from.
     fn here(&self) -> (&'static str, HttpHere) {
         if let Some(p) = &self.popup {
+            if matches!(p, popup::Popup::Entries(_)) {
+                return (
+                    p.here_title(),
+                    HttpHere::Table(entries_picker::HTTP_ENTRIES_HERE),
+                );
+            }
             return (p.here_title(), HttpHere::State);
         }
         if self.history_open {
@@ -2999,6 +3021,10 @@ impl HttpTab {
             // A one-shot "send with auth..." picker (nothing saved).
             KeyCode::Char('w') if matches!(self.focused, Pane::Url | Pane::Request) => {
                 self.open_send_auth_picker()
+            }
+            // The request's entries (8.1): send / fill / save / delete.
+            KeyCode::Char('n') if matches!(self.focused, Pane::Url | Pane::Request) => {
+                self.open_entries_picker()
             }
             KeyCode::Char('A') => self.start_new_collection(),
             // In a GraphQL body `v` edits the variables (the global `v`
@@ -4547,6 +4573,11 @@ impl HttpTab {
         for (k, v) in self.active_env_vars_map() {
             out.insert(k, v);
         }
+        // An entry's vars (8.1) over the profile's; a `--var` is already
+        // left out of them.
+        for (k, v) in &self.entry_vars {
+            out.insert(k.clone(), v.clone());
+        }
         out
     }
 
@@ -5649,7 +5680,8 @@ impl Tab for HttpTab {
         self.maybe_prune_tokens();
         let others = self.drain_background_sends();
         let run = self.drain_run();
-        let tools = self.drain_resp_tools() | self.poll_providers();
+        let tools =
+            self.drain_resp_tools() | self.poll_providers() | self.poll_entries_picker();
         let tick = self.stream_tick() || self.run_tick();
         self.save_strip_if_quiet();
         // Another session (or the Settings tab, or a CLI import through
@@ -5929,11 +5961,13 @@ impl Tab for HttpTab {
                 v.push(("m/M", "method"));
                 v.push(("e/Enter", "edit (method: next)"));
                 v.push(("w", "send with auth... (this send only)"));
+                v.push(entries_picker::ENTRIES_KEY_HERE);
             }
             Pane::Request => {
                 v.push(("h/l Tab/H/L", "section"));
                 v.push(("k (top)", "URL bar"));
                 v.push(("w", "send with auth... (this send only)"));
+                v.push(entries_picker::ENTRIES_KEY_HERE);
                 match REQUEST_TABS[self.request_tab] {
                     "Headers" | "Params" => {
                         if REQUEST_TABS[self.request_tab] == "Headers" && self.preset_row_focus {
@@ -6309,6 +6343,17 @@ impl Tab for HttpTab {
             HelpSection {
                 title: "HTTP - response diff",
                 bindings: kludge_tab_api::here_section("", HTTP_DIFF_HERE).bindings,
+            },
+            HelpSection {
+                title: "HTTP - entries",
+                bindings: std::iter::once((
+                    "n",
+                    "Open the entries of the request in front (URL bar / request pane)",
+                ))
+                .chain(
+                    kludge_tab_api::here_section("", entries_picker::HTTP_ENTRIES_HERE).bindings,
+                )
+                .collect(),
             },
             HelpSection {
                 title: "HTTP - sidebar profiles",

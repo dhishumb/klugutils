@@ -19,7 +19,7 @@ use crate::glyphs::GlyphWidths;
 /// most likely failure while developing this. The handshake rejects it
 /// with an actionable message rather than letting the two sides
 /// misinterpret each other's bytes.
-pub const PROTOCOL_VERSION: u32 = 22;
+pub const PROTOCOL_VERSION: u32 = 23;
 
 /// Stable identifier for a session, handed out at attach.
 pub type SessionId = u32;
@@ -297,8 +297,15 @@ pub struct CurlImport {
     /// `a/b`.
     pub folder: Option<String>,
     pub name: Option<String>,
-    /// Overwrite a request of that name in that folder.
+    /// Overwrite a request of that name in that folder (or, 8.1, an
+    /// entry of that name in the collection).
     pub replace: bool,
+    /// `--entry <name>` (protocol 23): the entry's name when the command
+    /// matches one of the collection's requests.
+    pub entry: Option<String>,
+    /// The profile whose vars resolve the requests' URLs for the match
+    /// (protocol 23); `None` = the server's `[profiles] active`.
+    pub profile: Option<String>,
 }
 
 impl std::fmt::Debug for CurlImport {
@@ -312,12 +319,17 @@ impl std::fmt::Debug for CurlImport {
             .field("folder", &self.folder)
             .field("name", &self.name)
             .field("replace", &self.replace)
+            .field("entry", &self.entry)
+            .field("profile", &self.profile)
             .finish()
     }
 }
 
-/// What a [`CurlImport`] saved.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// What a [`CurlImport`] saved: a request (`kind` `request`), or (8.1) an
+/// entry of the collection when the command matched one of its requests
+/// (`kind` `entry`: `name` is the entry's, `path` the matched request's).
+/// Its `Debug` names the vars, never their values.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CurlImported {
     pub collection: String,
     /// `a/b`, `None` at the collection's root.
@@ -327,6 +339,46 @@ pub struct CurlImported {
     pub path: String,
     pub created_collection: bool,
     pub replaced: bool,
+    /// `request` or `entry` (protocol 23).
+    pub kind: String,
+    /// The request the command matched (`kind` `entry`).
+    pub matched: Option<String>,
+    /// The entry's name (`kind` `entry`).
+    pub entry: Option<String>,
+    /// The entry's vars: what the match captured, in URL order.
+    pub vars: Vec<(String, String)>,
+    /// The entry's header names.
+    pub headers: Vec<String>,
+    /// The command's header names left out of the entry.
+    pub dropped: Vec<String>,
+    /// The entry carries a body.
+    pub body: bool,
+    /// An entry of that name was overwritten (`replace`).
+    pub updated: bool,
+}
+
+impl std::fmt::Debug for CurlImported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CurlImported")
+            .field("collection", &self.collection)
+            .field("folder", &self.folder)
+            .field("name", &self.name)
+            .field("path", &self.path)
+            .field("created_collection", &self.created_collection)
+            .field("replaced", &self.replaced)
+            .field("kind", &self.kind)
+            .field("matched", &self.matched)
+            .field("entry", &self.entry)
+            .field(
+                "vars",
+                &self.vars.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+            )
+            .field("headers", &self.headers)
+            .field("dropped", &self.dropped)
+            .field("body", &self.body)
+            .field("updated", &self.updated)
+            .finish()
+    }
 }
 
 /// One OpenAPI 3 definition `kludge http import <url>` fetched (protocol
@@ -552,6 +604,12 @@ pub enum ClientMsg {
     /// is updated. Saved before the reply: [`ServerMsg::HttpUrlImported`]
     /// or `Refused { reason }` (nothing saved).
     HttpUrlImport(UrlImport),
+    /// Delete one entry of an HTTP collection (control connection only;
+    /// protocol 23): `kludge http entries delete <collection> <name>`
+    /// sends this when a server runs, so every session's HTTP tab reloads
+    /// its entries. [`ServerMsg::HttpEntryDeleted`] or `Refused { reason
+    /// }` (no such entry: nothing changed).
+    HttpEntryDelete { collection: String, name: String },
 }
 
 /// Server → client. Its `Debug` counts a frame's cells (the screen can
@@ -639,6 +697,9 @@ pub enum ServerMsg {
     HttpCurlImported(CurlImported),
     /// Reply to [`ClientMsg::HttpUrlImport`]: saved.
     HttpUrlImported(UrlImported),
+    /// Reply to [`ClientMsg::HttpEntryDelete`]: deleted (the collection and
+    /// the entry's name as stored).
+    HttpEntryDeleted { collection: String, entry: String },
 }
 
 /// `<N bytes, not shown>` for a `Debug` field.
@@ -809,6 +870,11 @@ impl std::fmt::Debug for ClientMsg {
             ClientMsg::NotesAdd { note } => f.debug_struct("NotesAdd").field("note", note).finish(),
             ClientMsg::HttpCurlImport(c) => f.debug_tuple("HttpCurlImport").field(c).finish(),
             ClientMsg::HttpUrlImport(u) => f.debug_tuple("HttpUrlImport").field(u).finish(),
+            ClientMsg::HttpEntryDelete { collection, name } => f
+                .debug_struct("HttpEntryDelete")
+                .field("collection", collection)
+                .field("name", name)
+                .finish(),
         }
     }
 }
@@ -879,6 +945,11 @@ impl std::fmt::Debug for ServerMsg {
             ServerMsg::EnvEditOk(e) => f.debug_tuple("EnvEditOk").field(e).finish(),
             ServerMsg::HttpCurlImported(c) => f.debug_tuple("HttpCurlImported").field(c).finish(),
             ServerMsg::HttpUrlImported(u) => f.debug_tuple("HttpUrlImported").field(u).finish(),
+            ServerMsg::HttpEntryDeleted { collection, entry } => f
+                .debug_struct("HttpEntryDeleted")
+                .field("collection", collection)
+                .field("entry", entry)
+                .finish(),
         }
     }
 }

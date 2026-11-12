@@ -211,7 +211,16 @@ with `import::import_spec`; the definition's text crosses, the user's
 token never does; `UrlImport`'s `Debug` shows the URLs and the text's
 length only - codec tests `control_messages_round_trip`,
 `a_url_import_debug_never_shows_the_definition`, `the_protocol_is_21`)
-to 21. An older server meets a 7.4 client at the handshake: `Hello`'s
+to 21; the editor's `debug-set:<json>` target (8.0) to 22;
+`CurlImport.entry` / `.profile`, `CurlImported`'s entry result (`kind`,
+`matched`, `entry`, `vars`, `headers`, `dropped`, `body`, `updated`; a
+hand-written `Debug` naming vars, never values) and
+`ClientMsg::HttpEntryDelete { collection, name }` ->
+`ServerMsg::HttpEntryDeleted { collection, entry }` / `Refused` (8.1,
+HTTP entries: `kludge http import --curl` saving an entry, `kludge http
+entries delete`; codec tests `control_messages_round_trip`,
+`welcome_carries_client_settings`, `a_curl_import_debug_never_shows_a_value`,
+`the_protocol_is_23`) to 23. An older server meets a 7.4 client at the handshake: `Hello`'s
 protocol differs, so it refuses before `Welcome` with the stale-daemon
 message (`kludge server restart`) - the new `OpenTab` never reaches it.
 

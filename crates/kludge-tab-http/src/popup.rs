@@ -58,6 +58,9 @@ pub(crate) enum Popup {
         cursor: usize,
         kind: PickKind,
     },
+    /// `n` (URL bar / request pane): the request's entries (8.1,
+    /// `entries_picker.rs`).
+    Entries(Box<crate::entries_picker::EntriesPicker>),
 }
 
 impl Popup {
@@ -87,6 +90,7 @@ impl Popup {
                 PickKind::Export(_) => "Here: export format",
                 PickKind::SendAuth(_) => "Here: send with auth",
             },
+            Popup::Entries(_) => "Here: entries",
         }
     }
 }
@@ -94,10 +98,15 @@ impl Popup {
 impl HttpTab {
     /// A key while a popup is open (it takes them all).
     pub(crate) fn popup_key(&mut self, key: KeyEvent) {
+        if matches!(self.popup, Some(Popup::Entries(_))) {
+            self.entries_key(key);
+            return;
+        }
         let Some(popup) = self.popup.as_mut() else {
             return;
         };
         match popup {
+            Popup::Entries(_) => {}
             Popup::Form { form, .. } => match form.handle_key(&key) {
                 FormOutcome::Continue => {}
                 FormOutcome::Cancel => self.popup = None,
@@ -244,6 +253,12 @@ impl HttpTab {
                 true
             }
             Some(Popup::Pick { .. }) => true,
+            Some(Popup::Entries(p)) => {
+                if let Some(form) = p.naming_mut() {
+                    form.paste(text);
+                }
+                true
+            }
             None => false,
         }
     }
@@ -270,6 +285,9 @@ impl HttpTab {
                 ("Enter / 1-9", "choose"),
                 ("Esc / q", "cancel"),
             ],
+            Some(Popup::Entries(_)) => {
+                kludge_tab_api::here_hints(crate::entries_picker::HTTP_ENTRIES_HERE)
+            }
             None => Vec::new(),
         }
     }
@@ -277,6 +295,7 @@ impl HttpTab {
     /// Draw the popup over `area` (the whole tab).
     pub(crate) fn render_popup_pass2(&self, frame: &mut Frame, area: Rect) {
         match &self.popup {
+            Some(Popup::Entries(p)) => self.render_entries_picker(frame, area, p),
             Some(Popup::Form { form, .. }) => form.render(frame, area),
             Some(Popup::Pick {
                 title,

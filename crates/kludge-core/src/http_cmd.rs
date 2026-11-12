@@ -53,7 +53,9 @@ use std::sync::Arc;
 use color_eyre::eyre::eyre;
 use kludge_storage::{EnvStore, KvStore};
 use kludge_tab_api::ValkeyReader;
-use kludge_tab_http::import::{CurlImportOpts, CurlImported, is_curl_command};
+use kludge_tab_http::import::{
+    CurlDone, CurlError, CurlImportOpts, CurlImported, import_curl_matched, is_curl_command,
+};
 use kludge_tab_http::{CodeLang, ExportFormat, HeadlessReq, RequestEdit, SendError};
 use serde_json::json;
 
@@ -146,17 +148,21 @@ pub(crate) const VERBS: &[(&str, &str)] = &[
     ),
     (
         "show",
-        "kludge http show <path> [--reveal] [--profile p] [--var K=V]... [--json]\n\
+        "kludge http show <path> [--entry <name>] [--reveal] [--profile p] [--var K=V]... [--json]\n\
          The request as it would go on the wire, {{KEY}} resolved; secret\n\
-         values masked unless --reveal.",
+         values masked unless --reveal. --entry applies one of the collection's\n\
+         entries (its vars over the profile's, its body and headers).",
     ),
     (
         "send",
-        "kludge http send <path> [-i] [--fail] [--provider <name>] [--edit -] [--profile p] [--var K=V]... [--json]\n\
+        "kludge http send <path> [-i] [--fail] [--provider <name> | --entry <name>] [--edit -] [--profile p] [--var K=V]... [--json]\n\
          Send it: the status line to stderr, the body to stdout (pretty JSON on\n\
          a terminal, as received when piped); -i adds the headers; checks print\n\
          to stderr. Exit 1 when a check failed, or a non-2xx with --fail.\n\
          --provider fills the runprovider request's body from that provider first.\n\
+         --entry applies one of the collection's entries first: its vars over the\n\
+         profile's (under --var), its body, its headers (before --edit); one that is\n\
+         not the collection's or does not apply to the request is exit 1.\n\
          --edit - reads one JSON object on stdin and sends the request changed by it\n\
          ({\"method\", \"url\", \"headers\": {\"Name\": \"value\" | null}, \"body\": \"...\" | null,\n\
          \"body_kind\", \"auth\": {\"preset\": \"<PREFIX>\"} | {\"bearer\": \"<token>\"} | null};\n\
@@ -215,6 +221,29 @@ pub(crate) const VERBS: &[(&str, &str)] = &[
          The provider names from Valkey ([http.providers]), a saved entry marked\n\
          `saved`; `show` prints the body the tab would fill for one.",
     ),
+    (
+        "export",
+        "kludge http export <collection> [--format postman|curl] [--out <path>|-] [--force] [--profile p] [--json]\n\
+         The collection as a file to share, no secret value in it: a Postman v2.1\n\
+         collection (default; its entries as examples marked _kludge, which\n\
+         `kludge http import` reads back) or a POSIX sh script of curl commands.\n\
+         {{KEY}} stays a variable (${KEY} in curl); a token preset P is Bearer\n\
+         {{P_TOKEN}}; a literal credential, a secret header / query / JSON field\n\
+         becomes a {{NAME}} variable; secret vars go out with no value. --out\n\
+         writes a file (0644; an existing one is exit 1 unless --force), default -\n\
+         (stdout); --json (needs --out) prints {collection, format, path,\n\
+         requests, folders, entries, vars, secrets_omitted}.",
+    ),
+    (
+        "entries",
+        "kludge http entries <collection|path> [--reveal] [--json]\n\
+         kludge http entries delete <collection> <name> [--json]\n\
+         A collection's entries (named sets of vars, body and headers for its\n\
+         requests), or the ones that apply to request <path>: name  VAR=value ...\n\
+         (N headers, body); --json the entries whole. Secret values masked unless\n\
+         --reveal. `delete` removes one (through the running server when there is\n\
+         one); --json prints {collection, entry, deleted}.",
+    ),
 ];
 
 fn is_verb(word: &str) -> bool {
@@ -226,10 +255,11 @@ fn is_verb(word: &str) -> bool {
 pub(crate) const IMPORT_USAGE: &str = "\
 kludge http import <path> [--link]
 kludge http import <url> [--preset <PREFIX> | --token -] [--profile <p>] [--json]
-kludge http import --curl <cmd|-> [--collection <name>] [--folder <a/b>] [--name <request name>] [--replace] [--dry-run] [--json]
+kludge http import --curl <cmd|-> [--collection <name>] [--folder <a/b>] [--name <request name> | --entry <name>] [--profile <p>] [--replace] [--dry-run] [--json]
 Import a collection: a Bruno folder (with bruno.json), a Postman v2.1
 export, an OpenAPI 3 file, an Insomnia v4 export or a HAR 1.2 file; --link
-keeps a Bruno folder linked.
+keeps a Bruno folder linked. A kludge Postman export's entries (examples
+marked _kludge) come back as entries.
 <url> (http:// or https://): an OpenAPI 3 definition, the link itself, the
 one a Swagger UI / ReDoc page at it names, else the origin's /openapi.json,
 /v3/api-docs or /swagger.json - fetched here with --profile's connection
@@ -241,15 +271,28 @@ and headers kept. A 401 / 403 is exit 3: retry with --preset <PREFIX> (that
 token preset's token) or --token - (one line of stdin), sent as Bearer to
 that origin only, never saved. --json prints {collection, source,
 definition, created, requests, added, updated, removed, kept, paths}.
---curl adds the request one curl command makes (- reads it from stdin):
-into --collection (default `curl`, made when missing), --folder a/b (made
-when missing), named --name (default `METHOD /path`). A --name already
-used in that folder is refused (exit 1) unless --replace, which overwrites
-that request; a default name is made unique. --dry-run parses only and
-prints the request, secret values masked; nothing is saved and no server
-is needed. --json prints {collection, folder, name, path, created_collection}
-(path exactly as `kludge http ls` prints it). With a server running the
-request is saved through it before this exits.";
+--curl (- reads the command from stdin) is matched first against the
+requests of --collection (default `curl`): same method, the URL resolved
+over the collection's and --profile's vars, path segments from the right
+(an unresolved {{BASE}} absorbs the origin; {{VAR}} captures, also inside a
+segment like previewFlow{{FLOW_ID}}), {{VAR}} query params captured. A
+match is an ENTRY of the collection, no request added: vars = the captures,
+the body when it differs, the headers minus Authorization / Cookie / Host /
+Content-Length and minus the request's own; named --entry, else the first
+captured value (none: exit 2); a taken name is exit 1 unless --replace; two
+equal matches are exit 1 (--name imports a request). Stdout: `added entry
+<name> to <collection> (matches <path>; VAR=value; N headers, body)`.
+No match (or --name): the request the command makes, into --folder a/b
+(made when missing), named --name (default `METHOD /path`); a --name
+already used in that folder is refused (exit 1) unless --replace; a default
+name is made unique; stdout the path. --entry with no match is exit 1.
+--dry-run decides the same, saves nothing (an entry's name: --entry, else
+the first captured value, else null; a taken name not checked); a request
+prints the parsed request, secret values masked. --json prints {kind,
+collection, matched, entry, vars, headers, dropped, created, updated} (a
+request adds folder, name, path, created_collection; path exactly as
+`kludge http ls` prints it). With a server running it is saved through it
+before this exits.";
 
 /// Verb `verb`'s usage lines.
 pub(crate) fn usage_of(verb: &str) -> &'static str {
@@ -328,6 +371,24 @@ enum Verb {
     ProviderShow {
         name: String,
     },
+    /// `export <collection> [--format] [--out] [--force]` (8.1).
+    Export {
+        collection: String,
+        format: kludge_tab_http::export::CollectionFormat,
+        /// `None` / `-` = stdout.
+        out: Option<String>,
+        force: bool,
+    },
+    /// `entries <collection|path> [--reveal]` (8.1).
+    Entries {
+        target: String,
+        reveal: bool,
+    },
+    /// `entries delete <collection> <name>` (8.1).
+    EntriesDelete {
+        collection: String,
+        name: String,
+    },
 }
 
 /// `send --edit`: none, `-` (stdin, not read yet), or the edit read.
@@ -403,6 +464,8 @@ struct Cmd {
     json: bool,
     profile: Option<String>,
     vars: Vec<(String, String)>,
+    /// `show` / `send --entry <name>` (8.1).
+    entry: Option<String>,
 }
 
 impl Cmd {
@@ -438,6 +501,16 @@ fn parse_verb(verb: &str, args: &[String]) -> Result<Cmd, Usage> {
         })
         .collect::<Result<Vec<_>, _>>()?;
     let one = |a: Args| -> Result<String, Usage> { Ok(a.positionals(1, 1)?.remove(0)) };
+    // `show` / `send --entry <name>` (8.1).
+    let mut entry = None;
+    if matches!(verb, "show" | "send") {
+        entry = match a.value(&["--entry"])? {
+            Some(e) if e.trim().is_empty() => {
+                return Err(Usage("--entry: a name, not empty".into()));
+            }
+            e => e.map(|e| e.trim().to_string()),
+        };
+    }
     let verb = match verb {
         "ls" => Verb::Ls {
             target: a.positionals(0, 1)?.pop().unwrap_or_default(),
@@ -446,10 +519,57 @@ fn parse_verb(verb: &str, args: &[String]) -> Result<Cmd, Usage> {
             reveal: a.flag(&["--reveal"]),
             path: one(a)?,
         },
+        "export" => {
+            let format = match a.value(&["--format"])? {
+                None => kludge_tab_http::export::CollectionFormat::Postman,
+                Some(f) => kludge_tab_http::export::CollectionFormat::parse(&f)
+                    .ok_or_else(|| Usage(format!("--format `{f}`: postman or curl")))?,
+            };
+            let out = a.value(&["--out", "-o"])?;
+            let force = a.flag(&["--force"]);
+            if common.json && out.as_deref().is_none_or(|o| o == "-") {
+                return Err(Usage(
+                    "--json needs a file (--out <path>): the file itself goes to stdout".into(),
+                ));
+            }
+            if out.as_deref().is_some_and(|o| o.trim().is_empty()) {
+                return Err(Usage("--out: a path, or - for stdout".into()));
+            }
+            Verb::Export {
+                collection: one(a)?,
+                format,
+                out,
+                force,
+            }
+        }
+        "entries" => {
+            let reveal = a.flag(&["--reveal"]);
+            let pos = a.positionals(1, 3)?;
+            match pos.as_slice() {
+                [d, c, n] if d == "delete" => Verb::EntriesDelete {
+                    collection: c.clone(),
+                    name: n.clone(),
+                },
+                [d, ..] if d == "delete" && pos.len() > 1 => {
+                    return Err(Usage("entries delete takes <collection> <name>".into()));
+                }
+                [target] => Verb::Entries {
+                    target: target.clone(),
+                    reveal,
+                },
+                [_, extra, ..] => return Err(Usage(format!("unexpected `{extra}`"))),
+                [] => return Err(Usage("needs <collection> or <path>".into())),
+            }
+        }
         "send" => {
             let include = a.flag(&["-i", "--include"]);
             let fail = a.flag(&["--fail", "-f"]);
             let provider = a.value(&["--provider"])?;
+            if provider.is_some() && entry.is_some() {
+                return Err(Usage(
+                    "--provider and --entry both fill the request: give one".into(),
+                ));
+            }
             let edit = match a
                 .value(&["--edit"])
                 .map_err(|_| Usage(edit_line(EDIT_TAKES_DASH)))?
@@ -557,6 +677,7 @@ fn parse_verb(verb: &str, args: &[String]) -> Result<Cmd, Usage> {
         json: common.json,
         profile: common.profile,
         vars,
+        entry,
     })
 }
 
@@ -573,6 +694,8 @@ pub(crate) struct CliEnv {
     pub valkey: Option<Arc<dyn ValkeyReader>>,
     /// stdout is a terminal: a JSON body is pretty-printed.
     pub tty: bool,
+    /// A server runs: `entries delete` goes through it (tests: false).
+    pub server: bool,
 }
 
 impl CliEnv {
@@ -599,6 +722,7 @@ impl CliEnv {
             default_profile: snap.config.profiles.starting_profile().to_string(),
             valkey: reader,
             tty: crate::cli_out::stdout_is_tty(),
+            server: crate::server::server_running(),
         })
     }
 
@@ -613,6 +737,7 @@ impl CliEnv {
             valkey: self.valkey.clone(),
             vars: cmd.vars.clone(),
             history_body_kb: Some(self.history_body_kb),
+            entry: cmd.entry.clone(),
         }
     }
 }
@@ -687,8 +812,9 @@ pub(crate) fn run_verb_in(
             Ok(t) => t,
             Err(out) => return out,
         };
-        return curl_import_out(&cmd, &text, |text, opts| {
-            kludge_tab_http::import::import_curl(&env.kv, text, opts).map(|d| (d, false))
+        return curl_import_out(&cmd, &text, |text, opts, dry| {
+            let opts = with_profile(opts, &env.default_profile);
+            import_curl_matched(&env.kv, text, &opts, dry).map(|d| (d, false))
         });
     }
     match parse_verb(verb, args.get(1..).unwrap_or(&[])) {
@@ -744,6 +870,9 @@ fn exec(env: &CliEnv, cmd: Cmd) -> Out {
                         }
                     }
                     let mut out = Out::data(json, json!(s), text);
+                    if let Some(e) = &s.entry {
+                        out = out.note(format!("entry {e} applied (its vars, body, headers)"));
+                    }
                     if let Some(p) = &s.preset {
                         out = out.note(format!(
                             "auth: token preset {p} (kludge http token {path} prints its token)"
@@ -939,7 +1068,156 @@ fn exec(env: &CliEnv, cmd: Cmd) -> Out {
                 }
             }
         }
+        Verb::Export {
+            collection,
+            format,
+            out,
+            force,
+        } => export_out(env, &req, json, &collection, format, out, force),
+        Verb::Entries { target, reveal } => {
+            match kludge_tab_http::entries_headless(kv, rt, &target) {
+                Err(e) => Out::failure(format!("{ENTRIES_PREFIX}{e}")),
+                Ok(list) => {
+                    let value: Vec<serde_json::Value> =
+                        list.iter().map(|e| e.json(reveal)).collect();
+                    let text: String = list.iter().map(|e| format!("{}\n", e.row(reveal))).collect();
+                    let masked = !reveal && list.iter().any(|e| e.has_secrets());
+                    let out = Out::data(json, json!(value), text);
+                    if masked {
+                        out.note("http entries: secret values masked (--reveal shows them)")
+                    } else {
+                        out
+                    }
+                }
+            }
+        }
+        Verb::EntriesDelete { collection, name } => {
+            let done = if env.server {
+                crate::client::http_entry_delete(&collection, &name).map_err(|e| e.to_string())
+            } else {
+                kludge_tab_http::entries::delete(&*env.kv, &collection, &name)
+                    .map(|e| (e.collection, e.name))
+            };
+            match done {
+                Err(e) => Out::failure(format!("{ENTRIES_PREFIX}{e}")),
+                Ok((collection, entry)) => Out::data(
+                    json,
+                    json!({ "collection": collection, "entry": entry, "deleted": true }),
+                    String::new(),
+                )
+                .note(format!(
+                    "http entries: deleted entry {entry} from {collection}{}",
+                    if env.server {
+                        " (through the running server)"
+                    } else {
+                        ""
+                    }
+                )),
+            }
+        }
     }
+}
+
+/// The start of every `http entries` failure line (exit 1).
+const ENTRIES_PREFIX: &str = "kludge: http entries: ";
+
+/// The start of every `http export` failure line (exit 1).
+const EXPORT_PREFIX: &str = "kludge: http export: ";
+
+/// `http export`: the collection's safe copy as `format`, on stdout (`out`
+/// none or `-`) or written to `out` (relative to the cwd): a temp file in
+/// the same directory, 0644, renamed into place with `force`, else
+/// hard-linked (never over an existing file, even racing). The stderr
+/// line `exported <c>: N requests, F folders, E entries -> <path>` for a
+/// file; `--json` (a file only) the counts and names.
+fn export_out(
+    env: &CliEnv,
+    req: &HeadlessReq,
+    json: bool,
+    collection: &str,
+    format: kludge_tab_http::export::CollectionFormat,
+    out: Option<String>,
+    force: bool,
+) -> Out {
+    let x = match kludge_tab_http::export::export_collection_headless(
+        env.kv.clone(),
+        env.rt.clone(),
+        req,
+        collection,
+        format,
+    ) {
+        Ok(x) => x,
+        Err(e) => return Out::failure(format!("{EXPORT_PREFIX}{e}")),
+    };
+    let Some(given) = out.filter(|o| o != "-") else {
+        return Out {
+            stdout: x.text,
+            ..Out::default()
+        };
+    };
+    let path = env.cwd.join(&given);
+    if path.exists() && !force {
+        return Out::failure(format!("{EXPORT_PREFIX}{given} exists (--force overwrites)"));
+    }
+    if let Err(e) = write_export(&path, &x.text, force) {
+        return match e.kind() {
+            std::io::ErrorKind::AlreadyExists => {
+                Out::failure(format!("{EXPORT_PREFIX}{given} exists (--force overwrites)"))
+            }
+            _ => Out::failure(format!("{EXPORT_PREFIX}{given}: {e}")),
+        };
+    }
+    let value = json!({
+        "collection": x.collection,
+        "format": format.name(),
+        "path": path.to_string_lossy(),
+        "requests": x.requests,
+        "folders": x.folders,
+        "entries": x.entries,
+        "vars": x.vars,
+        "secrets_omitted": x.secrets_omitted,
+    });
+    let line = format!(
+        "exported {}: {} requests, {} folders, {} entries -> {given}",
+        x.collection, x.requests, x.folders, x.entries
+    );
+    Out::data(json, value, String::new()).note(line)
+}
+
+/// `text` into `path`: a temp file beside it (0644), then renamed over it
+/// (`force`) or hard-linked into place (an existing `path` is
+/// `AlreadyExists`, whoever made it); the temp file removed either way.
+fn write_export(path: &std::path::Path, text: &str, force: bool) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    let stem = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "export".into());
+    let tmp = dir.join(format!(".{stem}.kludge-export-{}", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let result = (|| {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .open(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        // The umask may have narrowed it.
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644))?;
+        if force {
+            std::fs::rename(&tmp, path)
+        } else {
+            std::fs::hard_link(&tmp, path)
+        }
+    })();
+    let _ = std::fs::remove_file(&tmp);
+    result
 }
 
 /// `http hurl`: the file on stdout, or written to `out` (relative to the
@@ -1210,6 +1488,8 @@ fn parse_curl_import(args: &[String]) -> Result<CurlCmd, Usage> {
         folder: a.value(&["--folder"])?,
         name: a.value(&["--name"])?,
         replace,
+        entry: a.value(&["--entry"])?,
+        profile: a.value(&["--profile", "--env"])?,
     }
     .checked()
     .map_err(Usage)?;
@@ -1462,51 +1742,226 @@ fn import_curl_cli(args: &[String]) -> i32 {
         Ok(t) => t,
         Err(out) => return out.emit(),
     };
-    curl_import_out(&cmd, &text, save_curl).emit()
+    curl_import_out(&cmd, &text, run_curl).emit()
 }
 
-/// Save one curl command's request: through the running server (it
-/// writes before it replies), else into the store here after the
-/// server's first-start work. The flag says which.
-fn save_curl(text: &str, opts: &CurlImportOpts) -> Result<(CurlImported, bool), String> {
+/// The store read-only (the match's decision, `--dry-run`) and its
+/// `[profiles] active`; `None` with no store yet (nothing to match).
+fn curl_store_ro() -> Option<(Arc<dyn KvStore>, String)> {
+    let db = kludge_storage::default_db_path();
+    if !db.is_file() {
+        return None;
+    }
+    let store = Arc::new(kludge_storage::SqliteStore::open_read_only(&db).ok()?);
+    let snap = crate::config_hub::load_snapshot(
+        &kludge_storage::ConfigStore::new(store.clone()),
+        &crate::config_hub::Overrides::from_env(),
+    );
+    let profile = snap.config.profiles.starting_profile().to_string();
+    Some((store, profile))
+}
+
+/// `opts` with the profile filled in (`--profile`, else `default`).
+fn with_profile(opts: &CurlImportOpts, default: &str) -> CurlImportOpts {
+    let mut o = opts.clone();
+    if o.profile.is_none() {
+        o.profile = Some(default.to_string());
+    }
+    o
+}
+
+/// A curl import: decided over the store read-only (`dry_run`: nothing
+/// more), then saved - through the running server (it writes before it
+/// replies; the decision here makes the exit code the contract's), else
+/// into the store here after the server's first-start work. The flag
+/// says whether the server saved it.
+fn run_curl(
+    text: &str,
+    opts: &CurlImportOpts,
+    dry_run: bool,
+) -> Result<(CurlDone, bool), CurlError> {
+    let plan = match curl_store_ro() {
+        Some((kv, profile)) => import_curl_matched(&kv, text, &with_profile(opts, &profile), true)?,
+        None => {
+            // No store: nothing to match; the command still parses.
+            kludge_tab_http::import::curl_request(text).map_err(CurlError::Request)?;
+            if opts.entry.is_some() {
+                return Err(CurlError::Failed(format!(
+                    "the curl matches no request of {}",
+                    opts.collection.as_deref().unwrap_or("curl")
+                )));
+            }
+            CurlDone::WouldAddRequest {
+                collection: opts.collection.clone().unwrap_or_else(|| "curl".into()),
+                created_collection: true,
+            }
+        }
+    };
+    if dry_run {
+        return Ok((plan, false));
+    }
+    if let CurlDone::Entry(e) = &plan
+        && e.entry.is_none()
+    {
+        return Err(CurlError::Usage(format!(
+            "the curl matches {} but captures nothing - name it with --entry",
+            e.matched
+        )));
+    }
     if crate::server::server_running() {
+        let is_entry = matches!(plan, CurlDone::Entry(_));
         let done = crate::client::http_curl_import(kludge_ipc::CurlImport {
             text: text.to_string(),
             collection: opts.collection.clone(),
             folder: opts.folder.clone(),
             name: opts.name.clone(),
             replace: opts.replace,
+            entry: opts.entry.clone(),
+            profile: opts.profile.clone(),
         })
-        .map_err(|e| e.to_string())?;
-        let done = CurlImported {
-            collection: done.collection,
-            folder: done.folder,
-            name: done.name,
-            path: done.path,
-            created_collection: done.created_collection,
-            replaced: done.replaced,
-        };
-        return Ok((done, true));
+        .map_err(|e| {
+            if is_entry {
+                CurlError::Failed(e.to_string())
+            } else {
+                CurlError::Request(e.to_string())
+            }
+        })?;
+        return Ok((from_wire(done), true));
     }
-    let cli = crate::config_cmd::open_store().map_err(|e| e.to_string())?;
+    let cli = crate::config_cmd::open_store().map_err(|e| CurlError::Request(e.to_string()))?;
     let kv: Arc<dyn KvStore> = cli.kv.clone();
     for line in EnvStore::new(kv.clone()).prepare() {
         eprintln!("kludge: {line}");
     }
-    kludge_tab_http::import::import_curl(&kv, text, opts).map(|d| (d, false))
+    let profile = crate::config_hub::load_snapshot(
+        &cli.store,
+        &crate::config_hub::Overrides::from_env(),
+    )
+    .config
+    .profiles
+    .starting_profile()
+    .to_string();
+    import_curl_matched(&kv, text, &with_profile(opts, &profile), false).map(|d| (d, false))
 }
 
-/// What `import --curl` prints: the dry run's preview (nothing saved), or
-/// what `save` did - `path` on stdout, or with `--json` `{collection,
-/// folder, name, path, created_collection}`; a failure is exit 1, one
-/// stderr line.
+/// The server's reply as the CLI prints it.
+fn from_wire(d: kludge_ipc::CurlImported) -> CurlDone {
+    if d.kind == "entry" {
+        return CurlDone::Entry(kludge_tab_http::import::EntryImported {
+            collection: d.collection,
+            matched: d.matched.unwrap_or(d.path),
+            entry: d.entry,
+            vars: d.vars,
+            headers: d.headers,
+            dropped: d.dropped,
+            body: d.body,
+            created: !d.updated,
+            updated: d.updated,
+        });
+    }
+    CurlDone::Request(CurlImported {
+        collection: d.collection,
+        folder: d.folder,
+        name: d.name,
+        path: d.path,
+        created_collection: d.created_collection,
+        replaced: d.replaced,
+    })
+}
+
+/// An entry's `--json` (`kind` `entry`; a secret var's value masked).
+fn entry_json(e: &kludge_tab_http::import::EntryImported) -> serde_json::Value {
+    let vars: serde_json::Map<String, serde_json::Value> = e
+        .vars
+        .iter()
+        .map(|(k, v)| {
+            let v = if kludge_storage::is_secret_key(k) && !v.is_empty() {
+                kludge_storage::MASK.to_string()
+            } else {
+                v.clone()
+            };
+            (k.clone(), json!(v))
+        })
+        .collect();
+    json!({
+        "kind": "entry",
+        "collection": e.collection,
+        "matched": e.matched,
+        "entry": e.entry,
+        "vars": vars,
+        "headers": e.headers,
+        "dropped": e.dropped,
+        "created": e.created,
+        "updated": e.updated,
+    })
+}
+
+/// What `import --curl` prints: an entry (`added entry <n> to <c>
+/// (...)`), the dry run's preview of a request (nothing saved), or the
+/// request `run` saved (`path` on stdout). `--json`: `{kind, collection,
+/// matched, entry, vars, headers, dropped, created, updated}`, a request
+/// adding `folder, name, path, created_collection` (a dry run's request:
+/// the preview's fields too). A refusal is exit 1, a usage error exit 2,
+/// one stderr line each.
 fn curl_import_out(
     cmd: &CurlCmd,
     text: &str,
-    save: impl FnOnce(&str, &CurlImportOpts) -> Result<(CurlImported, bool), String>,
+    run: impl FnOnce(&str, &CurlImportOpts, bool) -> Result<(CurlDone, bool), CurlError>,
 ) -> Out {
-    if cmd.dry_run {
-        return match kludge_tab_http::import::preview_curl(text, cmd.opts.name.as_deref()) {
+    let done = match run(text, &cmd.opts, cmd.dry_run) {
+        Ok(d) => d,
+        Err(CurlError::Usage(m)) => {
+            return Out {
+                notes: vec![format!("kludge: http import: {m}")],
+                usage: true,
+                ..Out::default()
+            };
+        }
+        Err(CurlError::Failed(m)) => return Out::failure(format!("kludge: http import: {m}")),
+        Err(CurlError::Request(m)) => return Out::failure(format!("http import: {m}")),
+    };
+    let (done, via_server) = done;
+    let via = if via_server {
+        " (through the running server)"
+    } else {
+        ""
+    };
+    match done {
+        CurlDone::Entry(e) => {
+            let name = e.entry.clone();
+            let verb = if cmd.dry_run {
+                "would add"
+            } else if e.updated {
+                "replaced"
+            } else {
+                "added"
+            };
+            let line = match &name {
+                Some(n) => format!("{verb} entry {n} to {} {}\n", e.collection, e.detail()),
+                None => format!(
+                    "{verb} an entry to {} {} - name it with --entry\n",
+                    e.collection,
+                    e.detail()
+                ),
+            };
+            let mut out = Out::data(cmd.json, entry_json(&e), line);
+            if !e.dropped.is_empty() {
+                out = out.note(format!(
+                    "http import: left out {} (credentials and the request's own headers)",
+                    e.dropped.join(", ")
+                ));
+            }
+            if cmd.dry_run {
+                out = out.note("http import: dry run, nothing saved");
+            } else if via_server {
+                out = out.note("http import: saved through the running server");
+            }
+            out
+        }
+        CurlDone::WouldAddRequest {
+            collection,
+            created_collection,
+        } => match kludge_tab_http::import::preview_curl(text, cmd.opts.name.as_deref()) {
             Err(e) => Out::failure(format!("http import: {e}")),
             Ok(p) => {
                 let note = if p.masked() {
@@ -1514,15 +1969,41 @@ fn curl_import_out(
                 } else {
                     "http import: dry run, nothing saved"
                 };
-                Out::data(cmd.json, json!(p), preview_text(&p)).note(note)
+                let folder = cmd.opts.folder.clone();
+                let path = match &folder {
+                    Some(f) => format!("{collection}/{f}/{}", p.name),
+                    None => format!("{collection}/{}", p.name),
+                };
+                let mut value = json!(p);
+                for (k, v) in [
+                    ("kind", json!("request")),
+                    ("collection", json!(collection)),
+                    ("matched", serde_json::Value::Null),
+                    ("entry", serde_json::Value::Null),
+                    ("vars", json!({})),
+                    ("dropped", json!([])),
+                    ("created", json!(false)),
+                    ("updated", json!(false)),
+                    ("folder", json!(folder)),
+                    ("path", json!(path)),
+                    ("created_collection", json!(created_collection)),
+                ] {
+                    value[k] = v;
+                }
+                Out::data(cmd.json, value, preview_text(&p)).note(note)
             }
-        };
-    }
-    match save(text, &cmd.opts) {
-        Err(e) => Out::failure(format!("http import: {e}")),
-        Ok((d, via_server)) => {
+        },
+        CurlDone::Request(d) => {
             let value = json!({
+                "kind": "request",
                 "collection": d.collection,
+                "matched": null,
+                "entry": null,
+                "vars": {},
+                "headers": [],
+                "dropped": [],
+                "created": !d.replaced,
+                "updated": d.replaced,
                 "folder": d.folder,
                 "name": d.name,
                 "path": d.path,
@@ -1541,11 +2022,7 @@ fn curl_import_out(
                 } else {
                     ""
                 },
-                if via_server {
-                    " (through the running server)"
-                } else {
-                    ""
-                },
+                via,
             );
             Out::data(cmd.json, value, format!("{}\n", d.path)).note(note)
         }
@@ -1678,6 +2155,9 @@ fn help_text() -> String {
 
 #[cfg(test)]
 mod edit_tests;
+
+#[cfg(test)]
+mod entries_tests;
 
 #[cfg(test)]
 mod url_tests;
@@ -2068,6 +2548,7 @@ pub(crate) mod tests {
                 default_profile: "dev".into(),
                 valkey: self.valkey.clone(),
                 tty: false,
+                server: false,
             }
         }
     }
@@ -2223,6 +2704,8 @@ pub(crate) mod tests {
                     folder: Some("a/b".into()),
                     name: Some("list".into()),
                     replace: true,
+                    entry: None,
+                    profile: None,
                 },
                 dry_run: true,
                 json: true,
@@ -2305,7 +2788,15 @@ pub(crate) mod tests {
         assert_eq!(
             v,
             json!({
+                "kind": "request",
                 "collection": "shop",
+                "matched": null,
+                "entry": null,
+                "vars": {},
+                "headers": [],
+                "dropped": [],
+                "created": true,
+                "updated": false,
                 "folder": "orders/new",
                 "name": "create item",
                 "path": "shop/orders/new/create item",
@@ -2427,6 +2918,18 @@ pub(crate) mod tests {
                 ],
                 "body": {"kind": "json", "preview": "{\"password\":\"********\",\"user\":\"me\"}"},
                 "auth": "bearer",
+                // 8.1: the decision's fields (no match: a request).
+                "kind": "request",
+                "collection": "curl",
+                "matched": null,
+                "entry": null,
+                "vars": {},
+                "dropped": [],
+                "created": false,
+                "updated": false,
+                "folder": null,
+                "path": "curl/POST /v1/login",
+                "created_collection": true,
             })
         );
         let all = format!("{}{}", out.stdout, out.notes.join("\n"));
