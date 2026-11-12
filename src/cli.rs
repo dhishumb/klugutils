@@ -1492,6 +1492,7 @@ fn profile(cmd: ProfileCmd) -> anyhow::Result<()> {
                 mode,
                 apps: pairs,
                 created_at: String::new(),
+                default: false,
             };
             db.save_profile(&mut profile)?;
             println!(

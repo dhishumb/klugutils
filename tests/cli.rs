@@ -459,6 +459,17 @@ fn json_on_list_profile_story_lint_and_doctor() {
     assert_eq!(v[0]["mode"], "run");
     assert_eq!(v[0]["apps"][0]["project"], "mixed-mono");
     assert!(v[0]["apps"][0]["app"].is_string());
+    assert_eq!(v[0]["default"], false, "a saved profile is the user's");
+    // Each app's default profile is listed like any other, marked.
+    let backend = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "backend")
+        .unwrap_or_else(|| panic!("{v}"));
+    assert_eq!(backend["default"], true);
+    assert_eq!(backend["apps"][0]["project"], "mixed-mono");
+    assert_eq!(backend["apps"][0]["app"], "backend");
 
     let text = home.path().join("s.txt");
     std::fs::write(&text, "Make it faster\n\nThe body.\n").unwrap();

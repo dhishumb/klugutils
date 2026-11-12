@@ -108,19 +108,25 @@ impl Db {
         p.id = Some(tx.last_insert_rowid());
         for (i, a) in p.apps.iter_mut().enumerate() {
             insert_app(&tx, p.id.unwrap(), a, i as i64)?;
+            super::profiles::add_default_profile(&tx, &p.slug, &a.app_id)?;
         }
         tx.commit()?;
         Ok(())
     }
 
-    /// Add one app to a stored project.
+    /// Add one app to a stored project (and its default profile).
     pub fn insert_app(&self, project_id: i64, a: &mut App) -> anyhow::Result<()> {
-        let pos: i64 = self.conn.query_row(
-            "SELECT coalesce(max(position), -1) + 1 FROM apps WHERE project_id = ?1",
+        let tx = self.conn.unchecked_transaction()?;
+        let (pos, slug): (i64, String) = tx.query_row(
+            "SELECT (SELECT coalesce(max(position), -1) + 1 FROM apps WHERE project_id = ?1),
+                    slug FROM projects WHERE id = ?1",
             [project_id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        insert_app(&self.conn, project_id, a, pos)
+        insert_app(&tx, project_id, a, pos)?;
+        super::profiles::add_default_profile(&tx, &slug, &a.app_id)?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Rewrite every editable field of an app (by its row id).
@@ -158,9 +164,23 @@ impl Db {
         Ok(())
     }
 
+    /// Remove an app and its env values; it leaves every profile (one
+    /// left empty goes).
     pub fn delete_app(&self, app_row_id: i64) -> anyhow::Result<()> {
-        self.conn
-            .execute("DELETE FROM apps WHERE id = ?1", [app_row_id])?;
+        let tx = self.conn.unchecked_transaction()?;
+        let gone: Option<(String, String)> = tx
+            .query_row(
+                "SELECT p.slug, a.app_id FROM apps a JOIN projects p ON p.id = a.project_id
+                 WHERE a.id = ?1",
+                [app_row_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        tx.execute("DELETE FROM apps WHERE id = ?1", [app_row_id])?;
+        if let Some((slug, app)) = gone {
+            Db::prune_profiles(&tx, |s, a| !(s == slug && a == app))?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -243,22 +263,29 @@ impl Db {
         if self.get_project(&new)?.is_some() {
             anyhow::bail!("`{new}` is already a project");
         }
-        let n = self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        let n = tx.execute(
             "UPDATE projects SET slug = ?2 WHERE slug = ?1",
             params![slug, new],
         )?;
         if n == 0 {
             anyhow::bail!("no project `{slug}`");
         }
+        Db::rename_in_profiles(&tx, slug, &new)?;
+        tx.commit()?;
         Ok(new)
     }
 
-    /// Remove a project, its apps and env values. `true` if it existed.
+    /// Remove a project, its apps and env values; its apps leave every
+    /// profile (one left empty goes). `true` if it existed.
     pub fn delete_project(&self, slug: &str) -> anyhow::Result<bool> {
-        Ok(self
-            .conn
-            .execute("DELETE FROM projects WHERE slug = ?1", [slug])?
-            > 0)
+        let tx = self.conn.unchecked_transaction()?;
+        let n = tx.execute("DELETE FROM projects WHERE slug = ?1", [slug])?;
+        if n > 0 {
+            Db::prune_profiles(&tx, |s, _| s != slug)?;
+        }
+        tx.commit()?;
+        Ok(n > 0)
     }
 
     fn apps_of(&self, project_id: i64) -> anyhow::Result<Vec<App>> {

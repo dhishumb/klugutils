@@ -819,7 +819,7 @@ mod browse {
         // Down to mixed-mono (entries are sorted: locust, mixed-mono, …).
         v.on_key(key('j'));
         v.on_key(key('l'));
-        let text = frame(&mut v, 120, 24);
+        let text = frame(&mut v, 200, 24);
         assert!(text.contains("backend/"), "{text}");
         assert!(text.contains("frontend/"), "{text}");
         assert!(text.contains("mixed-mono"), "{text}");
@@ -1587,12 +1587,31 @@ fn sidebar_letters_follow_the_row_and_one_cursor_shows() {
 }
 
 #[test]
+fn an_onboarded_app_has_its_default_profile_in_the_picker() {
+    use issei::tui::views::launch::LaunchView;
+    let (_d, ws) = workspace();
+    let p = ws.borrow().db.get_profile("web").unwrap().unwrap();
+    assert!(p.default);
+    assert_eq!(p.apps, vec![("node-single".to_string(), "web".to_string())]);
+    let bus: EventBus<Msg> = EventBus::new();
+    let mut v = LaunchView::new(ws.clone(), bus.sender());
+    let text = frame(&mut v, 120, 30);
+    assert!(
+        text.contains("web             local run   1 app(s)"),
+        "{text}"
+    );
+}
+
+#[test]
 fn run_picker_saves_loads_and_deletes_profiles() {
     use issei::{
         model::EnvName,
         tui::{msg::ConfirmId, views::launch::LaunchView},
     };
     let (_d, ws) = workspace();
+    // The app's default profile (its own test below) is out of the way
+    // here, so the rows and counts are the saved ones.
+    assert!(ws.borrow().db.delete_profile("web").unwrap());
     let bus: EventBus<Msg> = EventBus::new();
     let mut v = LaunchView::new(ws.clone(), bus.sender());
     let text = frame(&mut v, 120, 30);

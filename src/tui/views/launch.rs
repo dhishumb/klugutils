@@ -259,6 +259,7 @@ impl LaunchView {
             mode: self.mode,
             apps,
             created_at: String::new(),
+            default: false,
         };
         let mut ws = self.ws.borrow_mut();
         match ws.db.save_profile(&mut profile) {
