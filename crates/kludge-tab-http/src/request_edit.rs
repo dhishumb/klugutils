@@ -10,8 +10,16 @@
 //!
 //! ```text
 //! {"method": "POST", "url": "...", "headers": {"Name": "value" | null},
-//!  "body": "..." | null, "body_kind": "json"}
+//!  "body": "..." | null, "body_kind": "json",
+//!  "auth": {"preset": "<PREFIX>"} | {"bearer": "<token>"} | null}
 //! ```
+//!
+//! - `auth` (7.7): this send's auth instead of the effective one (its own
+//!   or inherited): a token preset's token, or a bearer token, as
+//!   `Authorization: Bearer`; an `Authorization` header (saved or in this
+//!   edit) is dropped for it. `null` / omitted = as saved. The history
+//!   row records the preset, or `Bearer ********` - never the token
+//!   ([`AuthOverride`]).
 //!
 //! - `headers`, in the order given (parsed in order: this crate's
 //!   `serde_json` has no `preserve_order`): a name matching one of the
@@ -49,7 +57,54 @@ use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use crate::{BodyKind, HttpTab, KvPair, METHODS};
 
 /// The edit's fields, in the order the unknown-field line lists them.
-pub const EDIT_FIELDS: &[&str] = &["method", "url", "headers", "body", "body_kind"];
+pub const EDIT_FIELDS: &[&str] = &["method", "url", "headers", "body", "body_kind", "auth"];
+
+/// The auth one send uses instead of the saved one (`send --edit`'s
+/// `auth`, the tab's `w` picker): a token preset (by prefix), or a bearer
+/// token. Never saved; the `Debug` never shows the token.
+#[derive(Clone, PartialEq, Eq)]
+pub enum AuthOverride {
+    /// A token preset's prefix (as the profile names it).
+    Preset(String),
+    /// A bearer token.
+    Bearer(String),
+}
+
+impl fmt::Debug for AuthOverride {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Preset(p) => f.debug_tuple("Preset").field(p).finish(),
+            Self::Bearer(_) => f.write_str("Bearer(<given>)"),
+        }
+    }
+}
+
+impl AuthOverride {
+    /// `preset JWT` / `a bearer token` (a status or stderr line; never the
+    /// token).
+    pub fn label(&self) -> String {
+        match self {
+            Self::Preset(p) => format!("preset {p}"),
+            Self::Bearer(_) => "a bearer token".into(),
+        }
+    }
+
+    /// The auth the history row records for this send: the preset, or
+    /// `Bearer ********`.
+    pub(crate) fn recorded(&self) -> crate::Auth {
+        match self {
+            Self::Preset(p) => crate::Auth {
+                preset: p.clone(),
+                ..crate::Auth::default()
+            },
+            Self::Bearer(_) => crate::Auth {
+                kind: crate::AuthKind::Bearer,
+                bearer_token: MASK.into(),
+                ..crate::Auth::default()
+            },
+        }
+    }
+}
 
 /// Every body kind, in the order the error line lists their names.
 const BODY_KINDS: &[BodyKind] = &[
@@ -158,6 +213,30 @@ pub mod problem {
     pub fn mask_for_new_header(name: &str) -> String {
         format!("headers `{name}`: ******** but the request has no header `{name}` to keep")
     }
+    /// `auth` holds a key that is not `preset` / `bearer`.
+    pub fn auth_unknown_key(key: &str) -> String {
+        format!(
+            "auth: unknown key `{key}` (one of {{\"preset\": \"<PREFIX>\"}} or {{\"bearer\": \"<token>\"}})"
+        )
+    }
+    /// `auth` names both forms.
+    pub const AUTH_BOTH: &str = "auth: preset or bearer, not both";
+    /// `auth` is `{}`.
+    pub const AUTH_NEITHER: &str =
+        "auth: {} names no auth - give preset or bearer (null sends the saved auth)";
+    /// `auth.<key>` is empty.
+    pub fn auth_empty(key: &str) -> String {
+        format!("auth.{key}: empty")
+    }
+    /// The bearer token holds the mask.
+    pub const AUTH_BEARER_MASKED: &str =
+        "auth.bearer: holds ******** - send the real token (a masked one is never sent)";
+    /// A preset the profile does not define.
+    pub fn auth_unknown_preset(prefix: &str, profile: &str, presets: &str) -> String {
+        format!(
+            "auth.preset `{prefix}`: no token preset `{prefix}` in profile {profile} ({presets})"
+        )
+    }
 }
 
 /// A parsed `--edit` (see the module docs). The `Debug` names the fields
@@ -172,6 +251,8 @@ pub struct RequestEdit {
     /// `Some(None)`: no body.
     pub body: Option<Option<String>>,
     pub body_kind: Option<BodyKind>,
+    /// This send's auth (`None`: as saved).
+    pub auth: Option<AuthOverride>,
 }
 
 impl fmt::Debug for RequestEdit {
@@ -196,7 +277,55 @@ impl fmt::Debug for RequestEdit {
             .field("headers", &headers)
             .field("body", &body)
             .field("body_kind", &self.body_kind)
+            .field("auth", &self.auth)
             .finish()
+    }
+}
+
+/// `auth`'s value: `null` (as saved) or one of the two forms.
+fn parse_auth(value: Ordered) -> Result<Option<AuthOverride>, String> {
+    let fields = match value {
+        Ordered::Null => return Ok(None),
+        Ordered::Object(f) => f,
+        other => {
+            return Err(problem::wrong_type(
+                "auth",
+                "an object ({\"preset\": \"<PREFIX>\"} or {\"bearer\": \"<token>\"}) or null",
+                other.kind(),
+            ));
+        }
+    };
+    let mut found: Option<AuthOverride> = None;
+    for (k, v) in fields {
+        if k != "preset" && k != "bearer" {
+            return Err(problem::auth_unknown_key(&k));
+        }
+        if found.is_some() {
+            return Err(problem::AUTH_BOTH.into());
+        }
+        let field = format!("auth.{k}");
+        let Ordered::String(s) = v else {
+            return Err(problem::wrong_type(&field, "a string", v.kind()));
+        };
+        let s = s.trim().to_string();
+        if s.is_empty() {
+            return Err(problem::auth_empty(&k));
+        }
+        if has_break(&s) {
+            return Err(problem::line_break(&field));
+        }
+        found = Some(if k == "preset" {
+            AuthOverride::Preset(s)
+        } else {
+            if s.contains(MASK) {
+                return Err(problem::AUTH_BEARER_MASKED.into());
+            }
+            AuthOverride::Bearer(s)
+        });
+    }
+    match found {
+        Some(a) => Ok(Some(a)),
+        None => Err(problem::AUTH_NEITHER.into()),
     }
 }
 
@@ -383,6 +512,7 @@ impl RequestEdit {
                         .ok_or_else(|| problem::bad_body_kind(&k))?;
                     edit.body_kind = Some(kind);
                 }
+                "auth" => edit.auth = parse_auth(value)?,
                 other => return Err(problem::unknown_field(other)),
             }
         }
@@ -419,6 +549,9 @@ impl RequestEdit {
         if self.body_kind.is_some() {
             parts.push("body_kind".into());
         }
+        if let Some(a) = &self.auth {
+            parts.push(format!("auth ({})", a.label()));
+        }
         if parts.is_empty() {
             "nothing".into()
         } else {
@@ -443,6 +576,42 @@ pub struct EditableRequest {
     pub body: Option<Option<String>>,
     /// [`BODY_KIND_NAMES`].
     pub body_kind: String,
+    /// The effective auth (output only: `--edit` takes `auth` in the two
+    /// forms [`AuthOverride`] reads, never this).
+    pub auth: EditableAuth,
+}
+
+/// `show --json`'s `edit.auth` (7.7): the auth a send would use, its
+/// `Inherit` resolved - never a credential.
+#[derive(Clone, Debug, Serialize)]
+pub struct EditableAuth {
+    /// One of `none bearer basic api_key oauth2 digest ntlm awsv4`.
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// The effective token preset's prefix, if any.
+    pub preset: Option<String>,
+    /// `request`, `folder <path>` or `collection <name>`
+    /// (`inherit::auth_origin`).
+    pub from: String,
+    /// `********` when a literal bearer / OAuth access token is stored,
+    /// else `null` - never the value, `--reveal` or not.
+    pub token: Option<String>,
+}
+
+/// An auth kind's name in [`EditableAuth::kind`] (`Inherit` left over:
+/// nothing inherited, so `none`).
+pub fn auth_kind_name(k: crate::AuthKind) -> &'static str {
+    use crate::AuthKind as K;
+    match k {
+        K::None | K::Inherit => "none",
+        K::Bearer => "bearer",
+        K::Basic => "basic",
+        K::ApiKey => "api_key",
+        K::OAuth2 => "oauth2",
+        K::Digest => "digest",
+        K::Ntlm => "ntlm",
+        K::AwsV4 => "awsv4",
+    }
 }
 
 /// One header of [`EditableRequest`].
@@ -537,6 +706,38 @@ fn passthrough(
 }
 
 impl HttpTab {
+    /// The live request's effective auth as `show --json` gives it
+    /// ([`EditableAuth`]).
+    pub(crate) fn editable_auth(&self) -> EditableAuth {
+        let place = self.current_place();
+        let folder = place.as_ref().map(|(_, f)| f.clone()).unwrap_or_default();
+        let c = place.and_then(|(col, _)| self.collections.get(col));
+        let (_, eff) = crate::inherit::effective(c, &folder, &[], &self.auth);
+        let from = if self.auth.kind != crate::AuthKind::Inherit {
+            "request".to_string()
+        } else {
+            match c.and_then(|c| crate::inherit::auth_origin(c, &folder).map(|f| (c, f))) {
+                Some((c, f)) if f.is_empty() => format!("collection {}", c.name),
+                Some((_, f)) => format!("folder {f}"),
+                None => "request".to_string(),
+            }
+        };
+        let literal =
+            |s: &str| (!s.trim().is_empty() && !only_placeholders(s)).then(|| MASK.to_string());
+        let token = match eff.kind {
+            crate::AuthKind::Bearer => literal(&eff.bearer_token),
+            crate::AuthKind::OAuth2 => literal(&eff.oauth.access_token),
+            _ => None,
+        };
+        let preset = eff.preset.trim();
+        EditableAuth {
+            kind: auth_kind_name(eff.kind).to_string(),
+            preset: (!preset.is_empty()).then(|| preset.to_string()),
+            from,
+            token,
+        }
+    }
+
     /// The live request's editable form (`show --json`'s `edit`), masked
     /// with `secrets` unless `reveal`.
     pub(crate) fn editable_request(&self, secrets: &[String], reveal: bool) -> EditableRequest {
@@ -575,6 +776,7 @@ impl HttpTab {
             headers,
             body,
             body_kind: body_kind_name(self.body_kind),
+            auth: self.editable_auth(),
         }
     }
 
@@ -637,6 +839,28 @@ impl HttpTab {
                 }),
             }
         }
+        // This send's auth: a preset must be one the profile defines (its
+        // prefix as the profile names it).
+        let auth = match &edit.auth {
+            Some(AuthOverride::Preset(p)) => {
+                let found = self.discovered_presets();
+                let want = kludge_oauth::normalize_prefix(p);
+                match found
+                    .iter()
+                    .find(|x| want.as_deref() == Some(x.prefix.as_str()))
+                {
+                    Some(x) => Some(AuthOverride::Preset(x.prefix.clone())),
+                    None => {
+                        return Err(problem::auth_unknown_preset(
+                            p,
+                            &self.env_active,
+                            &crate::headless::preset_list(&found),
+                        ));
+                    }
+                }
+            }
+            other => other.clone(),
+        };
         let mut kind = edit.body_kind.unwrap_or(self.body_kind);
         let body = match &edit.body {
             None => None,
@@ -674,6 +898,7 @@ impl HttpTab {
             self.body = b;
         }
         self.body_kind = kind;
+        self.send_auth = auth;
         Ok(())
     }
 }

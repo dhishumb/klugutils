@@ -30,6 +30,8 @@ pub(crate) enum FormKind {
         col: usize,
         format: crate::export::Format,
     },
+    /// `w`'s `paste a token...`: one masked line, the next send's bearer.
+    SendToken,
 }
 
 /// What a picker's Enter does.
@@ -40,6 +42,9 @@ pub(crate) enum PickKind {
     Codegen,
     /// `X` in the tree: export collection `col` in this format.
     Export(usize),
+    /// `w` (URL bar / request pane): send once with this auth - row 0 as
+    /// saved, then these token presets (prefixes), then `paste a token...`.
+    SendAuth(Vec<String>),
 }
 
 pub(crate) enum Popup {
@@ -74,11 +79,13 @@ impl Popup {
                 FormKind::RunOptions(_) => "Here: run options",
                 FormKind::RunReport(_) => "Here: save the run report",
                 FormKind::Export { .. } => "Here: export path",
+                FormKind::SendToken => "Here: paste a token",
             },
             Popup::Pick { kind, .. } => match kind {
                 PickKind::Diff(_) => "Here: diff against",
                 PickKind::Codegen => "Here: copy as code",
                 PickKind::Export(_) => "Here: export format",
+                PickKind::SendAuth(_) => "Here: send with auth",
             },
         }
     }
@@ -105,6 +112,7 @@ impl HttpTab {
                         FormKind::Export { col, format } => {
                             self.submit_export(&form, *col, *format)
                         }
+                        FormKind::SendToken => self.submit_send_token(&form),
                     };
                     if let Err(why) = r {
                         let mut form = form;
@@ -146,6 +154,85 @@ impl HttpTab {
             PickKind::Diff(sources) => self.diff_against(sources, cursor),
             PickKind::Codegen => self.copy_as_code(cursor),
             PickKind::Export(col) => self.ask_export_path(col, cursor),
+            PickKind::SendAuth(presets) => self.send_auth_chosen(&presets, cursor),
+        }
+    }
+
+    /// `w`: the one-shot "send with auth..." picker - `as saved (<what
+    /// that is>)`, each token preset the profile defines, `paste a
+    /// token...`. Whatever is chosen applies to that send only.
+    pub(crate) fn open_send_auth_picker(&mut self) {
+        let a = self.editable_auth();
+        let mut current = match &a.preset {
+            Some(p) => format!("preset {p}"),
+            None => a.kind.clone(),
+        };
+        if a.from != "request" {
+            current.push_str(&format!(" from {}", a.from));
+        }
+        let found = self.discovered_presets();
+        let mut items = vec![format!("as saved ({current})")];
+        for p in &found {
+            if p.name.eq_ignore_ascii_case(&p.prefix) {
+                items.push(format!("preset {}", p.prefix));
+            } else {
+                items.push(format!("preset {} - {}", p.prefix, p.name));
+            }
+        }
+        items.push("paste a token...".into());
+        let prefixes = found.into_iter().map(|p| p.prefix).collect();
+        self.popup = Some(Popup::pick(
+            "send with auth (this send only, nothing saved)",
+            items,
+            PickKind::SendAuth(prefixes),
+        ));
+    }
+
+    /// Row `i` of the `w` picker chosen.
+    fn send_auth_chosen(&mut self, presets: &[String], i: usize) {
+        if i == 0 {
+            self.send_auth = None;
+            self.send_request();
+        } else if let Some(p) = presets.get(i - 1) {
+            self.send_once_with(crate::request_edit::AuthOverride::Preset(p.clone()));
+        } else {
+            let form = Form::new("send with a token (this send only)", "send")
+                .masked_field("bearer token", "");
+            self.popup = Some(Popup::Form {
+                form,
+                kind: FormKind::SendToken,
+            });
+        }
+    }
+
+    /// The `paste a token...` form's Enter.
+    fn submit_send_token(&mut self, form: &Form) -> Result<(), String> {
+        let t = form.value(0).trim().to_string();
+        if t.is_empty() {
+            return Err("the token is empty".into());
+        }
+        if t.contains(kludge_storage::MASK) {
+            return Err("the token holds ******** - paste the real one".into());
+        }
+        if t.contains(['\r', '\n']) {
+            return Err("the token holds a line break".into());
+        }
+        self.send_once_with(crate::request_edit::AuthOverride::Bearer(t));
+        Ok(())
+    }
+
+    /// Send the live request once with `auth` (`send_job` takes it); a
+    /// send that did not start (one in flight, no URL) drops it, so it
+    /// never reaches a later send.
+    fn send_once_with(&mut self, auth: crate::request_edit::AuthOverride) {
+        let label = auth.label();
+        self.send_auth = Some(auth);
+        self.send_request();
+        if self.send_auth.take().is_none() && self.send_rx.is_some() {
+            self.set_status(
+                format!("sending with {label} (this send only, not saved)"),
+                StatusKind::Info,
+            );
         }
     }
 
@@ -164,6 +251,14 @@ impl HttpTab {
     /// The popup's keys for `hint_row` / the Here section.
     pub(crate) fn popup_hints(&self) -> Vec<(&'static str, &'static str)> {
         match &self.popup {
+            Some(Popup::Form {
+                kind: FormKind::SendToken,
+                ..
+            }) => vec![
+                ("type / paste", "the token (masked)"),
+                ("Enter", "send once with it"),
+                ("Esc", "cancel (nothing sent)"),
+            ],
             Some(Popup::Form { .. }) => vec![
                 ("Tab / Down", "next field"),
                 ("S-Tab / Up", "previous field"),

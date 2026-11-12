@@ -33,5 +33,5 @@ pub use glyphs::{GlyphWidths, NormalizingBackend};
 pub use proto::{
     Attach, ClientMsg, ClientOp, ClientSettings, CurlImport, CurlImported, DbOp, EnvEdit,
     EnvEdited, KgIndexStats, ModelStatus, NoteDraft, OpenFileTarget, PROTOCOL_VERSION, ServerMsg,
-    ServerStatus, SessionId, SessionInfo, TermCaps,
+    ServerStatus, SessionId, SessionInfo, TermCaps, UrlImport, UrlImported,
 };

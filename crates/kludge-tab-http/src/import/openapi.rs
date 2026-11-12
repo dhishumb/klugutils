@@ -52,8 +52,105 @@ fn yaml_to_json(y: &Yaml) -> Value {
     }
 }
 
+/// How [`parse_with`] names the base URL and marks the operations.
+#[derive(Clone, Debug)]
+pub struct ParseOpts {
+    /// The collection var holding the server URL (`baseUrl` for a file).
+    pub base_var: String,
+    /// The server URL to use: `Some` for a definition fetched from a link
+    /// (`servers[0].url` resolved against the definition URL, else its
+    /// origin - [`server_url`]); `None` keeps `servers[0].url` as written.
+    pub base_url: Option<String>,
+    /// Mark each request with its operation (`source_path` = `METHOD
+    /// /path/{template}`, `source_hash` = the hash of the request the spec
+    /// made) so a re-import can merge (`import::merge_spec`).
+    pub op_keys: bool,
+}
+
+impl Default for ParseOpts {
+    fn default() -> Self {
+        Self {
+            base_var: "baseUrl".into(),
+            base_url: None,
+            op_keys: false,
+        }
+    }
+}
+
+/// What a fetched text is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DocKind {
+    /// A top-level `openapi: 3.x`.
+    OpenApi3,
+    /// A top-level `swagger` (2.0): refused.
+    Swagger2,
+    /// Anything else (HTML, another document, not JSON / YAML).
+    Other,
+}
+
+/// `text` as a document: JSON, else YAML (`Null` when neither).
+pub(crate) fn load_doc(text: &str) -> Value {
+    if let Ok(v) = serde_json::from_str::<Value>(text) {
+        return v;
+    }
+    YamlLoader::load_from_str(text)
+        .ok()
+        .and_then(|docs| docs.first().map(yaml_to_json))
+        .unwrap_or(Value::Null)
+}
+
+/// Which [`DocKind`] `text` is (JSON, else YAML; a top-level `openapi`
+/// starting `3.`, or a top-level `swagger`).
+pub fn kind_of(text: &str) -> DocKind {
+    // An HTML page is never a definition (YAML would read it as a string).
+    if text.trim_start().starts_with('<') {
+        return DocKind::Other;
+    }
+    let doc = load_doc(text);
+    let Some(obj) = doc.as_object() else {
+        return DocKind::Other;
+    };
+    let version = |v: &Value| match v {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    match (obj.get("openapi"), obj.get("swagger")) {
+        (Some(v), _) if version(v).starts_with("3.") => DocKind::OpenApi3,
+        (None, Some(_)) => DocKind::Swagger2,
+        _ => DocKind::Other,
+    }
+}
+
+/// The server URL of `text`'s definition fetched from `definition_url`:
+/// `servers[0].url` resolved against it (a relative one made absolute),
+/// else the definition's origin; no trailing `/`.
+pub fn server_url(text: &str, definition_url: &str) -> String {
+    let doc = load_doc(text);
+    let base = reqwest::Url::parse(definition_url).ok();
+    let url = match doc.pointer("/servers/0/url").and_then(Value::as_str) {
+        Some(s) if !s.trim().is_empty() => match &base {
+            Some(b) => b
+                .join(s.trim())
+                .map(|u| u.to_string())
+                .unwrap_or_else(|_| s.trim().to_string()),
+            None => s.trim().to_string(),
+        },
+        _ => base
+            .as_ref()
+            .map(|u| u.origin().ascii_serialization())
+            .unwrap_or_default(),
+    };
+    url.trim_end_matches('/').to_string()
+}
+
 /// Parse an OpenAPI 3 document.
 pub fn parse(text: &str) -> Result<Imported, String> {
+    parse_with(text, &ParseOpts::default())
+}
+
+/// Parse an OpenAPI 3 document with `opts` (the base var's name and value,
+/// the operation keys).
+pub fn parse_with(text: &str, opts: &ParseOpts) -> Result<Imported, String> {
     let doc: Value = if text.trim_start().starts_with('{') {
         serde_json::from_str(text).map_err(|e| format!("openapi: {e}"))?
     } else {
@@ -81,8 +178,14 @@ pub fn parse(text: &str) -> Result<Imported, String> {
         },
         ..Imported::default()
     };
-    if let Some(server) = doc.pointer("/servers/0/url").and_then(Value::as_str) {
-        imp.collection.vars.push(kv("baseUrl", server, true));
+    let base_var = opts.base_var.as_str();
+    match (
+        &opts.base_url,
+        doc.pointer("/servers/0/url").and_then(Value::as_str),
+    ) {
+        (Some(url), _) => imp.collection.vars.push(kv(base_var, url, true)),
+        (None, Some(server)) => imp.collection.vars.push(kv(base_var, server, true)),
+        (None, None) => {}
     }
     let global_security = doc.get("security").cloned();
     let Some(paths) = doc.get("paths").and_then(Value::as_object) else {
@@ -106,7 +209,7 @@ pub fn parse(text: &str) -> Result<Imported, String> {
                 .map(|s| s.trim().to_string())
                 .unwrap_or_else(|| format!("{} {path}", m.to_ascii_uppercase()));
             let mut r = blank_request(&name, m);
-            r.url = format!("{{{{baseUrl}}}}{}", templated(path));
+            r.url = format!("{{{{{base_var}}}}}{}", templated(path));
             if let Some(tag) = op.pointer("/tags/0").and_then(Value::as_str) {
                 r.folder = join_folder("", tag);
             }
@@ -145,11 +248,23 @@ pub fn parse(text: &str) -> Result<Imported, String> {
             if let Some(d) = op.get("description").and_then(Value::as_str) {
                 r.notes = d.trim().to_string();
             }
+            if opts.op_keys {
+                // The hash first: of the request as the spec made it.
+                let bytes = serde_json::to_vec(&r).unwrap_or_default();
+                r.source_hash = super::content_hash(&bytes);
+                r.source_path = op_key(m, path);
+            }
             imp.collection.requests.push(r);
         }
     }
     imp.collection.normalize();
     Ok(imp)
+}
+
+/// An operation's key: `GET /users/{id}` (the method upper case, the path
+/// template as the spec writes it).
+pub fn op_key(method: &str, path: &str) -> String {
+    format!("{} {path}", method.to_ascii_uppercase())
 }
 
 /// `/users/{id}` -> `/users/{{id}}`.

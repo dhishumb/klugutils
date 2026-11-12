@@ -106,6 +106,10 @@ pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()
             {
                 return crate::cli_out::exit(import_curl_cli(rest));
             }
+            // 7.7: a link (`http://` / `https://`) is the URL import.
+            if rest.iter().any(|a| is_url(a)) {
+                return crate::cli_out::exit(import_url_cli(rt, rest));
+            }
             let (path, link) = parse_import(rest)?;
             import(&path, link)
         }
@@ -155,8 +159,10 @@ pub(crate) const VERBS: &[(&str, &str)] = &[
          --provider fills the runprovider request's body from that provider first.\n\
          --edit - reads one JSON object on stdin and sends the request changed by it\n\
          ({\"method\", \"url\", \"headers\": {\"Name\": \"value\" | null}, \"body\": \"...\" | null,\n\
-         \"body_kind\"}; omitted fields keep the saved value, ******** keeps a masked\n\
-         one); nothing is saved. A bad edit is exit 2 with one line, nothing sent.",
+         \"body_kind\", \"auth\": {\"preset\": \"<PREFIX>\"} | {\"bearer\": \"<token>\"} | null};\n\
+         omitted fields keep the saved value, ******** keeps a masked one; auth\n\
+         replaces the effective auth and any Authorization header for this send);\n\
+         nothing is saved. A bad edit is exit 2 with one line, nothing sent.",
     ),
     (
         "token",
@@ -219,10 +225,22 @@ fn is_verb(word: &str) -> bool {
 /// the shell completion's flags).
 pub(crate) const IMPORT_USAGE: &str = "\
 kludge http import <path> [--link]
+kludge http import <url> [--preset <PREFIX> | --token -] [--profile <p>] [--json]
 kludge http import --curl <cmd|-> [--collection <name>] [--folder <a/b>] [--name <request name>] [--replace] [--dry-run] [--json]
 Import a collection: a Bruno folder (with bruno.json), a Postman v2.1
 export, an OpenAPI 3 file, an Insomnia v4 export or a HAR 1.2 file; --link
 keeps a Bruno folder linked.
+<url> (http:// or https://): an OpenAPI 3 definition, the link itself, the
+one a Swagger UI / ReDoc page at it names, else the origin's /openapi.json,
+/v3/api-docs or /swagger.json - fetched here with --profile's connection
+settings. The collection is named after info.title, BASE = its server URL
+({{BASE}}/path; a profile's BASE wins), a folder per first tag. The same
+definition URL again updates that collection: changed operations updated,
+new ones added, gone ones removed; requests made in kludge, the vars, auth
+and headers kept. A 401 / 403 is exit 3: retry with --preset <PREFIX> (that
+token preset's token) or --token - (one line of stdin), sent as Bearer to
+that origin only, never saved. --json prints {collection, source,
+definition, created, requests, added, updated, removed, kept, paths}.
 --curl adds the request one curl command makes (- reads it from stdin):
 into --collection (default `curl`, made when missing), --folder a/b (made
 when missing), named --name (default `METHOD /path`). A --name already
@@ -644,6 +662,21 @@ pub(crate) fn run_verb_in(
     stdin: &mut dyn crate::stdin_query::QueryInput,
 ) -> Out {
     let verb = args.first().map(String::as_str).unwrap_or("");
+    if verb == "import" && args[1..].iter().any(|a| is_url(a)) {
+        // `import <url>`, saved straight into `env`'s store (no server).
+        let cmd = match parse_url_import(&args[1..]) {
+            Ok(c) => c,
+            Err(u) => return usage(verb, u),
+        };
+        let auth = match url_auth(&cmd, stdin) {
+            Ok(a) => a,
+            Err(out) => return out,
+        };
+        return import_url_out(env, &cmd, &auth, |env, text, def, src| {
+            kludge_tab_http::import::import_spec(&env.kv, text, def, src)
+                .map(|r| (crate::server::spec_wire(r), false))
+        });
+    }
     if verb == "import" {
         // `import --curl`, saved straight into `env`'s store (no server).
         let cmd = match parse_curl_import(args.get(1..).unwrap_or(&[])) {
@@ -1192,6 +1225,213 @@ fn parse_curl_import(args: &[String]) -> Result<CurlCmd, Usage> {
     })
 }
 
+/// `import <url>`'s auth as parsed: none, a preset, or `--token -` (not
+/// read yet).
+#[derive(Debug, Clone, PartialEq)]
+enum UrlAuthArg {
+    None,
+    Preset(String),
+    TokenStdin,
+}
+
+/// `kludge http import <url> ...` parsed.
+#[derive(Debug, Clone, PartialEq)]
+struct UrlCmd {
+    url: String,
+    auth: UrlAuthArg,
+    json: bool,
+    profile: Option<String>,
+}
+
+/// `--token` was given something other than `-`.
+const TOKEN_TAKES_DASH: &str = "--token takes only - (one line of stdin; never the token in argv)";
+
+/// Stdin is a terminal: the token is never prompted for.
+pub(crate) const TOKEN_STDIN_IS_TERMINAL: &str =
+    "kludge: --token - reads the token from stdin, which is a terminal";
+
+/// Stdin held no token.
+pub(crate) const TOKEN_EMPTY: &str = "kludge: the token is empty";
+
+/// Whether `arg` is a link (the URL import).
+fn is_url(arg: &str) -> bool {
+    kludge_tab_http::import::url::is_url(arg)
+}
+
+fn parse_url_import(args: &[String]) -> Result<UrlCmd, Usage> {
+    let mut a = Args::new(args);
+    let common = a.common()?;
+    if a.flag(&["--link"]) {
+        return Err(Usage("--link is for a Bruno folder, not a URL".into()));
+    }
+    let preset = a.value(&["--preset"])?;
+    let token = a
+        .value(&["--token"])
+        .map_err(|_| Usage(TOKEN_TAKES_DASH.into()))?;
+    let url = a.positionals(1, 1)?.remove(0);
+    if !is_url(&url) {
+        return Err(Usage(format!("`{url}` is not an http:// or https:// URL")));
+    }
+    let auth = match (preset, token) {
+        (Some(_), Some(_)) => {
+            return Err(Usage(
+                "--preset and --token are mutually exclusive: give one".into(),
+            ));
+        }
+        (None, Some(t)) if t == "-" => UrlAuthArg::TokenStdin,
+        (None, Some(_)) => return Err(Usage(TOKEN_TAKES_DASH.into())),
+        (Some(p), None) if p.trim().is_empty() => {
+            return Err(Usage("--preset needs a <PREFIX>".into()));
+        }
+        (Some(p), None) => UrlAuthArg::Preset(p.trim().to_string()),
+        (None, None) => UrlAuthArg::None,
+    };
+    Ok(UrlCmd {
+        url: url.trim().to_string(),
+        auth,
+        json: common.json,
+        profile: common.profile,
+    })
+}
+
+/// `--token -`'s token: the first line of stdin, trimmed; a terminal is
+/// refused (never waited on), an empty one too (exit 2).
+fn read_token(input: &mut dyn crate::stdin_query::QueryInput) -> Result<String, Out> {
+    let line = |l: &str| Out {
+        notes: vec![l.to_string()],
+        usage: true,
+        ..Out::default()
+    };
+    if input.is_tty() {
+        return Err(line(TOKEN_STDIN_IS_TERMINAL));
+    }
+    let text = input
+        .read_all()
+        .map_err(|e| line(&format!("kludge: read the token from stdin: {e}")))?;
+    let t = text.lines().next().unwrap_or("").trim().to_string();
+    if t.is_empty() {
+        return Err(line(TOKEN_EMPTY));
+    }
+    Ok(t)
+}
+
+/// The prefix of every `import <url>` failure line.
+const URL_IMPORT_PREFIX: &str = "kludge: http import: ";
+
+/// `kludge http import <url> ...`: parse (a usage error answers first),
+/// the token from stdin, then fetch here and store - through the running
+/// server when there is one.
+fn import_url_cli(rt: tokio::runtime::Handle, args: &[String]) -> i32 {
+    let cmd = match parse_url_import(args) {
+        Ok(c) => c,
+        Err(u) => return usage("import", u).emit(),
+    };
+    let auth = match url_auth(&cmd, &mut crate::stdin_query::RealStdin) {
+        Ok(a) => a,
+        Err(out) => return out.emit(),
+    };
+    let env = match CliEnv::open(rt, false) {
+        Ok(e) => e,
+        Err(e) => return Out::failure(format!("{URL_IMPORT_PREFIX}{e}")).emit(),
+    };
+    // The server's first-start work (profile seeding), as the other
+    // imports do: the fetch reads the profile's connection settings.
+    if !crate::server::server_running() {
+        for line in EnvStore::new(env.kv.clone()).prepare() {
+            eprintln!("kludge: {line}");
+        }
+    }
+    import_url_out(&env, &cmd, &auth, save_spec).emit()
+}
+
+/// The auth `cmd` asks for (`--token -` read from `input`).
+fn url_auth(
+    cmd: &UrlCmd,
+    input: &mut dyn crate::stdin_query::QueryInput,
+) -> Result<kludge_tab_http::UrlAuth, Out> {
+    Ok(match &cmd.auth {
+        UrlAuthArg::None => kludge_tab_http::UrlAuth::None,
+        UrlAuthArg::Preset(p) => kludge_tab_http::UrlAuth::Preset(p.clone()),
+        UrlAuthArg::TokenStdin => kludge_tab_http::UrlAuth::Token(read_token(input)?),
+    })
+}
+
+/// Store a fetched definition: through the running server (it writes
+/// before it replies), else into the store here. The flag says which.
+fn save_spec(
+    env: &CliEnv,
+    text: &str,
+    definition: &str,
+    source: &str,
+) -> Result<(kludge_ipc::UrlImported, bool), String> {
+    if crate::server::server_running() {
+        let done = crate::client::http_url_import(kludge_ipc::UrlImport {
+            text: text.to_string(),
+            definition: definition.to_string(),
+            source: source.to_string(),
+        })
+        .map_err(|e| e.to_string())?;
+        return Ok((done, true));
+    }
+    kludge_tab_http::import::import_spec(&env.kv, text, definition, source)
+        .map(|r| (crate::server::spec_wire(r), false))
+}
+
+/// What `import <url>` prints: the fetch (exit 3 on a 401 / 403, exit 1
+/// on anything else), then what `save` did - the summary line on stdout,
+/// or with `--json` `{collection, source, definition, created, requests,
+/// added, updated, removed, kept, paths}`.
+fn import_url_out(
+    env: &CliEnv,
+    cmd: &UrlCmd,
+    auth: &kludge_tab_http::UrlAuth,
+    save: impl FnOnce(&CliEnv, &str, &str, &str) -> Result<(kludge_ipc::UrlImported, bool), String>,
+) -> Out {
+    use kludge_tab_http::import::url::FetchError;
+    let req = HeadlessReq {
+        profile: cmd
+            .profile
+            .clone()
+            .unwrap_or_else(|| env.default_profile.clone()),
+        cwd: env.cwd.clone(),
+        ..HeadlessReq::default()
+    };
+    let fetched = match kludge_tab_http::fetch_definition_headless(
+        env.kv.clone(),
+        env.rt.clone(),
+        &req,
+        &cmd.url,
+        auth,
+    ) {
+        Ok(f) => f,
+        Err(e @ FetchError::NeedsAuth { .. }) => {
+            return Out::needs_auth(format!("{URL_IMPORT_PREFIX}{}", e.line()));
+        }
+        Err(e) => return Out::failure(format!("{URL_IMPORT_PREFIX}{}", e.line())),
+    };
+    match save(env, &fetched.text, &fetched.definition, &cmd.url) {
+        Err(e) => Out::failure(format!("{URL_IMPORT_PREFIX}{e}")),
+        Ok((done, via_server)) => {
+            let text = format!(
+                "imported {} from {}: {} requests (+{} ~{} -{}, {} kept)\n",
+                done.collection,
+                done.definition,
+                done.requests,
+                done.added,
+                done.updated,
+                done.removed,
+                done.kept
+            );
+            let out = Out::data(cmd.json, json!(done), text);
+            if via_server {
+                out.note("http import: saved through the running server")
+            } else {
+                out
+            }
+        }
+    }
+}
+
 /// The command `source` names: itself, or stdin (`stdin()`) for `-`;
 /// trimmed. Not a curl command: a usage error.
 fn curl_text(source: &str, stdin: impl FnOnce() -> std::io::Result<String>) -> Result<String, Out> {
@@ -1438,6 +1678,9 @@ fn help_text() -> String {
 
 #[cfg(test)]
 mod edit_tests;
+
+#[cfg(test)]
+mod url_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {

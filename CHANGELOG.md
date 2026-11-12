@@ -6,6 +6,59 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [7.7.0] — 2026-11-11
+
+Upgrading: `git fetch --tags && git checkout v7.7.0 && ./scripts/install.sh --upgrade` (no conversion: the new collection fields `source_url` / `source_base` are serde defaults, empty - and not written - for every existing collection; a request's `source_path` now also holds an imported operation's key, empty for every existing one. The key reference gained the HTTP tab's `w` row, so the `help/keys` table rebuilds itself once on first use, as on any release that changes a key. The IPC protocol moves to 21 (`ClientMsg::HttpUrlImport`): the install's `kludge server restart` is needed before the new CLI talks to the server, as the stale-daemon message says).
+
+For Pluck (pluck-a2): the contract in
+`docs/plans/http-import-url-and-edit-auth.md`, built as sent.
+
+### Added
+
+- **`kludge http import <url> [--preset <PREFIX> | --token -] [--profile
+  <p>] [--json]`**: an OpenAPI 3 definition from a link - the link itself
+  (JSON or YAML), the definition a Swagger UI or ReDoc page names
+  (FastAPI's `/docs` and `/redoc`), else the origin's `/openapi.json`,
+  `/v3/api-docs`, `/swagger.json`. Fetched in the CLI over the profile's
+  connection settings (proxy, TLS keys); Swagger 2.0 is refused, nothing
+  found names every URL tried (exit 1). A 401 / 403 is the new **exit 3**
+  ("needs auth", in the `cli_out` contract): `kludge: http import: <url>
+  answered 401 - retry with --preset <PREFIX> or --token -`. `--preset`
+  sends that token preset's token (the cache, else fetched), `--token -`
+  one line of stdin (never argv; a terminal stdin is refused), as
+  `Bearer` to the given URL's origin only - never saved, logged or in a
+  `Debug`. The collection is named after `info.title`, `BASE` = the
+  server URL resolved against the definition URL (`{{BASE}}/path`; a
+  profile's `BASE` wins), a folder per first tag. **Importing the same
+  definition URL again updates that collection**: changed operations
+  updated, new ones added, gone ones removed; requests made in kludge, an
+  unchanged operation's edits, the vars, auth, headers and folder
+  settings kept; `BASE` follows the spec only while you have not changed
+  it. Text: `imported <collection> from <definition>: N requests (+a ~u
+  -r, k kept)`; `--json` `{collection, source, definition, created,
+  requests, added, updated, removed, kept, paths}` (`paths` as `kl http ls
+  --json` prints them). With a server running the definition is stored
+  through it (`ClientMsg::HttpUrlImport`, protocol 21); the token never
+  crosses.
+- **`kl http send <path> --edit -` takes `auth`**: `{"auth": {"preset":
+  "<PREFIX>"}}` or `{"auth": {"bearer": "<token>"}}` replaces the
+  effective auth (inherited included) and any `Authorization` header for
+  that send; `null` / omitted = as saved. Another key, both keys, an empty
+  value, a bearer holding `********`, a non-object or an unknown preset
+  is exit 2 with one line and nothing sent. Nothing is saved; the history
+  row records the preset or `Bearer ********`, never the token.
+- **`kl http show --json`'s `edit.auth`**: `{type, preset, from, token}`
+  - `type` one of `none bearer basic api_key oauth2 digest ntlm awsv4`
+  (`Inherit` resolved), `preset` the effective preset, `from` `request` /
+  `folder <path>` / `collection <name>`, `token` `********` when a
+  literal token is stored (never the value, `--reveal` or not). Output
+  only.
+- **The HTTP tab's `w`** (URL bar and request pane): a one-shot "send
+  with auth..." picker - `as saved (<what that is>)`, each token preset,
+  `paste a token...` (a masked line) - that sends once with the choice
+  and saves nothing.
+- `docs/security.md` lists the new fetch and the one-shot auth.
+
 ## [7.6.1] — 2026-11-11
 
 Upgrading: `git fetch --tags && git checkout v7.6.1 && ./scripts/install.sh --upgrade` (no data change; a `help/keys` table a 7.6.0 build left half built with no record of its model is built once more from the start, and from then on a cut-short build resumes).

@@ -210,6 +210,18 @@ mod tests {
                 created_collection: false,
                 replaced: true,
             }),
+            ServerMsg::HttpUrlImported(crate::proto::UrlImported {
+                collection: "Shop API".into(),
+                source: "http://127.0.0.1:8000/docs".into(),
+                definition: "http://127.0.0.1:8000/openapi.json".into(),
+                created: false,
+                requests: 3,
+                added: 1,
+                updated: 1,
+                removed: 1,
+                kept: 1,
+                paths: vec!["Shop API/items/List items".into()],
+            }),
         ] {
             let mut buf = Vec::new();
             write_msg(&mut buf, &msg).unwrap();
@@ -312,6 +324,11 @@ mod tests {
                 folder: None,
                 name: None,
                 replace: false,
+            }),
+            ClientMsg::HttpUrlImport(crate::proto::UrlImport {
+                text: "{\"openapi\": \"3.0.0\"}".into(),
+                definition: "http://127.0.0.1:8000/openapi.json".into(),
+                source: "http://127.0.0.1:8000/docs".into(),
             }),
         ] {
             let mut buf = Vec::new();
@@ -603,11 +620,29 @@ mod tests {
         assert!(!shown.contains("h.test"), "{shown}");
     }
 
-    /// `OpenTab`'s `targets` (`kludge --tab http --request <path>
-    /// --profile <p>`) changed the protocol's shape.
+    /// A fetched definition can hold examples with credentials: a `Debug`
+    /// of the request shows its length and the URLs, never the text.
     #[test]
-    fn the_protocol_is_20() {
-        assert_eq!(crate::proto::PROTOCOL_VERSION, 20);
+    fn a_url_import_debug_never_shows_the_definition() {
+        let msg = ClientMsg::HttpUrlImport(crate::proto::UrlImport {
+            text: "{\"openapi\": \"3.0.0\", \"x-example\": \"hunter2-token\"}".into(),
+            definition: "http://127.0.0.1:8000/openapi.json".into(),
+            source: "http://127.0.0.1:8000/docs".into(),
+        });
+        let shown = format!("{msg:?}");
+        assert!(
+            shown.contains("/openapi.json") && shown.contains("/docs"),
+            "{shown}"
+        );
+        assert!(!shown.contains("hunter2"), "{shown}");
+    }
+
+    /// `ClientMsg::HttpUrlImport` / `ServerMsg::HttpUrlImported` (7.7,
+    /// `kludge http import <url>`) changed the protocol's shape (20 was
+    /// `OpenTab`'s `targets`).
+    #[test]
+    fn the_protocol_is_21() {
+        assert_eq!(crate::proto::PROTOCOL_VERSION, 21);
     }
 
     /// `kludge --tab http --request <path> --profile <p>`: the tab and its

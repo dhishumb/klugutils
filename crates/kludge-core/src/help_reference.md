@@ -590,6 +590,7 @@ You are an assistant embedded in `kludge`, a Ratatui-based terminal app with mul
 - `x` - Close the request tab (asks when it has unsaved edits; + marks them)
 - `gg` - What g did before (top); g is now a prefix
 - `s` - Send request
+- `w` - Send with auth... (URL bar / request pane): as saved, a token preset, or a pasted token - this send only, nothing saved
 - `S` - Save current request
 - `A` - New collection
 - `v` - New profile, made this session's app profile (in the Collections sidebar: the collection's vars)

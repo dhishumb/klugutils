@@ -64,6 +64,20 @@ impl KvStore for MemKv {
     }
 }
 
+impl MemKv {
+    /// Whether `needle` is in any row (table, key or value) - a test that
+    /// a secret was never written.
+    pub(crate) fn holds(&self, needle: &str) -> bool {
+        let n = needle.as_bytes();
+        let has = |b: &[u8]| b.windows(n.len()).any(|w| w == n);
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|((t, k), v)| has(t.as_bytes()) || has(k) || has(v))
+    }
+}
+
 /// Copy `src` (a fixture folder) to `dst`, recursively.
 pub(crate) fn copy_dir(src: &std::path::Path, dst: &std::path::Path) {
     std::fs::create_dir_all(dst).unwrap();

@@ -1814,7 +1814,9 @@ more of them under load (counting them failed the test there).
   why)` = exit 2 with the verb's help; `Out::note(line)`; `code()`;
   `emit()` prints (notes first) and returns the code; `cli_out::exit(code)`
   ends the process for a non-zero one. `EXIT_OK` / `EXIT_FAILED` /
-  `EXIT_USAGE`; `json_text`; `table(rows)` (two-space aligned columns,
+  `EXIT_USAGE`, and (7.7) `EXIT_NEEDS_AUTH` 3 - `Out::needs_auth(why)`,
+  "it needs auth the caller did not give" (`http import <url>`'s 401 /
+  403; usage still wins); `json_text`; `table(rows)` (two-space aligned columns,
   last unpadded); `stdout_is_tty()`.
 - `Args::new(&args)`: `flag(&[..])`, `value` / `values` (`--x v`,
   `--x=v`, repeated), `number(&[..], default)`, `common()` -> `Common {
@@ -1859,6 +1861,32 @@ collection)`, `(through the running server)`); a failure is one
 routes `import` here over the fixture's store. `ls --json` rows carry
 `collection` / `folder` / `name` (`RequestRow`); the completion's
 `folders` / `collections` / `folders_in` read those, never split a path.
+
+**`http import <url>`** (7.7, `http_cmd.rs`; the contract sent to Pluck,
+`docs/plans/http-import-url-and-edit-auth.md`): `run` routes `import`
+with an `http://` / `https://` argument (`import::url::is_url`) to
+`import_url_cli` - `parse_url_import` (pure, `Args`: the URL, `--preset`
+/ `--token -` - mutually exclusive, `--token` takes only `-`, `--link`
+refused - `--profile`, `--json`; a usage error before anything is read),
+`url_auth` (`read_token`: the first stdin line, trimmed; a terminal is
+`TOKEN_STDIN_IS_TERMINAL`, empty `TOKEN_EMPTY`, both exit 2), `CliEnv`,
+then `import_url_out(env, cmd, auth, save)`: the fetch here
+(`fetch_definition_headless`; `FetchError::NeedsAuth` is
+`Out::needs_auth` - **exit 3**, `cli_out::EXIT_NEEDS_AUTH`, the one line
+`kludge: http import: <url> answered 401 - retry with --preset <PREFIX>
+or --token -`; any other failure exit 1, `kludge: http import: ...`),
+then `save_spec` - `client::http_url_import` (`ClientMsg::HttpUrlImport`,
+the text and URLs only) with a server running, else
+`import::import_spec` on the store here (`server::spec_wire` makes the
+wire shape). Stdout: `imported <c> from <definition>: N requests (+a ~u
+-r, k kept)`; `--json` the `UrlImported` fields; `http import: saved
+through the running server` on stderr when it was. `run_verb_in` routes
+`import <url>` the same over the fixture's store. Tests:
+`http_cmd::url_tests` (`import_url_json_then_again_updates_and_paths_are_ls_paths`,
+`a_401_is_exit_3_and_the_token_comes_from_stdin_only`,
+`the_url_usage_parses`), `server::tests::http_url_import_is_saved_before_the_reply`,
+`completions::tests::http_import_completes_the_curl_flags_collections_and_folders`
+(`--preset` / `--token` / `--profile`).
 
 **HTTP verbs** (`http_cmd.rs`, feature `tab-http`): `ls`, `show`, `send`,
 `token`, `curl`, `code`, `hurl`, `history [show]`, `providers [show]` over the

@@ -1187,6 +1187,10 @@ mod tests {
             ("--replace", false),
             ("--dry-run", false),
             ("--json", false),
+            // 7.7: `import <url>`.
+            ("--preset", true),
+            ("--token", false),
+            ("--profile", true),
         ] {
             assert!(f.contains(&(flag.to_string(), takes)), "{flag} in {f:?}");
         }

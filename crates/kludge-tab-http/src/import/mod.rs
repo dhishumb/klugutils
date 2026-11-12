@@ -27,6 +27,7 @@ pub mod har;
 pub mod insomnia;
 pub mod openapi;
 pub mod postman;
+pub mod url;
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -613,10 +614,53 @@ fn merge_template(store: &EnvStore, base: &str, e: &ImportedEnv) -> String {
 /// Requests made in kludge (no `source_path`) are kept, as are the
 /// collection's name and vars.
 pub fn merge_linked(old: &Collection, fresh: Collection) -> (Collection, RefreshCounts) {
+    let m = merge_sourced(&old.requests, fresh.requests);
+    // What requests inherit comes from the folder's `collection.bru` /
+    // `folder.bru` (the files are the source); the vars stay kludge's.
+    let mut out = Collection {
+        name: old.name.clone(),
+        vars: old.vars.clone(),
+        linked_path: old.linked_path.clone(),
+        source_url: old.source_url.clone(),
+        source_base: old.source_base.clone(),
+        requests: m.requests,
+        folders: fresh.folders,
+        auth: fresh.auth,
+        headers: fresh.headers,
+        folder_settings: fresh.folder_settings,
+        pre_script: fresh.pre_script,
+        post_script: fresh.post_script,
+        tests: fresh.tests,
+    };
+    for f in m.kept_folders {
+        if !f.is_empty() && !out.folders.contains(&f) {
+            out.folders.push(f);
+        }
+    }
+    out.normalize();
+    (out, m.counts)
+}
+
+/// [`merge_sourced`]'s answer.
+struct Sourced {
+    requests: Vec<SavedRequest>,
+    counts: RefreshCounts,
+    /// Requests kept that no source made (made in kludge).
+    kept: usize,
+    /// Those requests' folders.
+    kept_folders: Vec<String>,
+}
+
+/// Fold `fresh` requests (each keyed by `source_path`, hashed in
+/// `source_hash`) into `old`: in `old`'s order, a request whose hash moved
+/// is updated ([`updated_from_file`]: its timeout / redirect settings and
+/// OAuth tokens stay), one whose key is gone is removed, one the source
+/// made unchanged is kept as it is (edits included), and new keys are
+/// appended; requests with no key (made in kludge) are kept.
+fn merge_sourced(old: &[SavedRequest], fresh: Vec<SavedRequest>) -> Sourced {
     let mut counts = RefreshCounts::default();
-    // In folder-read order; taken out as they are matched.
+    // In source order; taken out as they are matched.
     let mut fresh_reqs: Vec<Option<SavedRequest>> = fresh
-        .requests
         .into_iter()
         .filter(|r| !r.source_path.is_empty())
         .map(Some)
@@ -626,26 +670,14 @@ pub fn merge_linked(old: &Collection, fresh: Collection) -> (Collection, Refresh
         .enumerate()
         .filter_map(|(i, r)| r.as_ref().map(|r| (r.source_path.clone(), i)))
         .collect();
-    // What requests inherit comes from the folder's `collection.bru` /
-    // `folder.bru` (the files are the source); the vars stay kludge's.
-    let mut out = Collection {
-        name: old.name.clone(),
-        vars: old.vars.clone(),
-        linked_path: old.linked_path.clone(),
-        requests: Vec::with_capacity(old.requests.len()),
-        folders: Vec::new(),
-        auth: fresh.auth,
-        headers: fresh.headers,
-        folder_settings: fresh.folder_settings,
-        pre_script: fresh.pre_script,
-        post_script: fresh.post_script,
-        tests: fresh.tests,
-    };
+    let mut requests = Vec::with_capacity(old.len());
     let mut kept_folders: Vec<String> = Vec::new();
-    for r in &old.requests {
+    let mut kept = 0;
+    for r in old {
         if r.source_path.is_empty() {
+            kept += 1;
             kept_folders.push(r.folder.clone());
-            out.requests.push(r.clone());
+            requests.push(r.clone());
             continue;
         }
         let fresh = by_path
@@ -653,25 +685,185 @@ pub fn merge_linked(old: &Collection, fresh: Collection) -> (Collection, Refresh
             .and_then(|&i| fresh_reqs[i].take());
         match fresh {
             None => counts.removed += 1,
-            Some(f) if f.source_hash == r.source_hash => out.requests.push(r.clone()),
+            Some(f) if f.source_hash == r.source_hash => requests.push(r.clone()),
             Some(f) => {
                 counts.updated += 1;
-                out.requests.push(updated_from_file(r, f));
+                requests.push(updated_from_file(r, f));
             }
         }
     }
     for f in fresh_reqs.into_iter().flatten() {
         counts.added += 1;
-        out.requests.push(f);
+        requests.push(f);
     }
-    out.folders = fresh.folders;
-    for f in kept_folders {
-        if !f.is_empty() && !out.folders.contains(&f) {
-            out.folders.push(f);
+    Sourced {
+        requests,
+        counts,
+        kept,
+        kept_folders,
+    }
+}
+
+/// The collection var a definition imported from a link names its server
+/// by (`{{BASE}}/users`); a profile's `BASE` still wins (the vars order).
+pub const SPEC_BASE_VAR: &str = "BASE";
+
+/// What `kludge http import <url>` did (its `--json`, field for field).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SpecReport {
+    /// The collection's name in kludge.
+    pub collection: String,
+    /// The URL given (a docs page, the definition itself, an origin).
+    pub source: String,
+    /// The definition URL fetched (`Collection::source_url`).
+    pub definition: String,
+    /// A new collection (else an update of the one from `definition`).
+    pub created: bool,
+    /// Requests in the collection now.
+    pub requests: usize,
+    /// Operations new to the collection.
+    pub added: usize,
+    /// Operations whose spec changed (updated from it).
+    pub updated: usize,
+    /// Operations the spec no longer has (removed).
+    pub removed: usize,
+    /// Requests no operation made (made in kludge), kept as they are.
+    pub kept: usize,
+    /// Every request's path, exactly as `kludge http ls --json` prints
+    /// it, in tree order.
+    pub paths: Vec<String>,
+}
+
+impl SpecReport {
+    /// The text line: `imported <collection> from <definition>: N requests
+    /// (+a ~u -r, k kept)`.
+    pub fn summary(&self) -> String {
+        format!(
+            "imported {} from {}: {} requests (+{} ~{} -{}, {} kept)",
+            self.collection,
+            self.definition,
+            self.requests,
+            self.added,
+            self.updated,
+            self.removed,
+            self.kept
+        )
+    }
+}
+
+/// Store an OpenAPI 3 definition fetched from a link (`text` from
+/// `definition`, found from the `source` URL given): a collection named
+/// after `info.title` (made unique) whose var [`SPEC_BASE_VAR`] is the
+/// server URL (`openapi::server_url`) and whose requests remember their
+/// operation; or, when a collection already came from `definition`
+/// (`Collection::source_url`), that collection updated ([`merge_spec`]).
+/// Shared by `kludge http import <url>` (directly, or in the server for
+/// `ClientMsg::HttpUrlImport`). The fetch is the CLI's: nothing here
+/// touches the network.
+pub fn import_spec(
+    kv: &std::sync::Arc<dyn KvStore>,
+    text: &str,
+    definition: &str,
+    source: &str,
+) -> Result<SpecReport, String> {
+    match openapi::kind_of(text) {
+        openapi::DocKind::OpenApi3 => {}
+        openapi::DocKind::Swagger2 => {
+            return Err(format!(
+                "{definition} is Swagger 2.0 (only OpenAPI 3 is imported)"
+            ));
+        }
+        openapi::DocKind::Other => {
+            return Err(format!("{definition} is not an OpenAPI 3 definition"));
         }
     }
+    let base = openapi::server_url(text, definition);
+    let opts = openapi::ParseOpts {
+        base_var: SPEC_BASE_VAR.into(),
+        base_url: Some(base.clone()),
+        op_keys: true,
+    };
+    let fresh = openapi::parse_with(text, &opts)?.collection;
+    let existing = crate::load_collections(&**kv);
+    let (c, counts, kept, created) = match existing.iter().find(|c| c.source_url == definition) {
+        Some(old) => {
+            let (merged, counts, kept) = merge_spec(old, fresh, &base);
+            (merged, counts, kept, false)
+        }
+        None => {
+            let mut c = fresh;
+            c.source_url = definition.to_string();
+            c.source_base = base;
+            let taken: Vec<String> = existing.iter().map(|c| c.name.clone()).collect();
+            c.name = unique_name(&c.name, &taken);
+            c.normalize();
+            let counts = RefreshCounts {
+                added: c.requests.len(),
+                ..RefreshCounts::default()
+            };
+            (c, counts, 0, true)
+        }
+    };
+    save_row(&**kv, &c)?;
+    let paths = crate::runner::requests_in_order(&c, "")
+        .into_iter()
+        .map(|i| {
+            format!(
+                "{}/{}",
+                c.name,
+                crate::headless::request_rel(&c.requests[i])
+            )
+        })
+        .collect();
+    Ok(SpecReport {
+        collection: c.name.clone(),
+        source: source.to_string(),
+        definition: definition.to_string(),
+        created,
+        requests: c.requests.len(),
+        added: counts.added,
+        updated: counts.updated,
+        removed: counts.removed,
+        kept,
+        paths,
+    })
+}
+
+/// Fold a fresh parse of the definition `old` came from into it: each
+/// operation (keyed by method and path template) updated / added /
+/// removed ([`merge_sourced`]); requests no operation made kept; the
+/// collection's name, vars, auth, headers, folder settings and scripts
+/// kept - except [`SPEC_BASE_VAR`], set to `base` while it still holds
+/// the server URL of the last import (`source_base`). Returns the
+/// collection, the counts and how many requests were kept as made in
+/// kludge.
+pub fn merge_spec(
+    old: &Collection,
+    fresh: Collection,
+    base: &str,
+) -> (Collection, RefreshCounts, usize) {
+    let m = merge_sourced(&old.requests, fresh.requests);
+    let mut out = old.clone();
+    out.requests = m.requests;
+    for v in out.vars.iter_mut().filter(|v| v.key == SPEC_BASE_VAR) {
+        if v.value == old.source_base {
+            v.value = base.to_string();
+        }
+    }
+    out.source_base = base.to_string();
+    // The spec's folders first, then those still holding a request or
+    // carrying settings of their own.
+    let mut folders = fresh.folders;
+    for f in &old.folders {
+        let used =
+            out.requests.iter().any(|r| &r.folder == f) || old.folder_settings.contains_key(f);
+        if used && !folders.contains(f) {
+            folders.push(f.clone());
+        }
+    }
+    out.folders = folders;
     out.normalize();
-    (out, counts)
+    (out, m.counts, m.kept)
 }
 
 fn updated_from_file(old: &SavedRequest, mut f: SavedRequest) -> SavedRequest {

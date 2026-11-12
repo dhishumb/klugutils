@@ -369,6 +369,7 @@ fn show_json_gives_the_editable_fields_unresolved_and_masked() {
             ],
             "body": "{\"password\":\"********\",\"name\":\"n\"}",
             "body_kind": "json",
+            "auth": {"type": "none", "preset": null, "from": "request", "token": null},
         })
     );
     for secret in ["tok-lit-5", "lit-token-9", "pw-lit-7", "k-very-secret-1"] {
@@ -385,7 +386,7 @@ fn show_json_gives_the_editable_fields_unresolved_and_masked() {
     assert_eq!(out.value["edit"]["body_kind"], "none");
     let out = run_verb(&env, &args(&["show", "edit/form", "--json"]));
     let keys: Vec<&String> = out.value["edit"].as_object().unwrap().keys().collect();
-    assert_eq!(keys, ["body_kind", "headers", "method", "url"]);
+    assert_eq!(keys, ["auth", "body_kind", "headers", "method", "url"]);
     assert_eq!(out.value["edit"]["body_kind"], "form");
 }
 
@@ -478,4 +479,66 @@ fn the_providers_json_shapes_are_pinned() {
     let keys: Vec<&String> = out.value.as_object().unwrap().keys().collect();
     assert_eq!(keys, ["body", "name", "source"]);
     assert_eq!(out.value["source"], "schema");
+}
+
+/// 7.7: `auth` replaces the saved `Authorization` header with a bearer
+/// token or a preset's token for this send; a bad form is exit 2, nothing
+/// sent; the stderr note names the form, never the token.
+#[test]
+fn the_edit_auth_sends_a_bearer_or_a_preset_token_once() {
+    let fx = fixture();
+    let env = fx.env();
+    let before = row(&fx);
+    let out = send(
+        &env,
+        "edit/post",
+        r#"{"auth":{"bearer":"tok-cli-edit-1"}}"#,
+        &[],
+    );
+    assert_eq!(out.code(), 0, "{:?}", out.notes);
+    let w = last(&fx);
+    let auths: Vec<&str> = w
+        .headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+        .map(|(_, v)| v.as_str())
+        .collect();
+    assert_eq!(auths, ["Bearer tok-cli-edit-1"]);
+    assert_eq!(
+        out.notes[0],
+        "http send: edited for this send, not saved: auth (a bearer token)"
+    );
+    assert!(out.notes.iter().all(|n| !n.contains("tok-cli-edit-1")));
+    let out = send(&env, "edit/post", r#"{"auth":{"preset":"jwt"}}"#, &[]);
+    assert_eq!(out.code(), 0, "{:?}", out.notes);
+    let tok = last(&fx).header("authorization").unwrap().to_string();
+    assert!(
+        tok.starts_with("Bearer ") && tok != "Bearer lit-token-9",
+        "{tok}"
+    );
+    let n = wire(&fx).len();
+    let out = send(&env, "edit/post", r#"{"auth":{"preset":"NOPE"}}"#, &[]);
+    assert_eq!(out.code(), 2);
+    assert_eq!(
+        out.notes,
+        [edit_line(
+            &kludge_tab_http::request_edit::problem::auth_unknown_preset(
+                "NOPE",
+                "dev",
+                "the presets are JWT"
+            )
+        )]
+    );
+    let out = send(&env, "edit/post", r#"{"auth":{"bearer":"********"}}"#, &[]);
+    assert_eq!(
+        (out.code(), out.notes.clone()),
+        (
+            2,
+            vec![edit_line(
+                kludge_tab_http::request_edit::problem::AUTH_BEARER_MASKED
+            )]
+        )
+    );
+    assert_eq!(wire(&fx).len(), n, "nothing sent");
+    assert_eq!(row(&fx), before, "nothing saved");
 }

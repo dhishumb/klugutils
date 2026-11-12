@@ -132,16 +132,18 @@ mod stream;
 mod tabs;
 #[cfg(test)]
 mod test_support;
+#[cfg(test)]
+mod spec_url_tests;
 mod tree;
 pub use headless::{
     CheckRow, CodeLang, ExportFormat, Exported, HURL_MISSING, HeadlessReq, HistoryDetail,
-    HistoryRow, HurlRun, PresetInfo, ProviderBody, ProviderRow, RequestRow, SendError,
-    SendOutcome, ShownRequest, TokenOutcome, TokenSource, export_headless,
-    history_entry_headless, history_headless, hurl_run_headless, list_headless,
-    presets_headless, provider_body_headless, providers_headless, saved_provider_names,
-    send_edited_headless, send_headless, show_headless, token_headless, token_preset_headless,
+    HistoryRow, HurlRun, PresetInfo, ProviderBody, ProviderRow, RequestRow, SendError, SendOutcome,
+    ShownRequest, TokenOutcome, TokenSource, UrlAuth, export_headless, fetch_definition_headless,
+    history_entry_headless, history_headless, hurl_run_headless, list_headless, presets_headless,
+    provider_body_headless, providers_headless, saved_provider_names, send_edited_headless,
+    send_headless, show_headless, token_headless, token_preset_headless,
 };
-pub use request_edit::{EditableHeader, EditableRequest, RequestEdit};
+pub use request_edit::{AuthOverride, EditableAuth, EditableHeader, EditableRequest, RequestEdit};
 pub use oauth::{Pruned, prune_expired};
 pub use runner::{HeadlessOutcome, HeadlessRun, run_headless};
 use profiles::{ProfFocus, ProfIo, SideView};
@@ -471,10 +473,13 @@ pub struct SavedRequest {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub notes: String,
     /// In a linked collection: the file this came from, relative to the
-    /// collection's `linked_path`. Empty = made in kludge.
+    /// collection's `linked_path`. In a collection imported from a link
+    /// (`Collection::source_url`, 7.7): the spec operation, `METHOD
+    /// /path/{template}`. Empty = made in kludge.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub source_path: String,
-    /// The content hash of `source_path` when it was last read.
+    /// The content hash of `source_path` when it was last read (an
+    /// operation: of the request the spec made of it).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub source_hash: String,
     /// The Assert sub-tab: one check per line (`status == 200`, ...;
@@ -886,6 +891,16 @@ pub struct Collection {
     /// not linked.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub linked_path: String,
+    /// The OpenAPI definition URL `kludge http import <url>` fetched
+    /// (7.7): an import of the same definition URL updates this collection
+    /// (`import::merge_spec`). Empty = not imported from a link.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source_url: String,
+    /// The definition's server URL (`BASE`) at the last import from
+    /// `source_url`: a re-import refreshes `BASE` only while it still
+    /// holds this value (the user's own value is kept).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source_base: String,
     /// Auth every request set to `Inherit` gets unless a folder sets one.
     #[serde(default, skip_serializing_if = "Auth::is_unset")]
     pub auth: Auth,
@@ -1451,6 +1466,12 @@ pub struct HttpTab {
     resp_io: Option<mpsc::Receiver<Result<String, String>>>,
     /// `g` pressed: `gt` / `gT` switch request tabs, `gg` is the old `g`.
     g_pending: bool,
+    /// The next send's auth instead of the saved one (`send --edit`'s
+    /// `auth`, the `w` picker); taken by that send, never saved.
+    pub(crate) send_auth: Option<request_edit::AuthOverride>,
+    /// What the history row of the send in flight records as its auth
+    /// (`AuthOverride::recorded`: the preset, or `Bearer ********`).
+    pub(crate) sent_auth: Option<Auth>,
     /// The key / value tables' column cursor (`Left` / `Right`); `e` /
     /// `Enter` edit that cell.
     kv_col: KvColumn,
@@ -1730,6 +1751,8 @@ impl HttpTab {
             resp_form: None,
             resp_io: None,
             g_pending: false,
+            send_auth: None,
+            sent_auth: None,
             kv_col: KvColumn::Key,
             strip_touched: None,
             prompt: None,
@@ -2021,7 +2044,8 @@ impl HttpTab {
 
     /// A pass-2 screen for kludge-core's glyph guard (nothing sent or
     /// stored): `cookies`, `cookie-form`, `history`, `diff-picker`,
-    /// `codegen`, `run-options`, `export-picker`, `auth-sigv4`,
+    /// `codegen`, `run-options`, `export-picker`, `send-auth`,
+    /// `send-auth-token`, `auth-sigv4`,
     /// `auth-ntlm`, `settings-tls`.
     #[doc(hidden)]
     pub fn show_pass2_sample(&mut self, which: &str) {
@@ -2104,6 +2128,18 @@ impl HttpTab {
                 ));
             }
             "run-options" => self.ask_run_options(TreeTarget::Collection(0)),
+            "send-auth" | "send-auth-token" => {
+                self.focused = Pane::Url;
+                self.open_send_auth_picker();
+                if which == "send-auth-token" {
+                    for code in [KeyCode::Char('G'), KeyCode::Enter] {
+                        self.popup_key(KeyEvent::new(code, KeyModifiers::NONE));
+                    }
+                    for c in "sample-secret-token".chars() {
+                        self.popup_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+                    }
+                }
+            }
             "export-picker" => {
                 self.popup = Some(popup::Popup::pick(
                     "export guard as",
@@ -2960,6 +2996,10 @@ impl HttpTab {
             KeyCode::Char('x') => self.close_tab_key(),
             KeyCode::Char('S') => self.save_current(),
             KeyCode::Char('s') => self.send_request(),
+            // A one-shot "send with auth..." picker (nothing saved).
+            KeyCode::Char('w') if matches!(self.focused, Pane::Url | Pane::Request) => {
+                self.open_send_auth_picker()
+            }
             KeyCode::Char('A') => self.start_new_collection(),
             // In a GraphQL body `v` edits the variables (the global `v`
             // used to shadow it).
@@ -4527,6 +4567,41 @@ impl HttpTab {
         self.job_for(col, &r)
     }
 
+    /// The live request's job for a send: [`Self::live_job`] with the
+    /// one-shot auth (`send_auth`) taken and applied - the effective auth
+    /// replaced by the preset / the bearer token, every `Authorization`
+    /// header dropped for it - and what the history row records of it
+    /// kept in `sent_auth`.
+    pub(crate) fn send_job(&mut self) -> SendJob {
+        let mut job = self.live_job();
+        let o = self.send_auth.take();
+        self.sent_auth = o.as_ref().map(|o| o.recorded());
+        if let Some(o) = o {
+            job.state
+                .headers
+                .retain(|h| !h.key.trim().eq_ignore_ascii_case("authorization"));
+            match o {
+                request_edit::AuthOverride::Preset(p) => {
+                    job.preset = self.preset_config_for(&p);
+                    job.state.auth = Auth {
+                        preset: p,
+                        ..Auth::default()
+                    };
+                }
+                request_edit::AuthOverride::Bearer(t) => {
+                    job.preset = None;
+                    job.state.auth = Auth {
+                        kind: AuthKind::Bearer,
+                        bearer_token: t,
+                        ..Auth::default()
+                    };
+                }
+            }
+            job.auth_src = AuthSrc::Request;
+        }
+        job
+    }
+
     /// A send job for request `r` of collection `col`: its inherited
     /// headers and auth, the `{{KEY}}` map, the cookies for its URL, the
     /// connection (the profile's reserved keys), its scripts and checks.
@@ -4646,7 +4721,7 @@ impl HttpTab {
             return;
         }
 
-        let job = self.live_job();
+        let job = self.send_job();
         for n in &job.conn.notes {
             self.set_status(format!("profile {n} (ignored)"), StatusKind::Error);
         }
@@ -5853,10 +5928,12 @@ impl Tab for HttpTab {
                 v.push(("j", "request pane"));
                 v.push(("m/M", "method"));
                 v.push(("e/Enter", "edit (method: next)"));
+                v.push(("w", "send with auth... (this send only)"));
             }
             Pane::Request => {
                 v.push(("h/l Tab/H/L", "section"));
                 v.push(("k (top)", "URL bar"));
+                v.push(("w", "send with auth... (this send only)"));
                 match REQUEST_TABS[self.request_tab] {
                     "Headers" | "Params" => {
                         if REQUEST_TABS[self.request_tab] == "Headers" && self.preset_row_focus {
@@ -6087,6 +6164,10 @@ impl Tab for HttpTab {
                     ),
                     ("gg", "What g did before (top); g is now a prefix"),
                     ("s", "Send request"),
+                    (
+                        "w",
+                        "Send with auth... (URL bar / request pane): as saved, a token preset, or a pasted token - this send only, nothing saved",
+                    ),
                     ("S", "Save current request"),
                     ("A", "New collection"),
                     (

@@ -11,7 +11,11 @@ underneath.
   requests (flat, each naming its `folder`: `""` = root, `a/b` nested),
   `folders` (every folder path, in display order), `vars`, and
   `linked_path` for a linked Bruno folder (each request then carries
-  `source_path` + `source_hash`). `normalize()` (on load) lists every
+  `source_path` + `source_hash`), or `source_url` / `source_base` for an
+  OpenAPI definition imported from a link (7.7; each request's
+  `source_path` is then its operation, `GET /items/{id}` - see
+  [Import from a link](#import-from-a-link-and-one-shot-auth-77)).
+  `normalize()` (on load) lists every
   folder a request names. Every write bumps
   `import::collections_generation()`; another session's tab re-reads the
   rows off-thread (`drain_tree` / `adopt_collections`, refs re-pointed by
@@ -1228,7 +1232,8 @@ placeholders (an `Authorization` scheme before them allowed,
 values (`mask_values`) / `mask_query` per pair / `masked_body_keeping`.
 `body_kind` names are what `BodyKind` serializes to (`none raw json form
 multipart graph_q_l`, `BODY_KIND_NAMES`, kept equal by a test). Nothing
-is saved; `append_history` records what was sent. Tests:
+is saved; `append_history` records what was sent. `auth` (7.7) is the
+one-shot auth below. Tests:
 `request_edit::tests`; kludge-core `http_cmd::edit_tests`.
 
 **Hurl** (`export/hurl.rs`; `kl http hurl`, the tree's `X` picker and
@@ -1569,3 +1574,98 @@ modified, the header + variable on its collection),
 guard: `http:providers-off`, `http:providers-list`,
 `http:providers-filter`, `http:providers-delete`,
 `http:providers-unconfigured` (`show_providers_sample`).
+
+## Import from a link and one-shot auth (7.7)
+
+Plan `docs/plans/http-import-url-and-edit-auth.md` (a contract with
+Pluck: the flags, exit 3 and the JSON names are fixed).
+
+**Fetch** (`import/url.rs`, `headless::fetch_definition_headless(kv, rt,
+&HeadlessReq, url, &UrlAuth)`): in the CLI process, with a reqwest
+client from `conn_for` (the profile's `_proxy` / `_tls_verify` /
+certificates, `Conn::resolve`). `discover`: GET the URL - a body whose
+top-level `openapi` starts `3.` (JSON, else YAML: `openapi::kind_of`)
+is the definition, a top-level `swagger` is refused; an HTML page's
+address (`spec_address`: Swagger UI's `SwaggerUIBundle({...})` `url` /
+the first `urls` entry - `js_string_key`, quoted keys, non-string values
+passed over -, ReDoc's `spec-url` / `Redoc.init(..)`), resolved against
+the page and checked the same; else `FALLBACK_PATHS` on the URL's origin
+(`/openapi.json`, `/v3/api-docs`, `/swagger.json`, skipping one already
+tried). A 401 / 403 anywhere is `FetchError::NeedsAuth { url, status }`
+(the CLI's exit 3, `FetchError::line`); a refused connection on the
+given URL ends it; nothing is `Failed("no OpenAPI 3 definition found
+(tried ...)")`. The token (`UrlAuth::Preset` through
+`token_preset_headless`, `UrlAuth::Token`) goes out as `Bearer` only to
+URLs on the given URL's origin (`origin_of`); `UrlAuth`, `Fetched` hand-
+written `Debug`s; nothing is written but a preset's cached token.
+
+**Store** (`import::import_spec(kv, text, definition, source) ->
+SpecReport`; the CLI's direct path and the server's
+`ClientMsg::HttpUrlImport`): `openapi::parse_with(ParseOpts { base_var:
+"BASE", base_url: Some(server_url(..)), op_keys: true })` - the file
+import keeps `parse` (`baseUrl`, no keys). `server_url`: `servers[0].url`
+joined to the definition URL, else its origin, no trailing `/`. Each
+request gets `source_path` = `op_key` (`GET /items/{id}`) and
+`source_hash` = the hash of the request the spec made (before the key).
+No collection with `source_url == definition`: a new one, `info.title`
+made unique (`unique_name`), `source_url` / `source_base` set. One: 
+`merge_spec(old, fresh, base) -> (Collection, RefreshCounts, kept)` -
+`merge_sourced` (shared with `merge_linked`): same hash -> the old
+request as it is (the user's edits stay), another hash -> updated
+(`updated_from_file`: timeout / redirects / OAuth tokens kept), gone ->
+removed, new -> appended, no key -> kept (counted as `kept`); the
+collection's name, vars, auth, headers, folder settings and scripts
+kept; var `BASE` set to the new server only while it equals
+`source_base`, and `source_base` moves on; folders = the spec's, then
+old ones still holding a request or carrying settings. `SpecReport {
+collection, source, definition, created, requests, added, updated,
+removed, kept, paths }` (`paths` in `requests_in_order`, as `kl http ls`
+prints them). Clone / move / paste in the tree clear `source_path` as for
+a linked request, so a copy is never the spec's operation.
+
+**One-shot auth** (`request_edit::AuthOverride::{Preset, Bearer}`, a
+hand-written `Debug`): `RequestEdit::auth` (`{"preset": "<PREFIX>"}` /
+`{"bearer": "<token>"}` / `null`; `parse_auth` refuses another key, both,
+`{}`, an empty value, a non-string, a line break, a bearer holding
+`********` - `problem::auth_*`), `apply_edit` checks a preset against
+`discovered_presets` (`problem::auth_unknown_preset`, the canonical
+prefix kept) and sets `HttpTab::send_auth`. `HttpTab::send_job` (the
+tab's `send_request` and `send_edited_headless`; `live_job` stays pure
+for show / `yc` / hurl) takes it: every `Authorization` header dropped
+from the job, `state.auth` = the preset (`job.preset =
+preset_config_for`) or a Bearer, and `sent_auth` =
+`AuthOverride::recorded` (the preset, or `Bearer ********`), which
+`append_history` puts in the row (no `Authorization` header). Nothing is
+saved. Tests: `spec_url_tests::edit_auth_*`, kludge-core
+`http_cmd::edit_tests::the_edit_auth_sends_a_bearer_or_a_preset_token_once`.
+
+**`show --json`'s `edit.auth`** (`EditableAuth { type, preset, from,
+token }`, `HttpTab::editable_auth`): `inherit::effective` over the live
+request, `auth_kind_name` (`none bearer basic api_key oauth2 digest ntlm
+awsv4`; a leftover `Inherit` is `none`), `from` `request` unless the
+request inherits (then `inherit::auth_origin`: `folder <path>` /
+`collection <name>`), `token` `MASK` for a stored literal bearer / OAuth
+access token (not one that is only `{{KEY}}`s), whatever `--reveal` says.
+
+**The `w` picker** (URL bar / request pane; `route_key`): `popup::
+PickKind::SendAuth(prefixes)` - `as saved (<type or preset> [from
+<origin>])`, `preset <PREFIX>[ - <name>]` per discovered preset, `paste a
+token...` (`FormKind::SendToken`: one `masked_field`). A choice sends at
+once through `send_once_with` (`send_auth` then `send_request`; a send
+that did not start drops it, so it never reaches a later one); status
+`sending with preset JWT (this send only, not saved)`. In the URL bar's
+and request pane's Here rows and the help section. Tests:
+`spec_url_tests` (`a_fastapi_docs_page_leads_to_its_definition_and_the_paths_are_ls_paths`,
+`redoc_a_bare_yaml_spec_the_fallbacks_and_nothing`,
+`swagger_2_is_refused_and_a_401_or_403_needs_auth`,
+`a_token_goes_to_its_origin_only_and_is_never_stored` (a store scan,
+`MemKv::holds`, after the import and after a send),
+`a_preset_token_fetches_the_definition`,
+`a_reimport_of_the_same_definition_updates_one_collection`,
+`edit_auth_puts_the_preset_or_the_bearer_on_the_wire_once`,
+`edit_auth_refusals_are_one_line_each`,
+`show_json_edit_auth_names_the_kind_its_origin_and_never_the_token`,
+`the_w_picker_sends_once_with_the_choice_and_saves_nothing`),
+`import::url::tests`; kludge-core `http_cmd::url_tests`,
+`server::tests::http_url_import_is_saved_before_the_reply`, the glyph
+guard's `http:send-auth-picker` / `http:send-auth-token-form`.

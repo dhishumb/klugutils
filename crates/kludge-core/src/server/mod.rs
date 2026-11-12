@@ -219,6 +219,7 @@ fn handle_control(msg: ClientMsg, services: &Services, registry: &Registry) -> S
         }
         ClientMsg::HttpImport { path, link } => http_import(services, &path, link),
         ClientMsg::HttpCurlImport(req) => http_curl_import(services, &req),
+        ClientMsg::HttpUrlImport(req) => http_url_import(services, &req),
         ClientMsg::BundleImport { text, mode, only } => bundle_import(services, &text, &mode, only),
         ClientMsg::DbOp(op) => match crate::db_cmd::perform(&*services.kv, &op) {
             Ok(lines) => {
@@ -233,7 +234,7 @@ fn handle_control(msg: ClientMsg, services: &Services, registry: &Registry) -> S
         ClientMsg::NotesAdd { note } => notes_add(services, note),
         _ => ServerMsg::Refused {
             reason:
-                "expected a control request (EndSession / EndDetached / Status / ConfigPut / EnvPut / EnvEdit / BundleImport / DbOp / KgIndex / HttpImport / HttpCurlImport / NotesAdd)"
+                "expected a control request (EndSession / EndDetached / Status / ConfigPut / EnvPut / EnvEdit / BundleImport / DbOp / KgIndex / HttpImport / HttpCurlImport / HttpUrlImport / NotesAdd)"
                     .into(),
         },
     }
@@ -356,6 +357,56 @@ fn http_import(services: &Services, path: &std::path::Path, link: bool) -> Serve
 
 #[cfg(not(feature = "tab-http"))]
 fn http_import(_: &Services, _: &std::path::Path, _: bool) -> ServerMsg {
+    ServerMsg::Refused {
+        reason: "this kludge was built without the HTTP tab (feature tab-http)".into(),
+    }
+}
+
+/// `ClientMsg::HttpUrlImport`: `kludge http import <url>` against a running
+/// server - the definition the CLI fetched, stored here
+/// (`import::import_spec`, the CLI's direct path too), saved before the
+/// reply. The log names the collection and the URLs, never the text.
+#[cfg(feature = "tab-http")]
+fn http_url_import(services: &Services, req: &kludge_ipc::UrlImport) -> ServerMsg {
+    match kludge_tab_http::import::import_spec(
+        &services.kv,
+        &req.text,
+        &req.definition,
+        &req.source,
+    ) {
+        Ok(r) => {
+            eprintln!(
+                "kludge server: {} (`kludge http import {}`)",
+                r.summary(),
+                req.source
+            );
+            ServerMsg::HttpUrlImported(spec_wire(r))
+        }
+        Err(reason) => ServerMsg::Refused {
+            reason: format!("not imported: {reason}"),
+        },
+    }
+}
+
+/// [`kludge_tab_http::import::SpecReport`] as the wire carries it.
+#[cfg(feature = "tab-http")]
+pub(crate) fn spec_wire(r: kludge_tab_http::import::SpecReport) -> kludge_ipc::UrlImported {
+    kludge_ipc::UrlImported {
+        collection: r.collection,
+        source: r.source,
+        definition: r.definition,
+        created: r.created,
+        requests: r.requests,
+        added: r.added,
+        updated: r.updated,
+        removed: r.removed,
+        kept: r.kept,
+        paths: r.paths,
+    }
+}
+
+#[cfg(not(feature = "tab-http"))]
+fn http_url_import(_: &Services, _: &kludge_ipc::UrlImport) -> ServerMsg {
     ServerMsg::Refused {
         reason: "this kludge was built without the HTTP tab (feature tab-http)".into(),
     }
@@ -2076,6 +2127,77 @@ mod tests {
             ServerMsg::HttpCurlImported(d) => assert!(d.replaced && !d.created_collection),
             other => panic!("{other:?}"),
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `kludge http import <url>` against a running server: the definition
+    /// the CLI fetched is stored here before the reply (a read-only open
+    /// of the file sees it); the same definition URL again updates that
+    /// collection; a text that is not OpenAPI 3 is refused, nothing saved.
+    #[cfg(feature = "tab-http")]
+    #[test]
+    fn http_url_import_is_saved_before_the_reply() {
+        let dir = crate::search::test_dir("url-import-server");
+        let services = crate::app::test_support::test_services_in(&dir);
+        let registry = Arc::new(Registry::new());
+        let spec = |summary: &str| {
+            format!(
+                r#"{{"openapi":"3.0.2","info":{{"title":"Shop API"}},"paths":{{"/items":{{"get":{{"tags":["items"],"summary":"{summary}"}}}},"/health":{{"get":{{"summary":"Health"}}}}}}}}"#
+            )
+        };
+        let req = |text: String| {
+            ClientMsg::HttpUrlImport(kludge_ipc::UrlImport {
+                text,
+                definition: "http://127.0.0.1:9/openapi.json".into(),
+                source: "http://127.0.0.1:9/docs".into(),
+            })
+        };
+        let done = match handle_control(req(spec("List items")), &services, &registry) {
+            ServerMsg::HttpUrlImported(d) => d,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            done,
+            kludge_ipc::UrlImported {
+                collection: "Shop API".into(),
+                source: "http://127.0.0.1:9/docs".into(),
+                definition: "http://127.0.0.1:9/openapi.json".into(),
+                created: true,
+                requests: 2,
+                added: 2,
+                updated: 0,
+                removed: 0,
+                kept: 0,
+                paths: vec!["Shop API/items/List items".into(), "Shop API/Health".into()],
+            }
+        );
+        let ro: Arc<dyn kludge_storage::KvStore> =
+            Arc::new(kludge_storage::SqliteStore::open_read_only(dir.join("kludge.db")).unwrap());
+        let rt = crate::app::test_support::runtime();
+        let rows = kludge_tab_http::list_headless(ro, rt.clone(), "").unwrap();
+        let paths: Vec<&str> = rows.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(paths, done.paths);
+        assert_eq!(rows[0].url, "{{BASE}}/items");
+        match handle_control(req(spec("All items")), &services, &registry) {
+            ServerMsg::HttpUrlImported(d) => {
+                assert!(!d.created && d.updated == 1 && d.added == 0, "{d:?}");
+                assert_eq!(d.collection, "Shop API");
+            }
+            other => panic!("{other:?}"),
+        }
+        let before = services.kv.iter("http/collections", 0, usize::MAX).unwrap();
+        assert_eq!(before.len(), 1);
+        match handle_control(req("<html></html>".into()), &services, &registry) {
+            ServerMsg::Refused { reason } => assert_eq!(
+                reason,
+                "not imported: http://127.0.0.1:9/openapi.json is not an OpenAPI 3 definition"
+            ),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            services.kv.iter("http/collections", 0, usize::MAX).unwrap(),
+            before
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

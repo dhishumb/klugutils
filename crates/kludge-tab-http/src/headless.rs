@@ -568,7 +568,7 @@ pub fn send_edited_headless(
             "a WebSocket request: open it in the HTTP tab".into(),
         ));
     }
-    let job = tab.live_job();
+    let job = tab.send_job();
     let mut notes: Vec<String> = job
         .conn
         .notes
@@ -719,8 +719,64 @@ pub fn token_preset_headless(
     preset_outcome(&rt, &cfg, tab.kv.clone())
 }
 
+/// The auth `kludge http import <url>` fetches with: none, a token
+/// preset's token (`--preset`), or a token read from stdin (`--token -`).
+/// The `Debug` never shows the token.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub enum UrlAuth {
+    #[default]
+    None,
+    /// A preset prefix (any case).
+    Preset(String),
+    /// A bearer token.
+    Token(String),
+}
+
+impl std::fmt::Debug for UrlAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::None => f.write_str("None"),
+            Self::Preset(p) => f.debug_tuple("Preset").field(p).finish(),
+            Self::Token(_) => f.write_str("Token(<given>)"),
+        }
+    }
+}
+
+/// Find the OpenAPI 3 definition `url` leads to (`import::url::discover`)
+/// over `req`'s profile's connection settings (`_proxy`, `_tls_verify`,
+/// the certificates; `Conn::resolve`), with `auth`'s token as `Bearer` on
+/// the URL's origin - a preset's through [`token_preset_headless`]'s path
+/// (the cache, else fetched). Nothing is written but a preset's token in
+/// the token cache.
+pub fn fetch_definition_headless(
+    kv: Arc<dyn KvStore>,
+    rt: Handle,
+    req: &HeadlessReq,
+    url: &str,
+    auth: &UrlAuth,
+) -> Result<crate::import::url::Fetched, crate::import::url::FetchError> {
+    use crate::import::url::{FetchError, discover};
+    let token = match auth {
+        UrlAuth::None => None,
+        UrlAuth::Preset(p) => Some(
+            token_preset_headless(kv.clone(), rt.clone(), req, p)
+                .map_err(FetchError::Failed)?
+                .token,
+        ),
+        UrlAuth::Token(t) => Some(t.clone()),
+    };
+    let tab = open_tab(kv, rt.clone(), req).map_err(FetchError::Failed)?;
+    let conn = tab.conn_for(
+        crate::default_timeout_ms(),
+        true,
+        crate::default_max_redirects(),
+    );
+    let client = conn.client().map_err(FetchError::Failed)?;
+    rt.block_on(discover(&client, url, token.as_deref()))
+}
+
 /// `the presets are A, B` / `it defines no token preset`.
-fn preset_list(found: &[kludge_oauth::PresetId]) -> String {
+pub(crate) fn preset_list(found: &[kludge_oauth::PresetId]) -> String {
     if found.is_empty() {
         "it defines no token preset (<PREFIX>_OAUTH_CLIENT_ID ...)".into()
     } else {

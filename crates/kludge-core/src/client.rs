@@ -260,6 +260,17 @@ pub fn http_curl_import(
     }
 }
 
+/// Store a definition `kludge http import <url>` fetched through the
+/// running server (saved before it replies). `Err` carries the server's
+/// reason.
+#[cfg(feature = "tab-http")]
+pub fn http_url_import(req: kludge_ipc::UrlImport) -> color_eyre::Result<kludge_ipc::UrlImported> {
+    match control(ClientMsg::HttpUrlImport(req))? {
+        ServerMsg::HttpUrlImported(done) => Ok(done),
+        other => Err(color_eyre::eyre::eyre!("unexpected reply: {other:?}")),
+    }
+}
+
 /// Ask a running server for its status.
 fn fetch_status() -> color_eyre::Result<ServerStatus> {
     match control(ClientMsg::Status)? {
@@ -495,6 +506,7 @@ fn paint_loop(
                 | Ok(ServerMsg::KgIndexed(_))
                 | Ok(ServerMsg::HttpImportOk { .. })
                 | Ok(ServerMsg::HttpCurlImported(_))
+                | Ok(ServerMsg::HttpUrlImported(_))
                 | Ok(ServerMsg::NoteAdded { .. }) => {}
                 Err(TryRecvError::Empty) => break,
                 // Server went away.

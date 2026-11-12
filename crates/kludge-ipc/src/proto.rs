@@ -19,7 +19,7 @@ use crate::glyphs::GlyphWidths;
 /// most likely failure while developing this. The handshake rejects it
 /// with an actionable message rather than letting the two sides
 /// misinterpret each other's bytes.
-pub const PROTOCOL_VERSION: u32 = 20;
+pub const PROTOCOL_VERSION: u32 = 21;
 
 /// Stable identifier for a session, handed out at attach.
 pub type SessionId = u32;
@@ -329,6 +329,51 @@ pub struct CurlImported {
     pub replaced: bool,
 }
 
+/// One OpenAPI 3 definition `kludge http import <url>` fetched (protocol
+/// 21): the CLI fetches (with the user's token, which never crosses), the
+/// server stores. Its `Debug` shows the URLs, never the text.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UrlImport {
+    /// The definition's text (JSON or YAML).
+    pub text: String,
+    /// The URL the definition was fetched from.
+    pub definition: String,
+    /// The URL given on the command line.
+    pub source: String,
+}
+
+impl std::fmt::Debug for UrlImport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UrlImport")
+            .field(
+                "text",
+                &format_args!("<{} bytes, not shown>", self.text.len()),
+            )
+            .field("definition", &self.definition)
+            .field("source", &self.source)
+            .finish()
+    }
+}
+
+/// What a [`UrlImport`] did (`kludge http import <url> --json`, field for
+/// field).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UrlImported {
+    pub collection: String,
+    pub source: String,
+    pub definition: String,
+    /// A new collection (else the one from `definition` updated).
+    pub created: bool,
+    pub requests: usize,
+    pub added: usize,
+    pub updated: usize,
+    pub removed: usize,
+    /// Requests no operation made, kept.
+    pub kept: usize,
+    /// Every request's `collection/folder/name`, as `kludge http ls` prints it.
+    pub paths: Vec<String>,
+}
+
 /// One file `kludge <file>[:line[:col]]` asks to edit: `path` absolute
 /// (resolved in the client's cwd, never the server's), `line` / `col`
 /// 1-based.
@@ -501,6 +546,12 @@ pub enum ClientMsg {
     /// name without `replace`, a command kludge cannot read: nothing
     /// saved).
     HttpCurlImport(CurlImport),
+    /// Store an OpenAPI 3 definition the CLI fetched from a link (control
+    /// connection only; protocol 21): `kludge http import <url>` sends
+    /// this when a server runs. A collection from the same definition URL
+    /// is updated. Saved before the reply: [`ServerMsg::HttpUrlImported`]
+    /// or `Refused { reason }` (nothing saved).
+    HttpUrlImport(UrlImport),
 }
 
 /// Server → client. Its `Debug` counts a frame's cells (the screen can
@@ -586,6 +637,8 @@ pub enum ServerMsg {
     /// Reply to [`ClientMsg::HttpCurlImport`]: saved (the row is in the
     /// store before this is sent).
     HttpCurlImported(CurlImported),
+    /// Reply to [`ClientMsg::HttpUrlImport`]: saved.
+    HttpUrlImported(UrlImported),
 }
 
 /// `<N bytes, not shown>` for a `Debug` field.
@@ -755,6 +808,7 @@ impl std::fmt::Debug for ClientMsg {
             ClientMsg::Bye => f.write_str("Bye"),
             ClientMsg::NotesAdd { note } => f.debug_struct("NotesAdd").field("note", note).finish(),
             ClientMsg::HttpCurlImport(c) => f.debug_tuple("HttpCurlImport").field(c).finish(),
+            ClientMsg::HttpUrlImport(u) => f.debug_tuple("HttpUrlImport").field(u).finish(),
         }
     }
 }
@@ -824,6 +878,7 @@ impl std::fmt::Debug for ServerMsg {
             ServerMsg::NoteAdded { id } => f.debug_struct("NoteAdded").field("id", id).finish(),
             ServerMsg::EnvEditOk(e) => f.debug_tuple("EnvEditOk").field(e).finish(),
             ServerMsg::HttpCurlImported(c) => f.debug_tuple("HttpCurlImported").field(c).finish(),
+            ServerMsg::HttpUrlImported(u) => f.debug_tuple("HttpUrlImported").field(u).finish(),
         }
     }
 }

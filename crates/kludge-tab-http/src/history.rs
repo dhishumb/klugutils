@@ -229,6 +229,14 @@ impl HttpTab {
             .and_then(|i| self.envs.get(i))
             .map(|e| e.name.clone());
         let mut req = request_of!(self);
+        // A one-shot auth (`send --edit`'s, the `w` picker's): the preset,
+        // or `Bearer ********` - never its token - and no Authorization
+        // header, as sent.
+        if let Some(a) = &self.sent_auth {
+            req.auth = a.clone();
+            req.headers
+                .retain(|h| !h.key.trim().eq_ignore_ascii_case("authorization"));
+        }
         req.name = request_name
             .as_deref()
             .and_then(|n| n.split_once('/'))

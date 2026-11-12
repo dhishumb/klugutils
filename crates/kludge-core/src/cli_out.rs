@@ -12,7 +12,10 @@
 //! - **Exit codes.** [`EXIT_OK`] 0; [`EXIT_FAILED`] 1 when the thing
 //!   failed (not found, a check failed, a non-2xx with `--fail`):
 //!   [`Out::failure`] or `failed = true`; [`EXIT_USAGE`] 2 for a usage
-//!   error, with the verb's help on stderr: [`Out::usage_error`].
+//!   error, with the verb's help on stderr: [`Out::usage_error`];
+//!   [`EXIT_NEEDS_AUTH`] 3 when the thing needs auth the caller did not
+//!   give (7.7: `kludge http import <url>` answered 401 / 403 - retry with
+//!   `--preset` / `--token -`): [`Out::needs_auth`].
 //! - **Arguments.** [`Args`] takes the flags a verb knows out of its
 //!   arguments (`--x v`, `--x=v`, repeated values, numbers), then the
 //!   positionals; anything unknown is a [`Usage`] error. [`Args::common`]
@@ -44,8 +47,10 @@ pub(crate) struct Out {
     pub notes: Vec<String>,
     /// Exit 1.
     pub failed: bool,
-    /// Exit 2 (wins over `failed`).
+    /// Exit 2 (wins over `failed` and `needs_auth`).
     pub usage: bool,
+    /// Exit 3 (wins over `failed`): needs auth.
+    pub needs_auth: bool,
     pub value: serde_json::Value,
 }
 
@@ -77,6 +82,10 @@ mod quick {
     /// A usage error (unknown flag, missing argument): the verb's help went to
     /// stderr.
     pub(crate) const EXIT_USAGE: i32 = 2;
+    /// The thing needs auth the caller did not give (a 401 / 403): retry
+    /// with a credential (`kludge http import <url>`'s `--preset` /
+    /// `--token -`).
+    pub(crate) const EXIT_NEEDS_AUTH: i32 = 3;
 
     impl Out {
         /// Data: `value` as JSON with `json`, else `text`.
@@ -108,6 +117,16 @@ mod quick {
             }
         }
 
+        /// It needs auth (exit 3) - `why` is one stderr line.
+        #[cfg(feature = "tab-http")]
+        pub(crate) fn needs_auth(why: impl Into<String>) -> Self {
+            Self {
+                notes: vec![why.into()],
+                needs_auth: true,
+                ..Self::default()
+            }
+        }
+
         /// One more stderr line.
         pub(crate) fn note(mut self, line: impl Into<String>) -> Self {
             self.notes.push(line.into());
@@ -118,6 +137,8 @@ mod quick {
         pub(crate) fn code(&self) -> i32 {
             if self.usage {
                 EXIT_USAGE
+            } else if self.needs_auth {
+                EXIT_NEEDS_AUTH
             } else if self.failed {
                 EXIT_FAILED
             } else {

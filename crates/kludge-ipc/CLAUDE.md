@@ -203,7 +203,15 @@ embeddings check` reading the server's re-embed; codec tests
 `control_messages_round_trip`) to 19; `ClientMsg::OpenTab.targets`
 (`kludge --tab http --request <path> --profile <p>`, `kl http open`;
 codec tests `open_tab_with_targets_round_trips`, `the_protocol_is_20`)
-to 20. An older server meets a 7.4 client at the handshake: `Hello`'s
+to 20; `ClientMsg::HttpUrlImport(UrlImport { text, definition, source })`
+/ `ServerMsg::HttpUrlImported(UrlImported { collection, source,
+definition, created, requests, added, updated, removed, kept, paths })`
+(`kludge http import <url>`, 7.7: the CLI fetches, the server stores
+with `import::import_spec`; the definition's text crosses, the user's
+token never does; `UrlImport`'s `Debug` shows the URLs and the text's
+length only - codec tests `control_messages_round_trip`,
+`a_url_import_debug_never_shows_the_definition`, `the_protocol_is_21`)
+to 21. An older server meets a 7.4 client at the handshake: `Hello`'s
 protocol differs, so it refuses before `Welcome` with the stale-daemon
 message (`kludge server restart`) - the new `OpenTab` never reaches it.
 
