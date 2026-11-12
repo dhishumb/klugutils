@@ -1,0 +1,182 @@
+//! A debugpy attach with `connect` connects straight to the program's
+//! `debugpy --listen` port (8.0, debug sets): no adapter process, the
+//! socket's close is `Disconnected`, a closed port `ConnectFailed`.
+use super::*;
+use std::time::Duration;
+use tokio::io::AsyncWriteExt;
+
+fn attach(port: Option<i64>, adapter: &str) -> LaunchConfig {
+    let mut extra = HashMap::new();
+    if let Some(port) = port {
+        extra.insert(
+            "connect".to_string(),
+            toml::Value::Table(toml::map::Map::from_iter([(
+                "port".to_string(),
+                toml::Value::Integer(port),
+            )])),
+        );
+    }
+    LaunchConfig {
+        name: "app".into(),
+        adapter: adapter.into(),
+        program: String::new(),
+        request: LaunchRequest::Attach,
+        args: Vec::new(),
+        cwd: None,
+        env: HashMap::new(),
+        extra,
+        adapter_command: None,
+        adapter_args: None,
+        pre_launch: None,
+        extra_env: Vec::new(),
+        source: Default::default(),
+    }
+}
+
+/// Only a debugpy attach with a `connect` port connects directly; the
+/// host defaults to 127.0.0.1.
+#[test]
+fn a_debugpy_attach_with_connect_connects_directly() {
+    assert_eq!(
+        direct_connect_addr(&attach(Some(5678), "debugpy")).as_deref(),
+        Some("127.0.0.1:5678")
+    );
+    let mut host = attach(Some(9), "debugpy");
+    if let Some(toml::Value::Table(t)) = host.extra.get_mut("connect") {
+        t.insert("host".into(), toml::Value::String("localhost".into()));
+    }
+    assert_eq!(direct_connect_addr(&host).as_deref(), Some("localhost:9"));
+    assert_eq!(direct_connect_addr(&attach(None, "debugpy")), None);
+    assert_eq!(direct_connect_addr(&attach(Some(9), "js-debug")), None);
+    let mut launch = attach(Some(9), "debugpy");
+    launch.request = LaunchRequest::Launch;
+    assert_eq!(direct_connect_addr(&launch), None);
+    let mut custom = attach(Some(9), "debugpy");
+    custom.adapter_command = Some("python3".into());
+    assert_eq!(direct_connect_addr(&custom), None);
+}
+
+async fn write_msg(w: &mut tokio::net::tcp::OwnedWriteHalf, v: Value) {
+    let body = serde_json::to_vec(&v).unwrap();
+    w.write_all(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes())
+        .await
+        .unwrap();
+    w.write_all(&body).await.unwrap();
+    w.flush().await.unwrap();
+}
+
+/// The next event; 60 s catches a hang, it is not the assertion.
+fn next(rx: &std_mpsc::Receiver<DapEvent>) -> DapEvent {
+    rx.recv_timeout(Duration::from_secs(60)).expect("an event")
+}
+
+/// A direct attach talks DAP over the socket (no adapter process):
+/// `initialize`, then `attach`; the program closing the socket ends the
+/// session with `Disconnected`, the actor's last event.
+#[test]
+fn a_direct_attach_speaks_dap_and_a_close_is_disconnected() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let listener = rt
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (seen_tx, seen_rx) = std_mpsc::channel::<String>();
+    rt.spawn(async move {
+        let (sock, _) = listener.accept().await.unwrap();
+        let (r, mut w) = sock.into_split();
+        let mut r = tokio::io::BufReader::new(Box::new(r) as server::DapReader);
+        for _ in 0..2 {
+            let Ok(Some(Message::Request { seq, command, .. })) = server::read_one(&mut r).await
+            else {
+                return;
+            };
+            let _ = seen_tx.send(command.clone());
+            write_msg(
+                &mut w,
+                serde_json::json!({"seq": seq, "type": "response", "request_seq": seq,
+                    "success": true, "command": command, "body": {}}),
+            )
+            .await;
+            if command == "attach" {
+                write_msg(
+                    &mut w,
+                    serde_json::json!({"seq": 9, "type": "event", "event": "initialized"}),
+                )
+                .await;
+            }
+        }
+        // The app restarts: the socket closes.
+    });
+    let dap = DapManager::new(
+        rt.handle().clone(),
+        DebugConfig::parse("trace = false").unwrap(),
+    );
+    let (_session, rx) = dap.start(attach(Some(port as i64), "debugpy")).unwrap();
+    let mut events = Vec::new();
+    loop {
+        let ev = next(&rx);
+        let done = matches!(ev, DapEvent::Disconnected);
+        events.push(format!("{ev:?}"));
+        if done {
+            break;
+        }
+    }
+    assert_eq!(seen_rx.recv().unwrap(), "initialize");
+    assert_eq!(seen_rx.recv().unwrap(), "attach");
+    assert!(events.iter().any(|e| e == "Initialized"), "{events:?}");
+    assert_eq!(events.last().map(String::as_str), Some("Disconnected"));
+}
+
+/// Nothing listening: `ConnectFailed`, then `Terminated`.
+#[test]
+fn a_closed_port_is_connect_failed_then_terminated() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let dap = DapManager::new(
+        rt.handle().clone(),
+        DebugConfig::parse("trace = false").unwrap(),
+    );
+    let (_session, rx) = dap.start(attach(Some(port as i64), "debugpy")).unwrap();
+    match next(&rx) {
+        DapEvent::ConnectFailed(m) => {
+            assert!(
+                m.starts_with(&format!("dap: connect 127.0.0.1:{port}: ")),
+                "{m}"
+            )
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(next(&rx), DapEvent::Terminated));
+    // A sibling is a separate manager: its own session slot.
+    let sib = dap.sibling();
+    assert!(sib.current().is_none());
+    assert!(dap.current().is_some());
+}
+
+/// A debug set's attach: debugpy connects to the port directly; node
+/// goes through js-debug as a `pwa-node` attach on 127.0.0.1.
+#[test]
+fn attach_to_port_per_adapter() {
+    let c = LaunchConfig::attach_to_port("demo/api".into(), false, 5678, "/r/api".into());
+    assert_eq!(
+        (c.name.as_str(), c.adapter.as_str()),
+        ("demo/api", "debugpy")
+    );
+    assert_eq!(c.request, LaunchRequest::Attach);
+    assert_eq!(c.cwd.as_deref(), Some("/r/api"));
+    assert_eq!(direct_connect_addr(&c).as_deref(), Some("127.0.0.1:5678"));
+    let args = launch_args(&c);
+    assert_eq!(args["request"], "attach");
+    assert_eq!(args["connect"]["port"], 5678);
+    assert!(args.get("program").is_none(), "{args}");
+    let n = LaunchConfig::attach_to_port("demo/web".into(), true, 9229, "/r/web".into());
+    assert_eq!(n.adapter, "js-debug");
+    assert_eq!(direct_connect_addr(&n), None);
+    let args = launch_args(&n);
+    assert_eq!(args["type"], "pwa-node");
+    assert_eq!(args["port"], 9229);
+    assert_eq!(args["address"], "127.0.0.1");
+}

@@ -292,6 +292,14 @@ You are an assistant embedded in `kludge`, a Ratatui-based terminal app with mul
 - `:wdel <name>` - Delete a workspace
 - `<leader> w n` - Cycle to next workspace (sorted by name)
 - `<leader> w p` - Cycle to previous workspace
+- `<leader> w 1..9` - Workspace N: in a debug set its Nth app, else the Nth saved workspace by name
+### Editor - debug sets (kludge debug --set)
+- `kludge debug --set <name> --app <app>=<root>:<port>:<adapter>` - A session with one workspace and one attached debugger (debugpy / node) per app; the header lists 1 api [attached]  2 web [stopped]  3 worker [off] (waiting, failed)
+- `<leader> w 1..9` - Switch to the set's Nth app: its workspace (buffers, splits, explorer at its root) and its debugger in the panel
+- `<leader> d d` - This app's debugger off (disconnected, the app keeps running, breakpoints kept) / on (attached again)
+- `<leader> d g` - Go to the other stopped app (named on the status line: also stopped: <app> at <file>:<line>)
+- `(a stop)` - An app that stops brings its workspace to the front at the line, unless the front app is stopped too
+- `(app restarted)` - Its debugger waits and attaches again by itself (every 1 s, backing off to 5 s), breakpoints re-sent
 ### Editor - debug (F-keys, with <leader> d fallback)
 - `F9 | <leader> d b` - Toggle breakpoint at cursor line
 - `F5 | <leader> d c (or Enter)` - Open launch picker (the `debug` document, then .vscode/launch.json) / continue if stopped

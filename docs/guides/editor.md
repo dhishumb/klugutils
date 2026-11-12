@@ -455,3 +455,35 @@ server, say). Stopping an attach session (`S-F5`, `<leader> d s`)
 disconnects and leaves the program running; `<leader> d r` disconnects
 and attaches again. A launch.json `"request": "attach"` configuration
 is imported the same way.
+
+## Debug sets: several apps, one workspace each
+
+`kludge debug --set <name> --app <app>=<root>:<port>:<adapter> ...`
+opens a session on the Editor with one workspace per app (its own
+buffers and splits, the explorer at its root) and a debugger attached
+to each - apps that already listen: `python -m debugpy --listen <port>
+app.py` (`debugpy`) or `node --inspect=<port> app.js` (`node`). The
+root may be relative to where you run it. The top row lists the apps -
+`1 api [attached]  2 web [stopped]  3 worker [off]` (also `waiting`,
+`failed`) - with the one in front highlighted, then the buffers.
+
+- **A stop switches.** When an app hits a breakpoint while another is in
+  front, its workspace comes forward at the line (the debug panel shows
+  the front app's debugger). If the app in front is stopped too, kludge
+  stays and the status line says `also stopped: <app> at <file>:<line>
+  - <leader> d g goes there`.
+- **`<leader> w 1`..`9`** switches to the set's Nth app (outside a set:
+  the Nth saved workspace by name). **`<leader> d d`** turns this app's
+  debugger off (it disconnects; the app keeps running, breakpoints are
+  kept) and on again. **`<leader> d g`** goes to the other stopped app.
+- **Breakpoints** go to the app whose root holds the file, whichever app
+  is in front; a file under no app's root keeps its breakpoint and the
+  status line says so.
+- **A restarted app** is attached again by itself: its debugger shows
+  `waiting` and retries every second, backing off to five, then sends
+  the breakpoints again.
+- **The set is remembered by name**: `kludge debug --set <name>` alone
+  opens it again with the same apps, on / off states and workspaces.
+  Given `--app` values replace the list for that run (an app left out
+  keeps its workspace for next time). Completions offer the sets and,
+  after `--app`, their apps.

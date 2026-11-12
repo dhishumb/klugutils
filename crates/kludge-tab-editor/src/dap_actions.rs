@@ -439,6 +439,11 @@ impl EditorTab {
         if self.dap_restart_run() {
             return;
         }
+        // A debug set: the front app detached and attached again.
+        if self.debug_set.is_some() {
+            self.debug_set_restart_front();
+            return;
+        }
         let Some(launch) = self.dap_last_launch.clone() else {
             self.set_status(
                 "dap: nothing to restart - F5 picks a launch".into(),

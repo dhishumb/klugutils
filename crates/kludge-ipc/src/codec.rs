@@ -638,11 +638,12 @@ mod tests {
     }
 
     /// `ClientMsg::HttpUrlImport` / `ServerMsg::HttpUrlImported` (7.7,
-    /// `kludge http import <url>`) changed the protocol's shape (20 was
-    /// `OpenTab`'s `targets`).
+    /// `kludge http import <url>`) made it 21; the editor's
+    /// `debug-set:<json>` target (`kludge debug --set`, 8.0) is 22, so an
+    /// older server does not drop the set silently.
     #[test]
-    fn the_protocol_is_21() {
-        assert_eq!(crate::proto::PROTOCOL_VERSION, 21);
+    fn the_protocol_is_22() {
+        assert_eq!(crate::proto::PROTOCOL_VERSION, 22);
     }
 
     /// `kludge --tab http --request <path> --profile <p>`: the tab and its

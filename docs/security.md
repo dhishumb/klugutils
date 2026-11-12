@@ -91,6 +91,7 @@ What a chat turn's **context block** holds (`render_context_block`):
 | Git tab: `gh pr list` | GitHub (gh's own config) | every refresh, at most once a minute, the PRs pane | gh's request | auto while the Git tab refreshes |
 | Git tab: push / pull / fetch / `gh` writes | the repo's remotes, GitHub | the user's key | git / gh as usual | yes |
 | DAP adapters | `127.0.0.1:<port>` the adapter prints | a debug launch | DAP messages | yes |
+| Debug sets, debugpy attach (8.0) | `127.0.0.1:<port>` given with `--app` (or a `[[launch]]` debugpy attach's `connect`): the program's own `debugpy --listen` | `kludge debug --set`, then a retry every 1-5 s while an app is enabled and not attached | DAP messages | yes |
 
 ### Network: kludge itself
 

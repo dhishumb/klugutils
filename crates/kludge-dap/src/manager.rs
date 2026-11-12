@@ -71,6 +71,20 @@ pub enum DapEvent {
     },
     /// Adapter says the debug session ended. v1 just clears UI state.
     Terminated,
+    /// The connection to the adapter closed (its process ended, or the
+    /// app a direct attach was connected to restarted) - sent once, as
+    /// the actor's last event, whether or not `Terminated` came first.
+    Disconnected,
+    /// A direct attach (`debugpy` attach with `connect`) could not reach
+    /// its address: `dap: connect <host:port>: <error>`. `Terminated`
+    /// follows. Only the protocol trace logs it (a debug set retries
+    /// quietly); the editor's own launch says it on the status line.
+    ConnectFailed(String),
+    /// The adapter refused `initialize` / `launch` / `attach` (the
+    /// console's `dap: <command> failed: <message>` line, sent after it;
+    /// debugpy: `Server[pid=..] is already being debugged.`). The session
+    /// stays up as before; a debug set marks the app `failed`.
+    StartFailed(String),
     Exited(i64),
     /// Adapter accepted a `setBreakpoints` and reported which actually
     /// resolved (DAP returns one entry per request, with a `verified`
@@ -505,6 +519,14 @@ pub struct DapManager {
 }
 
 impl DapManager {
+    /// A second manager on the same runtime with the same launch
+    /// configurations and its own trace ring and session slot: one per
+    /// app of a debug set, so each app's debugger and console stand
+    /// alone (the per-session rule holds - siblings are this session's).
+    pub fn sibling(&self) -> Self {
+        Self::new(self.rt.clone(), self.config())
+    }
+
     pub fn new(rt: Handle, config: DebugConfig) -> Self {
         let trace = crate::trace::DapTrace::open(config.resolved_trace_path());
         trace.log_debug(&format!(
@@ -591,8 +613,35 @@ impl DapManager {
         // can start polling immediately.
         let event_tx_for_actor = event_tx_sync.clone();
         let launch_for_actor = launch.clone();
+        let direct = direct_connect_addr(&launch);
         let _spawn_guard = self.rt.enter();
         self.rt.spawn(async move {
+            // A debugpy attach with `connect`: the program runs `debugpy
+            // --listen`, whose adapter (inside the debuggee) is the DAP
+            // server - connect to it as VS Code does, spawn nothing.
+            if let Some(addr) = direct {
+                trace.log_debug(&format!("tcp: connecting to {addr} (direct attach)"));
+                let io = match server::connect_tcp(None, &addr).await {
+                    Ok(io) => io,
+                    Err(e) => {
+                        let msg = format!("dap: connect {addr}: {e}");
+                        trace.log_debug(&msg);
+                        let _ = event_tx_for_actor.send(DapEvent::ConnectFailed(msg));
+                        let _ = event_tx_for_actor.send(DapEvent::Terminated);
+                        return;
+                    }
+                };
+                run_actor(
+                    io,
+                    launch_for_actor,
+                    Some(addr),
+                    cmd_rx,
+                    event_tx_for_actor,
+                    trace_for_actor,
+                )
+                .await;
+                return;
+            }
             // Use the (already variable-substituted) launch cwd so
             // adapter build artifacts (delve's __debug_bin*, etc.)
             // land in the user's project, not in kludge's own dir.
@@ -673,7 +722,7 @@ impl DapManager {
                         Box::new(stdout.into_inner()) as server::DapReader,
                     );
                     let writer: server::DapWriter = Box::new(stdin);
-                    server::AdapterIo { child, reader, writer }
+                    server::AdapterIo { child: Some(child), reader, writer }
                 }
                 AdapterTransport::Tcp => {
                     // delve's `dlv dap` listens on TCP and prints
@@ -744,7 +793,7 @@ impl DapManager {
                     drop(stdin);
                     trace.log_debug(&format!("tcp: connecting to {addr}"));
                     listen_addr = Some(addr.clone());
-                    match server::connect_tcp(child, &addr).await {
+                    match server::connect_tcp(Some(child), &addr).await {
                         Ok(io) => io,
                         Err(e) => {
                             trace.log_debug(&format!("tcp connect to {addr} failed: {e}"));
@@ -1474,7 +1523,7 @@ async fn run_actor(
     event_tx: std_mpsc::Sender<DapEvent>,
     trace: crate::trace::DapTrace,
 ) {
-    let (inbox_tx, mut inbox_rx) = mpsc::unbounded_channel::<(SessionId, Message)>();
+    let (inbox_tx, mut inbox_rx) = mpsc::unbounded_channel::<(SessionId, Option<Message>)>();
     // Active session always lives at top-level. Parked sessions
     // (vscode-js-debug children that aren't currently the focus)
     // sit in `parked_sessions` until a Stopped event from one of
@@ -1607,6 +1656,18 @@ async fn run_actor(
             }
             tagged = inbox_rx.recv() => {
                 let Some((source_session, msg)) = tagged else { break };
+                // A connection closed: the bootstrap one is the adapter
+                // itself (or, attached directly, the program) - the
+                // session is over. A js-debug child's close is its own.
+                let Some(msg) = msg else {
+                    if source_session == 0 {
+                        trace.log_debug("connection closed; session over");
+                        trace.flush_partial_output(std::time::Duration::ZERO);
+                        let _ = event_tx.send(DapEvent::Disconnected);
+                        break;
+                    }
+                    continue;
+                };
                 let from_parked = source_session != active_session_id;
                 // Auto-promote: if a parked session fires a
                 // `Stopped` event, swap it into the active slot so
@@ -1734,7 +1795,8 @@ async fn run_actor(
                         // (the housekeeping line above is the protocol
                         // view's).
                         if let Some(line) = start_failure_line(command, message.as_deref()) {
-                            emit_output(&event_tx, &trace, "stderr", line);
+                            emit_output(&event_tx, &trace, "stderr", line.clone());
+                            let _ = event_tx.send(DapEvent::StartFailed(line));
                         }
                     } else if phase == HandshakePhase::SentInitialize && command == "initialize" {
                         // Capture `exceptionBreakpointFilters` so the
@@ -1806,7 +1868,32 @@ async fn run_actor(
         }
     }
 
-    let _ = io.child.kill().await;
+    if let Some(child) = io.child.as_mut() {
+        let _ = child.kill().await;
+    }
+}
+
+/// Where a direct attach connects: a `debugpy` attach (no
+/// `adapter_command`) whose `[launch.extra] connect` names a `port`
+/// (`host` defaults to `127.0.0.1`). debugpy's `--listen` port is its
+/// adapter's DAP server (VS Code connects to it directly), so spawning
+/// a second adapter and passing it `connect` would wait for a server
+/// that never comes.
+fn direct_connect_addr(launch: &LaunchConfig) -> Option<String> {
+    if launch.request != LaunchRequest::Attach
+        || launch.adapter != "debugpy"
+        || launch.adapter_command.is_some()
+    {
+        return None;
+    }
+    let connect = launch.extra.get("connect")?.as_table()?;
+    let port = connect.get("port")?.as_integer()?;
+    let host = connect
+        .get("host")
+        .and_then(|h| h.as_str())
+        .filter(|h| !h.is_empty())
+        .unwrap_or("127.0.0.1");
+    Some(format!("{host}:{port}"))
 }
 
 /// Respond to vscode-js-debug's `startDebugging` reverse-request:
@@ -3405,3 +3492,7 @@ mod debugpy_tests {
         std::fs::remove_dir_all(&root).ok();
     }
 }
+
+#[cfg(test)]
+#[path = "direct_attach_tests.rs"]
+mod direct_attach_tests;

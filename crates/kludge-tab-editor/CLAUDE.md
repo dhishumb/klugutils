@@ -558,12 +558,13 @@ and just opens the file into the current workspace.
 
 | Command              | Action                                   |
 | -------------------- | ---------------------------------------- |
-| `:wsave <name>`      | Save the current state under `<name>`. Scratch buffers are skipped (only on-disk paths persist). |
+| `:wsave <name>`      | Save the current state under `<name>`. Scratch buffers are skipped (only on-disk paths persist). Each file buffer's cursor is saved too (`WorkspaceData::cursors`, 8.0; `#[serde(default)]`, an older row loads with cursors at the top). |
 | `:wload <name>`      | Restore. Unsaved buffers are kept in the shared document store rather than blocking the switch — re-open the path to get back to them. |
 | `:wlist`             | Show all saved workspace names           |
 | `:wdel <name>`       | Delete a workspace                       |
 | `<leader> w n`       | Cycle to next workspace (sorted by name). Starts from current if loaded, else first. |
 | `<leader> w p`       | Cycle to previous workspace              |
+| `<leader> w 1`..`9`  | The Nth workspace in that same name order (refused while a buffer is dirty, as `w n`); in a debug set, the set's Nth app instead (below) |
 | `<leader> w` then `Esc` | Cancel the chord                      |
 
 To open a file: press `E` (capital) on it in the Files tab, or
@@ -979,6 +980,122 @@ python3` without one): `expand_a_variable_fetches_its_children_and_h_collapses`,
 `an_attach_config_sends_attach_and_stop_disconnects_without_killing`,
 `help_here_lists_expand_set_and_watch`; glyph screen
 `editor:debug-variables` (also `@200x40`; `show_sample_debug_variables`).
+
+## Debug sets (`src/debug_set.rs`, 8.0)
+
+`kludge debug --set <name> --app <app>=<root>:<port>:<adapter>...`
+(kludge-core `debug_cmd.rs`; `docs/plans/debug-sets.md`, the contract
+Pluck builds on) opens a session with `Tab::open_target("debug-set:<json>")`
+(`kludge_tab_api::TARGET_DEBUG_SET`, `DebugSetOpen { name, apps: [{app,
+root, port, adapter}] }`; no apps = the remembered ones). `merge_open`
+(pure): with `--app` values those apps in order, a remembered app of the
+same name keeping its `enabled`, a new one on, a remembered one not given
+dropped from the run (its workspace row stays); the front is the
+remembered front when still there, else the first. An unknown set:
+`debug: no debug set `x`` on the status line, nothing opened.
+
+**The state** (`debug_set: Option<DebugSetState>`): `apps: Vec<AppDbg {
+cfg: DebugApp, slot: DapSlot, events, link: Link, .. }>`, `front`,
+`also_stopped`, `normal` (the editor's own debugger, F5 outside a set,
+while the set is open), `clock` (tests). Each app has its own
+`DapManager` (`DapManager::sibling` of the session's: its own trace ring,
+so the console shows that app's lines) and its own workspace row
+`<set>/<app>` (`editor/workspaces`: buffers, splits, cursors; a new one
+is the explorer at the app's root). **The front app's debugger is the
+editor's**: `swap_dap_slot` swaps `dap`, `dap_session`, `dap_state`, the
+exception filters, `dap_caps` and `dap_last_launch` between the tab and
+the app's `DapSlot`, so the panel, the step keys, the REPL, the
+variables are the single-session code. `debug_set_switch(i)` saves the
+workspace left (`workspace_save_silent`), swaps the slots, loads `i`'s
+workspace (`debug_set_load_workspace`: `reset_for_workspace_switch` +
+`workspace_load`, `current_project_root` = the app's root; a dirty file
+buffer survives in `SharedDocs`; a dirty scratch refuses the switch),
+clears the panel and rebuilds the console from the new manager's trace
+(`dap_panel_reset`), replays a stop (`debug_set_replay_stop`: the stack
+and threads asked again, `seek_to_stopped`) and saves the set row. While
+a set is open `open_path` never switches the project auto-workspace,
+`flush_auto_workspace` / `checkpoint` save `<set>/<front app>` (and the
+row), F5 with nothing attached says `debug set: <app> is <word> -
+<leader> d d ...` (no picker), `S-F5` / `<leader> d s` is `<leader> d d`'s
+off, `<leader> d r` detaches and attaches again
+(`debug_set_restart_front`).
+
+**Every app's events** drain in `poll_debug_set` (from `poll`, front or
+not; `self.dap_events` stays `None` in a set): each tagged with the app's
+`epoch` (bumped when a session ends or is replaced, so a dead session's
+queued events are dropped). The front's go through `apply_dap_event`
+(its `Initialized` arm pushes `front_breakpoint_paths()` - in a set only
+the files under the front app's root); a background app's are handled
+here: `Initialized` -> its files' breakpoints + `configurationDone`,
+`ExceptionFilters` -> its defaults set, `Stopped` -> its state and, with
+no location (kludge-dap never carries one), a `stackTrace` whose answer
+(`stop_rx`) gives the file and line, then `debug_set_bg_stopped`: switch
+to it (and `TabAction::ActivateTab("Editor")`) unless the front is
+stopped or the previous stop was within `STOP_COALESCE` (250 ms) - then
+`also_stopped` and `also stopped: <app> at <file relative to its
+root>:<line> - <leader> d g goes there`. `Output` of a background app is
+only in its trace.
+
+**Links** (`Link`): `Attaching` (connecting / handshake) -> `Attached`
+(`Initialized`; `attached: <app> (127.0.0.1:<port>)` in its console);
+`Terminated` / `Exited` / `Disconnected` / `ConnectFailed` / the receiver
+gone -> `debug_set_ended`: `Waiting { at }` while enabled (a drop from
+`Attached` after `REATTACH_EVERY` (1 s), each failed attempt doubling the
+wait up to `REATTACH_MAX` (5 s)), `Off` when disabled; a drop of the
+front from `Attached` runs the `Terminated` arm once (`terminated` in the
+console) and says `debug set: <app> disconnected - attaching again when
+it listens`; a never-attached attempt ends quietly. `poll_debug_set`
+attaches every enabled `Waiting` app whose `at` has passed
+(`debug_now()`: `DebugSetState::clock` in tests, else `Instant::now()`);
+`DapManager::start` connects on the runtime. `AdapterMissing` (js-debug
+not installed) and `StartFailed` (the program refused the attach -
+debugpy holds one client: another session's set has it) ->
+`debug_set_fail`: the session disconnected, `Failed`, `debug set: <app>:
+<why> - <leader> d d twice tries again` (no retry).
+Breakpoints: `push_breakpoints_for` routes by `debug_set_route(path)` -
+the app whose root holds the file (`owner_of`, the longest root when
+roots nest), whichever is in front; a file under no app's root keeps its
+breakpoints and says `breakpoint kept: <file> is under no app of set
+<name>`; a reattach re-sends them on `Initialized`.
+
+**Keys**: `<leader> w 1`..`9` (`workspace_nth`: the set's Nth app, else
+the Nth saved workspace by name), `<leader> d d`
+(`debug_set_toggle_front`: off = `terminate()` - `disconnect {
+terminateDebuggee: false }`, the app runs on - breakpoints kept,
+`debug set: <app> off - breakpoints kept; <leader> d d attaches again`;
+on = attach now), `<leader> d g` (`debug_set_go_stopped`); outside a set
+`d d` / `d g` say `no debug set open - kludge debug --set <name> opens
+one`. The explorer sidebar's leader takes the `w` and `d` groups too (a
+new app's workspace is the explorer alone). All in `LEADER_TREE` /
+`EXPLORER_LEADER_TREE`, the `Editor - debug sets` help section, the
+normal Here row.
+
+**The header**: while a set is open the buffer bar's row starts with `1
+api [attached]  2 web [stopped]  3 worker [off]` (`debug_set_header`;
+words `attached` / `stopped` / `off` / `waiting` / `failed`, the front
+black on LightCyan, the others coloured by state), then `│` and the
+buffers; with no buffer open the empty state keeps that one row for it.
+ASCII only; glyph screen `editor:debug-set-header`
+(`show_sample_debug_set`).
+
+**Remembered**: KV `editor/debug_sets` (`DEBUG_SETS_TREE`), key = the
+name, `DebugSetRow { v: 1, name, apps: [{app, root, port, adapter,
+enabled}], front }`, saved on open, a switch, `d d`, and checkpoint
+(`debug_set_save`). `load_set` / `set_names` are the CLI's and the
+completions' readers. Two sessions each with a set share nothing (the
+managers are each session's siblings).
+
+Tests: `debug_set::tests` (`merge_open`, `owner_of`, the row's JSON, the
+attach configs), `debug_set_tests` (Python fake programs listening on
+127.0.0.1 with a control port; `skipped: no python3` without one):
+`a_set_attaches_both_routes_breakpoints_and_follows_stops`,
+`off_on_and_reattach_after_a_restart`,
+`a_second_stop_within_the_coalesce_window_stays`,
+`a_set_is_remembered_by_name`, `two_sessions_do_not_share_debuggers`,
+`a_refused_attach_is_failed`, `the_keys_outside_a_set`,
+`the_header_is_one_ascii_row`; kludge-core's
+`app_debug_set_tests::the_set_opens_and_its_keys_work_through_the_shell`
+(the `OpenTab` target and `<leader> d d` / `w N` through `App`).
 
 ## The `?` Here section (`EditorTab::here`)
 

@@ -92,6 +92,39 @@ debugpy attach example (`connect = { host, port }`). Tests:
 `config::tests::the_attach_example_parses_and_launch_is_not_written`,
 `launch_env_tests::attach_request_is_sent_as_attach`.
 
+**A debugpy attach connects directly (8.0).** `python -m debugpy --listen
+<port>` runs debugpy's adapter inside the program, listening for the
+client - the port is a DAP server (VS Code connects to it; debugpy's
+`clients.py`: "If connect is specified, this is attach-by-socket in which
+the server has spawned the adapter via debugpy.listen()"). Spawning a
+second `debugpy.adapter` and passing it `connect` would wait for a server
+connection that never comes. So `direct_connect_addr(launch)` - a
+`debugpy` attach, no `adapter_command`, `[launch.extra] connect` with a
+`port` (`host` default `127.0.0.1`) - makes `DapManager::start` connect
+to that address and run the actor over the socket with no adapter process
+(`AdapterIo::child` is `Option<Child>`). Nothing listening:
+`DapEvent::ConnectFailed("dap: connect <addr>: <err>")` (a protocol-view
+line only; the editor's own launch puts it on the status line and the
+console) then `Terminated`. `LaunchConfig::attach_to_port(name, node,
+port, cwd)` builds a debug set's attach: debugpy as above, node a
+js-debug `pwa-node` attach on `127.0.0.1:<port>`. Tests:
+`direct_attach_tests` (the address rule, a fake listener answering
+`initialize` / `attach`, a closed port, `attach_to_port`).
+
+**The connection closing is an event (8.0).** The reader sends `(id,
+None)` after its last message (same channel, so it comes after them);
+the bootstrap connection's (id 0) ends the actor with
+`DapEvent::Disconnected` (its last event, `terminated` or not) - an
+adapter that died, or an attached program that restarted. The editor
+treats it as `Terminated` while its session is live; a debug set waits
+and reattaches. A refused `initialize` / `launch` / `attach` also sends
+`DapEvent::StartFailed(line)` after its console line (debugpy refuses a
+second client: `Server[pid=..] is already being debugged.`); the session
+stays up as before, a debug set marks the app `failed`.
+`DapManager::sibling()` is a second manager on the same
+runtime and config with its own trace ring and session slot (one per
+debug-set app).
+
 `pre_launch` is a shell command run via `sh -c` in the launch's
 `cwd` before the adapter spawns — e.g. `cargo build --package
 ${cargoPackageName}` for Rust templates. Non-zero exit aborts the

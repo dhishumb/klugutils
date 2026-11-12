@@ -6485,6 +6485,23 @@ mod glyph_guard_tests {
         press(&mut app, KeyCode::Char(' '), NONE);
         press(&mut app, KeyCode::Char('l'), NONE);
         type_str(&mut app, ":q\n");
+        // A debug set's header (8.0): three apps, states mixed, on the
+        // buffer bar's row.
+        if let Some(&ed) = app.roles.get(&TabRole::Editor) {
+            let tab = app.tab_mut(ed).as_any_mut().unwrap();
+            tab.downcast_mut::<EditorTab>().unwrap().show_sample_debug_set(true);
+        }
+        let buf = snapshot(&mut app, W, H);
+        assert!(
+            screen_text(&buf).contains("1 api [attached]  2 web [stopped]  3 worker [off]"),
+            "{}",
+            screen_text(&buf)
+        );
+        out.push(("editor:debug-set-header".into(), buf));
+        if let Some(&ed) = app.roles.get(&TabRole::Editor) {
+            let tab = app.tab_mut(ed).as_any_mut().unwrap();
+            tab.downcast_mut::<EditorTab>().unwrap().show_sample_debug_set(false);
+        }
 
         // Cloud: every view not configured (no keys in the profile), then
         // the three views over the mocks - lists, details, the filter
@@ -12462,6 +12479,10 @@ mod git_status_key_tests {
 #[cfg(test)]
 #[path = "app_edit_session_tests.rs"]
 mod app_edit_session_tests;
+
+#[cfg(test)]
+#[path = "app_debug_set_tests.rs"]
+mod app_debug_set_tests;
 
 #[cfg(test)]
 #[path = "app_local_chat_tests.rs"]

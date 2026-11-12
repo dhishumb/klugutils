@@ -269,6 +269,28 @@ impl Names {
             .unwrap_or_default()
     }
 
+    /// The remembered debug sets' names (`debug --set`).
+    fn debug_sets(&self) -> Vec<String> {
+        self.kv()
+            .map(|kv| kludge_tab_editor::debug_set::set_names(&*kv))
+            .unwrap_or_default()
+    }
+
+    /// Set `name`'s remembered apps as `--app` takes them
+    /// (`api=/srv/api:5678:debugpy`).
+    fn debug_set_apps(&self, name: &str) -> Vec<String> {
+        let Some(row) = self
+            .kv()
+            .and_then(|kv| kludge_tab_editor::debug_set::load_set(&*kv, name))
+        else {
+            return Vec::new();
+        };
+        row.apps
+            .iter()
+            .map(|a| format!("{}={}:{}:{}", a.app, a.root, a.port, a.adapter.name()))
+            .collect()
+    }
+
     /// Every profile's name.
     fn profiles(&self) -> Vec<String> {
         self.kv()
@@ -570,6 +592,33 @@ fn tab_words(n: &Names, rest: &[String], cur: &str) -> Vec<String> {
     )
 }
 
+/// After `kludge debug`: `vscode` (then a directory: the file fallback) or
+/// the set flags; `--set` the remembered sets, `--app` the remembered apps
+/// of the set on the line.
+fn debug_words(n: &Names, rest: &[String]) -> Vec<String> {
+    let flags = || ["--set", "--app"].map(String::from).to_vec();
+    match rest.first().map(String::as_str) {
+        None => {
+            let mut v = vec!["vscode".to_string()];
+            v.extend(flags());
+            v
+        }
+        Some("vscode") => Vec::new(),
+        Some(_) => match rest.last().map(String::as_str) {
+            Some("--set") => n.debug_sets(),
+            Some("--app") => {
+                let set = rest.iter().enumerate().find_map(|(i, w)| match w.split_once('=') {
+                    Some(("--set", v)) => Some(v.to_string()),
+                    _ if w == "--set" => rest.get(i + 1).cloned(),
+                    _ => None,
+                });
+                set.map(|s| n.debug_set_apps(&s)).unwrap_or_default()
+            }
+            _ => flags(),
+        },
+    }
+}
+
 /// The tabs this build has, in the default order.
 fn tabs() -> Vec<String> {
     kludge_config::DEFAULT_TABS
@@ -707,6 +756,7 @@ fn area_words(n: &Names, area: &str, rest: &[String], cur: &str) -> Vec<String> 
                 |_, _| Vec::new(),
             ),
         },
+        "debug" => debug_words(n, rest),
         "completions" if rest.is_empty() => SHELLS.iter().map(|s| s.to_string()).collect(),
         // `--model`: the published local models; its flags; a file after
         // `--from` is the script's file fallback.
@@ -953,6 +1003,35 @@ mod tests {
             db: None,
             store: OnceCell::new(),
         }
+    }
+
+    /// `debug`: `vscode` and the set flags; `--set` the remembered sets,
+    /// `--app` the apps of the set on the line, as `--app` takes them.
+    #[test]
+    fn debug_completes_sets_and_apps() {
+        let store = Arc::new(kludge_storage::SqliteStore::open_in_memory().unwrap());
+        let row = serde_json::json!({"v": 1, "name": "demo", "front": "api", "apps": [
+            {"app": "api", "root": "/srv/api", "port": 5678, "adapter": "debugpy", "enabled": true}]});
+        store
+            .put(
+                kludge_tab_editor::debug_set::DEBUG_SETS_TREE,
+                b"demo",
+                &serde_json::to_vec(&row).unwrap(),
+            )
+            .unwrap();
+        let n = Names::over(store.clone(), store);
+        assert_eq!(candidates(&n, false, &w("debug ")), ["vscode", "--set", "--app"]);
+        assert_eq!(candidates(&n, false, &w("debug --set ")), ["demo"]);
+        assert_eq!(
+            candidates(&n, false, &w("debug --set demo --app ")),
+            ["api=/srv/api:5678:debugpy"]
+        );
+        assert_eq!(
+            candidates(&n, false, &w("debug --set=demo --app ")),
+            ["api=/srv/api:5678:debugpy"]
+        );
+        assert_eq!(candidates(&n, false, &w("debug --set demo -")), ["--set", "--app"]);
+        assert!(candidates(&n, false, &w("debug vscode ")).is_empty());
     }
 
     /// 7.1: a query that can come from stdin completes `-`.

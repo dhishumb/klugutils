@@ -45,6 +45,7 @@ mod dap_console;
 mod dap_run;
 use dap_console::{ConsoleRow, DapView, dap_log_pane};
 mod dap_vars;
+pub mod debug_set;
 mod edit_session;
 mod goto;
 mod gutter_git;
@@ -420,6 +421,9 @@ pub struct EditorTab {
     use_trash: bool,
     /// `[editor] textwidth` for `gq`.
     textwidth: usize,
+    /// The open debug set (`kludge debug --set`): one workspace and one
+    /// debugger per app (`debug_set.rs`).
+    debug_set: Option<debug_set::DebugSetState>,
 }
 
 /// What one `:set` argument did to the decoration options.
@@ -882,6 +886,7 @@ impl EditorTab {
             pending_count: None,
             use_trash: true,
             textwidth: config.editor.textwidth,
+            debug_set: None,
             notes: note_links::NoteLinks::new(config.editor.note_links),
         };
         tab.refresh_breakpoint_markers();
@@ -1849,6 +1854,15 @@ impl EditorTab {
                 .iter()
                 .map(|p| p.display().to_string())
                 .collect(),
+            cursors: self
+                .buffers
+                .iter()
+                .filter(|b| !b.is_scratch())
+                .map(|b| {
+                    let c = b.editor.cursor;
+                    (b.path.display().to_string(), (c.row, c.col))
+                })
+                .collect(),
         };
         match serde_json::to_vec(&data) {
             Ok(bytes) => match kv.put(WORKSPACES_TREE, name.as_bytes(), &bytes) {
@@ -1986,7 +2000,12 @@ impl EditorTab {
         self.layout = None;
         self.active_leaf = 0;
         for path in &data.buffers {
-            let _ = self.open_buffer(PathBuf::from(path));
+            let idx = self.open_buffer(PathBuf::from(path));
+            if let (Some(idx), Some(&(row, col))) = (idx, data.cursors.get(path))
+                && let Some(buf) = self.buffers.get_mut(idx)
+            {
+                buf.jump_to(row, col);
+            }
         }
         self.line_numbers = LineNumberMode::from_config(&data.line_numbers);
         if let Some(serialized) = data.layout {
@@ -2149,6 +2168,11 @@ impl EditorTab {
     /// and layout to show — so a stale blob means it opens the wrong
     /// set. Called whenever the buffer list or layout changes.
     fn flush_auto_workspace(&mut self) {
+        // A debug set: the front app's workspace `<set>/<app>`.
+        if let Some(ws) = self.debug_set_workspace() {
+            self.workspace_save_silent(&ws);
+            return;
+        }
         let Some(root) = self.current_project_root.clone() else {
             return;
         };
@@ -2261,6 +2285,11 @@ impl EditorTab {
     /// `open_path` for project switches; calling it on quit closes
     /// the only remaining gap.
     pub fn checkpoint(&mut self) {
+        if let Some(ws) = self.debug_set_workspace() {
+            self.workspace_save_silent(&ws);
+            self.debug_set_save();
+            return;
+        }
         let Some(root) = self.current_project_root.clone() else { return };
         if self.buffers.is_empty() || self.edit_session {
             return;
@@ -2328,6 +2357,8 @@ impl Tab for EditorTab {
         let lsp = self.poll_lsp_answers();
         let jumped = self.poll_url_launch();
         self.drain_dap_events();
+        // A debug set's apps, front or not (a stop switches workspaces).
+        let set = self.poll_debug_set();
         let run = self.drain_run_events();
         let evals = self.poll_dap_evals() | self.poll_dap_vars();
         let output = self.sync_dap_output();
@@ -2356,6 +2387,7 @@ impl Tab for EditorTab {
         jumped
             || streamed
             || lsp
+            || set
             || run
             || evals
             || output
@@ -2437,11 +2469,20 @@ impl Tab for EditorTab {
         };
 
         if self.layout.is_none() {
-            let v = Layout::vertical([Constraint::Fill(1), Constraint::Length(1)])
-                .split(area);
-            render_explorer(self, frame, v[0], v[0]);
-            self.render_empty(frame, right_of_explorer(v[0]));
-            self.render_status(frame, v[1]);
+            // A debug set's header keeps its row over the empty state.
+            let header = self.debug_set.is_some() as u16;
+            let v = Layout::vertical([
+                Constraint::Length(header),
+                Constraint::Fill(1),
+                Constraint::Length(1),
+            ])
+            .split(area);
+            if header > 0 {
+                self.render_buffer_bar(frame, v[0]);
+            }
+            render_explorer(self, frame, v[1], v[1]);
+            self.render_empty(frame, right_of_explorer(v[1]));
+            self.render_status(frame, v[2]);
             // F5 works with no buffer open (a `.vscode/launch.json`
             // program needs none), so its pickers draw here too.
             if self.dap_picker.is_some() {
@@ -2666,6 +2707,9 @@ impl Tab for EditorTab {
             match key.code {
                 KeyCode::Char('n') => self.cycle_workspace(1),
                 KeyCode::Char('p') => self.cycle_workspace(-1),
+                // `<leader> w 1..9`: a debug set's Nth app, else the Nth
+                // workspace by name.
+                KeyCode::Char(c @ '1'..='9') => self.workspace_nth(c as usize - '1' as usize),
                 KeyCode::Esc => self.set_status("cancelled".into(), StatusKind::Info),
                 _ => self.set_status("workspace cycle cancelled".into(), StatusKind::Info),
             }
@@ -2732,6 +2776,10 @@ impl Tab for EditorTab {
                     }
                 }
                 KeyCode::Char('c') | KeyCode::Enter => self.dap_launch_or_continue(),
+                // A debug set: this workspace's debugger off / on, and the
+                // other stopped app.
+                KeyCode::Char('d') => self.debug_set_toggle_front(),
+                KeyCode::Char('g') => self.debug_set_go_stopped(),
                 KeyCode::Char('n') => self.dap_step_over(),
                 KeyCode::Char('i') => self.dap_step_in(),
                 KeyCode::Char('o') => self.dap_step_out(),
@@ -2812,7 +2860,7 @@ impl Tab for EditorTab {
                 KeyCode::Esc => self.set_status("debug chord cancelled".into(), StatusKind::Info),
                 other => self.set_status(
                     format!(
-                        "debug chord: unknown key {other:?} - try b/c/n/i/o/s/e/a/h/r/u/p/v/t/z"
+                        "debug chord: unknown key {other:?} - try b/c/n/i/o/s/e/a/h/r/u/p/v/t/z/d/g"
                     ),
                     StatusKind::Error,
                 ),
@@ -3006,6 +3054,12 @@ impl Tab for EditorTab {
     }
 
     fn open_path(&mut self, path: &Path) {
+        // A debug set's workspace is the app's: a file from anywhere opens
+        // in it (no project auto-workspace switch).
+        if self.debug_set.is_some() {
+            self.open_or_focus(path.to_path_buf());
+            return;
+        }
         // Detect the file's project root + reason. Opening a file
         // under a different root than the current one auto-
         // switches to a per-project workspace. The reason is
@@ -3099,6 +3153,17 @@ impl Tab for EditorTab {
             let col = col.map_or(0, |c| (c as usize).saturating_sub(1));
             // Opens a fold hiding the hit, like every other jump.
             buf.jump_to(row, col);
+        }
+    }
+
+    /// `debug-set:<json>` (`kludge debug --set`): open the debug set.
+    fn open_target(&mut self, target: &str) {
+        let Some(json) = target.strip_prefix(kludge_tab_api::TARGET_DEBUG_SET) else {
+            return;
+        };
+        match serde_json::from_str::<debug_set::DebugSetOpen>(json) {
+            Ok(open) => self.debug_set_open(open),
+            Err(e) => self.set_status(format!("debug: bad debug set: {e}"), StatusKind::Error),
         }
     }
 
@@ -3684,6 +3749,39 @@ impl Tab for EditorTab {
                     (":wdel <name>", "Delete a workspace"),
                     ("<leader> w n", "Cycle to next workspace (sorted by name)"),
                     ("<leader> w p", "Cycle to previous workspace"),
+                    (
+                        "<leader> w 1..9",
+                        "Workspace N: in a debug set its Nth app, else the Nth saved workspace by name",
+                    ),
+                ],
+            },
+            HelpSection {
+                title: "Editor - debug sets (kludge debug --set)",
+                bindings: vec![
+                    (
+                        "kludge debug --set <name> --app <app>=<root>:<port>:<adapter>",
+                        "A session with one workspace and one attached debugger (debugpy / node) per app; the header lists 1 api [attached]  2 web [stopped]  3 worker [off] (waiting, failed)",
+                    ),
+                    (
+                        "<leader> w 1..9",
+                        "Switch to the set's Nth app: its workspace (buffers, splits, explorer at its root) and its debugger in the panel",
+                    ),
+                    (
+                        "<leader> d d",
+                        "This app's debugger off (disconnected, the app keeps running, breakpoints kept) / on (attached again)",
+                    ),
+                    (
+                        "<leader> d g",
+                        "Go to the other stopped app (named on the status line: also stopped: <app> at <file>:<line>)",
+                    ),
+                    (
+                        "(a stop)",
+                        "An app that stops brings its workspace to the front at the line, unless the front app is stopped too",
+                    ),
+                    (
+                        "(app restarted)",
+                        "Its debugger waits and attaches again by itself (every 1 s, backing off to 5 s), breakpoints re-sent",
+                    ),
                 ],
             },
             HelpSection {
@@ -4129,6 +4227,11 @@ const EDITOR_NORMAL_HERE: &[kludge_tab_api::HereKey] = &[
         "Launch / continue, breakpoint, step over, step into; a breakpoint hit brings the Editor forward from any tab",
     ),
     (
+        "<leader> w 1..9 / d d / d g",
+        "debug set",
+        "A debug set's app N; its debugger off / on; the other stopped app (outside a set: workspace N)",
+    ),
+    (
         "<leader> d e a h r u",
         "debug: eval / pause",
         "Evaluate / watch the expression at the cursor (while stopped), pause, restart, run to cursor",
@@ -4482,6 +4585,7 @@ const LEADER_TREE: &[(&str, &str)] = &[
     ("h/j/k/l", "focus pane in direction"),
     ("w n", "next workspace"),
     ("w p", "previous workspace"),
+    ("w 1-9", "workspace N (set: app N)"),
     ("t s", "add tests + format"),
     ("d b", "toggle breakpoint"),
     ("d c", "continue / launch"),
@@ -4501,6 +4605,8 @@ const LEADER_TREE: &[(&str, &str)] = &[
     ("d w", "focus watches"),
     ("d x", "exception filters"),
     ("d z", "zoom focused pane"),
+    ("d d", "debugger on / off (set)"),
+    ("d g", "go to the other stop"),
     ("r n", "rename symbol"),
     ("r r", "references"),
     ("r f", "format buffer"),
@@ -4552,6 +4658,11 @@ const EXPLORER_LEADER_TREE: &[(&str, &str)] = &[
     ("1-9", "jump to kludge tab"),
     ("l", "leave explorer -> panes"),
     ("e", "toggle explorer sidebar"),
+    ("w n", "next workspace"),
+    ("w p", "previous workspace"),
+    ("w 1-9", "workspace N (set: app N)"),
+    ("d d", "debugger on / off (set)"),
+    ("d g", "go to the other stop"),
 ];
 
 /// Group names for the two-stage chords, keyed by the prefix path.
@@ -4595,7 +4706,7 @@ impl EditorTab {
                 //   p = toggle output Panel      Esc = cancel
                 self.leader_d_pending = true;
                 self.set_status(
-                    "debug: b bp | c continue | n next | i in | o out | s stop | e eval | a watch | h pause | r restart | u run to | p panel | f frames | v vars | w watches | x exceptions | t trace | z zoom | Esc"
+                    "debug: b bp | c continue | n next | i in | o out | s stop | e eval | a watch | h pause | r restart | u run to | p panel | f frames | v vars | w watches | x exceptions | t trace | z zoom | d on/off | g other stop | Esc"
                         .into(),
                     StatusKind::Info,
                 );
@@ -4606,7 +4717,7 @@ impl EditorTab {
                 // saved workspaces by name. Esc / anything else cancels.
                 self.leader_w_pending = true;
                 self.set_status(
-                    "workspace: n = next | p = previous | Esc = cancel".into(),
+                    "workspace: n = next | p = previous | 1..9 = workspace N (a debug set's app) | Esc = cancel".into(),
                     StatusKind::Info,
                 );
                 true
@@ -4778,6 +4889,9 @@ impl EditorTab {
             // Already the leftmost: `<leader> h` keeps the keys here (it
             // fell through to `h`, which went up a directory).
             KeyCode::Char('h') => true,
+            // The workspace and debug groups (a debug set's new workspace
+            // is the explorer alone: `<leader> w 2`, `<leader> d d`).
+            KeyCode::Char('w') | KeyCode::Char('d') => self.handle_leader_key(code),
             _ => false,
         }
     }
@@ -4941,8 +5055,16 @@ impl EditorTab {
                     .add_modifier(Modifier::DIM),
             )
         };
+        // A debug set: its apps first (`1 api [attached]  2 web
+        // [stopped]`), then the buffers.
+        let header = self.debug_set_header();
+        let has_header = header.is_some();
+        if let Some(h) = header {
+            spans.extend(h);
+            spans.push(Span::raw(" "));
+        }
         for (i, b) in self.buffers.iter().enumerate() {
-            if i > 0 {
+            if i > 0 || has_header {
                 spans.push(sep());
             }
             let name = b
@@ -5967,6 +6089,9 @@ struct WorkspaceData {
     /// The project's recent files, newest first (`<leader> r m`).
     #[serde(default)]
     recent: Vec<String>,
+    /// Each file buffer's cursor (0-based row, col), by path (8.0).
+    #[serde(default)]
+    cursors: BTreeMap<String, (usize, usize)>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -6218,6 +6343,17 @@ impl EditorTab {
                 format!("run: {} is still running - S-F5 stops it", run.name),
                 StatusKind::Info,
             );
+            return;
+        }
+        // A debug set's apps are attached, never launched.
+        if let Some(set) = self.debug_set.as_ref() {
+            let app = &set.apps[set.front];
+            let msg = format!(
+                "debug set: {} is {} - <leader> d d turns its debugger on / off",
+                app.cfg.app,
+                app.word(&self.dap_state)
+            );
+            self.set_status(msg, StatusKind::Info);
             return;
         }
         let Some(dap) = self.dap.clone() else {
@@ -7458,6 +7594,14 @@ impl EditorTab {
         if self.dap_stop_run() {
             return;
         }
+        // A debug set: the front app's debugger off (as `<leader> d d`;
+        // the app keeps running), never a reattach.
+        if let Some(set) = self.debug_set.as_ref() {
+            if set.apps[set.front].cfg.enabled {
+                self.debug_set_toggle_front();
+            }
+            return;
+        }
         if let Some(s) = &self.dap_session {
             s.terminate();
         }
@@ -7580,13 +7724,47 @@ impl EditorTab {
                 buf.set_dap_breakpoints(lines.iter().copied());
             }
         }
-        if let Some(s) = self.dap_session.clone() {
+        // In a debug set the file's owning app gets them, whichever is
+        // in front; a file under no app's root keeps them for later.
+        let session = match self.debug_set_route(path) {
+            None => self.dap_session.clone(),
+            Some(Ok(session)) => session,
+            Some(Err(set)) => {
+                if !specs.is_empty() {
+                    self.set_status(
+                        format!(
+                            "breakpoint kept: {} is under no app of set {set}",
+                            path.display()
+                        ),
+                        StatusKind::Info,
+                    );
+                }
+                None
+            }
+        };
+        if let Some(s) = session {
             // The actor forwards a BreakpointsUpdated event when the
             // adapter replies; the receiver here is just to avoid
             // dropping it before the response lands.
             let _ = s.set_breakpoints(path.to_path_buf(), specs);
-            let _ = lines; // only kept for the buffer-side mirroring above
         }
+    }
+
+    /// `path`'s persisted breakpoints as the adapter takes them.
+    pub(crate) fn breakpoint_specs(&self, path: &Path) -> Vec<kludge_dap::BreakpointSpec> {
+        self.breakpoints
+            .get(path)
+            .map(|m| {
+                m.iter()
+                    .map(|(&line, meta)| kludge_dap::BreakpointSpec {
+                        line,
+                        condition: meta.condition.clone(),
+                        log_message: meta.log_message.clone(),
+                        hit_condition: meta.hit_condition.clone(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// Push every persisted breakpoint to every buffer so the
@@ -7803,7 +7981,9 @@ impl EditorTab {
         let generation = self.dap_session_gen;
         // `<leader> d r` waits for the old session's end; an actor that is
         // gone without one is an end too.
-        let ended = |e: &DapEvent| matches!(e, DapEvent::Terminated | DapEvent::Exited(_));
+        let ended = |e: &DapEvent| {
+            matches!(e, DapEvent::Terminated | DapEvent::Exited(_) | DapEvent::Disconnected)
+        };
         if gone && self.dap_restart_pending && !events.iter().any(ended) {
             events.push(DapEvent::Terminated);
         }
@@ -7836,7 +8016,8 @@ impl EditorTab {
                 // Push every persisted breakpoint to the adapter, then
                 // tell it configuration is done so the program can run.
                 let session = self.dap_session.clone();
-                let paths: Vec<PathBuf> = self.breakpoints.keys().cloned().collect();
+                // In a debug set: the files under the front app's root.
+                let paths: Vec<PathBuf> = self.front_breakpoint_paths();
                 let trace = self.dap.as_ref().map(|d| d.trace());
                 if let Some(t) = trace.as_ref() {
                     t.log_debug(&format!(
@@ -8070,6 +8251,25 @@ impl EditorTab {
             }
             DapEvent::Capabilities { set_variable } => {
                 self.dap_caps.set_variable = set_variable;
+            }
+            // The connection closed without a `terminated` (the adapter
+            // died, an attached program restarted): the session is over.
+            DapEvent::Disconnected => {
+                if self.dap_session.is_some() {
+                    self.apply_dap_event(DapEvent::Terminated);
+                }
+            }
+            // The console has the line (an `Output` before it).
+            DapEvent::StartFailed(_) => {}
+            // A direct attach found nothing listening: the session ends
+            // (the `Terminated` that follows is this one) and says why.
+            DapEvent::ConnectFailed(msg) => {
+                self.apply_dap_event(DapEvent::Terminated);
+                self.dap_session_gen += 1;
+                if let Some(t) = self.dap_trace() {
+                    t.log_error(&msg);
+                }
+                self.set_status(msg, StatusKind::Error);
             }
             DapEvent::AdapterMissing {
                 adapter,
@@ -8407,7 +8607,7 @@ mod which_key_tests {
         let sheet = leader_sheet(' ', false, leader_level(false, true, false, false).unwrap());
         assert_eq!(sheet.level, "leader/w");
         assert_eq!(sheet.title, "Space w  workspace");
-        assert_eq!(keys(&sheet), vec!["n", "p"]);
+        assert_eq!(keys(&sheet), vec!["1-9", "n", "p"]);
         let sheet = leader_sheet(' ', false, leader_level(false, false, false, true).unwrap());
         assert_eq!(sheet.level, "leader/t");
         let ks = keys(&sheet);
@@ -8428,7 +8628,10 @@ mod which_key_tests {
     fn the_explorer_sidebar_shows_only_the_chords_it_handles() {
         let sheet = leader_sheet(' ', true, &[]);
         // Plus the global tab group (`<leader> <leader>`), spelled `Space`.
-        assert_eq!(keys(&sheet), vec!["/", "1-9", "?", "c", "e", "f", "i", "l", "p", "s", "Space"]);
+        assert_eq!(
+            keys(&sheet),
+            vec!["/", "1-9", "?", "c", "d", "e", "f", "i", "l", "p", "s", "w", "Space"]
+        );
     }
 
     #[test]
@@ -8696,3 +8899,6 @@ mod edit_session_tests;
 
 #[cfg(test)]
 mod all_buffers_tests;
+
+#[cfg(test)]
+mod debug_set_tests;

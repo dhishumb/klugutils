@@ -132,6 +132,48 @@ pub struct LaunchConfig {
     pub source: LaunchSource,
 }
 
+impl LaunchConfig {
+    /// An attach to a program on this machine already listening for a
+    /// debugger on `port` (a debug set's app, 8.0): `node = false` is
+    /// `python -m debugpy --listen <port>` - a direct connect to the
+    /// port (`connect = { host, port }`; kludge-dap spawns nothing) -,
+    /// `node = true` is `node --inspect=<port>` through vscode-js-debug
+    /// (a `pwa-node` attach on 127.0.0.1). `cwd` is the app's root.
+    pub fn attach_to_port(name: String, node: bool, port: u16, cwd: String) -> Self {
+        let mut extra: HashMap<String, toml::Value> = HashMap::new();
+        let adapter = if node {
+            extra.insert("type".into(), toml::Value::String("pwa-node".into()));
+            extra.insert("address".into(), toml::Value::String("127.0.0.1".into()));
+            extra.insert("port".into(), toml::Value::Integer(port.into()));
+            "js-debug"
+        } else {
+            extra.insert(
+                "connect".into(),
+                toml::Value::Table(toml::map::Map::from_iter([
+                    ("host".to_string(), toml::Value::String("127.0.0.1".into())),
+                    ("port".to_string(), toml::Value::Integer(port.into())),
+                ])),
+            );
+            "debugpy"
+        };
+        Self {
+            name,
+            adapter: adapter.into(),
+            program: String::new(),
+            request: LaunchRequest::Attach,
+            args: Vec::new(),
+            cwd: Some(cwd),
+            env: HashMap::new(),
+            extra,
+            adapter_command: None,
+            adapter_args: None,
+            pre_launch: None,
+            extra_env: Vec::new(),
+            source: LaunchSource::Document,
+        }
+    }
+}
+
 /// The DAP request a [`LaunchConfig`] starts its session with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

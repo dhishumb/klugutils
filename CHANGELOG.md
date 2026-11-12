@@ -6,6 +6,65 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [8.0.0] — 2026-11-11
+
+Upgrading: `git fetch --tags && git checkout v8.0.0 && ./scripts/install.sh --upgrade` (a data change that needs nothing: the new KV table `editor/debug_sets` is written the first time a debug set opens, and workspace rows gain each buffer's cursor - an older row loads with cursors at the top; the client/server protocol is now 22, so restart the server: `kludge server restart`).
+
+Debug sets: one workspace per app, a debugger attached to each, and a
+stop switches workspaces (`docs/plans/debug-sets.md`; the CLI, keys and
+header words are the contract Pluck 3.25.0 builds on).
+
+### Added
+
+- **`kludge debug --set <name> [--app <app>=<root>:<port>:<adapter>]...`**:
+  a new session with the Editor in front and the set open - one workspace
+  per app (`<set>/<app>`: its buffers, splits, cursors, the explorer at
+  its root) and one debugger attached to each app already listening on
+  `127.0.0.1:<port>` (`debugpy`: `python -m debugpy --listen`; `node`:
+  `--inspect`, through vscode-js-debug). `--app` is parsed from the right
+  (a root may hold `:`; relative roots against the cwd); a bad value or
+  an unknown set is one line `kludge: debug: <why>`, exit 2. Without
+  `--app` the remembered apps open (KV `editor/debug_sets`); with them,
+  those apps (a remembered app keeps its on / off state, the others are
+  left out of the run). `kludge debug --help` lists both forms;
+  completions offer the sets and their apps.
+- **A stop switches workspaces.** An app stopping while another is in
+  front brings its workspace forward at the line, the debug panel on its
+  debugger; when the front app is stopped too (or the previous stop was
+  under 250 ms ago) the status line reads `also stopped: <app> at
+  <file>:<line> - <leader> d g goes there`.
+- **Keys:** `<leader> w 1`..`9` (the set's Nth app; outside a set the
+  Nth saved workspace by name), `<leader> d d` (this app's debugger off -
+  `disconnect` with `terminateDebuggee: false`, the app keeps running,
+  breakpoints kept - and on again), `<leader> d g` (the other stopped
+  app). On the which-key sheets, the help (`Editor - debug sets`) and the
+  Here table.
+- **The header:** the buffer bar's row starts with `1 api [attached]  2
+  web [stopped]  3 worker [off]` (also `waiting`, `failed`), the front
+  app highlighted.
+- **Reattach:** an app whose connection drops (it restarted) shows
+  `waiting` and is attached again every second, backing off to five,
+  with its breakpoints re-sent; `off` never retries.
+- **Breakpoints** go to the app whose root holds the file (the longest
+  root when they nest), whatever app is in front; a file under no app's
+  root keeps its breakpoint (`breakpoint kept: <file> is under no app of
+  set <name>`).
+
+### Changed
+
+- **A debugpy attach with `connect` connects to the program directly**
+  (F5's `[[launch]]` / launch.json attach configurations too): `debugpy
+  --listen` serves DAP on that port itself, as VS Code uses it; kludge
+  used to spawn a second debugpy adapter and hand it `connect`, which
+  waits for a server that never comes. Nothing listening is now `dap:
+  connect 127.0.0.1:<port>: ...` on the status line.
+- **A debug session whose connection closes ends** (an adapter that
+  died, an attached program that restarted) instead of staying
+  `running`: kludge-dap sends `DapEvent::Disconnected` as its last event.
+  A refused start also sends `DapEvent::StartFailed` (a debug set shows
+  the app `failed`: debugpy takes one client at a time).
+- The client/server protocol is 21 (the editor's `debug-set:` target).
+
 ## [7.7.0] — 2026-11-11
 
 Upgrading: `git fetch --tags && git checkout v7.7.0 && ./scripts/install.sh --upgrade` (no conversion: the new collection fields `source_url` / `source_base` are serde defaults, empty - and not written - for every existing collection; a request's `source_path` now also holds an imported operation's key, empty for every existing one. The key reference gained the HTTP tab's `w` row, so the `help/keys` table rebuilds itself once on first use, as on any release that changes a key. The IPC protocol moves to 21 (`ClientMsg::HttpUrlImport`): the install's `kludge server restart` is needed before the new CLI talks to the server, as the stale-daemon message says).

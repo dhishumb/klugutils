@@ -497,6 +497,11 @@ pub const TARGET_PIN: &str = "pin:";
 /// `kludge --tab http --request <path>`, `kl http open <path>`).
 pub const TARGET_REQUEST: &str = "request:";
 
+/// [`Tab::open_target`] prefix: open a debug set in the Editor,
+/// `debug-set:<json>` (`{name, apps: [{app, root, port, adapter}]}`; no
+/// apps = the remembered ones) - `kludge debug --set <name> --app ...`.
+pub const TARGET_DEBUG_SET: &str = "debug-set:";
+
 pub trait Tab {
     fn name(&self) -> &str;
     fn render(&mut self, frame: &mut Frame, area: Rect);

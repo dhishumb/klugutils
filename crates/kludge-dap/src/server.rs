@@ -43,8 +43,10 @@ pub struct AdapterChild {
 /// of whatever transport the adapter speaks.
 pub struct AdapterIo {
     /// Child stays alive for the session lifetime. `kill_on_drop` is
-    /// set so the adapter goes down when the session terminates.
-    pub child: Child,
+    /// set so the adapter goes down when the session terminates. `None`
+    /// for a direct connection (a debugpy attach to `debugpy --listen`:
+    /// the adapter runs inside the debuggee, nothing is spawned).
+    pub child: Option<Child>,
     pub reader: BufReader<DapReader>,
     pub writer: DapWriter,
 }
@@ -238,7 +240,7 @@ pub fn parse_listening_addr(line: &str) -> Option<String> {
 /// Open a TCP connection to `addr`, returning the same `AdapterIo`
 /// shape the actor consumes regardless of transport.
 pub async fn connect_tcp(
-    child: Child,
+    child: Option<Child>,
     addr: &str,
 ) -> std::io::Result<AdapterIo> {
     let stream = TcpStream::connect(addr).await?;
@@ -336,12 +338,13 @@ async fn read_line(reader: &mut BufReader<DapReader>, out: &mut Vec<u8>) -> std:
 /// Spawn the read loop that pumps incoming DAP messages onto
 /// `inbox`, each tagged with `session_id` so the actor's main
 /// loop can route responses back to the right session's pending
-/// map and surface events with their source. Exits silently on
-/// adapter close (`Ok(None)`) or any IO error.
+/// map and surface events with their source. On adapter close
+/// (`Ok(None)`) or any IO error it sends `(session_id, None)` - after
+/// every message read before it, on the same channel - and exits.
 pub fn spawn_reader(
     mut reader: BufReader<DapReader>,
     session_id: usize,
-    inbox: mpsc::UnboundedSender<(usize, Message)>,
+    inbox: mpsc::UnboundedSender<(usize, Option<Message>)>,
     trace: DapTrace,
 ) {
     tokio::spawn(async move {
@@ -349,8 +352,8 @@ pub fn spawn_reader(
             match read_one(&mut reader).await {
                 Ok(Some(msg)) => {
                     trace.log_inbound(&msg);
-                    if inbox.send((session_id, msg)).is_err() {
-                        break; // consumer dropped
+                    if inbox.send((session_id, Some(msg))).is_err() {
+                        return; // consumer dropped
                     }
                 }
                 Ok(None) => {
@@ -367,6 +370,7 @@ pub fn spawn_reader(
                 }
             }
         }
+        let _ = inbox.send((session_id, None));
     });
 }
 

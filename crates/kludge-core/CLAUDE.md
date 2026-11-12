@@ -214,7 +214,30 @@ the rest (resolution, pin, status line). No new log line. Completions:
 sessions: the request open and `http:dev` in A, the miss and the
 unknown profile on B's status line, nothing pinned),
 `server::tests::kl_h_lands_on_the_http_tab` (targets over the wire),
-`completions::tests::tab_request_and_http_open_complete_the_request_paths`. The Settings tab (`kludge-tab-settings`, registered in
+`completions::tests::tab_request_and_http_open_complete_the_request_paths`.
+
+**`kludge debug --set <name> [--app <app>=<root>:<port>:<adapter>]...`**
+(8.0, `debug_cmd.rs`; `docs/plans/debug-sets.md`, a contract sent to
+Pluck): `debug_cmd::run` routes `--set` / `--app` (`--x=v` too) to
+`run_set` before the `vscode` verb. `parse_set` (pure; the directory
+check injected) -> `SetArgs { name, apps: Vec<DebugAppArg> }`: `--app`
+parsed from the right (`rsplit_once(':')` twice: the root may hold `:`),
+the root joined to the client's cwd and canonicalized (a directory),
+the app name `[A-Za-z0-9_-]+` lowercased and unique, the adapter
+`debugpy` / `node` (any case), the port 1..65535, the set name non-empty
+without `/` (it names workspaces `<set>/<app>`); an error is one line
+`kludge: debug: <why>`, exit 2. No `--app`: the store opened read-only
+(`SqliteStore::open_read_only`; no store = no sets) must hold the set,
+else `kludge: debug: no debug set `x` (there are: a, b)` (`none`), exit
+2. Then `client::run(NewWithTab("editor", ["debug-set:<json>"]))`
+(`kludge_tab_api::TARGET_DEBUG_SET` + `DebugSetOpen`; protocol 22) and
+`exit_with` - the session's code; a failure to start is 1 (an `Err`).
+The editor does the rest (`kludge-tab-editor` `debug_set.rs`).
+Completions: `debug_words` (`vscode`, `--set`, `--app`; `--set` the
+remembered sets, `--app` the set on the line's apps as
+`app=root:port:adapter`). Tests: `debug_cmd::tests`,
+`completions::tests::debug_completes_sets_and_apps`,
+`app_debug_set_tests`. The Settings tab (`kludge-tab-settings`, registered in
 `App::new_session` behind `tab-settings`) gets `DocSchema { validate:
 config_hub::validate, default_text: config_hub::default_text }`,
 saves through its own `ConfigStore` over `Services::kv` and posts
