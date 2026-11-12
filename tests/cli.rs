@@ -1099,7 +1099,9 @@ fn launch_env_policy_merges_the_project_s_own_env_file() {
         v,
         serde_json::json!({"project": "p", "app": "svc", "env_policy": "issei-wins",
                            "env_policy_effective": "issei-wins",
-                           "venv": "auto", "venv_activate": false})
+                           "venv": "auto", "venv_activate": false,
+                           "run": [env!("CARGO_BIN_EXE_issei"), "fake", "listen", "{port}"],
+                           "debug": []})
     );
     let v = json_of(&issei().args(["list", "--json"]).assert().success());
     assert_eq!(v[0]["apps"][0]["env_policy"], "issei-wins", "{v}");

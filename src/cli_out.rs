@@ -422,10 +422,43 @@ pub fn venv_json(v: Option<&crate::launch::venv::Venv>) -> Value {
 
 /// One run event as one line of the `launch --json` stream. `type` is
 /// `planned`, `env`, `pre`, `spawned`, `output`, `up` (one app is
-/// ready), `done` (a task finished with 0), `exited`, `fail`, `all_up`,
+/// ready), `done` (a task finished with 0), `exited`, `fail`,
+/// `debug_ready` (an app's debugger listens), `debug_fail`, `all_up`,
 /// `teardown`, `launch_json` or `down` (the end: `.env` files are back).
 pub fn run_event_json(ev: &RunEvent) -> Value {
     match ev {
+        RunEvent::DebugReady {
+            app_id,
+            adapter,
+            port,
+            pid,
+            root,
+            cwd,
+            launch_json,
+            config,
+        } => json!({
+            "type": "debug_ready",
+            "app": app_id,
+            "adapter": adapter.to_string(),
+            "port": port,
+            "pid": pid,
+            "root": root,
+            "cwd": cwd,
+            "launch_json": launch_json,
+            "config": config,
+        }),
+        RunEvent::DebugFailed {
+            app_id,
+            adapter,
+            port,
+            reason,
+        } => json!({
+            "type": "debug_fail",
+            "app": app_id,
+            "adapter": adapter.to_string(),
+            "port": port,
+            "reason": reason,
+        }),
         RunEvent::Planned { apps } => json!({
             "type": "planned",
             "apps": apps.iter().map(|a| json!({
@@ -436,6 +469,8 @@ pub fn run_event_json(ev: &RunEvent) -> Value {
                 "debug_port": a.debug_port,
                 "argv": a.argv,
                 "venv": venv_json(a.venv.as_ref()),
+                "mode": a.mode.to_string(),
+                "adapter": a.adapter.map(|k| k.to_string()),
             })).collect::<Vec<_>>(),
         }),
         RunEvent::EnvWritten {
@@ -559,6 +594,28 @@ pub fn run_event_text(ev: &RunEvent, tty: bool) -> String {
             }
         ),
         RunEvent::Failed { app_id, reason } => format!("issei: {app_id}: FAILED: {reason}"),
+        RunEvent::DebugReady {
+            app_id,
+            adapter,
+            port,
+            pid,
+            launch_json,
+            config,
+            ..
+        } => format!(
+            "issei: {app_id}: {}{}",
+            crate::launch::state::debug_line(*adapter, *port, *pid),
+            match launch_json {
+                Some(p) => format!(" (attach: \"{config}\" in {})", p.display()),
+                None => String::new(),
+            }
+        ),
+        RunEvent::DebugFailed {
+            app_id,
+            adapter,
+            reason,
+            ..
+        } => format!("issei: {app_id}: debugger ({adapter}) not listening: {reason}"),
         RunEvent::AllReady => "issei: all apps are up (Ctrl-C stops them)".to_string(),
         RunEvent::LaunchJsonWritten(p) => format!("issei: wrote {}", p.display()),
         RunEvent::Teardown { reason, culprits } => format!(
@@ -598,6 +655,8 @@ mod tests {
                     debug_port: None,
                     argv: vec!["npm".into(), "start".into()],
                     venv: None,
+                    mode: crate::model::Mode::Debug,
+                    adapter: Some(crate::model::DebugKind::Debugpy),
                 }],
             },
             RunEvent::EnvWritten {
@@ -638,6 +697,22 @@ mod tests {
                 app_id: "web".into(),
                 reason: "port".into(),
             },
+            RunEvent::DebugReady {
+                app_id: "web".into(),
+                adapter: crate::model::DebugKind::Debugpy,
+                port: Some(5678),
+                pid: 7,
+                root: "/r".into(),
+                cwd: "/r/web".into(),
+                launch_json: Some("/r/.vscode/launch.json".into()),
+                config: "issei: web (local)".into(),
+            },
+            RunEvent::DebugFailed {
+                app_id: "web".into(),
+                adapter: crate::model::DebugKind::Node,
+                port: Some(9229),
+                reason: "service exited (code 1)".into(),
+            },
             RunEvent::AllReady,
             RunEvent::LaunchJsonWritten("/r/.vscode/launch.json".into()),
             RunEvent::Teardown {
@@ -666,12 +741,33 @@ mod tests {
                 "done",
                 "exited",
                 "fail",
+                "debug_ready",
+                "debug_fail",
                 "all_up",
                 "launch_json",
                 "teardown",
                 "down"
             ]
         );
+        assert_eq!(
+            run_event_json(&evs[10]),
+            json!({"type": "debug_ready", "app": "web", "adapter": "debugpy",
+                   "port": 5678, "pid": 7, "root": "/r", "cwd": "/r/web",
+                   "launch_json": "/r/.vscode/launch.json",
+                   "config": "issei: web (local)"})
+        );
+        assert_eq!(
+            run_event_text(&evs[10], false),
+            "issei: web: debugger listening on 127.0.0.1:5678 (debugpy) (attach: \"issei: web (local)\" in /r/.vscode/launch.json)"
+        );
+        assert_eq!(
+            run_event_json(&evs[11]),
+            json!({"type": "debug_fail", "app": "web", "adapter": "node",
+                   "port": 9229, "reason": "service exited (code 1)"})
+        );
+        let planned = run_event_json(&evs[0]);
+        assert_eq!(planned["apps"][0]["mode"], "debug");
+        assert_eq!(planned["apps"][0]["adapter"], "debugpy");
         assert_eq!(run_event_text(&evs[5], true), "web           ┃ warn");
         assert_eq!(run_event_text(&evs[5], false), "web           ! warn");
         assert_eq!(

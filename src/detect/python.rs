@@ -2,7 +2,7 @@
 //!
 //! Precedence: an explicit `[tool.issei]` table, then a console script,
 //! then a FastAPI / Flask app object we can find, then `manage.py`, then
-//! `main.py` / `app.py`, else a task that runs the package.
+//! `main.py` / `app.py` / `server.py`, else a task that runs the package.
 
 use std::path::{Path, PathBuf};
 
@@ -208,7 +208,7 @@ pub fn detect(root: &Path, path: &Path) -> anyhow::Result<Option<(App, Vec<Strin
             "127.0.0.1:{port}",
         ]);
         app.debug = debug_with(&["manage.py", "runserver", "--noreload", "127.0.0.1:{port}"]);
-    } else if let Some(entry) = ["main.py", "app.py"]
+    } else if let Some(entry) = ["main.py", "app.py", "server.py"]
         .into_iter()
         .find(|f| dir.join(f).exists())
     {

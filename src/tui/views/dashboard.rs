@@ -14,7 +14,7 @@ use ratatui::{
 
 use crate::{
     launch::{AppStatus, Phase, RunEvent},
-    model::{AppRole, DebugKind, Mode},
+    model::{AppRole, DebugKind},
     tui::{
         app::{KeyOutcome, View},
         event::{LogLine, UiSender},
@@ -60,7 +60,7 @@ impl DashboardView {
         for a in &run.apps {
             match (a.debug_port, a.pid) {
                 (Some(p), _) => parts.push(format!("{} → 127.0.0.1:{p}", a.app_id)),
-                (None, Some(pid)) if run.mode == Mode::Debug => {
+                (None, Some(pid)) if a.adapter == Some(DebugKind::Lldb) => {
                     parts.push(format!("{} → pid {pid}", a.app_id))
                 }
                 _ => {}

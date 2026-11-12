@@ -2,9 +2,12 @@
 //! project in one list, env, mode; pre-flight; start. Apps from several
 //! projects start as one set and go down as one. A checked set with
 //! its env and mode can be saved as a run profile (`p`), listed above
-//! the projects: Space or Enter on one loads it, `d` deletes it.
+//! the projects: Space or Enter on one loads it, `d` deletes it. The
+//! order apps are checked in is the set's order (the number beside
+//! each); `p` keeps it, and a loaded profile, unchanged, starts in it,
+//! each app once the one before is up.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
@@ -51,9 +54,11 @@ pub struct LaunchView {
     profiles_loaded: bool,
     /// The profile the checked set came from, until it is changed.
     loaded: Option<String>,
-    /// `(project slug, app id)` pairs that are checked; keyed, so a
-    /// reload or a rename does not lose them.
-    selected: HashSet<(String, String)>,
+    /// `(project slug, app id)` pairs that are checked, in the order
+    /// they were checked (a loaded profile's own order): the set's
+    /// order, shown beside each app, kept by `p`; keyed, so a reload or
+    /// a rename does not lose them.
+    selected: Vec<(String, String)>,
     /// The first sync checks the selected project's enabled apps.
     seeded: bool,
     /// The project the cursor last followed from the sidebar.
@@ -72,7 +77,7 @@ impl LaunchView {
             profiles: Vec::new(),
             profiles_loaded: false,
             loaded: None,
-            selected: HashSet::new(),
+            selected: Vec::new(),
             seeded: false,
             followed: None,
             cursor: 0,
@@ -109,7 +114,7 @@ impl LaunchView {
         if !self.seeded {
             self.seeded = true;
             for a in p.apps.iter().filter(|a| a.enabled) {
-                self.selected.insert((p.slug.clone(), a.app_id.clone()));
+                self.selected.push((p.slug.clone(), a.app_id.clone()));
             }
         }
         if self.followed.as_deref() != Some(&p.slug) {
@@ -123,20 +128,34 @@ impl LaunchView {
     }
 
     fn is_on(&self, p: &Project, ai: usize) -> bool {
+        self.position(p, ai).is_some()
+    }
+
+    /// Where the app is in the checked set's order (0-based).
+    fn position(&self, p: &Project, ai: usize) -> Option<usize> {
+        let id = &p.apps[ai].app_id;
         self.selected
-            .contains(&(p.slug.clone(), p.apps[ai].app_id.clone()))
+            .iter()
+            .position(|(s, a)| *s == p.slug && a == id)
     }
 
     fn is_on_any(&self, p: &Project) -> bool {
         (0..p.apps.len()).any(|ai| self.is_on(p, ai))
     }
 
+    /// Check `k` (last in the order) unless it is checked.
+    fn check(&mut self, k: (String, String)) {
+        if !self.selected.contains(&k) {
+            self.selected.push(k);
+        }
+    }
+
     fn set(&mut self, p: &Project, ai: usize, on: bool) {
         let k = (p.slug.clone(), p.apps[ai].app_id.clone());
         if on {
-            self.selected.insert(k);
+            self.check(k);
         } else {
-            self.selected.remove(&k);
+            self.selected.retain(|x| *x != k);
         }
     }
 
@@ -200,7 +219,9 @@ impl LaunchView {
                 .iter()
                 .any(|pr| &pr.slug == slug && pr.apps.iter().any(|a| &a.app_id == app));
             if found {
-                self.selected.insert((slug.clone(), app.clone()));
+                if !self.selected.contains(&(slug.clone(), app.clone())) {
+                    self.selected.push((slug.clone(), app.clone()));
+                }
             } else {
                 missing.push(format!("{slug}/{app}"));
             }
@@ -247,11 +268,7 @@ impl LaunchView {
     }
 
     fn save_profile(&mut self, name: &str) {
-        let apps: Vec<(String, String)> = self
-            .selection()
-            .into_iter()
-            .flat_map(|(p, ids)| ids.into_iter().map(move |id| (p.slug.clone(), id)))
-            .collect();
+        let apps = self.order();
         let mut profile = Profile {
             id: None,
             name: name.trim().to_string(),
@@ -277,26 +294,45 @@ impl LaunchView {
         }
     }
 
-    /// The checked apps per project, in project order (projects with
-    /// nothing checked left out).
-    fn selection(&self) -> Vec<(Project, Vec<String>)> {
+    /// The checked apps that are still there, `(slug, app)`, in the
+    /// set's order.
+    fn order(&self) -> Vec<(String, String)> {
         let ws = self.ws.borrow();
-        ws.projects
+        self.selected
             .iter()
-            .filter_map(|p| {
-                let ids: Vec<String> = p
-                    .apps
+            .filter(|(s, a)| {
+                ws.projects
                     .iter()
-                    .filter(|a| self.selected.contains(&(p.slug.clone(), a.app_id.clone())))
-                    .map(|a| a.app_id.clone())
-                    .collect();
-                (!ids.is_empty()).then(|| (p.clone(), ids))
+                    .any(|p| p.slug == *s && p.apps.iter().any(|x| x.app_id == *a))
             })
+            .cloned()
             .collect()
+    }
+
+    /// The checked apps per project, projects and apps in the set's
+    /// order (projects with nothing checked left out).
+    fn selection(&self) -> Vec<(Project, Vec<String>)> {
+        let order = self.order();
+        let ws = self.ws.borrow();
+        let mut out: Vec<(Project, Vec<String>)> = Vec::new();
+        for (slug, app) in order {
+            match out.iter_mut().find(|(p, _)| p.slug == slug) {
+                Some((_, ids)) => ids.push(app),
+                None => {
+                    if let Some(p) = ws.projects.iter().find(|p| p.slug == slug) {
+                        out.push((p.clone(), vec![app]));
+                    }
+                }
+            }
+        }
+        out
     }
 
     fn preflight(&mut self) {
         let selection = self.selection();
+        // A loaded profile, unchanged, starts in its order, each app
+        // once the one before it is up; a hand-checked set all at once.
+        let order = self.loaded.is_some().then(|| self.order());
         let mut ws = self.ws.borrow_mut();
         if selection.is_empty() {
             ws.error("no apps selected (Space checks one, or a whole project)");
@@ -307,7 +343,19 @@ impl LaunchView {
             .iter()
             .map(|(p, ids)| (p, ids.as_slice()))
             .collect();
-        match plan::build_many(&ws.db, &cfg, &sel, self.env, self.mode, &ports::is_free) {
+        let opts = plan::Opts {
+            order,
+            ..plan::Opts::default()
+        };
+        match plan::build_many_opts(
+            &ws.db,
+            &cfg,
+            &sel,
+            self.env,
+            self.mode,
+            &opts,
+            &ports::is_free,
+        ) {
             Ok(plan) => {
                 let findings = preflight::check(&plan, &ports::is_free);
                 let errors = findings
@@ -528,9 +576,17 @@ impl View<Msg> for LaunchView {
                 Row::App(pi, ai) => {
                     let p = &ws.projects[pi];
                     let a = &p.apps[ai];
-                    let on = self.is_on(p, ai);
+                    let at = self.position(p, ai);
+                    let on = at.is_some();
                     ListItem::new(Line::from(vec![
-                        Span::raw("  "),
+                        // The set's order, where the checkbox is ticked.
+                        Span::styled(
+                            match at {
+                                Some(i) if i < 99 => format!("{:>2}", i + 1),
+                                _ => "  ".to_string(),
+                            },
+                            Style::default().fg(theme.muted),
+                        ),
                         Span::styled(
                             if on { "[x] " } else { "[ ] " },
                             Style::default().fg(if on { theme.ok } else { theme.muted }),
@@ -708,7 +764,9 @@ impl View<Msg> for LaunchView {
                 if all.iter().all(|k| self.selected.contains(k)) {
                     self.selected.clear();
                 } else {
-                    self.selected.extend(all);
+                    for k in all {
+                        self.check(k);
+                    }
                 }
                 self.loaded = None;
                 self.checked = None;

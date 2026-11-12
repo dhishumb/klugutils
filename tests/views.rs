@@ -482,6 +482,8 @@ fn dashboard_applies_run_events_and_guards_quit() {
             debug_port: Some(9229),
             argv: vec!["npm".into(), "run".into(), "dev".into()],
             venv: None,
+            mode: issei::model::Mode::Debug,
+            adapter: Some(issei::model::DebugKind::Node),
         }],
     }));
     v.on_msg(&Msg::Run(RunEvent::Spawned {
@@ -920,7 +922,7 @@ mod layout {
         assert!(path.exists(), "{:?}", ws.borrow().notice);
         let json: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(json["configurations"][0]["name"], "pr: web (local)");
+        assert_eq!(json["configurations"][0]["name"], "issei: web (local)");
         let slug = ws.borrow().project().unwrap().slug.clone();
         assert!(store.path().join(format!("launch/{slug}.json")).exists());
     }
