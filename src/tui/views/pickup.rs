@@ -1,15 +1,22 @@
-//! Picking a story up: the flow from a fetched story to a running
-//! agent, driven from the Agent tab's chat. issei asks for the repos
-//! and any instructions (one line each: a stored project, a directory,
-//! a git URL, or a note), stores a directory it does not know as a
-//! project, clones a URL, puts every repo on its feature branch, and
-//! starts the configured agent on the plan file. Shared by the story
-//! tab (`s`), the agent tab (`s`, `i`) and the stories list (a fetch
-//! that just landed).
+//! Picking a story up: the flow from a story to a running agent, in
+//! stages the Agent tab's chat walks through and shows.
 //!
-//! Nothing here blocks: scans and clones run off the UI thread and
-//! come back as messages that the story view hands to [`scanned`] /
-//! [`cloned`]; branches come back as `Prepared`.
+//! 1. **Repos.** issei asks which repos the story touches (one line
+//!    each: a stored project, a directory, a git URL, or a note for the
+//!    agent). A story with none gets a suggestion from a local model
+//!    when one answers (`work::suggest`); an empty line accepts it.
+//! 2. **The planning questions** (`work::intake::QUESTIONS`), every
+//!    one needing an answer: an empty line asks the same one again.
+//! 3. **The plan**: `.issei/<KEY>.md` in the first repo, written from
+//!    the brief and shown (and edited) in the Agent tab.
+//! 4. **The agent**, started by `s` on that plan as it is on disk.
+//!
+//! No git: the repos are worked in as they are (a branch is the user's
+//! to make, through kludge's Git tab: the Story tab's `b`). Shared by
+//! the story tab (`s`, `w`), the agent tab (`s`, `i`) and the stories
+//! list (a story that just got its text). Nothing here blocks: the
+//! suggestion, scans, clones and the brief run off the UI thread and
+//! come back as messages.
 
 use std::path::{Path, PathBuf};
 
@@ -23,25 +30,30 @@ use crate::{
     work::{
         AgentBackend, BriefPurpose, WorkEvent,
         acp::AgentSpec,
-        git,
         intake::{self, Ref},
         knowledge::{self, Used},
         local::LocalSpec,
         plan, prompt,
         session::{AgentState, Stage},
+        suggest,
     },
 };
 
-/// What `s` (or an empty line in the chat) did.
+/// Where `s` (or a line in the chat) left the story.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
-    /// The chat is asking for repos and instructions.
+    /// The chat is asking for repos or a planning answer.
     Intake,
-    /// Branches are being cut; the agent starts when they are done.
-    Preparing,
+    /// The plan file is being written; the Agent tab shows it when it is.
+    Planning,
+    /// The plan file is there; the agent has not started.
+    Ready,
     /// The agent is starting.
     Started,
 }
+
+/// The one line the Agent tab shows between the plan and the agent.
+pub const NOT_STARTED: &str = "the agent has not started — press s to start";
 
 /// A line in the chat from issei, for the story's session when there
 /// is one (the store keeps it), and the notice line either way.
@@ -61,41 +73,38 @@ fn story_by_id(ws: &Workspace, story_id: i64) -> Option<Story> {
 }
 
 /// issei's opening line for a story: what it has, what it needs.
-pub(crate) fn opening(story: &Story, agent: &str) -> String {
+pub(crate) fn opening(story: &Story) -> String {
     let mut s = String::new();
     if story.repos.is_empty() {
         s.push_str("Which repos does it touch? ");
     } else {
-        let names: Vec<String> = story
-            .repos
-            .iter()
-            .map(|r| match &r.branch {
-                Some(b) => format!("{} ({b})", r.slug),
-                None => r.slug.clone(),
-            })
-            .collect();
+        let names: Vec<&str> = story.repos.iter().map(|r| r.slug.as_str()).collect();
         s.push_str(&format!("Repos so far: {}. More? ", names.join(", ")));
     }
     s.push_str(
         "Type a project name, a directory or a git URL, one per line; a directory issei \
          does not know is added to your projects. Anything else is an instruction for \
-         the agent. ",
+         the agent. An empty line moves on to four planning questions; then issei writes \
+         the plan and shows it here.",
     );
-    s.push_str(&format!(
-        "An empty line moves on to a few planning questions; s skips them, puts the repos \
-         on their branches and starts {agent}."
-    ));
     s
 }
 
-/// Ask question `i` in the chat and remember which one is open.
-fn ask(w: &mut Workspace, story_id: i64, i: usize) {
+/// Ask question `i` in the chat (`again`: its answer was empty) and
+/// remember which one is open.
+fn ask(w: &mut Workspace, story_id: i64, i: usize, again: bool) {
     let q = &intake::QUESTIONS[i];
     let n = intake::QUESTIONS.len();
-    let text = if i == 0 {
+    let text = if again {
         format!(
-            "A few planning questions; each answer goes into the plan file and an empty \
-             line skips one. {} of {n}: {}",
+            "This one needs an answer ({}). {} of {n}: {}",
+            q.hint,
+            i + 1,
+            q.ask
+        )
+    } else if i == 0 {
+        format!(
+            "Four planning questions; each answer goes into the plan file. {} of {n}: {}",
             i + 1,
             q.ask
         )
@@ -125,9 +134,25 @@ fn add_note(w: &mut Workspace, story_id: i64, line: &str) -> Result<(), String> 
     Ok(())
 }
 
+/// The local model servers the settings name, for the suggestion.
+fn servers(w: &Workspace) -> LocalSpec {
+    let cfg = &w.cfg.work;
+    LocalSpec {
+        servers: cfg
+            .local_servers
+            .iter()
+            .filter_map(|s| crate::work::local::parse_server(s))
+            .collect(),
+        model: cfg.local_model.clone(),
+        roots: Vec::new(),
+        auto_approve: false,
+    }
+}
+
 /// Start the intake conversation for `story_id` in the chat. The
 /// session keeps the story's transcript; a running agent on another
-/// story is refused.
+/// story is refused. A story with no repos gets a suggestion asked of
+/// the local model (with an engine and stored projects).
 pub(crate) fn begin(ws: &Shared, story_id: i64) -> Result<(), String> {
     let mut w = ws.borrow_mut();
     let story = story_by_id(&w, story_id).ok_or("no such story")?;
@@ -152,61 +177,121 @@ pub(crate) fn begin(ws: &Shared, story_id: i64) -> Result<(), String> {
     }
     let history = w.db.list_turns(story_id).unwrap_or_default();
     let mut state = AgentState::intake(story_id, history);
-    let agent = agent_backend(&w.cfg.work, &story.repos)
-        .map(|b| b.describe())
-        .unwrap_or_else(|_| "the agent".into());
     let head = if story.summary.is_empty() {
         story.key.clone()
     } else {
         format!("{}: {}", story.key, story.summary)
     };
-    state.system(&w.db, format!("{head}. {}", opening(&story, &agent)));
+    state.system(&w.db, format!("{head}. {}", opening(&story)));
     w.agent = Some(state);
-    w.notice(format!("{}: repos and instructions, then s", story.key));
+    w.notice(format!(
+        "{}: which repos, then the planning questions",
+        story.key
+    ));
+    if story.repos.is_empty() && !w.projects.is_empty() && w.engine.is_some() {
+        let cands = suggest::candidates(&w.projects);
+        let spec = servers(&w);
+        if let Some(e) = &w.engine {
+            e.suggest_repos(spec, story_id, suggest::story_text(&story), cands);
+        }
+    }
     Ok(())
 }
 
-/// `s`: whatever the story needs next. No repos → the chat asks for
-/// them; repos without branches → branches are cut and the agent
-/// starts after; else the agent starts now.
-pub(crate) fn pick_up(ws: &Shared) -> Result<Step, String> {
-    let (story, preparing) = {
+/// The local model's suggestion came back: offered in the chat while
+/// the story still has no repos and the chat still asks for them.
+pub(crate) fn suggested(ws: &Shared, story_id: i64, result: &Result<Vec<String>, String>) {
+    let mut w = ws.borrow_mut();
+    let asking = w.agent.as_ref().is_some_and(|a| {
+        a.story_id == story_id && a.stage == Stage::Intake && a.intake_q.is_none()
+    }) && story_by_id(&w, story_id).is_some_and(|s| s.repos.is_empty());
+    if !asking {
+        tracing::debug!("repo suggestion for story {story_id} came after the repos");
+        return;
+    }
+    match result {
+        Ok(slugs) if !slugs.is_empty() => {
+            if let Some(a) = w.agent.as_mut() {
+                a.suggested = slugs.clone();
+            }
+            say(
+                &mut w,
+                story_id,
+                format!(
+                    "suggested: {} — Enter accepts, or type project names / dirs / URLs",
+                    slugs.join(", ")
+                ),
+            );
+        }
+        Ok(_) => say(
+            &mut w,
+            story_id,
+            "no repo suggestion: the local model named none of your projects; type project \
+             names / dirs / URLs",
+        ),
+        Err(why) => say(
+            &mut w,
+            story_id,
+            format!("no repo suggestion ({why}); type project names / dirs / URLs"),
+        ),
+    }
+}
+
+/// A story that just got its text and has no repos yet goes straight
+/// to the chat: the Agent tab asks for its repos.
+pub(crate) fn offer(ws: &Shared, tx: &UiSender<Msg>, story_id: i64) {
+    let fresh = {
         let w = ws.borrow();
-        let s = w.story().cloned().ok_or("no story selected")?;
-        let id = s.id.ok_or("story has no id")?;
-        (s, w.preparing.iter().any(|(i, _)| *i == id))
+        story_by_id(&w, story_id).is_some_and(|s| s.repos.is_empty() && s.state == StoryState::New)
     };
-    let story_id = story.id.unwrap_or_default();
+    if !fresh {
+        return;
+    }
+    {
+        let mut w = ws.borrow_mut();
+        if let Some(i) = w.stories.iter().position(|s| s.id == Some(story_id)) {
+            w.select_story(i);
+        }
+    }
+    match begin(ws, story_id) {
+        Ok(()) => tx.app(Msg::PickUp(story_id)),
+        Err(e) => ws.borrow_mut().error(e),
+    }
+}
+
+/// `s`: whatever the story needs next. No repos → the chat asks for
+/// them; an unanswered planning question → the chat asks it; no plan
+/// file → it is written and shown; else the agent starts on it.
+pub(crate) fn pick_up(ws: &Shared, tx: &UiSender<Msg>) -> Result<Step, String> {
+    let story = ws.borrow().story().cloned().ok_or("no story selected")?;
+    let story_id = story.id.ok_or("story has no id")?;
     if story.repos.is_empty() {
         begin(ws, story_id)?;
+        return Ok(Step::Intake);
+    }
+    if let Some(i) = intake::first_missing(&story.notes) {
+        begin(ws, story_id)?;
+        let mut w = ws.borrow_mut();
+        let open = w.agent.as_ref().and_then(|a| a.intake_q);
+        ask(&mut w, story_id, i, open == Some(i));
         return Ok(Step::Intake);
     }
     if let Some(a) = ws.borrow_mut().agent.as_mut()
         && a.story_id == story_id
     {
         a.intake_q = None;
+        a.suggested.clear();
     }
-    if preparing {
-        return Err("still putting the repos on their branches…".into());
-    }
-    if story.repos.iter().any(|r| r.branch.is_none()) {
-        begin(ws, story_id)?;
-        let n = prepare_branches(ws)?;
-        let mut w = ws.borrow_mut();
-        w.autostart = Some(story_id);
-        say(
-            &mut w,
-            story_id,
-            format!("putting {n} repo(s) on their branches; the agent starts when they are."),
-        );
-        return Ok(Step::Preparing);
+    if !plan::exists(&story.repos[0].root, &story.key) {
+        return write_plan(ws, tx, story_id, false);
     }
     start_agent(ws)?;
     Ok(Step::Started)
 }
 
-/// One line typed in the chat while the session is in intake. Empty
-/// = done (see [`pick_up`]).
+/// One line typed in the chat while the session is in intake: an
+/// answer to the open question, or a repo / note (empty = accept the
+/// suggestion, or move on to the questions).
 pub(crate) fn line(ws: &Shared, tx: &UiSender<Msg>, text: &str) -> Result<Step, String> {
     let text = text.trim();
     let (story_id, question) = {
@@ -216,25 +301,34 @@ pub(crate) fn line(ws: &Shared, tx: &UiSender<Msg>, text: &str) -> Result<Step, 
             _ => return Err("no story is being picked up (s starts)".into()),
         }
     };
-    // A planning question is open: the line answers it (empty skips),
-    // the next one is asked, and after the last the agent starts.
+    // A planning question is open: the line answers it (empty asks it
+    // again), the next unanswered one is asked, and after the last the
+    // plan is written.
     if let Some(i) = question {
         let mut w = ws.borrow_mut();
-        if !text.is_empty() {
+        if text.is_empty() {
+            ask(&mut w, story_id, i, true);
+            return Ok(Step::Intake);
+        }
+        {
             let Workspace { agent, db, .. } = &mut *w;
             if let Some(a) = agent.as_mut() {
                 a.said(db, text);
             }
-            if let Err(e) = add_note(
-                &mut w,
-                story_id,
-                &intake::answer_line(&intake::QUESTIONS[i], text),
-            ) {
-                say(&mut w, story_id, format!("error: {e}"));
-            }
         }
-        if i + 1 < intake::QUESTIONS.len() {
-            ask(&mut w, story_id, i + 1);
+        if let Err(e) = add_note(
+            &mut w,
+            story_id,
+            &intake::answer_line(&intake::QUESTIONS[i], text),
+        ) {
+            say(&mut w, story_id, format!("error: {e}"));
+            return Ok(Step::Intake);
+        }
+        let notes = story_by_id(&w, story_id)
+            .map(|s| s.notes)
+            .unwrap_or_default();
+        if let Some(next) = intake::first_missing(&notes) {
+            ask(&mut w, story_id, next, false);
             drop(w);
             tx.app(Msg::Reload);
             return Ok(Step::Intake);
@@ -242,34 +336,47 @@ pub(crate) fn line(ws: &Shared, tx: &UiSender<Msg>, text: &str) -> Result<Step, 
         if let Some(a) = w.agent.as_mut() {
             a.intake_q = None;
         }
-        say(
-            &mut w,
-            story_id,
-            "thanks; that is the outline of the plan.".to_string(),
-        );
+        say(&mut w, story_id, "thanks; that is the outline of the plan.");
         drop(w);
         tx.app(Msg::Reload);
-        return pick_up(ws);
+        return pick_up(ws, tx);
     }
     if text.is_empty() {
-        let has_repos = ws
-            .borrow()
-            .stories
-            .iter()
-            .find(|s| s.id == Some(story_id))
-            .is_some_and(|s| !s.repos.is_empty());
-        if !has_repos {
+        let suggested = ws
+            .borrow_mut()
+            .agent
+            .as_mut()
+            .map(|a| std::mem::take(&mut a.suggested))
+            .unwrap_or_default();
+        if !suggested.is_empty() {
+            let mut w = ws.borrow_mut();
+            for slug in &suggested {
+                let p = w.projects.iter().find(|p| &p.slug == slug).cloned();
+                if let Some(p) = p {
+                    added(&mut w, story_id, &p);
+                }
+            }
+            drop(w);
+            tx.app(Msg::Reload);
+        }
+        let story = story_by_id(&ws.borrow(), story_id).ok_or("no such story")?;
+        if story.repos.is_empty() {
             return Err("no repos yet: a project name, a directory or a git URL".into());
         }
-        let mut w = ws.borrow_mut();
-        ask(&mut w, story_id, 0);
-        return Ok(Step::Intake);
+        return match intake::first_missing(&story.notes) {
+            Some(i) => {
+                ask(&mut ws.borrow_mut(), story_id, i, false);
+                Ok(Step::Intake)
+            }
+            None => pick_up(ws, tx),
+        };
     }
     let r = {
         let mut w = ws.borrow_mut();
         let Workspace { agent, db, .. } = &mut *w;
         if let Some(a) = agent.as_mut() {
             a.said(db, text);
+            a.suggested.clear();
         }
         intake::classify(text, &w.projects)
     };
@@ -278,22 +385,7 @@ pub(crate) fn line(ws: &Shared, tx: &UiSender<Msg>, text: &str) -> Result<Step, 
             let mut w = ws.borrow_mut();
             let p = w.projects.iter().find(|p| p.id == Some(pid)).cloned();
             if let Some(p) = p {
-                match add_repo(&mut w, story_id, &p) {
-                    Ok(true) => {
-                        let note = coverage(&w, &p.root);
-                        say(
-                            &mut w,
-                            story_id,
-                            format!("{} ✓ {}{note}", p.slug, p.root.display()),
-                        )
-                    }
-                    Ok(false) => say(
-                        &mut w,
-                        story_id,
-                        format!("{} is on the list already", p.slug),
-                    ),
-                    Err(e) => say(&mut w, story_id, format!("error: {e}")),
-                }
+                added(&mut w, story_id, &p);
             }
             drop(w);
             tx.app(Msg::Reload);
@@ -329,6 +421,22 @@ pub(crate) fn line(ws: &Shared, tx: &UiSender<Msg>, text: &str) -> Result<Step, 
         }
     }
     Ok(Step::Intake)
+}
+
+/// Add `p` to the story and say so in the chat.
+fn added(w: &mut Workspace, story_id: i64, p: &Project) {
+    match add_repo(w, story_id, p) {
+        Ok(true) => {
+            let note = coverage(w, &p.root);
+            say(
+                w,
+                story_id,
+                format!("{} ✓ {}{note}", p.slug, p.root.display()),
+            )
+        }
+        Ok(false) => say(w, story_id, format!("{} is on the list already", p.slug)),
+        Err(e) => say(w, story_id, format!("error: {e}")),
+    }
 }
 
 /// "; kludge's index covers it" when it does (its related code goes
@@ -392,22 +500,7 @@ pub(crate) fn adopt_path(ws: &Shared, tx: &UiSender<Msg>, story_id: i64, path: &
         .cloned()
         .or_else(|| w.db.project_by_root(&path).ok().flatten());
     if let Some(p) = known {
-        match add_repo(&mut w, story_id, &p) {
-            Ok(true) => {
-                let note = coverage(&w, &p.root);
-                say(
-                    &mut w,
-                    story_id,
-                    format!("{} ✓ {}{note}", p.slug, p.root.display()),
-                )
-            }
-            Ok(false) => say(
-                &mut w,
-                story_id,
-                format!("{} is on the list already", p.slug),
-            ),
-            Err(e) => say(&mut w, story_id, format!("error: {e}")),
-        }
+        added(&mut w, story_id, &p);
         drop(w);
         tx.app(Msg::Reload);
         return;
@@ -527,166 +620,132 @@ pub(crate) fn clone_dir(ws: &Shared) -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
-/// `b`: every repo of the selected story onto its branch (those not
-/// on one yet). The number started.
-pub(crate) fn prepare_branches(ws: &Shared) -> Result<usize, String> {
-    let mut w = ws.borrow_mut();
-    let story = w.story().cloned().ok_or("no story selected")?;
-    if story.repos.is_empty() {
-        return Err("no repos chosen yet (s asks for them)".into());
-    }
-    let story_id = story.id.unwrap_or_default();
-    if w.preparing.iter().any(|(id, _)| *id == story_id) {
-        return Err("still preparing…".into());
-    }
-    let tpl = w.cfg.work.branch_template.clone();
-    let base = w.cfg.work.base_branch.trim().to_string();
-    let base = (!base.is_empty()).then_some(base);
-    let mut n = 0;
-    for r in story.repos.iter().filter(|r| r.branch.is_none()) {
-        let branch = git::branch_name(
-            &tpl,
-            &story.key,
-            &story.summary,
-            story.issue_type.as_deref(),
-        );
-        if let Some(e) = &w.engine {
-            e.prepare_repo(story_id, r.slug.clone(), &r.root, base.clone(), branch);
-            w.preparing.push((story_id, r.slug.clone()));
-            n += 1;
-        }
-    }
-    if n == 0 && w.engine.is_none() {
-        return Err("no engine to run git with".into());
-    }
-    w.notice(format!("preparing {n} repo(s)…"));
-    Ok(n)
-}
-
-/// A repo is on its branch (or not): record it; when every repo of
-/// the story is, mark the story prepared and, if `s` asked for it,
-/// start the agent.
-pub(crate) fn prepared(
+/// Write the plan file of `story_id` (`force` = over an existing one):
+/// the brief is built off the UI thread (kludge's index asked by
+/// vectors when its embedder answers) and comes back as `Brief`, which
+/// [`plan_written`] writes; without an engine (tests) it is built here,
+/// by terms. Either way the Agent tab shows the file once it is there
+/// (`Msg::PlanReady`).
+pub(crate) fn write_plan(
     ws: &Shared,
     tx: &UiSender<Msg>,
     story_id: i64,
-    slug: &str,
-    branch: &str,
-    result: &Result<(), String>,
-) {
-    let start = {
-        let mut w = ws.borrow_mut();
-        w.preparing
-            .retain(|(id, s)| !(*id == story_id && s == slug));
-        let Some(story) = story_by_id(&w, story_id) else {
-            return;
-        };
-        match result {
-            Ok(()) => {
-                if let Some(r) = story.repos.iter().find(|r| r.slug == slug) {
-                    let _ = w.db.set_story_branch(story_id, r.project_id, Some(branch));
-                }
-                say(&mut w, story_id, format!("{slug} is on {branch}"));
-            }
-            Err(e) => {
-                say(&mut w, story_id, format!("error: {slug}: {e}"));
-                if w.autostart == Some(story_id) {
-                    w.autostart = None;
-                    say(
-                        &mut w,
-                        story_id,
-                        "the agent was not started; fix the repo and press s".to_string(),
-                    );
-                }
-            }
-        }
-        let _ = w.reload();
-        let done = !w.preparing.iter().any(|(id, _)| *id == story_id);
-        let all_on_branch = story_by_id(&w, story_id)
-            .filter(|s| !s.repos.is_empty() && s.repos.iter().all(|r| r.branch.is_some()))
-            .map(|s| (s.key.clone(), s.state));
-        let mut start = false;
-        if done && let Some((key, state)) = all_on_branch {
-            if state == StoryState::New {
-                let _ = w.db.set_story_state(story_id, StoryState::Prepared);
-                let _ = w.reload();
-            }
-            say(
-                &mut w,
-                story_id,
-                format!("{key}: every repo is on its branch"),
-            );
-            start = w.autostart.take() == Some(story_id);
-        }
-        start
-    };
-    if start && let Err(e) = start_agent(ws) {
-        let mut w = ws.borrow_mut();
-        say(&mut w, story_id, format!("error: {e}"));
-    }
-    tx.app(Msg::Reload);
-}
-
-/// Start the agent on the selected story: the brief is built off the
-/// UI thread (kludge's index asked by vectors when its embedder
-/// answers) and comes back as `Brief`, which [`briefed`] turns into
-/// the plan file and the running agent. Without an engine (tests) the
-/// brief is built here, by terms.
-pub(crate) fn start_agent(ws: &Shared) -> Result<(), String> {
-    let story = {
+    force: bool,
+) -> Result<Step, String> {
+    let (story, cfg, has_engine) = {
         let w = ws.borrow();
-        startable(&w)?
+        (
+            story_by_id(&w, story_id).ok_or("no such story")?,
+            w.cfg.work.clone(),
+            w.engine.is_some(),
+        )
     };
-    let story_id = story.id.unwrap_or_default();
-    let cfg = ws.borrow().cfg.work.clone();
-    let has_engine = ws.borrow().engine.is_some();
+    let Some(first) = story.repos.first() else {
+        return Err("no repos yet (s asks for them): the plan file lives in the first one".into());
+    };
+    if !first.root.is_dir() {
+        return Err(format!("{} is not a directory", first.root.display()));
+    }
     if has_engine {
         let mut w = ws.borrow_mut();
-        if w.agent.as_ref().is_none_or(|a| a.story_id != story_id) {
-            let history = w.db.list_turns(story_id).unwrap_or_default();
-            w.agent = Some(AgentState::intake(story_id, history));
-        }
         let covered = w.kludge_roots.as_deref().is_some_and(|roots| {
             story
                 .repos
                 .iter()
                 .any(|r| knowledge::covers_roots(roots, &r.root))
         });
-        let what = if covered {
-            "building the brief; asking kludge's index for related code…"
-        } else {
-            "building the brief…"
-        };
-        say(&mut w, story_id, what.to_string());
+        say(
+            &mut w,
+            story_id,
+            if covered {
+                "writing the plan; asking kludge's index for related code…"
+            } else {
+                "writing the plan…"
+            },
+        );
         if let Some(e) = &w.engine {
-            e.brief(cfg, story, BriefPurpose::Start);
+            e.brief(cfg, story, BriefPurpose::Write { force });
         }
-        return Ok(());
+        return Ok(Step::Planning);
     }
     let doc = plan::document(&cfg, &story);
-    launch(ws, &story, doc, None)
+    plan_written(
+        ws,
+        tx,
+        story_id,
+        force,
+        &doc,
+        &Used::Terms("no engine".into()),
+    );
+    Ok(Step::Ready)
 }
 
-/// The brief came back: for `Start`, the plan file and the agent.
-/// (`Write` is the story tab's.)
-pub(crate) fn briefed(ws: &Shared, story_id: i64, doc: &str, used: &Used) {
-    let story = {
-        let w = ws.borrow();
-        match startable(&w) {
-            Ok(s) if s.id == Some(story_id) => s,
-            Ok(_) => return,
-            Err(e) => {
-                drop(w);
-                let mut w = ws.borrow_mut();
-                say(&mut w, story_id, format!("error: {e}"));
-                return;
-            }
+/// The brief came back: write the plan file (unless it is there and
+/// `force` is off), mark the story prepared, and have the Agent tab
+/// show it.
+pub(crate) fn plan_written(
+    ws: &Shared,
+    tx: &UiSender<Msg>,
+    story_id: i64,
+    force: bool,
+    doc: &str,
+    used: &Used,
+) {
+    let mut w = ws.borrow_mut();
+    let Some(story) = story_by_id(&w, story_id) else {
+        return;
+    };
+    let Some(first) = story.repos.first() else {
+        return;
+    };
+    let root = first.root.clone();
+    let rel = plan::rel(&story.key);
+    let written = if force {
+        plan::write(&root, &story.key, doc).map(|_| true)
+    } else {
+        plan::ensure(&root, &story.key, || doc.to_string()).map(|(_, fresh)| fresh)
+    };
+    let fresh = match written {
+        Ok(f) => f,
+        Err(e) => {
+            say(&mut w, story_id, format!("error: {e:#}"));
+            return;
         }
     };
-    if let Err(e) = launch(ws, &story, doc.to_string(), Some(used)) {
-        let mut w = ws.borrow_mut();
-        say(&mut w, story_id, format!("error: {e}"));
+    if story.state == StoryState::New {
+        let _ = w.db.set_story_state(story_id, StoryState::Prepared);
+        let _ = w.reload();
     }
+    let how = match used {
+        Used::Vectors(e) if fresh => format!(" (related code by vectors: {e})"),
+        Used::Kludge(b) if fresh => format!(" (related code from kludge: {b})"),
+        _ => String::new(),
+    };
+    let alive = w
+        .agent
+        .as_ref()
+        .is_some_and(|a| a.story_id == story_id && a.alive);
+    if !alive {
+        say(&mut w, story_id, NOT_STARTED);
+    }
+    w.notice(if fresh {
+        format!("{rel} written in {}{how}; e edits it", first.slug)
+    } else {
+        format!("{rel} kept as you left it; e edits it")
+    });
+    drop(w);
+    tx.app(Msg::PlanReady(story_id));
+    tx.app(Msg::Reload);
+}
+
+/// Start the agent on the selected story, on its plan file as it is on
+/// disk (written now, by terms, if it is missing).
+pub(crate) fn start_agent(ws: &Shared) -> Result<(), String> {
+    let story = {
+        let w = ws.borrow();
+        startable(&w)?
+    };
+    launch(ws, &story)
 }
 
 /// The selected story, when the agent can be started on it now.
@@ -695,12 +754,6 @@ fn startable(w: &Workspace) -> Result<Story, String> {
     let story_id = story.id.ok_or("story has no id")?;
     if story.repos.is_empty() {
         return Err("no repos yet (s asks for them)".into());
-    }
-    if let Some(r) = story.repos.iter().find(|r| r.branch.is_none()) {
-        return Err(format!(
-            "{} has no feature branch yet (s cuts them)",
-            r.slug
-        ));
     }
     if let Some(a) = &w.agent
         && a.alive
@@ -722,50 +775,39 @@ fn startable(w: &Workspace) -> Result<Story, String> {
     Ok(story)
 }
 
-/// The plan file from `doc` when it is not there yet, the handover
-/// message, the session (continuing the story's transcript) and the
-/// agent child.
-fn launch(ws: &Shared, story: &Story, doc: String, used: Option<&Used>) -> Result<(), String> {
+/// The handover message from the plan file, the session (continuing
+/// the story's transcript) and the agent child.
+fn launch(ws: &Shared, story: &Story) -> Result<(), String> {
     let mut w = ws.borrow_mut();
     let story_id = story.id.unwrap_or_default();
     let cfg = w.cfg.work.clone();
     let backend = agent_backend(&cfg, &story.repos)?;
     let cwd = story.repos[0].root.clone();
     let rel = plan::rel(&story.key);
-    let (path, fresh) = plan::ensure(&cwd, &story.key, || doc).map_err(|e| format!("{e:#}"))?;
+    let (path, fresh) = plan::ensure(&cwd, &story.key, || plan::document(&cfg, story))
+        .map_err(|e| format!("{e:#}"))?;
     let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let first = prompt::handover(&story.key, &rel, &cwd, &text);
     let history = w.db.list_turns(story_id).unwrap_or_default();
     let mut state = AgentState::new(story_id, history);
-    let context = match used {
-        Some(Used::Vectors(e)) if fresh => format!("; related code by vectors ({e})"),
-        Some(Used::Terms(why)) if fresh => format!("; related code by terms ({why})"),
-        Some(Used::Kludge(b)) if fresh => format!("; related code from kludge ({b})"),
-        _ => String::new(),
+    let how = if fresh {
+        "written now"
+    } else {
+        "as you left it"
     };
     state.system(
         &w.db,
         format!(
-            "starting {} in {}; the brief is {rel} ({}){context}",
+            "starting {} in {}; the brief is {rel} ({how})",
             backend.describe(),
             cwd.display(),
-            if fresh {
-                "written now"
-            } else {
-                "as you left it"
-            }
         ),
     );
     let label = format!(
-        "sent {}: {rel} ({}: the story, {} repo(s), {}the rules, the plan section)",
+        "sent {}: {rel} ({how}: the story, {} repo(s), {}the rules, the plan section)",
         story.key,
-        if fresh {
-            "written now"
-        } else {
-            "as you left it"
-        },
         story.repos.len(),
-        if story.notes.trim().is_empty() {
+        if intake::instructions(&story.notes).is_empty() {
             ""
         } else {
             "your instructions, "

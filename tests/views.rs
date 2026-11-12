@@ -50,20 +50,6 @@ fn workspace() -> (tempfile::TempDir, Shared) {
     (dir, ws)
 }
 
-/// A recursive copy (fixtures are small).
-fn copy_dir(from: &Path, to: &Path) {
-    std::fs::create_dir_all(to).unwrap();
-    for e in std::fs::read_dir(from).unwrap() {
-        let e = e.unwrap();
-        let dest = to.join(e.file_name());
-        if e.file_type().unwrap().is_dir() {
-            copy_dir(&e.path(), &dest);
-        } else {
-            std::fs::copy(e.path(), dest).unwrap();
-        }
-    }
-}
-
 fn frame(view: &mut dyn View<Msg>, w: u16, h: u16) -> String {
     let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
     term.draw(|f| view.render(f, f.area(), &Theme::default()))
@@ -1238,11 +1224,25 @@ fn story_tab_adds_a_story_picks_repos_and_the_agent_view_shows_the_session() {
     );
     let text = frame(&mut tab, 100, 24);
     assert!(text.contains("no stories"), "{text}");
-    // `n` asks for a key; the answer stores a story and asks for the
-    // editor (a suspend job the shell would run).
+    // `n` asks for a key; the answer stores a story and opens its text
+    // for editing in the tab (no editor, nothing suspended). Esc with
+    // nothing written leaves it empty.
     assert!(matches!(tab.on_key(key('n')), KeyOutcome::Overlay(_)));
     tab.on_msg(&Msg::Prompt(PromptId::NewStoryKey, Some("pay-1".into())));
-    assert!(tab.take_suspend().is_some(), "editor job handed over");
+    assert!(tab.take_suspend().is_none(), "no editor job");
+    pump(&bus, &mut tab);
+    assert!(tab.captures_input(), "the text field has the keyboard");
+    tab.on_key(code(KeyCode::Esc));
+    assert!(!tab.captures_input());
+    assert!(
+        ws.borrow()
+            .notice
+            .as_deref()
+            .unwrap()
+            .contains("nothing written"),
+        "{:?}",
+        ws.borrow().notice
+    );
     let story = ws.borrow().db.get_story("PAY-1").unwrap().unwrap();
     assert_eq!(story.state, StoryState::New);
     assert_eq!(
@@ -1285,18 +1285,13 @@ fn story_tab_adds_a_story_picks_repos_and_the_agent_view_shows_the_session() {
     assert_eq!(story.repos[0].slug, "node-single");
     let text = frame(&mut tab, 100, 24);
     assert!(
-        text.contains("PAY-1") && text.contains("node-single") && text.contains("— (b)"),
+        text.contains("PAY-1") && text.contains("node-single") && !text.contains("(b)"),
         "{text}"
     );
-    // `s` with repos but no branch wants to cut them: without an
-    // engine (tests) that is refused, and the session opened for the
-    // pick-up stays in intake.
-    tab.on_key(key('s'));
-    assert!(
-        ws.borrow().notice.as_deref().unwrap().contains("no engine"),
-        "{:?}",
-        ws.borrow().notice
-    );
+    // `s` with repos and no planning answers yet: the chat asks the
+    // first question (no git, no branch).
+    assert!(matches!(tab.on_key(key('s')), KeyOutcome::Goto(_)));
+    assert_eq!(ws.borrow().agent.as_ref().unwrap().intake_q, Some(0));
     ws.borrow_mut().agent = None;
 
     // The agent view folds events in and shows them.
@@ -1308,7 +1303,7 @@ fn story_tab_adds_a_story_picks_repos_and_the_agent_view_shows_the_session() {
     );
     ws.borrow_mut().wside.focus = false;
     let text = frame(&mut agent, 100, 24);
-    assert!(text.contains("no agent running"), "{text}");
+    assert!(text.contains("step 2 of 4"), "{text}");
     ws.borrow_mut().agent = Some(AgentState::new(sid, Vec::new()));
     for ev in [
         AgentEvent::Started {
@@ -1365,9 +1360,10 @@ fn story_tab_adds_a_story_picks_repos_and_the_agent_view_shows_the_session() {
             output_tokens: Some(2),
         },
     )));
-    // The pick-up's opening line and the agent's turn are stored.
+    // The pick-up's opening line, its first question and the agent's
+    // turn are stored.
     let turns = ws.borrow().db.list_turns(sid).unwrap();
-    assert_eq!(turns.len(), 2);
+    assert_eq!(turns.len(), 3);
     assert_eq!(turns[0].role, TurnRole::System);
     assert!(
         turns[0]
@@ -1376,7 +1372,8 @@ fn story_tab_adds_a_story_picks_repos_and_the_agent_view_shows_the_session() {
         "{}",
         turns[0].body
     );
-    assert_eq!(turns[1].role, TurnRole::Agent);
+    assert!(turns[1].body.contains("1 of 4"), "{}", turns[1].body);
+    assert_eq!(turns[2].role, TurnRole::Agent);
     // Stop confirm, then delete the story through the sidebar.
     assert!(matches!(agent.on_key(key('x')), KeyOutcome::Overlay(_)));
     agent.on_msg(&Msg::Confirm(ConfirmId::StopAgent, true));
@@ -1442,141 +1439,6 @@ fn settings_are_grouped_and_scroll_to_the_cursor() {
         !text.contains("editor command"),
         "scrolled past the top: {text}"
     );
-}
-
-/// `w` on the story tab writes `.issei/<KEY>.md` into the first repo
-/// (kept out of git through .git/info/exclude) and opens it; a second
-/// `w` asks before rewriting; `s` hands the agent the file as it is.
-#[test]
-fn story_w_writes_the_plan_file_and_s_hands_it_over() {
-    use issei::{
-        model::{StoryRepo, StoryState},
-        tui::msg::{ConfirmId, PromptId},
-        work::plan,
-    };
-    let (_d, ws) = workspace();
-    let bus: EventBus<Msg> = EventBus::new();
-    let mut tab = StoryTab::new(
-        ws.clone(),
-        bus.sender(),
-        Box::new(StoryView::new(ws.clone(), bus.sender())),
-        true,
-    );
-    // A story on a temp copy of the fixture (a repo root is its
-    // project's root, so the plan file must land in a temp dir, never
-    // in tests/fixtures), with a .git dir, on its branch.
-    let tmp = tempfile::tempdir().unwrap();
-    copy_dir(&fixture("node-single"), &tmp.path().join("node-single"));
-    // Onboarding stores the canonical root (macOS: /private/var, not /var).
-    let root = tmp.path().join("node-single").canonicalize().unwrap();
-    std::fs::create_dir(root.join(".git")).unwrap();
-    let draft = detect::scan(&root, &Config::default()).unwrap();
-    issei::onboard::onboard(&ws.borrow().db, draft).unwrap();
-    ws.borrow_mut().reload().unwrap();
-    let pid = ws
-        .borrow()
-        .projects
-        .iter()
-        .find(|p| p.root == root)
-        .and_then(|p| p.id)
-        .unwrap();
-    tab.on_key(key('n'));
-    tab.on_msg(&Msg::Prompt(PromptId::NewStoryKey, Some("PAY-7".into())));
-    let _ = tab.take_suspend();
-    let sid = ws
-        .borrow()
-        .db
-        .get_story("PAY-7")
-        .unwrap()
-        .unwrap()
-        .id
-        .unwrap();
-    ws.borrow()
-        .db
-        .set_story_repos(
-            sid,
-            &[StoryRepo {
-                project_id: pid,
-                slug: String::new(),
-                root: root.clone(),
-                branch: Some("feature/pay-7".into()),
-            }],
-        )
-        .unwrap();
-    let repo = &root;
-    ws.borrow_mut().reload().unwrap();
-    ws.borrow_mut().wside.focus = false;
-    {
-        let mut w = ws.borrow_mut();
-        w.cfg.editor.command = "true".into();
-        w.cfg.work.agent = "acp".into();
-        w.cfg.work.agent_command = vec!["true".into(), "--acp".into()];
-        w.cfg.work.kludge_db = repo.join("none.db").display().to_string();
-    }
-    // w: written, then the editor job (not run here).
-    assert!(matches!(tab.on_key(key('w')), KeyOutcome::Suspend(_)));
-    let path = plan::path(repo, "PAY-7");
-    let doc = std::fs::read_to_string(&path).unwrap();
-    assert!(doc.starts_with("# PAY-7"), "{doc}");
-    assert!(doc.contains("## Plan"), "{doc}");
-    assert!(doc.contains("feature/pay-7"), "{doc}");
-    assert_eq!(
-        std::fs::read_to_string(repo.join(".git/info/exclude")).unwrap(),
-        ".issei/\n"
-    );
-    assert!(
-        ws.borrow()
-            .notice
-            .as_deref()
-            .unwrap()
-            .contains(".issei/PAY-7.md written")
-    );
-    // Edit it by hand; a second w asks, and "no" opens it as it is.
-    std::fs::write(&path, format!("{doc}\n1. hand-written step\n")).unwrap();
-    assert!(matches!(tab.on_key(key('w')), KeyOutcome::Overlay(_)));
-    tab.on_msg(&Msg::Confirm(ConfirmId::OverwritePlan(sid), false));
-    assert!(tab.take_suspend().is_some(), "opens the kept file");
-    assert!(
-        std::fs::read_to_string(&path)
-            .unwrap()
-            .contains("hand-written")
-    );
-    // The editor came back: a notice, nothing read back.
-    tab.on_msg(&Msg::PlanEdited {
-        story_id: sid,
-        path: path.clone(),
-        error: None,
-    });
-    assert!(
-        ws.borrow()
-            .notice
-            .as_deref()
-            .unwrap()
-            .contains(".issei/PAY-7.md saved")
-    );
-    // s: the first message is the file as edited, named by its path.
-    assert!(matches!(tab.on_key(key('s')), KeyOutcome::Goto(_)));
-    let (first, label) = ws.borrow().agent.as_ref().unwrap().queued.clone().unwrap();
-    assert!(
-        first.starts_with("Your brief for PAY-7 is `.issei/PAY-7.md` at the root of"),
-        "{first}"
-    );
-    assert!(first.contains("hand-written step"), "{first}");
-    assert!(label.contains(".issei/PAY-7.md (as you left it"), "{label}");
-    assert_eq!(
-        ws.borrow().db.get_story("PAY-7").unwrap().unwrap().state,
-        StoryState::Working
-    );
-    // "yes" rewrites from the story: the hand-written step is gone.
-    ws.borrow_mut().agent = None;
-    tab.on_msg(&Msg::Confirm(ConfirmId::OverwritePlan(sid), true));
-    assert!(tab.take_suspend().is_some());
-    assert!(
-        !std::fs::read_to_string(&path)
-            .unwrap()
-            .contains("hand-written")
-    );
-    pump(&bus, &mut tab);
 }
 
 /// Pair settings (the agent env, the token endpoint's extra fields) show
@@ -1740,169 +1602,4 @@ fn run_picker_saves_loads_and_deletes_profiles() {
     assert!(ws.borrow().db.list_profiles().unwrap().is_empty());
     let text = frame(&mut v, 120, 30);
     assert!(!text.contains("dev             "), "{text}");
-}
-
-#[test]
-fn a_story_with_text_is_picked_up_in_the_chat() {
-    use issei::{
-        model::StoryState,
-        tui::views::{AGENT, agent::AgentView},
-        work::session::Stage,
-    };
-    let (_d, ws) = workspace();
-    let bus: EventBus<Msg> = EventBus::new();
-    let mut tab = StoryTab::new(
-        ws.clone(),
-        bus.sender(),
-        Box::new(StoryView::new(ws.clone(), bus.sender())),
-        true,
-    );
-    let mut agent = StoryTab::new(
-        ws.clone(),
-        bus.sender(),
-        Box::new(AgentView::new(ws.clone(), bus.sender())),
-        false,
-    );
-    let both = |bus: &EventBus<Msg>, a: &mut dyn View<Msg>, b: &mut dyn View<Msg>| {
-        while let Some(ev) = bus.try_recv() {
-            if let UiEvent::App(m) = ev {
-                a.on_msg(&m);
-                b.on_msg(&m);
-            }
-        }
-    };
-    // A story written by hand: once its text is saved it is picked up.
-    tab.on_key(key('n'));
-    tab.on_msg(&Msg::Prompt(PromptId::NewStoryKey, Some("PAY-3".into())));
-    let _ = tab.take_suspend();
-    let sid = ws
-        .borrow()
-        .db
-        .get_story("PAY-3")
-        .unwrap()
-        .unwrap()
-        .id
-        .unwrap();
-    let tmp = tempfile::tempdir().unwrap();
-    let text = tmp.path().join("story.txt");
-    std::fs::write(&text, "# PAY-3\nRefunds\n\nMoney back.\n").unwrap();
-    tab.on_msg(&Msg::StoryEdited {
-        story_id: sid,
-        path: text,
-        error: None,
-    });
-    both(&bus, &mut tab, &mut agent);
-    assert!(agent.captures_input(), "the chat is ready to type");
-    assert_eq!(agent.take_goto(), Some(AGENT));
-    assert!(
-        ws.borrow()
-            .agent
-            .as_ref()
-            .is_some_and(|a| a.story_id == sid && a.stage == Stage::Intake)
-    );
-    let screen = frame(&mut agent, 120, 30);
-    assert!(screen.contains("picking up PAY-3"), "{screen}");
-    assert!(screen.contains("Which repos"), "{screen}");
-    // A stored project by name.
-    type_str(&mut agent, "node-single");
-    agent.on_key(code(KeyCode::Enter));
-    both(&bus, &mut tab, &mut agent);
-    let story = ws.borrow().db.get_story("PAY-3").unwrap().unwrap();
-    assert_eq!(story.repos.len(), 1);
-    assert_eq!(story.repos[0].slug, "node-single");
-    let screen = frame(&mut agent, 120, 30);
-    assert!(screen.contains("node-single ✓"), "{screen}");
-    // A directory issei does not know: scanned and stored, then added.
-    copy_dir(&fixture("node-single"), &tmp.path().join("other-api"));
-    let other = tmp.path().join("other-api").canonicalize().unwrap();
-    type_str(&mut agent, &other.display().to_string());
-    agent.on_key(code(KeyCode::Enter));
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    loop {
-        both(&bus, &mut tab, &mut agent);
-        let n = ws
-            .borrow()
-            .db
-            .get_story("PAY-3")
-            .unwrap()
-            .unwrap()
-            .repos
-            .len();
-        if n == 2 {
-            break;
-        }
-        assert!(std::time::Instant::now() < deadline, "scan never came back");
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    assert!(ws.borrow().projects.iter().any(|p| p.root == other));
-    let screen = frame(&mut agent, 120, 30);
-    assert!(screen.contains("added to your projects"), "{screen}");
-    // Something that is neither: an instruction, kept with the story.
-    type_str(&mut agent, "keep the schema as it is");
-    agent.on_key(code(KeyCode::Enter));
-    both(&bus, &mut tab, &mut agent);
-    let story = ws.borrow().db.get_story("PAY-3").unwrap().unwrap();
-    assert_eq!(story.notes.trim(), "keep the schema as it is");
-    assert_eq!(story.state, StoryState::New);
-    ws.borrow_mut().wside.focus = false;
-    let screen = frame(&mut tab, 120, 30);
-    assert!(screen.contains("Your instructions"), "{screen}");
-    // A bad path is said so, in the chat.
-    type_str(&mut agent, "/nonexistent/dir");
-    agent.on_key(code(KeyCode::Enter));
-    let screen = frame(&mut agent, 120, 30);
-    assert!(screen.contains("is not a directory"), "{screen}");
-    // An empty line: the planning questions, one at a time; an answer
-    // is kept as an outline line, an empty line skips one.
-    agent.on_key(code(KeyCode::Enter));
-    let screen = frame(&mut agent, 120, 30);
-    assert!(screen.contains("1 of 4: What should be true"), "{screen}");
-    assert!(screen.contains("your answer"), "{screen}");
-    type_str(&mut agent, "the ledger shows the refund");
-    agent.on_key(code(KeyCode::Enter));
-    let screen = frame(&mut agent, 120, 30);
-    assert!(screen.contains("2 of 4: Where"), "{screen}");
-    agent.on_key(code(KeyCode::Enter));
-    agent.on_key(code(KeyCode::Enter));
-    type_str(&mut agent, "cargo test -p pay");
-    let story = ws.borrow().db.get_story("PAY-3").unwrap().unwrap();
-    assert!(
-        story
-            .notes
-            .contains("done when: the ledger shows the refund"),
-        "{}",
-        story.notes
-    );
-    assert!(!story.notes.contains("where:"), "{}", story.notes);
-    ws.borrow_mut().wside.focus = false;
-    let screen = frame(&mut tab, 120, 30);
-    assert!(
-        screen.contains("Your plan outline:") && screen.contains("Done when: the ledger"),
-        "{screen}"
-    );
-    // The last answer: the repos go on their branches, which needs the
-    // engine (none in tests), so the chat stays in intake and says why.
-    agent.on_key(code(KeyCode::Enter));
-    let story = ws.borrow().db.get_story("PAY-3").unwrap().unwrap();
-    assert!(
-        story.notes.contains("verify with: cargo test -p pay"),
-        "{}",
-        story.notes
-    );
-    assert!(
-        ws.borrow().notice.as_deref().unwrap().contains("no engine"),
-        "{:?}",
-        ws.borrow().notice
-    );
-    assert!(ws.borrow().agent.as_ref().unwrap().intake_q.is_none());
-    assert!(
-        ws.borrow()
-            .agent
-            .as_ref()
-            .is_some_and(|a| a.stage == Stage::Intake)
-    );
-    // The transcript holds the whole exchange.
-    let turns = ws.borrow().db.list_turns(sid).unwrap();
-    assert!(turns.iter().any(|t| t.body == "node-single"), "{turns:?}");
-    assert!(turns.iter().any(|t| t.body.contains("noted")), "{turns:?}");
 }

@@ -27,6 +27,8 @@ pub struct Picker<M> {
     cursor: usize,
     tx: UiSender<M>,
     on_done: Option<OnDone<M>>,
+    /// One choice: Enter posts the row under the cursor.
+    single: bool,
 }
 
 impl<M: 'static> Picker<M> {
@@ -47,7 +49,15 @@ impl<M: 'static> Picker<M> {
             cursor: 0,
             tx,
             on_done: Some(Box::new(on_done)),
+            single: false,
         }
+    }
+
+    /// One choice instead of a checklist: Enter (or Space) posts the
+    /// row under the cursor as the only index.
+    pub fn single(mut self) -> Self {
+        self.single = true;
+        self
     }
 
     fn finish(&mut self, value: Option<Vec<usize>>) -> KeyOutcome<M> {
@@ -70,6 +80,9 @@ impl<M: 'static> View<M> for Picker<M> {
     }
 
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
+        if self.single {
+            return vec![("j/k", "move"), ("Enter", "choose"), ("Esc", "cancel")];
+        }
         vec![
             ("Space", "toggle"),
             ("a", "all/none"),
@@ -97,6 +110,9 @@ impl<M: 'static> View<M> for Picker<M> {
             .iter()
             .zip(&self.checked)
             .map(|(label, on)| {
+                if self.single {
+                    return ListItem::new(Line::from(Span::raw(label.clone())));
+                }
                 ListItem::new(Line::from(vec![
                     Span::styled(
                         if *on { "[x] " } else { "[ ] " },
@@ -119,6 +135,10 @@ impl<M: 'static> View<M> for Picker<M> {
     fn on_key(&mut self, key: KeyEvent) -> KeyOutcome<M> {
         let n = self.items.len();
         match key.code {
+            KeyCode::Enter | KeyCode::Char(' ') if self.single && n > 0 => {
+                let at = self.cursor;
+                self.finish(Some(vec![at]))
+            }
             KeyCode::Enter => {
                 let picked = (0..n).filter(|i| self.checked[*i]).collect();
                 self.finish(Some(picked))

@@ -8,7 +8,11 @@
 //! issei runs it, never prompts the Keychain: a build kludge's Keychain
 //! does not allow yet exits 1 with one line, which issei shows.
 //!
-//! The one place that spawns kludge. A kludge older than 7 left a
+//! The one place that spawns kludge, also in the foreground: the Story
+//! tab's `b` suspends issei and runs `kludge --tab g` in a story's repo
+//! ([`git_tab`]), whose Git tab opens on the work tree of its cwd.
+//!
+//! A kludge older than 7 left a
 //! plaintext `kludge.db`, which [`Source::File`] still reads in place;
 //! an encrypted file with no `kludge` on `PATH` is [`Source::Encrypted`]
 //! and is said so, never opened.
@@ -52,14 +56,7 @@ impl Source {
     /// What the settings say: the CLI when its binary is there, else the
     /// file by its form.
     pub fn from(cfg: &WorkConfig) -> Self {
-        // `ISSEI_KLUDGE_COMMAND` (tests: the fake, or a name that is not
-        // there so no test reaches the user's kludge) beats the setting.
-        let command = match std::env::var("ISSEI_KLUDGE_COMMAND") {
-            Ok(v) if !v.trim().is_empty() => crate::model::shell_split(&v),
-            _ if cfg.kludge_command.is_empty() => vec![DEFAULT.to_string()],
-            _ => cfg.kludge_command.clone(),
-        };
-        Self::resolve(cfg, command)
+        Self::resolve(cfg, command(cfg))
     }
 
     /// [`from`](Self::from) with the command decided.
@@ -103,6 +100,62 @@ impl Source {
             ),
             Source::None => "no kludge".into(),
         }
+    }
+}
+
+/// The command that runs kludge: `ISSEI_KLUDGE_COMMAND` (tests: the
+/// fake, or a name that is not there so no test reaches the user's
+/// kludge) beats the *work: kludge command* setting, else `kludge`.
+pub fn command(cfg: &WorkConfig) -> Vec<String> {
+    match std::env::var("ISSEI_KLUDGE_COMMAND") {
+        Ok(v) if !v.trim().is_empty() => crate::model::shell_split(&v),
+        _ if cfg.kludge_command.is_empty() => vec![DEFAULT.to_string()],
+        _ => cfg.kludge_command.clone(),
+    }
+}
+
+/// kludge's Git tab on a repo: what to run, and where.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitTab {
+    pub argv: Vec<String>,
+    /// The repo's root: kludge's Git tab picks the work tree of its
+    /// session's cwd.
+    pub cwd: PathBuf,
+}
+
+/// `kludge --tab g` in `root`. `Err` = one plain line: kludge is not on
+/// `PATH` (issei works on without it).
+pub fn git_tab(command: &[String], root: &Path) -> Result<GitTab, String> {
+    let Some(program) = command.first().filter(|p| !p.trim().is_empty()) else {
+        return Err("no kludge command (Settings → work: kludge command)".into());
+    };
+    if which::which(program).is_err() {
+        return Err(format!(
+            "kludge is not on PATH ({program}); its Git tab is where branches are made"
+        ));
+    }
+    let mut argv = command.to_vec();
+    argv.extend(["--tab".to_string(), "g".to_string()]);
+    Ok(GitTab {
+        argv,
+        cwd: root.to_path_buf(),
+    })
+}
+
+/// Run kludge's Git tab on the terminal (issei's TUI is suspended
+/// around it) until the client exits or detaches. `Some` = how it
+/// failed.
+pub fn run_git_tab(tab: &GitTab) -> Option<String> {
+    let (program, args) = tab.argv.split_first()?;
+    match Command::new(program)
+        .args(args)
+        .current_dir(&tab.cwd)
+        .env_remove("KLUDGE_CONFIG_PATH")
+        .status()
+    {
+        Ok(s) if s.success() => None,
+        Ok(s) => Some(format!("kludge exited with {s}")),
+        Err(e) => Some(format!("kludge: {e}")),
     }
 }
 
@@ -255,6 +308,22 @@ pub fn config_text(command: &[String]) -> anyhow::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_git_tab_runs_kludge_in_the_repo_or_says_it_is_missing() {
+        let root = Path::new("/r/apiserver");
+        let t = git_tab(&["sh".to_string()], root).unwrap();
+        assert_eq!(t.argv, vec!["sh", "--tab", "g"]);
+        assert_eq!(t.cwd, root);
+        let t = git_tab(&["sh".to_string(), "-x".to_string()], root).unwrap();
+        assert_eq!(t.argv, vec!["sh", "-x", "--tab", "g"]);
+        let e = git_tab(&["issei-no-kludge-here".to_string()], root).unwrap_err();
+        assert!(e.contains("kludge is not on PATH"), "{e}");
+        assert!(git_tab(&[], root).is_err());
+        // Under cargo the command is one that is not there.
+        let cmd = command(&WorkConfig::default());
+        assert!(git_tab(&cmd, root).is_err(), "{cmd:?}");
+    }
 
     #[test]
     fn the_source_follows_the_command_then_the_file() {

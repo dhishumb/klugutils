@@ -1,15 +1,18 @@
 //! The handover document: `.issei/<KEY>.md` at the root of the story's
 //! first repo. It lays out what the agent gets: the story, the repos
-//! and their branches, the rules, the team's standards, related code
-//! from the index, and a plan section to fill in or leave for the agent
-//! to propose. Written when the agent is started (`s`) if it is not
-//! there yet, or on demand (`w`, which opens it in the editor); the
-//! first message hands the agent the file as it is on disk, so what was
+//! and where they are, the rules, the team's standards, related code
+//! from the index, and a plan section (the developer's answers to the
+//! planning questions, then steps to fill in or leave for the agent to
+//! propose). Written by the pick-up once the questions are answered, or
+//! on demand (`w`); shown and edited in the Agent tab. The first
+//! message hands the agent the file as it is on disk, so what was
 //! edited is what it gets.
 //!
-//! The directory is kept out of git through `.git/info/exclude`, never
-//! through the repo's own `.gitignore` (that would be a change to the
-//! team's repo).
+//! The directory is kept out of git through the repo's `info/exclude`
+//! (wherever the repo's git dir is: the root may sit below the repo's
+//! top, or be a linked worktree), never through the repo's own
+//! `.gitignore` (that would be a change to the team's repo). A root in
+//! no git repo needs nothing.
 
 use std::path::{Path, PathBuf};
 
@@ -86,7 +89,7 @@ pub fn write(root: &Path, key: &str, text: &str) -> anyhow::Result<PathBuf> {
     std::fs::create_dir_all(dir).map_err(|e| anyhow::anyhow!("{}: {e}", dir.display()))?;
     std::fs::write(&p, text).map_err(|e| anyhow::anyhow!("{}: {e}", p.display()))?;
     if let Err(e) = exclude(root) {
-        tracing::warn!("{}: .git/info/exclude: {e}", root.display());
+        tracing::warn!("{}: info/exclude: {e}", root.display());
     }
     Ok(p)
 }
@@ -105,15 +108,14 @@ pub fn ensure(
     Ok((write(root, key, &make())?, true))
 }
 
-/// Add `.issei/` to `<root>/.git/info/exclude` once. A root that is
-/// not a plain repo (no `.git` directory: a worktree has a `.git`
-/// file, a bare path has nothing) is left alone.
+/// Add `.issei/` to the `info/exclude` of the repo `root` is in, once.
+/// A root in no git repo is left alone (said in the debug log only).
 pub fn exclude(root: &Path) -> std::io::Result<()> {
-    let git = root.join(".git");
-    if !git.is_dir() {
+    let Some(git) = super::git::dirs(root) else {
+        tracing::debug!("{}: not in a git repo; nothing to exclude", root.display());
         return Ok(());
-    }
-    let info = git.join("info");
+    };
+    let info = git.common_dir.join("info");
     std::fs::create_dir_all(&info)?;
     let file = info.join("exclude");
     let line = format!("{DIR}/");
@@ -172,6 +174,39 @@ mod tests {
         let (p, fresh) = ensure(dir.path(), "X-2", || "doc".into()).unwrap();
         assert!(fresh && p.is_file());
         assert!(!dir.path().join(".git").exists());
+        assert!(!dir.path().join("info").exists());
+    }
+
+    #[test]
+    fn the_exclude_goes_to_the_repo_above_the_root_or_a_worktree_s_common_dir() {
+        // The app dir sits below the repo's top (a monorepo, or
+        // ~/source/python holding two apps): the top's info/exclude.
+        let dir = tempfile::tempdir().unwrap();
+        let top = dir.path().join("python");
+        std::fs::create_dir_all(top.join(".git")).unwrap();
+        let app = top.join("apiserver");
+        std::fs::create_dir_all(&app).unwrap();
+        write(&app, "DEMO-1", "x").unwrap();
+        assert!(app.join(".issei/DEMO-1.md").is_file());
+        assert_eq!(
+            std::fs::read_to_string(top.join(".git/info/exclude")).unwrap(),
+            ".issei/\n"
+        );
+        assert!(!app.join(".git").exists());
+        // A linked worktree (`.git` is a file): the main repo's info/.
+        let main = dir.path().join("main");
+        let wt_git = main.join(".git/worktrees/feat");
+        std::fs::create_dir_all(&wt_git).unwrap();
+        std::fs::write(wt_git.join("commondir"), "../..\n").unwrap();
+        let wt = dir.path().join("feat");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", wt_git.display())).unwrap();
+        write(&wt, "DEMO-2", "x").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(main.join(".git/info/exclude")).unwrap(),
+            ".issei/\n"
+        );
+        assert!(!wt_git.join("info").exists());
     }
 
     #[test]

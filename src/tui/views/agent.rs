@@ -1,11 +1,14 @@
 //! Work tab 2: the agent on the selected story. The chat on the left
-//! (you, the agent, issei's notes, the changes made), the activity feed
-//! on the right (the plan, tool calls as they run, diffs, files, the
-//! agent's stderr) and an input line. Before the agent runs the chat is
-//! issei's: it asks for the repos and your instructions and starts the
-//! agent on an empty line or `s` (see [`super::pickup`]). `i` types,
-//! Enter sends, Esc stops typing; `c` cancels the turn, `x` stops the
-//! agent; `y` / `n` answer a permission request (`Y` = allow always).
+//! (you, the agent, issei's notes, the changes made), on the right the
+//! plan file (`.issei/<KEY>.md`, once written) over the activity feed
+//! (the agent's plan, tool calls as they run, diffs, files, its
+//! stderr), and an input line. Before the agent runs the chat is
+//! issei's and walks the pick-up's stages (see [`super::pickup`]):
+//! repos, the planning questions, the plan, then `s` starts the agent.
+//! `i` types, Enter sends, Esc stops typing; `l` / `h` move between the
+//! chat and the plan, `e` edits the plan in place (Esc saves it); `c`
+//! cancels the turn, `x` stops the agent; `y` / `n` answer a permission
+//! request (`Y` = allow always).
 
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
@@ -16,18 +19,20 @@ use ratatui::{
     widgets::{Block, Paragraph},
 };
 
+use std::path::PathBuf;
+
 use crate::{
-    model::TurnRole,
+    model::{Story, TurnRole},
     tui::{
         app::{KeyOutcome, View},
         event::UiSender,
         msg::{ConfirmId, Msg},
         theme::Theme,
-        widgets::{Confirm, LineEdit, plain},
+        widgets::{Confirm, LineEdit, TextArea, plain},
         workspace::Shared,
     },
     work::{
-        WorkEvent,
+        WorkEvent, intake, plan,
         session::{ActKind, ChatLine, Stage},
     },
 };
@@ -46,8 +51,23 @@ pub struct AgentView {
     /// Stored transcript shown when no agent runs on the story.
     history: Vec<ChatLine>,
     history_for: Option<i64>,
-    /// A tab switch asked for by a message (`PickUp`).
+    /// A tab switch asked for by a message (`PickUp`, `PlanReady`).
     goto: Option<usize>,
+    /// The selected story's plan file, as last read from disk.
+    plan: Option<PlanPane>,
+    /// The story `plan` was looked up for; `None` = look again.
+    plan_for: Option<i64>,
+    /// The keyboard is on the plan pane (else the chat).
+    on_plan: bool,
+    /// The plan pane is being edited.
+    editing: bool,
+}
+
+/// The plan file in the pane.
+struct PlanPane {
+    root: PathBuf,
+    key: String,
+    area: TextArea,
 }
 
 impl AgentView {
@@ -61,7 +81,98 @@ impl AgentView {
             history: Vec::new(),
             history_for: None,
             goto: None,
+            plan: None,
+            plan_for: None,
+            on_plan: false,
+            editing: false,
         }
+    }
+
+    /// Read the selected story's plan file when the selection moved or
+    /// it was asked for again (never while it is being edited). A small
+    /// local file, read on a selection change or a message, not per
+    /// frame.
+    fn load_plan(&mut self) {
+        if self.editing {
+            return;
+        }
+        let ws = self.ws.borrow();
+        let Some(story) = ws.story() else {
+            self.plan = None;
+            self.plan_for = None;
+            return;
+        };
+        if story.id.is_some() && story.id == self.plan_for {
+            return;
+        }
+        self.plan_for = story.id;
+        // The same story read again keeps its scroll position.
+        let keep = self
+            .plan
+            .take()
+            .filter(|p| p.key == story.key)
+            .map(|p| p.area);
+        self.plan = story.repos.first().and_then(|r| {
+            let path = plan::path(&r.root, &story.key);
+            let text = std::fs::read_to_string(&path).ok()?;
+            let area = match keep {
+                Some(a) if a.text() == text => a,
+                _ => TextArea::new(&text),
+            };
+            Some(PlanPane {
+                root: r.root.clone(),
+                key: story.key.clone(),
+                area,
+            })
+        });
+        if self.plan.is_none() {
+            self.on_plan = false;
+        }
+    }
+
+    /// Esc while editing: the pane's text goes to the file.
+    fn save_plan(&mut self) {
+        self.editing = false;
+        let Some(p) = &self.plan else {
+            return;
+        };
+        let rel = plan::rel(&p.key);
+        let r = plan::write(&p.root, &p.key, &p.area.text());
+        let mut ws = self.ws.borrow_mut();
+        match r {
+            Ok(_) => ws.notice(format!("saved {rel}")),
+            Err(e) => ws.error(format!("{rel}: {e:#}")),
+        }
+    }
+
+    /// Where the selected story is in the pick-up, for the chat's title.
+    fn stage(&self, story: &Story) -> String {
+        if story.repos.is_empty() {
+            return "step 1 of 4: which repos".into();
+        }
+        if let Some(i) = intake::first_missing(&story.notes) {
+            return format!(
+                "step 2 of 4: planning question {} of {}",
+                i + 1,
+                intake::QUESTIONS.len()
+            );
+        }
+        if self.plan.is_none() {
+            return "step 3 of 4: the plan".into();
+        }
+        // Not started yet: the input line says so (`ready`).
+        "step 4 of 4: the agent".into()
+    }
+
+    /// The plan is written and nothing runs: `s` starts the agent.
+    fn ready(&self) -> bool {
+        let ws = self.ws.borrow();
+        let alive = ws.agent_for_selected().is_some_and(|a| a.alive);
+        self.plan.is_some()
+            && !alive
+            && ws
+                .story()
+                .is_some_and(|s| !s.repos.is_empty() && intake::first_missing(&s.notes).is_none())
     }
 
     /// The session on the selected story is in intake.
@@ -190,14 +301,15 @@ impl AgentView {
     }
 
     fn render_chat(&mut self, f: &mut Frame, area: Rect, theme: &Theme) {
+        let ready = self.ready();
         let ws = self.ws.borrow();
         let agent = ws.agent_for_selected();
         let key = ws.story().map(|s| s.key.clone()).unwrap_or_default();
+        let stage = ws.story().map(|s| self.stage(s)).unwrap_or_default();
         let (chat, title): (&[ChatLine], String) = match agent {
-            Some(a) if a.stage == Stage::Intake => (
-                &a.chat,
-                format!(" picking up {key}: repos and instructions, then s "),
-            ),
+            Some(a) if a.stage == Stage::Intake => {
+                (&a.chat, format!(" picking up {key} — {stage} "))
+            }
             Some(a) => (
                 &a.chat,
                 format!(
@@ -222,10 +334,7 @@ impl AgentView {
                     }
                 ),
             ),
-            None => (
-                &self.history,
-                " transcript (no agent running; s picks the story up) ".into(),
-            ),
+            None => (&self.history, format!(" {key} — {stage} ")),
         };
         let [log_area, input_area] =
             Layout::vertical([Constraint::Min(3), Constraint::Length(3)]).areas(area);
@@ -234,11 +343,13 @@ impl AgentView {
                 &title,
                 log_area.width.saturating_sub(2) as usize,
             ))
-            .border_style(Style::default().fg(if agent.is_some_and(|a| a.busy) {
-                theme.accent
-            } else {
-                theme.muted
-            }));
+            .border_style(Style::default().fg(
+                if agent.is_some_and(|a| a.busy) || (!self.on_plan && self.plan.is_some()) {
+                    theme.accent
+                } else {
+                    theme.muted
+                },
+            ));
         let inner = block.inner(log_area);
         f.render_widget(block, log_area);
         let lines = self.chat_lines(chat, inner.width as usize, theme);
@@ -255,9 +366,10 @@ impl AgentView {
         let question = agent.is_some_and(|a| a.intake_q.is_some());
         let input_block = Block::bordered()
             .title(match (self.composing, intake, question) {
-                (true, true, true) => " your answer (Enter; an empty line skips; Esc, then s starts the agent now) ",
+                (true, true, true) => " your answer (Enter; every question needs one; Esc stops typing) ",
                 (true, true, false) => " a repo or an instruction (Enter adds, an empty line moves on, Esc stops typing) ",
                 (true, false, _) => " message (Enter sends, Esc stops) ",
+                (false, ..) if ready => " the agent has not started — press s to start ",
                 (false, ..) => " i to type ",
             })
             .border_style(Style::default().fg(if self.composing {
@@ -272,6 +384,48 @@ impl AgentView {
         }
     }
 
+    /// The plan pane over the activity feed (the plan alone before the
+    /// agent runs).
+    fn render_right(&mut self, f: &mut Frame, area: Rect, theme: &Theme) {
+        if self.plan.is_none() {
+            self.render_activity(f, area, theme);
+            return;
+        }
+        let running = self
+            .ws
+            .borrow()
+            .agent_for_selected()
+            .is_some_and(|a| a.stage == Stage::Agent);
+        let (plan_area, act) = if running {
+            let [p, a] =
+                Layout::vertical([Constraint::Percentage(50), Constraint::Min(5)]).areas(area);
+            (p, Some(a))
+        } else {
+            (area, None)
+        };
+        let focused = self.on_plan || self.editing;
+        let title = match &self.plan {
+            Some(p) if self.editing => format!(" {} — editing; Esc saves ", plan::rel(&p.key)),
+            Some(p) => format!(" {} — e edits ", plan::rel(&p.key)),
+            None => String::new(),
+        };
+        let block = Block::bordered()
+            .title(crate::tui::text::truncate(
+                &title,
+                plan_area.width.saturating_sub(2) as usize,
+            ))
+            .border_style(Style::default().fg(if focused { theme.accent } else { theme.muted }));
+        let inner = block.inner(plan_area);
+        f.render_widget(block, plan_area);
+        let editing = self.editing;
+        if let Some(p) = self.plan.as_mut() {
+            p.area.render(f, inner, Style::default(), editing);
+        }
+        if let Some(a) = act {
+            self.render_activity(f, a, theme);
+        }
+    }
+
     fn render_activity(&self, f: &mut Frame, area: Rect, theme: &Theme) {
         let ws = self.ws.borrow();
         let Some(a) = ws.agent_for_selected() else {
@@ -280,7 +434,12 @@ impl AgentView {
                 .border_style(Style::default().fg(theme.muted));
             let inner = block.inner(area);
             f.render_widget(block, area);
-            empty_hint(f, inner, "tool calls, diffs and the plan show here", theme);
+            empty_hint(
+                f,
+                inner,
+                "the plan file, then the agent's tool calls and diffs, show here",
+                theme,
+            );
             return;
         };
         let plan_h = if a.plan.is_empty() {
@@ -394,6 +553,13 @@ impl View<Msg> for AgentView {
     }
 
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
+        if self.editing {
+            return vec![
+                ("Esc", "save the plan, stop editing"),
+                ("arrows Home End PgUp PgDn", "move"),
+                ("Enter", "new line"),
+            ];
+        }
         if self.composing {
             return if self.in_intake() {
                 vec![
@@ -412,14 +578,18 @@ impl View<Msg> for AgentView {
             h.push(("y/n", "allow / reject"));
         }
         if a.is_some_and(|a| a.stage == Stage::Intake) {
-            h.push(("i", "repos / plan"));
-            h.push(("s", "start agent now"));
+            h.push(("i", "type: repos / answers"));
+            h.push(("s", "next step: questions, plan, agent"));
         } else if a.is_some_and(|a| a.alive) {
             h.push(("i", "type"));
             h.push(("c", "cancel turn"));
             h.push(("x", "stop agent"));
         } else {
-            h.push(("s", "pick up the story"));
+            h.push(("s", "pick up the story / start the agent"));
+        }
+        if self.plan.is_some() {
+            h.push(("e", "edit the plan (Esc saves)"));
+            h.push(("l / h", "plan / chat"));
         }
         h.push(("j/k", "scroll"));
         h
@@ -430,11 +600,12 @@ impl View<Msg> for AgentView {
     }
 
     fn captures_input(&self) -> bool {
-        self.composing
+        self.composing || self.editing
     }
 
     fn render(&mut self, f: &mut Frame, area: Rect, theme: &Theme) {
         self.load_history();
+        self.load_plan();
         let area = {
             let ws = self.ws.borrow();
             with_notice(f, area, &ws, theme)
@@ -449,10 +620,18 @@ impl View<Msg> for AgentView {
         ])
         .areas(area);
         self.render_chat(f, chat, theme);
-        self.render_activity(f, act, theme);
+        self.render_right(f, act, theme);
     }
 
     fn on_key(&mut self, key: KeyEvent) -> KeyOutcome<Msg> {
+        if self.editing {
+            if key.code == KeyCode::Esc {
+                self.save_plan();
+            } else if let Some(p) = self.plan.as_mut() {
+                p.area.on_key(key);
+            }
+            return KeyOutcome::Consumed;
+        }
         if self.composing {
             match key.code {
                 KeyCode::Enter => self.send(),
@@ -466,8 +645,26 @@ impl View<Msg> for AgentView {
         if !plain(&key) {
             return KeyOutcome::Pass;
         }
+        if let Some(nv) = nav(&key)
+            && self.on_plan
+            && let Some(p) = self.plan.as_mut()
+        {
+            let page = p.area.page() as isize;
+            match nv {
+                Nav::Down => p.area.scroll(1),
+                Nav::Up => p.area.scroll(-1),
+                Nav::PageDown => p.area.scroll(page),
+                Nav::PageUp => p.area.scroll(-page),
+                Nav::Top => p.area.scroll_top(),
+                Nav::Bottom => p.area.scroll_bottom(),
+                Nav::Left => self.on_plan = false,
+                Nav::Right => {}
+            }
+            return KeyOutcome::Consumed;
+        }
         if let Some(nv) = nav(&key) {
             match nv {
+                Nav::Right if self.plan.is_some() => self.on_plan = true,
                 Nav::Down => self.scroll_back = self.scroll_back.saturating_sub(1),
                 Nav::Up => self.scroll_back += 1,
                 Nav::PageDown => self.scroll_back = self.scroll_back.saturating_sub(PAGE),
@@ -501,7 +698,7 @@ impl View<Msg> for AgentView {
                     }
                 }
             }
-            KeyCode::Char('s') => match pickup::pick_up(&self.ws) {
+            KeyCode::Char('s') => match pickup::pick_up(&self.ws, &self.tx) {
                 Ok(pickup::Step::Intake) => {
                     self.history_for = None;
                     self.composing = true;
@@ -509,6 +706,16 @@ impl View<Msg> for AgentView {
                 Ok(_) => self.composing = false,
                 Err(e) => self.ws.borrow_mut().error(e),
             },
+            KeyCode::Char('e') => {
+                if self.plan.is_some() {
+                    self.editing = true;
+                    self.on_plan = true;
+                } else {
+                    self.ws
+                        .borrow_mut()
+                        .error("no plan file yet: s writes it after the planning questions");
+                }
+            }
             KeyCode::Char('c') => {
                 let mut ws = self.ws.borrow_mut();
                 if let Some(a) = ws.agent.as_mut() {
@@ -527,7 +734,7 @@ impl View<Msg> for AgentView {
                 let tx = self.tx.clone();
                 return KeyOutcome::Overlay(Box::new(Confirm::posting(
                     "stop agent",
-                    "Stop the agent? Its edits stay on the branch; the transcript is kept.",
+                    "Stop the agent? Its edits stay in the repos; the transcript is kept.",
                     true,
                     tx,
                     Msg::Confirm(ConfirmId::StopAgent, true),
@@ -542,6 +749,12 @@ impl View<Msg> for AgentView {
     }
 
     fn on_paste(&mut self, s: &str) -> bool {
+        if self.editing
+            && let Some(p) = self.plan.as_mut()
+        {
+            p.area.insert(s);
+            return true;
+        }
         if self.composing {
             self.input.insert(&s.replace('\n', " "));
             return true;
@@ -563,6 +776,30 @@ impl View<Msg> for AgentView {
                 }
                 if matches!(ev, crate::work::acp::AgentEvent::Exited) {
                     self.history_for = None;
+                }
+                // The agent may have written its steps into the plan.
+                if matches!(
+                    ev,
+                    crate::work::acp::AgentEvent::Exited
+                        | crate::work::acp::AgentEvent::TurnDone { .. }
+                ) {
+                    self.plan_for = None;
+                }
+                true
+            }
+            Msg::Work(WorkEvent::Suggested { story_id, result }) => {
+                pickup::suggested(&self.ws, *story_id, result);
+                true
+            }
+            Msg::PlanReady(id) => {
+                let mut ws = self.ws.borrow_mut();
+                self.plan_for = None;
+                if ws.story().and_then(|s| s.id) == Some(*id) {
+                    // The plan is shown: the keyboard goes to it.
+                    ws.wside.focus = false;
+                    self.composing = false;
+                    self.on_plan = true;
+                    self.goto = Some(AGENT);
                 }
                 true
             }
@@ -588,6 +825,7 @@ impl View<Msg> for AgentView {
             }
             Msg::Reload => {
                 self.history_for = None;
+                self.plan_for = None;
                 false
             }
             _ => false,

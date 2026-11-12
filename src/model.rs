@@ -491,9 +491,10 @@ impl StorySource {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum StoryState {
-    /// Read, no repos prepared yet.
+    /// Read; no plan file yet.
     New,
-    /// Every chosen repo is on its feature branch.
+    /// Repos chosen, the planning questions answered and the plan
+    /// file written: ready for the agent.
     Prepared,
     /// An agent session has run on it.
     Working,

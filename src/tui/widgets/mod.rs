@@ -12,6 +12,7 @@ pub mod picker;
 pub mod prompt;
 pub mod spinner;
 pub mod status_bar;
+pub mod text_area;
 
 pub use confirm::{Confirm, ConfirmOutcome};
 pub use help::Help;
@@ -23,6 +24,7 @@ pub use picker::Picker;
 pub use prompt::Prompt;
 pub use spinner::Spinner;
 pub use status_bar::StatusBar;
+pub use text_area::TextArea;
 
 use crossterm::event::{KeyEvent, KeyModifiers};
 
