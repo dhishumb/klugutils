@@ -274,3 +274,15 @@ See Design 1-2 and the 3.25.3 tests; the rules are as for 3.23.0.
   - It opens the store with the Keychain read set to no interaction, so exit 1 means "no default".
   - Read it once, off the UI thread.
 - **No `token show` verb.** Issei 3.1.0 also moves to rusqlite 0.42 / SQLCipher 4.20.0 (RUSTSEC-2026-0502); the store's form is unchanged.
+
+## Kludge 8.1.0 as shipped (tag v8.1.0, f0d8783, protocol 23), checked against Pluck 3.26.0
+1. **Entry `body_kind`** uses the plan's names, while `send --edit` keeps `raw` and `graph_q_l`. Pluck fills Edit and send from `http show --entry --json`, which uses the `--edit` names, and never feeds an entry's `body_kind` to `--edit`. No change.
+2. **The dry run with no match** (`kind: request`) keeps the old `headers` objects. Pluck 3.26.0 already accepts both shapes. No change.
+3. **`dropped`** may also name an implied Content-Type. It is shown as a list. No change.
+4. **Exit 2 for `--entry` with `--name`.** Pluck's `flow_args` never passes `--name`. No change.
+5. **curl export's `vars` and `secrets_omitted`** use the names as written for sh. They are shown as given. No change.
+6. **Error prefixes:**
+   - `says_exists` matches `… exists (--force overwrites)`.
+   - `entry_taken` matches ``entry `x` exists in … --replace``.
+   No change.
+- **To check live after installing:** `http entries <c> --json` on a real collection, an export to a scratch path, and a dry-run curl import against the flows collection on the work Mac.
