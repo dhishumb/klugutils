@@ -489,9 +489,9 @@ dependencies = [
 
 [[package]]
 name = "cef"
-version = "156.3.0+156.0.15"
+version = "156.4.0+156.0.26"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "630eba7cb50b3cc5ee13ece8c922f36f72ace8a1db8e81b6f694b98c5cf373b1"
+checksum = "f48d6e78916f115e21933b44c39bd20de0bd25c753fb86b61fb4e2b84b001877"
 dependencies = [
  "anyhow",
  "cargo_metadata",
@@ -509,9 +509,9 @@ dependencies = [
 
 [[package]]
 name = "cef-dll-sys"
-version = "156.3.0+156.0.15"
+version = "156.4.0+156.0.26"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "02d194589b022eed4f975dc40fc8a6318ea7b42e2ff8b393f880f496790cafc4"
+checksum = "1a29dddf938de892feea7601d6a8aee3ae2ff8c8d6a3fe30022c1356097fa8e6"
 dependencies = [
  "anyhow",
  "cc",
@@ -1097,7 +1097,7 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
 name = "ermine-app"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "adblock",
  "age",
@@ -1130,7 +1130,7 @@ dependencies = [
 
 [[package]]
 name = "ermine-cli"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "ermine-rpc",
  "serde_json",
@@ -1138,7 +1138,7 @@ dependencies = [
 
 [[package]]
 name = "ermine-core"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "serde_json",
  "toml 1.2.0+spec-1.1.0",
@@ -1148,7 +1148,7 @@ dependencies = [
 
 [[package]]
 name = "ermine-example-tabs"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "ermine-rpc",
  "serde_json",
@@ -1156,7 +1156,7 @@ dependencies = [
 
 [[package]]
 name = "ermine-extras"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "ermine-core",
  "ermine-rpc",
@@ -1167,7 +1167,7 @@ dependencies = [
 
 [[package]]
 name = "ermine-rpc"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "libc",
  "serde",
@@ -4802,7 +4802,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "xtask"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "anyhow",
  "cef",

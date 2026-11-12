@@ -6,7 +6,7 @@ members = ["crates/*", "examples/rust", "extras"]
 # Single source of truth for the release version: every crate inherits it
 # (`version.workspace = true`) and `ermine --version` prints it. Bump at every tag;
 # see docs/RELEASING.md.
-version = "2.1.0"
+version = "2.1.1"
 edition = "2024"
 license = "GPL-3.0-or-later"
 authors = ["vikram <vikramgupta2@gmail.com>"]
@@ -14,7 +14,7 @@ repository = "https://github.com/dhishumb/ermine"
 
 [workspace.dependencies]
 adblock = { version = "0.13", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
-cef = { version = "156.3.0", default-features = false, features = ["sandbox", "build-util", "resources"] }
+cef = { version = "156.4.0", default-features = false, features = ["sandbox", "build-util", "resources"] }
 # X11 only on Linux (Ermine forces it: CEF parents only into X11 windows; Wayland runs
 # through XWayland). Without winit's Wayland client-side decorations the tree loses
 # sctk-adwaita and with it ttf-parser (RUSTSEC-2026-0192, unmaintained).

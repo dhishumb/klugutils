@@ -200,7 +200,7 @@ pub fn test_background() -> bool {
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// The Chromium version CEF was built from, in full (`156.0.8078.80`). The user agent keeps
+/// The Chromium version CEF was built from, in full (`156.0.8078.88`). The user agent keeps
 /// Chrome's reduced form (`156.0.0.0`, `spawn.rs`), as Chrome does.
 pub fn chromium_version() -> String {
     use cef::sys::{
@@ -214,7 +214,7 @@ pub fn chromium_version() -> String {
 /// The day the CEF build index (`cef-builds.spotifycdn.com`) published the CEF Ermine is
 /// built with (the macOS arm64 minimal distribution). CEF's headers carry no date, so it
 /// is kept here; `cargo xtask cef-check` fails while it does not match the CEF in use.
-pub const CEF_BUILD_DATE: &str = "2026-10-31";
+pub const CEF_BUILD_DATE: &str = "2026-11-07";
 
 /// Whole days from `date` (`YYYY-MM-DD`) to `now_secs` (Unix time), or None when `date`
 /// does not parse.

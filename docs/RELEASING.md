@@ -168,7 +168,7 @@ When `cargo xtask cef-check` reports a newer `cef` crate, release it on its own,
 
 1. `cargo update -p cef -p cef-dll-sys` (a new Chromium major needs the `cef` version in the
    root `Cargo.toml` raised first). The crate's build metadata names the CEF version
-   (`156.3.0+156.0.15` is CEF 156.0.15); `CEF_PATH` gets a directory per CEF version, so
+   (`156.4.0+156.0.26` is CEF 156.0.26); `CEF_PATH` gets a directory per CEF version, so
    the first build downloads it.
 2. Set `CEF_BUILD_DATE` in `crates/ermine-app/src/main.rs` to the date `cef-check` prints
    for the new build, and run `cef-check` again: it must exit 0.

@@ -84,7 +84,7 @@ the `cef-dll-sys` build script:
   build hash, so a debug and a release build each download it, and so does a fresh
   worktree.
 - With `CEF_PATH` set, it uses `$CEF_PATH/<cef version>/cef_<os>_<arch>` (for CEF 156:
-  `$CEF_PATH/156.0.15/cef_macos_aarch64`), downloading there if it is missing. Set it once
+  `$CEF_PATH/156.0.26/cef_macos_aarch64`), downloading there if it is missing. Set it once
   in your shell profile to share one copy between profiles and checkouts:
 
   ```sh

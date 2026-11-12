@@ -29,7 +29,7 @@ const PLATFORMS: [(&str, &str); 2] = [("macosarm64", "mac_arm64"), ("linux64", "
 /// One build from the CEF index.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Build {
-    /// `156.0.15` (the index's `cef_version` up to the `+`).
+    /// `156.0.26` (the index's `cef_version` up to the `+`).
     pub cef: String,
     pub chromium: String,
     /// `YYYY-MM-DD` of the minimal distribution (else of any file).
@@ -192,7 +192,7 @@ pub fn lock_version(lock: &str, package: &str) -> Option<String> {
     None
 }
 
-/// `156.3.0+156.0.15` -> (`156.3.0`, `156.0.15`): the crate's own version and the CEF
+/// `156.4.0+156.0.26` -> (`156.4.0`, `156.0.26`): the crate's own version and the CEF
 /// version in its build metadata.
 pub fn split_crate_version(v: &str) -> (&str, &str) {
     v.split_once('+').unwrap_or((v, v))
@@ -247,7 +247,7 @@ pub fn newest_stable(index: &Value, platform: &str) -> Option<Build> {
         .max_by_key(|b| version_key(&b.cef))
 }
 
-/// The stable build of CEF `cef` (`156.0.15`) for `platform`.
+/// The stable build of CEF `cef` (`156.0.26`) for `platform`.
 pub fn find_build(index: &Value, platform: &str, cef: &str) -> Option<Build> {
     stable_builds(index, platform)
         .filter_map(build_of)

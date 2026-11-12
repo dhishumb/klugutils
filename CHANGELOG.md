@@ -9,6 +9,19 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+## [2.1.1] — 2026-11-11
+
+### Upgrading
+
+- Nothing to do.
+
+### Security
+
+- Ermine ran Chromium 156.0.8078.80 (CEF 156.0.15), which lacks the security fixes the
+  156 branch has had since. It now runs Chromium 156.0.8078.88 (CEF 156.0.26, `cef` crate
+  156.4.0), which is current on that branch. CEF 156.0.28 (the same Chromium) is out,
+  but no `cef` crate carries it yet. No Ermine code changed.
+
 ## [2.1.0] — 2026-11-09
 
 ### Upgrading

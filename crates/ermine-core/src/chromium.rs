@@ -17,9 +17,9 @@ use serde_json::{Value, json};
 /// Seconds in the "once a day" of the check and of its message.
 pub const DAY: u64 = 86_400;
 
-/// Numeric parts of a dotted version (`156.0.8078.80` -> [156, 0, 8078, 80]); parsing
-/// stops at the first part that is not a number (`156.3.0+156.0.15` -> [156, 3, 0, 156,
-/// 0, 15] since `+` separates too).
+/// Numeric parts of a dotted version (`156.0.8078.88` -> [156, 0, 8078, 88]); parsing
+/// stops at the first part that is not a number (`156.4.0+156.0.26` -> [156, 4, 0, 156,
+/// 0, 26] since `+` separates too).
 pub fn version_key(v: &str) -> Vec<u64> {
     v.split(['.', '+']).map_while(|p| p.parse().ok()).collect()
 }

@@ -393,7 +393,7 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
 - CEF location: without `CEF_PATH`, cef-dll-sys downloads and extracts CEF into its
   `OUT_DIR` (`target/<profile>/build/cef-dll-sys-*/out/cef_<os>_<arch>`, 1.5 GB on Linux,
   per profile and per build hash); with `CEF_PATH` set it uses
-  `$CEF_PATH/<cef version, e.g. 156.0.15>/cef_<os>_<arch>` (downloading there if missing),
+  `$CEF_PATH/<cef version, e.g. 156.0.26>/cef_<os>_<arch>` (downloading there if missing),
   which CI caches. `cef::build_util::linux::bundle` reads `CEF_PATH` again at run time, so
   `cargo xtask bundle` needs it in its environment too. Linux builds no C++ wrapper (only
   macOS/Windows run CMake). `tools/gen-settings.py` pipes through rustfmt so regenerating
