@@ -1,0 +1,211 @@
+# Pluck 3.25.3 / 3.26.0: compact views, tuck kept, Jira keys and people, HTTP export, flows
+
+Agreed with the user 2026-11-12 ("Start everything"). Answers: Jira in
+**both** the Browser and Run › Stories; export as **Postman v2.1 and
+curl**.
+
+## Goal
+
+The user's words:
+
+> "the pane that opens for response is really large. i think it might be
+> too large for most things that require pluck. code search yes but rest
+> of them its too much."
+
+> "the tuck away works great but when i bring it back its a new start i
+> have lost what i was tucking away."
+
+> "jira needs a little more help our tickets have format like
+> PR....-21... the text and number with a - in the middle. i also want to
+> pull up stories by userid."
+
+> "now that i have an import i need export :)"
+
+> "i have a collection to run workflows. the endpoints are two
+> excuteFlow/{{flowid}} and previewFlowid{{flowid}}. i need a way to
+> persist something like name of flow/ flowid, requestbody and headers.
+> ... selecting each of them would give me a list of flow names that i
+> have selected. selecting whatever would replace my FLOW_ID variable and
+> requestbody and append headers to token which comes from presets.
+> uploading a curl to this collection would just create entries for
+> flowname and not add anymore endpoints to collections."
+
+## Design
+
+### 1. Reading views open compact (Pluck 3.25.3)
+Only code search opens expanded by default. A reading view's kind
+(`reading_kind`) defaults to compact unless it is `code`, so `ask`,
+`run`, `json`, `text`, `detail` and `edit` all open compact.
+
+Ctrl+Shift+m still switches the open view and remembers the choice for
+its kind (`viewer_expand`). A kind the user already set keeps the user's
+setting.
+
+Reason: 3.22.0 expanded every reading view, but most Pluck answers are
+a few lines.
+
+### 2. Tuck is a slot, not a hidden panel (Pluck 3.25.3)
+- **Ctrl+Shift+h toggles.** In the panel it tucks the panel away. While
+  something is tucked, Ctrl+Shift+h is also a **global** hotkey that
+  brings the panel back exactly as it was: the view, a run and its
+  output, the search and the highlight.
+- **Registered only while something is tucked**, so other apps keep
+  Ctrl+Shift+h the rest of the time. That is why the Settings example
+  moved to Ctrl+Shift+u in 3.22.1.
+- **Ctrl+Shift+v still brings it back** as today.
+- **Other hotkeys (the launcher, Browser, HTTP …) open their own view.**
+  The tucked view is set aside, not lost. Closing that other view (Esc)
+  leaves the tucked one waiting, and Ctrl+Shift+h brings it back.
+- **The footer** of any view shows `Ctrl+Shift+h back to <what is
+  tucked>` while something is tucked.
+- **Today's bug:** the tucked state was one hidden panel. Any show path
+  other than Ctrl+Shift+v (`Event::Toggle`, `tucked_rows`) went through
+  `enter_view` and replaced it.
+
+### 3. Jira keys and people (Pluck 3.26.0 with Issei 3.1.0)
+A key is `[A-Za-z][A-Za-z0-9_]*-[0-9]+`, any case, written upper case
+(`proj-2134` becomes `PROJ-2134`). A person is `@<userid>`, and `@me` means
+the signed-in user.
+
+- **Browser:** a Jira address in Settings › Browser. Its default is
+  Issei's `jira-url` when that is set, read once. When a key is typed,
+  `Open PROJ-2134 in Jira` (`<jira>/browse/PROJ-2134`) is the first
+  row. `@userid` gives `Jira: assigned to userid`
+  (`<jira>/issues/?jql=` + `assignee = "userid" ORDER BY updated DESC`,
+  URL-encoded). Both rows use the usual Enter, Shift+Enter and
+  Ctrl+Enter.
+- **Run › Stories:** typing a key offers `Add story PROJ-2134` (`issei
+  story add PROJ-2134`). `@userid` lists that person's open Jira issues
+  (`issei story find @userid --json`); Enter adds one, and an issue
+  already stored says so and opens it.
+
+### 4. Export (Kludge 8.1.0, Pluck 3.26.0)
+`kludge http export <collection> --format postman|curl --out <path>`.
+Secrets never leave: values stay `{{KEY}}`, a secret variable is
+exported without a value, and auth stays as the preset's name. Pluck's
+HTTP top gains "Export a collection…": pick the collection, then
+Postman or curl. The file goes to `~/Downloads` with a free name, and
+Pluck copies its path to the clipboard.
+
+### 5. Flows: named entries on a collection (Kludge 8.1.0, Pluck 3.26.0)
+An entry has a name, vars (`FLOW_ID=…`), a body, and extra headers.
+It is kept beside the collection, not as a request.
+
+- **Which requests list a collection's entries:** every request whose
+  URL uses a var the entries set. So `executeFlow/{{FLOW_ID}}` and
+  `previewFlow/{{FLOW_ID}}` show the same list.
+- **Sending with an entry:**
+  - vars: the entry's vars beat the profile's, and `--var` beats both;
+  - body: the entry's body replaces the saved one when it has a body;
+  - headers: the entry's headers are added, or replace a header of the
+    same name;
+  - auth: still the request's preset. The entry never carries
+    Authorization or Cookie.
+- **A curl imported into a collection** is first matched against the
+  collection's requests. A literal segment must be equal, and a
+  `{{VAR}}` segment (or query value) captures. On a match it becomes
+  an entry:
+  - the captured vars;
+  - the body;
+  - the headers, minus Authorization, Cookie, Host and Content-Length,
+    and minus any header equal to the request's or collection's own.
+
+  No request is added. With no match it is a new request, as today.
+- **In Pluck:** Collections › flows › executeFlow lists the entries.
+  Enter sends with one, and Shift+Enter opens Edit and send already
+  filled. A top row `As saved` sends without one. Import a curl… into
+  such a collection asks for the flow name and says `added flow <name>
+  to executeFlow`.
+
+## Contracts asked of the other sessions
+
+### Kludge 8.1.0
+1. **`kludge http export <collection> [--format postman|curl] [--out <path> | -] [--force] [--profile p] [--json]`**
+   - **postman:** Postman Collection v2.1.
+     - Folders become item groups.
+     - URL, headers and body are as saved, `{{KEY}}` unresolved.
+     - Auth by preset becomes Postman `bearer` with token `{{<PRESET>_TOKEN}}`.
+     - The profile's non-secret vars become collection `variable`s with values, and secret ones are names only.
+     - A request's entries become Postman `response` examples whose `originalRequest` carries the entry. Import reads them back as entries.
+   - **curl:** a POSIX `sh` script, one commented curl per request in
+     tree order. `{{KEY}}` becomes `${KEY}`. A header comment lists the
+     variables needed, and auth is `Authorization: Bearer ${<PRESET>_TOKEN}`.
+     No secret value ever.
+   - **`--out`:**
+     - It never overwrites without `--force`; exit 1 `exists`.
+     - The file is 0644 and holds no secrets.
+     - `-` means stdout.
+   - **`--json`:** `{collection, format, path, requests, folders, entries, vars, secrets_omitted: [names]}`.
+   - **Exit:** 0 ok, 1 not found or exists, 2 usage.
+2. **Entries** (naming is Kludge's call; Pluck reads the JSON):
+   - **`kludge http entries <collection | path> [--json] [--reveal]`:** given a
+     request path, the entries that apply to it; given a collection, all of them.
+     `[{name, vars:{K:V}, body: string|null, body_kind, headers:{Name:value}, saved_at}]`.
+     Header values are masked unless `--reveal`.
+   - **`kludge http send <path> --entry <name> [--edit -] ...` and
+     `show <path> --entry <name>`:** the order is entry, then `--var`,
+     then `--edit`. Exit 1 when the entry is not found.
+   - **`kludge http import --curl <cmd>|- --collection <c> [--entry <name>] [--replace] [--dry-run] --json`:**
+     the matching rule from Design 5.
+     - JSON: `{"kind":"entry"|"request", collection, matched: <path>|null, entry: <name>|null, vars:{...}, headers:[names], dropped:[names], created: bool, updated: bool}`.
+     - An existing name needs `--replace`; otherwise exit 1 `entry exists`.
+     - Without `--entry` the name is the first captured value.
+   - **`kludge http entries delete <collection> <name> [--json]`.**
+   - **Storage:** entries are kept in the encrypted store like provider
+     entries, never in a linked Bruno folder.
+   - **The HTTP tab:** shows and edits them (the design is Kludge's call).
+   - **Protocol:** bump the version and note it in the changelog.
+
+### Issei 3.1.0
+- **`issei story find <query> [--all] [--json]`.**
+  - `<query>` is one of:
+    - a key in any case (`proj-2134`);
+    - an issue URL;
+    - `@userid`, the assignee: the username on Server/DC, the email or
+      account id on Cloud, resolved by Issei;
+    - `@me`.
+  - Open issues only (`statusCategory != Done`); `--all` includes done.
+  - At most 50, newest updated first.
+  - JSON: `[{key, summary, status, type, assignee, updated, url, stored: bool}]`.
+  - Nothing is stored.
+  - Exit codes:
+    - 3: no Jira token, or 401/403;
+    - 1: not found;
+    - 2: usage.
+- **`issei story add`** accepts a lower-case key and stores it upper case.
+
+## Files (Pluck)
+- 3.25.3:
+  - `src/app.rs`: `expanded`, tuck, footer.
+  - `src/main.rs` and `src/platform.rs`: the global hotkey while tucked.
+  - `src/config.rs`.
+  - USER_GUIDE, CHANGELOG.
+- 3.26.0:
+  - `src/sources/browser.rs`, plus the Jira address in `src/config.rs` and `src/settings.rs`.
+  - `src/sources/issei/{mod,parse}.rs`.
+  - `src/sources/http/{mod,link,edit}.rs` and a new `src/sources/http/export.rs`.
+  - testdata fixtures `kludge-8.1-spec-*` and `issei-3.1-spec-*`.
+
+## Tests that must pass
+3.25.3:
+1. A fresh config opens `json`, `run`, `text`, `detail`, `ask` and `edit` compact, and `code` expanded. A kind set by the user keeps its value.
+2. Tuck, then the launcher hotkey: the launcher opens, and Ctrl+Shift+h brings back the tucked view with its run output, search and highlight.
+3. The global Ctrl+Shift+h is registered only while something is tucked, and is unregistered once the panel is brought back or the tucked run is closed.
+4. Ctrl+Shift+v still brings the tucked panel back.
+5. The footer says `Ctrl+Shift+h back to …` only while something is tucked.
+
+3.26.0:
+1. Typing a key in any case puts `Open PROJ-2134 in Jira` first, with the URL as its own argument. `@userid` builds the encoded JQL URL. Without a Jira address, neither row appears.
+2. In Stories, a typed key gives `Add story PROJ-2134`, and `@userid` gives the `story find` rows. Exit 3 says to set the Jira token, in Settings › Issei.
+3. Export runs `http export <c> --format … --out <free name in Downloads> --json`, never `--force`, and copies the path.
+4. An entry row sends `http send <path> --entry <name>`. Shift+Enter opens Edit and send filled from `entries --json`. `As saved` sends without one.
+5. A curl import whose JSON says `kind: entry` says `added flow <name> to <request>`.
+
+## Measurement
+- Seen on the real screen: an HTTP reply opens compact.
+- Tuck → launcher → Esc → Ctrl+Shift+h returns the run.
+- Ctrl+Shift+h works in other apps while nothing is tucked.
+- The flows collection on the work Mac.
+
+## Builder brief (3.25.3)
+See Design 1-2 and the 3.25.3 tests; the rules are as for 3.23.0.
