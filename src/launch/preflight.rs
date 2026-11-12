@@ -63,7 +63,7 @@ pub fn check(plan: &LaunchPlan, is_free: &dyn Fn(u16) -> bool) -> Vec<Finding> {
         if a.argv.is_empty() {
             out.push(Finding::error(
                 &a.app_id,
-                format!("no {} command (set it in the Project view)", plan.mode),
+                format!("no {} command (set it in the Project view)", a.mode),
             ));
         }
         if a.role == AppRole::Service {
@@ -121,7 +121,10 @@ pub fn check(plan: &LaunchPlan, is_free: &dyn Fn(u16) -> bool) -> Vec<Finding> {
         if let Some(v) = &a.venv {
             out.push(Finding::info(&a.app_id, v.line()));
         }
-        if plan.mode == Mode::Debug
+        for n in &a.notes {
+            out.push(Finding::info(&a.app_id, n.clone()));
+        }
+        if a.mode == Mode::Debug
             && a.debug_kind != crate::model::DebugKind::None
             && a.debug_port.is_none()
             && a.debug_kind != crate::model::DebugKind::Lldb
@@ -233,6 +236,9 @@ mod tests {
             blank_required: Vec::new(),
             warnings: Vec::new(),
             errors: Vec::new(),
+            notes: Vec::new(),
+            mode: Mode::Run,
+            debug_wait: false,
         }
     }
 
@@ -244,6 +250,7 @@ mod tests {
             env: EnvName::Local,
             mode: Mode::Run,
             apps,
+            ordered: false,
         }
     }
 

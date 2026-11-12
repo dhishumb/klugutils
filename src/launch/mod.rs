@@ -12,6 +12,7 @@
 //! - [`venv`]: the Python venv an app's commands run in.
 
 pub mod child;
+pub mod debugcmd;
 pub mod envwrite;
 pub mod orchestrator;
 pub mod plan;

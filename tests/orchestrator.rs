@@ -71,6 +71,9 @@ fn app(id: &str, role: AppRole, port: Option<u16>, args: &[String], dir: &Path) 
         blank_required: Vec::new(),
         warnings: Vec::new(),
         errors: Vec::new(),
+        notes: Vec::new(),
+        mode: Mode::Run,
+        debug_wait: false,
     }
 }
 
@@ -104,7 +107,10 @@ fn exit(id: &str, code: i32, after_ms: u64, dir: &Path) -> AppLaunch {
     )
 }
 
-fn plan(apps: Vec<AppLaunch>, root: &Path, mode: Mode) -> LaunchPlan {
+fn plan(mut apps: Vec<AppLaunch>, root: &Path, mode: Mode) -> LaunchPlan {
+    for a in &mut apps {
+        a.mode = mode;
+    }
     LaunchPlan {
         project_slug: "t".into(),
         project_id: None,
@@ -112,6 +118,7 @@ fn plan(apps: Vec<AppLaunch>, root: &Path, mode: Mode) -> LaunchPlan {
         env: EnvName::Local,
         mode,
         apps,
+        ordered: false,
     }
 }
 

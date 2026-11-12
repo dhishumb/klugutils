@@ -338,6 +338,20 @@ pub fn no_venv(slug: &str, app_id: &str) -> String {
     )
 }
 
+/// Whether the venv at `venv` has the package `name` installed: a
+/// `<venv>/lib/python*/site-packages/<name>/` directory.
+pub fn has_package(venv: &Path, name: &str) -> bool {
+    let Ok(rd) = std::fs::read_dir(venv.join("lib")) else {
+        return false;
+    };
+    rd.flatten().any(|e| {
+        e.file_name()
+            .to_str()
+            .is_some_and(|n| n.starts_with("python"))
+            && e.path().join("site-packages").join(name).is_dir()
+    })
+}
+
 /// Whether an output line is Python failing to import a package.
 pub fn is_import_error(line: &str) -> bool {
     line.contains("ModuleNotFoundError") || line.contains("No module named")
@@ -566,5 +580,18 @@ mod tests {
         assert!(is_import_error("ImportError: No module named foo"));
         assert!(!is_import_error("INFO: started"));
         assert!(no_venv("p", "api").starts_with("python app: no venv found"));
+    }
+
+    #[test]
+    fn a_package_is_found_under_any_python_s_site_packages() {
+        let t = tempfile::tempdir().unwrap();
+        let v = t.path().join(".venv");
+        mk_venv(&v, true, true);
+        assert!(!has_package(&v, "debugpy"));
+        std::fs::create_dir_all(v.join("lib/python3.12/site-packages/rich")).unwrap();
+        assert!(!has_package(&v, "debugpy"));
+        std::fs::create_dir_all(v.join("lib/python3.12/site-packages/debugpy")).unwrap();
+        assert!(has_package(&v, "debugpy"));
+        assert!(!has_package(&t.path().join("nowhere"), "debugpy"));
     }
 }
