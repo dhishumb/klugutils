@@ -19,7 +19,7 @@ use crate::{
     tui::{
         app::{KeyOutcome, SuspendJob, View},
         event::UiSender,
-        msg::{ConfirmId, EditedFile, FilePickId, Msg, PickId, PromptId},
+        msg::{ConfirmId, EditedEnvs, EditedFile, FilePickId, Msg, PickId, PromptId},
         theme::Theme,
         widgets::{Confirm, LineEdit, Picker, Prompt, plain},
         workspace::Shared,
@@ -227,7 +227,9 @@ impl EnvGridView {
 
     /// Export `envs` of the current app to the scratch dir and build the
     /// job that opens them in the editor.
-    fn edit_externally(&mut self, envs: &[EnvName]) -> KeyOutcome<Msg> {
+    /// Hand one env (`E`) or all four as one sectioned file (`A`) to
+    /// the editor; [`Self::import_edited`] reads it back.
+    fn edit_externally(&mut self, envs: EditedEnvs) -> KeyOutcome<Msg> {
         let Some(app) = self.app() else {
             return KeyOutcome::Consumed;
         };
@@ -244,29 +246,26 @@ impl EnvGridView {
                 return KeyOutcome::Consumed;
             }
         };
-        let mut files = Vec::new();
-        for env in envs {
-            let path = tmp.join(format!("{slug}.{}.{env}.env", app.app_id));
-            match envops::export_text(&ws.db, id, *env) {
-                Ok(text) => {
-                    if let Err(e) = write_private(&path, &text) {
-                        ws.error(e.to_string());
-                        return KeyOutcome::Consumed;
-                    }
-                    files.push(EditedFile {
-                        app_row_id: id,
-                        env: *env,
-                        path,
-                    });
-                }
-                Err(e) => {
-                    ws.error(e.to_string());
-                    return KeyOutcome::Consumed;
-                }
-            }
+        let (path, text) = match envs {
+            EditedEnvs::One(env) => (
+                tmp.join(format!("{slug}.{}.{env}.env", app.app_id)),
+                envops::export_text(&ws.db, id, env),
+            ),
+            EditedEnvs::All => (
+                tmp.join(format!("{slug}.{}.all.env", app.app_id)),
+                envops::export_all_text(&ws.db, id, &slug, &app.app_id),
+            ),
+        };
+        if let Err(e) = text.and_then(|t| write_private(&path, &t).map_err(Into::into)) {
+            ws.error(e.to_string());
+            return KeyOutcome::Consumed;
         }
-        let paths: Vec<std::path::PathBuf> = files.iter().map(|f| f.path.clone()).collect();
-        let argv = ws.cfg.editor_argv(&root, &paths);
+        let argv = ws.cfg.editor_argv(&root, std::slice::from_ref(&path));
+        let files = vec![EditedFile {
+            app_row_id: id,
+            envs,
+            path,
+        }];
         drop(ws);
         let job: SuspendJob<Msg> = Box::new(move || {
             let error = match argv.split_first() {
@@ -301,19 +300,29 @@ impl EnvGridView {
                 }
             };
             let _ = std::fs::remove_file(&f.path);
-            match envops::import_text(&ws.db, f.app_row_id, f.env, &text) {
-                Ok(c) => summary.push(format!(
-                    "{}: +{} ~{} -{}{}",
-                    f.env,
-                    c.added,
-                    c.changed,
-                    c.removed,
-                    if c.errors > 0 {
-                        format!(" ({} bad line(s), nothing removed)", c.errors)
-                    } else {
-                        String::new()
+            let done = match f.envs {
+                EditedEnvs::One(env) => {
+                    envops::import_text(&ws.db, f.app_row_id, env, &text).map(|c| vec![(env, c)])
+                }
+                EditedEnvs::All => envops::import_all_text(&ws.db, f.app_row_id, &text)
+                    .map_err(|e| anyhow::anyhow!("nothing imported: {e}")),
+            };
+            match done {
+                Ok(counts) => {
+                    for (env, c) in counts {
+                        summary.push(format!(
+                            "{env}: +{} ~{} -{}{}",
+                            c.added,
+                            c.changed,
+                            c.removed,
+                            if c.errors > 0 {
+                                format!(" ({} bad line(s), nothing removed)", c.errors)
+                            } else {
+                                String::new()
+                            }
+                        ));
                     }
-                )),
+                }
                 Err(e) => ws.error(e.to_string()),
             }
         }
@@ -400,7 +409,7 @@ impl View<Msg> for EnvGridView {
             ("#", "mark secret"),
             ("I", "import file"),
             ("E", "this env in editor"),
-            ("A", "all 4 in editor"),
+            ("A", "all 4 envs, one file in editor"),
             ("S", "set across apps"),
             ("/", "filter"),
         ]
@@ -695,8 +704,8 @@ impl View<Msg> for EnvGridView {
                     FilePickId::ImportEnv(self.current_env()),
                 )));
             }
-            KeyCode::Char('E') => return self.edit_externally(&[self.current_env()]),
-            KeyCode::Char('A') => return self.edit_externally(&EnvName::ALL),
+            KeyCode::Char('E') => return self.edit_externally(EditedEnvs::One(self.current_env())),
+            KeyCode::Char('A') => return self.edit_externally(EditedEnvs::All),
             KeyCode::Char('S') => {
                 let tx = self.tx.clone();
                 let initial = self.current_key().unwrap_or("").to_string();

@@ -132,6 +132,16 @@ pub enum PickId {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EditedFile {
     pub app_row_id: i64,
-    pub env: EnvName,
+    pub envs: EditedEnvs,
     pub path: PathBuf,
+}
+
+/// What an [`EditedFile`] holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditedEnvs {
+    /// One env's `.env` text (the Env tab's `E`).
+    One(EnvName),
+    /// All four under `[local]` … `[prod]` headers (the Env tab's `A`;
+    /// `envops::split_sections`).
+    All,
 }

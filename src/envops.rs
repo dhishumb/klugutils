@@ -213,6 +213,97 @@ pub fn export_text(db: &Db, app_row_id: i64, env: EnvName) -> anyhow::Result<Str
     Ok(crate::envfile::render_vars(&db.env_list(app_row_id, env)?))
 }
 
+/// The four envs of an app as one file for the editor (the Env tab's
+/// `A`): a header comment, then `[local]`, `[dev]`, `[qa]`, `[prod]`,
+/// each holding that env's [`export_text`]. [`split_sections`] reads it
+/// back.
+pub fn export_all_text(
+    db: &Db,
+    app_row_id: i64,
+    slug: &str,
+    app_id: &str,
+) -> anyhow::Result<String> {
+    let mut out = format!(
+        "# issei: {slug} / {app_id} — all four envs; edit under each [env], save and close\n"
+    );
+    for env in EnvName::ALL {
+        out.push_str(&format!("\n[{env}]\n"));
+        out.push_str(&export_text(db, app_row_id, env)?);
+    }
+    Ok(out)
+}
+
+/// The `[env]` this line heads, if it is a section header: a line that
+/// is `[…]` after trim. `Some(Err)` = a header naming no env.
+fn section_header(line: &str) -> Option<Result<EnvName, String>> {
+    let t = line.trim();
+    let name = t.strip_prefix('[')?.strip_suffix(']')?;
+    Some(name.parse::<EnvName>().map_err(|_| {
+        format!("unknown section `{t}` (the sections are [local], [dev], [qa], [prod])")
+    }))
+}
+
+/// Split the all-envs file into each env's text, in file order. Blank
+/// and comment lines before the first header are skipped; an env with
+/// no section is not in the result (left as it is). An unknown or
+/// repeated header, or other text before the first header, is an
+/// error: the caller imports nothing.
+pub fn split_sections(text: &str) -> Result<Vec<(EnvName, String)>, String> {
+    let mut out: Vec<(EnvName, String)> = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        match section_header(line) {
+            Some(Err(e)) => return Err(format!("line {}: {e}", i + 1)),
+            Some(Ok(env)) => {
+                if out.iter().any(|(e, _)| *e == env) {
+                    return Err(format!("line {}: [{env}] appears twice", i + 1));
+                }
+                out.push((env, String::new()));
+            }
+            None => match out.last_mut() {
+                Some((_, body)) => {
+                    body.push_str(line);
+                    body.push('\n');
+                }
+                None => {
+                    let t = line.trim();
+                    // The line itself is not quoted: it may hold a secret,
+                    // and notices are logged.
+                    if !t.is_empty() && !t.starts_with('#') {
+                        return Err(format!(
+                            "line {}: text before the first [env] header",
+                            i + 1
+                        ));
+                    }
+                }
+            },
+        }
+    }
+    // The blank line that separates one section from the next header
+    // is layout, not part of the env.
+    for (_, body) in &mut out {
+        let kept = body.trim_end_matches(['\n', ' ', '\t', '\r']).len();
+        body.truncate(kept);
+        if !body.is_empty() {
+            body.push('\n');
+        }
+    }
+    Ok(out)
+}
+
+/// [`import_text`] for each section of the all-envs file. A file that
+/// does not split ([`split_sections`]) imports nothing and is an error.
+pub fn import_all_text(
+    db: &Db,
+    app_row_id: i64,
+    text: &str,
+) -> anyhow::Result<Vec<(EnvName, ImportCounts)>> {
+    let sections = split_sections(text).map_err(|e| anyhow::anyhow!("{e}"))?;
+    sections
+        .into_iter()
+        .map(|(env, body)| Ok((env, import_text(db, app_row_id, env, &body)?)))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -365,5 +456,63 @@ mod tests {
         assert_eq!(c.errors, 1);
         assert_eq!(c.removed, 0);
         assert_eq!(db.env_list(id, EnvName::Local).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn split_sections_reads_each_env_and_skips_the_header_comment() {
+        let text = "# issei: p / a\n\n[local]\n# port\nPORT=1\n\n[qa]\nPORT=3\n\n\n[dev]\n";
+        let s = split_sections(text).unwrap();
+        assert_eq!(
+            s,
+            vec![
+                (EnvName::Local, "# port\nPORT=1\n".to_string()),
+                (EnvName::Qa, "PORT=3\n".to_string()),
+                (EnvName::Dev, String::new()),
+            ]
+        );
+        // Headers are trimmed; a comment that mentions a section is not one.
+        let s = split_sections("  [prod]  \n# [dev]\nA=1\n").unwrap();
+        assert_eq!(s, vec![(EnvName::Prod, "# [dev]\nA=1\n".to_string())]);
+    }
+
+    #[test]
+    fn split_sections_refuses_unknown_duplicate_and_text_before_a_header() {
+        let e = split_sections("[local]\nA=1\n[staging]\nA=2\n").unwrap_err();
+        assert!(e.contains("line 3") && e.contains("[staging]"), "{e}");
+        let e = split_sections("[local]\nA=1\n[local]\nA=2\n").unwrap_err();
+        assert!(e.contains("twice"), "{e}");
+        let e = split_sections("# fine\nAPI_KEY=hunter2\n[local]\n").unwrap_err();
+        assert!(e.contains("line 2") && e.contains("before"), "{e}");
+        assert!(!e.contains("hunter2"), "the line is never quoted: {e}");
+    }
+
+    #[test]
+    fn all_envs_round_trip_and_import() {
+        let (_d, db, app) = stored_app();
+        let id = app.id.unwrap();
+        resync(&db, &app, "# port\nPORT=3000\nA=1\n").unwrap();
+        db.env_set_value(id, EnvName::Prod, "A", "p").unwrap();
+        let text = export_all_text(&db, id, "p", "a").unwrap();
+        assert!(text.starts_with("# issei: p / a"), "{text}");
+        // Unchanged: nothing moves.
+        for (_, c) in import_all_text(&db, id, &text).unwrap() {
+            assert_eq!(c, ImportCounts::default());
+        }
+        // Each section goes to its env; a missing section is untouched.
+        let edited = "# top\n[local]\n# port\nPORT=1\n\n[prod]\nPORT=4\nA=p\nB=new\n";
+        let got = import_all_text(&db, id, edited).unwrap();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].0, EnvName::Local);
+        assert_eq!((got[0].1.changed, got[0].1.removed), (1, 1));
+        assert_eq!((got[1].1.added, got[1].1.changed), (1, 1));
+        let get = |e, k: &str| db.env_get(id, e, k).unwrap().map(|v| v.value);
+        assert_eq!(get(EnvName::Local, "PORT").as_deref(), Some("1"));
+        assert_eq!(get(EnvName::Local, "A"), None);
+        assert_eq!(get(EnvName::Prod, "B").as_deref(), Some("new"));
+        assert_eq!(get(EnvName::Dev, "A").as_deref(), Some("1"));
+        assert_eq!(get(EnvName::Qa, "PORT").as_deref(), Some("3000"));
+        // A bad file imports nothing, not even its good sections.
+        assert!(import_all_text(&db, id, "[dev]\nA=9\n[nope]\n").is_err());
+        assert_eq!(get(EnvName::Dev, "A").as_deref(), Some("1"));
     }
 }

@@ -384,6 +384,70 @@ fn env_grid_external_editor_round_trip() {
 }
 
 #[test]
+fn env_grid_all_four_envs_open_as_one_sectioned_file() {
+    let (d, ws) = workspace();
+    let seen = d.path().join("seen.env");
+    let set_editor = |script: String| {
+        let mut w = ws.borrow_mut();
+        w.cfg.editor.command = "sh".into();
+        w.cfg.editor.args = vec!["-c".into(), script, "{files}".into()];
+    };
+    let bus: EventBus<Msg> = EventBus::new();
+    let mut v = EnvGridView::new(ws.clone(), bus.sender());
+    frame(&mut v, 100, 12);
+    let app_id = ws.borrow().app().unwrap().id.unwrap();
+    let get = |env: EnvName, k: &str| {
+        ws.borrow()
+            .db
+            .env_get(app_id, env, k)
+            .unwrap()
+            .map(|v| v.value)
+    };
+    let tmp = ws.borrow().tmp_dir().unwrap();
+
+    // One file: copied aside as the editor saw it, then qa rewritten.
+    set_editor(format!(
+        "[ $# -eq 0 ] || exit 3; cp \"$0\" '{}'; printf '# top\\n[qa]\\nPORT=4000\\n' > \"$0\"",
+        seen.display()
+    ));
+    let KeyOutcome::Suspend(job) = v.on_key(key('A')) else {
+        panic!("expected a suspend job");
+    };
+    let msg = job();
+    v.on_msg(&msg);
+    let text = std::fs::read_to_string(&seen).unwrap();
+    assert!(text.starts_with("# issei: node-single / web"), "{text}");
+    let headers: Vec<&str> = text.lines().filter(|l| l.starts_with('[')).collect();
+    assert_eq!(headers, ["[local]", "[dev]", "[qa]", "[prod]"], "{text}");
+    assert!(text.contains("PORT=3000"), "{text}");
+    let notice = ws.borrow().notice.clone().unwrap();
+    assert!(notice.starts_with("imported qa: +0 ~1 -"), "{notice}");
+    assert_eq!(get(EnvName::Qa, "PORT").as_deref(), Some("4000"));
+    assert_eq!(get(EnvName::Qa, "NODE_ENV"), None, "qa mirrors its section");
+    assert_eq!(get(EnvName::Dev, "PORT").as_deref(), Some("3000"));
+    assert_eq!(
+        get(EnvName::Dev, "NODE_ENV").as_deref(),
+        Some("development")
+    );
+    assert!(std::fs::read_dir(&tmp).unwrap().next().is_none());
+
+    // An unknown section: nothing imported, the reason said, file gone.
+    set_editor("printf '[local]\\nPORT=1\\n[staging]\\nPORT=2\\n' > \"$0\"".into());
+    let KeyOutcome::Suspend(job) = v.on_key(key('A')) else {
+        panic!("expected a suspend job");
+    };
+    let msg = job();
+    v.on_msg(&msg);
+    let notice = ws.borrow().notice.clone().unwrap();
+    assert!(
+        notice.contains("nothing imported") && notice.contains("[staging]"),
+        "{notice}"
+    );
+    assert_eq!(get(EnvName::Local, "PORT").as_deref(), Some("3000"));
+    assert!(std::fs::read_dir(&tmp).unwrap().next().is_none());
+}
+
+#[test]
 fn settings_edit_persists() {
     let (_d, ws) = workspace();
     let bus: EventBus<Msg> = EventBus::new();
