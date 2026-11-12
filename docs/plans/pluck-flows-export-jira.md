@@ -255,3 +255,22 @@ See Design 1-2 and the 3.25.3 tests; the rules are as for 3.23.0.
   - A match gives `kind: "entry"`, with `entry` set to the first captured value, and exits 0.
   - A match that captures nothing gives `entry: null` and still exits 0. Pluck then asks for a name with an empty field, and the real run needs `--entry`.
   - The dry run never checks whether the name is taken. "entry exists" comes only on the real run, and that is where Pluck offers `--replace`.
+
+## Issei 3.1.0 as shipped (tag v3.1.0, 68c1f2b; not yet installed)
+- **`issei story find <query> [--all] [--json]`:**
+  - **Query:** a key in any case, a URL, `@<userid>` or `@me`. Issei resolves a user per Server/DC or Cloud; an ambiguous one is not found, and the message says how many matched.
+  - **Searches:** open issues only, `--all` for done, newest first, at most 50.
+  - **A key or URL:** returns that issue whatever its status.
+  - **JSON:** `[{key, summary, status|null, type|null, assignee (display name)|null, updated (RFC 3339 UTC or raw)|null, url, stored}]`.
+  - **Exit 0:** `[]` for a known user with no issues.
+  - **Exit 3:** no Jira URL, no token, or 401/403.
+  - **Exit 1:** not found (404, an unknown user, a JQL 400) or any other failure.
+  - **Exit 2:** usage.
+  - **On error:** stdout is empty and stderr has `issei: …`.
+  - **Story API with no Jira:** a key query still works with `assignee`/`updated` null, but `@` searches need Jira.
+- **`story add pay-12`** stores PAY-12.
+- **The Jira address default:** `issei settings get jira-url --json` gives `{key, label, kind, secret:false, value}`.
+  - `value` is "" when unset.
+  - It opens the store with the Keychain read set to no interaction, so exit 1 means "no default".
+  - Read it once, off the UI thread.
+- **No `token show` verb.** Issei 3.1.0 also moves to rusqlite 0.42 / SQLCipher 4.20.0 (RUSTSEC-2026-0502); the store's form is unchanged.
