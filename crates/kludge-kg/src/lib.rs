@@ -33,10 +33,11 @@ mod probe;
 pub use chunk::{Chunk, chunk_file, chunk_lines, embed_text};
 pub use edges::{DEP, DEPENDS, Edge, SymbolId, USES};
 pub use embedder::{Embedder, HashEmbedder};
-pub use hub::{Dep, REPOS_TABLE, RepoHub, watch_targets};
+pub use hub::{Dep, REPOS_TABLE, RepoHub, git_head, watch_targets};
 pub use hybrid::{Searched, text_terms, vectors_unavailable_line};
 pub use index::{
-    Hit, INDEX_VERSION, Index, IndexProgress, IndexStats, ReembedProgress, RootAudit, symbols_named,
+    Hit, INDEX_VERSION, Index, IndexProgress, IndexStats, ReembedProgress, RootAudit, SkipCounts,
+    looks_generated, symbols_named,
 };
 pub use nearest::{NearNote, Nearest};
 pub use neighbourhood::{

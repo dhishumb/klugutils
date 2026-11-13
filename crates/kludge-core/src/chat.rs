@@ -2752,13 +2752,14 @@ impl ChatPane {
             match res {
                 IndexJobResult::Ok(stats) => {
                     self.transcript.push(Entry::System(format!(
-                        "indexed {}: {} files / {} chunks (+{}, -{}) in {} ms",
+                        "indexed {}: {} files / {} chunks (+{}, -{}) in {} ms{}",
                         root.display(),
                         stats.files_indexed,
                         stats.dir_map_files,
                         stats.chunks_added,
                         stats.chunks_removed,
                         stats.elapsed_ms,
+                        stats.kept_out_note(),
                     )));
                     // Phase 3 — drop any cached ProjectProfile for
                     // this repo so the next `!ship` re-derives.
@@ -6920,7 +6921,7 @@ fn manual_index_lines(d: &ManualIndexDone) -> Vec<Entry> {
     for (root, res) in &d.runs {
         out.push(match res {
             Ok(st) => Entry::System(format!(
-                "indexed {}: {} file(s) ({} skipped, {} walked); {} chunk(s) added, {} removed; {} symbol(s), {} edge(s) | dir map: {} entries | {} ms",
+                "indexed {}: {} file(s) ({} skipped, {} walked); {} chunk(s) added, {} removed; {} symbol(s), {} edge(s) | dir map: {} entries | {} ms{}",
                 root.display(),
                 st.files_indexed,
                 st.files_skipped,
@@ -6931,6 +6932,7 @@ fn manual_index_lines(d: &ManualIndexDone) -> Vec<Entry> {
                 st.edges,
                 st.dir_map_files,
                 st.elapsed_ms,
+                st.kept_out_note(),
             )),
             Err(e) => Entry::Error(format!("index failed for {}: {e}", root.display())),
         });

@@ -40,6 +40,26 @@ impl Excludes {
     /// [`SEARCH_IGNORE_FILE`], if present. Reads one small file — call
     /// it on a worker. A bad pattern is skipped, not fatal.
     pub fn load(root: &Path, patterns: &[String]) -> Self {
+        Self::compile(root, patterns.iter().map(String::as_str))
+    }
+
+    /// The code index's walk: [`kludge_config::INDEX_DEFAULT_EXCLUDES`],
+    /// then `index` (`[coder.index] exclude`), then `search` (`[search]
+    /// exclude`), then `root`'s [`SEARCH_IGNORE_FILE`] - one gitignore,
+    /// in that order, so a later `!pattern` re-includes an earlier one
+    /// (`!vendor/` in the repo file brings the vendored code back).
+    pub fn for_index(root: &Path, index: &[String], search: &[String]) -> Self {
+        Self::compile(
+            root,
+            kludge_config::INDEX_DEFAULT_EXCLUDES
+                .iter()
+                .copied()
+                .chain(index.iter().map(String::as_str))
+                .chain(search.iter().map(String::as_str)),
+        )
+    }
+
+    fn compile<'a>(root: &Path, patterns: impl Iterator<Item = &'a str>) -> Self {
         let mut b = GitignoreBuilder::new(root);
         let mut any = false;
         for p in patterns {
@@ -129,6 +149,46 @@ mod tests {
         // Outside the root: never.
         assert!(!ex.is_excluded(Path::new("/elsewhere/target/x"), false));
         assert!(Excludes::load(&root.join("nope"), &[]).is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The index's list: the built-in defaults first, then `[coder.index]
+    /// exclude`, `[search] exclude` and the repo file - a later `!`
+    /// re-includes an earlier default.
+    #[test]
+    fn the_index_defaults_apply_and_a_later_bang_re_includes() {
+        let root = tmp("index");
+        let ex = Excludes::for_index(&root, &[], &[]);
+        for (p, dir) in [
+            ("Cargo.lock", false),
+            ("web/package-lock.json", false),
+            ("a/app.min.js", false),
+            ("a/app.js.map", false),
+            ("vendor", true),
+            ("py/.venv", true),
+            ("py/__pycache__", true),
+            ("coverage", true),
+            ("web/.next", true),
+            ("src/__snapshots__", true),
+            (".idea", true),
+            (".vscode", true),
+            (".terraform", true),
+            (".gradle", true),
+            (".git", true),
+        ] {
+            assert!(ex.is_excluded(&root.join(p), dir), "{p}");
+        }
+        assert!(!ex.is_excluded(&root.join("src/app.js"), false));
+        // `[coder.index] exclude` re-includes a default...
+        let ex = Excludes::for_index(&root, &["!Cargo.lock".into()], &[]);
+        assert!(!ex.is_excluded(&root.join("Cargo.lock"), false));
+        assert!(ex.is_excluded(&root.join("uv.lock"), false));
+        // ...and so does the repo's file, a directory with what is under it.
+        std::fs::create_dir_all(root.join(".kludge")).unwrap();
+        std::fs::write(root.join(SEARCH_IGNORE_FILE), "!vendor/\n").unwrap();
+        let ex = Excludes::for_index(&root, &[], &[]);
+        assert!(!ex.is_excluded(&root.join("vendor"), true));
+        assert!(!ex.is_excluded(&root.join("vendor/lib/a.go"), false));
         let _ = std::fs::remove_dir_all(root);
     }
 }

@@ -6,6 +6,40 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+Upgrading: the index converts itself on the first start (`INDEX_VERSION`
+9: the files now kept out lose their chunks, every other file is read
+once and nothing else is embedded); protocol 24, so `kludge server
+restart`.
+
+### Changed
+
+- **The code index does only the necessary work.** Each file's meta
+  keeps the sha256 of the bytes it was cut from: a file whose mtime
+  moved and whose content did not (a branch switched and back, a
+  rebase, a `touch`, a `git stash pop`) is not re-cut or re-embedded.
+  A binary or generated file is not read again while its mtime holds.
+- **Repo noise stays out of the index.** A built-in list
+  (`kludge_config::INDEX_DEFAULT_EXCLUDES`) is applied before
+  `[coder.index] exclude`: lock files (`*.lock`, `package-lock.json`,
+  `pnpm-lock.yaml`, `go.sum`...), `*.min.js` / `*.min.css` /
+  `*.bundle.js` / `*.chunk.js` / `*.map`, `vendor/` / `third_party/`,
+  `.venv/` / `venv/` / `.tox/` / `.nox/` and the Python caches,
+  `coverage/` / `htmlcov/` / `.nyc_output/`, `.next/` / `.nuxt/` /
+  `.svelte-kit/` / `.parcel-cache/` / `.turbo/`, `__snapshots__/`,
+  `.idea/` / `.vscode/`, `.terraform/`, `.gradle/`. A text file with a
+  line over 2,000 characters, or (1 KB and up) lines over 300 on
+  average, is skipped as generated (markdown / rst / txt never are).
+  Excluded directories are pruned in the walk, never descended (`.git/`
+  and `[coder.index] exclude` were walked file by file before).
+  `[coder.index] exclude` is gitignore syntax now, like `[search]
+  exclude`; a `!pattern` there, in `[search] exclude` or in a repo's
+  `.kludge/search-ignore` re-includes a default (`!vendor/`).
+- **Index runs say what they kept out.** `kludge kg index` adds a
+  `kept out:` line, `--json` a `skipped` object (`excluded_dirs`,
+  `excluded_files`, `too_large`, `binary`, `secret`, `generated`) and
+  `files_walked` / `files_same_content`; the chat's index lines and the
+  server log's upgrade lines end with ` | kept out: ...`.
+
 ### Changed
 
 - **The search modal says how to search another folder.** Files, Text

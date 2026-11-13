@@ -220,7 +220,11 @@ hand-written `Debug` naming vars, never values) and
 HTTP entries: `kludge http import --curl` saving an entry, `kludge http
 entries delete`; codec tests `control_messages_round_trip`,
 `welcome_carries_client_settings`, `a_curl_import_debug_never_shows_a_value`,
-`the_protocol_is_23`) to 23. An older server meets a 7.4 client at the handshake: `Hello`'s
+`the_protocol_is_23`) to 23; `KgIndexStats`'s per-reason counts
+(`excluded_dirs`, `excluded_files`, `too_large`, `binary`, `secret`,
+`generated`) and `files_same_content` (8.3, what an index run kept out
+and did not re-embed; codec tests `welcome_carries_client_settings`,
+`the_protocol_is_24`) to 24. An older server meets a 7.4 client at the handshake: `Hello`'s
 protocol differs, so it refuses before `Welcome` with the stale-daemon
 message (`kludge server restart`) - the new `OpenTab` never reaches it.
 

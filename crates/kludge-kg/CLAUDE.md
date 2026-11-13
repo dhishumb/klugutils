@@ -39,7 +39,7 @@ the search modal's `i` and `kludge kg index`.
 | `edges.rs` | `uses` edges: `SymbolId`, `Edge`, `edges_out` / `edges_in` / `clear_edges_for_file`; the new-name pass; the hub's `dep` / `depends` edges (`write_repo_edges`, `depends_edges`) |
 | `hub.rs` | `RepoHub` / `Dep` / `REPOS_TABLE`, `Index::hub` / `hubs`, the writer `write_hub`, `FileHub` (a file's hub facts), `entry_points`, `lang_label`, `layout`, `watch_targets` |
 | `manifests.rs` | `parse(rel, text) -> Manifest { path, package, deps, entries }` for `Cargo.toml` / `pyproject.toml` / `requirements*.txt` / `package.json` / `go.mod`; `pep508`, `normalize` |
-| `walk.rs` | `Excludes` (`[search] exclude` + `.kludge/search-ignore`), shared with the search modal |
+| `walk.rs` | `Excludes` (`[search] exclude` + `.kludge/search-ignore`), shared with the search modal; `Excludes::for_index` (8.3) puts `kludge_config::INDEX_DEFAULT_EXCLUDES` and `[coder.index] exclude` first |
 | `code_links.rs` | `notes/code_links` (moved from kludge-tab-api in 5.2; `kludge_tab_api::code_links` re-exports it): key / value encoding, `lookup`, the Notes targets. Pure |
 | `neighbourhood.rs` | K3: `NeighbourhoodOpts`, `Neighbourhood`, `NoteRef`, `NoteHit`, `Index::neighbourhood`, `with_hits` / `retain_hits`, `for_a_model` (7.0: secret files out, every text through `mask_text` - what any model is handed), `pack` -> `Packed` (`Section`, `SectionKind`, `Anchor`), `provenance`, `links`, `to_json`, `est_tokens`, `is_decision`, `note_snippet` |
 | `why.rs` | K3: `Index::why(sym, note_rows, uses_cap) -> WhyData { symbol, decisions, notes: Vec<NoteMention>, used_by, uses }`; `Index::why_file(repo_root, rel, symbols, note_rows, uses_cap) -> WhyFileData { repo, rel, symbols, decisions, term, notes, used_by, uses }` (the chat's `!why <path>`) (store reads only; git is the caller's) |
@@ -106,11 +106,11 @@ otherwise; the stored content has no header. `chunk_id` stays
 | Table | Kind | Key -> value |
 | --- | --- | --- |
 | `coder/index/chunks` | vector | chunk id -> embedding + `ChunkPayload { repo_root, path, chunk_idx, start_line, end_line, content, indexed_at, symbol?, kind? }` |
-| `coder/index/meta` | KV | `repo_meta:<root>` -> per-file `{ mtime, chunk_ids, v, hub? }` (`v` = `FILE_VERSION` 5; a 4.x file has none and is re-cut whatever its mtime; `hub` = `FileHub { lines, symbols, entries }`, K2 - absent in a 5.0 meta, filled by reading the file once, never a re-cut); `roots`; `dir_map` |
+| `coder/index/meta` | KV | `repo_meta:<root>` -> per-file `{ mtime, chunk_ids, v, hub? }` (`v` = `FILE_VERSION` 5; a 4.x file has none and is re-cut whatever its mtime; `hub` = `FileHub { lines, symbols, entries }`, K2 - absent in a 5.0 meta, filled by reading the file once, never a re-cut; `hash`, 8.3 - the sha256 of the bytes cut); `skipped` (8.3: path -> `{ mtime, why: binary \| generated }`, so an unchanged one is not read again) and `head` (8.3: the root's HEAD after the run, read from the git files; nothing reads it yet); `roots`; `dir_map` |
 | `kg/symbols` | KV | `repo \0 path \0 qualname` -> `Symbol` JSON; full-text `fts_kg_symbols` (the store keeps it) |
 | `kg/names` | KV | `n \0 name \0 repo \0 path \0 qualkey` and `q \0 qualname \0 repo \0 path \0 qualkey` -> the kind: exact lookups by prefix scan |
 | `kg/edges` | KV | `out \0 src \0 kind \0 dst` and `in \0 dst \0 kind \0 src` -> `{ w, repo }`; `src` / `dst` are `repo \0 path \0 qualname` (a file is the empty qualname, a repo's node `repo \0 \0`, a dependency `dep \0 <name> \0`); kinds `uses`, `dep`, `depends` |
-| `kg/meta` | KV | `index_version` = `INDEX_VERSION` (`"8"` since 8.2: a root's chunks are exactly its meta's - the converting run sweeps the orphans; `"7"` since 7.0: secret files - `kludge_storage::is_secret_path` - are never indexed, `secret_files_are_never_indexed`; `"6"` K2; `"5"` K1), and `index_version:<root>` per root; `indexing:<root>` -> `RunMarker { first, started }` while a run of the root is in progress or after one was cut short (8.2) |
+| `kg/meta` | KV | `index_version` = `INDEX_VERSION` (`"9"` since 8.3: the built-in exclusions and generated files are left out - see "Only the necessary work, no noise"; `"8"` since 8.2: a root's chunks are exactly its meta's - the converting run sweeps the orphans; `"7"` since 7.0: secret files - `kludge_storage::is_secret_path` - are never indexed, `secret_files_are_never_indexed`; `"6"` K2; `"5"` K1), and `index_version:<root>` per root; `indexing:<root>` -> `RunMarker { first, started }` while a run of the root is in progress or after one was cut short (8.2) |
 | `kg/repos` | KV | `<canonical root>` -> `RepoHub { name, root, package, languages: [(lang, files, lines)], layout, entry_points: [(path, label)], deps: [Dep { name, version, kind, manifest }], symbols, chunks, indexed_at }` JSON (K2), written at the end of every run |
 | `fts_kg_chunks` | FTS5 | fed by the run (`TextSearch::index("kg/chunks", id, [path, symbol, content])`); the store drops a row with its vector |
 
@@ -510,3 +510,92 @@ outright, so the release probe opens it since 7.0):
 | Redo after a run cut short (sweep + every file's edge pass, 6,085 edges) | - | 446-456 ms |
 | `audit_root` | - | 64 ms |
 | Hybrid search median, 20 queries | 2.66 ms | 2.52-2.61 ms |
+
+## Only the necessary work, no noise (8.3)
+
+- **Content hash.** `FileMeta::hash` = sha256 of the bytes a file was
+  cut from. A file whose mtime moved is read; when its hash equals the
+  stored one (and `v` is current) only the mtime is updated - no re-cut,
+  no embed (`IndexStats::files_same_content`). A meta with no hash (8.2)
+  is not re-embedded to fill it: the converting run reads each file once
+  and fills it. It only helps while the bytes equal **the last indexed**
+  ones: a branch switched and back with no run between costs nothing; with
+  a run on the other branch, coming back re-embeds those files (keeping
+  old vectors would need a vector read by id, which `VectorStore` lacks).
+- **Content verdicts.** `RepoMeta::skipped` (path -> `{ mtime, why:
+  binary | generated }`): a binary or generated file is not read again
+  while its mtime holds, and still counted.
+- **Exclusions.** `walk_root`: `.gitignore` (with `respect_gitignore`),
+  then `Excludes::for_index(root, [coder.index] exclude, [search]
+  exclude)` = `kludge_config::INDEX_DEFAULT_EXCLUDES`, then the two
+  config lists, then `.kludge/search-ignore` - one gitignore, so a later
+  `!pattern` re-includes an earlier default. Applied in `filter_entry`,
+  so an excluded directory is never descended (before, `[coder.index]
+  exclude` - `.git/`, `node_modules/` - was a prefix match per walked
+  file, and the dir map listed `.git/` objects). The counts come from
+  the filter (`excluded_dirs`, `excluded_files`); `.gitignore`d entries
+  never reach it and are not counted.
+- **Generated files** (`looks_generated`): a line over
+  `GENERATED_LONGEST_LINE` (2,000) chars, or, from `GENERATED_MIN_BYTES`
+  (1 KB), an average over `GENERATED_AVERAGE_LINE` (300); `.md` /
+  `.markdown` / `.mdx` / `.rst` / `.txt` / `.adoc` / `.org` never (a
+  paragraph per line). On this repo it flags only `docs/slm/*.jsonl`.
+- **Counts.** `IndexStats::skipped: SkipCounts { excluded_dirs,
+  excluded_files, too_large, binary, secret, generated, unreadable }`,
+  `files_skipped` = `SkipCounts::files()`; `SkipCounts::line()` /
+  `IndexStats::kept_out_note()` (` | kept out: ...`) for the chat's
+  lines, `kludge kg index` (`kept out:` line; `--json` `skipped`) and the
+  server log. `KgIndexStats` carries them (protocol 24).
+- **HEAD.** `RepoMeta::head` = `hub::git_head(root)` after each run
+  (read from the git files, no process); nothing reads it yet - it is
+  there so a git change list can be weighed again.
+- **A git change list was measured and not adopted**
+  (`probe::probe_walk_vs_git`, release, `HashEmbedder`; candidates =
+  `git diff --name-only -z <head> HEAD` + `git status --porcelain=v1 -z
+  --untracked-files=all`, `--no-optional-locks`):
+
+  | Repo | Run | Whole run | walk + stat | git diff + status | Run with git (est.) |
+  | --- | --- | --- | --- | --- | --- |
+  | this repo (clone, 665 files walked) | no change | 25.4 ms | 11.4 ms | 78.2 ms | ~92 ms |
+  | this repo | 5 files changed | 771 ms | 6.2 ms | 84.8 ms | ~850 ms |
+  | synthetic, 20,001 files | no change | 685 ms | 386 ms | 110 ms | ~409 ms (0.60x) |
+  | synthetic, 20,001 files | 5 files changed | 1,231 ms | 209 ms | 129 ms | ~1,151 ms (0.94x) |
+
+  Git loses on a repo the owner's size (two process spawns cost more than
+  walking 665 files) and wins under 2x on 20k files; the rest of a
+  no-change run there (~300 ms) is the meta's JSON and the hub, which a
+  change list would not touch.
+- **Tests** (`index::noise_tests`): `a_touched_file_with_the_same_bytes_is_not_re_embedded`,
+  `a_branch_switch_and_back_embeds_nothing`,
+  `the_default_exclusions_keep_each_class_out`,
+  `looks_generated_takes_a_long_line_or_long_lines_but_never_prose`,
+  `the_stats_count_each_reason`, `a_bang_re_includes_a_default`,
+  `the_version_9_conversion_drops_a_lock_files_chunks_and_embeds_nothing_else`;
+  `walk::tests::the_index_defaults_apply_and_a_later_bang_re_includes`;
+  `hub::tests::git_head_reads_the_loose_ref_the_packed_one_or_a_detached_head`.
+
+## Probe numbers (8.3)
+
+`probe_content_hash_and_conversion` (the K1 fixture plus noise an 8.2
+walk let in - two lock files, a minified bundle, 20 vendored and 20
+`.venv` files -, release, embeds counted):
+
+| What | Result |
+| --- | --- |
+| First index, the noise in (8.2's walk) | 3,850 ms, 292 files, 6,072 embeds |
+| Conversion 8 -> 9 | 1,011 ms, 1,192 chunks removed, **0 embeds** |
+| Re-index, nothing changed | 5.6 ms, 0 embeds |
+| 50 files switched away and back, no run between | 16 ms, **0 embeds** (8.2: every one re-cut, 976 embeds) |
+| 50 files switched away, a run | 892 ms, 976 embeds |
+| ... and back, a run | 855 ms, 976 embeds (the hash matches the last indexed bytes only) |
+
+`probe_index_and_search_50k_lines`, before (8.2.1) / after, the same
+machine (other builds running beside it: +-20%):
+
+| What | Before | After |
+| --- | --- | --- |
+| First index | 2,556 ms | 2,341-2,498 ms |
+| Re-index, nothing changed | 5 ms | 5-6 ms |
+| Upgrade pass 5 -> current | 186 ms | 153-180 ms |
+| Conversion 7 -> current (sweep) | 135 ms | 100 ms |
+| Hybrid search median, 20 queries | 2.44 ms | 2.46-2.54 ms |

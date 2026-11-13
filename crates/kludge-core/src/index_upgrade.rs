@@ -449,7 +449,7 @@ impl IndexUpgrade {
             let res = index.index_repo(&job.root);
             match &res {
                 Ok(s) => eprintln!(
-                    "kludge server: index {}: {} ({} file(s) cut, {} ms)",
+                    "kludge server: index {}: {} ({} file(s) cut, {} ms){}",
                     match job.why {
                         Why::Upgrade => "upgrade",
                         Why::NewRoot => "new root",
@@ -459,7 +459,8 @@ impl IndexUpgrade {
                     },
                     job.root.display(),
                     s.files_indexed,
-                    s.elapsed_ms
+                    s.elapsed_ms,
+                    s.kept_out_note()
                 ),
                 Err(e) => eprintln!("kludge server: index {} failed: {e}", job.root.display()),
             }

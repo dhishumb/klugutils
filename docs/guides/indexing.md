@@ -211,7 +211,8 @@ budgets (see [chat.md](chat.md#the-code-graph-in-the-chat)).
 ## Directory map
 
 Every index run also captures a sorted list of every walked file
-(binaries / oversized files / excluded paths included). It persists
+(binaries / oversized / generated files included; excluded paths are
+never walked). It persists
 under `dir_map` in `coder/index/meta` and feeds:
 
 - **`!tree`** in chat - capped by `[coder.index] max_dir_map_chat_lines`
@@ -225,9 +226,37 @@ max_dir_map_lines` (150; 0 = unlimited).
 
 The walker respects `.gitignore` / `.git/info/exclude` / the global
 gitignore, skips binaries (a NUL byte), files over
-`[coder.index] max_file_bytes` (1 MB), paths matching `[coder.index]
-exclude` (`target/`, `node_modules/`, `.git/`, `dist/`, `build/`,
-`.kludge/`), `[search] exclude` and the root's `.kludge/search-ignore`.
+`[coder.index] max_file_bytes` (1 MB), secret files (`.env`, keys,
+`*password*`...), generated files (a line over 2,000 characters, or -
+1 KB and up - lines over 300 on average; markdown, rst and plain text
+never count), and paths matching the exclusions. Those are one
+gitignore, read in this order, so a later `!pattern` re-includes an
+earlier one:
+
+1. the built-in list: lock files (`*.lock`, `package-lock.json`,
+   `npm-shrinkwrap.json`, `pnpm-lock.yaml`, `go.sum`...), `*.min.js`,
+   `*.min.css`, `*.bundle.js`, `*.chunk.js`, `*.map`, `vendor/`,
+   `third_party/`, `.venv/`, `venv/`, `.tox/`, `.nox/`, `__pycache__/`,
+   `.mypy_cache/`, `.pytest_cache/`, `.ruff_cache/`,
+   `.ipynb_checkpoints/`, `coverage/`, `htmlcov/`, `.nyc_output/`,
+   `.next/`, `.nuxt/`, `.svelte-kit/`, `.parcel-cache/`, `.turbo/`,
+   `__snapshots__/`, `.idea/`, `.vscode/`, `.terraform/`, `.gradle/`,
+   `target/`, `node_modules/`, `.git/`, `dist/`, `build/`, `.kludge/`;
+2. `[coder.index] exclude`;
+3. `[search] exclude`;
+4. the root's `.kludge/search-ignore`.
+
+To index something the built-in list leaves out, re-include it:
+`exclude = ["!vendor/"]` under `[coder.index]`, or a `!vendor/` line in
+the repo's `.kludge/search-ignore` (that repo only). An excluded
+directory is never descended.
+
+A file whose mtime moved but whose bytes did not (a branch switched
+and back, a rebase, a `touch`) is not re-cut or re-embedded: each
+file's meta keeps the sha256 of what was cut. `kludge kg index` ends a
+root's line with `kept out: excluded 2 dirs + 5 files, 1 too large, 3
+binary, 1 secret, 2 generated` (`--json`: `skipped`), and the chat's
+index lines with ` | kept out: ...`.
 
 ## Tuning
 
@@ -243,7 +272,7 @@ chunk_lines            = 80
 chunk_overlap          = 16
 respect_gitignore      = true
 max_file_bytes         = 1000000
-exclude                = ["target/", "node_modules/", ".git/", "dist/", "build/", ".kludge/"]
+exclude                = ["target/", "node_modules/", ".git/", "dist/", "build/", ".kludge/"]  # after the built-in list; "!x" re-includes
 max_dir_map_lines      = 150
 max_dir_map_chat_lines = 1000
 roots                  = []

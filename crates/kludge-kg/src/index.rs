@@ -61,8 +61,13 @@ pub const INDEX_TABLES: [&str; 7] = [
 /// (4.x: no symbols, no chunk text) is stale. 8 (8.2): a root's chunks
 /// are exactly the ones its meta lists - the run that converts a root
 /// sweeps the chunks and symbols a run cut short left behind
-/// ([`Index::audit_root`]).
-pub const INDEX_VERSION: &str = "8";
+/// ([`Index::audit_root`]). 9 (8.3): the built-in exclusions
+/// (`kludge_config::INDEX_DEFAULT_EXCLUDES`: lock files, minified files,
+/// vendored code, Python environments...) and generated files
+/// ([`looks_generated`]) are no longer indexed; the converting run drops
+/// what is now left out, reads every unchanged file once (its content
+/// hash, the generated check) and embeds nothing else.
+pub const INDEX_VERSION: &str = "9";
 const INDEX_VERSION_KEY: &[u8] = b"index_version";
 /// A file's chunks are current when its meta carries this.
 const FILE_VERSION: u32 = 5;
@@ -280,6 +285,16 @@ struct RepoMeta {
     /// Path → `(mtime_secs, mtime_nanos, indexed_chunks)`. Used for
     /// incremental re-embed on subsequent `!index` runs.
     files: BTreeMap<String, FileMeta>,
+    /// Files read and left out by their content (binary, generated), so
+    /// an unchanged one is not read again (8.3). Never lists a file
+    /// `files` does.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    skipped: BTreeMap<String, SkippedFile>,
+    /// The `git rev-parse HEAD` of the root when its last run finished
+    /// (8.3; absent for a root that is no git work tree). Recorded so a
+    /// git change list can be weighed again; nothing reads it yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    head: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -294,14 +309,109 @@ struct FileMeta {
     /// filled the next run by reading the file once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     hub: Option<FileHub>,
+    /// The sha256 of the bytes the chunks were cut from (8.3; hex). A
+    /// file whose mtime moved and whose bytes did not is not re-cut or
+    /// re-embedded. Absent in an older meta: filled the next time the
+    /// file is read (its mtime moves, or the run converting the root).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hash: Option<String>,
 }
+
+/// A file read and left out by its content, with the mtime it had.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct SkippedFile {
+    mtime_secs: i64,
+    mtime_nanos: u32,
+    why: SkipWhy,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum SkipWhy {
+    Binary,
+    Generated,
+}
+
+/// What a run left out, per reason (8.3). What `.gitignore` keeps out
+/// never reaches the walk's filter, so it is not counted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SkipCounts {
+    /// Directories the exclusions pruned (each counted once; what is
+    /// under one is never walked).
+    pub excluded_dirs: usize,
+    /// Files the exclusions matched.
+    pub excluded_files: usize,
+    /// Over `[coder.index] max_file_bytes`.
+    pub too_large: usize,
+    /// A NUL in the first 8000 bytes.
+    pub binary: usize,
+    /// `kludge_storage::is_secret_path`.
+    pub secret: usize,
+    /// A line over [`GENERATED_LONGEST_LINE`] characters, or lines over
+    /// [`GENERATED_AVERAGE_LINE`] on average: minified or generated.
+    pub generated: usize,
+    /// Could not be stat'ed or read.
+    pub unreadable: usize,
+}
+
+impl SkipCounts {
+    /// Every file left out (the pruned directories are not files).
+    pub fn files(&self) -> usize {
+        self.excluded_files
+            + self.too_large
+            + self.binary
+            + self.secret
+            + self.generated
+            + self.unreadable
+    }
+
+    /// `excluded 2 dirs + 5 files, 1 too large, 3 binary, 1 secret, 2
+    /// generated` - the non-zero reasons; empty when nothing was left out.
+    pub fn line(&self) -> String {
+        let mut parts = Vec::new();
+        match (self.excluded_dirs, self.excluded_files) {
+            (0, 0) => {}
+            (d, 0) => parts.push(format!("excluded {d} dirs")),
+            (0, f) => parts.push(format!("excluded {f} files")),
+            (d, f) => parts.push(format!("excluded {d} dirs + {f} files")),
+        }
+        for (n, what) in [
+            (self.too_large, "too large"),
+            (self.binary, "binary"),
+            (self.secret, "secret"),
+            (self.generated, "generated"),
+            (self.unreadable, "unreadable"),
+        ] {
+            if n > 0 {
+                parts.push(format!("{n} {what}"));
+            }
+        }
+        parts.join(", ")
+    }
+}
+
+/// A text file with a line longer than this is generated or minified
+/// and not indexed (8.3).
+pub const GENERATED_LONGEST_LINE: usize = 2_000;
+/// A text file of at least [`GENERATED_MIN_BYTES`] whose lines average
+/// more than this is generated or minified and not indexed (8.3).
+pub const GENERATED_AVERAGE_LINE: usize = 300;
+/// The average-line rule needs this many bytes: a short one-line file
+/// (a small JSON value, a one-line script) is not "generated".
+pub const GENERATED_MIN_BYTES: usize = 1_024;
 
 /// What one `index_repo` run did.
 #[derive(Clone, Debug, Default)]
 pub struct IndexStats {
     pub files_walked: usize,
     pub files_indexed: usize,
+    /// Every file left out ([`SkipCounts::files`]).
     pub files_skipped: usize,
+    /// Why ([`SkipCounts`]).
+    pub skipped: SkipCounts,
+    /// Files whose mtime moved but whose bytes are the ones indexed (a
+    /// branch switched and back, a `touch`): not re-cut or re-embedded.
+    pub files_same_content: usize,
     pub chunks_added: usize,
     pub chunks_removed: usize,
     pub elapsed_ms: u128,
@@ -315,6 +425,26 @@ pub struct IndexStats {
     pub edges: usize,
     /// Microseconds the repo hub took (manifests, hub row, its edges).
     pub hub_us: u128,
+}
+
+impl IndexStats {
+    /// ` | kept out: excluded 2 dirs + 5 files, 3 binary | 4 touched, same
+    /// content` - what a run left out and what it did not re-embed, for a
+    /// line's tail; empty when there is neither.
+    pub fn kept_out_note(&self) -> String {
+        let mut s = String::new();
+        let line = self.skipped.line();
+        if !line.is_empty() {
+            s.push_str(&format!(" | kept out: {line}"));
+        }
+        if self.files_same_content > 0 {
+            s.push_str(&format!(
+                " | {} touched, same content",
+                self.files_same_content
+            ));
+        }
+        s
+    }
 }
 
 /// Persisted directory snapshot, captured during `!index`. Decoupled
@@ -912,7 +1042,8 @@ impl Index {
         let resumed = earlier.is_some();
         // The conversion to this version sweeps too (stores an older
         // build's cut-short runs left orphans in).
-        let sweep = resumed || !self.root_current(&root);
+        let converting = !self.root_current(&root);
+        let sweep = resumed || converting;
         let first = match &earlier {
             Some(m) => m.first,
             None => !self.indexed_roots().contains(&root) && !self.reembedding(&repo_str),
@@ -928,42 +1059,19 @@ impl Index {
         )?;
 
         let mut repo_meta = self.load_repo_meta(&repo_str);
-        let excludes = crate::walk::Excludes::load(&root, &self.search_exclude());
-        let mut walker = WalkBuilder::new(&root);
-        walker
-            .git_ignore(self.cfg.respect_gitignore)
-            .git_exclude(self.cfg.respect_gitignore)
-            .git_global(self.cfg.respect_gitignore)
-            .hidden(false)
-            .follow_links(false);
-        if !excludes.is_empty() {
-            walker.filter_entry(move |e| {
-                let is_dir = e.file_type().is_some_and(|t| t.is_dir());
-                !excludes.is_excluded(e.path(), is_dir)
-            });
-        }
-
-        // Walk first, so progress has a denominator.
-        let mut files: Vec<(PathBuf, String)> = Vec::new();
-        for entry in walker.build() {
-            let Ok(entry) = entry else { continue };
-            if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
-                continue;
-            }
-            let abs = entry.path();
-            let Ok(rel) = abs.strip_prefix(&root) else {
-                continue;
-            };
-            let rel_str = rel.to_string_lossy().into_owned();
-            files.push((abs.to_path_buf(), rel_str));
-        }
+        // The verdicts of the last run; this run's are rebuilt as it goes.
+        let old_skipped = std::mem::take(&mut repo_meta.skipped);
+        let (files, excluded) = self.walk_root(&root);
         let total = files.len();
         progress(IndexProgress { done: 0, total });
 
         let mut stats = IndexStats::default();
+        stats.skipped.excluded_dirs = excluded.0;
+        stats.skipped.excluded_files = excluded.1;
         let mut still_present: HashSet<String> = HashSet::new();
-        // Every file the walker surfaced (excluded ones included). Used
-        // to build the persisted directory map so the agent has a
+        // Every file the walk surfaced (the ones left out by size, kind
+        // or content included; excluded ones are never walked). Used to
+        // build the persisted directory map so the agent has a
         // structural picture of the repo without iterating chunks.
         let mut all_files: Vec<String> = Vec::new();
         // The files cut this run, for the edges pass.
@@ -981,28 +1089,29 @@ impl Index {
 
             // A secret file (`.env`, a key, `*password*`...) never reaches
             // the embedder, the full-text index or a model.
-            if self.is_excluded(&rel_str) || kludge_storage::is_secret_path(&rel_str) {
-                stats.files_skipped += 1;
+            if kludge_storage::is_secret_path(&rel_str) {
+                stats.skipped.secret += 1;
                 continue;
             }
             let Ok(meta_fs) = std::fs::metadata(&abs) else {
-                stats.files_skipped += 1;
+                stats.skipped.unreadable += 1;
                 continue;
             };
             if meta_fs.len() > self.cfg.max_file_bytes {
-                stats.files_skipped += 1;
+                stats.skipped.too_large += 1;
                 continue;
             }
 
             let (mtime_secs, mtime_nanos) = mtime_pair(&meta_fs);
             let prev = repo_meta.files.get(&rel_str).cloned();
-            if let Some(p) = &prev
-                && p.mtime_secs == mtime_secs
-                && p.mtime_nanos == mtime_nanos
-                && p.v == FILE_VERSION
-            {
+            let mtime_same = prev.as_ref().is_some_and(|p| {
+                p.mtime_secs == mtime_secs && p.mtime_nanos == mtime_nanos && p.v == FILE_VERSION
+            });
+            // The run converting the root reads each file once more (its
+            // hash, the generated check); any other run trusts the mtime.
+            if mtime_same && !converting {
                 // A 5.0 meta has no hub facts: read the file once.
-                if p.hub.is_none()
+                if prev.as_ref().is_some_and(|p| p.hub.is_none())
                     && let Ok(text) = std::fs::read_to_string(&abs)
                     && let Some(m) = repo_meta.files.get_mut(&rel_str)
                 {
@@ -1014,16 +1123,72 @@ impl Index {
                 still_present.insert(rel_str.clone());
                 continue;
             }
-
-            let Ok(bytes) = std::fs::read(&abs) else {
-                stats.files_skipped += 1;
-                continue;
-            };
-            if is_binary(&bytes) {
-                stats.files_skipped += 1;
+            // Left out by its content last time and unchanged: not read.
+            if prev.is_none()
+                && let Some(s) = old_skipped.get(&rel_str)
+                && s.mtime_secs == mtime_secs
+                && s.mtime_nanos == mtime_nanos
+            {
+                stats.skipped.count(s.why);
+                repo_meta.skipped.insert(rel_str.clone(), s.clone());
                 continue;
             }
-            let text = String::from_utf8_lossy(&bytes).into_owned();
+
+            let Ok(bytes) = std::fs::read(&abs) else {
+                stats.skipped.unreadable += 1;
+                continue;
+            };
+            let text = if is_binary(&bytes) {
+                None
+            } else {
+                Some(String::from_utf8_lossy(&bytes).into_owned())
+            };
+            let why = match &text {
+                None => Some(SkipWhy::Binary),
+                Some(t) if looks_generated(&rel_str, t) => Some(SkipWhy::Generated),
+                Some(_) => None,
+            };
+            if let Some(why) = why {
+                // Left out; one indexed before drops its chunks with the
+                // vanished files below (it is not `still_present`).
+                stats.skipped.count(why);
+                repo_meta.skipped.insert(
+                    rel_str.clone(),
+                    SkippedFile {
+                        mtime_secs,
+                        mtime_nanos,
+                        why,
+                    },
+                );
+                continue;
+            }
+            let text = text.unwrap_or_default();
+            let hash = content_hash(&bytes);
+            // The bytes the chunks were cut from: the mtime moved (a
+            // branch switched and back, a `touch`, a rebase), the content
+            // did not - nothing to re-cut or re-embed. A meta with no hash
+            // (older) whose mtime is the same is one too: the hash is
+            // filled, nothing is re-embedded to fill it.
+            if let Some(p) = &prev
+                && p.v == FILE_VERSION
+                && (p.hash.as_deref() == Some(hash.as_str()) || (mtime_same && p.hash.is_none()))
+                && let Some(m) = repo_meta.files.get_mut(&rel_str)
+            {
+                if !mtime_same {
+                    stats.files_same_content += 1;
+                }
+                m.mtime_secs = mtime_secs;
+                m.mtime_nanos = mtime_nanos;
+                m.hash = Some(hash);
+                if m.hub.is_none() {
+                    let n = lang_of(Path::new(&rel_str))
+                        .map(|l| scan(&repo_str, &rel_str, &text, l).len())
+                        .unwrap_or(0);
+                    m.hub = Some(FileHub::of(&rel_str, &text, n));
+                }
+                still_present.insert(rel_str.clone());
+                continue;
+            }
             let symbols = lang_of(Path::new(&rel_str))
                 .map(|l| scan(&repo_str, &rel_str, &text, l))
                 .unwrap_or_default();
@@ -1122,6 +1287,7 @@ impl Index {
                     chunk_ids,
                     v: FILE_VERSION,
                     hub: Some(file_hub),
+                    hash: Some(hash),
                 },
             );
             still_present.insert(rel_str.clone());
@@ -1129,10 +1295,11 @@ impl Index {
             stats.files_indexed += 1;
         }
         progress(IndexProgress { done: total, total });
+        stats.files_skipped = stats.skipped.files();
 
         // Drop chunks for files of *this root* that vanished from the
-        // walk (deleted, or newly excluded): their symbols and edges go
-        // with them.
+        // walk (deleted, newly excluded, or left out now: too large,
+        // binary, generated): their symbols and edges go with them.
         let stale: Vec<String> = repo_meta
             .files
             .keys()
@@ -1193,6 +1360,7 @@ impl Index {
         self.write_hub(&root, &hub_files, &all_files, now_secs())?;
         stats.hub_us = hub_start.elapsed().as_micros();
 
+        repo_meta.head = crate::hub::git_head(&root);
         self.store_repo_meta(&repo_str, &repo_meta)?;
         self.record_root(&repo_str)?;
         self.record_version(&repo_str)?;
@@ -1517,15 +1685,104 @@ impl Index {
         Ok(())
     }
 
-    fn is_excluded(&self, rel: &str) -> bool {
-        self.cfg.exclude.iter().any(|pat| {
-            let pat = pat.trim_end_matches('/');
-            pat.is_empty()
-                || rel == pat
-                || rel.starts_with(&format!("{pat}/"))
-                || rel.contains(&format!("/{pat}/"))
-        })
+    /// The files a run of `root` looks at, as `(absolute, relative)`, and
+    /// how many directories and files the exclusions kept out (`(dirs,
+    /// files)`): `.gitignore` (with `respect_gitignore`), then the
+    /// index's exclusions ([`crate::walk::Excludes::for_index`]), pruned
+    /// in the walk so an excluded directory is never descended.
+    pub(crate) fn walk_root(&self, root: &Path) -> (Vec<(PathBuf, String)>, (usize, usize)) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let excludes =
+            crate::walk::Excludes::for_index(root, &self.cfg.exclude, &self.search_exclude());
+        let dirs = Arc::new(AtomicUsize::new(0));
+        let files_out = Arc::new(AtomicUsize::new(0));
+        let mut walker = WalkBuilder::new(root);
+        walker
+            .git_ignore(self.cfg.respect_gitignore)
+            .git_exclude(self.cfg.respect_gitignore)
+            .git_global(self.cfg.respect_gitignore)
+            .hidden(false)
+            .follow_links(false);
+        if !excludes.is_empty() {
+            let (d, f) = (dirs.clone(), files_out.clone());
+            walker.filter_entry(move |e| {
+                let is_dir = e.file_type().is_some_and(|t| t.is_dir());
+                let out = excludes.is_excluded(e.path(), is_dir);
+                if out {
+                    if is_dir { &d } else { &f }.fetch_add(1, Ordering::Relaxed);
+                }
+                !out
+            });
+        }
+        let mut files = Vec::new();
+        for entry in walker.build() {
+            let Ok(entry) = entry else { continue };
+            if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                continue;
+            }
+            let abs = entry.path();
+            let Ok(rel) = abs.strip_prefix(root) else {
+                continue;
+            };
+            let rel_str = rel.to_string_lossy().into_owned();
+            files.push((abs.to_path_buf(), rel_str));
+        }
+        let counts = (
+            dirs.load(Ordering::Relaxed),
+            files_out.load(Ordering::Relaxed),
+        );
+        (files, counts)
     }
+}
+
+impl SkipCounts {
+    fn count(&mut self, why: SkipWhy) {
+        match why {
+            SkipWhy::Binary => self.binary += 1,
+            SkipWhy::Generated => self.generated += 1,
+        }
+    }
+}
+
+/// Whether `text` (the file `rel`) reads as generated or minified: a
+/// line over [`GENERATED_LONGEST_LINE`] characters, or (at least
+/// [`GENERATED_MIN_BYTES`]) lines over [`GENERATED_AVERAGE_LINE`] on
+/// average. Prose (markdown, rst, plain text) is never: a paragraph per
+/// line is how it is written.
+pub fn looks_generated(rel: &str, text: &str) -> bool {
+    let ext = Path::new(rel)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if matches!(
+        ext.as_str(),
+        "md" | "markdown" | "mdx" | "rst" | "txt" | "adoc" | "org"
+    ) {
+        return false;
+    }
+    let (mut lines, mut longest) = (0usize, 0usize);
+    for l in text.lines() {
+        lines += 1;
+        longest = longest.max(l.chars().count());
+        if longest > GENERATED_LONGEST_LINE {
+            return true;
+        }
+    }
+    text.len() >= GENERATED_MIN_BYTES && lines > 0 && text.len() / lines > GENERATED_AVERAGE_LINE
+}
+
+/// The sha256 of a file's bytes, hex.
+fn content_hash(bytes: &[u8]) -> String {
+    hex(&Sha256::digest(bytes))
+}
+
+fn hex(digest: &[u8]) -> String {
+    digest.iter().fold(String::with_capacity(64), |mut s, b| {
+        use std::fmt::Write;
+        let _ = write!(s, "{:02x}", b);
+        s
+    })
 }
 
 /// `repo \0 path \0`: every key of a file's symbols starts with it.
@@ -1636,12 +1893,7 @@ fn chunk_id(repo: &str, path: &str, idx: u32) -> String {
     hasher.update(path.as_bytes());
     hasher.update(b"|");
     hasher.update(idx.to_le_bytes());
-    let digest = hasher.finalize();
-    digest.iter().fold(String::with_capacity(64), |mut s, b| {
-        use std::fmt::Write;
-        let _ = write!(s, "{:02x}", b);
-        s
-    })
+    hex(&hasher.finalize())
 }
 
 fn now_secs() -> i64 {
@@ -1737,6 +1989,30 @@ impl Index {
             .unwrap();
     }
 
+    /// Make `root` look like an 8.2 build's: version "8", no content
+    /// hashes, no content verdicts, no HEAD (the probe's and the tests'
+    /// 8 -> 9 conversion).
+    pub(crate) fn downgrade_to_v8_for_probe(&self, root: &Path) {
+        let key = canonical_root(root).display().to_string();
+        let mut meta = self.load_repo_meta(&key);
+        meta.files.values_mut().for_each(|f| f.hash = None);
+        meta.skipped.clear();
+        meta.head = None;
+        self.store_repo_meta(&key, &meta).unwrap();
+        self.set_root_version_for_probe(root, "8");
+        self.kv.put(KG_META_TABLE, INDEX_VERSION_KEY, b"8").unwrap();
+    }
+
+    /// How many of `root`'s file metas carry a content hash.
+    pub(crate) fn hashed_files_for_probe(&self, root: &Path) -> usize {
+        let key = canonical_root(root).display().to_string();
+        self.load_repo_meta(&key)
+            .files
+            .values()
+            .filter(|f| f.hash.is_some())
+            .count()
+    }
+
     /// Leave `root` a run marker, as a run cut short does (the probe's
     /// redo).
     pub(crate) fn mark_cut_short_for_probe(&self, root: &Path) {
@@ -1791,6 +2067,61 @@ pub(crate) mod test_support {
             CoderIndexConfig::default(),
         );
         (ix, db)
+    }
+
+    /// [`HashEmbedder`] that counts its embeds.
+    #[derive(Default)]
+    pub(crate) struct Counting {
+        pub(crate) calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Counting {
+        /// The embeds so far, the count reset.
+        pub(crate) fn take(&self) -> usize {
+            self.calls.swap(0, std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl Embedder for Counting {
+        fn embed(&self, text: &str) -> Result<Vec<f32>, String> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            HashEmbedder.embed(text)
+        }
+        fn embed_if_resident(&self, text: &str) -> Result<Vec<f32>, String> {
+            self.embed(text)
+        }
+        fn is_resident(&self) -> bool {
+            true
+        }
+        fn unavailable_reason(&self) -> Option<String> {
+            None
+        }
+        fn name(&self) -> Option<(String, String)> {
+            HashEmbedder.name()
+        }
+    }
+
+    /// [`index`] embedding through a [`Counting`] embedder, with `cfg`.
+    pub(crate) fn counting_index(
+        cfg: CoderIndexConfig,
+    ) -> (Index, Arc<Counting>, Arc<kludge_storage::SqliteStore>) {
+        let (ix, db) = index();
+        let c = Arc::new(Counting::default());
+        let ix = Index::new(ix.kv.clone(), ix.vec.clone(), c.clone(), cfg);
+        (ix, c, db)
+    }
+
+    /// The distinct paths `root`'s stored chunks belong to.
+    pub(crate) fn chunk_paths(ix: &Index, root: &Path) -> BTreeSet<String> {
+        let repo = canonical_root(root).display().to_string();
+        ix.kv
+            .iter(CHUNKS_TREE, 0, 100_000)
+            .unwrap()
+            .into_iter()
+            .filter_map(|(_, v)| serde_json::from_slice::<ChunkPayload>(&v).ok())
+            .filter(|p| p.repo_root == repo)
+            .map(|p| p.path)
+            .collect()
     }
 
     pub(crate) fn repo(tag: &str, files: &[(&str, &str)]) -> PathBuf {
@@ -2070,11 +2401,17 @@ mod root_tests {
             assert!(!paths.contains(&gone), "{gone} indexed: {paths:?}");
         }
         assert!(all.iter().all(|h| is_under(&h.abs_path(), &root)));
-        // keep.rs + the ignore file itself.
-        assert_eq!(stats.files_walked, 2, "{stats:?}");
+        // keep.rs only: `.kludge/` (the ignore file's folder), `target/`
+        // and `vendor/` are pruned whole, `Cargo.lock` is one file.
+        assert_eq!(stats.files_walked, 1, "{stats:?}");
+        assert_eq!(
+            (stats.skipped.excluded_dirs, stats.skipped.excluded_files),
+            (3, 1),
+            "{stats:?}"
+        );
         let p = progress.lock().unwrap_or_else(|e| e.into_inner());
-        assert_eq!(p.first(), Some(&IndexProgress { done: 0, total: 2 }));
-        assert_eq!(p.last(), Some(&IndexProgress { done: 2, total: 2 }));
+        assert_eq!(p.first(), Some(&IndexProgress { done: 0, total: 1 }));
+        assert_eq!(p.last(), Some(&IndexProgress { done: 1, total: 1 }));
         let _ = std::fs::remove_dir_all(r);
     }
 
@@ -2839,6 +3176,294 @@ pub(crate) mod recovery_tests {
         );
         assert!(ix.audit_root(&r).unwrap().is_consistent());
         assert!(ix.partial_roots().is_empty());
+        let _ = std::fs::remove_dir_all(r);
+    }
+}
+
+/// 8.3: only the necessary work (the content hash) and no repo noise
+/// (the built-in exclusions, the generated-file heuristic, the per-reason
+/// counts, the version-9 conversion).
+#[cfg(test)]
+mod noise_tests {
+    use super::test_support::{bump_mtime, chunk_paths, counting_index, repo, write};
+    use super::*;
+
+    const PY: &str = "def load_user(uid):\n    return uid\n";
+
+    /// A `touch` (the mtime moves, the bytes do not) re-cuts and embeds
+    /// nothing; a real change does; the moved mtime is recorded.
+    #[test]
+    fn a_touched_file_with_the_same_bytes_is_not_re_embedded() {
+        let (ix, emb, _db) = counting_index(CoderIndexConfig::default());
+        let r = repo("hash", &[("a.py", PY), ("b.py", "def b():\n    pass\n")]);
+        let first = ix.index_repo(&r).unwrap();
+        assert_eq!(first.files_indexed, 2);
+        assert!(emb.take() >= 2);
+        assert_eq!(
+            ix.hashed_files_for_probe(&r),
+            2,
+            "every cut file has its hash"
+        );
+
+        bump_mtime(&r.join("a.py"));
+        let s = ix.index_repo(&r).unwrap();
+        assert_eq!(emb.take(), 0, "same bytes: nothing embedded");
+        assert_eq!((s.files_indexed, s.files_same_content), (0, 1), "{s:?}");
+        assert_eq!((s.chunks_added, s.chunks_removed), (0, 0), "{s:?}");
+        // The new mtime was recorded: the next run does not even read it.
+        let s = ix.index_repo(&r).unwrap();
+        assert_eq!(s.files_same_content, 0, "{s:?}");
+
+        write(&r, &[("b.py", "def b():\n    return 2\n")]);
+        bump_mtime(&r.join("b.py"));
+        let s = ix.index_repo(&r).unwrap();
+        assert_eq!(s.files_indexed, 1, "{s:?}");
+        assert!(emb.take() >= 1, "a changed file is re-embedded");
+        let _ = std::fs::remove_dir_all(r);
+    }
+
+    /// A branch switched away and back before the index runs: every
+    /// mtime moved, no content did - zero embeds.
+    #[test]
+    fn a_branch_switch_and_back_embeds_nothing() {
+        let (ix, emb, _db) = counting_index(CoderIndexConfig::default());
+        let files: Vec<(String, String)> = (0..5)
+            .map(|i| (format!("m{i}.py"), format!("def f{i}():\n    return {i}\n")))
+            .collect();
+        let refs: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(p, b)| (p.as_str(), b.as_str()))
+            .collect();
+        let r = repo("branch", &refs);
+        ix.index_repo(&r).unwrap();
+        emb.take();
+        // Away: other bytes; back: the same bytes, every mtime later.
+        for (p, _) in &files {
+            write(&r, &[(p, "def other():\n    pass\n")]);
+        }
+        write(&r, &refs);
+        for (p, _) in &files {
+            bump_mtime(&r.join(p));
+        }
+        let s = ix.index_repo(&r).unwrap();
+        assert_eq!(emb.take(), 0, "{s:?}");
+        assert_eq!(s.files_same_content, 5, "{s:?}");
+        let _ = std::fs::remove_dir_all(r);
+    }
+
+    /// Each class of the built-in list stays out; the counts say why.
+    #[test]
+    fn the_default_exclusions_keep_each_class_out() {
+        let (ix, _emb, _db) = counting_index(CoderIndexConfig::default());
+        let noise: &[(&str, &str)] = &[
+            ("Cargo.lock", "[[package]]\nname = \"x\"\n"),
+            ("web/package-lock.json", "{\"lockfileVersion\": 3}\n"),
+            ("web/pnpm-lock.yaml", "lockfileVersion: 9\n"),
+            ("go.sum", "example.com/x v1.0.0 h1:abc=\n"),
+            ("py/poetry.lock", "[[package]]\n"),
+            ("web/app.min.js", "function a(){return 1}\n"),
+            ("web/app.min.css", "a{color:red}\n"),
+            ("web/main.bundle.js", "function b(){}\n"),
+            ("web/1.chunk.js", "function c(){}\n"),
+            ("web/app.js.map", "{\"version\":3}\n"),
+            ("vendor/lib/v.go", "func V() {}\n"),
+            ("third_party/t.py", "def t():\n    pass\n"),
+            (".venv/lib/site.py", "def s():\n    pass\n"),
+            ("venv/lib/site.py", "def s():\n    pass\n"),
+            (".tox/py/x.py", "def x():\n    pass\n"),
+            (".nox/py/x.py", "def x():\n    pass\n"),
+            ("py/__pycache__/a.py", "def p():\n    pass\n"),
+            (".mypy_cache/a.py", "def m():\n    pass\n"),
+            (".pytest_cache/a.py", "def m():\n    pass\n"),
+            (".ruff_cache/a.py", "def m():\n    pass\n"),
+            ("nb/.ipynb_checkpoints/a.py", "def m():\n    pass\n"),
+            ("coverage/lcov.js", "function cov(){}\n"),
+            ("htmlcov/index.js", "function cov(){}\n"),
+            (".nyc_output/out.js", "function cov(){}\n"),
+            ("web/.next/server.js", "function n(){}\n"),
+            ("web/.nuxt/app.js", "function n(){}\n"),
+            ("web/.svelte-kit/app.js", "function n(){}\n"),
+            ("web/.parcel-cache/a.js", "function n(){}\n"),
+            ("web/.turbo/a.js", "function n(){}\n"),
+            ("web/__snapshots__/a.test.js.snap", "exports[`a`] = 1;\n"),
+            (".idea/workspace.xml", "<project/>\n"),
+            (".vscode/launch.json", "{}\n"),
+            ("infra/.terraform/modules.json", "{}\n"),
+            (".gradle/cache.groovy", "def g() {}\n"),
+        ];
+        let mut files = noise.to_vec();
+        files.extend([
+            ("src/app.py", PY),
+            ("web/app.js", "function app(){ return 1 }\n"),
+            (
+                "Jenkinsfile",
+                "pipeline { stages { stage('b') { steps { sh 'make' } } } }\n",
+            ),
+        ]);
+        let r = repo("noise", &files);
+        let s = ix.index_repo(&r).unwrap();
+        let paths = chunk_paths(&ix, &r);
+        let want: BTreeSet<String> = ["Jenkinsfile", "src/app.py", "web/app.js"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(paths, want, "{s:?}");
+        assert_eq!(s.files_walked, 3, "excluded ones are never walked: {s:?}");
+        // 10 lock / minified / map files, the rest whole directories.
+        assert_eq!(s.skipped.excluded_files, 10, "{s:?}");
+        assert!(s.skipped.excluded_dirs >= 20, "{s:?}");
+        assert_eq!(s.files_skipped, s.skipped.files());
+        let _ = std::fs::remove_dir_all(r);
+    }
+
+    #[test]
+    fn looks_generated_takes_a_long_line_or_long_lines_but_never_prose() {
+        let long = format!("var a={};\n", "1,".repeat(1_100));
+        assert!(looks_generated("a.js", &long));
+        let wide = format!("{}\n", "x".repeat(400)).repeat(5);
+        assert!(looks_generated("data.json", &wide), "average over 300");
+        assert!(
+            !looks_generated("one.json", &format!("{}\n", "x".repeat(400))),
+            "a short one-liner is not generated"
+        );
+        assert!(!looks_generated("a.py", &format!("{PY}{}", PY.repeat(100))));
+        assert!(!looks_generated("README.md", &long), "prose never");
+        assert!(!looks_generated("notes.txt", &wide));
+    }
+
+    /// Too large, binary, secret and generated files are counted per
+    /// reason; a binary / generated one is not read again while its
+    /// mtime holds, and still counted.
+    #[test]
+    fn the_stats_count_each_reason() {
+        let cfg = CoderIndexConfig {
+            max_file_bytes: 4_000,
+            ..CoderIndexConfig::default()
+        };
+        let (ix, _emb, _db) = counting_index(cfg);
+        let big = "# x\n".repeat(2_000);
+        let minified = format!("var a={};\n", "1,".repeat(1_100));
+        let r = repo(
+            "reasons",
+            &[
+                ("src/app.py", PY),
+                ("big.py", big.as_str()),
+                (".env", "API_KEY=sk-fake\n"),
+                ("dist2/app.js", minified.as_str()),
+                ("docs/long.md", minified.as_str()),
+                ("Cargo.lock", "x\n"),
+            ],
+        );
+        std::fs::write(r.join("img.png"), [0x89, b'P', b'N', b'G', 0, 0, 1]).unwrap();
+        let s = ix.index_repo(&r).unwrap();
+        let want = SkipCounts {
+            excluded_dirs: 0,
+            excluded_files: 1,
+            too_large: 1,
+            binary: 1,
+            secret: 1,
+            generated: 1,
+            unreadable: 0,
+        };
+        assert_eq!(s.skipped, want, "{s:?}");
+        assert_eq!(s.files_skipped, 5);
+        assert_eq!(
+            s.skipped.line(),
+            "excluded 1 files, 1 too large, 1 binary, 1 secret, 1 generated"
+        );
+        let paths = chunk_paths(&ix, &r);
+        assert!(
+            paths.contains("docs/long.md") && paths.contains("src/app.py"),
+            "{paths:?}"
+        );
+        assert!(!paths.contains("dist2/app.js"), "{paths:?}");
+        // Unchanged: the same counts from the recorded verdicts.
+        let again = ix.index_repo(&r).unwrap();
+        assert_eq!(again.skipped, want, "{again:?}");
+        // A generated file that becomes source is indexed.
+        write(&r, &[("dist2/app.js", "function app() { return 1 }\n")]);
+        bump_mtime(&r.join("dist2/app.js"));
+        let s = ix.index_repo(&r).unwrap();
+        assert_eq!((s.files_indexed, s.skipped.generated), (1, 0), "{s:?}");
+        assert!(chunk_paths(&ix, &r).contains("dist2/app.js"));
+        // And source that becomes generated drops its chunks.
+        write(&r, &[("dist2/app.js", minified.as_str())]);
+        bump_mtime(&r.join("dist2/app.js"));
+        let s = ix.index_repo(&r).unwrap();
+        assert_eq!(s.skipped.generated, 1, "{s:?}");
+        assert!(!chunk_paths(&ix, &r).contains("dist2/app.js"));
+        assert!(ix.audit_root(&r).unwrap().is_consistent());
+        let _ = std::fs::remove_dir_all(r);
+    }
+
+    /// A `!pattern` re-includes a default: in `[coder.index] exclude` and
+    /// in the repo's `.kludge/search-ignore`.
+    #[test]
+    fn a_bang_re_includes_a_default() {
+        let cfg = CoderIndexConfig {
+            exclude: vec!["!Cargo.lock".into()],
+            ..CoderIndexConfig::default()
+        };
+        let (ix, _emb, _db) = counting_index(cfg);
+        let r = repo(
+            "bang",
+            &[
+                ("src/app.py", PY),
+                ("Cargo.lock", "[[package]]\nname = \"x\"\n"),
+                ("uv.lock", "version = 1\n"),
+                ("vendor/v.py", "def v():\n    pass\n"),
+                (".kludge/search-ignore", "!vendor/\n"),
+            ],
+        );
+        ix.index_repo(&r).unwrap();
+        let paths = chunk_paths(&ix, &r);
+        for p in ["src/app.py", "Cargo.lock", "vendor/v.py"] {
+            assert!(paths.contains(p), "{p}: {paths:?}");
+        }
+        assert!(!paths.contains("uv.lock"), "{paths:?}");
+        let _ = std::fs::remove_dir_all(r);
+    }
+
+    /// The 8 -> 9 conversion: a lock file an 8.x run indexed loses its
+    /// chunks, symbols and edges; nothing else is embedded; every kept
+    /// file gets its hash (one read, no embed).
+    #[test]
+    fn the_version_9_conversion_drops_a_lock_files_chunks_and_embeds_nothing_else() {
+        let (ix, emb, _db) = counting_index(CoderIndexConfig::default());
+        let r = repo(
+            "conv9",
+            &[
+                ("src/app.py", PY),
+                (
+                    "src/b.py",
+                    "from app import load_user\n\ndef b():\n    return load_user(1)\n",
+                ),
+                ("package-lock.json", "{\n  \"lockfileVersion\": 3\n}\n"),
+                // What an 8.x walk let in: the lock file.
+                (".kludge/search-ignore", "!package-lock.json\n"),
+            ],
+        );
+        ix.index_repo(&r).unwrap();
+        assert!(chunk_paths(&ix, &r).contains("package-lock.json"));
+        std::fs::remove_file(r.join(".kludge/search-ignore")).unwrap();
+        ix.downgrade_to_v8_for_probe(&r);
+        assert!(ix.stale_roots().contains(&canonical_root(&r)));
+        emb.take();
+
+        let s = ix.index_repo(&r).unwrap();
+        assert_eq!(emb.take(), 0, "the conversion embeds nothing: {s:?}");
+        assert_eq!(s.files_indexed, 0, "{s:?}");
+        assert!(s.chunks_removed >= 1, "{s:?}");
+        let paths = chunk_paths(&ix, &r);
+        assert!(!paths.contains("package-lock.json"), "{paths:?}");
+        assert_eq!(paths.len(), 2, "{paths:?}");
+        assert_eq!(
+            ix.hashed_files_for_probe(&r),
+            2,
+            "hashes filled by the read"
+        );
+        assert!(ix.stale_roots().is_empty());
+        assert!(ix.audit_root(&r).unwrap().is_consistent());
         let _ = std::fs::remove_dir_all(r);
     }
 }

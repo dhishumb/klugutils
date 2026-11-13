@@ -178,6 +178,13 @@ mod tests {
                         symbols: 33,
                         edges: 17,
                         elapsed_ms: 250,
+                        files_same_content: 3,
+                        excluded_dirs: 4,
+                        excluded_files: 5,
+                        too_large: 1,
+                        binary: 1,
+                        secret: 0,
+                        generated: 1,
                     }),
                 ),
                 ("/src/gone".into(), Err("walk: no such directory".into())),
@@ -725,10 +732,11 @@ mod tests {
     /// `debug-set:<json>` target (`kludge debug --set`, 8.0) is 22, so an
     /// older server does not drop the set silently; `CurlImport.entry` /
     /// `profile`, `CurlImported`'s entry result and `HttpEntryDelete` /
-    /// `HttpEntryDeleted` (8.1, HTTP entries) are 23.
+    /// `HttpEntryDeleted` (8.1, HTTP entries) are 23; `KgIndexStats`'s
+    /// per-reason counts and `files_same_content` (8.3) are 24.
     #[test]
-    fn the_protocol_is_23() {
-        assert_eq!(crate::proto::PROTOCOL_VERSION, 23);
+    fn the_protocol_is_24() {
+        assert_eq!(crate::proto::PROTOCOL_VERSION, 24);
     }
 
     /// `kludge --tab http --request <path> --profile <p>`: the tab and its

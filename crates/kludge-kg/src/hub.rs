@@ -392,25 +392,9 @@ impl Index {
 
 /// [`Index::watch_targets`], without an index.
 pub fn watch_targets(root: &Path) -> Vec<PathBuf> {
-    let dot = root.join(".git");
-    let git = if dot.is_file() {
-        let Some(dir) = std::fs::read_to_string(&dot).ok().and_then(|t| {
-            t.trim()
-                .strip_prefix("gitdir:")
-                .map(|d| d.trim().to_string())
-        }) else {
-            return Vec::new();
-        };
-        let p = PathBuf::from(dir);
-        if p.is_absolute() { p } else { root.join(p) }
-    } else {
-        dot
+    let Some((git, common)) = git_dirs(root) else {
+        return Vec::new();
     };
-    // A worktree's branch refs live in the main repo (its `commondir`).
-    let common = std::fs::read_to_string(git.join("commondir"))
-        .ok()
-        .map(|c| git.join(c.trim()))
-        .unwrap_or_else(|| git.clone());
     let head = git.join("HEAD");
     let mut out = Vec::new();
     if head.is_file() {
@@ -431,6 +415,58 @@ pub fn watch_targets(root: &Path) -> Vec<PathBuf> {
         out.push(packed);
     }
     out
+}
+
+/// The commit `root`'s work tree has checked out, read from the git
+/// files (`HEAD`, the ref it names, `packed-refs`; a worktree's `.git`
+/// file followed) - no process spawned. `None` for a root that is no
+/// git work tree, or a branch with no commit yet.
+pub fn git_head(root: &Path) -> Option<String> {
+    let (git, common) = git_dirs(root)?;
+    let head = std::fs::read_to_string(git.join("HEAD")).ok()?;
+    let head = head.trim();
+    let Some(r) = head.strip_prefix("ref:").map(str::trim) else {
+        return is_sha(head).then(|| head.to_string());
+    };
+    for dir in [&git, &common] {
+        if let Ok(t) = std::fs::read_to_string(dir.join(r)) {
+            let t = t.trim();
+            return is_sha(t).then(|| t.to_string());
+        }
+    }
+    let packed = std::fs::read_to_string(common.join("packed-refs")).ok()?;
+    packed.lines().find_map(|l| {
+        let (sha, name) = l.split_once(' ')?;
+        (name.trim() == r && is_sha(sha)).then(|| sha.to_string())
+    })
+}
+
+fn is_sha(s: &str) -> bool {
+    s.len() >= 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// `root`'s git directory and its common one (a worktree's branch refs
+/// live in the main repo's, its `commondir`); `None` without a `.git`.
+fn git_dirs(root: &Path) -> Option<(PathBuf, PathBuf)> {
+    let dot = root.join(".git");
+    let git = if dot.is_file() {
+        let dir = std::fs::read_to_string(&dot).ok().and_then(|t| {
+            t.trim()
+                .strip_prefix("gitdir:")
+                .map(|d| d.trim().to_string())
+        })?;
+        let p = PathBuf::from(dir);
+        if p.is_absolute() { p } else { root.join(p) }
+    } else if dot.is_dir() {
+        dot
+    } else {
+        return None;
+    };
+    let common = std::fs::read_to_string(git.join("commondir"))
+        .ok()
+        .map(|c| git.join(c.trim()))
+        .unwrap_or_else(|| git.clone());
+    Some((git, common))
 }
 
 #[cfg(test)]
@@ -527,6 +563,28 @@ mod tests {
             watch_targets(&d),
             [d.join(".git/HEAD"), d.join(".git/packed-refs")]
         );
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn git_head_reads_the_loose_ref_the_packed_one_or_a_detached_head() {
+        let d = crate::index::test_support::tmp("head");
+        assert_eq!(git_head(&d), None, "no .git");
+        let a = "a".repeat(40);
+        let b = "b".repeat(40);
+        std::fs::create_dir_all(d.join(".git/refs/heads")).unwrap();
+        std::fs::write(d.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        assert_eq!(git_head(&d), None, "a branch with no commit");
+        std::fs::write(
+            d.join(".git/packed-refs"),
+            format!("# pack\n{b} refs/heads/main\n"),
+        )
+        .unwrap();
+        assert_eq!(git_head(&d), Some(b.clone()));
+        std::fs::write(d.join(".git/refs/heads/main"), format!("{a}\n")).unwrap();
+        assert_eq!(git_head(&d), Some(a.clone()), "the loose ref wins");
+        std::fs::write(d.join(".git/HEAD"), format!("{b}\n")).unwrap();
+        assert_eq!(git_head(&d), Some(b), "detached");
         let _ = std::fs::remove_dir_all(d);
     }
 }

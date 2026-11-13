@@ -413,6 +413,26 @@ fn wire_stats(s: &IndexStats) -> KgIndexStats {
         symbols: s.symbols as u64,
         edges: s.edges as u64,
         elapsed_ms: s.elapsed_ms as u64,
+        files_same_content: s.files_same_content as u64,
+        excluded_dirs: s.skipped.excluded_dirs as u64,
+        excluded_files: s.skipped.excluded_files as u64,
+        too_large: s.skipped.too_large as u64,
+        binary: s.skipped.binary as u64,
+        secret: s.skipped.secret as u64,
+        generated: s.skipped.generated as u64,
+    }
+}
+
+/// The wire stats' reasons back as the index's counts (for their line).
+fn skip_counts(s: &KgIndexStats) -> kludge_kg::SkipCounts {
+    kludge_kg::SkipCounts {
+        excluded_dirs: s.excluded_dirs as usize,
+        excluded_files: s.excluded_files as usize,
+        too_large: s.too_large as usize,
+        binary: s.binary as usize,
+        secret: s.secret as usize,
+        generated: s.generated as usize,
+        unreadable: 0,
     }
 }
 
@@ -900,6 +920,16 @@ fn index_out(runs: &[(PathBuf, Result<KgIndexStats, String>)], json: bool) -> Ou
                     "symbols": s.symbols,
                     "edges": s.edges,
                     "elapsed_ms": s.elapsed_ms,
+                    "files_walked": s.files_walked,
+                    "files_same_content": s.files_same_content,
+                    "skipped": {
+                        "excluded_dirs": s.excluded_dirs,
+                        "excluded_files": s.excluded_files,
+                        "too_large": s.too_large,
+                        "binary": s.binary,
+                        "secret": s.secret,
+                        "generated": s.generated,
+                    },
                 }),
                 Err(e) => json!({ "root": root, "error": e }),
             })
@@ -909,18 +939,39 @@ fn index_out(runs: &[(PathBuf, Result<KgIndexStats, String>)], json: bool) -> Ou
     }
     for (root, r) in runs {
         match r {
-            Ok(s) => out.stdout.push_str(&format!(
-                "indexed {}: {} file(s) ({} skipped, {} walked); {} chunk(s) added, {} removed; {} symbol(s), {} edge(s); {} ms\n",
-                root.display(),
-                s.files_indexed,
-                s.files_skipped,
-                s.files_walked,
-                s.chunks_added,
-                s.chunks_removed,
-                s.symbols,
-                s.edges,
-                s.elapsed_ms
-            )),
+            Ok(s) => {
+                out.stdout.push_str(&format!(
+                    "indexed {}: {} file(s) ({} skipped, {} walked); {} chunk(s) added, {} removed; {} symbol(s), {} edge(s); {} ms\n",
+                    root.display(),
+                    s.files_indexed,
+                    s.files_skipped,
+                    s.files_walked,
+                    s.chunks_added,
+                    s.chunks_removed,
+                    s.symbols,
+                    s.edges,
+                    s.elapsed_ms
+                ));
+                let kept_out = skip_counts(s).line();
+                if !kept_out.is_empty() || s.files_same_content > 0 {
+                    out.stdout.push_str(&format!(
+                        "  kept out: {}{}\n",
+                        if kept_out.is_empty() {
+                            "nothing"
+                        } else {
+                            &kept_out
+                        },
+                        if s.files_same_content > 0 {
+                            format!(
+                                "; {} touched, same content (not re-embedded)",
+                                s.files_same_content
+                            )
+                        } else {
+                            String::new()
+                        }
+                    ));
+                }
+            }
             Err(e) => out
                 .stdout
                 .push_str(&format!("failed {}: {e}\n", root.display())),
@@ -2067,8 +2118,21 @@ pub(crate) mod tests {
             "symbols",
             "edges",
             "elapsed_ms",
+            "files_walked",
+            "files_same_content",
+            "skipped",
         ] {
             assert!(v[1].get(key).is_some(), "{key}");
+        }
+        for key in [
+            "excluded_dirs",
+            "excluded_files",
+            "too_large",
+            "binary",
+            "secret",
+            "generated",
+        ] {
+            assert!(v[1]["skipped"].get(key).is_some(), "skipped.{key}");
         }
         assert_eq!(v[0]["chunks_added"], 0, "a no-change re-index adds nothing");
         assert!(!ix.needs_rebuild());

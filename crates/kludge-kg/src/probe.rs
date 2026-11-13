@@ -561,3 +561,287 @@ fn probe_neighbourhood() {
     );
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// `git` in `root` (`-C`, never a shell, no optional locks: the probe
+/// never writes into the repo it measures), its stdout.
+fn git(root: &Path, args: &[&str]) -> Vec<u8> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .arg("--no-optional-locks")
+        .args(args)
+        .output()
+        .expect("git");
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out.stdout
+}
+
+/// The candidate list a git change list gives: what changed between the
+/// last indexed HEAD and HEAD, plus the work tree's status (modified,
+/// staged, untracked; `.gitignore` honoured). Returns the path count.
+fn git_candidates(root: &Path, last_head: &str) -> usize {
+    let diff = git(root, &["diff", "--name-only", "-z", last_head, "HEAD"]);
+    let status = git(
+        root,
+        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+    );
+    let n = |b: &[u8]| b.split(|c| *c == 0).filter(|s| !s.is_empty()).count();
+    n(&diff) + n(&status)
+}
+
+/// The walk's candidate list: the walk (gitignore + the index's
+/// exclusions) and a `stat` of every file, as a run does before it
+/// compares mtimes. Returns the file count.
+fn walk_candidates(ix: &crate::index::Index, root: &Path) -> usize {
+    let (files, _) = ix.walk_root(root);
+    files
+        .iter()
+        .filter(|(abs, _)| std::fs::metadata(abs).is_ok())
+        .count()
+}
+
+fn timed<T>(f: impl FnOnce() -> T) -> (f64, T) {
+    let t = Instant::now();
+    let v = f();
+    (t.elapsed().as_secs_f64() * 1e3, v)
+}
+
+fn median_of(n: usize, mut f: impl FnMut() -> f64) -> f64 {
+    median((0..n).map(|_| f()).collect())
+}
+
+/// One repo's row: the first index, a no-change re-run and a 5-file
+/// change, each as the whole run (`index_repo`) beside the two ways of
+/// listing its candidates (walk + stat vs git), medians of 7.
+fn walk_vs_git(label: &str, root: &Path, change: &[String]) {
+    let (ix, _db) = index();
+    let (first_ms, first) = timed(|| ix.index_repo(root).unwrap());
+    let head = String::from_utf8(git(root, &["rev-parse", "HEAD"]))
+        .unwrap()
+        .trim()
+        .to_string();
+    println!(
+        "{label}: first index {first_ms:.0} ms ({} walked, {} indexed, {} chunks; kept out: {})",
+        first.files_walked,
+        first.files_indexed,
+        first.chunks_added,
+        first.skipped.line()
+    );
+    let run = median_of(7, || timed(|| ix.index_repo(root).unwrap()).0);
+    let mut walked = 0;
+    let walk = median_of(7, || {
+        let (ms, n) = timed(|| walk_candidates(&ix, root));
+        walked = n;
+        ms
+    });
+    let mut listed = 0;
+    let g = median_of(7, || {
+        let (ms, n) = timed(|| git_candidates(root, &head));
+        listed = n;
+        ms
+    });
+    println!(
+        "{label}: no-change re-run {run:.1} ms | walk+stat {walk:.1} ms ({walked} files) | git diff+status {g:.1} ms ({listed} paths) | run with git instead of the walk ~{:.1} ms",
+        run - walk + g
+    );
+    for p in change {
+        let f = root.join(p);
+        let mut text = std::fs::read_to_string(&f).unwrap();
+        text.push_str("\n# changed by the probe\n");
+        std::fs::write(&f, text).unwrap();
+    }
+    let (inc, s) = timed(|| ix.index_repo(root).unwrap());
+    let walk = median_of(7, || timed(|| walk_candidates(&ix, root)).0);
+    let g = median_of(7, || {
+        let (ms, n) = timed(|| git_candidates(root, &head));
+        listed = n;
+        ms
+    });
+    println!(
+        "{label}: {}-file change: run {inc:.1} ms ({} cut) | walk+stat {walk:.1} ms | git diff+status {g:.1} ms ({listed} paths) | run with git ~{:.1} ms",
+        change.len(),
+        s.files_indexed,
+        inc - walk + g
+    );
+}
+
+/// 8.3's question: would a git change list beat the walk + stat of every
+/// file on a re-run? `KG_PROBE_GIT_REPO=<a clone>` measures that clone
+/// (5 tracked `.rs` / `.py` files get a line appended - never point it at
+/// a checkout you work in); a synthetic 20,000-file repo is measured
+/// always. Needs `git`. Run with
+/// `cargo test -p kludge-kg --release -- --ignored probe_walk_vs_git --nocapture`.
+#[test]
+#[ignore]
+fn probe_walk_vs_git() {
+    if let Some(r) = std::env::var_os("KG_PROBE_GIT_REPO") {
+        let root = std::path::PathBuf::from(r);
+        let tracked = git(&root, &["ls-files", "-z"]);
+        let change: Vec<String> = tracked
+            .split(|c| *c == 0)
+            .filter_map(|s| std::str::from_utf8(s).ok())
+            .filter(|s| s.ends_with(".rs") || s.ends_with(".py"))
+            .filter(|s| !s.starts_with("vendor/"))
+            .step_by(97)
+            .take(5)
+            .map(str::to_string)
+            .collect();
+        walk_vs_git("repo", &root, &change);
+    }
+    let root = tmp("probe-20k");
+    let dirs = 200;
+    for d in 0..dirs {
+        let dir = root.join(format!("pkg{d}/mod{}", d % 7));
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in 0..100 {
+            let n = noun(d + f);
+            let body = format!(
+                "\"\"\"{n} helpers {d}/{f}.\"\"\"\n\n\ndef {n}_{d}_{f}(x):\n    y = x + {f}\n    return y * {d}\n\n\nclass {}{d}x{f}:\n    def run(self, v):\n        return {n}_{d}_{f}(v)\n",
+                camel(n)
+            );
+            std::fs::write(dir.join(format!("{n}_{f}.py")), body).unwrap();
+        }
+    }
+    std::fs::write(root.join(".gitignore"), "*.pyc\n").unwrap();
+    git(&root, &["init", "-q"]);
+    git(&root, &["add", "-A"]);
+    git(
+        &root,
+        &[
+            "-c",
+            "user.name=probe",
+            "-c",
+            "user.email=probe@localhost",
+            "commit",
+            "-q",
+            "-m",
+            "fixture",
+        ],
+    );
+    let change: Vec<String> = (0..5)
+        .map(|i| {
+            format!(
+                "pkg{d}/mod{m}/{n}_3.py",
+                d = i * 40,
+                m = (i * 40) % 7,
+                n = noun(i * 40 + 3)
+            )
+        })
+        .collect();
+    walk_vs_git("synthetic 20k", &root, &change);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// 8.3's numbers on the K1 fixture: the first index, a no-change re-run,
+/// a branch switched away and back (50 files) with and without a run
+/// between, and the 8 -> 9 conversion - embed calls counted.
+#[test]
+#[ignore]
+fn probe_content_hash_and_conversion() {
+    use crate::index::test_support::{bump_mtime, counting_index};
+    let files = generate();
+    let root = tmp("probe-hash");
+    for (p, text) in &files {
+        let f = root.join(p);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, text).unwrap();
+    }
+    // Noise the 8.2 walk let in: lock files, a minified bundle, a
+    // vendored copy, a venv.
+    let mut noise = vec![
+        (
+            "web/package-lock.json".to_string(),
+            "{\n  \"lockfileVersion\": 3\n}\n".repeat(400),
+        ),
+        (
+            "py/poetry.lock".to_string(),
+            "[[package]]\nname = \"x\"\n".repeat(400),
+        ),
+        (
+            "web/app.min.js".to_string(),
+            format!("var a={};\n", "1,".repeat(30_000)),
+        ),
+    ];
+    for i in 0..20 {
+        noise.push((format!("vendor/lib{i}/v.py"), python_file(i, 100)));
+        noise.push((format!(".venv/lib/site{i}.py"), python_file(i + 20, 100)));
+    }
+    for (p, text) in &noise {
+        let f = root.join(p);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, text).unwrap();
+    }
+    // The 8.2 walk: the noise re-included through the repo's file.
+    std::fs::create_dir_all(root.join(".kludge")).unwrap();
+    std::fs::write(
+        root.join(".kludge/search-ignore"),
+        "!*.lock\n!package-lock.json\n!*.min.js\n!vendor/\n!.venv/\n",
+    )
+    .unwrap();
+    let (ix, emb, _db) = counting_index(kludge_config::CoderIndexConfig::default());
+    let (ms, s) = timed(|| ix.index_repo(&root).unwrap());
+    println!(
+        "first index (8.2's walk, the noise in): {ms:.0} ms, {} files, {} chunks, {} embeds",
+        s.files_indexed,
+        s.chunks_added,
+        emb.take()
+    );
+    // The conversion: the 8.2 meta (no hashes), the noise excluded now.
+    std::fs::remove_file(root.join(".kludge/search-ignore")).unwrap();
+    ix.downgrade_to_v8_for_probe(&root);
+    let (ms, s) = timed(|| ix.index_repo(&root).unwrap());
+    println!(
+        "conversion 8 -> 9: {ms:.0} ms, {} chunks removed, {} embeds, {} files cut, kept out: {}",
+        s.chunks_removed,
+        emb.take(),
+        s.files_indexed,
+        s.skipped.line()
+    );
+    let run = median_of(7, || timed(|| ix.index_repo(&root).unwrap()).0);
+    println!("no-change re-run: {run:.1} ms, {} embeds", emb.take());
+
+    // A branch switch that changes 50 files, and back.
+    let switched: Vec<&(String, String)> = files.iter().step_by(5).take(50).collect();
+    let away = |text: &str| format!("{text}\n\n");
+    for (p, text) in &switched {
+        std::fs::write(root.join(p), away(text)).unwrap();
+        bump_mtime(&root.join(p));
+    }
+    for (p, text) in &switched {
+        std::fs::write(root.join(p), text).unwrap();
+        bump_mtime(&root.join(p));
+        bump_mtime(&root.join(p));
+    }
+    let (ms, s) = timed(|| ix.index_repo(&root).unwrap());
+    println!(
+        "switch away and back, no run between: {ms:.1} ms, {} embeds, {} same content, {} cut",
+        emb.take(),
+        s.files_same_content,
+        s.files_indexed
+    );
+    for (p, text) in &switched {
+        std::fs::write(root.join(p), away(text)).unwrap();
+        bump_mtime(&root.join(p));
+    }
+    let (ms, s) = timed(|| ix.index_repo(&root).unwrap());
+    println!(
+        "switch away (a run): {ms:.1} ms, {} embeds, {} cut",
+        emb.take(),
+        s.files_indexed
+    );
+    for (p, text) in &switched {
+        std::fs::write(root.join(p), text).unwrap();
+        bump_mtime(&root.join(p));
+    }
+    let (ms, s) = timed(|| ix.index_repo(&root).unwrap());
+    println!(
+        "and back (a run): {ms:.1} ms, {} embeds, {} cut",
+        emb.take(),
+        s.files_indexed
+    );
+    let _ = std::fs::remove_dir_all(root);
+}

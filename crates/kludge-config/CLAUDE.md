@@ -140,7 +140,15 @@ no-op.
   `true`): the Editor posts `IndexProject` the first time it opens a file
   in a project (a `.git` / `.kludge` / `.hg` / `.svn` root, never a
   fallback root like `~` or `/etc`); off, it posts none (`!index` / `kludge
-  kg index` are unaffected). `[coder.index]
+  kg index` are unaffected). `INDEX_DEFAULT_EXCLUDES` (8.3): the
+  gitignore lines the index walk always applies first (lock files,
+  minified files / maps, `vendor/`, Python environments and caches,
+  coverage, web build dirs, `__snapshots__/`, IDE folders,
+  `.terraform/`, `.gradle/`, the old `exclude` defaults) - not part of
+  `[coder.index] exclude`'s default, so a document saved with the old
+  list still gets them; `[coder.index] exclude` (gitignore syntax since
+  8.3) comes after, and a `!pattern` there re-includes one
+  (kludge-kg `Excludes::for_index`). `[coder.index]
   watch_git` (5.1, default `true`): the server re-indexes a root when its
   checked-out branch moves (`.git/HEAD`, the ref it names,
   `packed-refs`, polled every 30 s; kludge-core `index_upgrade.rs`);

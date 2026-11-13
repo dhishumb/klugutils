@@ -19,7 +19,7 @@ use crate::glyphs::GlyphWidths;
 /// most likely failure while developing this. The handshake rejects it
 /// with an actionable message rather than letting the two sides
 /// misinterpret each other's bytes.
-pub const PROTOCOL_VERSION: u32 = 23;
+pub const PROTOCOL_VERSION: u32 = 24;
 
 /// Stable identifier for a session, handed out at attach.
 pub type SessionId = u32;
@@ -207,6 +207,17 @@ pub struct KgIndexStats {
     pub symbols: u64,
     pub edges: u64,
     pub elapsed_ms: u64,
+    /// Files whose mtime moved and bytes did not: not re-embedded (v24).
+    pub files_same_content: u64,
+    /// What was left out, per reason (v24; the index's `SkipCounts`):
+    /// directories and files the exclusions pruned, files over the size
+    /// cap, binary, secret, generated / minified.
+    pub excluded_dirs: u64,
+    pub excluded_files: u64,
+    pub too_large: u64,
+    pub binary: u64,
+    pub secret: u64,
+    pub generated: u64,
 }
 
 /// A note `kludge notes add` asks the server to make (a plain copy of

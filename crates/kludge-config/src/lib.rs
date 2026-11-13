@@ -1913,6 +1913,75 @@ impl Default for CoderConfig {
     }
 }
 
+/// What the code index never walks unless told to (8.3): lock files,
+/// minified files / bundles / source maps, vendored code, Python
+/// environments and caches, coverage, web build output, test snapshots,
+/// IDE folders, `.terraform/`, `.gradle/` - plus the 7.x defaults of
+/// `[coder.index] exclude`. Gitignore lines, compiled first, before
+/// `[coder.index] exclude`, `[search] exclude` and the repo's
+/// `.kludge/search-ignore`, so a `!pattern` in any of those re-includes
+/// one (`!vendor/`, `!Cargo.lock`). Applied whatever `[coder.index]
+/// exclude` holds: a config saved with the old list still gets them.
+pub const INDEX_DEFAULT_EXCLUDES: &[&str] = &[
+    // The 7.x `[coder.index] exclude` defaults.
+    "target/",
+    "node_modules/",
+    ".git/",
+    "dist/",
+    "build/",
+    ".kludge/",
+    // Lock files.
+    "*.lock",
+    "package-lock.json",
+    "npm-shrinkwrap.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "poetry.lock",
+    "Pipfile.lock",
+    "uv.lock",
+    "Cargo.lock",
+    "go.sum",
+    "composer.lock",
+    "Gemfile.lock",
+    // Minified files, bundles, source maps.
+    "*.min.js",
+    "*.min.css",
+    "*.bundle.js",
+    "*.chunk.js",
+    "*.map",
+    // Vendored code.
+    "vendor/",
+    "third_party/",
+    // Python environments and caches.
+    ".venv/",
+    "venv/",
+    ".tox/",
+    ".nox/",
+    "__pycache__/",
+    ".mypy_cache/",
+    ".pytest_cache/",
+    ".ruff_cache/",
+    ".ipynb_checkpoints/",
+    // Coverage.
+    "coverage/",
+    "htmlcov/",
+    ".nyc_output/",
+    // Web build output.
+    ".next/",
+    ".nuxt/",
+    ".svelte-kit/",
+    ".parcel-cache/",
+    ".turbo/",
+    // Test snapshots.
+    "__snapshots__/",
+    // IDE folders (the editor reads `.vscode/launch.json` itself).
+    ".idea/",
+    ".vscode/",
+    // Tool state.
+    ".terraform/",
+    ".gradle/",
+];
+
 impl Default for CoderIndexConfig {
     fn default() -> Self {
         Self {
@@ -2315,6 +2384,12 @@ chunk_lines       = 80
 chunk_overlap     = 16
 respect_gitignore = true
 max_file_bytes    = 1000000
+# Gitignore syntax, on top of .gitignore and the built-in list (lock
+# files, *.min.js / *.map, vendor/, .venv/ and the Python caches,
+# coverage/, .next/ and the web build dirs, __snapshots__/, .idea/,
+# .vscode/, .terraform/, .gradle/, plus the ones below). A `!pattern`
+# here, in [search] exclude or in a repo's .kludge/search-ignore
+# re-includes one: exclude = ["!vendor/"].
 exclude = ["target/", "node_modules/", ".git/", "dist/", "build/", ".kludge/"]
 # Directory-tree lines in the `!agent` planner prompt (0 = no cap): a
 # big repo's whole tree would fill an 8k-token window on its own.
