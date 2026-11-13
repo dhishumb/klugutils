@@ -2411,6 +2411,10 @@ impl PluckApp {
     fn show(&mut self, ctx: &egui::Context, view: View) {
         self.set_aside();
         self.wake_up();
+        // 3.27.0: the Browser's bookmarks are read again, once this show.
+        if let Some(b) = self.registry.browser.as_mut() {
+            b.on_show();
+        }
         self.enter_view(view);
         self.reveal_panel(ctx);
     }
@@ -3017,6 +3021,13 @@ impl PluckApp {
             Action::Tatami { handle, then } => self.tatami_action(ctx, handle, then),
             Action::Container(op) => self.container_op(ctx, op),
             Action::Descend(child) => self.descend(child),
+            Action::DescendSearching(child) => {
+                let typed = self.query.clone();
+                self.descend(child);
+                self.query = typed;
+                self.search_from = None;
+                self.selected = 0;
+            }
             Action::Detail(id) => self.open_detail(ctx, row.source(), id),
             Action::Kludge(op) => self.kludge_op(ctx, SourceId::Kludge, op),
             Action::Http(op) => self.kludge_op(ctx, SourceId::Http, op),
@@ -9965,21 +9976,22 @@ mod tests {
     }
 
     #[test]
-    fn the_root_runs_no_ermine_cli_and_shift_enter_opens_a_pane() {
+    fn the_root_lists_bookmarks_once_and_shift_enter_opens_a_pane() {
         let ctx = egui::Context::default();
         let (reg, cli, _) = full_registry();
         let mut app = PluckApp::for_test(reg);
         app.enter_view(View::Root);
         for _ in 0..5 {
             frame(&mut app, &ctx, vec![]);
+            std::thread::sleep(Duration::from_millis(5));
         }
-        assert!(
-            cli.calls.lock().unwrap().is_empty(),
-            "showing the root: no call"
-        );
+        // 3.27.0: showing the root with Ermine running reads its
+        // bookmarks, once; nothing else.
+        let marks = argv_of(&[&["--json", "bookmarks"]]);
+        assert_eq!(cli.calls.lock().unwrap().clone(), marks, "showing the root");
         // Typing: the search rows, still no call until Enter.
         frame(&mut app, &ctx, vec![egui::Event::Text("ab".into())]);
-        assert!(cli.calls.lock().unwrap().is_empty());
+        assert_eq!(cli.calls.lock().unwrap().clone(), marks);
         // The root's hits include real processes (`ps`): one named like
         // this test binary (`pluck-<hash>`) can hold "ab". List them now
         // (not again for 2 s) and take the search row by its text.
@@ -9995,17 +10007,24 @@ mod tests {
         );
         assert!(!app.visible, "an action hides the panel");
         let t = Instant::now();
-        while cli.calls.lock().unwrap().is_empty() && t.elapsed() < Duration::from_secs(2) {
+        while cli.calls.lock().unwrap().len() < 2 && t.elapsed() < Duration::from_secs(2) {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(
-            cli.calls.lock().unwrap()[0],
+            cli.calls.lock().unwrap()[1],
             ["pane-open", "https://www.google.com/search?q=ab"]
         );
     }
 
+    fn argv_of(v: &[&[&str]]) -> Vec<Vec<String>> {
+        v.iter()
+            .map(|c| c.iter().map(|a| a.to_string()).collect())
+            .collect()
+    }
+
     /// The Browser by its hotkey, frames run until Ermine's features
-    /// were read (one `--json version`).
+    /// and (3.27.0) its bookmarks were read: one `--json version`, one
+    /// `--json bookmarks`.
     fn browser_app(private_tabs: bool) -> (PluckApp, Arc<FakeCli>, egui::Context) {
         let ctx = egui::Context::default();
         let (reg, cli, _) = full_registry();
@@ -10017,15 +10036,26 @@ mod tests {
         let t = Instant::now();
         while t.elapsed() < Duration::from_secs(2) {
             frame(&mut app, &ctx, vec![]);
-            if !cli.calls.lock().unwrap().is_empty() {
+            if cli.calls.lock().unwrap().len() >= 2 {
                 std::thread::sleep(Duration::from_millis(20));
                 frame(&mut app, &ctx, vec![]);
                 break;
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(cli.calls.lock().unwrap().clone(), [["--json", "version"]]);
+        assert_eq!(
+            ermine_calls(&cli),
+            [["--json", "bookmarks"], ["--json", "version"]]
+        );
         (app, cli, ctx)
+    }
+
+    /// The `ermine-cli` calls so far, sorted (listings on threads end in
+    /// any order).
+    fn ermine_calls(cli: &FakeCli) -> Vec<Vec<String>> {
+        let mut v = cli.calls.lock().unwrap().clone();
+        v.sort();
+        v
     }
 
     #[test]
@@ -10108,7 +10138,136 @@ mod tests {
             Some(crate::sources::browser::NEEDS_NEWER)
         );
         std::thread::sleep(Duration::from_millis(20));
-        assert_eq!(cli.calls.lock().unwrap().len(), 1, "only the version read");
+        assert_eq!(
+            ermine_calls(&cli),
+            [["--json", "bookmarks"], ["--json", "version"]],
+            "only the version and the bookmarks read"
+        );
+    }
+
+    /// 3.27.0: the Browser rows the view lists, as (text, tag).
+    fn browser_rows(app: &PluckApp) -> Vec<(String, String)> {
+        app.rows()
+            .iter()
+            .filter_map(|r| match r {
+                Row::Node {
+                    source: SourceId::Browser,
+                    text,
+                    tag,
+                    ..
+                } => Some((text.clone(), tag.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn typed_bookmarks_are_read_once_per_show_and_more_opens_bookmarks_searched() {
+        let ctx = egui::Context::default();
+        let (reg, cli, _) = full_registry();
+        *cli.bookmarks.lock().unwrap() = Ok(crate::sources::browser::tests::many_marks());
+        let reads = || {
+            cli.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|c| c[..] == ["--json", "bookmarks"])
+                .count()
+        };
+        let mut app = PluckApp::for_test(reg);
+        app.visible = false;
+        // The main menu: read on showing, three at most after the Search
+        // row, tagged bookmark.
+        app.handle_event(&ctx, crate::Event::ShowMenu);
+        for _ in 0..5 {
+            frame(&mut app, &ctx, vec![]);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(reads(), 1, "on showing, before a key");
+        frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::Text("docs.example".into())],
+        );
+        settle_app(&mut app, &ctx, |a| browser_rows(a).len() > 1);
+        let row = |t: &str, tag: &str| (t.to_string(), tag.to_string());
+        assert_eq!(
+            browser_rows(&app),
+            [
+                row("Search Google: docs.example", ""),
+                row("Docs 1 · docs.example.com", "bookmark"),
+                row("Docs 2 · docs.example.com", "bookmark"),
+                row("Docs 3 · docs.example.com", "bookmark"),
+            ]
+        );
+        // More keystrokes: no more reads.
+        for c in [".", "c", "o", "m"] {
+            frame(&mut app, &ctx, vec![egui::Event::Text(c.into())]);
+        }
+        assert_eq!(reads(), 1);
+        // Shift+Enter on one: a pane, the URL its own argument.
+        app.selected = texts(&app)
+            .iter()
+            .position(|t| t == "Docs 2 · docs.example.com")
+            .unwrap();
+        frame(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::Enter, Modifiers::SHIFT)],
+        );
+        assert!(!app.visible, "an action hides the panel");
+        let pane = argv_of(&[&["pane-open", "https://docs.example.com/2"]])[0].clone();
+        let t = Instant::now();
+        while !cli.calls.lock().unwrap().contains(&pane) && t.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(cli.calls.lock().unwrap().contains(&pane));
+        // The next show reads them again; Browser opened from it does not.
+        app.handle_event(&ctx, crate::Event::ShowMenu);
+        settle_app(&mut app, &ctx, |_| reads() == 2);
+        app.selected = texts(&app).iter().position(|t| t == "Browser").unwrap();
+        key(&mut app, &ctx, Key::Enter);
+        assert_eq!(app.open_source(), Some(SourceId::Browser));
+        for _ in 0..5 {
+            frame(&mut app, &ctx, vec![]);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(reads(), 2, "once per show");
+        // Browser's top: five, then `2 more in Bookmarks`.
+        frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::Text("docs.example.com".into())],
+        );
+        let t = texts(&app);
+        assert_eq!(t[0], "Open: docs.example.com");
+        assert_eq!(t[6], "(2 more in Bookmarks)");
+        assert_eq!(t[7], "Search Google: docs.example.com");
+        // Enter on it: Bookmarks, searched for the same text, all seven.
+        app.track_query();
+        app.selected = 6;
+        key(&mut app, &ctx, Key::Enter);
+        assert_eq!(
+            app.registry
+                .get(SourceId::Browser)
+                .unwrap()
+                .crumbs(&path(&app)),
+            ["Browser", "Bookmarks"]
+        );
+        assert_eq!(app.query, "docs.example.com");
+        assert_eq!(
+            texts(&app),
+            (1..=7)
+                .map(|i| format!("Docs {i} · docs.example.com"))
+                .collect::<Vec<_>>()
+        );
+        // Back (Esc; Left moves the caret while text is typed): the top,
+        // as typed.
+        key(&mut app, &ctx, Key::Escape);
+        assert_eq!(path(&app), Vec::<usize>::new());
+        assert_eq!(app.query, "docs.example.com");
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(reads(), 2);
     }
 
     #[test]

@@ -13,7 +13,7 @@
 //!   Import curl         the form (`form.rs`)
 //!   Import file…        `files.rs`
 //!   Import from a link… `link.rs` (3.24.0): an OpenAPI or Swagger URL
-//!   Export a collection… `export.rs` (3.26.0): Postman or curl
+//!   Export a collection… `export.rs` (3.26.0): Postman or curl; Hurl (3.27.0)
 //!   Help                `kludge http --help`
 //! ```
 //!
@@ -74,6 +74,8 @@
 //! Export a collection… (`export.rs`): "now that i have an import i need
 //! export :)" (the user). `http export <c> --format postman|curl --out
 //! <free name in ~/Downloads> --json`, never `--force`; the path copied.
+//! 3.27.0: `--format hurl` (`<collection>.hurl`), Kludge 8.2.0; before
+//! that the Hurl row is dim and says so.
 
 pub mod edit;
 pub mod export;
@@ -162,10 +164,11 @@ HTTP in Pluck (3.18.0): Kludge's HTTP verbs, the same kludge CLI.
                  Kludge 7.7.0); a 401 or 403 offers the token presets or
                  Paste a token (hidden, sent on stdin, never saved)
   Export a collection…  (Kludge 8.1.0) a collection, then Postman
-                 (.postman_collection.json) or curl (.sh): written to a free
-                 name in ~/Downloads (flows.sh, then flows-2.sh …), never
-                 over a file; the path is copied. Secrets are never written:
-                 they stay {{NAME}}, and the footer says which to set
+                 (.postman_collection.json), curl (.sh) or Hurl (.hurl;
+                 3.27.0, Kludge 8.2.0): written to a free name in
+                 ~/Downloads (flows.sh, then flows-2.sh …), never over a
+                 file; the path is copied. Secrets are never written: they
+                 stay {{NAME}}, and the footer says which to set
   Flows          (Kludge 8.1.0) a collection with flows (named entries: vars,
                  a body, extra headers) lists them under each request they
                  apply to (tag flows). Enter on the request: As saved, then

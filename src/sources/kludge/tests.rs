@@ -293,6 +293,9 @@ pub const ENTRIES_DELETE_81: &str =
 pub const EXPORT_81: &str = include_str!("../testdata/kludge-8.1-spec-http-export.json");
 pub const EXPORT_EXISTS_81: &str =
     include_str!("../testdata/kludge-8.1-spec-http-export-exists-stderr.txt");
+/// 3.27.0: `http export --format hurl --json` as Kludge pinned it for
+/// 8.2.0 (not yet released): a spec fixture, not a live read.
+pub const EXPORT_HURL_82: &str = include_str!("../testdata/kludge-8.2-spec-http-export-hurl.json");
 pub const DRY_ENTRY_81: &str =
     include_str!("../testdata/kludge-8.1-spec-http-import-dry-entry.json");
 pub const DRY_UNNAMED_81: &str =
@@ -755,7 +758,12 @@ impl Runner for Fake {
                             .replace("/Users/me/Downloads/flows.postman_collection.json", out),
                     );
                 }
-                let mut v: serde_json::Value = serde_json::from_str(EXPORT_81).unwrap();
+                let answer = if *format == "hurl" {
+                    EXPORT_HURL_82
+                } else {
+                    EXPORT_81
+                };
+                let mut v: serde_json::Value = serde_json::from_str(answer).unwrap();
                 v["collection"] = (*c).into();
                 v["format"] = (*format).into();
                 v["path"] = (*out).into();

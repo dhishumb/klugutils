@@ -16,6 +16,13 @@
 //!   copied, as any value Pluck copies (`paste::copy_text`).
 //!
 //! Before Kludge 8.1.0 the row says what it needs and runs nothing.
+//!
+//! 3.27.0: a third format, Hurl (`<collection>.hurl`, `--format hurl`),
+//! the same call, the same free names, never `--force`, the same answer
+//! (`format: "hurl"`) and line. It needs Kludge 8.2.0 (`HURL`): before
+//! that its row is dim and says `Hurl needs Kludge 8.2.0 (this is
+//! 8.1.0)`, and Enter on it runs nothing; Postman and curl still need
+//! 8.1.0. Not `kl http hurl`, which is Kludge's per-request command.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -33,16 +40,35 @@ use crate::sources::kludge::{
 /// The first Kludge with `http export` (and flows: `http entries`,
 /// `send --entry`, the curl import that matches a request).
 pub const EXPORT: (u32, u32, u32) = (8, 1, 0);
+/// The first Kludge with `http export --format hurl` (3.27.0).
+pub const HURL: (u32, u32, u32) = (8, 2, 0);
 /// `http export` writes a file: a big collection is waited for this long.
 const EXPORT_TIMEOUT: Duration = Duration::from_secs(60);
 /// Names tried in `~/Downloads` before giving up (`-2` … `-999`).
 const MOST: u32 = 999;
 
-/// The two formats: `--format`, the row's words, the file's ending.
-pub const FORMATS: [(&str, &str, &str); 2] = [
+/// The formats: `--format`, the row's words, the file's ending (3.27.0:
+/// Hurl, after Postman and curl).
+pub const FORMATS: [(&str, &str, &str); 3] = [
     ("postman", "Postman", ".postman_collection.json"),
     ("curl", "curl", ".sh"),
+    ("hurl", "Hurl", ".hurl"),
 ];
+
+/// The Kludge `format` needs: 8.2.0 for Hurl, else `EXPORT`.
+pub fn needs(format: &str) -> (u32, u32, u32) {
+    if format == "hurl" { HURL } else { EXPORT }
+}
+
+/// What the Hurl row says before Kludge 8.2.0 (3.27.0): `Hurl needs
+/// Kludge 8.2.0 (this is 8.1.0)`.
+pub fn hurl_older(have: Option<(u32, u32, u32)>) -> String {
+    let (a, b, c) = HURL;
+    match have {
+        Some((x, y, z)) => format!("Hurl needs Kludge {a}.{b}.{c} (this is {x}.{y}.{z})"),
+        None => format!("Hurl needs Kludge {a}.{b}.{c}"),
+    }
+}
 
 /// What an older Kludge's row and level say: `Export needs Kludge 8.1.0
 /// (this is 8.0.0)`, as 3.25.0's debug gate words it.
@@ -257,9 +283,21 @@ impl KludgeSource {
         self.version.map(|v| v >= EXPORT)
     }
 
-    /// The Export level: a row per collection, each with its two
-    /// formats (once the collections are listed; until then they are
-    /// asked for). Before 8.1.0 it stays empty (`export_rows` says why).
+    /// Why `item` (a format's row) runs nothing on this Kludge (3.27.0:
+    /// Hurl before 8.2.0): its dim line. None: it exports.
+    pub(in crate::sources) fn export_gate(&self, item: &Item) -> Option<String> {
+        match item {
+            Item::ExportAs { format, .. } if self.version.is_some_and(|v| v < needs(format)) => {
+                Some(hurl_older(self.version))
+            }
+            _ => None,
+        }
+    }
+
+    /// The Export level: a row per collection, each with its formats
+    /// (3.27.0: three, Hurl dim before 8.2.0) once the collections are
+    /// listed; until then they are asked for. Before 8.1.0 it stays empty
+    /// (`export_rows` says why).
     pub(in crate::sources) fn export_kids(&mut self, n: usize, wake: &Waker) {
         if self.export_ok() != Some(true) {
             self.nodes[n].kids = Kids::Lazy(Load::Idle);
@@ -285,7 +323,7 @@ impl KludgeSource {
                             .collect();
                         Built::group(
                             &c,
-                            "Postman or curl",
+                            "Postman, curl or Hurl",
                             Item::ExportCollection {
                                 collection: c.clone(),
                             },
@@ -318,13 +356,17 @@ impl KludgeSource {
         }
     }
 
-    /// Enter on Postman or curl: the export on a thread. The footer line.
+    /// Enter on Postman, curl or Hurl: the export on a thread. The footer
+    /// line.
     pub fn export(&mut self, n: usize, wake: &Waker) -> Option<String> {
         let Item::ExportAs { collection, format } = self.nodes.get(n)?.item.clone() else {
             return None;
         };
         if self.export_ok() != Some(true) {
             return Some(older(self.version));
+        }
+        if let Some(why) = self.export_gate(&self.nodes[n].item) {
+            return Some(why);
         }
         let Some(home) = self.home.clone() else {
             return Some("no home folder: nowhere to put it".into());
@@ -373,6 +415,42 @@ mod tests {
     use super::*;
 
     const EXPORT_JSON: &str = include_str!("../testdata/kludge-8.1-spec-http-export.json");
+    /// 3.27.0: Kludge 8.2.0's `--format hurl` answer, as pinned (spec).
+    const HURL_JSON: &str = include_str!("../testdata/kludge-8.2-spec-http-export-hurl.json");
+
+    #[test]
+    fn hurl_answers_in_the_same_shape_and_reads_as_the_same_line() {
+        let e = exported(HURL_JSON).unwrap();
+        assert_eq!(e.format, "hurl");
+        assert_eq!(
+            e.line(),
+            "exported 2 requests (2 entries) to /Users/me/Downloads/flows.hurl; \
+             left out: API_KEY, OKTA_TOKEN (set them after importing)"
+        );
+        assert_eq!(FORMATS[2], ("hurl", "Hurl", ".hurl"));
+        assert_eq!(nth_name("flows", ".hurl", 1), "flows.hurl");
+        assert_eq!(nth_name("flows", ".hurl", 3), "flows-3.hurl");
+        assert_eq!(
+            export_args("My API", "hurl", Path::new("/d/My API.hurl"), &[]),
+            [
+                "http",
+                "export",
+                "My API",
+                "--format",
+                "hurl",
+                "--out",
+                "/d/My API.hurl",
+                "--json"
+            ]
+        );
+        // Hurl needs 8.2.0; Postman and curl still 8.1.0.
+        assert_eq!(needs("hurl"), (8, 2, 0));
+        assert_eq!((needs("postman"), needs("curl")), ((8, 1, 0), (8, 1, 0)));
+        assert_eq!(
+            hurl_older(Some((8, 1, 0))),
+            "Hurl needs Kludge 8.2.0 (this is 8.1.0)"
+        );
+    }
 
     #[test]
     fn the_answer_reads_as_one_line_with_what_was_left_out() {

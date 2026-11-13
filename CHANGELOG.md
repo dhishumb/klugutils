@@ -1,5 +1,38 @@
 # Changelog
 
+## v3.27.0 — 2026-11-12
+
+- **Typing finds Ermine's bookmarks.** "lastly for ermine. can we also
+  get bookmarks to show": "Typing finds bookmarks: in Pluck's Browser
+  (and the main-menu search), typed text also lists matching bookmarks,
+  with the usual Enter, Shift+Enter and Ctrl+Enter."
+  - **In Browser**, what you type lists the bookmarks whose name, address
+    or folder holds it (in any case, as Browser › Bookmarks' search
+    does), after the Jira rows and `Open: …` and before the Search rows:
+    `Team space · wiki.work.example`, its folder dim at the right. Five
+    at most, then a dim `2 more in Bookmarks`; `Enter` on it opens
+    Bookmarks searched for the same text.
+  - **In the main menu's search**, from two characters, three at most,
+    tagged `bookmark`, after the Search rows.
+  - Each opens as a bookmark does: `Enter` a new tab, `Shift+Enter` a
+    pane, `Ctrl+Enter` private (`ermine-cli open <url>`, `pane-open
+    <url>`, `open <url> --private`, the URL its own argument).
+  - **Read once per show**, never per key: `ermine-cli --json bookmarks`
+    when Browser opens, or when the main menu opens with Ermine running
+    (the check is a connect to its socket, no process). Every keystroke
+    filters that list, and Browser › Bookmarks lists the same one in that
+    show (`Ctrl+r` there reads it again). Ermine not running, or the read
+    failing: no bookmark rows and no error row (Bookmarks still says why).
+- **HTTP: Export a collection… › Hurl** (Kludge 8.2.0). After Postman and
+  curl: `kludge http export <c> --format hurl --out <path> --json`,
+  `<path>` a free name in `~/Downloads` (`flows.hurl`, `flows-2.hurl` …),
+  never `--force`; the same footer (`exported 2 requests (2 entries) to
+  <path>`, `left out: API_KEY, OKTA_TOKEN (set them after importing)`),
+  the path copied. Before Kludge 8.2.0 the row is dim and says `Hurl
+  needs Kludge 8.2.0 (this is 8.1.0)`, and Enter runs nothing; Postman and
+  curl still need 8.1.0. Built against Kludge 8.2.0's pinned contract
+  (not yet released): the fixture is spec, not a live read.
+
 ## v3.26.0 — 2026-11-12
 
 - **Jira keys and people in Browser.** "jira needs a little more help our

@@ -53,7 +53,9 @@ short-lived clients that talk to it over a private Unix socket
   opens a page `Enter` is a new tab, `Shift+Enter` a pane, `Ctrl+Enter`
   private. Tabs lists every tab and pane, Bookmarks go by folder, and
   Ermine's extras (`:jump`, `:prs`, `:term`). Two characters typed at
-  the main menu add a `Search Google: …` row. Without Ermine, searches
+  the main menu add a `Search Google: …` row. Typing also lists the
+  bookmarks it matches (3.27.0: five in Browser, three at the main menu,
+  read once per show). Without Ermine, searches
   open in the default browser.
 - **Notes** — `Ctrl+Shift+n` (or `pluck note`) opens the panel as a
   small editor: a label, `Enter`, the body; `Esc` or `Ctrl+Enter` saves,

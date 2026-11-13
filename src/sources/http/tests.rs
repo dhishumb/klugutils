@@ -2352,13 +2352,14 @@ fn export_needs_kludge_8_1_and_writes_a_free_name_in_downloads_never_forced() {
         texts(&k.rows_at(&[EXPORT_AT], 0, "")),
         [dim("Export needs Kludge 8.1.0 (this is 8.0.0)")]
     );
-    // 8.1.0: the collections, each Postman or curl.
+    // 8.1.0: the collections, each Postman or curl (3.27.0: and Hurl,
+    // which needs 8.2.0).
     k.version_asked = false;
     *f.version.lock().unwrap() = "kludge 8.1.0";
     settle(&mut k, &[], "", |k| k.version == Some((8, 1, 0)));
     assert_eq!(
         hint_of(&k.rows_at(&[], 0, "")[EXPORT_AT]),
-        "Postman or curl, into ~/Downloads"
+        "Postman, curl or Hurl, into ~/Downloads"
     );
     let home = scratch_home("export");
     k.home = Some(home.clone());
@@ -2372,7 +2373,14 @@ fn export_needs_kludge_8_1_and_writes_a_free_name_in_downloads_never_forced() {
     let rows = k.rows_at(&[EXPORT_AT], 0, "");
     assert_eq!(texts(&rows)[FLOWS], "flows");
     let formats = k.rows_at(&[EXPORT_AT, FLOWS], 0, "");
-    assert_eq!(texts(&formats), ["Postman", "curl"]);
+    assert_eq!(
+        texts(&formats),
+        [
+            "Postman",
+            "curl",
+            &dim("Hurl needs Kludge 8.2.0 (this is 8.1.0)")
+        ]
+    );
     assert_eq!(
         hint_of(&formats[0]),
         "~/Downloads/flows.postman_collection.json"
@@ -2445,6 +2453,86 @@ fn export_needs_kludge_8_1_and_writes_a_free_name_in_downloads_never_forced() {
     assert_eq!(
         calls_of(&f, ["http", "export"]).last().unwrap()[..5],
         args(&["http", "export", "flows", "--format", "curl"])[..]
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn hurl_needs_kludge_8_2_then_exports_to_a_free_hurl_name_like_the_others() {
+    let (mut k, f) = fake_http();
+    let home = scratch_home("export-hurl");
+    k.home = Some(home.clone());
+    k.copier = std::sync::Arc::new(|_: &str| Ok(()));
+    // 8.1.0: Hurl is dim, says what it needs, and Enter runs nothing.
+    on_version(&mut k, &f, "kludge 8.1.0");
+    settle(&mut k, &[EXPORT_AT], "", |k| !loading(k, &[EXPORT_AT]));
+    let formats = k.rows_at(&[EXPORT_AT, FLOWS], 0, "");
+    let hurl = &formats[2];
+    assert_eq!(
+        texts(&formats)[2],
+        dim("Hurl needs Kludge 8.2.0 (this is 8.1.0)")
+    );
+    assert!(k.keys(hurl).is_empty(), "no key offers it");
+    let n = id_of(hurl) as usize;
+    assert_eq!(k.activate(hurl), Action::Http(Op::Export(n)));
+    assert_eq!(
+        k.export(n, &waker()).as_deref(),
+        Some("Hurl needs Kludge 8.2.0 (this is 8.1.0)")
+    );
+    // Postman and curl are as they were.
+    assert_eq!(texts(&formats)[..2], ["Postman", "curl"]);
+    assert_eq!(hint_of(&formats[1]), "~/Downloads/flows.sh");
+    assert_eq!(k.keys(&formats[1]), ["Enter export it to ~/Downloads"]);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    assert!(calls_of(&f, ["http", "export"]).is_empty(), "nothing ran");
+    // 8.2.0: a row like the others, `flows.hurl`.
+    let (mut k, f) = fake_http();
+    k.home = Some(home.clone());
+    k.copier = std::sync::Arc::new(|_: &str| Ok(()));
+    on_version(&mut k, &f, "kludge 8.2.0");
+    settle(&mut k, &[EXPORT_AT], "", |k| !loading(k, &[EXPORT_AT]));
+    let formats = k.rows_at(&[EXPORT_AT, FLOWS], 0, "");
+    assert_eq!(texts(&formats), ["Postman", "curl", "Hurl"]);
+    assert_eq!(hint_of(&formats[2]), "~/Downloads/flows.hurl");
+    assert_eq!(k.keys(&formats[2]), ["Enter export it to ~/Downloads"]);
+    assert_eq!(
+        hint_of(&k.rows_at(&[EXPORT_AT], 0, "")[FLOWS]),
+        "Postman, curl or Hurl"
+    );
+    // flows.hurl is there: flows-2.hurl, never over it, never --force.
+    let dl = home.join("Downloads");
+    std::fs::write(dl.join("flows.hurl"), "GET {{BASE}}/ping\n").unwrap();
+    let n = id_of(&formats[2]) as usize;
+    assert_eq!(
+        k.export(n, &waker()).as_deref(),
+        Some("exporting flows (hurl)…")
+    );
+    let said = status_starting(&mut k, "exported");
+    let two = dl.join("flows-2.hurl");
+    assert_eq!(
+        said,
+        format!(
+            "exported 2 requests (2 entries) to {}; left out: API_KEY, OKTA_TOKEN (set them after importing) · path copied",
+            two.display()
+        )
+    );
+    assert_eq!(
+        calls_of(&f, ["http", "export"]),
+        [args(&[
+            "http",
+            "export",
+            "flows",
+            "--format",
+            "hurl",
+            "--out",
+            &two.to_string_lossy(),
+            "--json"
+        ])]
+    );
+    assert_eq!(
+        std::fs::read_to_string(dl.join("flows.hurl")).unwrap(),
+        "GET {{BASE}}/ping\n",
+        "the file that was there is untouched"
     );
     let _ = std::fs::remove_dir_all(&home);
 }

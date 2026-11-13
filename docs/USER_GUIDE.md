@@ -320,9 +320,33 @@ Help                      the keys; setting up Confluence search
   it is Issei's `jira-url` (`issei settings get jira-url`, Issei 3.1.0),
   read once per run in the background, never on a key. With neither,
   there are no Jira rows.
-- **Tabs and Bookmarks** list once each time you open them (`ermine-cli
-  --json tabs`, `--json bookmarks`), not on every key; typing filters
-  what was listed. A tab reads `title · host`, with its panes indented
+- **Bookmarks as you type** (3.27.0): "lastly for ermine. can we also get
+  bookmarks to show". What you type in Browser also lists the bookmarks
+  whose name, address or folder holds it (in any case, as Bookmarks'
+  own search), after the Jira rows and `Open: …` and before the Search
+  rows, each with its folder in grey at the right:
+
+  ```
+  Open: docs.example.com
+  Docs 1 · docs.example.com                            Docs/API
+  …                                                    (five at most)
+  2 more in Bookmarks                                  (grey)
+  Search Google: docs.example.com
+  ```
+
+  `Enter`, `Shift+Enter` and `Ctrl+Enter` open one as any bookmark.
+  `Enter` on **2 more in Bookmarks** opens Bookmarks searched for the
+  same text. In the main menu's search (two characters or more), up to
+  three come after the Search rows, tagged `bookmark`. Pluck reads the
+  bookmarks once each time the panel shows (`ermine-cli --json
+  bookmarks`, when Browser opens or when the main menu opens with Ermine
+  running), never on a key; Bookmarks lists that same read until the
+  panel shows again (`Ctrl+r` there reads it now). With Ermine not
+  running, or when the read fails, no bookmarks are listed as you type,
+  and nothing says so there: Bookmarks itself says why.
+- **Tabs** lists once each time you open it (`ermine-cli --json tabs`),
+  and **Bookmarks** once each time the panel shows (`--json
+  bookmarks`, 3.27.0), not on every key; typing filters what was listed. A tab reads `title · host`, with its panes indented
   under it when it has more than one.
 - **Extensions** appear when Ermine's bundle has `ermine-extras`; opening
   them asks the running Ermine whether `extras.enabled` is on.
@@ -917,7 +941,7 @@ work as described under [Kludge](#kludge).
 │   Import curl                                                  │
 │ ▸ Import file…                                                 │
 │ ▸ Import from a link… an OpenAPI or Swagger link               │
-│ ▸ Export a collection… Postman or curl, into ~/Downloads       │
+│ ▸ Export a collection… Postman, curl or Hurl, into ~/Downloads │
 │   Help                kludge http --help                       │
 │ Enter open   Ctrl+r reload   Left back   Esc                   │
 └──────────────────────────────────────────────────────────────┘
@@ -933,7 +957,7 @@ work as described under [Kludge](#kludge).
 | **Import curl** | Opens the **Import curl form** (below). Its grey text names the newest curl command on your clipboard by method and URL only (`from the clipboard: POST https://api.example.com/items?…`; headers and body can hold tokens, so they are never shown). A curl command is text that starts with `curl ` once trimmed (a `$ ` prompt in front is fine); clipboard Secrets are never offered. In the **Clipboard**, `Ctrl+i` on such an item opens the form on that one (the footer shows the key only on a curl command, and only with Kludge installed); `pluck import-curl` opens it from a terminal. |
 | **Import file…** | Type a path (`~` works) for an **Import …** row, or pick one of the files offered below: what `kludge http import` takes in `~/Downloads` and `~/Desktop` (and one folder level below), changed in the last 30 days, newest first — `.json` exports from Postman or Insomnia, OpenAPI `.yaml`/`.yml`, `.har`, and Bruno folders (with a `bruno.json`). A `.json` or `.yaml` is offered only when its start looks like such an export. Typing filters them. `Enter` imports into a run view (`imported Fake API (OpenAPI 3): 4 request(s), 1 folder(s)`), then HTTP loads again with the new collection; on a Bruno folder `Ctrl+Enter` imports it linked (`--link`: Kludge re-reads it later). The first time, macOS may ask whether Pluck may read Downloads and Desktop. |
 | **Import from a link…** | (3.24.0, Kludge 7.7.0) Type or paste a link to an API's definition, such as `http://localhost:8000/docs`, then `Enter` on **Import …**: `kludge http import <link> --json`, the link passed as it is, never through a shell. Typing runs nothing. The row then reads `Imported Orders API: 12 added, 3 updated, 1 removed, 4 kept`, and `Enter` on it opens the collection. When the link answers 401 or 403, the level shows Kludge's line and offers your token presets (`kludge http presets`), each with `cached, 12m left` or `fetches a token`; a preset that does not resolve shows dim with Kludge's reason and cannot be picked; with none, the level says the profile has none. `Enter` on a preset imports again with `--preset <PREFIX>`. **Paste a token** turns the search field into a hidden field (`Ctrl+e` shows it); the token you copied last (a JWT, or a long string with no spaces) is already in it, still hidden, and the hint says so. Type over it to use another. `Enter` imports with `--token -`: the token goes on stdin, never on a command line, never in Pluck's log, and is never saved. A link must start with `http://` or `https://`. With an older Kludge the row says `needs Kludge 7.7.0`. |
-| **Export a collection…** | (3.26.0, Kludge 8.1.0) "now that i have an import i need export :)". Pick a collection, then **Postman** (a Postman v2.1 `.postman_collection.json`) or **curl** (a `.sh` with one commented curl per request). Pluck runs `kludge http export <collection> --format postman\|curl --out <path> --json`, where `<path>` is a free name in `~/Downloads`: `flows.postman_collection.json`, then `flows-2.postman_collection.json`, `-3` and so on. It never overwrites (never `--force`); if another app takes the name meanwhile, the next one is tried once. The footer says `exported 2 requests (2 entries) to /Users/you/Downloads/…` and, when Kludge left secrets out (they are written as `{{NAME}}` with no value), `left out: API_KEY, OKTA_TOKEN (set them after importing)`. The path is copied to the clipboard. With an older Kludge the row says `Export needs Kludge 8.1.0 (this is 8.0.0)` and nothing runs. |
+| **Export a collection…** | (3.26.0, Kludge 8.1.0) "now that i have an import i need export :)". Pick a collection, then **Postman** (a Postman v2.1 `.postman_collection.json`) or **curl** (a `.sh` with one commented curl per request). Pluck runs `kludge http export <collection> --format postman\|curl --out <path> --json`, where `<path>` is a free name in `~/Downloads`: `flows.postman_collection.json`, then `flows-2.postman_collection.json`, `-3` and so on. It never overwrites (never `--force`); if another app takes the name meanwhile, the next one is tried once. The footer says `exported 2 requests (2 entries) to /Users/you/Downloads/…` and, when Kludge left secrets out (they are written as `{{NAME}}` with no value), `left out: API_KEY, OKTA_TOKEN (set them after importing)`. The path is copied to the clipboard. With an older Kludge the row says `Export needs Kludge 8.1.0 (this is 8.0.0)` and nothing runs. 3.27.0: **Hurl** (a `.hurl` file, Kludge 8.2.0) after curl: `--format hurl`, `flows.hurl`, then `flows-2.hurl` …, the same rules and the same footer; with Kludge 8.1.0 its row is grey and says `Hurl needs Kludge 8.2.0 (this is 8.1.0)`, and nothing runs. |
 | **Profile › *name* env** | After the profiles, one level per profile with its keys (`kludge profile show`, Kludge 5.19.0 or newer), in two groups, **HTTP** (the HTTP tab's `{{KEY}}`s) and **Env** (the environment of what a Kludge session starts). Each row is `KEY  value`; a secret value, or one Kludge hides because its name looks secret, shows as `••••••••` until `Ctrl+e`, which fetches the real values for that profile and hides them again on a second press, when you leave the profile's levels or when the panel closes. `Ctrl+c` copies a key's real value, kept out of Pluck's history. `Enter` edits a value: the search field becomes the value (dots for a secret until `Ctrl+e`), filled with the real value; `Ctrl+s` turns secret on or off; `Enter` saves it (`kludge profile set`, the value on stdin, never on a command line), `Esc` cancels. `Ctrl+n` in **HTTP** or **Env** adds a key: type its name (letters, digits and `_`, not starting with a digit), `Enter`, then its value as above. `Ctrl+Backspace` deletes a key once you press it a second time within 3 s (`kludge profile unset`). With an older Kludge the level says `needs a newer Kludge (update Kludge)` and nothing else. |
 | **Help** | `kludge http --help`. |
 

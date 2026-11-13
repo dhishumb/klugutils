@@ -65,6 +65,31 @@
 //! first time Browser's top shows, never per keypress. Neither: no Jira
 //! rows.
 //!
+//! 3.27.0: "lastly for ermine. can we also get bookmarks to show" (the
+//! user), and, asked what that meant: "Typing finds bookmarks: in Pluck's
+//! Browser (and the main-menu search), typed text also lists matching
+//! bookmarks, with the usual Enter, Shift+Enter and Ctrl+Enter."
+//!
+//! ```text
+//! typed "wiki"              (Jira rows, Open: …)
+//!                           Team space · wiki.work.example      Work/Wiki
+//!                           … five at most, then
+//!                           (3 more in Bookmarks)    Enter: Bookmarks, "wiki" typed
+//!                           Search Google: wiki
+//! main menu, typed "wiki"   … Search Google: wiki
+//!                           Team space · wiki.work.example      bookmark
+//!                           (three at most)
+//! ```
+//!
+//! A bookmark matches as in Browser › Bookmarks' own search (`mark_hit`:
+//! the name, the URL or the folder, ignoring case), and its row is the
+//! same row (`mark_row`, `MARK_ID`), so it opens as any bookmark. The
+//! list is Bookmarks' (`bookmarks`), read once per panel show
+//! (`on_show`): when Browser's top shows (`visit`) or the main menu does
+//! (`visit_root`, after the socket probe, no process), with Ermine
+//! running; every keystroke filters it. Not running, loading or failed:
+//! no bookmark rows and no error row (Bookmarks says its own).
+//!
 //! Ermine is found like Tatami, the bundle first
 //! (`/Applications/Ermine.app/Contents/MacOS`: `~/.local/bin`'s `ermine`
 //! and `ermine-cli` are `/bin/sh` wrappers that exec it, and no shell runs
@@ -154,6 +179,14 @@ const MARK_ID: u64 = 1 << 61;
 const EXTRA_ID: u64 = 1 << 62;
 /// 3.26.0: `Open KEY in Jira` (low bit 0) and `Jira: assigned to …` (1).
 const JIRA_ID: u64 = 1 << 55;
+/// 3.27.0: `N more in Bookmarks`, under the typed bookmarks at the top.
+const MORE_ID: u64 = 1 << 54;
+/// Typed text lists this many bookmarks at Browser's top (3.27.0) …
+const TOP_MARKS: usize = 5;
+/// … and this many in the main menu's search.
+const ROOT_MARKS: usize = 3;
+/// A bookmark's tag in the main menu's search.
+pub const MARK_TAG: &str = "bookmark";
 /// A dim note: nothing to do.
 pub const INFO_ID: u64 = u64::MAX;
 /// The Help row's detail.
@@ -165,7 +198,8 @@ const JIRA_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// What the Browser's Help row says.
 pub const HELP: &str = "\
-Browser (3.23.0; Jira 3.26.0): Ermine from the panel, through ermine-cli.
+Browser (3.23.0; Jira 3.26.0; bookmarks 3.27.0): Ermine from the panel,
+through ermine-cli.
 
   Type               a Search <engine>: <what you typed> row per engine;
                      an address (https://…, docs.rs/serde, localhost:3000)
@@ -175,6 +209,13 @@ Browser (3.23.0; Jira 3.26.0): Ermine from the panel, through ermine-cli.
                      Jira, first (<jira>/browse/PROJ-2134)
   @userid, @me       Jira: assigned to userid: their issues, newest first
                      (<jira>/issues/?jql=assignee = \"userid\" …)
+  Bookmarks typed    (3.27.0) the bookmarks whose name, address or folder
+                     holds what you typed, before the Search rows: 5 at
+                     most, then N more in Bookmarks (Enter: Bookmarks,
+                     searched for it). At the main menu, 3 at most, tagged
+                     bookmark, after the Search rows. Listed once each
+                     time the panel shows, with Ermine running; never on
+                     a key
   On a row that opens a page (New tab, a search, Open, a bookmark, Jira):
     Enter            a new tab
     Shift+Enter      a new pane beside the page, in the current tab
@@ -734,6 +775,15 @@ fn place(name: &Option<String>, title: &str, url: &str) -> String {
     }
 }
 
+/// Whether bookmark `b` matches `low` (typed, lower case): its name, its
+/// URL or its folder holds it. Bookmarks' search, and since 3.27.0 the
+/// typed bookmarks at the top and in the main menu.
+fn mark_hit(b: &Bookmark, low: &str) -> bool {
+    [&b.title, &b.url, &b.folder]
+        .iter()
+        .any(|t| t.to_lowercase().contains(low))
+}
+
 // ───────────────────────── running ermine-cli ─────────────────────────
 
 /// Starts a program without waiting for it (`ermine <url>`, the default
@@ -1151,6 +1201,9 @@ pub struct BrowserSource {
     running: Option<bool>,
     /// Asked on `on_open` (a socket connect, never a process).
     probe: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// Whether `probe` was asked since the panel showed (3.27.0: the
+    /// main menu asks it once per show, for the typed bookmarks).
+    probed: bool,
     tabs: Load<Vec<Tab>>,
     bookmarks: Load<Vec<Bookmark>>,
     extras_on: Load<bool>,
@@ -1201,6 +1254,7 @@ impl BrowserSource {
             engines: vec![Engine::google()],
             running: None,
             probe,
+            probed: false,
             tabs: Load::Idle,
             bookmarks: Load::Idle,
             extras_on: Load::Idle,
@@ -1213,6 +1267,15 @@ impl BrowserSource {
             tx,
             rx,
         }
+    }
+
+    /// The panel showed (3.27.0): the bookmarks are listed again, once
+    /// for this show (by Browser's top or the main menu, whichever shows
+    /// first, `ask_marks`), and whether Ermine listens is asked again.
+    pub fn on_show(&mut self) {
+        self.receive();
+        self.bookmarks = Load::Idle;
+        self.probed = false;
     }
 
     /// Config `browser_engines` changed.
@@ -1327,15 +1390,52 @@ impl BrowserSource {
     }
 
     /// The root's search rows (decision 4c): one per engine for a query of
-    /// 2 characters or more, after every other match.
+    /// 2 characters or more, after every other match; then (3.27.0) the
+    /// bookmarks it matches, `ROOT_MARKS` at most, tagged `bookmark`.
     pub fn root_rows(&self, q: &str) -> Vec<Row> {
         let q = q.trim();
         if q.chars().count() < 2 {
             return Vec::new();
         }
-        (0..self.engines.len())
+        let mut out: Vec<Row> = (0..self.engines.len())
             .filter_map(|i| self.engine_row(i, q))
-            .collect()
+            .collect();
+        out.extend(
+            self.marks_for(q)
+                .into_iter()
+                .take(ROOT_MARKS)
+                .map(|(i, b)| self.mark_row(i, b, MARK_TAG.into())),
+        );
+        out
+    }
+
+    /// The bookmarks typed text matches (3.27.0), from the list read for
+    /// this show: none while it is not in (loading, failed, never asked)
+    /// or Ermine is not running.
+    fn marks_for(&self, q: &str) -> Vec<(usize, &Bookmark)> {
+        let low = q.trim().to_lowercase();
+        match &self.bookmarks {
+            Load::Ready(m) if !low.is_empty() && self.running == Some(true) => m
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| mark_hit(b, &low))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Bookmark `i`'s row: `title · host`, `tag` dim at the right. The
+    /// same at Bookmarks, the top and the main menu (3.27.0).
+    fn mark_row(&self, i: usize, b: &Bookmark, tag: String) -> Row {
+        Row::Node {
+            source: SourceId::Browser,
+            text: place(&None, &b.title, &b.url),
+            hint: String::new(),
+            tag,
+            id: MARK_ID | i as u64,
+            child: None,
+            dim: false,
+        }
     }
 
     fn node(&self, text: &str, hint: &str, id: u64, child: Option<usize>) -> Row {
@@ -1402,6 +1502,24 @@ impl BrowserSource {
             out.extend(self.jira_rows(q));
             if looks_url(q) {
                 out.push(self.node(&format!("Open: {q}"), self.open_hint(), OPEN_ID, None));
+            }
+            // 3.27.0: the bookmarks it matches, their folder the tag, then
+            // how many more Bookmarks has for it.
+            let marks = self.marks_for(q);
+            for &(i, b) in marks.iter().take(TOP_MARKS) {
+                out.push(self.mark_row(i, b, b.folder.clone()));
+            }
+            if marks.len() > TOP_MARKS {
+                let more = format!("{} more in Bookmarks", marks.len() - TOP_MARKS);
+                out.push(Row::Node {
+                    source: SourceId::Browser,
+                    text: more.clone(),
+                    hint: more,
+                    tag: String::new(),
+                    id: MORE_ID,
+                    child: None,
+                    dim: true,
+                });
             }
             for i in 0..self.engines.len() {
                 out.extend(self.engine_row(i, q));
@@ -1530,23 +1648,11 @@ impl BrowserSource {
         };
         let low = q.trim().to_lowercase();
         let mut out = Vec::new();
-        let mark_row = |i: usize, b: &Bookmark, tag: String| Row::Node {
-            source: SourceId::Browser,
-            text: place(&None, &b.title, &b.url),
-            hint: String::new(),
-            tag,
-            id: MARK_ID | i as u64,
-            child: None,
-            dim: false,
-        };
         // Typed text: every bookmark it matches, its folder as the tag.
         if !low.is_empty() {
             for (i, b) in marks.iter().enumerate() {
-                if [&b.title, &b.url, &b.folder]
-                    .iter()
-                    .any(|t| t.to_lowercase().contains(&low))
-                {
-                    out.push(mark_row(i, b, b.folder.clone()));
+                if mark_hit(b, &low) {
+                    out.push(self.mark_row(i, b, b.folder.clone()));
                 }
             }
             if out.is_empty() {
@@ -1579,7 +1685,7 @@ impl BrowserSource {
         }
         for (i, b) in marks.iter().enumerate() {
             if b.folder == folder {
-                out.push(mark_row(i, b, String::new()));
+                out.push(self.mark_row(i, b, String::new()));
             }
         }
         if out.is_empty() {
@@ -1822,7 +1928,9 @@ impl BrowserSource {
             Some(Row::Node {
                 id, child: None, ..
             }) if *id & EXTRA_ID != 0 => vec!["Enter run it".into()],
-            Some(Row::Node { child: Some(_), .. }) => vec!["Enter open".into()],
+            Some(Row::Node { child: Some(_), .. }) | Some(Row::Node { id: MORE_ID, .. }) => {
+                vec!["Enter open".into()]
+            }
             Some(Row::Node { id, .. }) if *id != INFO_ID => vec!["Enter".into()],
             _ => Vec::new(),
         }
@@ -1859,6 +1967,17 @@ impl Source for BrowserSource {
                 id: HELP_ID,
                 ..
             } => Action::Detail(HELP_ID),
+            // 3.27.0: `N more in Bookmarks`: Bookmarks, searched for the
+            // same text.
+            Row::Node {
+                source: SourceId::Browser,
+                id: MORE_ID,
+                ..
+            } => self
+                .top()
+                .iter()
+                .position(|t| *t == Top::Bookmarks)
+                .map_or(Action::Nothing, Action::DescendSearching),
             _ => self
                 .op(row, Where::Tab)
                 .map_or(Action::Nothing, Action::Browser),
@@ -1912,16 +2031,18 @@ impl Source for BrowserSource {
     /// Entered: the levels are listed afresh, and whether Ermine listens is
     /// asked (a connect to its socket: no process). A read of the features
     /// that failed is tried again; one that answered is kept for the run.
+    /// 3.27.0: the bookmarks are kept for the show (`on_show` drops them):
+    /// what the main menu read is what Bookmarks lists.
     fn on_open(&mut self) {
         self.receive();
         self.tabs = Load::Idle;
-        self.bookmarks = Load::Idle;
         self.extras_on = Load::Idle;
         if matches!(self.asked, Load::Failed(_)) {
             self.asked = Load::Idle;
         }
         if self.installed() {
             self.running = Some((self.probe)());
+            self.probed = true;
         }
     }
 
@@ -1932,6 +2053,10 @@ impl Source for BrowserSource {
         self.receive();
         let Some(&first) = path.first() else {
             self.ask_jira(wake);
+            // 3.27.0: the bookmarks typed text lists, once per show.
+            if self.bookmarks == Load::Idle && self.running == Some(true) {
+                self.ask_marks(wake);
+            }
             if self.asked == Load::Idle
                 && self.running == Some(true)
                 && known(&self.features).is_none()
@@ -1956,15 +2081,7 @@ impl Source for BrowserSource {
                     })
                 });
             }
-            Some(Top::Bookmarks) if self.bookmarks == Load::Idle => {
-                self.bookmarks = Load::Loading;
-                self.spawn(wake, args(&["--json", "bookmarks"]), |c| {
-                    Done::Bookmarks(match c {
-                        Called::Ok(out) => parse_bookmarks(&out).map_err(Called::Failed),
-                        e => Err(e),
-                    })
-                });
-            }
+            Some(Top::Bookmarks) if self.bookmarks == Load::Idle => self.ask_marks(wake),
             // Whether the running Ermine offers them: `extras.enabled`.
             Some(Top::Extensions) if self.extras_on == Load::Idle => {
                 self.extras_on = Load::Loading;
@@ -1979,6 +2096,20 @@ impl Source for BrowserSource {
                 });
             }
             _ => {}
+        }
+    }
+
+    /// 3.27.0: the main menu's search lists bookmarks too. Once per show,
+    /// whether Ermine listens (a connect, no process); running, its
+    /// bookmarks, once (`ask_marks`). Never per keystroke.
+    fn visit_root(&mut self, _query: &str, wake: &Waker) {
+        self.receive();
+        if !self.probed && self.installed() {
+            self.running = Some((self.probe)());
+            self.probed = true;
+        }
+        if self.bookmarks == Load::Idle && self.running == Some(true) {
+            self.ask_marks(wake);
         }
     }
 
@@ -1997,6 +2128,22 @@ impl Source for BrowserSource {
 }
 
 impl BrowserSource {
+    /// `ermine-cli --json bookmarks` on a thread: Bookmarks' list, and
+    /// (3.27.0) the typed bookmarks'. Without `ermine-cli` nothing runs and
+    /// none are listed.
+    fn ask_marks(&mut self, wake: &Waker) {
+        if self.cli.is_none() {
+            return;
+        }
+        self.bookmarks = Load::Loading;
+        self.spawn(wake, args(&["--json", "bookmarks"]), |c| {
+            Done::Bookmarks(match c {
+                Called::Ok(out) => parse_bookmarks(&out).map_err(Called::Failed),
+                e => Err(e),
+            })
+        });
+    }
+
     /// Issei's `jira-url`, once per run on a thread (3.26.0): only when
     /// config has no Jira address. Never per keypress.
     fn ask_jira(&mut self, wake: &Waker) {
@@ -2054,6 +2201,9 @@ pub(crate) mod tests {
         pub extras: bool,
         /// `--json version` names `private-tabs` (3.23.0's spec).
         pub private_tabs: AtomicBool,
+        /// `--json bookmarks`' answer (3.27.0): Ok the JSON (the fixture
+        /// by default), Err exit 1 with this line.
+        pub bookmarks: Mutex<Result<String, String>>,
     }
 
     impl Runner for FakeCli {
@@ -2077,7 +2227,10 @@ pub(crate) mod tests {
             let a: Vec<&str> = args.iter().map(String::as_str).collect();
             let text = match a.as_slice() {
                 ["--json", "tabs"] => TABS.to_string(),
-                ["--json", "bookmarks"] => BOOKMARKS.to_string(),
+                ["--json", "bookmarks"] => match self.bookmarks.lock().unwrap().clone() {
+                    Ok(t) => t,
+                    Err(e) => return (Some(1), Err(Failure::Exit(e))),
+                },
                 ["--json", "get", "extras.enabled"] => {
                     format!(r#"{{"name":"extras.enabled","value":{}}}"#, self.extras)
                 }
@@ -2134,6 +2287,7 @@ pub(crate) mod tests {
             down: AtomicBool::new(down),
             extras: true,
             private_tabs: AtomicBool::new(false),
+            bookmarks: Mutex::new(Ok(BOOKMARKS.to_string())),
         });
         let start = Arc::new(FakeStart::default());
         let b = BrowserSource::with(
@@ -2900,16 +3054,24 @@ pub(crate) mod tests {
             }
             let _ = b.root_rows(&q);
         }
-        // Entering again keeps what Ermine said.
+        // Entering again keeps what Ermine said, and (3.27.0) the
+        // bookmarks read for this show.
         b.on_open();
         settle_top(&mut b);
         b.visit(&[], "", &wake);
         std::thread::sleep(Duration::from_millis(20));
         assert_eq!(
-            cli.calls.lock().unwrap().clone(),
-            argv(&[&["--json", "version"]]),
-            "the features once, nothing per key"
+            sorted(&cli),
+            argv(&[&["--json", "bookmarks"], &["--json", "version"]]),
+            "the features once, the bookmarks once, nothing per key"
         );
+    }
+
+    /// The calls so far, sorted (two listings on threads end in any order).
+    fn sorted(cli: &FakeCli) -> Vec<Vec<String>> {
+        let mut v = cli.calls.lock().unwrap().clone();
+        v.sort();
+        v
     }
 
     #[test]
@@ -3312,9 +3474,9 @@ pub(crate) mod tests {
             "once"
         );
         assert_eq!(
-            cli.calls.lock().unwrap().clone(),
-            argv(&[&["--json", "version"]]),
-            "Ermine: the features once, nothing per key"
+            sorted(&cli),
+            argv(&[&["--json", "bookmarks"], &["--json", "version"]]),
+            "Ermine: the features once, the bookmarks once, nothing per key"
         );
         let (mut b, _, _) = fake(false);
         let f = with_issei(&mut b, Some(JIRA_URL));
@@ -3324,5 +3486,353 @@ pub(crate) mod tests {
         b.visit(&[], "proj-2134", &wake);
         assert_eq!(b.jira_base(), Some("https://other.example"));
         assert!(f.calls.lock().unwrap().is_empty());
+    }
+
+    // ───────── 3.27.0: typing finds bookmarks ─────────
+
+    /// The fixture's four bookmarks, seven more under docs.example.com
+    /// (in Docs and Docs/API) and a Jira issue's.
+    pub fn many_marks() -> String {
+        let mut v: Vec<serde_json::Value> = serde_json::from_str(BOOKMARKS).unwrap();
+        for i in 1..=7 {
+            v.push(serde_json::json!({
+                "url": format!("https://docs.example.com/{i}"),
+                "title": format!("Docs {i}"),
+                "folder": if i % 2 == 0 { "Docs" } else { "Docs/API" },
+                "added": "",
+                "key": null
+            }));
+        }
+        v.push(serde_json::json!({
+            "url": "https://jira.work.example/browse/PROJ-2134",
+            "title": "PROJ-2134 login bug",
+            "folder": "Work",
+            "added": "",
+            "key": null
+        }));
+        serde_json::Value::Array(v).to_string()
+    }
+
+    /// Visit the top (or the root) until the bookmarks are in or failed
+    /// (2 s at most).
+    fn settle_marks(b: &mut BrowserSource, root: bool) {
+        let wake: Waker = Arc::new(|| {});
+        let t = Instant::now();
+        loop {
+            if root {
+                b.visit_root("", &wake);
+            } else {
+                b.visit(&[], "", &wake);
+            }
+            if !matches!(b.bookmarks, Load::Idle | Load::Loading)
+                || t.elapsed() > Duration::from_secs(2)
+            {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// `rows`' tags.
+    fn tags(rows: &[Row]) -> Vec<String> {
+        rows.iter()
+            .map(|r| match r {
+                Row::Node { tag, .. } => tag.clone(),
+                _ => String::new(),
+            })
+            .collect()
+    }
+
+    /// How many `--json bookmarks` ran.
+    fn mark_calls(cli: &FakeCli) -> usize {
+        cli.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c[..] == ["--json", "bookmarks"])
+            .count()
+    }
+
+    #[test]
+    fn typed_text_at_the_top_lists_five_bookmarks_then_how_many_more() {
+        let (mut b, cli, _) = fake(false);
+        *cli.bookmarks.lock().unwrap() = Ok(many_marks());
+        b.set_jira("https://jira.work.example");
+        b.on_show();
+        b.on_open();
+        settle_marks(&mut b, false);
+        // After Open: and before the Search rows; five, then the rest.
+        let rows = b.rows_at(&[], 0, "docs.example.com");
+        assert_eq!(
+            texts(&rows),
+            [
+                "Open: docs.example.com",
+                "Docs 1 · docs.example.com",
+                "Docs 2 · docs.example.com",
+                "Docs 3 · docs.example.com",
+                "Docs 4 · docs.example.com",
+                "Docs 5 · docs.example.com",
+                "(2 more in Bookmarks)",
+                "Search Google: docs.example.com",
+            ]
+        );
+        // Its folder the tag, as at Bookmarks; the three keys.
+        assert_eq!(
+            tags(&rows)[1..6],
+            ["Docs/API", "Docs", "Docs/API", "Docs", "Docs/API"]
+        );
+        assert_eq!(
+            b.keys(Some(&rows[1])),
+            [
+                "Enter new tab",
+                "Shift+Enter new pane",
+                "Ctrl+Enter private"
+            ]
+        );
+        // `2 more in Bookmarks`: Bookmarks, searched for the same text,
+        // lists all seven.
+        let more = &rows[6];
+        let marks = position(&b, "Bookmarks");
+        assert_eq!(b.activate(more), Action::DescendSearching(marks));
+        assert_eq!(b.keys(Some(more)), ["Enter open"]);
+        for to in Where::ALL {
+            assert_eq!(b.op(more, to), None, "{to:?}");
+        }
+        assert_eq!(b.rows_at(&[marks], 0, "docs.example.com").len(), 7);
+        // Ignoring case, the name or the URL; after a Jira row.
+        let rows = b.rows_at(&[], 0, "proj-2134");
+        assert_eq!(
+            texts(&rows),
+            [
+                "Open PROJ-2134 in Jira",
+                "PROJ-2134 login bug · jira.work.example",
+                "Search Google: proj-2134",
+            ]
+        );
+        assert_eq!(
+            texts(&b.rows_at(&[], 0, "TEAM SPACE")),
+            [
+                "Team space · wiki.work.example",
+                "Search Google: TEAM SPACE"
+            ]
+        );
+        // Five or fewer: no `more` row. Nothing typed: the five rows.
+        let t = texts(&b.rows_at(&[], 0, "docs 7"));
+        assert_eq!(t, ["Docs 7 · docs.example.com", "Search Google: docs 7"]);
+        assert_eq!(
+            texts(&b.rows_at(&[], 0, "")),
+            ["New tab", "Tabs", "Bookmarks", "Extensions", "Help"]
+        );
+        assert_eq!(mark_calls(&cli), 1);
+    }
+
+    #[test]
+    fn the_root_search_lists_three_bookmarks_at_most_after_the_engines() {
+        let (mut b, cli, _) = fake(false);
+        *cli.bookmarks.lock().unwrap() = Ok(many_marks());
+        b.set_engines(&with_confluence(
+            &[Engine::google()],
+            "https://wiki.work.example/dosearchsite.action?queryString={}",
+        ));
+        b.on_show();
+        settle_marks(&mut b, true);
+        let rows = b.root_rows("Docs");
+        assert_eq!(
+            texts(&rows),
+            [
+                "Search Google: Docs",
+                "Search Confluence: Docs",
+                "Docs 1 · docs.example.com",
+                "Docs 2 · docs.example.com",
+                "Docs 3 · docs.example.com",
+            ]
+        );
+        assert_eq!(tags(&rows)[2..], [MARK_TAG, MARK_TAG, MARK_TAG]);
+        assert_eq!(MARK_TAG, "bookmark");
+        // No `more` row there; one character lists nothing.
+        assert!(!texts(&rows).iter().any(|t| t.contains("more")));
+        assert!(b.root_rows("d").is_empty());
+        assert_eq!(b.keys(Some(&rows[2])).len(), 3, "the three keys");
+        for to in Where::ALL {
+            assert_eq!(
+                b.op(&rows[2], to),
+                Some(Op::Bookmark {
+                    url: "https://docs.example.com/1".into(),
+                    to
+                }),
+                "{to:?}"
+            );
+        }
+        // The root's row opens as a bookmark does, Enter a new tab.
+        assert!(matches!(
+            b.activate(&rows[2]),
+            Action::Browser(Op::Bookmark { to: Where::Tab, .. })
+        ));
+        assert_eq!(
+            texts(&b.root_rows("tracker")),
+            [
+                "Search Google: tracker",
+                "Search Confluence: tracker",
+                "Tracker · tracker.example.org"
+            ]
+        );
+        assert_eq!(mark_calls(&cli), 1);
+    }
+
+    #[test]
+    fn each_key_on_a_typed_bookmark_row_runs_its_argv_the_url_one_argument() {
+        let raise: &[&str] = &["call", "window.raise"];
+        let version: &[&str] = &["--json", "version"];
+        let team = "https://wiki.work.example/display/TEAM";
+        let text = "Team space · wiki.work.example";
+        for root in [false, true] {
+            let got: Vec<Vec<Vec<String>>> = Where::ALL
+                .iter()
+                .map(|&to| {
+                    let (mut b, cli, start) = fake(false);
+                    cli.private_tabs
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                    b.on_show();
+                    let r = if root {
+                        settle_marks(&mut b, true);
+                        b.root_rows("team")
+                            .into_iter()
+                            .find(|r| matches!(r, Row::Node { text: t, .. } if t == text))
+                            .unwrap()
+                    } else {
+                        b.on_open();
+                        settle_marks(&mut b, false);
+                        settle_top(&mut b);
+                        row(&b, &[], "team", text)
+                    };
+                    let op = b.op(&r, to).unwrap();
+                    cli.calls.lock().unwrap().clear();
+                    b.driver().run(&op).unwrap();
+                    assert!(start.started.lock().unwrap().is_empty());
+                    cli.calls.lock().unwrap().clone()
+                })
+                .collect();
+            // Browser's top read Ermine's features on showing; the root
+            // did not, so its Ctrl+Enter asks first.
+            let private = if root {
+                argv(&[version, &["open", team, "--private"], raise])
+            } else {
+                argv(&[&["open", team, "--private"], raise])
+            };
+            assert_eq!(
+                got,
+                [
+                    argv(&[&["open", team], raise]),
+                    argv(&[&["pane-open", team], raise]),
+                    private,
+                ],
+                "root: {root}"
+            );
+        }
+    }
+
+    #[test]
+    fn typed_bookmarks_run_no_ermine_cli_per_keypress() {
+        let (mut b, cli, _) = fake(false);
+        *cli.bookmarks.lock().unwrap() = Ok(many_marks());
+        let wake: Waker = Arc::new(|| {});
+        // The root shows, then Browser, in one show: one listing.
+        b.on_show();
+        settle_marks(&mut b, true);
+        let mut q = String::new();
+        for c in "docs.example.com/3 team".chars() {
+            q.push(c);
+            b.visit_root(&q, &wake);
+            for r in b.root_rows(&q) {
+                let _ = b.keys(Some(&r));
+                for to in Where::ALL {
+                    let _ = b.op(&r, to);
+                }
+            }
+        }
+        b.on_open();
+        q.clear();
+        for c in "wiki docs proj-2134".chars() {
+            q.push(c);
+            b.visit(&[], &q, &wake);
+            for r in b.rows_at(&[], 0, &q) {
+                let _ = b.keys(Some(&r));
+                let _ = b.activate(&r);
+                for to in Where::ALL {
+                    let _ = b.op(&r, to);
+                }
+            }
+        }
+        // Bookmarks lists what was read.
+        let marks = position(&b, "Bookmarks");
+        b.visit(&[marks], "", &wake);
+        assert_eq!(texts(&b.rows_at(&[marks], 0, ""))[0], "Docs");
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(mark_calls(&cli), 1, "{:?}", cli.calls.lock().unwrap());
+        // The next show reads them again, once.
+        b.on_show();
+        for _ in 0..5 {
+            b.visit_root("do", &wake);
+        }
+        settle_marks(&mut b, true);
+        b.on_open();
+        for q in ["d", "do", "doc"] {
+            b.visit(&[], q, &wake);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(mark_calls(&cli), 2);
+    }
+
+    #[test]
+    fn ermine_down_or_a_failed_listing_gives_no_bookmark_rows_and_no_error_row() {
+        let no_marks = |rows: &[Row]| {
+            rows.iter().all(|r| match r {
+                Row::Node { id, dim, .. } => id & MARK_ID == 0 && *id != MORE_ID && !dim,
+                _ => true,
+            })
+        };
+        // Not running: the probe (a connect) says so, nothing is listed.
+        let (mut b, cli, _) = fake(true);
+        let wake: Waker = Arc::new(|| {});
+        b.on_show();
+        for _ in 0..3 {
+            b.visit_root("", &wake);
+        }
+        assert!(no_marks(&b.root_rows("team")));
+        assert_eq!(texts(&b.root_rows("team")), ["Search Google: team"]);
+        b.on_open();
+        for _ in 0..3 {
+            b.visit(&[], "team", &wake);
+        }
+        assert!(no_marks(&b.rows_at(&[], 0, "team")));
+        assert!(cli.calls.lock().unwrap().is_empty(), "nothing ran");
+        // A failed listing: no rows, no error row; Bookmarks says why.
+        for root in [true, false] {
+            let (mut b, cli, _) = fake(false);
+            *cli.bookmarks.lock().unwrap() =
+                Err("ermine-cli: bookmarks: the store is locked\n".into());
+            b.on_show();
+            if !root {
+                b.on_open();
+            }
+            settle_marks(&mut b, root);
+            assert!(matches!(b.bookmarks, Load::Failed(_)), "root: {root}");
+            assert!(no_marks(&b.root_rows("team")));
+            assert_eq!(texts(&b.root_rows("team")), ["Search Google: team"]);
+            let top = b.rows_at(&[], 0, "team");
+            assert!(no_marks(&top));
+            assert_eq!(texts(&top), ["Search Google: team"]);
+            let marks = position(&b, "Bookmarks");
+            let level = texts(&b.rows_at(&[marks], 0, ""));
+            assert_eq!(level.len(), 1);
+            assert!(level[0].contains("the store is locked"), "{level:?}");
+            assert_eq!(mark_calls(&cli), 1);
+        }
+        // No Ermine: nothing to list.
+        let (mut b, _) = absent();
+        b.on_show();
+        b.visit_root("", &wake);
+        assert_eq!(texts(&b.root_rows("team")), ["Search Google: team"]);
+        assert_eq!(texts(&b.rows_at(&[], 0, "team"))[0], "Search Google: team");
     }
 }

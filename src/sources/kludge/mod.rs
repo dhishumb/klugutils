@@ -706,7 +706,7 @@ pub enum Item {
     ExportCollection {
         collection: String,
     },
-    /// Postman or curl: Enter exports `collection` so.
+    /// Postman, curl or Hurl (3.27.0): Enter exports `collection` so.
     ExportAs {
         collection: String,
         format: &'static str,
@@ -3299,7 +3299,7 @@ impl KludgeSource {
             },
             Item::Export => match self.export_ok() {
                 Some(false) => super::http::export::older(self.version),
-                _ => "Postman or curl, into ~/Downloads".into(),
+                _ => "Postman, curl or Hurl, into ~/Downloads".into(),
             },
             _ => node.hint.clone(),
         };
@@ -3309,6 +3309,12 @@ impl KludgeSource {
             Some(r) if matches!(node.item, Item::Folder { .. }) => run_tag(r),
             _ => tag,
         };
+        // 3.27.0: a format this Kludge cannot write (Hurl before 8.2.0) is
+        // dim and says what it needs.
+        let (hint, dim) = match self.export_gate(&node.item) {
+            Some(why) => (why, true),
+            None => (hint, false),
+        };
         Row::Node {
             source: self.sid(),
             text,
@@ -3316,7 +3322,7 @@ impl KludgeSource {
             tag,
             id: n as u64,
             child,
-            dim: false,
+            dim,
         }
     }
 

@@ -118,6 +118,9 @@ pub enum Action {
     Container(ContainerOp),
     /// Open child `n` of the current level (a tree source's group row).
     Descend(usize),
+    /// The same with the search kept as typed (3.27.0: Browser's `N more
+    /// in Bookmarks` opens Bookmarks searched for it).
+    DescendSearching(usize),
     /// Show the detail view of this row (`id` names it to its source).
     Detail(u64),
     /// Something only Kludge does: a run, a profile, a Ply session.
