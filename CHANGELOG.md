@@ -6,14 +6,11 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-Upgrading: nothing to run - the profile var's new `placeholder` field is a serde default (an older row loads, and saves, byte for byte), so no conversion; existing profiles are not back-filled.
+## [8.2.0] — 2026-11-12
 
-Upgrading: automatic, nothing to run. `INDEX_VERSION` is now `8`: the
-server's upgrade pass re-runs every indexed root once in the background
-on its first start (nothing is re-cut or re-embedded; each root's run
-sweeps the orphans an earlier cut-short run left - about 80 ms for a
-5,000-chunk root - and the status row says `index: upgrading to ...`
-meanwhile). No `!index --reset`, no `kludge kg index`.
+Upgrading: `git fetch --tags && git checkout v8.2.0 && ./scripts/install.sh --upgrade && kludge server restart` - nothing else. The code index converts itself (`INDEX_VERSION` 8: on the first start each indexed root is re-run once in the background, a sweep only - nothing re-cut or re-embedded; the status row says `index: upgrading to ...`). The profile var's new `placeholder` field is a serde default (an older row loads and saves unchanged; existing profiles are not back-filled). The protocol stays 23.
+
+Editor scrolling, measured and cut (see Performance); `<leader> <leader> q` quits from anywhere; a new profile key reaches every profile empty; `kludge http export --format hurl`; an index run cut short is finished by the next start.
 
 ### Added
 
@@ -122,8 +119,6 @@ meanwhile). No `!index --reset`, no `kludge kg index`.
     pass from 5 -> 58 -> 129-138 ms (the sweep), conversion 7 -> 8 78 ms,
     hybrid search median 2.66 -> 2.52-2.61 ms.
 
-## [8.1.0] — 2026-11-12
-
 ### Performance
 
 Scrolling: the Editor's key-to-frame through the daemon, measured and
@@ -177,6 +172,7 @@ local model's CPU path keeps its own pool at the default class (probe
 p95 ~5 ms while it drafts; the Metal path, the macOS default, uses
 under 10% of a core).
 
+## [8.1.0] — 2026-11-12
 
 Upgrading: `git fetch --tags && git checkout v8.1.0 && ./scripts/install.sh --upgrade` (a data change that needs nothing: the new KV table `http/entries` is written the first time an entry is saved; the client/server protocol is now 23, so restart the server: `kludge server restart`).
 
