@@ -169,3 +169,21 @@ Match the surrounding code's style and its comment density. Header docs quote th
 - Run every gate in "Tests that must pass". Run the live read-only `gh` checks in Measurement and report the numbers.
 - Do not commit; the session commits.
 - Report any departure from this plan, with its reason.
+
+## As built (v3.28.0, 1daafff)
+- **Gates:** all pass. 694 tests; audit clean; the Windows check passes.
+- **Live, read-only (github.com as dhishumb):**
+  - Mine: 0 PRs in 1.4 s.
+  - Review: 0 PRs in 1.2 s.
+  - My repos: 17 clones under `~/source` (the scan took 29 ms), 1 batch with a 398-character query, 14 PRs in 1.1 s.
+- **Search cap:** queries worked up to 214 repos (5760 characters). Above that GitHub answered 502, and from about 6500 characters 414. Pluck batches at 3000 characters or 100 repos, whichever comes first.
+- **Departures, accepted:**
+  - Matching is words-in-order substrings (stricter than Ermine's scored fuzzy, as this plan's test asks).
+  - A rate-limit row says to try again with Ctrl+r.
+  - Typed text no longer matches the fixed rows.
+  - `pr` at Browser's top lists every matching PR, with no cap.
+  - "updated N min ago" is the last row of each list.
+  - Refreshes run one at a time.
+  - Mixed credential and other dropped headers read "(your presets supply Authorization)".
+  - USER_GUIDE and DEVELOPER docs were updated as well.
+- **Not verified:** tabs against a real Ermine, the Orgs list live, GitHub Enterprise, and anything on screen.
