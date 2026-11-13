@@ -310,3 +310,9 @@ See Design 1-2 and the 3.25.3 tests; the rules are as for 3.23.0.
 - **Code search** leaves out a root until its first index run finishes. No CLI change.
 - **Kludge 8.2.1**, which only changes how its language servers are scheduled, follows. Kludge's session installs it.
 - **Install order:** Kludge 8.2.x (by its session, or with the others), Issei 3.1.0, Pluck 3.27.1.
+
+## Kludge 8.3.0 (tag v8.3.0, 5a6b917, protocol 24), checked against Pluck
+- **Protocol 24** (only `KgIndexStats` grew). Pluck only runs the `kludge` CLI and never opens Kludge's socket, so the protocol doesn't touch it.
+- **`kg index --json`** gains `files_walked`, `files_same_content` and `skipped {…}`. Pluck runs `kg index --all` / `kg index <root>` without `--json` and shows the text, so the new `kept out: …` line just appears in that output.
+- **The index leaves out more** (lock files, minified and generated files, vendored code, build output). `kg search` and `ask` return fewer junk hits, and Pluck's parsing is unchanged. `kg roots` grows as Editor opens repos; Pluck reads it as before.
+- **Pluck needs no change.** Kludge's session installs 8.3.0 itself.
