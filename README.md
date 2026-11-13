@@ -45,18 +45,22 @@ short-lived clients that talk to it over a private Unix socket
   opens, `Left`/`Esc` comes back. `Ctrl+Shift+v` still goes straight to
   the clipboard. Reading views (JSON, code, a run, an answer) open in an
   expanded, floating viewer; `Ctrl+Shift+m` keeps a kind compact.
-- **Browser** — tabs, panes and web searches in
-  Ermine through `ermine-cli`:
-  five rows (New tab, Tabs, Bookmarks, Extensions, Help); typing gives a
-  `Search Google: …` row per engine (Confluence once its address is in
-  Settings) and, for an address, `Open: …` first. On every row that
-  opens a page `Enter` is a new tab, `Shift+Enter` a pane, `Ctrl+Enter`
-  private. Tabs lists every tab and pane, Bookmarks go by folder, and
-  Ermine's extras (`:jump`, `:prs`, `:term`). Two characters typed at
-  the main menu add a `Search Google: …` row. Typing also lists the
-  bookmarks it matches (3.27.0: five in Browser, three at the main menu,
-  read once per show). Without Ermine, searches
-  open in the default browser.
+- **Browser** — a jump list over Ermine, through `ermine-cli`, and your
+  pull requests through `gh` (3.28.0): the top lists every tab and pane
+  labelled as Ermine's `:jump` labels them (`t3`, `t3.2`, `w2:t1`;
+  `Enter` goes to it), then **Pull requests** (Mine, Waiting on my
+  review, My repos: every open one in your local clones, Orgs),
+  **Bookmarks** (by folder) and **New tab**. Typing lists the Jira rows
+  and `Open: …`, every tab and pane it matches, five bookmarks, five pull
+  requests and a `Search Google: …` row per engine (Confluence once its
+  address is in Settings); each word must appear in order (`work board`
+  finds `Work/Jira/Board`), a leading `pr` lists only pull requests
+  (`pr retry`, `#812`). On every row that opens a page `Enter` is a new
+  tab, `Shift+Enter` a pane, `Ctrl+Enter` private. Pull requests are
+  cached for 5 minutes; `Ctrl+r` refreshes. Two characters typed at the
+  main menu add the Search rows and three tabs, bookmarks and pull
+  requests at most. Without Ermine, searches and pull requests open in
+  the default browser.
 - **Notes** — `Ctrl+Shift+n` (or `pluck note`) opens the panel as a
   small editor: a label, `Enter`, the body; `Esc` or `Ctrl+Enter` saves,
   and it autosaves a second after you stop typing. The **Notes** source

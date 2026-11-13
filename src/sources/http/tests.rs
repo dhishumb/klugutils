@@ -2718,3 +2718,43 @@ fn before_kludge_8_1_the_curl_form_is_as_before() {
     assert!(!form.is_flow());
     assert_eq!(form.fields(), form::Field::REQUEST);
 }
+
+/// 3.28.0 (Kludge 8.3.1): credentials are never imported; `dropped`
+/// names them first and the form's line says the presets supply them.
+#[test]
+fn left_out_names_what_kludge_dropped_and_that_the_presets_supply_a_credential() {
+    let request = crate::sources::kludge::parse::curl_preview(include_str!(
+        "../testdata/kludge-8.3.1-spec-import-dropped.json"
+    ))
+    .unwrap();
+    assert_eq!(request.dropped, ["Authorization"]);
+    assert_eq!(request.auth, None);
+    let entry = crate::sources::kludge::parse::curl_preview(include_str!(
+        "../testdata/kludge-8.3.1-spec-import-dropped-entry.json"
+    ))
+    .unwrap();
+    assert!(entry.is_flow());
+    assert_eq!(entry.dropped, ["Authorization", "X-Tenant"]);
+    let v = |d: &[&str]| d.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    assert_eq!(
+        form::left_out(&request.dropped).as_deref(),
+        Some("Left out: Authorization (your presets supply it)")
+    );
+    assert_eq!(
+        form::left_out(&entry.dropped).as_deref(),
+        Some("Left out: Authorization, X-Tenant (your presets supply Authorization)")
+    );
+    assert_eq!(
+        form::left_out(&v(&["Cookie"])).as_deref(),
+        Some("Left out: Cookie")
+    );
+    assert_eq!(
+        form::left_out(&v(&["Cookie", "X-Tenant"])).as_deref(),
+        Some("Left out: Cookie, X-Tenant")
+    );
+    assert_eq!(
+        form::left_out(&v(&["authorization", "Proxy-Authorization"])).as_deref(),
+        Some("Left out: authorization, Proxy-Authorization (your presets supply them)")
+    );
+    assert_eq!(form::left_out(&[]), None);
+}

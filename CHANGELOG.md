@@ -1,5 +1,101 @@
 # Changelog
 
+## v3.28.0 — 2026-11-13
+
+- **Browser's top is a jump list.** "seconding the browser stuff is just
+  not helpful right now ... the idea is to use ermine and broser in pluck
+  for easy access ... the :jump is good but i want to that and search in
+  pluck and not use ermines if it makes sense." With nothing typed,
+  Browser lists every tab and pane of every Ermine window (`ermine-cli
+  --json tabs`), labelled as Ermine's `:jump` labels them (`t3` a tab of
+  the active window, `t3.2` a pane, listed for a tab with several,
+  `w2:t1` a tab of window 2), then a line, **Pull requests ›**,
+  **Bookmarks ›** and **New tab**. `Enter` on a tab or pane goes to it,
+  as the old Tabs rows did. The tabs are read once per panel show while
+  Ermine runs, as the bookmarks are; not running, the section is one
+  row, `Ermine isn't running · Enter starts it`, and nothing typed
+  starts Ermine.
+  - **Gone:** Tabs (it is the top now), Extensions (`:jump`, `:prs`,
+    `:term`) and Help. Setting up Confluence is in Settings › Browser's
+    text. The only `:command` Pluck sends is the fixed `:open -p`.
+- **Typing in Browser finds tabs, bookmarks and pull requests.** "also
+  can pluck have its own search to get to where i want to go." In order:
+  the Jira rows and `Open: …`; every tab and pane it matches; five
+  bookmarks, then `N more in Bookmarks`; five pull requests, then `N
+  more in Pull requests` (`Enter` opens Pull requests searched for the
+  same text); the Search rows. Matching is Ermine's: each typed word
+  appears, in order and in any case, in the label, title or address (a
+  bookmark's folder too; a pull request's `owner/repo#N`, title and
+  author), and a label that starts with the text comes first. So `work
+  board` finds `Work/Jira/Board`, and not `Board/Work`; this replaces
+  3.27.0's substring match. `#812` is pull request 812. A typed jump
+  label (`t2.3`) is no address.
+  - **`pr`:** "the prs should be pr maybe?" A leading `pr` or `prs`
+    (then a space or nothing) lists only pull requests, the rest
+    filtering them: `pr`, `PR retry`. `PRAB-21` stays a Jira key and
+    `print` is words.
+  - **The main menu's search** adds three tabs or panes (tagged `tab`,
+    `pane`) and three pull requests (`PR · author · age`) at most to
+    3.27.0's three bookmarks, the same rows with the same keys; `pr`
+    works there too.
+- **Pull requests.** "it has shortcuts for author and all open prs which
+  are the most useful ones. we dont do prs where there is indivudual
+  assignment." Four lists, each `gh search prs --state=open --json
+  number,title,repository,url,author,updatedAt,isDraft --limit 100`:
+  **Mine** (`--author=@me`), **Waiting on my review**
+  (`--review-requested=@me`), **My repos** (`--repo owner/name` for each
+  local clone) and **Orgs** (`--owner <org>` for each of Settings ›
+  Browser › Pull request orgs; none set, the row says so). A row is
+  `owner/repo#812  title`, `author · 3h · draft` at the right, newest
+  first; it opens as any page (`Enter` a tab, `Shift+Enter` a pane,
+  `Ctrl+Enter` private) and starts Ermine when it is not running. No
+  Assigned to me.
+  - **Host and clones** are Ermine's extras': Settings › Browser ›
+    **GitHub host** (`browser_github_host`), else `~/.ermine/extras.toml`
+    `[github] host` (read only, once per run), else `github.com`; every
+    `gh` call has `GH_HOST` set to it. `gh` is found on `$PATH`, then
+    `/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin`. A clone is a
+    directory up to four levels under **Clone roots**
+    (`browser_repo_roots`, else extras.toml's `[repos] roots`, else
+    `~/source`; hidden directories, `node_modules`, `target`, `vendor`,
+    `build`, `dist` and `Library` skipped) whose `.git/config` `origin`
+    names a repository on the host; found once per run and again on
+    `Ctrl+r` in Pull requests.
+  - **Batches:** GitHub caps a search's length, so My repos sends its
+    `--repo` qualifiers in batches of at most 3000 characters of query
+    and 100 repositories, one after another, the answers merged by URL.
+    Measured live (gh 2.92.0, github.com, distinct repositories): 214
+    repositories (5760 characters) answered; 216 (5816) and more got
+    HTTP 502 every time, and from 241 (6534) HTTP 414.
+  - **No `gh`, no login:** each list is one grey row saying what to run
+    (`brew install gh`, `gh auth login --hostname <host>`). Pluck never
+    runs `gh auth`. GitHub's rate limit says to try again in a few
+    minutes.
+  - **Cached in the daemon for 5 minutes:** Browser's top and Pull
+    requests show the cache at once (`updated 3 min ago`) and refresh
+    what is stale in the background, one list after another; `Ctrl+r`
+    refreshes now. The main menu refreshes Mine and Review when they are
+    15 minutes old. Typing never runs `gh`. The log has the verb, the
+    list, the exit code and the time, never a URL, repository or token.
+  - **Live, read-only, on the home Mac:** Mine 0 pull requests (exit 0,
+    1373 ms), Waiting on my review 0 (exit 0, 1167 ms), My repos 17
+    clones under `~/source` in 1 batch (query 398 characters), 14 pull
+    requests (exit 0, 1117 ms). Orgs is tested with a fake `gh` only (no
+    org set here). Tab listing is tested with fakes (Ermine was not
+    running).
+- **Curl import: credentials are left out, and the preview says so**
+  (Kludge 8.3.1). "when importing from a curl from bruno it copies over
+  the authorization. that needs to not be part of our import since it
+  comes form our presets." Kludge 8.3.1 reads Bruno's curl (`--url`,
+  combined short flags, CRLF) and never imports `Authorization`,
+  `Proxy-Authorization`, `-u`, `--oauth2-bearer` or URL userinfo. The
+  preview's last line names what it left out: `Left out: Authorization
+  (your presets supply it)` when a credential is among them, else `Left
+  out: Cookie, X-Tenant`; nothing left out, no line. A flow's preview
+  says it the same way (it said `dropped` before). Built against Kludge
+  8.3.1's contract as its session gave it (not yet released): the
+  fixtures are spec, not a live read.
+
 ## v3.27.1 — 2026-11-12
 
 - **A profile key Kludge 8.2.0 adds as a placeholder reads `not set

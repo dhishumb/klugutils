@@ -158,6 +158,17 @@ pub struct Config {
     /// (3.26.0: `https://jira.work.example`). Empty (the default) means
     /// Issei's `jira-url`, read once per run.
     pub browser_jira: String,
+    /// The GitHub host Browser › Pull requests asks (3.28.0:
+    /// `github.work.example`). Empty (the default) means Ermine's
+    /// `~/.ermine/extras.toml` `[github] host`, else `github.com`.
+    pub browser_github_host: String,
+    /// Where Pull requests › My repos looks for clones (3.28.0, `~` for
+    /// home). Empty (the default) means extras.toml's `[repos] roots`,
+    /// else `~/source`.
+    pub browser_repo_roots: Vec<String>,
+    /// The orgs Pull requests › Orgs lists (3.28.0). Empty: that row says
+    /// to set them.
+    pub browser_pr_orgs: Vec<String>,
     /// The root said once (3.22.0) that the menu is grouped now.
     pub seen_menu_322: bool,
     /// The expanded viewer's size (3.22.0) as fractions of the visible
@@ -265,6 +276,9 @@ impl Default for Config {
             browser_hotkey: String::new(),
             browser_engines: vec![Engine::google()],
             browser_jira: String::new(),
+            browser_github_host: String::new(),
+            browser_repo_roots: Vec::new(),
+            browser_pr_orgs: Vec::new(),
             seen_menu_322: false,
             viewer_width: Frac(0.72),
             viewer_height: Frac(0.78),
@@ -537,6 +551,18 @@ impl Config {
                 String::new()
             }
         };
+        // 3.28.0: a GitHub host Pull requests could not ask is dropped
+        // (extras.toml's is used then); roots and orgs trimmed, each once.
+        self.browser_github_host =
+            match crate::sources::github::clean_host(&self.browser_github_host) {
+                Ok(h) => h,
+                Err(why) => {
+                    say!("browser_github_host dropped ({why}); extras.toml's is used");
+                    String::new()
+                }
+            };
+        self.browser_repo_roots = crate::sources::github::each_once(&self.browser_repo_roots);
+        self.browser_pr_orgs = crate::sources::github::each_once(&self.browser_pr_orgs);
         let frac = |f: Frac, d: Frac| {
             if f.0.is_finite() {
                 Frac(f.0.clamp(0.3, 1.0))
@@ -815,6 +841,29 @@ mod tests {
             (bad.viewer_width, bad.viewer_height),
             (Frac(1.0), Frac(0.3))
         );
+    }
+
+    #[test]
+    fn the_3_28_github_keys_default_empty_and_are_cleaned() {
+        // 3.27.1 wrote none: empty (extras.toml's, else github.com and
+        // ~/source; no orgs), and the file is not rewritten for it.
+        let (cfg, rewrite) = parse(r#"{"browser_jira": ""}"#).unwrap();
+        assert!(!rewrite);
+        assert_eq!(cfg.browser_github_host, "");
+        assert!(cfg.browser_repo_roots.is_empty() && cfg.browser_pr_orgs.is_empty());
+        let (cfg, rewrite) = parse(
+            r#"{"browser_github_host": " HTTPS://GHE.Work.Example/ ",
+                "browser_repo_roots": [" ~/source ", "", "~/My Projects", "~/source"],
+                "browser_pr_orgs": ["acme", " acme ", "octo"]}"#,
+        )
+        .unwrap();
+        assert!(rewrite);
+        assert_eq!(cfg.browser_github_host, "ghe.work.example");
+        assert_eq!(cfg.browser_repo_roots, ["~/source", "~/My Projects"]);
+        assert_eq!(cfg.browser_pr_orgs, ["acme", "octo"]);
+        // A host Pull requests could not ask: dropped.
+        let (cfg, _) = parse(r#"{"browser_github_host": "github.com/acme"}"#).unwrap();
+        assert_eq!(cfg.browser_github_host, "");
     }
 
     #[test]

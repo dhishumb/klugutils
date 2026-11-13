@@ -30,6 +30,16 @@
 //! replace it (`--replace`), or another name. `kind: "request"` imports
 //! as before. Before 8.1.0 the form is as before.
 //!
+//! 3.28.0 (Kludge 8.3.1, plan `docs/plans/pluck-browser-jump-prs.md`):
+//! "when importing from a curl from bruno it copies over the
+//! authorization. that needs to not be part of our import since it comes
+//! form our presets" (the user). Kludge 8.3.1 never imports a credential
+//! (`Authorization`, `Proxy-Authorization`, `-u`, `--oauth2-bearer`, URL
+//! userinfo): they are in the dry run's `dropped`, credentials first, and
+//! `auth` is null. The preview says so (`left_out`): `Left out:
+//! Authorization (your presets supply it)` when a credential is among
+//! them, else `Left out: Cookie, X-Tenant`; nothing left out, no line.
+//!
 //! The text fields live here, with the preview and Kludge's refusals;
 //! which field has the keyboard is the panel's.
 
@@ -50,6 +60,34 @@ pub const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(400);
 pub const SUGGESTIONS: usize = 5;
 /// What the form says when this Kludge cannot name things.
 pub const OLDER: &str = "needs a newer Kludge to name the collection and request";
+
+/// The headers Kludge 8.3.1 leaves out as credentials (the presets
+/// supply them); any case.
+pub const CREDENTIALS: [&str; 2] = ["Authorization", "Proxy-Authorization"];
+
+/// The preview's line for a dry run's `dropped` (3.28.0): `Left out:
+/// Authorization (your presets supply it)`, `Left out: Authorization,
+/// X-Tenant (your presets supply Authorization)`, `Left out: Cookie`;
+/// None when nothing was left out.
+pub fn left_out(dropped: &[String]) -> Option<String> {
+    if dropped.is_empty() {
+        return None;
+    }
+    let creds: Vec<&str> = dropped
+        .iter()
+        .map(String::as_str)
+        .filter(|d| CREDENTIALS.iter().any(|c| c.eq_ignore_ascii_case(d)))
+        .collect();
+    let all = dropped.join(", ");
+    Some(match creds.len() {
+        0 => format!("Left out: {all}"),
+        _ if creds.len() == dropped.len() && creds.len() == 1 => {
+            format!("Left out: {all} (your presets supply it)")
+        }
+        _ if creds.len() == dropped.len() => format!("Left out: {all} (your presets supply them)"),
+        _ => format!("Left out: {all} (your presets supply {})", creds.join(", ")),
+    })
+}
 
 /// The form's fields, top to bottom (the preview between the command
 /// and the collection is read-only).

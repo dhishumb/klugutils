@@ -55,6 +55,12 @@ pub struct Form {
     /// the last one saved said.
     jira: Option<String>,
     jira_said: Option<(bool, String)>,
+    /// Settings › Browser's GitHub host, clone roots and orgs while typed
+    /// (3.28.0), and what the last host saved said.
+    github_host: Option<String>,
+    github_said: Option<(bool, String)>,
+    repo_roots: Option<String>,
+    pr_orgs: Option<String>,
     /// An engine's template while typed, by its place in the list.
     engine_drafts: std::collections::HashMap<usize, Option<String>>,
     /// A new engine: its name and template, and why it was refused.
@@ -458,6 +464,67 @@ impl Form {
             };
             ui.label(RichText::new(said).size(10.5).color(c));
         }
+        // Pull requests (3.28.0): the GitHub host, where clones are, the
+        // orgs. Empty host and roots: Ermine's extras.toml, else
+        // github.com and ~/source.
+        if let Some(v) = hotkey_row_inner(
+            ui,
+            "GitHub host",
+            &mut self.github_host,
+            &cfg.browser_github_host,
+            "empty = Ermine's extras.toml, else github.com",
+            true,
+        ) {
+            self.github_said = Some(match crate::sources::github::clean_host(&v) {
+                Ok(h) => {
+                    cfg.browser_github_host = h.clone();
+                    let said = if h.is_empty() {
+                        "empty: Ermine's extras.toml [github] host, else github.com".to_string()
+                    } else {
+                        format!(
+                            "gh runs with GH_HOST={h}; log in with gh auth login --hostname {h}"
+                        )
+                    };
+                    save(e, |c| c.browser_github_host = h);
+                    (true, said)
+                }
+                Err(why) => (false, why),
+            });
+        }
+        if let Some((ok, said)) = &self.github_said {
+            let c = if *ok {
+                ui.visuals().weak_text_color()
+            } else {
+                egui::Color32::from_rgb(220, 90, 80)
+            };
+            ui.label(RichText::new(said).size(10.5).color(c));
+        }
+        let roots = cfg.browser_repo_roots.join(", ");
+        if let Some(v) = hotkey_row_inner(
+            ui,
+            "Clone roots",
+            &mut self.repo_roots,
+            &roots,
+            "empty = extras.toml's roots, else ~/source · comma-separated",
+            true,
+        ) {
+            let all = crate::sources::github::split_roots(&v);
+            cfg.browser_repo_roots = all.clone();
+            save(e, |c| c.browser_repo_roots = all);
+        }
+        let orgs = cfg.browser_pr_orgs.join(", ");
+        if let Some(v) = hotkey_row_inner(
+            ui,
+            "Pull request orgs",
+            &mut self.pr_orgs,
+            &orgs,
+            "acme, octo · Pull requests › Orgs lists their open ones",
+            true,
+        ) {
+            let all = crate::sources::github::split_list(&v);
+            cfg.browser_pr_orgs = all.clone();
+            save(e, |c| c.browser_pr_orgs = all);
+        }
         // The engines: each a `Search <name>…` row; the template edited
         // in place (saved when the field is left), or removed.
         let mut remove = None;
@@ -535,7 +602,10 @@ impl Form {
              (/wiki/search), any other Server's (/dosearchsite.action). Pluck never calls \
              Confluence: Ermine opens the page, with Ermine's sign-in. Jira: a key typed in \
              Browser (proj-2134) is Open PROJ-2134 in Jira, first; @userid (or @me) is Jira: \
-             assigned to userid. Left empty, Issei's jira-url is used.",
+             assigned to userid. Left empty, Issei's jira-url is used. Pull requests: gh search \
+             prs on the GitHub host (Mine, Waiting on my review, My repos: the clones under the \
+             roots, four levels deep; Orgs: the orgs above), cached 5 minutes, Ctrl+r refreshes. \
+             Pluck never runs gh auth: log in with gh auth login --hostname <host> in a terminal.",
         );
     }
 }

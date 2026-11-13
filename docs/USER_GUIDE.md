@@ -268,9 +268,86 @@ Extensions              › Jump to a tab or bookmark (:jump), Pull requests (:p
 Help                      the keys; setting up Confluence search
 ```
 
+3.28.0: "seconding the browser stuff is just not helpful right now ...
+the idea is to use ermine and broser in pluck for easy access ... the
+:jump is good but i want to that and search in pluck and not use ermines
+if it makes sense. also can pluck have its own search to get to where i
+want to go". Browser's top is now a jump list, and Tabs, Extensions and
+Help are gone (setting up Confluence is in Settings › Browser):
+
+```
+Browser          type: tabs, bookmarks, PRs, PROJ-12, @user, words
+  t1   Jira board · work.atlassian.net
+  t2   PR #812 fix retry · github.com
+  t2.2 Grafana · grafana.work
+  ──
+  Pull requests  ›   mine · review · my repos · orgs
+  Bookmarks      ›
+  New tab
+```
+
+- **The jump rows** are every tab and pane of every Ermine window
+  (`ermine-cli --json tabs`), labelled as Ermine's `:jump` labels them:
+  `t3` a tab of the active window, `t3.2` its second pane (panes are
+  listed only for a tab with several), `w2:t1` the first tab of window
+  2. `Enter` goes to it and raises Ermine. They are read once each time
+  the panel shows, with Ermine running, never on a key; `Ctrl+r` at the
+  top reads them again. Ermine not running: the section is one row,
+  `Ermine isn't running · Enter starts it`.
+- **Typing** in Browser lists, in this order: `Open PROJ-2134 in Jira`,
+  `Jira: assigned to …` and `Open: <address>`; every tab and pane it
+  matches; the bookmarks it matches (five, then `N more in Bookmarks`);
+  the pull requests it matches (five, then `N more in Pull requests`,
+  which opens Pull requests searched for the same text); the
+  `Search <engine>: …` rows. Each word you type must appear, in order and
+  in any case, in the label, the title or the address (a bookmark's
+  folder too; a pull request's `owner/repo#N`, title and author), so
+  `work board` finds `Work/Jira/Board` but not `Board/Work`; rows whose
+  label starts with what you typed come first. `#812` is pull request
+  812.
+- **`pr`**: a leading `pr` or `prs` (any case, then a space or nothing)
+  lists only pull requests, the rest of what you typed filtering them:
+  `pr`, `PR retry`. A Jira key such as `PRAB-21` is not one (no space
+  after `pr`), nor is `print`.
+- **Pull requests** has four lists, each `gh search prs --state=open`
+  (100 at most), newest first, each row `owner/repo#812  title` with
+  `author · 3h · draft` at the right:
+
+  | List | What it asks `gh` |
+  | --- | --- |
+  | Mine | `--author=@me` |
+  | Waiting on my review | `--review-requested=@me` |
+  | My repos | `--repo owner/name` for each local clone |
+  | Orgs | `--owner <org>` for each org in Settings › Browser › Pull request orgs |
+
+  A pull request opens as any page (`Enter` a new tab, `Shift+Enter` a
+  pane, `Ctrl+Enter` private) and starts Ermine when it is not running.
+  "Assigned to me" is not offered. The GitHub host is Settings › Browser
+  › **GitHub host**, else Ermine's `~/.ermine/extras.toml` `[github]
+  host`, else `github.com`, and every `gh` call runs with `GH_HOST` set
+  to it. A local clone is a directory up to four levels under Settings ›
+  Browser › **Clone roots** (else extras.toml's `[repos] roots`, else
+  `~/source`) whose `.git/config` names a repository on that host as
+  `origin`; hidden directories, `node_modules`, `target`, `vendor`,
+  `build`, `dist` and `Library` are skipped. The clones are found once
+  per run (and again on `Ctrl+r` in Pull requests), and asked for in
+  batches, since GitHub caps how long a search can be. Without `gh`, or
+  without a login, each list is one grey row saying what to run (`brew
+  install gh`, `gh auth login --hostname <host>`); Pluck never runs `gh
+  auth` itself.
+- **Cached for 5 minutes.** Browser's top and Pull requests show what
+  was read last at once (`updated 3 min ago`) and read again in the
+  background when it is older; `Ctrl+r` in Pull requests reads it now.
+  The main menu reads Mine and Review again when they are 15 minutes
+  old. Typing never runs `gh`.
+- **The main menu's search** (two characters or more) lists, after the
+  Search rows, three tabs or panes (tagged `tab`, `pane`), three
+  bookmarks (`bookmark`) and three pull requests (`PR · author · age`)
+  at most; `pr` works there too.
+
 - **Where a page opens.** On every row that opens a page (New tab, a
-  search, Open, a bookmark, and the main menu's `Search Google: …`
-  rows) the keys are the same:
+  search, Open, a bookmark, a pull request, and the main menu's `Search
+  Google: …` rows) the keys are the same:
 
   | Key           | Opens it                                  |
   | ------------- | ----------------------------------------- |
@@ -278,9 +355,9 @@ Help                      the keys; setting up Confluence search
   | `Shift+Enter` | in a new pane beside the page, in the current tab |
   | `Ctrl+Enter`  | private                                   |
 
-  The footer shows them while such a row is selected. On a tab, `Enter`
-  goes to it, and on an extension it runs it; `Shift+Enter` and
-  `Ctrl+Enter` there only say they do nothing.
+  The footer shows them while such a row is selected. On a tab or a
+  pane, `Enter` goes to it; `Shift+Enter` and `Ctrl+Enter` there only
+  say they do nothing.
 - **Searching.** Type in Browser's search field: the rows are
   `Search Google: <what you typed>` (one per engine), then the rows above
   that match. When what you typed is an address (it starts with a scheme
@@ -292,7 +369,7 @@ Help                      the keys; setting up Confluence search
   default) opens Browser ready to type: the hotkey, the words, `Enter`.
 - **Private.** With an Ermine that has private tabs (its `ermine-cli
   --json version` lists `private-tabs`), `Ctrl+Enter` opens the page in
-  a private tab; Tabs tags a private tab `private`. With an older Ermine,
+  a private tab; its jump row says `private`. With an older Ermine,
   `Ctrl+Enter` on New tab opens Ermine's private window, and on a page
   the footer says `private tabs need a newer Ermine` and nothing opens.
   Pluck asks Ermine once per run (the first time Browser shows with
@@ -344,23 +421,22 @@ Help                      the keys; setting up Confluence search
   panel shows again (`Ctrl+r` there reads it now). With Ermine not
   running, or when the read fails, no bookmarks are listed as you type,
   and nothing says so there: Bookmarks itself says why.
-- **Tabs** lists once each time you open it (`ermine-cli --json tabs`),
-  and **Bookmarks** once each time the panel shows (`--json
-  bookmarks`, 3.27.0), not on every key; typing filters what was listed. A tab reads `title · host`, with its panes indented
-  under it when it has more than one.
-- **Extensions** appear when Ermine's bundle has `ermine-extras`; opening
-  them asks the running Ermine whether `extras.enabled` is on.
-- **Ermine not running:** a search or an address starts Ermine on it;
-  New tab, Tabs, Bookmarks and Extensions say `Ermine isn't running ·
-  Enter starts it`. `Ctrl+Enter` on a page says to start Ermine first: a
-  page meant to be private is never opened as a normal one.
-- **Ermine not installed:** searches and addresses open in your default
-  browser (`Enter`); the Ermine-only rows are replaced by a grey note,
-  and `Ctrl+Enter` says private needs Ermine.
-- Safety: every value goes to `ermine-cli` as its own argument, never
-  through a shell, and nothing you type becomes an Ermine `:command`
-  (the only ones Pluck sends are the fixed `:open -p`, `:jump`, `:prs`
-  and `:term`). The log has the verb and the time, never an address.
+- **Tabs and Bookmarks** are read once each time the panel shows
+  (`ermine-cli --json tabs`, `--json bookmarks`), not on every key;
+  typing filters what was read.
+- **Ermine not running:** a search, an address or a pull request starts
+  Ermine on it; the tab section, Bookmarks and New tab say `Ermine isn't
+  running · Enter starts it`, and nothing typed starts it. `Ctrl+Enter`
+  on a page says to start Ermine first: a page meant to be private is
+  never opened as a normal one. Pull requests need no Ermine.
+- **Ermine not installed:** searches, addresses and pull requests open
+  in your default browser (`Enter`); the jump rows are replaced by a
+  grey note, and `Ctrl+Enter` says private needs Ermine.
+- Safety: every value goes to `ermine-cli` and `gh` as its own
+  argument, never through a shell, and nothing you type becomes an
+  Ermine `:command` (the only one Pluck sends is the fixed `:open -p`).
+  The log has the verb, the exit code and the time, never an address, a
+  repository or a token.
 
 ## Processes
 
@@ -1147,7 +1223,7 @@ HTTP › **Import curl** (see [HTTP](#http)), `Ctrl+i` on a curl command in the 
 | Field | What it is |
 | --- | --- |
 | **Curl command** | The newest curl command you copied (or the item you pressed `Ctrl+i` on), or empty with `paste a curl command`. Edit it, or paste another one. |
-| **Preview** | What Kludge will store, worked out by Kludge without writing anything (`kludge http import --curl - --dry-run --json`) a moment after you stop typing: method and URL, headers, query, the body's kind and start, the auth. Secret values show as dots. When Kludge cannot read the command, its message stands here instead. |
+| **Preview** | What Kludge will store, worked out by Kludge without writing anything (`kludge http import --curl - --dry-run --json`) a moment after you stop typing: method and URL, headers, query, the body's kind and start, the auth. Secret values show as dots. 3.28.0 (Kludge 8.3.1, which never imports a credential): a last line says what Kludge left out, `Left out: Authorization (your presets supply it)` when a credential (`Authorization`, `Proxy-Authorization`) is among them, else `Left out: Cookie, X-Tenant`; nothing left out, no line. When Kludge cannot read the command, its message stands here instead. |
 | **Collection** | Required, so nothing lands in a collection called `curl` by accident. Your collections are offered as you type; a name that is not there yet says `new collection`, and the import makes it. Case does not matter (`Shop` is your `shop`, as in Kludge). No `/` in it. The last collection you imported into is filled in. |
 | **Folder** | Optional. That collection's folders are offered (`v1`, `v1/admin`); a new one is made. No empty part (`a//b`). |
 | **Request name** | Kludge's name for it (from the preview) until you type your own. |
@@ -1178,7 +1254,8 @@ add anymore endpoints to collections". The preview names the collection
 its requests, the form becomes Curl command, Collection and **Flow
 name**: the preview says what it matched, the vars it captured, the
 headers the flow keeps and those it drops (Authorization, Cookie, Host,
-Content-Length, and any the request has already). The flow name starts
+Content-Length, and any the request has already; since 3.28.0 on its
+`Left out:` line). The flow name starts
 as Kludge's (the first value captured; empty, `required`, when it
 captured none). `Ctrl+Enter` adds it (`--entry <name>`), and the footer
 says `added flow 9012 to executeFlow`; the panel opens at that request.
@@ -1929,6 +2006,16 @@ credentials). See [Artifactory](#artifactory).
   (`PROJ-2134`) or `@userid` opens (`https://jira.work.example`). Saving
   it empty means Issei's `jira-url`, read once per run; the line under
   the field says which.
+- **GitHub host** (3.28.0, `browser_github_host`) — the host Pull
+  requests asks (`github.work.example` for GitHub Enterprise); every
+  `gh` call runs with `GH_HOST` set to it. Empty means Ermine's
+  `~/.ermine/extras.toml` `[github] host`, else `github.com`.
+- **Clone roots** (3.28.0, `browser_repo_roots`) — where My repos looks
+  for local clones, comma-separated (`~/source, ~/work`). Empty means
+  extras.toml's `[repos] roots`, else `~/source`.
+- **Pull request orgs** (3.28.0, `browser_pr_orgs`) — the orgs Pull
+  requests › Orgs lists (`acme, octo`). Empty: that row says to set
+  them.
 - **The engines** — one field each (`browser_engines`): an `https://`
   address with `{}` once, where the words go. Edit one in place, remove
   it, or add another (a name and its address). Google is there by

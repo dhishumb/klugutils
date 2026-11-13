@@ -12,7 +12,8 @@
 //! (3.12.0, a tree over Issei's CLI, only when `issei` is found),
 //! Artifactory (3.15.0, a tree over Artifactory's REST API through
 //! `/usr/bin/curl`, macOS), Browser (3.22.0, Ermine through `ermine-cli`,
-//! always present: without Ermine it searches in the default browser) and
+//! always present: without Ermine it searches in the default browser;
+//! 3.28.0 its pull requests through `gh`, `github.rs`) and
 //! a transient `pluck menu` (flat, lines from stdin, present only while
 //! one is pending). Since 3.22.0 the root is `root.rs`'s table: three
 //! entries and four groups, named by what they do, not by the product
@@ -33,6 +34,7 @@ pub mod cli;
 pub mod clipboard;
 pub mod containers;
 pub mod env;
+pub mod github;
 pub mod http;
 pub mod issei;
 pub mod kludge;

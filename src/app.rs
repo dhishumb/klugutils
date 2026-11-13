@@ -924,6 +924,11 @@ impl PluckApp {
                 if let Some(b) = r.browser.as_mut() {
                     b.set_engines(&cfg.browser_engines);
                     b.set_jira(&cfg.browser_jira);
+                    b.set_github(
+                        &cfg.browser_github_host,
+                        &cfg.browser_repo_roots,
+                        &cfg.browser_pr_orgs,
+                    );
                 }
                 r
             },
@@ -1065,6 +1070,11 @@ impl PluckApp {
             if let Some(b) = self.registry.browser.as_mut() {
                 b.set_engines(&self.cfg.browser_engines);
                 b.set_jira(&self.cfg.browser_jira);
+                b.set_github(
+                    &self.cfg.browser_github_host,
+                    &self.cfg.browser_repo_roots,
+                    &self.cfg.browser_pr_orgs,
+                );
             }
         }
         let pref = match self.cfg.theme {
@@ -6376,8 +6386,10 @@ fn preview_job(p: &form::Preview, older: bool, pal: &Palette) -> LayoutJob {
                     names.join(", ")
                 },
             );
-            if !p.dropped.is_empty() {
-                line(&mut job, "dropped", &p.dropped.join(", "));
+            // 3.28.0: what was left out, and that the presets supply a
+            // credential.
+            if let Some(l) = form::left_out(&p.dropped) {
+                job.append(&format!("\n{l}"), 0.0, fg.clone());
             }
             if let Some(b) = p
                 .body
@@ -6415,7 +6427,12 @@ fn preview_job(p: &form::Preview, older: bool, pal: &Palette) -> LayoutJob {
             }
             if let Some(a) = &p.auth {
                 job.append(&format!("\n{:<9}", "auth"), 0.0, dim.clone());
-                job.append(a, 0.0, fg);
+                job.append(a, 0.0, fg.clone());
+            }
+            // 3.28.0 (Kludge 8.3.1): the headers Kludge left out; a
+            // credential among them is the presets'.
+            if let Some(l) = form::left_out(&p.dropped) {
+                job.append(&format!("\n{l}"), 0.0, fg);
             }
         }
     }
@@ -9986,12 +10003,12 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         // 3.27.0: showing the root with Ermine running reads its
-        // bookmarks, once; nothing else.
-        let marks = argv_of(&[&["--json", "bookmarks"]]);
-        assert_eq!(cli.calls.lock().unwrap().clone(), marks, "showing the root");
+        // bookmarks, once, and (3.28.0) its tabs; nothing else.
+        let marks = argv_of(&[&["--json", "bookmarks"], &["--json", "tabs"]]);
+        assert_eq!(ermine_calls(&cli), marks, "showing the root");
         // Typing: the search rows, still no call until Enter.
         frame(&mut app, &ctx, vec![egui::Event::Text("ab".into())]);
-        assert_eq!(cli.calls.lock().unwrap().clone(), marks);
+        assert_eq!(ermine_calls(&cli), marks);
         // The root's hits include real processes (`ps`): one named like
         // this test binary (`pluck-<hash>`) can hold "ab". List them now
         // (not again for 2 s) and take the search row by its text.
@@ -10007,11 +10024,11 @@ mod tests {
         );
         assert!(!app.visible, "an action hides the panel");
         let t = Instant::now();
-        while cli.calls.lock().unwrap().len() < 2 && t.elapsed() < Duration::from_secs(2) {
+        while cli.calls.lock().unwrap().len() < 3 && t.elapsed() < Duration::from_secs(2) {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(
-            cli.calls.lock().unwrap()[1],
+            cli.calls.lock().unwrap()[2],
             ["pane-open", "https://www.google.com/search?q=ab"]
         );
     }
@@ -10022,9 +10039,9 @@ mod tests {
             .collect()
     }
 
-    /// The Browser by its hotkey, frames run until Ermine's features
-    /// and (3.27.0) its bookmarks were read: one `--json version`, one
-    /// `--json bookmarks`.
+    /// The Browser by its hotkey, frames run until Ermine's features,
+    /// (3.27.0) its bookmarks and (3.28.0) its tabs were read: one `--json
+    /// version`, one `--json bookmarks`, one `--json tabs`.
     fn browser_app(private_tabs: bool) -> (PluckApp, Arc<FakeCli>, egui::Context) {
         let ctx = egui::Context::default();
         let (reg, cli, _) = full_registry();
@@ -10036,7 +10053,7 @@ mod tests {
         let t = Instant::now();
         while t.elapsed() < Duration::from_secs(2) {
             frame(&mut app, &ctx, vec![]);
-            if cli.calls.lock().unwrap().len() >= 2 {
+            if cli.calls.lock().unwrap().len() >= 3 {
                 std::thread::sleep(Duration::from_millis(20));
                 frame(&mut app, &ctx, vec![]);
                 break;
@@ -10045,7 +10062,11 @@ mod tests {
         }
         assert_eq!(
             ermine_calls(&cli),
-            [["--json", "bookmarks"], ["--json", "version"]]
+            [
+                ["--json", "bookmarks"],
+                ["--json", "tabs"],
+                ["--json", "version"]
+            ]
         );
         (app, cli, ctx)
     }
@@ -10063,28 +10084,44 @@ mod tests {
         let (mut app, cli, ctx) = browser_app(true);
         assert_eq!(
             super::hint_text(&app.view, &app.registry, app.mode),
-            "type to search Google, or a URL"
+            "type: tabs, bookmarks, PRs, PROJ-12, @user, words"
         );
+        // 3.28.0: the top is the jump list, then Pull requests, Bookmarks
+        // and New tab.
+        settle_app(&mut app, &ctx, |a| {
+            texts(a).first().map(String::as_str) == Some("t1   Example Docs · docs.example.com")
+        });
         assert_eq!(
             texts(&app),
-            ["New tab", "Tabs", "Bookmarks", "Extensions", "Help"]
+            [
+                "t1   Example Docs · docs.example.com",
+                "t2   Issue 42 · tracker.example.org",
+                "t2.1 Issue 42 · tracker.example.org",
+                "t2.2 Build log · ci.example.org",
+                "t3   Start page · start.example.net",
+                "(──)",
+                "Pull requests",
+                "Bookmarks",
+                "New tab"
+            ]
         );
         assert!(
             sources::browser::top_len_on_show() <= 5,
             "the show path sizes for it"
         );
+        app.selected = 8;
         let footer = app.footer_text();
         assert!(
             footer.starts_with("Enter new tab   Shift+Enter new pane   Ctrl+Enter private"),
             "{footer}"
         );
         // Ctrl+Enter on a tab: Enter only there, said in the footer.
-        app.selected = 1;
-        key(&mut app, &ctx, Key::Enter);
-        settle_app(&mut app, &ctx, |a| {
-            texts(a).first().map(String::as_str) == Some("Example Docs · docs.example.com")
-        });
-        assert_eq!(app.footer_text(), "Enter go to it   Left back   Esc");
+        app.selected = 0;
+        assert!(
+            app.footer_text().starts_with("Enter go to it"),
+            "{}",
+            app.footer_text()
+        );
         frame(&mut app, &ctx, vec![key_event(Key::Enter, Modifiers::CTRL)]);
         assert!(app.visible);
         assert_eq!(
@@ -10095,8 +10132,6 @@ mod tests {
             !cli.calls.lock().unwrap().iter().any(|c| c[0] == "focus"),
             "nothing ran"
         );
-        key(&mut app, &ctx, Key::Escape);
-        assert_eq!(texts(&app)[0], "New tab");
         // Typed words: the search row; Ctrl+Enter, a private tab.
         app.query = "rust".into();
         frame(&mut app, &ctx, vec![]);
@@ -10140,8 +10175,12 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         assert_eq!(
             ermine_calls(&cli),
-            [["--json", "bookmarks"], ["--json", "version"]],
-            "only the version and the bookmarks read"
+            [
+                ["--json", "bookmarks"],
+                ["--json", "tabs"],
+                ["--json", "version"]
+            ],
+            "only the version, the bookmarks and the tabs read"
         );
     }
 
@@ -10166,6 +10205,8 @@ mod tests {
         let ctx = egui::Context::default();
         let (reg, cli, _) = full_registry();
         *cli.bookmarks.lock().unwrap() = Ok(crate::sources::browser::tests::many_marks());
+        // No tabs: the bookmarks alone (the jump rows have their tests).
+        *cli.tabs.lock().unwrap() = "[]".into();
         let reads = || {
             cli.calls
                 .lock()
@@ -11394,5 +11435,44 @@ mod tests {
         app.handle_event(&ctx, Event::Untuck);
         assert_eq!(app.open_source(), Some(SourceId::Processes), "the new one");
         assert_eq!(tuck_key_asked(), [true, false]);
+    }
+
+    /// 3.28.0 (Kludge 8.3.1): the import preview says what Kludge left
+    /// out, and that the presets supply a credential; nothing left out,
+    /// no line.
+    #[test]
+    fn the_import_preview_says_what_was_left_out() {
+        use crate::sources::kludge::parse::curl_preview;
+        let app = PluckApp::for_test(registry());
+        let pal = app.palette(&egui::Context::default());
+        let request = include_str!("sources/testdata/kludge-8.3.1-spec-import-dropped.json");
+        let entry = include_str!("sources/testdata/kludge-8.3.1-spec-import-dropped-entry.json");
+        let text = |json: &str, dropped: Option<&[&str]>| {
+            let mut p = curl_preview(json).unwrap();
+            if let Some(d) = dropped {
+                p.dropped = d.iter().map(|s| s.to_string()).collect();
+            }
+            preview_job(&form::Preview::Ready(Box::new(p)), false, &pal).text
+        };
+        let t = text(request, None);
+        assert!(
+            t.lines()
+                .any(|l| l == "Left out: Authorization (your presets supply it)"),
+            "{t}"
+        );
+        assert!(!t.contains("auth "), "Kludge 8.3.1's auth is null: {t}");
+        let t = text(request, Some(&["Cookie"]));
+        assert!(t.lines().any(|l| l == "Left out: Cookie"), "{t}");
+        let t = text(request, Some(&[]));
+        assert!(!t.contains("Left out"), "{t}");
+        // A flow: the same line, credentials first.
+        let t = text(entry, None);
+        assert!(
+            t.lines()
+                .any(|l| l
+                    == "Left out: Authorization, X-Tenant (your presets supply Authorization)"),
+            "{t}"
+        );
+        assert!(!t.contains("dropped"), "{t}");
     }
 }

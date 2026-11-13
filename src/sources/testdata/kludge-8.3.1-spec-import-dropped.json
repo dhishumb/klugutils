@@ -1,0 +1,18 @@
+{
+  "_fixture": "Kludge 8.3.1's contract for `http import --curl - --dry-run --json` of a Bruno curl with a bearer token (credentials are never imported: `dropped` lists them first, `auth` is null), as Kludge's session gave it, not a live read",
+  "kind": "request",
+  "collection": "orders",
+  "matched": null,
+  "entry": null,
+  "vars": {},
+  "dropped": ["Authorization"],
+  "created": false,
+  "updated": false,
+  "method": "POST",
+  "url": "https://orders.example.test/v1/orders",
+  "name": "POST /v1/orders",
+  "headers": [{"key": "Content-Type", "masked": false, "value": "application/json"}],
+  "query": [],
+  "body": {"kind": "json", "preview": "{\"sku\":\"A-1\"}"},
+  "auth": null
+}

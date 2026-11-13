@@ -29,8 +29,8 @@
 //!
 //! A row that opens a page (New tab, a search, Open, a bookmark, and the
 //! root's search rows): Enter a new tab, Shift+Enter a new pane in the
-//! current tab, Ctrl+Enter private (`Where`). Tabs rows go to the tab and
-//! Extensions run; Shift+Enter and Ctrl+Enter there only say so. Words
+//! current tab, Ctrl+Enter private (`Where`). Tabs rows go to the tab;
+//! Shift+Enter and Ctrl+Enter there only say so. Words
 //! go to the engines' rows: `Open: <q>` is there only for an address (a
 //! scheme, or no space and a dot, `localhost` or a `:port`), never for
 //! Ermine's own default engine. New window and Private window are gone
@@ -90,15 +90,66 @@
 //! running; every keystroke filters it. Not running, loading or failed:
 //! no bookmark rows and no error row (Bookmarks says its own).
 //!
+//! 3.28.0 (plan `docs/plans/pluck-browser-jump-prs.md`): "seconding the
+//! browser stuff is just not helpful right now ... the idea is to use
+//! ermine and broser in pluck for easy access ... the :jump is good but i
+//! want to that and search in pluck and not use ermines if it makes sense.
+//! also can pluck have its own search to get to where i want to go" (the
+//! user). Browser's top is a jump list; Tabs, Extensions (`:jump`, `:prs`,
+//! `:term`) and Help are gone, and setting up Confluence is Settings ›
+//! Browser's.
+//!
+//! ```text
+//! Browser          type: tabs, bookmarks, PRs, PROJ-12, @user, words
+//!   t1   Jira board · work.atlassian.net
+//!   t2   PR #812 fix retry · github.com
+//!   t2.2 Grafana · grafana.work
+//!   ──
+//!   Pull requests  ›   mine · review · my repos · orgs
+//!   Bookmarks      ›
+//!   New tab
+//! ```
+//!
+//! The jump rows are every tab and pane of every Ermine window (`ermine-cli
+//! --json tabs`, `jumps`), labelled as Ermine's `:jump` labels them: `t3`
+//! a tab of the active window (the first tab's), `t3.2` a pane (listed only
+//! for a tab with several), `w2:t1` a tab of window 2. Enter focuses it
+//! (`focus id:N`, `pane-focus N`), as the old Tabs rows did. The tabs are
+//! read once per panel show while Ermine runs, as the bookmarks are; not
+//! running, the tab section is one row, `Ermine isn't running · Enter
+//! starts it`, and nothing typed ever starts Ermine.
+//!
+//! Typed text lists, in order: the Jira rows and `Open: <address>`; every
+//! tab and pane it matches; the bookmarks it matches (5, then `N more in
+//! Bookmarks`); the pull requests it matches (5, then `N more in Pull
+//! requests`, the text carried in); the engines' rows. Matching (`fuzzy`)
+//! is Ermine's: each typed word appears, in order and ignoring case, in
+//! the label, title or URL (a bookmark's folder too; a PR's `owner/repo#N`,
+//! title and author), and rows whose label starts with the text come
+//! first, so `work board` finds `Work/Jira/Board`. A leading `pr` word
+//! (`pr`, `prs`, `PR retry`; `pr` then a space or the end, so `prab-21`
+//! stays a Jira key and `print` is words) lists only pull requests, the
+//! rest filtering them; `#812` is PR 812. The main menu's search lists 3
+//! tabs, 3 bookmarks and 3 pull requests at most after the engines' rows,
+//! the same rows with the same keys.
+//!
+//! Pull requests (`github.rs`) are `gh search prs` lists cached for 5
+//! minutes (`Slot`): Browser's top and Pull requests show the cache at
+//! once and refresh what is stale on a thread; Ctrl+r there refreshes now
+//! (and scans the clones again); the main menu refreshes Mine and Review
+//! when they are 15 minutes old. Typing runs no process. A pull request
+//! opens as any page (Enter a tab, Shift+Enter a pane, Ctrl+Enter
+//! private), and starts Ermine when it is not running.
+//!
 //! Ermine is found like Tatami, the bundle first
 //! (`/Applications/Ermine.app/Contents/MacOS`: `~/.local/bin`'s `ermine`
 //! and `ermine-cli` are `/bin/sh` wrappers that exec it, and no shell runs
 //! for Ermine), once per run, so the root opens without a process. Every
 //! call is `ermine-cli` with each value its own argument: a URL is one
-//! argument of `open` or `pane-open`, and the only `:command`s are fixed
-//! strings (`:open -p`, `:jump`, `:prs`, `:term`), so typed text never
-//! reaches Ermine's command line (where `;;` chains commands). The log
-//! has the verb, the exit code and the time, never a URL.
+//! argument of `open` or `pane-open`, and the only `:command` is a fixed
+//! string (`:open -p`), so typed text never reaches Ermine's command line
+//! (where `;;` chains commands). The log has the verb, the exit code and
+//! the time, never a URL.
 //!
 //! Pluck builds a search's URL itself (`search_url`: the engine's template,
 //! `{}` the query percent-encoded), so "Search Google" does not depend on
@@ -122,17 +173,18 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 
 use super::cli::Runner;
-use super::{Action, Body, Detail, Source, SourceId, Waker};
+use super::github::{self, GhError, List, Pr};
+use super::{Action, Source, SourceId, Waker};
 use crate::app::Row;
 use crate::command::{self, Failure, Output};
 use crate::config::Engine;
 
 /// The entry's name and the breadcrumb's first crumb.
 pub const NAME: &str = "Browser";
-/// The dim row while Ermine is not running.
+/// The tab section while Ermine is not running (3.28.0: Enter starts it).
 pub const NOT_RUNNING: &str = "Ermine isn't running · Enter starts it";
 /// The dim row without Ermine.
-pub const NOT_INSTALLED: &str = "Ermine adds tabs, panes, bookmarks and extensions here";
+pub const NOT_INSTALLED: &str = "Ermine adds its tabs, panes and bookmarks here";
 /// The hint of a row that opens a page (3.23.0).
 pub const OPEN_KEYS: &str = "Enter: new tab · Shift+Enter: new pane · Ctrl+Enter: private";
 /// The same without Ermine.
@@ -146,24 +198,16 @@ pub const PRIVATE_DOWN: &str =
 pub const PRIVATE_NO_ERMINE: &str = "private needs Ermine · Enter opens it in the default browser";
 /// The feature `--json version` names for `open --private`.
 pub const PRIVATE_TABS: &str = "private-tabs";
-/// The extensions' rows: label, what it does, the fixed command.
-pub const EXTRAS: [(&str, &str, &str); 3] = [
-    (
-        "Jump to a tab or bookmark",
-        "one picker over every tab, pane and bookmark (:jump)",
-        ":jump",
-    ),
-    (
-        "Pull requests",
-        "your open pull requests, through gh (:prs)",
-        ":prs",
-    ),
-    (
-        "Terminal for this repo",
-        "a terminal in the clone of the page's repository (:term)",
-        ":term",
-    ),
-];
+/// The search field's hint at the top (3.28.0).
+pub const TOP_HINT: &str = "type: tabs, bookmarks, PRs, PROJ-12, @user, words";
+/// The same without Ermine.
+const TOP_HINT_NO_ERMINE: &str = "type: PRs, PROJ-12, @user, words";
+/// The line between the jump rows and the rest of the top (3.28.0).
+pub const SEPARATOR: &str = "──";
+/// Pull requests' hint at the top.
+pub const PRS_HINT: &str = "mine · review · my repos · orgs";
+/// Orgs, with none in Settings.
+pub const NO_ORGS: &str = "none set · add them in Settings › Browser › Pull request orgs";
 /// A listing (tabs, bookmarks, a setting).
 const LIST_TIMEOUT: Duration = Duration::from_secs(3);
 /// An action (open, focus).
@@ -176,71 +220,61 @@ const OPEN_ID: u64 = 1 << 58;
 const TAB_ID: u64 = 1 << 59;
 const PANE_ID: u64 = 1 << 60;
 const MARK_ID: u64 = 1 << 61;
-const EXTRA_ID: u64 = 1 << 62;
+/// 3.28.0: a pull request (its number below; its row's text names it).
+const PR_ID: u64 = 1 << 62;
 /// 3.26.0: `Open KEY in Jira` (low bit 0) and `Jira: assigned to …` (1).
 const JIRA_ID: u64 = 1 << 55;
 /// 3.27.0: `N more in Bookmarks`, under the typed bookmarks at the top.
 const MORE_ID: u64 = 1 << 54;
-/// Typed text lists this many bookmarks at Browser's top (3.27.0) …
-const TOP_MARKS: usize = 5;
-/// … and this many in the main menu's search.
-const ROOT_MARKS: usize = 3;
+/// 3.28.0: `N more in Pull requests`.
+const MORE_PRS_ID: u64 = 1 << 53;
+/// 3.28.0: one of Pull requests' lists (its index below).
+const LIST_ID: u64 = 1 << 52;
+/// The top's own rows (3.28.0).
+const NEW_TAB_ID: u64 = TOP_ID | 1;
+const MARKS_ROW_ID: u64 = TOP_ID | 2;
+const PRS_ROW_ID: u64 = TOP_ID | 3;
+/// `Ermine isn't running · Enter starts it`.
+const START_ID: u64 = TOP_ID | 4;
+/// The top's children (a path's first index): Pull requests, Bookmarks.
+const TOP_PRS: usize = 0;
+const TOP_MARKS: usize = 1;
+/// Typed text lists this many bookmarks and pull requests at Browser's
+/// top (3.27.0, 3.28.0) …
+const TOP_MARKS_MAX: usize = 5;
+const TOP_PRS_MAX: usize = 5;
+/// … and this many tabs, bookmarks and pull requests in the main menu's
+/// search.
+const ROOT_MAX: usize = 3;
 /// A bookmark's tag in the main menu's search.
 pub const MARK_TAG: &str = "bookmark";
+/// A tab's and a pane's (3.28.0).
+pub const TAB_TAG: &str = "tab";
+pub const PANE_TAG: &str = "pane";
+/// A pull request's, before its author and age.
+pub const PR_TAG: &str = "PR";
 /// A dim note: nothing to do.
 pub const INFO_ID: u64 = u64::MAX;
-/// The Help row's detail.
-const HELP_ID: u64 = TOP_ID | 0xFFFF;
-const KINDS: u64 = TOP_ID | ENGINE_ID | OPEN_ID | TAB_ID | PANE_ID | MARK_ID | EXTRA_ID | JIRA_ID;
+const KINDS: u64 = TOP_ID
+    | ENGINE_ID
+    | OPEN_ID
+    | TAB_ID
+    | PANE_ID
+    | MARK_ID
+    | PR_ID
+    | JIRA_ID
+    | MORE_ID
+    | MORE_PRS_ID
+    | LIST_ID;
 /// `issei settings get jira-url --json`: the store opens without the
 /// Keychain asking.
 const JIRA_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// What the Browser's Help row says.
-pub const HELP: &str = "\
-Browser (3.23.0; Jira 3.26.0; bookmarks 3.27.0): Ermine from the panel,
-through ermine-cli.
-
-  Type               a Search <engine>: <what you typed> row per engine;
-                     an address (https://…, docs.rs/serde, localhost:3000)
-                     adds Open: <it>, first. At the main menu, 2 or more
-                     characters typed add the Search rows at the end
-  A Jira key         proj-2134 or PROJ-2134 (3.26.0): Open PROJ-2134 in
-                     Jira, first (<jira>/browse/PROJ-2134)
-  @userid, @me       Jira: assigned to userid: their issues, newest first
-                     (<jira>/issues/?jql=assignee = \"userid\" …)
-  Bookmarks typed    (3.27.0) the bookmarks whose name, address or folder
-                     holds what you typed, before the Search rows: 5 at
-                     most, then N more in Bookmarks (Enter: Bookmarks,
-                     searched for it). At the main menu, 3 at most, tagged
-                     bookmark, after the Search rows. Listed once each
-                     time the panel shows, with Ermine running; never on
-                     a key
-  On a row that opens a page (New tab, a search, Open, a bookmark, Jira):
-    Enter            a new tab
-    Shift+Enter      a new pane beside the page, in the current tab
-    Ctrl+Enter       private: a private tab with an Ermine that has them;
-                     with an older one New tab opens a private window and
-                     a page says \"private tabs need a newer Ermine\"
-  New tab            the default page (url.default_page)
-  Tabs               every tab, its panes under it; Enter goes to it;
-                     a private tab says private
-  Bookmarks          by folder
-  Extensions         Ermine's bundled extras: :jump, :prs, :term
-  Confluence search  set it up in Settings › Browser: type the address
-                     you open Confluence at (Pluck picks the search path
-                     for Cloud or Server); any https:// template with {}
-                     for the query can be an engine too
-  Jira address       Settings › Browser; empty is Issei's jira-url (read
-                     once). Without either, no Jira rows
-  Not running        a search starts Ermine on its page; the rest start it
-  Not installed      searches and addresses open in the default browser
-";
-
 // ───────────────────────── finding Ermine ─────────────────────────
 
 /// Where Ermine is: its `ermine-cli` (and `ermine`, which starts it), and
-/// whether its bundle has `ermine-extras` (the Extensions rows).
+/// whether its bundle has `ermine-extras` (said in the log; 3.28.0 has no
+/// Extensions rows).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Found {
     pub cli: PathBuf,
@@ -775,13 +809,196 @@ fn place(name: &Option<String>, title: &str, url: &str) -> String {
     }
 }
 
-/// Whether bookmark `b` matches `low` (typed, lower case): its name, its
-/// URL or its folder holds it. Bookmarks' search, and since 3.27.0 the
-/// typed bookmarks at the top and in the main menu.
-fn mark_hit(b: &Bookmark, low: &str) -> bool {
-    [&b.title, &b.url, &b.folder]
-        .iter()
-        .any(|t| t.to_lowercase().contains(low))
+// ───────────────────────── matching (3.28.0) ─────────────────────────
+
+/// What typed text matches: its words, lower case, and the whole of it
+/// (a label starting with it ranks first). `#812` words are pull request
+/// numbers: a PR matches only with that number; other rows take them as
+/// words.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Typed {
+    pub whole: String,
+    pub words: Vec<String>,
+    pub numbers: Vec<u64>,
+}
+
+impl Typed {
+    pub fn new(q: &str) -> Typed {
+        let whole = q.trim().to_lowercase();
+        let words: Vec<String> = whole.split_whitespace().map(str::to_string).collect();
+        let numbers = words
+            .iter()
+            .filter_map(|w| w.strip_prefix('#')?.parse().ok())
+            .collect();
+        Typed {
+            whole,
+            words,
+            numbers,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.words.is_empty()
+    }
+
+    /// Whether every word appears in `hay` (lower case), in order: Ermine's
+    /// fuzzy rule, so `work board` is in `work/jira/board` but not in
+    /// `board/work`.
+    pub fn hits(&self, hay: &str) -> bool {
+        fuzzy(self.words.iter().map(String::as_str), hay)
+    }
+
+    /// The same for pull request `p`: its `owner/repo#N`, title and
+    /// author; a `#N` word is its number.
+    pub fn hits_pr(&self, p: &Pr) -> bool {
+        if self.numbers.iter().any(|n| *n != p.number) {
+            return false;
+        }
+        let hay = format!("{} {} {}", p.label(), p.title, p.author).to_lowercase();
+        fuzzy(
+            self.words.iter().map(String::as_str).filter(|w| {
+                !w.strip_prefix('#')
+                    .is_some_and(|n| n.parse::<u64>().is_ok())
+            }),
+            &hay,
+        )
+    }
+}
+
+/// Each of `words` found in `hay` after the one before it.
+pub fn fuzzy<'a>(words: impl IntoIterator<Item = &'a str>, hay: &str) -> bool {
+    let mut from = 0;
+    for w in words {
+        match hay[from..].find(w) {
+            Some(i) => from += i + w.len(),
+            None => return false,
+        }
+    }
+    true
+}
+
+/// `hits` (each with its label, lower case) with those whose label starts
+/// with `t.whole` first; otherwise in order.
+fn ranked<T>(t: &Typed, hits: Vec<(String, T)>) -> Vec<T> {
+    let (mut first, rest): (Vec<_>, Vec<_>) =
+        hits.into_iter().partition(|(l, _)| l.starts_with(&t.whole));
+    first.extend(rest);
+    first.into_iter().map(|(_, x)| x).collect()
+}
+
+/// A leading `pr` word (`pr`, `prs`, any case, then a space or the end):
+/// the rest, trimmed. `prab-21` and `print` are not one.
+pub fn pr_word(q: &str) -> Option<&str> {
+    let q = q.trim_start();
+    let end = q.find(char::is_whitespace).unwrap_or(q.len());
+    let (w, rest) = q.split_at(end);
+    (w.eq_ignore_ascii_case("pr") || w.eq_ignore_ascii_case("prs")).then(|| rest.trim())
+}
+
+/// Whether `q` is a jump label (`t3`, `t3.2`, `w2:t1`): typed, it goes
+/// to the tab, never to `Open: t3.2`.
+pub fn is_jump_label(q: &str) -> bool {
+    let q = q.trim().to_ascii_lowercase();
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let rest = match q.split_once(':') {
+        Some((w, r)) if w.strip_prefix('w').is_some_and(digits) => r,
+        Some(_) => return false,
+        None => &q,
+    };
+    let Some(t) = rest.strip_prefix('t') else {
+        return false;
+    };
+    match t.split_once('.') {
+        Some((a, b)) => digits(a) && digits(b),
+        None => digits(t),
+    }
+}
+
+/// Bookmark `b`'s haystack: `Folder/Sub/Title` (as `:jump` shows it) and
+/// its URL, lower case.
+fn mark_hay(b: &Bookmark) -> String {
+    let name = if b.folder.is_empty() {
+        b.title.clone()
+    } else {
+        format!("{}/{}", b.folder, b.title)
+    };
+    format!("{name} {}", b.url).to_lowercase()
+}
+
+/// A jump row: a tab, or a pane of a tab with several, labelled as
+/// Ermine's `:jump` labels it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Jump<'a> {
+    pub label: String,
+    pub tab: &'a Tab,
+    pub pane: Option<&'a Pane>,
+}
+
+impl Jump<'_> {
+    /// The row's id: `focus id:N` or `pane-focus N`.
+    fn id(&self) -> u64 {
+        match self.pane {
+            Some(p) => PANE_ID | (p.id as u64 & 0xFFFF_FFFF),
+            None => TAB_ID | (self.tab.id as u64 & 0xFFFF_FFFF),
+        }
+    }
+
+    /// `title · host`.
+    fn place(&self) -> String {
+        match self.pane {
+            Some(p) => place(&p.name, &p.title, &p.url),
+            None => place(&self.tab.name, &self.tab.title, &self.tab.url),
+        }
+    }
+
+    /// Its label, name or title and URL, lower case.
+    fn hay(&self) -> String {
+        let (name, title, url) = match self.pane {
+            Some(p) => (&p.name, &p.title, &p.url),
+            None => (&self.tab.name, &self.tab.title, &self.tab.url),
+        };
+        let t = name
+            .as_deref()
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or(title);
+        format!("{} {t} {url}", self.label).to_lowercase()
+    }
+}
+
+/// Every tab of every window, and the panes of a tab with several: `t3`
+/// a tab of the active window (the first tab's, as `tab.list` puts it
+/// first), `t3.2` its second pane, `w2:t1` the first tab of window 2.
+pub fn jumps(tabs: &[Tab]) -> Vec<Jump<'_>> {
+    let active = tabs.first().map(|t| t.window);
+    let mut out = Vec::new();
+    for t in tabs {
+        let label = if Some(t.window) == active {
+            format!("t{}", t.index)
+        } else {
+            format!("w{}:t{}", t.window, t.index)
+        };
+        if t.panes.len() > 1 {
+            out.push(Jump {
+                label: label.clone(),
+                tab: t,
+                pane: None,
+            });
+            for (i, p) in t.panes.iter().enumerate() {
+                out.push(Jump {
+                    label: format!("{label}.{}", i + 1),
+                    tab: t,
+                    pane: Some(p),
+                });
+            }
+        } else {
+            out.push(Jump {
+                label,
+                tab: t,
+                pane: None,
+            });
+        }
+    }
+    out
 }
 
 // ───────────────────────── running ermine-cli ─────────────────────────
@@ -942,8 +1159,11 @@ pub enum Op {
         url: String,
         to: Where,
     },
-    /// One of the extras' fixed commands.
-    Extra(&'static str),
+    /// A pull request's URL (3.28.0).
+    Pr {
+        url: String,
+        to: Where,
+    },
     /// Ermine is not running: start it.
     Start,
     /// Nothing to run: this footer line.
@@ -1081,7 +1301,10 @@ impl Driver {
     pub fn run(&self, op: &Op) -> Result<String, String> {
         let installed = self.cli.is_some();
         match op {
-            Op::Search { url, to } | Op::Bookmark { url, to } | Op::Jira { url, to } => {
+            Op::Search { url, to }
+            | Op::Bookmark { url, to }
+            | Op::Jira { url, to }
+            | Op::Pr { url, to } => {
                 if !installed {
                     return match to {
                         Where::Private => Err(PRIVATE_NO_ERMINE.into()),
@@ -1132,7 +1355,6 @@ impl Driver {
             Op::NewPrivate => self.private(None),
             Op::FocusTab(id) => self.live(&["focus", &format!("id:{id}")], false),
             Op::FocusPane(id) => self.live(&["pane-focus", &id.to_string()], false),
-            Op::Extra(cmd) => self.live(&[cmd], true),
             Op::Start => self.start_ermine(None),
             Op::Say(_) => Ok(String::new()),
         }
@@ -1153,43 +1375,55 @@ enum Load<T> {
 enum Done {
     Tabs(Result<Vec<Tab>, Called>),
     Bookmarks(Result<Vec<Bookmark>, Called>),
-    Extras(Result<bool, Called>),
     Features(Result<Features, Called>),
     /// Issei's `jira-url` (3.26.0): None, no default.
     JiraDefault(Option<String>),
+    /// A pull request list (3.28.0), and the clones My repos scanned.
+    Prs(List, Result<Vec<Pr>, GhError>, Option<Vec<String>>),
 }
 
-/// A row of the top level.
+/// One of Pull requests' lists, cached by the daemon (3.28.0).
+#[derive(Clone, Debug, Default)]
+struct Slot {
+    prs: Vec<Pr>,
+    /// When it last answered.
+    at: Option<Instant>,
+    /// When the last call ended, answered or not: a failed one is not
+    /// tried again until it is as stale as an answer would be.
+    tried: Option<Instant>,
+    /// Why the last call had no answer.
+    error: Option<GhError>,
+    /// A call is on its way.
+    busy: bool,
+    /// Ctrl+r asked for it.
+    want: bool,
+}
+
+impl Slot {
+    /// Whether to call again: asked for, or last tried `max` ago or more.
+    fn due(&self, now: Instant, max: Duration) -> bool {
+        !self.busy
+            && (self.want
+                || self
+                    .tried
+                    .is_none_or(|t| now.saturating_duration_since(t) >= max))
+    }
+}
+
+/// A child of the top (a path's first index).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Top {
-    NewTab,
-    Tabs,
+    Prs,
     Bookmarks,
-    Extensions,
-    NoErmine,
-    Help,
 }
 
-/// The top level's rows (3.23.0: at most five) for what `find` found.
-fn tops(found: Option<&Found>) -> Vec<Top> {
-    let mut v = Vec::new();
-    match found {
-        Some(f) => {
-            v.extend([Top::NewTab, Top::Tabs, Top::Bookmarks]);
-            if f.extras {
-                v.push(Top::Extensions);
-            }
-        }
-        None => v.push(Top::NoErmine),
-    }
-    v.push(Top::Help);
-    v
-}
-
-/// How many rows the top level has, from `detect` (no process): the
-/// native show path sizes the panel with it. Safe from any thread.
+/// How many rows the top level has on showing (3.28.0: the tab section's
+/// one `loading…` row, the separator, Pull requests, Bookmarks, New tab;
+/// without Ermine its note, the separator, Pull requests), from `detect`
+/// (no process): the native show path sizes the panel with it, and the
+/// panel grows when the tabs are in. Safe from any thread.
 pub fn top_len_on_show() -> usize {
-    tops(detect().as_ref()).len()
+    if detect().is_some() { 5 } else { 3 }
 }
 
 pub struct BrowserSource {
@@ -1204,9 +1438,9 @@ pub struct BrowserSource {
     /// Whether `probe` was asked since the panel showed (3.27.0: the
     /// main menu asks it once per show, for the typed bookmarks).
     probed: bool,
+    /// The jump rows' tabs (3.28.0: once per show, as the bookmarks).
     tabs: Load<Vec<Tab>>,
     bookmarks: Load<Vec<Bookmark>>,
-    extras_on: Load<bool>,
     /// What Ermine can do (`--json version`), once per run.
     features: Known,
     /// The read of `features` this source started; a failed one is tried
@@ -1219,6 +1453,23 @@ pub struct BrowserSource {
     /// Issei's `jira-url`, read once per run off the UI thread: Ready(None)
     /// when it has none (empty, exit 1, no answer).
     jira_default: Load<Option<String>>,
+    /// 3.28.0: `gh` (None: not found).
+    gh_bin: Option<PathBuf>,
+    /// Ermine's extras.toml, read once per run (None: not there).
+    extras: Option<github::Extras>,
+    /// Where `~` is.
+    home: PathBuf,
+    /// Settings › Browser's GitHub host and clone roots (empty: extras'),
+    /// and its orgs.
+    host_cfg: String,
+    roots_cfg: Vec<String>,
+    orgs: Vec<String>,
+    /// The host and roots in use.
+    place: github::Place,
+    /// Mine, Review, My repos, Orgs.
+    slots: [Slot; 4],
+    /// The clones My repos scanned (None: scan on its next call).
+    clones: Option<Vec<String>>,
     status: Vec<String>,
     tx: Sender<Done>,
     rx: Receiver<Done>,
@@ -1235,11 +1486,25 @@ impl BrowserSource {
         });
         let mut b = BrowserSource::with(found, cli, Arc::new(Spawn), Arc::new(listening));
         b.issei = super::issei::detect().map(|p| Arc::new(super::cli::Bin(p)) as Arc<dyn Runner>);
+        b.gh_bin = github::detect_gh();
+        if let Some(home) = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf()) {
+            b.extras = github::read_extras(&github::extras_path(&home));
+            say!(
+                "github: Ermine's extras.toml {}",
+                if b.extras.is_some() {
+                    "read"
+                } else {
+                    "not there"
+                }
+            );
+            b.home = home;
+            b.place = b.resolve();
+        }
         b
     }
 
     /// The Browser over `cli` and `start` (fakes in tests), `probe` saying
-    /// whether Ermine listens.
+    /// whether Ermine listens. No `gh` and no extras.toml.
     pub fn with(
         found: Option<Found>,
         cli: Option<Arc<dyn Runner>>,
@@ -1247,6 +1512,7 @@ impl BrowserSource {
         probe: Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> BrowserSource {
         let (tx, rx) = mpsc::channel();
+        let home = PathBuf::from("/nonexistent-home");
         BrowserSource {
             cli: found.as_ref().and(cli),
             found,
@@ -1257,24 +1523,34 @@ impl BrowserSource {
             probed: false,
             tabs: Load::Idle,
             bookmarks: Load::Idle,
-            extras_on: Load::Idle,
             features: Arc::new(Mutex::new(None)),
             asked: Load::Idle,
             jira: String::new(),
             issei: None,
             jira_default: Load::Idle,
+            gh_bin: None,
+            extras: None,
+            place: github::resolve("", &[], None, &home),
+            home,
+            host_cfg: String::new(),
+            roots_cfg: Vec::new(),
+            orgs: Vec::new(),
+            slots: Default::default(),
+            clones: None,
             status: Vec::new(),
             tx,
             rx,
         }
     }
 
-    /// The panel showed (3.27.0): the bookmarks are listed again, once
-    /// for this show (by Browser's top or the main menu, whichever shows
-    /// first, `ask_marks`), and whether Ermine listens is asked again.
+    /// The panel showed (3.27.0): the bookmarks and (3.28.0) the tabs are
+    /// listed again, once for this show (by Browser's top or the main
+    /// menu, whichever shows first), and whether Ermine listens is asked
+    /// again.
     pub fn on_show(&mut self) {
         self.receive();
         self.bookmarks = Load::Idle;
+        self.tabs = Load::Idle;
         self.probed = false;
     }
 
@@ -1288,10 +1564,41 @@ impl BrowserSource {
         self.jira = jira_address(a).unwrap_or_default();
     }
 
+    /// Config `browser_github_host`, `browser_repo_roots` and
+    /// `browser_pr_orgs` (3.28.0). A change of host, roots or orgs drops
+    /// the lists and the clones.
+    pub fn set_github(&mut self, host: &str, roots: &[String], orgs: &[String]) {
+        self.host_cfg = host.to_string();
+        self.roots_cfg = roots.to_vec();
+        let place = self.resolve();
+        if place != self.place || orgs != self.orgs {
+            say!("github: host, roots or orgs changed; the lists are read again");
+            self.place = place;
+            self.orgs = orgs.to_vec();
+            self.slots = Default::default();
+            self.clones = None;
+        }
+    }
+
+    fn resolve(&self) -> github::Place {
+        github::resolve(
+            &self.host_cfg,
+            &self.roots_cfg,
+            self.extras.as_ref(),
+            &self.home,
+        )
+    }
+
     /// The `issei` that says its `jira-url` (a fake in tests).
     #[cfg(test)]
     pub fn set_issei(&mut self, r: Option<Arc<dyn Runner>>) {
         self.issei = r;
+    }
+
+    /// The `gh` Pull requests runs (a fake in tests).
+    #[cfg(test)]
+    pub fn set_gh(&mut self, bin: Option<PathBuf>) {
+        self.gh_bin = bin;
     }
 
     /// The Jira address the Jira rows open at: config's, else Issei's
@@ -1352,17 +1659,21 @@ impl BrowserSource {
         self.running == Some(false)
     }
 
-    fn top(&self) -> Vec<Top> {
-        tops(self.found.as_ref())
+    /// The top's child `i`: Pull requests always, Bookmarks with Ermine.
+    fn top_at(&self, i: usize) -> Option<Top> {
+        match i {
+            TOP_PRS => Some(Top::Prs),
+            TOP_MARKS if self.installed() => Some(Top::Bookmarks),
+            _ => None,
+        }
     }
 
-    /// The search field's hint at the top (3.23.0): what typing does.
+    /// The search field's hint at the top (3.28.0): what typing finds.
     pub fn search_hint(&self) -> String {
-        let names: Vec<&str> = self.engines.iter().map(|e| e.name.as_str()).collect();
-        if names.is_empty() {
-            "type a URL".into()
+        if self.installed() {
+            TOP_HINT.into()
         } else {
-            format!("type to search {}, or a URL", names.join(" / "))
+            TOP_HINT_NO_ERMINE.into()
         }
     }
 
@@ -1390,38 +1701,96 @@ impl BrowserSource {
     }
 
     /// The root's search rows (decision 4c): one per engine for a query of
-    /// 2 characters or more, after every other match; then (3.27.0) the
-    /// bookmarks it matches, `ROOT_MARKS` at most, tagged `bookmark`.
+    /// 2 characters or more, after every other match; then the tabs and
+    /// panes (3.28.0), the bookmarks (3.27.0) and the pull requests
+    /// (3.28.0) it matches, `ROOT_MAX` of each at most, tagged. A leading
+    /// `pr` word: the pull requests alone.
     pub fn root_rows(&self, q: &str) -> Vec<Row> {
         let q = q.trim();
         if q.chars().count() < 2 {
             return Vec::new();
         }
+        let now = github::now_secs();
+        if let Some(rest) = pr_word(q) {
+            return self
+                .prs_for(&Typed::new(rest))
+                .iter()
+                .take(ROOT_MAX)
+                .map(|p| self.pr_row(p, now, true))
+                .collect();
+        }
+        let t = Typed::new(q);
         let mut out: Vec<Row> = (0..self.engines.len())
             .filter_map(|i| self.engine_row(i, q))
             .collect();
+        if let Load::Ready(tabs) = &self.tabs
+            && self.running == Some(true)
+        {
+            out.extend(
+                self.jumps_for(tabs, &t)
+                    .iter()
+                    .take(ROOT_MAX)
+                    .map(|j| self.jump_row(j, true)),
+            );
+        }
         out.extend(
-            self.marks_for(q)
+            self.marks_for(&t)
                 .into_iter()
-                .take(ROOT_MARKS)
+                .take(ROOT_MAX)
                 .map(|(i, b)| self.mark_row(i, b, MARK_TAG.into())),
+        );
+        out.extend(
+            self.prs_for(&t)
+                .iter()
+                .take(ROOT_MAX)
+                .map(|p| self.pr_row(p, now, true)),
         );
         out
     }
 
-    /// The bookmarks typed text matches (3.27.0), from the list read for
-    /// this show: none while it is not in (loading, failed, never asked)
-    /// or Ermine is not running.
-    fn marks_for(&self, q: &str) -> Vec<(usize, &Bookmark)> {
-        let low = q.trim().to_lowercase();
+    /// The bookmarks typed text matches (3.27.0; 3.28.0 by `fuzzy`), from
+    /// the list read for this show: none while it is not in (loading,
+    /// failed, never asked) or Ermine is not running.
+    fn marks_for(&self, t: &Typed) -> Vec<(usize, &Bookmark)> {
         match &self.bookmarks {
-            Load::Ready(m) if !low.is_empty() && self.running == Some(true) => m
-                .iter()
-                .enumerate()
-                .filter(|(_, b)| mark_hit(b, &low))
-                .collect(),
+            Load::Ready(m) if !t.is_empty() && self.running == Some(true) => ranked(
+                t,
+                m.iter()
+                    .enumerate()
+                    .filter(|(_, b)| t.hits(&mark_hay(b)))
+                    .map(|(i, b)| (b.title.to_lowercase(), (i, b)))
+                    .collect(),
+            ),
             _ => Vec::new(),
         }
+    }
+
+    /// The jump rows `t` matches (all of them when nothing is typed).
+    fn jumps_for<'a>(&self, tabs: &'a [Tab], t: &Typed) -> Vec<Jump<'a>> {
+        let all = jumps(tabs);
+        if t.is_empty() {
+            return all;
+        }
+        ranked(
+            t,
+            all.into_iter()
+                .filter(|j| t.hits(&j.hay()))
+                .map(|j| (j.label.to_lowercase(), j))
+                .collect(),
+        )
+    }
+
+    /// Every cached pull request (each URL once, newest first) that `t`
+    /// matches; nothing typed, all of them.
+    fn prs_for(&self, t: &Typed) -> Vec<Pr> {
+        let all = github::merge(self.slots.iter().map(|s| s.prs.as_slice()));
+        ranked(
+            t,
+            all.into_iter()
+                .filter(|p| t.hits_pr(p))
+                .map(|p| (p.label().to_lowercase(), p))
+                .collect(),
+        )
     }
 
     /// Bookmark `i`'s row: `title · host`, `tag` dim at the right. The
@@ -1438,6 +1807,78 @@ impl BrowserSource {
         }
     }
 
+    /// A jump row: `t2.2 Grafana · grafana.work`; at the right whether
+    /// it is current, private, focused or has panes (at the main menu:
+    /// `tab` or `pane`).
+    fn jump_row(&self, j: &Jump, root: bool) -> Row {
+        let tag = if root {
+            if j.pane.is_some() { PANE_TAG } else { TAB_TAG }.to_string()
+        } else {
+            let mut tags = Vec::new();
+            match j.pane {
+                Some(p) if p.focused => tags.push("focused".to_string()),
+                Some(_) => {}
+                None => {
+                    if j.tab.current {
+                        tags.push("current".to_string());
+                    }
+                    if j.tab.private {
+                        tags.push("private".to_string());
+                    }
+                    if j.tab.panes.len() > 1 {
+                        tags.push(format!("{} panes", j.tab.panes.len()));
+                    }
+                }
+            }
+            tags.join(" · ")
+        };
+        Row::Node {
+            source: SourceId::Browser,
+            text: format!("{:<4} {}", j.label, j.place()),
+            hint: String::new(),
+            tag,
+            id: j.id(),
+            child: None,
+            dim: false,
+        }
+    }
+
+    /// A pull request's row: `owner/repo#812  title`, `author · 3h ·
+    /// draft` at the right (`PR · …` at the main menu).
+    fn pr_row(&self, p: &Pr, now: i64, root: bool) -> Row {
+        let tag = github::tag(p, now);
+        Row::Node {
+            source: SourceId::Browser,
+            text: format!("{}  {}", p.label(), p.title),
+            hint: String::new(),
+            tag: if root {
+                format!("{PR_TAG} · {tag}")
+            } else {
+                tag
+            },
+            id: PR_ID | (p.number & 0xFFFF_FFFF),
+            child: None,
+            dim: false,
+        }
+    }
+
+    /// A pull request row's URL: the cached one, else built from the host.
+    fn pr_url(&self, id: u64, text: &str) -> Option<String> {
+        let label = text.split("  ").next()?;
+        let (repo, n) = label.rsplit_once('#')?;
+        let n: u64 = n.parse().ok()?;
+        if n & 0xFFFF_FFFF != id & 0xFFFF_FFFF {
+            return None;
+        }
+        let cached = self
+            .slots
+            .iter()
+            .flat_map(|s| s.prs.iter())
+            .find(|p| p.number == n && p.repo == repo)
+            .map(|p| p.url.clone());
+        Some(cached.unwrap_or_else(|| format!("https://{}/{repo}/pull/{n}", self.place.host)))
+    }
+
     fn node(&self, text: &str, hint: &str, id: u64, child: Option<usize>) -> Row {
         Row::Node {
             source: SourceId::Browser,
@@ -1451,156 +1892,243 @@ impl BrowserSource {
     }
 
     fn info(&self, hint: &str) -> Row {
+        self.dim(hint, INFO_ID)
+    }
+
+    /// A dim row (a note, `N more in …`, the start row).
+    fn dim(&self, hint: &str, id: u64) -> Row {
         Row::Node {
             source: SourceId::Browser,
             text: String::new(),
             hint: hint.into(),
             tag: String::new(),
-            id: INFO_ID,
+            id,
             child: None,
             dim: true,
         }
     }
 
-    fn top_row(&self, i: usize, t: Top) -> Row {
-        let id = TOP_ID | i as u64;
-        let down = self.down();
-        let group = |text: &str, hint: &str| {
-            if down {
-                self.node(text, NOT_RUNNING, id, None)
-            } else {
-                self.node(text, hint, id, Some(i))
-            }
-        };
-        match t {
-            Top::NewTab => self.node(
-                "New tab",
-                if down { NOT_RUNNING } else { OPEN_KEYS },
-                id,
-                None,
-            ),
-            Top::Tabs => group("Tabs", "every tab and pane; Enter goes to it"),
-            Top::Bookmarks => group("Bookmarks", "Ermine's bookmarks, by folder"),
-            Top::Extensions => group("Extensions", "Ermine's extras: :jump, :prs, :term"),
-            Top::NoErmine => self.info(NOT_INSTALLED),
-            Top::Help => self.node(
-                "Help",
-                "the keys; setting up Confluence search",
-                HELP_ID,
-                None,
-            ),
+    /// The tab section of the blank top: the jump rows, or why there are
+    /// none.
+    fn jump_section(&self) -> Vec<Row> {
+        if !self.installed() {
+            return vec![self.info(NOT_INSTALLED)];
+        }
+        if self.down() {
+            return vec![self.dim(NOT_RUNNING, START_ID)];
+        }
+        match &self.tabs {
+            Load::Idle | Load::Loading => vec![self.info("loading…")],
+            Load::Failed(e) => vec![self.info(e)],
+            Load::Ready(t) if t.is_empty() => vec![self.info("No tabs.")],
+            Load::Ready(t) => jumps(t).iter().map(|j| self.jump_row(j, false)).collect(),
         }
     }
 
-    /// The top level for `q`: with text typed, `Open: <q>` first for an
-    /// address, a search row per engine, then the rows it matches.
-    fn top_rows(&self, q: &str) -> Vec<Row> {
-        let mut out = Vec::new();
-        let q = q.trim();
-        if !q.is_empty() {
-            // 3.26.0: a Jira key or `@person` first.
-            out.extend(self.jira_rows(q));
-            if looks_url(q) {
-                out.push(self.node(&format!("Open: {q}"), self.open_hint(), OPEN_ID, None));
-            }
-            // 3.27.0: the bookmarks it matches, their folder the tag, then
-            // how many more Bookmarks has for it.
-            let marks = self.marks_for(q);
-            for &(i, b) in marks.iter().take(TOP_MARKS) {
-                out.push(self.mark_row(i, b, b.folder.clone()));
-            }
-            if marks.len() > TOP_MARKS {
-                let more = format!("{} more in Bookmarks", marks.len() - TOP_MARKS);
-                out.push(Row::Node {
-                    source: SourceId::Browser,
-                    text: more.clone(),
-                    hint: more,
-                    tag: String::new(),
-                    id: MORE_ID,
-                    child: None,
-                    dim: true,
-                });
-            }
-            for i in 0..self.engines.len() {
-                out.extend(self.engine_row(i, q));
-            }
+    /// The top with nothing typed (3.28.0): the jump rows, a separator,
+    /// Pull requests, Bookmarks and New tab.
+    fn blank_top(&self) -> Vec<Row> {
+        let mut out = self.jump_section();
+        out.push(self.info(SEPARATOR));
+        let mut prs = self.node("Pull requests", PRS_HINT, PRS_ROW_ID, Some(TOP_PRS));
+        if let Row::Node { tag, .. } = &mut prs {
+            *tag = self.updated().unwrap_or_default();
         }
-        let low = q.to_lowercase();
-        for (i, t) in self.top().into_iter().enumerate() {
-            let r = self.top_row(i, t);
-            let text = match &r {
-                Row::Node { text, .. } => text.to_lowercase(),
-                _ => String::new(),
-            };
-            if q.is_empty() || (!text.is_empty() && text.contains(&low)) {
-                out.push(r);
-            }
+        out.push(prs);
+        if self.installed() {
+            let down = self.down();
+            out.push(if down {
+                self.node("Bookmarks", NOT_RUNNING, MARKS_ROW_ID, None)
+            } else {
+                self.node(
+                    "Bookmarks",
+                    "Ermine's bookmarks, by folder",
+                    MARKS_ROW_ID,
+                    Some(TOP_MARKS),
+                )
+            });
+            out.push(self.node(
+                "New tab",
+                if down { NOT_RUNNING } else { OPEN_KEYS },
+                NEW_TAB_ID,
+                None,
+            ));
         }
         out
     }
 
-    fn tab_rows(&self, q: &str) -> Vec<Row> {
-        let tabs = match &self.tabs {
-            Load::Idle | Load::Loading => return vec![self.info("loading…")],
-            Load::Failed(e) => return vec![self.info(e)],
-            Load::Ready(t) => t,
-        };
-        let low = q.trim().to_lowercase();
-        let hit = |t: &str, u: &str| {
-            low.is_empty() || t.to_lowercase().contains(&low) || u.to_lowercase().contains(&low)
-        };
-        let mut out = Vec::new();
-        for t in tabs {
-            let panes: Vec<&Pane> = if t.panes.len() > 1 {
-                t.panes.iter().collect()
-            } else {
-                Vec::new()
-            };
-            let any_pane = panes.iter().any(|p| hit(&p.title, &p.url));
-            if !hit(&t.title, &t.url) && !any_pane {
-                continue;
-            }
-            let mut tags = Vec::new();
-            if t.current {
-                tags.push("current".to_string());
-            }
-            if t.private {
-                tags.push("private".to_string());
-            }
-            if panes.len() > 1 {
-                tags.push(format!("{} panes", panes.len()));
-            }
-            out.push(Row::Node {
-                source: SourceId::Browser,
-                text: place(&t.name, &t.title, &t.url),
-                hint: String::new(),
-                tag: tags.join(" · "),
-                id: TAB_ID | (t.id as u64 & 0xFFFF_FFFF),
-                child: None,
-                dim: false,
-            });
-            for p in panes {
-                out.push(Row::Node {
-                    source: SourceId::Browser,
-                    text: format!("    {}", place(&p.name, &p.title, &p.url)),
-                    hint: String::new(),
-                    tag: if p.focused {
-                        "focused".into()
-                    } else {
-                        String::new()
-                    },
-                    id: PANE_ID | (p.id as u64 & 0xFFFF_FFFF),
-                    child: None,
-                    dim: false,
-                });
-            }
+    /// `updated N min ago` for the newest answered list.
+    fn updated(&self) -> Option<String> {
+        let at = self.slots.iter().filter_map(|s| s.at).max()?;
+        Some(github::updated_ago(at, Instant::now()))
+    }
+
+    /// The top level for `q`: nothing typed, `blank_top`. Typed, in order
+    /// (3.28.0): the Jira rows and `Open: <q>` for an address, the tabs and
+    /// panes it matches, the bookmarks (5, then how many more), the pull
+    /// requests (5, then how many more), the engines' rows. A leading `pr`
+    /// word: only the pull requests, every one the rest matches.
+    fn top_rows(&self, q: &str) -> Vec<Row> {
+        let q = q.trim();
+        if q.is_empty() {
+            return self.blank_top();
         }
+        let now = github::now_secs();
+        if let Some(rest) = pr_word(q) {
+            let prs = self.prs_for(&Typed::new(rest));
+            if prs.is_empty() {
+                return vec![self.info(&self.no_prs())];
+            }
+            return prs.iter().map(|p| self.pr_row(p, now, false)).collect();
+        }
+        let t = Typed::new(q);
+        // 3.26.0: a Jira key or `@person` first.
+        let mut out = self.jira_rows(q);
+        if looks_url(q) && !is_jump_label(q) {
+            out.push(self.node(&format!("Open: {q}"), self.open_hint(), OPEN_ID, None));
+        }
+        if let Load::Ready(tabs) = &self.tabs
+            && !self.down()
+        {
+            out.extend(
+                self.jumps_for(tabs, &t)
+                    .iter()
+                    .map(|j| self.jump_row(j, false)),
+            );
+        }
+        // 3.27.0: the bookmarks it matches, their folder the tag, then
+        // how many more Bookmarks has for it.
+        let marks = self.marks_for(&t);
+        for &(i, b) in marks.iter().take(TOP_MARKS_MAX) {
+            out.push(self.mark_row(i, b, b.folder.clone()));
+        }
+        if marks.len() > TOP_MARKS_MAX {
+            let more = format!("{} more in Bookmarks", marks.len() - TOP_MARKS_MAX);
+            out.push(self.dim(&more, MORE_ID));
+        }
+        let prs = self.prs_for(&t);
+        out.extend(
+            prs.iter()
+                .take(TOP_PRS_MAX)
+                .map(|p| self.pr_row(p, now, false)),
+        );
+        if prs.len() > TOP_PRS_MAX {
+            let more = format!("{} more in Pull requests", prs.len() - TOP_PRS_MAX);
+            out.push(self.dim(&more, MORE_PRS_ID));
+        }
+        for i in 0..self.engines.len() {
+            out.extend(self.engine_row(i, q));
+        }
+        out
+    }
+
+    /// Why typed text lists no pull requests.
+    fn no_prs(&self) -> String {
+        if self.slots.iter().any(|s| s.at.is_some()) {
+            return "No matching pull requests.".into();
+        }
+        if self.gh_bin.is_none() {
+            return GhError::Missing.row(&self.place.host);
+        }
+        match self.slots.iter().find_map(|s| s.error.as_ref()) {
+            Some(e) => e.row(&self.place.host),
+            None => "loading pull requests…".into(),
+        }
+    }
+
+    /// Pull requests (3.28.0): its four lists; typed text, every cached
+    /// pull request it matches.
+    fn prs_rows(&self, q: &str) -> Vec<Row> {
+        let q = pr_word(q).unwrap_or(q).trim();
+        if !q.is_empty() {
+            let now = github::now_secs();
+            let prs = self.prs_for(&Typed::new(q));
+            if prs.is_empty() {
+                return vec![self.info(&self.no_prs())];
+            }
+            return prs.iter().map(|p| self.pr_row(p, now, false)).collect();
+        }
+        List::ALL
+            .iter()
+            .map(|&l| {
+                let s = &self.slots[l.index()];
+                if l == List::Orgs && self.orgs.is_empty() {
+                    return self.node(l.label(), NO_ORGS, LIST_ID | l.index() as u64, None);
+                }
+                let mut r = self.node(
+                    l.label(),
+                    l.about(),
+                    LIST_ID | l.index() as u64,
+                    Some(l.index()),
+                );
+                if let Row::Node { tag, .. } = &mut r {
+                    *tag = match (&s.at, s.busy, &s.error) {
+                        (Some(_), _, _) => s.prs.len().to_string(),
+                        (None, true, _) => "loading…".into(),
+                        (None, false, Some(_)) => "!".into(),
+                        (None, false, None) => String::new(),
+                    };
+                }
+                r
+            })
+            .collect()
+    }
+
+    /// List `l`: its pull requests (typed text filters them), newest
+    /// first, then when it was read; or why it has none.
+    fn list_rows(&self, l: List, q: &str) -> Vec<Row> {
+        let host = &self.place.host;
+        if l == List::Orgs && self.orgs.is_empty() {
+            return vec![self.info(&format!("No orgs: {NO_ORGS}"))];
+        }
+        let s = &self.slots[l.index()];
+        let Some(at) = s.at else {
+            return vec![match &s.error {
+                Some(e) if !s.busy => self.info(&e.row(host)),
+                _ => self.info("loading…"),
+            }];
+        };
+        let now = github::now_secs();
+        let t = Typed::new(pr_word(q).unwrap_or(q));
+        let mut out: Vec<Row> = ranked(
+            &t,
+            s.prs
+                .iter()
+                .filter(|p| t.hits_pr(p))
+                .map(|p| (p.label().to_lowercase(), p))
+                .collect(),
+        )
+        .into_iter()
+        .map(|p| self.pr_row(p, now, false))
+        .collect();
         if out.is_empty() {
-            out.push(self.info(if tabs.is_empty() {
-                "No tabs."
+            let none = if !t.is_empty() {
+                "No matches.".to_string()
+            } else if l == List::Repos && self.clones.as_ref().is_some_and(Vec::is_empty) {
+                let roots: Vec<String> = self
+                    .place
+                    .roots
+                    .iter()
+                    .map(|r| r.display().to_string())
+                    .collect();
+                format!(
+                    "No clones of {host} repositories under {}",
+                    roots.join(", ")
+                )
             } else {
-                "No matches."
-            }));
+                "No open pull requests.".to_string()
+            };
+            out.push(self.info(&none));
+        }
+        let mut said = github::updated_ago(at, Instant::now());
+        if s.busy {
+            said.push_str(" · refreshing…");
+        } else {
+            said.push_str(" · Ctrl+r refreshes");
+        }
+        out.push(self.info(&said));
+        if let Some(e) = &s.error {
+            out.push(self.info(&format!("couldn't refresh: {}", e.row(host))));
         }
         out
     }
@@ -1646,14 +2174,18 @@ impl BrowserSource {
             Load::Failed(e) => return vec![self.info(e)],
             Load::Ready(m) => m,
         };
-        let low = q.trim().to_lowercase();
+        let t = Typed::new(q);
         let mut out = Vec::new();
         // Typed text: every bookmark it matches, its folder as the tag.
-        if !low.is_empty() {
-            for (i, b) in marks.iter().enumerate() {
-                if mark_hit(b, &low) {
-                    out.push(self.mark_row(i, b, b.folder.clone()));
-                }
+        if !t.is_empty() {
+            let hits: Vec<(String, usize)> = marks
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| t.hits(&mark_hay(b)))
+                .map(|(i, b)| (b.title.to_lowercase(), i))
+                .collect();
+            for i in ranked(&t, hits) {
+                out.push(self.mark_row(i, &marks[i], marks[i].folder.clone()));
             }
             if out.is_empty() {
                 out.push(self.info("No matches."));
@@ -1694,33 +2226,6 @@ impl BrowserSource {
         out
     }
 
-    fn extra_rows(&self, q: &str) -> Vec<Row> {
-        match &self.extras_on {
-            Load::Idle | Load::Loading => return vec![self.info("loading…")],
-            Load::Failed(e) => return vec![self.info(e)],
-            Load::Ready(false) => {
-                return vec![
-                    self.info("Ermine's extras are off: extras.enabled = false in its config.toml"),
-                ];
-            }
-            Load::Ready(true) => {}
-        }
-        let low = q.trim().to_lowercase();
-        EXTRAS
-            .iter()
-            .enumerate()
-            .filter(|(_, (t, h, _))| {
-                low.is_empty() || t.to_lowercase().contains(&low) || h.to_lowercase().contains(&low)
-            })
-            .map(|(i, (t, h, _))| self.node(t, h, EXTRA_ID | i as u64, None))
-            .collect()
-    }
-
-    /// The top row a path's first index names.
-    fn top_at(&self, i: usize) -> Option<Top> {
-        self.top().get(i).copied()
-    }
-
     fn spawn(&self, wake: &Waker, args: Vec<String>, done: fn(Called) -> Done) {
         let Some(r) = self.cli.clone() else {
             return;
@@ -1756,13 +2261,6 @@ impl BrowserSource {
                         Err(c) => Load::Failed(failed(c)),
                     };
                 }
-                Done::Extras(r) => {
-                    self.note_running(&r);
-                    self.extras_on = match r {
-                        Ok(b) => Load::Ready(b),
-                        Err(c) => Load::Failed(failed(c)),
-                    };
-                }
                 Done::JiraDefault(a) => {
                     say!(
                         "browser: Issei's jira-url {}",
@@ -1780,6 +2278,23 @@ impl BrowserSource {
                         Err(c) => Load::Failed(failed(c)),
                     };
                 }
+                Done::Prs(l, r, clones) => {
+                    let now = Instant::now();
+                    let s = &mut self.slots[l.index()];
+                    s.busy = false;
+                    s.tried = Some(now);
+                    match r {
+                        Ok(prs) => {
+                            s.prs = prs;
+                            s.at = Some(now);
+                            s.error = None;
+                        }
+                        Err(e) => s.error = Some(e),
+                    }
+                    if clones.is_some() {
+                        self.clones = clones;
+                    }
+                }
             }
         }
     }
@@ -1789,6 +2304,69 @@ impl BrowserSource {
             Ok(_) => self.running = Some(true),
             Err(Called::Down) => self.running = Some(false),
             Err(_) => {}
+        }
+    }
+
+    /// Refresh `lists` that are `max` old or asked for (Ctrl+r), one after
+    /// another on one thread, never per keystroke (3.28.0). Without `gh`
+    /// each says so at once and nothing runs; Orgs without orgs is not
+    /// asked.
+    fn refresh(&mut self, lists: &[List], max: Duration, wake: &Waker) {
+        let now = Instant::now();
+        let due: Vec<List> = lists
+            .iter()
+            .copied()
+            .filter(|l| *l != List::Orgs || !self.orgs.is_empty())
+            .filter(|l| self.slots[l.index()].due(now, max))
+            .collect();
+        if due.is_empty() {
+            return;
+        }
+        let Some(bin) = self.gh_bin.clone() else {
+            for l in due {
+                let s = &mut self.slots[l.index()];
+                s.want = false;
+                s.tried = Some(now);
+                s.error = Some(GhError::Missing);
+            }
+            return;
+        };
+        for l in &due {
+            let s = &mut self.slots[l.index()];
+            s.busy = true;
+            s.want = false;
+        }
+        let ask = github::Ask {
+            gh: Some(github::Gh {
+                bin,
+                host: self.place.host.clone(),
+            }),
+            roots: self.place.roots.clone(),
+            orgs: self.orgs.clone(),
+        };
+        let mut clones = self.clones.clone();
+        let tx = self.tx.clone();
+        let wake = wake.clone();
+        std::thread::spawn(move || {
+            for l in due {
+                let r = github::fetch(&ask, l, &mut clones);
+                let scanned = (l == List::Repos).then(|| clones.clone()).flatten();
+                let _ = tx.send(Done::Prs(l, r, scanned));
+                wake();
+            }
+        });
+    }
+
+    /// Ctrl+r in Pull requests (`list`: one list, None: all of them): now,
+    /// and My repos scans the clones again.
+    fn want(&mut self, list: Option<List>) {
+        for l in List::ALL {
+            if list.is_none_or(|x| x == l) {
+                self.slots[l.index()].want = true;
+                if l == List::Repos {
+                    self.clones = None;
+                }
+            }
         }
     }
 
@@ -1819,11 +2397,10 @@ impl BrowserSource {
 
     /// Whether `id` is a row that opens a page.
     fn opens(&self, id: u64) -> bool {
-        id & (ENGINE_ID | MARK_ID | JIRA_ID) != 0
-            || id == OPEN_ID
-            || (id & TOP_ID != 0
-                && !self.down()
-                && self.top_at((id & !KINDS) as usize) == Some(Top::NewTab))
+        id != INFO_ID
+            && (id & (ENGINE_ID | MARK_ID | JIRA_ID | PR_ID) != 0
+                || id == OPEN_ID
+                || (id == NEW_TAB_ID && !self.down()))
     }
 
     /// Enter, Shift+Enter or Ctrl+Enter (`to`) on `row`: what to run.
@@ -1839,7 +2416,7 @@ impl BrowserSource {
             return None;
         };
         let id = *id;
-        if id == INFO_ID || (child.is_some() && !self.down()) {
+        if id == INFO_ID || child.is_some() || id == MORE_ID || id == MORE_PRS_ID {
             return None;
         }
         let low = id & !KINDS;
@@ -1855,6 +2432,10 @@ impl BrowserSource {
             let url = self.jira_url(id, text)?;
             return Some(self.page(to, Op::Jira { url, to }));
         }
+        if id & PR_ID != 0 {
+            let url = self.pr_url(id, text)?;
+            return Some(self.page(to, Op::Pr { url, to }));
+        }
         if id == OPEN_ID {
             let t = text.strip_prefix("Open: ")?;
             return Some(self.page(
@@ -1865,7 +2446,7 @@ impl BrowserSource {
                 },
             ));
         }
-        // Tabs and Extensions: Enter only.
+        // Tabs and panes: Enter only.
         let enter_only = |what: &str, op: Op| match to {
             Where::Tab => op,
             _ => Op::Say(format!("{} does nothing here: Enter {what}", to.key())),
@@ -1883,25 +2464,16 @@ impl BrowserSource {
             let url = m.get(low as usize)?.url.clone();
             return Some(self.page(to, Op::Bookmark { url, to }));
         }
-        if id & EXTRA_ID != 0 {
-            let e = EXTRAS.get(low as usize)?;
-            return Some(enter_only("runs it", Op::Extra(e.2)));
+        match id {
+            START_ID => Some(Op::Start),
+            NEW_TAB_ID | MARKS_ROW_ID if self.down() => Some(Op::Start),
+            NEW_TAB_ID => Some(match to {
+                Where::Tab => Op::NewTab,
+                Where::Pane => Op::NewPane,
+                Where::Private => Op::NewPrivate,
+            }),
+            _ => None,
         }
-        if id & TOP_ID != 0 && id != HELP_ID {
-            let down = self.down();
-            return Some(match self.top_at(low as usize)? {
-                _ if down => Op::Start,
-                Top::NewTab => match to {
-                    Where::Tab => Op::NewTab,
-                    Where::Pane => Op::NewPane,
-                    Where::Private => Op::NewPrivate,
-                },
-                Top::Tabs | Top::Bookmarks | Top::Extensions | Top::NoErmine | Top::Help => {
-                    return None;
-                }
-            });
-        }
-        None
     }
 
     /// The footer's keys for `row`: the three on a row that opens a page.
@@ -1922,13 +2494,15 @@ impl BrowserSource {
             }
             Some(Row::Node {
                 id, child: None, ..
-            }) if *id & (TAB_ID | PANE_ID) != 0 => {
+            }) if *id != INFO_ID && *id & (TAB_ID | PANE_ID) != 0 => {
                 vec!["Enter go to it".into()]
             }
-            Some(Row::Node {
-                id, child: None, ..
-            }) if *id & EXTRA_ID != 0 => vec!["Enter run it".into()],
-            Some(Row::Node { child: Some(_), .. }) | Some(Row::Node { id: MORE_ID, .. }) => {
+            Some(Row::Node { id: START_ID, .. }) => vec!["Enter start Ermine".into()],
+            Some(Row::Node { child: Some(_), .. })
+            | Some(Row::Node { id: MORE_ID, .. })
+            | Some(Row::Node {
+                id: MORE_PRS_ID, ..
+            }) => {
                 vec!["Enter open".into()]
             }
             Some(Row::Node { id, .. }) if *id != INFO_ID => vec!["Enter".into()],
@@ -1961,23 +2535,19 @@ impl Source for BrowserSource {
                 source: SourceId::Browser,
                 child: Some(c),
                 ..
-            } if !self.down() => Action::Descend(*c),
-            Row::Node {
-                source: SourceId::Browser,
-                id: HELP_ID,
-                ..
-            } => Action::Detail(HELP_ID),
+            } => Action::Descend(*c),
             // 3.27.0: `N more in Bookmarks`: Bookmarks, searched for the
-            // same text.
+            // same text; 3.28.0 the same for Pull requests.
             Row::Node {
                 source: SourceId::Browser,
                 id: MORE_ID,
                 ..
-            } => self
-                .top()
-                .iter()
-                .position(|t| *t == Top::Bookmarks)
-                .map_or(Action::Nothing, Action::DescendSearching),
+            } if self.top_at(TOP_MARKS).is_some() => Action::DescendSearching(TOP_MARKS),
+            Row::Node {
+                source: SourceId::Browser,
+                id: MORE_PRS_ID,
+                ..
+            } => Action::DescendSearching(TOP_PRS),
             _ => self
                 .op(row, Where::Tab)
                 .map_or(Action::Nothing, Action::Browser),
@@ -1993,10 +2563,12 @@ impl Source for BrowserSource {
             return self.top_rows(query);
         };
         match self.top_at(first) {
-            Some(Top::Tabs) => self.tab_rows(query),
+            Some(Top::Prs) => match below.first().and_then(|&k| List::at(k)) {
+                Some(l) => self.list_rows(l, query),
+                None => self.prs_rows(query),
+            },
             Some(Top::Bookmarks) => self.bookmark_rows(below, query),
-            Some(Top::Extensions) => self.extra_rows(query),
-            _ => Vec::new(),
+            None => Vec::new(),
         }
     }
 
@@ -2004,39 +2576,31 @@ impl Source for BrowserSource {
         let mut v = vec![NAME.to_string()];
         if let Some((&first, below)) = path.split_first() {
             match self.top_at(first) {
-                Some(Top::Tabs) => v.push("Tabs".into()),
-                Some(Top::Extensions) => v.push("Extensions".into()),
+                Some(Top::Prs) => {
+                    v.push("Pull requests".into());
+                    if let Some(l) = below.first().and_then(|&k| List::at(k)) {
+                        v.push(l.label().into());
+                    }
+                }
                 Some(Top::Bookmarks) => {
                     v.push("Bookmarks".into());
                     if let Some(f) = self.folder_at(below) {
                         v.extend(f.split('/').filter(|s| !s.is_empty()).map(str::to_string));
                     }
                 }
-                _ => {}
+                None => {}
             }
         }
         v
     }
 
-    fn detail(&self, id: u64) -> Option<Detail> {
-        (id == HELP_ID).then(|| Detail {
-            title: "Browser: help".into(),
-            body: Body::Text {
-                text: HELP.into(),
-                truncated: false,
-            },
-        })
-    }
-
-    /// Entered: the levels are listed afresh, and whether Ermine listens is
-    /// asked (a connect to its socket: no process). A read of the features
-    /// that failed is tried again; one that answered is kept for the run.
-    /// 3.27.0: the bookmarks are kept for the show (`on_show` drops them):
-    /// what the main menu read is what Bookmarks lists.
+    /// Entered: whether Ermine listens is asked (a connect to its socket:
+    /// no process). A read of the features that failed is tried again;
+    /// one that answered is kept for the run. 3.27.0: the bookmarks, and
+    /// 3.28.0 the tabs, are kept for the show (`on_show` drops them): what
+    /// the main menu read is what Browser lists.
     fn on_open(&mut self) {
         self.receive();
-        self.tabs = Load::Idle;
-        self.extras_on = Load::Idle;
         if matches!(self.asked, Load::Failed(_)) {
             self.asked = Load::Idle;
         }
@@ -2048,14 +2612,20 @@ impl Source for BrowserSource {
 
     /// One call per level when it is first shown, never per keystroke.
     /// The top (3.23.0): what the running Ermine can do, once per run
-    /// (`--json version`), so Ctrl+Enter is told without a process.
+    /// (`--json version`); 3.28.0 its tabs and bookmarks once per show,
+    /// and the pull request lists that are stale, on a thread.
     fn visit(&mut self, path: &[usize], _query: &str, wake: &Waker) {
         self.receive();
         let Some(&first) = path.first() else {
             self.ask_jira(wake);
-            // 3.27.0: the bookmarks typed text lists, once per show.
-            if self.bookmarks == Load::Idle && self.running == Some(true) {
-                self.ask_marks(wake);
+            if self.running == Some(true) {
+                if self.tabs == Load::Idle {
+                    self.ask_tabs(wake);
+                }
+                // 3.27.0: the bookmarks typed text lists, once per show.
+                if self.bookmarks == Load::Idle {
+                    self.ask_marks(wake);
+                }
             }
             if self.asked == Load::Idle
                 && self.running == Some(true)
@@ -2069,56 +2639,51 @@ impl Source for BrowserSource {
                     })
                 });
             }
+            self.refresh(&List::ALL, github::FRESH, wake);
             return;
         };
         match self.top_at(first) {
-            Some(Top::Tabs) if self.tabs == Load::Idle => {
-                self.tabs = Load::Loading;
-                self.spawn(wake, args(&["--json", "tabs"]), |c| {
-                    Done::Tabs(match c {
-                        Called::Ok(out) => parse_tabs(&out).map_err(Called::Failed),
-                        e => Err(e),
-                    })
-                });
-            }
+            Some(Top::Prs) => match path.get(1).and_then(|&k| List::at(k)) {
+                Some(l) => self.refresh(&[l], github::FRESH, wake),
+                None => self.refresh(&List::ALL, github::FRESH, wake),
+            },
             Some(Top::Bookmarks) if self.bookmarks == Load::Idle => self.ask_marks(wake),
-            // Whether the running Ermine offers them: `extras.enabled`.
-            Some(Top::Extensions) if self.extras_on == Load::Idle => {
-                self.extras_on = Load::Loading;
-                self.spawn(wake, args(&["--json", "get", "extras.enabled"]), |c| {
-                    Done::Extras(match c {
-                        Called::Ok(out) => Ok(serde_json::from_str::<serde_json::Value>(&out)
-                            .ok()
-                            .and_then(|v| v.get("value")?.as_bool())
-                            .unwrap_or(true)),
-                        e => Err(e),
-                    })
-                });
-            }
             _ => {}
         }
     }
 
-    /// 3.27.0: the main menu's search lists bookmarks too. Once per show,
-    /// whether Ermine listens (a connect, no process); running, its
-    /// bookmarks, once (`ask_marks`). Never per keystroke.
+    /// 3.27.0: the main menu's search lists bookmarks too; 3.28.0 tabs and
+    /// pull requests. Once per show, whether Ermine listens (a connect, no
+    /// process); running, its tabs and bookmarks, once. Mine and Review
+    /// are refreshed when they are 15 minutes old. Never per keystroke.
     fn visit_root(&mut self, _query: &str, wake: &Waker) {
         self.receive();
         if !self.probed && self.installed() {
             self.running = Some((self.probe)());
             self.probed = true;
         }
-        if self.bookmarks == Load::Idle && self.running == Some(true) {
-            self.ask_marks(wake);
+        if self.running == Some(true) {
+            if self.tabs == Load::Idle {
+                self.ask_tabs(wake);
+            }
+            if self.bookmarks == Load::Idle {
+                self.ask_marks(wake);
+            }
         }
+        self.refresh(&[List::Mine, List::Review], github::ROOT_STALE, wake);
     }
 
     fn reload(&mut self, path: &[usize]) {
-        match path.first().and_then(|&i| self.top_at(i)) {
-            Some(Top::Tabs) => self.tabs = Load::Idle,
-            Some(Top::Bookmarks) => self.bookmarks = Load::Idle,
-            Some(Top::Extensions) => self.extras_on = Load::Idle,
-            _ => {}
+        match path.split_first() {
+            None => {
+                self.tabs = Load::Idle;
+                self.bookmarks = Load::Idle;
+            }
+            Some((&first, below)) => match self.top_at(first) {
+                Some(Top::Prs) => self.want(below.first().and_then(|&k| List::at(k))),
+                Some(Top::Bookmarks) => self.bookmarks = Load::Idle,
+                None => {}
+            },
         }
     }
 
@@ -2128,6 +2693,20 @@ impl Source for BrowserSource {
 }
 
 impl BrowserSource {
+    /// `ermine-cli --json tabs` on a thread (3.28.0: the jump rows).
+    fn ask_tabs(&mut self, wake: &Waker) {
+        if self.cli.is_none() {
+            return;
+        }
+        self.tabs = Load::Loading;
+        self.spawn(wake, args(&["--json", "tabs"]), |c| {
+            Done::Tabs(match c {
+                Called::Ok(out) => parse_tabs(&out).map_err(Called::Failed),
+                e => Err(e),
+            })
+        });
+    }
+
     /// `ermine-cli --json bookmarks` on a thread: Bookmarks' list, and
     /// (3.27.0) the typed bookmarks'. Without `ermine-cli` nothing runs and
     /// none are listed.
@@ -2204,6 +2783,8 @@ pub(crate) mod tests {
         /// `--json bookmarks`' answer (3.27.0): Ok the JSON (the fixture
         /// by default), Err exit 1 with this line.
         pub bookmarks: Mutex<Result<String, String>>,
+        /// `--json tabs`' answer (3.28.0; the 2.0 fixture by default).
+        pub tabs: Mutex<String>,
     }
 
     impl Runner for FakeCli {
@@ -2226,7 +2807,7 @@ pub(crate) mod tests {
             }
             let a: Vec<&str> = args.iter().map(String::as_str).collect();
             let text = match a.as_slice() {
-                ["--json", "tabs"] => TABS.to_string(),
+                ["--json", "tabs"] => self.tabs.lock().unwrap().clone(),
                 ["--json", "bookmarks"] => match self.bookmarks.lock().unwrap().clone() {
                     Ok(t) => t,
                     Err(e) => return (Some(1), Err(Failure::Exit(e))),
@@ -2288,6 +2869,7 @@ pub(crate) mod tests {
             extras: true,
             private_tabs: AtomicBool::new(false),
             bookmarks: Mutex::new(Ok(BOOKMARKS.to_string())),
+            tabs: Mutex::new(TABS.to_string()),
         });
         let start = Arc::new(FakeStart::default());
         let b = BrowserSource::with(
@@ -2333,12 +2915,9 @@ pub(crate) mod tests {
         }
     }
 
-    fn position(b: &BrowserSource, t: &str) -> usize {
-        texts(&b.rows_at(&[], 0, ""))
-            .iter()
-            .position(|x| x == t)
-            .unwrap_or_else(|| panic!("no {t} row"))
-    }
+    /// Bookmarks' place below the top (3.28.0: a child index, not its
+    /// row's).
+    const MARKS: usize = TOP_MARKS;
 
     #[test]
     fn a_search_url_encodes_every_reserved_character_and_unicode() {
@@ -2457,16 +3036,18 @@ pub(crate) mod tests {
                 }
             }
         }
-        // Every row of every level, every key.
-        let (tabs, marks, extras) = (
-            position(&b, "Tabs"),
-            position(&b, "Bookmarks"),
-            position(&b, "Extensions"),
-        );
-        settle(&mut b, &[tabs]);
-        settle(&mut b, &[marks]);
-        settle(&mut b, &[extras]);
-        let levels = [vec![], vec![tabs], vec![marks], vec![extras]];
+        // Every row of every level, every key (3.28.0: the jump rows at the
+        // top, Pull requests and its lists, Bookmarks).
+        b.on_open();
+        settle(&mut b, &[]);
+        settle(&mut b, &[MARKS]);
+        let levels = [
+            vec![],
+            vec![MARKS],
+            vec![TOP_PRS],
+            vec![TOP_PRS, 0],
+            vec![TOP_PRS, 3],
+        ];
         for p in &levels {
             for row in b.rows_at(p, 0, "") {
                 for to in Where::ALL {
@@ -2477,12 +3058,7 @@ pub(crate) mod tests {
             }
         }
         let calls = cli.calls.lock().unwrap().clone();
-        let allowed = [
-            vec![":open", "-p"],
-            vec![":jump"],
-            vec![":prs"],
-            vec![":term"],
-        ];
+        let allowed = [vec![":open", "-p"]];
         for c in &calls {
             if c.iter().any(|a| a.starts_with(':')) {
                 let c: Vec<&str> = c.iter().map(String::as_str).collect();
@@ -2507,7 +3083,10 @@ pub(crate) mod tests {
             );
         }
         assert!(calls.iter().any(|c| c == &[":open", "-p"]));
-        assert!(calls.iter().any(|c| c == &[":jump"]));
+        assert!(
+            calls.iter().any(|c| c == &["focus", "id:3"]),
+            "a jump row ran"
+        );
         // Text that reads as a command is no address: no Open row, and
         // Open refuses it if asked.
         assert!(
@@ -2532,29 +3111,29 @@ pub(crate) mod tests {
             cli.calls.lock().unwrap().is_empty(),
             "entering runs nothing"
         );
-        let tabs = position(&b, "Tabs");
-        settle(&mut b, &[tabs]);
-        // Typing at the level filters what was listed: no new call.
+        settle(&mut b, &[]);
+        // Typing at the top filters what was listed: no new call.
         let wake: Waker = Arc::new(|| {});
         for q in ["d", "do", "doc"] {
-            b.visit(&[tabs], q, &wake);
+            b.visit(&[], q, &wake);
         }
-        let rows = b.rows_at(&[tabs], 0, "");
+        // 3.28.0: the jump rows, labelled as Ermine's :jump labels them.
+        let rows = b.rows_at(&[], 0, "");
         assert_eq!(
-            texts(&rows),
+            texts(&rows)[..5],
             [
-                "Example Docs · docs.example.com",
-                "Issue 42 · tracker.example.org",
-                "    Issue 42 · tracker.example.org",
-                "    Build log · ci.example.org",
-                "Start page · start.example.net",
+                "t1   Example Docs · docs.example.com",
+                "t2   Issue 42 · tracker.example.org",
+                "t2.1 Issue 42 · tracker.example.org",
+                "t2.2 Build log · ci.example.org",
+                "t3   Start page · start.example.net",
             ]
         );
         assert_eq!(b.op(&rows[0], Where::Tab), Some(Op::FocusTab(3)));
         assert_eq!(b.op(&rows[3], Where::Tab), Some(Op::FocusPane(9)));
         b.driver().run(&Op::FocusTab(3)).unwrap();
         b.driver().run(&Op::FocusPane(9)).unwrap();
-        let marks = position(&b, "Bookmarks");
+        let marks = MARKS;
         settle(&mut b, &[marks]);
         let top = b.rows_at(&[marks], 0, "");
         assert_eq!(
@@ -2633,7 +3212,8 @@ pub(crate) mod tests {
                 "Ctrl+Enter private"
             ]
         );
-        // Set up or not, Confluence has no row of its own: Help says how.
+        // Set up or not, Confluence has no row of its own: Settings ›
+        // Browser says how.
         for engines in [vec![Engine::google()], b.engines.clone()] {
             b.set_engines(&engines);
             assert!(
@@ -2642,7 +3222,6 @@ pub(crate) mod tests {
                     .any(|t| t.contains("Confluence"))
             );
         }
-        assert!(HELP.contains("Settings › Browser"));
     }
 
     /// `rows` as (text, hint).
@@ -2663,57 +3242,59 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_blank_top_is_five_rows_at_most() {
+    fn the_blank_top_is_the_jump_list_then_pull_requests_bookmarks_and_new_tab() {
         let (mut b, _, _) = fake(false);
         b.set_engines(&with_confluence(
             &[Engine::google()],
             "https://wiki.work.example/dosearchsite.action?queryString={}",
         ));
+        b.on_show();
         b.on_open();
+        // Before the tabs are in: one loading row, so the panel opens at
+        // once (sized by `top_len_on_show`).
         let rows = b.rows_at(&[], 0, "");
         assert_eq!(
             hints(&rows),
             [
-                ("New tab".to_string(), OPEN_KEYS.to_string()),
-                ("Tabs".into(), "every tab and pane; Enter goes to it".into()),
+                (String::new(), "loading…".to_string()),
+                (String::new(), SEPARATOR.into()),
+                ("Pull requests".into(), PRS_HINT.into()),
                 ("Bookmarks".into(), "Ermine's bookmarks, by folder".into()),
-                (
-                    "Extensions".into(),
-                    "Ermine's extras: :jump, :prs, :term".into()
-                ),
-                (
-                    "Help".into(),
-                    "the keys; setting up Confluence search".into()
-                ),
+                ("New tab".into(), OPEN_KEYS.into()),
             ]
         );
-        assert_eq!(rows.len(), tops(Some(&found())).len());
+        assert_eq!(b.search_hint(), TOP_HINT);
         assert_eq!(
-            b.search_hint(),
-            "type to search Google / Confluence, or a URL"
+            TOP_HINT,
+            "type: tabs, bookmarks, PRs, PROJ-12, @user, words"
         );
-        b.set_engines(&[Engine::google()]);
-        assert_eq!(b.search_hint(), "type to search Google, or a URL");
-        // Without Ermine's extras: four.
-        let no_extras = Found {
-            extras: false,
-            ..found()
-        };
-        assert_eq!(tops(Some(&no_extras)).len(), 4);
-        let b = BrowserSource::with(
-            Some(no_extras),
-            None,
-            Arc::new(FakeStart::default()),
-            Arc::new(|| true),
-        );
+        settle(&mut b, &[]);
+        let t = texts(&b.rows_at(&[], 0, ""));
         assert_eq!(
-            texts(&b.rows_at(&[], 0, "")),
-            ["New tab", "Tabs", "Bookmarks", "Help"]
+            t[5..],
+            [
+                format!("({SEPARATOR})"),
+                "Pull requests".into(),
+                "Bookmarks".into(),
+                "New tab".into()
+            ]
         );
-        // Every gone row stays gone.
-        let (b, _, _) = fake(false);
-        let all = texts(&b.rows_at(&[], 0, ""));
+        // Pull requests and Bookmarks open their levels.
+        let prs = row(&b, &[], "", "Pull requests");
+        assert_eq!(b.activate(&prs), Action::Descend(TOP_PRS));
+        assert_eq!(b.crumbs(&[TOP_PRS]), ["Browser", "Pull requests"]);
+        assert_eq!(
+            b.crumbs(&[TOP_PRS, 1]),
+            ["Browser", "Pull requests", "Waiting on my review"]
+        );
+        let marks = row(&b, &[], "", "Bookmarks");
+        assert_eq!(b.activate(&marks), Action::Descend(MARKS));
+        // Gone (3.28.0): Tabs (the top is the tabs now), Extensions and
+        // Help; and every row 3.23.0 dropped stays gone.
         for gone in [
+            "Tabs",
+            "Extensions",
+            "Help",
             "Search Google…",
             "Search Confluence…",
             "Set up Confluence search",
@@ -2722,8 +3303,18 @@ pub(crate) mod tests {
             "New window",
             "Private window",
         ] {
-            assert!(!all.contains(&gone.to_string()), "{gone} in {all:?}");
+            assert!(!t.contains(&gone.to_string()), "{gone} in {t:?}");
         }
+        // Without Ermine: its note, the separator, Pull requests.
+        let (b, _) = absent();
+        assert_eq!(
+            texts(&b.rows_at(&[], 0, "")),
+            [
+                format!("({NOT_INSTALLED})"),
+                format!("({SEPARATOR})"),
+                "Pull requests".into()
+            ]
+        );
     }
 
     #[test]
@@ -2740,15 +3331,10 @@ pub(crate) mod tests {
                 "Search Confluence: rust lifetimes"
             ]
         );
-        // The rows it matches come after.
+        // 3.28.0: the top's own rows are not searched.
         assert_eq!(
             texts(&b.rows_at(&[], 0, "tab")),
-            [
-                "Search Google: tab",
-                "Search Confluence: tab",
-                "New tab",
-                "Tabs"
-            ]
+            ["Search Google: tab", "Search Confluence: tab"]
         );
         for url in [
             "docs.rs/serde",
@@ -2814,7 +3400,7 @@ pub(crate) mod tests {
                     .store(private_tabs, std::sync::atomic::Ordering::Relaxed);
                 b.on_open();
                 let path = if text.contains(" · ") {
-                    let marks = position(&b, "Bookmarks");
+                    let marks = MARKS;
                     settle(&mut b, &[marks]);
                     vec![marks, 1, 0]
                 } else {
@@ -2886,7 +3472,7 @@ pub(crate) mod tests {
         }
         assert_eq!(known(&b.features), Some(Features::default()));
         cli.calls.lock().unwrap().clear();
-        let marks = position(&b, "Bookmarks");
+        let marks = MARKS;
         settle(&mut b, &[marks]);
         cli.calls.lock().unwrap().clear();
         let pages = [
@@ -2968,8 +3554,11 @@ pub(crate) mod tests {
         ] {
             assert_eq!(b.keys(Some(&row(&b, &[], q, t))), open3, "{t}");
         }
-        assert_eq!(b.keys(Some(&row(&b, &[], "", "Tabs"))), ["Enter open"]);
-        assert_eq!(b.keys(Some(&row(&b, &[], "", "Help"))), ["Enter"]);
+        assert_eq!(
+            b.keys(Some(&row(&b, &[], "", "Pull requests"))),
+            ["Enter open"]
+        );
+        assert_eq!(b.keys(Some(&row(&b, &[], "", "Bookmarks"))), ["Enter open"]);
     }
 
     /// Visit the top until the features are read.
@@ -2983,24 +3572,19 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn tabs_and_extensions_take_enter_only_and_a_private_tab_says_so() {
+    fn jump_rows_take_enter_only_and_a_private_tab_says_so() {
         let (mut b, cli, _) = fake(false);
         b.on_open();
-        let tabs = position(&b, "Tabs");
         b.tabs = Load::Ready(parse_tabs(TABS_PRIVATE).unwrap());
-        let rows = b.rows_at(&[tabs], 0, "");
-        let tags: Vec<String> = rows
-            .iter()
-            .map(|r| match r {
-                Row::Node { tag, .. } => tag.clone(),
-                _ => String::new(),
-            })
-            .collect();
+        let rows: Vec<Row> = b.rows_at(&[], 0, "").into_iter().take(2).collect();
         assert_eq!(
             texts(&rows),
-            ["Example Docs · docs.example.com", "Bank · bank.example.com"]
+            [
+                "t1   Example Docs · docs.example.com",
+                "t2   Bank · bank.example.com"
+            ]
         );
-        assert_eq!(tags, ["current", "private"]);
+        assert_eq!(tags(&rows), ["current", "private"]);
         assert_eq!(b.op(&rows[1], Where::Tab), Some(Op::FocusTab(11)));
         for to in [Where::Pane, Where::Private] {
             let Some(Op::Say(said)) = b.op(&rows[1], to) else {
@@ -3012,22 +3596,8 @@ pub(crate) mod tests {
             );
         }
         assert_eq!(b.keys(Some(&rows[1])), ["Enter go to it"]);
-        let extras = position(&b, "Extensions");
-        settle(&mut b, &[extras]);
-        let jump = &b.rows_at(&[extras], 0, "")[0];
-        assert_eq!(b.op(jump, Where::Tab), Some(Op::Extra(":jump")));
-        assert!(
-            matches!(b.op(jump, Where::Private), Some(Op::Say(s)) if s.contains("Enter runs it"))
-        );
-        assert_eq!(b.keys(Some(jump)), ["Enter run it"]);
         // Saying so ran nothing.
-        assert!(
-            !cli.calls
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|c| c[0] == "focus" || c[0] == ":jump")
-        );
+        assert!(!cli.calls.lock().unwrap().iter().any(|c| c[0] == "focus"));
     }
 
     #[test]
@@ -3062,8 +3632,12 @@ pub(crate) mod tests {
         std::thread::sleep(Duration::from_millis(20));
         assert_eq!(
             sorted(&cli),
-            argv(&[&["--json", "bookmarks"], &["--json", "version"]]),
-            "the features once, the bookmarks once, nothing per key"
+            argv(&[
+                &["--json", "bookmarks"],
+                &["--json", "tabs"],
+                &["--json", "version"]
+            ]),
+            "the features once, the tabs and bookmarks once, nothing per key"
         );
     }
 
@@ -3089,35 +3663,53 @@ pub(crate) mod tests {
                 vec!["https://www.google.com/search?q=ab".to_string()]
             )]
         );
-        // The probe on entering (a connect, no process) says so too, and
-        // the top is the same five rows.
+        // The probe on entering (a connect, no process) says so too: the
+        // tab section is one row that starts it (3.28.0), and Pull
+        // requests still opens (it needs no Ermine).
         b.on_open();
         let rows = b.rows_at(&[], 0, "");
         assert_eq!(
             texts(&rows),
-            ["New tab", "Tabs", "Bookmarks", "Extensions", "Help"]
+            [
+                format!("({NOT_RUNNING})"),
+                format!("({SEPARATOR})"),
+                "Pull requests".into(),
+                "Bookmarks".into(),
+                "New tab".into()
+            ]
         );
-        let new_tab = &rows[0];
+        assert_eq!(NOT_RUNNING, "Ermine isn't running · Enter starts it");
+        for to in Where::ALL {
+            assert_eq!(b.op(&rows[0], to), Some(Op::Start), "{to:?}");
+        }
+        assert_eq!(b.activate(&rows[0]), Action::Browser(Op::Start));
+        assert_eq!(b.keys(Some(&rows[0])), ["Enter start Ermine"]);
+        assert_eq!(b.activate(&rows[2]), Action::Descend(TOP_PRS));
+        let new_tab = &rows[4];
         assert!(matches!(new_tab, Row::Node { hint, .. } if hint == NOT_RUNNING));
         for to in Where::ALL {
             assert_eq!(b.op(new_tab, to), Some(Op::Start), "{to:?}");
         }
-        let tabs = &rows[position(&b, "Tabs")];
-        assert!(matches!(tabs, Row::Node { hint, child: None, .. } if hint == NOT_RUNNING));
-        assert_eq!(b.activate(tabs), Action::Browser(Op::Start));
+        let marks = &rows[3];
+        assert!(matches!(marks, Row::Node { hint, child: None, .. } if hint == NOT_RUNNING));
+        assert_eq!(b.activate(marks), Action::Browser(Op::Start));
         b.driver().run(&Op::Start).unwrap();
         assert_eq!(
             start.started.lock().unwrap()[1].1,
             Vec::<String>::new(),
             "bare"
         );
-        // No features read while it is down; Ctrl+Enter on a page says to
-        // start it first, and nothing runs.
+        // No features, tabs or bookmarks read while it is down, and typing
+        // never starts it; Ctrl+Enter on a page says to start it first, and
+        // nothing runs.
         let wake: Waker = Arc::new(|| {});
-        for _ in 0..3 {
-            b.visit(&[], "", &wake);
-        }
         let n = cli.calls.lock().unwrap().len();
+        for q in ["", "a", "ab", "t1"] {
+            b.visit(&[], q, &wake);
+            let _ = b.rows_at(&[], 0, q);
+        }
+        assert_eq!(cli.calls.lock().unwrap().len(), n);
+        assert_eq!(start.started.lock().unwrap().len(), 2);
         let r = row(&b, &[], "ab", "Search Google: ab");
         assert_eq!(b.op(&r, Where::Private), Some(Op::Say(PRIVATE_DOWN.into())));
         assert_eq!(cli.calls.lock().unwrap().len(), n);
@@ -3137,8 +3729,14 @@ pub(crate) mod tests {
     fn without_ermine_a_search_opens_the_default_browser_and_ermines_rows_are_gone() {
         let (b, start) = absent();
         let all = texts(&b.rows_at(&[], 0, ""));
-        assert_eq!(all, [format!("({NOT_INSTALLED})"), "Help".into()]);
-        assert_eq!(tops(None).len(), 2);
+        assert_eq!(
+            all,
+            [
+                format!("({NOT_INSTALLED})"),
+                format!("({SEPARATOR})"),
+                "Pull requests".into()
+            ]
+        );
         let rows = b.rows_at(&[], 0, "rust");
         assert_eq!(texts(&rows)[..1], ["Search Google: rust"]);
         assert!(!texts(&rows).iter().any(|t| t.starts_with("Open: ")));
@@ -3475,8 +4073,12 @@ pub(crate) mod tests {
         );
         assert_eq!(
             sorted(&cli),
-            argv(&[&["--json", "bookmarks"], &["--json", "version"]]),
-            "Ermine: the features once, the bookmarks once, nothing per key"
+            argv(&[
+                &["--json", "bookmarks"],
+                &["--json", "tabs"],
+                &["--json", "version"]
+            ]),
+            "Ermine: the features once, the tabs and bookmarks once, nothing per key"
         );
         let (mut b, _, _) = fake(false);
         let f = with_issei(&mut b, Some(JIRA_URL));
@@ -3557,6 +4159,8 @@ pub(crate) mod tests {
     fn typed_text_at_the_top_lists_five_bookmarks_then_how_many_more() {
         let (mut b, cli, _) = fake(false);
         *cli.bookmarks.lock().unwrap() = Ok(many_marks());
+        // No tabs: the bookmarks alone (the jump rows have their tests).
+        *cli.tabs.lock().unwrap() = "[]".into();
         b.set_jira("https://jira.work.example");
         b.on_show();
         b.on_open();
@@ -3592,7 +4196,7 @@ pub(crate) mod tests {
         // `2 more in Bookmarks`: Bookmarks, searched for the same text,
         // lists all seven.
         let more = &rows[6];
-        let marks = position(&b, "Bookmarks");
+        let marks = MARKS;
         assert_eq!(b.activate(more), Action::DescendSearching(marks));
         assert_eq!(b.keys(Some(more)), ["Enter open"]);
         for to in Where::ALL {
@@ -3621,7 +4225,13 @@ pub(crate) mod tests {
         assert_eq!(t, ["Docs 7 · docs.example.com", "Search Google: docs 7"]);
         assert_eq!(
             texts(&b.rows_at(&[], 0, "")),
-            ["New tab", "Tabs", "Bookmarks", "Extensions", "Help"]
+            [
+                "(No tabs.)".to_string(),
+                format!("({SEPARATOR})"),
+                "Pull requests".into(),
+                "Bookmarks".into(),
+                "New tab".into()
+            ]
         );
         assert_eq!(mark_calls(&cli), 1);
     }
@@ -3630,6 +4240,7 @@ pub(crate) mod tests {
     fn the_root_search_lists_three_bookmarks_at_most_after_the_engines() {
         let (mut b, cli, _) = fake(false);
         *cli.bookmarks.lock().unwrap() = Ok(many_marks());
+        *cli.tabs.lock().unwrap() = "[]".into();
         b.set_engines(&with_confluence(
             &[Engine::google()],
             "https://wiki.work.example/dosearchsite.action?queryString={}",
@@ -3764,7 +4375,7 @@ pub(crate) mod tests {
             }
         }
         // Bookmarks lists what was read.
-        let marks = position(&b, "Bookmarks");
+        let marks = MARKS;
         b.visit(&[marks], "", &wake);
         assert_eq!(texts(&b.rows_at(&[marks], 0, ""))[0], "Docs");
         std::thread::sleep(Duration::from_millis(20));
@@ -3822,7 +4433,7 @@ pub(crate) mod tests {
             let top = b.rows_at(&[], 0, "team");
             assert!(no_marks(&top));
             assert_eq!(texts(&top), ["Search Google: team"]);
-            let marks = position(&b, "Bookmarks");
+            let marks = MARKS;
             let level = texts(&b.rows_at(&[marks], 0, ""));
             assert_eq!(level.len(), 1);
             assert!(level[0].contains("the store is locked"), "{level:?}");
@@ -3834,5 +4445,670 @@ pub(crate) mod tests {
         b.visit_root("", &wake);
         assert_eq!(texts(&b.root_rows("team")), ["Search Google: team"]);
         assert_eq!(texts(&b.rows_at(&[], 0, "team"))[0], "Search Google: team");
+    }
+
+    // ───────── 3.28.0: the jump list, fuzzy, pull requests ─────────
+
+    /// Two windows, a tab of three panes (spec, not a live read).
+    const TWO_WINDOWS: &str = include_str!("testdata/ermine-spec-tabs-two-windows.json");
+    /// gh 2.92.0's `search prs --json` shape (`github.rs`).
+    const PRS: &str = include_str!("testdata/gh-2.92-search-prs.json");
+
+    /// The top once the tabs (`--json tabs`' answer) and bookmarks are in.
+    fn jump_top(tabs: &str) -> (BrowserSource, Arc<FakeCli>) {
+        let (mut b, cli, _) = fake(false);
+        *cli.tabs.lock().unwrap() = tabs.into();
+        b.on_show();
+        b.on_open();
+        settle(&mut b, &[]);
+        settle_marks(&mut b, false);
+        (b, cli)
+    }
+
+    /// `n` pull requests titled `docs page <i>`, newest first, as gh's
+    /// JSON.
+    fn many_prs(n: u64) -> String {
+        let v: Vec<serde_json::Value> = (1..=n)
+            .map(|i| {
+                serde_json::json!({
+                    "author": {"login": "dana"},
+                    "isDraft": false,
+                    "number": 900 + i,
+                    "repository": {"name": "site", "nameWithOwner": "acme/site"},
+                    "title": format!("docs page {i}"),
+                    "updatedAt": format!("2026-11-{:02}T10:00:00Z", 30 - i),
+                    "url": format!("https://github.com/acme/site/pull/{}", 900 + i),
+                })
+            })
+            .collect();
+        serde_json::Value::Array(v).to_string()
+    }
+
+    /// Mine answered with `json`, just now.
+    fn with_prs(b: &mut BrowserSource, json: &str) {
+        let s = &mut b.slots[List::Mine.index()];
+        s.prs = github::parse_prs(json).unwrap();
+        s.at = Some(Instant::now());
+        s.tried = s.at;
+    }
+
+    #[test]
+    fn jump_labels_are_ermines_and_enter_on_a_pane_focuses_it() {
+        let (b, cli) = jump_top(TWO_WINDOWS);
+        let rows = b.rows_at(&[], 0, "");
+        assert_eq!(
+            texts(&rows)[..6],
+            [
+                "t1   Jira board · work.atlassian.net",
+                "t2   PR #812 fix retry · github.com",
+                "t2.1 PR #812 fix retry · github.com",
+                "t2.2 Grafana · grafana.work.example",
+                "t2.3 CI · ci.example.org",
+                "w4:t1 Example Docs · docs.example.com",
+            ]
+        );
+        assert_eq!(tags(&rows)[..3], ["current", "3 panes", "focused"]);
+        let labels: Vec<String> = jumps(&parse_tabs(TWO_WINDOWS).unwrap())
+            .into_iter()
+            .map(|j| j.label)
+            .collect();
+        assert_eq!(labels, ["t1", "t2", "t2.1", "t2.2", "t2.3", "w4:t1"]);
+        // Enter on a pane: the old Tabs rows' focus (`pane-focus N`); on a
+        // tab of the other window, `focus id:N` (Ermine raises it).
+        assert_eq!(b.op(&rows[3], Where::Tab), Some(Op::FocusPane(9)));
+        assert_eq!(b.op(&rows[5], Where::Tab), Some(Op::FocusTab(12)));
+        assert_eq!(b.keys(Some(&rows[3])), ["Enter go to it"]);
+        b.driver()
+            .run(&b.op(&rows[3], Where::Tab).unwrap())
+            .unwrap();
+        b.driver()
+            .run(&b.op(&rows[5], Where::Tab).unwrap())
+            .unwrap();
+        let calls = cli.calls.lock().unwrap().clone();
+        assert!(
+            calls.contains(&argv(&[&["pane-focus", "9"]])[0]),
+            "{calls:?}"
+        );
+        assert!(
+            calls.contains(&argv(&[&["focus", "id:12"]])[0]),
+            "{calls:?}"
+        );
+        // Typed: every tab and pane it matches, before the engines; a label
+        // typed is no address.
+        assert_eq!(
+            texts(&b.rows_at(&[], 0, "grafana")),
+            [
+                "t2.2 Grafana · grafana.work.example",
+                "Search Google: grafana"
+            ]
+        );
+        assert_eq!(
+            texts(&b.rows_at(&[], 0, "t2.3")),
+            ["t2.3 CI · ci.example.org", "Search Google: t2.3"]
+        );
+        assert_eq!(
+            texts(&b.rows_at(&[], 0, "w4")),
+            ["w4:t1 Example Docs · docs.example.com", "Search Google: w4"]
+        );
+    }
+
+    #[test]
+    fn the_main_menu_lists_three_tabs_three_bookmarks_and_three_prs_at_most() {
+        let (mut b, cli, _) = fake(false);
+        *cli.tabs.lock().unwrap() = TWO_WINDOWS.into();
+        b.on_show();
+        settle_marks(&mut b, true);
+        let t = Instant::now();
+        let wake: Waker = Arc::new(|| {});
+        while !matches!(b.tabs, Load::Ready(_)) && t.elapsed() < Duration::from_secs(2) {
+            b.visit_root("", &wake);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let rows = b.root_rows("example");
+        assert_eq!(
+            texts(&rows),
+            [
+                "Search Google: example",
+                "t2.2 Grafana · grafana.work.example",
+                "t2.3 CI · ci.example.org",
+                "w4:t1 Example Docs · docs.example.com",
+                "Example home · www.example.com",
+                "Tracker · tracker.example.org",
+                "Team space · wiki.work.example",
+            ]
+        );
+        assert_eq!(
+            tags(&rows)[1..],
+            [PANE_TAG, PANE_TAG, TAB_TAG, MARK_TAG, MARK_TAG, MARK_TAG]
+        );
+        // Every tab matches `https`: three.
+        assert_eq!(
+            tags(&b.root_rows("https"))
+                .iter()
+                .filter(|t| *t == TAB_TAG || *t == PANE_TAG)
+                .count(),
+            3
+        );
+        // Pull requests: three, tagged PR; the `pr` word lists them alone.
+        with_prs(&mut b, &many_prs(8));
+        let rows = b.root_rows("docs page");
+        let pr_rows: Vec<String> = texts(&rows)
+            .into_iter()
+            .filter(|t| t.starts_with("acme/site#"))
+            .collect();
+        assert_eq!(
+            pr_rows,
+            [
+                "acme/site#901  docs page 1",
+                "acme/site#902  docs page 2",
+                "acme/site#903  docs page 3"
+            ]
+        );
+        assert!(tags(&rows).last().unwrap().starts_with("PR · dana · "));
+        assert_eq!(
+            texts(&b.root_rows("pr page 8")),
+            ["acme/site#908  docs page 8"]
+        );
+        // Enter on one opens it; the three keys.
+        let r = &b.root_rows("pr page 8")[0];
+        assert_eq!(
+            b.activate(r),
+            Action::Browser(Op::Pr {
+                url: "https://github.com/acme/site/pull/908".into(),
+                to: Where::Tab
+            })
+        );
+        assert_eq!(b.keys(Some(r)).len(), 3);
+    }
+
+    #[test]
+    fn fuzzy_takes_each_word_in_order_and_ranks_a_label_prefix_first() {
+        let t = Typed::new("work board");
+        assert!(t.hits(&mark_hay(&Bookmark {
+            url: "https://jira.work.example/secure/board".into(),
+            title: "Board".into(),
+            folder: "Work/Jira".into(),
+        })));
+        assert!(!t.hits(&mark_hay(&Bookmark {
+            url: "https://x.example/w".into(),
+            title: "Work".into(),
+            folder: "Board".into(),
+        })));
+        // At the top: Bookmarks' search too.
+        let (mut b, cli, _) = fake(false);
+        *cli.tabs.lock().unwrap() = "[]".into();
+        *cli.bookmarks.lock().unwrap() = Ok(r#"[
+            {"url": "https://x.example/w", "title": "Work", "folder": "Board"},
+            {"url": "https://jira.work.example/secure/board", "title": "Board", "folder": "Work/Jira"},
+            {"url": "https://wiki.work.example/retry", "title": "API retry rules", "folder": ""},
+            {"url": "https://wiki.work.example/r", "title": "Retry budget", "folder": ""}
+        ]"#
+        .into());
+        b.on_show();
+        b.on_open();
+        settle_marks(&mut b, false);
+        assert_eq!(
+            texts(&b.rows_at(&[], 0, "work board")),
+            ["Board · jira.work.example", "Search Google: work board"]
+        );
+        assert_eq!(
+            texts(&b.rows_at(&[MARKS], 0, "work board")),
+            ["Board · jira.work.example"]
+        );
+        // `retry` starts `Retry budget`'s name: first, though listed after.
+        assert_eq!(
+            texts(&b.rows_at(&[], 0, "retry"))[..2],
+            [
+                "Retry budget · wiki.work.example",
+                "API retry rules · wiki.work.example"
+            ]
+        );
+        // `#812` is pull request 812, not 8120 or a title holding 812.
+        let mut prs: Vec<Pr> = github::parse_prs(PRS).unwrap();
+        prs.push(Pr {
+            number: 8120,
+            title: "after 812".into(),
+            url: "https://github.com/acme/api/pull/8120".into(),
+            ..prs[0].clone()
+        });
+        let t = Typed::new("#812");
+        let hit: Vec<u64> = prs
+            .iter()
+            .filter(|p| t.hits_pr(p))
+            .map(|p| p.number)
+            .collect();
+        assert_eq!(hit, [812]);
+        let t = Typed::new("acme retry");
+        let hit: Vec<u64> = prs
+            .iter()
+            .filter(|p| t.hits_pr(p))
+            .map(|p| p.number)
+            .collect();
+        assert_eq!(hit, [812, 790]);
+        assert!(Typed::new("dana").hits_pr(&prs[0]), "the author");
+        with_prs(&mut b, PRS);
+        assert_eq!(
+            texts(&b.rows_at(&[], 0, "#812")),
+            ["acme/api#812  fix retry on 502", "Search Google: #812"]
+        );
+    }
+
+    #[test]
+    fn a_leading_pr_word_lists_only_pull_requests_and_a_jira_key_is_not_one() {
+        assert_eq!(pr_word("pr"), Some(""));
+        assert_eq!(pr_word("PRS"), Some(""));
+        assert_eq!(pr_word(" PR  retry "), Some("retry"));
+        for q in ["prab-21", "PRAB-21", "print", "prs-1", "p r", ""] {
+            assert_eq!(pr_word(q), None, "{q}");
+        }
+        let (mut b, _, _) = fake(false);
+        b.set_jira("https://jira.work.example");
+        with_prs(&mut b, PRS);
+        assert_eq!(
+            texts(&b.rows_at(&[], 0, "pr")),
+            [
+                "acme/api#812  fix retry on 502",
+                "acme/web#77  draft: new login page",
+                "octo/tools#3  chore(deps): bump serde",
+                "acme/api#790  bump the retry budget",
+            ]
+        );
+        assert_eq!(
+            texts(&b.rows_at(&[], 0, "PR retry")),
+            [
+                "acme/api#812  fix retry on 502",
+                "acme/api#790  bump the retry budget"
+            ]
+        );
+        assert_eq!(
+            texts(&b.rows_at(&[], 0, "pr nothing-like-it")),
+            ["(No matching pull requests.)"]
+        );
+        // A Jira key that starts with pr: Jira's.
+        let rows = texts(&b.rows_at(&[], 0, "prab-21"));
+        assert_eq!(rows[0], "Open PRAB-21 in Jira");
+        assert!(!rows.iter().any(|t| t.contains('#')), "{rows:?}");
+        // `print`: words.
+        assert_eq!(texts(&b.rows_at(&[], 0, "print")), ["Search Google: print"]);
+        // The main menu: the same word.
+        assert_eq!(
+            texts(&b.root_rows("pr 790")),
+            ["acme/api#790  bump the retry budget"]
+        );
+    }
+
+    #[test]
+    fn the_top_lists_five_bookmarks_and_five_prs_then_how_many_more() {
+        let (mut b, cli, _) = fake(false);
+        *cli.tabs.lock().unwrap() = "[]".into();
+        *cli.bookmarks.lock().unwrap() = Ok(many_marks());
+        b.on_show();
+        b.on_open();
+        settle_marks(&mut b, false);
+        with_prs(&mut b, &many_prs(8));
+        // The same pull request in two lists: once.
+        let review = &mut b.slots[List::Review.index()];
+        review.prs = github::parse_prs(&many_prs(2)).unwrap();
+        review.at = Some(Instant::now());
+        let rows = b.rows_at(&[], 0, "docs");
+        assert_eq!(
+            texts(&rows),
+            [
+                "Docs 1 · docs.example.com",
+                "Docs 2 · docs.example.com",
+                "Docs 3 · docs.example.com",
+                "Docs 4 · docs.example.com",
+                "Docs 5 · docs.example.com",
+                "(2 more in Bookmarks)",
+                "acme/site#901  docs page 1",
+                "acme/site#902  docs page 2",
+                "acme/site#903  docs page 3",
+                "acme/site#904  docs page 4",
+                "acme/site#905  docs page 5",
+                "(3 more in Pull requests)",
+                "Search Google: docs",
+            ]
+        );
+        assert!(tags(&rows)[6].starts_with("dana · "), "{:?}", tags(&rows));
+        // `3 more in Pull requests`: Pull requests, searched for it.
+        let more = &rows[11];
+        assert_eq!(b.activate(more), Action::DescendSearching(TOP_PRS));
+        assert_eq!(b.keys(Some(more)), ["Enter open"]);
+        for to in Where::ALL {
+            assert_eq!(b.op(more, to), None, "{to:?}");
+        }
+        assert_eq!(b.rows_at(&[TOP_PRS], 0, "docs").len(), 8);
+        // A pull request opens as a page: Enter, Shift+Enter, Ctrl+Enter.
+        let url = "https://github.com/acme/site/pull/901";
+        assert_eq!(
+            b.op(&rows[6], Where::Pane),
+            Some(Op::Pr {
+                url: url.into(),
+                to: Where::Pane
+            })
+        );
+        assert_eq!(
+            b.keys(Some(&rows[6])),
+            [
+                "Enter new tab",
+                "Shift+Enter new pane",
+                "Ctrl+Enter private"
+            ]
+        );
+        cli.calls.lock().unwrap().clear();
+        b.driver()
+            .run(&b.op(&rows[6], Where::Tab).unwrap())
+            .unwrap();
+        assert_eq!(
+            cli.calls.lock().unwrap().clone(),
+            argv(&[&["open", url], &["call", "window.raise"]])
+        );
+        // Ermine not running: a pull request starts it on the page.
+        let (mut b, _, start) = fake(true);
+        with_prs(&mut b, PRS);
+        let r = row(&b, &[], "#812", "acme/api#812  fix retry on 502");
+        b.driver().run(&b.op(&r, Where::Tab).unwrap()).unwrap();
+        assert_eq!(
+            start.started.lock().unwrap()[0].1,
+            ["https://github.com/acme/api/pull/812"]
+        );
+        // No Ermine: the default browser.
+        let (mut b, start) = absent();
+        with_prs(&mut b, PRS);
+        let r = row(&b, &[], "#812", "acme/api#812  fix retry on 502");
+        b.driver().run(&b.op(&r, Where::Tab).unwrap()).unwrap();
+        assert_eq!(
+            start.started.lock().unwrap()[0],
+            (
+                PathBuf::from("/usr/bin/open"),
+                vec!["https://github.com/acme/api/pull/812".to_string()]
+            )
+        );
+    }
+
+    /// A fake `gh`: a `/bin/sh` script in a temp dir that appends each
+    /// call's `GH_HOST` and arguments to `calls.log` and prints
+    /// `prs.json`, or with `stderr.txt` there, prints that and exits with
+    /// `code.txt`.
+    #[cfg(unix)]
+    struct FakeGh {
+        dir: PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl FakeGh {
+        fn new(name: &str, prs: &str) -> FakeGh {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = crate::paths::test_dir(name);
+            std::fs::write(dir.join("prs.json"), prs).unwrap();
+            let gh = dir.join("gh");
+            std::fs::write(
+                &gh,
+                format!(
+                    "#!/bin/sh\nd='{}'\nprintf '%s|%s\\n' \"$GH_HOST\" \"$*\" >> \"$d/calls.log\"\n\
+                     if [ -f \"$d/stderr.txt\" ]; then cat \"$d/stderr.txt\" >&2; \
+                     exit \"$(cat \"$d/code.txt\")\"; fi\ncat \"$d/prs.json\"\n",
+                    dir.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+            FakeGh { dir }
+        }
+
+        fn bin(&self) -> PathBuf {
+            self.dir.join("gh")
+        }
+
+        fn calls(&self) -> Vec<String> {
+            std::fs::read_to_string(self.dir.join("calls.log"))
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect()
+        }
+
+        fn fail(&self, code: i32, stderr: &str) {
+            std::fs::write(self.dir.join("stderr.txt"), stderr).unwrap();
+            std::fs::write(self.dir.join("code.txt"), code.to_string()).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for FakeGh {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// Visit `path` until no list is on its way (5 s at most).
+    fn settle_prs(b: &mut BrowserSource, path: &[usize]) {
+        let wake: Waker = Arc::new(|| {});
+        let t = Instant::now();
+        b.visit(path, "", &wake);
+        while b.slots.iter().any(|s| s.busy) && t.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(5));
+            b.visit(path, "", &wake);
+        }
+    }
+
+    /// A clone of `owner/repo` on `host` under `root`.
+    fn clone_at(root: &Path, rel: &str, remote: &str) {
+        let git = root.join(rel).join(".git");
+        std::fs::create_dir_all(&git).unwrap();
+        std::fs::write(
+            git.join("config"),
+            format!("[remote \"origin\"]\n\turl = {remote}\n"),
+        )
+        .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn every_gh_call_has_gh_host_and_each_list_its_qualifiers() {
+        let gh = FakeGh::new("browser-gh-host", PRS);
+        let roots = crate::paths::test_dir("browser-gh-roots");
+        clone_at(&roots, "a/svc", "git@github.work.example:corp/svc.git");
+        clone_at(&roots, "b/web", "https://github.work.example/corp/web");
+        clone_at(&roots, "c/other", "git@github.com:o/other.git");
+        let (mut b, _, _) = fake(false);
+        b.set_gh(Some(gh.bin()));
+        b.set_github(
+            "github.work.example",
+            &[roots.display().to_string()],
+            &["acme".into(), "octo".into()],
+        );
+        settle_prs(&mut b, &[TOP_PRS]);
+        let mut calls = gh.calls();
+        calls.sort();
+        let base = "github.work.example|search prs --state=open --json \
+                    number,title,repository,url,author,updatedAt,isDraft --limit 100";
+        let mut want = vec![
+            format!("{base} --author=@me"),
+            format!("{base} --review-requested=@me"),
+            format!("{base} --repo corp/svc --repo corp/web"),
+            format!("{base} --owner acme --owner octo"),
+        ];
+        want.sort();
+        assert_eq!(calls, want);
+        // The lists, newest first, with when they were read.
+        assert_eq!(
+            texts(&b.rows_at(&[TOP_PRS], 0, "")),
+            ["Mine", "Waiting on my review", "My repos", "Orgs"]
+        );
+        assert_eq!(tags(&b.rows_at(&[TOP_PRS], 0, ""))[0], "4");
+        let mine = texts(&b.rows_at(&[TOP_PRS, 0], 0, ""));
+        assert_eq!(mine[0], "acme/api#812  fix retry on 502");
+        assert_eq!(
+            mine.last().unwrap(),
+            "(updated just now · Ctrl+r refreshes)"
+        );
+        assert_eq!(
+            tags(&b.rows_at(&[], 0, ""))
+                .iter()
+                .find(|t| t.starts_with("updated"))
+                .unwrap(),
+            "updated just now"
+        );
+        std::fs::remove_dir_all(&roots).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_gh_or_no_login_is_one_dim_row_saying_what_to_run() {
+        // No gh: each list says how to install it; nothing runs.
+        let (mut b, _, _) = fake(false);
+        settle_prs(&mut b, &[TOP_PRS]);
+        for k in 0..3 {
+            assert_eq!(
+                texts(&b.rows_at(&[TOP_PRS, k], 0, "")),
+                [format!("({})", GhError::Missing.row("github.com"))],
+                "{k}"
+            );
+        }
+        assert!(
+            GhError::Missing
+                .row("github.com")
+                .contains("brew install gh")
+        );
+        // Orgs, none set: the row says to set them.
+        let orgs = &b.rows_at(&[TOP_PRS], 0, "")[3];
+        assert!(matches!(orgs, Row::Node { hint, child: None, .. } if hint == NO_ORGS));
+        // Typing at the top: the same row for `pr`.
+        assert_eq!(
+            texts(&b.rows_at(&[], 0, "pr")),
+            [format!("({})", GhError::Missing.row("github.com"))]
+        );
+        // No login (gh's exit 4 and its words).
+        let gh = FakeGh::new("browser-gh-logged-out", PRS);
+        gh.fail(4, include_str!("testdata/gh-spec-not-logged-in-stderr.txt"));
+        let (mut b, _, _) = fake(false);
+        b.set_gh(Some(gh.bin()));
+        settle_prs(&mut b, &[TOP_PRS]);
+        for k in 0..2 {
+            assert_eq!(
+                texts(&b.rows_at(&[TOP_PRS, k], 0, "")),
+                ["(gh isn't logged in to github.com · run gh auth login --hostname github.com)"],
+                "{k}"
+            );
+        }
+        // My repos with no clones asks nothing, and says so.
+        assert_eq!(
+            texts(&b.rows_at(&[TOP_PRS, 2], 0, ""))[0],
+            "(No clones of github.com repositories under /nonexistent-home/source)"
+        );
+        assert_eq!(gh.calls().len(), 2);
+        assert!(
+            gh.calls().iter().all(|c| c
+                .split('|')
+                .nth(1)
+                .is_some_and(|a| a.starts_with("search prs "))),
+            "Pluck never runs gh auth: {:?}",
+            gh.calls()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_cache_serves_five_minutes_then_shows_old_rows_and_refreshes() {
+        let gh = FakeGh::new("browser-gh-cache", PRS);
+        let (mut b, cli, _) = fake(false);
+        b.set_gh(Some(gh.bin()));
+        b.on_show();
+        b.on_open();
+        settle_prs(&mut b, &[]);
+        settle(&mut b, &[]);
+        settle_marks(&mut b, false);
+        // The top refreshed Mine, Review and My repos (no clones under the
+        // test's roots: no batch, no call); Orgs has no orgs.
+        assert_eq!(gh.calls().len(), 2, "{:?}", gh.calls());
+        // Opening again within five minutes, and typing: no gh, no process.
+        let ermine = cli.calls.lock().unwrap().len();
+        let wake: Waker = Arc::new(|| {});
+        for _ in 0..2 {
+            b.on_show();
+            b.on_open();
+            let mut q = String::new();
+            for c in "pr retry #812".chars() {
+                q.push(c);
+                for p in [&[][..], &[TOP_PRS], &[TOP_PRS, 0]] {
+                    b.visit(p, &q, &wake);
+                    for r in b.rows_at(p, 0, &q) {
+                        let _ = b.keys(Some(&r));
+                        for to in Where::ALL {
+                            let _ = b.op(&r, to);
+                        }
+                    }
+                }
+                b.visit_root(&q, &wake);
+                let _ = b.root_rows(&q);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        b.visit(&[], "", &wake);
+        assert_eq!(gh.calls().len(), 2, "within five minutes: the cache");
+        // Ermine: only the per-show tabs and bookmarks (on_show twice).
+        assert_eq!(cli.calls.lock().unwrap().len() - ermine, 4);
+        assert_eq!(b.rows_at(&[TOP_PRS], 0, "").len(), 4, "the four lists");
+        // Stale: the old rows at once, refreshing; then the new answer.
+        std::fs::write(gh.dir.join("prs.json"), many_prs(1)).unwrap();
+        let old = Instant::now() - Duration::from_secs(6 * 60);
+        let s = &mut b.slots[List::Mine.index()];
+        s.at = Some(old);
+        s.tried = Some(old);
+        b.visit(&[TOP_PRS, 0], "", &wake);
+        let rows = texts(&b.rows_at(&[TOP_PRS, 0], 0, ""));
+        assert_eq!(rows[0], "acme/api#812  fix retry on 502");
+        assert_eq!(rows.last().unwrap(), "(updated 6 min ago · refreshing…)");
+        settle_prs(&mut b, &[TOP_PRS, 0]);
+        assert_eq!(
+            texts(&b.rows_at(&[TOP_PRS, 0], 0, "")),
+            [
+                "acme/site#901  docs page 1",
+                "(updated just now · Ctrl+r refreshes)"
+            ]
+        );
+        assert_eq!(gh.calls().len(), 3, "Mine alone");
+        // Ctrl+r in Pull requests: every list now.
+        b.reload(&[TOP_PRS]);
+        settle_prs(&mut b, &[TOP_PRS]);
+        assert_eq!(gh.calls().len(), 5);
+        // The main menu: Mine and Review once they are 15 minutes old.
+        for s in &mut b.slots {
+            s.tried = Some(Instant::now() - Duration::from_secs(10 * 60));
+        }
+        b.visit_root("", &wake);
+        assert!(b.slots.iter().all(|s| !s.busy), "10 minutes: not yet");
+        for s in &mut b.slots {
+            s.tried = Some(Instant::now() - Duration::from_secs(16 * 60));
+        }
+        b.visit_root("", &wake);
+        let busy: Vec<bool> = b.slots.iter().map(|s| s.busy).collect();
+        assert_eq!(busy, [true, true, false, false]);
+        let t = Instant::now();
+        while b.slots.iter().any(|s| s.busy) && t.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(5));
+            b.visit_root("", &wake);
+        }
+        assert_eq!(gh.calls().len(), 7);
+    }
+
+    #[test]
+    fn settings_name_the_host_roots_and_orgs_and_a_change_drops_the_lists() {
+        let (mut b, _, _) = fake(false);
+        assert_eq!(b.place.host, "github.com");
+        assert_eq!(b.place.roots, [PathBuf::from("/nonexistent-home/source")]);
+        with_prs(&mut b, PRS);
+        b.set_github("", &[], &[]);
+        assert!(b.slots[0].at.is_some(), "nothing changed: kept");
+        b.set_github("GitHub.Work.Example", &["/srv/src".into()], &[]);
+        assert_eq!(b.place.host, "github.work.example");
+        assert_eq!(b.place.roots, [PathBuf::from("/srv/src")]);
+        assert!(b.slots[0].at.is_none(), "another host: read again");
+        // A pull request's URL without a cached row: built on the host.
+        assert_eq!(
+            b.pr_url(PR_ID | 7, "corp/api#7  x").as_deref(),
+            Some("https://github.work.example/corp/api/pull/7")
+        );
     }
 }
