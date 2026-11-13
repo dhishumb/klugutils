@@ -223,10 +223,12 @@ pub(crate) const VERBS: &[(&str, &str)] = &[
     ),
     (
         "export",
-        "kludge http export <collection> [--format postman|curl] [--out <path>|-] [--force] [--profile p] [--json]\n\
+        "kludge http export <collection> [--format postman|curl|hurl] [--out <path>|-] [--force] [--profile p] [--json]\n\
          The collection as a file to share, no secret value in it: a Postman v2.1\n\
          collection (default; its entries as examples marked _kludge, which\n\
-         `kludge http import` reads back) or a POSIX sh script of curl commands.\n\
+         `kludge http import` reads back), a POSIX sh script of curl commands, or\n\
+         a hurl file (each entry a block with its vars as [Options] variable:\n\
+         lines; the head names every --variable / --secret it reads).\n\
          {{KEY}} stays a variable (${KEY} in curl); a token preset P is Bearer\n\
          {{P_TOKEN}}; a literal credential, a secret header / query / JSON field\n\
          becomes a {{NAME}} variable; secret vars go out with no value. --out\n\
@@ -523,7 +525,7 @@ fn parse_verb(verb: &str, args: &[String]) -> Result<Cmd, Usage> {
             let format = match a.value(&["--format"])? {
                 None => kludge_tab_http::export::CollectionFormat::Postman,
                 Some(f) => kludge_tab_http::export::CollectionFormat::parse(&f)
-                    .ok_or_else(|| Usage(format!("--format `{f}`: postman or curl")))?,
+                    .ok_or_else(|| Usage(format!("--format `{f}`: postman, curl or hurl")))?,
             };
             let out = a.value(&["--out", "-o"])?;
             let force = a.flag(&["--force"]);

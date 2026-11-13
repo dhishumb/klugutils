@@ -25,6 +25,11 @@
 //! [`write`] also lists every variable the file reads and how `kludge http
 //! hurl --run` fills it ([`Fill`]): the headless side resolves them into
 //! a 0600 variables file, never argv.
+//!
+//! [`write_blocks`] is the same entry writer for `kludge http export
+//! --format hurl` (`hurl_safe.rs`): jobs built from the safe copy, every
+//! credential written as the copy's `{{NAME}}` (no `kludge_*` variable),
+//! each block's own variables in its `[Options]`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -76,7 +81,7 @@ pub(crate) fn write(title: &str, entries: &[(String, SendJob)]) -> Hurl {
     let mut w = Writer::default();
     let mut body = String::new();
     for (i, (path, job)) in entries.iter().enumerate() {
-        let text = w.entry(i, path, job);
+        let text = w.entry(i, path, job, &[]);
         let text = w.templates(i, path, &text);
         if !body.is_empty() {
             body.push('\n');
@@ -114,8 +119,94 @@ pub(crate) fn warning_note(warnings: &[String]) -> String {
     }
 }
 
+/// One block of `kludge http export --format hurl` (8.1, `hurl_safe.rs`):
+/// a request (or a request with an entry applied) of the safe copy, its
+/// send job, and the variables its `[Options]` defines.
+pub(crate) struct Block {
+    pub title: String,
+    pub job: SendJob,
+    /// `(name, value)`: `variable: name=value` lines in its `[Options]`.
+    pub options: Vec<(String, String)>,
+}
+
+/// [`write_blocks`]'s result: the blocks' text and what they read.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Written {
+    pub body: String,
+    /// Every variable read from outside the file, in first-use order (not
+    /// a capture, not a block's own `[Options]` variable, not hurl's
+    /// functions).
+    pub reads: Vec<String>,
+    /// The `[Captures]` names.
+    pub captures: BTreeSet<String>,
+    pub warnings: Vec<String>,
+}
+
+/// `blocks` written from the safe copy (`export::safe`): every credential
+/// is already a `{{NAME}}` there and is written as it is - no
+/// `kludge_token` / `kludge_password` / `kludge_api_key` /
+/// `kludge_secret` variable - and each block's options go in its
+/// `[Options]` as `variable: K=V`.
+pub(crate) fn write_blocks(blocks: &[Block]) -> Written {
+    let mut w = Writer {
+        safe: true,
+        ..Writer::default()
+    };
+    let mut body = String::new();
+    for (i, b) in blocks.iter().enumerate() {
+        let opts: Vec<String> = b
+            .options
+            .iter()
+            .map(|(k, v)| format!("variable: {k}={}", variable_value(v)))
+            .collect();
+        w.local = b.options.iter().map(|(k, _)| k.clone()).collect();
+        let text = w.entry(i, &b.title, &b.job, &opts);
+        let text = w.templates(i, &b.title, &text);
+        w.local.clear();
+        if !body.is_empty() {
+            body.push('\n');
+        }
+        body.push_str(&text);
+        let caps = std::mem::take(&mut w.entry_captures);
+        w.captures.extend(caps);
+    }
+    Written {
+        body,
+        reads: w.vars.into_iter().map(|v| v.name).collect(),
+        captures: w.captures,
+        warnings: w.warnings,
+    }
+}
+
+/// A `variable:` option's value: bare when hurl reads it back as the same
+/// text (a name-like word, or an integer without a leading zero), else a
+/// quoted string (`007`, `12.50`, `true`, a space would not survive bare).
+pub(crate) fn variable_value(v: &str) -> String {
+    let word = v
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && v.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        && !["true", "false", "null"].contains(&v);
+    let integer = !v.is_empty()
+        && v.len() <= 18
+        && v.chars().all(|c| c.is_ascii_digit())
+        && (v == "0" || !v.starts_with('0'));
+    if word || integer {
+        v.to_string()
+    } else {
+        quote(v)
+    }
+}
+
 #[derive(Default)]
 struct Writer {
+    /// Written from the safe copy: credentials as they are, no `kludge_*`
+    /// variable (`write_blocks`).
+    safe: bool,
+    /// The block's own `[Options]` variables: read, but not from outside.
+    local: BTreeSet<String>,
     warnings: Vec<String>,
     vars: Vec<NeededVar>,
     /// `(source key, variable)`: one token / credential variable per
@@ -169,7 +260,8 @@ impl Writer {
     /// variable over it.
     fn credential(&mut self, base: &str, raw: &str, entry: usize, about: String) -> String {
         let t = raw.trim();
-        if t.is_empty() || is_variable(t) {
+        // The safe copy holds no literal credential: `{{NAME}}`s only.
+        if t.is_empty() || is_variable(t) || self.safe {
             return t.to_string();
         }
         let name = self.slot(
@@ -196,7 +288,7 @@ impl Writer {
 
     /// Entry `i`: `# path`, the comments for what has no form, the
     /// request, then the response's captures and asserts.
-    fn entry(&mut self, i: usize, path: &str, job: &SendJob) -> String {
+    fn entry(&mut self, i: usize, path: &str, job: &SendJob, options: &[String]) -> String {
         let s = &job.state;
         let mut out = format!("# {path}\n");
         if s.method.eq_ignore_ascii_case("WS") {
@@ -228,22 +320,34 @@ impl Writer {
         let mut api_query: Option<(String, String)> = None;
         let mut basic: Option<(String, String)> = None;
         if job.preset.is_some() {
-            let v = self.token(
-                format!("preset:{}", a.preset.trim().to_ascii_uppercase()),
-                i,
-                path,
-            );
+            let v = if self.safe {
+                // The safe copy turns a preset into a Bearer `{{P_TOKEN}}`;
+                // one that got here anyway reads the same name.
+                format!(
+                    "{{{{{}_TOKEN}}}}",
+                    super::safe::upper_snake(a.preset.trim())
+                )
+            } else {
+                self.token(
+                    format!("preset:{}", a.preset.trim().to_ascii_uppercase()),
+                    i,
+                    path,
+                )
+            };
             headers.push(("Authorization".into(), format!("Bearer {v}")));
         } else {
             match a.kind {
                 AuthKind::Bearer if !a.bearer_token.trim().is_empty() => {
                     let t = a.bearer_token.trim();
-                    let v = if is_variable(t) {
+                    let v = if is_variable(t) || self.safe {
                         t.to_string()
                     } else {
                         self.token(format!("bearer:{t}"), i, path)
                     };
                     headers.push(("Authorization".into(), format!("Bearer {v}")));
+                }
+                AuthKind::OAuth2 if self.safe => {
+                    headers.push(("Authorization".into(), "Bearer {{KLUDGE_TOKEN}}".into()));
                 }
                 AuthKind::OAuth2 => {
                     let o = &a.oauth;
@@ -375,8 +479,15 @@ impl Writer {
         for (k, v) in &headers {
             out.push_str(&format!("{}: {}\n", key(k), value(v)));
         }
-        if job.conn.follow_redirects {
-            out.push_str("[Options]\nlocation: true\n");
+        if job.conn.follow_redirects || !options.is_empty() {
+            out.push_str("[Options]\n");
+            if job.conn.follow_redirects {
+                out.push_str("location: true\n");
+            }
+            for o in options {
+                out.push_str(o);
+                out.push('\n');
+            }
         }
         if !query.is_empty() {
             out.push_str("[QueryStringParams]\n");
@@ -542,7 +653,11 @@ impl Writer {
             out.push_str("{{");
             out.push_str(inner);
             out.push_str("}}");
-            if in_comment || HURL_FUNCTIONS.contains(&name) || self.captures.contains(name) {
+            if in_comment
+                || HURL_FUNCTIONS.contains(&name)
+                || self.captures.contains(name)
+                || self.local.contains(name)
+            {
                 continue;
             }
             if name.starts_with('$') {

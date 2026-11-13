@@ -224,13 +224,10 @@ pub fn write(safe: &Safe, now: i64) -> Script {
         let w = word(v, &mut seen);
         default_lines.push(format!("[ -n \"${{{k}+x}}\" ] || {k}={w}"));
     }
-    let (days, rem) = (now.div_euclid(86_400), now.rem_euclid(86_400));
-    let (y, m, d) = kludge_sigv4::civil_from_days(days);
     let mut text = format!(
-        "#!/bin/sh\n# kludge http export: {} (curl), {y:04}-{m:02}-{d:02} {:02}:{:02} UTC\n",
+        "#!/bin/sh\n# kludge http export: {} (curl), {}\n",
         one_line(&c.name),
-        rem / 3600,
-        rem % 3600 / 60
+        super::utc_stamp(now)
     );
     let needs: Vec<&str> = seen.vars.iter().map(String::as_str).collect();
     text.push_str(&format!(
@@ -267,7 +264,7 @@ pub fn write(safe: &Safe, now: i64) -> Script {
 }
 
 /// A comment's text on one line.
-fn one_line(s: &str) -> String {
+pub(crate) fn one_line(s: &str) -> String {
     s.chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect()

@@ -8,11 +8,12 @@
 //!
 //! Since 8.1 the Postman file is written from the safe copy (`safe.rs`:
 //! no secret value, the collection's entries as `_kludge` examples), as is
-//! `kludge http export` ([`export_collection_headless`], Postman or the
-//! curl script of `curl_sh.rs`).
+//! `kludge http export` ([`export_collection_headless`], Postman, the
+//! curl script of `curl_sh.rs` or the hurl file of `hurl_safe.rs`).
 
 pub mod curl_sh;
 pub(crate) mod hurl;
+pub mod hurl_safe;
 pub mod openapi;
 pub mod postman;
 pub mod safe;
@@ -265,16 +266,19 @@ impl HttpTab {
 pub enum CollectionFormat {
     Postman,
     Curl,
+    Hurl,
 }
 
 impl CollectionFormat {
-    /// `postman` / `curl`.
+    /// Every format, in `--format`'s order.
+    pub const ALL: [CollectionFormat; 3] = [Self::Postman, Self::Curl, Self::Hurl];
+
+    /// `postman` / `curl` / `hurl`.
     pub fn parse(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "postman" => Some(Self::Postman),
-            "curl" => Some(Self::Curl),
-            _ => None,
-        }
+        let s = s.trim();
+        Self::ALL
+            .into_iter()
+            .find(|f| f.name().eq_ignore_ascii_case(s))
     }
 
     /// The name `--format` takes.
@@ -282,8 +286,20 @@ impl CollectionFormat {
         match self {
             Self::Postman => "postman",
             Self::Curl => "curl",
+            Self::Hurl => "hurl",
         }
     }
+}
+
+/// `now` (Unix seconds) as `YYYY-MM-DD HH:MM UTC`, an export file's date.
+pub(crate) fn utc_stamp(now: i64) -> String {
+    let (days, rem) = (now.div_euclid(86_400), now.rem_euclid(86_400));
+    let (y, m, d) = kludge_sigv4::civil_from_days(days);
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02} UTC",
+        rem / 3600,
+        rem % 3600 / 60
+    )
 }
 
 /// A collection exported (`kludge http export`): the text and the
@@ -313,7 +329,7 @@ pub fn export_collection_headless(
     name: &str,
     format: CollectionFormat,
 ) -> Result<CollectionExport, String> {
-    let tab = crate::headless::open_tab(kv, rt, req)?;
+    let mut tab = crate::headless::open_tab(kv, rt, req)?;
     let want = name.trim();
     let col = tab
         .collections
@@ -360,6 +376,17 @@ pub fn export_collection_headless(
                 script.text,
                 script.vars.into_iter().collect(),
                 script.secrets_omitted.into_iter().collect(),
+            )
+        }
+        CollectionFormat::Hurl => {
+            // The jobs are built from the safe copy: this tab is the
+            // export's own, so the stored collection is swapped out.
+            tab.collections[col] = s.collection.clone();
+            let h = tab.hurl_export(col, &s, crate::now_secs());
+            (
+                h.text,
+                h.vars.into_iter().collect(),
+                h.secrets_omitted.into_iter().collect(),
             )
         }
     };

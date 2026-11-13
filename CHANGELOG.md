@@ -6,6 +6,24 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **`kludge http export <collection> --format hurl`**: the collection as a
+  [hurl](https://hurl.dev) file, written from the same no-secret copy as
+  the Postman and curl exports (a preset `P` as `Bearer {{P_TOKEN}}`, a
+  literal credential as `{{KLUDGE_TOKEN}}` / `{{KLUDGE_PASSWORD}}` / ...,
+  a secret header / query / JSON field as `{{NAME}}`; every left-out name
+  in `secrets_omitted`; no `{{kludge_token}}`-style variable). The head
+  names how to run it (`# Variables: hurl --variable BASE=... --secret
+  JWT_TOKEN=... file.hurl`); each request is followed by one block per
+  entry that applies, its vars in that block's `[Options]` as
+  `variable:` lines - renamed `<VAR>_<entry>` (`{{FLOW_ID_nightly}}`),
+  because hurl keeps an `[Options]` variable for every later request of
+  the file. Bodies, form / multipart / GraphQL, Basic auth, checks and
+  captures as `kl http hurl` writes them (`kl http hurl` itself is
+  unchanged). Same flags, exits, stderr line and `--json` shape as the
+  other formats (`format: "hurl"`); `--format` completes `hurl`.
+
 ## [8.1.0] — 2026-11-12
 
 Upgrading: `git fetch --tags && git checkout v8.1.0 && ./scripts/install.sh --upgrade` (a data change that needs nothing: the new KV table `http/entries` is written the first time an entry is saved; the client/server protocol is now 23, so restart the server: `kludge server restart`).

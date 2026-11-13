@@ -499,3 +499,120 @@ fn export_writes_no_secret_and_never_clobbers() {
         Some("nightly")
     );
 }
+
+/// `export --format hurl`: on stdout like the others; `--out` writes 0644
+/// with the stderr line and the JSON shape (`format: "hurl"`); an existing
+/// file is exit 1 and left as it was, `--force` replaces it; no secret
+/// value and no `kludge_*` variable in the file; the entry's block carries
+/// `[Options] variable:`; `--format HURL` parses, `--format bruno` is exit 2.
+#[test]
+fn export_hurl_writes_no_secret_and_never_clobbers() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = fixture();
+    let env = fx.env();
+    assert_eq!(import(&env, NIGHTLY, &["--entry", "nightly"]).code(), 0);
+    let out = verb(&env, &["export", "flows", "--format", "HURL"]);
+    assert_eq!(out.code(), 0, "{:?}", out.notes);
+    assert!(out.notes.is_empty());
+    assert!(
+        out.stdout
+            .starts_with("# kludge http export: flows (hurl), "),
+        "{}",
+        out.stdout
+    );
+    let out = verb(
+        &env,
+        &[
+            "export",
+            "flows",
+            "--format",
+            "hurl",
+            "--out",
+            "flows.hurl",
+            "--json",
+        ],
+    );
+    assert_eq!(out.code(), 0, "{:?}", out.notes);
+    let file = fx.dir.join("flows.hurl");
+    assert_eq!(
+        out.value,
+        json!({
+            "collection": "flows",
+            "format": "hurl",
+            "path": file.to_string_lossy(),
+            "requests": 4,
+            "folders": 1,
+            "entries": 1,
+            "vars": out.value["vars"].clone(),
+            "secrets_omitted": ["API_KEY", "JWT_TOKEN", "KLUDGE_TOKEN", "X_API_KEY"],
+        })
+    );
+    assert_eq!(
+        out.notes,
+        ["exported flows: 4 requests, 1 folders, 1 entries -> flows.hurl"]
+    );
+    let vars: Vec<&str> = out.value["vars"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    for want in ["API_KEY", "BASE", "FLOW_ID", "FLOW_ID_nightly", "JWT_TOKEN"] {
+        assert!(vars.contains(&want), "{want} in {vars:?}");
+    }
+    let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o644);
+    let hurl = std::fs::read_to_string(&file).unwrap();
+    for s in SECRETS {
+        assert!(!hurl.contains(s), "{s} leaked:\n{hurl}");
+    }
+    for v in [
+        "kludge_token",
+        "kludge_password",
+        "kludge_api_key",
+        "kludge_secret",
+    ] {
+        assert!(!hurl.contains(v), "{v} in:\n{hurl}");
+    }
+    assert!(hurl.contains("--secret JWT_TOKEN=..."), "{hurl}");
+    let entry = hurl
+        .split("# flows/runs/executeFlow - entry nightly\n")
+        .nth(1)
+        .expect("the entry block");
+    assert!(
+        entry.starts_with("POST {{BASE}}/executeFlow/{{FLOW_ID_nightly}}\n"),
+        "{hurl}"
+    );
+    assert!(entry.contains("variable: FLOW_ID_nightly=1234\n"), "{hurl}");
+    // Exists: exit 1, untouched; --force replaces.
+    std::fs::write(&file, "keep me").unwrap();
+    let out = verb(
+        &env,
+        &["export", "flows", "--format", "hurl", "--out", "flows.hurl"],
+    );
+    assert_eq!(out.code(), 1);
+    assert_eq!(
+        out.notes,
+        ["kludge: http export: flows.hurl exists (--force overwrites)"]
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "keep me");
+    let out = verb(
+        &env,
+        &[
+            "export",
+            "flows",
+            "--format",
+            "hurl",
+            "--out",
+            "flows.hurl",
+            "--force",
+        ],
+    );
+    assert_eq!(out.code(), 0, "{:?}", out.notes);
+    let again = std::fs::read_to_string(&file).unwrap();
+    // The same file but its date line.
+    let body = |t: &str| t.lines().skip(1).collect::<Vec<_>>().join("\n");
+    assert_eq!(body(&again), body(&hurl));
+    let out = verb(&env, &["export", "flows", "--format", "bruno"]);
+    assert_eq!(out.code(), 2);
+}

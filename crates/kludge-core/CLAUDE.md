@@ -1938,7 +1938,7 @@ stdout is `added entry <n> to <c> (matches ...)` (`EntryImported::detail`),
 `entry_json` its `--json`; a dry run's request keeps the 7.x preview fields
 and adds the decision's. Completions: `--entry` the entries of the path's
 collection or `--collection`'s (`Names::entries`, `collection_of`),
-`--format` `postman` / `curl`, `export` the collections, `entries
+`--format` `postman` / `curl` / `hurl` (`CollectionFormat::ALL`), `export` the collections, `entries
 delete <c>` its entries. Tests: `http_cmd::entries_tests` (the curl match,
 `entries` / `delete`, `show` / `send --entry`, `export` - no secret, 0644,
 `--force`, `sh -n`, the re-import), `cli_out::tests` rows,

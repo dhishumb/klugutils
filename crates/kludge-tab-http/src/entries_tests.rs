@@ -410,3 +410,312 @@ fn the_picker_needs_a_saved_request_and_the_help_names_it() {
             .any(|s| s.title == "HTTP - entries")
     );
 }
+
+/// Runs `hurl --test` on `file` with `args`, from `dir` (`--file-root`):
+/// `None` when no `hurl` is on PATH (the test then says so and skips).
+fn run_hurl(
+    dir: &std::path::Path,
+    file: &std::path::Path,
+    args: &[String],
+) -> Option<std::process::Output> {
+    match std::process::Command::new("hurl")
+        .arg("--test")
+        .arg("--file-root")
+        .arg(dir)
+        .args(args)
+        .arg(file)
+        .output()
+    {
+        Ok(o) => Some(o),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            println!("skipped the hurl run: no hurl on PATH");
+            None
+        }
+        Err(e) => panic!("hurl: {e}"),
+    }
+}
+
+/// The head's `# Variables: hurl ... file.hurl` line as arguments, each
+/// `NAME=...` given `x` and `BASE` the test server.
+fn head_args(text: &str, base: &str) -> Vec<String> {
+    let line = text
+        .lines()
+        .find_map(|l| l.strip_prefix("# Variables: hurl "))
+        .expect("a Variables line");
+    let words: Vec<&str> = line.split_whitespace().collect();
+    assert_eq!(words.last(), Some(&"file.hurl"), "{line}");
+    words[..words.len() - 1]
+        .iter()
+        .map(|w| match w.split_once('=') {
+            Some(("BASE", _)) => format!("BASE={base}"),
+            Some((n, "...")) => format!("{n}=x"),
+            _ => w.to_string(),
+        })
+        .collect()
+}
+
+/// `--format hurl`: the fixture's five secrets nowhere in the file, every
+/// left-out name in `secrets_omitted`, no `kludge_*` variable (the safe
+/// copy's `{{NAME}}`s), the preset as `Bearer {{JWT_TOKEN}}`, the entry's
+/// block after its request with its own `[Options] variable:` (renamed:
+/// hurl keeps an `[Options]` variable for every later request). With
+/// `hurl` on PATH the file runs against a local server with the head's
+/// arguments: the entry's block sends 1234, the requests around it the
+/// `--variable` (no leak). `HURL_EXPORT_DUMP=1` prints the file.
+#[test]
+fn the_hurl_export_holds_no_secret_and_runs() {
+    let seen: Arc<Mutex<Vec<Req>>> = Arc::default();
+    let s2 = seen.clone();
+    let base = serve(move |r, s| {
+        s2.lock().unwrap().push(r);
+        respond(s, 200, "application/json", "{}");
+    });
+    let rt = net_rt();
+    let kv = fixture("https://h.test/api");
+    let h = export_collection_headless(
+        kv.clone(),
+        rt.handle().clone(),
+        &req(),
+        "flows",
+        CollectionFormat::Hurl,
+    )
+    .unwrap();
+    let t = &h.text;
+    if std::env::var_os("HURL_EXPORT_DUMP").is_some() {
+        println!("{t}");
+    }
+    for s in SECRETS {
+        assert!(!t.contains(s), "{s} leaked:\n{t}");
+    }
+    assert!(
+        !t.contains("nobody-reads-me"),
+        "an unused profile var:\n{t}"
+    );
+    for v in [
+        "kludge_token",
+        "kludge_password",
+        "kludge_api_key",
+        "kludge_secret",
+    ] {
+        assert!(!t.contains(v), "{v} in:\n{t}");
+    }
+    for name in [
+        "API_TOKEN",
+        "JWT_TOKEN",
+        "KLUDGE_TOKEN",
+        "RUN_TOKEN",
+        "SESSION_PASSWORD",
+        "X_API_KEY",
+    ] {
+        assert!(
+            h.secrets_omitted.iter().any(|s| s == name),
+            "{name}: {:?}",
+            h.secrets_omitted
+        );
+    }
+    assert_eq!(
+        (h.collection.as_str(), h.requests, h.folders, h.entries),
+        ("flows", 3, 1, 1)
+    );
+    for v in [
+        "BASE",
+        "FLOW_ID",
+        "API_TOKEN",
+        "JWT_TOKEN",
+        "FLOW_ID_nightly",
+    ] {
+        assert!(h.vars.iter().any(|x| x == v), "{v}: {:?}", h.vars);
+    }
+    assert!(t.starts_with("# kludge http export: flows (hurl), "), "{t}");
+    assert!(
+        t.contains("--variable BASE=https://h.test/api --variable FLOW_ID=1 "),
+        "the known plain values:\n{t}"
+    );
+    assert!(t.contains("--secret JWT_TOKEN=..."), "{t}");
+    assert!(
+        t.contains(
+            "# flows/runs/executeFlow\nPOST {{BASE}}/executeFlow/{{FLOW_ID}}\nAuthorization: Bearer {{JWT_TOKEN}}\n"
+        ),
+        "{t}"
+    );
+    assert!(
+        t.contains(
+            "\n# flows/previewFlow\nPOST {{BASE}}/previewFlow{{FLOW_ID}}\nAuthorization: Bearer {{KLUDGE_TOKEN}}\nX-Api-Key: {{X_API_KEY}}\n"
+        ),
+        "{t}"
+    );
+    // The entry's block: its header and body, its var in its [Options].
+    let entry = t
+        .split("\n# flows/runs/executeFlow - entry nightly\n")
+        .nth(1)
+        .expect("the entry block")
+        .split("\n# ")
+        .next()
+        .unwrap();
+    assert!(
+        entry.starts_with("POST {{BASE}}/executeFlow/{{FLOW_ID_nightly}}\n"),
+        "{entry}"
+    );
+    assert!(entry.contains("X-Tenant: acme\n"), "{entry}");
+    assert!(
+        entry.contains("[Options]\nlocation: true\nvariable: FLOW_ID_nightly=1234\n"),
+        "{entry}"
+    );
+    assert!(entry.contains("\"mode\": \"nightly\""), "{entry}");
+    assert!(
+        !entry.contains("RUN_TOKEN"),
+        "a secret entry var is never written: {entry}"
+    );
+    assert!(
+        t.contains(
+            "# flows/previewFlow - entry nightly\nPOST {{BASE}}/previewFlow{{FLOW_ID_nightly}}\n"
+        ),
+        "{t}"
+    );
+    // A real hurl: it parses and runs the file as the head says.
+    let dir = scratch("export-hurl");
+    let file = dir.join("flows.hurl");
+    std::fs::write(&file, t).unwrap();
+    if let Some(o) = run_hurl(&dir, &file, &head_args(t, &base)) {
+        assert!(
+            o.status.success(),
+            "hurl {:?}:\n{}\n{}",
+            o.status,
+            String::from_utf8_lossy(&o.stderr),
+            t
+        );
+        let all = seen.lock().unwrap();
+        let paths: Vec<&str> = all.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "/executeFlow/1",
+                "/executeFlow/1234",
+                "/previewFlow1",
+                "/previewFlow1234",
+                "/health"
+            ],
+            "{t}"
+        );
+        assert_eq!(all[1].header("x-tenant"), Some("acme"));
+        assert!(all[1].body.contains("nightly"), "{}", all[1].body);
+        assert_eq!(all[0].header("authorization"), Some("Bearer x"));
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Form, multipart (a file part as `file,<name>;`) and GraphQL bodies go
+/// out through hurl.rs's writer; a secret form field and a literal Basic
+/// password are `{{NAME}}`s; `hurl` (when on PATH) parses and sends them.
+#[test]
+fn the_hurl_export_writes_form_multipart_and_graphql_bodies() {
+    let seen: Arc<Mutex<Vec<Req>>> = Arc::default();
+    let s2 = seen.clone();
+    let base = serve(move |r, s| {
+        s2.lock().unwrap().push(r);
+        respond(s, 200, "application/json", "{}");
+    });
+    let kv: Arc<dyn KvStore> = Arc::new(MemKv::default());
+    let envs = EnvStore::new(kv.clone());
+    envs.seed_defaults().unwrap();
+    let mut dev = envs.load("dev").unwrap().unwrap();
+    dev.set(Section::Http, "BASE", &base);
+    envs.save(&dev).unwrap();
+    let mut form = crate::import::blank_request("form", "POST");
+    form.url = "{{BASE}}/form".into();
+    form.body_kind = BodyKind::Form;
+    form.body_form = vec![
+        crate::import::kv("user", "ada", true),
+        crate::import::kv("password", "form-secret-pw", true),
+    ];
+    form.auth = Auth {
+        kind: AuthKind::Basic,
+        basic_username: "ada".into(),
+        basic_password: "basic-secret-pw".into(),
+        ..Auth::default()
+    };
+    let mut multi = crate::import::blank_request("upload", "POST");
+    multi.url = "{{BASE}}/upload".into();
+    multi.body_kind = BodyKind::Multipart;
+    multi.body_multipart = vec![
+        crate::MultipartRow {
+            enabled: true,
+            name: "note".into(),
+            value: "hello".into(),
+            is_file: false,
+            content_type: String::new(),
+        },
+        crate::MultipartRow {
+            enabled: true,
+            name: "doc".into(),
+            value: "doc.txt".into(),
+            is_file: true,
+            content_type: "text/plain".into(),
+        },
+    ];
+    let mut gql = crate::import::blank_request("query", "POST");
+    gql.url = "{{BASE}}/graphql".into();
+    gql.body_kind = BodyKind::GraphQL;
+    gql.body = "query Q($id: ID!) { user(id: $id) { name } }".into();
+    gql.body_variables = "{\"id\": \"7\"}".into();
+    let c = Collection {
+        name: "bodies".into(),
+        requests: vec![form, multi, gql],
+        ..Collection::default()
+    };
+    crate::import::save_row(&*kv, &c).unwrap();
+    let rt = net_rt();
+    let h = export_collection_headless(
+        kv,
+        rt.handle().clone(),
+        &req(),
+        "bodies",
+        CollectionFormat::Hurl,
+    )
+    .unwrap();
+    let t = &h.text;
+    for s in [
+        "form-secret-pw",
+        "basic-secret-pw",
+        "kludge_password",
+        "kludge_secret",
+    ] {
+        assert!(!t.contains(s), "{s} in:\n{t}");
+    }
+    assert!(
+        t.contains("[FormParams]\nuser: ada\npassword: {{PASSWORD}}\n"),
+        "{t}"
+    );
+    assert!(t.contains("[BasicAuth]\nada: {{KLUDGE_PASSWORD}}\n"), "{t}");
+    assert!(
+        t.contains("[MultipartFormData]\nnote: hello\ndoc: file,doc.txt; text/plain\n"),
+        "{t}"
+    );
+    assert!(
+        t.contains(
+            "```graphql\nquery Q($id: ID!) { user(id: $id) { name } }\n\nvariables {\"id\": \"7\"}\n```\n"
+        ),
+        "{t}"
+    );
+    assert_eq!(h.secrets_omitted, ["KLUDGE_PASSWORD", "PASSWORD"]);
+    let dir = scratch("export-hurl-bodies");
+    std::fs::write(dir.join("doc.txt"), "the doc").unwrap();
+    let file = dir.join("bodies.hurl");
+    std::fs::write(&file, t).unwrap();
+    if let Some(o) = run_hurl(&dir, &file, &head_args(t, &base)) {
+        assert!(
+            o.status.success(),
+            "hurl {:?}:\n{}\n{}",
+            o.status,
+            String::from_utf8_lossy(&o.stderr),
+            t
+        );
+        let all = seen.lock().unwrap();
+        assert_eq!(all.len(), 3, "{t}");
+        assert_eq!(all[0].body, "user=ada&password=x");
+        assert_eq!(all[0].header("authorization"), Some("Basic YWRhOng="));
+        assert!(all[1].body.contains("the doc") && all[1].body.contains("hello"));
+        assert!(all[2].body.contains("\"variables\""), "{}", all[2].body);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}

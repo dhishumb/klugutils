@@ -18,7 +18,7 @@ Protocol 22 -> 23.
 
 ## A. `kludge http export`
 
-`kludge http export <collection> [--format postman|curl] [--out <path> | -] [--force] [--profile <p>] [--json]`
+`kludge http export <collection> [--format postman|curl|hurl] [--out <path> | -] [--force] [--profile <p>] [--json]`
 
 - `--format` default `postman`. `--out` default `-` (stdout). `--json`
   needs a file (`--out <path>`): with stdout it is exit 2.
@@ -107,6 +107,51 @@ curl -sS -X POST "${BASE}/executeFlow/1234" \
 - Digest / NTLM / SigV4: `--digest -u` / `--ntlm -u` / `--aws-sigv4`
   over the placeholder vars.
 - `chmod`: 0644 like the Postman file (the user runs `sh file`).
+
+**hurl** (added after the 8.1 contract; the flags, exits, stderr line and
+`--json` shape are the other formats', `format: "hurl"`): a
+[hurl](https://hurl.dev) file from the same safe copy, through
+`export/hurl.rs`'s entry writer (`kl http hurl`'s) in a safe mode that
+writes the copy's `{{NAME}}` credentials as they are - no
+`{{kludge_token}}`-style variable.
+
+```hurl
+# kludge http export: flows (hurl), 2026-11-12 20:15 UTC
+# Variables: hurl --variable BASE=https://h.test/api --variable FLOW_ID=1 --secret JWT_TOKEN=... file.hurl
+#   --secret: a value the export left out; --variable: the rest (a known plain value shown)
+
+# flows/executeFlow
+POST {{BASE}}/executeFlow/{{FLOW_ID}}
+Authorization: Bearer {{JWT_TOKEN}}
+...
+
+# flows/executeFlow - entry nightly
+POST {{BASE}}/executeFlow/{{FLOW_ID_nightly}}
+Authorization: Bearer {{JWT_TOKEN}}
+X-Tenant: acme
+[Options]
+variable: FLOW_ID_nightly=1234
+{"flow": "1234", "mode": "nightly"}
+```
+
+- The head names every variable the file reads from outside: `--secret`
+  for a name in `secrets_omitted` (or `is_secret_key`), `--variable` for
+  the rest, with the known non-secret value (collection, folder,
+  profile) or `...`. What has no hurl form (a script, SigV4, Digest,
+  NTLM, a name hurl refuses) is a `# warning:` line there and a `#`
+  comment in its block.
+- Tree order; after each request one block per entry that applies (the
+  applies-to rule): its body and headers applied, its non-secret vars in
+  that block's `[Options]` as `variable:` lines (hurl 4+). **Renamed**
+  `<VAR>_<entry>`: hurl keeps a variable an `[Options]` line sets for
+  every later request of the file (hurl 8.1, measured), so `variable:
+  FLOW_ID=1234` would change `{{FLOW_ID}}` in every block after it. A
+  secret entry var is never written; it stays a `--secret`. A request's
+  own `vars:pre-request` are substituted in place (the same leak).
+- Bodies as `kl http hurl` writes them: JSON as is, `[FormParams]`,
+  `[MultipartFormData]` (`name: file,<path>;`), GraphQL a ```` ```graphql ````
+  block with `variables`, `[BasicAuth]`, checks as `[Asserts]`,
+  `vars:post-response` as `[Captures]`, `{{$uuid}}` as `{{newUuid}}`.
 
 ## B. Entries
 
@@ -248,6 +293,10 @@ An entry never holds `Authorization`, `Cookie`, `Host` or
   for each); `secrets_omitted` lists them; the Postman file imports
   back with its entries; the curl script passes `sh -n`; `--out` over an
   existing file exits 1 and leaves it; `--force` replaces; mode 0644.
+  The hurl file holds none of them either, lists them in
+  `secrets_omitted`, has no `kludge_*` variable, carries `[Options]
+  variable:` in its entry blocks, and - with `hurl` on PATH - runs with
+  its head's arguments (the entry block's value reaches only its block).
 - Entries: apply order (entry over profile, `--var` over entry, `--edit`
   last); header replace by name any case; Authorization refused; the
   applies-to rule (two requests share a var; one does not).
@@ -258,7 +307,7 @@ An entry never holds `Authorization`, `Cookie`, `Host` or
   nothing; dropped header names.
 - CLI: every verb's exit codes (0 / 1 / 2), the JSON shapes above, the
   usage lines in `VERBS`, completions (`--entry` offers the names,
-  `--format` the two).
+  `--format` the three).
 - IPC: protocol 23, the Debug tests, round trips of the new messages.
 - Tab: the picker's keys (`Enter` sends once, `o` fills and marks
   modified, `d` + `y`), the glyph guard, the key guards.

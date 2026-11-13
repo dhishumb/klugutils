@@ -77,7 +77,7 @@ Collections view:
 | `J` / `K` | swap the request (or folder) with its next / previous sibling |
 | `y` / `p` | yank the request into an in-tab slot / paste it at the cursor |
 | `I` | import (form: path, link y/n) - Bruno, Postman, OpenAPI, Insomnia v4, HAR 1.2, curl |
-| `X` | export: a picker (`export::Format`: Bruno folder / Postman v2.1 / OpenAPI 3 / hurl), then the path; Postman is the safe copy since 8.1 (no secret value, the entries as `_kludge` examples) |
+| `X` | export: a picker (`export::Format`: Bruno folder / Postman v2.1 / OpenAPI 3 / hurl), then the path; Postman is the safe copy since 8.1 (no secret value, the entries as `_kludge` examples); the hurl row is `kl http hurl`'s file (send jobs, `{{kludge_token}}`), not `kludge http export --format hurl`'s safe one |
 | `C` | the Cookies view (`cookies.rs`) |
 | `R` | re-read a linked collection |
 | `v` | the collection's vars grid (below) |
@@ -1760,7 +1760,48 @@ the profile's the file reads. `applied(r, e)` / `plain_vars(e)`: the
 request an entry sends (its non-secret vars substituted). Writers:
 `postman::export_with(c, entries)` (`entry_example`: `originalRequest`,
 `code` 0, `_kludge`) and `curl_sh::write(safe, now) -> Script` (see its
-module doc). `export::export_collection_headless(kv, rt, req, name,
+module doc), and `HttpTab::hurl_export(col, safe, now) -> HurlExport`
+(`export/hurl_safe.rs`, `--format hurl`): `export_collection_headless`
+swaps the safe copy into its own throwaway tab's `collections[col]`, so
+each request's `job_for` is the send's (inheritance, path params,
+scripts, checks) over no secret; `hurl::write_blocks(&[Block { title,
+job, options }])` is `hurl.rs`'s entry writer with `Writer::safe` set
+(credentials written as they are - the safe copy's `{{NAME}}`s -, never a
+`kludge_token` / `kludge_password` / `kludge_api_key` / `kludge_secret`
+slot; a preset / OAuth that got through reads `{{P_TOKEN}}` /
+`{{KLUDGE_TOKEN}}`) and each block's options as `variable: K=V` lines in
+its one `[Options]` (after `location: true`; `variable_value` writes a
+value bare only when hurl reads it back as the same text - a name-like
+word or an integer without a leading zero - else quoted: `007` bare is a
+hurl parse error). `kl http hurl` passes no options and keeps `safe`
+off: its output is byte for byte as before (`the_golden_file`). Tree
+order, WebSocket requests left out; after each request one block per
+entry that applies (`applies_to`), the entry applied (`apply_to`), its
+`plain_vars` renamed `<VAR>_<slug(entry)>` in the job's texts
+(`substitute`: URL, query, headers, form, multipart, body, GraphQL
+variables, auth fields) and defined in the block's `[Options]` - hurl 8.1
+keeps an `[Options]` variable for every later request of the file
+(measured: after `variable: FLOW_ID=1234` the next block's `{{FLOW_ID}}`
+was 1234, not the `--variable`), so the entry's own name would leak. A
+request's `vars:pre-request` are substituted in place (the curl
+script's rule, the same leak). The head: `# Variables: hurl --variable
+<name>=<value|...> ... --secret <name>=... file.hurl` over the names the
+blocks read from outside (`Written::reads`, first use; captures and a
+block's own options excluded), `--secret` for a `secrets_omitted` /
+`is_secret_key` name, a known plain value (the collection's, its
+folders', the profile's) shell-quoted, `...` for one holding `{{` or a
+control character; the writer's warnings as `# warning:` lines (the
+export's stderr stays its one line). `vars` = the reads, the captures and
+the options' names. Tests:
+`entries_tests::the_hurl_export_holds_no_secret_and_runs` (the 8.1
+fixture: none of its five secrets, `secrets_omitted`, the entry block's
+`[Options] variable:`; with `hurl` on PATH the file runs against `serve`
+with the head's own arguments - the entry block sends 1234, the blocks
+around it the `--variable`) and
+`the_hurl_export_writes_form_multipart_and_graphql_bodies` (a skipped
+run prints `skipped the hurl run: no hurl on PATH`),
+`export::hurl_safe::tests`; kludge-core
+`http_cmd::entries_tests::export_hurl_writes_no_secret_and_never_clobbers`. `export::export_collection_headless(kv, rt, req, name,
 CollectionFormat) -> CollectionExport` is the CLI's; the tab's `X` >
 Postman goes through `safe_of(col)` (`profile_var_list`: `shared`, then
 the active profile, `env` then `http`), and `write_file`'s Postman arm

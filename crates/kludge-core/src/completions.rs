@@ -927,7 +927,10 @@ fn http_words(n: &Names, rest: &[String], cur: &str) -> Vec<String> {
                 .map(|s| s.to_string())
                 .collect(),
             "--entry" => n.entries(entry_collection.as_deref()),
-            "--format" => ["postman", "curl"].map(String::from).to_vec(),
+            "--format" => kludge_tab_http::export::CollectionFormat::ALL
+                .iter()
+                .map(|f| f.name().to_string())
+                .collect(),
             "--provider" => n.providers(),
             "--preset" => n.presets(profile),
             "--collection" => n.collections(),
@@ -1332,7 +1335,7 @@ mod tests {
         );
         assert_eq!(
             candidates(&n, false, &w("http export api --format ")),
-            ["postman", "curl"]
+            ["postman", "curl", "hurl"]
         );
         assert_eq!(
             candidates(&n, false, &w("http export ")),
