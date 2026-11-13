@@ -358,10 +358,14 @@ mod tests {
             c.load_toml(toml, Scope::File).unwrap();
             c
         };
-        // qutebrowser's defaults: smooth scrolling and hyperlink auditing off.
+        // The defaults: smooth scrolling on (Ermine's, since 3.1.0), hyperlink auditing off.
         assert_eq!(
             content_switches(&config("")),
-            vec![("disable-smooth-scrolling", None), ("no-pings", None)]
+            vec![("enable-smooth-scrolling", None), ("no-pings", None)]
+        );
+        assert_eq!(
+            content_switches(&config("\"scrolling.smooth\" = false"))[0],
+            ("disable-smooth-scrolling", None)
         );
         let all = config(
             r#"

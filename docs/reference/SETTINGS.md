@@ -1603,7 +1603,7 @@ When/how to show the scrollbar.
 Enable smooth scrolling for web pages. Note smooth scrolling does not work with the `:scroll-px` command.
 
 - Type: `Bool`
-- Default: `false`
+- Default: `true`
 - Per-site (`[[pattern]]`, `:set -u`); needs a restart
 
 ## spellcheck

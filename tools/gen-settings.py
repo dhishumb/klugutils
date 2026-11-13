@@ -13,8 +13,10 @@ import subprocess, sys, yaml
 SKIP = {"bindings.default"}
 # Defaults that Ermine changes on purpose: the home screen is the shortcuts page, tabs
 # of one site share a renderer (fewer processes, threads and memory; 1.7.0), and the sites
-# a page embeds get no cookies (Brave's and Safari's default).
+# a page embeds get no cookies (Brave's and Safari's default). Chromium's own scrolling
+# (arrow keys, Space, the wheel) glides as in Chrome instead of jumping 40 px (3.1.0).
 OVERRIDES = {
+    "scrolling.smooth": True,
     "url.default_page": "ermine://start",
     "url.start_pages": ["ermine://start"],
     "qt.chromium.process_model": "process-per-site",

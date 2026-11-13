@@ -4925,7 +4925,7 @@ pub fn default_value(name: &str) -> Option<Value> {
         "prompt.filebrowser" => Value::Bool(true),
         "prompt.radius" => Value::Int(8),
         "scrolling.bar" => Value::Str("overlay".into()),
-        "scrolling.smooth" => Value::Bool(false),
+        "scrolling.smooth" => Value::Bool(true),
         "spellcheck.languages" => Value::List(vec![]),
         "statusbar.show" => Value::Str("always".into()),
         "statusbar.padding" => Value::Dict(vec![("top".into(), Value::Int(1)), ("bottom".into(), Value::Int(1)), ("left".into(), Value::Int(0)), ("right".into(), Value::Int(0))]),

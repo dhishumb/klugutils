@@ -170,7 +170,8 @@ Fixed:
   panel no longer clones every row each frame.
 - **Chromium's own scrolling animated** (arrow keys, Space, the wheel) over 130 ms though
   `scrolling.smooth` is off; it is passed as `--disable-smooth-scrolling`, as qutebrowser
-  does.
+  does. (Since 3.1.0 the setting is on by default: the animation is wanted, the jumps
+  felt choppy next to Chrome. `<Down>` then animates over about 130 ms again.)
 - **Background tabs on Linux were never hidden to Chromium**, so they rendered every frame:
   X11 tells Chromium a view is hidden when it is covered, not when it is unmapped.
   `relayout` raises the shown panes before it unmaps the others, and a pane created

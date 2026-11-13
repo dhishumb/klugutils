@@ -9,6 +9,29 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+## [3.1.0] — 2026-11-12
+
+### Changed
+
+- `scrolling.smooth` is on by default. Scrolling with the arrow keys felt choppy next to
+  Chrome, and it was: with the setting off (qutebrowser's default, which Ermine had kept)
+  each arrow press moved the page 40 px in a single frame, so a held key was a row of
+  jumps. Measured on a 144 Hz display, five presses of `<Down>` gave 6 positions with the
+  setting off and 80 with it on; the frame rate was never the problem (120 to 137 frames a
+  second either way). The arrow keys, Space, Page Up/Down and the mouse wheel now glide
+  as they do in Chrome. Ermine's own scroll commands (`j`, `k`, `<Ctrl-d>`, `gg`, `G`)
+  still land at once. `"scrolling.smooth" = false` in config.toml brings the jumps back;
+  it is read at start.
+
+### Security
+
+- SQLCipher 4.20.0 (SQLite 3.54.1) through rusqlite 0.42, for RUSTSEC-2026-0502
+  (CVE-2026-119375 in SQLite, medium), which `scripts/audit.sh` reported on the day of
+  this release. The encrypted store (history, sessions) keeps its format: a store written
+  with SQLCipher 4.19 opened with 4.20 in eight of eight runs, a saved session read back,
+  and opened again with 4.19 afterwards. The installer still checks that the store opens
+  and rolls back if it does not.
+
 ## [3.0.0] — 2026-11-11
 
 ### Upgrading

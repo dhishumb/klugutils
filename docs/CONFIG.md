@@ -832,9 +832,10 @@ the spare renderer Chromium keeps ready for the next tab (new tabs start a littl
 slower) and runs pages with less memory and less caching. `single-process` is refused
 with a warning: CEF does not support it, and it would run every site inside the browser.
 
-`scrolling.smooth` (off by default, as in qutebrowser) decides whether Chromium animates
-the scrolling it does itself (arrow keys, Space, the mouse wheel); off, a scroll lands at
-once instead of over a dozen frames. Ermine's own scroll commands (`j`, `k`, `<Ctrl-d>`,
+`scrolling.smooth` (on by default since 3.1.0; qutebrowser's default is off) decides
+whether Chromium animates the scrolling it does itself (arrow keys, Space, the mouse
+wheel), as Chrome does; off, each press jumps 40 px in one frame, which reads as choppy
+when a key is held. Ermine's own scroll commands (`j`, `k`, `<Ctrl-d>`,
 `gg`, `G`) always jump. It is a start-up switch too.
 
 ## Checking your config

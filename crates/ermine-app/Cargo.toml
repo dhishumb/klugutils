@@ -40,7 +40,7 @@ tracing-subscriber.workspace = true
 anyhow.workspace = true
 # SQLCipher 4 from the bundled amalgamation: CommonCrypto on macOS (no OpenSSL), the
 # system libcrypto on Linux. The key lives in the Keychain (`store.rs`).
-rusqlite = { version = "0.41.0", features = ["bundled-sqlcipher"] }
+rusqlite = { version = "0.42.0", features = ["bundled-sqlcipher"] }
 # The recovery seal: the store key age-encrypted (X25519) to the user's recovery key.
 age = { version = "0.11", default-features = false }
 # The Keychain account of a scratch data directory (sha256 of its path); age needs it too.
