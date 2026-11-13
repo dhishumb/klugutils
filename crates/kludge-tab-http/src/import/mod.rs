@@ -381,13 +381,24 @@ fn add_curl_request(
     kv: &std::sync::Arc<dyn KvStore>,
     imp: Imported,
 ) -> Result<ImportReport, String> {
-    let r = imp
+    let mut r = imp
         .collection
         .requests
         .into_iter()
         .next()
         .ok_or_else(|| "the curl command made no request".to_string())?;
+    let dropped = curl_import::without_credentials(&mut r);
     let done = curl_import::place_request(kv, r, &CurlImportOpts::default())?;
+    let mut lines = vec![format!(
+        "request `{}` added to the {} collection",
+        done.name, done.collection
+    )];
+    if !dropped.is_empty() {
+        lines.push(format!(
+            "left out {} (your presets and profiles supply credentials)",
+            dropped.join(", ")
+        ));
+    }
     Ok(ImportReport {
         collection: done.collection.clone(),
         format: Format::Curl.label(),
@@ -395,10 +406,7 @@ fn add_curl_request(
         folders: 0,
         linked: false,
         refreshed: None,
-        lines: vec![format!(
-            "request `{}` added to the {} collection",
-            done.name, done.collection
-        )],
+        lines,
     })
 }
 

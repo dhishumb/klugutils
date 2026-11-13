@@ -1868,6 +1868,7 @@ fn from_wire(d: kludge_ipc::CurlImported) -> CurlDone {
         path: d.path,
         created_collection: d.created_collection,
         replaced: d.replaced,
+        dropped: d.dropped,
     })
 }
 
@@ -1983,7 +1984,6 @@ fn curl_import_out(
                     ("matched", serde_json::Value::Null),
                     ("entry", serde_json::Value::Null),
                     ("vars", json!({})),
-                    ("dropped", json!([])),
                     ("created", json!(false)),
                     ("updated", json!(false)),
                     ("folder", json!(folder)),
@@ -1992,7 +1992,11 @@ fn curl_import_out(
                 ] {
                     value[k] = v;
                 }
-                Out::data(cmd.json, value, preview_text(&p)).note(note)
+                let mut out = Out::data(cmd.json, value, preview_text(&p));
+                if let Some(n) = left_out_note(&p.dropped) {
+                    out = out.note(n);
+                }
+                out.note(note)
             }
         },
         CurlDone::Request(d) => {
@@ -2003,7 +2007,7 @@ fn curl_import_out(
                 "entry": null,
                 "vars": {},
                 "headers": [],
-                "dropped": [],
+                "dropped": d.dropped,
                 "created": !d.replaced,
                 "updated": d.replaced,
                 "folder": d.folder,
@@ -2026,9 +2030,24 @@ fn curl_import_out(
                 },
                 via,
             );
-            Out::data(cmd.json, value, format!("{}\n", d.path)).note(note)
+            let mut out = Out::data(cmd.json, value, format!("{}\n", d.path));
+            if let Some(n) = left_out_note(&d.dropped) {
+                out = out.note(n);
+            }
+            out.note(note)
         }
     }
+}
+
+/// `http import: left out Authorization (your presets and profiles
+/// supply credentials)` when a request import left a credential out.
+fn left_out_note(dropped: &[String]) -> Option<String> {
+    (!dropped.is_empty()).then(|| {
+        format!(
+            "http import: left out {} (your presets and profiles supply credentials)",
+            dropped.join(", ")
+        )
+    })
 }
 
 /// A dry run's text: the request line, then `name` / `auth` / `query` /
@@ -2887,7 +2906,7 @@ pub(crate) mod tests {
 
     /// `--dry-run --json` parses only: no row changes, and the
     /// `Authorization` header, `?api_key=` and a JSON body's `password`
-    /// are masked; auth bearer / basic / null.
+    /// are masked; the `Authorization` header is left out (8.3.1).
     #[test]
     fn dry_run_writes_nothing_and_masks() {
         let fx = Fixture::new();
@@ -2909,8 +2928,8 @@ pub(crate) mod tests {
                 "method": "POST",
                 "url": "https://h.test/v1/login",
                 "name": "POST /v1/login",
+                // 8.3.1: the credential is left out, named in `dropped`.
                 "headers": [
-                    {"key": "Authorization", "value": "********", "masked": true},
                     {"key": "Accept", "value": "application/json", "masked": false},
                     {"key": "Content-Type", "value": "application/json", "masked": false},
                 ],
@@ -2919,14 +2938,14 @@ pub(crate) mod tests {
                     {"key": "page", "value": "2", "masked": false},
                 ],
                 "body": {"kind": "json", "preview": "{\"password\":\"********\",\"user\":\"me\"}"},
-                "auth": "bearer",
+                "auth": null,
                 // 8.1: the decision's fields (no match: a request).
                 "kind": "request",
                 "collection": "curl",
                 "matched": null,
                 "entry": null,
                 "vars": {},
-                "dropped": [],
+                "dropped": ["Authorization"],
                 "created": false,
                 "updated": false,
                 "folder": null,
@@ -2943,17 +2962,19 @@ pub(crate) mod tests {
             "{}",
             out.stdout
         );
+        assert!(!out.stdout.contains("Authorization"), "{}", out.stdout);
         assert!(
-            out.stdout.contains("header  Authorization: ********"),
-            "{}",
-            out.stdout
+            out.notes.iter().any(|n| n
+                == "http import: left out Authorization (your presets and profiles supply credentials)"),
+            "{:?}",
+            out.notes
         );
         assert!(!out.stdout.contains("SECRET"), "{}", out.stdout);
-        let auth = |cmd: &str| {
-            verb(&env, &["import", "--curl", cmd, "--dry-run", "--json"]).value["auth"].clone()
-        };
-        assert_eq!(auth("curl -u me:pw-SECRET https://h.test/"), "basic");
-        assert_eq!(auth("curl https://h.test/"), serde_json::Value::Null);
+        let dry = |cmd: &str| verb(&env, &["import", "--curl", cmd, "--dry-run", "--json"]).value;
+        let v = dry("curl -u me:pw-SECRET https://h.test/");
+        assert_eq!((&v["auth"], &v["dropped"]), (&serde_json::Value::Null, &json!(["Authorization"])));
+        let v = dry("curl https://h.test/");
+        assert_eq!((&v["auth"], &v["dropped"]), (&serde_json::Value::Null, &json!([])));
         assert_eq!(collection_rows(&fx.kv), before, "still nothing written");
     }
 

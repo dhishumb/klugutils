@@ -226,7 +226,7 @@ pub fn import_curl_matched(
     dry_run: bool,
 ) -> Result<CurlDone, CurlError> {
     let opts = opts.checked().map_err(CurlError::Usage)?;
-    let curl = curl_request(text).map_err(CurlError::Request)?;
+    let (curl, left_out) = curl_request_kept(text).map_err(CurlError::Request)?;
     let want = opts.collection.as_deref().unwrap_or(CURL_COLLECTION);
     let found = if opts.name.is_some() {
         None
@@ -251,7 +251,8 @@ pub fn import_curl_matched(
             ))
         })?;
         if let Some(m) = best {
-            return entry_of_match(kv, &c, m, &curl, &opts, dry_run).map(CurlDone::Entry);
+            return entry_of_match(kv, &c, m, &curl, left_out, &opts, dry_run)
+                .map(CurlDone::Entry);
         }
         if opts.entry.is_some() {
             return Err(CurlError::Failed(format!(
@@ -276,7 +277,10 @@ pub fn import_curl_matched(
         });
     }
     place_request(kv, curl, &opts)
-        .map(CurlDone::Request)
+        .map(|mut done| {
+            done.dropped = left_out;
+            CurlDone::Request(done)
+        })
         .map_err(CurlError::Request)
 }
 
@@ -286,6 +290,7 @@ fn entry_of_match(
     c: &Collection,
     m: &super::curl_match::Match,
     curl: &SavedRequest,
+    left_out: Vec<String>,
     opts: &CurlImportOpts,
     dry_run: bool,
 ) -> Result<EntryImported, CurlError> {
@@ -311,10 +316,7 @@ fn entry_of_match(
     // Headers: never the credentials, never what the request sends anyway.
     let (inherited, _) = crate::inherit::effective(Some(c), &r.folder, &r.headers, &r.auth);
     let mut headers: BTreeMap<String, String> = BTreeMap::new();
-    let mut dropped: Vec<String> = Vec::new();
-    if curl.auth.kind == crate::AuthKind::Basic {
-        dropped.push("Authorization".into());
-    }
+    let mut dropped = left_out;
     let json_body = matches!(body_kind.as_deref(), Some("json"))
         || (body_kind.is_none() && r.body_kind == crate::BodyKind::Json);
     for h in curl.headers.iter().filter(|h| h.enabled && !h.key.trim().is_empty()) {
@@ -410,6 +412,9 @@ pub struct CurlImported {
     pub created_collection: bool,
     /// An existing request was overwritten (`replace`).
     pub replaced: bool,
+    /// The credential headers the command had and the import left out
+    /// ([`without_credentials`]).
+    pub dropped: Vec<String>,
 }
 
 /// Whether `text` is a curl command (the format detection's rule: `curl`
@@ -418,11 +423,66 @@ pub fn is_curl_command(text: &str) -> bool {
     matches!(super::detect_text(text), Some(super::Format::Curl))
 }
 
-/// The request `text` (a curl command) makes, named `METHOD /path`.
+/// The request `text` (a curl command) makes, named `METHOD /path`,
+/// with no credential ([`without_credentials`]).
 pub fn curl_request(text: &str) -> Result<SavedRequest, String> {
-    crate::parse_curl(text.trim())
+    curl_request_kept(text).map(|(r, _)| r)
+}
+
+/// [`curl_request`] and the names of what it left out, in the order
+/// the command had them (`Authorization`, `Proxy-Authorization`).
+pub fn curl_request_kept(text: &str) -> Result<(SavedRequest, Vec<String>), String> {
+    let mut r = crate::parse_curl(text.trim())
         .map(crate::curl::request_from)
-        .ok_or_else(|| "not a curl command kludge reads (it needs a URL)".to_string())
+        .ok_or_else(|| "not a curl command kludge reads (it needs a URL)".to_string())?;
+    let dropped = without_credentials(&mut r);
+    Ok((r, dropped))
+}
+
+/// The headers an import never keeps (any case): the token presets and
+/// the profiles supply credentials, so a copied one (Bruno writes the
+/// request's `Authorization` into its curl) would be stale or someone
+/// else's.
+pub const CREDENTIAL_HEADERS: &[&str] = &["Authorization", "Proxy-Authorization"];
+
+/// Take every credential out of an imported request: the
+/// [`CREDENTIAL_HEADERS`] rows (`-H`, `--oauth2-bearer`, `-U`) and a
+/// `-u` Basic auth (named `Authorization`). Returns the names left out,
+/// each once, spelled as [`CREDENTIAL_HEADERS`] spells them.
+pub fn without_credentials(r: &mut SavedRequest) -> Vec<String> {
+    let mut dropped: Vec<String> = Vec::new();
+    let mut note = |name: &str| {
+        if !dropped.iter().any(|d| d == name) {
+            dropped.push(name.to_string());
+        }
+    };
+    if r.auth.kind == AuthKind::Basic {
+        note("Authorization");
+        r.auth = crate::Auth::default();
+    }
+    // `https://user:pass@host/...` is curl's `-u` too.
+    if let Some(at) = r.url.find("://").map(|i| i + 3) {
+        let end = r.url[at..]
+            .find(['/', '?', '#'])
+            .map_or(r.url.len(), |e| at + e);
+        if let Some(cut) = r.url[at..end].rfind('@') {
+            r.url.replace_range(at..=at + cut, "");
+            note("Authorization");
+        }
+    }
+    r.headers.retain(|h| {
+        match CREDENTIAL_HEADERS
+            .iter()
+            .find(|c| h.key.trim().eq_ignore_ascii_case(c))
+        {
+            Some(c) => {
+                note(c);
+                false
+            }
+            None => true,
+        }
+    });
+    dropped
 }
 
 /// Parse `text` and save its request where `opts` say (see the module
@@ -434,7 +494,10 @@ pub fn import_curl(
     opts: &CurlImportOpts,
 ) -> Result<CurlImported, String> {
     let opts = opts.checked()?;
-    place_request(kv, curl_request(text)?, &opts)
+    let (r, dropped) = curl_request_kept(text)?;
+    let mut done = place_request(kv, r, &opts)?;
+    done.dropped = dropped;
+    Ok(done)
 }
 
 /// `folder` as `c` already spells it, level by level (any case), the rest
@@ -535,6 +598,7 @@ pub(crate) fn place_request(
         name: r.name,
         created_collection,
         replaced,
+        dropped: Vec::new(),
     })
 }
 
@@ -566,8 +630,11 @@ pub struct CurlPreview {
     pub headers: Vec<PreviewVar>,
     pub query: Vec<PreviewVar>,
     pub body: PreviewBody,
-    /// `bearer` / `basic`, else `None`.
+    /// `bearer` / `basic`, else `None` - of what is kept, so `None`
+    /// since 8.3.1: every credential is left out.
     pub auth: Option<&'static str>,
+    /// The credentials left out ([`without_credentials`]).
+    pub dropped: Vec<String>,
 }
 
 impl CurlPreview {
@@ -582,7 +649,7 @@ impl CurlPreview {
 /// Parse `text` and describe the request it makes, secrets masked; `name`
 /// is the name it would be given (`None` = `METHOD /path`).
 pub fn preview_curl(text: &str, name: Option<&str>) -> Result<CurlPreview, String> {
-    let r = curl_request(text)?;
+    let (r, dropped) = curl_request_kept(text)?;
     let vars = |rows: &[crate::KvPair]| -> Vec<PreviewVar> {
         rows.iter()
             .map(|p| masked_var(&p.key, &p.value, p.secret))
@@ -616,6 +683,7 @@ pub fn preview_curl(text: &str, name: Option<&str>) -> Result<CurlPreview, Strin
         query: vars(&r.params),
         body: body_preview(&r),
         auth,
+        dropped,
     })
 }
 
@@ -881,9 +949,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(p.method, "POST");
-        assert_eq!(p.url, "https://u:********@h.test/login");
+        // Every credential left out (8.3.1): the URL's user, the header.
+        assert_eq!(p.url, "https://h.test/login");
         assert_eq!(p.name, "POST /login");
-        assert_eq!(p.auth, Some("bearer"));
+        assert_eq!(p.auth, None);
+        assert_eq!(p.dropped, ["Authorization"]);
         assert_eq!(
             p.query,
             [
@@ -899,8 +969,8 @@ mod tests {
                 }
             ]
         );
-        assert!(p.headers[0].masked && p.headers[0].value == MASK);
-        assert!(!p.headers[1].masked);
+        assert_eq!(p.headers.len(), 2);
+        assert!(!p.headers[0].masked && p.headers[0].key == "Accept");
         assert_eq!(p.body.kind, "json");
         assert_eq!(p.body.preview, r#"{"password":"********","user":"me"}"#);
         assert!(p.masked());
@@ -910,10 +980,11 @@ mod tests {
         }
 
         let p = preview_curl("curl -u me:pw https://h.test/", Some("root")).unwrap();
-        assert_eq!((p.auth, p.name.as_str()), (Some("basic"), "root"));
+        assert_eq!((p.auth, p.name.as_str()), (None, "root"));
+        assert_eq!(p.dropped, ["Authorization"]);
         assert_eq!(p.body.kind, "none");
         let p = preview_curl("curl -H 'Authorization: Basic eA==' https://h.test/", None).unwrap();
-        assert_eq!(p.auth, Some("basic"));
+        assert_eq!((p.auth, p.dropped.as_slice()), (None, &["Authorization".to_string()][..]));
         let p = preview_curl("curl -d 'a=1&password=x' https://h.test/f", None).unwrap();
         assert_eq!(p.auth, None);
         assert_eq!(
@@ -1094,4 +1165,78 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    /// Bruno / httpsnippet / Postman / Insomnia curls: `--url` (spaced,
+    /// quoted, `=`), `--request=`, `--header=`, combined short flags,
+    /// an attached `-XPUT`, `--globoff`, `--url-query`, CRLF lines.
+    #[test]
+    fn the_long_forms_other_clients_write_are_read() {
+        let bruno = "curl --request POST \\\n  --url https://api.example.com/executeFlow/123 \\\n  --header 'content-type: application/json' \\\n  --data '{\"a\":1}'";
+        let r = curl_request(bruno).unwrap();
+        assert_eq!((r.method.as_str(), r.url.as_str()), ("POST", "https://api.example.com/executeFlow/123"));
+        assert_eq!(r.body, "{\"a\":1}");
+        let r = curl_request("curl --url 'https://h.test/x?a=1' --request=PUT --header='X-A: 1'").unwrap();
+        assert_eq!((r.method.as_str(), r.url.as_str()), ("PUT", "https://h.test/x"));
+        assert_eq!(r.params[0].key, "a");
+        assert_eq!(r.headers[0].key, "X-A");
+        let r = curl_request("curl --url=https://h.test/y").unwrap();
+        assert_eq!(r.url, "https://h.test/y");
+        let r = curl_request("curl -sSLk -XDELETE --globoff --compressed https://h.test/z").unwrap();
+        assert_eq!((r.method.as_str(), r.url.as_str()), ("DELETE", "https://h.test/z"));
+        assert!(r.follow_redirects);
+        let r = curl_request("curl --location --http1.1 -g 'https://h.test/q' --url-query b=2 -d '-x'").unwrap();
+        assert_eq!(r.url, "https://h.test/q");
+        assert_eq!(r.params[0].key, "b");
+        assert_eq!(r.body, "-x");
+        let crlf = "curl --request GET \\\r\n  --url https://h.test/c \\\r\n  --header 'Accept: */*'";
+        assert_eq!(curl_request(crlf).unwrap().url, "https://h.test/c");
+        let r = curl_request("curl -I https://h.test/h").unwrap();
+        assert_eq!(r.method, "HEAD");
+        let r = curl_request("curl -b 'a=1; b=2' https://h.test/k").unwrap();
+        assert_eq!((r.headers[0].key.as_str(), r.headers[0].value.as_str()), ("Cookie", "a=1; b=2"));
+    }
+
+    /// No credential is ever imported (8.3.1): `Authorization` in any
+    /// case, `Proxy-Authorization`, `-u`, `--oauth2-bearer`, `-U`, a URL's
+    /// user - into a request (saved and dry run) and an entry, each named
+    /// once in `dropped`; the stored row holds none of them.
+    #[test]
+    fn credentials_are_left_out_and_named() {
+        let (_dir, kv) = store();
+        let cmd = "curl --url 'https://u:pw1@h.test/a' -u me:pw2 --oauth2-bearer tok3 \
+            -U px:pw4 -H 'authorization: Bearer tok5' -H 'PROXY-AUTHORIZATION: Basic pw6' \
+            -H 'X-Keep: 1'";
+        let (r, dropped) = curl_request_kept(cmd).unwrap();
+        assert_eq!(dropped, ["Authorization", "Proxy-Authorization"]);
+        assert_eq!(r.url, "https://h.test/a");
+        assert_eq!(r.auth.kind, AuthKind::None);
+        assert_eq!(r.headers.len(), 1);
+        let done = import_curl(&kv, cmd, &CurlImportOpts::default()).unwrap();
+        assert_eq!(done.dropped, ["Authorization", "Proxy-Authorization"]);
+        let stored = String::from_utf8(
+            kv.get(crate::TREE_COLLECTIONS, done.collection.as_bytes()).unwrap().unwrap(),
+        )
+        .unwrap();
+        for secret in ["pw1", "pw2", "tok3", "pw4", "tok5", "pw6", "cHg6cHc0"] {
+            assert!(!stored.contains(secret), "{secret} in {stored}");
+        }
+        let CurlDone::WouldAddRequest { .. } =
+            import_curl_matched(&kv, "curl -H 'Authorization: x' https://h.test/new", &mopts(None, false), true).unwrap()
+        else {
+            panic!("not a would-add")
+        };
+        // The entry path names `-u` too, before the request's own headers.
+        flows(&kv);
+        let CurlDone::Entry(e) = import_curl_matched(
+            &kv,
+            "curl -u a:b -X POST https://h.test/api/executeFlow/77 -H 'X-Tenant: acme'",
+            &mopts(None, false),
+            true,
+        )
+        .unwrap() else {
+            panic!("not an entry")
+        };
+        assert_eq!(e.dropped, ["Authorization", "X-Tenant"]);
+    }
+
 }

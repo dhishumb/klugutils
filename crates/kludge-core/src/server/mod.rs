@@ -496,7 +496,7 @@ pub(crate) fn curl_request_wire(
         entry: None,
         vars: Vec::new(),
         headers: Vec::new(),
-        dropped: Vec::new(),
+        dropped: done.dropped,
         body: false,
         updated: false,
     }
@@ -2208,7 +2208,7 @@ mod tests {
                 entry: None,
                 vars: Vec::new(),
                 headers: Vec::new(),
-                dropped: Vec::new(),
+                dropped: vec!["Authorization".into()],
                 body: false,
                 updated: false,
             }

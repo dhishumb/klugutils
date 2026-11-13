@@ -649,8 +649,23 @@ through `mask_value` then compact, a form body pair by pair, a URL's
 userinfo password masked, the preview cut at `PREVIEW_CHARS` (200, `...`
 included); `kind` `json` / `form` (urlencoded, `--data-urlencode`,
 multipart) / `text` / `none` (a Raw body without a Content-Type is
-sniffed: JSON, then `k=v&...`); `auth` `bearer` / `basic` (`-u
-user:pass`, `Authorization: Basic`) / `None`. `is_curl_command` is the
+sniffed: JSON, then `k=v&...`); `auth` `bearer` / `basic` / `None` of
+what is kept - `None` since 8.3.1. **No credential is imported**
+(`curl_request` = `curl_request_kept(text) -> (request, dropped)` through
+`without_credentials`): `CREDENTIAL_HEADERS` (`Authorization`,
+`Proxy-Authorization`, any case; `--oauth2-bearer` and `-U` become those
+headers in `parse_curl`), a `-u` Basic auth and a URL's `user:pass@`,
+each named once in `dropped` - `CurlImported::dropped`, `CurlPreview::dropped`,
+an entry's `dropped` (first, before the request's own headers) and
+`add_curl_request`'s report line; the tab's URL-bar paste (`apply_curl`)
+keeps them (a request typed in, not imported). `parse_curl` reads its
+tokens through `curl_tokens`: `--name=value` split, combined short
+flags spread (`-sSL`), an attached value split (`-XPOST`,
+`CURL_SHORT_ARG`), a flag's value never re-read as flags; `--url` /
+`--url-query` / `-b` / `-I` / `-m` read, `CURL_NO_ARG` passed over (any
+other flag is taken to have a value). Tests:
+`the_long_forms_other_clients_write_are_read`,
+`credentials_are_left_out_and_named`. `is_curl_command` is the
 format detection's rule. Tests: `import::curl_import::tests`
 (`the_options_are_checked_and_tidied`,
 `a_name_folder_and_collection_place_the_request`,

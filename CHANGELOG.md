@@ -6,6 +6,18 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [8.3.1] — 2026-11-13
+
+Upgrading: `git fetch --tags && git checkout v8.3.1 && ./scripts/install.sh --upgrade && kludge server restart` - nothing else (no protocol or data change).
+
+### Fixed
+
+- `kludge http import --curl` reads the curl Bruno, Postman and Insomnia copy: `--url <URL>` and `--url=<URL>` (it answered "not a curl command kludge reads (it needs a URL)"), `--name=value` for any long flag, combined short flags (`-sSL`), an attached value (`-XPOST`), `--url-query`, `-b` / `--cookie`, `-I` / `--head`, and the no-value flags (`--globoff`, `--http1.1`, ...) that used to swallow the URL after them.
+
+### Changed
+
+- A curl import never keeps a credential: `Authorization` / `Proxy-Authorization` headers (any case), `-u`, `--oauth2-bearer`, `-U` and a URL's `user:pass@` are left out of the request or entry - dry run included - and named in `dropped` (`["Authorization"]`) and on stderr (`http import: left out Authorization (your presets and profiles supply credentials)`). Your token presets supply them. A curl file imported with `kludge http import <file>` or `I` follows the same rule; `auth` in the dry run is now `null`.
+
 ## [8.3.0] — 2026-11-13
 
 Upgrading: `git fetch --tags && git checkout v8.3.0 && ./scripts/install.sh --upgrade && kludge server restart` - nothing else. The code index converts itself on the first start (`INDEX_VERSION` 9: files now kept out lose their chunks, every other file is read once, nothing else is embedded). The client/server protocol is now 24, so restart the server (the install does).

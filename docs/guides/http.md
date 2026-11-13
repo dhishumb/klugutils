@@ -329,6 +329,24 @@ kludge http import --curl <cmd|-> [--collection <name>] [--folder <a/b>]
 | `--dry-run` | Parse only: nothing is written and no server is needed. Prints the request with secret values masked (below) |
 | `--json` | Print JSON on stdout (below) |
 
+**Credentials are never imported** (8.3.1): your token presets and
+profiles supply them, so a copied one would be stale or someone else's
+(Bruno puts the request's `Authorization` into the curl it copies). An
+`Authorization` or `Proxy-Authorization` header (any case), `-u` /
+`--user`, `--oauth2-bearer`, `-U` / `--proxy-user` and a URL's
+`user:pass@` are left out of the request and of an entry, in a dry run
+too, and named once each in the JSON's `dropped` (`["Authorization"]`)
+and on stderr: `http import: left out Authorization (your presets and
+profiles supply credentials)`. A curl file imported with `kludge http
+import <file>` or `I` follows the same rule.
+
+The command is read the way curl, Bruno, Postman and Insomnia write it:
+`--url <URL>` / `--url=<URL>` as well as a bare URL, `--name=value` for
+any long flag, combined short flags (`-sSL`), an attached value
+(`-XPOST`), `--url-query`, `-b` / `--cookie` (a `Cookie` header),
+`-I` / `--head`, CRLF line ends, and the flags that take no value
+(`--globoff`, `--http1.1`, `--compressed`, ...) are passed over.
+
 The command never goes into a file: with a server running it travels
 over the socket (`ClientMsg::HttpCurlImport`) and the server saves it
 **before** it replies, so when `import` exits 0 a separate `kludge http
@@ -345,7 +363,8 @@ Without `--json` a real import prints the request's path on stdout and
 
 ```json
 {"collection": "shop", "folder": "orders/new", "name": "POST /v1/items",
- "path": "shop/orders/new/POST /v1/items", "created_collection": true}
+ "path": "shop/orders/new/POST /v1/items", "created_collection": true,
+ "dropped": ["Authorization"]}
 ```
 
 `folder` is `null` at the collection's root; `path` is exactly the path
@@ -356,11 +375,10 @@ made by this import.
 
 ```json
 {"method": "POST", "url": "https://api.test/v1/login", "name": "POST /v1/login",
- "headers": [{"key": "Authorization", "value": "********", "masked": true},
-             {"key": "Content-Type", "value": "application/json", "masked": false}],
+ "headers": [{"key": "Content-Type", "value": "application/json", "masked": false}],
  "query": [{"key": "api_key", "value": "********", "masked": true}],
  "body": {"kind": "json", "preview": "{\"password\":\"********\",\"user\":\"me\"}"},
- "auth": "bearer"}
+ "auth": null, "dropped": ["Authorization"]}
 ```
 
 Values are masked by the rule `kludge db get` and the DB view use: a
@@ -368,9 +386,9 @@ secret-looking key (`token`, `password`, `api_key`, `secret`, ...), the
 credential headers (`Authorization`, `Proxy-Authorization`, `Cookie`),
 a secret-looking JSON field of the body, a password in the URL. `url`
 is without the query (that is `query`). `body.kind` is `json` / `form`
-/ `text` / `none` and `preview` at most 200 characters. `auth` is
-`bearer` for an `Authorization: Bearer` header, `basic` for `-u
-user:pass` or `Authorization: Basic`, else `null`. Without `--json`, the
+/ `text` / `none` and `preview` at most 200 characters. `auth` names
+the auth of what is kept, so it is `null` since 8.3.1 (every credential
+is in `dropped`). Without `--json`, the
 same as a few lines of text.
 
 **`kludge http ls --json`** rows carry `collection`, `folder` (`null` at

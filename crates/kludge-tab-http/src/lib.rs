@@ -9172,6 +9172,103 @@ fn shorten_for_status(s: &str) -> String {
     format!("{truncated}...")
 }
 
+/// curl flags that take no value: accepted and ignored (a flag kludge
+/// does not know is taken to have a value, so one missing here would eat
+/// the URL after it).
+const CURL_NO_ARG: &[&str] = &[
+    "-k", "--insecure", "--compressed", "-s", "--silent", "-S", "--show-error", "-i",
+    "--include", "-v", "--verbose", "-f", "--fail", "--fail-with-body", "-g", "--globoff",
+    "-N", "--no-buffer", "-#", "--progress-bar", "--no-progress-meter", "-q", "--disable",
+    "-0", "--http1.0", "--http1.1", "--http2", "--http2-prior-knowledge", "--http3",
+    "--http3-only", "-4", "--ipv4", "-6", "--ipv6", "--digest", "--ntlm", "--ntlm-wb",
+    "--basic", "--anyauth", "--negotiate", "--path-as-is", "--raw", "--tr-encoding",
+    "--no-keepalive", "--tcp-nodelay", "--no-sessionid", "--no-alpn", "--no-npn", "--ssl",
+    "--ssl-reqd", "-1", "--tlsv1", "--tlsv1.0", "--tlsv1.1", "--tlsv1.2", "--tlsv1.3",
+    "-2", "-3", "--sslv2", "--sslv3", "-O", "--remote-name", "-J", "--remote-header-name",
+    "-R", "--remote-time", "-Z", "--parallel", "-j", "--junk-session-cookies", "-n",
+    "--netrc", "--netrc-optional", "-l", "--list-only", "-a", "--append", "-B",
+    "--use-ascii", "-p", "--proxytunnel", "--proxy-insecure", "--location-trusted",
+    "--post301", "--post302", "--post303", "--styled-output", "--no-styled-output",
+];
+
+/// The short flags that take a value: `-XPOST` / `-HAccept: x` carry it
+/// attached.
+const CURL_SHORT_ARG: &str = "XHdFuAebUmoxTcrEKDyYzCwtQ";
+
+/// `shell_words` tokens as `parse_curl` reads them: `--name=value` split
+/// in two (Bruno / httpsnippet write `--url=...` too), a short flag with
+/// its value attached split (`-XPOST`), combined short flags spread
+/// (`-sSL` = `-s -S -L`). A token none of that fits is left as it is.
+fn curl_tokens(raw: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(raw.len());
+    let mut value_next = false;
+    for tok in raw {
+        // A flag's value (`-d '-x'`) is never read as flags.
+        if std::mem::take(&mut value_next) {
+            out.push(tok);
+            continue;
+        }
+        value_next = curl_token(&mut out, tok);
+    }
+    out
+}
+
+/// Whether a flag reads the next token as its value: every flag but the
+/// ones known to take none.
+fn curl_takes_value(flag: &str) -> bool {
+    !CURL_NO_ARG.contains(&flag)
+        && !matches!(flag, "-L" | "--location" | "-G" | "--get" | "-I" | "--head")
+}
+
+/// One raw token into `out` (see [`curl_tokens`]); true when it ends in
+/// a flag whose value is the next token.
+fn curl_token(out: &mut Vec<String>, tok: String) -> bool {
+    if let Some(rest) = tok.strip_prefix("--") {
+        if let Some((name, value)) = rest.split_once('=')
+            && !name.is_empty()
+        {
+            out.push(format!("--{name}"));
+            out.push(value.to_string());
+            return false;
+        }
+        let takes = !rest.is_empty() && curl_takes_value(&tok);
+        out.push(tok);
+        return takes;
+    }
+    let Some(rest) = tok.strip_prefix('-') else {
+        out.push(tok);
+        return false;
+    };
+    if rest.chars().count() < 2 {
+        let takes = !rest.is_empty() && curl_takes_value(&tok);
+        out.push(tok);
+        return takes;
+    }
+    let mut spread = Vec::new();
+    for (at, c) in rest.char_indices() {
+        if CURL_SHORT_ARG.contains(c) {
+            spread.push(format!("-{c}"));
+            let value = &rest[at + c.len_utf8()..];
+            let attached = !value.is_empty();
+            if attached {
+                spread.push(value.to_string());
+            }
+            out.extend(spread);
+            return !attached;
+        }
+        let flag = format!("-{c}");
+        if !curl_takes_value(&flag) {
+            spread.push(flag);
+        } else {
+            // Not a flag kludge knows: leave the token whole.
+            out.push(tok);
+            return false;
+        }
+    }
+    out.extend(spread);
+    false
+}
+
 fn parse_curl(input: &str) -> Option<ParsedCurl> {
     let collapsed = input.replace("\\\n", " ").replace("\\\r\n", " ");
     let trimmed = collapsed.trim().trim_start_matches("$ ");
@@ -9180,7 +9277,7 @@ fn parse_curl(input: &str) -> Option<ParsedCurl> {
         .or_else(|| trimmed.strip_prefix("curl"))
         .unwrap_or(trimmed)
         .trim();
-    let tokens = shell_words::split(trimmed).ok()?;
+    let tokens = curl_tokens(shell_words::split(trimmed).ok()?);
     if tokens.is_empty() {
         return None;
     }
@@ -9196,12 +9293,78 @@ fn parse_curl(input: &str) -> Option<ParsedCurl> {
     let mut follow_redirects = false;
     let mut force_get = false;
     let mut multipart: Vec<MultipartRow> = Vec::new();
+    let mut url_query: Vec<String> = Vec::new();
+    let mut head = false;
 
     let mut i = 0;
     while i < tokens.len() {
         let tok = tokens[i].clone();
         let next = || tokens.get(i + 1).cloned();
         match tok.as_str() {
+            "--url" => {
+                if let Some(v) = next() {
+                    if url.is_empty() {
+                        url = v;
+                    }
+                    i += 2;
+                    continue;
+                }
+            }
+            "--url-query" => {
+                if let Some(v) = next() {
+                    url_query.push(v);
+                    i += 2;
+                    continue;
+                }
+            }
+            "-b" | "--cookie" => {
+                // A file name (no `=`) is a cookie jar to read: nothing to send.
+                if let Some(v) = next() {
+                    if v.contains('=') {
+                        headers.push(KvPair {
+                            key: "Cookie".into(),
+                            value: v,
+                            enabled: true,
+                            secret: false,
+                        });
+                    }
+                    i += 2;
+                    continue;
+                }
+            }
+            "--oauth2-bearer" => {
+                if let Some(v) = next() {
+                    headers.push(KvPair {
+                        key: "Authorization".into(),
+                        value: format!("Bearer {v}"),
+                        enabled: true,
+                        secret: false,
+                    });
+                    i += 2;
+                    continue;
+                }
+            }
+            "-U" | "--proxy-user" => {
+                if let Some(v) = next() {
+                    use base64::Engine as _;
+                    headers.push(KvPair {
+                        key: "Proxy-Authorization".into(),
+                        value: format!(
+                            "Basic {}",
+                            base64::engine::general_purpose::STANDARD.encode(v.as_bytes())
+                        ),
+                        enabled: true,
+                        secret: false,
+                    });
+                    i += 2;
+                    continue;
+                }
+            }
+            "-I" | "--head" => {
+                head = true;
+                i += 1;
+                continue;
+            }
             "-X" | "--request" => {
                 if let Some(v) = next() {
                     method = v.to_uppercase();
@@ -9296,7 +9459,7 @@ fn parse_curl(input: &str) -> Option<ParsedCurl> {
                 i += 1;
                 continue;
             }
-            "--max-time" => {
+            "-m" | "--max-time" => {
                 if let Some(v) = next() {
                     if let Ok(secs) = v.parse::<f64>() {
                         timeout_ms = Some((secs * 1000.0) as u64);
@@ -9330,8 +9493,7 @@ fn parse_curl(input: &str) -> Option<ParsedCurl> {
                 }
             }
             // Flags we silently accept and ignore.
-            "-k" | "--insecure" | "--compressed" | "-s" | "--silent" | "-i"
-            | "--include" | "-v" | "--verbose" | "-f" | "--fail" => {
+            t if CURL_NO_ARG.contains(&t) => {
                 i += 1;
                 continue;
             }
@@ -9358,6 +9520,13 @@ fn parse_curl(input: &str) -> Option<ParsedCurl> {
 
     if url.is_empty() {
         return None;
+    }
+    if !url_query.is_empty() {
+        let sep = if url.contains('?') { '&' } else { '?' };
+        url = format!("{url}{sep}{}", url_query.join("&"));
+    }
+    if head && method.is_empty() {
+        method = "HEAD".into();
     }
 
     // Split url into base + query string so we get `params`.

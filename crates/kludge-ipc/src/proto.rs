@@ -360,7 +360,8 @@ pub struct CurlImported {
     pub vars: Vec<(String, String)>,
     /// The entry's header names.
     pub headers: Vec<String>,
-    /// The command's header names left out of the entry.
+    /// The command's header names left out: an entry's credentials and
+    /// the request's own headers; a request's credentials (8.3.1).
     pub dropped: Vec<String>,
     /// The entry carries a body.
     pub body: bool,
