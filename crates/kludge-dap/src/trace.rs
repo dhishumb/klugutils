@@ -1,7 +1,8 @@
 //! Append-only trace log for DAP traffic + adapter stderr.
 //!
-//! Defaults to `~/.kludge/dap.log`; configurable via `trace_path`
-//! in `debug.toml`. The actor + IO functions clone a [`DapTrace`]
+//! Defaults to `~/.kludge/dap.log` (the path `main` installs, none in a
+//! test: `set_default_trace_path`); configurable via `trace_path`
+//! in the `debug` document. The actor + IO functions clone a [`DapTrace`]
 //! and call [`DapTrace::log`] / [`DapTrace::log_outbound`] /
 //! [`DapTrace::log_inbound`] / [`DapTrace::log_stderr`] at every
 //! protocol boundary so we never have to guess what the adapter

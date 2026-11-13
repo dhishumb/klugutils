@@ -469,8 +469,11 @@ pub fn spawn_server(rt: &Handle, spec: ServerSpec, root: PathBuf) -> ServerHandl
                 .service(router)
         });
 
-        let mut child = match Command::new(spec.program)
-            .args(spec.args)
+        // 8.2: at the background class on macOS (`spawn_qos`); a server
+        // not on PATH is spawned as asked, so it fails as it always did.
+        let (program, args) = crate::spawn_qos::launch(spec.program, spec.args);
+        let mut child = match Command::new(program)
+            .args(args)
             .current_dir(&root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

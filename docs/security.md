@@ -151,7 +151,7 @@ started the daemon. Nothing calls `env_clear`.
 | `!why`, `kg why` | `git -C <root> log -S<name>` / `-- <rel>` | env | null | yes |
 | `slm` verbs | `git -C <repo> ...`; `pytest` on model-generated tests (`slm eval --set tests`) | CLI env | null | yes |
 | ACP agents | `[[agents]] command` argv | server env + `[[agents]] env` (not the profile's: shared across sessions); `kludge ask` adds the profile's `[env]` part (7.0) | JSON-RPC (the prompts) | first turn |
-| Language servers | `rust-analyzer`, `typescript-language-server --stdio`, `pyright-langserver --stdio`, `gopls` | server env (shared across sessions) | LSP | auto on file open |
+| Language servers | `rust-analyzer`, `typescript-language-server --stdio`, `pyright-langserver --stdio`, `gopls`; on macOS through `/usr/sbin/taskpolicy -c utility <resolved path> ...` (8.2: the background QoS class, exec'd in place; `KLUDGE_QOS=off` drops the wrapper) | server env (shared across sessions) | LSP | auto on file open |
 | DAP adapters | `lldb-dap`, `codelldb --port 0`, `dlv dap`, `<py> -m debugpy.adapter`, `node ...dapDebugServer.js 0`, or `adapter_command` | child env | DAP | yes (F5) |
 | DAP `pre_launch` | `sh -c <pre_launch>` after `${...}` substitution - refused when a variable's value holds a shell character (7.0) | child env | - | yes |
 | DAP run without debugger | the launch's program | child env + the launch `env` | `/dev/null` | yes (`r`) |
@@ -471,7 +471,10 @@ are created `0600` (and every file and directory is tightened on the server's st
   language servers' stderr reaches `dap.log` only through the path the
   binary's `main` installs (`kludge_lsp::set_stderr_log`); a test binary
   installs none and drains it (guard:
-  `kludge-lsp` `stderr_log_tests`).
+  `kludge-lsp` `stderr_log_tests`). The DAP trace likewise: a `debug`
+  document with no `trace_path` writes the path `main` installs
+  (`kludge_dap::set_default_trace_path`); a test's trace stays in memory
+  (guard: `kludge-dap` `default_trace_tests`).
 - **Proof.** `scripts/keychain-proof.sh`, run 2026-11-05 on a scratch
   data dir with the signed release build and the real login keychain:
   - 30 tables and 395 rows migrated;

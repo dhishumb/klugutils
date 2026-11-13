@@ -22,7 +22,7 @@ pub mod vscode;
 
 pub use config::{
     DEFAULT_DEBUG_TOML, DebugConfig, LaunchConfig, LaunchRequest, LaunchSource, LaunchVars,
-    lang_for_ext,
+    default_trace_path, lang_for_ext, set_default_trace_path,
 };
 pub use manager::{
     BreakpointSpec, DapEvent, DapManager, DapSession, EvalResult, ExceptionFilter,

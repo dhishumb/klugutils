@@ -82,12 +82,21 @@ impl Drop for Scope {
     }
 }
 
-/// `KLUDGE_QOS=off` (read once): every call a no-op - the A/B switch the
-/// scroll probes measure with, and a way out should a class misbehave.
-#[cfg(target_os = "macos")]
-fn enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("KLUDGE_QOS").as_deref() != Ok("off"))
+/// Whether this process classes its background work: macOS, unless
+/// `KLUDGE_QOS=off` (read once) - the A/B switch the scroll probes
+/// measure with, and a way out should a class misbehave. `main` also
+/// hands it to `kludge_lsp::set_background_qos` (language servers
+/// spawned through `taskpolicy -c utility`).
+pub fn enabled() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("KLUDGE_QOS").as_deref() != Ok("off"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
 }
 
 #[cfg(target_os = "macos")]

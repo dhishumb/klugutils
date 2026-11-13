@@ -695,10 +695,15 @@ what holds now:
   default class (31): 20 spinning `UTILITY` threads left the probe's
   p95 at 1.9 ms, 20 default ones pushed it to 55 ms; raising the frame
   path to `USER_INTERACTIVE` instead changed nothing (a CLI process's
-  interactive threads still run at 31). A default-class load from
-  another process (a language server's `cargo check`) still competes:
-  see the 8.2 report in the CHANGELOG. A process kludge spawns starts
-  the same whatever the spawning thread's class (`qos::tests`).
+  interactive threads still run at 31). A process kludge spawns starts
+  the same whatever the spawning thread's class (`qos::tests`), so a
+  default-class load from another process competes - 10 busy ones put
+  the p95 at ~88 ms, ~5 ms clamped. Language servers are therefore
+  spawned through `/usr/sbin/taskpolicy -c utility` (kludge-lsp
+  `spawn_qos`; `main` passes `qos::enabled()` to
+  `kludge_lsp::set_background_qos`), and their children (rust-analyzer's
+  `cargo check`) inherit it; `ps -o pri` shows them at 20. DAP adapters,
+  the shell / pty, `!` commands and ACP agents stay at the default.
 - The client wakes on a frame (see kludge-ipc, "The client's paint
   loop"); the buffer copies nothing on a key that changes no text
   (kludge-buffer `seen_lines`).

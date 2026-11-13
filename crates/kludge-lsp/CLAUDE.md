@@ -155,6 +155,26 @@ language-specific markers (e.g. `Cargo.toml`, `package.json`, `.git`).
   runs `main`, so its servers' stderr is drained and dropped, never the
   real `~/.kludge`). Guard: `stderr_log_tests::a_test_binary_has_no_stderr_log_and_only_main_installs_one`.
 
+- **Background QoS** (8.2, `spawn_qos.rs`): on macOS a server is
+  spawned as `/usr/sbin/taskpolicy -c utility <resolved> <args>`;
+  `taskpolicy` execs it in place (same pid, same stdio, `kill_on_drop`
+  still reaches it) at `UTILITY`, and its children (rust-analyzer's
+  `cargo check`, pyright's workers) inherit the class - so they run
+  behind the frame path (10 busy default-class processes: key-to-frame
+  p95 ~88 ms; clamped ~5 ms; diagnostics come slower on a busy machine,
+  the accepted price). The binary is resolved on the process `PATH`
+  first (`resolve_on_path`, `execvp`'s rule); unresolved, it is spawned
+  as asked, so a missing server still fails as `<server> not on PATH`.
+  `server_argv(program, args, resolved, taskpolicy)` is the pure
+  decision. Only when `main` has called `set_background_qos(true)`
+  (`kludge_tab_api::qos::enabled()`: macOS and not `KLUDGE_QOS=off`) and
+  `/usr/sbin/taskpolicy` exists; a test binary never calls it, so its
+  servers spawn unwrapped. Only language servers: DAP adapters, the
+  shell, `!` commands and ACP agents are not clamped. Tests:
+  `spawn_qos::tests` (the argv matrix, `PATH` resolution, a test binary
+  does not clamp, and on macOS `taskpolicy_runs_the_program_in_place_and_lowered`:
+  same pid, same stdio, a lower `ps -o pri`).
+
 Currently registered: rust (`rust-analyzer`),
 typescript/javascript (`typescript-language-server`),
 python (`pyright-langserver`), go (`gopls`). Add new languages in

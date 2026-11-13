@@ -125,6 +125,18 @@ fn main() -> color_eyre::Result<()> {
             .map(|h| h.join(".kludge").join("dap.log"))
             .unwrap_or_else(|| std::path::PathBuf::from("/tmp/kludge-dap.log")),
     );
+    // The DAP trace's default file, likewise only from this binary: a
+    // test's `DapManager` keeps its trace in memory unless its `debug`
+    // document names a `trace_path`.
+    kludge_dap::set_default_trace_path(
+        dirs::home_dir()
+            .map(|h| h.join(".kludge").join("dap.log"))
+            .unwrap_or_else(|| std::path::PathBuf::from("/tmp/kludge-dap.log")),
+    );
+    // Language servers run at the background class (macOS `taskpolicy
+    // -c utility`), behind the frame path; `KLUDGE_QOS=off` keeps them
+    // at the default (8.2).
+    kludge_lsp::set_background_qos(kludge_tab_api::qos::enabled());
     // `kl <tab>`: one argument that names a tab wins over a subcommand
     // (`kl notes` is the Notes tab; `kludge notes` the subcommand), but a
     // file of that name here is edited. `kludge <file>[:line[:col]] ...`

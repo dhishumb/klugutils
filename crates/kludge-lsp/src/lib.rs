@@ -24,8 +24,10 @@ use tokio::runtime::Handle;
 
 mod lang;
 mod server;
+mod spawn_qos;
 
 pub use lang::{ServerSpec, server_for_ext, workspace_root};
+pub use spawn_qos::set_background_qos;
 
 use server::{ServerCmd, ServerHandle, spawn_server};
 pub use server::{Cap, Goto, advertises, goto_locations, syncs_incrementally};

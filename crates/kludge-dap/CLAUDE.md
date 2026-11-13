@@ -66,7 +66,12 @@ The `debug` config document (`kludge config edit debug`; was
 `~/.kludge/debug.toml` before v3.8). `DebugConfig::parse(text)` parses
 it; `DEFAULT_DEBUG_TOML` is the built-in, all-comments default;
 `DebugConfig::override_path()` is `$KLUDGE_DEBUG_CONFIG` (tests /
-isolated daemons). A reload swaps a live manager's launches via
+isolated daemons). The trace file is the document's `trace_path`, else
+the path the binary's `main` installed (`set_default_trace_path`:
+`~/.kludge/dap.log`); a test binary installs none, so a `DapManager` on
+the default document keeps its trace in memory only (8.2: App and editor
+tests used to append `kludge-dap manager init` to the real `dap.log`;
+guard `config::default_trace_tests`). A reload swaps a live manager's launches via
 `DapManager::set_config`; `config()` returns a snapshot, so a running
 session is unaffected. `[[launch]]` entries with `name` /
 `adapter` / `request` / `program` / `args` / `cwd` / `env` /

@@ -28,7 +28,8 @@ pub struct DebugConfig {
     /// document if the log churn is unwanted.
     #[serde(default = "default_trace")]
     pub trace: bool,
-    /// Trace destination. Default `~/.kludge/dap.log`.
+    /// Trace destination. Default: the path `main` installed
+    /// ([`set_default_trace_path`], `~/.kludge/dap.log`); none in a test.
     #[serde(default)]
     pub trace_path: Option<String>,
     #[serde(default)]
@@ -49,10 +50,30 @@ impl Default for DebugConfig {
     }
 }
 
+/// Where a trace goes when the `debug` document names no `trace_path`:
+/// unset until the binary's `main` calls [`set_default_trace_path`], so a
+/// test binary's `DapManager` (built on the default document) keeps its
+/// trace in memory - never the real `~/.kludge/dap.log` (8.2).
+static DEFAULT_TRACE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// The trace file a `debug` document without `trace_path` writes
+/// (kludge's `~/.kludge/dap.log`). The first call wins; `main` makes it,
+/// a test never does.
+pub fn set_default_trace_path(path: PathBuf) {
+    let _ = DEFAULT_TRACE.set(path);
+}
+
+/// The path [`set_default_trace_path`] installed, `None` before that (a
+/// test).
+pub fn default_trace_path() -> Option<PathBuf> {
+    DEFAULT_TRACE.get().cloned()
+}
+
 impl DebugConfig {
-    /// Resolve the trace file path. Defaults to `~/.kludge/dap.log`
-    /// when `trace_path` isn't set. Returns `None` if tracing is
-    /// disabled OR the home directory is unavailable.
+    /// Resolve the trace file path: `trace_path` when set, else the
+    /// default `main` installed ([`set_default_trace_path`]). `None` when
+    /// tracing is off, or with neither (a test: the trace stays in
+    /// memory).
     pub fn resolved_trace_path(&self) -> Option<PathBuf> {
         if !self.trace {
             return None;
@@ -60,8 +81,7 @@ impl DebugConfig {
         if let Some(p) = &self.trace_path {
             return Some(expand_tilde(p));
         }
-        let home = dirs::home_dir()?;
-        Some(home.join(".kludge").join("dap.log"))
+        default_trace_path()
     }
 }
 
@@ -763,5 +783,64 @@ mod tests {
             out.extra.get("program"),
             Some(&toml::Value::String("/proj/main.py".into()))
         );
+    }
+}
+
+/// 8.2: a test never writes the real `~/.kludge`. Every App and editor
+/// test built a `DapManager` on the default `debug` document, whose trace
+/// went to `~/.kludge/dap.log` ("kludge-dap manager init" lines) until
+/// the default path became one only `main` installs.
+#[cfg(test)]
+mod default_trace_tests {
+    use std::path::{Path, PathBuf};
+
+    fn sources(dir: &Path, out: &mut Vec<(PathBuf, String)>) {
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                sources(&p, out);
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                let text = std::fs::read_to_string(&p).unwrap_or_default();
+                out.push((p, text));
+            }
+        }
+    }
+
+    #[test]
+    fn a_test_binary_traces_to_no_file_and_only_main_installs_one() {
+        assert_eq!(
+            super::default_trace_path(),
+            None,
+            "nothing installs it in a test"
+        );
+        assert_eq!(super::DebugConfig::default().resolved_trace_path(), None);
+        let doc = super::DebugConfig::parse(super::DEFAULT_DEBUG_TOML).unwrap();
+        assert_eq!(doc.resolved_trace_path(), None, "the built-in document");
+        // A document's own path still wins.
+        let own = super::DebugConfig::parse("trace_path = \"/x/t.log\"").unwrap();
+        assert_eq!(own.resolved_trace_path(), Some(PathBuf::from("/x/t.log")));
+
+        let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let mut files = Vec::new();
+        for c in std::fs::read_dir(crates).unwrap().flatten() {
+            let src = c.path().join("src");
+            if src.is_dir() {
+                sources(&src, &mut files);
+            }
+        }
+        // Split so this file's own text does not match itself.
+        let call = ["set_default", "_trace_path("].concat();
+        let mut callers: Vec<String> = files
+            .iter()
+            .filter(|(p, text)| {
+                !p.ends_with("kludge-dap/src/config.rs")
+                    && text
+                        .lines()
+                        .any(|l| l.contains(&call) && !l.trim_start().starts_with("//"))
+            })
+            .map(|(p, _)| p.strip_prefix(crates).unwrap().display().to_string())
+            .collect();
+        callers.sort();
+        assert_eq!(callers, vec!["kludge-core/src/main.rs".to_string()]);
     }
 }
