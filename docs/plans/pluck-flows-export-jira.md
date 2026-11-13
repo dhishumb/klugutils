@@ -298,3 +298,15 @@ See Design 1-2 and the 3.25.3 tests; the rules are as for 3.23.0.
   - The file: `{{KEY}}` kept, a `# Variables: hurl --variable … --secret …` header, and entries as `[Options] variable:`.
   - Same `--json` result, with `format: "hurl"`. Pluck gates the Hurl choice on ≥ 8.2.0.
 - **Next install order:** Kludge 8.2.0 (by its session), Issei 3.1.0, Pluck 3.27.0 (released v3.27.0; Hurl waits for Kludge 8.2.0).
+
+## Kludge 8.2.0 as shipped (tag v8.2.0, 0d5817b, protocol 23), checked against Pluck
+- **Hurl export:** the same flags, exit codes and JSON, with `format: "hurl"`.
+  - Entry vars are renamed `<VAR>_<entry>`, because Hurl's `[Options]` variables carry over to later requests.
+  - Anything Hurl can't express becomes a `# warning:` comment, and WebSocket requests are left out.
+  - Pluck 3.27.0 needs no change.
+- **Profiles:**
+  - A new key is added empty to every other profile, and `profile show --json` gains `"placeholder": true` on those keys.
+  - Pluck 3.27.1 shows such a key as `not set (placeholder)` instead of an empty value.
+- **Code search** leaves out a root until its first index run finishes. No CLI change.
+- **Kludge 8.2.1**, which only changes how its language servers are scheduled, follows. Kludge's session installs it.
+- **Install order:** Kludge 8.2.x (by its session, or with the others), Issei 3.1.0, Pluck 3.27.1.
