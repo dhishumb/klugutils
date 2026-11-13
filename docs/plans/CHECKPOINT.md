@@ -4,6 +4,15 @@ Plan: `docs/plans/road-to-1.0.md` (done). Now: 1.1.0, driven by the user's feedb
 
 ## State (2026-11-05)
 
+- **3.1.0** (2026-11-12): the user found arrow-key scrolling choppy next to Chrome (at
+  work, Google's AI view). Measured: frame rate fine (120-137 fps on the 144 Hz display),
+  but `scrolling.smooth` off made each `<Down>` a 40 px jump in one frame. Default is now
+  on (`OVERRIDES` in gen-settings.py). `j`/`k` still jump (the user uses arrows; animate
+  them if asked). Also rusqlite 0.42 / SQLCipher 4.20 for RUSTSEC-2026-0502; old and new
+  open each other's stores (8/8). One earlier run reported "key does not open the store"
+  going from the 3.0.0 debug bundle to the new one and was not reproduced; its message is
+  the key-mismatch one. megabox 233/233 vk+gl. perf.py not run.
+
 - **3.0.0** (2026-11-11): the user, directly: "i want ermine to always just have one
   window. if that is a setting that should be on by default" and "private or odinary
   should be inherited from where they start". `window.single` defaults to true (a frozen
