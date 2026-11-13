@@ -371,7 +371,7 @@ pub struct EditorTab {
     /// Two-stage chord state: true after `<leader> m` (markdown).
     leader_m_pending: bool,
     /// Two-stage chord state: true after `<leader> <leader>` (the global
-    /// tab group, `kludge_tab_api::TAB_LEADER_TREE`).
+    /// tab group, `kludge_tab_api::TAB_LEADER_TREE`, and `q` quit).
     leader_tab_pending: bool,
     /// `:preview`: a buffer's rendered markdown, a vertical split at the
     /// right of the panes (`preview.rs`).
@@ -3176,6 +3176,9 @@ impl Tab for EditorTab {
         self.buffers.len()
     }
 
+    fn unsaved_buffers(&self) -> Vec<String> {
+        self.unsaved_buffer_names()
+    }
 
     fn apply_replace(&mut self, spec: &kludge_tab_api::ReplaceSpec) -> Option<String> {
         Some(self.apply_project_replace(spec))

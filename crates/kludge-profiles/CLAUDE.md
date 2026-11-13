@@ -22,6 +22,25 @@ every tab's build. Deps: `serde`, `serde_json` (cookies are opaque JSON),
   key, which is left out (inherit: it is a placeholder, and unsetting
   the user's own `AWS_REGION` in every child would be a regression).
   `same_vars` compares both parts (what history and "dirty" use).
+- **Placeholders** (8.2). `EnvVar::placeholder: bool` (serde default,
+  skipped when false: an old row loads and saves byte for byte) marks a
+  key copied, empty, from another profile where it was created
+  (`EnvVar::placeholder(key, secret)`, `EnvProfile::add_placeholder`;
+  `kludge-storage`'s `EnvStore::save_edit` makes them from
+  `created_since(before)` - new keys per part, a rename (a new key with a
+  removed key's value) excluded). A placeholder is no value:
+  `EnvVar::is_unset()` (placeholder, or an empty `CLOUD_SEED_KEYS` key)
+  is the one rule `child_env`, the HTTP tab's `{{KEY}}` map and its
+  `entries::profile_vars` use; `lookup` / `vars_map` skip placeholders
+  (the other part answers). `set` on one clears the flag whatever the
+  value (`SetOutcome::Added`: it held none); `replace_from_pairs` keeps
+  it while the raw line stays empty; `merge_vars` adds a copied
+  placeholder only where the key is missing. `to_dotenv` writes it as
+  `# KEY=` (read back: no key - the same meaning); `masked_dotenv` (raw
+  mode) as `KEY=`. Tests: `an_old_row_loads_unchanged_and_writes_no_placeholder_key`,
+  `a_placeholder_means_nothing_until_it_is_set`,
+  `created_since_names_new_keys_but_not_renames`,
+  `placeholders_export_commented_and_survive_raw_mode`.
 - **Names.** `normalize_profile_name` (trim + ASCII lowercase) is the
   one rule: profile names are case-insensitive and stored lowercase.
   `template_base(name)` is the template rule (`sandbox.example`,

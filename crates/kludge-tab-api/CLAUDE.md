@@ -95,6 +95,12 @@ tab crates don't have to learn the whole app shell to compile.
   `link_text`; and the Notes targets `decision_target` /
   `parse_decision_target` (`new:decision:<repo>:<path>#<symbol>`) and
   `note_target` / `parse_note_target` (`note:<id>:<line>`).
+- **`TabAction::RequestQuit`** + **`Tab::unsaved_buffers()`** (8.2) —
+  `<leader> <leader> q` (`GlobalChord::Quit`), posted by the editor (it
+  owns the leader in a buffer): the shell's `q` confirm, which names
+  every built tab's `unsaved_buffers()` (the editor's dirty buffers: a
+  file's name, a scratch's `[label]`; default none); in an edit session
+  the shell runs the Editor's `quit_all` (`:qa`) instead.
 - **`TabAction::OpenProfilePicker`** — the shell's profile picker, for
   the editor's `<leader> p` (it owns the leader in a buffer).
 - **`TabAction::OpenSessionSwitcher`** — the shell's session switcher
@@ -106,8 +112,12 @@ tab crates don't have to learn the whole app shell to compile.
   `i` `p` `s`: the which-key rows; no shifted `P` - no capital
   bindings), `TAB_LEADER_TREE` (the tab
   group after a second leader: `c` cloud, `e` editor, `f` files, `g`
-  git, `h` http, `n` notes, `s` settings), `GlobalChord` (`of(&KeyEvent)`,
-  `of_code(KeyCode)`, `of_tab_code(KeyCode)` -> `GoTab(name)`,
+  git, `h` http, `n` notes, `s` settings - the letter -> tab map
+  `tab_for_arg` and the build's tab filters read, so it holds tabs only),
+  `TAB_GROUP_EXTRA` (the group's other rows: `q` quit; `tab_sheet` lists
+  both), `GlobalChord` (`of(&KeyEvent)`,
+  `of_code(KeyCode)`, `of_tab_code(KeyCode)` -> `GoTab(name)` / `Quit`
+  for `q`,
   `action() -> TabAction`), `Leader { key, pending, tabs, synthetic }`
   with `feed(&KeyEvent) -> LeaderOutcome { Consumed |
   Global(GlobalChord) | Replay(leader, key) | Pass }` (`Esc` cancels,
@@ -321,7 +331,12 @@ tab crates don't have to learn the whole app shell to compile.
   the grid focused, or a popup; Settings: the env grid side or a
   popup; collection vars: the sidebar with the grid focused).
   Used by the Settings tab and the HTTP tab's sidebar - neither depends
-  on the other. `ProfileGrid::single(p, section, owner, label)` shows one
+  on the other.
+  A placeholder var (a key created in another profile, copied empty -
+  see `kludge-profiles`) draws `PLACEHOLDER_TEXT` (`(unset)`) dimmed, is
+  never "hidden" (its edit form starts empty and an empty submit is an
+  edit that clears the flag), and keeps a plain `[secret]` tag.
+  `ProfileGrid::single(p, section, owner, label)` shows one
   part only, headed `[label]` and titled `<owner>: <name>` (the HTTP
   tab's collection vars: `collection: api`, `[vars]`); there `I` / `E` /
   `n` / `C` / `D` come back `Ignored` and a multi-line paste lands every

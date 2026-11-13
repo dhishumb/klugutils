@@ -512,7 +512,17 @@ pushes the replaced profile to `env/history` as `<name>/<unix_ms>` only
 when **either part's** vars changed (`same_vars`; a cookie-only change
 is not a version; `set_cookies` writes just the jar), 20 kept, keys
 strictly increasing; `restore(name, id)` puts that version's two parts
-back (keeping the jar) and is itself a save. `env/meta` holds
+back (keeping the jar) and is itself a save. `save_edit(p) ->
+Vec<String>` (8.2) is the save for a person's edit (the profile grid's
+`w` in Settings and HTTP, raw mode, `kludge profile set` / `import`, the
+server's `EnvEdit` / `EnvPut`): `save`, then each key `p.created_since`
+its stored version is added, empty and as a placeholder with its secret
+flag, to the same part of every other profile lacking it
+(`add_placeholder`, a `save` each); `shared` neither gives nor receives,
+a profile with no stored version creates nothing; returns the profiles
+touched (`copied_note(names)` is the tabs' status tail). Migrations,
+the seed, imports of collections, bundles and script updates keep
+`save`. Test: `save_edit_copies_a_new_key_to_every_other_profile_but_shared`. `env/meta` holds
 `saved/<name>` (unix ms) and the `http_migrated` marker. `load_all` /
 `list` order: `DEFAULT_PROFILES` (`local dev qa prod sandbox`) first,
 then by name. `SHARED_PROFILE` (`shared`) is the `{{KEY}}` fallback the

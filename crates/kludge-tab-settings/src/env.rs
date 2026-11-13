@@ -120,15 +120,16 @@ impl SettingsTab {
                 note,
                 result,
             } => match result {
-                Ok(()) => {
+                Ok(copied) => {
                     if let Some(d) = self.env.as_mut().filter(|d| d.name == profile.name) {
                         d.saved = profile.clone();
                     }
-                    let msg = if note.is_empty() {
+                    let mut msg = if note.is_empty() {
                         format!("saved profile {}", profile.name)
                     } else {
                         format!("saved profile {}: {note}", profile.name)
                     };
+                    msg.push_str(&kludge_storage::copied_note(&copied));
                     self.set_status(msg);
                 }
                 Err(e) => self.set_error(format!("profile {} not saved: {e}", profile.name)),

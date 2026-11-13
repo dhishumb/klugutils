@@ -33,8 +33,8 @@ pub use cursor::{
 };
 pub use form::{FieldKind, Form, FormOutcome};
 pub use leader::{
-    GLOBAL_LEADER_TREE, GlobalChord, Leader, LeaderOutcome, TAB_LEADER_TREE, leader_label,
-    tab_for_arg, tab_group_entry, tab_sheet, with_tab_group,
+    GLOBAL_LEADER_TREE, GlobalChord, Leader, LeaderOutcome, TAB_GROUP_EXTRA, TAB_LEADER_TREE,
+    leader_label, tab_for_arg, tab_group_entry, tab_sheet, with_tab_group,
 };
 pub use paste::{paste_line, paste_text};
 pub use profile_grid::{Clip, GridOutcome, GridView, ProfileGrid};
@@ -419,6 +419,12 @@ pub enum TabAction {
     /// kludge as `$EDITOR`) when the last requested file closes (0) or on
     /// `:cq` (1).
     EndSession { code: i32 },
+    /// Quit as the shell's bare `q` does (the confirm, naming unsaved
+    /// buffers; `[ui] confirm_quit = false` quits at once); in an edit
+    /// session the Editor's `:qa` instead. `<leader> <leader> q`
+    /// ([`GlobalChord::Quit`]), posted by the editor, which owns the
+    /// leader in a buffer.
+    RequestQuit,
 }
 
 /// What a [`OneShotAgent`] streams back.
@@ -672,6 +678,13 @@ pub trait Tab {
         0
     }
 
+    /// The names of this tab's buffers with unsaved edits (a file's name,
+    /// a scratch's `[label]`), for the quit confirm. Called on a quit key:
+    /// no I/O. Default: none.
+    fn unsaved_buffers(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Called when the shell brings this tab forward, with the previous tab's `search_root()`; default no-op.
     fn follow_root(&mut self, _root: &Path) {}
 
@@ -779,5 +792,38 @@ pub trait Tab {
     /// `std::any`.
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
         None
+    }
+}
+
+#[cfg(test)]
+mod child_env_tests {
+    use super::apply_env;
+    use kludge_profiles::{EnvProfile, EnvVar, Section};
+
+    /// What `apply_env` does to a command for one key: `None` = nothing
+    /// (the child inherits), `Some(None)` = removed, `Some(Some(v))` = set.
+    fn effect(p: &EnvProfile, key: &str) -> Option<Option<String>> {
+        let mut cmd = std::process::Command::new("true");
+        apply_env(&mut cmd, &p.child_env());
+        cmd.get_envs()
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+    }
+
+    /// A placeholder in the `env` part (a key created in another profile)
+    /// leaves the inherited variable alone; filled with an empty value it
+    /// unsets it, as any deliberate empty does; a value sets it.
+    #[test]
+    fn a_placeholder_never_unsets_an_inherited_variable() {
+        let mut p = EnvProfile::new("dev");
+        p.add_placeholder(Section::Env, &EnvVar::new("HTTPS_PROXY", ""));
+        assert_eq!(effect(&p, "HTTPS_PROXY"), None, "inherited");
+        p.set(Section::Env, "HTTPS_PROXY", "");
+        assert_eq!(effect(&p, "HTTPS_PROXY"), Some(None), "unset");
+        p.set(Section::Env, "HTTPS_PROXY", "http://proxy:3128");
+        assert_eq!(
+            effect(&p, "HTTPS_PROXY"),
+            Some(Some("http://proxy:3128".into()))
+        );
     }
 }

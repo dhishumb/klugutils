@@ -364,7 +364,9 @@ fn merge_part(vars: &mut Vec<EnvVar>, incoming: &[EnvVar]) -> (usize, usize, usi
     let (mut a, mut c, mut u) = (0, 0, 0);
     for v in incoming {
         match vars.iter_mut().find(|x| x.key == v.key) {
-            Some(x) if x == v => u += 1,
+            // A placeholder in the bundle (a key never filled there) holds
+            // no value: it never replaces the local var.
+            Some(x) if x == v || v.placeholder => u += 1,
             Some(x) => {
                 *x = v.clone();
                 c += 1;

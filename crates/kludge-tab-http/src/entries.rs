@@ -619,9 +619,7 @@ pub fn profile_vars(kv: &Arc<dyn KvStore>, profile: &str) -> BTreeMap<String, St
     let mut out = BTreeMap::new();
     let mut add = |p: kludge_storage::EnvProfile| {
         for v in p.env.iter().chain(p.http.iter()) {
-            if v.key.is_empty()
-                || (v.value.is_empty() && kludge_storage::CLOUD_SEED_KEYS.contains(&v.key.as_str()))
-            {
+            if v.key.is_empty() || v.is_unset() {
                 continue;
             }
             out.insert(v.key.clone(), v.value.clone());

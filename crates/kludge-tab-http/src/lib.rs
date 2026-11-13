@@ -1972,6 +1972,7 @@ impl HttpTab {
             key: k.into(),
             value: v.into(),
             secret: false,
+            placeholder: false,
         };
         self.envs = vec![Env {
             name: "sample".into(),
@@ -2412,6 +2413,16 @@ impl HttpTab {
         let p = self.envs[idx].to_profile();
         self.env_writes += 1;
         self.env_store.save(&p)
+    }
+
+    /// [`HttpTab::save_env`] for a person's edit (the Profiles grid's `w`,
+    /// raw mode): the keys it creates are added, empty, to the other
+    /// profiles (`EnvStore::save_edit`); returns those profiles. The
+    /// tab's copies of them follow on the next poll (the generation moved).
+    fn save_env_edit(&mut self, idx: usize) -> Result<Vec<String>, String> {
+        let p = self.envs[idx].to_profile();
+        self.env_writes += 1;
+        self.env_store.save_edit(&p)
     }
 
     /// Write only the cookie jar of profile `idx` (no history entry).
@@ -4455,14 +4466,12 @@ impl HttpTab {
                 .iter()
                 .chain(e.http.iter())
                 .filter(|p| !p.key.is_empty())
-                // An empty seeded cloud key (`AWS_REGION`, ...) is a
-                // placeholder: unset, so it neither overrides `shared` /
-                // collection vars nor turns `{{KEY}}` into "". Any other
-                // empty value still substitutes as "" (unchanged).
-                .filter(|p| {
-                    !(p.value.is_empty()
-                        && kludge_storage::CLOUD_SEED_KEYS.contains(&p.key.as_str()))
-                })
+                // A placeholder (a key created in another profile, not
+                // filled here) or an empty seeded cloud key (`AWS_REGION`,
+                // ...) is unset: it neither overrides `shared` / collection
+                // vars nor turns `{{KEY}}` into "". Any other empty value
+                // still substitutes as "" (unchanged).
+                .filter(|p| !p.is_unset())
                 .map(|p| (p.key.clone(), p.value.clone()))
                 .collect::<Vec<_>>()
         };
@@ -5340,7 +5349,10 @@ impl HttpTab {
                 &mut env.env
             };
             match vars.iter_mut().find(|p| p.key == k) {
-                Some(p) => p.value = v,
+                Some(p) => {
+                    p.value = v;
+                    p.placeholder = false;
+                }
                 None => vars.push(EnvVar::new(&k, &v)),
             }
         }
@@ -11029,6 +11041,57 @@ mod poll_tests {
             t.resolve_vars("{{A}} {{B}} {{C}} {{D}}"),
             "dev-http dev-env sh-http sh-env"
         );
+    }
+
+    /// A placeholder (a key created in another profile, copied here
+    /// empty) gives `{{KEY}}` nothing: `shared`'s value and a collection
+    /// var still answer, and a key nobody sets stays `{{KEY}}`. Once
+    /// filled - with an empty value too - it is the active profile's.
+    #[test]
+    fn a_placeholder_overrides_neither_shared_nor_a_collection_var() {
+        let rt = rt();
+        let kv: Arc<dyn KvStore> = Arc::new(MemKv::default());
+        let store = EnvStore::new(kv.clone());
+        store.seed_defaults().unwrap();
+        let mut shared = EnvProfile::new(SHARED_PROFILE);
+        shared.set(Section::Http, "HOST", "shared.example");
+        store.save(&shared).unwrap();
+        let mut qa = store.load("qa").unwrap().unwrap();
+        qa.set(Section::Http, "HOST", "qa.example");
+        qa.set(Section::Http, "TENANT", "t-qa");
+        qa.set(Section::Env, "LEVEL", "debug");
+        store.save_edit(&qa).unwrap();
+        let dev = store.load("dev").unwrap().unwrap();
+        for k in ["HOST", "TENANT"] {
+            assert!(dev.get(Section::Http, k).unwrap().placeholder, "{k}");
+        }
+        assert!(dev.get(Section::Env, "LEVEL").unwrap().placeholder);
+        let mut t = HttpTab::new(kv, rt.handle().clone(), &SessionCtx::default());
+        t.collections.push(Collection {
+            name: "api".into(),
+            vars: vec![crate::import::kv("TENANT", "t-coll", true)],
+            ..Collection::default()
+        });
+        t.profile_changed("dev");
+        settle_envs(&mut t);
+        let col = Some(t.collections.len() - 1);
+        let map = t.vars_map_for(col, "");
+        assert_eq!(map.get("HOST").map(String::as_str), Some("shared.example"));
+        assert_eq!(map.get("TENANT").map(String::as_str), Some("t-coll"));
+        assert!(!map.contains_key("LEVEL"), "no value, not \"\"");
+        assert_eq!(
+            apply_vars("{{HOST}} {{LEVEL}}", &map),
+            "shared.example {{LEVEL}}"
+        );
+        // Filled, even with empty: the profile's value wins again.
+        let mut dev = store.load("dev").unwrap().unwrap();
+        dev.set(Section::Http, "TENANT", "");
+        store.save_edit(&dev).unwrap();
+        t.poll();
+        settle_envs(&mut t);
+        let map = t.vars_map_for(col, "");
+        assert_eq!(map.get("TENANT").map(String::as_str), Some(""));
+        assert_eq!(map.get("HOST").map(String::as_str), Some("shared.example"));
     }
 
     /// The Profiles view masks a secret, the `{{var}}` hover says

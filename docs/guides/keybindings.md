@@ -54,11 +54,12 @@ to be installed for it.
 | `?`            | Searchable keybinding modal, opened on **Here** (the focused pane's keys) — `j`/`k` move, `h`/`l` switch category, `/` fuzzy-searches with highlights (`Enter` keeps the hits, `Esc` clears), `q` closes |
 | `F1`           | The same modal, from **anywhere** — a bare `?` is typed as text inside an editor buffer / HTTP field / notes editor |
 | `<leader> ?`   | The same modal — the shell and the editor both answer this chord |
-| `q`            | Quit - asks first: `end this session? y / q to end it, Esc or any other key to stay` over the bottom row of the tab (`quit kludge? ...` with `--standalone`). `y` or a second `q` confirms; any other key cancels and does nothing else. `[ui] confirm_quit = false` quits at once |
+| `q`            | Quit - asks first: `end this session? y / q to end it, Esc or any other key to stay` over the bottom row of the tab (`quit kludge? ...` with `--standalone`); with unsaved editor buffers it names them: `end this session? 2 unsaved buffers (main.rs, lib.rs) - y / q to end it, ...` (three names, then `+N more`). `y` or a second `q` confirms; any other key cancels and does nothing else. `[ui] confirm_quit = false` quits at once. Quitting saves nothing: under the server an unsaved file's text stays in its memory (the next open of the path, in any session, finds it, still unsaved) until the server stops; a scratch buffer's text, and everything with `--standalone`, is gone |
 | `Tab` / `S-Tab`| Cycle tabs (default order: Editor · Git · HTTP · Cloud · Notes · Settings · Files; `[ui] tabs` reorders) |
 | `1`–`9`        | Jump to tab N (N in the configured order; Cloud keeps `1`–`5`, Notes `1`–`2`, for their views; a focused text viewer takes every digit as a count - see below) |
 | `<leader> 1`–`9` | Jump to tab N — also from an editor buffer in normal mode |
 | `<leader> <leader> e` / `g` / `h` / `c` / `n` / `s` / `f` | Bring a tab forward by letter: Editor / Git / HTTP / Cloud / Notes / Settings / Files — every tab, an editor buffer included; the second leader press shows the letters on the which-key sheet |
+| `<leader> <leader> q` | Quit, from every tab - an editor buffer included, where a bare `q` is vim's: the same confirm as `q`. In an edit session (`kludge <file>`, kludge as `$EDITOR`) it is `:qa`: refused while a buffer is unsaved (the editor's status line says how many), else every buffer closes and the session ends with 0 |
 | `<leader> <leader> <leader>` | Session switcher: the server's sessions (id, tab in front, cwd, attached / detached, age); `Enter` moves this terminal to a detached one, `n` starts one here, `d` ends a detached one (`y`), `R` re-reads, `Esc` closes. Also F4 > "Switch session...", keymap `session.switch`. Not from inside an editor buffer yet (the editor's own leader keeps the tab group there) |
 | `F3`           | Workspace search modal, from anywhere               |
 | `F4`           | Cross-app command palette (App / Tab / Chat entries), from anywhere |
@@ -109,6 +110,9 @@ uses. Three ways to reach one:
 | `<leader> <leader> s` / `ctrl+t` | Settings |
 | `<leader> <leader> f` / `ctrl+y` | Files |
 | `1`–`9` / `<leader> 1`–`9` | Tab N in the `[ui] tabs` order |
+
+The tab group's sheet also lists `q  quit`: `<leader> <leader> q` is the
+shell's `q` from every tab (see Global above).
 
 The `ctrl+` column is **user bindings** in the default `keymaps`
 document (`"ctrl+g" = "tab.git"`, ...), active in a fresh store. Like
@@ -464,6 +468,7 @@ included. Bare keys only.
 | `<leader> w n` / `<leader> w p` | Cycle workspaces                  |
 | `<leader> 1..9`           | Jump to top-level kludge tab N (state preserved) |
 | `<leader> <leader> e/g/h/c/n/s/f` | Bring a kludge tab forward by letter (the global tab group; the sheet lists them) |
+| `<leader> <leader> q`     | Quit: the shell's `q` confirm (naming unsaved buffers); in an edit session `:qa` |
 | `<leader> v`              | Visual block (vim's Ctrl-V): `I` / `A` on every row, `d` `c` `y` the rectangle, `$` to each end |
 | `<leader> [` / `<leader> ]` | Back / forward through the jump list (vim's Ctrl-O / Ctrl-I) |
 | `<leader> ,`              | Buffer picker: the open buffers, last used first |

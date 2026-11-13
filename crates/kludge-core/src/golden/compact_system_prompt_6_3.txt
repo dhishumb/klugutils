@@ -30,6 +30,7 @@ Global keys (every tab):
 - `Tab / S-Tab` - Cycle tabs
 - `1..9 / <leader> 1..9` - Jump to tab N (leave an input-capturing tab with Esc first)
 - `<leader> <leader> e / g / h / c / n / s / f` - Bring a tab forward by letter: editor / git / http / cloud / notes / settings / files (built on first visit; the second leader shows the letters)
+- `<leader> <leader> q` - Quit, from every tab (an editor buffer too): the q confirm, naming unsaved buffers; in an edit session (kludge <file>) it is :qa - refused while a buffer is dirty
 - `<leader> <leader> <leader>` - Session switcher: the server's sessions; Enter moves this terminal to one (also F4 > Switch session..., keymap session.switch)
 - `F4` - Open the cross-app command palette (works from anywhere)
 - `<leader> f / F3` - Workspace search - Files mode (F3 works from anywhere)

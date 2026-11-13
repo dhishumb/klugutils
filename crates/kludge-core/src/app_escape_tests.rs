@@ -935,7 +935,8 @@ fn escape_gives_the_keys_back_files() {
 /// goes to the tab only, as the sheet's footer says, never to the
 /// shell's plain built-ins: no `!` suspend, no `q` confirm, no `~`
 /// popup, no `\` chat, no `` ` `` terminal - the same from a pinned
-/// sheet. The bare keys keep their meaning.
+/// sheet. The bare keys keep their meaning. (`Space Space q` is the quit
+/// chord since 8.2: a chord, not a mistyped key.)
 #[test]
 fn a_mistyped_chord_never_reaches_a_shell_built_in() {
     let mut rig = Rig::new("Explorer");
@@ -958,6 +959,14 @@ fn a_mistyped_chord_never_reaches_a_shell_built_in() {
             }
             rig.press(code);
             let what = format!("{} {}", lead.label(), key_name(&KeyEvent::new(code, NONE)));
+            if matches!(lead, Lead::Two) && c == 'q' {
+                // `<leader> <leader> q` is a chord (8.2): the quit confirm,
+                // which Esc leaves.
+                assert!(rig.app.quit_confirm, "{what}: the quit chord asks");
+                rig.press(KeyCode::Esc);
+                assert!(!rig.app.quit_confirm && !rig.app.quit, "{what}: Esc stays");
+                continue;
+            }
             assert!(rig.handed.is_empty(), "{what}: {:?}", rig.handed);
             assert!(!rig.app.quit_confirm, "{what}: the quit confirm");
             assert!(!rig.app.process_open, "{what}: the process popup");

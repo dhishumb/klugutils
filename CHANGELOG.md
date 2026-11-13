@@ -6,6 +6,8 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+Upgrading: nothing to run - the profile var's new `placeholder` field is a serde default (an older row loads, and saves, byte for byte), so no conversion; existing profiles are not back-filled.
+
 ### Added
 
 - **`kludge http export <collection> --format hurl`**: the collection as a
@@ -23,6 +25,50 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
   captures as `kl http hurl` writes them (`kl http hurl` itself is
   unchanged). Same flags, exits, stderr line and `--json` shape as the
   other formats (`format: "hurl"`); `--format` completes `hurl`.
+
+- **`<leader> <leader> q` quits, from every tab** - an editor buffer
+  included, where a bare `q` is vim's and quitting meant going to another
+  tab first. The same confirm as `q` (`y` / `q` ends the session, `Esc`
+  stays; `--standalone` quits; `[ui] confirm_quit = false` quits at once);
+  the tab group's which-key sheet lists `q  quit`. In an edit session
+  (`kludge <file>`, kludge as `$EDITOR`) it is `:qa`: refused while a
+  buffer is unsaved (the editor's status line says how many), else every
+  buffer closes and the session ends with 0. `GlobalChord::Quit` ->
+  `TabAction::RequestQuit` (the editor's delegation), keymap action
+  `quit` as before.
+- **The quit confirm names unsaved editor buffers**, for `q` and the
+  chord: `end this session? 2 unsaved buffers (main.rs, lib.rs) - y / q
+  to end it, Esc or any other key to stay` (three names, then `+N
+  more`). What quitting does is unchanged: nothing is saved; under the
+  server a file's unsaved text stays in its shared document store (the
+  next open of the path, in any session, finds it, still unsaved) until
+  the server stops; a scratch buffer's text, and everything with
+  `--standalone`, is gone.
+- **A key created in one profile is created in every profile.** Adding a
+  key to a profile's `[http]` or `[env]` part - the profile grid in
+  Settings or the HTTP sidebar (`a`, a paste, `I`, raw mode, then `w`),
+  `kludge profile set` on a new key, `kludge profile import` - adds it to
+  the same part of every other profile that lacks it, empty, with the
+  same secret flag (`EnvStore::save_edit`, the one place both the grids
+  and the CLI / server go through). `shared` is left out both ways.
+  Deleting or renaming a key stays in its profile. The grid's status
+  line names where it went; `kludge profile set` adds one stderr line,
+  `also added KEY (empty) to local, qa, prod` (stdout and the JSON
+  unchanged).
+- **Such a copy is a placeholder, and means nothing until filled**: drawn
+  `(unset)`, dimmed, in the grid; no `{{KEY}}` value (the `shared`
+  profile's or a collection var still answers - in the tab and in `kludge
+  http`), no unset of an inherited variable for what the session spawns
+  (`EnvVar::is_unset`, the rule the empty seeded cloud keys already
+  followed), ignored by the cloud credentials. Any edit of the value -
+  even one leaving it empty - makes it an ordinary var with today's
+  meaning (an empty value substitutes `""` / unsets). `kludge profile
+  show --json` adds `"placeholder": true` to its row only; `kludge
+  profile export`, the grid's `E` and `Y` write it as `# KEY=` (read back:
+  no key, the same meaning), raw mode as `KEY=` (kept a placeholder while
+  the line stays empty); a config bundle keeps the flag, and a bundle's
+  placeholder never replaces a local value; an HTTP environment import
+  fills one.
 
 ## [8.1.0] — 2026-11-12
 

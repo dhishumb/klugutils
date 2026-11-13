@@ -235,7 +235,12 @@ impl HttpTab {
     fn profile_var_list(&self) -> Vec<safe::ProfileVar> {
         let mut by_key: BTreeMap<String, safe::ProfileVar> = BTreeMap::new();
         let mut add = |e: &crate::Env| {
-            for v in e.env.iter().chain(e.http.iter()).filter(|v| !v.key.is_empty()) {
+            for v in e
+                .env
+                .iter()
+                .chain(e.http.iter())
+                .filter(|v| !v.key.is_empty() && !v.placeholder)
+            {
                 by_key.insert(
                     v.key.clone(),
                     safe::ProfileVar {

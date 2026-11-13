@@ -5,8 +5,9 @@
 //! focus chat, `p` the profile picker, `?` help, `1`..`9` a tab,
 //! and the leader again opens the tab group: `<leader> <leader> e`
 //! Editor, `g` Git, `h` HTTP, `c` Cloud, `n` Notes, `s` Settings, `f`
-//! Files ([`TAB_LEADER_TREE`]); a third leader opens the session
-//! switcher (`<leader> <leader> <leader>`, [`GlobalChord::SessionSwitch`]).
+//! Files ([`TAB_LEADER_TREE`]), `q` quit ([`TAB_GROUP_EXTRA`]); a third
+//! leader opens the session switcher (`<leader> <leader> <leader>`,
+//! [`GlobalChord::SessionSwitch`]).
 //!
 //! The shell runs [`Leader`] for every tab that doesn't capture input and
 //! for every tab that does but has nothing being typed
@@ -50,6 +51,12 @@ pub const TAB_LEADER_TREE: &[(&str, &str)] = &[
     ("s", "settings"),
 ];
 
+/// The tab group's rows that are no tab: `q` quits (the shell's bare
+/// `q`: the same confirm), so a tab that keeps every bare key (an editor
+/// buffer) still has a way out. Kept apart from [`TAB_LEADER_TREE`],
+/// which is the letter -> tab map ([`tab_for_arg`], the build's tabs).
+pub const TAB_GROUP_EXTRA: &[(&str, &str)] = &[("q", "quit")];
+
 /// The tab a command-line word names (`kl e`, `kludge --tab http`): a
 /// letter of [`TAB_LEADER_TREE`] or exactly a tab key, trimmed and
 /// ASCII-case-insensitive. Returns the key (`"editor"`, `"http"`, ...).
@@ -83,7 +90,13 @@ pub fn with_tab_group(mut entries: Vec<WhichKeyEntry>, leader: char) -> Vec<Whic
 /// session switcher), which the editor's own leader does not answer.
 pub fn tab_sheet(leader: char, footer: &str) -> WhichKeySheet {
     let l = leader_label(leader);
-    let entries = which_key_rows(TAB_LEADER_TREE, &[], &[]);
+    let tree: Vec<(&str, &str)> = TAB_LEADER_TREE
+        .iter()
+        .chain(TAB_GROUP_EXTRA)
+        .copied()
+        .collect();
+    let mut entries = which_key_rows(&tree, &[], &[]);
+    entries.sort_by_cached_key(|e| sort_key(&e.key));
     WhichKeySheet {
         level: "leader/leader".into(),
         title: format!("{l} {l}  tab"),
@@ -127,6 +140,9 @@ pub enum GlobalChord {
     GoTab(&'static str),
     /// `<leader> <leader> <leader>` - the session switcher.
     SessionSwitch,
+    /// `<leader> <leader> q` - quit, as the shell's bare `q` (the
+    /// confirm; in an edit session `:qa`).
+    Quit,
 }
 
 impl GlobalChord {
@@ -156,9 +172,12 @@ impl GlobalChord {
     }
 
     /// The tab-group chord a key completes after `<leader> <leader>`
-    /// ([`TAB_LEADER_TREE`]), by key code.
+    /// ([`TAB_LEADER_TREE`], and `q` quit), by key code.
     pub fn of_tab_code(code: KeyCode) -> Option<Self> {
         let KeyCode::Char(c) = code else { return None };
+        if c == 'q' {
+            return Some(Self::Quit);
+        }
         TAB_LEADER_TREE
             .iter()
             .find(|(k, _)| k.chars().eq(std::iter::once(c)))
@@ -186,6 +205,7 @@ impl GlobalChord {
             Self::Tab(n) => TabAction::SwitchTab(n),
             Self::GoTab(name) => TabAction::ActivateTab(name.to_string()),
             Self::SessionSwitch => TabAction::OpenSessionSwitcher,
+            Self::Quit => TabAction::RequestQuit,
         }
     }
 }
@@ -551,16 +571,52 @@ mod tests {
         let sheet = l.sheet().unwrap();
         assert_eq!(sheet.level, "leader/leader");
         let keys: Vec<&str> = sheet.entries.iter().map(|e| e.key.as_str()).collect();
-        for k in ["c", "e", "f", "g", "h", "n", "s", "Space"] {
+        for k in ["c", "e", "f", "g", "h", "n", "q", "s", "Space"] {
             assert!(keys.contains(&k), "{k}: {keys:?}");
         }
-        assert_eq!(keys.len(), 8);
+        assert_eq!(keys.len(), 9);
+        let quit = sheet.entries.iter().find(|e| e.key == "q").unwrap();
+        assert_eq!((quit.desc.as_str(), quit.prefix), ("quit", false));
         let third = sheet.entries.iter().find(|e| e.key == "Space").unwrap();
         assert_eq!(third.desc, "sessions");
         let desc: Vec<&str> = sheet.entries.iter().map(|e| e.desc.as_str()).collect();
         assert!(
             desc.contains(&"editor") && desc.contains(&"files"),
             "{desc:?}"
+        );
+    }
+
+    /// `<leader> <leader> q` quits (the shell's `q`), from the state
+    /// machine and by key code (the editor's delegation); `q` is no tab,
+    /// a shifted `Q` no chord, and a single leader's `q` replays.
+    #[test]
+    fn leader_leader_q_is_quit() {
+        let mut l = armed();
+        assert_eq!(l.feed(&k(' ')), LeaderOutcome::Consumed);
+        assert_eq!(l.feed(&k('q')), LeaderOutcome::Global(GlobalChord::Quit));
+        assert!(!l.is_pending());
+        assert_eq!(
+            GlobalChord::of_tab_code(KeyCode::Char('q')),
+            Some(GlobalChord::Quit)
+        );
+        assert!(matches!(GlobalChord::Quit.action(), TabAction::RequestQuit));
+        assert_eq!(tab_for_arg("q"), None, "q names no tab");
+        assert!(!TAB_LEADER_TREE.iter().any(|(c, _)| *c == "q"));
+        // `<leader> q` is no global chord: the speculative replay.
+        let mut l = armed();
+        assert_eq!(l.feed(&k('q')), LeaderOutcome::Replay(k(' '), k('q')));
+        // No capital: `Q` in the group replays too.
+        let mut l = armed();
+        l.feed(&k(' '));
+        let shifted = KeyEvent::new(KeyCode::Char('Q'), KeyModifiers::SHIFT);
+        assert_eq!(l.feed(&shifted), LeaderOutcome::Replay(k(' '), shifted));
+        // The editor's own sheet (`tab_sheet`) lists it too.
+        let sheet = tab_sheet(' ', "");
+        assert!(
+            sheet
+                .entries
+                .iter()
+                .any(|e| e.key == "q" && e.desc == "quit")
         );
     }
 

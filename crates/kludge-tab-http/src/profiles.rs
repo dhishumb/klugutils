@@ -490,12 +490,18 @@ impl HttpTab {
         let before = (self.envs[i].http.clone(), self.envs[i].env.clone());
         self.envs[i].http = http;
         self.envs[i].env = env;
-        match self.save_env(i) {
-            Ok(()) => {
+        match self.save_env_edit(i) {
+            Ok(copied) => {
                 if let Some(g) = self.prof_grid.as_mut() {
                     g.saved = g.work.clone();
                 }
-                self.set_status(format!("saved profile {name}"), StatusKind::Info);
+                self.set_status(
+                    format!(
+                        "saved profile {name}{}",
+                        kludge_storage::copied_note(&copied)
+                    ),
+                    StatusKind::Info,
+                );
             }
             Err(e) => {
                 (self.envs[i].http, self.envs[i].env) = before;

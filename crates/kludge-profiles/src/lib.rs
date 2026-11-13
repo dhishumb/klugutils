@@ -109,6 +109,18 @@ pub struct EnvVar {
     /// Drawn as [`MASK`] until revealed.
     #[serde(default)]
     pub secret: bool,
+    /// Copied here, empty, when the key was created in another profile
+    /// ([`EnvProfile::placeholder_for`]): a reminder to fill it, which
+    /// means nothing until it is - no `{{KEY}}` value, no unset of an
+    /// inherited variable ([`EnvVar::is_unset`]). Any edit of the value
+    /// clears it, an edit to empty included. Not written when false, so
+    /// rows without it load and save unchanged.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub placeholder: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 impl EnvVar {
@@ -118,7 +130,28 @@ impl EnvVar {
             key: key.to_string(),
             value: value.to_string(),
             secret: is_secret_key(key),
+            placeholder: false,
         }
+    }
+
+    /// An empty placeholder for `key` (copied from another profile's new
+    /// key, with its `secret` flag).
+    pub fn placeholder(key: &str, secret: bool) -> Self {
+        Self {
+            key: key.to_string(),
+            value: String::new(),
+            secret,
+            placeholder: true,
+        }
+    }
+
+    /// Whether this var supplies no value at all - skipped by every
+    /// reader that applies values (`{{KEY}}`, the child env, the cloud
+    /// credentials): a [placeholder](EnvVar::placeholder), or an empty
+    /// seeded cloud key ([`CLOUD_SEED_KEYS`]). Any other empty value is a
+    /// value: `""` for `{{KEY}}`, an unset for the child env.
+    pub fn is_unset(&self) -> bool {
+        self.placeholder || (self.value.is_empty() && CLOUD_SEED_KEYS.contains(&self.key.as_str()))
     }
 
     /// Whether its value is drawn as [`MASK`] until revealed: the
@@ -137,6 +170,7 @@ impl std::fmt::Debug for EnvVar {
                 &format_args!("<{} bytes, not shown>", self.value.len()),
             )
             .field("secret", &self.secret)
+            .field("placeholder", &self.placeholder)
             .finish()
     }
 }
@@ -285,17 +319,26 @@ impl EnvProfile {
         self.vars(s).iter().find(|v| v.key == key)
     }
 
-    /// `key` as `{{KEY}}` sees it: the `http` part first, then `env`.
+    /// `key` as `{{KEY}}` sees it: the `http` part first, then `env`; a
+    /// placeholder is no value, so the other part's var (or none) answers.
     pub fn lookup(&self, key: &str) -> Option<&EnvVar> {
         self.get(Section::Http, key)
-            .or_else(|| self.get(Section::Env, key))
+            .filter(|v| !v.placeholder)
+            .or_else(|| self.get(Section::Env, key).filter(|v| !v.placeholder))
     }
 
     /// Set `key` to `value` in part `s`: in place when it exists (its
-    /// secret flag kept), else appended, secret by [`is_secret_key`].
+    /// secret flag kept), else appended, secret by [`is_secret_key`]. A
+    /// placeholder set to anything - empty too - stops being one; filling
+    /// one counts as `Added` (it held no value).
     pub fn set(&mut self, s: Section, key: &str, value: &str) -> SetOutcome {
         let vars = self.vars_mut(s);
         match vars.iter_mut().find(|v| v.key == key) {
+            Some(v) if v.placeholder => {
+                v.value = value.to_string();
+                v.placeholder = false;
+                SetOutcome::Added
+            }
             Some(v) if v.value == value => SetOutcome::Unchanged,
             Some(v) => {
                 v.value = value.to_string();
@@ -324,9 +367,19 @@ impl EnvProfile {
     /// Merge whole vars into part `s` (a copy from another profile):
     /// values as [`EnvProfile::merge_pairs`], and a copied secret stays
     /// secret.
+    /// A placeholder copied is added as one where the key is missing and
+    /// changes nothing where it is there.
     pub fn merge_vars(&mut self, s: Section, vars: &[EnvVar]) -> MergeCounts {
         let mut c = MergeCounts::default();
         for v in vars {
+            if v.placeholder {
+                if self.add_placeholder(s, v) {
+                    c.added += 1;
+                } else {
+                    c.unchanged += 1;
+                }
+                continue;
+            }
             match self.set(s, &v.key, &v.value) {
                 SetOutcome::Added => c.added += 1,
                 SetOutcome::Replaced => c.replaced += 1,
@@ -341,6 +394,46 @@ impl EnvProfile {
         c
     }
 
+    /// Add `like`'s key to part `s` as an empty placeholder with its secret
+    /// flag, when the part lacks it; `true` when it was added.
+    pub fn add_placeholder(&mut self, s: Section, like: &EnvVar) -> bool {
+        if self.get(s, &like.key).is_some() {
+            return false;
+        }
+        self.vars_mut(s)
+            .push(EnvVar::placeholder(&like.key, like.secret));
+        true
+    }
+
+    /// The vars this profile has that `before` (its stored version)
+    /// lacked, per part: the keys a save creates, which
+    /// `EnvStore::save_edit` copies to the other profiles as
+    /// placeholders. A rename is no creation: a new key whose value
+    /// equals that of a key the same part lost (each removed key pairs
+    /// once) is left out. Placeholders are never new keys.
+    pub fn created_since(&self, before: &EnvProfile) -> Vec<(Section, EnvVar)> {
+        let mut out = Vec::new();
+        for s in Section::ALL {
+            let mut removed: Vec<&str> = before
+                .vars(s)
+                .iter()
+                .filter(|o| self.get(s, &o.key).is_none())
+                .map(|o| o.value.as_str())
+                .collect();
+            for v in self.vars(s) {
+                if v.placeholder || before.get(s, &v.key).is_some() {
+                    continue;
+                }
+                if let Some(i) = removed.iter().position(|r| *r == v.value) {
+                    removed.remove(i);
+                    continue;
+                }
+                out.push((s, v.clone()));
+            }
+        }
+        out
+    }
+
     /// Remove `key` from part `s`; `true` when it was there.
     pub fn remove(&mut self, s: Section, key: &str) -> bool {
         let vars = self.vars_mut(s);
@@ -350,11 +443,12 @@ impl EnvProfile {
     }
 
     /// `key -> value` for `{{KEY}}`: every `env` var, overridden by the
-    /// `http` var of the same name.
+    /// `http` var of the same name. A placeholder gives no value.
     pub fn vars_map(&self) -> BTreeMap<String, String> {
         self.env
             .iter()
             .chain(self.http.iter())
+            .filter(|v| !v.placeholder)
             .map(|v| (v.key.clone(), v.value.clone()))
             .collect()
     }
@@ -364,9 +458,9 @@ impl EnvProfile {
     pub fn child_env(&self) -> Vec<(String, String)> {
         self.env
             .iter()
-            // An empty seeded cloud key is a placeholder, not a request to
-            // unset the variable: leave it out so the child inherits it.
-            .filter(|v| !(v.value.is_empty() && CLOUD_SEED_KEYS.contains(&v.key.as_str())))
+            // A placeholder, or an empty seeded cloud key, is not a request
+            // to unset the variable: leave it out so the child inherits it.
+            .filter(|v| !v.is_unset())
             .map(|v| (v.key.clone(), v.value.clone()))
             .collect()
     }
@@ -422,10 +516,14 @@ impl EnvProfile {
                     } else {
                         c.changed += 1;
                     }
+                    // A placeholder left empty in the text is still one;
+                    // a value typed over it is an edit.
+                    let placeholder = old.placeholder && value.is_empty();
                     next.push(EnvVar {
                         key: k.clone(),
                         value,
                         secret: old.secret,
+                        placeholder,
                     });
                 }
                 None => {
@@ -759,10 +857,19 @@ pub fn dotenv_line(key: &str, value: &str) -> String {
 }
 
 /// `vars` as `.env` text, one [`dotenv_line`] each, real values.
-/// [`parse_dotenv`] reads it back to the same pairs.
+/// [`parse_dotenv`] reads it back to the same pairs. A placeholder is
+/// written commented out (`# KEY=`): read back it is no key at all, which
+/// means what the placeholder means - nothing set - where a `KEY=` line
+/// would set an empty value (an unset for the child env).
 pub fn to_dotenv(vars: &[EnvVar]) -> String {
     vars.iter()
-        .map(|v| dotenv_line(&v.key, &v.value) + "\n")
+        .map(|v| {
+            if v.placeholder {
+                format!("# {}=\n", v.key)
+            } else {
+                dotenv_line(&v.key, &v.value) + "\n"
+            }
+        })
         .collect()
 }
 
@@ -1021,5 +1128,122 @@ mod tests {
         }
         assert!(shown.contains("API_KEY") && shown.contains("DB_URL"), "{shown}");
         assert!(shown.contains("1 cookie(s)"), "{shown}");
+    }
+
+    /// A row written before placeholders (no `placeholder` field) loads
+    /// with none, and a var that is not one writes no `placeholder` key:
+    /// old rows load and save unchanged.
+    #[test]
+    fn an_old_row_loads_unchanged_and_writes_no_placeholder_key() {
+        let old = r#"{"name":"dev","vars":[{"key":"BASE","value":"http://x","secret":false}],"env":[{"key":"RUST_LOG","value":"","secret":false}],"cookies":[]}"#;
+        let p: EnvProfile = serde_json::from_str(old).unwrap();
+        assert!(p.http.iter().chain(&p.env).all(|v| !v.placeholder));
+        let again = serde_json::to_string(&p).unwrap();
+        assert_eq!(again, old, "byte for byte");
+        // A placeholder writes the flag, and reads back as one.
+        let mut q = p.clone();
+        q.add_placeholder(Section::Http, &EnvVar::new("TOKEN", "x"));
+        let text = serde_json::to_string(&q).unwrap();
+        assert!(
+            text.contains(r#""key":"TOKEN","value":"","secret":true,"placeholder":true"#),
+            "{text}"
+        );
+        let back: EnvProfile = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, q);
+        assert!(format!("{:?}", back.http[1]).contains("placeholder: true"));
+    }
+
+    /// A placeholder is no value anywhere a value is applied: `{{KEY}}`
+    /// (`vars_map`, `lookup` - the other part answers), the child env (an
+    /// inherited variable is left alone, never unset). Setting it - to
+    /// empty too - makes it an ordinary var with today's meaning.
+    #[test]
+    fn a_placeholder_means_nothing_until_it_is_set() {
+        let mut p = EnvProfile::new("qa");
+        p.set(Section::Env, "BASE", "from-env");
+        p.add_placeholder(Section::Http, &EnvVar::new("BASE", ""));
+        p.add_placeholder(Section::Env, &EnvVar::new("HTTPS_PROXY", ""));
+        assert!(p.get(Section::Env, "HTTPS_PROXY").unwrap().is_unset());
+        assert_eq!(p.lookup("BASE").unwrap().value, "from-env", "env answers");
+        assert_eq!(
+            p.vars_map().get("BASE").map(String::as_str),
+            Some("from-env")
+        );
+        assert!(!p.vars_map().contains_key("HTTPS_PROXY"));
+        assert!(
+            !p.child_env().iter().any(|(k, _)| k == "HTTPS_PROXY"),
+            "not exported: the child inherits the variable"
+        );
+        // An edit to empty clears the flag: now it does unset / substitute "".
+        assert_eq!(p.set(Section::Env, "HTTPS_PROXY", ""), SetOutcome::Added);
+        assert!(!p.get(Section::Env, "HTTPS_PROXY").unwrap().placeholder);
+        assert!(
+            p.child_env()
+                .contains(&("HTTPS_PROXY".to_string(), String::new()))
+        );
+        assert_eq!(p.set(Section::Http, "BASE", ""), SetOutcome::Added);
+        assert_eq!(p.lookup("BASE").unwrap().value, "", "a deliberate empty");
+        assert_eq!(p.vars_map().get("BASE").map(String::as_str), Some(""));
+        // Set again to the same: unchanged now.
+        assert_eq!(p.set(Section::Http, "BASE", ""), SetOutcome::Unchanged);
+    }
+
+    /// The keys a save creates: new ones per part, not a rename (a new key
+    /// with the value a removed one had), never a placeholder.
+    #[test]
+    fn created_since_names_new_keys_but_not_renames() {
+        let mut before = EnvProfile::new("dev");
+        before.set(Section::Http, "OLD", "v1");
+        before.set(Section::Env, "KEEP", "k");
+        let mut after = before.clone();
+        after.remove(Section::Http, "OLD");
+        after.set(Section::Http, "RENAMED", "v1");
+        after.set(Section::Http, "FRESH", "f");
+        after.set(Section::Env, "API_TOKEN", "");
+        after.add_placeholder(Section::Env, &EnvVar::new("COPIED", ""));
+        let got: Vec<(Section, String, bool)> = after
+            .created_since(&before)
+            .into_iter()
+            .map(|(s, v)| (s, v.key, v.secret))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (Section::Http, "FRESH".to_string(), false),
+                (Section::Env, "API_TOKEN".to_string(), true),
+            ]
+        );
+        assert!(before.created_since(&before).is_empty());
+    }
+
+    /// Export writes a placeholder as `# KEY=` (read back: no key, which
+    /// means what the placeholder means); raw mode keeps `KEY=` and the
+    /// flag while the line is left empty, and a typed value clears it.
+    #[test]
+    fn placeholders_export_commented_and_survive_raw_mode() {
+        let mut p = EnvProfile::new("prod");
+        p.set(Section::Env, "RUST_LOG", "debug");
+        p.add_placeholder(Section::Env, &EnvVar::new("NEW_KEY", ""));
+        p.add_placeholder(Section::Env, &EnvVar::new("OTHER", ""));
+        let text = to_dotenv(&p.env);
+        assert_eq!(text, "RUST_LOG=debug\n# NEW_KEY=\n# OTHER=\n");
+        assert_eq!(parse_dotenv(&text).pairs.len(), 1, "a comment is no pair");
+        let (raw, masked) = p.masked_dotenv(&HashSet::new());
+        assert!(raw.contains("\nNEW_KEY=\n"), "{raw}");
+        let edited = raw.replace("OTHER=\n", "OTHER=set\n");
+        let c = p.replace_from_sections(&parse_sections(&edited, Section::Env), &masked);
+        assert_eq!((c.changed, c.unchanged), (1, 2));
+        assert!(
+            p.get(Section::Env, "NEW_KEY").unwrap().placeholder,
+            "left empty"
+        );
+        let other = p.get(Section::Env, "OTHER").unwrap();
+        assert!(!other.placeholder && other.value == "set", "typed over");
+        // Copying a placeholder adds one where missing, never overwrites.
+        let mut q = EnvProfile::new("qa");
+        q.set(Section::Env, "NEW_KEY", "mine");
+        let m = q.merge_vars(Section::Env, &p.env);
+        assert_eq!(q.get(Section::Env, "NEW_KEY").unwrap().value, "mine");
+        assert_eq!((m.added, m.unchanged), (2, 1), "RUST_LOG, OTHER added");
     }
 }

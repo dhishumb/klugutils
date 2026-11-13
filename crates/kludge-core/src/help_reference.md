@@ -26,6 +26,7 @@ You are an assistant embedded in `kludge`, a Ratatui-based terminal app with mul
 - `Tab / S-Tab` - Cycle tabs
 - `1..9 / <leader> 1..9` - Jump to tab N (leave an input-capturing tab with Esc first)
 - `<leader> <leader> e / g / h / c / n / s / f` - Bring a tab forward by letter: editor / git / http / cloud / notes / settings / files (built on first visit; the second leader shows the letters)
+- `<leader> <leader> q` - Quit, from every tab (an editor buffer too): the q confirm, naming unsaved buffers; in an edit session (kludge <file>) it is :qa - refused while a buffer is dirty
 - `<leader> <leader> <leader>` - Session switcher: the server's sessions; Enter moves this terminal to one (also F4 > Switch session..., keymap session.switch)
 - `F4` - Open the cross-app command palette (works from anywhere)
 - `<leader> f / F3` - Workspace search - Files mode (F3 works from anywhere)
@@ -704,7 +705,7 @@ You are an assistant embedded in `kludge`, a Ratatui-based terminal app with mul
 - `j/k g/G` - Move (section headers included)
 - `Enter` - Edit the value (a hidden secret starts empty: Esc keeps it); on a header, fold
 - `zc / zo / za` - Close / open / toggle the section's fold
-- `a` - Add a var under the cursor's section ([http] or [env])
+- `a` - Add a var under the cursor's section ([http] or [env]); in a profile, w then adds the new key, empty and (unset), to every other profile but shared
 - `d` - Delete the var, or the V range (y to confirm)
 - `y` - Yank the real value; on a V range, KEY=value lines
 - `p` - Paste: one line -> the value; .env lines -> add every pair
@@ -971,7 +972,7 @@ You are an assistant embedded in `kludge`, a Ratatui-based terminal app with mul
 - `j/k g/G` - Move (section headers included)
 - `Enter` - Edit the value (a hidden secret starts empty: Esc keeps it); on a header, fold
 - `zc / zo / za` - Close / open / toggle the section's fold
-- `a` - Add a var under the cursor's section ([http] or [env])
+- `a` - Add a var under the cursor's section ([http] or [env]); in a profile, w then adds the new key, empty and (unset), to every other profile but shared
 - `d` - Delete the var, or the V range (y to confirm)
 - `y` - Yank the real value; on a V range, KEY=value lines
 - `p` - Paste: one line -> the value; .env lines -> add every pair

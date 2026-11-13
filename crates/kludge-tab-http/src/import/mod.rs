@@ -527,6 +527,12 @@ pub fn merge_envs(store: &EnvStore, envs: &[ImportedEnv]) -> Vec<String> {
         let (mut added, mut kept, mut differ) = (0usize, 0usize, 0usize);
         for (k, v) in &e.vars {
             match p.get(Section::Http, k) {
+                // A placeholder (copied empty from another profile) is a
+                // key waiting for a value: the environment's fills it.
+                Some(have) if have.placeholder => {
+                    p.set(Section::Http, k, v);
+                    added += 1;
+                }
                 Some(have) => {
                     kept += 1;
                     if have.value != *v {
@@ -547,6 +553,7 @@ pub fn merge_envs(store: &EnvStore, envs: &[ImportedEnv]) -> Vec<String> {
                         key: k.clone(),
                         value: String::new(),
                         secret: true,
+                        placeholder: false,
                     });
                     added += 1;
                 }
@@ -606,6 +613,7 @@ fn merge_template(store: &EnvStore, base: &str, e: &ImportedEnv) -> String {
                 key: k.clone(),
                 value: v.to_string(),
                 secret,
+                placeholder: false,
             });
             added += 1;
         }

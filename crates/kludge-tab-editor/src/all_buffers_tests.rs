@@ -229,6 +229,41 @@ fn qa_refuses_a_dirty_buffer_qa_bang_and_wqa_close_all() {
     assert!(status(&f.tab).1, "an error");
 }
 
+/// The quit confirm's names (`Tab::unsaved_buffers`): the dirty buffers
+/// only, a file by its name, a scratch by its `[label]`, in buffer order.
+#[test]
+fn unsaved_buffers_name_the_dirty_files_and_scratches() {
+    use kludge_tab_api::Tab;
+    let mut f = fixture("unsaved");
+    let (a, b) = (f.dir.join("a.txt"), f.dir.join("b.txt"));
+    fs::write(&a, "one\n").unwrap();
+    fs::write(&b, "two\n").unwrap();
+    assert!(f.tab.unsaved_buffers().is_empty());
+    f.tab.open_path(&a);
+    open_and_edit(&mut f.tab, &b, "B");
+    assert_eq!(f.tab.unsaved_buffers(), vec!["b.txt".to_string()]);
+    feed(&mut f.tab, ":enew\n");
+    feed(&mut f.tab, "ix");
+    esc(&mut f.tab);
+    let names = f.tab.unsaved_buffers();
+    assert_eq!(names.len(), 2, "{names:?}");
+    assert_eq!(names[0], "b.txt");
+    assert!(
+        names[1].starts_with('[') && names[1].ends_with(']'),
+        "{names:?}"
+    );
+    // `quit_all` is `:qa`: refused while dirty, nothing closed.
+    f.tab.quit_all();
+    assert_eq!(f.tab.buffers.len(), 3);
+    assert_eq!(
+        status(&f.tab),
+        (
+            "2 buffers have unsaved edits: :wqa writes, :qa! discards".to_string(),
+            true
+        )
+    );
+}
+
 /// An edit session (`kludge <file>` as `$GIT_EDITOR`): `:wqa` writes every
 /// file and ends it with 0; `:qa!` ends it with 0 too, like `:q!`.
 #[test]

@@ -84,7 +84,10 @@ pub(crate) fn open_tab(
     if let Some(e) = tab.active_env.and_then(|i| tab.envs.get_mut(i)) {
         for (k, v) in &req.vars {
             match e.http.iter_mut().find(|x| x.key == *k) {
-                Some(x) => x.value = v.clone(),
+                Some(x) => {
+                    x.value = v.clone();
+                    x.placeholder = false;
+                }
                 None => e.http.push(EnvVar::new(k, v)),
             }
         }

@@ -187,8 +187,11 @@ impl CloudEnv {
 
     /// From a stored profile.
     pub fn from_profile(p: &kludge_storage::EnvProfile) -> Self {
+        // A placeholder (a key created in another profile, not filled
+        // here) is no value: left out, so it never reaches `env_part`.
         let pairs = |v: &[kludge_storage::EnvVar]| {
             v.iter()
+                .filter(|e| !e.placeholder)
                 .map(|e| (e.key.clone(), e.value.clone()))
                 .collect::<Vec<_>>()
         };

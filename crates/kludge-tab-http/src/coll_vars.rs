@@ -42,6 +42,7 @@ fn as_profile(c: &Collection) -> EnvProfile {
                 key: v.key.clone(),
                 value: v.value.clone(),
                 secret: v.secret,
+                placeholder: false,
             })
             .collect(),
         ..EnvProfile::default()

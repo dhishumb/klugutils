@@ -565,6 +565,17 @@ Cross-session freshness is pull, like the config hub:
 `env_generation()` moves on every write and the HTTP / Settings tabs
 and every `App`'s child env re-read on `poll`.
 
+**A key created in one profile** (8.2) is added, empty, as a
+placeholder, to every other profile but `shared`: `import_text` and
+`edit_profile` save through `EnvStore::save_edit` (so the server's
+`EnvPut` / `EnvEdit` and the no-server CLI agree with the grids).
+`edit_out` reads the profiles that will get it before the save
+(`copied_to`, the store's rule) and adds the stderr note `also added KEY
+(empty) to local, qa, prod`; stdout, the JSON and the wire are
+unchanged. `show --json` adds `"placeholder": true` to a placeholder's
+row only. `bundle::merge_part` never lets a bundle's placeholder replace
+a local var. Test: `profile_cmd::tests::set_of_a_new_key_adds_it_empty_to_every_other_profile`.
+
 `profile_cmd.rs` is `kludge profile list | show | set | unset | import
 <name> <file|-> [--http|--env] | export <name> [--http|--env|--all]`
 (the three new verbs below; `main.rs` also
@@ -903,8 +914,25 @@ terminal closing is what detaches - and "quit kludge? y / q to quit,
 ..." with `--standalone` (`main.rs` calls `App::set_standalone`).
 `[ui] confirm_quit = false` restores the immediate quit; the value is
 cached per session and follows reloads (`sync_config`). Per-session
-view state. Tests: `app::quit_confirm_tests`, glyph guard screen
-`shell:quit-confirm`.
+view state. With unsaved editor buffers the line names them
+(`quit_prompt(standalone, &quit_unsaved)`: `end this session? 2 unsaved
+buffers (main.rs, lib.rs) - y / q to end it, ...`, three names then
+`+N more`; `quit_unsaved` = every built tab's `Tab::unsaved_buffers`,
+read when the confirm is armed). Quitting saves nothing: a file's
+unsaved text stays in the server's `SharedDocs` (the next open of the
+path, any session, gets it back dirty) until the server stops; a
+scratch's is gone. **`<leader> <leader> q`** (8.2; `GlobalChord::Quit`
+from the shell's `Leader`, `TabAction::RequestQuit` from the editor's)
+-> `quit_chord`: `request_quit`, except in an edit session, where it
+calls the Editor's `quit_all` (`:qa`: refused with the status line while
+a buffer is dirty, else every buffer closes and `EndSession { 0 }`
+follows) and brings the Editor forward. The tab group's sheet keeps
+`q  quit` (`TAB_GROUP_EXTRA`) in `which_key_pending`'s tab filter.
+Tests: `app::quit_confirm_tests` (incl. `leader_leader_q_asks_like_q_and_names_the_unsaved_buffers`,
+`the_prompt_names_the_unsaved_buffers`,
+`quitting_saves_nothing_and_the_server_keeps_the_unsaved_text`,
+`the_tab_group_sheet_lists_quit`), `app_edit_session_tests::leader_leader_q_in_an_edit_session_is_qa`,
+glyph guard screen `shell:quit-confirm`.
 
 ## Terminal paste (`App::handle_paste`)
 
@@ -1668,7 +1696,7 @@ job's redraws, not idle cost.
 `App::leader: kludge_tab_api::Leader` (per session) runs the global
 chords (`GLOBAL_LEADER_TREE`: `f` `/` `c` `s` `i` `p` `?` `1`..`9`,
 and the leader again for the tab group, `TAB_LEADER_TREE`: `e` `g` `h`
-`c` `n` `s` `f` -> `GlobalChord::GoTab(name)` -> `activate_named`; the
+`c` `n` `s` `f` -> `GlobalChord::GoTab(name)` -> `activate_named`, and `q` -> `GlobalChord::Quit` -> `quit_chord`; the
 group's sheet, level `leader/leader`, lists only the tabs this build
 has)
 in `handle_event_inner`, after the F-key globals and the user keymap's

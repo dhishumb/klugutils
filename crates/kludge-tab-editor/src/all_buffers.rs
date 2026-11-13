@@ -73,26 +73,50 @@ impl EditorTab {
                     self.set_status(msg, kind);
                 }
             }
-            ":qa" | ":qall" | ":quita" | ":quitall" => {
-                let dirty = self.buffers.iter().filter(|b| b.dirty).count();
-                if dirty > 0 {
-                    let have = if dirty == 1 {
-                        "1 buffer has".to_string()
-                    } else {
-                        format!("{dirty} buffers have")
-                    };
-                    self.set_status(
-                        format!("{have} unsaved edits: :wqa writes, :qa! discards"),
-                        StatusKind::Error,
-                    );
-                } else {
-                    self.close_all_buffers();
-                }
-            }
+            ":qa" | ":qall" | ":quita" | ":quitall" => self.quit_all(),
             ":qa!" | ":qall!" | ":quita!" | ":quitall!" => self.close_all_buffers(),
             _ => return false,
         }
         true
+    }
+
+    /// `:qa`: close every buffer when none is dirty, else refuse with a
+    /// status line naming how many are. The shell's `<leader> <leader> q`
+    /// runs it in an edit session (`kludge <file>`), where closing every
+    /// buffer ends the session with 0.
+    pub fn quit_all(&mut self) {
+        let dirty = self.buffers.iter().filter(|b| b.dirty).count();
+        if dirty > 0 {
+            let have = if dirty == 1 {
+                "1 buffer has".to_string()
+            } else {
+                format!("{dirty} buffers have")
+            };
+            self.set_status(
+                format!("{have} unsaved edits: :wqa writes, :qa! discards"),
+                StatusKind::Error,
+            );
+        } else {
+            self.close_all_buffers();
+        }
+    }
+
+    /// The names of the dirty buffers, in buffer order: a file's name, a
+    /// scratch's `[label]` (`Tab::unsaved_buffers`, the quit confirm).
+    pub(crate) fn unsaved_buffer_names(&self) -> Vec<String> {
+        self.buffers
+            .iter()
+            .filter(|b| b.dirty)
+            .map(|b| {
+                if b.is_scratch() {
+                    return b.path.display().to_string();
+                }
+                b.path.file_name().map_or_else(
+                    || b.path.display().to_string(),
+                    |n| n.to_string_lossy().into_owned(),
+                )
+            })
+            .collect()
     }
 
     /// `:wa`: every dirty, file-backed buffer through `Buffer::write_file`

@@ -47,6 +47,7 @@ fn set_var(t: &mut HttpTab, key: &str, value: &str) {
             key: key.into(),
             value: value.into(),
             secret: false,
+            placeholder: false,
         }),
     }
 }

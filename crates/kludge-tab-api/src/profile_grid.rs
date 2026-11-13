@@ -177,6 +177,10 @@ pub fn clip_to(s: &str, n: usize) -> String {
     }
 }
 
+/// What the grid draws for a placeholder's value: a key created in
+/// another profile, copied here empty, meaning nothing until filled.
+pub const PLACEHOLDER_TEXT: &str = "(unset)";
+
 /// The bindings the grid owns, for the hosts' help sections.
 pub const HELP: &[(&str, &str)] = &[
     ("j/k g/G", "Move (section headers included)"),
@@ -187,7 +191,7 @@ pub const HELP: &[(&str, &str)] = &[
     ("zc / zo / za", "Close / open / toggle the section's fold"),
     (
         "a",
-        "Add a var under the cursor's section ([http] or [env])",
+        "Add a var under the cursor's section ([http] or [env]); in a profile, w then adds the new key, empty and (unset), to every other profile but shared",
     ),
     ("d", "Delete the var, or the V range (y to confirm)"),
     ("y", "Yank the real value; on a V range, KEY=value lines"),
@@ -222,7 +226,7 @@ pub const HERE: &[crate::HereKey] = &[
     (
         "a",
         "add",
-        "Add a var under the cursor's section ([http] or [env])",
+        "Add a var under the cursor's section ([http] or [env]); in a profile, w then adds the new key, empty and (unset), to every other profile but shared",
     ),
     (
         "d",
@@ -387,8 +391,10 @@ impl ProfileGrid {
         }
     }
 
+    /// A placeholder hides nothing (it has no value): its edit form
+    /// starts empty and an empty submit is an edit, not "kept".
     fn hidden(&self, s: Section, v: &EnvVar) -> bool {
-        v.secret && !self.revealed.contains(&(s, v.key.clone()))
+        v.secret && !v.placeholder && !self.revealed.contains(&(s, v.key.clone()))
     }
 
     /// The selected vars: every var row in the `V` range, else the
@@ -1050,14 +1056,19 @@ impl ProfileGrid {
                     let key = clip_to(&format!("  {}", v.key), key_w);
                     let key_pad = key_w.saturating_sub(key.chars().count());
                     let val_w = w.saturating_sub(key_w + 2 + tag_w);
-                    let shown = if hidden {
+                    // A placeholder (a key created in another profile, not
+                    // filled here) reads `(unset)`, dimmed: it means nothing
+                    // until `Enter` gives it a value.
+                    let shown = if v.placeholder {
+                        PLACEHOLDER_TEXT.to_string()
+                    } else if hidden {
                         MASK.to_string()
                     } else {
                         v.value.replace('\n', "\\n")
                     };
                     let val = clip_to(&shown, val_w);
                     let val_pad = val_w.saturating_sub(val.chars().count());
-                    let tag = match (v.secret, hidden, wide) {
+                    let tag = match (v.secret, hidden || v.placeholder, wide) {
                         (true, true, true) => "[secret]",
                         (true, false, true) => "[secret, shown]",
                         (true, true, false) => "[s]",
@@ -1069,7 +1080,7 @@ impl ProfileGrid {
                         Span::raw("  "),
                         Span::styled(
                             format!("{val}{}", " ".repeat(val_pad)),
-                            Style::default().fg(if hidden {
+                            Style::default().fg(if hidden || v.placeholder {
                                 Color::DarkGray
                             } else {
                                 Color::Green

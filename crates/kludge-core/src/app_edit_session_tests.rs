@@ -178,6 +178,38 @@ fn an_edit_session_opens_its_files_and_ends_on_the_last_close() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `<leader> <leader> q` in an edit session is `:qa`: with an unsaved
+/// file it is refused (the Editor's status line says so, no confirm,
+/// nothing closes); once saved it closes every buffer and the session
+/// ends with 0.
+#[test]
+fn leader_leader_q_in_an_edit_session_is_qa() {
+    let (mut app, dir, files) = project("edit-quit");
+    app.open_files(targets(&files));
+    app.perform_pending_actions(&mut NoTty).unwrap();
+    type_in(&mut app, "Ax\u{1b}  q");
+    while app.perform_pending_actions(&mut NoTty).unwrap() {}
+    assert!(!app.quit && !app.quit_confirm, "refused, no confirm");
+    assert_eq!(app.open_buffers(), 2, "nothing closed");
+    let buf = snapshot(&mut app, 120, 30);
+    let screen: String = (0..buf.area.height)
+        .flat_map(|y| (0..buf.area.width).map(move |x| (x, y)))
+        .map(|(x, y)| buf[(x, y)].symbol().to_string())
+        .collect();
+    assert!(
+        screen.contains("1 buffer has unsaved edits: :wqa writes, :qa! discards"),
+        "the status line says why"
+    );
+    // Saved: the chord closes both and ends the session with 0.
+    type_in(&mut app, ":w\n  q");
+    while app.perform_pending_actions(&mut NoTty).unwrap() {}
+    assert!(app.quit, "every buffer closed: the session ends");
+    assert_eq!(app.exit_code(), 0);
+    assert!(!app.quit_confirm);
+    assert_eq!(app.open_buffers(), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Through `App::run`, as a client would drive it: `OpenFiles`, then
 /// `:cq` with an unsaved edit - the loop ends with code 1, nothing saved,
 /// and the end-of-loop checkpoint writes nothing.

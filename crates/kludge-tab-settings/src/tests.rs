@@ -1043,6 +1043,53 @@ fn add_delete_secret_and_profile_ops() {
     keys(&mut f.tab, "\x1b");
 }
 
+/// A key added in the grid (`a`, then `w`) is added, empty, to every
+/// other profile but `shared`, as a placeholder with its secret flag; the
+/// status says where. There the grid draws it `(unset)`, dimmed; `Enter`
+/// then `Enter` (left empty) makes it an ordinary empty value.
+#[test]
+fn a_key_added_in_the_grid_reaches_every_other_profile_empty() {
+    let mut f = env_fx();
+    let store = env_store(&f);
+    store
+        .save(&kludge_storage::EnvProfile::new(
+            kludge_storage::SHARED_PROFILE,
+        ))
+        .unwrap();
+    keys(&mut f.tab, "aDB_PASSWORD\thunter2\n");
+    keys(&mut f.tab, "w");
+    settle(&mut f.tab);
+    let status = f.tab.status_text().unwrap_or_default().to_string();
+    assert!(
+        status.contains("new keys also added, empty, to local, qa, prod, sandbox"),
+        "{status}"
+    );
+    assert!(!status.contains("hunter2"));
+    for name in ["local", "qa", "prod", "sandbox"] {
+        let p = store.load(name).unwrap().unwrap();
+        let v = p.get(Section::Http, "DB_PASSWORD").expect(name);
+        assert!(v.placeholder && v.value.is_empty() && v.secret, "{name}");
+    }
+    let shared = store.load(kludge_storage::SHARED_PROFILE).unwrap().unwrap();
+    assert!(shared.get(Section::Http, "DB_PASSWORD").is_none());
+
+    f.tab.open_env("qa");
+    f.tab.focus = Focus::Grid;
+    settle(&mut f.tab);
+    let s = screen(&mut f.tab);
+    assert!(s.contains("DB_PASSWORD") && s.contains("(unset)"), "{s}");
+    assert_eq!(work_var(&f, "DB_PASSWORD"), None, "no value yet");
+    keys(&mut f.tab, "gj\n\nw");
+    settle(&mut f.tab);
+    let qa = store.load("qa").unwrap().unwrap();
+    let v = qa.get(Section::Http, "DB_PASSWORD").unwrap();
+    assert!(
+        !v.placeholder && v.value.is_empty(),
+        "a deliberate empty now"
+    );
+    assert!(!screen(&mut f.tab).contains("(unset)"));
+}
+
 /// Another writer's save reaches a clean profile grid; history lists the
 /// versions with every secret masked and restores one.
 #[test]

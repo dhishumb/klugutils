@@ -833,7 +833,13 @@ fn the_double_leader_is_the_tab_group() {
         keys(&mut f.tab, " ");
         let sheet = f.tab.which_key().expect("the tab group");
         assert_eq!(sheet.level, "leader/leader");
-        assert_eq!(sheet.entries.len(), 7);
+        assert_eq!(sheet.entries.len(), 8, "seven tabs and q quit");
+        assert!(
+            sheet
+                .entries
+                .iter()
+                .any(|e| e.key == "q" && e.desc == "quit")
+        );
         key(&mut f.tab, KeyCode::Char(c));
         assert!(
             matches!(f.tab.take_pending_action(), Some(TabAction::ActivateTab(n)) if n == name),
@@ -851,11 +857,25 @@ fn the_double_leader_is_the_tab_group() {
     }
     assert!(f.tab.which_key().is_none());
     assert!(f.tab.active_buffer().unwrap().text().starts_with("one two"), "x was not a delete");
+    // `q` in the group is the shell's quit, posted back (the editor owns
+    // the leader in a buffer); the text is untouched.
+    keys(&mut f.tab, "  q");
+    assert!(matches!(
+        f.tab.take_pending_action(),
+        Some(TabAction::RequestQuit)
+    ));
+    assert!(f.tab.which_key().is_none());
+    assert!(f.tab.active_buffer().unwrap().text().starts_with("one two"));
     // The explorer sidebar answers it too.
     keys(&mut f.tab, " e");
     f.tab.explorer_focused = true;
     keys(&mut f.tab, "  g");
     assert!(matches!(f.tab.take_pending_action(), Some(TabAction::ActivateTab(n)) if n == "git"));
+    keys(&mut f.tab, "  q");
+    assert!(matches!(
+        f.tab.take_pending_action(),
+        Some(TabAction::RequestQuit)
+    ));
 }
 
 fn stop() -> DapEvent {

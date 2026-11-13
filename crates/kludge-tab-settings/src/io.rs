@@ -89,7 +89,9 @@ pub enum Done {
     EnvSaved {
         profile: EnvProfile,
         note: String,
-        result: Result<(), String>,
+        /// The other profiles the save's new keys were added to
+        /// (`EnvStore::save_edit`).
+        result: Result<Vec<String>, String>,
     },
     EnvHistory {
         name: String,
@@ -172,7 +174,7 @@ fn run(stores: &Stores, job: Job) -> Done {
             name,
         },
         Job::EnvSave { profile, note } => {
-            let result = env.save(&profile);
+            let result = env.save_edit(&profile);
             Done::EnvSaved {
                 profile,
                 note,

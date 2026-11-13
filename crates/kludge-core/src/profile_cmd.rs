@@ -24,8 +24,8 @@ use std::sync::Arc;
 use color_eyre::eyre::eyre;
 use kludge_ipc::{EnvEdit, EnvEdited};
 use kludge_storage::{
-    EnvProfile, EnvStore, KvStore, MASK, MergeCounts, Section, is_valid_key, is_valid_profile_name,
-    parse_sections, to_dotenv, to_sectioned_dotenv,
+    EnvProfile, EnvStore, KvStore, MASK, MergeCounts, SHARED_PROFILE, Section, is_valid_key,
+    is_valid_profile_name, parse_sections, to_dotenv, to_sectioned_dotenv,
 };
 
 use crate::cli_out::{Args, EXIT_OK, EXIT_USAGE, Out, Usage, table};
@@ -34,8 +34,9 @@ use crate::cli_out::{Args, EXIT_OK, EXIT_USAGE, Out, Usage, table};
 /// part `section`, unless the text has `# [http]` / `# [env]` markers,
 /// which split it. Every line must parse (bad lines are reported by
 /// number and nothing is saved); existing keys are overwritten, new
-/// secret-looking keys flagged. Shared by the CLI and the server's
-/// `EnvPut`.
+/// secret-looking keys flagged. A key new to an existing profile is added,
+/// empty, to the other profiles too (`EnvStore::save_edit`). Shared by the
+/// CLI and the server's `EnvPut`.
 pub(crate) fn import_text(
     store: &EnvStore,
     profile: &str,
@@ -65,7 +66,7 @@ pub(crate) fn import_text(
         c.replaced += m.replaced;
         c.unchanged += m.unchanged;
     }
-    store.save(&p).map_err(|e| eyre!(e))?;
+    store.save_edit(&p).map_err(|e| eyre!(e))?;
     Ok(c)
 }
 
@@ -408,8 +409,9 @@ pub(crate) fn apply_edit(p: &mut EnvProfile, edit: &EnvEdit) -> Result<EnvEdited
 }
 
 /// Load `profile`, apply `edit`, save (history kept, the generation
-/// bumped). Never creates a profile. Shared by the CLI's no-server path
-/// and the server's `EnvEdit`.
+/// bumped; a key `set` creates is added, empty, to the other profiles -
+/// `EnvStore::save_edit`). Never creates a profile. Shared by the CLI's
+/// no-server path and the server's `EnvEdit`.
 pub(crate) fn edit_profile(
     store: &EnvStore,
     profile: &str,
@@ -418,7 +420,7 @@ pub(crate) fn edit_profile(
     let mut p = load_existing(store, profile)?;
     let done = apply_edit(&mut p, edit)?;
     store
-        .save(&p)
+        .save_edit(&p)
         .map_err(|e| Refusal::failed(format!("profile `{}` not saved: {e}", p.name)))?;
     Ok(done)
 }
@@ -576,13 +578,19 @@ fn show_out(
             any_masked |= hide;
             let value = if hide { MASK } else { v.value.as_str() };
             rows.push(vec![s.label().into(), v.key.clone(), one_line(value)]);
-            values.push(serde_json::json!({
+            let mut row = serde_json::json!({
                 "part": s.label(),
                 "key": v.key,
                 "value": value,
                 "secret": v.secret,
                 "masked": hide,
-            }));
+            });
+            // Only when set: a key created in another profile, not filled
+            // here (its value is empty and means nothing yet).
+            if v.placeholder {
+                row["placeholder"] = serde_json::Value::Bool(true);
+            }
+            values.push(row);
         }
     }
     let out = Out::data(json, serde_json::Value::Array(values), table(&rows));
@@ -625,9 +633,13 @@ fn edit_out(
         Ok(p) => p,
         Err(r) => return refused(r),
     };
-    if let Err(r) = apply_edit(&mut p, &edit) {
-        return refused(r);
-    }
+    let dry = match apply_edit(&mut p, &edit) {
+        Ok(dry) => dry,
+        Err(r) => return refused(r),
+    };
+    // The profiles a new key will be copied to (the store's rule), read
+    // before the save; the stdout and JSON stay as they were.
+    let copies = copied_to(store, &p.name, &dry);
     let done = match save(&p.name, edit) {
         Ok(done) => done,
         Err(why) => return Out::failure(format!("profile {verb}: {why}")),
@@ -657,7 +669,41 @@ fn edit_out(
                 .collect::<Vec<_>>(),
         }),
     };
-    Out::data(json, value, text)
+    let out = Out::data(json, value, text);
+    match (&done, copies.is_empty()) {
+        (EnvEdited::Set { key, .. }, false) => {
+            out.note(format!("also added {key} (empty) to {}", copies.join(", ")))
+        }
+        _ => out,
+    }
+}
+
+/// The profiles `EnvStore::save_edit` will add a key that `dry` creates
+/// to: every other profile but `shared` lacking it in that part (none
+/// when the edit creates nothing or `profile` is `shared`).
+fn copied_to(store: &EnvStore, profile: &str, dry: &EnvEdited) -> Vec<String> {
+    let EnvEdited::Set {
+        section,
+        key,
+        created: true,
+        ..
+    } = dry
+    else {
+        return Vec::new();
+    };
+    let Some(part) = Section::parse(section) else {
+        return Vec::new();
+    };
+    if profile == SHARED_PROFILE {
+        return Vec::new();
+    }
+    store
+        .load_all()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|o| o.name != profile && o.name != SHARED_PROFILE && o.get(part, key).is_none())
+        .map(|o| o.name)
+        .collect()
 }
 
 /// Parse and run `verb` over `store` (what `run` does after opening the
@@ -1346,6 +1392,115 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// `set` on a key new to the profile adds it, empty, as a placeholder
+    /// with the same secret flag, to the same part of every other profile
+    /// but `shared` (one stderr line names them; stdout and JSON are as
+    /// before, the value never printed); `show` prints a placeholder's
+    /// value empty and adds `"placeholder": true` to its JSON row only.
+    /// `shared` neither gets nor gives copies; a later `set` of the
+    /// placeholder - even to empty - makes it an ordinary var.
+    #[test]
+    fn set_of_a_new_key_adds_it_empty_to_every_other_profile() {
+        let (s, _kv, dir) = fixture("profile-set-copies");
+        s.save(&EnvProfile::new(SHARED_PROFILE)).unwrap();
+        let before: Vec<EnvProfile> = s.load_all().unwrap();
+        let out = verb(&s, &["set", "dev", "NEW_TOKEN", "--http"], "s3cr3t-v\n");
+        assert_eq!(out.code(), EXIT_OK, "{:?}", out.notes);
+        assert_eq!(
+            out.stdout, "set http NEW_TOKEN (secret, new)\n",
+            "stdout unchanged"
+        );
+        assert_eq!(
+            out.notes,
+            ["also added NEW_TOKEN (empty) to local, qa, prod, sandbox"]
+        );
+        for name in ["local", "qa", "prod", "sandbox"] {
+            let p = s.load(name).unwrap().unwrap();
+            let v = p.get(Section::Http, "NEW_TOKEN").expect(name);
+            assert!(v.placeholder && v.value.is_empty() && v.secret, "{name}");
+        }
+        let shared = s.load(SHARED_PROFILE).unwrap().unwrap();
+        assert!(
+            shared.get(Section::Http, "NEW_TOKEN").is_none(),
+            "shared gets none"
+        );
+        // JSON: the same shape as before.
+        let out = verb(&s, &["set", "dev", "OTHER", "--env", "--json"], "v\n");
+        assert_eq!(
+            json(&out),
+            json!({"profile": "dev", "part": "env", "key": "OTHER", "secret": false, "created": true})
+        );
+        // `show`: empty value; the JSON flag only on placeholders.
+        let out = verb(&s, &["show", "qa", "--http", "--json"], "");
+        let rows = json(&out);
+        let row = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["key"] == "NEW_TOKEN")
+            .unwrap()
+            .clone();
+        assert_eq!(
+            row,
+            json!({"part": "http", "key": "NEW_TOKEN", "value": "", "secret": true, "masked": false, "placeholder": true})
+        );
+        assert!(
+            rows.as_array()
+                .unwrap()
+                .iter()
+                .all(|r| r.get("placeholder").is_none_or(|f| *f == json!(true))),
+            "the flag is only ever written as true: {rows}"
+        );
+        let dev_rows = json(&verb(&s, &["show", "dev", "--json"], ""));
+        assert!(
+            dev_rows
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|r| r.get("placeholder").is_none()),
+            "no flag on ordinary vars: {dev_rows}"
+        );
+        // Updating an existing key copies nothing; a key created in
+        // `shared` is not copied either.
+        let out = verb(&s, &["set", "dev", "NEW_TOKEN"], "again\n");
+        assert!(out.notes.is_empty(), "{:?}", out.notes);
+        let out = verb(&s, &["set", "shared", "COMMON", "--http"], "c\n");
+        assert!(out.notes.is_empty(), "{:?}", out.notes);
+        assert!(
+            s.load("qa")
+                .unwrap()
+                .unwrap()
+                .get(Section::Http, "COMMON")
+                .is_none()
+        );
+        // Filling the placeholder, even with empty, ends it.
+        let out = verb(&s, &["set", "qa", "NEW_TOKEN"], "\n");
+        assert_eq!(out.code(), EXIT_OK, "{:?}", out.notes);
+        let qa = s.load("qa").unwrap().unwrap();
+        assert!(!qa.get(Section::Http, "NEW_TOKEN").unwrap().placeholder);
+        // Nothing but the new keys changed in the other profiles.
+        for b in before.iter().filter(|b| b.name != "dev" && b.name != "qa") {
+            let now = s.load(&b.name).unwrap().unwrap();
+            let mut expect = b.clone();
+            if b.name != SHARED_PROFILE {
+                expect.add_placeholder(Section::Http, &EnvVar::new("NEW_TOKEN", "x"));
+                expect.add_placeholder(Section::Env, &EnvVar::new("OTHER", ""));
+            } else {
+                expect.set(Section::Http, "COMMON", "c");
+            }
+            assert_eq!(now, expect, "{}", b.name);
+        }
+        for out in [
+            verb(&s, &["show", "qa"], ""),
+            verb(&s, &["show", "prod", "--json"], ""),
+        ] {
+            assert!(
+                !out.stdout.contains("s3cr3t") && !out.notes.iter().any(|n| n.contains("s3cr3t"))
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// `set` / `unset` write only through the saver (the server's
     /// `EnvEdit` when one runs): with a saver that records and writes
     /// nothing, the store is untouched and the saver got the edit; a
@@ -1512,9 +1667,20 @@ pub(crate) mod tests {
         );
         assert!(lines.iter().any(|l| l.starts_with("staging")));
         let dev = lines.iter().find(|l| l.starts_with("dev ")).unwrap();
-        // 1 http, 3 + the 9 seeded cloud keys env, 2 secrets (API_TOKEN and
-        // the empty CLOUD_PASSWORD).
-        assert!(dev.contains("    1    12        2"), "{dev}");
+        // 2 http (BASE_URL, and EXTRA: the key the `QA` import created,
+        // copied here empty), 3 + the 9 seeded cloud keys env, 2 secrets
+        // (API_TOKEN and the empty CLOUD_PASSWORD).
+        assert!(dev.contains("    2    12        2"), "{dev}");
+        let d = s.load("dev").unwrap().unwrap();
+        assert!(d.get(Section::Http, "EXTRA").unwrap().placeholder);
+        assert!(
+            s.load("staging")
+                .unwrap()
+                .unwrap()
+                .get(Section::Http, "EXTRA")
+                .is_none(),
+            "a profile made after the key was created does not get it"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

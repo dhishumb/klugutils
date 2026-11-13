@@ -98,6 +98,9 @@ pub struct App {
     /// stays and is dropped). Per session: it answers "which terminal
     /// asked".
     quit_confirm: bool,
+    /// The unsaved buffers the quit confirm names (`Tab::unsaved_buffers`
+    /// of every built tab), read when it was armed.
+    quit_unsaved: Vec<String>,
     /// `[ui] confirm_quit`, followed on reload (`sync_config`).
     confirm_quit: bool,
     /// `[ui] tab_bar`: the old top bar instead of the bottom status row.
@@ -999,6 +1002,7 @@ impl App {
             term_focused: false,
             quit: false,
             quit_confirm: false,
+            quit_unsaved: Vec::new(),
             confirm_quit: config.ui.confirm_quit,
             tab_bar: config.ui.tab_bar,
             standalone: false,
@@ -1940,6 +1944,7 @@ impl App {
                 self.open_profile_picker(PickFor::App);
             }
             TabAction::OpenSessionSwitcher => self.open_session_switch(),
+            TabAction::RequestQuit => self.quit_chord(),
             TabAction::ActivateTab(name) => {
                 self.activate_named(&name);
             }
@@ -2312,7 +2317,7 @@ impl App {
         kludge_tab_api::overlay::clear(frame, rect);
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                format!(" {} ", quit_prompt(self.standalone)),
+                format!(" {} ", quit_prompt(self.standalone, &self.quit_unsaved)),
                 Style::default().fg(Color::LightRed).bold(),
             ))),
             rect,
@@ -2347,8 +2352,12 @@ impl App {
             if self.leader.tabs_pending() {
                 let third = kludge_tab_api::leader_label(self.leader.key());
                 sheet.entries.retain(|e| {
-                    // The third leader (the session switcher) stays.
+                    // The third leader (the session switcher) and `q`
+                    // (quit) stay.
                     e.key == third
+                        || kludge_tab_api::TAB_GROUP_EXTRA
+                            .iter()
+                            .any(|(k, _)| *k == e.key)
                         || kludge_tab_api::TAB_LEADER_TREE
                             .iter()
                             .find(|(k, _)| *k == e.key)
@@ -2935,9 +2944,44 @@ impl App {
     fn request_quit(&mut self) {
         if self.confirm_quit {
             self.quit_confirm = true;
+            self.quit_unsaved = self.unsaved_buffers();
         } else {
             self.quit = true;
         }
+    }
+
+    /// `<leader> <leader> q` (`GlobalChord::Quit` / `TabAction::RequestQuit`):
+    /// the bare `q`'s quit - except in an edit session (`kludge <file>`),
+    /// where it is the Editor's `:qa`: every buffer closes when none is
+    /// dirty (the session then ends with 0, as the last file closing
+    /// does), else the Editor's status line names how many are and
+    /// nothing closes.
+    fn quit_chord(&mut self) {
+        if !self.edit_session {
+            return self.request_quit();
+        }
+        let Some(&idx) = self.roles.get(&TabRole::Editor) else {
+            return self.request_quit();
+        };
+        self.ensure_built(idx);
+        if let Some(ed) = self.tabs[idx]
+            .get_mut()
+            .and_then(|t| t.as_any_mut())
+            .and_then(|a| a.downcast_mut::<EditorTab>())
+        {
+            ed.quit_all();
+        }
+        self.activate(idx);
+    }
+
+    /// Every built tab's unsaved buffers (`Tab::unsaved_buffers`), in tab
+    /// order: what the quit confirm names.
+    fn unsaved_buffers(&self) -> Vec<String> {
+        self.tabs
+            .iter()
+            .filter_map(TabSlot::get)
+            .flat_map(|t| t.unsaved_buffers())
+            .collect()
     }
 
     /// End this session for good. Leaving the session loop is what ends
@@ -2980,6 +3024,7 @@ impl App {
             }
             GlobalChord::GoTab(name) => self.activate_named(name),
             GlobalChord::SessionSwitch => self.open_session_switch(),
+            GlobalChord::Quit => self.quit_chord(),
         }
     }
 
@@ -3344,13 +3389,34 @@ fn pin_target(pinned: bool, sheet_present: bool, captures: bool) -> PinTarget {
 /// leaving the session loop ends the session for good (the client is
 /// told to quit and the registry drops it - closing the terminal is
 /// what detaches), and "quit kludge" with `--standalone`.
-fn quit_prompt(standalone: bool) -> &'static str {
-    if standalone {
-        "quit kludge? y / q to quit, Esc or any other key to stay"
+/// With unsaved buffers it names them after the question (at most
+/// [`QUIT_NAMES`], then `+N more`): `end this session? 2 unsaved buffers
+/// (main.rs, lib.rs) - y / q to end it, ...`.
+fn quit_prompt(standalone: bool, unsaved: &[String]) -> String {
+    let (ask, verb) = if standalone {
+        ("quit kludge?", "quit")
     } else {
-        "end this session? y / q to end it, Esc or any other key to stay"
-    }
+        ("end this session?", "end it")
+    };
+    let unsaved = match unsaved.len() {
+        0 => String::new(),
+        n => {
+            let mut names: Vec<&str> = unsaved
+                .iter()
+                .take(QUIT_NAMES)
+                .map(String::as_str)
+                .collect();
+            let more = (n > QUIT_NAMES).then(|| format!("+{} more", n - QUIT_NAMES));
+            names.extend(more.as_deref());
+            let what = if n == 1 { "buffer" } else { "buffers" };
+            format!(" {n} unsaved {what} ({}) -", names.join(", "))
+        }
+    };
+    format!("{ask}{unsaved} y / q to {verb}, Esc or any other key to stay")
 }
+
+/// How many unsaved buffers the quit confirm names before `+N more`.
+const QUIT_NAMES: usize = 3;
 
 /// Whether `key` answers the quit confirm with "yes": a plain `y` / `Y`
 /// or a second `q`. `Q` is not one (it is a tab's key elsewhere), nor
@@ -3558,6 +3624,10 @@ fn global_help_sections() -> Vec<HelpSection> {
                 (
                     "<leader> <leader> e / g / h / c / n / s / f",
                     "Bring a tab forward by letter: editor / git / http / cloud / notes / settings / files (built on first visit; the second leader shows the letters)",
+                ),
+                (
+                    "<leader> <leader> q",
+                    "Quit, from every tab (an editor buffer too): the q confirm, naming unsaved buffers; in an edit session (kludge <file>) it is :qa - refused while a buffer is dirty",
                 ),
                 (
                     "<leader> <leader> <leader>",
@@ -10676,6 +10746,175 @@ mod quit_confirm_tests {
             "{t}"
         );
         assert!(!t.contains("end this session"));
+    }
+
+    /// `quit_prompt`'s names: none, one, a few, more than `QUIT_NAMES`.
+    #[test]
+    fn the_prompt_names_the_unsaved_buffers() {
+        let names = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            quit_prompt(false, &[]),
+            "end this session? y / q to end it, Esc or any other key to stay"
+        );
+        assert_eq!(
+            quit_prompt(false, &names(&["main.rs"])),
+            "end this session? 1 unsaved buffer (main.rs) - y / q to end it, Esc or any other key to stay"
+        );
+        assert_eq!(
+            quit_prompt(true, &names(&["main.rs", "lib.rs"])),
+            "quit kludge? 2 unsaved buffers (main.rs, lib.rs) - y / q to quit, Esc or any other key to stay"
+        );
+        assert_eq!(
+            quit_prompt(false, &names(&["a", "b", "c", "d", "e"])),
+            "end this session? 5 unsaved buffers (a, b, c, +2 more) - y / q to end it, Esc or any other key to stay"
+        );
+    }
+
+    struct NoTty;
+
+    impl Frontend for NoTty {
+        fn draw(&mut self, _: &mut App) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn next_event(&mut self, _: Duration) -> std::io::Result<Option<Event>> {
+            Ok(None)
+        }
+        fn run_op(&mut self, _: ClientOp) -> std::io::Result<crate::frontend::OpOutcome> {
+            Ok(Default::default())
+        }
+    }
+
+    /// The confirm's row, rendered 160 wide (the tab's bottom row: the
+    /// window's last row is the status row).
+    fn confirm_row(app: &mut App) -> String {
+        let buf = snapshot(app, 160, 20);
+        let y = buf.area.height - 2;
+        (0..buf.area.width)
+            .map(|x| buf[(x, y)].symbol().to_string())
+            .collect()
+    }
+
+    /// `<leader> <leader> q` arms the same confirm as `q`: from a tab that
+    /// does not capture input (the shell's leader), and from inside an
+    /// editor buffer (the editor's leader posts `TabAction::RequestQuit`).
+    /// The confirm names the session's unsaved editor buffers.
+    #[test]
+    fn leader_leader_q_asks_like_q_and_names_the_unsaved_buffers() {
+        let (mut app, seen) = probe_app();
+        press(&mut app, KeyCode::Char(' '), NONE);
+        press(&mut app, KeyCode::Char(' '), NONE);
+        press(&mut app, KeyCode::Char('q'), NONE);
+        assert!(app.quit_confirm && !app.quit, "the chord asks");
+        assert!(confirm_row(&mut app).contains("end this session? y / q to end it"));
+        press(&mut app, KeyCode::Char('y'), NONE);
+        assert!(app.quit);
+        assert!(seen.lock().unwrap().is_empty(), "no key reached the tab");
+
+        // An editor buffer with two dirty files: the chord from inside it.
+        let dir = std::fs::canonicalize(crate::search::test_dir("quit-dirty")).unwrap();
+        let files: Vec<_> = ["main.rs", "lib.rs"].iter().map(|n| dir.join(n)).collect();
+        for f in &files {
+            std::fs::write(f, "fn x() {}\n").unwrap();
+        }
+        let mut app = test_app(test_services(), dir.clone());
+        let ed = app.roles[&TabRole::Editor];
+        app.set_active(ed);
+        for f in &files {
+            app.tab_mut(ed).open_path(f);
+            for c in "Ax".chars() {
+                press(&mut app, KeyCode::Char(c), NONE);
+            }
+            press(&mut app, KeyCode::Esc, NONE);
+        }
+        while app.perform_pending_actions(&mut NoTty).unwrap() {}
+        assert!(app.tab_mut(ed).captures_input(), "the editor owns the keys");
+        press(&mut app, KeyCode::Char(' '), NONE);
+        press(&mut app, KeyCode::Char(' '), NONE);
+        press(&mut app, KeyCode::Char('q'), NONE);
+        assert!(!app.quit_confirm, "the editor's chord is an action");
+        while app.perform_pending_actions(&mut NoTty).unwrap() {}
+        assert!(app.quit_confirm && !app.quit);
+        let row = confirm_row(&mut app);
+        assert!(
+            row.contains(
+                "end this session? 2 unsaved buffers (main.rs, lib.rs) - y / q to end it, Esc or any other key to stay"
+            ),
+            "{row}"
+        );
+        press(&mut app, KeyCode::Esc, NONE);
+        assert!(!app.quit && !app.quit_confirm, "Esc stays");
+        // The bare `q` (here from a tab that does not capture) names them too.
+        app.set_active(app.roles[&TabRole::Explorer]);
+        press(&mut app, KeyCode::Char('q'), NONE);
+        assert!(confirm_row(&mut app).contains("2 unsaved buffers (main.rs, lib.rs)"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What quitting does to an unsaved buffer (unchanged by the quit
+    /// chord): nothing is written; the session ends, and the file's
+    /// unsaved text stays in the server's shared document store, so the
+    /// next session that opens the path gets it back, still unsaved.
+    #[test]
+    fn quitting_saves_nothing_and_the_server_keeps_the_unsaved_text() {
+        let dir = std::fs::canonicalize(crate::search::test_dir("quit-keeps")).unwrap();
+        let file = dir.join("main.rs");
+        std::fs::write(&file, "fn x() {}\n").unwrap();
+        let services = test_services();
+        let mut a = test_app(services.clone(), dir.clone());
+        let ed = a.roles[&TabRole::Editor];
+        a.set_active(ed);
+        a.tab_mut(ed).open_path(&file);
+        for c in "Ax".chars() {
+            press(&mut a, KeyCode::Char(c), NONE);
+        }
+        press(&mut a, KeyCode::Esc, NONE);
+        for c in "  qy".chars() {
+            press(&mut a, KeyCode::Char(c), NONE);
+            while a.perform_pending_actions(&mut NoTty).unwrap() {}
+        }
+        assert!(a.quit, "the chord, then y");
+        a.checkpoint_session();
+        drop(a);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "fn x() {}\n");
+        let mut b = test_app(services, dir.clone());
+        let ed = b.roles[&TabRole::Editor];
+        b.set_active(ed);
+        b.tab_mut(ed).open_path(&file);
+        assert_eq!(
+            b.tab_mut(ed).unsaved_buffers(),
+            ["main.rs"],
+            "still unsaved"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With `[ui] confirm_quit = false` the chord quits at once, as `q`.
+    #[test]
+    fn leader_leader_q_without_the_confirm_quits() {
+        let mut config = Config::default();
+        config.ui.confirm_quit = false;
+        let (mut app, _) = app_over(config);
+        press(&mut app, KeyCode::Char(' '), NONE);
+        press(&mut app, KeyCode::Char(' '), NONE);
+        press(&mut app, KeyCode::Char('q'), NONE);
+        assert!(app.quit && !app.quit_confirm);
+    }
+
+    /// The tab group's sheet lists `q  quit` next to the tab letters.
+    #[test]
+    fn the_tab_group_sheet_lists_quit() {
+        let (mut app, _) = probe_app();
+        press(&mut app, KeyCode::Char(' '), NONE);
+        press(&mut app, KeyCode::Char(' '), NONE);
+        let sheet = app.which_key_pending().expect("the tab group");
+        assert!(
+            sheet
+                .entries
+                .iter()
+                .any(|e| e.key == "q" && e.desc == "quit"),
+            "{:?}",
+            sheet.entries
+        );
     }
 
     /// Per session: one terminal's armed confirm is not another's.

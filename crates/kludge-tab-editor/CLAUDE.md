@@ -88,6 +88,7 @@ search-backward motion.
 | `<leader> z`              | Toggle maximize the active pane         |
 | `<leader> 1..9`           | Jump to top-level kludge tab N. Editor state (open buffers, splits, explorer, workspace) is kept — switching back returns you exactly where you were. |
 | `<leader> <leader> e/g/h/c/n/s/f` | The global tab group: bring Editor / Git / HTTP / Cloud / Notes / Settings / Files forward (`leader_tab_pending`, then `GlobalChord::of_tab_code` -> `TabAction::ActivateTab`; the leader again keeps the group, anything else cancels). Also from the explorer sidebar. The top-level sheet shows it as a `+tab` row; the group's sheet is `kludge_tab_api::tab_sheet` |
+| `<leader> <leader> q`     | Quit: `of_tab_code('q')` -> `GlobalChord::Quit` -> `TabAction::RequestQuit`; the shell asks (naming `Tab::unsaved_buffers` = `unsaved_buffer_names`: the dirty buffers, a file's name or a scratch's `[label]`), or in an edit session calls `quit_all` (`:qa`). Test: `daily_tests::the_double_leader_is_the_tab_group`, `all_buffers_tests::unsaved_buffers_name_the_dirty_files_and_scratches` |
 
 `<leader>` only intercepts in NORMAL mode and only when followed by
 a leader-aware key (`h/j/k/l/z`, the leader itself for the tab group);

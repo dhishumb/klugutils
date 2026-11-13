@@ -177,6 +177,11 @@ delete-profile confirms). This tab is the host: `env_key` hands a key
 to `ProfileGrid::handle_key(key, clip)` first (from the tree, only
 `I`/`E`/`C`/`n`/`D`) and then handles what comes back:
 
+- `w` / raw `:w` save through `EnvStore::save_edit` (`io::Job::EnvSave`;
+  `Done::EnvSaved::result` is the profiles a new key was copied to,
+  `copied_note` on the status line: `saved profile dev | new keys also
+  added, empty, to local, qa, prod`). Test:
+  `a_key_added_in_the_grid_reaches_every_other_profile_empty`.
 - `Ignored` -> the host keys: `h`/`Left` tree (clears the range), `c`
   copy to another profile (`Mode::EnvPick { vars: Vec<(Section,
   EnvVar)>, .. }` -> `io::Job::EnvCopy`, each var into the same part),

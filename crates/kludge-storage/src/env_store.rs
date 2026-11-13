@@ -101,6 +101,15 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// The status-line tail for [`EnvStore::save_edit`]'s answer: ` | new
+/// keys also added, empty, to qa, prod` (empty when it touched none).
+pub fn copied_note(profiles: &[String]) -> String {
+    if profiles.is_empty() {
+        return String::new();
+    }
+    format!(" | new keys also added, empty, to {}", profiles.join(", "))
+}
+
 /// One saved-over version of a profile.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EnvHistoryEntry {
@@ -241,6 +250,47 @@ impl EnvStore {
             self.push_history(&prev, now)?;
         }
         self.write(p, now)
+    }
+
+    /// Save a person's edit of `p` (the profile grid's `w` in the Settings
+    /// and HTTP tabs, raw mode, `kludge profile set` / `import`): a
+    /// [`EnvStore::save`], then every key the edit created
+    /// ([`EnvProfile::created_since`] the stored version) is added, empty
+    /// and as a placeholder with its secret flag, to the same part of
+    /// every other profile that lacks it - so each profile shows the key
+    /// to fill, and nothing changes until it is. A profile with no stored
+    /// version (a new one) creates no keys. [`SHARED_PROFILE`] neither
+    /// gives nor receives copies. Returns the profiles that got a key, in
+    /// [`EnvStore::load_all`] order.
+    pub fn save_edit(&self, p: &EnvProfile) -> StorageResult<Vec<String>> {
+        let name = check_name(&p.name)?;
+        let before = self.load(&name)?;
+        self.save(p)?;
+        let Some(before) = before else {
+            return Ok(Vec::new());
+        };
+        if name == SHARED_PROFILE {
+            return Ok(Vec::new());
+        }
+        let created = p.created_since(&before);
+        if created.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut touched = Vec::new();
+        for mut other in self.load_all()? {
+            if other.name == name || other.name == SHARED_PROFILE {
+                continue;
+            }
+            let mut added = false;
+            for (s, v) in &created {
+                added |= other.add_placeholder(*s, v);
+            }
+            if added {
+                self.save(&other)?;
+                touched.push(other.name);
+            }
+        }
+        Ok(touched)
     }
 
     fn write(&self, p: &EnvProfile, now: u64) -> StorageResult<()> {
@@ -1629,5 +1679,98 @@ mod tests {
         assert_eq!(s.list().unwrap(), DEFAULT_PROFILES);
         drop(s);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `save_edit`: a key new to a profile's part (the grid's `a` then
+    /// `w`) is added to the same part of every other profile lacking it,
+    /// empty, a placeholder, with the secret flag; `shared` neither gets
+    /// one nor gives one; a profile that has the key keeps its value; a
+    /// delete or a rename touches no other profile; a new profile copies
+    /// nothing.
+    #[test]
+    fn save_edit_copies_a_new_key_to_every_other_profile_but_shared() {
+        let (s, _) = mem();
+        s.seed_defaults().unwrap();
+        s.save(&EnvProfile::new(SHARED_PROFILE)).unwrap();
+        let mut qa = s.load("qa").unwrap().unwrap();
+        qa.set(Section::Http, "API_TOKEN", "qa-own");
+        s.save(&qa).unwrap();
+
+        let mut dev = s.load("dev").unwrap().unwrap();
+        dev.set(Section::Http, "API_TOKEN", "t0k");
+        dev.set(Section::Env, "FEATURE", "on");
+        let copied = s.save_edit(&dev).unwrap();
+        assert_eq!(copied, ["local", "qa", "prod", "sandbox"]);
+        for name in ["local", "prod", "sandbox"] {
+            let p = s.load(name).unwrap().unwrap();
+            let t = p.get(Section::Http, "API_TOKEN").expect(name);
+            assert!(t.placeholder && t.value.is_empty() && t.secret, "{name}");
+            let f = p.get(Section::Env, "FEATURE").expect(name);
+            assert!(f.placeholder && f.value.is_empty() && !f.secret, "{name}");
+            assert!(p.get(Section::Env, "API_TOKEN").is_none(), "same part only");
+        }
+        let qa = s.load("qa").unwrap().unwrap();
+        let t = qa.get(Section::Http, "API_TOKEN").unwrap();
+        assert!(
+            !t.placeholder && t.value == "qa-own",
+            "an existing key is kept"
+        );
+        assert!(qa.get(Section::Env, "FEATURE").unwrap().placeholder);
+        let shared = s.load(SHARED_PROFILE).unwrap().unwrap();
+        assert_eq!(shared.var_count(), 0, "shared never receives copies");
+        assert!(
+            s.load("dev")
+                .unwrap()
+                .unwrap()
+                .get(Section::Http, "API_TOKEN")
+                .is_some_and(|v| v.value == "t0k")
+        );
+
+        // Saving again creates nothing.
+        assert!(
+            s.save_edit(&s.load("dev").unwrap().unwrap())
+                .unwrap()
+                .is_empty()
+        );
+        // A key created in `shared` is not copied.
+        let mut sh = s.load(SHARED_PROFILE).unwrap().unwrap();
+        sh.set(Section::Http, "COMMON", "c");
+        assert!(s.save_edit(&sh).unwrap().is_empty());
+        assert!(
+            s.load("prod")
+                .unwrap()
+                .unwrap()
+                .get(Section::Http, "COMMON")
+                .is_none()
+        );
+        // A delete and a rename stay in their profile.
+        let mut dev = s.load("dev").unwrap().unwrap();
+        dev.remove(Section::Env, "FEATURE");
+        dev.remove(Section::Http, "API_TOKEN");
+        dev.set(Section::Http, "TOKEN_RENAMED", "t0k");
+        assert!(s.save_edit(&dev).unwrap().is_empty());
+        let prod = s.load("prod").unwrap().unwrap();
+        assert!(
+            prod.get(Section::Env, "FEATURE").is_some(),
+            "not deleted elsewhere"
+        );
+        assert!(prod.get(Section::Http, "TOKEN_RENAMED").is_none());
+        // A new profile (no stored version) creates no keys elsewhere.
+        let mut fresh = EnvProfile::new("stage");
+        fresh.set(Section::Http, "ONLY_STAGE", "1");
+        assert!(s.save_edit(&fresh).unwrap().is_empty());
+        assert!(
+            s.load("prod")
+                .unwrap()
+                .unwrap()
+                .get(Section::Http, "ONLY_STAGE")
+                .is_none()
+        );
+        // The note the tabs show.
+        assert_eq!(copied_note(&[]), "");
+        assert_eq!(
+            copied_note(&["qa".into(), "prod".into()]),
+            " | new keys also added, empty, to qa, prod"
+        );
     }
 }

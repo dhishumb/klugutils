@@ -27,6 +27,38 @@ Settings tab and the HTTP tab.
 are called **overlays**; the Settings tab lists them as
 `overlay:<name>`. See [config.md](config.md).
 
+## A new key reaches every profile
+
+Create a key in one profile - `a` in the grid then `w`, a pasted or
+imported line, raw mode, `kludge profile set` or `import` - and it is
+added to the same part (`[http]` or `[env]`) of every other profile that
+lacks it, **empty**, with the same secret flag, so each profile shows
+the key it still has to fill. The `shared` profile is left out both
+ways: a key created there is not copied, and it never receives copies.
+The grid's status line says where they went (`saved profile dev | new
+keys also added, empty, to local, qa, prod`); `kludge profile set` prints
+`also added API_TOKEN (empty) to local, qa, prod` on stderr.
+
+Such a copy is a **placeholder**, drawn `(unset)` and dimmed in the grid.
+It changes nothing until it is filled: it is no `{{KEY}}` value (`shared`
+and the collection vars still answer, and a key nobody sets stays
+`{{KEY}}`), it does not unset an inherited variable for what the session
+spawns, and the cloud credentials ignore it. Any edit of its value -
+`Enter` in the grid, `kludge profile set`, a script update, an import,
+even one that leaves it empty - makes it an ordinary var, with an empty
+value meaning what it always did (below). Deleting or renaming a key
+stays in its profile. Keys that existed before this release are not
+copied anywhere.
+
+`kludge profile show --json` adds `"placeholder": true` to a
+placeholder's row (and nothing to the others); its value shows empty.
+`kludge profile export` / the grid's `E` / `Y` write a placeholder as a
+commented line, `# KEY=`, which an import reads as no key at all - the
+same meaning; raw mode (`R`) shows it as `KEY=` and keeps it a
+placeholder while the line stays empty. A config bundle keeps the flag
+(`placeholder = true`), and a bundle's placeholder never replaces a
+value you have.
+
 ## Which profile is active
 
 Every terminal (session) has its **own** active profile, shown in the
@@ -61,11 +93,11 @@ order of precedence:
 5. the folder's and the collection's vars (the collection's are edited
    in the HTTP sidebar).
 
-An **empty** value: one of the seeded cloud keys left empty is unset -
-it neither substitutes as `""` nor hides the `shared` profile's or a
-collection's value, so `{{AWS_REGION}}` stays visible as `{{AWS_REGION}}`
-until something sets it. Any other key you set to an empty value still
-substitutes as `""`, as before.
+An **empty** value: one of the seeded cloud keys left empty, or a
+placeholder (above), is unset - it neither substitutes as `""` nor hides
+the `shared` profile's or a collection's value, so `{{AWS_REGION}}` stays
+visible as `{{AWS_REGION}}` until something sets it. Any other key you
+set to an empty value still substitutes as `""`, as before.
 
 Script updates (`bru.setVar` / `bru.setEnvVar`, a `set_vars` line) and
 `vars:post-response` values are saved to the active profile (in
@@ -96,8 +128,9 @@ environment, to what **this session** starts:
 
 A value overrides the inherited variable; an **empty value unsets it**
 (`HTTPS_PROXY=` in a profile removes a proxy for that terminal's
-children) - except the seven seeded cloud keys, where empty means "not
-set here" and the variable is inherited as it was. Secrets are just values here - masked on screen only.
+children) - except the seeded cloud keys and placeholders (a key created
+in another profile, not filled here), where empty means "not set here"
+and the variable is inherited as it was. Secrets are just values here - masked on screen only.
 
 Switching profile applies to what starts afterwards; a shell already
 running in the inline terminal keeps the environment it started with
@@ -259,6 +292,7 @@ kludge profile show dev --http --reveal      # the http part, real values
 kludge profile show dev --json               # [{part, key, value, secret, masked}]
 printf %s "$TOKEN" | kludge profile set dev API_TOKEN --env   # one key, value on stdin
 printf %s x | kludge profile set dev BASE_URL                 # the part that has it
+printf %s v | kludge profile set dev NEW_KEY --http           # new: also added, empty, to the others
 kludge profile set dev NOTE --http --plain < note.txt         # --secret / --plain set the flag
 kludge profile unset dev OLD_KEY OTHER_KEY   # all or nothing
 ```

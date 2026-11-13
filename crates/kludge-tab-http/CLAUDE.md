@@ -435,7 +435,15 @@ inner, `inherit.rs`), the `shared` profile's `env` then `http` part (when it exi
 active profile's `env` then `http` part — so `http` beats `env` and the
 active profile beats `shared`. `resolve_vars(text)` is the same map,
 public for tests. `{{var}}` hover hint in the footer shows the resolved
-value while editing — `********` for a secret (in either part).
+value while editing — `********` for a secret (in either part). A
+placeholder (a key created in another profile, copied here empty;
+`EnvVar::is_unset`) is left out of `active_env_vars_map` like an empty
+seeded cloud key, so `shared` and the collection vars still answer;
+`--var`, a script's update and an extract (`x`) clear the flag. The
+Profiles grid's `w` and raw mode save through `save_env_edit`
+(`EnvStore::save_edit`: the new keys reach the other profiles; the
+status adds `copied_note`); script updates keep `save_env`. Test:
+`a_placeholder_overrides_neither_shared_nor_a_collection_var`.
 
 Profiles come from `EnvStore`: `envs: Vec<Env>` is every profile (`Env
 { name, http, env, cookies }`, the cookie jar parsed), `env_active` is
