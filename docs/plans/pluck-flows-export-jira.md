@@ -286,3 +286,15 @@ See Design 1-2 and the 3.25.3 tests; the rules are as for 3.23.0.
    - `entry_taken` matches ``entry `x` exists in … --replace``.
    No change.
 - **To check live after installing:** `http entries <c> --json` on a real collection, an export to a scratch path, and a dry-run curl import against the flows collection on the work Mac.
+
+## Pluck 3.27.0 (2026-11-12): typed bookmarks, Hurl export
+- **The user asked:**
+  - "we have exports as postman, curl. can we also do hurl exports";
+  - "for ermine. can we also get bookmarks to show". Asked what they meant, they chose "typing finds bookmarks".
+- **Bookmarks:**
+  - Browser's top lists matching bookmarks (at most 5, then `N more in Bookmarks`); the main-menu search lists at most 3.
+  - Loaded at most once per panel show, only while Ermine runs.
+- **Hurl:** Kludge 8.2.0 adds `http export --format hurl`, alongside its other changes (`<leader> <leader> q`, profile keys copied to every profile, editor scroll speed). Kludge's session installs 8.2.0 itself.
+  - The file: `{{KEY}}` kept, a `# Variables: hurl --variable … --secret …` header, and entries as `[Options] variable:`.
+  - Same `--json` result, with `format: "hurl"`. Pluck gates the Hurl choice on ≥ 8.2.0.
+- **Next install order:** Kludge 8.2.0 (by its session), Issei 3.1.0, Pluck 3.27.0.
