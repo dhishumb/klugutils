@@ -448,6 +448,18 @@ impl HelpState {
         self.cursor = next as usize;
     }
 
+    /// Select the category titled `title` (browse mode, first row);
+    /// false, and nothing changed, when there is none.
+    pub fn select_category(&mut self, title: &str) -> bool {
+        let Some(i) = self.categories.iter().position(|c| c == title) else {
+            return false;
+        };
+        self.mode = HelpMode::Browse;
+        self.category = i;
+        self.cursor = 0;
+        true
+    }
+
     pub fn move_category(&mut self, delta: i32) {
         if self.categories.is_empty() {
             return;

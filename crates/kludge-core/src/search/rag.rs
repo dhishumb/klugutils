@@ -440,6 +440,7 @@ pub const RAG_HERE: &[HereKey] = &[
         "mode",
         "Cycle Files | Text | Vector | RAG | Ask, keeping the query",
     ),
+    ("F1", "help", "This help, on the current mode's keys"),
     (
         "Esc",
         "back / close",
@@ -451,9 +452,9 @@ pub const RAG_HERE: &[HereKey] = &[
 /// rows, what acts on them. Built from [`RAG_HERE`].
 pub fn footer_keys(in_rows: bool) -> String {
     let pick: &[&str] = if in_rows {
-        &["= / -", "w", "d", "F2", "Enter", "Esc"]
+        &["= / -", "w", "F1", "d", "F2", "Enter", "Esc"]
     } else {
-        &["Down / Up", "F2", "Tab", "Enter", "Esc"]
+        &["Down / Up", "F2", "F1", "Tab", "Enter", "Esc"]
     };
     let mut out: Vec<String> = Vec::new();
     for k in pick {
@@ -840,10 +841,13 @@ mod tests {
         let rows = footer_keys(true);
         assert_eq!(
             rows,
-            "= / - budget | w why | d design | F2 to chat | Enter open | Esc back / close "
+            "= / - budget | w why | F1 help | d design | F2 to chat | Enter open | Esc back / close "
         );
         let query = footer_keys(false);
-        assert!(query.starts_with("Down / Up rows | F2 to chat"), "{query}");
+        assert!(
+            query.starts_with("Down / Up rows | F2 to chat | F1 help"),
+            "{query}"
+        );
         let section = kludge_tab_api::here_section("Workspace search - RAG", RAG_HERE);
         assert_eq!(section.bindings.len(), RAG_HERE.len());
     }

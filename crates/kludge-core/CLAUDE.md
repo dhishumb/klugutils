@@ -1583,12 +1583,47 @@ also narrows rg's search path); RAG / Ask filter the neighbourhood
 | `F6` | Root form: search another folder (see **The root**) |
 | `F7` | Filter form: types / include globs / exclude globs / path prefix |
 | `i` (Vector / RAG / Ask) | Only while the results say `no index for <root> (press i to index it)` (Vector: `nothing indexed yet ...`): index the root on a worker (`search/index_job.rs`, `Index::index_repo_with_progress`), footer `indexing N/M files`, then re-run the query / re-ask. Anywhere else `i` is query text |
+| `F1` | Help: the `?` modal opens **over** the search modal on the current mode's section ("Workspace search - Files / Text / Vector / RAG / Ask", `search::help_title`), in every state (a form, the replace line, RAG's rows); `Esc` there gives the search back as it was. `SearchKeyOutcome::Help(title)` -> `App::open_help` + `HelpState::select_category`. The help takes keys first and draws after the search, so nothing closes. `?` stays query text |
 | `Esc` | Close (RAG rows: back to the query first) |
 
 The modal owns **every** key while open (checked in
 `handle_event_inner` right after the palette), so `q`, digits, the
-leader, F-keys and modified keys don't leak to the shell or the tab.
+leader, F-keys and modified keys don't leak to the shell or the tab -
+`F1` is its own (help on the mode's section, above).
 There are no Ctrl or Alt bindings.
+
+**Key hints and help, one table per mode.** Each mode has a `HereKey`
+table - `files::FILES_HERE`, `grep::TEXT_HERE`, `vector::VECTOR_HERE`,
+`rag::RAG_HERE`, `ask::ASK_HERE` (`search::here_table`) - that feeds
+both the footer's right side (each module's `footer_keys`, picked
+through `search::footer_from`) and the `?` modal's "Workspace search -
+<mode>" section (`search::help_section`, listed in
+`global_help_sections` after the generic "Workspace search" one), so
+the two can't drift; `help_reference.md` holds them (re-bless it when a
+table changes). `F1 help` is the **third hint of every footer**
+(`render::mode_footer_keys`, RAG's rows too): Files `F6 folder | F7
+filter | F1 help | Tab mode | Enter open | Esc close`; Text `F6 folder
+| F7 filter | F1 help | F2 replace | Tab mode | Enter open | Esc
+close`; Vector `Tab mode | Up / Down select | F1 help | S-Up / S-Down
+scroll | Enter open | Esc close`; RAG `Down / Up rows | F2 to chat | F1
+help | Tab mode | Enter open | Esc back / close` (rows: `= / - budget |
+w why | F1 help | d design | F2 to chat | Enter open | Esc back /
+close`); Ask `Enter ask | F2 to chat | F1 help | F6 folder | Tab mode |
+Esc close` (`F2 to chat` only once an answer is done,
+`can_send_to_chat`; before: `Enter ask | F6 folder | F1 help | Tab mode
+| Esc close`). Most useful first, one rule for every footer (the replace
+line's own hints too): `render::fit_hints_right` drops hints from the
+right while more than `KEPT_HINTS` (3) are left, keeping the left count
+| backend | time whole, then cuts the left for those three, so `F1
+help` never goes; with no room for any, the stats alone. Over an
+**empty query** (nothing typed, not even a token) Files and Text draw a
+dim block of three lines at the top of the results, each cut to the
+pane on its own (`render::empty_query_hint` / `empty_query_lines`,
+`search::EMPTY_QUERY_HINT`): `type to search  (F1 help)`, `narrow:
+in:src/  t:py  g:*.rs  !g:*_test.py`, `F6 another folder  F7 filter
+form` - all three whole in the 46-column pane of a 120-column terminal;
+in Files the walk's list starts below it, in Text it replaces the old
+"type to grep" line. The first key typed takes it away.
 
 **Vector mode (`search/vector.rs`) - the vectors alone.** Rows
 (`vector::row_text`, ASCII): `0.62  code  repo:path:start-end  kind
@@ -1629,11 +1664,11 @@ them. The selection is a section (`selected` indexes `Packed::
 sections`); the preview pane shows the anchored file at its line, or a
 note's / anchor-less hub's text. Footer left: `rag::footer` = `<Packed::
 summary()> | ~T tokens of B, L left out` (`(no cap)` for budget 0) then
-the timing / note; right: `rag::footer_keys` (`= / - budget | w why | d
-design | F2 to chat | Enter open | Esc back / close` in the rows, `Down /
-Up rows | F2 to chat | Tab mode | Enter open | Esc back / close` in the
-query), the first two kept when the line is tight (the summary is cut
-for them). The keys come from one `HereKey` table, `rag::RAG_HERE`,
+the timing / note; right: `rag::footer_keys` (`= / - budget | w why | F1
+help | d design | F2 to chat | Enter open | Esc back / close` in the
+rows, `Down / Up rows | F2 to chat | F1 help | Tab mode | Enter open |
+Esc back / close` in the query), the first three kept when the line is
+tight (the summary is cut for them). The keys come from one `HereKey` table, `rag::RAG_HERE`,
 which is also the `?` modal's "Workspace search - RAG" section
 (`global_help_sections`; the modal itself owns `?` as query text).
 
@@ -1674,7 +1709,7 @@ chat input, which shows `[1 attachment(s) queued …]`. It never touches
 user sends, and other sessions see nothing queued. Anywhere else (other
 modes, still streaming, failed) `F2` is swallowed, so the user's own
 `F2 = chat.focus` mapping never fires under the modal. The footer shows
-`F2 send to chat` while it's available.
+`F2 to chat` while it's available.
 
 **Threading — rules worth keeping:**
 
@@ -1728,7 +1763,10 @@ the panel is under 100 columns; footer: count | backend (`nucleo` /
 — replaced by `indexing N/M files` while `i` runs, then by its result
 (`indexed N file(s), M chunk(s) added` / `index failed: ...`) or a
 `--root:` note. The `F6` / `F7` forms draw centred over the panel.
-Glyph-guard screens: `search`, `search:chips`, `search:root-form`,
+Glyph-guard screens: `search` (Files over an empty query: the hint
+block above the walk, Files' keys), `search:text-empty`, `search:help`
+(`F1` over the modal), `search:ask-empty` (Ask's keys with no answer),
+`search:chips`, `search:root-form`,
 `search:filter-form`, `search:rag-empty`, `search:indexing`, `search:rag` (a packed neighbourhood - a linked decision note and two chunks, `rag::sample_neighbourhood` - with the rows focused), `search:vector` (`vector::sample_rows`: two code rows and a note, the note selected with its body in the preview), `search:ask` (an answer over that pack).
 
 Tests: the pure helpers (`Ranker::rank`, `text_pattern`, `due` /
@@ -1742,7 +1780,11 @@ two-session isolation, Ask → `F2` → chat (queued on this view only),
 and `grep_root_and_the_search_session_outlive_one_open`; `search::tests`
 drive a `SearchModal` over isolated services with a fake embedder for
 the empty states, `i`, `F6`, `F7`, the RAG rows / budget / `Enter` / `w` / `d` / `F2` (`rag_rows_are_the_packed_sections_and_the_budget_repacks`, `rag_enter_why_design_and_f2`; the shell side `rag_keys_run_chat_commands_and_f2_queues_the_pack`), tokens on a monorepo fixture (Files
-and Text with both `rg` and in-process) and exclusions. `measure_idle_redraws_with_the_modal_open`
+and Text with both `rg` and in-process) and exclusions. The key hints:
+`render::tests::{files_text_and_ask_footers_come_from_their_tables,
+tight_footers_cut_hints_from_the_right, the_empty_query_block_is_three_short_lines}`, `search::tests::{the_empty_query_line_shows_only_over_an_empty_query,
+every_mode_footer_shows_its_keys, f1_asks_for_the_modes_help_section}`,
+the shell's `search_tests::f1_opens_help_on_the_modes_section`. `measure_idle_redraws_with_the_modal_open`
 (`#[ignore]`) runs the real session loop against a counting frontend.
 `measure_idle_cpu_with_every_tab_built` (`#[ignore]`, run alone in
 `--release`) is the idle-cost measurement for background polling: five

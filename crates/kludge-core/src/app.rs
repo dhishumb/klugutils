@@ -1320,6 +1320,15 @@ impl App {
                 self.search = None;
                 self.open_tab_at("notes", &kludge_kg::code_links::note_target(&id, 1));
             }
+            SearchKeyOutcome::Help(title) => {
+                // `F1`: the `?` modal over the search modal (it takes
+                // keys first and draws on top), on the mode's section;
+                // `Esc` there comes back to the search as it was.
+                self.open_help();
+                if let Some(h) = self.help.as_mut() {
+                    h.select_category(title);
+                }
+            }
         }
     }
 
@@ -3695,16 +3704,23 @@ fn global_help_sections() -> Vec<HelpSection> {
                     "t:py g:a/** !g:*_test.py in:src/",
                     "Filter tokens in the query (override the F7 form)",
                 ),
+                (
+                    "F1",
+                    "This help, on the current mode's section (? is query text in the modal)",
+                ),
                 ("Esc", "Close the modal"),
             ],
         },
-        // RAG mode: what the chat would send, and acting on it.
-        // Vector mode: every root's chunks and every note, by cosine.
-        kludge_tab_api::here_section(
-            "Workspace search - Vector",
-            crate::search::vector::VECTOR_HERE,
-        ),
-        kludge_tab_api::here_section("Workspace search - RAG", crate::search::rag::RAG_HERE),
+        // One section per mode, each from the mode's `HereKey` table
+        // (the footer's hints come from the same table): Files (fuzzy
+        // paths), Text (grep, replace), Vector (every root's chunks and
+        // every note, by cosine), RAG (what the chat would send, and
+        // acting on it), Ask (a one-shot answer over the pack).
+        crate::search::help_section(SearchMode::Files),
+        crate::search::help_section(SearchMode::Text),
+        crate::search::help_section(SearchMode::Vector),
+        crate::search::help_section(SearchMode::Rag),
+        crate::search::help_section(SearchMode::Ask),
         HelpSection {
             title: "Session switcher",
             bindings: vec![
@@ -4577,8 +4593,13 @@ mod search_tests {
         assert!(!app.leader.is_pending(), "Space must not arm the leader");
         press(&mut app, KeyCode::Char('?'), NONE);
         assert!(app.help.is_none(), "? is query text here");
+        // F1 is the modal's own help key: the `?` modal opens over it and
+        // `Esc` there gives the search back as it was.
         press(&mut app, KeyCode::F(1), NONE);
-        assert!(app.help.is_none(), "F1 doesn't reach the shell either");
+        assert!(app.help.is_some(), "F1 opens help over the modal");
+        assert!(app.search.is_some(), "the search stays open under it");
+        press(&mut app, KeyCode::Esc, NONE);
+        assert!(app.help.is_none());
         press(&mut app, KeyCode::Char('i'), NONE);
         assert!(!app.chat_focused, "i must not focus chat");
         assert_eq!(app.search.as_ref().unwrap().query, "q1 ?i");
@@ -4593,6 +4614,49 @@ mod search_tests {
         assert!(app.search.is_none());
         assert_eq!(app.active, 1);
         assert!(!app.quit);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `F1` in the modal opens the `?` modal on the current mode's
+    /// "Workspace search - <mode>" section - in every mode, under a form
+    /// too - and closing it leaves the search, query and mode, as it was.
+    #[test]
+    fn f1_opens_help_on_the_modes_section() {
+        let dir = crate::search::test_dir("f1-help");
+        let mut app = test_app(test_services(), dir.clone());
+        app.set_active(1);
+        press(&mut app, KeyCode::F(3), NONE);
+        for c in "abc".chars() {
+            press(&mut app, KeyCode::Char(c), NONE);
+        }
+        for (mode, title) in [
+            (SearchMode::Files, "Workspace search - Files"),
+            (SearchMode::Text, "Workspace search - Text"),
+            (SearchMode::Vector, "Workspace search - Vector"),
+            (SearchMode::Rag, "Workspace search - RAG"),
+            (SearchMode::Ask, "Workspace search - Ask"),
+        ] {
+            assert_eq!(app.search.as_ref().unwrap().mode, mode);
+            press(&mut app, KeyCode::F(1), NONE);
+            let help = app.help.as_ref().expect("F1 opens help");
+            assert_eq!(help.categories[help.category], title, "{mode:?}");
+            assert_eq!(help.cursor, 0);
+            // Keys go to the help while it is up, not the query.
+            press(&mut app, KeyCode::Char('j'), NONE);
+            assert_eq!(app.search.as_ref().unwrap().query, "abc");
+            press(&mut app, KeyCode::Esc, NONE);
+            assert!(app.help.is_none(), "Esc closes the help");
+            let m = app.search.as_ref().expect("the search is still open");
+            assert_eq!((m.mode, m.query.as_str()), (mode, "abc"));
+            press(&mut app, KeyCode::Tab, NONE);
+        }
+        // Under the F7 form too; the form is still there afterwards.
+        press(&mut app, KeyCode::F(7), NONE);
+        press(&mut app, KeyCode::F(1), NONE);
+        let help = app.help.as_ref().expect("F1 under a form");
+        assert_eq!(help.categories[help.category], "Workspace search - Files");
+        press(&mut app, KeyCode::Esc, NONE);
+        assert!(app.search.as_ref().unwrap().overlay.is_some());
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -7579,7 +7643,48 @@ mod glyph_guard_tests {
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-        out.push(("search".into(), snapshot(&mut app, W, H)));
+        {
+            // Files over an empty query: the hint block above the walk,
+            // the mode's keys in the footer.
+            let buf = snapshot(&mut app, W, H);
+            let text = screen_text(&buf);
+            assert!(
+                text.contains("narrow: in:src/  t:py  g:*.rs  !g:*_test.py"),
+                "{text}"
+            );
+            assert!(text.contains("F6 folder | F7 filter | F1 help | Tab mode"), "{text}");
+            out.push(("search".into(), buf));
+        }
+        // Text over an empty query, then F1: the `?` modal over the
+        // search, on the Text section.
+        if let Some(m) = app.search.as_mut() {
+            m.mode = SearchMode::Text;
+        }
+        {
+            let buf = snapshot(&mut app, W, H);
+            let text = screen_text(&buf);
+            assert!(text.contains("type to search  (F1 help)"), "{text}");
+            assert!(text.contains("F7 filter | F1 help | F2 replace"), "{text}");
+            out.push(("search:text-empty".into(), buf));
+        }
+        press(&mut app, KeyCode::F(1), NONE);
+        assert!(app.help.is_some(), "F1 opens help over the search");
+        out.push(("search:help".into(), snapshot(&mut app, W, H)));
+        press(&mut app, KeyCode::Esc, NONE);
+        assert!(app.help.is_none() && app.search.is_some());
+        // Ask before a question: its keys, no `F2 to chat` yet.
+        if let Some(m) = app.search.as_mut() {
+            m.mode = SearchMode::Ask;
+        }
+        {
+            let buf = snapshot(&mut app, W, H);
+            let text = screen_text(&buf);
+            assert!(text.contains("Enter ask | F6 folder | F1 help"), "{text}");
+            out.push(("search:ask-empty".into(), buf));
+        }
+        if let Some(m) = app.search.as_mut() {
+            m.mode = SearchMode::Files;
+        }
         // Filter chips in the header (tokens; one unknown type).
         for c in "t:py t:nosuch g:services/a/** !g:*_test.py in:src/ x".chars() {
             press(&mut app, KeyCode::Char(c), NONE);
@@ -7678,7 +7783,12 @@ mod glyph_guard_tests {
             m.ask.sources = p.sections;
             m.ask.status = crate::search::ask::AskStatus::Done;
         }
-        out.push(("search:ask".into(), snapshot(&mut app, W, H)));
+        {
+            let buf = snapshot(&mut app, W, H);
+            let text = screen_text(&buf);
+            assert!(text.contains("Enter ask | F2 to chat | F1 help"), "{text}");
+            out.push(("search:ask".into(), buf));
+        }
         // Text mode's replace preview (F2), reviewing, one hit excluded.
         if let Some(m) = app.search.as_mut() {
             m.indexing = None;
@@ -7875,6 +7985,9 @@ mod glyph_guard_tests {
             "session-switch",
             "palette",
             "search",
+            "search:text-empty",
+            "search:help",
+            "search:ask-empty",
             "search:chips",
             "search:rag-empty",
             "search:indexing",

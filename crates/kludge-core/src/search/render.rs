@@ -309,50 +309,73 @@ fn footer_line(m: &SearchModal, width: u16) -> Line<'static> {
         }
     } else if m.mode == SearchMode::Rag {
         super::rag::footer_keys(m.rag_rows)
-    } else if m.mode == SearchMode::Vector {
-        super::vector::footer_keys()
-    } else if m.mode == SearchMode::Text && !m.text.hits.is_empty() {
-        "F2 replace | Tab mode | Up/Down select | S-Up/Down scroll | Enter open | Esc close ".into()
-    } else if m.can_send_to_chat() {
-        "F2 send to chat | Tab mode | Up/Down select | S-Up/Down scroll | Enter open | Esc close "
-            .into()
     } else {
-        "Tab mode | Up/Down select | S-Up/Down scroll | Enter open | Esc close ".into()
+        mode_footer_keys(m.mode, m.can_send_to_chat())
     };
+    // Most useful first, cut from the right; the first three (`F1 help`
+    // is always third) stay, the stats cut for them when tight.
     let width = width as usize;
-    // RAG's first two hints (`= / - budget | w why` in the rows) stay:
-    // a long summary is cut for them instead.
-    let left = if m.mode == SearchMode::Rag {
-        let room = width.saturating_sub(first_hints(&keys).chars().count() + 1);
-        fit(&left, room)
-    } else {
-        left
-    };
-    Line::from(footer_spans(left, &keys, width))
+    let (left, keys) = fit_hints_right(&left, &keys, width);
+    Line::from(footer_pair(left, keys, width))
 }
 
-/// The first two ` | `-separated hints of `keys`, with the trailing space.
-fn first_hints(keys: &str) -> String {
-    let parts: Vec<&str> = keys.trim_end().split(" | ").collect();
-    format!("{} ", parts[..parts.len().min(2)].join(" | "))
+/// A mode's footer key hints, from its `HereKey` table (`files::
+/// FILES_HERE`, `grep::TEXT_HERE`, `vector::VECTOR_HERE`, `rag::
+/// RAG_HERE` - its query form; the rows' is `rag::footer_keys(true)` -
+/// and `ask::ASK_HERE`; `can_send`: a finished answer, so Ask's `F2 to
+/// chat` shows). `F1 help` is the third hint of every one.
+pub fn mode_footer_keys(mode: SearchMode, can_send: bool) -> String {
+    match mode {
+        SearchMode::Files => super::files::footer_keys(),
+        SearchMode::Text => super::grep::footer_keys(),
+        SearchMode::Vector => super::vector::footer_keys(),
+        SearchMode::Rag => super::rag::footer_keys(false),
+        SearchMode::Ask => super::ask::footer_keys(can_send),
+    }
 }
 
-/// The footer's stats on the left and key hints on the right. The
-/// spelled-out hints run longer than the old arrow glyphs did, so when
-/// they don't fit the scroll hint goes first, then all but the first two
-/// hints, then all of them.
-fn footer_spans(left: String, keys: &str, width: usize) -> Vec<Span<'static>> {
-    const SCROLL: &str = "S-Up/Down scroll | ";
+/// Hints [`fit_hints_right`] never drops for the stats: a mode's first
+/// two and `F1 help`.
+const KEPT_HINTS: usize = 3;
+
+/// Fit `left` (count / backend / time) and the hints `keys` on one line
+/// of `width`: hints are dropped from the right while more than
+/// [`KEPT_HINTS`] are left; if those still don't fit, `left` is cut for
+/// them. Returns the left text and the hints (with their trailing space,
+/// or empty when no hint fits).
+pub fn fit_hints_right(left: &str, keys: &str, width: usize) -> (String, String) {
+    let parts: Vec<&str> = keys
+        .trim_end()
+        .split(" | ")
+        .filter(|p| !p.is_empty())
+        .collect();
     let used = left.chars().count();
-    let short = keys.replace(SCROLL, "");
-    let first_two = first_hints(&short);
-    let keys = [keys.to_string(), short, first_two]
-        .into_iter()
-        .find(|k| used + k.chars().count() < width);
+    let mut n = parts.len();
+    while n > 0 {
+        let k = format!("{} ", parts[..n].join(" | "));
+        if used + k.chars().count() < width {
+            return (left.to_string(), k);
+        }
+        if n <= KEPT_HINTS {
+            break;
+        }
+        n -= 1;
+    }
+    let k = format!("{} ", parts[..n].join(" | "));
+    let room = width.saturating_sub(k.chars().count() + 1);
+    if n == 0 || room < 4 {
+        // Too narrow for any hint: the stats alone.
+        return (fit(left, width), String::new());
+    }
+    (fit(left, room), k)
+}
+
+/// The stats left and `keys` right-aligned in `width`.
+fn footer_pair(left: String, keys: String, width: usize) -> Vec<Span<'static>> {
+    let used = left.chars().count() + keys.chars().count();
     let mut spans = vec![Span::styled(left, Style::default().fg(Color::Gray))];
-    if let Some(keys) = keys {
-        let gap = width - used - keys.chars().count();
-        spans.push(Span::raw(" ".repeat(gap)));
+    if !keys.is_empty() {
+        spans.push(Span::raw(" ".repeat(width.saturating_sub(used))));
         spans.push(Span::styled(keys, Style::default().fg(Color::DarkGray)));
     }
     spans
@@ -431,8 +454,59 @@ fn rel(m: &SearchModal, p: &std::path::Path) -> String {
     p.strip_prefix(&m.root).unwrap_or(p).display().to_string()
 }
 
+/// The line Files and Text draw at the top of the results while the
+/// query is empty (nothing typed, not even a filter token); `None`
+/// otherwise and in the other modes.
+pub fn empty_query_hint(m: &SearchModal) -> Option<&'static [&'static str]> {
+    let typed = !m.query.trim().is_empty();
+    match m.mode {
+        SearchMode::Files | SearchMode::Text if !typed && m.replace.is_none() => {
+            Some(super::EMPTY_QUERY_HINT)
+        }
+        _ => None,
+    }
+}
+
+/// The empty-query block's lines as drawn in a pane `width` wide: each
+/// one space in and cut to the width; at most `height` of them.
+pub fn empty_query_lines(hint: &[&str], width: u16, height: u16) -> Vec<String> {
+    let room = (width as usize).saturating_sub(1);
+    hint.iter()
+        .take(height as usize)
+        .map(|l| format!(" {}", fit(l, room)))
+        .collect()
+}
+
 fn render_results(m: &SearchModal, frame: &mut Frame, area: Rect) {
     if area.height == 0 || area.width == 0 {
+        return;
+    }
+    // Over an empty query: a short dim block of what to type, the filter
+    // tokens and which keys pick the folder / filter; the list (the
+    // walk, in Files) below it.
+    let hint = empty_query_hint(m);
+    let area = match hint {
+        Some(h) => {
+            let lines: Vec<Line<'static>> = empty_query_lines(h, area.width, area.height)
+                .into_iter()
+                .map(|l| {
+                    Line::from(Span::styled(
+                        l,
+                        Style::default().fg(Color::DarkGray).italic(),
+                    ))
+                })
+                .collect();
+            let n = lines.len() as u16;
+            frame.render_widget(Paragraph::new(lines), Rect { height: n, ..area });
+            Rect {
+                y: area.y + n,
+                height: area.height - n,
+                ..area
+            }
+        }
+        None => area,
+    };
+    if area.height == 0 {
         return;
     }
     let w = area.width as usize;
@@ -478,6 +552,9 @@ fn render_results(m: &SearchModal, frame: &mut Frame, area: Rect) {
             if m.text.hits.is_empty() {
                 let msg = if let Some(e) = &m.text.error {
                     e.clone()
+                } else if hint.is_some() {
+                    // The empty-query line above says what to type.
+                    return;
                 } else if m.query_text().trim().is_empty() {
                     "type to grep this workspace (regex, or literal if it isn't one)".into()
                 } else if m.text.rx.is_some()
@@ -860,22 +937,146 @@ mod tests {
         assert_eq!(scroll_top(99, 100, 10), 90);
     }
 
+    /// Files, Text and Ask hint their keys like RAG and Vector do: each
+    /// from its mode's `HereKey` table, the `?` section built from the
+    /// same table.
     #[test]
-    fn footer_hints_drop_the_scroll_entry_before_vanishing() {
+    fn files_text_and_ask_footers_come_from_their_tables() {
+        assert_eq!(
+            mode_footer_keys(SearchMode::Files, false),
+            "F6 folder | F7 filter | F1 help | Tab mode | Enter open | Esc close "
+        );
+        assert_eq!(
+            mode_footer_keys(SearchMode::Text, false),
+            "F6 folder | F7 filter | F1 help | F2 replace | Tab mode | Enter open | Esc close "
+        );
+        assert_eq!(
+            mode_footer_keys(SearchMode::Ask, true),
+            "Enter ask | F2 to chat | F1 help | F6 folder | Tab mode | Esc close "
+        );
+        // F2 only says "to chat" once there is an answer to send.
+        assert_eq!(
+            mode_footer_keys(SearchMode::Ask, false),
+            "Enter ask | F6 folder | F1 help | Tab mode | Esc close "
+        );
+        assert_eq!(
+            mode_footer_keys(SearchMode::Vector, false),
+            "Tab mode | Up / Down select | F1 help | S-Up / S-Down scroll | Enter open | Esc close "
+        );
+        assert_eq!(
+            mode_footer_keys(SearchMode::Rag, false),
+            "Down / Up rows | F2 to chat | F1 help | Tab mode | Enter open | Esc back / close "
+        );
+        // `F1 help` is the third hint of every footer (RAG's rows too),
+        // so the right-trim never drops it.
+        let mut footers: Vec<String> = [
+            SearchMode::Files,
+            SearchMode::Text,
+            SearchMode::Vector,
+            SearchMode::Rag,
+            SearchMode::Ask,
+        ]
+        .into_iter()
+        .flat_map(|m| [mode_footer_keys(m, true), mode_footer_keys(m, false)])
+        .collect();
+        footers.push(super::super::rag::footer_keys(true));
+        for f in &footers {
+            assert_eq!(f.split(" | ").nth(2), Some("F1 help"), "{f}");
+        }
+        for mode in [
+            SearchMode::Files,
+            SearchMode::Text,
+            SearchMode::Vector,
+            SearchMode::Rag,
+            SearchMode::Ask,
+        ] {
+            let table = super::super::here_table(mode);
+            let keys: Vec<&str> = table.iter().map(|(k, _, _)| *k).collect();
+            let mut dedup = keys.clone();
+            dedup.sort();
+            dedup.dedup();
+            assert_eq!(dedup.len(), keys.len(), "{mode:?}: a key twice");
+            assert!(keys.contains(&"F1"), "{mode:?}: F1 help missing");
+            assert!(keys.contains(&"Tab") && keys.contains(&"Esc"), "{mode:?}");
+            for k in &keys {
+                for word in k.split([' ', '/']) {
+                    let single = word.chars().count() == 1;
+                    assert!(
+                        !single || !word.chars().all(|c| c.is_ascii_uppercase()),
+                        "{mode:?}: capital binding {word}"
+                    );
+                    assert!(word.is_ascii(), "{mode:?}: {word}");
+                }
+            }
+            let section = super::super::help_section(mode);
+            assert_eq!(section.title, super::super::help_title(mode));
+            assert_eq!(section.bindings.len(), table.len());
+            // Every footer hint is a row of the table.
+            for hint in mode_footer_keys(mode, true)
+                .trim_end()
+                .split(" | ")
+                .filter(|h| !h.is_empty())
+            {
+                assert!(
+                    table.iter().any(|(k, s, _)| format!("{k} {s}") == hint),
+                    "{mode:?}: {hint}"
+                );
+            }
+        }
+    }
+
+    /// A tight footer drops hints from the right, never the stats, until
+    /// two are left; then the stats are cut for those two.
+    #[test]
+    fn tight_footers_cut_hints_from_the_right() {
+        let keys = mode_footer_keys(SearchMode::Files, false);
+        let left = " 12 / 3400 paths | nucleo | walk 41 ms | rank 0.3 ms";
+        // Room for everything.
+        let (l, k) = fit_hints_right(left, &keys, 130);
+        assert_eq!((l.as_str(), k.as_str()), (left, keys.as_str()));
+        // 106 is the modal's inner width in a 120-column terminal.
+        let (l, k) = fit_hints_right(left, &keys, 106);
+        assert_eq!(l, left);
+        assert_eq!(k, "F6 folder | F7 filter | F1 help | Tab mode ");
+        assert!(l.chars().count() + k.chars().count() < 106);
+        // Narrower: the first three (F1 help among them) stay, the
+        // stats are cut for them.
+        for w in [80, 50] {
+            let (l, k) = fit_hints_right(left, &keys, w);
+            assert_eq!(k, "F6 folder | F7 filter | F1 help ", "{w}");
+            assert!(l.ends_with("...") && l.chars().count() + k.chars().count() < w);
+        }
+        // Too narrow for any hint: the stats alone, cut.
+        let (l, k) = fit_hints_right(left, &keys, 20);
+        assert_eq!((l.chars().count(), k.as_str()), (20, ""));
         let text =
             |sp: Vec<Span<'static>>| sp.iter().map(|s| s.content.to_string()).collect::<String>();
-        let keys = "Tab mode | Up/Down select | S-Up/Down scroll | Enter open | Esc close ";
-        let left = " 2 / 2 paths | nucleo | walk 2 ms | rank 0.0 ms".to_string();
-        let wide = text(footer_spans(left.clone(), keys, 130));
-        assert!(wide.ends_with(keys) && wide.chars().count() == 130);
-        // 108 is the modal's inner width in a 120-column terminal.
-        let mid = text(footer_spans(left.clone(), keys, 108));
-        assert!(
-            mid.ends_with("Tab mode | Up/Down select | Enter open | Esc close "),
-            "{mid:?}"
+        let (l, k) = fit_hints_right(left, &keys, 106);
+        let line = text(footer_pair(l, k, 106));
+        assert_eq!(line.chars().count(), 106);
+        assert!(line.ends_with("Tab mode "), "{line:?}");
+    }
+
+    /// The empty-query block: three lines, each one space in and cut to
+    /// the pane on its own (the short ones whole in the 46-column pane
+    /// of a 120-column terminal), never more lines than the pane holds.
+    #[test]
+    fn the_empty_query_block_is_three_short_lines() {
+        let hint = super::super::EMPTY_QUERY_HINT;
+        let lines = empty_query_lines(hint, 46, 30);
+        assert_eq!(
+            lines,
+            [
+                " type to search  (F1 help)",
+                " narrow: in:src/  t:py  g:*.rs  !g:*_test.py",
+                " F6 another folder  F7 filter form",
+            ]
         );
-        assert_eq!(mid.chars().count(), 108);
-        assert_eq!(text(footer_spans(left.clone(), keys, 60)), left);
+        let narrow = empty_query_lines(hint, 20, 30);
+        assert_eq!(narrow[1], " narrow: in:src/ ...");
+        assert!(narrow.iter().all(|l| l.chars().count() <= 20));
+        assert_eq!(empty_query_lines(hint, 46, 2).len(), 2);
+        assert!(empty_query_lines(hint, 46, 0).is_empty());
     }
 
     #[test]

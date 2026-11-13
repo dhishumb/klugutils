@@ -361,6 +361,56 @@ fn run_inprocess(
     let _ = tx.send((g, GrepMsg::Done));
 }
 
+/// The Text mode's keys: the footer's hints ([`footer_keys`]) and the
+/// `?` modal's "Workspace search - Text" section come from this table.
+pub const TEXT_HERE: &[kludge_tab_api::HereKey] = &[
+    (
+        "type",
+        "query",
+        "Grep the files under the root: a regex, or a literal when it isn't one (runs as you pause)",
+    ),
+    (
+        "in: t: g: !g:",
+        "narrow",
+        "Filter tokens in the query: in:src/ (path prefix), t:py (file type), g:*.rs (include glob), !g:*_test.py (exclude glob); they override the F7 form",
+    ),
+    (
+        "F6",
+        "folder",
+        "Search another folder: an absolute path, ~/x, or relative to the root (..); Up / Down walk the recent roots",
+    ),
+    (
+        "F7",
+        "filter",
+        "Filter form: types, include globs, exclude globs, path prefix (kept for the session)",
+    ),
+    (
+        "F2",
+        "replace",
+        "Replace across the hits: type the replacement ($1 groups), Enter reviews, t excludes / includes a hit, Enter applies in the Editor, Esc steps back",
+    ),
+    (
+        "Up / Down",
+        "select",
+        "Move the selection (PgUp / PgDn by ten)",
+    ),
+    ("S-Up / S-Down", "scroll", "Scroll the preview"),
+    ("Enter", "open", "Open the hit in the Editor at its line"),
+    (
+        "Tab",
+        "mode",
+        "Cycle Files | Text | Vector | RAG | Ask, keeping the query",
+    ),
+    ("F1", "help", "This help, on the current mode's keys"),
+    ("Esc", "close", "Close the modal"),
+];
+
+/// The footer's key hints, most useful first (the line is cut from the
+/// right), from [`TEXT_HERE`].
+pub fn footer_keys() -> String {
+    super::footer_from(TEXT_HERE, &["F6", "F7", "F1", "F2", "Tab", "Enter", "Esc"])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

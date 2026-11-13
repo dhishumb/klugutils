@@ -273,6 +273,51 @@ impl Ranker {
     }
 }
 
+/// The Files mode's keys: the footer's hints ([`footer_keys`]) and the
+/// `?` modal's "Workspace search - Files" section come from this table.
+pub const FILES_HERE: &[kludge_tab_api::HereKey] = &[
+    (
+        "type",
+        "query",
+        "Fuzzy-match the paths under the root (gitignore-aware); every printable key is query text",
+    ),
+    (
+        "in: t: g: !g:",
+        "narrow",
+        "Filter tokens in the query: in:src/ (path prefix), t:py (file type), g:*.rs (include glob), !g:*_test.py (exclude glob); they override the F7 form",
+    ),
+    (
+        "F6",
+        "folder",
+        "Search another folder: an absolute path, ~/x, or relative to the root (..); Up / Down walk the recent roots",
+    ),
+    (
+        "F7",
+        "filter",
+        "Filter form: types, include globs, exclude globs, path prefix (kept for the session)",
+    ),
+    (
+        "Up / Down",
+        "select",
+        "Move the selection (PgUp / PgDn by ten)",
+    ),
+    ("S-Up / S-Down", "scroll", "Scroll the preview"),
+    ("Enter", "open", "Open the selected file in the Editor"),
+    (
+        "Tab",
+        "mode",
+        "Cycle Files | Text | Vector | RAG | Ask, keeping the query",
+    ),
+    ("F1", "help", "This help, on the current mode's keys"),
+    ("Esc", "close", "Close the modal"),
+];
+
+/// The footer's key hints, most useful first (the line is cut from the
+/// right), from [`FILES_HERE`].
+pub fn footer_keys() -> String {
+    super::footer_from(FILES_HERE, &["F6", "F7", "F1", "Tab", "Enter", "Esc"])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

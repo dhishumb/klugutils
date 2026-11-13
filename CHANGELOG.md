@@ -6,6 +6,28 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- **The search modal says how to search another folder.** Files, Text
+  and Ask now hint their keys on the footer's right, as RAG and Vector
+  do, and every mode's footer names `F1 help` third: Files `F6 folder |
+  F7 filter | F1 help | Tab mode | Enter open | Esc close`, Text the
+  same with `F2 replace` after `F1 help`, Ask `Enter ask | F2 to chat |
+  F1 help | F6 folder | Tab mode | Esc close` (`F2 to chat` once an
+  answer is done), Vector `Tab mode | Up / Down select | F1 help | ...`,
+  RAG `Down / Up rows | F2 to chat | F1 help | ...`. A tight line drops
+  hints from the right and keeps the count / backend / time, down to
+  the first three. Over an empty query Files and Text show a short dim
+  block at the top of the results - `type to search  (F1 help)`,
+  `narrow: in:src/  t:py  g:*.rs  !g:*_test.py`, `F6 another folder  F7
+  filter form` - with the file list below it in Files; the first key
+  typed takes it away.
+- **`F1` in the search modal opens help on that mode's keys.** The `?`
+  modal opens over the search on "Workspace search - Files / Text /
+  Vector / RAG / Ask" (`?` itself is query text there); `Esc` gives the
+  search back as it was. Files, Text and Ask gained their sections; the
+  footer hints and the sections come from one table per mode.
+
 ### Fixed
 
 - **Opening a project in the Editor indexes it, by every path.** Only a

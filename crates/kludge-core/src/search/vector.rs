@@ -225,12 +225,13 @@ pub const VECTOR_HERE: &[HereKey] = &[
         "mode",
         "Cycle Files | Text | Vector | RAG | Ask, keeping the query",
     ),
+    ("F1", "help", "This help, on the current mode's keys"),
     ("Esc", "close", "Close the modal"),
 ];
 
 /// The footer's key hints, from [`VECTOR_HERE`].
 pub fn footer_keys() -> String {
-    let pick = ["Tab", "Up / Down", "S-Up / S-Down", "Enter", "Esc"];
+    let pick = ["Tab", "Up / Down", "F1", "S-Up / S-Down", "Enter", "Esc"];
     let out: Vec<String> = pick
         .iter()
         .filter_map(|k| VECTOR_HERE.iter().find(|(key, _, _)| key == k))
@@ -337,7 +338,7 @@ mod tests {
     fn the_footer_comes_from_the_here_table() {
         assert_eq!(
             footer_keys(),
-            "Tab mode | Up / Down select | S-Up / S-Down scroll | Enter open | Esc close "
+            "Tab mode | Up / Down select | F1 help | S-Up / S-Down scroll | Enter open | Esc close "
         );
     }
 }

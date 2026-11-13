@@ -56,6 +56,56 @@ const PREVIEW_WINDOW: usize = 400;
 /// Largest file a preview reads.
 const PREVIEW_MAX_BYTES: u64 = 4 * 1024 * 1024;
 
+/// The `?` modal's section for a mode's keys: what `F1` in the search
+/// modal opens on (`global_help_sections` holds each).
+pub fn help_title(mode: SearchMode) -> &'static str {
+    match mode {
+        SearchMode::Files => "Workspace search - Files",
+        SearchMode::Text => "Workspace search - Text",
+        SearchMode::Vector => "Workspace search - Vector",
+        SearchMode::Rag => "Workspace search - RAG",
+        SearchMode::Ask => "Workspace search - Ask",
+    }
+}
+
+/// A mode's `HereKey` table, the source of its footer hints and its `?`
+/// section.
+pub fn here_table(mode: SearchMode) -> &'static [kludge_tab_api::HereKey] {
+    match mode {
+        SearchMode::Files => files::FILES_HERE,
+        SearchMode::Text => grep::TEXT_HERE,
+        SearchMode::Vector => vector::VECTOR_HERE,
+        SearchMode::Rag => rag::RAG_HERE,
+        SearchMode::Ask => ask::ASK_HERE,
+    }
+}
+
+/// The `?` modal's "Workspace search - <mode>" section, from the mode's
+/// table.
+pub fn help_section(mode: SearchMode) -> kludge_tab_api::HelpSection {
+    kludge_tab_api::here_section(help_title(mode), here_table(mode))
+}
+
+/// Footer hints `<key> <short> | ...` for the keys of `table` named in
+/// `pick`, in `pick`'s order, with a trailing space.
+pub(crate) fn footer_from(table: &[kludge_tab_api::HereKey], pick: &[&str]) -> String {
+    let out: Vec<String> = pick
+        .iter()
+        .filter_map(|k| table.iter().find(|(key, _, _)| key == k))
+        .map(|(key, short, _)| format!("{key} {short}"))
+        .collect();
+    format!("{} ", out.join(" | "))
+}
+
+/// The short block Files and Text show over an empty query: what to
+/// type, the filter tokens, and the two forms - each line cut to the
+/// results pane, so the most useful words lead.
+pub const EMPTY_QUERY_HINT: &[&str] = &[
+    "type to search  (F1 help)",
+    "narrow: in:src/  t:py  g:*.rs  !g:*_test.py",
+    "F6 another folder  F7 filter form",
+];
+
 /// What a key did.
 #[derive(Debug, PartialEq, Eq)]
 pub enum SearchKeyOutcome {
@@ -80,6 +130,9 @@ pub enum SearchKeyOutcome {
     /// Close the modal and show this note (its id) in the Notes tab:
     /// `Enter` on a Vector note row.
     OpenNote(String),
+    /// Keep the modal and open the `?` modal over it on this section
+    /// (`F1`: [`help_title`] of the mode).
+    Help(&'static str),
 }
 
 /// The footer note `Enter` on a note section leaves.
@@ -1161,6 +1214,12 @@ impl SearchModal {
     /// it's tested without a terminal.
     pub fn handle_key(&mut self, key: KeyEvent) -> SearchKeyOutcome {
         let now = Instant::now();
+        // F1 is help in every state of the modal (a form, the replace
+        // line, RAG's rows): the `?` modal opens over this one on the
+        // mode's section. `?` itself is query text here.
+        if key.code == KeyCode::F(1) {
+            return SearchKeyOutcome::Help(help_title(self.mode));
+        }
         if self.overlay.is_some() {
             self.overlay_key(&key);
             return SearchKeyOutcome::Consumed;
@@ -1598,6 +1657,122 @@ mod tests {
     fn pct(sorted: &[Duration], p: f64) -> Duration {
         let i = ((sorted.len() as f64 - 1.0) * p).round() as usize;
         sorted[i.min(sorted.len() - 1)]
+    }
+
+    /// The modal drawn at 120x40, as text rows.
+    fn drawn(m: &SearchModal) -> Vec<String> {
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+        term.draw(|f| render::render(m, f)).unwrap();
+        let buf = term.backend().buffer().clone();
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    /// Files and Text over an empty query draw one line of what to type
+    /// (tokens, F6, F7), cut to the pane; a typed query - a filter token
+    /// included - takes it away; the other modes never draw it.
+    #[test]
+    fn the_empty_query_line_shows_only_over_an_empty_query() {
+        let dir = test_dir("empty-hint");
+        std::fs::write(dir.join("a.rs"), "fn a() {}\n").unwrap();
+        for mode in [SearchMode::Files, SearchMode::Text] {
+            let mut m = modal(dir.clone(), mode);
+            assert_eq!(render::empty_query_hint(&m), Some(EMPTY_QUERY_HINT));
+            // Files: wait out the walk (a hang-catcher deadline only), so
+            // the list is on screen under the block.
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while m.files.walk_rx.is_some() && Instant::now() < deadline {
+                m.poll();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let rows = drawn(&m);
+            let top = rows
+                .iter()
+                .position(|r| r.contains(" type to search  (F1 help)"))
+                .unwrap_or_else(|| panic!("{mode:?}: {rows:#?}"));
+            // Three lines, one under the other, each whole in the
+            // results pane (45% of the panel).
+            assert!(rows[top + 1].contains(" narrow: in:src/  t:py  g:*.rs  !g:*_test.py"));
+            assert!(rows[top + 2].contains(" F6 another folder  F7 filter form"));
+            if mode == SearchMode::Files {
+                // The walk's list starts below the block.
+                assert!(rows[top + 3].contains("a.rs"), "{rows:#?}");
+            }
+            for q in ["x", "t:rs"] {
+                m.query = q.into();
+                assert_eq!(render::empty_query_hint(&m), None, "{mode:?} {q}");
+                assert!(
+                    !drawn(&m).iter().any(|r| r.contains("type to search")),
+                    "{mode:?} {q}"
+                );
+            }
+            m.query = "  ".into();
+            assert!(
+                render::empty_query_hint(&m).is_some(),
+                "spaces are not a query"
+            );
+        }
+        for mode in [SearchMode::Vector, SearchMode::Rag, SearchMode::Ask] {
+            let m = modal(dir.clone(), mode);
+            assert_eq!(render::empty_query_hint(&m), None, "{mode:?}");
+            assert!(!drawn(&m).iter().any(|r| r.contains("type to search  (F1")));
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Each mode's footer ends with its keys from its table.
+    #[test]
+    fn every_mode_footer_shows_its_keys() {
+        let dir = test_dir("footer-keys");
+        for (mode, want) in [
+            (
+                SearchMode::Files,
+                "F6 folder | F7 filter | F1 help | Tab mode",
+            ),
+            (
+                SearchMode::Text,
+                "F6 folder | F7 filter | F1 help | F2 replace",
+            ),
+            (
+                SearchMode::Ask,
+                "Enter ask | F6 folder | F1 help | Tab mode",
+            ),
+            (SearchMode::Vector, "Tab mode | Up / Down select | F1 help"),
+            (SearchMode::Rag, "Down / Up rows | F2 to chat | F1 help"),
+        ] {
+            let m = modal(dir.clone(), mode);
+            let rows = drawn(&m);
+            // The footer is the panel's last inner row.
+            let footer = rows.iter().rev().find(|r| r.contains(" | ")).unwrap();
+            assert!(footer.contains(want), "{mode:?}: {footer:?}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `F1` asks for help on the mode's section in every state, a form
+    /// open included; nothing is typed.
+    #[test]
+    fn f1_asks_for_the_modes_help_section() {
+        let dir = test_dir("f1");
+        let mut m = modal(dir.clone(), SearchMode::Text);
+        assert_eq!(
+            m.handle_key(key(KeyCode::F(1))),
+            SearchKeyOutcome::Help("Workspace search - Text")
+        );
+        m.handle_key(key(KeyCode::F(6)));
+        assert!(m.overlay.is_some());
+        assert_eq!(
+            m.handle_key(key(KeyCode::F(1))),
+            SearchKeyOutcome::Help("Workspace search - Text")
+        );
+        assert!(m.overlay.is_some(), "the form stays");
+        assert!(m.query.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Not a gate: Files per-keystroke latency (query change → ranked

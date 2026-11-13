@@ -461,6 +461,66 @@ pub fn chat_context(st: &AskState) -> Option<AskContext> {
     })
 }
 
+/// The Ask mode's keys: the footer's hints ([`footer_keys`]) and the
+/// `?` modal's "Workspace search - Ask" section come from this table.
+pub const ASK_HERE: &[kludge_tab_api::HereKey] = &[
+    (
+        "type",
+        "question",
+        "The question; filter tokens (in: t: g: !g:) narrow the sources and are not asked",
+    ),
+    (
+        "Enter",
+        "ask",
+        "Ask it: the code graph's neighbourhood of the question, packed, to [search] ask_agent (else the default agent); again with the same question opens the selected source",
+    ),
+    (
+        "F2",
+        "to chat",
+        "Once the answer is done: close and queue the question, the answer and its sources as context for your next chat turn",
+    ),
+    (
+        "F6",
+        "folder",
+        "Search another folder: an absolute path, ~/x, or relative to the root (..); Up / Down walk the recent roots",
+    ),
+    (
+        "F7",
+        "filter",
+        "Filter form: types, include globs, exclude globs, path prefix (narrows the sources)",
+    ),
+    (
+        "i",
+        "index root",
+        "When it says 'no index for <root>': index the root, then ask again",
+    ),
+    ("Up / Down", "select", "Move through the sources"),
+    ("S-Up / S-Down", "scroll", "Scroll the preview"),
+    (
+        "Tab",
+        "mode",
+        "Cycle Files | Text | Vector | RAG | Ask, keeping the query",
+    ),
+    ("F1", "help", "This help, on the current mode's keys"),
+    (
+        "Esc",
+        "close",
+        "Close the modal (an answer still coming is cancelled)",
+    ),
+];
+
+/// The footer's key hints, most useful first (the line is cut from the
+/// right), from [`ASK_HERE`]; `F2 to chat` only while it would send
+/// ([`can_send_to_chat`]: a finished answer).
+pub fn footer_keys(can_send: bool) -> String {
+    let pick: &[&str] = if can_send {
+        &["Enter", "F2", "F1", "F6", "Tab", "Esc"]
+    } else {
+        &["Enter", "F6", "F1", "Tab", "Esc"]
+    };
+    super::footer_from(ASK_HERE, pick)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

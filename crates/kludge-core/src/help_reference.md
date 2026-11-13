@@ -44,6 +44,30 @@ You are an assistant embedded in `kludge`, a Ratatui-based terminal app with mul
 - `F7` - Filter form: types, include globs, exclude globs, path prefix (kept for the session)
 - `i (Vector / RAG / Ask)` - When it says 'no index for <root>' (Vector: nothing indexed yet): index the root, then re-run
 - `t:py g:a/** !g:*_test.py in:src/` - Filter tokens in the query (override the F7 form)
+- `F1` - This help, on the current mode's section (? is query text in the modal)
+- `Esc` - Close the modal
+### Workspace search - Files
+- `type` - Fuzzy-match the paths under the root (gitignore-aware); every printable key is query text
+- `in: t: g: !g:` - Filter tokens in the query: in:src/ (path prefix), t:py (file type), g:*.rs (include glob), !g:*_test.py (exclude glob); they override the F7 form
+- `F6` - Search another folder: an absolute path, ~/x, or relative to the root (..); Up / Down walk the recent roots
+- `F7` - Filter form: types, include globs, exclude globs, path prefix (kept for the session)
+- `Up / Down` - Move the selection (PgUp / PgDn by ten)
+- `S-Up / S-Down` - Scroll the preview
+- `Enter` - Open the selected file in the Editor
+- `Tab` - Cycle Files | Text | Vector | RAG | Ask, keeping the query
+- `F1` - This help, on the current mode's keys
+- `Esc` - Close the modal
+### Workspace search - Text
+- `type` - Grep the files under the root: a regex, or a literal when it isn't one (runs as you pause)
+- `in: t: g: !g:` - Filter tokens in the query: in:src/ (path prefix), t:py (file type), g:*.rs (include glob), !g:*_test.py (exclude glob); they override the F7 form
+- `F6` - Search another folder: an absolute path, ~/x, or relative to the root (..); Up / Down walk the recent roots
+- `F7` - Filter form: types, include globs, exclude globs, path prefix (kept for the session)
+- `F2` - Replace across the hits: type the replacement ($1 groups), Enter reviews, t excludes / includes a hit, Enter applies in the Editor, Esc steps back
+- `Up / Down` - Move the selection (PgUp / PgDn by ten)
+- `S-Up / S-Down` - Scroll the preview
+- `Enter` - Open the hit in the Editor at its line
+- `Tab` - Cycle Files | Text | Vector | RAG | Ask, keeping the query
+- `F1` - This help, on the current mode's keys
 - `Esc` - Close the modal
 ### Workspace search - Vector
 - `type` - What to look for, by meaning: every indexed root's chunks and every note, nearest first (3+ characters; it runs as you pause)
@@ -53,6 +77,7 @@ You are an assistant embedded in `kludge`, a Ratatui-based terminal app with mul
 - `i` - When it says nothing is indexed yet: index the root, then re-run
 - `F7` - Filter form: types, include globs, exclude globs, path prefix (narrows the code rows)
 - `Tab` - Cycle Files | Text | Vector | RAG | Ask, keeping the query
+- `F1` - This help, on the current mode's keys
 - `Esc` - Close the modal
 ### Workspace search - RAG
 - `Down / Up` - Move from the query into the rows (until then every printable key is query text); j / k move by section there
@@ -65,7 +90,20 @@ You are an assistant embedded in `kludge`, a Ratatui-based terminal app with mul
 - `F6` - Search another folder
 - `F7` - Filter form: types, include globs, exclude globs, path prefix (narrows the chunks)
 - `Tab` - Cycle Files | Text | Vector | RAG | Ask, keeping the query
+- `F1` - This help, on the current mode's keys
 - `Esc` - From the rows back to the query; from the query close the modal
+### Workspace search - Ask
+- `type` - The question; filter tokens (in: t: g: !g:) narrow the sources and are not asked
+- `Enter` - Ask it: the code graph's neighbourhood of the question, packed, to [search] ask_agent (else the default agent); again with the same question opens the selected source
+- `F2` - Once the answer is done: close and queue the question, the answer and its sources as context for your next chat turn
+- `F6` - Search another folder: an absolute path, ~/x, or relative to the root (..); Up / Down walk the recent roots
+- `F7` - Filter form: types, include globs, exclude globs, path prefix (narrows the sources)
+- `i` - When it says 'no index for <root>': index the root, then ask again
+- `Up / Down` - Move through the sources
+- `S-Up / S-Down` - Scroll the preview
+- `Tab` - Cycle Files | Text | Vector | RAG | Ask, keeping the query
+- `F1` - This help, on the current mode's keys
+- `Esc` - Close the modal (an answer still coming is cancelled)
 ### Session switcher
 - `j / k | Up / Down` - Select a session (id, tab in front, cwd, attached / detached, age)
 - `Enter` - Move this terminal to the selected detached session; the one you leave keeps running detached

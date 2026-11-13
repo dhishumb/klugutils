@@ -792,7 +792,16 @@ query, packed to a token budget: what the chat's RAG would send) and
 | `F7` | Filter form: types, include globs, exclude globs, path prefix — kept for the session |
 | `i` | When RAG / Ask says `no index for <root> (press i to index it)`, or Vector `nothing indexed yet`: index it, with `indexing N/M files` in the footer, then re-run |
 | `F2` | (Ask) send the finished answer to chat as context. (RAG) send the packed sections as context, labelled `RAG (<summary>)`. (Text) project replace: type the replacement (`$1` groups), `Enter` reviews the `old -> new` preview, `t` excludes / includes a hit, `Enter` applies in the Editor (open buffers one undo each, other files written; `N files, M replacements`), `Esc` steps back |
+| `F1` | Help on this mode's keys: the `?` modal opens over the search on "Workspace search - <mode>" (`?` is query text here); `Esc` comes back to the search |
 | `Esc` | Close (RAG rows: back to the query first) |
+
+The footer's right side names the mode's main keys, `F1 help` always
+third (Files: `F6 folder | F7 filter | F1 help | Tab mode | Enter open
+| Esc close`; Text adds `F2 replace`; Ask: `Enter ask | F2 to chat | F1
+help | F6 folder | Tab mode | Esc close`), and over an empty query
+Files and Text show three dim lines: `type to search  (F1 help)`,
+`narrow: in:src/  t:py  g:*.rs  !g:*_test.py`, `F6 another folder  F7
+filter form`.
 
 **Vector mode** is the vectors alone: the query is embedded once (as
 you pause, 3+ characters) and compared by cosine with every chunk of
