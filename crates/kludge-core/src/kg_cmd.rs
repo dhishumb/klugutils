@@ -445,6 +445,17 @@ pub(crate) fn run_index(
     roots: &[PathBuf],
     reset: bool,
 ) -> Result<Vec<(PathBuf, Result<KgIndexStats, String>)>, String> {
+    run_index_with(index, roots, reset, &|root| index.index_repo(root))
+}
+
+/// [`run_index`] with each root's run made by `run` (the server: its
+/// index queue, one run at a time with every other).
+pub(crate) fn run_index_with(
+    index: &Index,
+    roots: &[PathBuf],
+    reset: bool,
+    run: &dyn Fn(&std::path::Path) -> Result<kludge_agents::index::IndexStats, String>,
+) -> Result<Vec<(PathBuf, Result<KgIndexStats, String>)>, String> {
     // Read before a reset empties the list of indexed roots.
     let roots = if roots.is_empty() {
         index.all_roots()
@@ -454,10 +465,13 @@ pub(crate) fn run_index(
     if reset {
         index.clear()?;
     }
-    Ok(index
-        .index_all(&roots, &|_, _| {})
-        .into_iter()
-        .map(|(root, res)| (root, res.map(|s| wire_stats(&s))))
+    Ok(roots
+        .iter()
+        .map(|r| {
+            let root = kludge_agents::index::canonical_root(r);
+            let res = run(&root).map(|s| wire_stats(&s));
+            (root, res)
+        })
         .collect())
 }
 

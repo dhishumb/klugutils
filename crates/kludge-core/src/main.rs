@@ -32,6 +32,7 @@ mod help_keys;
 mod key_scan;
 #[cfg(feature = "tab-http")]
 mod http_cmd;
+mod index_queue;
 mod index_upgrade;
 mod init;
 mod keymaps;

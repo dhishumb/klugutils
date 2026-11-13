@@ -429,11 +429,11 @@ signatures, hub layouts, chunks), counted with `kludge_kg::est_tokens`
   commands()` lists both (the palette). The editor's `<leader> t w`
   posts `TabAction::RunChatCommand("!why repo:path#qualname")`, which
   `perform_action` runs on this session's view.
-- **The save watcher (6b)**: the `notify` callback sends whether an
-  event's paths hold a manifest (`touches_manifest` ->
-  `kludge_kg::manifests::is_manifest`); the debouncer ORs a batch and
-  `watch_reindex` calls `ChatPane::index_hook` after the re-index only
-  when one did (so a `pyproject.toml` edit refreshes the hub note).
+- **The save watcher (6b; 8.3: see "Index scheduling and watchers")**:
+  a batch whose kept paths hold a manifest (`index_queue::touches_manifest`
+  -> `kludge_kg::manifests::is_manifest`) is queued with `manifest`, and
+  the queue's runner (`index_runner`) calls the index hook after its run
+  only then (so a `pyproject.toml` edit refreshes the hub note).
 
 Tests: `chat::kg_chat_tests::{rag_attachment_stops_at_the_budget_and_names_the_symbol,
 rag_attachment_over_the_index_leads_with_the_linked_decision_then_the_symbol,
@@ -685,9 +685,10 @@ what holds now:
   `chat::index_news_tests`.
 - **Background work runs at `UTILITY`** (`kludge_tab_api::qos`;
   `KLUDGE_QOS=off` turns it off): the project index
-  (`start_background_index`, the save watcher's re-index and `!index`
-  in a `background_scope` on the blocking pool), `kludge-search-index`,
-  `kludge-index-upgrade`, `kludge-reembed`, the bundled embedder's
+  (8.3: every run on the one `kludge-index` queue worker - an Editor
+  open, `!index`, the modal's `i`, `KgIndex`, the upgrade pass, the save
+  watchers' batches - and the `kludge-watch` debouncers),
+  `kludge-index-heads`, `kludge-index-upgrade`, `kludge-reembed`, the bundled embedder's
   `kludge-embed` pool and ONNX Runtime's pool (`kludge-embed-ort`, made
   by kludge-agents' `BackgroundThreads` thread manager; `ps -M` shows
   them at priority 20), and the `kludge-llm` worker. Everything else -
@@ -1284,14 +1285,45 @@ run calls it too). Every session's `poll_async` calls `maybe_start(now,
   `Index::watch_targets` are stat'ed (`.git/HEAD`, the ref it names,
   `packed-refs`); the first poll records, a change marks the root and,
   `DEBOUNCE` (5 s) after it was seen, queues it (`Branch`). Never on a
-  file save (the chat's file watcher is separate).
+  file save (the save watchers are separate).
+- **Moves made while the server was stopped (8.3).** The stat poll's
+  first pass only records, so a pull / checkout / rebase made before a
+  start (an upgrade restart, a reboot, a terminal pull with no server)
+  was missed until the repo was next opened. Every completed run of a git
+  root (one with its own `.git`) records the commit it indexed
+  (`kg/meta` `indexed_head:<root>`, `Index::set_indexed_head`; the HEAD
+  is read *before* the run, so a checkout during it is not taken as
+  indexed) - the queue's `index_runner` and the pass's own fallback both.
+  Once per start, with `watch_git` on, `maybe_start` spawns
+  `kludge-index-heads` (`UTILITY`; never on a session's thread) for
+  `check_heads`: each indexed git root's HEAD (`index_queue::git_head`:
+  read from git's files - `.git/HEAD`, the ref it names, else
+  `packed-refs`; a worktree's `.git` file and its `commondir` followed;
+  no process) against `Index::indexed_head` - moved: queued `Branch` (the
+  normal run, changed files only, which records the new HEAD); no record
+  (a root indexed before 8.3): the current HEAD recorded, nothing queued
+  (no mass re-index on upgrade); not a git root: skipped. The 30 s stat
+  polling stays for moves while the server runs; a run it triggers
+  refreshes the record the same way. kludge-kg's `hub::git_head` /
+  `RepoMeta.head` (another branch) read the same; the merge keeps one.
+- **Through the index queue (8.3).** `set_queue` (from `Services`): the
+  worker hands each root to `IndexQueue::run_blocking` (`Source::Upgrade`;
+  a `Branch` job `changed()`, so it is queued again behind a run of its
+  root in flight) and waits, so the pass runs one at a time with every
+  other index request. Unset (tests driving the pass alone): it runs
+  `index_repo` itself and records the HEAD.
 - **The worker**, `kludge-index-upgrade`: drains the queue (deduped by
   root), `index.index_repo(root)` each (holding that root's lock, so a
   `kludge kg index` / `!index` at the same time waits), the hook after
   each, a log line each; when the queue is empty the batch's line.
 - **The line** (`notice(now)`), in the status row's update slot (the
   update notice wins; `poll_async` reads it into `App::index_notice`
-  and repaints when it changes, so the row is still pure):
+  and repaints when it changes, so the row is still pure). 8.3: a run the
+  queue shows itself (`IndexQueue::notice`: an Editor open, `!index`,
+  the modal's `i`, the CLI - `index: api (2 queued)`; a watcher batch
+  only while others wait) wins; the pass's running line ends with the
+  queue's ` (N queued)`; `phase_word` is `indexing` for the queue's own
+  line:
   `index: upgrading to 5.1 - 2 of 5 repos (api)` /
   `index: indexing new roots - 1 of 2 (api)` / `index: re-indexing api
   (branch changed)` while it runs; `index upgraded to 5.1 (5 repos, 2m
@@ -1324,6 +1356,99 @@ the lines); `search::tests::a_dropped_index_job_still_ends_the_root_consistent`
 (the modal's `i` job dropped mid-run: the run ends, the root audits
 consistent); `app::session_switch_tests::the_index_notice_shares_
 the_update_slot`.
+
+## Index scheduling and watchers (`index_queue.rs`, 8.3)
+
+**One queue, one run at a time.** `Services::index_queue:
+Arc<IndexQueue>`: every index run goes through it - an Editor open
+(`ChatPane::start_background_index`, `Source::Open`), `!index`
+(`run_manual_index`, `Manual`), the search modal's `i`
+(`search::index_job::IndexJob::spawn`, `Search`, progress through the
+request), `ClientMsg::KgIndex` (`kg_cmd::run_index_with`, `Cli`; the
+no-server CLI still runs `run_index` in its own process), the upgrade
+pass and git watch (`Upgrade`), a save watcher's batch (`Watch`). One
+`kludge-index` worker (`UTILITY`), started by `push` when there is work
+and gone when the queue is empty; `run_blocking` = push + wait (worker
+threads only). A runner that panics fails its run, never the queue.
+Moving through five repos used to start five runs at once against one
+embedder.
+
+- **Order** (`place`, pure): an Editor open goes to the front (the newest
+  open first); the rest first in, first out. A root already queued is
+  merged (paths unioned, a whole-root request swallows paths, waiters and
+  progress joined; an open moves it to the front). A root in flight takes
+  a plain request on as its own (`Placed::Attached`: the result is the
+  running run's); a request with changes (`Request::changed`: a watcher
+  batch, a git move) is queued again behind it, so nothing a run may have
+  read before the save is lost. An open of a root in flight as a batch
+  is queued too (a batch covers only its paths).
+- **Once per server for opens.** `ChatPane::indexed_projects` keeps the
+  rule: opening the editor 30 times in one repo is one queued pass (that
+  re-cuts nothing unchanged), then nothing; a failed run forgets the root
+  so a reopen retries. The pane's `indexing project: <root> ...` /
+  `indexed <root>: ...` lines stay (`(queued first of N)` when others
+  wait).
+- **The line**: `IndexQueue::notice` (see the upgrade pass's "The line").
+- **Under the chat lock** only `push` (a lock, maybe a thread spawn);
+  `!index` waits on the queue from a blocking-pool thread.
+
+**Watchers only where a session works.** `Services::watchers:
+Arc<RootWatchers>` holds one `notify` watcher per root that is both
+asked to be indexed (`mark_indexable`, from `TabAction::IndexProject` in
+`App::perform_action`, before the chat call) and held by some session.
+Each `App` has a `watch_hold: RootHold`; `poll_async` sets it every loop
+to the built Editor's `search_root()` (its project; `None` in an edit
+session) - a compare when it did not move - and dropping the `App` (the
+session ends) releases it. The count of holders per root is on the
+shared `RootWatchers`, which session holds what on the session: A opens
+X (on), B opens X (one watcher), A leaves (on), B leaves (off); a project
+switch moves it. A repo open nowhere is not watched (its changes come
+through the git watch or the next open). The `Starter` is injected
+(`notify_starter` in production; tests count starts and stops,
+`test_support::test_services_with_watch_starter`).
+
+**A watcher batch is its changed paths.** `notify_starter`: a
+`kludge-watch` thread (`UTILITY`) owns the recursive watcher; Create /
+Modify / Remove events settle for `QUIET` (250 ms) - at most `MAX_BATCH`
+(2 s) since the first, so a file written without pause (a log, a build)
+cannot starve the saves beside it (it did: the old debouncer never fired
+under writes every 50 ms) - then `batch_request` keeps the paths a run
+would read (`PathFilter`: not `.git/`, not `Index::skips_rel` -
+`[coder.index] exclude` and secret files -, not `[search] exclude` /
+`.kludge/search-ignore` (`walk::Excludes`), not ignored by the root's or
+a nested `.gitignore` or `.git/info/exclude` when `respect_gitignore` -
+the deepest file with a say wins, a `!` whitelist included; the root
+both as given and canonical, FSEvents reporting `/private/var`); a
+deleted path is kept (its chunks go); nothing kept, nothing queued (a
+`target/` rebuild no longer walks the repo). The request carries the
+root-relative paths (`RunSpec::paths`). **kludge-kg has no
+index-these-paths entry point yet**: the run is the root's pass, which
+re-cuts only the files whose mtime moved; the paths are there for when
+it has one (the per-file body of `index_repo_with_progress` is being
+reworked for content hashes - extract it then). Dropping the watcher's
+handle sends `Stop` to its thread.
+
+Tests (`index_queue::tests`, `index_queue_tests.rs`; a fake runner, every
+wait on a channel or the queue's state):
+`fifo_an_open_jumps_the_queue_and_a_queued_root_is_merged`,
+`a_running_root_is_queued_again_only_for_changes`, `one_run_at_a_time`
+(six roots from six threads, at most one in flight),
+`thirty_opens_of_one_root_give_one_run` (through `ChatPane`),
+`a_panicking_run_does_not_stop_the_queue`,
+`a_watcher_runs_while_some_session_holds_its_root`,
+`two_sessions_share_one_watcher_and_the_last_to_leave_stops_it` (two
+real `App`s opening a file of one repo),
+`a_watcher_batch_queues_only_the_changed_paths_a_run_reads`,
+`the_notify_watcher_queues_a_save_and_not_a_build` (a real watcher); the
+resume test (`index_upgrade::tests::a_run_cut_short_is_finished_by_the_
+next_starts_first_check`) runs through a queue; the HEAD check:
+`index_upgrade::tests::{a_head_moved_while_stopped_is_queued_once_by_the_
+first_check, an_unchanged_or_unrecorded_head_queues_nothing_and_a_plain_
+root_is_skipped, git_head_reads_the_files_git_keeps}` (temp git repos -
+loose, packed, detached, a linked worktree; skipped without `git`). PROBE
+`probe_index_queue` (`#[ignore]`, release; `cargo test -p kludge-core
+--release index_queue::tests::probe_ -- --ignored --nocapture`): numbers
+in the CHANGELOG's 8.3 entry.
 
 ## The re-embed conversion (`reembed.rs`, 6.7)
 
@@ -1947,9 +2072,12 @@ workspace file list for code links, once) and `kludge-notes-import`, and
 the search modal's `kludge-search-{walk,grep,rag,ask,preview}`
 (`search::spawn_named`); with the bundled model loaded, `kludge-embed`
 and ONNX Runtime's `kludge-embed-ort` pool; the client process's
-`kludge-client-input` (it reads the tty and writes the keys). Which run at the
+`kludge-client-input` (it reads the tty and writes the keys); the index
+queue's `kludge-index` (while it has work), one `kludge-watch` per
+watched root (8.3: only roots some session's Editor works in) and
+`kludge-index-heads` (once per start). Which run at the
 background class: "Scrolling: the frame path" above. Foreign ones: `notify-rs fsevents loop` (the
-coder index's file watcher, once a project is indexed) and unnamed
+save watcher's, one per watched root) and unnamed
 libdispatch workqueue threads macOS parks in any process.
 `diet_tests::thread_audit_one_session_one_file` re-runs the test binary
 as a child (so other tests' threads don't count), builds `Services` +

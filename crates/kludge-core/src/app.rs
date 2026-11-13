@@ -214,6 +214,10 @@ pub struct App {
     /// What the client exits with when this session ends
     /// (`TabAction::EndSession`; `:cq` is 1).
     exit_code: i32,
+    /// This session's hold on the root its Editor works in: the save
+    /// watcher runs while some session holds a root (set every loop in
+    /// `poll_async`; dropped with the session).
+    watch_hold: crate::index_queue::RootHold,
 }
 
 /// A finished read of `name`'s `env` part (`None`: no such profile).
@@ -401,6 +405,13 @@ pub struct Services {
     /// The code index's upgrade pass and git watch: one per server, its
     /// line on every session's status row (after the update notice).
     pub index_upgrade: Arc<crate::index_upgrade::IndexUpgrade>,
+    /// The one index queue (`index_queue.rs`): every run - an Editor
+    /// open, `!index`, the search modal's `i`, `KgIndex`, the upgrade
+    /// pass, a save watcher's batch - one at a time, an open first.
+    pub index_queue: Arc<crate::index_queue::IndexQueue>,
+    /// The save watchers: one per root some session's Editor works in
+    /// (each session's `App::watch_hold`) and asked to be indexed.
+    pub watchers: Arc<crate::index_queue::RootWatchers>,
     /// The re-embed conversion: a vector table another embedder wrote
     /// is re-embedded in the background (`reembed.rs`); its line on the
     /// status row before the index's.
@@ -701,6 +712,7 @@ pub fn spawn_background_ticker_with(
 pub(crate) fn search_deps(s: &Services, ctx: SessionCtx) -> SearchDeps {
     SearchDeps {
         index: s.index.clone(),
+        index_queue: s.index_queue.clone(),
         embed: s.embed.clone(),
         registry: s.agents_registry.clone(),
         config: s.config(),
@@ -837,7 +849,14 @@ impl Services {
             crate::notes_cmd::hub_hook(kv.clone(), vec.clone(), embed.clone(), rt.clone());
         #[cfg(not(feature = "tab-notes"))]
         let on_run_done: crate::index_upgrade::RunHook = Arc::new(|_: &Index| {});
+        let index_queue =
+            crate::index_queue::IndexQueue::for_index(index.clone(), Some(on_run_done.clone()));
+        let watchers = crate::index_queue::RootWatchers::new(crate::index_queue::notify_starter(
+            index.clone(),
+            index_queue.clone(),
+        ));
         let index_upgrade = Arc::new(crate::index_upgrade::IndexUpgrade::new(on_run_done));
+        index_upgrade.set_queue(index_queue.clone());
         let reembed_deps = crate::reembed::Deps {
             kv: kv.clone(),
             vec: vec.clone(),
@@ -864,6 +883,7 @@ impl Services {
             agents_registry.clone(),
         );
         chat.set_index_hook(index_upgrade.hook());
+        chat.set_index_queue(index_queue.clone());
         let help = chat.help_slot();
         // `!why` reads note titles / bodies; `!design` saves decision
         // notes (both on their workers).
@@ -906,6 +926,8 @@ impl Services {
             help,
             update: Arc::new(crate::update_check::UpdateCheck::default()),
             index_upgrade,
+            index_queue,
+            watchers,
             reembed: Arc::new(crate::reembed::Reembed::default()),
             reembed_deps,
             store_desc: Mutex::new(None),
@@ -1045,6 +1067,7 @@ impl App {
             child_env_gen: u64::MAX,
             edit_session: false,
             exit_code: 0,
+            watch_hold: services.watchers.hold(),
         };
         app.note_tab_help(0);
         app
@@ -1608,6 +1631,18 @@ impl App {
         // with no session (`spawn_background_ticker`).
         let now = Instant::now();
         self.services.background_tick(now);
+        // The save watcher follows this session's Editor project (a
+        // compare when it did not move; an edit session watches nothing).
+        let editor_root = if self.edit_session {
+            None
+        } else {
+            self.roles
+                .get(&TabRole::Editor)
+                .and_then(|&i| self.tabs.get(i))
+                .and_then(TabSlot::get)
+                .and_then(|t| t.search_root())
+        };
+        self.watch_hold.set(editor_root);
         let index_notice = self
             .services
             .reembed
@@ -1942,6 +1977,8 @@ impl App {
             // there either).
             TabAction::IndexProject(_) if self.edit_session => {}
             TabAction::IndexProject(root) => {
+                // Watched while a session's Editor works in it.
+                self.services.watchers.mark_indexable(&root);
                 self.chat.lock().unwrap_or_else(|e| e.into_inner()).start_background_index(root);
             }
             TabAction::OpenSearch { mode, query, root } => {
@@ -4072,6 +4109,7 @@ pub(crate) mod test_support {
         .expect("services");
         let hook: crate::index_upgrade::RunHook = Arc::new(|_: &Index| {});
         s.index_upgrade = Arc::new(crate::index_upgrade::IndexUpgrade::live(hook));
+        s.index_upgrade.set_queue(s.index_queue.clone());
         s.reembed_deps.upgrade = s.index_upgrade.clone();
         s.reembed = Arc::new(crate::reembed::Reembed::live());
         Arc::new(s)
@@ -4091,6 +4129,16 @@ pub(crate) mod test_support {
         let mut s = build_test_services(config);
         let slot = crate::help_corpus::HelpSlot::new(Some(s.kv.clone()), embedder, "test:hash".into());
         s.use_help_slot(slot);
+        Arc::new(s)
+    }
+
+    /// [`test_services`] whose save watchers are started by `start` (a
+    /// counting fake: no `notify` watcher on a test's tree).
+    pub(crate) fn test_services_with_watch_starter(
+        start: crate::index_queue::Starter,
+    ) -> Arc<Services> {
+        let mut s = build_test_services(Config::default());
+        s.watchers = crate::index_queue::RootWatchers::new(start);
         Arc::new(s)
     }
 

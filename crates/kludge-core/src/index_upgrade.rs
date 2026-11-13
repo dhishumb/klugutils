@@ -12,16 +12,22 @@
 //! root after [`DEBOUNCE`]), and runs the queue on one worker thread,
 //! `kludge-index-upgrade` - never the session thread, a runtime thread
 //! or the chat lock (each root's run holds that root's lock, so a
-//! `kludge kg index` or `!index` at the same time waits). The status row
+//! `kludge kg index` or `!index` at the same time waits). Since 8.3 the
+//! worker hands each root to the server's index queue
+//! (`index_queue.rs`) and waits, so its runs go one at a time with every
+//! other; and once per start [`IndexUpgrade::check_heads`] queues the
+//! roots whose HEAD moved while the server was stopped. The status row
 //! shows [`IndexUpgrade::notice`] in the update notice's slot (the
 //! update notice wins); `kludge server status` prints it too.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use kludge_agents::index::Index;
+
+use crate::index_queue::{IndexQueue, Request, Source};
 
 /// How often the stale check runs (and a failed upgrade retries).
 pub const RETRY: Duration = Duration::from_secs(60);
@@ -110,6 +116,9 @@ struct Watch {
     stamps: HashMap<PathBuf, Vec<(PathBuf, Option<SystemTime>)>>,
     /// Roots whose targets changed, and when that was seen.
     pending: HashMap<PathBuf, Instant>,
+    /// The start's HEAD check ran (`check_heads`: moves made while the
+    /// server was stopped).
+    heads_checked: bool,
 }
 
 /// The server's index upgrade pass and git watch (`Services::index_upgrade`).
@@ -117,6 +126,10 @@ pub struct IndexUpgrade {
     state: Mutex<State>,
     watch: Mutex<Watch>,
     hook: RunHook,
+    /// The server's index queue: every run goes through it (one at a
+    /// time with the Editor's, `!index`'s, the watchers'). Unset (tests
+    /// that drive the pass alone): the worker runs the index itself.
+    queue: OnceLock<Arc<IndexQueue>>,
     /// Never starts. Every `Services` a test builds is off, so no test
     /// session re-indexes behind the test's back; [`IndexUpgrade::live`]
     /// is the one that runs.
@@ -167,6 +180,7 @@ impl IndexUpgrade {
             state: Mutex::new(State::default()),
             watch: Mutex::new(Watch::default()),
             hook: on_run_done,
+            queue: OnceLock::new(),
             off: cfg!(test),
         }
     }
@@ -178,6 +192,11 @@ impl IndexUpgrade {
             off: false,
             ..Self::new(on_run_done)
         }
+    }
+
+    /// Run every root through `queue` (the server's one index queue).
+    pub fn set_queue(&self, queue: Arc<IndexQueue>) {
+        let _ = self.queue.set(queue);
     }
 
     /// The hook every index run calls (the `KgIndex` handler and
@@ -216,6 +235,7 @@ impl IndexUpgrade {
         }
         if watch_git {
             self.poll_watch(now, index);
+            self.start_head_check(index);
         }
         let due = {
             let mut st = self.lock();
@@ -350,6 +370,61 @@ impl IndexUpgrade {
         }
     }
 
+    /// Once per start, on a `kludge-index-heads` worker (git runs there,
+    /// never on a session's thread): [`IndexUpgrade::check_heads`].
+    fn start_head_check(self: &Arc<Self>, index: &Arc<Index>) {
+        {
+            let mut w = self.watch.lock().unwrap_or_else(|e| e.into_inner());
+            if w.heads_checked {
+                return;
+            }
+            w.heads_checked = true;
+        }
+        let me = self.clone();
+        let ix = index.clone();
+        let _ = std::thread::Builder::new()
+            .name("kludge-index-heads".into())
+            .spawn(move || {
+                kludge_tab_api::qos::background_work();
+                me.check_heads(&ix);
+            });
+    }
+
+    /// The moves the git watch cannot see: a pull, checkout or rebase
+    /// made while the server was stopped. Each indexed git root's HEAD
+    /// (`index_queue::git_head`) against the one its last run recorded
+    /// (`Index::indexed_head`): moved -> queued (`Branch`, the normal run:
+    /// the changed files only); no record (a root indexed before 8.3) ->
+    /// the current HEAD recorded, nothing queued; not a git root ->
+    /// skipped. Blocking (git): a worker only. Returns the roots queued.
+    pub fn check_heads(&self, index: &Index) -> Vec<PathBuf> {
+        let mut moved = Vec::new();
+        for root in index.indexed_roots() {
+            let Some(head) = crate::index_queue::git_head(&root) else {
+                continue;
+            };
+            match index.indexed_head(&root) {
+                None => {
+                    let _ = index.set_indexed_head(&root, &head);
+                }
+                Some(was) if was == head => {}
+                Some(_) => moved.push(root),
+            }
+        }
+        let mut st = self.lock();
+        let mut queued = Vec::new();
+        for root in moved {
+            if !st.queue.iter().any(|j| j.root == root) {
+                st.queue.push_back(Job {
+                    root: root.clone(),
+                    why: Why::Branch,
+                });
+                queued.push(root);
+            }
+        }
+        queued
+    }
+
     /// The git watch: every [`WATCH_EVERY`] stat each indexed root's
     /// targets; a root whose stamps moved is queued [`DEBOUNCE`] after
     /// the change was seen. The first poll only records.
@@ -446,7 +521,24 @@ impl IndexUpgrade {
                     }
                 }
             };
-            let res = index.index_repo(&job.root);
+            let res = match self.queue.get() {
+                // One run at a time with every other index request; a git
+                // move is a change (queued again behind a run in flight).
+                Some(q) => {
+                    let req = Request::new(job.root.clone(), Source::Upgrade);
+                    q.run_blocking(if job.why == Why::Branch { req.changed() } else { req })
+                }
+                None => {
+                    let head = crate::index_queue::git_head(&job.root);
+                    let res = index.index_repo(&job.root);
+                    if res.is_ok()
+                        && let Some(h) = head
+                    {
+                        let _ = index.set_indexed_head(&job.root, &h);
+                    }
+                    res
+                }
+            };
             match &res {
                 Ok(s) => eprintln!(
                     "kludge server: index {}: {} ({} file(s) cut, {} ms){}",
@@ -482,7 +574,22 @@ impl IndexUpgrade {
     /// The status-row line, if any (`now`: the clock the "upgraded" line
     /// expires by).
     pub fn notice(&self, now: Instant) -> Option<String> {
-        notice_of(&self.lock(), now)
+        // A run the queue shows itself (an Editor open, `!index`...) wins;
+        // the pass's own line counts what waits behind its run.
+        let (own, tail) = match self.queue.get() {
+            Some(q) => (q.notice(), q.queued_tail()),
+            None => (None, String::new()),
+        };
+        if own.is_some() {
+            return own;
+        }
+        let st = self.lock();
+        let n = notice_of(&st, now)?;
+        Some(if matches!(st.phase, Phase::Running { .. }) {
+            format!("{n}{tail}")
+        } else {
+            n
+        })
     }
 
     /// Show the waiting line (tests: the status row's slot).
@@ -504,6 +611,24 @@ impl IndexUpgrade {
         self.lock().started
     }
 
+    /// The roots queued, in order (tests).
+    #[cfg(test)]
+    pub fn queued_roots(&self) -> Vec<(PathBuf, &'static str)> {
+        self.lock()
+            .queue
+            .iter()
+            .map(|j| {
+                (
+                    j.root.clone(),
+                    match j.why {
+                        Why::Branch => "branch",
+                        _ => "other",
+                    },
+                )
+            })
+            .collect()
+    }
+
     /// Every notice shown so far, in order (tests).
     #[cfg(test)]
     pub fn history(&self) -> Vec<String> {
@@ -520,6 +645,9 @@ impl IndexUpgrade {
     /// root runs, `done` while the done line shows, `waiting`; `None`
     /// when idle.
     pub fn phase_word(&self, now: Instant) -> Option<&'static str> {
+        if self.queue.get().is_some_and(|q| q.notice().is_some()) {
+            return Some("indexing");
+        }
         let st = self.lock();
         match &st.phase {
             Phase::Idle => None,
@@ -1008,6 +1136,8 @@ mod tests {
         assert!(!ix.audit_root(&a).unwrap().is_consistent());
         let (hook, runs) = counting_hook();
         let u = Arc::new(IndexUpgrade::live(hook));
+        // Through the server's queue, as the server runs it (8.3).
+        u.set_queue(crate::index_queue::IndexQueue::for_index(ix.clone(), None));
         let t0 = Instant::now();
         assert!(u.maybe_start(t0, &ix, false), "the first check claims them");
         settle(&u);
@@ -1035,6 +1165,148 @@ mod tests {
         assert!(!u.maybe_start(t0 + RETRY * 2, &ix, false), "nothing left");
         assert_eq!(u.started(), 1);
         let _ = [a, b].map(std::fs::remove_dir_all);
+    }
+
+    /// `git <args>` in `dir`, no user config or hooks; `None` without git.
+    fn git(dir: &std::path::Path, args: &[&str]) -> Option<String> {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .ok()?;
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
+    /// A git repo with one commit, or `None` without git.
+    fn git_repo(tag: &str) -> Option<PathBuf> {
+        let d = repo(tag, "a.py");
+        git(&d, &["init", "-q"])?;
+        git(&d, &["add", "-A"])?;
+        git(&d, &["commit", "-q", "-m", "a"])?;
+        Some(d)
+    }
+
+    fn head(d: &std::path::Path) -> String {
+        git(d, &["rev-parse", "HEAD"]).unwrap()
+    }
+
+    fn open_gate() -> Gated {
+        Gated {
+            open: Arc::new(AtomicBool::new(true)),
+            unavailable: None,
+        }
+    }
+
+    /// A pull made while no server ran: the root indexed at commit A (the
+    /// queue's run records A), commit B made, then a new `Index` over the
+    /// store (the next start): its first check queues the root once, as a
+    /// branch move, and the run records B.
+    #[test]
+    fn a_head_moved_while_stopped_is_queued_once_by_the_first_check() {
+        let Some(r) = git_repo("head-moved") else {
+            eprintln!("skipped: no git");
+            return;
+        };
+        let store =
+            Arc::new(kludge_storage::SqliteStore::open(dir("head-store").join("kludge.db")).unwrap());
+        let ix = index_over(&store, Vec::new(), open_gate());
+        crate::index_queue::IndexQueue::for_index(ix.clone(), None)
+            .run_blocking(Request::new(r.clone(), Source::Open))
+            .unwrap();
+        let a = head(&r);
+        assert_eq!(ix.indexed_head(&r).as_deref(), Some(a.as_str()), "the run records A");
+        std::fs::write(r.join("b.py"), "def fn_b():\n    return 2\n").unwrap();
+        git(&r, &["add", "-A"]).unwrap();
+        git(&r, &["commit", "-q", "-m", "b"]).unwrap();
+        let b = head(&r);
+
+        let ix = index_over(&store, Vec::new(), open_gate());
+        let (hook, runs) = counting_hook();
+        let u = Arc::new(IndexUpgrade::live(hook));
+        u.set_queue(crate::index_queue::IndexQueue::for_index(ix.clone(), None));
+        assert_eq!(u.check_heads(&ix), vec![r.clone()]);
+        assert_eq!(u.check_heads(&ix), Vec::<PathBuf>::new(), "queued once");
+        assert_eq!(u.queued_roots(), vec![(r.clone(), "branch")]);
+        // The run: the changed files only, then B recorded.
+        assert!(u.maybe_start(Instant::now(), &ix, false));
+        settle(&u);
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert_eq!(ix.indexed_head(&r).as_deref(), Some(b.as_str()));
+        assert_eq!(ix.symbol(None, "fn_b").len(), 1);
+        assert!(u.check_heads(&ix).is_empty(), "current now");
+        let _ = std::fs::remove_dir_all(r);
+    }
+
+    /// An unchanged HEAD queues nothing; a root with no record (indexed
+    /// before 8.3) is recorded, not queued; a root that is no git repo is
+    /// skipped.
+    #[test]
+    fn an_unchanged_or_unrecorded_head_queues_nothing_and_a_plain_root_is_skipped() {
+        let Some(r) = git_repo("head-same") else {
+            eprintln!("skipped: no git");
+            return;
+        };
+        let plain = repo("head-plain", "p.py");
+        let store = Arc::new(
+            kludge_storage::SqliteStore::open(dir("head-same-store").join("kludge.db")).unwrap(),
+        );
+        let ix = index_over(&store, Vec::new(), open_gate());
+        // Indexed as an older build did: no record.
+        ix.index_repo(&r).unwrap();
+        ix.index_repo(&plain).unwrap();
+        assert_eq!(ix.indexed_head(&r), None);
+        let (hook, _) = counting_hook();
+        let u = Arc::new(IndexUpgrade::live(hook));
+        assert!(u.check_heads(&ix).is_empty(), "no record: recorded, not queued");
+        assert_eq!(ix.indexed_head(&r), Some(head(&r)));
+        assert_eq!(ix.indexed_head(&plain), None, "not a git root: skipped");
+        assert!(u.check_heads(&ix).is_empty(), "unchanged");
+        assert!(u.queued_roots().is_empty());
+        let _ = [r, plain].map(std::fs::remove_dir_all);
+    }
+
+    /// The HEAD is read from git's files, agreeing with `git rev-parse
+    /// HEAD`: a loose ref, a packed one, a detached HEAD and a linked
+    /// worktree (its `.git` file); no `.git`: none.
+    #[test]
+    fn git_head_reads_the_files_git_keeps() {
+        use crate::index_queue::git_head;
+        let Some(r) = git_repo("head-files") else {
+            eprintln!("skipped: no git");
+            return;
+        };
+        assert_eq!(git_head(&r), Some(head(&r)), "loose ref");
+        git(&r, &["pack-refs", "--all"]).unwrap();
+        assert!(!r.join(".git/refs/heads").read_dir().unwrap().any(|_| true));
+        assert_eq!(git_head(&r), Some(head(&r)), "packed ref");
+        let first = head(&r);
+        std::fs::write(r.join("b.py"), "def fn_b():\n    return 2\n").unwrap();
+        git(&r, &["add", "-A"]).unwrap();
+        git(&r, &["commit", "-q", "-m", "b"]).unwrap();
+        assert_eq!(git_head(&r), Some(head(&r)), "moved");
+        git(&r, &["checkout", "-q", &first]).unwrap();
+        assert_eq!(git_head(&r), Some(first.clone()), "detached");
+        let wt = dir("head-files-wt").join("wt");
+        git(&r, &["worktree", "add", "-q", "--detach", &wt.display().to_string(), "HEAD"])
+            .unwrap();
+        assert!(wt.join(".git").is_file());
+        assert_eq!(git_head(&wt), Some(head(&wt)), "worktree");
+        assert_eq!(git_head(&dir("head-files-none")), None, "not a repo");
+        let _ = std::fs::remove_dir_all(r);
     }
 
     #[test]

@@ -134,6 +134,8 @@ impl Drop for AskJob {
 #[derive(Clone)]
 pub struct AskDeps {
     pub index: Arc<Index>,
+    /// The server's index queue (the modal's `i` runs through it).
+    pub index_queue: Arc<crate::index_queue::IndexQueue>,
     /// The client the index embeds through (its model state).
     pub embed: Arc<kludge_agents::embeddings::EmbeddingClient>,
     pub registry: Arc<AgentRegistry>,

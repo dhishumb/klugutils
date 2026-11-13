@@ -248,7 +248,15 @@ fn handle_control(msg: ClientMsg, services: &Services, registry: &Registry) -> S
 /// control connection's thread - never a session's or the chat lock.
 /// One line for the people looking when it is done.
 fn kg_index(services: &Services, roots: Vec<std::path::PathBuf>, reset: bool) -> ServerMsg {
-    match crate::kg_cmd::run_index(&services.index, &roots, reset) {
+    // Each root through the server's index queue: one run at a time
+    // with the sessions' (this control connection's thread waits).
+    let queued = |root: &std::path::Path| {
+        services.index_queue.run_blocking(crate::index_queue::Request::new(
+            root.to_path_buf(),
+            crate::index_queue::Source::Cli,
+        ))
+    };
+    match crate::kg_cmd::run_index_with(&services.index, &roots, reset, &queued) {
         Ok(runs) => {
             // The repo hub notes follow the run (this connection's
             // thread, never a session's or the chat lock).

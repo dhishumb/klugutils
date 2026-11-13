@@ -130,6 +130,12 @@ rows are written (`put_many`).
   version.
 - `index_all(roots, progress)`: each root in order (canonical), one
   result per root, a failed root not stopping the next.
+- For kludge-core's index queue and save watchers (8.3, thin):
+  `skips_rel(rel)` (a run's own rules: `[coder.index] exclude`, a secret
+  file), `respects_gitignore()`, and `indexed_head(root)` /
+  `set_indexed_head(root, head)` (`kg/meta` `indexed_head:<root>`: the
+  commit a git root's last run indexed; kludge-core writes it after each
+  run and compares it at the server's start). No path-level run yet.
 - `indexed_roots()`; `all_roots()` = those, then `[coder.index] roots`
   not among them (`~/` expanded, canonical) - what `--all` means.
 - `needs_rebuild()`: chunks exist and `kg/meta`'s `index_version` is

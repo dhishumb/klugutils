@@ -618,7 +618,7 @@ impl SearchModal {
     pub fn start_index(&mut self) {
         if self.indexing.is_none() {
             self.notice = None;
-            self.indexing = Some(IndexJob::spawn(self.deps.index.clone(), self.root.clone()));
+            self.indexing = Some(IndexJob::spawn(&self.deps.index_queue, self.root.clone()));
         }
     }
 
@@ -2629,7 +2629,7 @@ mod tests {
             m.indexing.is_none() && matches!(m.rag.shown, Some(RagOutcome::Found(_)))
         });
         // The footer line, as a job reports it.
-        let mut job = IndexJob::spawn(s.index.clone(), dir.clone());
+        let mut job = IndexJob::spawn(&s.index_queue, dir.clone());
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
             let mut changed = false;
@@ -2721,7 +2721,7 @@ mod tests {
             gate.clone(),
             Default::default(),
         ));
-        let job = IndexJob::spawn(index.clone(), dir.clone());
+        let job = IndexJob::spawn(&crate::index_queue::IndexQueue::for_index(index.clone(), None), dir.clone());
         entered
             .recv_timeout(Duration::from_secs(60))
             .expect("the run reached the embedder");

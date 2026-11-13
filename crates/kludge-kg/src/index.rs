@@ -1733,6 +1733,39 @@ impl Index {
         );
         (files, counts)
     }
+
+    /// Whether a run leaves the root-relative `rel` out by its own rules
+    /// (`[coder.index] exclude`, a secret file): kludge-core's save
+    /// watcher drops such paths before queueing a run.
+    pub fn skips_rel(&self, rel: &str) -> bool {
+        self.is_excluded(rel) || kludge_storage::is_secret_path(rel)
+    }
+
+    /// `[coder.index] respect_gitignore`: whether the walk honours the
+    /// repo's ignore files (the save watcher filters the same way).
+    pub fn respects_gitignore(&self) -> bool {
+        self.cfg.respect_gitignore
+    }
+
+    /// The commit `root`'s last whole run indexed (`kg/meta`
+    /// `indexed_head:<root>`), recorded by kludge-core after each run of
+    /// a git root; `None` for a root indexed before 8.3 or not a repo.
+    pub fn indexed_head(&self, root: &Path) -> Option<String> {
+        self.meta(&indexed_head_key(&canonical_root(root).display().to_string()))
+    }
+
+    /// Record the commit `root` was indexed at (see [`Index::indexed_head`]).
+    pub fn set_indexed_head(&self, root: &Path, head: &str) -> Result<(), String> {
+        let key = indexed_head_key(&canonical_root(root).display().to_string());
+        self.kv
+            .put(KG_META_TABLE, &key, head.as_bytes())
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// `kg/meta` key of the commit a root was last indexed at.
+fn indexed_head_key(root: &str) -> Vec<u8> {
+    format!("indexed_head:{root}").into_bytes()
 }
 
 impl SkipCounts {

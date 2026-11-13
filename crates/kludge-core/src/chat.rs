@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -23,7 +23,7 @@ use kludge_agents::coder::profile::{
 };
 use kludge_agents::coder::{Coder, CoderRole, find_repo_root};
 use kludge_agents::embeddings::EmbeddingsRouter;
-use kludge_agents::index::Index;
+use kludge_agents::index::{Index, IndexStats};
 use kludge_agents::plan::{Plan, PlanSource, extract_plan};
 use kludge_agents::router::{MatchInput, route};
 use kludge_agents::{AgentEvent, AgentManager, Usage};
@@ -256,12 +256,15 @@ pub struct ChatPane {
     apply: Option<ApplyState>,
 
     kv: Arc<dyn KvStore>,
-    /// Background `index_repo` runs initiated by
-    /// `TabAction::IndexProject` (the editor on first file-open in a
-    /// new VCS root). Drained per tick like `ctx_jobs` but doesn't
-    /// auto-attach results to the next chat turn — these are
-    /// system-status events, not user-curated context.
+    /// Runs asked for by `TabAction::IndexProject` (the editor on first
+    /// file-open in a new VCS root), queued on the server's index queue:
+    /// their results, drained per tick like `ctx_jobs` but never attached
+    /// to the next chat turn — these are system-status events, not
+    /// user-curated context.
     index_jobs: Vec<IndexJob>,
+    /// The server's one index queue (`Services::index_queue`): every
+    /// run the pane asks for goes through it, one at a time.
+    index_queue: Arc<crate::index_queue::IndexQueue>,
     /// `!index` runs (one or every root, `--reset` first), on the
     /// blocking pool: an index run embeds every changed file, so it
     /// must never hold the chat lock. Reported to the shared transcript.
@@ -272,16 +275,11 @@ pub struct ChatPane {
     index_rev: u64,
     /// Run after a `!index` (on its worker): `Services`' index hook.
     index_hook: Option<crate::index_upgrade::RunHook>,
-    /// Project roots we've already kicked off (or finished) an
-    /// index for in this session. Prevents repeated re-walks when
-    /// the user opens many files in the same project.
+    /// Project roots an Editor open has queued (or finished) a run for
+    /// in this server's lifetime: opening the editor thirty times in one
+    /// repo costs one queued pass (that re-cuts nothing unchanged), then
+    /// nothing. The save watchers (`Services::watchers`) keep it current.
     indexed_projects: HashSet<PathBuf>,
-    /// Live file-system watchers, one per indexed project root.
-    /// Keeping them in the struct keeps them alive for the
-    /// session; dropping the watcher implicitly stops events.
-    /// Boxed-trait so we can store either the macOS FSEvents or
-    /// Linux inotify backend behind the same type.
-    file_watchers: HashMap<PathBuf, Box<dyn notify::Watcher + Send>>,
     /// The coder run's per-step retrieval, on a worker. Pane-level like
     /// the run itself.
     step_retrieval: Option<StepRetrieval>,
@@ -447,12 +445,7 @@ struct SearchJob {
 
 struct IndexJob {
     root: PathBuf,
-    rx: std::sync::mpsc::Receiver<IndexJobResult>,
-}
-
-enum IndexJobResult {
-    Ok(kludge_agents::index::IndexStats),
-    Err(String),
+    rx: std::sync::mpsc::Receiver<Result<IndexStats, String>>,
 }
 
 /// What one `!index` run did: the reset (when asked), one result per
@@ -816,7 +809,7 @@ impl ChatPane {
             index_rev: 0,
             index_hook: None,
             indexed_projects: HashSet::new(),
-            file_watchers: HashMap::new(),
+            index_queue: crate::index_queue::IndexQueue::for_index(index.clone(), None),
             step_retrieval: None,
             index,
             coder,
@@ -2602,137 +2595,46 @@ impl ChatPane {
         view.ctx_jobs.push(CtxJob { label, rx });
     }
 
-    /// Kick off `Index::index_repo(root)` on a blocking task so the
-    /// embedding round-trips don't stall the event loop. Idempotent
-    /// per session — repeat calls for the same root are no-ops once
-    /// indexing has been started. The Index itself does mtime-based
-    /// skipping internally, so even calling this on every project
-    /// switch wouldn't re-embed unchanged files; the session dedupe
-    /// just spares us spawning the task at all.
+    /// Queue a run of `root` for an Editor open (the front of the
+    /// server's index queue: the repo just opened goes before the
+    /// backlog). Once per root for the server's lifetime: the pass
+    /// re-cuts only what changed, and the save watchers and the git
+    /// watch keep the root current after. A channel send under the chat
+    /// lock, never the run.
     pub fn start_background_index(&mut self, root: PathBuf) {
         if self.indexed_projects.contains(&root) {
             return;
         }
         self.indexed_projects.insert(root.clone());
-        let (tx, rx) = std::sync::mpsc::channel::<IndexJobResult>();
-        let index = self.index.clone();
-        let root_for_task = root.clone();
-        // `Index::index_repo` is a sync wrapper that `block_on`s
-        // each embed call. Calling `block_on` from inside a tokio
-        // task panics ("Cannot start a runtime from within a
-        // runtime"), so we route through `spawn_blocking` — its
-        // dedicated thread pool can drive `block_on` freely.
-        self.agents.rt().spawn_blocking(move || {
-            // Efficiency cores, never ahead of a frame; the pool thread
-            // gets its class back after.
-            let _qos = kludge_tab_api::qos::background_scope();
-            let result = match index.index_repo(&root_for_task) {
-                Ok(stats) => IndexJobResult::Ok(stats),
-                Err(e) => IndexJobResult::Err(e),
-            };
-            let _ = tx.send(result);
-        });
+        let (tx, rx) = std::sync::mpsc::channel::<Result<IndexStats, String>>();
+        let placed = self.index_queue.push(
+            crate::index_queue::Request::new(root.clone(), crate::index_queue::Source::Open)
+                .with_done(tx),
+        );
+        let after = match placed {
+            crate::index_queue::Placed::Attached => " (already running)".to_string(),
+            _ if self.index_queue.queued() > 1 => {
+                format!(" (queued first of {})", self.index_queue.queued())
+            }
+            _ => String::new(),
+        };
         self.transcript.push(Entry::System(format!(
-            "indexing project: {} ...",
+            "indexing project: {} ...{after}",
             root.display()
         )));
-        self.index_jobs.push(IndexJob { root: root.clone(), rx });
-        // Start a recursive file-system watcher on the project
-        // root. Events flow through a debouncer (250ms quiet
-        // window) into `spawn_blocking(index_repo)`. `index_repo`
-        // is mtime-aware so even broad notifications only
-        // re-embed actually-changed files.
-        self.start_file_watcher(root);
+        self.index_jobs.push(IndexJob { root, rx });
     }
 
-    fn start_file_watcher(&mut self, root: PathBuf) {
-        if self.file_watchers.contains_key(&root) {
-            return;
-        }
-        use notify::{EventKind, RecursiveMode, Watcher};
-        // Each event says whether it touched a manifest (`pyproject.toml`,
-        // `Cargo.toml`, ...): those also refresh the repo's hub note.
-        let (raw_tx, mut raw_rx) = tokio::sync::mpsc::unbounded_channel::<bool>();
-        let watcher_result = notify::recommended_watcher(move |res: Result<notify::Event, _>| {
-            // Only re-index on data-changing events. Discard
-            // metadata-only / access-time touches so editor
-            // "open file" doesn't ping a re-embed.
-            if let Ok(ev) = res {
-                let interesting = matches!(
-                    ev.kind,
-                    EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
-                );
-                if interesting {
-                    let _ = raw_tx.send(touches_manifest(&ev.paths));
-                }
-            }
-        });
-        let mut watcher = match watcher_result {
-            Ok(w) => w,
-            Err(e) => {
-                self.transcript.push(Entry::Error(format!(
-                    "file-watcher: init failed for {}: {e}",
-                    root.display()
-                )));
-                return;
-            }
-        };
-        if let Err(e) = watcher.watch(&root, RecursiveMode::Recursive) {
-            self.transcript.push(Entry::Error(format!(
-                "file-watcher: watch {}: {e}",
-                root.display()
-            )));
-            return;
-        }
-        // Move ownership of the watcher into our map so it lives
-        // for the session.
-        self.file_watchers
-            .insert(root.clone(), Box::new(watcher) as Box<dyn notify::Watcher + Send>);
-
-        // Debouncer task: wait for the first event, then drain
-        // additional events until 250 ms of quiet; then spawn a
-        // single re-index. Loops forever (or until the channel
-        // closes when the watcher is dropped).
-        let index = self.index.clone();
-        let rt = self.agents.rt().clone();
-        let root_for_task = root.clone();
-        let hook = self.index_hook.clone();
-        self.agents.rt().spawn(async move {
-            const QUIET_WINDOW: std::time::Duration = std::time::Duration::from_millis(250);
-            loop {
-                // Block until SOME event arrives.
-                let Some(first) = raw_rx.recv().await else {
-                    break; // watcher dropped
-                };
-                let mut manifest = first;
-                // Drain follow-ups within the quiet window.
-                loop {
-                    match tokio::time::timeout(QUIET_WINDOW, raw_rx.recv()).await {
-                        Ok(Some(m)) => manifest |= m,
-                        // Either timeout (quiet) or channel closed → fire.
-                        _ => break,
-                    }
-                }
-                let index = index.clone();
-                let root_for_inner = root_for_task.clone();
-                let hook = hook.clone();
-                rt.spawn_blocking(move || {
-                    let _qos = kludge_tab_api::qos::background_scope();
-                    // Best-effort re-index. We don't surface the
-                    // result in the transcript — that'd flood it
-                    // on every save. Errors land in stderr (the
-                    // trace log) via Index's existing wiring.
-                    watch_reindex(&index, &root_for_inner, manifest, hook.as_ref());
-                });
-            }
-        });
+    /// Use `queue` (the server's one) for every run the pane asks for.
+    pub(crate) fn set_index_queue(&mut self, queue: Arc<crate::index_queue::IndexQueue>) {
+        self.index_queue = queue;
     }
 
     fn drain_index_jobs(&mut self) {
         if self.index_jobs.is_empty() {
             return;
         }
-        let mut completed: Vec<(PathBuf, IndexJobResult)> = Vec::new();
+        let mut completed: Vec<(PathBuf, Result<IndexStats, String>)> = Vec::new();
         self.index_jobs.retain(|job| match job.rx.try_recv() {
             Ok(res) => {
                 completed.push((job.root.clone(), res));
@@ -2740,17 +2642,14 @@ impl ChatPane {
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => true,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                completed.push((
-                    job.root.clone(),
-                    IndexJobResult::Err("indexer thread vanished".into()),
-                ));
+                completed.push((job.root.clone(), Err("indexer thread vanished".into())));
                 false
             }
         });
         for (root, res) in completed {
             self.index_rev += 1;
             match res {
-                IndexJobResult::Ok(stats) => {
+                Ok(stats) => {
                     self.transcript.push(Entry::System(format!(
                         "indexed {}: {} files / {} chunks (+{}, -{}) in {} ms{}",
                         root.display(),
@@ -2773,7 +2672,7 @@ impl ChatPane {
                         &root,
                     );
                 }
-                IndexJobResult::Err(e) => {
+                Err(e) => {
                     // Don't pin the failure to indexed_projects so the
                     // user can retry by reopening a file in the same
                     // project (or `!index` manually).
@@ -2950,9 +2849,11 @@ impl ChatPane {
         let (tx, rx) = std::sync::mpsc::channel();
         let index = self.index.clone();
         let hook = self.index_hook.clone();
+        let queue = self.index_queue.clone();
+        // A pool thread that only waits on the queue (the runs are the
+        // queue's, one at a time with every other).
         self.agents.rt().spawn_blocking(move || {
-            let _qos = kludge_tab_api::qos::background_scope();
-            let done = run_manual_index(&index, &roots, reset);
+            let done = run_manual_index(&index, &queue, &roots, reset);
             if let Some(h) = hook {
                 h(&index);
             }
@@ -6891,13 +6792,28 @@ pub(crate) fn search_row(h: &kludge_agents::index::Hit) -> String {
 }
 
 /// The `!index` run itself (blocking: a worker): the reset when asked,
-/// then each root in order.
-fn run_manual_index(index: &Index, roots: &[PathBuf], reset: bool) -> ManualIndexDone {
+/// then each root in order, through the server's index queue.
+fn run_manual_index(
+    index: &Index,
+    queue: &Arc<crate::index_queue::IndexQueue>,
+    roots: &[PathBuf],
+    reset: bool,
+) -> ManualIndexDone {
     let reset = reset.then(|| index.clear());
     let runs = if matches!(reset, Some(Err(_))) {
         Vec::new()
     } else {
-        index.index_all(roots, &|_, _| {})
+        roots
+            .iter()
+            .map(|r| {
+                let root = kludge_agents::index::canonical_root(r);
+                let req = crate::index_queue::Request::new(
+                    root.clone(),
+                    crate::index_queue::Source::Manual,
+                );
+                (root, queue.run_blocking(req))
+            })
+            .collect()
     };
     ManualIndexDone {
         reset,
@@ -6968,35 +6884,6 @@ fn file_recency_score(abs_path: &std::path::Path, half_life_days: f32) -> f32 {
     // exp(-ln(2) × days / half_life) = 0.5^(days / half_life)
     let exponent = days / half_life_days;
     0.5f32.powf(exponent).clamp(0.0, 1.0)
-}
-
-/// Whether a watcher event touched a manifest the hub reads
-/// (`kludge_kg::manifests::is_manifest`: `pyproject.toml`, `Cargo.toml`,
-/// `package.json`, `go.mod`, `requirements*.txt`).
-fn touches_manifest(paths: &[PathBuf]) -> bool {
-    paths.iter().any(|p| {
-        p.file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(kludge_kg::manifests::is_manifest)
-    })
-}
-
-/// The save watcher's re-index of `root` (blocking: a worker), then the
-/// index hook (the repo hub notes) when the batch touched a manifest - a
-/// plain source save does not call it.
-fn watch_reindex(
-    index: &Index,
-    root: &Path,
-    manifest: bool,
-    hook: Option<&crate::index_upgrade::RunHook>,
-) {
-    let ran = index.index_repo(root).is_ok();
-    if ran
-        && manifest
-        && let Some(hook) = hook
-    {
-        hook(index);
-    }
 }
 
 #[cfg(test)]
@@ -7610,6 +7497,7 @@ mod kg_chat_tests {
     /// notes) when the batch touched a manifest, not for a source save.
     #[test]
     fn the_save_watcher_calls_the_hook_for_a_manifest_only() {
+        use crate::index_queue::{RunSpec, Source, index_runner, touches_manifest};
         assert!(touches_manifest(&[PathBuf::from("/r/pyproject.toml")]));
         assert!(touches_manifest(&[
             PathBuf::from("/r/a.py"),
@@ -7623,16 +7511,18 @@ mod kg_chat_tests {
         let hook: crate::index_upgrade::RunHook = Arc::new(move |_: &Index| {
             c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         });
+        let run = index_runner(s.index.clone(), Some(hook));
+        let batch = |rel: &str| RunSpec {
+            root: a.clone(),
+            source: Source::Watch,
+            paths: Some(vec![PathBuf::from(rel)]),
+            manifest: touches_manifest(&[a.join(rel)]),
+        };
         std::fs::write(a.join("pyproject.toml"), "[project]\nname = \"w\"\n").unwrap();
-        watch_reindex(
-            &s.index,
-            &a,
-            touches_manifest(&[a.join("pyproject.toml")]),
-            Some(&hook),
-        );
+        run(&batch("pyproject.toml"), &|_| {}).unwrap();
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         std::fs::write(a.join("a.py"), "def load_user(uid):\n    return uid + 1\n").unwrap();
-        watch_reindex(&s.index, &a, touches_manifest(&[a.join("a.py")]), Some(&hook));
+        run(&batch("a.py"), &|_| {}).unwrap();
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(s.index.hub(&a).unwrap().package.as_deref(), Some("w"));
     }
@@ -7658,7 +7548,7 @@ mod index_news_tests {
         pane.tick(&mut a);
         assert!(!pane.has_activity(), "a running job keeps no session drawing");
         assert!(!pane.index_news(&mut a));
-        tx.send(IndexJobResult::Ok(Default::default())).unwrap();
+        tx.send(Ok(Default::default())).unwrap();
         pane.tick(&mut a);
         assert_eq!(pane.index_jobs_running(), 0);
         assert!(pane.index_news(&mut a), "the end is news");

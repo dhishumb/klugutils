@@ -6,6 +6,47 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- **One index queue, one run at a time.** Every index run - an Editor
+  opening a project, `!index`, the search modal's `i`, `kludge kg index`
+  through the server, the upgrade pass and git watch, a save watcher's
+  batch - goes into one server-wide queue drained by one `kludge-index`
+  worker at `UTILITY`. Moving through five repos used to start five runs
+  at once against one embedder. The repo just opened in the Editor goes
+  to the front; the rest are first in, first out; a root already queued
+  is never queued twice, and a root running when a change arrives is
+  queued once more. Opening the editor many times in one repo still
+  costs one pass. The status row shows `index: api (2 queued)`.
+- **File watchers only for repos open in a session.** A repo's watcher
+  starts when some session's Editor works in it and stops when the last
+  such session leaves or switches project; it used to live for the
+  server's lifetime, one per repo ever opened.
+- **A save queues its changed paths, not the repo.** A watcher batch
+  keeps only the paths a run reads (not `.git/`, ignored, excluded or
+  secret files); a rebuild under `target/` or `build/` no longer walks
+  the repo. A batch also fires after at most 2 s, so a file written
+  without pause can no longer hold back the saves beside it. (The run is
+  still the root's pass, which re-cuts only changed files: kludge-kg has
+  no path-level run yet.)
+- **A pull made while the server was stopped is indexed at the next
+  start.** Each run of a git root records the commit it indexed; the
+  first check after a start re-indexes a root whose HEAD moved (changed
+  files only). Roots indexed by an older build are recorded, not
+  re-indexed.
+
+Measured (`probe_index_queue`, release; one shared model modelled as a
+mutex around ~1 ms of work per embed, `HashEmbedder` for the big repo):
+
+| What | Before | After |
+| --- | --- | --- |
+| 5 small repos opened (80 embeds each): last opened ready | 258 ms | 88 ms |
+| Same: all five done | 260 ms | 461 ms (walks and writes no longer overlap) |
+| Same: peak embeds in flight | 5 | 1 |
+| 3,000-file repo, 10 saved sources | full pass, 55 ms | filter 272 us + the same pass, 50 ms |
+| 3,000-file repo, 10 files written under `build/` | full pass, 24 ms | filter 40 us, no run |
+| 3,000-file repo, a pass with nothing changed (what a path-level run would save per batch) | 21 ms | 21 ms |
+
 Upgrading: the index converts itself on the first start (`INDEX_VERSION`
 9: the files now kept out lose their chunks, every other file is read
 once and nothing else is embedded); protocol 24, so `kludge server
