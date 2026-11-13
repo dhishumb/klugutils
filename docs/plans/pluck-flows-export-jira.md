@@ -297,4 +297,4 @@ See Design 1-2 and the 3.25.3 tests; the rules are as for 3.23.0.
 - **Hurl:** Kludge 8.2.0 adds `http export --format hurl`, alongside its other changes (`<leader> <leader> q`, profile keys copied to every profile, editor scroll speed). Kludge's session installs 8.2.0 itself.
   - The file: `{{KEY}}` kept, a `# Variables: hurl --variable … --secret …` header, and entries as `[Options] variable:`.
   - Same `--json` result, with `format: "hurl"`. Pluck gates the Hurl choice on ≥ 8.2.0.
-- **Next install order:** Kludge 8.2.0 (by its session), Issei 3.1.0, Pluck 3.27.0.
+- **Next install order:** Kludge 8.2.0 (by its session), Issei 3.1.0, Pluck 3.27.0 (released v3.27.0; Hurl waits for Kludge 8.2.0).
