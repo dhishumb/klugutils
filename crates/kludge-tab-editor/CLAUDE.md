@@ -573,15 +573,45 @@ To open a file: press `E` (capital) on it in the Files tab, or
 `l`/Enter still does the in-place preview-edit in the Files tab
 itself — choose whichever fits the moment.
 
-**Indexing.** Opening a file under a root not seen yet posts
-`TabAction::IndexProject(root)` only when the root came from a marker
-(`project_root_for_detail(..).reason` is `ProjectRootReason::Marker`:
-`.git` / `.kludge` / `.hg` / `.svn`) and `[coder] auto_index` is on
-(`EditorTab::indexes`; `auto_index` follows `config_changed`). A
-fallback root - the file's own folder, `~` for `~/.zshrc`, `/etc` for
-`/etc/hosts` - is never indexed; the workspace switch itself still
-happens. Tests: `edit_session_tests::only_a_project_root_is_indexed`,
-`auto_index_off_posts_no_index`.
+**Indexing (one choke point).** Whenever the editor's project
+root becomes a project, whatever set it, `TabAction::IndexProject(root)`
+is posted once. The paths: `open_path`'s workspace switch, the first
+file of a session with no root (`open_or_focus`: the explorer sidebar's
+`l` / `o` / `Enter`, `:e`, `gf`, a picker jump - `kl e` in a repo, then
+`<leader> e` and a file, the owner's everyday flow, which before this choke point
+indexed nothing), `:wload` and the workspace picker
+(`workspace_load` restores `project_root`), `restore_project`, a debug
+set's front app. None of them queues anything itself:
+`take_pending_action` (drained every loop) calls `note_root_change`
+(`edit_session.rs`), which compares `current_project_root` with
+`index_seen_root` - one comparison when nothing moved - and on a change
+records it and calls `queue_index_for(root)`. A root carries no
+detection reason by then (a restored one never had one), so
+`queue_index_for` runs `project_root_for_detail` on the root itself and
+queues only a `Marker` result (`.git` / `.kludge` / `.hg` / `.svn`; a
+folder inside a repo queues the repo), never a fallback root - the
+file's own folder, `~` for `~/.zshrc`, `/etc` for `/etc/hosts` - nor a
+folder that is gone; the workspace switch itself still happens. Queued
+roots wait in `pending_index_roots` (deduped) and go out one per
+`take_pending_action`, after `pending_action`. **A debug set** queues
+every app's project at `debug_set_open`, not only the front one's.
+Once per root change, never per key or poll: loading the same workspace
+twice queues once; leaving a root and coming back queues it again, and
+the shell's `ChatPane::start_background_index` dedupes per root (an
+unchanged root's run skips every file by mtime). `[coder] auto_index =
+false` (followed by `config_changed`) and an edit session queue nothing
+and record nothing, so turning `auto_index` on queues the root the
+editor is in. Not a trigger: building the Editor in a repo with no file
+open (the session's cwd is not adopted as a root). Tests:
+`edit_session_tests::{only_a_project_root_is_indexed,
+auto_index_off_posts_no_index,
+a_file_opened_from_the_explorer_sidebar_queues_its_repo,
+the_first_file_with_no_root_queues_its_project,
+a_first_file_under_a_fallback_root_queues_nothing,
+a_workspace_load_queues_its_root_once_per_change,
+restore_project_queues_a_project_only,
+no_path_queues_with_auto_index_off_or_in_an_edit_session}`,
+`debug_set_tests::a_sets_app_roots_are_queued_for_indexing`.
 
 ## Edit sessions (`src/edit_session.rs`)
 

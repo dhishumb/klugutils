@@ -8,11 +8,11 @@
 //! editor (a commit) aborts. Other buffers opened meanwhile (`:e other`)
 //! do not keep the session alive.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use kludge_buffer::StatusKind;
 
-use crate::{EditorTab, ProjectRootReason};
+use crate::{EditorTab, ProjectRootReason, project_root_for_detail};
 
 impl EditorTab {
     /// Mark this tab as an edit session's (before the files open): no
@@ -38,11 +38,46 @@ impl EditorTab {
             .collect();
     }
 
-    /// Whether opening a file under a root found for `reason` indexes it:
-    /// a project (a `.git` / `.kludge` / `.hg` / `.svn` root), with
-    /// `[coder] auto_index`, outside an edit session.
-    pub(crate) fn indexes(&self, reason: &ProjectRootReason) -> bool {
-        !self.edit_session && self.auto_index && matches!(reason, ProjectRootReason::Marker(_))
+    /// Whether this tab indexes anything: `[coder] auto_index`, outside
+    /// an edit session.
+    fn auto_indexes(&self) -> bool {
+        !self.edit_session && self.auto_index
+    }
+
+    /// The choke point for indexing: when the project root differs from
+    /// the one last looked at, whatever set it (`open_path`, the first
+    /// `:e`, `:wload` and the workspace picker, `restore_project`, a debug
+    /// set's app), queue it once through `queue_index_for`. Called from
+    /// `take_pending_action`, which the shell drains every loop; a root
+    /// that has not moved costs one comparison. While indexing is off
+    /// nothing is recorded, so turning `auto_index` on queues the root
+    /// the editor is in.
+    pub(crate) fn note_root_change(&mut self) {
+        if !self.auto_indexes() || self.current_project_root == self.index_seen_root {
+            return;
+        }
+        self.index_seen_root = self.current_project_root.clone();
+        if let Some(root) = self.index_seen_root.clone() {
+            self.queue_index_for(&root);
+        }
+    }
+
+    /// Queue the project at `root` for `IndexProject`, unless it is
+    /// queued already. A restored root carries no detection reason, so
+    /// the marker walk runs again on the root itself: only a project (a
+    /// `.git` / `.kludge` / `.hg` / `.svn` root, or a folder inside one -
+    /// then that root) is queued, never a fallback root (`~` for
+    /// `~/.zshrc`, `/etc` for `/etc/hosts`) or a folder that is gone.
+    pub(crate) fn queue_index_for(&mut self, root: &Path) {
+        if !self.auto_indexes() || !root.is_dir() {
+            return;
+        }
+        let detail = project_root_for_detail(root);
+        if matches!(detail.reason, ProjectRootReason::Marker(_))
+            && !self.pending_index_roots.contains(&detail.root)
+        {
+            self.pending_index_roots.push(detail.root);
+        }
     }
 
     /// The `EndSession` code to post now, once: `:cq`'s, or 0 when no

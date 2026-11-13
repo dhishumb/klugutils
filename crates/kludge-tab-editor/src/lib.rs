@@ -92,15 +92,18 @@ pub struct EditorTab {
     /// `[editor]` asked for rather than a hardcoded "everything on".
     configured: RenderOpts,
     pending_action: Option<TabAction>,
-    /// Secondary slot for `IndexProject(root)`. Kept separate from
-    /// `pending_action` so a workspace-switch tick that also emits
-    /// another action (rare but possible) doesn't drop the index
-    /// signal. Drained from `take_pending_action` after
-    /// `pending_action` is empty — first one always fires that tick,
-    /// the index follows on the next.
-    pending_index_root: Option<PathBuf>,
-    /// `[coder] auto_index`: whether opening a file in a project not seen
-    /// yet posts `IndexProject` (only a marker root ever does).
+    /// Roots waiting to go out as `IndexProject(root)`, one per
+    /// `take_pending_action` once `pending_action` is empty. Kept
+    /// separate from `pending_action` so a root change that also emits
+    /// another action doesn't drop the index signal. Filled only by
+    /// `queue_index_for` (`edit_session.rs`): the root-change choke
+    /// point `note_root_change` and a debug set's apps.
+    pending_index_roots: Vec<PathBuf>,
+    /// The project root `note_root_change` last looked at: a root is
+    /// queued once per change, never per key or poll.
+    index_seen_root: Option<PathBuf>,
+    /// `[coder] auto_index`: whether a project root the editor moves to
+    /// posts `IndexProject` (only a marker root ever does).
     auto_index: bool,
     /// An edit session (`kludge <file>`, kludge as `$EDITOR`): nothing is
     /// indexed and no auto-workspace is saved, loaded or reset
@@ -774,7 +777,8 @@ impl EditorTab {
             render_opts: render_opts_from_config(&config),
             configured: render_opts_from_config(&config),
             pending_action: None,
-            pending_index_root: None,
+            pending_index_roots: Vec::new(),
+            index_seen_root: None,
             auto_index: config.coder.auto_index,
             edit_session: false,
             edit_set: Vec::new(),
@@ -3091,18 +3095,10 @@ impl Tab for EditorTab {
             if self.workspace_exists(&incoming_name) {
                 self.workspace_load(&incoming_name);
             }
+            // The new root is queued for indexing by `note_root_change`
+            // (from `take_pending_action`), like every other way the root
+            // changes; only a project (a marker root) is.
             self.current_project_root = Some(new_root.clone());
-            // Queue background indexing for the new project so chat
-            // RAG over `coder/index/chunks` is grounded in the
-            // current codebase. Chat dedupes per session, so revisits
-            // are no-ops; `Index::index_repo` itself skips files
-            // whose mtime hasn't changed since the last walk. Only a
-            // project (a marker root) is indexed, and only with `[coder]
-            // auto_index`: a fallback root is the file's own folder
-            // (`~` for `~/.zshrc`, `/etc` for `/etc/hosts`).
-            if self.indexes(&detail.reason) {
-                self.pending_index_root = Some(new_root.clone());
-            }
             let basename = new_root
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -3193,9 +3189,13 @@ impl Tab for EditorTab {
         if let Some(action) = self.pending_action.take() {
             return Some(action);
         }
-        self.pending_index_root
-            .take()
-            .map(TabAction::IndexProject)
+        // Every path that moves the project root (a file open, `:e`, a
+        // workspace load, a restore, a debug set) is seen here.
+        self.note_root_change();
+        if self.pending_index_roots.is_empty() {
+            return None;
+        }
+        Some(TabAction::IndexProject(self.pending_index_roots.remove(0)))
     }
 
     fn after_resume(&mut self, success: bool) {

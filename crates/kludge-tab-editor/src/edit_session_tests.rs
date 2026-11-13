@@ -268,3 +268,156 @@ fn force_quit_and_close_end_the_session() {
     feed(&mut g.tab, ":close\n");
     assert_eq!(end_codes(&drain(&mut g.tab)), vec![0]);
 }
+
+/// The owner's everyday flow: `kl e` in a git repo (a fresh tab, no root,
+/// the session's cwd the repo), `<leader> e`, `l` on a file. The sidebar
+/// opens it through `open_or_focus`, which adopts the root: exactly one
+/// `IndexProject` for the repo, and nothing more on the next polls / keys.
+#[test]
+fn a_file_opened_from_the_explorer_sidebar_queues_its_repo() {
+    let mut f = fixture("sidebar", Config::default());
+    let (repo, _, _) = layout(&f.dir);
+    let root = fs::canonicalize(&repo).unwrap();
+    let top = root.join("top.txt");
+    fs::write(&top, "top\n").unwrap();
+    f.tab.ctx = SessionCtx::new(root.clone(), "sh".into());
+    assert!(f.tab.current_project_root.is_none());
+    let leader = f.tab.leader_char;
+    feed(&mut f.tab, &format!("{leader}e"));
+    assert!(f.tab.explorer_focused, "the sidebar has the keys");
+    let row = {
+        let ex = f.tab.explorer.as_mut().unwrap();
+        let row = ex.entries.iter().position(|e| e.path == top).unwrap();
+        ex.cursor = row;
+        row
+    };
+    assert!(row > 0, "the file is below `src`");
+    feed(&mut f.tab, "l");
+    assert_eq!(f.tab.buffers.len(), 1, "the file opened");
+    assert_eq!(f.tab.current_project_root.as_deref(), Some(root.as_path()));
+    assert_eq!(index_roots(&drain(&mut f.tab)), vec![root]);
+    f.tab.poll();
+    feed(&mut f.tab, "jk");
+    assert!(drain(&mut f.tab).is_empty(), "queued once");
+}
+
+/// The first file of a session with no root yet (`:e`, through
+/// `open_or_focus`) adopts its root and queues the project once; a second
+/// file in it queues nothing.
+#[test]
+fn the_first_file_with_no_root_queues_its_project() {
+    let mut f = fixture("first-e", Config::default());
+    let (repo, in_repo, _) = layout(&f.dir);
+    feed(&mut f.tab, &format!(":e {}\n", in_repo.display()));
+    assert_eq!(f.tab.buffers.len(), 1);
+    assert_eq!(
+        index_roots(&drain(&mut f.tab)),
+        vec![fs::canonicalize(&repo).unwrap()]
+    );
+    let other = repo.join("src/c.txt");
+    fs::write(&other, "c\n").unwrap();
+    feed(&mut f.tab, &format!(":e {}\n", other.display()));
+    assert!(index_roots(&drain(&mut f.tab)).is_empty(), "the same root");
+}
+
+/// A first file in a folder with no marker (the fallback root) queues
+/// nothing, by `:e` as by the sidebar.
+#[test]
+fn a_first_file_under_a_fallback_root_queues_nothing() {
+    let mut f = fixture("first-plain", Config::default());
+    let (_, _, plain) = layout(&f.dir);
+    feed(&mut f.tab, &format!(":e {}\n", plain.display()));
+    assert_eq!(f.tab.buffers.len(), 1);
+    assert!(f.tab.current_project_root.is_some(), "the root is adopted");
+    assert!(index_roots(&drain(&mut f.tab)).is_empty());
+}
+
+/// `:wload` (and the picker, which loads the same way) of a project's
+/// workspace queues its root once per root change: loading it again, and
+/// every poll and key after, queues nothing more; loading it after
+/// another root queues it again (the shell's index dedupes the run).
+#[test]
+fn a_workspace_load_queues_its_root_once_per_change() {
+    let mut f = fixture("wload", Config::default());
+    let (repo, in_repo, plain) = layout(&f.dir);
+    let root = fs::canonicalize(&repo).unwrap();
+    f.tab.open_path(&in_repo);
+    feed(&mut f.tab, ":wsave proj\n");
+    drain(&mut f.tab);
+    f.tab.open_path(&plain);
+    assert!(
+        index_roots(&drain(&mut f.tab)).is_empty(),
+        "a fallback root"
+    );
+
+    feed(&mut f.tab, ":wload proj\n");
+    assert_eq!(f.tab.current_project_root.as_deref(), Some(root.as_path()));
+    assert_eq!(index_roots(&drain(&mut f.tab)), vec![root.clone()]);
+    feed(&mut f.tab, ":wload proj\n");
+    f.tab.poll();
+    feed(&mut f.tab, "jk");
+    assert!(
+        index_roots(&drain(&mut f.tab)).is_empty(),
+        "the same root again: nothing"
+    );
+
+    f.tab.open_path(&plain);
+    drain(&mut f.tab);
+    f.tab.workspace_load("proj");
+    assert_eq!(
+        index_roots(&drain(&mut f.tab)),
+        vec![root],
+        "back to it after another root"
+    );
+}
+
+/// Session restore (`restore_project`) queues the root, whether or not a
+/// workspace was saved for it; a restored fallback root or a folder that
+/// is gone queues nothing.
+#[test]
+fn restore_project_queues_a_project_only() {
+    let mut f = fixture("restore", Config::default());
+    let (repo, _, _) = layout(&f.dir);
+    let root = fs::canonicalize(&repo).unwrap();
+    f.tab.restore_project(root.clone());
+    assert_eq!(index_roots(&drain(&mut f.tab)), vec![root.clone()]);
+
+    let mut g = fixture("restore-plain", Config::default());
+    layout(&g.dir);
+    g.tab
+        .restore_project(fs::canonicalize(g.dir.join("plain")).unwrap());
+    assert!(
+        index_roots(&drain(&mut g.tab)).is_empty(),
+        "a fallback root"
+    );
+    g.tab.restore_project(root.join("gone"));
+    assert!(
+        index_roots(&drain(&mut g.tab)).is_empty(),
+        "a folder that is gone (inside a repo) is not its repo"
+    );
+}
+
+/// With `[coder] auto_index = false` no path queues anything; in an edit
+/// session neither.
+#[test]
+fn no_path_queues_with_auto_index_off_or_in_an_edit_session() {
+    let mut config = Config::default();
+    config.coder.auto_index = false;
+    let mut f = fixture("paths-off", config);
+    let (repo, in_repo, _) = layout(&f.dir);
+    let root = fs::canonicalize(&repo).unwrap();
+    feed(&mut f.tab, &format!(":e {}\n", in_repo.display()));
+    feed(&mut f.tab, ":wsave proj\n");
+    f.tab.restore_project(root.clone());
+    f.tab.workspace_load("proj");
+    assert!(index_roots(&drain(&mut f.tab)).is_empty(), "auto_index off");
+
+    let mut g = fixture("paths-edit", Config::default());
+    g.tab.set_edit_session(true);
+    g.tab.restore_project(root);
+    feed(&mut g.tab, &format!(":e {}\n", in_repo.display()));
+    assert!(
+        index_roots(&drain(&mut g.tab)).is_empty(),
+        "an edit session"
+    );
+}

@@ -388,7 +388,17 @@ impl EditorTab {
         self.swap_dap_slot(&mut set.apps[front].slot);
         let count = set.apps.len();
         let enabled: Vec<usize> = (0..count).filter(|&i| set.apps[i].cfg.enabled).collect();
+        // Every app's project is indexed, not only the front one's (which
+        // `note_root_change` would see): each is a project being worked on.
+        let roots: Vec<PathBuf> = set
+            .apps
+            .iter()
+            .map(|a| PathBuf::from(&a.cfg.root))
+            .collect();
         self.debug_set = Some(set);
+        for root in &roots {
+            self.queue_index_for(root);
+        }
         self.debug_set_load_workspace();
         self.dap_panel_reset();
         for i in enabled {

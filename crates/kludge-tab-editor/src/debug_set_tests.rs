@@ -854,3 +854,35 @@ fn a_refused_attach_is_failed() {
     wait(&mut fx.tab, "attached", |t| link(t, 0) == Link::Attached);
     assert_eq!(header(&fx.tab), "1 api [attached]");
 }
+
+/// Opening a set queues every app's project for indexing - the front
+/// one's and the others', each once - and an app root that is no project
+/// (no marker) queues nothing. No debugger is needed (nothing listens).
+#[test]
+fn a_sets_app_roots_are_queued_for_indexing() {
+    let mut fx = fixture("index");
+    let dir = fx.dir.clone();
+    fs::create_dir_all(dir.join("api/.git")).unwrap();
+    fs::create_dir_all(dir.join("web/.git")).unwrap();
+    let closed = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    open_set(
+        &mut fx.tab,
+        "idx",
+        vec![
+            arg(&dir, "api", closed),
+            arg(&dir, "web", closed),
+            arg(&dir, "worker", closed),
+        ],
+    );
+    let roots: Vec<PathBuf> = std::iter::from_fn(|| fx.tab.take_pending_action())
+        .filter_map(|a| match a {
+            TabAction::IndexProject(r) => Some(r),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(roots, vec![dir.join("api"), dir.join("web")]);
+}

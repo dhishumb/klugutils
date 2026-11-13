@@ -18,7 +18,13 @@ Users: the chat (`!index`, `!search`, `!agent`, RAG), the search
 modal's Semantic / Ask, Notes' Related code, the DB view's `v`, the
 server's `ClientMsg::KgIndex`, its upgrade pass and git watch
 (kludge-core `index_upgrade.rs`), and `kludge kg` (kludge-core
-`kg_cmd.rs`).
+`kg_cmd.rs`). A root gets indexed in the first place when the Editor's
+project root becomes a project, by any path (a file from the explorer
+sidebar or `:e`, a workspace load, a debug set's apps):
+`TabAction::IndexProject` -> `ChatPane::start_background_index`, once
+per root change, `[coder] auto_index` on, never in an edit session -
+the choke point is kludge-tab-editor's "Indexing". Also `!index`,
+the search modal's `i` and `kludge kg index`.
 
 ## Modules
 

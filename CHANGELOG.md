@@ -6,6 +6,25 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- **Opening a project in the Editor indexes it, by every path.** Only a
+  file opened under a new root (`open_path`'s workspace switch) asked
+  for an index; the first file of a session with no root yet - the
+  explorer sidebar's `l` / `Enter`, `:e`, `gf`: `kl e` in a repo, then
+  `<leader> e` and a file - adopted the root and indexed nothing, and so
+  did `:wload` / the workspace picker, a restored project and a debug
+  set's apps. So code search (Vector / RAG / Ask, `kludge kg search`)
+  knew only the few repos reached the one way that worked. Now every
+  change of the Editor's project root goes through one check
+  (`take_pending_action` -> `note_root_change`): a root that is a project
+  (a `.git` / `.kludge` / `.hg` / `.svn` root - re-detected on the root
+  itself, so a restored root needs no reason; never a fallback such as
+  `~` or `/etc`) is queued once per change, and a debug set queues every
+  app's project. `[coder] auto_index = false` and an edit session still
+  index nothing; the shell's per-root dedupe and the index's mtime skip
+  keep a repeat cheap.
+
 ## [8.2.1] — 2026-11-12
 
 Upgrading: `git fetch --tags && git checkout v8.2.1 && ./scripts/install.sh --upgrade && kludge server restart` - nothing else (no data change; protocol 23). From 8.1.x this includes all of 8.2.0, whose index conversion runs by itself.
