@@ -1462,7 +1462,10 @@ fn exports_and_overwrite_confirm() {
     press(&mut t, KeyCode::Enter);
     settle(&mut t);
     let s = screen(&mut t);
-    assert!(s.contains("config.json exists: overwrite it?"), "{s}");
+    // The path is the temp dir plus the pid: the box wraps it wherever its
+    // length puts the break (inside `config.json` once pids reach six
+    // digits), so match the part after the path.
+    assert!(s.contains("exists: overwrite it?"), "{s}");
     press(&mut t, KeyCode::Char('n'));
     settle(&mut t);
     assert_eq!(read("config.json"), "mine");

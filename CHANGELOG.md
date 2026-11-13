@@ -6,6 +6,40 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [8.2.1] — 2026-11-12
+
+Upgrading: `git fetch --tags && git checkout v8.2.1 && ./scripts/install.sh --upgrade && kludge server restart` - nothing else (no data change; protocol 23). From 8.1.x this includes all of 8.2.0, whose index conversion runs by itself.
+
+### Performance
+
+- **Language servers run at the macOS `UTILITY` QoS class.** A server
+  is spawned as `/usr/sbin/taskpolicy -c utility <server> <args>`
+  (resolved on `PATH` first, so a missing one still reads
+  `<server> not on PATH`); `taskpolicy` execs it in place (same pid,
+  same stdio) and what it starts - rust-analyzer's `cargo check`,
+  pyright's workers - inherits the class, so it no longer competes with
+  the frame path. With 10 busy default-class processes the Editor's
+  key-to-frame p95 was ~88 ms; with the same load at `UTILITY`, ~5 ms.
+  The price: diagnostics come slower while the machine is busy. Only
+  language servers - DAP adapters, the shell, `!` commands and ACP
+  agents keep the default class. `KLUDGE_QOS=off` turns it off; other
+  platforms are unchanged (`kludge-lsp` `spawn_qos.rs`).
+
+### Fixed
+
+- **Tests no longer write the real `~/.kludge/dap.log`.** Every App and
+  editor test built a `DapManager` on the default `debug` document,
+  whose trace defaulted to `~/.kludge/dap.log`, so `cargo test` added
+  `kludge-dap manager init` lines to it. A document with no
+  `trace_path` now traces to the path the binary's `main` installs
+  (`kludge_dap::set_default_trace_path`, still `~/.kludge/dap.log`); a
+  test binary installs none and keeps the trace in memory (guard:
+  `kludge-dap` `default_trace_tests`).
+- `kludge-tab-cloud` `exports_and_overwrite_confirm` matched the confirm's
+  text across the box's wrap of a temp path holding the pid; with six-digit
+  pids the wrap fell inside `config.json`. It matches the part after the
+  path now.
+
 ## [8.2.0] — 2026-11-12
 
 Upgrading: `git fetch --tags && git checkout v8.2.0 && ./scripts/install.sh --upgrade && kludge server restart` - nothing else. The code index converts itself (`INDEX_VERSION` 8: on the first start each indexed root is re-run once in the background, a sweep only - nothing re-cut or re-embedded; the status row says `index: upgrading to ...`). The profile var's new `placeholder` field is a serde default (an older row loads and saves unchanged; existing profiles are not back-filled). The protocol stays 23.
