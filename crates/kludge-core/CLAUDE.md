@@ -1222,8 +1222,16 @@ run calls it too). Every session's `poll_async` calls `maybe_start(now,
   nothing (a waiting line clears); `embedder().unavailable_reason()`
   -> `index: upgrade waiting - <reason>`, no run, again a minute later;
   else the roots are queued as one batch (`Upgrade` when the index is
-  an older build's or a stale root is an indexed one, else `NewRoot`:
-  configured roots never indexed).
+  an older build's or a stale root is an indexed one not cut short,
+  else `Resume` when every one is `Index::interrupted_roots` - a run
+  cut short by a stop / crash / restart, or failed - else `NewRoot`:
+  configured roots never indexed). `stale_roots` includes the
+  interrupted roots (8.2), so the first check after a start re-queues
+  them, current or never indexed: `index: finishing an interrupted run
+  - 1 of 2 (api)`, then `index: finished 2 interrupted runs (..)`;
+  `phase_word` keeps `upgrading` for it (the JSON's word list is
+  Pluck's contract). The run itself sweeps and redoes the root (see
+  kludge-kg's "A run cut short").
 - **Git watch.** Every `WATCH_EVERY` (30 s) each indexed root's
   `Index::watch_targets` are stat'ed (`.git/HEAD`, the ref it names,
   `packed-refs`); the first poll records, a change marks the root and,
@@ -1261,7 +1269,12 @@ at "5" and a configured one: one claim, no second claim while the gate
 holds the run, every root at "6" with its hub, the hook three times, the
 notices in order, the line gone after 30 s), `an_unavailable_embedder_
 waits_and_an_empty_store_claims_nothing`, `a_branch_change_re_indexes_
-the_root_once`; `app::session_switch_tests::the_index_notice_shares_
+the_root_once`, `a_run_cut_short_is_finished_by_the_next_starts_first_check`
+(an indexed root's re-run and a new root's first run killed by a
+panicking embedder; a new `Index` = the restart: one claim, both whole,
+the lines); `search::tests::a_dropped_index_job_still_ends_the_root_consistent`
+(the modal's `i` job dropped mid-run: the run ends, the root audits
+consistent); `app::session_switch_tests::the_index_notice_shares_
 the_update_slot`.
 
 ## The re-embed conversion (`reembed.rs`, 6.7)

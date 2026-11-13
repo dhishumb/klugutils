@@ -11,7 +11,7 @@
 //! Metadata (per-file `mtime` + chunk id list for incremental
 //! re-embed, plus the persisted directory snapshot) lives in a KV table.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
@@ -58,8 +58,11 @@ pub const INDEX_TABLES: [&str; 7] = [
 /// dependency edges; 7: secret files - `kludge_storage::is_secret_path` -
 /// are no longer indexed, and a run drops what an older one stored), and
 /// the server's upgrade pass re-runs every root whose version differs ([`Index::stale_roots`]). An index without it
-/// (4.x: no symbols, no chunk text) is stale.
-pub const INDEX_VERSION: &str = "7";
+/// (4.x: no symbols, no chunk text) is stale. 8 (8.2): a root's chunks
+/// are exactly the ones its meta lists - the run that converts a root
+/// sweeps the chunks and symbols a run cut short left behind
+/// ([`Index::audit_root`]).
+pub const INDEX_VERSION: &str = "8";
 const INDEX_VERSION_KEY: &[u8] = b"index_version";
 /// A file's chunks are current when its meta carries this.
 const FILE_VERSION: u32 = 5;
@@ -79,6 +82,68 @@ fn repo_meta_key(root: &str) -> Vec<u8> {
 
 fn root_version_key(root: &str) -> Vec<u8> {
     format!("index_version:{root}").into_bytes()
+}
+
+/// `kg/meta` keys of the runs in progress: `indexing:<root>`.
+const RUN_MARKER_PREFIX: &[u8] = b"indexing:";
+
+fn run_marker_key(root: &str) -> Vec<u8> {
+    let mut k = RUN_MARKER_PREFIX.to_vec();
+    k.extend_from_slice(root.as_bytes());
+    k
+}
+
+/// A root's run in progress (`kg/meta` `indexing:<root>`): written
+/// before the run's first write, removed after its version is recorded.
+/// One still there when no run of the root is going in this process was
+/// cut short (a server stop, a crash, a failed embed).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct RunMarker {
+    /// The root had never finished a run when this one started: its
+    /// chunks are hidden from searches until a run of it finishes.
+    first: bool,
+    /// Unix seconds the run started.
+    started: i64,
+}
+
+/// Removes a root from `Index::running` however its run ends.
+struct RunningGuard<'a> {
+    set: &'a Mutex<HashSet<String>>,
+    root: String,
+}
+
+impl Drop for RunningGuard<'_> {
+    fn drop(&mut self) {
+        self.set
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.root);
+    }
+}
+
+/// What [`Index::audit_root`] found for one root: its meta against the
+/// chunks and symbols the store holds.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RootAudit {
+    /// Chunk ids the root's meta lists.
+    pub meta_chunks: usize,
+    /// Chunks the store holds for the root.
+    pub stored_chunks: usize,
+    /// Stored chunks of the root its meta does not list.
+    pub orphans: usize,
+    /// Chunk ids the meta lists that the store does not hold.
+    pub missing: usize,
+    /// Symbol rows of files the meta does not list.
+    pub orphan_symbols: usize,
+    /// A run marker is there (a run in progress or cut short).
+    pub marked: bool,
+}
+
+impl RootAudit {
+    /// Nothing out of step and no run pending.
+    pub fn is_consistent(&self) -> bool {
+        self.orphans == 0 && self.missing == 0 && self.orphan_symbols == 0 && !self.marked
+    }
 }
 
 /// Canonical form of a root, the form `repo_root` is stored in: symlinks
@@ -356,6 +421,10 @@ pub struct Index {
     root_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     /// Guards the [`ROOTS_KEY`] read-modify-write.
     roots_lock: Mutex<()>,
+    /// Roots with a run going in this process (added before its marker
+    /// is written, removed after the marker goes or the run fails): a
+    /// marker of one of these is a live run, not an interrupted one.
+    running: Mutex<HashSet<String>>,
 }
 
 impl Index {
@@ -376,6 +445,7 @@ impl Index {
             search_exclude: Mutex::new(Vec::new()),
             root_locks: Mutex::new(HashMap::new()),
             roots_lock: Mutex::new(()),
+            running: Mutex::new(HashSet::new()),
         }
     }
 
@@ -463,7 +533,11 @@ impl Index {
     /// symbols, no chunk text): search still answers, over the old
     /// chunks, until `!index --reset` (or a run per root) re-cuts it.
     pub fn needs_rebuild(&self) -> bool {
-        self.chunk_count() > 0 && self.meta(INDEX_VERSION_KEY).as_deref() != Some(INDEX_VERSION)
+        self.chunk_count() > 0
+            && self.meta(INDEX_VERSION_KEY).as_deref() != Some(INDEX_VERSION)
+            // Chunks with no indexed root are a first run cut short (its
+            // marker re-queues it), not an older build's index.
+            && !self.indexed_roots().is_empty()
     }
 
     fn meta(&self, key: &[u8]) -> Option<String> {
@@ -483,8 +557,9 @@ impl Index {
     /// every root), then the `[coder.index] roots` never indexed. Only
     /// directories that exist (an unmounted root is left as it is). With
     /// none stale by version but the index's own version old, every
-    /// indexed root. Store reads and a `stat` per root: cheap, but not
-    /// for every frame.
+    /// indexed root. Then every root whose last run was cut short
+    /// ([`Index::interrupted_roots`]), current or never indexed. Store
+    /// reads and a `stat` per root: cheap, but not for every frame.
     pub fn stale_roots(&self) -> Vec<PathBuf> {
         let indexed = self.indexed_roots();
         let mut out: Vec<PathBuf> = indexed
@@ -500,7 +575,207 @@ impl Index {
                 out.push(r);
             }
         }
+        for r in self.interrupted_roots() {
+            if !out.contains(&r) {
+                out.push(r);
+            }
+        }
         out
+    }
+
+    /// Every root with a run marker, and whether that run was the root's
+    /// first. Store reads only.
+    fn run_markers(&self) -> Vec<(String, RunMarker)> {
+        self.kv
+            .iter_prefix(KG_META_TABLE, RUN_MARKER_PREFIX)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(k, v)| {
+                let root = String::from_utf8(k[RUN_MARKER_PREFIX.len()..].to_vec()).ok()?;
+                let m = serde_json::from_slice::<RunMarker>(&v).ok()?;
+                Some((root, m))
+            })
+            .collect()
+    }
+
+    fn running_here(&self, root: &str) -> bool {
+        self.running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(root)
+    }
+
+    /// The roots (existing directories) whose last run started and never
+    /// finished - a server stop or crash mid-run, or a run that failed -
+    /// with no run of them going in this process now. Their chunks may
+    /// be part old, part new; the upgrade pass re-runs them.
+    pub fn interrupted_roots(&self) -> Vec<PathBuf> {
+        self.run_markers()
+            .into_iter()
+            .filter(|(r, _)| !self.running_here(r))
+            .map(|(r, _)| PathBuf::from(r))
+            .filter(|p| p.is_dir())
+            .collect()
+    }
+
+    /// The roots whose first run has not finished (in progress or cut
+    /// short): searches leave their chunks out until it does. One store
+    /// read (a prefix scan of the markers, empty almost always).
+    pub(crate) fn partial_roots(&self) -> HashSet<String> {
+        self.run_markers()
+            .into_iter()
+            .filter(|(_, m)| m.first)
+            .map(|(r, _)| r)
+            .collect()
+    }
+
+    /// `root`'s meta against what the store holds: chunks of the root it
+    /// does not list (orphans), ids it lists the store lacks, symbol rows
+    /// of files it does not list, and whether a run marker is there.
+    /// Reads every chunk's payload: a check, not for a hot path.
+    pub fn audit_root(&self, root: &Path) -> Result<RootAudit, String> {
+        let repo = canonical_root(root).display().to_string();
+        let meta = self.load_repo_meta(&repo);
+        let listed: HashSet<&str> = meta
+            .files
+            .values()
+            .flat_map(|f| f.chunk_ids.iter().map(String::as_str))
+            .collect();
+        let stored = self.stored_chunk_ids(&repo)?;
+        let stored_set: HashSet<&str> = stored.iter().map(String::as_str).collect();
+        let orphan_symbols = self
+            .symbol_paths(&repo)?
+            .iter()
+            .filter(|(p, _)| !meta.files.contains_key(*p))
+            .map(|(_, n)| *n)
+            .sum();
+        Ok(RootAudit {
+            meta_chunks: listed.len(),
+            stored_chunks: stored.len(),
+            orphans: stored_set.iter().filter(|id| !listed.contains(*id)).count(),
+            missing: listed.iter().filter(|id| !stored_set.contains(*id)).count(),
+            orphan_symbols,
+            marked: self
+                .kv
+                .get(KG_META_TABLE, &run_marker_key(&repo))
+                .ok()
+                .flatten()
+                .is_some(),
+        })
+    }
+
+    /// Every stored chunk id of `repo`, from a scan of the chunk
+    /// payloads (paged; the payloads of every root are read).
+    fn stored_chunk_ids(&self, repo: &str) -> Result<Vec<String>, String> {
+        #[derive(Deserialize)]
+        struct Owner {
+            repo_root: String,
+        }
+        const PAGE: usize = 2_000;
+        let mut out = Vec::new();
+        let mut skip = 0;
+        loop {
+            let page = self.kv.iter(CHUNKS_TREE, skip, PAGE)?;
+            let n = page.len();
+            for (id, payload) in page {
+                if let Ok(o) = serde_json::from_slice::<Owner>(&payload)
+                    && o.repo_root == repo
+                    && let Ok(id) = String::from_utf8(id)
+                {
+                    out.push(id);
+                }
+            }
+            if n < PAGE {
+                return Ok(out);
+            }
+            skip += n;
+        }
+    }
+
+    /// Each file of `repo` with symbol rows, and how many it has.
+    fn symbol_paths(&self, repo: &str) -> Result<BTreeMap<String, usize>, String> {
+        let prefix = format!("{repo}\0").into_bytes();
+        let mut out: BTreeMap<String, usize> = BTreeMap::new();
+        for (k, _) in self.kv.iter_prefix(SYMBOLS_TABLE, &prefix)? {
+            let rest = &k[prefix.len()..];
+            let end = rest.iter().position(|b| *b == 0).unwrap_or(rest.len());
+            if let Ok(p) = std::str::from_utf8(&rest[..end]) {
+                *out.entry(p.to_string()).or_default() += 1;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Every stored chunk of `rel` in `repo`: the ids its meta listed,
+    /// then `chunk_id(repo, rel, i)` from the next index on while the
+    /// store has one - a run cut short may have written more than the
+    /// meta it never saved lists. A cut's ids run from 0 without a gap,
+    /// so the first miss ends it (one extra read per file).
+    fn file_chunk_ids(&self, repo: &str, rel: &str, listed: &[String]) -> Vec<String> {
+        let mut ids = listed.to_vec();
+        let mut i = listed.len() as u32;
+        loop {
+            let id = chunk_id(repo, rel, i);
+            if ids.contains(&id) {
+                i += 1;
+                continue;
+            }
+            match self.kv.get(CHUNKS_TREE, id.as_bytes()) {
+                Ok(Some(_)) => ids.push(id),
+                _ => return ids,
+            }
+            i += 1;
+        }
+    }
+
+    /// The conversion's sweep (and the redo of a run cut short): every
+    /// chunk of `repo` its meta does not list, and the symbols, names
+    /// and edges of every file it does not list, deleted. Returns the
+    /// chunks removed and the names the removed symbols had.
+    fn sweep_root(&self, repo: &str, meta: &RepoMeta) -> Result<(usize, Vec<String>), String> {
+        let listed: HashSet<&str> = meta
+            .files
+            .values()
+            .flat_map(|f| f.chunk_ids.iter().map(String::as_str))
+            .collect();
+        let orphans: Vec<String> = self
+            .stored_chunk_ids(repo)?
+            .into_iter()
+            .filter(|id| !listed.contains(id.as_str()))
+            .collect();
+        if !orphans.is_empty() {
+            self.vec
+                .delete(CHUNKS_TREE, &orphans)
+                .map_err(|e| format!("sweep {repo}: {e}"))?;
+        }
+        let mut gone = Vec::new();
+        let mut paths: BTreeSet<String> = self.symbol_paths(repo)?.into_keys().collect();
+        paths.extend(self.edge_paths(repo)?);
+        for path in paths {
+            if !meta.files.contains_key(&path) {
+                let (_, names) = self.write_symbols(repo, &path, &[])?;
+                gone.extend(names);
+                self.clear_edges_for_file(repo, &path)?;
+            }
+        }
+        Ok((orphans.len(), gone))
+    }
+
+    /// Each file of `repo` that has `uses` edges going out (the repo's
+    /// own node, the empty path, left out).
+    fn edge_paths(&self, repo: &str) -> Result<BTreeSet<String>, String> {
+        let prefix = format!("out\0{repo}\0").into_bytes();
+        let mut out = BTreeSet::new();
+        for (k, _) in self.kv.iter_prefix(EDGES_TABLE, &prefix)? {
+            let rest = &k[prefix.len()..];
+            let end = rest.iter().position(|b| *b == 0).unwrap_or(rest.len());
+            if end > 0
+                && let Ok(p) = std::str::from_utf8(&rest[..end])
+            {
+                out.insert(p.to_string());
+            }
+        }
+        Ok(out)
     }
 
     /// How many indexed roots an upgrade still has to run (their version
@@ -614,6 +889,44 @@ impl Index {
         let lock = self.root_lock(&repo_str);
         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
 
+        // The run marker, before the first write: a run cut short (a
+        // server stop or crash) leaves it, and the next start's upgrade
+        // pass runs the root again. A marker already there is such a run:
+        // this one sweeps what it left behind and redoes every file's
+        // edges.
+        self.running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(repo_str.clone());
+        let _running = RunningGuard {
+            set: &self.running,
+            root: repo_str.clone(),
+        };
+        let marker_key = run_marker_key(&repo_str);
+        let earlier = self
+            .kv
+            .get(KG_META_TABLE, &marker_key)
+            .ok()
+            .flatten()
+            .and_then(|b| serde_json::from_slice::<RunMarker>(&b).ok());
+        let resumed = earlier.is_some();
+        // The conversion to this version sweeps too (stores an older
+        // build's cut-short runs left orphans in).
+        let sweep = resumed || !self.root_current(&root);
+        let first = match &earlier {
+            Some(m) => m.first,
+            None => !self.indexed_roots().contains(&root) && !self.reembedding(&repo_str),
+        };
+        let marker = RunMarker {
+            first,
+            started: now_secs(),
+        };
+        self.kv.put(
+            KG_META_TABLE,
+            &marker_key,
+            &serde_json::to_vec(&marker).map_err(|e| e.to_string())?,
+        )?;
+
         let mut repo_meta = self.load_repo_meta(&repo_str);
         let excludes = crate::walk::Excludes::load(&root, &self.search_exclude());
         let mut walker = WalkBuilder::new(&root);
@@ -716,13 +1029,17 @@ impl Index {
                 .unwrap_or_default();
             let chunks = chunk_file(&text, &symbols, &self.cfg);
 
-            // Drop previous chunks for this file before writing new ones
-            // (the store drops their text rows with them).
-            if let Some(p) = prev
-                && !p.chunk_ids.is_empty()
-            {
-                let _ = self.vec.delete(CHUNKS_TREE, &p.chunk_ids);
-                stats.chunks_removed += p.chunk_ids.len();
+            // Drop every previous chunk of this file before writing new
+            // ones - the ones its meta lists and any a run cut short
+            // wrote past them (the store drops their text rows with them).
+            let old_ids = self.file_chunk_ids(
+                &repo_str,
+                &rel_str,
+                prev.as_ref().map(|p| p.chunk_ids.as_slice()).unwrap_or(&[]),
+            );
+            if !old_ids.is_empty() {
+                let _ = self.vec.delete(CHUNKS_TREE, &old_ids);
+                stats.chunks_removed += old_ids.len();
             }
             let (n, old_names) = self.write_symbols(&repo_str, &rel_str, &symbols)?;
             stats.symbols += n;
@@ -824,13 +1141,33 @@ impl Index {
             .collect();
         for s in stale {
             if let Some(meta) = repo_meta.files.remove(&s) {
-                if !meta.chunk_ids.is_empty() {
-                    let _ = self.vec.delete(CHUNKS_TREE, &meta.chunk_ids);
-                    stats.chunks_removed += meta.chunk_ids.len();
+                let ids = self.file_chunk_ids(&repo_str, &s, &meta.chunk_ids);
+                if !ids.is_empty() {
+                    let _ = self.vec.delete(CHUNKS_TREE, &ids);
+                    stats.chunks_removed += ids.len();
                 }
                 let (_, gone) = self.write_symbols(&repo_str, &s, &[])?;
                 touched.extend(gone);
                 self.clear_edges_for_file(&repo_str, &s)?;
+            }
+        }
+
+        // What a run cut short left that no meta lists (a file it cut
+        // and that is gone now, a 7.x run's orphans past the meta's ids).
+        if sweep {
+            let (n, gone) = self.sweep_root(&repo_str, &repo_meta)?;
+            stats.chunks_removed += n;
+            touched.extend(gone);
+        }
+        // After a run cut short the names it changed are not in this
+        // run's `touched` (its symbol rows are already the new ones), so
+        // every file's edges are redone.
+        if resumed {
+            let cut: HashSet<String> = changed.iter().map(|(_, r)| r.clone()).collect();
+            for rel in repo_meta.files.keys() {
+                if !cut.contains(rel) {
+                    changed.push((root.join(rel), rel.clone()));
+                }
             }
         }
 
@@ -859,6 +1196,8 @@ impl Index {
         self.store_repo_meta(&repo_str, &repo_meta)?;
         self.record_root(&repo_str)?;
         self.record_version(&repo_str)?;
+        // The run is whole: its marker goes (the root's chunks show).
+        self.kv.delete(KG_META_TABLE, &marker_key)?;
         self.settle_reembed();
         let _ = self.kv.flush();
 
@@ -1084,6 +1423,13 @@ impl Index {
             .map(PathBuf::from)
             .filter(|p| p.is_dir() && !self.root_current(p))
             .collect()
+    }
+
+    /// Whether a re-embed's record names `root` (its run re-embeds a
+    /// root indexed before, not a first one).
+    fn reembedding(&self, root: &str) -> bool {
+        kludge_storage::vec_meta::reembed_of(self.kv.as_ref(), CHUNKS_TREE)
+            .is_some_and(|r| r.roots.iter().any(|x| x == root))
     }
 
     /// End a re-embed whose roots are all current again (or gone): its
@@ -1382,6 +1728,31 @@ impl Index {
         self.kv.put(KG_META_TABLE, INDEX_VERSION_KEY, b"5").unwrap();
         self.kv.clear(crate::hub::REPOS_TABLE).unwrap();
     }
+
+    /// Make `root` look like a 7.x build's (the probe's conversion run).
+    pub(crate) fn set_root_version_for_probe(&self, root: &Path, v: &str) {
+        let root = canonical_root(root).display().to_string();
+        self.kv
+            .put(KG_META_TABLE, &root_version_key(&root), v.as_bytes())
+            .unwrap();
+    }
+
+    /// Leave `root` a run marker, as a run cut short does (the probe's
+    /// redo).
+    pub(crate) fn mark_cut_short_for_probe(&self, root: &Path) {
+        let root = canonical_root(root).display().to_string();
+        let m = RunMarker {
+            first: false,
+            started: 0,
+        };
+        self.kv
+            .put(
+                KG_META_TABLE,
+                &run_marker_key(&root),
+                &serde_json::to_vec(&m).unwrap(),
+            )
+            .unwrap();
+    }
 }
 
 #[cfg(test)]
@@ -1402,10 +1773,17 @@ pub(crate) mod test_support {
         d
     }
 
-    /// An index over a fresh store, embedding with [`HashEmbedder`].
+    /// An index over a fresh store, embedding with [`HashEmbedder`]. The
+    /// store is keyed with the test key outright, so a release build of
+    /// the probes (which has no test key provider) opens it too.
     pub(crate) fn index() -> (Index, Arc<kludge_storage::SqliteStore>) {
-        let db =
-            Arc::new(kludge_storage::SqliteStore::open(tmp("store").join("kludge.db")).unwrap());
+        let db = Arc::new(
+            kludge_storage::SqliteStore::open_keyed(
+                tmp("store").join("kludge.db"),
+                &kludge_storage::DbKey::test_key(),
+            )
+            .unwrap(),
+        );
         let ix = Index::new(
             db.clone(),
             db.clone(),
@@ -2085,6 +2463,382 @@ mod root_tests {
                 .is_empty()
         );
         assert!(ts.search(SYMBOLS_TABLE, "load_user", 5).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(r);
+    }
+}
+
+/// A run cut short (a server stop or crash mid-root): the marker, the
+/// redo, the hidden first run, the orphan chunks.
+#[cfg(test)]
+pub(crate) mod recovery_tests {
+    use super::test_support::{bump_mtime, index, repo, write};
+    use super::*;
+    use crate::embedder::HashEmbedder;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    /// [`HashEmbedder`] that panics on its `at`-th embed (1-based): the
+    /// run dies mid-root with nothing after it written, as a killed
+    /// server's would.
+    struct Killed {
+        calls: AtomicUsize,
+        at: usize,
+    }
+
+    impl Embedder for Killed {
+        fn embed(&self, text: &str) -> Result<Vec<f32>, String> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) + 1 == self.at {
+                panic!("killed mid-run (test)");
+            }
+            HashEmbedder.embed(text)
+        }
+        fn embed_if_resident(&self, text: &str) -> Result<Vec<f32>, String> {
+            self.embed(text)
+        }
+        fn is_resident(&self) -> bool {
+            true
+        }
+        fn unavailable_reason(&self) -> Option<String> {
+            None
+        }
+        fn name(&self) -> Option<(String, String)> {
+            HashEmbedder.name()
+        }
+    }
+
+    /// [`HashEmbedder`] held at its first embed until the test opens the
+    /// gate; `entered` says the run got there (inside the root's lock,
+    /// its marker written).
+    pub(crate) struct Gate {
+        pub(crate) open: Arc<AtomicBool>,
+        pub(crate) entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    }
+
+    impl Gate {
+        pub(crate) fn new() -> (Arc<Self>, std::sync::mpsc::Receiver<()>) {
+            let (tx, rx) = std::sync::mpsc::channel();
+            (
+                Arc::new(Self {
+                    open: Arc::new(AtomicBool::new(false)),
+                    entered: Mutex::new(Some(tx)),
+                }),
+                rx,
+            )
+        }
+    }
+
+    impl Embedder for Gate {
+        fn embed(&self, text: &str) -> Result<Vec<f32>, String> {
+            if let Some(tx) = self
+                .entered
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                let _ = tx.send(());
+            }
+            // A hang-catcher, not the assertion.
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !self.open.load(Ordering::SeqCst) {
+                assert!(Instant::now() < deadline, "the gate never opened");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            HashEmbedder.embed(text)
+        }
+        fn embed_if_resident(&self, text: &str) -> Result<Vec<f32>, String> {
+            self.embed(text)
+        }
+        fn is_resident(&self) -> bool {
+            true
+        }
+        fn unavailable_reason(&self) -> Option<String> {
+            None
+        }
+        fn name(&self) -> Option<(String, String)> {
+            HashEmbedder.name()
+        }
+    }
+
+    fn over(db: &Arc<kludge_storage::SqliteStore>, e: Arc<dyn Embedder>) -> Index {
+        Index::new(db.clone(), db.clone(), e, CoderIndexConfig::default())
+    }
+
+    /// `ix.index_repo(root)` killed at its `at`-th embed.
+    fn kill_run(db: &Arc<kludge_storage::SqliteStore>, root: &Path, at: usize) {
+        let ix = over(
+            db,
+            Arc::new(Killed {
+                calls: AtomicUsize::new(0),
+                at,
+            }),
+        );
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ix.index_repo(root)));
+        assert!(res.is_err(), "the run was not cut short");
+    }
+
+    fn defs(names: &[&str]) -> String {
+        names
+            .iter()
+            .map(|n| format!("def {n}():\n    return '{n}'\n\n\n"))
+            .collect()
+    }
+
+    fn paths_of(hits: &[Hit]) -> Vec<String> {
+        hits.iter().map(|h| h.repo_root.clone()).collect()
+    }
+
+    /// A current root re-run (a save, a branch move, `!index`) killed
+    /// at file k of n: the marker stays, the next start's check (a new
+    /// `Index` over the store) names the root, and its run ends with the
+    /// meta and the store in step.
+    #[test]
+    fn a_run_cut_short_leaves_its_marker_and_the_next_start_finishes_it() {
+        let (ix, db) = index();
+        let names = ["a.py", "b.py", "c.py", "d.py"];
+        let r = repo(
+            "cut-current",
+            &names.map(|n| (n, "def one():\n    return 1\n")),
+        );
+        ix.index_repo(&r).unwrap();
+        let root = canonical_root(&r);
+        assert!(ix.audit_root(&r).unwrap().is_consistent());
+        // Every file grows to three functions (three chunks each).
+        for (i, n) in names.iter().enumerate() {
+            let body = defs(&[&format!("grown_{i}_x"), &format!("grown_{i}_y"), "grown_z"]);
+            write(&r, &[(n, body.as_str())]);
+            bump_mtime(&r.join(n));
+        }
+        // Killed on the seventh embed: two files (six chunks) written.
+        kill_run(&db, &r, 7);
+
+        // The next start.
+        let again = over(&db, Arc::new(HashEmbedder));
+        let audit = again.audit_root(&r).unwrap();
+        assert!(audit.marked, "{audit:?}");
+        assert!(
+            audit.orphans > 0,
+            "the killed run wrote chunks its meta never listed: {audit:?}"
+        );
+        assert_eq!(again.interrupted_roots(), vec![root.clone()]);
+        assert_eq!(again.stale_roots(), vec![root.clone()]);
+        // Indexed before: not hidden meanwhile.
+        assert!(!again.partial_roots().contains(&root.display().to_string()));
+
+        let s = again.index_repo(&r).unwrap();
+        assert_eq!(s.files_indexed, 4, "{s:?}");
+        let audit = again.audit_root(&r).unwrap();
+        assert!(audit.is_consistent(), "{audit:?}");
+        assert!(audit.stored_chunks >= 12, "{audit:?}");
+        assert!(again.interrupted_roots().is_empty());
+        assert!(again.stale_roots().is_empty());
+        assert_eq!(again.symbol(None, "grown_3_y").len(), 1);
+        assert!(again.symbol(None, "one").is_empty());
+        let _ = std::fs::remove_dir_all(r);
+    }
+
+    /// A root's first run killed: its chunks are in the table, but
+    /// Vector, the hybrid search, the text fallback and the
+    /// neighbourhood leave them out; the next start re-queues it (it is
+    /// not an indexed root, and no config names it) and its run shows
+    /// it.
+    #[test]
+    fn a_first_run_cut_short_is_hidden_then_requeued_and_finished() {
+        let (ix, db) = index();
+        let r = repo(
+            "cut-first",
+            &[
+                ("a.py", "def alpha_handler():\n    return 1\n"),
+                ("b.py", "def alpha_helper():\n    return 2\n"),
+                ("c.py", "def alpha_other():\n    return 3\n"),
+            ],
+        );
+        let root = canonical_root(&r);
+        kill_run(&db, &r, 2);
+        assert!(ix.chunk_count() > 0, "the killed run wrote a chunk");
+        assert!(ix.indexed_roots().is_empty());
+        assert!(!ix.needs_rebuild(), "not an older build's index");
+        assert_eq!(ix.stale_roots(), vec![root.clone()]);
+        assert!(ix.partial_roots().contains(&root.display().to_string()));
+        assert!(ix.search("alpha", 5).unwrap().is_empty());
+        assert!(ix.nearest("alpha", 5, 0).unwrap().code.is_empty());
+        assert!(ix.text_only("alpha", 5, 5, &|_| true).is_empty());
+        let n = ix
+            .neighbourhood("alpha", &crate::neighbourhood::NeighbourhoodOpts::default())
+            .unwrap();
+        assert!(n.hits.is_empty(), "{:?}", paths_of(&n.hits));
+
+        let s = ix.index_repo(&r).unwrap();
+        assert_eq!(s.files_indexed, 3);
+        assert!(ix.audit_root(&r).unwrap().is_consistent());
+        assert_eq!(ix.indexed_roots(), vec![root.clone()]);
+        assert!(ix.stale_roots().is_empty());
+        assert_eq!(ix.search("alpha", 5).unwrap().len(), 3);
+        assert_eq!(ix.nearest("alpha", 5, 0).unwrap().code.len(), 3);
+        let _ = std::fs::remove_dir_all(r);
+    }
+
+    /// The chunks a run cut short wrote past what the meta lists
+    /// (`a.py` cut to five chunks, the meta still saying two), then the
+    /// file shrinks to one: the re-cut deletes all of them.
+    #[test]
+    fn a_shrunk_file_leaves_no_orphan_chunks() {
+        let (ix, db) = index();
+        let r = repo("shrunk", &[("a.py", &defs(&["f0", "f1"]))]);
+        ix.index_repo(&r).unwrap();
+        let repo_s = canonical_root(&r).display().to_string();
+        let cut = ix.audit_root(&r).unwrap().meta_chunks as u32;
+        assert!(cut >= 2);
+        // What a killed run left: three chunks of a.py past the ones the
+        // meta lists, no meta for them.
+        let rows: Vec<kludge_storage::VectorRow> = (cut..cut + 3)
+            .map(|i| kludge_storage::VectorRow {
+                id: chunk_id(&repo_s, "a.py", i),
+                embedding: HashEmbedder::vector(&format!("f{i}")),
+                payload: serde_json::to_value(ChunkPayload {
+                    repo_root: repo_s.clone(),
+                    path: "a.py".into(),
+                    chunk_idx: i,
+                    start_line: 1,
+                    end_line: 2,
+                    content: format!("def f{i}():"),
+                    indexed_at: 0,
+                    symbol: None,
+                    kind: None,
+                })
+                .unwrap(),
+            })
+            .collect();
+        kludge_storage::VectorStore::upsert(db.as_ref(), CHUNKS_TREE, &rows).unwrap();
+        assert_eq!(ix.audit_root(&r).unwrap().orphans, 3);
+        write(&r, &[("a.py", &defs(&["f0"]))]);
+        bump_mtime(&r.join("a.py"));
+        let s = ix.index_repo(&r).unwrap();
+        assert_eq!(
+            s.chunks_removed,
+            cut as usize + 3,
+            "the listed ones and the three past them"
+        );
+        let audit = ix.audit_root(&r).unwrap();
+        assert!(audit.is_consistent(), "{audit:?}");
+        assert!(audit.meta_chunks < cut as usize, "{audit:?}");
+        assert_eq!(audit.stored_chunks, audit.meta_chunks);
+        let _ = std::fs::remove_dir_all(r);
+    }
+
+    /// A store an older build left orphans in - chunks past a file's
+    /// meta with a gap before them (the per-file probe cannot reach
+    /// those), and a file the cut-short run indexed that is gone now
+    /// (chunks, symbols, edges no meta lists) - is swept by the root's
+    /// next run, the one that converts it to this version.
+    #[test]
+    fn existing_orphans_are_removed_by_the_next_run() {
+        let (ix, db) = index();
+        let r = repo(
+            "orphans",
+            &[
+                ("a.py", "def keep_me():\n    return 1\n"),
+                ("b.py", "def caller():\n    return gone_function()\n"),
+            ],
+        );
+        ix.index_repo(&r).unwrap();
+        let repo_s = canonical_root(&r).display().to_string();
+        let payload = |path: &str, i: u32| {
+            serde_json::to_value(ChunkPayload {
+                repo_root: repo_s.clone(),
+                path: path.into(),
+                chunk_idx: i,
+                start_line: 1,
+                end_line: 2,
+                content: "orphan".into(),
+                indexed_at: 0,
+                symbol: None,
+                kind: None,
+            })
+            .unwrap()
+        };
+        let row = |path: &str, i: u32| kludge_storage::VectorRow {
+            id: chunk_id(&repo_s, path, i),
+            embedding: HashEmbedder::vector("orphan"),
+            payload: payload(path, i),
+        };
+        kludge_storage::VectorStore::upsert(
+            db.as_ref(),
+            CHUNKS_TREE,
+            &[row("a.py", 7), row("a.py", 9), row("gone.py", 0)],
+        )
+        .unwrap();
+        let gone = crate::symbols::scan(
+            &repo_s,
+            "gone.py",
+            "def gone_function():\n    return 0\n",
+            crate::symbols::Lang::Python,
+        );
+        ix.write_symbols(&repo_s, "gone.py", &gone).unwrap();
+        let before = ix.audit_root(&r).unwrap();
+        assert_eq!(
+            (before.orphans, before.orphan_symbols),
+            (3, 1),
+            "{before:?}"
+        );
+        // A 7.x root: the next run converts it.
+        db.put(KG_META_TABLE, &root_version_key(&repo_s), b"7")
+            .unwrap();
+        assert!(ix.stale_roots().contains(&canonical_root(&r)));
+        let s = ix.index_repo(&r).unwrap();
+        assert_eq!(s.files_indexed, 0, "nothing re-cut");
+        let audit = ix.audit_root(&r).unwrap();
+        assert!(audit.is_consistent(), "{audit:?}");
+        assert!(ix.symbol(None, "gone_function").is_empty());
+        assert!(ix.root_current(&canonical_root(&r)));
+        // A current root's ordinary run does not scan for them.
+        kludge_storage::VectorStore::upsert(db.as_ref(), CHUNKS_TREE, &[row("a.py", 9)]).unwrap();
+        ix.index_repo(&r).unwrap();
+        assert_eq!(ix.audit_root(&r).unwrap().orphans, 1);
+        let _ = std::fs::remove_dir_all(r);
+    }
+
+    /// Two runs of one root serialize on its lock: the second, asked
+    /// while the first is held mid-run, starts after it is whole (it
+    /// re-cuts nothing). While the first runs its marker is a live run,
+    /// not an interrupted one, and its first-run chunks stay hidden.
+    #[test]
+    fn two_runs_of_one_root_serialize() {
+        let (_ix, db) = index();
+        let r = repo(
+            "serial",
+            &[
+                ("a.py", "def alpha_one():\n    return 1\n"),
+                ("b.py", "def alpha_two():\n    return 2\n"),
+            ],
+        );
+        let root = canonical_root(&r);
+        let (gate, entered) = Gate::new();
+        let ix = Arc::new(over(&db, gate.clone()));
+        let first = {
+            let (ix, r) = (ix.clone(), r.clone());
+            std::thread::spawn(move || ix.index_repo(&r))
+        };
+        entered
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the first run reached the embedder");
+        assert!(ix.audit_root(&r).unwrap().marked);
+        assert!(ix.interrupted_roots().is_empty(), "a live run");
+        assert!(ix.stale_roots().is_empty());
+        assert!(ix.partial_roots().contains(&root.display().to_string()));
+        let second = {
+            let (ix, r) = (ix.clone(), r.clone());
+            std::thread::spawn(move || ix.index_repo(&r))
+        };
+        gate.open.store(true, Ordering::SeqCst);
+        let a = first.join().unwrap().unwrap();
+        let b = second.join().unwrap().unwrap();
+        assert_eq!(a.files_indexed, 2);
+        assert_eq!(
+            b.files_indexed, 0,
+            "the second ran after the first was whole"
+        );
+        assert!(ix.audit_root(&r).unwrap().is_consistent());
+        assert!(ix.partial_roots().is_empty());
         let _ = std::fs::remove_dir_all(r);
     }
 }

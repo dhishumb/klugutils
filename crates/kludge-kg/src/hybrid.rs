@@ -176,6 +176,8 @@ impl Index {
         if want == 0 {
             return Vec::new();
         }
+        let partial = self.partial_roots();
+        let accept = &|h: &Hit| !partial.contains(&h.repo_root) && accept(h);
         let pool = (want * 4).max(fetch).max(1);
         let text = self.text_candidates(query, pool, accept);
         let named = self.named_chunks(query, &[], &text, accept);
@@ -195,6 +197,10 @@ impl Index {
         if want == 0 {
             return Ok(Vec::new());
         }
+        // A root whose first run has not finished is left out until it
+        // has (a run cut short would otherwise answer with half a root).
+        let partial = self.partial_roots();
+        let accept = &|h: &Hit| !partial.contains(&h.repo_root) && accept(h);
         let pool = (want * 4).max(fetch).max(1);
         let vec = self.vector_candidates(q, pool, fetch.max(want), accept)?;
         let text = self.text_candidates(query, pool, accept);

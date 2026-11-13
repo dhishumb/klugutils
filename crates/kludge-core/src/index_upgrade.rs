@@ -44,6 +44,9 @@ enum Why {
     NewRoot,
     /// Its checked-out branch moved.
     Branch,
+    /// Its last run was cut short (a server stop or crash mid-run, a
+    /// failed run): `Index::interrupted_roots`.
+    Resume,
     /// Its chunks were embedded by another model: the index was reset
     /// (`Index::reset_for_reembed`) and every root runs again
     /// (`IndexUpgrade::queue_reembed`, from the server's `reembed.rs`).
@@ -244,8 +247,10 @@ impl IndexUpgrade {
         true
     }
 
-    /// The stale check: queue the roots `stale_roots` names, or wait
-    /// (the embedder is not there). Store reads off the state lock.
+    /// The stale check: queue the roots `stale_roots` names (a run cut
+    /// short among them: the first check after a start finds every one),
+    /// or wait (the embedder is not there). Store reads off the state
+    /// lock.
     fn check_stale(&self, index: &Index) {
         let stale = index.stale_roots();
         let reason = if stale.is_empty() {
@@ -253,10 +258,19 @@ impl IndexUpgrade {
         } else {
             index.embedder().unavailable_reason()
         };
+        let interrupted = if stale.is_empty() {
+            Vec::new()
+        } else {
+            index.interrupted_roots()
+        };
         let upgrade = !stale.is_empty() && {
             let indexed = index.indexed_roots();
-            index.needs_rebuild() || stale.iter().any(|r| indexed.contains(r))
+            index.needs_rebuild()
+                || stale
+                    .iter()
+                    .any(|r| indexed.contains(r) && !interrupted.contains(r))
         };
+        let resume = !upgrade && !stale.is_empty() && stale.iter().all(|r| interrupted.contains(r));
         let mut st = self.lock();
         if stale.is_empty() {
             if matches!(st.phase, Phase::Waiting { .. }) {
@@ -268,7 +282,13 @@ impl IndexUpgrade {
             self.set_phase(&mut st, Phase::Waiting { reason });
             return;
         }
-        let why = if upgrade { Why::Upgrade } else { Why::NewRoot };
+        let why = if upgrade {
+            Why::Upgrade
+        } else if resume {
+            Why::Resume
+        } else {
+            Why::NewRoot
+        };
         let mut added = 0;
         for root in stale {
             if !st.queue.iter().any(|j| j.root == root) {
@@ -432,6 +452,7 @@ impl IndexUpgrade {
                         Why::NewRoot => "new root",
                         Why::Branch => "branch changed",
                         Why::Reembed => "re-embed",
+                        Why::Resume => "interrupted run",
                     },
                     job.root.display(),
                     s.files_indexed,
@@ -498,8 +519,10 @@ impl IndexUpgrade {
         let st = self.lock();
         match &st.phase {
             Phase::Idle => None,
+            // A resumed run reads as an upgrade: the JSON's word list is a
+            // contract (Pluck), the detail line says which.
             Phase::Running { why, .. } => Some(match why {
-                Why::Upgrade => "upgrading",
+                Why::Upgrade | Why::Resume => "upgrading",
                 Why::NewRoot => "indexing",
                 Why::Branch => "reindexing",
                 Why::Reembed => "reembedding",
@@ -540,6 +563,9 @@ fn notice_of(st: &State, now: Instant) -> Option<String> {
                 Why::NewRoot => format!("index: indexing new roots - {i} of {n} ({name})"),
                 Why::Branch => format!("index: re-indexing {name} (branch changed)"),
                 Why::Reembed => format!("index: re-embedding ({i}/{n}) ({name})"),
+                Why::Resume => {
+                    format!("index: finishing an interrupted run - {i} of {n} ({name})")
+                }
             })
         }
         Phase::Done {
@@ -555,6 +581,11 @@ fn notice_of(st: &State, now: Instant) -> Option<String> {
             ),
             Why::Reembed => format!(
                 "index: re-embedded {roots} repo{} ({})",
+                plural(*roots),
+                took_text(*took)
+            ),
+            Why::Resume => format!(
+                "index: finished {roots} interrupted run{} ({})",
                 plural(*roots),
                 took_text(*took)
             ),
@@ -885,6 +916,121 @@ mod tests {
         assert!(!u.maybe_start(t2 + DEBOUNCE, &ix, false));
         assert_eq!(u.started(), 1);
         let _ = std::fs::remove_dir_all(r);
+    }
+
+    /// `HashEmbedder` that panics on its `at`-th embed: a run dies
+    /// mid-root with nothing after it written, as a stopped server's does.
+    struct Killed {
+        calls: AtomicU64,
+        at: u64,
+    }
+
+    impl kludge_kg::Embedder for Killed {
+        fn embed(&self, text: &str) -> Result<Vec<f32>, String> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) + 1 == self.at {
+                panic!("killed mid-run (test)");
+            }
+            kludge_kg::HashEmbedder.embed(text)
+        }
+        fn embed_if_resident(&self, text: &str) -> Result<Vec<f32>, String> {
+            self.embed(text)
+        }
+        fn is_resident(&self) -> bool {
+            true
+        }
+        fn unavailable_reason(&self) -> Option<String> {
+            None
+        }
+    }
+
+    /// A server stopped mid-run, twice: an indexed root's re-run and a
+    /// never-indexed root's first run, each killed at its second file.
+    /// The next start's first check queues both (no config names the
+    /// new one), says so on the status row, and both end whole.
+    #[test]
+    fn a_run_cut_short_is_finished_by_the_next_starts_first_check() {
+        let a = repo("cut-a", "a.py");
+        std::fs::write(a.join("a2.py"), "def fn_a2():\n    return 2\n").unwrap();
+        let b = repo("cut-b", "b.py");
+        std::fs::write(b.join("b2.py"), "def fn_b2():\n    return 2\n").unwrap();
+        let store = Arc::new(
+            kludge_storage::SqliteStore::open(dir("cut-store").join("kludge.db")).unwrap(),
+        );
+        let open = || Gated {
+            open: Arc::new(AtomicBool::new(true)),
+            unavailable: None,
+        };
+        index_over(&store, Vec::new(), open())
+            .index_repo(&a)
+            .unwrap();
+        // `a` changes; both runs are killed at their second embed.
+        for f in ["a.py", "a2.py"] {
+            std::fs::write(
+                a.join(f),
+                format!("def changed_{}():\n    return 3\n", &f[..2]),
+            )
+            .unwrap();
+            let t =
+                std::fs::metadata(a.join(f)).unwrap().modified().unwrap() + Duration::from_secs(2);
+            std::fs::File::options()
+                .write(true)
+                .open(a.join(f))
+                .unwrap()
+                .set_modified(t)
+                .unwrap();
+        }
+        for root in [&a, &b] {
+            let killed = Arc::new(Index::new(
+                store.clone(),
+                store.clone(),
+                Arc::new(Killed {
+                    calls: AtomicU64::new(0),
+                    at: 2,
+                }),
+                Default::default(),
+            ));
+            let res =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| killed.index_repo(root)));
+            assert!(res.is_err());
+        }
+
+        // The next start: a new index over the store, a live pass.
+        let ix = index_over(&store, Vec::new(), open());
+        let mut cut = ix.interrupted_roots();
+        cut.sort();
+        let mut want = vec![a.clone(), b.clone()];
+        want.sort();
+        assert_eq!(cut, want);
+        assert!(!ix.audit_root(&a).unwrap().is_consistent());
+        let (hook, runs) = counting_hook();
+        let u = Arc::new(IndexUpgrade::live(hook));
+        let t0 = Instant::now();
+        assert!(u.maybe_start(t0, &ix, false), "the first check claims them");
+        settle(&u);
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+        for r in [&a, &b] {
+            let audit = ix.audit_root(r).unwrap();
+            assert!(audit.is_consistent(), "{r:?}: {audit:?}");
+            assert!(ix.indexed_roots().contains(r), "{r:?}");
+        }
+        assert!(ix.interrupted_roots().is_empty());
+        assert!(ix.stale_roots().is_empty());
+        assert_eq!(ix.symbol(None, "changed_a2").len(), 1);
+        assert_eq!(ix.symbol(None, "fn_b2").len(), 1);
+        let h = u.history();
+        assert!(
+            h[0].starts_with("index: finishing an interrupted run - 1 of 2 ("),
+            "{h:?}"
+        );
+        assert!(
+            h.last()
+                .unwrap()
+                .starts_with("index: finished 2 interrupted runs ("),
+            "{h:?}"
+        );
+        assert!(!u.maybe_start(t0 + RETRY * 2, &ix, false), "nothing left");
+        assert_eq!(u.started(), 1);
+        let _ = [a, b].map(std::fs::remove_dir_all);
     }
 
     #[test]

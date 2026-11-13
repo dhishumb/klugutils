@@ -4,7 +4,7 @@
 
 use kludge_storage::NOTES_TABLE;
 
-use crate::index::{CHUNKS_TREE, ChunkPayload, Hit, Index};
+use crate::index::{CHUNKS_TREE, ChunkPayload, Hit, Index, MAX_FILTERED_FETCH};
 
 /// A note near the query.
 #[derive(Clone, Debug, PartialEq)]
@@ -32,9 +32,17 @@ impl Index {
     /// is the `Err`, whole.
     pub fn nearest(&self, query: &str, code_k: usize, note_k: usize) -> Result<Nearest, String> {
         let q = self.embedder.embed(query)?;
+        // A root whose first run has not finished is left out (fetched
+        // wider while there is one, so `code_k` still fill).
+        let partial = self.partial_roots();
+        let fetch = if partial.is_empty() {
+            code_k
+        } else {
+            (code_k * 4).min(MAX_FILTERED_FETCH)
+        };
         let code = self
             .vec
-            .search(CHUNKS_TREE, &q, code_k)?
+            .search(CHUNKS_TREE, &q, fetch)?
             .into_iter()
             .filter_map(|h| {
                 let p = serde_json::from_value::<ChunkPayload>(h.payload).ok()?;
@@ -42,6 +50,8 @@ impl Index {
                 hit.fused = hit.score;
                 Some(hit)
             })
+            .filter(|h| !partial.contains(&h.repo_root))
+            .take(code_k)
             .collect();
         let notes = self
             .vec

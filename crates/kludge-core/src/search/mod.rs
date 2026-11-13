@@ -2481,6 +2481,93 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// The modal closed (or its session ended) while `i` runs: the job's
+    /// receiver is dropped, the run goes on and the root ends whole -
+    /// its marker gone, the meta and the stored chunks in step, the root
+    /// indexed and current.
+    #[test]
+    fn a_dropped_index_job_still_ends_the_root_consistent() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        /// `HashEmbedder` held at its first embed until the gate opens.
+        struct Gate {
+            open: AtomicBool,
+            entered: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        }
+        impl kludge_kg::Embedder for Gate {
+            fn embed(&self, text: &str) -> Result<Vec<f32>, String> {
+                if let Some(tx) = self
+                    .entered
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                {
+                    let _ = tx.send(());
+                }
+                let deadline = Instant::now() + Duration::from_secs(60);
+                while !self.open.load(Ordering::SeqCst) {
+                    assert!(Instant::now() < deadline, "the gate never opened");
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                kludge_kg::HashEmbedder.embed(text)
+            }
+            fn embed_if_resident(&self, text: &str) -> Result<Vec<f32>, String> {
+                self.embed(text)
+            }
+            fn is_resident(&self) -> bool {
+                true
+            }
+            fn unavailable_reason(&self) -> Option<String> {
+                None
+            }
+        }
+
+        let dir = kludge_agents::index::canonical_root(&test_dir("job-drop"));
+        write_tree(
+            &dir,
+            &[
+                ("src/a.rs", "fn alpha() {}\n"),
+                ("src/b.rs", "fn beta() {}\n"),
+                ("src/c.rs", "fn gamma() {}\n"),
+            ],
+        );
+        let store = Arc::new(
+            kludge_storage::SqliteStore::open(test_dir("job-drop-store").join("kludge.db"))
+                .unwrap(),
+        );
+        let (tx, entered) = std::sync::mpsc::channel();
+        let gate = Arc::new(Gate {
+            open: AtomicBool::new(false),
+            entered: std::sync::Mutex::new(Some(tx)),
+        });
+        let index = Arc::new(kludge_agents::index::Index::new(
+            store.clone(),
+            store.clone(),
+            gate.clone(),
+            Default::default(),
+        ));
+        let job = IndexJob::spawn(index.clone(), dir.clone());
+        entered
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the run reached the embedder");
+        assert!(index.audit_root(&dir).unwrap().marked, "in flight");
+        drop(job);
+        gate.open.store(true, Ordering::SeqCst);
+        // The marker goes when the run is whole (a hang-catcher only).
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while index.audit_root(&dir).unwrap().marked {
+            assert!(Instant::now() < deadline, "the run never finished");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let audit = index.audit_root(&dir).unwrap();
+        assert!(audit.is_consistent(), "{audit:?}");
+        assert_eq!(audit.stored_chunks, 3, "{audit:?}");
+        assert_eq!(index.indexed_roots(), vec![dir.clone()]);
+        assert!(index.stale_roots().is_empty());
+        assert_eq!(index.search("alpha", 3).unwrap()[0].path, "src/a.rs");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn ask_offers_i_without_an_index_and_answers_after_it() {
         let s =

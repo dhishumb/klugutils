@@ -104,7 +104,7 @@ otherwise; the stored content has no header. `chunk_id` stays
 | `kg/symbols` | KV | `repo \0 path \0 qualname` -> `Symbol` JSON; full-text `fts_kg_symbols` (the store keeps it) |
 | `kg/names` | KV | `n \0 name \0 repo \0 path \0 qualkey` and `q \0 qualname \0 repo \0 path \0 qualkey` -> the kind: exact lookups by prefix scan |
 | `kg/edges` | KV | `out \0 src \0 kind \0 dst` and `in \0 dst \0 kind \0 src` -> `{ w, repo }`; `src` / `dst` are `repo \0 path \0 qualname` (a file is the empty qualname, a repo's node `repo \0 \0`, a dependency `dep \0 <name> \0`); kinds `uses`, `dep`, `depends` |
-| `kg/meta` | KV | `index_version` = `INDEX_VERSION` (`"7"` since 7.0: secret files - `kludge_storage::is_secret_path` - are never indexed, `secret_files_are_never_indexed`; `"6"` K2; `"5"` K1), and `index_version:<root>` per root |
+| `kg/meta` | KV | `index_version` = `INDEX_VERSION` (`"8"` since 8.2: a root's chunks are exactly its meta's - the converting run sweeps the orphans; `"7"` since 7.0: secret files - `kludge_storage::is_secret_path` - are never indexed, `secret_files_are_never_indexed`; `"6"` K2; `"5"` K1), and `index_version:<root>` per root; `indexing:<root>` -> `RunMarker { first, started }` while a run of the root is in progress or after one was cut short (8.2) |
 | `kg/repos` | KV | `<canonical root>` -> `RepoHub { name, root, package, languages: [(lang, files, lines)], layout, entry_points: [(path, label)], deps: [Dep { name, version, kind, manifest }], symbols, chunks, indexed_at }` JSON (K2), written at the end of every run |
 | `fts_kg_chunks` | FTS5 | fed by the run (`TextSearch::index("kg/chunks", id, [path, symbol, content])`); the store drops a row with its vector |
 
@@ -145,6 +145,46 @@ rows are written (`put_many`).
   count from store reads only (no `stat`), for the chat's line under
   its lock. `!index --reset` / `kludge kg index --all` stay for a model
   change.
+- **A run cut short (8.2).** A run's writes are many transactions (per
+  file; the root's meta, roots entry and version only at the end), and
+  the server does not wait for index threads when it stops, so a stop /
+  crash / restart can kill a run mid-root. Every run, under the root's
+  lock, adds the root to the in-memory `running` set, then writes
+  `kg/meta` `indexing:<root>` (`RunMarker { first, started }`; `first` =
+  the root is not in `indexed_roots()` and no re-embed record names it,
+  or the earlier marker said so) before its first write, and deletes it
+  after `record_version` (the `running` entry goes with a guard, however
+  the run ends). `interrupted_roots()` = marked roots (existing
+  directories) not running in this process - a killed run, or one that
+  failed (an embed error; it is retried a minute later like any stale
+  root); `stale_roots()` appends them, so the upgrade pass's first check
+  after a start re-queues each. A run that finds a marker (`resumed`)
+  sweeps (`sweep_root`: every stored chunk of the root its meta does not
+  list - a paged scan of every chunk payload - and the symbols, names
+  and edges of every file the meta does not list) and runs every file's
+  edge pass (the cut run's changed names are not in this run's
+  `touched`). The run converting a root to version 8 (`!root_current`)
+  sweeps too: that is the conversion of stores 7.x left orphans in.
+  Re-cutting a file (or dropping a vanished one) deletes
+  `file_chunk_ids`: the meta's ids plus `chunk_id(repo, path, i)` from
+  the next index on while the store has one (a cut's ids are gapless;
+  one extra read per file). **Hidden while first:** `partial_roots()`
+  (markers with `first`) are filtered out of `search_where_vec` /
+  `text_only` (so every hybrid search, `search_where_or_text`,
+  `neighbourhood`) and `nearest` (fetched x4 meanwhile, then cut to
+  `code_k`) - one prefix read of the markers per search. A root indexed
+  before stays searchable during its redo. `audit_root(root) ->
+  RootAudit { meta_chunks, stored_chunks, orphans, missing,
+  orphan_symbols, marked }` (`is_consistent()`): the check, a full
+  payload scan. Tests (`index::recovery_tests`): `a_run_cut_short_leaves_
+  its_marker_and_the_next_start_finishes_it` (killed at its 7th embed by
+  a panicking embedder, a new `Index` over the store = the restart),
+  `a_first_run_cut_short_is_hidden_then_requeued_and_finished`,
+  `a_shrunk_file_leaves_no_orphan_chunks`,
+  `existing_orphans_are_removed_by_the_next_run` (gapped orphans and a
+  vanished file's chunks / symbols, a root at "7"),
+  `two_runs_of_one_root_serialize` (a gated embedder: the marker of a
+  live run is not interrupted; the second run re-cuts nothing).
 
 ## Hybrid search
 
@@ -448,3 +488,19 @@ default opts (top_k 8, uses_cap 8, note_k 6):
 | Tokens, `pack(2000)` median / max | 1,626 / 1,916 |
 | Tokens, `pack(4000)` median / max | 1,626 / 2,001 |
 | Per query (mean) | 7.7 symbols, 15.2 `uses` edges, 6 notes, 0.2 linked |
+
+## Probe numbers (a run cut short, 8.2)
+
+`probe_index_and_search_50k_lines` (`recovery_probe`), the K1 fixture,
+release, `HashEmbedder` (the probe's store is keyed with the test key
+outright, so the release probe opens it since 7.0):
+
+| What | Before | After |
+| --- | --- | --- |
+| First index | 2,298 ms | 2,270-2,288 ms (its sweep included) |
+| Re-index, nothing changed | 4 ms | 5 ms (the marker's put and delete) |
+| Upgrade pass 5 -> current | 58 ms | 129-138 ms (+ the sweep) |
+| Conversion 7 -> 8 (nothing re-cut, sweep of 4,882 chunks) | - | 78 ms |
+| Redo after a run cut short (sweep + every file's edge pass, 6,085 edges) | - | 446-456 ms |
+| `audit_root` | - | 64 ms |
+| Hybrid search median, 20 queries | 2.66 ms | 2.52-2.61 ms |

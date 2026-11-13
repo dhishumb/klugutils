@@ -330,6 +330,7 @@ fn probe_index_and_search_50k_lines() {
         inc.edges
     );
     k2_probe(&ix, &root, &stats, &again);
+    recovery_probe(&ix, &root);
 
     let queries: Vec<String> = (0..20)
         .map(|i| match i % 4 {
@@ -405,6 +406,35 @@ fn k2_probe(
         s.files_indexed,
         s.hub_us,
         ix.stale_roots().len()
+    );
+}
+
+/// 8.2's numbers: the conversion run (a 7.x root: nothing re-cut, the
+/// orphan sweep), the redo of a run cut short (the sweep and every
+/// file's edge pass), and a plain no-change run beside them (one marker
+/// write and delete more than before).
+fn recovery_probe(ix: &crate::index::Index, root: &Path) {
+    let t = Instant::now();
+    ix.index_repo(root).unwrap();
+    let plain = t.elapsed().as_secs_f64() * 1e3;
+    ix.set_root_version_for_probe(root, "7");
+    let t = Instant::now();
+    let conv = ix.index_repo(root).unwrap();
+    let conv_ms = t.elapsed().as_secs_f64() * 1e3;
+    ix.mark_cut_short_for_probe(root);
+    let t = Instant::now();
+    let redo = ix.index_repo(root).unwrap();
+    let redo_ms = t.elapsed().as_secs_f64() * 1e3;
+    let t = Instant::now();
+    let audit = ix.audit_root(root).unwrap();
+    let audit_ms = t.elapsed().as_secs_f64() * 1e3;
+    println!(
+        "no-change run {plain:.1} ms | conversion 7 -> {} (sweep {} chunks): {conv_ms:.1} ms ({} cut) | redo after a cut-short run: {redo_ms:.1} ms ({} edges) | audit {audit_ms:.1} ms, consistent: {}",
+        crate::index::INDEX_VERSION,
+        audit.stored_chunks,
+        conv.files_indexed,
+        redo.edges,
+        audit.is_consistent()
     );
 }
 

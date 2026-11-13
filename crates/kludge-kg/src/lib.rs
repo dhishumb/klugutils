@@ -36,7 +36,7 @@ pub use embedder::{Embedder, HashEmbedder};
 pub use hub::{Dep, REPOS_TABLE, RepoHub, watch_targets};
 pub use hybrid::{Searched, text_terms, vectors_unavailable_line};
 pub use index::{
-    Hit, INDEX_VERSION, Index, IndexProgress, IndexStats, ReembedProgress, symbols_named,
+    Hit, INDEX_VERSION, Index, IndexProgress, IndexStats, ReembedProgress, RootAudit, symbols_named,
 };
 pub use nearest::{NearNote, Nearest};
 pub use neighbourhood::{

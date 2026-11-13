@@ -8,6 +8,13 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 Upgrading: nothing to run - the profile var's new `placeholder` field is a serde default (an older row loads, and saves, byte for byte), so no conversion; existing profiles are not back-filled.
 
+Upgrading: automatic, nothing to run. `INDEX_VERSION` is now `8`: the
+server's upgrade pass re-runs every indexed root once in the background
+on its first start (nothing is re-cut or re-embedded; each root's run
+sweeps the orphans an earlier cut-short run left - about 80 ms for a
+5,000-chunk root - and the status row says `index: upgrading to ...`
+meanwhile). No `!index --reset`, no `kludge kg index`.
+
 ### Added
 
 - **`kludge http export <collection> --format hurl`**: the collection as a
@@ -69,6 +76,51 @@ Upgrading: nothing to run - the profile var's new `placeholder` field is a serde
   the line stays empty); a config bundle keeps the flag, and a bundle's
   placeholder never replaces a local value; an HTTP environment import
   fills one.
+
+### Fixed
+
+- **The code index recovers from a run cut short.** A server stop,
+  crash or upgrade restart mid-root (the server does not wait for index
+  threads) used to leave the root part old, part new with nothing
+  flagging it; a never-indexed root's first run left chunks Vector mode
+  returned, and nothing re-queued it; a file that shrank before the
+  redo kept orphan chunks forever. Now:
+  - every run writes a marker (`kg/meta` `indexing:<root>`, beside
+    `index_version:<root>`) before its first write and removes it after
+    its version is recorded; `Index::interrupted_roots()` is every
+    marked root with no run of it going in this process, and
+    `stale_roots()` includes them - so the server's first check after a
+    start re-queues each one, current or never indexed, in the
+    background (`index: finishing an interrupted run - 1 of 2 (api)`,
+    then `index: finished 2 interrupted runs (..)`; `server status
+    --json` keeps `state: upgrading`). A run that failed (an embed
+    error) is retried the same way a minute later.
+  - the redo of a marked root sweeps every chunk of the root its meta
+    does not list and the symbols / names / edges of every file it does
+    not list, and redoes every file's `uses` edges (the names the cut
+    run changed are no longer in the redo's `touched` set). Measured on
+    the 50k-line fixture (release, `HashEmbedder`): 450 ms.
+  - a root whose **first** run has not finished (in progress or cut
+    short) is left out of the hybrid search, its text fallback, Vector
+    mode (`Index::nearest`, fetched wider meanwhile) and so RAG / Ask /
+    the chat's RAG / `kludge kg search` / `kludge ask`, until the run
+    ends. A root that was indexed before stays searchable during its
+    redo (its rows are a mix of old and new, as during any re-run).
+  - re-cutting a file deletes every chunk of that (repo, path): the ids
+    its meta lists plus `sha256(repo, path, i)` from the next index on
+    while the store has one (a cut's ids have no gap, so one extra read
+    per file). The run converting a root to version 8 sweeps it once,
+    so stores that already hold orphans (with gaps) are fixed.
+  - `Index::audit_root(root) -> RootAudit` (meta vs stored chunks,
+    orphans, missing, orphan symbols, the marker) is the check the tests
+    use.
+  - The search modal's `i` run whose session ended (receiver dropped)
+    still finishes, and the root ends whole (test).
+  - Measured (`probe_index_and_search_50k_lines`, release, 250 files /
+    4,880 chunks, before -> after): first index 2,298 -> 2,270-2,288 ms,
+    no-change re-index 4 -> 5 ms (the marker's put and delete), upgrade
+    pass from 5 -> 58 -> 129-138 ms (the sweep), conversion 7 -> 8 78 ms,
+    hybrid search median 2.66 -> 2.52-2.61 ms.
 
 ## [8.1.0] — 2026-11-12
 
