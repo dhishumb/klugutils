@@ -84,3 +84,13 @@ Work Mac: done 2026-11-06. The user upgraded each product by hand (not upgrade-a
 - **Pluck 3.26.0:** Jira keys and `@user` in Browser (a Jira address, Issei's `jira-url` by default) and in Stories (Issei 3.1.0 `story find`); HTTP export (Kludge 8.1.0, no secret values, into ~/Downloads); flows (Kludge 8.1.0 entries; a curl import tries a dry run first). Built against Kludge's pinned contract before its release; check the live JSON against the `kludge-8.1-spec-*` fixtures before installing.
 - **Issei 3.1.0:** `story find`; rusqlite 0.42 / SQLCipher 4.20.0 for RUSTSEC-2026-0502 (store form unchanged).
 - **Next install order (both Macs):** Kludge 8.1.0, Issei 3.1.0, Pluck 3.26.0.
+- **Home Mac, 2026-11-12 23:15:** Kludge 8.2.1 (installed by its session), Issei 3.1.0 (store v11, no change), Pluck 3.25.2 → 3.27.1 (backup taken; daemon on 3.27.1, hotkeys ok). Build dirs removed.
+  - Checked live, read-only:
+    - `http entries` on a real collection gives `[]`.
+    - `http export` in postman, curl and hurl gives the same JSON keys as Pluck's spec fixtures.
+    - `exists (--force overwrites)` exits 1.
+    - A dry-run curl import gives `kind: entry` (entry null when nothing is captured) and `kind: request`; nothing was saved.
+  - Not checked:
+    - Jira (no `jira-url` on this Mac);
+    - typed bookmarks (Ermine not running);
+    - anything on screen, including Ctrl+Shift+h.
