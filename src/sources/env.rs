@@ -34,12 +34,20 @@ pub struct EnvEntry {
     pub secret: bool,
     #[serde(default)]
     pub masked: bool,
+    /// A key Kludge 8.2.0 added empty to this profile because another
+    /// profile made it (`profile show --json`'s `placeholder`): not set
+    /// here, and read as absent until it is.
+    #[serde(default)]
+    pub placeholder: bool,
     /// Drawn hidden until revealed: masked, or a stored secret (set when
     /// listed, and kept across a revealed answer, where nothing is
     /// masked).
     #[serde(skip)]
     pub hide: bool,
 }
+
+/// A placeholder key's hint (3.27.1).
+pub const PLACEHOLDER: &str = "not set (placeholder)";
 
 /// A scope's values, as its listing gave them.
 pub struct EnvValues {
@@ -87,6 +95,9 @@ impl Envs {
         let Some(e) = self.entry(scope, part, key) else {
             return String::new();
         };
+        if e.placeholder {
+            return PLACEHOLDER.into();
+        }
         if e.hide && !self.shows_secrets(scope) {
             super::mask(&e.value)
         } else {
@@ -326,6 +337,7 @@ mod tests {
             value: value.into(),
             secret,
             masked,
+            placeholder: false,
             hide: secret || masked,
         }
     }
@@ -397,5 +409,21 @@ mod tests {
             find_value(list, "p", "K", "Issei", "the project").is_err(),
             "never the mask"
         );
+    }
+    /// 3.27.1: a key Kludge 8.2.0 added empty to this profile because
+    /// another made it (`"placeholder": true`) reads as not set, not as an
+    /// empty value; a 8.1 row without the field is a key as before.
+    #[test]
+    fn a_placeholder_key_says_not_set() {
+        let rows = crate::sources::kludge::parse::env_entries(
+            r#"[{"part":"env","key":"API_URL","value":"","secret":false,"masked":false,"placeholder":true},
+                {"part":"env","key":"PORT","value":"8000","secret":false,"masked":false}]"#,
+        )
+        .unwrap();
+        assert!(rows[0].placeholder && !rows[1].placeholder);
+        let mut e = Envs::default();
+        e.put("dev".into(), false, rows);
+        assert_eq!(e.hint("dev", "env", "API_URL"), PLACEHOLDER);
+        assert_eq!(e.hint("dev", "env", "PORT"), "8000");
     }
 }

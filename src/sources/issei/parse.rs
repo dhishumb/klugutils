@@ -410,6 +410,7 @@ pub fn env_entries(json: &str) -> Result<Vec<EnvEntry>, String> {
             value: r.value,
             secret: r.secret,
             masked: r.masked,
+            placeholder: false,
         })
         .collect())
 }

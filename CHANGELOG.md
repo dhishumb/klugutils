@@ -1,5 +1,14 @@
 # Changelog
 
+## v3.27.1 — 2026-11-12
+
+- **A profile key Kludge 8.2.0 adds as a placeholder reads `not set
+  (placeholder)`.** Kludge 8.2.0 adds a key made in one profile to every
+  other profile, empty (`profile show --json`: `"placeholder": true`);
+  Code › a profile's keys showed it as an empty value. It is not set
+  there until you set it, and Kludge reads it as absent. Rows from
+  Kludge 8.1 and Issei's env are unchanged.
+
 ## v3.27.0 — 2026-11-12
 
 - **Typing finds Ermine's bookmarks.** "lastly for ermine. can we also
