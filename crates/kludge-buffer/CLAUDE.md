@@ -847,6 +847,20 @@ consuming it rehashed the syntax prefix and rescanned the bracket table
 — two `O(file)` passes per `j`). Code that assigns `editor.lines`
 directly must still set `decor_dirty` itself.
 
+**A key that changes no text copies nothing (8.2).** `seen_lines:
+Option<(text_rev, Lines)>` holds the rows of `last_sent_text`; after a
+key, rows equal to it at the same `text_rev` mean no change - one
+compare of the rows instead of copying the document into a `String` and
+comparing it twice (1.2 ms of every `j` on the repo's 11,800-line file,
+the biggest item in the key's frame). Anything else takes the old path
+(`lines_text`, no intermediate row copy) and retakes the snapshot. The
+rule that keeps it right: every writer of `last_sent_text` bumps
+`text_rev` (they all do: `adopt_text`, `set_text_edited`,
+`commit_text_change`, the replace / code-action / LSP-edit paths), and
+the rows themselves are compared, so a paste or a host's direct
+`editor.lines` write is seen by the next key. `shed_caches` drops it.
+Test: `seen_lines_tests`.
+
 **The bracket table is a packed, lazy prefix.** `BracketCache` stores
 one `u32` per row (`pack_state`: depth << 4 | quote << 1 | comment),
 `mark_dirty_from(row)` keeps the rows above an edit, and

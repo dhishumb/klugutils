@@ -135,6 +135,13 @@ pub struct Buffer {
     /// Bumped on every real text change. Folds and `.` key on it — the
     /// over-set `decor_dirty` would recompute on cursor moves.
     text_rev: u64,
+    /// The rows of `last_sent_text` and the `text_rev` they were taken at:
+    /// a key that changed no text (a motion) is then one compare of the
+    /// rows, not a copy of the whole document into a `String` and two
+    /// string compares (1.2 ms per `j` on an 11,800-line file). Valid
+    /// only while `text_rev` is unchanged (every writer of
+    /// `last_sent_text` bumps it); a cache, dropped by `shed_caches`.
+    seen_lines: Option<(u64, Lines)>,
     /// Text rows the last render drew into, and which document row (and
     /// whether its first wrapped segment) each screen row shows. Filled
     /// only when folding is on; the Editor's gutter reads it.
@@ -311,6 +318,7 @@ impl Buffer {
             fold: FoldView::default(),
             keys: KeyState::default(),
             text_rev: 0,
+            seen_lines: None,
             screen_rows: Vec::new(),
             text_area: Rect::default(),
             view_geom: None,
@@ -369,6 +377,7 @@ impl Buffer {
             fold: FoldView::default(),
             keys: KeyState::default(),
             text_rev: 0,
+            seen_lines: None,
             screen_rows: Vec::new(),
             text_area: Rect::default(),
             view_geom: None,
@@ -623,6 +632,7 @@ impl Buffer {
             fold: FoldView::default(),
             keys: KeyState::default(),
             text_rev: 0,
+            seen_lines: None,
             screen_rows: Vec::new(),
             text_area: Rect::default(),
             view_geom: None,
@@ -1098,24 +1108,36 @@ impl Buffer {
 
         let mode_before = self.editor.mode;
         self.dispatch_key(key);
-        let new_text = String::from(self.editor.lines.clone());
-        let text_changed = new_text != self.last_sent_text;
-        if text_changed {
-            self.track_change(&new_text);
-            self.text_rev += 1;
-            // Only a text change: consuming `decor_dirty` rescans the
-            // bracket table and re-hashes the syntax prefix, both
-            // `O(file)` — on a 10k-line file that was most of a `j`.
-            self.decor_dirty = true;
-        }
-        if !self.readonly {
-            self.dirty = new_text != self.original_text;
+        // The rows are what `last_sent_text` says: nothing changed (a
+        // motion), and nothing to copy or compare as text.
+        let unchanged = matches!(
+            &self.seen_lines,
+            Some((rev, rows)) if *rev == self.text_rev && *rows == self.editor.lines
+        );
+        let text_changed = !unchanged && {
+            let new_text = lines_text(&self.editor.lines);
+            let text_changed = new_text != self.last_sent_text;
             if text_changed {
-                self.publish_shared(&new_text);
-                self.lsp_changed(&new_text);
-                self.last_sent_text = new_text;
+                self.track_change(&new_text);
+                self.text_rev += 1;
+                // Only a text change: consuming `decor_dirty` rescans the
+                // bracket table and re-hashes the syntax prefix, both
+                // `O(file)` — on a 10k-line file that was most of a `j`.
+                self.decor_dirty = true;
             }
-        }
+            if !self.readonly {
+                self.dirty = new_text != self.original_text;
+                if text_changed {
+                    self.publish_shared(&new_text);
+                    self.lsp_changed(&new_text);
+                    self.last_sent_text = new_text;
+                }
+            }
+            if !text_changed || !self.readonly {
+                self.seen_lines = Some((self.text_rev, self.editor.lines.clone()));
+            }
+            text_changed
+        };
         self.after_dispatch();
 
         // Auto-trigger completion: in INSERT mode, after a keystroke that
@@ -2385,6 +2407,7 @@ impl Buffer {
     /// ranges. Text, cursor, mode and closed folds stay; the next render
     /// (or key) rebuilds the rest.
     pub fn shed_caches(&mut self) {
+        self.seen_lines = None;
         self.syntax_cache.shed();
         self.bracket_cache.shed();
         self.indent_width_cache = None;
@@ -2936,6 +2959,19 @@ fn changed_rows(old: &str, new: &str) -> Option<(usize, usize)> {
     // Rows in the old text that changed: a fold there must open.
     let last_old = a.len().saturating_sub(common_tail + 1).max(first);
     Some((first, last_old))
+}
+
+/// The rows joined by `\n` - `String::from(lines.clone())` without the
+/// copy of every row first.
+fn lines_text(lines: &Lines) -> String {
+    let mut s = String::with_capacity(lines.iter_row().map(|r| r.len() + 1).sum());
+    for (i, row) in lines.iter_row().enumerate() {
+        if i > 0 {
+            s.push('\n');
+        }
+        s.extend(row.iter());
+    }
+    s
 }
 
 fn clamp_cursor_to(editor: &mut EditorState, text: &str) {
@@ -5501,5 +5537,56 @@ mod unknown_key_tests {
             b.handle_event(&key(KeyCode::Esc));
             assert_eq!(b.text(), "hello\nworld\n", "after `{enter}`");
         }
+    }
+}
+
+/// A key that changes no text costs a compare of the rows (`seen_lines`),
+/// and every change - by a key, a paste, an edit off the key path - is
+/// still published, counted and reflected in `dirty`.
+#[cfg(test)]
+mod seen_lines_tests {
+    use super::*;
+    use crossterm::event::KeyEvent;
+
+    fn key(b: &mut Buffer, c: char) {
+        b.handle_event(&Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)));
+    }
+
+    fn in_step(b: &Buffer) {
+        assert_eq!(b.last_sent_text, b.text());
+        assert_eq!(b.dirty, b.text() != b.original_text);
+    }
+
+    #[test]
+    fn a_motion_copies_nothing_and_every_change_is_still_seen() {
+        let mut b = Buffer::scratch_host_persisted("[t]".into(), "one\ntwo\nthree\n".into());
+        key(&mut b, 'j');
+        assert!(b.seen_lines.is_some());
+        let rev = b.text_rev();
+        key(&mut b, 'j');
+        assert_eq!(b.text_rev(), rev, "a motion is no change");
+        in_step(&b);
+        key(&mut b, 'x');
+        assert_eq!(b.text_rev(), rev + 1);
+        assert_eq!(b.last_sent_text, "one\ntwo\nhree\n");
+        in_step(&b);
+        // A paste changes the rows off the key path; the next key sees it.
+        b.handle_event(&Event::Paste("Z".into()));
+        key(&mut b, 'k');
+        in_step(&b);
+        assert!(b.text().contains('Z'));
+        // A host's edit, then a motion: nothing stale.
+        b.set_text_edited("one\ntwo\nthree\n");
+        key(&mut b, 'j');
+        in_step(&b);
+        assert!(!b.dirty);
+        // Undo back through the host edit and the paste.
+        key(&mut b, 'u');
+        in_step(&b);
+        // Shed, then a key: rebuilt, same answers.
+        b.shed_caches();
+        key(&mut b, 'k');
+        in_step(&b);
+        assert!(b.seen_lines.is_some());
     }
 }

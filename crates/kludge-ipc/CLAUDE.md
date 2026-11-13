@@ -274,6 +274,38 @@ events so no keystroke is lost or reordered), and waits for `OpResult`.
 There is deliberately no timeout — the user may sit in that shell as
 long as they like.
 
+## The client's paint loop (kludge-core `client.rs`, 8.2)
+
+The main thread sleeps in the socket read (a 256 KiB `BufReader`), takes
+every message already there (`more_waiting`: buffered, or a zero-wait
+`poll` on the socket), and paints once. The `kludge-client-input`
+thread reads the tty and writes each key (a resize as
+`ClientMsg::Resize`) straight to the socket through the shared write
+half (`SharedWriter`, one whole message per lock; the paint loop writes
+`OpResult` / `Switch` through it too) - a key never wakes the paint
+loop, and a frame wakes only it: two thread hops on the client where
+there were four. Until 8.1 the loop polled the tty for 16 ms between
+drains, so the frame answering a key - which lands a few ms after it -
+waited out the rest of that poll (pty smoke: key -> first byte p50
+19 ms on any file). A resize: the input thread sends the size, the
+server answers with `Redraw`, which re-measures the terminal and
+resizes the mirror. A tty error: the input thread stores it in the gate
+and shuts the socket, so the paint loop's read returns and reports it.
+The input thread polls the tty in `INPUT_POLL` (50 ms) slices and checks
+an `InputGate` between them: a `RunOnClient` op `pause()`s it (returns
+once it is parked - a child gets the tty to itself) and `resume()`s
+after; `attach` `stop()`s it before `ratatui::restore()`, so nothing
+reads the tty once the shell has it back. Test:
+`client::tests::the_input_gate_parks_resumes_and_stops_the_reader`.
+
+The terminal is `ClientTerminal` (crossterm over a 256 KiB
+`BufWriter<Stdout>`: std's stdout is a 1 KiB line buffer, which split an
+8 KB scroll frame into 8 writes a terminal could paint between), and
+`blit` wraps each frame in a synchronized update (DEC 2026,
+`BeginSynchronizedUpdate` / `EndSynchronizedUpdate`): a terminal that
+supports it keeps the old screen until the whole frame is in; others
+ignore it.
+
 ## Protocol versioning
 
 `PROTOCOL_VERSION` is bumped whenever anything in `proto` changes shape.

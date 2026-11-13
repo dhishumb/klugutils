@@ -99,6 +99,8 @@ fn load(dir: &Path, sha256: &str, threads: usize) -> Result<BundledModel, String
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(1)
         .thread_name(|_| "kludge-embed".into())
+        // Embedding a project is background work: never ahead of a frame.
+        .start_handler(|_| kludge_tab_api::qos::background_work())
         .build()
         .map_err(|e| format!("embed pool: {e}"))?;
     Ok(BundledModel { inner, pool })
@@ -123,6 +125,7 @@ fn cap_ort_threads(threads: usize) -> Result<(), String> {
         let opts = ort::environment::GlobalThreadPoolOptions::default()
             .with_intra_threads(threads)
             .and_then(|o| o.with_inter_threads(1))
+            .and_then(|o| o.with_thread_manager(BackgroundThreads))
             .map_err(|e| format!("ort thread options: {e}"))?;
         ort::init()
             .with_name("kludge")
@@ -132,6 +135,31 @@ fn cap_ort_threads(threads: usize) -> Result<(), String> {
             .map_err(|e| format!("ort environment: {e}"))
     })
     .clone()
+}
+
+/// ONNX Runtime's pool threads, made here instead of by ORT so they are
+/// named and run at the background-work class (a thread does not inherit
+/// its creator's): embedding a project never takes a frame's core.
+struct BackgroundThreads;
+
+impl ort::environment::ThreadManager for BackgroundThreads {
+    type Thread = std::thread::JoinHandle<()>;
+
+    fn create(&mut self, worker: ort::environment::ThreadWorker) -> ort::Result<Self::Thread> {
+        std::thread::Builder::new()
+            .name("kludge-embed-ort".into())
+            .spawn(move || {
+                kludge_tab_api::qos::background_work();
+                worker.work();
+            })
+            .map_err(|e| ort::Error::new(format!("ort pool thread: {e}")))
+    }
+
+    fn join(thread: Self::Thread) -> ort::Result<()> {
+        thread
+            .join()
+            .map_err(|_| ort::Error::new("ort pool thread panicked"))
+    }
 }
 
 fn read_file(path: &Path) -> Result<Vec<u8>, String> {

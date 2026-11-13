@@ -32,6 +32,7 @@ impl IndexJob {
         let (tx, rx) = mpsc::channel();
         let r = root.clone();
         super::spawn_named("kludge-search-index", move || {
+            kludge_tab_api::qos::background_work();
             let ptx = tx.clone();
             let res = index.index_repo_with_progress(&r, &move |p| {
                 let _ = ptx.send(IndexMsg::Progress(p));

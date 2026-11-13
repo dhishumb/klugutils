@@ -158,6 +158,7 @@ impl Reembed {
         let spawned = std::thread::Builder::new()
             .name("kludge-reembed".into())
             .spawn(move || {
+                kludge_tab_api::qos::background_work();
                 me.run(&d);
                 me.lock().running = false;
             });

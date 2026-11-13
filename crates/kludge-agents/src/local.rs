@@ -280,7 +280,11 @@ impl LocalLlm {
         self.workers.fetch_add(1, Ordering::Relaxed);
         let spawned = std::thread::Builder::new()
             .name("kludge-llm".into())
-            .spawn(move || me.work(rx));
+            .spawn(move || {
+                // A draft is background work: never ahead of a frame.
+                kludge_tab_api::qos::background_work();
+                me.work(rx)
+            });
         if let Err(e) = spawned {
             log(&format!("llm: worker thread: {e}"));
             *self.queue.lock().unwrap_or_else(|e| e.into_inner()) = None;

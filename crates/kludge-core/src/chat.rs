@@ -85,6 +85,9 @@ pub struct ChatView {
     /// The half-composed input line.
     input: String,
 
+    /// The pane's `index_rev` this view last drew (`index_news`).
+    seen_index_rev: u64,
+
     /// Routing/model overrides for the turn *this* session is about to
     /// send. They describe a message being composed, not the
     /// conversation, so they belong to whoever is typing.
@@ -263,6 +266,10 @@ pub struct ChatPane {
     /// blocking pool: an index run embeds every changed file, so it
     /// must never hold the chat lock. Reported to the shared transcript.
     manual_index_jobs: Vec<std::sync::mpsc::Receiver<ManualIndexDone>>,
+    /// Bumped when an index job ends and says so in the transcript. A job
+    /// still running changes nothing on screen, so it is no reason to
+    /// redraw: only its end is (`index_news`).
+    index_rev: u64,
     /// Run after a `!index` (on its worker): `Services`' index hook.
     index_hook: Option<crate::index_upgrade::RunHook>,
     /// Project roots we've already kicked off (or finished) an
@@ -806,6 +813,7 @@ impl ChatPane {
             kv,
             index_jobs: Vec::new(),
             manual_index_jobs: Vec::new(),
+            index_rev: 0,
             index_hook: None,
             indexed_projects: HashSet::new(),
             file_watchers: HashMap::new(),
@@ -952,12 +960,27 @@ impl ChatPane {
     /// apply/coder run, or a background index job. The shell uses this
     /// to decide whether to keep redrawing — an idle chat returns false.
     pub fn has_activity(&self) -> bool {
+        // A running index job is not here: it draws nothing until it ends
+        // (`index_news`), and counting it kept every session repainting at
+        // 10 Hz for the whole run.
         !self.in_flight.is_empty()
             || self.apply.is_some()
             || self.coder_run.is_some()
-            || !self.index_jobs.is_empty()
-            || !self.manual_index_jobs.is_empty()
             || self.embed.is_loading()
+    }
+
+    /// True once per view after an index job ended (its transcript line
+    /// is new to this view).
+    pub fn index_news(&self, view: &mut ChatView) -> bool {
+        let news = view.seen_index_rev != self.index_rev;
+        view.seen_index_rev = self.index_rev;
+        news
+    }
+
+    /// Index jobs (`IndexProject`, `!index`) still running.
+    #[cfg(test)]
+    pub fn index_jobs_running(&self) -> usize {
+        self.index_jobs.len() + self.manual_index_jobs.len()
     }
 
     /// Advance the chat state machine by one tick: drain every
@@ -2600,6 +2623,9 @@ impl ChatPane {
         // runtime"), so we route through `spawn_blocking` — its
         // dedicated thread pool can drive `block_on` freely.
         self.agents.rt().spawn_blocking(move || {
+            // Efficiency cores, never ahead of a frame; the pool thread
+            // gets its class back after.
+            let _qos = kludge_tab_api::qos::background_scope();
             let result = match index.index_repo(&root_for_task) {
                 Ok(stats) => IndexJobResult::Ok(stats),
                 Err(e) => IndexJobResult::Err(e),
@@ -2691,6 +2717,7 @@ impl ChatPane {
                 let root_for_inner = root_for_task.clone();
                 let hook = hook.clone();
                 rt.spawn_blocking(move || {
+                    let _qos = kludge_tab_api::qos::background_scope();
                     // Best-effort re-index. We don't surface the
                     // result in the transcript — that'd flood it
                     // on every save. Errors land in stderr (the
@@ -2721,6 +2748,7 @@ impl ChatPane {
             }
         });
         for (root, res) in completed {
+            self.index_rev += 1;
             match res {
                 IndexJobResult::Ok(stats) => {
                     self.transcript.push(Entry::System(format!(
@@ -2922,6 +2950,7 @@ impl ChatPane {
         let index = self.index.clone();
         let hook = self.index_hook.clone();
         self.agents.rt().spawn_blocking(move || {
+            let _qos = kludge_tab_api::qos::background_scope();
             let done = run_manual_index(&index, &roots, reset);
             if let Some(h) = hook {
                 h(&index);
@@ -2953,6 +2982,7 @@ impl ChatPane {
             }
         });
         for d in done {
+            self.index_rev += 1;
             match d {
                 Ok(d) => {
                     for e in manual_index_lines(&d) {
@@ -7603,5 +7633,34 @@ mod kg_chat_tests {
         watch_reindex(&s.index, &a, touches_manifest(&[a.join("a.py")]), Some(&hook));
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(s.index.hub(&a).unwrap().package.as_deref(), Some("w"));
+    }
+}
+
+/// An index job running is no reason to redraw (it shows nothing until it
+/// ends); its end is, once per view.
+#[cfg(test)]
+mod index_news_tests {
+    use super::*;
+
+    #[test]
+    fn a_running_index_job_is_not_activity_and_its_end_is_news_once_per_view() {
+        let s = crate::app::test_support::test_services();
+        let mut a = ChatView::default();
+        let mut b = ChatView::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut pane = s.chat.lock().unwrap_or_else(|e| e.into_inner());
+        pane.index_jobs.push(IndexJob {
+            root: PathBuf::from("/r"),
+            rx,
+        });
+        pane.tick(&mut a);
+        assert!(!pane.has_activity(), "a running job keeps no session drawing");
+        assert!(!pane.index_news(&mut a));
+        tx.send(IndexJobResult::Ok(Default::default())).unwrap();
+        pane.tick(&mut a);
+        assert_eq!(pane.index_jobs_running(), 0);
+        assert!(pane.index_news(&mut a), "the end is news");
+        assert!(!pane.index_news(&mut a), "once");
+        assert!(pane.index_news(&mut b), "to every view");
     }
 }

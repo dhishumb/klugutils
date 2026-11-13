@@ -6,17 +6,20 @@
 //! `fzf`) can only happen here, so the server asks and the client
 //! performs.
 
-use std::io::{self, Write, stdout};
+use std::io::{self, BufWriter, Stdout, Write, stdout};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use crossterm::execute;
+use crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
 use kludge_ipc::{
     Attach, ClientMsg, ClientOp, ClientSettings, OpenFileTarget, PROTOCOL_VERSION, ServerMsg,
     ServerStatus, SessionId, SessionInfo, TermCaps,
 };
+use ratatui::Terminal;
+use ratatui::backend::CrosstermBackend;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui_image::picker::ProtocolType;
@@ -375,7 +378,14 @@ fn attach(how: Attach, first: Option<ClientMsg>) -> color_eyre::Result<i32> {
     // The glyph-width probe needs raw mode (and the alternate screen,
     // so its scribbles never reach scrollback), and its answer rides
     // in `Caps` — so the terminal comes up before that.
-    let mut terminal = ratatui::init();
+    let _ = ratatui::init();
+    let mut terminal = match client_terminal() {
+        Ok(t) => t,
+        Err(e) => {
+            ratatui::restore();
+            return Err(e.into());
+        }
+    };
     let caps = TermCaps {
         cols,
         rows,
@@ -384,13 +394,10 @@ fn attach(how: Attach, first: Option<ClientMsg>) -> color_eyre::Result<i32> {
         bracketed_paste: true,
         glyph_widths: crate::glyph_probe::probe(),
     };
-    let session_id = match send_caps(&mut stream, caps) {
-        Ok(id) => id,
-        Err(e) => {
-            ratatui::restore();
-            return Err(e);
-        }
-    };
+    if let Err(e) = send_caps(&mut stream, caps) {
+        ratatui::restore();
+        return Err(e);
+    }
     if let Some(msg) = first
         && let Err(e) = kludge_ipc::write_msg(&mut stream, &msg)
     {
@@ -398,39 +405,215 @@ fn attach(how: Attach, first: Option<ClientMsg>) -> color_eyre::Result<i32> {
         return Err(e.into());
     }
 
-    let reader = match stream.try_clone() {
-        Ok(r) => r,
+    let writer: SharedWriter = match stream.try_clone() {
+        Ok(w) => Arc::new(Mutex::new(w)),
         Err(e) => {
             ratatui::restore();
             return Err(e.into());
         }
     };
-    let (msg_tx, msg_rx) = channel::<ServerMsg>();
-    std::thread::Builder::new()
-        .name("kludge-client-reader".into())
-        .spawn(move || {
-            let mut reader = reader;
-            while let Ok(msg) = kludge_ipc::read_msg::<_, ServerMsg>(&mut reader) {
-                if msg_tx.send(msg).is_err() {
-                    return;
-                }
-            }
-        })
-        .ok();
+    let gate = Arc::new(InputGate::default());
+    let (input_writer, input_gate) = (writer.clone(), gate.clone());
+    if let Err(e) = std::thread::Builder::new()
+        .name("kludge-client-input".into())
+        .spawn(move || input_loop(input_writer, input_gate))
+    {
+        ratatui::restore();
+        return Err(e.into());
+    }
 
-    let result = paint_loop(&mut terminal, &mut stream, &msg_rx, session_id);
+    let mut reader = io::BufReader::with_capacity(256 * 1024, stream);
+    let result = paint_loop(&mut terminal, &mut reader, &writer, &gate);
+    // The tty goes back to the shell: nothing may read it after this.
+    gate.stop();
     ratatui::restore();
     result.map_err(Into::into)
 }
 
-/// Paint frames, forward input, run the ops the server asks for.
+/// The client's terminal: crossterm over a buffered stdout, so a frame
+/// leaves in one write instead of std's 1 KiB line-buffer chunks (a
+/// terminal that paints between two chunks shows half a frame).
+pub(crate) type ClientTerminal = Terminal<CrosstermBackend<BufWriter<Stdout>>>;
+
+/// The buffered terminal over the screen `ratatui::init` set up (raw
+/// mode, the alternate screen, the panic hook).
+fn client_terminal() -> io::Result<ClientTerminal> {
+    Terminal::new(CrosstermBackend::new(BufWriter::with_capacity(
+        256 * 1024,
+        stdout(),
+    )))
+}
+
+/// The socket's write half, shared: the input thread sends the keys, the
+/// paint loop an op's result or a switch reply - one whole message at a
+/// time under the lock.
+type SharedWriter = Arc<Mutex<UnixStream>>;
+
+/// Write one message and flush, under the writer's lock.
+fn send(writer: &SharedWriter, msg: &ClientMsg) -> io::Result<()> {
+    let mut w = writer.lock().unwrap_or_else(|e| e.into_inner());
+    kludge_ipc::write_msg(&mut *w, msg)?;
+    w.flush()
+}
+
+/// How long the input thread waits on the tty before it looks at its
+/// gate: the latency of handing the tty to a `ClientOp`, never a key's.
+const INPUT_POLL: Duration = Duration::from_millis(50);
+
+/// Lets the paint loop take the tty back from the input thread: a
+/// [`ClientOp`] runs a child on it, and the loop's end restores it.
+#[derive(Default)]
+struct InputGate {
+    state: Mutex<GateState>,
+    cv: Condvar,
+}
+
+#[derive(Default)]
+struct GateState {
+    /// The paint loop wants the tty.
+    paused: bool,
+    /// The input thread is between reads and will not read until resumed
+    /// (or it has exited).
+    parked: bool,
+    stop: bool,
+    /// Why the input thread ended early (the tty failed), for the paint
+    /// loop to return.
+    failed: Option<io::Error>,
+}
+
+impl InputGate {
+    fn lock(&self) -> std::sync::MutexGuard<'_, GateState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Stop the input thread reading; returns once it is parked.
+    fn pause(&self) {
+        let mut s = self.lock();
+        s.paused = true;
+        self.cv.notify_all();
+        while !s.parked {
+            s = self.cv.wait(s).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Let it read again.
+    fn resume(&self) {
+        let mut s = self.lock();
+        s.paused = false;
+        self.cv.notify_all();
+    }
+
+    /// End it; returns once it reads no more.
+    fn stop(&self) {
+        self.lock().stop = true;
+        self.pause();
+    }
+
+    /// The input thread, before each poll: parks while paused; false
+    /// once stopped.
+    fn checkpoint(&self) -> bool {
+        let mut s = self.lock();
+        while s.paused && !s.stop {
+            s.parked = true;
+            self.cv.notify_all();
+            s = self.cv.wait(s).unwrap_or_else(|e| e.into_inner());
+        }
+        if s.stop {
+            s.parked = true;
+            self.cv.notify_all();
+            return false;
+        }
+        s.parked = false;
+        true
+    }
+
+    /// The input thread is gone: nothing will read the tty again.
+    fn exited(&self) {
+        let mut s = self.lock();
+        s.parked = true;
+        self.cv.notify_all();
+    }
+
+    /// Why the input thread ended, once.
+    fn take_failure(&self) -> Option<io::Error> {
+        self.lock().failed.take()
+    }
+}
+
+/// The input thread: every tty event straight to the server, as it comes
+/// (the paint loop is not woken for a key). A tty that fails ends it and
+/// closes the socket, so the paint loop's read returns and reports it.
+fn input_loop(writer: SharedWriter, gate: Arc<InputGate>) {
+    struct Exit(Arc<InputGate>);
+    impl Drop for Exit {
+        fn drop(&mut self) {
+            self.0.exited();
+        }
+    }
+    let _exit = Exit(gate.clone());
+    let fail = |e: io::Error| {
+        gate.lock().failed = Some(e);
+        let w = writer.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = w.shutdown(std::net::Shutdown::Both);
+    };
+    while gate.checkpoint() {
+        let ev = match crossterm::event::poll(INPUT_POLL) {
+            Ok(false) => continue,
+            Ok(true) => match crossterm::event::read() {
+                Ok(ev) => ev,
+                Err(e) => return fail(e),
+            },
+            Err(e) => return fail(e),
+        };
+        let msg = match ev {
+            crossterm::event::Event::Resize(cols, rows) => {
+                let (cols, rows) = if cols > 0 && rows > 0 {
+                    (cols, rows)
+                } else {
+                    terminal_size()
+                };
+                ClientMsg::Resize { cols, rows }
+            }
+            ev => ClientMsg::Input(ev),
+        };
+        // A write that fails means the server went; the paint loop's
+        // read says so.
+        if send(&writer, &msg).is_err() {
+            return;
+        }
+    }
+}
+
+/// True when another message is already waiting: buffered, or on the
+/// socket (a `poll` with no wait).
+fn more_waiting(reader: &io::BufReader<UnixStream>) -> bool {
+    use std::os::fd::AsRawFd;
+    if !reader.buffer().is_empty() {
+        return true;
+    }
+    let mut fd = libc::pollfd {
+        fd: reader.get_ref().as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one valid pollfd for a socket this process owns; no wait.
+    unsafe { libc::poll(&mut fd, 1, 0) > 0 }
+}
+
+/// Paint frames and run the ops the server asks for. It sleeps in the
+/// socket read, so a frame is painted the moment it lands - until 8.1 it
+/// polled the tty for 16 ms between drains, and every frame answering a
+/// key waited it out; keys go up from the input thread directly.
 fn paint_loop(
-    terminal: &mut ratatui::DefaultTerminal,
-    stream: &mut UnixStream,
-    msg_rx: &Receiver<ServerMsg>,
-    _session_id: SessionId,
+    terminal: &mut ClientTerminal,
+    reader: &mut io::BufReader<UnixStream>,
+    writer: &SharedWriter,
+    gate: &InputGate,
 ) -> io::Result<i32> {
     let _ = execute!(stdout(), crossterm::event::EnableBracketedPaste);
+    let gone = || {
+        let _ = execute!(stdout(), crossterm::event::DisableBracketedPaste);
+    };
     // The client keeps its own copy of the screen so it can repaint
     // after a `Redraw`, and so a resize doesn't leave stale cells.
     let (cols, rows) = terminal_size();
@@ -438,16 +621,29 @@ fn paint_loop(
     let mut cursor: Option<(u16, u16)> = None;
 
     loop {
-        // Drain everything the server has sent, then paint once.
+        // Take everything already here, then paint once: a burst of
+        // frames (or a frame and its skip map) costs one paint.
         let mut dirty = false;
         loop {
-            match msg_rx.try_recv() {
-                Ok(ServerMsg::Frame {
+            let msg = match kludge_ipc::read_msg::<_, ServerMsg>(reader) {
+                Ok(msg) => msg,
+                // The server went away - or the tty failed and the input
+                // thread closed the socket to say so.
+                Err(_) => {
+                    gone();
+                    return match gate.take_failure() {
+                        Some(e) => Err(e),
+                        None => Ok(0),
+                    };
+                }
+            };
+            match msg {
+                ServerMsg::Frame {
                     cells,
                     cursor: cur,
                     cursor_visible,
                     skip,
-                }) => {
+                } => {
                     // A fresh draw clears last frame's skip marks: the
                     // image may have moved or gone. A cells-less
                     // follow-up (skip map only) leaves them alone.
@@ -473,84 +669,73 @@ fn paint_loop(
                     }
                     dirty = true;
                 }
-                Ok(ServerMsg::Redraw) => {
-                    screen.reset();
+                // A full repaint follows: after an attach, a resize (the
+                // input thread sent the size; the screen takes it here)
+                // or an op.
+                ServerMsg::Redraw => {
+                    let (cols, rows) = terminal_size();
+                    if (cols, rows) != (screen.area.width, screen.area.height) {
+                        screen = Buffer::empty(Rect::new(0, 0, cols, rows));
+                        let _ = terminal.resize(Rect::new(0, 0, cols, rows));
+                    } else {
+                        screen.reset();
+                    }
                     let _ = terminal.clear();
                     dirty = true;
                 }
-                Ok(ServerMsg::RunOnClient { id, op }) => {
+                ServerMsg::RunOnClient { id, op } => {
+                    // The child gets the tty: the input thread stops
+                    // reading it first, and starts again after.
+                    gate.pause();
                     let outcome = run_op(terminal, op);
-                    kludge_ipc::write_msg(
-                        stream,
+                    gate.resume();
+                    send(
+                        writer,
                         &ClientMsg::OpResult {
                             id,
                             success: outcome.success,
                             stdout: outcome.stdout,
                         },
                     )?;
-                    stream.flush()?;
                     // The child scribbled over the screen; ask for
                     // everything back.
                     screen.reset();
                     let _ = terminal.clear();
                 }
-                Ok(ServerMsg::Quit { code }) => {
-                    let _ = execute!(stdout(), crossterm::event::DisableBracketedPaste);
+                ServerMsg::Quit { code } => {
+                    gone();
                     return Ok(code);
                 }
                 // The session switcher picked another session: answer on
                 // this connection; the server's reader moves it.
-                Ok(msg @ ServerMsg::SwitchTo { .. }) => {
+                msg @ ServerMsg::SwitchTo { .. } => {
                     if let Some(reply) = switch_reply(&msg) {
-                        kludge_ipc::write_msg(stream, &reply)?;
-                        stream.flush()?;
+                        send(writer, &reply)?;
                     }
                 }
-                Ok(ServerMsg::Welcome { .. })
-                | Ok(ServerMsg::Attached { .. })
-                | Ok(ServerMsg::Refused { .. })
-                | Ok(ServerMsg::Ended { .. })
-                | Ok(ServerMsg::Status(_))
-                | Ok(ServerMsg::ConfigPutOk { .. })
-                | Ok(ServerMsg::EnvPutOk { .. })
-                | Ok(ServerMsg::EnvEditOk(_))
-                | Ok(ServerMsg::BundleImportOk { .. })
-                | Ok(ServerMsg::DbOpOk { .. })
-                | Ok(ServerMsg::KgIndexed(_))
-                | Ok(ServerMsg::HttpImportOk { .. })
-                | Ok(ServerMsg::HttpCurlImported(_))
-                | Ok(ServerMsg::HttpUrlImported(_))
-                | Ok(ServerMsg::HttpEntryDeleted { .. })
-                | Ok(ServerMsg::NoteAdded { .. }) => {}
-                Err(TryRecvError::Empty) => break,
-                // Server went away.
-                Err(TryRecvError::Disconnected) => {
-                    let _ = execute!(stdout(), crossterm::event::DisableBracketedPaste);
-                    return Ok(0);
-                }
+                ServerMsg::Welcome { .. }
+                | ServerMsg::Attached { .. }
+                | ServerMsg::Refused { .. }
+                | ServerMsg::Ended { .. }
+                | ServerMsg::Status(_)
+                | ServerMsg::ConfigPutOk { .. }
+                | ServerMsg::EnvPutOk { .. }
+                | ServerMsg::EnvEditOk(_)
+                | ServerMsg::BundleImportOk { .. }
+                | ServerMsg::DbOpOk { .. }
+                | ServerMsg::KgIndexed(_)
+                | ServerMsg::HttpImportOk { .. }
+                | ServerMsg::HttpCurlImported(_)
+                | ServerMsg::HttpUrlImported(_)
+                | ServerMsg::HttpEntryDeleted { .. }
+                | ServerMsg::NoteAdded { .. } => {}
+            }
+            if !more_waiting(reader) {
+                break;
             }
         }
-
         if dirty {
             blit(terminal, &screen, cursor)?;
-        }
-
-        // Forward input.
-        if crossterm::event::poll(Duration::from_millis(16))? {
-            let ev = crossterm::event::read()?;
-            if let crossterm::event::Event::Resize(cols, rows) = ev {
-                let (cols, rows) = if cols > 0 && rows > 0 {
-                    (cols, rows)
-                } else {
-                    terminal_size()
-                };
-                screen = Buffer::empty(Rect::new(0, 0, cols, rows));
-                let _ = terminal.resize(Rect::new(0, 0, cols, rows));
-                kludge_ipc::write_msg(stream, &ClientMsg::Resize { cols, rows })?;
-            } else {
-                kludge_ipc::write_msg(stream, &ClientMsg::Input(ev))?;
-            }
-            stream.flush()?;
         }
     }
 }
@@ -564,11 +749,16 @@ pub(crate) fn switch_reply(msg: &ServerMsg) -> Option<ClientMsg> {
 }
 
 /// Copy our mirror of the server's screen onto the real terminal.
+///
+/// Inside a synchronized update (DEC mode 2026): a terminal that knows it
+/// keeps the old screen until the whole frame is in, so a scroll never
+/// shows half old rows and half new; one that doesn't ignores it.
 fn blit(
-    terminal: &mut ratatui::DefaultTerminal,
+    terminal: &mut ClientTerminal,
     screen: &Buffer,
     cursor: Option<(u16, u16)>,
 ) -> io::Result<()> {
+    crossterm::queue!(terminal.backend_mut(), BeginSynchronizedUpdate)?;
     terminal.draw(|frame| {
         let area = frame.area();
         let buf = frame.buffer_mut();
@@ -581,11 +771,12 @@ fn blit(
             frame.set_cursor_position(Position::new(cx, cy));
         }
     })?;
+    execute!(terminal.backend_mut(), EndSynchronizedUpdate)?;
     Ok(())
 }
 
 /// Run a [`ClientOp`] against this terminal and report the outcome.
-fn run_op(terminal: &mut ratatui::DefaultTerminal, op: ClientOp) -> crate::frontend::OpOutcome {
+fn run_op(terminal: &mut ClientTerminal, op: ClientOp) -> crate::frontend::OpOutcome {
     use crate::frontend::{OpOutcome, run_fzf, suspend_and_run, suspend_to_shell};
     match op {
         ClientOp::SuspendAndRun {
@@ -1051,6 +1242,42 @@ mod tests {
     use kludge_ipc::ModelStatus;
 
     use super::*;
+
+    /// The input thread hands the tty over: after `pause` returns it
+    /// reads nothing until `resume`; after `stop` it is gone. (The
+    /// thread here counts passes where the real one polls the tty.)
+    #[test]
+    fn the_input_gate_parks_resumes_and_stops_the_reader() {
+        let gate = Arc::new(InputGate::default());
+        let passes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (g, p) = (gate.clone(), passes.clone());
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let reader = std::thread::spawn(move || {
+            while g.checkpoint() {
+                p.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = tx.send(());
+                std::thread::yield_now();
+            }
+            g.exited();
+        });
+        let load = || passes.load(std::sync::atomic::Ordering::SeqCst);
+        rx.recv().unwrap();
+        gate.pause();
+        let parked = load();
+        // Parked: whatever the reader had queued is all there is.
+        while rx.try_recv().is_ok() {}
+        for _ in 0..1000 {
+            std::thread::yield_now();
+        }
+        assert_eq!(load(), parked, "a paused reader reads nothing");
+        gate.resume();
+        rx.recv().unwrap();
+        assert!(load() > parked, "resumed");
+        gate.stop();
+        reader.join().unwrap();
+        // A stop of a reader already gone returns too.
+        gate.stop();
+    }
 
     /// The start failure is still found in a stamped log (7.1).
     #[test]

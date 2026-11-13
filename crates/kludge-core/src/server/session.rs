@@ -613,6 +613,22 @@ impl Frontend for WireFrontend {
         }
     }
 
+    fn input_pending(&mut self) -> bool {
+        if !self.pending_events.is_empty() {
+            return true;
+        }
+        // Take what the reader queued: the messages that are not input
+        // (a resize's size, an attach) take effect here as they would in
+        // `next_event`; an input event waits in `pending_events`.
+        while let Ok(msg) = self.input_rx.try_recv() {
+            if let Some(ev) = self.absorb(msg) {
+                self.pending_events.push_back(ev);
+                return true;
+            }
+        }
+        false
+    }
+
     fn run_op(&mut self, op: ClientOp) -> io::Result<OpOutcome> {
         // Nobody is attached, so there is no tty to run this on.
         // Reporting failure is the honest answer: the editor's

@@ -66,6 +66,13 @@ pub trait Frontend {
     /// async results surface without a keystroke.
     fn next_event(&mut self, timeout: Duration) -> io::Result<Option<Event>>;
 
+    /// True when an input event is already waiting, so
+    /// [`Frontend::next_event`] would return it at once. The loop skips a
+    /// frame for it (a held key outrunning the draws). Never blocks.
+    fn input_pending(&mut self) -> bool {
+        false
+    }
+
     /// Run something that needs a real tty: suspend to a shell, run an
     /// installer, drive `fzf`.
     fn run_op(&mut self, op: ClientOp) -> io::Result<OpOutcome>;
@@ -164,6 +171,10 @@ impl Frontend for LocalFrontend<'_> {
         } else {
             Ok(None)
         }
+    }
+
+    fn input_pending(&mut self) -> bool {
+        event::poll(Duration::ZERO).unwrap_or(false)
     }
 
     fn run_op(&mut self, op: ClientOp) -> io::Result<OpOutcome> {

@@ -771,6 +771,24 @@ them, generalised. Check these before claiming daemon code works.
   And every source of change must feed `last_change`: pty output did
   not (`pump` only reported the exit), so a running `uv sync` froze on
   screen 1.5 s after Enter while the process finished behind it (v3.28.1).
+  The converse holds too: work in flight that draws nothing is **not** a
+  change - a pending index job counted as chat activity and repainted
+  every session at 10 Hz for the whole run (8.2; its end is the change,
+  `ChatPane::index_news`).
+- **A key's frame must never wait on a timer or on background work.**
+  8.1's client polled the tty for 16 ms between drains, so every frame
+  answering a key waited out the poll (19 ms key-to-frame on any file
+  while the frame itself took 2-4 ms); a held key drew a frame per
+  repeat however far the frames fell behind. Now the client wakes on a
+  frame (one channel for server messages and keys), the session loop
+  skips frames while input is queued (`Frontend::input_pending`,
+  `MAX_DEFER` 33 ms), and indexing, embedding and the local model run
+  at `UTILITY` (`kludge_tab_api::qos`): a new background thread or pool
+  gets the class where it starts - a thread does not inherit it, and
+  raising the frame path instead measured nothing. A key that changes
+  no text must not copy the document (kludge-buffer `seen_lines`).
+  Measure with `scroll_perf_tests` (kludge-core) before claiming a
+  scroll is fast.
 - **Test multi-client behaviour with two live clients.** Every finding
   above is invisible from one terminal. Drive a second `kludge` under
   `script(1)` against an *isolated* daemon (`XDG_RUNTIME_DIR=/tmp/x

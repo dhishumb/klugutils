@@ -1552,7 +1552,9 @@ impl App {
             // This view's own workers (a `!search`, a turn preparing on
             // a model load) count too: their results land after the
             // settle window would otherwise have stopped the redraws.
-            chat.has_activity() || self.chat_view.has_pending_work()
+            chat.has_activity()
+                || self.chat_view.has_pending_work()
+                || chat.index_news(&mut self.chat_view)
         };
         // `!reload` typed here: the store read happens now, off the lock.
         let reloaded = self.chat_view.take_reload_request();
@@ -1685,6 +1687,7 @@ impl App {
         // keystroke (LSP diagnostics, a completing turn) still appear.
         const SETTLE: Duration = Duration::from_millis(1500);
         let mut last_change = std::time::Instant::now();
+        let mut last_draw = Instant::now();
         while !self.quit && !fe.finished() {
             self.tick_attach(fe.attached(), Instant::now());
             if let Some(term) = self.terminal.as_mut() {
@@ -1711,8 +1714,15 @@ impl App {
             let owed = fe.redraw_requested();
             let dirty =
                 owed || self.process_open || last_change.elapsed() < SETTLE;
-            if fe.attached() && dirty {
+            // A held key: when the next key is already waiting, this frame
+            // is stale before it lands, so take the key first (vim's
+            // typeahead) - but never go `MAX_DEFER` without a frame.
+            // Each key is still handled, and its actions performed, one
+            // loop at a time; only the draws between them are skipped.
+            let defer = !owed && fe.input_pending() && last_draw.elapsed() < MAX_DEFER;
+            if fe.attached() && dirty && !defer {
                 fe.draw(self)?;
+                last_draw = Instant::now();
             }
 
             // A pending chord is the only thing that ever wants a
@@ -3267,6 +3277,11 @@ fn render_palette_overlay(frame: &mut Frame, state: &PaletteState) {
 }
 
 
+
+/// The longest the loop skips frames while keys keep arriving faster than
+/// it draws (`Frontend::input_pending`): a held key on a slow frame still
+/// paints ~30 times a second, and the screen never trails the keys.
+const MAX_DEFER: Duration = Duration::from_millis(33);
 
 /// How long the event loop may block. `base` normally; less when a
 /// pending chord has the sheet due sooner, so it opens on time without
@@ -12748,6 +12763,14 @@ mod app_debug_set_tests;
 #[cfg(test)]
 #[path = "app_local_chat_tests.rs"]
 mod app_local_chat_tests;
+
+#[cfg(test)]
+#[path = "scroll_perf_tests.rs"]
+mod scroll_perf_tests;
+
+#[cfg(test)]
+#[path = "app_frame_tests.rs"]
+mod app_frame_tests;
 
 /// The shipped key reference (`help_reference.md`, read in by
 /// `help_corpus`) against the one every tab of the default build gives,

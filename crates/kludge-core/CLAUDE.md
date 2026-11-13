@@ -660,6 +660,49 @@ The event loop polls with a timeout
 thread) get drained and rendered without requiring a keystroke.
 ~10 fps idle redraw.
 
+## Scrolling: the frame path (8.2)
+
+Measured by `scroll_perf_tests.rs` (`#[ignore]`d probes, `scroll_perf_*`:
+key -> frame per stage through a real `NormalizingBackend<WireBackend>`,
+a Unix socket and the client's mirror + blit, at 200x50, on the repo's
+biggest file, a mid-size and a small one; the knobs are in the file's
+header) and a pty smoke against an isolated daemon. What they showed and
+what holds now:
+
+- **A held key does not get a frame per repeat when the frames fall
+  behind.** `App::run` skips the draw while `Frontend::input_pending()`
+  (WireFrontend: a queued input event, the non-input messages absorbed
+  on the way; LocalFrontend: `event::poll(0)`) and the last frame is
+  younger than `MAX_DEFER` (33 ms). Each key is still handled and its
+  actions performed in its own loop pass; only the draws between are
+  skipped; an owed repaint (attach / resize) still draws. Tests:
+  `app_frame_tests`.
+- **A running index job is no reason to redraw.** It shows nothing until
+  it ends, so `ChatPane::has_activity` leaves it out (it kept every
+  session repainting at 10 Hz for a whole project index); its end is
+  `ChatPane::index_news(view)`, once per view (`index_rev` /
+  `ChatView::seen_index_rev`). Test:
+  `chat::index_news_tests`.
+- **Background work runs at `UTILITY`** (`kludge_tab_api::qos`;
+  `KLUDGE_QOS=off` turns it off): the project index
+  (`start_background_index`, the save watcher's re-index and `!index`
+  in a `background_scope` on the blocking pool), `kludge-search-index`,
+  `kludge-index-upgrade`, `kludge-reembed`, the bundled embedder's
+  `kludge-embed` pool and ONNX Runtime's pool (`kludge-embed-ort`, made
+  by kludge-agents' `BackgroundThreads` thread manager; `ps -M` shows
+  them at priority 20), and the `kludge-llm` worker. Everything else -
+  the session loop, its reader / writer, the client - stays at the
+  default class (31): 20 spinning `UTILITY` threads left the probe's
+  p95 at 1.9 ms, 20 default ones pushed it to 55 ms; raising the frame
+  path to `USER_INTERACTIVE` instead changed nothing (a CLI process's
+  interactive threads still run at 31). A default-class load from
+  another process (a language server's `cargo check`) still competes:
+  see the 8.2 report in the CHANGELOG. A process kludge spawns starts
+  the same whatever the spawning thread's class (`qos::tests`).
+- The client wakes on a frame (see kludge-ipc, "The client's paint
+  loop"); the buffer copies nothing on a key that changes no text
+  (kludge-buffer `seen_lines`).
+
 ## Chat — `@`-picker for ad-hoc context
 
 While the chat input is empty, `@` opens a one-shot picker for
@@ -1855,7 +1898,10 @@ workspace file list for code links, once) and `kludge-notes-import`, and
 `kludge-bookmark-{read,save}` and `kludge-files-size`,
 `kludge-chat-prepare`, `kludge-chat-retrieve`, `kludge-pty-reader` and
 the search modal's `kludge-search-{walk,grep,rag,ask,preview}`
-(`search::spawn_named`). Foreign ones: `notify-rs fsevents loop` (the
+(`search::spawn_named`); with the bundled model loaded, `kludge-embed`
+and ONNX Runtime's `kludge-embed-ort` pool; the client process's
+`kludge-client-input` (it reads the tty and writes the keys). Which run at the
+background class: "Scrolling: the frame path" above. Foreign ones: `notify-rs fsevents loop` (the
 coder index's file watcher, once a project is indexed) and unnamed
 libdispatch workqueue threads macOS parks in any process.
 `diet_tests::thread_audit_one_session_one_file` re-runs the test binary

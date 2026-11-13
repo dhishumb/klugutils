@@ -239,7 +239,10 @@ impl IndexUpgrade {
         let ix = index.clone();
         let spawned = std::thread::Builder::new()
             .name("kludge-index-upgrade".into())
-            .spawn(move || me.run(&ix));
+            .spawn(move || {
+                kludge_tab_api::qos::background_work();
+                me.run(&ix)
+            });
         if spawned.is_err() {
             self.lock().running = false;
             return false;

@@ -25,6 +25,7 @@ pub mod leader;
 pub mod overlay;
 pub mod paste;
 pub mod profile_grid;
+pub mod qos;
 pub mod valkey;
 pub mod whichkey;
 pub use cursor::{

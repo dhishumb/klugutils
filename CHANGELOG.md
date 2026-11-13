@@ -124,6 +124,60 @@ meanwhile). No `!index --reset`, no `kludge kg index`.
 
 ## [8.1.0] — 2026-11-12
 
+### Performance
+
+Scrolling: the Editor's key-to-frame through the daemon, measured and
+cut (`crates/kludge-core/src/scroll_perf_tests.rs`, `#[ignore]`d probes;
+a pty smoke against an isolated daemon). Numbers on an M1 Max, 200x50,
+release with debug assertions; files: (a) `kludge-tab-http/src/lib.rs`
+11,804 lines, (b) `kludge-buffer/src/pass2.rs` 1,405, (c)
+`kludge-buffer/src/block.rs` 155.
+
+- **The client painted a frame up to 16 ms late.** It polled the tty
+  for 16 ms between drains of the server's messages, so the frame
+  answering a key waited out the poll. It now sleeps in the socket read
+  and paints the moment a frame lands; a `kludge-client-input` thread
+  writes the keys straight to the server. Real key -> first byte through
+  a pty, spaced keys: (a) p50 19.6 -> 9.1 ms, (b) 20.0 -> 8.0, (c) 19.9
+  -> 9.1 (p95 21-22 -> 10-13). With the cores already awake (any
+  background load) the rest is 2.0 ms p50 / 4 ms p95; the remainder at
+  idle is the CPU waking, not kludge.
+- **A frame is one write, inside a synchronized update.** The client's
+  stdout was std's 1 KiB line buffer (an 8 KB scroll frame went out in 8
+  writes a terminal could paint between); it is a 256 KiB buffer now,
+  and each frame is wrapped in DEC mode 2026 (ignored by a terminal that
+  lacks it).
+- **A held key no longer draws a frame per repeat when frames fall
+  behind.** The session loop handles keys already waiting before it
+  draws (`Frontend::input_pending`; at most 33 ms without a frame). 100
+  queued `j`: 101 frames -> 1, drained in 210 -> 16 ms on (a).
+- **A motion no longer copies the document.** Every key cloned the
+  whole buffer into a `String` and compared it twice to learn whether
+  the text changed (1.1 ms per `j` on (a)); the rows are compared with
+  a snapshot now (0.12 ms). In-process key -> frame, every stage from
+  the key to the client's escape bytes, p95: (a) `j` 3.0 -> 1.9 ms,
+  PgDn 3.8 -> 3.1, `G`/`gg` 5.5 -> 4.6, `zz` 3.4 -> 2.5; (b) and (c)
+  unchanged within 0.3 ms (they never paid it).
+- **A running project index no longer repaints every session.** A
+  pending index job counted as chat activity, so every attached session
+  redrew at 10 Hz for the whole run (28 frames in 3 idle seconds -> 0).
+- **Background work runs at the macOS `UTILITY` QoS class**: the
+  project index (and the save watcher's re-index, `!index`, the search
+  modal's `i`), the index upgrade and re-embed passes, the bundled
+  embedder's thread and ONNX Runtime's pool (`kludge-embed-ort`, now
+  made by kludge), the local model's worker. With 20 threads spinning
+  at the default class the probe's p95 was 23-78 ms; at `UTILITY` it
+  stayed at 1.9 ms. `KLUDGE_QOS=off` turns it off.
+
+Not changed: a default-class load from another process - a language
+server's `cargo check` on every core - still competes (pty p95 86-93 ms
+with 10 busy processes, before and after); the same load clamped to
+`UTILITY` (`taskpolicy -c utility`) left it at the idle numbers. The
+local model's CPU path keeps its own pool at the default class (probe
+p95 ~5 ms while it drafts; the Metal path, the macOS default, uses
+under 10% of a core).
+
+
 Upgrading: `git fetch --tags && git checkout v8.1.0 && ./scripts/install.sh --upgrade` (a data change that needs nothing: the new KV table `http/entries` is written the first time an entry is saved; the client/server protocol is now 23, so restart the server: `kludge server restart`).
 
 HTTP: export from the shell (Postman, curl) and **entries** on a

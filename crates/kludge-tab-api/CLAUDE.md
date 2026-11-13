@@ -253,6 +253,15 @@ tab crates don't have to learn the whole app shell to compile.
   `profile:<name>` (after a space) while it is `Some`: the HTTP tab's
   `http:<name>` when its `{{KEY}}` profile is pinned to another one.
   Called every render; no I/O. Default `None`.
+- **`qos`** (8.2) — thread QoS on macOS (no-ops elsewhere; `KLUDGE_QOS=off`
+  turns it off): `background_work()` / `background_scope()` (restores
+  the thread's class on drop - for work on a shared pool) put work
+  nobody waits on frame by frame at `UTILITY`; `current()` /
+  `restore()`. A thread does not inherit its creator's class (a pool's
+  threads are classed in its start hook); a spawned process starts the
+  same from any thread. No `interactive()`: a CLI process's interactive
+  threads measured no edge. Tests: `qos::tests`. Who runs at what:
+  kludge-core's "Scrolling: the frame path".
 - **`paste`** — `paste_line(text)` (a terminal paste for a single-line
   input: the first line - leading newlines skipped -, a tab as a space,
   other control characters dropped) and `paste_text(text)` (multi-line:
