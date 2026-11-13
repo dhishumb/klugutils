@@ -444,49 +444,11 @@ pub fn index_runner(index: Arc<Index>, hook: Option<RunHook>) -> Runner {
     })
 }
 
-/// The commit checked out in `root`, read from the files git keeps (no
-/// process): `.git/HEAD`, the ref it names, else `packed-refs`; a
-/// worktree's or submodule's `.git` file is followed (`gitdir:`, its
-/// `commondir` for the shared refs). `None` for a root with no `.git` of
-/// its own, an unborn branch or anything unreadable. A few small reads:
-/// a worker only. (kludge-kg's `hub::git_head` reads the same; one of the
-/// two goes at the merge.)
+/// The commit `root`'s HEAD names, read from the git files (no process;
+/// a linked worktree's `.git` file and `commondir` followed):
+/// `kludge_kg::git_head`. A worker only.
 pub fn git_head(root: &Path) -> Option<String> {
-    let dot = root.join(".git");
-    let gitdir = if dot.is_dir() {
-        dot
-    } else {
-        let text = std::fs::read_to_string(&dot).ok()?;
-        let rel = text.lines().find_map(|l| l.strip_prefix("gitdir:"))?.trim();
-        root.join(rel)
-    };
-    let common = match std::fs::read_to_string(gitdir.join("commondir")) {
-        Ok(c) => gitdir.join(c.trim()),
-        Err(_) => gitdir.clone(),
-    };
-    let head = std::fs::read_to_string(gitdir.join("HEAD")).ok()?;
-    let head = head.trim();
-    let Some(name) = head.strip_prefix("ref:").map(str::trim) else {
-        return is_oid(head).then(|| head.to_string());
-    };
-    for dir in [&gitdir, &common] {
-        if let Ok(oid) = std::fs::read_to_string(dir.join(name)) {
-            let oid = oid.trim();
-            if is_oid(oid) {
-                return Some(oid.to_string());
-            }
-        }
-    }
-    let packed = std::fs::read_to_string(common.join("packed-refs")).ok()?;
-    packed.lines().find_map(|l| {
-        let (oid, r) = l.split_once(' ')?;
-        (r.trim() == name && is_oid(oid)).then(|| oid.to_string())
-    })
-}
-
-/// A full object id (SHA-1 or SHA-256 hex).
-fn is_oid(s: &str) -> bool {
-    matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+    kludge_kg::git_head(root)
 }
 
 /// Whether a watcher event touched a manifest the hub reads
@@ -522,7 +484,7 @@ impl<'a> PathFilter<'a> {
             roots.push(canon);
         }
         Self {
-            excludes: kludge_kg::walk::Excludes::load(root, &index.search_exclude()),
+            excludes: index.index_excludes(root),
             gitignore: index.respects_gitignore(),
             roots,
             index,

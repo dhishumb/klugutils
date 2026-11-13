@@ -1692,8 +1692,7 @@ impl Index {
     /// in the walk so an excluded directory is never descended.
     pub(crate) fn walk_root(&self, root: &Path) -> (Vec<(PathBuf, String)>, (usize, usize)) {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        let excludes =
-            crate::walk::Excludes::for_index(root, &self.cfg.exclude, &self.search_exclude());
+        let excludes = self.index_excludes(root);
         let dirs = Arc::new(AtomicUsize::new(0));
         let files_out = Arc::new(AtomicUsize::new(0));
         let mut walker = WalkBuilder::new(root);
@@ -1734,11 +1733,19 @@ impl Index {
         (files, counts)
     }
 
-    /// Whether a run leaves the root-relative `rel` out by its own rules
-    /// (`[coder.index] exclude`, a secret file): kludge-core's save
-    /// watcher drops such paths before queueing a run.
+    /// Whether a run leaves the root-relative `rel` out by a rule that is
+    /// not an exclusion pattern (a secret file): kludge-core's save
+    /// watcher drops such paths before queueing a run. The patterns are
+    /// [`Index::index_excludes`].
     pub fn skips_rel(&self, rel: &str) -> bool {
-        self.is_excluded(rel) || kludge_storage::is_secret_path(rel)
+        kludge_storage::is_secret_path(rel)
+    }
+
+    /// The exclusions a run of `root` walks with (the built-in defaults,
+    /// `[coder.index] exclude`, `[search] exclude`, the repo's
+    /// `.kludge/search-ignore`): the save watcher filters by the same.
+    pub fn index_excludes(&self, root: &Path) -> crate::walk::Excludes {
+        crate::walk::Excludes::for_index(root, &self.cfg.exclude, &self.search_exclude())
     }
 
     /// `[coder.index] respect_gitignore`: whether the walk honours the

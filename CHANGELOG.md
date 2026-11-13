@@ -6,6 +6,31 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [8.3.0] — 2026-11-13
+
+Upgrading: `git fetch --tags && git checkout v8.3.0 && ./scripts/install.sh --upgrade && kludge server restart` - nothing else. The code index converts itself on the first start (`INDEX_VERSION` 9: files now kept out lose their chunks, every other file is read once, nothing else is embedded). The client/server protocol is now 24, so restart the server (the install does).
+
+The code index follows the repos you edit: opening a file from a repo in the Editor - `<leader> e`, `:e`, a workspace - indexes it; one queue runs one index at a time, the repo just opened first; only changed files are re-embedded, identical bytes never; lock files, bundles, vendored code, virtualenvs, caches and generated files stay out; a pull made while the server was stopped is caught at the next start. The search modal shows its keys (`F6` folder, `F7` filter, `F1` help).
+
+### Fixed
+
+- **Opening a project in the Editor indexes it, by every path.** Only a
+  file opened under a new root (`open_path`'s workspace switch) asked
+  for an index; the first file of a session with no root yet - the
+  explorer sidebar's `l` / `Enter`, `:e`, `gf`: `kl e` in a repo, then
+  `<leader> e` and a file - adopted the root and indexed nothing, and so
+  did `:wload` / the workspace picker, a restored project and a debug
+  set's apps. So code search (Vector / RAG / Ask, `kludge kg search`)
+  knew only the few repos reached the one way that worked. Now every
+  change of the Editor's project root goes through one check
+  (`take_pending_action` -> `note_root_change`): a root that is a project
+  (a `.git` / `.kludge` / `.hg` / `.svn` root - re-detected on the root
+  itself, so a restored root needs no reason; never a fallback such as
+  `~` or `/etc`) is queued once per change, and a debug set queues every
+  app's project. `[coder] auto_index = false` and an edit session still
+  index nothing; the shell's per-root dedupe and the index's mtime skip
+  keep a repeat cheap.
+
 ### Changed
 
 - **One index queue, one run at a time.** Every index run - an Editor
@@ -47,13 +72,6 @@ mutex around ~1 ms of work per embed, `HashEmbedder` for the big repo):
 | 3,000-file repo, 10 files written under `build/` | full pass, 24 ms | filter 40 us, no run |
 | 3,000-file repo, a pass with nothing changed (what a path-level run would save per batch) | 21 ms | 21 ms |
 
-Upgrading: the index converts itself on the first start (`INDEX_VERSION`
-9: the files now kept out lose their chunks, every other file is read
-once and nothing else is embedded); protocol 24, so `kludge server
-restart`.
-
-### Changed
-
 - **The code index does only the necessary work.** Each file's meta
   keeps the sha256 of the bytes it was cut from: a file whose mtime
   moved and whose content did not (a branch switched and back, a
@@ -81,8 +99,6 @@ restart`.
   `files_walked` / `files_same_content`; the chat's index lines and the
   server log's upgrade lines end with ` | kept out: ...`.
 
-### Changed
-
 - **The search modal says how to search another folder.** Files, Text
   and Ask now hint their keys on the footer's right, as RAG and Vector
   do, and every mode's footer names `F1 help` third: Files `F6 folder |
@@ -102,25 +118,6 @@ restart`.
   Vector / RAG / Ask" (`?` itself is query text there); `Esc` gives the
   search back as it was. Files, Text and Ask gained their sections; the
   footer hints and the sections come from one table per mode.
-
-### Fixed
-
-- **Opening a project in the Editor indexes it, by every path.** Only a
-  file opened under a new root (`open_path`'s workspace switch) asked
-  for an index; the first file of a session with no root yet - the
-  explorer sidebar's `l` / `Enter`, `:e`, `gf`: `kl e` in a repo, then
-  `<leader> e` and a file - adopted the root and indexed nothing, and so
-  did `:wload` / the workspace picker, a restored project and a debug
-  set's apps. So code search (Vector / RAG / Ask, `kludge kg search`)
-  knew only the few repos reached the one way that worked. Now every
-  change of the Editor's project root goes through one check
-  (`take_pending_action` -> `note_root_change`): a root that is a project
-  (a `.git` / `.kludge` / `.hg` / `.svn` root - re-detected on the root
-  itself, so a restored root needs no reason; never a fallback such as
-  `~` or `/etc`) is queued once per change, and a debug set queues every
-  app's project. `[coder] auto_index = false` and an edit session still
-  index nothing; the shell's per-root dedupe and the index's mtime skip
-  keep a repeat cheap.
 
 ## [8.2.1] — 2026-11-12
 
