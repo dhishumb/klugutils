@@ -11,7 +11,7 @@ them; `:help NAME` shows one in the browser).
 | `~/.ermine/config.toml` | you | your settings, bindings, per-site overrides, startup scripts. Ermine writes it once, as a file of commented-out examples, when there is none (or only the one-line header Ermine wrote before 1.8.0). A `config.toml` of yours without the plugin section gets that section once (1.14.1), every line a comment, above your first `[table]`; deleted, it stays deleted. Nothing else is ever changed. |
 | `~/.ermine/autoconfig.toml` | Ermine | what `:set` and `:bind` change, loaded after `config.toml` |
 | `~/.ermine/config.example.toml` | Ermine | the `config.toml` this Ermine would write for a new user, rewritten at every start when it differs (a new version adds sections, such as the plugin lines). Never read: copy what you want from it into `config.toml`. |
-| `~/.ermine/extras.toml` | you | the settings of the bundled `ermine-extras` (`:jump`, `:prs`, `:term`). Ermine writes it once, every key commented out at its default, when there is none. |
+| `~/.ermine/extras.toml` | you | the settings of the bundled `ermine-extras` (`:jump`, `:pr`, `:term`). Ermine writes it once, every key commented out at its default, when there is none. |
 
 `ERMINE_DIR` moves the whole directory. A value is looked up in this order: `:set -t`
 (this run only), `autoconfig.toml`, `config.toml`, the default. So a `:set` wins over
@@ -586,7 +586,7 @@ startup = ["python3 ~/.ermine/scripts/tabsearch.py", "node ~/.ermine/scripts/hel
 A bare program name is looked up on Ermine's own `$PATH`, which is minimal when Ermine is
 started from the Dock, so give the full path (`~` and `~/` are expanded).
 
-`ermine-extras` (`:jump`, `:prs`, `:term`) ships in the bundle. Its commands and keys are
+`ermine-extras` (`:jump`, `:pr`, `:term`) ships in the bundle. Its commands and keys are
 there from the start, but the process starts only at the first use of one of them and
 exits after 10 minutes without one; `extras.enabled = false` turns it off. A `startup`
 entry that runs an `ermine-extras` of your own (`"~/.cargo/bin/ermine-extras"`, built

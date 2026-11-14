@@ -211,7 +211,7 @@ The same list starts the [guide](GUIDE.md#things-you-might-be-missing).
 - Scripts in Python, Node or Rust add commands and bindings over the RPC socket
   ([RPC.md](RPC.md)); `startup = [...]` in the config starts them with Ermine.
 - `ermine-extras` adds `:jump` (one fuzzy picker over every tab, pane and bookmark),
-  `:prs` (your open pull requests) and `:term` (a terminal in the page's GitHub clone)
+  `:pr` (your open pull requests) and `:term` (a terminal in the page's GitHub clone)
   ([extras/README.md](../extras/README.md)).
 - `auto_save.session = true` reopens your tabs after a crash or restart, as Chrome does.
 - `ermine --check-config` checks your config without starting the browser.

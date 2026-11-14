@@ -2,7 +2,7 @@
 
 An RPC script that adds three commands to a running Ermine:
 
-- `:prs` picks one of your open pull requests (through `gh`) and opens it beside the page;
+- `:pr` picks one of your open pull requests (through `gh`) and opens it beside the page;
 - `:term` opens a terminal in the local clone of the GitHub repository on the page;
 - `:jump` is one fuzzy picker over every tab and pane of every window, and the bookmarks.
 
@@ -22,17 +22,17 @@ written by `ermine-extras --manifest` when the bundle is built). Then:
 | Key | Command | What |
 |---|---|---|
 | `<Space>o` | `:jump` | pick a tab, pane or bookmark |
-| `<Space>p` | `:prs` | pick one of your open pull requests |
+| `<Space>p` | `:pr` | pick one of your open pull requests |
 | `<Space>T` | `:term` | a terminal in the clone of the repository on the page |
 
 The keys are bound only where nothing binds them already: a default binding, one in
 `config.toml` or from `:bind` wins, and binding a key to `nop` keeps it unused. F1 (`:keys`)
 lists them with the rest, and `:` completion shows each command with what it does.
 
-`:prs` needs the GitHub CLI: `brew install gh` (Linux: your package manager's `gh`,
+`:pr` needs the GitHub CLI: `brew install gh` (Linux: your package manager's `gh`,
 `github-cli` on Arch), then `gh auth login` in a terminal. At work, on GitHub Enterprise,
 set `github.host` in `~/.ermine/extras.toml` (below) and run
-`gh auth login --hostname <that host>`. Without either, `:prs` says what to run.
+`gh auth login --hostname <that host>`. Without either, `:pr` says what to run.
 
 `extras.enabled = false` in `~/.ermine/config.toml` turns the bundled copy off (from the
 next start).
@@ -103,7 +103,7 @@ The script finds `gh`, `ply` and terminal programs on its `$PATH` plus
 
 ## Commands
 
-### `:prs [-r|--review] [-a|--author] [--all-hosts] [-t|--tab]`
+### `:pr [-r|--review] [-a|--author] [--all-hosts] [-t|--tab]`
 
 Your open pull requests from `gh search prs --state=open` (at most 100): those assigned to
 you, or with `--review` those waiting for your review, or with `--author` those you opened.
@@ -174,13 +174,13 @@ Quickmarks are not listed: RPC has no method that lists them.
 
 ## Bindings
 
-The script binds `<Space>o` (`jump`), `<Space>p` (`prs`) and `<Space>T` (`term`) in
+The script binds `<Space>o` (`jump`), `<Space>p` (`pr`) and `<Space>T` (`term`) in
 normal mode with `keys.bind` and `if_unbound`, so a key something else binds is left
 alone. More keys, in `~/.ermine/config.toml`:
 
 ```toml
 [bindings.normal]
-"gP" = "prs --review"
+"gP" = "pr --review"
 ```
 
 The commands exist only while the script is connected, so a key pressed before it has
@@ -190,11 +190,11 @@ registered them says there is no such command. For the same reason
 ## How it works
 
 The script connects (`ERMINE_RPC_SOCKET`, else the socket for `ERMINE_DIR`) and registers
-`prs`, `term` and `jump` with `command.register`. That connection then only serves
+`pr`, `term` and `jump` with `command.register`. That connection then only serves
 `command.invoke`. Each invocation is answered at once, with no messages, and runs on a
 thread with a connection of its own. So `gh`, a clone or an open prompt never holds up the
 next invocation, and the browser never waits on the script. What a command has to say goes
-to the statusbar with `message.show`. Prompts are `prompt.ask` (`choice` for `:prs`,
+to the statusbar with `message.show`. Prompts are `prompt.ask` (`choice` for `:pr`,
 `yesno` for `:term`, `text` with `items` for `:jump`). The rest is `tab.list`,
 `tab.current`, `bookmark.list`, `tab.focus`, `pane.focus`, `tab.open` and `pane.open`.
 

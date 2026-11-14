@@ -1,7 +1,7 @@
 # ermine-extras configuration (~/.ermine/extras.toml)
 #
 # ermine-extras ships with Ermine and starts with it (extras.enabled in config.toml):
-# :jump (<Space>o) picks a tab, pane or bookmark, :prs (<Space>p) one of your open pull
+# :jump (<Space>o) picks a tab, pane or bookmark, :pr (<Space>p) one of your open pull
 # requests (needs the GitHub CLI, `gh auth login`), :term (<Space>T) opens a terminal in
 # the local clone of the GitHub repository on the page.
 #

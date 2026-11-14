@@ -9,6 +9,24 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+## [3.2.0] — 2026-11-13
+
+### Upgrading
+
+- The bundled extras' `:prs` is now `:pr`; the old name is gone. `<Space>p` runs `:pr`
+  by itself. A binding of your own that names `prs` (the README's example was
+  `"gP" = "prs --review"`) needs the new name. `ermine --check-config` does not know
+  the extras' commands and will not point at it; the key itself answers "prs: no such
+  command (did you mean :pr?)".
+
+### Changed
+
+- `:prs` is renamed `:pr`: you pick one pull request, and the shorter name is what gets
+  typed. The flags (`-r`, `-a`, `--all-hosts`, `-t`) and `<Space>p` are unchanged, and
+  `:pr` is the only name in the completion, `:keys`, the help and the documentation.
+  There is no hidden `:prs` alias: a registered command is always listed, and an
+  unlisted kind would have been a new piece of the RPC for one word.
+
 ## [3.1.0] — 2026-11-12
 
 ### Changed

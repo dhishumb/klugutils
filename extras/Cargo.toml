@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
-description = "Ermine RPC script: :prs (your pull requests), :term (a terminal in the page's clone), :jump (fuzzy tab, pane and bookmark picker)"
+description = "Ermine RPC script: :pr (your pull requests), :term (a terminal in the page's clone), :jump (fuzzy tab, pane and bookmark picker)"
 
 [[bin]]
 name = "ermine-extras"

@@ -102,7 +102,7 @@ Ermine's own settings (`EXTRA` in `tools/gen-settings.py`):
 | `content.viewer.json` | bool, per-site (JSON documents shown pretty-printed, Raw toggle) | `true` |
 | `content.viewer.markdown` | bool, per-site (Markdown documents shown rendered, Raw toggle) | `true` |
 | `tabs.discard.after` | int, minutes, per-site (background tabs unused this long are discarded; `0` never) | `30` |
-| `extras.enabled` | bool (the bundled `ermine-extras`' `:jump`, `:prs`, `:term`; its process runs from their first use until 10 minutes idle) | `true` |
+| `extras.enabled` | bool (the bundled `ermine-extras`' `:jump`, `:pr`, `:term`; its process runs from their first use until 10 minutes idle) | `true` |
 | `chromium.components.enabled` | bool (Chromium's component updater: Widevine, CRLSet and others from `update.googleapis.com`; since 2.0.0) | `false` |
 | `chromium.update_check.enabled` | bool (once a day, ask Google's version history API whether Chrome stable is ahead of Ermine's Chromium; off by default since 2.0.0) | `false` |
 | `content.retention.forget_after` | int, minutes (a site's cookies, storage and history are forgotten this long after its last page closed; `0` never) | `0` |

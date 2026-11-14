@@ -74,7 +74,7 @@ Bookmark folders, step by step:
 - Scripts in Python, Node or Rust add commands and bindings over the RPC socket
   ([RPC.md](RPC.md)); `startup = [...]` in the config starts them with Ermine.
 - Built in, from the bundled `ermine-extras`: `:jump` or `<Space>o` (one fuzzy picker over
-  every tab, pane and bookmark), `:prs` or `<Space>p` (your open pull requests, through
+  every tab, pane and bookmark), `:pr` or `<Space>p` (your open pull requests, through
   the GitHub CLI `gh`) and `:term` or `<Space>T` (a terminal in the page's GitHub clone).
   `extras.enabled = false` turns them off ([extras/README.md](../extras/README.md)).
 - `./scripts/install.sh --upgrade` while Ermine runs restarts it on the new version with
@@ -287,7 +287,7 @@ session of two tabs, the first split into two panes:
 | `ermine Helper (Renderer)`, one per site | runs a page's HTML, CSS and JavaScript in the sandbox; a frame from another site (a video player, a sign-in box) gets one of its own |
 | one more `ermine Helper (Renderer)` | an empty one Chromium keeps ready, so the next tab or site opens without waiting for a process to start |
 | `ermine Helper` (audio service) | only while a page plays sound |
-| `ermine-extras` | the bundled `:jump`, `:prs` and `:term`, from their first use until 10 minutes after the last |
+| `ermine-extras` | the bundled `:jump`, `:pr` and `:term`, from their first use until 10 minutes after the last |
 
 That makes nine processes for three pages of two sites, about 300 MiB in all. Each
 Chromium process runs 11 to 20 threads, the browser process about 45: most are Chromium's
@@ -306,7 +306,7 @@ What you can turn down (each in `config.toml`; the first two are read at start, 
 - `qt.chromium.low_end_device_mode = "always"`: smaller renderers with less caching.
 - `tabs.discard.after`: minutes before an unused background tab gives its renderer back
   (above).
-- `extras.enabled = false`: no `:jump`, `:prs` and `:term`, and never an `ermine-extras`
+- `extras.enabled = false`: no `:jump`, `:pr` and `:term`, and never an `ermine-extras`
   process (which otherwise runs only while you use them).
 
 ## Windows and private tabs

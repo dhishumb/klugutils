@@ -825,7 +825,7 @@ cat <<EOT
                / search, i insert mode, Esc back to normal, :quit
   Upgrade:     ERMINE_BUNDLE=. ./scripts/install.sh --upgrade   (from a release tarball;
                a running Ermine restarts on the new version with its windows)
-  Extras:      :jump (<Space>o), :prs (<Space>p), :term (<Space>T) are built in;
+  Extras:      :jump (<Space>o), :pr (<Space>p), :term (<Space>T) are built in;
                extras.enabled = false in config.toml turns them off
   Plugins:     :tab-search, :pass, :reader and more ship in the bundle, off; their
                startup lines are in config.toml (or config.example.toml)

@@ -261,7 +261,7 @@ runs; threads with `proc_pidinfo`, footprint as above):
 | renderer, tab 1 pane 2 (localhost) | a second site | 16 | 13 | 30–31 |
 | renderer, tab 2 (127.0.0.1) | its own browsing instance (`process-per-site-instance`) | 14 | 13 | 34 |
 | spare renderer | kept ready for the next tab or site | 13 | 12 | 26 |
-| `ermine-extras` | `:jump`, `:prs`, `:term` (one thread at idle) | 1 | 1 | 1.3 |
+| `ermine-extras` | `:jump`, `:pr`, `:term` (one thread at idle) | 1 | 1 | 1.3 |
 | **total**, 9 processes | | **160** (177 after 60 s idle) | **139** (154) | 308–312 |
 
 With an article whose iframe is from the other site in place of the first pane, the
@@ -322,7 +322,7 @@ Measured and left:
 - **The audio service** runs out of process and sandboxed while sound plays; moving it
   into the browser process would trade that isolation for one process. It stays.
 - **`ermine-extras`** is one process with one thread at idle (plus one watcher in the
-  browser); `extras.enabled = false` removes it. It starts at the first `:jump`, `:prs` or
+  browser); `extras.enabled = false` removes it. It starts at the first `:jump`, `:pr` or
   `:term` and exits 10 minutes after the last, so a session that does not use them never
   has it.
 - **`qt.chromium.process_model`.** With `process-per-site` the user's shape takes 8

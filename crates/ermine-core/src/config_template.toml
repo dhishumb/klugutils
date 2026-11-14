@@ -68,7 +68,7 @@
 
 # --- Plugins -----------------------------------------------------------------------
 # ermine-extras ships with Ermine and starts by itself: :jump (<Space>o) picks a tab,
-# pane or bookmark, :prs (<Space>p) one of your open pull requests (needs GitHub's gh),
+# pane or bookmark, :pr (<Space>p) one of your open pull requests (needs GitHub's gh),
 # :term (<Space>T) opens a terminal in the clone of the GitHub repository on the page.
 # Its own settings are in extras.toml, next to this file.
 # "extras.enabled" = false           # don't start ermine-extras

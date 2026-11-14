@@ -4586,7 +4586,7 @@ pub static SETTINGS: &[SettingSpec] = &[
         none_ok: false,
         supports_pattern: false,
         restart: true,
-        desc: "Offer the commands of the `ermine-extras` script that ships with Ermine: `:jump` (a fuzzy picker over every tab, pane and bookmark), `:prs` (your open pull requests, through `gh`) and `:term` (a terminal in the local clone of the GitHub repository on the page), bound to `<Space>o`, `<Space>p` and `<Space>T` where those keys are free. The script starts at the first use of one of them and exits after 10 minutes without one, so it costs no process while unused. Skipped when a `startup` entry runs an `ermine-extras` of its own (which then runs as long as Ermine). Its configuration is `extras.toml` in the Ermine home directory. Applies at the next start.",
+        desc: "Offer the commands of the `ermine-extras` script that ships with Ermine: `:jump` (a fuzzy picker over every tab, pane and bookmark), `:pr` (your open pull requests, through `gh`) and `:term` (a terminal in the local clone of the GitHub repository on the page), bound to `<Space>o`, `<Space>p` and `<Space>T` where those keys are free. The script starts at the first use of one of them and exits after 10 minutes without one, so it costs no process while unused. Skipped when a `startup` entry runs an `ermine-extras` of its own (which then runs as long as Ermine). Its configuration is `extras.toml` in the Ermine home directory. Applies at the next start.",
     },
     SettingSpec {
         name: "chromium.components.enabled",

@@ -1,4 +1,4 @@
-//! ermine-extras: an RPC script that adds `:prs` (your open pull requests, via `gh`),
+//! ermine-extras: an RPC script that adds `:pr` (your open pull requests, via `gh`),
 //! `:term` (a terminal in the local clone of the GitHub repository on the page) and `:jump`
 //! (one fuzzy picker over every tab, pane and bookmark). It ships inside the Ermine bundle
 //! and Ermine starts it on first use (`extras.enabled`): the bundle carries its
@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 const USAGE: &str = "usage: ermine-extras [--help | --version | --manifest] [--idle-exit SECONDS]
 
 Connects to the running Ermine ($ERMINE_RPC_SOCKET, else the socket for $ERMINE_DIR) and
-adds :prs, :term and :jump until the browser goes away, or with --idle-exit until no
+adds :pr, :term and :jump until the browser goes away, or with --idle-exit until no
 command ran for SECONDS. --manifest prints the commands and default bindings as JSON (the
 bundle carries it, so Ermine knows them before it starts the script). Configuration:
 $ERMINE_DIR/extras.toml (default ~/.ermine/extras.toml). ERMINE_EXTRAS_DRY_RUN=1 shows the
@@ -42,7 +42,7 @@ clone, checkout and terminal commands instead of running them.";
 /// (`keys.bind` with `if_unbound`): a default binding, `config.toml`, `:bind` all win.
 const DEFAULT_BINDINGS: &[(&str, &str)] = &[
     ("<Space>o", "jump"),
-    ("<Space>p", "prs"),
+    ("<Space>p", "pr"),
     ("<Space>T", "term"),
 ];
 
@@ -203,18 +203,18 @@ const GH_INSTALL: &str = if cfg!(target_os = "macos") {
     "your package manager's gh (github-cli on Arch)"
 };
 
-/// `:prs` without `gh`: how to install it and log in, and for GitHub Enterprise the
+/// `:pr` without `gh`: how to install it and log in, and for GitHub Enterprise the
 /// setting that names the host.
 fn gh_missing(host: &str, config: &str) -> String {
     if host == "github.com" {
         format!(
-            "prs needs the GitHub CLI: install it ({GH_INSTALL}), then run gh auth login in a \
+            "pr needs the GitHub CLI: install it ({GH_INSTALL}), then run gh auth login in a \
              terminal. GitHub Enterprise: set github.host in {config}, then gh auth login \
              --hostname HOST"
         )
     } else {
         format!(
-            "prs needs the GitHub CLI: install it ({GH_INSTALL}), then run gh auth login \
+            "pr needs the GitHub CLI: install it ({GH_INSTALL}), then run gh auth login \
              --hostname {host} in a terminal (github.host in {config})"
         )
     }
@@ -270,7 +270,7 @@ fn yesno(c: &mut Client, title: &str, default: bool) -> Result<bool, Stop> {
     Ok(v["answer"].as_bool().unwrap_or(false))
 }
 
-// --- :prs ----------------------------------------------------------------------------------
+// --- :pr ----------------------------------------------------------------------------------
 
 fn prs(ctx: &Ctx, c: &mut Client, p: &Value) -> Outcome {
     let gh = ctx.gh()?;
@@ -692,7 +692,7 @@ fn run(ctx: &Ctx, name: &str, p: &Value) {
         }
     };
     let outcome = match name {
-        "prs" => prs(ctx, &mut c, p),
+        "pr" => prs(ctx, &mut c, p),
         "term" => term(ctx, &mut c, p),
         "jump" => jump(&mut c, p),
         other => Err(Stop::Error(format!("{other}: no handler"))),
@@ -715,7 +715,7 @@ fn commands() -> Vec<Value> {
     };
     vec![
         json!({
-            "name": "prs",
+            "name": "pr",
             "desc": "Pick one of your open pull requests (gh) and open it beside the page",
             "args": [
                 flag("review", Some("r"), "Pull requests waiting for your review"),
@@ -1009,7 +1009,7 @@ mod tests {
         for mac in [true, false] {
             let defaults = ermine_core::defaults::default_bindings(mac);
             for (key, command) in DEFAULT_BINDINGS {
-                assert!(["jump", "prs", "term"].contains(command));
+                assert!(["jump", "pr", "term"].contains(command));
                 let ours = KeySequence::parse(key).unwrap();
                 for (mode, k, c) in &defaults {
                     if *mode != "normal" {
@@ -1035,7 +1035,7 @@ mod tests {
     #[test]
     fn manifest_matches_registration() {
         let m = ermine_core::ondemand::Manifest::parse(&manifest().to_string()).unwrap();
-        assert_eq!(m.names().collect::<Vec<_>>(), ["prs", "term", "jump"]);
+        assert_eq!(m.names().collect::<Vec<_>>(), ["pr", "term", "jump"]);
         assert_eq!(m.commands.len(), commands().len());
         for (c, sent) in m.commands.iter().zip(commands()) {
             assert_eq!(&Value::Object(c.clone()), &sent);
