@@ -4,6 +4,12 @@ Plan: `docs/plans/road-to-1.0.md` (done). Now: 1.1.0, driven by the user's feedb
 
 ## State (2026-11-05)
 
+- **3.2.0** (2026-11-13): extras' `:prs` renamed `:pr` (the user, through the Pluck
+  session: ":pr please"); no alias kept, since a hidden command would need a new RPC
+  field. The same thread's "lost pane close key" was a misremembered key: `⌘p x` and `⌘w`
+  both close a pane in 3.1.0 (key harness, background instance), `<Space>px` never
+  existed, and `<Space>p` is `:pr`.
+
 - **3.1.0** (2026-11-12): the user found arrow-key scrolling choppy next to Chrome (at
   work, Google's AI view). Measured: frame rate fine (120-137 fps on the 144 Hz display),
   but `scrolling.smooth` off made each `<Down>` a 40 px jump in one frame. Default is now
