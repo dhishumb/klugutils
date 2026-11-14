@@ -1,0 +1,145 @@
+# klugutils: one repo, one installer, one certificate
+
+## Goal
+
+The user's words (2026-11-14):
+
+> so given how tighly coupled ermine, kludge, issei, pluck, tatami and ply have become i had a thought. maybe lets create a monorepo and have all of them live together. let these prohjects stay how they are but a new folder in which we combine all of them. we can then have scripts for intelligent install and distrubution. the whole cloning of 6 repos building and installing and even entering their own id, securoty management is becoming a royal pain.
+
+On a follow-up: "i think it will be better for the long run".
+
+Asked how, they chose:
+- **Source:** "i think 1 since we will have all of them together tested here before going to work. we would need ot plan where we deprecate or remove all of them and migrate them all to this one klugutils". So klugutils mirrors first, gets tested here, then becomes the only home.
+- **Install:** "user would clone build but choose what to install really. there could be an instance where we only have some updates to 3 out of 6 so our install needs to be intelligent. we could use sqllite to maintain what is install. sort of like tenants. also can you pull in yoink".
+- **Signing:** one shared certificate.
+- **Linux:** "can you confirm if all these project will run on linux. other than tatami since i think my goal is to have my own window manager on the box eventually to replace dwm". A Linux check is running; its findings go in "Linux" below.
+
+## Where things are today (2026-11-14)
+
+| Tenant | Repo (private, dhishumb/) | Local clone | Installed (home Mac) | Certificate today |
+|---|---|---|---|---|
+| ply | plyterm | ~/source/rust/plyterm | 3.5.1 (`ply`, `plyd`, Plyterm.app) | ply-codesign |
+| kludge | kludge | ~/source/rust/kludge | 8.3.1 | kludge-codesign |
+| issei | issei | ~/source/rust/projectrunner | 3.1.0 | issei-codesign |
+| pluck | pluck | ~/source/rust/clippro/pluck | 3.30.0 (Pluck.app, hoarder) | pluck-codesign, hoarder-codesign |
+| tatami | tatami | ~/source/rust/aerospace | 1.3.6 | tatami-codesign |
+| ermine | ermine | ~/source/rust/qute (current code on origin/main; the checkout itself is an old branch) | 3.2.0 (Ermine.app) | ermine-codesign |
+| yoink | yoink | ~/source/rust/pwdmanager/yoink | 0.1.0 (`cargo install`, no tags, no install script) | none |
+
+What this table shows:
+- Each tenant has its own `scripts/install.sh`, and Yoink has none. The installers already do the hard part: backup, prove the Keychain key, swap, check, and roll back on failure.
+- Pluck's `scripts/upgrade-all.sh` already runs them in order. klug replaces it.
+- The tenants can't share one Cargo workspace: egui is 0.36 in Pluck and 0.37 in Ermine, and other dependencies differ too. Each stays its own workspace.
+
+## Design
+
+### 1. Layout
+```text
+klugutils/
+  klug                 a shell shim: builds tools/klug on first use (or when stale), then runs it
+  klug.toml            the manifest: tenants, upstreams, pinned tags, binaries, requirements
+  products/<tenant>/   each tenant's full source and history (git subtree), one per tenant
+  tools/klug/          the klug CLI (Rust, its own workspace, rusqlite)
+  shared/              later: what tenants duplicate today (codesign-lib.sh lives in 4 repos)
+  docs/PLAN.md         this file
+```
+**Why subtree and not submodules:** one clone gets everything, nothing has to be initialised, and the full history comes along. That history is what lets development move here later without losing `git log` or `blame`.
+
+### 2. The registry: tenants in SQLite
+`~/.klugutils/registry.db`, created with mode 600 and the schema version in `user_version`. It is plain SQLite, not SQLCipher: it holds versions, hashes, paths and results, never a secret, key or token.
+
+```sql
+tenants(name PRIMARY KEY, selected, state,            -- state: ok | failed | outside | never
+        installed_version, installed_tree, installed_commit,
+        binaries_json, binaries_sha256_json, identity, installed_at)
+runs(id PRIMARY KEY, started, finished, host, command, result)
+steps(run_id, tenant, from_version, to_version, from_tree, to_tree,
+      result, backup_path, log_path, seconds)
+machine(key PRIMARY KEY, value)                        -- os, arch, identity fingerprint, ...
+```
+- **Selection:** each Mac selects its own tenants (`klug select pluck kludge issei`). The work Mac might skip Yoink, and a Linux box skips Tatami.
+- **Outside installs:** while mirroring, each tenant's own Claude session still installs from its own repo. klug notices this by comparing `--version` and the binary's hash with the registry, and marks the tenant `outside`. `klug adopt` records what's installed when it matches the manifest pin, so klug never reinstalls the same version.
+- **Upgrades never disrupt:** the registry is copied before any schema change.
+
+### 3. Intelligent install
+- **What changed:** for each tenant, `git rev-parse HEAD:products/<t>` (the subtree's tree hash) is compared with `installed_tree`. Only tenants whose tree changed are built. If 3 of 6 changed, 3 are built.
+- **What's required:** `requires` in klug.toml, for example `pluck` requires `kludge >= 8.3.1` and `issei >= 3.1.0`.
+  - If a requirement isn't met and that tenant is selected, it joins the plan.
+  - If it isn't selected, klug warns and goes on, since every tenant already degrades when another is missing.
+- **Order:** a topological sort of `requires`, with ties broken as ply, kludge, issei, tatami, ermine, yoink, pluck. Pluck goes last because it talks to all the others.
+- **`klug plan`** prints what would happen and why, and touches nothing. **`klug install [tenants]`** then:
+  - runs `products/<t>/scripts/install.sh` (`--upgrade` when the tenant is installed) with `CARGO_TARGET_DIR=klugutils/target/<t>`, `KLUG=1` and, from phase 3, `SIGN_IDENTITY=klugutils-codesign`;
+  - writes the log to `~/.klugutils/logs/<run>/<t>.log`;
+  - checks `--version` afterwards and records the result.
+- **The first failure stops the run.** The tenant's installer has already rolled itself back, and the registry says `failed`. Running `klug install` again carries on from there.
+- **No leftovers:** a tenant's target dir is removed after it installs (`KEEP_BUILD=1` keeps it).
+- **Other commands:** `klug status` lists each tenant (selected, installed, pinned, changed, state). `klug history` shows the runs.
+
+### 4. One certificate
+`klug identity create` makes a self-signed code-signing certificate, `klugutils-codesign`, in the login keychain. Trusting it takes your password once per Mac. The private key never leaves that Mac and is never in the repo.
+
+**Moving a tenant over:**
+- One tenant at a time, with an ordinary `klug install` that signs with the new certificate.
+- **Keychain:** the tenant's own installer proves its key as it does now. Each Keychain item asks once ("Always Allow"), and after that upgrades never ask.
+- **Privacy grants** (Accessibility, Input Monitoring and so on) are tied to the certificate, so they reset once. Pluck and Tatami need Accessibility granted again; klug says exactly which setting, and the registry records the move.
+- **Order on the home Mac:** issei (one key, simplest), kludge, ermine, ply, pluck (with hoarder), tatami, yoink.
+  - **Ply** goes after the simpler tenants because plyd holds the key while your shells run. Its hot-swap must keep your sessions (see "upgrades never disrupt").
+  - **Yoink** is a password manager, so its key handling is reviewed before it is signed differently.
+- **Old certificates** are removed only by `klug identity retire`, run by you, after both Macs have moved and a week has passed.
+- **Each tenant's installer has to accept `SIGN_IDENTITY`.** That is a small change in each repo, made by that repo's own session during the mirror phase. For Yoink, klug supplies the install steps.
+
+### 5. Tested here before going to work
+- **`klug test [tenants]`** runs each tenant's own gates (fmt, clippy, tests, audit).
+- **`klug contracts`** runs each tool's `--json` commands in a scratch HOME and checks them against the spec fixtures Pluck pins (`products/pluck/src/sources/testdata/*-spec-*`, among others). It replaces the hand checks done before each Pluck release.
+- **When both pass**, klug tags the repo `klug-YYYY.MM.DD`. The work Mac only ever pulls such a tag.
+
+### 6. Linux
+- Pending the check that's running now. klug itself is meant to work on Linux, with these differences:
+  - no codesigning;
+  - systemd user units where macOS uses LaunchAgents;
+  - Secret Service where macOS uses the Keychain, if a tenant supports it.
+- Each tenant gets `platforms` in klug.toml. Tatami is macOS only by design; the user plans their own Linux window manager to replace dwm.
+
+## Phases
+
+0. **Scaffold (done 2026-11-14):** this folder, `git init`, this plan, a draft `klug.toml`.
+1. **Import.**
+   - `git subtree add --prefix products/<t> <upstream> <pinned tag>` for the seven, with full history.
+   - Scan the whole history for secrets before anything is pushed.
+   - Create the private GitHub repo `dhishumb/klugutils` (**only once you say so**) and push.
+   - A pre-commit hook refuses edits under `products/`, except subtree merges (`KLUG_SYNC=1`), so the mirror can't drift from the originals.
+   - `klug sync [t]` pulls a tenant's newer tag into the mirror.
+2. **klug and the registry.** `status`, `select`, `adopt`, `plan`, `install`, `history`.
+   - Adopt the home Mac's current installs.
+   - `klug plan` must show nothing to do.
+   - Then install one real tenant upgrade through klug from start to finish.
+3. **One certificate.** Each session adds `SIGN_IDENTITY` to its installer. Then `klug identity create`, then move each tenant over in the order above, then the work Mac.
+4. **Test hub.** `klug test` and `klug contracts`, plus the `klug-YYYY.MM.DD` tags.
+5. **Work Mac:**
+   - clone klugutils at a `klug-*` tag;
+   - `klug select …`;
+   - `klug identity create`;
+   - `klug adopt`;
+   - `klug install`.
+6. **Move development into klugutils and retire the old repos.**
+   - **When:** after phases 2–5 are done and two release rounds have gone through klug on both Macs with no fixes by hand.
+   - **Order:** one tenant at a time, least active first: yoink, tatami, issei, ply, ermine, kludge, pluck.
+   - **For each tenant:**
+     1. Run a last `klug sync`.
+     2. Move that tenant's Claude session to `klugutils/products/<t>`, carrying its memory folder over to the new path and updating any paths its memories name.
+     3. Lift the mirror guard for that tenant.
+     4. Point the old repo's README at klugutils, then `gh repo archive` it (only with your go-ahead; archiving keeps it readable).
+     5. Keep the old local clone read-only for 30 days, then delete it when you say so.
+   - **Finally:** retire Pluck's `upgrade-all.sh`, update installers that refer to their own repo paths, and move duplicated scripts into `shared/`.
+
+## Risks
+- **Moving certificates resets macOS privacy grants** once per tenant, and asks once per Keychain item. Each installer proves the key before swapping, and the old binary and old certificate stay until the new ones are proven.
+- **The mirror could drift from the originals.** The pre-commit guard and `klug sync`'s check prevent it.
+- **Ply sessions.** plyd's hot-swap must keep your shells. Ply is installed only through its own installer, never with plyd killed.
+- **Yoink.** It has 11 uncommitted files and no release tags. Before importing, ask what its release should be.
+- **Ermine.** Building it from source needs CEF. Its installer today takes a release bundle (`ERMINE_BUNDLE`), so `klug install ermine` builds the bundle with Ermine's own `release.sh` first. This is to be confirmed with Ermine's session.
+
+## Open questions
+- Create `dhishumb/klugutils` on GitHub now, or keep it local until phase 2 works?
+- Yoink: which commit or tag to import, given its 11 uncommitted files?
+- Linux: which tenants come first (see the Linux findings).

@@ -1,0 +1,80 @@
+# klugutils manifest (draft, phase 0). See docs/PLAN.md.
+# A tenant's `tag` is the upstream release the mirror holds; `klug sync`
+# moves it. `requires` are hard minimums klug orders and checks installs by.
+
+[klug]
+identity = "klugutils-codesign"
+registry = "~/.klugutils/registry.db"
+order = ["ply", "kludge", "issei", "tatami", "ermine", "yoink", "pluck"]
+
+[tenant.ply]
+upstream = "https://github.com/dhishumb/plyterm.git"
+tag = "v3.5.1"
+binaries = ["ply", "plyd"]
+version = ["ply", "--version"]
+install = ["scripts/install.sh"]
+upgrade = ["scripts/install.sh", "--upgrade"]   # to confirm with Ply's session
+old_identity = "ply-codesign"
+platforms = ["macos"]                            # linux: pending the check
+
+[tenant.kludge]
+upstream = "https://github.com/dhishumb/kludge.git"
+tag = "v8.3.1"
+binaries = ["kludge"]
+version = ["kludge", "--version"]
+install = ["scripts/install.sh"]
+upgrade = ["scripts/install.sh", "--upgrade"]
+after = ["kludge", "server", "restart"]
+old_identity = "kludge-codesign"
+platforms = ["macos"]
+
+[tenant.issei]
+upstream = "https://github.com/dhishumb/issei.git"
+tag = "v3.1.0"
+binaries = ["issei"]
+version = ["issei", "--version"]
+install = ["scripts/install.sh"]
+upgrade = ["scripts/install.sh", "--upgrade"]   # to confirm with Issei's session
+old_identity = "issei-codesign"
+platforms = ["macos"]
+
+[tenant.tatami]
+upstream = "https://github.com/dhishumb/tatami.git"
+tag = "v1.3.6"
+binaries = ["tatami"]
+version = ["tatami", "--version"]
+install = ["scripts/install.sh"]
+upgrade = ["scripts/install.sh", "--upgrade"]   # to confirm with Tatami's session
+old_identity = "tatami-codesign"
+platforms = ["macos"]                            # macOS only by design
+
+[tenant.ermine]
+upstream = "https://github.com/dhishumb/ermine.git"
+tag = "v3.2.0"
+binaries = ["ermine", "ermine-cli"]
+version = ["ermine", "--version"]
+# Its installer takes a release bundle (ERMINE_BUNDLE); klug builds one with
+# scripts/release.sh first. To confirm with Ermine's session.
+install = ["scripts/install.sh"]
+upgrade = ["scripts/install.sh", "--upgrade"]
+old_identity = "ermine-codesign"
+platforms = ["macos"]
+
+[tenant.yoink]
+upstream = "https://github.com/dhishumb/yoink.git"
+tag = ""                                         # no tags yet; see PLAN open questions
+binaries = ["yoink"]
+version = ["yoink", "--version"]
+install = ["cargo", "install", "--locked", "--path", "."]  # no install script yet
+platforms = ["macos"]
+
+[tenant.pluck]
+upstream = "https://github.com/dhishumb/pluck.git"
+tag = "v3.30.0"
+binaries = ["pluck"]
+version = ["pluck", "--version"]
+install = ["scripts/install.sh"]
+upgrade = ["scripts/install.sh", "--upgrade"]
+old_identity = "pluck-codesign"                  # and hoarder-codesign
+platforms = ["macos"]
+requires = { kludge = ">=8.3.1", issei = ">=3.1.0" }
