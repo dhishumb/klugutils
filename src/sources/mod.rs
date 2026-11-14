@@ -13,7 +13,9 @@
 //! Artifactory (3.15.0, a tree over Artifactory's REST API through
 //! `/usr/bin/curl`, macOS), Browser (3.22.0, Ermine through `ermine-cli`,
 //! always present: without Ermine it searches in the default browser;
-//! 3.28.0 its pull requests through `gh`, `github.rs`) and
+//! 3.28.0 its pull requests through `gh`, `github.rs`), Repos (3.29.0, a
+//! GitHub repository browsed and grabbed through `gh` without a clone,
+//! `repos.rs`, always present) and
 //! a transient `pluck menu` (flat, lines from stdin, present only while
 //! one is pending). Since 3.22.0 the root is `root.rs`'s table: three
 //! entries and four groups, named by what they do, not by the product
@@ -41,6 +43,7 @@ pub mod kludge;
 pub mod menu;
 pub mod notes;
 pub mod processes;
+pub mod repos;
 pub mod root;
 pub mod tatami;
 
@@ -56,6 +59,7 @@ pub use kludge::KludgeSource;
 pub use menu::MenuSource;
 pub use notes::NotesSource;
 pub use processes::ProcessSource;
+pub use repos::ReposSource;
 pub use tatami::{TatamiSource, TatamiThen};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -70,6 +74,7 @@ pub enum SourceId {
     Issei,
     Artifactory,
     Browser,
+    Repos,
     Menu,
 }
 
@@ -87,6 +92,7 @@ impl SourceId {
             SourceId::Issei => "issei",
             SourceId::Artifactory => "artifactory",
             SourceId::Browser => "browser",
+            SourceId::Repos => "repos",
             SourceId::Menu => "menu",
         }
     }
@@ -135,6 +141,8 @@ pub enum Action {
     Artifactory(artifactory::Op),
     /// Something only the Browser does (3.22.0): a search, a tab, a pane.
     Browser(browser::Op),
+    /// Open Repos (3.29.0) at what the field holds (a GitHub link).
+    Repos(repos::Op),
     /// Stay open and rebuild the rows. Nothing returns it in phase one; a
     /// phase-two `Run` item with `keep_open` will.
     #[allow(dead_code)]
@@ -189,6 +197,9 @@ pub struct CodeView {
     pub lines: usize,
     /// The line the hit names (its declaration): lit, and gone to.
     pub hit: u32,
+    /// What `Ctrl+p` copies instead of `label:line` (3.29.0: a Repos
+    /// file's raw link). None: `label:line`.
+    pub link: Option<String>,
 }
 
 /// A piece of a `Body::Rich`.
@@ -492,8 +503,8 @@ pub trait Source {
 /// The sources in root order: Clipboard, Notes, Processes, Tatami (when its
 /// CLI was found), Containers (when Podman or Docker was found), Kludge,
 /// HTTP (both when `kludge` was found) and Issei (when its CLI was found),
-/// Artifactory (when curl was found), Browser (always; 3.22.0), then Menu
-/// while one is pending. The root shows `root.rs`'s table, not this order.
+/// Artifactory (when curl was found), Browser (always; 3.22.0), Repos
+/// (always; 3.29.0), then Menu while one is pending. The root shows `root.rs`'s table, not this order.
 /// The fields are typed because the panel drives a few
 /// source-specific things (the clipboard's snapshot, the process refresh,
 /// the menu's answer); everything else goes through `Source`.
@@ -508,6 +519,7 @@ pub struct Registry {
     pub issei: Option<IsseiSource>,
     pub artifactory: Option<ArtifactorySource>,
     pub browser: Option<BrowserSource>,
+    pub repos: Option<ReposSource>,
     pub menu: Option<MenuSource>,
 }
 
@@ -519,6 +531,7 @@ impl Registry {
         r.issei = issei::detect().map(IsseiSource::new);
         r.artifactory = artifactory::detect().map(ArtifactorySource::new);
         r.browser = Some(BrowserSource::new(browser::detect()));
+        r.repos = Some(ReposSource::new());
         r
     }
 
@@ -546,6 +559,7 @@ impl Registry {
             issei: None,
             artifactory: None,
             browser: None,
+            repos: None,
             menu: None,
         }
     }
@@ -574,6 +588,9 @@ impl Registry {
         if let Some(b) = &self.browser {
             v.push(b);
         }
+        if let Some(r) = &self.repos {
+            v.push(r);
+        }
         if let Some(m) = &self.menu {
             v.push(m);
         }
@@ -596,6 +613,7 @@ impl Registry {
             SourceId::Issei => self.issei.as_mut().map(|s| s as &mut dyn Source),
             SourceId::Artifactory => self.artifactory.as_mut().map(|s| s as &mut dyn Source),
             SourceId::Browser => self.browser.as_mut().map(|s| s as &mut dyn Source),
+            SourceId::Repos => self.repos.as_mut().map(|s| s as &mut dyn Source),
             SourceId::Menu => self.menu.as_mut().map(|s| s as &mut dyn Source),
         }
     }
@@ -665,7 +683,11 @@ impl Registry {
 /// native show path sizes the root and a group by.
 pub fn detected(id: SourceId) -> bool {
     match id {
-        SourceId::Clipboard | SourceId::Notes | SourceId::Processes | SourceId::Browser => true,
+        SourceId::Clipboard
+        | SourceId::Notes
+        | SourceId::Processes
+        | SourceId::Browser
+        | SourceId::Repos => true,
         SourceId::Tatami => tatami::detect().is_some(),
         SourceId::Containers => containers::detect().any(),
         SourceId::Kludge | SourceId::Http => kludge::detect().is_some(),

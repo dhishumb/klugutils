@@ -1,0 +1,34 @@
+{
+ "sha": "3ebdbe686c3d828dd8daff49c1a0d1516f102a02",
+ "url": "https://api.github.com/repos/tokio-rs/axum/git/trees/3ebdbe686c3d828dd8daff49c1a0d1516f102a02",
+ "tree": [
+  {
+   "path": ".clippy.toml",
+   "mode": "100644",
+   "type": "blob",
+   "sha": "b22159d2ecc99eaa47aa4c1e51dee32ecf485357",
+   "size": 169
+  },
+  {
+   "path": "Cargo.toml",
+   "mode": "100644",
+   "type": "blob",
+   "sha": "f4b4a64f77616a940fd3f02ccab6bcb0af15dbd8",
+   "size": 1641
+  },
+  {
+   "path": "README.md",
+   "mode": "120000",
+   "type": "blob",
+   "sha": "7deece5a2a87d7497a4f6fea4571502ec56c6003",
+   "size": 14
+  },
+  {
+   "path": "assets",
+   "mode": "040000",
+   "type": "tree",
+   "sha": "2f0e3dad99908345f7439f8ffabdffc4b3a2c9b4"
+  }
+ ],
+ "truncated": true
+}

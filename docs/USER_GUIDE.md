@@ -119,7 +119,7 @@ main menu is seven rows, named by what they do, four of them groups:
 │ Clipboard      copy history                              │
 │ Notes          quick notes                               │
 │ Browser        tabs, panes, search the web               │
-│ Code           search code, ask, knowledge notes, …    › │
+│ Code           repos, search code, ask, knowledge notes › │
 │ Data & cloud   cloud storage, databases, HTTP requests  › │
 │ Run            projects, containers, artifacts         › │
 │ System         windows, processes, settings            › │
@@ -129,7 +129,7 @@ main menu is seven rows, named by what they do, four of them groups:
 
 | Group | Holds |
 |---|---|
-| Code | Search code (Kludge's `kg`), Ask, Knowledge notes (Kludge's notes), Open editor (Kludge in one of your terminal sessions) |
+| Code | Repos (3.29.0: a GitHub repository without a clone, see [Repos](#repos)), Search code (Kludge's `kg`), Ask, Knowledge notes (Kludge's notes), Open editor (Kludge in one of your terminal sessions) |
 | Data & cloud | Cloud (S3, DynamoDB, Valkey, Vault, then Account: Profile, Login, Logout), Databases (Kludge's DB), HTTP |
 | Run | Projects (Issei), Containers, Artifacts (Artifactory's trash can) |
 | System | Windows (Tatami), Processes, Settings (`Ctrl+,`), Check tools (Kludge's check) |
@@ -139,7 +139,8 @@ Knowledge notes, Open editor, Cloud, Databases, HTTP and Check tools need
 `kludge`; Projects `issei`; Containers Podman or Docker; Artifacts
 `/usr/bin/curl`; Windows `tatami`), and a group with no member is not
 listed. Browser is always there (without Ermine it searches in your
-default browser). Labels are generic; the product shows in grey hints,
+default browser), and so is Repos (without `gh` it says how to install
+it), so Code always shows. Labels are generic; the product shows in grey hints,
 errors and version messages (`kludge cloud logout`, `needs Kludge
 7.4.0`), where it says what to install.
 
@@ -437,6 +438,96 @@ Browser          type: tabs, bookmarks, PRs, PROJ-12, @user, words
   Ermine `:command` (the only one Pluck sends is the fixed `:open -p`).
   The log has the verb, the exit code and the time, never an address, a
   repository or a token.
+
+## Repos
+
+3.29.0: "can you take a look and maybe see if can build a sort of
+ghgrab in pluck", and "i do like the idea of not cloning the repo and
+just seeing what i need quickly like it does without going through the
+steps of opening a broswer typing url then fiding repo and then looking
+for file. it has some super cool options that make life easy". **Code ›
+Repos** browses a GitHub repository and saves the files or folders you
+pick, with no clone, through `gh` (logged in once with `gh auth login
+--hostname <host>` in a terminal; Pluck never runs `gh auth`). The host
+is Settings › Browser's **GitHub host**, else Ermine's extras.toml,
+else `github.com`, so a GitHub Enterprise login works as it is.
+
+```
+Repos                type owner/repo, a GitHub link, or words to search GitHub
+  From clipboard: rust-lang/cargo/src/cargo/core
+  tokio-rs/axum                                         recent
+  dhishumb/pluck                                        clone
+typed "axum"         tokio-rs/axum  HTTP routing and …  ★ 28k · 2d
+                     (after you stop typing)
+
+Search Repos › tokio-rs/axum @ main /
+  ▸ axum/                                               folder
+  ▸ examples/                                           folder
+  Cargo.toml                                            1.6 KB
+  README.md  symlink (can't be grabbed)                 (grey)
+typed "rout mod"     axum/src/routing/mod.rs
+                     axum/src/routing/tests/mod.rs
+```
+
+- **The top:** `From clipboard: …` when the newest clip is a GitHub link
+  on the host; the last 10 repositories you browsed (`recent`;
+  `Ctrl+Backspace` forgets one); your clones (`clone`, the same scan as
+  Pull requests' My repos). Typing filters them, and:
+  - `owner/repo` or a link (`https://github.com/o/r`, `…/tree/<ref>/<path>`,
+    `…/blob/<ref>/<path>`, `…/pull/N`) is a row of its own, first;
+  - words (3 characters or more) search GitHub (`gh search repos`, 20 at
+    most) once you stop typing for 400 ms. Typing on cancels the search
+    running; only one `gh` runs at a time.
+- **Other ways in:** a GitHub link typed in Browser or at the main menu
+  offers `Browse owner/repo/path in Repos`; `Ctrl+g` on a pull request
+  row opens its code at its head branch (a fork's pull request opens the
+  fork).
+- **Inside a repository:** folders first, sizes at the right. `Enter`
+  goes into a folder, `Left` (or `Backspace` with nothing typed) back. A
+  link opens at its folder, with its file highlighted. Submodules and
+  symlinks are grey and can't be previewed, marked or saved. The
+  repository and its file list are kept for 10 minutes (`Ctrl+r` reads
+  them again).
+- **Typing searches the whole repository**, not just the folder you are
+  in: each word in order (`rout mod`), names that start with what you
+  typed first, 200 rows at most. `Enter` on a folder found goes into it;
+  `Left` comes back to the search.
+- **Preview:** `Enter` on a file shows it in the code view (coloured,
+  expanded; `Ctrl+f` find, `Ctrl+y` a line). Files over 1 MB, binary
+  files and Git LFS pointers say what they are instead. `Esc` comes back
+  with your search and the row as they were.
+- **Copy:** `Ctrl+c` copies a file's text (up to 1 MB; it becomes a clip
+  like any other), `Ctrl+p` its raw link (on a folder, its page), in the
+  list or the preview. `Shift+Enter` opens the file's or folder's page
+  in a pane of the browser.
+- **Saving:** `Space` (with nothing typed) marks a file or a folder; the
+  footer counts them. `Ctrl+s` saves what is marked, or the highlighted
+  row. The search field becomes **Destination**, starting at the folder
+  of the focused pane of your most recently used Ply session, else
+  `~/Downloads`; `Left` and `Right` go through that folder,
+  `~/Downloads/<repo>` and the last place you saved, or type another.
+  `Enter` saves:
+  - each file keeps its path below the folder you marked it in (mark
+    `routing/` inside `axum/src` and you get `routing/mod.rs`, …); a
+    single file goes straight into the destination;
+  - files already there are never overwritten: they are skipped and
+    listed, and `Ctrl+Enter` saves again overwriting them;
+  - more than 500 files or 100 MB asks for a second `Enter`;
+  - four files download at a time, the count in the form; `Esc` stops
+    (what is written stays);
+  - done, `Enter` opens the folder in a new tab of that Ply session (in
+    Finder without one); `Esc` closes the form.
+- **Safety:** nothing is written outside the destination (a path with
+  `..`, an absolute path, or a symlink on the way is refused, and a
+  symlink where a file would go is never followed), files are never made
+  executable, and nothing runs from them. Every value goes to `gh` as
+  its own argument, never through a shell. The log has the calls, exit
+  codes, counts and times, never a file's contents or a path below
+  `owner/repo`.
+- Without `gh`, or not logged in, the top (or the repository) says what
+  to run. A repository that is not there says `not found, or no access
+  on <host>`; a branch or tag GitHub does not have says so and offers
+  the default branch.
 
 ## Processes
 
@@ -1665,6 +1756,11 @@ Clipboard only; on macOS `Cmd` works in place of `Ctrl` for them.
 | `Esc`           | The same; close at the main menu                                        |
 | `Enter` · `Shift+Enter` · `Ctrl+Enter` (Browser: New tab, a search, an address or a bookmark) | Open it in a new tab of Ermine · in a new pane beside the page · private |
 | `Enter` (Browser, Tabs) | Go to the tab or the pane                                       |
+| `Ctrl+g` (a pull request row: Browser, Pull requests, the main menu) | Its code in Repos, at its head branch (3.29.0) |
+| `Enter` · `Ctrl+Backspace` (Repos' top) | Open the repository · forget a recent one (3.29.0) |
+| `Enter` · `Left` or `Backspace` · `Space` (Repos, a repository) | Open a folder or preview a file · back up (with nothing typed) · mark a file or folder (with nothing typed) |
+| `Ctrl+s` · `Ctrl+c` · `Ctrl+p` · `Shift+Enter` (Repos, a file or folder) | Save what is marked, or the row · copy the file's text · copy its raw link (a folder: its page) · open it on GitHub in a pane |
+| `Enter` · `Ctrl+Enter` · `Left` `Right` · `Esc` (Repos' save form) | Save (done: open the folder) · save, overwriting · the destination's choices · stop a save, or close the form |
 | `Ctrl+Shift+m` (a reading view) | Expanded or compact, kept for that kind of view (3.22.0; 3.25.3: only code search opens expanded until then) |
 | `Enter` (Processes) | Send `SIGTERM` to the highlighted process; the panel stays open     |
 | `Ctrl+Backspace` (Processes)   | Send `SIGKILL`                                                      |
@@ -2007,11 +2103,12 @@ credentials). See [Artifactory](#artifactory).
   it empty means Issei's `jira-url`, read once per run; the line under
   the field says which.
 - **GitHub host** (3.28.0, `browser_github_host`) — the host Pull
-  requests asks (`github.work.example` for GitHub Enterprise); every
-  `gh` call runs with `GH_HOST` set to it. Empty means Ermine's
+  requests (and, 3.29.0, Repos) asks (`github.work.example` for GitHub
+  Enterprise); every `gh` call runs with `GH_HOST` set to it. Empty means Ermine's
   `~/.ermine/extras.toml` `[github] host`, else `github.com`.
-- **Clone roots** (3.28.0, `browser_repo_roots`) — where My repos looks
-  for local clones, comma-separated (`~/source, ~/work`). Empty means
+- **Clone roots** (3.28.0, `browser_repo_roots`) — where My repos (and
+  Repos' clone rows) look for local clones, comma-separated (`~/source,
+  ~/work`). Empty means
   extras.toml's `[repos] roots`, else `~/source`.
 - **Pull request orgs** (3.28.0, `browser_pr_orgs`) — the orgs Pull
   requests › Orgs lists (`acme, octo`). Empty: that row says to set

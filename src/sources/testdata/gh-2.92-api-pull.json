@@ -1,0 +1,28 @@
+{
+ "number": 3993,
+ "state": "open",
+ "title": "skip empty url params",
+ "html_url": "https://github.com/tokio-rs/axum/pull/3993",
+ "head": {
+  "label": "dana:skip-empty-url-params",
+  "ref": "skip-empty-url-params",
+  "sha": "c6bd7dbf99874e4b10540ae0f0b03a934edad22e",
+  "repo": {
+   "full_name": "dana/axum",
+   "name": "axum",
+   "private": false,
+   "default_branch": "main"
+  }
+ },
+ "base": {
+  "label": "tokio-rs:main",
+  "ref": "main",
+  "sha": "9ef7944fa534eb7aae8048a2a6a514adc1bf8207",
+  "repo": {
+   "full_name": "tokio-rs/axum",
+   "name": "axum",
+   "private": false,
+   "default_branch": "main"
+  }
+ }
+}

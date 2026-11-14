@@ -1,0 +1,2763 @@
+//! Repos (3.29.0, plan `docs/plans/pluck-repo-grab.md`): "can you take a
+//! look and maybe see if can build a sort of ghgrab in pluck", and, asked
+//! how: "i do like the idea of not cloning the repo and just seeing what
+//! i need quickly like it does without going through the steps of opening
+//! a broswer typing url then fiding repo and then looking for file. it
+//! has some super cool options that make life easy" (the user).
+//!
+//! ```text
+//! Repos                type owner/repo, a GitHub link, or words to search GitHub
+//!   From clipboard: rust-lang/cargo/src/cargo/core
+//!   tokio-rs/axum                      recent
+//!   dhishumb/pluck                     clone
+//! typed "axum"         tokio-rs/axum  HTTP routing …       ★ 28k · 2d
+//!                      (gh search repos, after a pause)
+//!
+//! tokio-rs/axum @ main            type: find any file in the repo
+//!   ▸ axum/                                                  folder
+//!   ▸ examples/                                              folder
+//!   Cargo.toml                                               1.2 KB
+//! typed "rout mod"     axum/src/routing/mod.rs
+//! ```
+//!
+//! Everything goes through `gh` (`github.rs`: the host Settings ›
+//! Browser or Ermine's extras.toml name, `GH_HOST` on every call), so the
+//! work Mac's Enterprise login works with no new setup.
+//!
+//! The top: `From clipboard: …` when the newest clip is a link on the
+//! host; the last `RECENT_MAX` repositories browsed (config
+//! `repos_recent`; Ctrl+Backspace forgets one); the clones 3.28.0's scan
+//! finds. Typed `owner/repo` or a link is a row of its own, first; typed
+//! words (`SEARCH_MIN` characters or more) are `gh search repos` after
+//! `PAUSE` with no typing. One search runs at a time: a newer text
+//! cancels the one running and starts once it has ended, so typing never
+//! has two `gh` processes going.
+//!
+//! A repository (a level per target, `targets`, interned so a row's child
+//! index stays put): one `gh api repos/o/r` when no ref is given, one
+//! `git/trees/<ref>?recursive=1`, both kept by the daemon for
+//! `github::REPO_FRESH` per `repo@ref`. A pull request (Ctrl+g on its row
+//! in Browser) opens at its head (`head.repo.full_name`, `head.ref`), so
+//! a fork's branch opens in the fork. A link's ref that may hold a `/`
+//! is the longest branch or tag its segments start with
+//! (`github::pick_ref`). A ref GitHub does not have says so and offers
+//! the default branch. GitHub cuts a very large tree short (`truncated`):
+//! then each folder is one `contents` call as it is opened, and the
+//! whole-repo search says it covers only those.
+//!
+//! The listing is folders first. Enter on a folder goes in; Left (or
+//! Backspace with nothing typed) goes back. Typing searches every path of
+//! the repository (`browser::fuzzy`, each word in order), file names that
+//! start with the text first, `HITS_MAX` rows at most. Submodules and
+//! symlinks are dim and cannot be previewed, marked or saved.
+//!
+//! Enter on a file previews it in the code view (at most
+//! `github::PREVIEW_MAX`; binary, LFS pointers and larger files say what
+//! they are). Ctrl+c copies a file's text (a clip like any other), Ctrl+p
+//! its raw link, in the listing and the preview; Shift+Enter opens its
+//! page (or a folder's) in a pane of the browser.
+//!
+//! Space (nothing typed) marks a file or a folder; Ctrl+s saves what is
+//! marked, or the row. The save form's one field, Destination, starts at
+//! the focused Ply pane's folder (`ply ls --json`: the most recently used
+//! live session's focused pane), else `~/Downloads`; Left and Right go
+//! through the pane's folder, `~/Downloads/<repo>` and the last
+//! destination. Each file keeps its path below the folder it was marked
+//! in; a lone file goes straight in. Nothing is overwritten unless asked
+//! (Ctrl+Enter); more than `BIG_FILES` files or `BIG_BYTES` asks first.
+//! `PARALLEL` downloads at a time; Esc stops (what is written stays).
+//! Done, Enter opens the folder in a new tab of the pane's Ply session,
+//! or Finder without one.
+//!
+//! Writing (`safe_target`): a path with `..`, an absolute one, a NUL, a
+//! `\` or a `:` is refused; folders are made one at a time and a symlink
+//! on the way, or where the file goes, is refused, so nothing lands
+//! outside the destination; files are `create_new` unless overwriting,
+//! never executable, and nothing runs from them. The log has the verbs,
+//! the counts, the exit codes and the times: never a file's contents, and
+//! no repository path past `owner/repo`.
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use super::browser::{self, Starter, Typed, Where};
+use super::cli::Runner;
+use super::github::{self, Cache, Content, Entry, Found, Gh, GhError, Kind, Link, RepoInfo};
+use super::{Action, Body, CodeView, Detail, Source, SourceId, Waker};
+use crate::app::Row;
+
+/// The entry's name and the first crumb.
+pub const NAME: &str = "Repos";
+/// The search field's hint at the top.
+pub const TOP_HINT: &str = "type owner/repo, a GitHub link, or words to search GitHub";
+/// The repositories the top remembers.
+pub const RECENT_MAX: usize = 10;
+/// Typed words shorter than this search nothing.
+pub const SEARCH_MIN: usize = 3;
+/// A search starts after this long with no typing.
+pub const PAUSE: Duration = Duration::from_millis(400);
+/// The whole-repo search lists at most this many paths.
+pub const HITS_MAX: usize = 200;
+/// A save of more files than this asks first.
+pub const BIG_FILES: usize = 500;
+/// A save of more bytes than this (100 MB) asks first.
+pub const BIG_BYTES: u64 = 100 * 1024 * 1024;
+/// Downloads at a time.
+pub const PARALLEL: usize = 4;
+/// A save of a tree too big for one answer lists at most this many
+/// folders it was not shown.
+const WALK_MAX: usize = 2000;
+/// The tag of a row from the recent list, and of a clone.
+pub const RECENT_TAG: &str = "recent";
+pub const CLONE_TAG: &str = "clone";
+
+/// A file or folder of target `t`: `ENTRY_ID | t << 32 | index`.
+const ENTRY_ID: u64 = 1 << 62;
+const CLIP_ID: u64 = 1 << 61;
+const RECENT_ID: u64 = 1 << 60;
+const CLONE_ID: u64 = 1 << 59;
+const FOUND_ID: u64 = 1 << 58;
+const DIRECT_ID: u64 = 1 << 57;
+/// `Open at <branch> (the default branch)` after a ref GitHub lacks.
+const DEFAULT_ID: u64 = 1 << 56;
+/// A row of the save form.
+const SAVE_ID: u64 = 1 << 55;
+/// A dim note.
+pub const INFO_ID: u64 = u64::MAX;
+const LOW: u64 = 0xFFFF_FFFF;
+
+// ───────────────────────── targets and trees ─────────────────────────
+
+/// Where a repository opens.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum At {
+    /// Its default branch, at its top.
+    Default,
+    /// What follows a link's `tree/` or `blob/` (the ref, then a path).
+    Link { segs: Vec<String>, blob: bool },
+    /// A pull request's head.
+    Pr(u64),
+}
+
+/// What a repository row opens.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Target {
+    pub owner: String,
+    pub repo: String,
+    pub at: At,
+}
+
+impl Target {
+    pub fn top(owner: &str, repo: &str) -> Target {
+        Target {
+            owner: owner.into(),
+            repo: repo.into(),
+            at: At::Default,
+        }
+    }
+
+    /// The target a link names.
+    pub fn of_link(l: &Link) -> Target {
+        let at = match l.pr {
+            Some(n) => At::Pr(n),
+            None if l.rest.is_empty() => At::Default,
+            None => At::Link {
+                segs: l.rest.clone(),
+                blob: l.blob,
+            },
+        };
+        Target {
+            owner: l.owner.clone(),
+            repo: l.repo.clone(),
+            at,
+        }
+    }
+
+    pub fn slug(&self) -> String {
+        format!("{}/{}", self.owner, self.repo)
+    }
+
+    /// The crumb before it is loaded.
+    fn label(&self) -> String {
+        match &self.at {
+            At::Default => self.slug(),
+            At::Pr(n) => format!("{}#{n}", self.slug()),
+            At::Link { segs, .. } => format!("{} @ {}", self.slug(), segs.join("/")),
+        }
+    }
+}
+
+/// A repository at a ref: every path (or, cut short, the folders opened
+/// so far), and how to list a folder.
+#[derive(Clone, Debug)]
+pub struct Tree {
+    pub owner: String,
+    pub repo: String,
+    pub r#ref: String,
+    pub entries: Vec<Entry>,
+    /// Each entry's path, lower case (what the search matches).
+    lower: Vec<String>,
+    index: HashMap<String, usize>,
+    /// A folder's children (`""`: the top), folders first, by name.
+    kids: HashMap<String, Vec<usize>>,
+    /// GitHub cut the tree short: folders are listed one at a time.
+    pub truncated: bool,
+    /// Cut short: the folders listed.
+    listed: HashSet<String>,
+}
+
+impl Tree {
+    /// A tree from `entries`; a `truncated` one keeps none of them (the
+    /// partial list GitHub sends would misstate folders) and lists each
+    /// folder as it is opened (`add_folder`).
+    pub fn new(owner: &str, repo: &str, r#ref: &str, entries: Vec<Entry>, truncated: bool) -> Tree {
+        let mut t = Tree {
+            owner: owner.into(),
+            repo: repo.into(),
+            r#ref: r#ref.into(),
+            entries: Vec::new(),
+            lower: Vec::new(),
+            index: HashMap::new(),
+            kids: HashMap::new(),
+            truncated,
+            listed: HashSet::new(),
+        };
+        if !truncated {
+            for e in entries {
+                t.push(e);
+            }
+            // Folders GitHub left implicit (it never does): made, so
+            // every parent is an entry.
+            let parents: Vec<String> = t
+                .entries
+                .iter()
+                .map(|e| e.parent().to_string())
+                .filter(|p| !p.is_empty())
+                .collect();
+            for p in parents {
+                t.ensure_dirs(&p);
+            }
+            t.rebuild_kids();
+        }
+        t
+    }
+
+    pub fn slug(&self) -> String {
+        format!("{}/{}", self.owner, self.repo)
+    }
+
+    fn push(&mut self, e: Entry) -> usize {
+        if let Some(&i) = self.index.get(&e.path) {
+            return i;
+        }
+        let i = self.entries.len();
+        self.index.insert(e.path.clone(), i);
+        self.lower.push(e.path.to_lowercase());
+        self.entries.push(e);
+        i
+    }
+
+    /// Every folder on the way to `folder` (and it) as an entry, made
+    /// when missing (a link into a tree cut short).
+    fn ensure_dirs(&mut self, folder: &str) {
+        let mut at = String::new();
+        for seg in folder.split('/').filter(|s| !s.is_empty()) {
+            if !at.is_empty() {
+                at.push('/');
+            }
+            at.push_str(seg);
+            if !self.index.contains_key(&at) {
+                self.push(Entry {
+                    path: at.clone(),
+                    kind: Kind::Tree,
+                    mode: "040000".into(),
+                    size: 0,
+                    sha: String::new(),
+                });
+            }
+        }
+    }
+
+    fn sort_kids(&self, v: &mut [usize]) {
+        v.sort_by(|&a, &b| {
+            let (x, y) = (&self.entries[a], &self.entries[b]);
+            y.is_dir()
+                .cmp(&x.is_dir())
+                .then_with(|| x.name().to_lowercase().cmp(&y.name().to_lowercase()))
+        });
+    }
+
+    fn rebuild_kids(&mut self) {
+        let mut kids: HashMap<String, Vec<usize>> = HashMap::new();
+        for (i, e) in self.entries.iter().enumerate() {
+            kids.entry(e.parent().to_string()).or_default().push(i);
+        }
+        for v in kids.values_mut() {
+            self.sort_kids(v);
+        }
+        self.kids = kids;
+    }
+
+    /// A folder's entries from its `contents` (a tree cut short).
+    pub fn add_folder(&mut self, folder: &str, entries: Vec<Entry>) {
+        self.ensure_dirs(folder);
+        let mut v: Vec<usize> = entries
+            .into_iter()
+            .filter(|e| e.parent() == folder)
+            .map(|e| self.push(e))
+            .collect();
+        self.sort_kids(&mut v);
+        self.kids.insert(folder.to_string(), v);
+        self.listed.insert(folder.to_string());
+    }
+
+    /// Whether `folder`'s entries are here.
+    pub fn is_listed(&self, folder: &str) -> bool {
+        !self.truncated || self.listed.contains(folder)
+    }
+
+    pub fn children(&self, folder: &str) -> &[usize] {
+        self.kids.get(folder).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn find(&self, path: &str) -> Option<usize> {
+        self.index.get(path).copied()
+    }
+
+    /// The paths `t` matches (each word in order, ignoring case), those
+    /// whose name starts with the text first, at most `max`; and how many
+    /// matched in all.
+    pub fn search(&self, t: &Typed, max: usize) -> (Vec<usize>, usize) {
+        let mut first = Vec::new();
+        let mut rest = Vec::new();
+        let mut n = 0;
+        for (i, p) in self.lower.iter().enumerate() {
+            if !t.hits(p) {
+                continue;
+            }
+            n += 1;
+            let name = p.rsplit('/').next().unwrap_or(p);
+            if name.starts_with(&t.whole) {
+                if first.len() < max {
+                    first.push(i);
+                }
+            } else if rest.len() < max {
+                rest.push(i);
+            }
+        }
+        first.extend(rest);
+        first.truncate(max);
+        (first, n)
+    }
+
+    /// Every file that can be grabbed at or below `path`.
+    pub fn files_under(&self, path: &str) -> Vec<usize> {
+        let pre = format!("{path}/");
+        self.entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.kind == Kind::Blob && e.grabbable())
+            .filter(|(_, e)| path.is_empty() || e.path == path || e.path.starts_with(&pre))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// Cut short: the folders at or below `path` not listed yet.
+    pub fn unlisted_under(&self, path: &str) -> Vec<String> {
+        if !self.truncated {
+            return Vec::new();
+        }
+        let pre = format!("{path}/");
+        let mut v: Vec<String> = self
+            .entries
+            .iter()
+            .filter(|e| e.is_dir() && (e.path == path || e.path.starts_with(&pre)))
+            .map(|e| e.path.clone())
+            .filter(|p| !self.listed.contains(p))
+            .collect();
+        if path.is_empty() && !self.listed.contains("") {
+            v.insert(0, String::new());
+        }
+        v
+    }
+}
+
+// ───────────────────────── loading ─────────────────────────
+
+#[derive(Clone, Debug)]
+enum Stage {
+    Idle,
+    Busy,
+    Ready {
+        tree: Arc<Tree>,
+        at: Instant,
+    },
+    /// Why, and the default branch to offer instead.
+    Failed {
+        why: String,
+        default: Option<String>,
+    },
+}
+
+/// A file or folder marked (Space), and the folder the list showed then:
+/// what its saved path is kept below.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mark {
+    pub idx: usize,
+    pub base: String,
+}
+
+/// A target's state.
+#[derive(Clone, Debug)]
+struct Opened {
+    stage: Stage,
+    marks: Vec<Mark>,
+    /// Cut short: folders whose `contents` call is on its way, and why
+    /// one failed.
+    asking: HashSet<String>,
+    folder_errors: HashMap<String, String>,
+}
+
+impl Opened {
+    fn new() -> Opened {
+        Opened {
+            stage: Stage::Idle,
+            marks: Vec::new(),
+            asking: HashSet::new(),
+            folder_errors: HashMap::new(),
+        }
+    }
+}
+
+/// What a load found: the repository's answer when it was asked, the
+/// tree, and where a link pointed (a folder; a file to highlight).
+struct Loaded {
+    info: Option<RepoInfo>,
+    tree: Tree,
+    folder: String,
+    file: Option<String>,
+}
+
+/// Why a load has no tree (the row's words), the default branch to
+/// offer, and the repository's answer to keep.
+struct Fail {
+    why: String,
+    default: Option<String>,
+    info: Option<Box<RepoInfo>>,
+}
+
+impl Fail {
+    fn of(e: GhError, host: &str) -> Fail {
+        Fail {
+            why: e.row(host),
+            default: None,
+            info: None,
+        }
+    }
+
+    fn said(why: impl Into<String>) -> Fail {
+        Fail {
+            why: why.into(),
+            default: None,
+            info: None,
+        }
+    }
+}
+
+/// `owner/repo` split.
+fn split_slug(s: &str) -> Option<(String, String)> {
+    github::parse_slug(s)
+}
+
+/// Load `target` (on a worker): its default branch (`default`, when the
+/// daemon knows it, else asked), a link's ref, or a pull request's head;
+/// then its tree. A tree cut short lists its top at once.
+fn load(gh: &Gh, target: &Target, default: Option<String>) -> Result<Loaded, Fail> {
+    let host = gh.host.clone();
+    let fail = |e: GhError| Fail::of(e, &host);
+    let repo_info = |o: &str, r: &str| -> Result<RepoInfo, Fail> {
+        let j = gh
+            .api_json("repo", &github::repo_path(o, r), None)
+            .map_err(fail)?;
+        github::parse_repo(&j).map_err(Fail::said)
+    };
+    let (mut owner, mut repo) = (target.owner.clone(), target.repo.clone());
+    let mut info = None;
+    let mut asked_ref = true;
+    let (r#ref, folder, file) = match &target.at {
+        At::Default => {
+            asked_ref = false;
+            let b = match default {
+                Some(b) => b,
+                None => {
+                    let i = repo_info(&owner, &repo)?;
+                    let b = i.default_branch.clone();
+                    info = Some(i);
+                    b
+                }
+            };
+            (b, String::new(), None)
+        }
+        At::Link { segs, blob } => {
+            let (rf, path) = if github::needs_refs(segs, *blob) {
+                let mut names = Vec::new();
+                for kind in ["heads", "tags"] {
+                    let p = github::refs_path(&owner, &repo, kind, &segs[0]);
+                    match gh.api_json("refs", &p, None) {
+                        Ok(j) => names.extend(github::parse_refs(&j)),
+                        Err(GhError::NotFound) => {}
+                        Err(e) => return Err(fail(e)),
+                    }
+                }
+                github::pick_ref(segs, *blob, &names)
+            } else {
+                (segs[0].clone(), segs[1..].join("/"))
+            };
+            if *blob {
+                let parent = path.rsplit_once('/').map_or("", |(p, _)| p).to_string();
+                (rf, parent, Some(path).filter(|p| !p.is_empty()))
+            } else {
+                (rf, path, None)
+            }
+        }
+        At::Pr(n) => {
+            let j = gh
+                .api_json("pull", &github::pull_path(&owner, &repo, *n), None)
+                .map_err(fail)?;
+            let head = github::parse_pull(&j).map_err(Fail::said)?;
+            let (o, r) = split_slug(&head.repo)
+                .ok_or_else(|| Fail::said("the pull request's head is not a repository"))?;
+            owner = o;
+            repo = r;
+            (head.branch, String::new(), None)
+        }
+    };
+    if !github::valid_ref(&r#ref) {
+        return Err(Fail::said("that ref is not one GitHub would take"));
+    }
+    let json = match gh.api_json("tree", &github::tree_path(&owner, &repo, &r#ref), None) {
+        Ok(j) => j,
+        Err(GhError::NotFound) if asked_ref => {
+            // The ref, or the repository: the repository says which.
+            let i = repo_info(&owner, &repo)?;
+            return Err(Fail {
+                why: format!("no branch or tag {} in {owner}/{repo}", r#ref),
+                default: Some(i.default_branch.clone()),
+                info: Some(Box::new(i)),
+            });
+        }
+        Err(e) => return Err(fail(e)),
+    };
+    let (entries, truncated) = github::parse_tree(&json).map_err(Fail::said)?;
+    let mut tree = Tree::new(&owner, &repo, &r#ref, entries, truncated);
+    if truncated {
+        let j = gh
+            .api_json(
+                "contents",
+                &github::contents_path(&owner, &repo, "", &r#ref),
+                None,
+            )
+            .map_err(fail)?;
+        tree.add_folder("", github::parse_contents_dir(&j).map_err(Fail::said)?);
+    }
+    Ok(Loaded {
+        info,
+        tree,
+        folder,
+        file,
+    })
+}
+
+// ───────────────────────── the save form ─────────────────────────
+
+/// One file of a save: its path in the repository, where it goes below
+/// the destination, its size.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Want {
+    pub path: String,
+    pub rel: String,
+    pub size: u64,
+}
+
+/// What Ctrl+s would save.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Plan {
+    pub owner: String,
+    pub repo: String,
+    pub r#ref: String,
+    pub files: Vec<Want>,
+    /// Marked: files and folders.
+    pub marked_files: usize,
+    pub marked_folders: usize,
+    /// Cut short: folders to list while saving, and the folder each was
+    /// marked in.
+    pub unlisted: Vec<(String, String)>,
+}
+
+impl Plan {
+    pub fn bytes(&self) -> u64 {
+        self.files.iter().map(|f| f.size).sum()
+    }
+
+    /// Whether it asks first (`BIG_FILES`, `BIG_BYTES`).
+    pub fn big(&self) -> bool {
+        self.files.len() > BIG_FILES || self.bytes() > BIG_BYTES
+    }
+
+    /// `2 files and 1 folder (43 files) · 212 KB`.
+    pub fn summary(&self) -> String {
+        let n =
+            |k: usize, one: &str, many: &str| format!("{k} {}", if k == 1 { one } else { many });
+        let mut parts = Vec::new();
+        if self.marked_files > 0 {
+            parts.push(n(self.marked_files, "file", "files"));
+        }
+        if self.marked_folders > 0 {
+            parts.push(n(self.marked_folders, "folder", "folders"));
+        }
+        let what = parts.join(" and ");
+        let total = if self.marked_folders > 0 {
+            let more = if self.unlisted.is_empty() { "" } else { "+" };
+            format!(" ({}{more})", n(self.files.len(), "file", "files"))
+        } else {
+            String::new()
+        };
+        format!("{what}{total} · {}", github::size_label(self.bytes()))
+    }
+}
+
+/// The relative path `path` keeps below `base` (the folder it was marked
+/// in); outside it, its name.
+fn rel_to(path: &str, base: &str) -> String {
+    if base.is_empty() {
+        return path.to_string();
+    }
+    path.strip_prefix(&format!("{base}/")).map_or_else(
+        || path.rsplit('/').next().unwrap_or(path).to_string(),
+        str::to_string,
+    )
+}
+
+/// The plan for `marks` of `tree`: each file once; a folder means every
+/// file below it; one file alone goes straight into the destination.
+pub fn plan(tree: &Tree, marks: &[Mark]) -> Plan {
+    let mut files: Vec<Want> = Vec::new();
+    let mut seen = HashSet::new();
+    let (mut mf, mut md) = (0, 0);
+    let mut unlisted = Vec::new();
+    for m in marks {
+        let Some(e) = tree.entries.get(m.idx) else {
+            continue;
+        };
+        if !e.grabbable() {
+            continue;
+        }
+        let under = if e.is_dir() {
+            md += 1;
+            for u in tree.unlisted_under(&e.path) {
+                unlisted.push((u, m.base.clone()));
+            }
+            tree.files_under(&e.path)
+        } else {
+            mf += 1;
+            vec![m.idx]
+        };
+        for i in under {
+            let f = &tree.entries[i];
+            if seen.insert(f.path.clone()) {
+                files.push(Want {
+                    path: f.path.clone(),
+                    rel: rel_to(&f.path, &m.base),
+                    size: f.size,
+                });
+            }
+        }
+    }
+    if mf == 1 && md == 0 && files.len() == 1 {
+        let name = files[0].path.rsplit('/').next().unwrap_or("").to_string();
+        files[0].rel = name;
+    }
+    Plan {
+        owner: tree.owner.clone(),
+        repo: tree.repo.clone(),
+        r#ref: tree.r#ref.clone(),
+        files,
+        marked_files: mf,
+        marked_folders: md,
+        unlisted,
+    }
+}
+
+/// The focused pane of the most recently used live session (Pluck's own
+/// `pluck-*` sessions left out): its session and folder.
+pub fn focused_pane(sessions: &[crate::ply::Session]) -> Option<(String, String)> {
+    let s = sessions
+        .iter()
+        .filter(|s| s.live && !crate::terminal::is_pluck_session(&s.name))
+        .max_by_key(|s| s.last_used)?;
+    let panes = || {
+        s.tabs
+            .iter()
+            .flat_map(|t| t.panes.iter().map(move |p| (t, p)))
+    };
+    let p = panes()
+        .find(|(t, p)| t.active && p.focused)
+        .or_else(|| panes().find(|(_, p)| p.focused))
+        .map(|(_, p)| p)?;
+    (!p.cwd.is_empty()).then(|| (s.name.clone(), p.cwd.clone()))
+}
+
+/// `~` and `~/rest` against `home`.
+fn expand(p: &str, home: &Path) -> PathBuf {
+    github::expand_tilde(p, home)
+}
+
+/// `p` with `home` written `~`.
+fn tilde(p: &str, home: &Path) -> String {
+    let h = home.to_string_lossy();
+    match p.strip_prefix(h.as_ref()) {
+        Some("") => "~".into(),
+        Some(rest) if rest.starts_with('/') => format!("~{rest}"),
+        _ => p.to_string(),
+    }
+}
+
+/// Where `rel` goes below `root` (canonical), made safe: no `..`, no
+/// absolute path, no NUL, `\` or `:`; each folder on the way made one at
+/// a time and refused when it is a symlink or a file; the file's place
+/// refused when a symlink is there. Err: why (nothing was written).
+pub fn safe_target(root: &Path, rel: &str) -> Result<PathBuf, String> {
+    if rel.is_empty()
+        || rel.starts_with('/')
+        || rel.contains(['\0', '\\', ':'])
+        || !github::valid_path(rel)
+    {
+        return Err("not a safe path".into());
+    }
+    let segs: Vec<&str> = rel.split('/').collect();
+    let (name, dirs) = segs.split_last().ok_or("not a safe path")?;
+    let mut cur = root.to_path_buf();
+    for d in dirs {
+        cur.push(d);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(m) if m.file_type().is_symlink() => {
+                return Err("a symlink is in the way (not followed)".into());
+            }
+            Ok(m) if m.is_dir() => {}
+            Ok(_) => return Err("a file is in the way".into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => match std::fs::create_dir(&cur) {
+                Ok(()) => {}
+                // Another download made it a moment ago: a folder, not a
+                // symlink, is fine.
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let m = std::fs::symlink_metadata(&cur)
+                        .map_err(|e| format!("couldn't look ({e})"))?;
+                    if m.file_type().is_symlink() || !m.is_dir() {
+                        return Err("something else is in the way".into());
+                    }
+                }
+                Err(e) => return Err(format!("couldn't make a folder ({e})")),
+            },
+            Err(e) => return Err(format!("couldn't look ({e})")),
+        }
+    }
+    let canon = std::fs::canonicalize(&cur).map_err(|e| format!("couldn't look ({e})"))?;
+    if !canon.starts_with(root) {
+        return Err("outside the destination".into());
+    }
+    let target = canon.join(name);
+    if std::fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err("a symlink is there (not followed)".into());
+    }
+    Ok(target)
+}
+
+/// How a file went.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Wrote {
+    Written,
+    /// It was there and nothing is overwritten.
+    Exists,
+}
+
+/// Write `bytes` at `target` (from `safe_target`): a new file, or with
+/// `overwrite` over a regular file (never through a symlink).
+pub fn write_file(target: &Path, bytes: &[u8], overwrite: bool) -> Result<Wrote, String> {
+    use std::io::Write;
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true);
+    if overwrite {
+        if std::fs::symlink_metadata(target).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err("a symlink is there (not followed)".into());
+        }
+        o.create(true).truncate(true);
+    } else {
+        o.create_new(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.custom_flags(libc::O_NOFOLLOW).mode(0o644);
+    }
+    let mut f = match o.open(target) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(Wrote::Exists),
+        Err(e) => return Err(format!("couldn't write ({e})")),
+    };
+    f.write_all(bytes)
+        .map_err(|e| format!("couldn't write ({e})"))?;
+    Ok(Wrote::Written)
+}
+
+/// How far a save is (read by the footer while it runs).
+#[derive(Debug, Default)]
+pub struct Progress {
+    pub done: AtomicUsize,
+    pub total: AtomicUsize,
+    pub bytes: AtomicU64,
+}
+
+/// What a save did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Saved {
+    pub dest: String,
+    pub written: usize,
+    /// There already (paths below the destination).
+    pub exists: Vec<String>,
+    /// Refused or failed, with why.
+    pub refused: Vec<(String, String)>,
+    pub failed: Vec<(String, String)>,
+    pub cancelled: bool,
+    pub bytes: u64,
+}
+
+impl Saved {
+    /// The form's last line: `Saved 41 files to ~/x · 2 exist, skipped ·
+    /// Ctrl+Enter overwrites`.
+    pub fn line(&self) -> String {
+        let mut s = format!(
+            "{} {} {} to {}",
+            if self.cancelled { "Stopped:" } else { "Saved" },
+            self.written,
+            if self.written == 1 { "file" } else { "files" },
+            self.dest
+        );
+        if !self.exists.is_empty() {
+            s.push_str(&format!(
+                " · {} {}, skipped · Ctrl+Enter overwrites",
+                self.exists.len(),
+                if self.exists.len() == 1 {
+                    "exists"
+                } else {
+                    "exist"
+                }
+            ));
+        }
+        if !self.refused.is_empty() {
+            s.push_str(&format!(" · {} refused", self.refused.len()));
+        }
+        if !self.failed.is_empty() {
+            s.push_str(&format!(" · {} failed", self.failed.len()));
+        }
+        s
+    }
+}
+
+/// Save `plan` below `root` (made when missing): first the folders a tree
+/// cut short did not list, then `PARALLEL` files at a time, each checked
+/// (`safe_target`) and, unless `overwrite`, skipped when it is there
+/// before anything is fetched. `cancel` stops it between files (a call
+/// under way is ended); what is written stays.
+pub fn run_save(
+    gh: &Gh,
+    plan: &Plan,
+    root: &Path,
+    shown: &str,
+    overwrite: bool,
+    cancel: &AtomicBool,
+    progress: &Progress,
+) -> Saved {
+    let t0 = Instant::now();
+    let mut out = Saved {
+        dest: shown.to_string(),
+        ..Saved::default()
+    };
+    let mut files = plan.files.clone();
+    // A tree cut short: its folders listed now, one call each.
+    let mut walk: Vec<(String, String)> = plan.unlisted.clone();
+    let mut seen: HashSet<String> = files.iter().map(|f| f.path.clone()).collect();
+    let mut listed = 0;
+    while let Some((folder, base)) = walk.pop() {
+        if cancel.load(Ordering::Relaxed) || listed >= WALK_MAX {
+            break;
+        }
+        listed += 1;
+        let p = github::contents_path(&plan.owner, &plan.repo, &folder, &plan.r#ref);
+        match gh
+            .api_json("contents", &p, Some(cancel))
+            .map_err(|e| e.row(&gh.host))
+            .and_then(|j| github::parse_contents_dir(&j))
+        {
+            Ok(es) => {
+                for e in es {
+                    if e.is_dir() {
+                        walk.push((e.path.clone(), base.clone()));
+                    } else if e.grabbable() && seen.insert(e.path.clone()) {
+                        files.push(Want {
+                            rel: rel_to(&e.path, &base),
+                            path: e.path,
+                            size: e.size,
+                        });
+                    }
+                }
+            }
+            Err(e) => out.failed.push((folder, e)),
+        }
+    }
+    progress.total.store(files.len(), Ordering::Relaxed);
+    let root = match std::fs::create_dir_all(root).and_then(|_| std::fs::canonicalize(root)) {
+        Ok(r) => r,
+        Err(e) => {
+            out.failed.push((
+                String::new(),
+                format!("couldn't make the destination ({e})"),
+            ));
+            return out;
+        }
+    };
+    let next = AtomicUsize::new(0);
+    let result = Mutex::new(out);
+    let codes: Mutex<HashMap<String, usize>> = Mutex::new(HashMap::new());
+    std::thread::scope(|sc| {
+        for _ in 0..PARALLEL {
+            sc.spawn(|| {
+                loop {
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(f) = files.get(i) else {
+                        break;
+                    };
+                    let one = save_one(gh, plan, &root, f, overwrite, cancel, &codes);
+                    let mut r = result.lock().unwrap();
+                    match one {
+                        Ok((Wrote::Written, n)) => {
+                            r.written += 1;
+                            r.bytes += n;
+                            progress.bytes.fetch_add(n, Ordering::Relaxed);
+                        }
+                        Ok((Wrote::Exists, _)) => r.exists.push(f.rel.clone()),
+                        Err(Why::Refused(e)) => r.refused.push((f.rel.clone(), e)),
+                        Err(Why::Failed(e)) => r.failed.push((f.rel.clone(), e)),
+                    }
+                    progress.done.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        }
+    });
+    let mut out = result.into_inner().unwrap();
+    out.cancelled = cancel.load(Ordering::Relaxed);
+    out.exists.sort();
+    let mut codes: Vec<(String, usize)> = codes.into_inner().unwrap().into_iter().collect();
+    codes.sort();
+    say!(
+        "repos: save {}: {} written, {} there, {} refused, {} failed{}; gh {} in {} ms",
+        plan.owner.clone() + "/" + &plan.repo,
+        out.written,
+        out.exists.len(),
+        out.refused.len(),
+        out.failed.len(),
+        if out.cancelled { ", stopped" } else { "" },
+        if codes.is_empty() {
+            "no calls".to_string()
+        } else {
+            codes
+                .iter()
+                .map(|(c, n)| format!("exit {c} ×{n}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        },
+        t0.elapsed().as_millis()
+    );
+    out
+}
+
+enum Why {
+    Refused(String),
+    Failed(String),
+}
+
+fn save_one(
+    gh: &Gh,
+    plan: &Plan,
+    root: &Path,
+    f: &Want,
+    overwrite: bool,
+    cancel: &AtomicBool,
+    codes: &Mutex<HashMap<String, usize>>,
+) -> Result<(Wrote, u64), Why> {
+    let target = safe_target(root, &f.rel).map_err(Why::Refused)?;
+    if !overwrite && std::fs::symlink_metadata(&target).is_ok() {
+        return Ok((Wrote::Exists, 0));
+    }
+    let p = github::contents_path(&plan.owner, &plan.repo, &f.path, &plan.r#ref);
+    let got = gh.api(
+        "contents raw",
+        &p,
+        true,
+        github::SAVE_CAP + 1,
+        github::FILE_TIMEOUT,
+        Some(cancel),
+    );
+    let code = match &got {
+        Ok(_) => "0".to_string(),
+        Err(GhError::NotFound) => "404".to_string(),
+        Err(_) => "1".to_string(),
+    };
+    *codes.lock().unwrap().entry(code).or_default() += 1;
+    let bytes = got.map_err(|e| Why::Failed(e.row(&gh.host)))?;
+    if bytes.len() > github::SAVE_CAP {
+        return Err(Why::Failed("over 100 MB".into()));
+    }
+    let n = bytes.len() as u64;
+    write_file(&target, &bytes, overwrite)
+        .map(|w| (w, n))
+        .map_err(Why::Refused)
+}
+
+/// Where the save form is.
+enum SaveStage {
+    /// `ply ls --json` is on its way (the default destination).
+    Asking,
+    /// The field is up (`ready`: the default not yet handed to the panel).
+    Editing {
+        ready: Option<String>,
+    },
+    Running {
+        progress: Arc<Progress>,
+        cancel: Arc<AtomicBool>,
+    },
+    Done(Saved),
+}
+
+struct SaveForm {
+    plan: Plan,
+    /// The pane's session and folder.
+    pane: Option<(String, String)>,
+    stage: SaveStage,
+    /// A big save's first Enter.
+    armed: bool,
+    /// Where it saved (the folder Enter opens when done).
+    dest: Option<PathBuf>,
+}
+
+// ───────────────────────── the source ─────────────────────────
+
+/// A finished piece of work, from its thread.
+enum Done {
+    Clones(Vec<String>),
+    Loaded(usize, Box<Result<Loaded, Fail>>),
+    Folder(usize, String, Result<Vec<Entry>, String>),
+    Found(String, Result<Vec<Found>, GhError>),
+    Preview(u64, Result<Content, String>),
+    Status(String),
+    Pane(Option<(String, String)>),
+    Saved(Saved),
+}
+
+#[derive(Clone, Debug)]
+enum Load<T> {
+    Idle,
+    Loading,
+    Ready(T),
+}
+
+/// What the panel does on `Action::Repos`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Op {
+    /// Open the GitHub link (or `owner/repo`) typed in the field.
+    OpenTyped,
+}
+
+/// Copies to the clipboard (the real one, or a recorder in tests).
+pub type Copier = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
+
+pub struct ReposSource {
+    gh_bin: Option<PathBuf>,
+    ply: Option<Arc<dyn Runner>>,
+    start: Arc<dyn Starter>,
+    copier: Copier,
+    extras: Option<github::Extras>,
+    home: PathBuf,
+    host_cfg: String,
+    roots_cfg: Vec<String>,
+    place: github::Place,
+    /// The newest clip, when it is a link on the host.
+    clip: Option<Link>,
+    recent: Vec<String>,
+    last_dest: String,
+    clones: Load<Vec<String>>,
+    targets: RefCell<Vec<Target>>,
+    opened: HashMap<usize, Opened>,
+    repos: Cache<RepoInfo>,
+    trees: Cache<Arc<Tree>>,
+    /// The text typed at the top, and when it last changed.
+    typed: String,
+    typed_at: Instant,
+    found: Option<(String, Result<Vec<Found>, GhError>)>,
+    /// The search running, and its cancel flag.
+    searching: Option<(String, Arc<AtomicBool>)>,
+    /// Searches running now, and the most at once (tests).
+    live: Arc<AtomicUsize>,
+    pub peak: Arc<AtomicUsize>,
+    previews: HashMap<u64, Load<Result<Content, String>>>,
+    /// A link's folder to open once its tree is in: the target, the
+    /// folder, the file to highlight.
+    jump: Option<(usize, String, Option<String>)>,
+    save: Option<SaveForm>,
+    /// Bumped when marks or a tree change (the search's memo).
+    version: u64,
+    memo: RefCell<Option<(String, Vec<Row>)>>,
+    status: Vec<String>,
+    tx: Sender<Done>,
+    rx: Receiver<Done>,
+}
+
+impl ReposSource {
+    /// Repos with this Mac's `gh`, `ply` and Ermine's extras.toml.
+    pub fn new() -> ReposSource {
+        let mut r = ReposSource::with(
+            github::detect_gh(),
+            crate::terminal::Installed::detect()
+                .ply
+                .map(|p| Arc::new(super::cli::Bin(p)) as Arc<dyn Runner>),
+            Arc::new(browser::Spawn),
+            Arc::new(|t: &str| crate::paste::copy_text(t, true)),
+        );
+        if let Some(home) = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf()) {
+            r.extras = github::read_extras(&github::extras_path(&home));
+            r.home = home;
+            r.place = r.resolve();
+        }
+        r
+    }
+
+    /// Repos over `gh` and `ply` (fakes in tests), no extras.toml, home
+    /// `/nonexistent-home`.
+    pub fn with(
+        gh_bin: Option<PathBuf>,
+        ply: Option<Arc<dyn Runner>>,
+        start: Arc<dyn Starter>,
+        copier: Copier,
+    ) -> ReposSource {
+        let (tx, rx) = mpsc::channel();
+        let home = PathBuf::from("/nonexistent-home");
+        ReposSource {
+            gh_bin,
+            ply,
+            start,
+            copier,
+            extras: None,
+            place: github::resolve("", &[], None, &home),
+            home,
+            host_cfg: String::new(),
+            roots_cfg: Vec::new(),
+            clip: None,
+            recent: Vec::new(),
+            last_dest: String::new(),
+            clones: Load::Idle,
+            targets: RefCell::new(Vec::new()),
+            opened: HashMap::new(),
+            repos: Cache::new(github::REPO_FRESH),
+            trees: Cache::new(github::REPO_FRESH),
+            typed: String::new(),
+            typed_at: Instant::now(),
+            found: None,
+            searching: None,
+            live: Arc::new(AtomicUsize::new(0)),
+            peak: Arc::new(AtomicUsize::new(0)),
+            previews: HashMap::new(),
+            jump: None,
+            save: None,
+            version: 0,
+            memo: RefCell::new(None),
+            status: Vec::new(),
+            tx,
+            rx,
+        }
+    }
+
+    fn resolve(&self) -> github::Place {
+        github::resolve(
+            &self.host_cfg,
+            &self.roots_cfg,
+            self.extras.as_ref(),
+            &self.home,
+        )
+    }
+
+    /// Settings › Browser's GitHub host and clone roots (empty: extras').
+    pub fn set_github(&mut self, host: &str, roots: &[String]) {
+        if self.host_cfg == host && self.roots_cfg == roots {
+            return;
+        }
+        self.host_cfg = host.to_string();
+        self.roots_cfg = roots.to_vec();
+        let place = self.resolve();
+        if place != self.place {
+            self.place = place;
+            self.clones = Load::Idle;
+            self.found = None;
+        }
+    }
+
+    /// What config keeps: the recent repositories and the last destination.
+    pub fn set_state(&mut self, recent: &[String], last_dest: &str) {
+        self.recent = recent.to_vec();
+        self.last_dest = last_dest.to_string();
+    }
+
+    /// The newest text clip (None: none): kept when it is a link on the
+    /// host.
+    pub fn set_clip(&mut self, text: Option<&str>) {
+        self.clip = text
+            .filter(|t| t.len() <= 2048)
+            .and_then(|t| github::parse_link(t, &self.place.host));
+    }
+
+    fn gh(&self) -> Option<Gh> {
+        self.gh_bin.clone().map(|bin| Gh {
+            bin,
+            host: self.place.host.clone(),
+        })
+    }
+
+    /// The child index of `t` (interned: the same target, the same index).
+    pub fn intern(&self, t: Target) -> usize {
+        let mut v = self.targets.borrow_mut();
+        match v.iter().position(|x| *x == t) {
+            Some(i) => i,
+            None => {
+                v.push(t);
+                v.len() - 1
+            }
+        }
+    }
+
+    fn target(&self, t: usize) -> Option<Target> {
+        self.targets.borrow().get(t).cloned()
+    }
+
+    /// The target typed text names: a link on the host, or `owner/repo`.
+    pub fn typed_target(&self, q: &str) -> Option<Target> {
+        let q = q.trim();
+        if let Some(l) = github::parse_link(q, &self.place.host) {
+            return Some(Target::of_link(&l));
+        }
+        github::parse_slug(q).map(|(o, r)| Target::top(&o, &r))
+    }
+
+    /// Open what `q` names (the panel then descends to the index).
+    pub fn open_typed(&mut self, q: &str) -> Option<usize> {
+        let t = self.typed_target(q)?;
+        Some(self.intern(t))
+    }
+
+    /// Open pull request `n` of `repo` at its head (Browser's Ctrl+g).
+    pub fn open_pr(&mut self, repo: &str, n: u64) -> Option<usize> {
+        let (o, r) = github::parse_slug(repo)?;
+        Some(self.intern(Target {
+            owner: o,
+            repo: r,
+            at: At::Pr(n),
+        }))
+    }
+
+    fn tree_of(&self, t: usize) -> Option<&Arc<Tree>> {
+        match &self.opened.get(&t)?.stage {
+            Stage::Ready { tree, .. } => Some(tree),
+            _ => None,
+        }
+    }
+
+    /// The folder `path` (below the top) shows: the last entry's path.
+    fn folder_at(&self, path: &[usize]) -> Option<(usize, String)> {
+        let (&t, below) = path.split_first()?;
+        let folder = match below.last() {
+            Some(&i) => self.tree_of(t)?.entries.get(i)?.path.clone(),
+            None => String::new(),
+        };
+        Some((t, folder))
+    }
+
+    /// The entry a row names: its target and index.
+    fn entry_of(&self, id: u64) -> Option<(usize, usize, &Entry)> {
+        if id == INFO_ID || id & ENTRY_ID == 0 {
+            return None;
+        }
+        let t = ((id >> 32) & 0x00FF_FFFF) as usize;
+        let i = (id & LOW) as usize;
+        Some((t, i, self.tree_of(t)?.entries.get(i)?))
+    }
+
+    fn info(hint: &str) -> Row {
+        Row::Node {
+            source: SourceId::Repos,
+            text: String::new(),
+            hint: hint.into(),
+            tag: String::new(),
+            id: INFO_ID,
+            child: None,
+            dim: true,
+        }
+    }
+
+    fn node(text: String, hint: String, tag: String, id: u64, child: Option<usize>) -> Row {
+        Row::Node {
+            source: SourceId::Repos,
+            text,
+            hint,
+            tag,
+            id,
+            child,
+            dim: false,
+        }
+    }
+
+    // ── the top ──
+
+    fn top_rows(&self, q: &str) -> Vec<Row> {
+        let q = q.trim();
+        let mut out = Vec::new();
+        if q.is_empty() {
+            if let Some(l) = &self.clip {
+                out.push(Self::node(
+                    format!("From clipboard: {}", l.label()),
+                    String::new(),
+                    String::new(),
+                    CLIP_ID,
+                    Some(self.intern(Target::of_link(l))),
+                ));
+            }
+        } else if let Some(t) = self.typed_target(q) {
+            let text = match github::parse_link(q, &self.place.host) {
+                Some(l) => format!("Browse {}", l.label()),
+                None => format!("Open {}", t.slug()),
+            };
+            out.push(Self::node(
+                text,
+                String::new(),
+                String::new(),
+                DIRECT_ID,
+                Some(self.intern(t)),
+            ));
+        }
+        let typed = Typed::new(q);
+        let mut shown: HashSet<String> = HashSet::new();
+        for (i, r) in self.recent.iter().enumerate() {
+            if !typed.hits(&r.to_lowercase()) || !shown.insert(r.to_lowercase()) {
+                continue;
+            }
+            if let Some((o, n)) = split_slug(r) {
+                out.push(Self::node(
+                    r.clone(),
+                    String::new(),
+                    RECENT_TAG.into(),
+                    RECENT_ID | i as u64,
+                    Some(self.intern(Target::top(&o, &n))),
+                ));
+            }
+        }
+        if let Load::Ready(c) = &self.clones {
+            for (i, r) in c.iter().enumerate() {
+                if !typed.hits(&r.to_lowercase()) || !shown.insert(r.to_lowercase()) {
+                    continue;
+                }
+                if let Some((o, n)) = split_slug(r) {
+                    out.push(Self::node(
+                        r.clone(),
+                        String::new(),
+                        CLONE_TAG.into(),
+                        CLONE_ID | i as u64,
+                        Some(self.intern(Target::top(&o, &n))),
+                    ));
+                }
+            }
+        }
+        if self.gh_bin.is_none() {
+            out.push(Self::info(&GhError::Missing.row(&self.place.host)));
+            return out;
+        }
+        if q.is_empty() {
+            if out.is_empty() {
+                out.push(Self::info(TOP_HINT));
+            }
+            return out;
+        }
+        if !searchable(q, &self.place.host) {
+            if out.is_empty() && q.chars().count() < SEARCH_MIN {
+                out.push(Self::info(&format!(
+                    "type {SEARCH_MIN} letters or more to search GitHub"
+                )));
+            }
+            return out;
+        }
+        match &self.found {
+            Some((fq, Ok(v))) if fq == q => {
+                let now = github::now_secs();
+                for (i, f) in v.iter().enumerate() {
+                    if !shown.insert(f.full_name.to_lowercase()) {
+                        continue;
+                    }
+                    let Some((o, n)) = split_slug(&f.full_name) else {
+                        continue;
+                    };
+                    out.push(Self::node(
+                        f.full_name.clone(),
+                        f.description
+                            .clone()
+                            .map(|d| cut(&d, 60))
+                            .unwrap_or_default(),
+                        found_tag(f, now),
+                        FOUND_ID | i as u64,
+                        Some(self.intern(Target::top(&o, &n))),
+                    ));
+                }
+                if v.is_empty() {
+                    out.push(Self::info("GitHub found no repositories for that"));
+                }
+            }
+            Some((fq, Err(e))) if fq == q => out.push(Self::info(&e.row(&self.place.host))),
+            _ => out.push(Self::info("searching GitHub…")),
+        }
+        out
+    }
+
+    // ── a repository ──
+
+    fn entry_row(&self, t: usize, tree: &Tree, i: usize, marks: &[Mark], full: bool) -> Row {
+        let e = &tree.entries[i];
+        let id = ENTRY_ID | ((t as u64) << 32) | i as u64;
+        let name = if full {
+            e.path.clone()
+        } else {
+            e.name().to_string()
+        };
+        if let Some(why) = e.why_not() {
+            return Row::Node {
+                source: SourceId::Repos,
+                text: name.clone(),
+                hint: format!("{name}  {why} (can't be grabbed)"),
+                tag: String::new(),
+                id,
+                child: None,
+                dim: true,
+            };
+        }
+        let marked = marks.iter().any(|m| m.idx == i);
+        let mut tag = if e.is_dir() {
+            "folder".to_string()
+        } else {
+            github::size_label(e.size)
+        };
+        if marked {
+            tag.push_str(" · marked");
+        }
+        let text = if e.is_dir() && !full {
+            format!("{name}/")
+        } else {
+            name
+        };
+        Self::node(text, String::new(), tag, id, e.is_dir().then_some(i))
+    }
+
+    fn repo_rows(&self, path: &[usize], q: &str) -> Vec<Row> {
+        let Some((t, folder)) = self.folder_at(path) else {
+            return match path.first().and_then(|&t| self.opened.get(&t)) {
+                Some(o) => self.stage_rows(path[0], &o.stage),
+                None => vec![Self::info("loading…")],
+            };
+        };
+        let Some(o) = self.opened.get(&t) else {
+            return vec![Self::info("loading…")];
+        };
+        let Stage::Ready { tree, .. } = &o.stage else {
+            return self.stage_rows(t, &o.stage);
+        };
+        let q = q.trim();
+        if !q.is_empty() {
+            let key = format!("{t}|{}|{q}", self.version);
+            if let Some((k, rows)) = &*self.memo.borrow()
+                && *k == key
+            {
+                return rows.clone();
+            }
+            let typed = Typed::new(q);
+            let (hits, n) = tree.search(&typed, HITS_MAX);
+            let mut rows: Vec<Row> = hits
+                .iter()
+                .map(|&i| self.entry_row(t, tree, i, &o.marks, true))
+                .collect();
+            if rows.is_empty() {
+                rows.push(Self::info("No paths match."));
+            }
+            if n > hits.len() {
+                rows.push(Self::info(&format!(
+                    "{} of {n} shown · type more to narrow it",
+                    hits.len()
+                )));
+            }
+            if tree.truncated {
+                rows.push(Self::info(
+                    "searched only the folders opened so far: the repo is too big to list at once",
+                ));
+            }
+            *self.memo.borrow_mut() = Some((key, rows.clone()));
+            return rows;
+        }
+        if !tree.is_listed(&folder) {
+            return vec![match o.folder_errors.get(&folder) {
+                Some(e) => Self::info(e),
+                None => Self::info("loading…"),
+            }];
+        }
+        let kids = tree.children(&folder);
+        if kids.is_empty() {
+            return vec![Self::info("Empty folder.")];
+        }
+        kids.iter()
+            .map(|&i| self.entry_row(t, tree, i, &o.marks, false))
+            .collect()
+    }
+
+    fn stage_rows(&self, t: usize, stage: &Stage) -> Vec<Row> {
+        match stage {
+            Stage::Idle | Stage::Busy => vec![Self::info("loading…")],
+            Stage::Ready { .. } => Vec::new(),
+            Stage::Failed { why, default } => {
+                let mut v = vec![Self::info(why)];
+                if let (Some(b), Some(tg)) = (default, self.target(t)) {
+                    v.push(Self::node(
+                        format!("Open {} at {b}", tg.slug()),
+                        "the default branch".into(),
+                        String::new(),
+                        DEFAULT_ID | t as u64,
+                        Some(self.intern(Target::top(&tg.owner, &tg.repo))),
+                    ));
+                }
+                v
+            }
+        }
+    }
+
+    // ── work ──
+
+    fn receive(&mut self) {
+        while let Ok(d) = self.rx.try_recv() {
+            match d {
+                Done::Clones(c) => self.clones = Load::Ready(c),
+                Done::Loaded(t, r) => self.loaded(t, *r),
+                Done::Folder(t, folder, r) => {
+                    if let Some(o) = self.opened.get_mut(&t) {
+                        o.asking.remove(&folder);
+                        match r {
+                            Ok(es) => {
+                                if let Stage::Ready { tree, .. } = &mut o.stage {
+                                    Arc::make_mut(tree).add_folder(&folder, es);
+                                    let key = Cache::<()>::key(
+                                        &self.place.host,
+                                        &tree.slug(),
+                                        Some(&tree.r#ref),
+                                    );
+                                    self.trees.put(key, tree.clone(), Instant::now());
+                                }
+                                self.version += 1;
+                            }
+                            Err(e) => {
+                                o.folder_errors.insert(folder, e);
+                            }
+                        }
+                    }
+                }
+                Done::Found(q, r) => {
+                    self.searching = None;
+                    let cancelled = matches!(&r, Err(GhError::Failed(e)) if e == "cancelled");
+                    if !cancelled {
+                        self.found = Some((q, r));
+                    }
+                }
+                Done::Preview(id, r) => {
+                    self.previews.insert(id, Load::Ready(r));
+                }
+                Done::Status(s) => self.status.push(s),
+                Done::Pane(p) => {
+                    if let Some(f) = &mut self.save
+                        && matches!(f.stage, SaveStage::Asking)
+                    {
+                        let default = p
+                            .as_ref()
+                            .map(|(_, cwd)| tilde(cwd, &self.home))
+                            .unwrap_or_else(|| "~/Downloads".into());
+                        f.pane = p;
+                        f.stage = SaveStage::Editing {
+                            ready: Some(default),
+                        };
+                    }
+                }
+                Done::Saved(s) => {
+                    if let Some(f) = &mut self.save {
+                        f.stage = SaveStage::Done(s.clone());
+                    }
+                    self.status.push(s.line());
+                }
+            }
+        }
+    }
+
+    fn loaded(&mut self, t: usize, r: Result<Loaded, Fail>) {
+        let now = Instant::now();
+        let host = self.place.host.clone();
+        let Some(target) = self.target(t) else {
+            return;
+        };
+        let o = self.opened.entry(t).or_insert_with(Opened::new);
+        match r {
+            Ok(l) => {
+                if let Some(i) = l.info {
+                    self.repos
+                        .put(Cache::<()>::key(&host, &target.slug(), None), i, now);
+                }
+                let tree = Arc::new(l.tree);
+                let slug = tree.slug();
+                self.trees.put(
+                    Cache::<()>::key(&host, &slug, Some(&tree.r#ref)),
+                    tree.clone(),
+                    now,
+                );
+                o.stage = Stage::Ready { tree, at: now };
+                o.marks.clear();
+                self.version += 1;
+                if !l.folder.is_empty() || l.file.is_some() {
+                    self.jump = Some((t, l.folder, l.file));
+                }
+                self.remember(&slug);
+            }
+            Err(f) => {
+                if let Some(i) = f.info {
+                    self.repos
+                        .put(Cache::<()>::key(&host, &target.slug(), None), *i, now);
+                }
+                o.stage = Stage::Failed {
+                    why: f.why,
+                    default: f.default,
+                };
+            }
+        }
+    }
+
+    /// `slug` first in the recent list (kept in config).
+    fn remember(&mut self, slug: &str) {
+        self.recent.retain(|r| !r.eq_ignore_ascii_case(slug));
+        self.recent.insert(0, slug.to_string());
+        self.recent.truncate(RECENT_MAX);
+        let v = self.recent.clone();
+        crate::config::try_update(|c| c.repos_recent = v.clone());
+    }
+
+    /// Forget recent row `id` (Ctrl+Backspace). Some(footer line).
+    pub fn forget(&mut self, id: u64) -> Option<String> {
+        if id == INFO_ID || id & RECENT_ID == 0 || id & !(RECENT_ID | LOW) != 0 {
+            return None;
+        }
+        let i = (id & LOW) as usize;
+        if i >= self.recent.len() {
+            return None;
+        }
+        let gone = self.recent.remove(i);
+        let v = self.recent.clone();
+        crate::config::try_update(|c| c.repos_recent = v.clone());
+        Some(format!("forgot {gone}"))
+    }
+
+    /// A tree the daemon kept for `target` (no process), and where a link
+    /// pointed.
+    fn cached(&self, target: &Target, now: Instant) -> Option<(Arc<Tree>, String, Option<String>)> {
+        let host = &self.place.host;
+        let slug = target.slug();
+        match &target.at {
+            At::Default => {
+                let i = self.repos.get(&Cache::<()>::key(host, &slug, None), now)?;
+                let tree = self
+                    .trees
+                    .get(&Cache::<()>::key(host, &slug, Some(&i.default_branch)), now)?;
+                Some((tree, String::new(), None))
+            }
+            At::Link { segs, blob } if !github::needs_refs(segs, *blob) => {
+                let tree = self
+                    .trees
+                    .get(&Cache::<()>::key(host, &slug, Some(&segs[0])), now)?;
+                let path = segs[1..].join("/");
+                Some(if *blob {
+                    let parent = path.rsplit_once('/').map_or("", |(p, _)| p).to_string();
+                    (tree, parent, Some(path))
+                } else {
+                    (tree, path, None)
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn start_load(&mut self, t: usize, wake: &Waker) {
+        let Some(target) = self.target(t) else {
+            return;
+        };
+        let now = Instant::now();
+        if let Some((tree, folder, file)) = self.cached(&target, now) {
+            say!("repos: {} from the daemon's cache", target.slug());
+            let slug = tree.slug();
+            let o = self.opened.entry(t).or_insert_with(Opened::new);
+            o.stage = Stage::Ready { tree, at: now };
+            o.marks.clear();
+            self.version += 1;
+            if !folder.is_empty() || file.is_some() {
+                self.jump = Some((t, folder, file));
+            }
+            self.remember(&slug);
+            return;
+        }
+        let o = self.opened.entry(t).or_insert_with(Opened::new);
+        let Some(gh) = self.gh_bin.clone().map(|bin| Gh {
+            bin,
+            host: self.place.host.clone(),
+        }) else {
+            o.stage = Stage::Failed {
+                why: GhError::Missing.row(&self.place.host),
+                default: None,
+            };
+            return;
+        };
+        o.stage = Stage::Busy;
+        let default = self
+            .repos
+            .get(
+                &Cache::<()>::key(&self.place.host, &target.slug(), None),
+                now,
+            )
+            .map(|i| i.default_branch);
+        let tx = self.tx.clone();
+        let wake = wake.clone();
+        std::thread::spawn(move || {
+            let r = load(&gh, &target, default);
+            let _ = tx.send(Done::Loaded(t, Box::new(r)));
+            wake();
+        });
+    }
+
+    fn ask_folder(&mut self, t: usize, folder: &str, wake: &Waker) {
+        let Some(gh) = self.gh() else {
+            return;
+        };
+        let Some(o) = self.opened.get_mut(&t) else {
+            return;
+        };
+        let Stage::Ready { tree, .. } = &o.stage else {
+            return;
+        };
+        if tree.is_listed(folder)
+            || o.asking.contains(folder)
+            || o.folder_errors.contains_key(folder)
+        {
+            return;
+        }
+        o.asking.insert(folder.to_string());
+        let p = github::contents_path(&tree.owner, &tree.repo, folder, &tree.r#ref);
+        let (tx, wake, folder) = (self.tx.clone(), wake.clone(), folder.to_string());
+        std::thread::spawn(move || {
+            let r = gh
+                .api_json("contents", &p, None)
+                .map_err(|e| e.row(&gh.host))
+                .and_then(|j| github::parse_contents_dir(&j));
+            let _ = tx.send(Done::Folder(t, folder, r));
+            wake();
+        });
+    }
+
+    fn ask_clones(&mut self, wake: &Waker) {
+        if !matches!(self.clones, Load::Idle) {
+            return;
+        }
+        self.clones = Load::Loading;
+        let (roots, host) = (self.place.roots.clone(), self.place.host.clone());
+        let (tx, wake) = (self.tx.clone(), wake.clone());
+        std::thread::spawn(move || {
+            let t = Instant::now();
+            let found = github::scan(&roots, &host);
+            say!(
+                "repos: {} clones under {} roots in {} ms",
+                found.len(),
+                roots.len(),
+                t.elapsed().as_millis()
+            );
+            let _ = tx.send(Done::Clones(found));
+            wake();
+        });
+    }
+
+    /// The top's search: after `PAUSE` with no typing, one `gh search
+    /// repos` at a time; a newer text cancels the one running and starts
+    /// once it has ended.
+    fn drive_search(&mut self, q: &str, wake: &Waker) {
+        let q = q.trim().to_string();
+        let now = Instant::now();
+        if q != self.typed {
+            self.typed = q.clone();
+            self.typed_at = now;
+            if searchable(&q, &self.place.host) {
+                let wake = wake.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(PAUSE + Duration::from_millis(10));
+                    wake();
+                });
+            }
+        }
+        let want = searchable(&q, &self.place.host)
+            && now.saturating_duration_since(self.typed_at) >= PAUSE
+            && self.found.as_ref().is_none_or(|(fq, _)| *fq != q);
+        if let Some((sq, cancel)) = &self.searching {
+            if !want || *sq != q {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            return;
+        }
+        if !want {
+            return;
+        }
+        let Some(gh) = self.gh() else {
+            return;
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.searching = Some((q.clone(), cancel.clone()));
+        let (tx, wake) = (self.tx.clone(), wake.clone());
+        let (live, peak) = (self.live.clone(), self.peak.clone());
+        std::thread::spawn(move || {
+            let n = live.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(n, Ordering::SeqCst);
+            let r = gh.search_repos(&q, Some(&cancel));
+            live.fetch_sub(1, Ordering::SeqCst);
+            let _ = tx.send(Done::Found(q, r));
+            wake();
+        });
+    }
+
+    // ── keys the panel asks about ──
+
+    /// Whether `row` is a file or folder that can be marked, previewed,
+    /// copied or saved.
+    pub fn is_entry(&self, row: &Row) -> bool {
+        match row {
+            Row::Node {
+                source: SourceId::Repos,
+                id,
+                ..
+            } => self.entry_of(*id).is_some_and(|(_, _, e)| e.grabbable()),
+            _ => false,
+        }
+    }
+
+    /// Space on `row` at `path`: marked or not. Some(footer line).
+    pub fn toggle_mark(&mut self, path: &[usize], row: &Row) -> Option<String> {
+        let Row::Node { id, .. } = row else {
+            return None;
+        };
+        let (t, i, e) = self.entry_of(*id)?;
+        if let Some(why) = e.why_not() {
+            return Some(format!("a {why} can't be marked"));
+        }
+        let base = self.folder_at(path).map(|(_, f)| f).unwrap_or_default();
+        let o = self.opened.get_mut(&t)?;
+        let on = match o.marks.iter().position(|m| m.idx == i) {
+            Some(k) => {
+                o.marks.remove(k);
+                false
+            }
+            None => {
+                o.marks.push(Mark { idx: i, base });
+                true
+            }
+        };
+        self.version += 1;
+        let n = o.marks.len();
+        Some(format!(
+            "{} · {n} marked",
+            if on { "marked" } else { "unmarked" }
+        ))
+    }
+
+    /// How many rows are marked in the repository at `path`.
+    pub fn marked(&self, path: &[usize]) -> usize {
+        path.first()
+            .and_then(|t| self.opened.get(t))
+            .map_or(0, |o| o.marks.len())
+    }
+
+    /// The footer's keys for `row` at `path`.
+    pub fn keys(&self, path: &[usize], row: Option<&Row>) -> Vec<String> {
+        let m = crate::platform::MOD_LABEL;
+        if path.is_empty() {
+            return match row {
+                Some(Row::Node {
+                    child: Some(_), id, ..
+                }) => {
+                    let mut v = vec!["Enter open".to_string()];
+                    if *id & RECENT_ID != 0 && *id != INFO_ID {
+                        v.push(format!("{m}Backspace forget"));
+                    }
+                    v
+                }
+                _ => Vec::new(),
+            };
+        }
+        let mut v = Vec::new();
+        let n = self.marked(path);
+        let entry = row.and_then(|r| match r {
+            Row::Node { id, .. } => self.entry_of(*id),
+            _ => None,
+        });
+        match entry {
+            Some((_, _, e)) if e.grabbable() => {
+                v.push(if e.is_dir() {
+                    "Enter open".to_string()
+                } else {
+                    "Enter preview".to_string()
+                });
+                v.push("Space mark".into());
+                v.push(format!("{m}s save"));
+                if !e.is_dir() {
+                    v.push(format!("{m}c copy"));
+                }
+                v.push(format!("{m}p link"));
+                v.push("Shift+Enter on GitHub".into());
+            }
+            _ if n > 0 => v.push(format!("{m}s save")),
+            _ => {}
+        }
+        if n > 0 {
+            v.insert(0, format!("{n} marked"));
+        }
+        v
+    }
+
+    /// Ctrl+p on `row` (or in the preview of `id`): the file's raw link,
+    /// a folder's page. Some(footer line).
+    pub fn copy_link(&self, id: u64) -> Option<String> {
+        let (t, _, e) = self.entry_of(id)?;
+        let tree = self.tree_of(t)?;
+        let link = if e.is_dir() {
+            github::page_link(
+                &self.place.host,
+                &tree.owner,
+                &tree.repo,
+                &tree.r#ref,
+                &e.path,
+                true,
+            )
+        } else {
+            github::raw_link(
+                &self.place.host,
+                &tree.owner,
+                &tree.repo,
+                &tree.r#ref,
+                &e.path,
+            )
+        };
+        Some(match (self.copier)(&link) {
+            Ok(()) => format!("copied {link}"),
+            Err(e) => e,
+        })
+    }
+
+    /// The raw link of file `id` (the code view's Ctrl+p).
+    pub fn raw_link(&self, id: u64) -> Option<String> {
+        let (t, _, e) = self.entry_of(id)?;
+        let tree = self.tree_of(t)?;
+        (!e.is_dir()).then(|| {
+            github::raw_link(
+                &self.place.host,
+                &tree.owner,
+                &tree.repo,
+                &tree.r#ref,
+                &e.path,
+            )
+        })
+    }
+
+    /// Ctrl+c on file `id`: its text to the clipboard (at most 1 MB, text
+    /// only), from the preview when it is in, else fetched. Some(footer
+    /// line).
+    pub fn copy_contents(&mut self, id: u64, wake: &Waker) -> Option<String> {
+        let (t, _, e) = self.entry_of(id)?;
+        if e.is_dir() {
+            return Some(format!(
+                "a folder: {}s saves it",
+                crate::platform::MOD_LABEL
+            ));
+        }
+        if e.size > github::PREVIEW_MAX {
+            return Some(format!(
+                "too big to copy · {} (at most {})",
+                github::size_label(e.size),
+                github::size_label(github::PREVIEW_MAX)
+            ));
+        }
+        let name = e.name().to_string();
+        let tree = self.tree_of(t)?.clone();
+        let path = e.path.clone();
+        if let Some(Load::Ready(Ok(c))) = self.previews.get(&id) {
+            return Some(copy_line(&self.copier, c, &name));
+        }
+        let gh = self.gh()?;
+        let said = format!("copying {name}…");
+        let (tx, wake, copier) = (self.tx.clone(), wake.clone(), self.copier.clone());
+        std::thread::spawn(move || {
+            let p = github::contents_path(&tree.owner, &tree.repo, &path, &tree.r#ref);
+            let line = match gh.api(
+                "contents",
+                &p,
+                true,
+                github::PREVIEW_MAX as usize + 1,
+                github::API_TIMEOUT,
+                None,
+            ) {
+                Ok(b) => copy_line(&copier, &github::content_of(&b), &name),
+                Err(e) => e.row(&gh.host),
+            };
+            let _ = tx.send(Done::Status(line));
+            wake();
+        });
+        Some(said)
+    }
+
+    /// Shift+Enter on `row` (or in the preview of `id`): its page, in a
+    /// pane of the browser.
+    pub fn page_op(&self, id: u64, path: &[usize]) -> Option<browser::Op> {
+        let host = &self.place.host;
+        if let Some((t, _, e)) = self.entry_of(id) {
+            let tree = self.tree_of(t)?;
+            let url = github::page_link(
+                host,
+                &tree.owner,
+                &tree.repo,
+                &tree.r#ref,
+                &e.path,
+                e.is_dir(),
+            );
+            return Some(browser::Op::Page {
+                url,
+                to: Where::Pane,
+            });
+        }
+        // A repository row at the top, or the open folder.
+        if let Some((t, folder)) = self.folder_at(path)
+            && id == INFO_ID
+        {
+            let tree = self.tree_of(t)?;
+            let url = github::page_link(host, &tree.owner, &tree.repo, &tree.r#ref, &folder, true);
+            return Some(browser::Op::Page {
+                url,
+                to: Where::Pane,
+            });
+        }
+        None
+    }
+
+    /// A link's jump, once its tree is in, when the panel shows target
+    /// `t` at its top (`path == [t]`): the levels down to the folder (each
+    /// level's highlighted row), and the row to highlight there.
+    pub fn take_jump(&mut self, path: &[usize]) -> Option<(Vec<usize>, Vec<usize>, usize)> {
+        let (t, _, _) = self.jump.as_ref()?;
+        if path != [*t] {
+            return None;
+        }
+        let (t, folder, file) = self.jump.take()?;
+        let o = self.opened.get_mut(&t)?;
+        let Stage::Ready { tree, .. } = &mut o.stage else {
+            return None;
+        };
+        if !folder.is_empty() && tree.find(&folder).is_none() {
+            Arc::make_mut(tree).ensure_dirs(&folder);
+            self.version += 1;
+        }
+        let tree = self.tree_of(t)?;
+        let mut levels = vec![t];
+        let mut picks = Vec::new();
+        let mut at = String::new();
+        for seg in folder.split('/').filter(|s| !s.is_empty()) {
+            let parent = at.clone();
+            if !at.is_empty() {
+                at.push('/');
+            }
+            at.push_str(seg);
+            let i = tree.find(&at)?;
+            picks.push(
+                tree.children(&parent)
+                    .iter()
+                    .position(|&k| k == i)
+                    .unwrap_or(0),
+            );
+            levels.push(i);
+        }
+        let row = file
+            .and_then(|f| tree.find(&f))
+            .and_then(|i| tree.children(&folder).iter().position(|&k| k == i))
+            .unwrap_or(0);
+        Some((levels, picks, row))
+    }
+
+    // ── the save form ──
+
+    /// Ctrl+s at `path` on `row`: what is marked, or the row. Err: why
+    /// there is nothing to save.
+    pub fn begin_save(
+        &mut self,
+        path: &[usize],
+        row: Option<&Row>,
+        wake: &Waker,
+    ) -> Result<String, String> {
+        let Some(&t) = path.first() else {
+            return Err("open a repository first".into());
+        };
+        if self.save_running() {
+            return Err("a save is under way (Esc in its form stops it)".into());
+        }
+        let tree = self.tree_of(t).ok_or("not loaded yet")?.clone();
+        let mut marks = self
+            .opened
+            .get(&t)
+            .map(|o| o.marks.clone())
+            .unwrap_or_default();
+        if marks.is_empty() {
+            let base = self.folder_at(path).map(|(_, f)| f).unwrap_or_default();
+            match row {
+                Some(Row::Node { id, .. }) => match self.entry_of(*id) {
+                    Some((_, i, e)) if e.grabbable() => marks.push(Mark { idx: i, base }),
+                    Some((_, _, e)) => {
+                        return Err(format!("a {} can't be saved", e.why_not().unwrap_or("row")));
+                    }
+                    None => return Err("mark files or folders (Space), or pick one".into()),
+                },
+                _ => return Err("mark files or folders (Space), or pick one".into()),
+            }
+        }
+        let plan = plan(&tree, &marks);
+        if plan.files.is_empty() && plan.unlisted.is_empty() {
+            return Err("nothing there to save".into());
+        }
+        let mut form = SaveForm {
+            plan,
+            pane: None,
+            stage: SaveStage::Asking,
+            armed: false,
+            dest: None,
+        };
+        match self.ply.clone() {
+            Some(ply) => {
+                let (tx, wake) = (self.tx.clone(), wake.clone());
+                std::thread::spawn(move || {
+                    let pane = crate::ply::list(ply.as_ref(), "repos")
+                        .ok()
+                        .and_then(|s| focused_pane(&s));
+                    let _ = tx.send(Done::Pane(pane));
+                    wake();
+                });
+            }
+            None => {
+                form.stage = SaveStage::Editing {
+                    ready: Some("~/Downloads".into()),
+                };
+            }
+        }
+        self.save = Some(form);
+        Ok("finding your terminal's folder…".into())
+    }
+
+    /// The destination to start the field at, once (the panel then edits
+    /// it in its field).
+    pub fn take_form(&mut self) -> Option<String> {
+        self.receive();
+        match &mut self.save.as_mut()?.stage {
+            SaveStage::Editing { ready } => ready.take(),
+            _ => None,
+        }
+    }
+
+    /// Whether its files are being written now.
+    pub fn save_running(&self) -> bool {
+        matches!(
+            self.save.as_ref().map(|f| &f.stage),
+            Some(SaveStage::Running { .. })
+        )
+    }
+
+    /// Whether it is done (Enter opens the folder).
+    pub fn save_done(&self) -> bool {
+        matches!(
+            self.save.as_ref().map(|f| &f.stage),
+            Some(SaveStage::Done(_))
+        )
+    }
+
+    /// Left (`back`) or Right in the field: the next of the pane's
+    /// folder, `~/Downloads/<repo>` and the last destination.
+    pub fn cycle(&self, current: &str, back: bool) -> Option<String> {
+        let c = self.choices();
+        if c.is_empty() {
+            return None;
+        }
+        let n = c.len();
+        let next = match c.iter().position(|x| x == current.trim()) {
+            Some(i) if back => (i + n - 1) % n,
+            Some(i) => (i + 1) % n,
+            None if back => n - 1,
+            None => 0,
+        };
+        Some(c[next].clone())
+    }
+
+    /// The field's choices, each once.
+    pub fn choices(&self) -> Vec<String> {
+        let Some(f) = &self.save else {
+            return Vec::new();
+        };
+        let mut v: Vec<String> = Vec::new();
+        if let Some((_, cwd)) = &f.pane {
+            v.push(tilde(cwd, &self.home));
+        }
+        v.push(format!("~/Downloads/{}", f.plan.repo));
+        if !self.last_dest.is_empty() {
+            v.push(self.last_dest.clone());
+        }
+        github::each_once(&v)
+    }
+
+    /// Enter (`overwrite`: Ctrl+Enter) with `dest` in the field: a big
+    /// save asks first; then the files are written on a thread. Ok: the
+    /// footer line.
+    pub fn save(&mut self, dest: &str, overwrite: bool, wake: &Waker) -> Result<String, String> {
+        let gh = self
+            .gh()
+            .ok_or_else(|| GhError::Missing.row(&self.place.host))?;
+        let home = self.home.clone();
+        let f = self.save.as_mut().ok_or("nothing to save")?;
+        if matches!(f.stage, SaveStage::Running { .. } | SaveStage::Asking) {
+            return Err("saving…".into());
+        }
+        let dest = dest.trim();
+        if dest.is_empty() {
+            return Err("type where to save".into());
+        }
+        let root = expand(dest, &home);
+        if !root.is_absolute() {
+            return Err("type a folder from / or ~".into());
+        }
+        if f.plan.big() && !f.armed && !matches!(f.stage, SaveStage::Done(_)) {
+            f.armed = true;
+            return Ok(format!(
+                "{} files · {}: Enter again saves them",
+                f.plan.files.len(),
+                github::size_label(f.plan.bytes())
+            ));
+        }
+        let progress = Arc::new(Progress::default());
+        let cancel = Arc::new(AtomicBool::new(false));
+        f.stage = SaveStage::Running {
+            progress: progress.clone(),
+            cancel: cancel.clone(),
+        };
+        f.dest = Some(root.clone());
+        let plan = f.plan.clone();
+        let shown = tilde(&root.to_string_lossy(), &home);
+        self.last_dest = shown.clone();
+        let keep = shown.clone();
+        crate::config::try_update(|c| c.repos_last_dest = keep.clone());
+        let (tx, wake) = (self.tx.clone(), wake.clone());
+        std::thread::spawn(move || {
+            let s = run_save(&gh, &plan, &root, &shown, overwrite, &cancel, &progress);
+            let _ = tx.send(Done::Saved(s));
+            wake();
+        });
+        Ok(format!("saving to {}…", self.last_dest))
+    }
+
+    /// Esc in the form: a running save stops (true: the form stays);
+    /// otherwise the form goes (false).
+    pub fn cancel_save(&mut self) -> bool {
+        if let Some(SaveForm {
+            stage: SaveStage::Running { cancel, .. },
+            ..
+        }) = &self.save
+        {
+            cancel.store(true, Ordering::Relaxed);
+            self.status.push("stopping…".into());
+            return true;
+        }
+        self.save = None;
+        false
+    }
+
+    /// Enter once it is done: the folder in a new tab of the pane's Ply
+    /// session (Finder without one). Some(footer line); the form goes.
+    pub fn open_saved(&mut self) -> Option<String> {
+        let f = self.save.take()?;
+        let dest = f.dest?;
+        match (f.pane, self.ply.clone()) {
+            (Some((session, _)), Some(ply)) => {
+                let shell = std::env::var("SHELL")
+                    .ok()
+                    .filter(|s| s.starts_with('/'))
+                    .unwrap_or_else(|| "/bin/zsh".into());
+                let job = crate::ply::Job {
+                    place: crate::ply::Place::Tab(session.clone()),
+                    cwd: dest,
+                    title: f.plan.repo.clone(),
+                    keep: false,
+                    argv: vec![shell],
+                    path: std::env::var("PATH").ok(),
+                };
+                std::thread::spawn(move || {
+                    if let Err(e) = crate::ply::start_noted(ply.as_ref(), "repos", &job) {
+                        say!("repos: {e}");
+                    }
+                });
+                Some(format!("opening it in {session}"))
+            }
+            _ => {
+                let start = self.start.clone();
+                let p = dest.to_string_lossy().into_owned();
+                std::thread::spawn(move || {
+                    if let Err(e) = start.start(Path::new("/usr/bin/open"), &[p]) {
+                        say!("repos: open: {e}");
+                    }
+                });
+                Some("opening it in Finder".into())
+            }
+        }
+    }
+
+    /// The rows the form shows under the field (`dest`: what it holds).
+    pub fn save_rows(&self, dest: &str) -> Vec<Row> {
+        let Some(f) = &self.save else {
+            return Vec::new();
+        };
+        let mut v = vec![Self::node(
+            format!(
+                "Save {} to {}",
+                f.plan.summary(),
+                if dest.trim().is_empty() {
+                    "…"
+                } else {
+                    dest.trim()
+                }
+            ),
+            String::new(),
+            format!("{} @ {}", f.plan.repo, f.plan.r#ref),
+            SAVE_ID,
+            None,
+        )];
+        match &f.stage {
+            SaveStage::Asking => v.push(Self::info("finding your terminal's folder…")),
+            SaveStage::Editing { .. } => {
+                for (i, c) in self.choices().iter().enumerate() {
+                    let what = if Some(c.as_str())
+                        == f.pane
+                            .as_ref()
+                            .map(|(_, p)| tilde(p, &self.home))
+                            .as_deref()
+                    {
+                        "your terminal's folder"
+                    } else if c.starts_with("~/Downloads/") {
+                        "Downloads"
+                    } else {
+                        "last used"
+                    };
+                    let on = c == dest.trim();
+                    v.push(Self::node(
+                        c.clone(),
+                        what.into(),
+                        if on { "chosen".into() } else { String::new() },
+                        SAVE_ID | (i as u64 + 1),
+                        None,
+                    ));
+                }
+                if f.armed {
+                    v.push(Self::info(&format!(
+                        "{} files · {}: Enter again saves them",
+                        f.plan.files.len(),
+                        github::size_label(f.plan.bytes())
+                    )));
+                }
+            }
+            SaveStage::Running { progress, .. } => v.push(Self::info(&format!(
+                "saving {} of {} · {}",
+                progress.done.load(Ordering::Relaxed),
+                progress.total.load(Ordering::Relaxed),
+                github::size_label(progress.bytes.load(Ordering::Relaxed))
+            ))),
+            SaveStage::Done(s) => {
+                v.push(Self::info(&s.line()));
+                for (p, why) in s.refused.iter().chain(&s.failed).take(5) {
+                    v.push(Self::info(&format!("{p}: {why}")));
+                }
+                for p in s.exists.iter().take(5) {
+                    v.push(Self::info(&format!("{p}: there already")));
+                }
+            }
+        }
+        v
+    }
+
+    /// The form's footer.
+    pub fn save_keys(&self) -> String {
+        let m = crate::platform::MOD_LABEL;
+        match self.save.as_ref().map(|f| &f.stage) {
+            Some(SaveStage::Running { .. }) => "Esc stop".into(),
+            Some(SaveStage::Done(s)) => {
+                let mut v = vec!["Enter open the folder".to_string()];
+                if !s.exists.is_empty() {
+                    v.push(format!("{m}Enter overwrite"));
+                }
+                v.push("Esc close".into());
+                v.join("   ")
+            }
+            _ => {
+                format!("Enter save   Left Right choices   {m}Enter save, overwriting   Esc cancel")
+            }
+        }
+    }
+}
+
+impl Default for ReposSource {
+    fn default() -> Self {
+        ReposSource::new()
+    }
+}
+
+/// Whether typed text searches GitHub: words, `SEARCH_MIN` characters or
+/// more, not `owner/repo` or a link.
+fn searchable(q: &str, host: &str) -> bool {
+    let q = q.trim();
+    q.chars().count() >= SEARCH_MIN
+        && github::parse_slug(q).is_none()
+        && github::parse_link(q, host).is_none()
+}
+
+/// `s` cut to `n` characters with `…`.
+fn cut(s: &str, n: usize) -> String {
+    let s = s.trim();
+    if s.chars().count() <= n {
+        return s.to_string();
+    }
+    let mut t: String = s.chars().take(n.saturating_sub(1)).collect();
+    t.push('…');
+    t
+}
+
+/// A search hit's tag: `★ 28k · 2d`, `· private`.
+fn found_tag(f: &Found, now: i64) -> String {
+    let mut v = vec![github::stars(f.stars)];
+    let a = github::age(&f.updated, now);
+    if !a.is_empty() {
+        v.push(a);
+    }
+    if f.private {
+        v.push("private".into());
+    }
+    v.join(" · ")
+}
+
+/// Copy content `c` of `name` (text only): the footer line.
+fn copy_line(copier: &Copier, c: &Content, name: &str) -> String {
+    match c {
+        Content::Text(t) => match copier(t) {
+            Ok(()) => format!("copied {name} ({})", github::size_label(t.len() as u64)),
+            Err(e) => e,
+        },
+        other => format!(
+            "not copied: {}",
+            other.note().unwrap_or_else(|| "not text".into())
+        ),
+    }
+}
+
+impl Source for ReposSource {
+    fn id(&self) -> SourceId {
+        SourceId::Repos
+    }
+
+    fn name(&self) -> &str {
+        NAME
+    }
+
+    fn sections(&self) -> &[&str] {
+        &[]
+    }
+
+    /// Root search: none here (Browser's link row opens Repos).
+    fn rows(&self, _section: usize, _query: &str) -> Vec<Row> {
+        Vec::new()
+    }
+
+    fn activate(&self, row: &Row) -> Action {
+        match row {
+            Row::Node {
+                source: SourceId::Repos,
+                child: Some(c),
+                ..
+            } => Action::Descend(*c),
+            Row::Node {
+                source: SourceId::Repos,
+                id,
+                ..
+            } => match self.entry_of(*id) {
+                Some((_, _, e)) if e.grabbable() && !e.is_dir() => Action::Detail(*id),
+                _ => Action::Nothing,
+            },
+            _ => Action::Nothing,
+        }
+    }
+
+    fn is_tree(&self) -> bool {
+        true
+    }
+
+    fn rows_at(&self, path: &[usize], _section: usize, query: &str) -> Vec<Row> {
+        if path.is_empty() {
+            self.top_rows(query)
+        } else {
+            self.repo_rows(path, query)
+        }
+    }
+
+    fn crumbs(&self, path: &[usize]) -> Vec<String> {
+        let mut v = vec![NAME.to_string()];
+        if let Some((&t, _)) = path.split_first() {
+            match (self.tree_of(t), self.folder_at(path)) {
+                (Some(tree), Some((_, folder))) => {
+                    v.push(format!("{} @ {} /{folder}", tree.slug(), tree.r#ref))
+                }
+                _ => v.push(self.target(t).map(|x| x.label()).unwrap_or_default()),
+            }
+        }
+        v
+    }
+
+    fn detail(&self, id: u64) -> Option<Detail> {
+        let (_, _, e) = self.entry_of(id)?;
+        let body = match self.previews.get(&id) {
+            None | Some(Load::Idle) | Some(Load::Loading) => Body::Loading,
+            Some(Load::Ready(Err(e))) => Body::Failed(e.clone()),
+            Some(Load::Ready(Ok(Content::Text(t)))) if t.is_empty() => Body::Text {
+                text: "empty file".into(),
+                truncated: false,
+            },
+            Some(Load::Ready(Ok(Content::Text(t)))) => Body::Text {
+                text: t.clone(),
+                truncated: false,
+            },
+            Some(Load::Ready(Ok(c))) => Body::Text {
+                text: c.note().unwrap_or_default(),
+                truncated: false,
+            },
+        };
+        Some(Detail {
+            title: e.name().to_string(),
+            body,
+        })
+    }
+
+    /// Entered: trees older than `REPO_FRESH` and failed loads are asked
+    /// again when shown.
+    fn on_open(&mut self) {
+        self.receive();
+        let now = Instant::now();
+        for o in self.opened.values_mut() {
+            let stale = match &o.stage {
+                Stage::Ready { at, .. } => now.saturating_duration_since(*at) >= github::REPO_FRESH,
+                Stage::Failed { .. } => true,
+                _ => false,
+            };
+            if stale {
+                o.stage = Stage::Idle;
+                o.marks.clear();
+            }
+        }
+        self.version += 1;
+    }
+
+    fn visit(&mut self, path: &[usize], query: &str, wake: &Waker) {
+        self.receive();
+        let Some(&t) = path.first() else {
+            self.ask_clones(wake);
+            self.drive_search(query, wake);
+            return;
+        };
+        if let Some((_, sq)) = self.searching.take() {
+            sq.store(true, Ordering::Relaxed);
+            self.searching = Some((String::new(), sq));
+        }
+        let idle = self
+            .opened
+            .get(&t)
+            .is_none_or(|o| matches!(o.stage, Stage::Idle));
+        if idle {
+            self.start_load(t, wake);
+            return;
+        }
+        if let Some((_, folder)) = self.folder_at(path)
+            && self.tree_of(t).is_some_and(|tr| !tr.is_listed(&folder))
+        {
+            self.ask_folder(t, &folder, wake);
+        }
+    }
+
+    fn reload(&mut self, path: &[usize]) {
+        match path.first() {
+            None => {
+                self.clones = Load::Idle;
+                self.found = None;
+                self.typed.clear();
+            }
+            Some(&t) => {
+                let host = self.place.host.clone();
+                if let Some(target) = self.target(t) {
+                    self.repos
+                        .drop_key(&Cache::<()>::key(&host, &target.slug(), None));
+                }
+                if let Some(tree) = self.tree_of(t).cloned() {
+                    self.trees
+                        .drop_key(&Cache::<()>::key(&host, &tree.slug(), Some(&tree.r#ref)));
+                    // Back where it was once the tree is in again.
+                    let folder = self.folder_at(path).map(|(_, f)| f).unwrap_or_default();
+                    if !folder.is_empty() {
+                        self.jump = Some((t, folder, None));
+                    }
+                }
+                if let Some(o) = self.opened.get_mut(&t) {
+                    o.stage = Stage::Idle;
+                    o.folder_errors.clear();
+                }
+                self.version += 1;
+            }
+        }
+    }
+
+    fn open_detail(&mut self, id: u64, wake: &Waker) {
+        let Some((t, size, path)) = self
+            .entry_of(id)
+            .map(|(t, _, e)| (t, e.size, e.path.clone()))
+        else {
+            return;
+        };
+        if matches!(
+            self.previews.get(&id),
+            Some(Load::Ready(Ok(_))) | Some(Load::Loading)
+        ) {
+            return;
+        }
+        if size > github::PREVIEW_MAX {
+            self.previews
+                .insert(id, Load::Ready(Ok(Content::TooBig(size))));
+            return;
+        }
+        let (Some(gh), Some(tree)) = (self.gh(), self.tree_of(t).cloned()) else {
+            return;
+        };
+        let p = github::contents_path(&tree.owner, &tree.repo, &path, &tree.r#ref);
+        self.previews.insert(id, Load::Loading);
+        let (tx, wake) = (self.tx.clone(), wake.clone());
+        std::thread::spawn(move || {
+            let r = gh
+                .api(
+                    "contents",
+                    &p,
+                    true,
+                    github::PREVIEW_MAX as usize + 1,
+                    github::API_TIMEOUT,
+                    None,
+                )
+                .map(|b| github::content_of(&b))
+                .map_err(|e| e.row(&gh.host));
+            let _ = tx.send(Done::Preview(id, r));
+            wake();
+        });
+    }
+
+    fn close_detail(&mut self, id: u64) {
+        // A failed preview is asked again next time.
+        if matches!(self.previews.get(&id), Some(Load::Ready(Err(_)))) {
+            self.previews.remove(&id);
+        }
+        // Kept: at most a few previews (each at most 1 MB).
+        if self.previews.len() > 16 {
+            self.previews.retain(|k, _| *k == id);
+        }
+    }
+
+    fn on_hide(&mut self) {
+        if let Some((_, c)) = &self.searching {
+            c.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn copy_detail(&mut self, id: u64, wake: &Waker) -> Option<String> {
+        self.copy_contents(id, wake)
+    }
+
+    fn code_view(&self, id: u64) -> Option<CodeView> {
+        let (t, _, e) = self.entry_of(id)?;
+        let Some(Load::Ready(Ok(Content::Text(text)))) = self.previews.get(&id) else {
+            return None;
+        };
+        if text.is_empty() {
+            return None;
+        }
+        let tree = self.tree_of(t)?;
+        Some(CodeView {
+            file: e.path.clone(),
+            label: format!("{}/{}", tree.slug(), e.path),
+            first: 1,
+            lines: text.lines().count().max(1),
+            hit: 1,
+            link: self.raw_link(id),
+        })
+    }
+
+    fn detail_keys(&self, id: u64) -> Vec<String> {
+        if self.entry_of(id).is_none() {
+            return Vec::new();
+        }
+        vec![
+            format!("{}p raw link", crate::platform::MOD_LABEL),
+            "Shift+Enter on GitHub".into(),
+        ]
+    }
+
+    fn take_status(&mut self) -> Option<String> {
+        self.receive();
+        (!self.status.is_empty()).then(|| self.status.remove(0))
+    }
+
+    fn take_preselect(&mut self, _path: &[usize]) -> Option<usize> {
+        None
+    }
+}
+
+#[cfg(test)]
+#[path = "repos_tests.rs"]
+pub(crate) mod tests;

@@ -4729,6 +4729,7 @@ fn a_code_hits_lines_are_a_code_view_and_its_row_is_coloured() {
             first: 20,
             lines: 9,
             hit: 20,
+            link: None,
         })
     );
     assert!(body_text(&k.detail(hit).unwrap().body).starts_with("def main() -> None:\n"));

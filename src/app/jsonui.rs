@@ -266,6 +266,14 @@ impl PluckApp {
         };
         let mut said: Option<String> = None;
         let mut open_kludge = false;
+        // 3.29.0: a Repos file's preview copies the file itself (Ctrl+c)
+        // and opens nothing in Kludge (it is not on this Mac).
+        let repos_file = self
+            .detail
+            .as_ref()
+            .filter(|d| d.source == SourceId::Repos)
+            .map(|d| d.id);
+        let mut copy_file = false;
         // Code (3.20.0): Alt+Down / Alt+Up, Ctrl+Shift+e at a line.
         let mut step_hit: Option<bool> = None;
         let mut open_at: Option<u32> = None;
@@ -305,10 +313,13 @@ impl PluckApp {
             let mut moved = false;
             let code = v.code.is_some();
             if code {
-                if only(Key::ArrowDown, true) {
-                    step_hit = Some(true);
-                } else if only(Key::ArrowUp, true) {
-                    step_hit = Some(false);
+                // Alt+Down / Alt+Up: the next hit (a Repos file has none).
+                if repos_file.is_none() {
+                    if only(Key::ArrowDown, true) {
+                        step_hit = Some(true);
+                    } else if only(Key::ArrowUp, true) {
+                        step_hit = Some(false);
+                    }
                 }
                 // Shift with a move selects lines.
                 for (k, f) in [
@@ -392,14 +403,21 @@ impl PluckApp {
                     said = Some(v.copy_lines());
                 }
                 if chord(Key::P, false) {
-                    let place = format!("{}:{}", cv.label, v.line_number(&cv));
+                    // A Repos file: its raw link (3.29.0).
+                    let place = cv
+                        .link
+                        .clone()
+                        .unwrap_or_else(|| format!("{}:{}", cv.label, v.line_number(&cv)));
                     said = Some(match paste::copy_text(&place, true) {
                         Ok(()) => format!("copied {place}"),
                         Err(e) => e,
                     });
                 }
-                // Ctrl+c: the code, not Kludge's notes below it.
-                if chord(Key::C, false) {
+                // Ctrl+c: the code, not Kludge's notes below it; a Repos
+                // file's own text.
+                if repos_file.is_some() && chord(Key::C, false) {
+                    copy_file = true;
+                } else if chord(Key::C, false) {
                     let all: Vec<String> = (0..doc.code).map(|i| doc.shown(i, false)).collect();
                     let n = all.len();
                     said = Some(
@@ -411,7 +429,7 @@ impl PluckApp {
                         },
                     );
                 }
-                if chord(Key::E, true) {
+                if repos_file.is_none() && chord(Key::E, true) {
                     open_at = Some(v.line_number(&cv));
                 }
             } else {
@@ -434,6 +452,14 @@ impl PluckApp {
                     open_kludge = true;
                 }
             }
+        }
+        if let Some(id) = repos_file.filter(|_| copy_file) {
+            let wake = self.waker(ctx);
+            said = self
+                .registry
+                .repos
+                .as_mut()
+                .and_then(|r| r.copy_contents(id, &wake));
         }
         if let Some(s) = said {
             self.say(s);
@@ -755,6 +781,20 @@ impl PluckApp {
         let m = MOD_LABEL;
         if self.json_view().is_some_and(|v| v.find.is_some()) {
             return vec!["Enter next   Shift+Enter previous   Esc close find".into()];
+        }
+        // A Repos file (3.29.0).
+        if self.code_view().is_some()
+            && self
+                .detail
+                .as_ref()
+                .is_some_and(|d| d.source == SourceId::Repos)
+        {
+            return vec![
+                format!("{m}f find"),
+                format!("{m}y line"),
+                format!("{m}p raw link"),
+                "Shift+Enter on GitHub".into(),
+            ];
         }
         // Code (3.20.0); the rest are in the code index's Help.
         if self.code_view().is_some() {

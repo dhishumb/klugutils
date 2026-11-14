@@ -5961,6 +5961,7 @@ impl Source for KludgeSource {
             } else {
                 first
             },
+            link: None,
         })
     }
 

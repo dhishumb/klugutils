@@ -1,5 +1,96 @@
 # Changelog
 
+## v3.29.0 — 2026-11-13
+
+- **Repos: browse a GitHub repository and grab what you need, without
+  cloning.** "can you take a look and maybe see if can build a sort of
+  ghgrab in pluck"; "i do like the idea of not cloning the repo and just
+  seeing what i need quickly like it does without going through the
+  steps of opening a broswer typing url then fiding repo and then
+  looking for file." A new entry, **Code › Repos** ("browse a GitHub repo
+  without cloning"; `repos`, `github`, `ghgrab` find it from the main
+  menu). Everything goes through `gh` on the same host as Pull requests
+  (Settings › Browser, else Ermine's extras.toml, else `github.com`;
+  `GH_HOST` on every call), so an Enterprise login works with no new
+  setup; Pluck never runs `gh auth`.
+  - **Getting to a repository:** Repos' top lists `From clipboard: …`
+    when the newest clip is a link on the host, the last 10 repositories
+    browsed (`recent`; `Ctrl+Backspace` forgets one) and the clones
+    Pull requests' scan finds (`clone`). Typed `owner/repo` or a link is
+    a row of its own, first. Typed words (3 characters or more) search
+    GitHub (`gh search repos --json … --limit 20 -- <words>`) once you
+    stop typing for 400 ms; a newer text cancels the search running and
+    starts when it has ended, so typing never has two `gh` going. A row
+    is `owner/repo  description`, `★ 28k · 2d` at the right.
+  - **From elsewhere:** a GitHub link typed in Browser or at the main
+    menu offers `Browse owner/repo/path in Repos`; `Ctrl+g` on a pull
+    request row (Browser, Pull requests, the main menu) opens its code
+    at its head branch (`gh api repos/o/r/pulls/N`: `head.repo` and
+    `head.ref`), so a fork's pull request opens the fork.
+  - **The repository:** one `gh api repos/o/r` (the default branch, when
+    no ref is given) and one `git/trees/<ref>?recursive=1`, kept by the
+    daemon for 10 minutes per repository and ref (`Ctrl+r` asks again).
+    Folders first; `Enter` goes in, `Left` (or `Backspace` with nothing
+    typed) goes back. The search field reads `Search Repos ›
+    tokio-rs/axum @ main /axum/src`. A link's ref may hold a `/`
+    (`tree/feature/x/src`): it is the longest branch or tag the link
+    starts with (`git/matching-refs/heads/…` and `tags/…`), else the
+    first segment. A ref GitHub does not have says `no branch or tag …`
+    and offers `Open owner/repo at main`; a repository that is not there
+    says `not found, or no access on <host>`.
+  - **Typing finds any file in the repository**, not just this folder:
+    each word in order (`rout mod` finds `axum/src/routing/mod.rs`),
+    names that start with the text first, 200 rows at most. Submodules
+    and symlinks are grey and can't be grabbed. A tree GitHub cuts short
+    (`truncated`) is listed one folder at a time (`contents`), and the
+    search says it covers only the folders opened.
+  - **Preview:** `Enter` on a file opens it in the code view (coloured,
+    expanded; `gh api …/contents/<path>?ref=<ref>`, GitHub's raw media
+    type, at most 1 MB). A binary file says `binary · 47.1 KB`, a Git LFS
+    pointer `LFS pointer · 128.9 KB` (the real file is not fetched), a
+    file over 1 MB `too big to preview` (not fetched). `Esc` comes back
+    with the search and the row kept.
+  - **Copy, in the list or the preview:** `Ctrl+c` the file's text (at
+    most 1 MB; a clip like any other), `Ctrl+p` its raw link
+    (`raw.githubusercontent.com/o/r/<ref>/<path>`, or
+    `<host>/o/r/raw/<ref>/<path>` on Enterprise; on a folder its page).
+    `Shift+Enter` opens the file's or folder's page in a pane of the
+    browser.
+  - **Mark and save:** `Space` (nothing typed) marks a file or a folder
+    (a folder is everything under it; the footer counts them); `Ctrl+s`
+    saves what is marked, or the row. The save form is the search field:
+    **Destination**, starting at the folder of the focused pane of your
+    most recently used Ply session (`ply ls --json`), else `~/Downloads`;
+    `Left` and `Right` go through that folder, `~/Downloads/<repo>` and
+    the last destination; type any other. Above it: `Save 2 files and 1
+    folder (43 files) · 212 KB to …`. Each file keeps its path below the
+    folder it was marked in; a lone file goes straight in. Nothing is
+    overwritten: files already there are skipped and listed (`1 exists,
+    skipped · Ctrl+Enter overwrites`). More than 500 files or 100 MB asks
+    for a second `Enter`. Four downloads at a time, the count in the
+    form; `Esc` stops (what is written stays). Done, `Enter` opens the
+    folder in a new tab of that Ply session (Finder without one).
+  - **Safety:** a path with `..`, an absolute path, a NUL, `\` or `:` is
+    refused; folders are made one at a time and a symlink on the way, or
+    where a file goes, is refused, so nothing lands outside the
+    destination; files are created new (`O_EXCL`, `O_NOFOLLOW`) unless
+    overwriting, mode 644, and nothing runs from them. Owner, repository,
+    ref and path are checked and percent-encoded into the API path, each
+    `gh` value its own argument, never a shell. The log has `api repo`,
+    `api tree`, `api contents`, `search repos`, the exit codes, the
+    counts and the times; never a file's contents, and no path past
+    `owner/repo`.
+  - **Live, read-only, on the home Mac** (gh 2.92.0, github.com,
+    tokio-rs/axum, release build): repo call 545 ms, tree call 498 ms
+    (162 KB, 697 paths, not truncated, indexed in 1 ms); the whole-repo
+    search 0.03–0.19 ms per keystroke of `rout mod` (5.1 ms at worst on
+    a made-up 100,000-path tree); a 27.1 KB preview in 382 ms; saving
+    `axum/src/routing` (16 files, 211.9 KB) into a scratch folder in
+    1531 ms, and again 0 written, 16 there, no call. Enterprise and
+    private repositories are tested with fakes only.
+  - Settings: `repos_recent` and `repos_last_dest` are written by the
+    panel; Repos has no settings of its own.
+
 ## v3.28.0 — 2026-11-13
 
 - **Browser's top is a jump list.** "seconding the browser stuff is just

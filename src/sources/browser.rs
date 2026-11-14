@@ -230,6 +230,8 @@ const MORE_ID: u64 = 1 << 54;
 const MORE_PRS_ID: u64 = 1 << 53;
 /// 3.28.0: one of Pull requests' lists (its index below).
 const LIST_ID: u64 = 1 << 52;
+/// 3.29.0: `Browse owner/repo/path in Repos` (a GitHub link typed).
+const REPO_ID: u64 = 1 << 51;
 /// The top's own rows (3.28.0).
 const NEW_TAB_ID: u64 = TOP_ID | 1;
 const MARKS_ROW_ID: u64 = TOP_ID | 2;
@@ -265,7 +267,8 @@ const KINDS: u64 = TOP_ID
     | JIRA_ID
     | MORE_ID
     | MORE_PRS_ID
-    | LIST_ID;
+    | LIST_ID
+    | REPO_ID;
 /// `issei settings get jira-url --json`: the store opens without the
 /// Keychain asking.
 const JIRA_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1164,6 +1167,12 @@ pub enum Op {
         url: String,
         to: Where,
     },
+    /// A GitHub page Repos built (3.29.0: Shift+Enter on a file or
+    /// folder).
+    Page {
+        url: String,
+        to: Where,
+    },
     /// Ermine is not running: start it.
     Start,
     /// Nothing to run: this footer line.
@@ -1304,7 +1313,8 @@ impl Driver {
             Op::Search { url, to }
             | Op::Bookmark { url, to }
             | Op::Jira { url, to }
-            | Op::Pr { url, to } => {
+            | Op::Pr { url, to }
+            | Op::Page { url, to } => {
                 if !installed {
                     return match to {
                         Where::Private => Err(PRIVATE_NO_ERMINE.into()),
@@ -1720,9 +1730,9 @@ impl BrowserSource {
                 .collect();
         }
         let t = Typed::new(q);
-        let mut out: Vec<Row> = (0..self.engines.len())
-            .filter_map(|i| self.engine_row(i, q))
-            .collect();
+        // 3.29.0: a GitHub link, browsed in Repos.
+        let mut out: Vec<Row> = self.repo_row(q).into_iter().collect();
+        out.extend((0..self.engines.len()).filter_map(|i| self.engine_row(i, q)));
         if let Load::Ready(tabs) = &self.tabs
             && self.running == Some(true)
         {
@@ -1862,6 +1872,40 @@ impl BrowserSource {
         }
     }
 
+    /// `Browse owner/repo/path in Repos` for a GitHub link on the host
+    /// typed (3.29.0): Enter opens Repos there (the panel reads the link
+    /// from the field).
+    fn repo_row(&self, q: &str) -> Option<Row> {
+        let l = github::parse_link(q, &self.place.host)?;
+        Some(self.node(
+            &format!("Browse {} in Repos", l.label()),
+            "Enter: see its files without cloning",
+            REPO_ID,
+            None,
+        ))
+    }
+
+    /// A pull request row's repository and number (3.29.0: Ctrl+g opens
+    /// its code in Repos).
+    pub fn pr_of(&self, row: &Row) -> Option<(String, u64)> {
+        let Row::Node {
+            source: SourceId::Browser,
+            id,
+            text,
+            child: None,
+            ..
+        } = row
+        else {
+            return None;
+        };
+        if *id == INFO_ID || id & PR_ID == 0 {
+            return None;
+        }
+        let label = text.split("  ").next()?;
+        let (repo, n) = label.rsplit_once('#')?;
+        Some((repo.to_string(), n.parse().ok()?))
+    }
+
     /// A pull request row's URL: the cached one, else built from the host.
     fn pr_url(&self, id: u64, text: &str) -> Option<String> {
         let label = text.split("  ").next()?;
@@ -1987,6 +2031,7 @@ impl BrowserSource {
         if looks_url(q) && !is_jump_label(q) {
             out.push(self.node(&format!("Open: {q}"), self.open_hint(), OPEN_ID, None));
         }
+        out.extend(self.repo_row(q));
         if let Load::Ready(tabs) = &self.tabs
             && !self.down()
         {
@@ -2478,7 +2523,18 @@ impl BrowserSource {
 
     /// The footer's keys for `row`: the three on a row that opens a page.
     pub fn keys(&self, row: Option<&Row>) -> Vec<String> {
+        // 3.29.0: a pull request's code, in Repos.
+        let code = row
+            .and_then(|r| self.pr_of(r))
+            .map(|_| format!("{}g browse its code", crate::platform::MOD_LABEL));
+        let mut v = self.row_keys(row);
+        v.extend(code);
+        v
+    }
+
+    fn row_keys(&self, row: Option<&Row>) -> Vec<String> {
         match row {
+            Some(Row::Node { id: REPO_ID, .. }) => vec!["Enter browse in Repos".into()],
             Some(Row::Node {
                 id, child: None, ..
             }) if self.opens(*id) => {
@@ -2548,6 +2604,11 @@ impl Source for BrowserSource {
                 id: MORE_PRS_ID,
                 ..
             } => Action::DescendSearching(TOP_PRS),
+            Row::Node {
+                source: SourceId::Browser,
+                id: REPO_ID,
+                ..
+            } => Action::Repos(super::repos::Op::OpenTyped),
             _ => self
                 .op(row, Where::Tab)
                 .map_or(Action::Nothing, Action::Browser),
@@ -4618,7 +4679,7 @@ pub(crate) mod tests {
                 to: Where::Tab
             })
         );
-        assert_eq!(b.keys(Some(r)).len(), 3);
+        assert_eq!(b.keys(Some(r)).len(), 4, "and 3.29.0's Ctrl+g");
     }
 
     #[test]
@@ -4792,7 +4853,8 @@ pub(crate) mod tests {
             [
                 "Enter new tab",
                 "Shift+Enter new pane",
-                "Ctrl+Enter private"
+                "Ctrl+Enter private",
+                "Ctrl+g browse its code"
             ]
         );
         cli.calls.lock().unwrap().clear();

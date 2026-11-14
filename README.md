@@ -37,8 +37,8 @@ short-lived clients that talk to it over a private Unix socket
   their own tab) and a one-line footer of keys.
 - **A launcher, too** — `Ctrl+Shift+Space` opens the panel one level up, on the
   main menu (3.22.0: grouped, named by what each entry does): **Clipboard**,
-  **Notes**, **Browser**, then **Code** (search code, ask, knowledge notes,
-  open the editor), **Data & cloud** (cloud storage, databases, HTTP),
+  **Notes**, **Browser**, then **Code** (repos, search code, ask,
+  knowledge notes, open the editor), **Data & cloud** (cloud storage, databases, HTTP),
   **Run** (projects, containers, artifacts) and **System** (windows,
   processes, settings). Typing there searches everything at once, the old
   product names included (`kludge`, `issei`, `tatami`); `Enter`/`Right`
@@ -61,6 +61,17 @@ short-lived clients that talk to it over a private Unix socket
   main menu add the Search rows and three tabs, bookmarks and pull
   requests at most. Without Ermine, searches and pull requests open in
   the default browser.
+- **Repos** (Code › Repos, 3.29.0) — browse a GitHub repository and
+  grab files without cloning, through `gh`: recent repositories, your
+  clones, a link from the clipboard, `owner/repo` or a link typed, or
+  words to search GitHub. Inside, folders first; typing finds any file
+  in the repository (`rout mod`); `Enter` previews a file in the code
+  view, `Ctrl+c` copies its text, `Ctrl+p` its raw link, `Shift+Enter`
+  opens it on GitHub. `Space` marks, `Ctrl+s` saves into your terminal's
+  folder, `~/Downloads/<repo>` or the last place (`Left`/`Right`), never
+  overwriting unless `Ctrl+Enter`. `Ctrl+g` on a pull request opens its
+  branch there; a GitHub link typed in Browser offers `Browse … in
+  Repos`.
 - **Notes** — `Ctrl+Shift+n` (or `pluck note`) opens the panel as a
   small editor: a label, `Enter`, the body; `Esc` or `Ctrl+Enter` saves,
   and it autosaves a second after you stop typing. The **Notes** source

@@ -7,7 +7,7 @@
 //! Clipboard          copy history
 //! Notes              quick notes
 //! Browser            tabs, panes, search the web
-//! Code             › search code, ask, knowledge notes, open the editor
+//! Code             › repos, search code, ask, knowledge notes, open the editor
 //! Data & cloud     › cloud storage, databases, HTTP requests
 //! Run              › projects, containers, artifacts
 //! System           › windows, processes, settings
@@ -66,6 +66,7 @@ pub enum EntryId {
     Clipboard,
     Notes,
     Browser,
+    Repos,
     SearchCode,
     Ask,
     KnowledgeNotes,
@@ -151,9 +152,19 @@ pub const GROUPS: [Group; 4] = [
     Group {
         id: GroupId::Code,
         label: "Code",
-        hint: "search code, ask, knowledge notes, open the editor",
+        hint: "repos, search code, ask, knowledge notes, open the editor",
         aliases: &["kludge"],
         members: &[
+            // 3.29.0: "a sort of ghgrab in pluck" (the user). In Code, not
+            // at the root: the root with a pending menu fits the panel's
+            // 8 rows (3.22.0), and a ninth would scroll.
+            entry(
+                EntryId::Repos,
+                "Repos",
+                "browse a GitHub repo without cloning",
+                &["github", "gh", "ghgrab", "repository", "download"],
+                Target::Source(SourceId::Repos),
+            ),
             entry(
                 EntryId::SearchCode,
                 "Search code",

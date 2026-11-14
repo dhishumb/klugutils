@@ -168,6 +168,49 @@ fn run_full(
     cancel: Option<&AtomicBool>,
     cap: usize,
 ) -> (Option<i32>, Result<Output, Failure>) {
+    let (code, r) = run_raw(bin, args, input, env, timeout, cancel, cap);
+    (
+        code,
+        r.map(|o| Output {
+            text: String::from_utf8_lossy(&o.bytes).into_owned(),
+            truncated: o.truncated,
+            stderr: o.stderr,
+        }),
+    )
+}
+
+/// What `run_bytes` read from stdout: the bytes as they came (3.29.0: a
+/// file's raw contents, which may not be text).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawOutput {
+    pub bytes: Vec<u8>,
+    /// Stdout went past the cap; `bytes` holds its first `cap` bytes.
+    pub truncated: bool,
+    pub stderr: String,
+}
+
+/// `run_env` with a cancel flag and a cap, stdout kept as bytes (3.29.0:
+/// `gh api` with GitHub's raw media type, for Repos' preview and saves).
+pub fn run_bytes(
+    bin: &Path,
+    args: &[&str],
+    env: &[(String, String)],
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+    cap: usize,
+) -> (Option<i32>, Result<RawOutput, Failure>) {
+    run_raw(bin, args, None, env, timeout, cancel, cap)
+}
+
+fn run_raw(
+    bin: &Path,
+    args: &[&str],
+    input: Option<&[u8]>,
+    env: &[(String, String)],
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+    cap: usize,
+) -> (Option<i32>, Result<RawOutput, Failure>) {
     let mut child = match spawn(bin, args, input, env) {
         Ok(c) => c,
         Err(f) => return (None, Err(f)),
@@ -219,8 +262,8 @@ fn run_full(
     let (stdout, truncated) = out.join().unwrap_or_default();
     let (stderr, _) = err.join().unwrap_or_default();
     let result = if status.success() {
-        Ok(Output {
-            text: String::from_utf8_lossy(&stdout).into_owned(),
+        Ok(RawOutput {
+            bytes: stdout,
             truncated,
             stderr: String::from_utf8_lossy(&stderr).into_owned(),
         })

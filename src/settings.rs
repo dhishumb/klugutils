@@ -605,7 +605,8 @@ impl Form {
              assigned to userid. Left empty, Issei's jira-url is used. Pull requests: gh search \
              prs on the GitHub host (Mine, Waiting on my review, My repos: the clones under the \
              roots, four levels deep; Orgs: the orgs above), cached 5 minutes, Ctrl+r refreshes. \
-             Pluck never runs gh auth: log in with gh auth login --hostname <host> in a terminal.",
+             Code › Repos browses a repository on the same host without a clone (Ctrl+g on a \
+             pull request opens its branch there). Pluck never runs gh auth: log in with gh auth login --hostname <host> in a terminal.",
         );
     }
 }

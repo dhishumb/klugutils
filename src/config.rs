@@ -169,6 +169,13 @@ pub struct Config {
     /// The orgs Pull requests › Orgs lists (3.28.0). Empty: that row says
     /// to set them.
     pub browser_pr_orgs: Vec<String>,
+    /// Repos' recent list (3.29.0): the last repositories browsed,
+    /// `owner/repo`, newest first, at most 10. Written by the panel
+    /// (Ctrl+Backspace on a row forgets it).
+    pub repos_recent: Vec<String>,
+    /// The folder Repos last saved into (3.29.0, `~` for home): one of
+    /// the save form's choices. Written by the panel.
+    pub repos_last_dest: String,
     /// The root said once (3.22.0) that the menu is grouped now.
     pub seen_menu_322: bool,
     /// The expanded viewer's size (3.22.0) as fractions of the visible
@@ -279,6 +286,8 @@ impl Default for Config {
             browser_github_host: String::new(),
             browser_repo_roots: Vec::new(),
             browser_pr_orgs: Vec::new(),
+            repos_recent: Vec::new(),
+            repos_last_dest: String::new(),
             seen_menu_322: false,
             viewer_width: Frac(0.72),
             viewer_height: Frac(0.78),

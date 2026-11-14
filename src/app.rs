@@ -43,6 +43,7 @@ use crate::{Event, focus, notes, paste, terminal};
 mod editor;
 mod jsonui;
 mod preview;
+mod repos;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
@@ -64,6 +65,10 @@ enum Mode {
     /// The search field is the value of the open source's key, drawn as
     /// a password for a secret until Ctrl+e (`value_shown`).
     KeyValue,
+    /// The search field is Repos' save destination (3.29.0): Left and
+    /// Right go through its choices, Enter saves, Ctrl+Enter overwrites,
+    /// Esc stops a save or closes the form. The list is the form's rows.
+    RepoSave,
 }
 
 /// Where the panel is: the main menu, a group of it (3.22.0), or inside
@@ -566,6 +571,7 @@ fn hint_text(view: &View, reg: &Registry, mode: Mode) -> String {
                 .unwrap_or_default(),
             _ => String::new(),
         },
+        Mode::RepoSave => "Destination: a folder (Left and Right: the choices below)".into(),
         Mode::Search => match view {
             View::Root => "Search".into(),
             // The Browser's top (3.23.0): what typing does.
@@ -577,6 +583,12 @@ fn hint_text(view: &View, reg: &Registry, mode: Mode) -> String {
                 .browser
                 .as_ref()
                 .map_or_else(|| "Search".into(), |b| b.search_hint()),
+            // Repos' top (3.29.0): what typing does.
+            View::In {
+                source: SourceId::Repos,
+                trail,
+                ..
+            } if trail.path.is_empty() => sources::repos::TOP_HINT.into(),
             View::Group { id, .. } => format!("Search {}", root::group_of(*id).label),
             View::In { source, trail, .. } => match reg.get(*source) {
                 Some(s) if s.is_tree() => format!("Search {}", s.crumbs(&trail.path).join(" › ")),
@@ -827,6 +839,8 @@ pub struct PluckApp {
     form_ui: FormUi,
     /// Where Esc in the Import curl or the Edit and send form goes.
     form_back: Option<(View, usize)>,
+    /// What the field held before Repos' save form took it (3.29.0).
+    repo_typed: Option<String>,
     edit_ui: EditUi,
     /// The root's once-only footer (3.22.0) shows on this root.
     menu_note: bool,
@@ -930,6 +944,10 @@ impl PluckApp {
                         &cfg.browser_pr_orgs,
                     );
                 }
+                if let Some(rp) = r.repos.as_mut() {
+                    rp.set_github(&cfg.browser_github_host, &cfg.browser_repo_roots);
+                    rp.set_state(&cfg.repos_recent, &cfg.repos_last_dest);
+                }
                 r
             },
             mode: Mode::Search,
@@ -958,6 +976,7 @@ impl PluckApp {
             notes_gen: u64::MAX,
             form_ui: FormUi::new(),
             form_back: None,
+            repo_typed: None,
             edit_ui: EditUi::new(),
             menu_note: false,
             frame_size: None,
@@ -1023,6 +1042,7 @@ impl PluckApp {
             notes_gen: u64::MAX,
             form_ui: FormUi::new(),
             form_back: None,
+            repo_typed: None,
             edit_ui: EditUi::new(),
             menu_note: false,
             frame_size: None,
@@ -1076,6 +1096,10 @@ impl PluckApp {
                     &self.cfg.browser_pr_orgs,
                 );
             }
+            if let Some(r) = self.registry.repos.as_mut() {
+                r.set_github(&self.cfg.browser_github_host, &self.cfg.browser_repo_roots);
+                r.set_state(&self.cfg.repos_recent, &self.cfg.repos_last_dest);
+            }
         }
         let pref = match self.cfg.theme {
             Theme::Auto => ThemePreference::System,
@@ -1110,6 +1134,11 @@ impl PluckApp {
                 if let Some(h) = self.registry.http.as_mut() {
                     h.set_clipboard_curl(curl);
                     h.set_clipboard_token(token);
+                }
+                // 3.29.0: Repos offers the newest clip when it is a link.
+                let newest = newest_text(&snap.items);
+                if let Some(r) = self.registry.repos.as_mut() {
+                    r.set_clip(newest.as_deref());
                 }
             }
         }
@@ -1257,6 +1286,15 @@ impl PluckApp {
     fn rows(&self) -> Vec<Row> {
         let q = match self.mode {
             Mode::Search => self.query.trim(),
+            // 3.29.0: Repos' save form shows its own rows.
+            Mode::RepoSave => {
+                return self
+                    .registry
+                    .repos
+                    .as_ref()
+                    .map(|r| r.save_rows(&self.query))
+                    .unwrap_or_default();
+            }
             Mode::SaveSecret { .. } | Mode::Rename { .. } | Mode::KeyName | Mode::KeyValue => "",
         };
         match &self.view {
@@ -1293,6 +1331,15 @@ impl PluckApp {
         {
             h.close_edit_form();
         }
+        // Repos' save form (3.29.0) goes with the view (a save under way
+        // goes on, and says when it is done).
+        if self.mode == Mode::RepoSave
+            && let Some(r) = self.registry.repos.as_mut()
+            && !r.save_running()
+        {
+            r.cancel_save();
+        }
+        self.repo_typed = None;
         self.view = view;
         if let View::Note { id, .. } = self.view {
             let (label, body, mono) = id
@@ -1510,6 +1557,9 @@ impl PluckApp {
             self.selected = row;
             self.scroll_to_selected = true;
         }
+        // Repos (3.29.0): a link's levels once its tree is in; the save
+        // form once its destination is known.
+        self.drive_repos();
         // A run or a go-to that reached Ply's window (3.22.1): the panel
         // hides, as losing the focus to it used to make it. Every tree's
         // flag is taken, so one from an earlier show never fires later.
@@ -3020,6 +3070,7 @@ impl PluckApp {
             Action::Drill(id) => self.drill(id),
             Action::Menu(node) => self.open_node(ctx, node),
             Action::Browser(op) => self.browser_op(ctx, op),
+            Action::Repos(op) => self.repos_op(op),
             Action::OpenNote(id) => {
                 let from = match self.view {
                     View::In { from_root, .. } => NoteFrom::List { from_root },
@@ -4530,6 +4581,22 @@ impl PluckApp {
             self.leave_detail(ctx);
             return;
         }
+        // Shift+Enter in a Repos preview (3.29.0): the file's page, in a
+        // pane of the browser.
+        if let Some(OpenDetail {
+            source: SourceId::Repos,
+            id,
+        }) = self.detail
+            && let Some(op) = self
+                .registry
+                .repos
+                .as_ref()
+                .and_then(|r| r.page_op(id, &[]))
+            && consume(Modifiers::SHIFT, Key::Enter)
+        {
+            self.browser_op(ctx, op);
+            return;
+        }
         // Ctrl+Shift+e on a request's detail: Open in Kludge (3.19.0).
         if let Some(OpenDetail {
             source: SourceId::Http,
@@ -4609,6 +4676,14 @@ impl PluckApp {
                     None => "nothing to copy yet".to_string(),
                 },
             };
+            self.status = Some((msg, Instant::now()));
+        }
+        // Ctrl+p in a Repos preview that is not code (3.29.0): the raw
+        // link (the code view's own Ctrl+p copies it there).
+        if source == SourceId::Repos
+            && chord(Key::P)
+            && let Some(msg) = self.registry.repos.as_ref().and_then(|r| r.copy_link(id))
+        {
             self.status = Some((msg, Instant::now()));
         }
         // Ctrl+j (3.18.0) copies a JSON body pretty-printed.
@@ -5027,6 +5102,10 @@ impl PluckApp {
             self.handle_detail_keys(ctx);
             return;
         }
+        if self.mode == Mode::RepoSave {
+            self.handle_repo_save_keys(ctx);
+            return;
+        }
         let consume = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
         // The panel's leader is Control, labelled "Ctrl+" (3.4.1; ⌘ is
         // accepted too on macOS, unlabelled). The letters are mnemonic:
@@ -5127,10 +5206,14 @@ impl PluckApp {
             }
             // Left goes back up (a tree level, then the root), but only with
             // an empty search: otherwise it moves the caret, as in any text
-            // field.
+            // field. 3.29.0: in a repository Backspace with nothing typed
+            // goes up too.
             if (self.opened_from_root() || self.depth() > 0)
                 && self.query.is_empty()
-                && consume(Modifiers::NONE, Key::ArrowLeft)
+                && (consume(Modifiers::NONE, Key::ArrowLeft)
+                    || (self.open_source() == Some(SourceId::Repos)
+                        && self.depth() > 0
+                        && consume(Modifiers::NONE, Key::Backspace)))
             {
                 if !self.ascend() {
                     self.go_root();
@@ -5211,6 +5294,7 @@ impl PluckApp {
                     || self.kludge_chords(ctx, selected, &chord, &shift_chord)
                     || self.issei_chords(ctx, selected, &chord)
                     || self.artifactory_chords(ctx, selected, &chord)
+                    || self.repos_chords(ctx, selected, &chord)
                 {
                     return;
                 }
@@ -5345,6 +5429,56 @@ impl PluckApp {
             self.kludge_op(ctx, SourceId::Http, op);
             return;
         }
+        // Repos (3.29.0): Space with nothing typed marks a file or a
+        // folder (taken from the input, so the field never gets it);
+        // Shift+Enter opens a row's page in a pane of the browser.
+        if self.mode == Mode::Search && self.open_source() == Some(SourceId::Repos) {
+            let path = self
+                .view
+                .trail()
+                .map(|t| t.path.clone())
+                .unwrap_or_default();
+            let row = items.get(self.selected);
+            if self.query.is_empty()
+                && !path.is_empty()
+                && let Some(r) = row
+                && self
+                    .registry
+                    .repos
+                    .as_ref()
+                    .is_some_and(|rp| rp.is_entry(r))
+                && ctx.input_mut(|i| {
+                    let had = i.consume_key(Modifiers::NONE, Key::Space);
+                    i.events
+                        .retain(|e| !matches!(e, egui::Event::Text(t) if t == " "));
+                    had
+                })
+            {
+                if let Some(msg) = self
+                    .registry
+                    .repos
+                    .as_mut()
+                    .and_then(|rp| rp.toggle_mark(&path, r))
+                {
+                    self.status = Some((msg, Instant::now()));
+                }
+                return;
+            }
+            let id = match row {
+                Some(Row::Node { id, .. }) => *id,
+                _ => sources::repos::INFO_ID,
+            };
+            if let Some(op) = self
+                .registry
+                .repos
+                .as_ref()
+                .and_then(|rp| rp.page_op(id, &path))
+                && consume(Modifiers::SHIFT, Key::Enter)
+            {
+                self.browser_op(ctx, op);
+                return;
+            }
+        }
         // Shift+Enter on a Browser row (3.22.0): a new pane, not a tab.
         // Before Enter, which matches it too (Shift is not checked).
         if self.mode == Mode::Search
@@ -5400,6 +5534,7 @@ impl PluckApp {
                         self.status = Some((msg, Instant::now()));
                     }
                 }
+                Mode::RepoSave => {}
                 Mode::Rename { id, is_secret } => {
                     let label = self.query.trim().to_string();
                     let ok = if is_secret {
@@ -5519,7 +5654,7 @@ impl PluckApp {
         let hint = match (&self.view, self.mode) {
             (
                 View::In {
-                    source: SourceId::Browser,
+                    source: SourceId::Browser | SourceId::Repos,
                     trail,
                     ..
                 },
@@ -5694,6 +5829,14 @@ impl PluckApp {
         match self.mode {
             Mode::Search => {}
             Mode::KeyName => return "Enter next: its value   Esc cancel".to_string(),
+            Mode::RepoSave => {
+                return self
+                    .registry
+                    .repos
+                    .as_ref()
+                    .map(|r| r.save_keys())
+                    .unwrap_or_default();
+            }
             Mode::KeyValue => {
                 let secret = self.editor().and_then(|e| e.edit_secret()) == Some(true);
                 let mut v = vec![
@@ -5819,6 +5962,18 @@ impl PluckApp {
                 .as_ref()
                 .map(|b| b.keys(self.rows().get(self.selected)))
                 .unwrap_or_default(),
+            Some(SourceId::Repos) => {
+                let path = self
+                    .view
+                    .trail()
+                    .map(|t| t.path.clone())
+                    .unwrap_or_default();
+                self.registry
+                    .repos
+                    .as_ref()
+                    .map(|r| r.keys(&path, self.rows().get(self.selected)))
+                    .unwrap_or_default()
+            }
             Some(id @ (SourceId::Kludge | SourceId::Http)) => {
                 match (self.registry.kludge_of(id), self.rows().get(self.selected)) {
                     (Some(k), Some(row)) => k.keys(row),
@@ -6499,6 +6654,19 @@ fn curl_of(row: &Row) -> Option<String> {
     }
 }
 
+/// The newest text item on the clipboard (3.29.0: Repos' `From
+/// clipboard` row when it is a GitHub link).
+fn newest_text(items: &[Item]) -> Option<String> {
+    items
+        .iter()
+        .filter_map(|e| match &e.kind {
+            Kind::Text(t) => Some((e.captured_at, t)),
+            _ => None,
+        })
+        .max_by_key(|(at, _)| *at)
+        .map(|(_, t)| t.trim().to_string())
+}
+
 /// The newest text item on the clipboard that is a curl command.
 fn newest_curl(items: &[Item]) -> Option<String> {
     items
@@ -6872,6 +7040,7 @@ mod tests {
             issei: None,
             artifactory: None,
             browser: None,
+            repos: None,
             menu: Some(MenuSource::new(
                 7,
                 vec!["alpha".into(), "beta".into()],
@@ -7350,6 +7519,7 @@ mod tests {
                 },
                 Mode::KeyName,
                 Mode::KeyValue,
+                Mode::RepoSave,
             ] {
                 app.enter_view(v.clone());
                 app.mode = mode;
@@ -9730,6 +9900,13 @@ mod tests {
         ));
         let (b, cli, start) = crate::sources::browser::tests::fake(false);
         reg.browser = Some(b);
+        // 3.29.0: Repos, with no gh (nothing runs).
+        reg.repos = Some(crate::sources::ReposSource::with(
+            None,
+            None,
+            start.clone(),
+            Arc::new(|_: &str| Ok(())),
+        ));
         (reg, cli, start)
     }
 
@@ -9792,13 +9969,79 @@ mod tests {
         assert_eq!(root::len_on_show(none, false), 4);
     }
 
+    /// 3.29.0: a GitHub link typed in the main menu opens Repos at its
+    /// folder; Left and Backspace go up; Space marks; Ctrl+s opens the
+    /// save form in the field; Right picks a choice; Esc gives the field
+    /// back.
+    #[cfg(unix)]
+    #[test]
+    fn a_typed_link_opens_repos_at_its_folder_and_the_save_form_takes_the_field() {
+        use crate::sources::repos::tests as rt;
+        let ctx = egui::Context::default();
+        let gh = rt::FakeGh::new("app-repos", rt::axum_routes());
+        let (r, _) = rt::source(Some(&gh), None);
+        let (mut reg, _, _) = full_registry();
+        reg.repos = Some(r);
+        let mut app = PluckApp::for_test(reg);
+        app.enter_view(View::Root);
+        app.query = "https://github.com/tokio-rs/axum/tree/main/axum/src".into();
+        let browse = "Browse tokio-rs/axum/axum/src in Repos";
+        app.selected = texts(&app)
+            .iter()
+            .position(|t| t == browse)
+            .expect("the main menu offers the link");
+        key(&mut app, &ctx, Key::Enter);
+        assert_eq!(app.open_source(), Some(SourceId::Repos));
+        settle_app(&mut app, &ctx, |a| path(a).len() == 3);
+        assert_eq!(texts(&app), ["routing/", "lib.rs"]);
+        // Left goes up to axum, Backspace (nothing typed) to the top, the
+        // folder it came from highlighted.
+        key(&mut app, &ctx, Key::ArrowLeft);
+        assert_eq!(path(&app).len(), 2);
+        assert_eq!(texts(&app)[0], "src/");
+        key(&mut app, &ctx, Key::Backspace);
+        assert_eq!(path(&app).len(), 1);
+        assert_eq!(texts(&app)[app.selected], "axum/");
+        // Space marks a file; the footer counts it.
+        app.selected = texts(&app).iter().position(|t| t == "Cargo.toml").unwrap();
+        key(&mut app, &ctx, Key::Space);
+        assert!(
+            app.footer_text().starts_with("1 marked"),
+            "{}",
+            app.footer_text()
+        );
+        // Ctrl+s: the form, the field its destination (no Ply: Downloads).
+        press(&mut app, &ctx, Key::S, Modifiers::CTRL);
+        settle_app(&mut app, &ctx, |a| a.mode == Mode::RepoSave);
+        assert_eq!(app.query, "~/Downloads");
+        assert_eq!(texts(&app)[0], "Save 1 file · 1.6 KB to ~/Downloads");
+        assert!(app.footer_text().contains("Left Right choices"));
+        key(&mut app, &ctx, Key::ArrowRight);
+        assert_eq!(app.query, "~/Downloads/axum");
+        key(&mut app, &ctx, Key::Escape);
+        assert_eq!(app.mode, Mode::Search);
+        assert_eq!(app.query, "");
+        assert_eq!(path(&app).len(), 1, "the form went, the level stayed");
+        assert!(
+            gh.calls().iter().all(|c| c.starts_with("api ")),
+            "{:?}",
+            gh.calls()
+        );
+    }
+
     #[test]
     fn groups_list_their_members_in_order_and_hide_when_empty() {
         let (reg, _, _) = full_registry();
         let g = |reg: &Registry, id| menu_texts(&root::group_rows(reg, id, ""));
         assert_eq!(
             g(&reg, GroupId::Code),
-            ["Search code", "Ask", "Knowledge notes", "Open editor"]
+            [
+                "Repos",
+                "Search code",
+                "Ask",
+                "Knowledge notes",
+                "Open editor"
+            ]
         );
         assert_eq!(g(&reg, GroupId::Data), ["Cloud", "Databases", "HTTP"]);
         assert_eq!(
@@ -9821,7 +10064,7 @@ mod tests {
         assert_eq!(root, ["Clipboard", "Notes", "Run", "System"]);
         assert!(!root.contains(&"Code".to_string()), "no Kludge: no Code");
         // The hotkey's group sizes from detection too.
-        assert_eq!(root::group_len_on_show(|_| true, GroupId::Code), 4);
+        assert_eq!(root::group_len_on_show(|_| true, GroupId::Code), 5);
     }
 
     #[test]
@@ -10761,6 +11004,7 @@ mod tests {
             SourceId::Http,
             SourceId::Issei,
             SourceId::Browser,
+            SourceId::Repos,
             SourceId::Containers,
             SourceId::Processes,
             SourceId::Notes,
