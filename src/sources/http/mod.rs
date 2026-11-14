@@ -43,6 +43,19 @@
 //! as a JSON patch on stdin; masked values stay masked and are never
 //! sent back changed; nothing is saved to Kludge.
 //!
+//! 3.30.0 (plan `docs/plans/pluck-http-edit-in-place.md`): "when using
+//! http once i get to the point where i see the request i am trying to
+//! run, i cant edit it at run time" ... "i went to collections, opened a
+//! request and pressed enter and then right before ctrl enter" (the
+//! user). Enter on a request opens Edit and send itself (`ENTER_OPEN`);
+//! Ctrl+Enter sends from it (nothing changed: `{}`, as saved). The
+//! request as sent (`http show`: resolved, secrets masked, Ctrl+e shows
+//! them) is `Ctrl+d` from the form (`AS_SENT_KEY`), and Esc goes back to
+//! the form with what was typed in it. A flow and `As saved` open the
+//! form the same way; Ctrl+Enter on any of them sends at once.
+//! Ctrl+Shift+Enter and Shift+Enter still open the form. Before Kludge
+//! 7.3.0, Enter is the request as sent, as it was.
+//!
 //! Flows (3.26.0, Kludge 8.1.0, plan `docs/plans/pluck-flows-export-jira.md`):
 //! "i have a collection to run workflows. the endpoints are two
 //! excuteFlow/{{flowid}} and previewFlowid{{flowid}}. i need a way to
@@ -115,6 +128,11 @@ pub const EDIT: (u32, u32, u32) = (7, 3, 0);
 pub const OPEN_REQUEST: (u32, u32, u32) = (7, 4, 0);
 /// What Open in Kludge says with an older Kludge (`kl http`: the tab).
 pub const OPEN_OLDER: &str = "Kludge 7.4.0 opens the request itself";
+/// A request row's Enter (3.30.0): the form, ready to edit.
+pub const ENTER_OPEN: &str = "Enter open (edit before sending)";
+/// The key in Edit and send that shows the request as sent (3.30.0); Esc
+/// (or the key again) comes back to the form.
+pub const AS_SENT_KEY: &str = "d";
 /// A body bigger than this is shown as it came, not formatted.
 pub const PRETTY_CAP: usize = 2 * 1024 * 1024;
 /// Most of a send's `--json` answer kept (Kludge cuts a body at 16 MB;
@@ -128,10 +146,14 @@ pub const NO_RUNPROVIDER: &str =
 pub const HELP: &str = "\
 HTTP in Pluck (3.18.0): Kludge's HTTP verbs, the same kludge CLI.
 
-  Collections    Enter: the request as sent (secrets masked; Ctrl+e shows them)
-                 Ctrl+Enter: send it (a collection or folder: run it)
-                 Ctrl+Shift+Enter: Edit and send (Kludge 7.3.0): method, URL,
-                   headers, body; sent once, nothing saved to Kludge
+  Collections    Enter: open the request, ready to edit (Kludge 7.3.0): auth,
+                   method, URL, headers, body; Ctrl+Enter there sends it once
+                   (nothing changed: as saved); nothing is saved to Kludge
+                   Ctrl+d there: the request as sent (resolved, secrets
+                   masked; Ctrl+e shows them); Esc: back to the form, as typed
+                 Ctrl+Enter: send it at once (a collection or folder: run it)
+                 Ctrl+Shift+Enter: the same form as Enter (before Kludge
+                   7.3.0, Enter shows the request as sent)
                  Ctrl+c: copy as curl   Ctrl+t: copy its token   Ctrl+o: last send
                  Ctrl+Shift+e: open it in Kludge's HTTP tab (Kludge 7.4.0;
                    before, the tab), where the Ply place picker says
@@ -173,7 +195,8 @@ HTTP in Pluck (3.18.0): Kludge's HTTP verbs, the same kludge CLI.
                  a body, extra headers) lists them under each request they
                  apply to (tag flows). Enter on the request: As saved, then
                  each flow, its vars dim (FLOW_ID=1234)
-                 Enter: send with it (--entry)   Shift+Enter: edit and send
+                 Enter: open it, ready to edit (filled from the flow)
+                 Ctrl+Enter: send with it at once (--entry)
                  Ctrl+Backspace twice: delete it   As saved: no flow
                  Ctrl+Enter on the request still sends it as saved
   Import curl into a collection  (Kludge 8.1.0) a curl that matches one of its
@@ -629,7 +652,7 @@ impl KludgeSource {
     }
 
     /// `Ctrl+Shift+Enter` on a request row or in its detail: Edit and
-    /// send.
+    /// send (3.30.0: Enter does the same; this stays as an alias).
     pub fn ctrl_shift_enter(&self, id: u64) -> Option<Op> {
         let n = self.node_index(id)?;
         if matches!(self.nodes[n].item, Item::Request { .. }) {
@@ -776,6 +799,13 @@ impl KludgeSource {
     #[cfg(test)]
     pub fn version_known(&self) -> Option<(u32, u32, u32)> {
         self.version
+    }
+
+    /// Enter on a request opens Edit and send (3.30.0): HTTP's tree, and
+    /// a Kludge that takes `--edit` (7.3.0). Otherwise Enter is the
+    /// request as sent, as before.
+    pub fn opens_editable(&self) -> bool {
+        self.menu == Menu::Http && self.edit_refused().is_none()
     }
 
     /// Why Edit and send cannot run with this Kludge (None: it can).
@@ -992,6 +1022,7 @@ impl KludgeSource {
 
     /// Shift+Enter on a flow (3.26.0): Edit and send, filled from `http
     /// show <path> --entry <name> --json`; on `As saved`, the request's.
+    /// 3.30.0: Enter does the same; this stays as an alias.
     pub fn shift_enter(&self, id: u64) -> Option<Op> {
         let n = self.node_index(id)?;
         match &self.nodes[n].item {
@@ -1092,14 +1123,24 @@ impl KludgeSource {
                 format!("{m}c copy curl"),
                 format!("{m}Shift+e open in Kludge"),
             ],
-            Item::Entry { .. } => vec![
-                "Enter send with it".into(),
-                "Shift+Enter edit and send".into(),
+            // 3.30.0: Enter opens it editable; Ctrl+Enter sends at once.
+            Item::Entry { path, .. } => vec![
+                ENTER_OPEN.into(),
+                if super::kludge::costs_money(path) {
+                    format!("{m}Enter send with it (twice: costs money)")
+                } else {
+                    format!("{m}Enter send with it")
+                },
                 format!("{m}Backspace delete"),
             ],
-            Item::AsSaved { .. } => vec![
-                "Enter send as saved".into(),
-                "Shift+Enter edit and send".into(),
+            Item::AsSaved { of } => vec![
+                ENTER_OPEN.into(),
+                match self.nodes.get(*of).map(|x| &x.item) {
+                    Some(Item::Request { path }) if super::kludge::costs_money(path) => {
+                        format!("{m}Enter send as saved (twice: costs money)")
+                    }
+                    _ => format!("{m}Enter send as saved"),
+                },
             ],
             Item::ExportAs { .. } => vec!["Enter export it to ~/Downloads".into()],
             _ => return None,

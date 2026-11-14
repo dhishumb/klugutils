@@ -3703,18 +3703,30 @@ impl KludgeSource {
                 .then(|| format!("{m}o last {what}"))
         };
         let mut v: Vec<String> = match &node.item {
-            Item::Request { path } => vec![
-                "Enter details".into(),
-                if costs_money(path) {
+            // 3.30.0: Enter opens the request editable (Edit and send);
+            // before Kludge 7.3.0 it is the request as sent, as before.
+            Item::Request { path } => {
+                let editable = self.opens_editable();
+                let mut v = vec![if editable {
+                    super::http::ENTER_OPEN.to_string()
+                } else {
+                    "Enter details".to_string()
+                }];
+                v.push(if costs_money(path) {
                     format!("{m}Enter send (twice: costs money)")
                 } else {
                     format!("{m}Enter send")
-                },
-                format!("{m}Shift+Enter edit and send"),
-                format!("{m}c copy curl"),
-                format!("{m}t copy token"),
-                format!("{m}Shift+e open in Kludge"),
-            ],
+                });
+                if !editable {
+                    v.push(format!("{m}Shift+Enter edit and send"));
+                }
+                v.extend([
+                    format!("{m}c copy curl"),
+                    format!("{m}t copy token"),
+                    format!("{m}Shift+e open in Kludge"),
+                ]);
+                v
+            }
             Item::Provider { .. } => vec!["Enter body".into(), format!("{m}Enter send")],
             Item::Runprovider { .. } => vec!["Enter use it".into()],
             Item::Preset { .. } => vec!["Enter fetch and show".into(), format!("{m}c copy token")],
@@ -3962,7 +3974,14 @@ impl KludgeSource {
             Item::LinkUrl { .. } | Item::LinkPreset { .. } => self.act(Op::ImportLink(n)),
             Item::LinkPaste { .. } => self.act(Op::LinkToken(n)),
             Item::LinkDone { collection } => self.act(Op::OpenCollection(collection.clone())),
-            // 3.26.0: a flow sends with it, `As saved` without; an export.
+            // 3.30.0: Enter on a request, a flow or `As saved` opens it
+            // editable (Edit and send; Ctrl+Enter sends from there).
+            Item::Request { .. } | Item::Entry { .. } if self.opens_editable() => {
+                self.act(Op::EditSend(n))
+            }
+            Item::AsSaved { of } if self.opens_editable() => self.act(Op::EditSend(*of)),
+            // Before Kludge 7.3.0 (never with flows, 8.1.0): a flow sends
+            // with it, `As saved` without; an export.
             Item::Entry { .. } => self.act(Op::Run(n)),
             Item::AsSaved { of } => self.act(Op::Run(*of)),
             Item::ExportAs { .. } => self.act(Op::Export(n)),
@@ -5659,6 +5678,12 @@ impl Source for KludgeSource {
                 a.extend(p);
                 a
             }
+            // 3.30.0: a flow's request as sent (Edit and send's Ctrl+d).
+            Item::Entry { path, name, .. } => {
+                let mut a = s(&["http", "show", path, "--entry", name]);
+                a.extend(p);
+                a
+            }
             Item::Note { id } => s(&["notes", "show", id, "--raw"]),
             Item::Hit { show: Some(t), .. } => s(&["kg", "show", t, "--json"]),
             Item::History { id } => s(&["http", "history", "show", id]),
@@ -5820,7 +5845,7 @@ impl Source for KludgeSource {
             return false;
         }
         match self.node_of(id).map(|n| &n.item) {
-            Some(Item::Request { .. }) => true,
+            Some(Item::Request { .. } | Item::Entry { .. }) => true,
             Some(Item::History { .. }) => {
                 self.revealed == Some(id)
                     || matches!(self.details.get(&id), Some(DetailState::Masked(..)))
@@ -6127,6 +6152,11 @@ impl KludgeSource {
         match &self.node_of(id)?.item {
             Item::Request { path } => {
                 let mut a = s(&["http", "show", path, "--reveal"]);
+                a.extend(self.pflag());
+                Some((a, "request"))
+            }
+            Item::Entry { path, name, .. } => {
+                let mut a = s(&["http", "show", path, "--entry", name, "--reveal"]);
                 a.extend(self.pflag());
                 Some((a, "request"))
             }

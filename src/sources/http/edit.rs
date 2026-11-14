@@ -30,6 +30,14 @@
 //! token is in the stdin patch only. Off As saved, a hand edit of the
 //! `Authorization` header is moot (Kludge's auth wins): that row is dim,
 //! "set by Auth". Before 7.7.0 there is no Auth row.
+//!
+//! 3.30.0: "when using http once i get to the point where i see the
+//! request i am trying to run, i cant edit it at run time" (the user,
+//! after Enter on a request, then Ctrl+Enter). Enter on a request, a flow
+//! or `As saved` opens this form (Ctrl+Shift+Enter and Shift+Enter still
+//! do); left alone, Ctrl+Enter sends `{}`, as Enter then Ctrl+Enter did.
+//! The request as sent (`http show`, resolved, masked) is `Ctrl+d` away,
+//! and Esc there comes back to the form as it was typed.
 
 use serde::Deserialize;
 use zeroize::Zeroizing;
@@ -587,8 +595,9 @@ pub fn shown(text: &str) -> Result<Original, String> {
 }
 
 impl KludgeSource {
-    /// `Ctrl+Shift+Enter` on request node `n`: the form, filled once
-    /// `http show --json` answers. Err: why it cannot (an older Kludge).
+    /// Enter (3.30.0) or `Ctrl+Shift+Enter` on request node `n`: the
+    /// form, filled once `http show --json` answers. Err: why it cannot
+    /// (an older Kludge).
     pub fn begin_edit_send(&mut self, n: usize, wake: &Waker) -> Result<(), String> {
         if let Some(why) = self.edit_refused() {
             return Err(why);

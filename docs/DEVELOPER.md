@@ -1762,6 +1762,27 @@ each:
     added; the fork's owner renamed), `gh-spec-api-tree-truncated.json`
     is spec. The fake `gh` is a `/bin/sh` script with a `case` per route
     (`repos_tests.rs`), any other call a 404 as gh says it.
+46. **Enter opens a request editable (3.30.0, plan
+    `docs/plans/pluck-http-edit-in-place.md`).** `activate_node` gives
+    `Op::EditSend` for a request, a flow and `As saved` when
+    `opens_editable` (HTTP's tree, Kludge 7.3.0); otherwise a request is
+    `Action::Detail` and a flow `Op::Run`, as before. The request as
+    sent is the ordinary detail of the form's node, opened over
+    `View::EditSend` (`Ctrl+d`, `AS_SENT_KEY`): the view stays
+    `EditSend`, so the form in `KludgeSource::edit_send` lives on, and
+    `in_edit` is `edit_open() && detail.is_none()`, `as_sent` the
+    other half. What closes the form keys on `edit_open` (`enter_view`,
+    `hide`, `open_edit_form`, `drive_edit`, `wanted_rows`;
+    `reading_kind` is `edit` for both, so the frame does not move).
+    `handle_as_sent_keys` takes Esc, Left, `Ctrl+d` and
+    `Ctrl+Shift+Enter` back to the form (`back_to_edit`: the detail
+    dropped, masked again) and `Ctrl+Enter` to `edit_submit`, before
+    `handle_detail_keys` sees them (its Ctrl+Enter would send the
+    request as saved, its Ctrl+Shift+Enter would start a new form). A
+    flow's request as sent is `http show <path> --entry <name>` (and
+    `--reveal`). `Ctrl+d` because egui's `TextEdit` binds no `Ctrl+D`
+    (it takes Ctrl+A/E/B/F/N/P, H, K, U, W) and it reads "details", the
+    old `Enter details`.
 40. **The expanded viewer (3.22.0).** "cant we increase the size of the
     viewing area. sort of like a floating pane." One window, resized: a
     reading view (`reading_kind`: `edit`, `code`, `ask`, `run`, `json`,

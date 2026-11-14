@@ -144,8 +144,10 @@ fn http_loads_on_first_visit_then_nests() {
     assert_eq!(ls, 1);
 }
 
+/// Before Kludge 7.3.0 (here: a version the fake does not give); from
+/// 7.3.0 Enter opens Edit and send (3.30.0).
 #[test]
-fn enter_on_a_request_shows_http_show_and_ctrl_enter_sends_in_a_run() {
+fn before_7_3_enter_on_a_request_shows_http_show_and_ctrl_enter_sends_in_a_run() {
     let (mut k, _) = fake_http();
     settle(&mut k, &[1], "", |k| !loading(k, &[1]));
     let row = k.rows_at(&[1, 1, 0], 0, "").remove(0);
@@ -1310,8 +1312,24 @@ fn edit_and_send_needs_kludge_7_3_and_sends_only_what_changed_on_stdin() {
         Err("Edit and send needs Kludge 7.3.0 (this is 7.2.0)".into())
     );
     assert!(k.edit_form().is_none());
-    // 7.3.0: the form, from `http show --json` (masked, never --reveal).
+    // 7.2.0: Enter is the request as sent.
+    assert_eq!(k.keys(&row)[0], "Enter details");
+    assert_eq!(k.activate(&row), Action::Detail(n));
+    // 7.3.0 (3.30.0): Enter opens the form; Ctrl+Shift+Enter, its alias,
+    // is no longer on the row.
     k.version = Some((7, 3, 0));
+    assert_eq!(
+        k.keys(&row)[..2],
+        ["Enter open (edit before sending)", "Ctrl+Enter send"]
+    );
+    assert!(
+        !k.keys(&row)
+            .contains(&"Ctrl+Shift+Enter edit and send".to_string())
+    );
+    assert_eq!(k.activate(&row), Action::Http(Op::EditSend(n as usize)));
+    assert_eq!(k.ctrl_shift_enter(n), Some(Op::EditSend(n as usize)));
+    assert_eq!(k.ctrl_enter(n), Some(Op::Run(n as usize)));
+    // The form, from `http show --json` (masked, never --reveal).
     k.begin_edit_send(n as usize, &waker()).unwrap();
     drive_edit(&mut k, |k| {
         k.edit_form().unwrap().state != super::edit::EditState::Loading
@@ -2155,8 +2173,8 @@ fn only_a_collection_with_flows_opens_a_request_and_one_call_per_level() {
             args(&["http", "entries", "flows/executeFlow", "--json"])
         ]
     );
-    // A collection with none is as before: its requests show their
-    // details on Enter.
+    // A collection with none is as before: its requests are leaves
+    // (3.30.0: Enter opens one editable).
     settle(&mut k, &[COLLECTIONS, 1], "", |_| {
         entries_calls(&f).len() == 3
     });
@@ -2171,7 +2189,10 @@ fn only_a_collection_with_flows_opens_a_request_and_one_call_per_level() {
     );
     let ping = k.rows_at(&[COLLECTIONS, 1, 0], 0, "").remove(0);
     assert!(matches!(&ping, Row::Node { child: None, .. }));
-    assert_eq!(k.activate(&ping), Action::Detail(id_of(&ping)));
+    assert_eq!(
+        k.activate(&ping),
+        Action::Http(Op::EditSend(id_of(&ping) as usize))
+    );
     // `http ls` again (an import): asked again on the next entry.
     k.reload_http();
     flows_level(&mut k);
@@ -2195,6 +2216,8 @@ fn before_kludge_8_1_no_request_lists_flows_and_nothing_is_asked() {
     assert!(entries_calls(&f).is_empty());
 }
 
+/// 3.30.0: Enter on a flow or `As saved` opens it editable; Ctrl+Enter
+/// sends with it (or without) at once.
 #[test]
 fn a_flow_sends_with_entry_shift_enter_edits_it_and_as_saved_sends_without() {
     let (mut k, f) = fake_http();
@@ -2204,14 +2227,22 @@ fn a_flow_sends_with_entry_shift_enter_edits_it_and_as_saved_sends_without() {
     assert_eq!(
         k.keys(flow),
         [
-            "Enter send with it",
-            "Shift+Enter edit and send",
+            "Enter open (edit before sending)",
+            "Ctrl+Enter send with it",
             "Ctrl+Backspace delete"
         ]
     );
-    // Enter: `http send <path> --entry <name>`, in a run view.
+    assert_eq!(
+        k.keys(saved),
+        [
+            "Enter open (edit before sending)",
+            "Ctrl+Enter send as saved"
+        ]
+    );
+    // Enter: the form; Ctrl+Enter: `http send <path> --entry <name>`, in
+    // a run view.
     let n = id_of(flow) as usize;
-    assert_eq!(k.activate(flow), Action::Http(Op::Run(n)));
+    assert_eq!(k.activate(flow), Action::Http(Op::EditSend(n)));
     assert_eq!(k.ctrl_enter(n as u64), Some(Op::Run(n)));
     let id = k.start_run(n, &waker()).unwrap();
     let d = finished(&mut k, id);
@@ -2232,10 +2263,43 @@ fn a_flow_sends_with_entry_shift_enter_edits_it_and_as_saved_sends_without() {
             "nightly-sync"
         ])
     );
-    // As saved: the request's own send, no `--entry`.
-    let Action::Http(Op::Run(of)) = k.activate(saved) else {
-        panic!("As saved sends")
+    // As saved: Enter the request's form; Ctrl+Enter its own send, no
+    // `--entry`.
+    let Action::Http(Op::EditSend(of)) = k.activate(saved) else {
+        panic!("As saved opens the request's form")
     };
+    assert_eq!(k.ctrl_enter(id_of(saved)), Some(Op::Run(of)));
+    // The flow's request as sent (the form's Ctrl+d, 3.30.0): `http show
+    // --entry`, masked; Ctrl+e asks again with `--reveal`.
+    k.open_detail(n as u64, &waker());
+    let d = loaded(&mut k, n as u64);
+    assert_eq!(
+        d.body,
+        Body::Text {
+            text: "GET flows/executeFlow with nightly-sync: X-Api-Key: ********".into(),
+            truncated: false
+        }
+    );
+    assert!(calls(&f).contains(&args(&[
+        "http",
+        "show",
+        "flows/executeFlow",
+        "--entry",
+        "nightly-sync"
+    ])));
+    assert!(k.can_reveal(n as u64));
+    assert_eq!(
+        k.reveal_args(n as u64).map(|(a, _)| a),
+        Some(args(&[
+            "http",
+            "show",
+            "flows/executeFlow",
+            "--entry",
+            "nightly-sync",
+            "--reveal"
+        ]))
+    );
+    k.close_detail(n as u64);
     assert_eq!(
         k.nodes[of].item,
         Item::Request {

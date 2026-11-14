@@ -1117,7 +1117,7 @@ work as described under [Kludge](#kludge).
 | Menu | What it does |
 | --- | --- |
 | **Profile: local** | The profile HTTP uses (`--profile`). `Enter` lists `kludge profile list`; picking one saves it as `http_profile`; **Kludge's active** follows Kludge's own `[profiles] active`. |
-| **Collections** | Your collections, folders and requests (`kludge http ls`). `Ctrl+Enter` on a collection or folder runs every request in it (`kludge http run`, with `--env <profile>` when you picked one under Profile) into a run view: a line per step (`PASS  GET  ping  200  0 ms`), then `run …: 1 passed, 1 failed`, which the footer repeats; `Ctrl+o` shows the last run; its grey tag says how it ended. On a request: `Enter` shows it as it would be sent, `{{KEY}}` resolved and secrets masked (`http show`); `Ctrl+e` there shows it with the secrets (`http show --reveal`), and `Ctrl+c` copies it that way; `Ctrl+Enter` sends it (`http send -i`) into a run view, the headers and body as received with auth headers and cookies hidden — never `Enter`, because some requests cost money; `Ctrl+o` shows the last send; `Ctrl+c` copies it as curl; `Ctrl+t` copies its bearer token. |
+| **Collections** | Your collections, folders and requests (`kludge http ls`). `Ctrl+Enter` on a collection or folder runs every request in it (`kludge http run`, with `--env <profile>` when you picked one under Profile) into a run view: a line per step (`PASS  GET  ping  200  0 ms`), then `run …: 1 passed, 1 failed`, which the footer repeats; `Ctrl+o` shows the last run; its grey tag says how it ended. On a request: `Enter` opens it ready to edit (3.30.0: **Edit and send**, below; Kludge 7.3.0), and `Ctrl+Enter` there sends it; `Ctrl+d` in the form shows it as it would be sent, `{{KEY}}` resolved and secrets masked (`http show`), which is what `Enter` shows with an older Kludge; `Ctrl+e` there shows it with the secrets (`http show --reveal`), and `Ctrl+c` copies it that way; `Ctrl+Enter` on the row sends it at once (`http send -i`) into a run view, the headers and body as received with auth headers and cookies hidden — never `Enter`, because some requests cost money; `Ctrl+o` shows the last send; `Ctrl+c` copies it as curl; `Ctrl+t` copies its bearer token. |
 | **Token presets** | The profile's token presets (`kludge http presets`): each with its expiry, grant and host (`expires in 54m · client_credentials · login.example.com`, or `no token cached`). `Enter` fetches the token (`http token --preset`, Kludge caches it so later sends are fast) and shows it, hidden until `Ctrl+e`, with its source and expiry; `Ctrl+c` fetches it and copies it; **Fetch all** fetches each in turn (`3 fetched, 1 failed`). A copied token or curl command is kept out of Pluck's history. With a Kludge older than 5.18.0 the level says `needs a newer Kludge (update Kludge)`. |
 | **History** | The last 50 sends (`kludge http history -n 50 --json`), newest first. `Enter` shows one, with its secrets hidden until `Ctrl+e`. |
 | **Providers** | Kludge's runprovider bodies (below). |
@@ -1150,12 +1150,15 @@ headers, kept beside the collection, never as a request.
 
   | Key | On a flow | On **As saved** |
   | --- | --- | --- |
-  | `Enter` | send it with the flow (`kludge http send <request> --entry <name>`), into a run view, as any send | send the request as saved |
-  | `Shift+Enter` | Edit and send, filled from the flow (`http show <request> --entry <name>`), sent with `--entry <name> --edit -`; the Auth row as always | Edit and send the request |
+  | `Enter` | (3.30.0) open it ready to edit: Edit and send, filled from the flow (`http show <request> --entry <name> --json`), sent with `--entry <name> --edit -`; the Auth row as always; `Ctrl+d` there shows it as sent (`http show <request> --entry <name>`) | open the request ready to edit |
+  | `Ctrl+Enter` | send it with the flow at once (`kludge http send <request> --entry <name>`), into a run view, as any send | send the request as saved |
+  | `Shift+Enter` | the same as `Enter` (before 3.30.0 the only way) | the same as `Enter` |
   | `Ctrl+Backspace` twice | delete the flow (`kludge http entries delete <collection> <name>`) | — |
 
-  On the request's own row `Ctrl+Enter` still sends it as saved, and
-  `Ctrl+Shift+Enter`, `Ctrl+c` and `Ctrl+Shift+e` work as before. A value
+  The rule everywhere: `Enter` shows the request ready to edit, and
+  `Ctrl+Enter` sends. On the request's own row `Enter` lists its flows,
+  `Ctrl+Enter` still sends it as saved, and `Ctrl+Shift+Enter`, `Ctrl+c`
+  and `Ctrl+Shift+e` work as before. A value
   Kludge masks (`********`) stays masked; Pluck never asks for
   `--reveal`.
 - **Adding one** is importing a curl into the collection (see the Import
@@ -1251,10 +1254,15 @@ alone, with `Kludge 7.4.0 opens the request itself` in the footer.
 
 ### Edit and send
 
-`Ctrl+Shift+Enter` on a request, or in its details, opens a form to send
-it once with changes. It needs Kludge 7.3.0 or newer; with older, the
-footer says `Edit and send needs Kludge 7.3.0 (this is 7.2.0)`. The
-fields, top to bottom:
+3.30.0: "when using http once i get to the point where i see the
+request i am trying to run, i cant edit it at run time". `Enter` on a
+request (or a flow, or **As saved**) opens a form to send it once with
+changes; `Ctrl+Shift+Enter` on a request, or in its details, does the
+same. It needs Kludge 7.3.0 or newer; with older, `Enter` shows the
+request as sent (as before 3.30.0) and `Ctrl+Shift+Enter` says `Edit and
+send needs Kludge 7.3.0 (this is 7.2.0)`. Left alone, the form sends
+the request as saved, so `Enter` then `Ctrl+Enter` sends it as it is.
+The fields, top to bottom:
 
 | Field | What it is |
 | --- | --- |
@@ -1272,8 +1280,17 @@ fields, top to bottom:
 | `Enter` | The next field, in a single-line field |
 | `Ctrl+n` | Add a header |
 | `Ctrl+Backspace` | Remove the header with focus |
-| `Ctrl+Enter` | Send once |
-| `Esc` | Cancel |
+| `Ctrl+Enter` | Send once (nothing changed: as saved) |
+| `Ctrl+d` | The request as sent (3.30.0), below |
+| `Esc` | Back, nothing sent |
+
+**The request as sent** (`Ctrl+d`, titled `As sent: GET ping`) is what
+`kludge http show` prints: `{{KEY}}` resolved, secrets masked; a flow's
+with `--entry <name>`. `Ctrl+e` shows the secrets (`--reveal`) and hides
+them again, `Ctrl+c` copies it with them (kept out of the clipboard
+history). `Esc`, `Left` or `Ctrl+d` goes back to the form with what you
+typed in it; `Ctrl+Enter` sends the form from there. The form's footer
+starts `Ctrl+Enter send   Ctrl+d as sent   Esc back`.
 
 The form says `Nothing here is saved to Kludge: it changes this one send
 only.` Only what changed is sent: `kludge http send <path> -i --json
@@ -1779,11 +1796,12 @@ Clipboard only; on macOS `Cmd` works in place of `Ctrl` for them.
 | `Ctrl+c` (Kludge) | Copy (note text, `path:line`, a detail's text) |
 | `Ctrl+p` (Kludge, a code hit) | Copy `repo/path:line` (3.21.0); hovering the row shows it |
 | `Ctrl+o` (Kludge) | The row's last run (token, Login, Logout, index) |
-| `Enter` · `Ctrl+Enter` · `Ctrl+Shift+Enter` · `Ctrl+c` · `Ctrl+t` · `Ctrl+Shift+e` (HTTP, a request) | Details (`http show`) · send, in the panel (`REAL AWS`: press twice within 3 s) · Edit and send (Kludge 7.3.0) · copy as curl · copy its token · open it in Kludge's HTTP tab |
+| `Enter` · `Ctrl+Enter` · `Ctrl+c` · `Ctrl+t` · `Ctrl+Shift+e` (HTTP, a request) | Open it ready to edit (Edit and send, 3.30.0, Kludge 7.3.0; older: details, `http show`; `Ctrl+Shift+Enter` does the same) · send at once, in the panel (`REAL AWS`: press twice within 3 s) · copy as curl · copy its token · open it in Kludge's HTTP tab |
+| `Enter` · `Ctrl+Enter` (HTTP, a flow or As saved) | Open it ready to edit, filled from the flow (3.30.0; `Shift+Enter` does the same) · send with it at once |
 | `Up` `Down` · `Left` `Right` · `Ctrl+f` · `Ctrl+y` · `Ctrl+p` · `Ctrl+Shift+e` (a JSON body) | Move · fold or unfold · find · copy the value · copy its jq path · open it in Kludge (see Browsing JSON) |
 | `Up` `Down` (`Shift`: select) · `Left` `Right` · `Ctrl+f` · `Ctrl+y` · `Ctrl+p` · `Ctrl+c` · `Ctrl+Shift+e` · `Alt+Down` `Alt+Up` (a code hit's lines) | Move · fold or unfold a block · find · copy the line or lines · copy `repo/path:line` · copy all the code · open Kludge at the line · the next or previous hit (see Browsing code) |
 | `Ctrl+c` · `Ctrl+j` · `Ctrl+e` (HTTP, a send's view or a provider's body) | Copy the body as received · copy it pretty-printed · show the masked values |
-| `Tab` `Shift+Tab` · `Left` `Right` · `Ctrl+n` · `Ctrl+Backspace` · `Ctrl+Enter` · `Esc` (Edit and send form) | Next or previous field · on Auth, its choice (Kludge 7.7.0) · add a header · remove the header with focus · send once (nothing saved) · cancel |
+| `Tab` `Shift+Tab` · `Left` `Right` · `Ctrl+n` · `Ctrl+Backspace` · `Ctrl+Enter` · `Ctrl+d` · `Esc` (Edit and send form) | Next or previous field · on Auth, its choice (Kludge 7.7.0) · add a header · remove the header with focus · send once (nothing saved; nothing changed: as saved) · the request as sent (3.30.0; `Esc` there is the form again, as typed) · back |
 | `Enter` · `Ctrl+Enter` · `Ctrl+o` (HTTP › Providers, a provider) | Its body, formatted · send the runprovider request with it · its last send |
 | `Enter` · `Ctrl+c` (HTTP › Token presets, a preset) | Fetch it and show it (hidden) · fetch and copy it |
 | `Ctrl+Enter` · `Ctrl+o` (HTTP, a collection or folder) | Run it (`http run`), in the panel · its last run |

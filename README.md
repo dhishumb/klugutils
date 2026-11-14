@@ -182,13 +182,17 @@ short-lived clients that talk to it over a private Unix socket
   fields stay `••••••••` until `Ctrl+e`. `Ctrl+c` copies the body as
   received, `Ctrl+j` copies it pretty-printed; both are kept out of the
   clipboard history when anything was masked.
-  **Edit and send** (`Ctrl+Shift+Enter` on a request or in its details,
-  Kludge 7.3.0 or newer): a form with the method, URL, the request's
-  headers (a row each; `Ctrl+n` adds one, `Ctrl+Backspace` removes one;
-  the collection's own headers listed read-only) and the body (pretty
-  when JSON). `Ctrl+Enter` sends it once with only what you changed
-  (`kludge http send --edit -`, the changes on stdin); nothing is saved
-  to Kludge. A secret stays `********`: left as it is, Kludge keeps the
+  **Edit and send** (`Enter` on a request since 3.30.0, or
+  `Ctrl+Shift+Enter`; Kludge 7.3.0 or newer): a form with the method,
+  URL, the request's headers (a row each; `Ctrl+n` adds one,
+  `Ctrl+Backspace` removes one; the collection's own headers listed
+  read-only) and the body (pretty when JSON). `Ctrl+Enter` sends it once
+  with only what you changed (`kludge http send --edit -`, the changes
+  on stdin; nothing changed: as saved); nothing is saved to Kludge.
+  `Ctrl+d` shows the request as sent (`http show`: `{{KEY}}` resolved,
+  secrets masked until `Ctrl+e`); `Esc` there is the form again, as you
+  typed it. With an older Kludge, `Enter` shows the request as sent. A
+  secret stays `********`: left as it is, Kludge keeps the
   saved one; a field that still holds a mask cannot be edited here
   ("this field holds a secret; edit it in Kludge"). Kludge's refusal
   shows under the form. With Kludge 7.7.0 its first row is **Auth**:
@@ -440,11 +444,12 @@ command line.
 | `Enter` · `Ctrl+l` · `Ctrl+s` | Containers | Shell in the container (a stopped one: start it) · follow its logs · stop (a stopped one: start) |
 | `Ctrl+a` | Containers | Show stopped containers too, or running only again (saved) |
 | `Enter` | Containers, `podman machine` row | `podman machine ssh` into the VM |
-| `Enter` · `Ctrl+Enter` · `Ctrl+Shift+Enter` · `Ctrl+c` · `Ctrl+t` · `Ctrl+Shift+e` | HTTP, a request | Details (`http show`) · send, in the panel · Edit and send (Kludge 7.3.0) · copy as curl · copy its token · open it in Kludge (7.4.0: the request; before, the tab) |
+| `Enter` · `Ctrl+Enter` · `Ctrl+c` · `Ctrl+t` · `Ctrl+Shift+e` | HTTP, a request | Open it ready to edit (Edit and send, 3.30.0, Kludge 7.3.0; older: the request as sent, `http show`; `Ctrl+Shift+Enter` does the same) · send at once, in the panel · copy as curl · copy its token · open it in Kludge (7.4.0: the request; before, the tab) |
+| `Enter` · `Ctrl+Enter` | HTTP, a flow or **As saved** (Kludge 8.1.0) | Open it ready to edit, filled from the flow (3.30.0; `Shift+Enter` does the same) · send with it at once |
 | `Ctrl+c` · `Ctrl+j` · `Ctrl+e` | HTTP, a send's view or a provider's body | Copy the body as received · copy it pretty-printed · show the masked values |
 | `Up` `Down` · `Left` `Right` · `Enter` · `Ctrl+-` `Ctrl+=` · `Ctrl+f` · `Ctrl+y` · `Ctrl+p` · `Ctrl+Shift+e` | a JSON body (any view since 3.21.0; `Ctrl+o` shows a clipboard item or a note read-only) | Move the cursor line · fold or go up, unfold or go down · fold or unfold · fold all, unfold all · find · copy the value (masked) · copy its jq path · open it in Kludge (masked) |
 | `Up` `Down` (`Shift`: select) · `Left` `Right` · `Ctrl+f` · `Ctrl+y` · `Ctrl+p` · `Ctrl+c` · `Ctrl+Shift+e` · `Alt+Down` `Alt+Up` | a code hit's lines (Kludge › Code index) | Move the cursor line · fold a block or go up, unfold or go in · find · copy the line (or the lines selected) · copy `repo/path:line` · copy all the code · open Kludge at the cursor's line · the next or previous hit |
-| `Tab` `Shift+Tab` · `Left` `Right` · `Ctrl+n` · `Ctrl+Backspace` · `Ctrl+Enter` · `Esc` | Edit and send form | Next or previous field · on Auth, its choice (Kludge 7.7.0) · add a header · remove the header · send once (nothing saved) · cancel |
+| `Tab` `Shift+Tab` · `Left` `Right` · `Ctrl+n` · `Ctrl+Backspace` · `Ctrl+Enter` · `Ctrl+d` · `Esc` | Edit and send form | Next or previous field · on Auth, its choice (Kludge 7.7.0) · add a header · remove the header · send once (nothing saved; nothing changed: as saved) · the request as sent (3.30.0; `Esc` there is the form again, as typed) · back |
 | `Enter` · `Ctrl+Enter` · `Ctrl+o` | HTTP › Providers, a provider | Its body, formatted · send the runprovider request with it · its last send |
 | `Enter` · `Ctrl+c` | HTTP › Token presets, a preset | Fetch it and show it (hidden) · fetch and copy it |
 | `Ctrl+Enter` · `Ctrl+o` | HTTP, a collection or folder | Run it (`http run`), in the panel · its last run |

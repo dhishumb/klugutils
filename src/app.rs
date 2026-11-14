@@ -33,6 +33,7 @@ use crate::sources::browser::Where;
 use crate::sources::clipboard::Tab;
 use crate::sources::containers::{INFO_ROW, RowKind};
 use crate::sources::env::KeyEditor;
+use crate::sources::http::AS_SENT_KEY;
 use crate::sources::http::edit::{AuthPick, EditField, EditState};
 use crate::sources::http::form::{self, Field};
 use crate::sources::root::{self, GroupId, Node};
@@ -107,7 +108,8 @@ enum View {
     ImportCurl,
     /// The Edit and send form (3.18.0, `sources::http::edit`): a request's
     /// method, URL, headers and body, sent once; Esc goes back to
-    /// `PluckApp::form_back`.
+    /// `PluckApp::form_back`. With a detail open over it (3.30.0, Ctrl+d),
+    /// the request as sent; Esc there comes back to the form as typed.
     EditSend,
 }
 
@@ -1247,8 +1249,21 @@ impl PluckApp {
         self.view == View::ImportCurl
     }
 
+    /// The Edit and send form is showing (not the request as sent over
+    /// it, 3.30.0).
     fn in_edit(&self) -> bool {
+        self.edit_open() && self.detail.is_none()
+    }
+
+    /// The Edit and send form is open, showing or under the request as
+    /// sent: what was typed in it holds until it closes.
+    fn edit_open(&self) -> bool {
         self.view == View::EditSend
+    }
+
+    /// The request as sent, over the Edit and send form (3.30.0, Ctrl+d).
+    fn as_sent(&self) -> bool {
+        self.edit_open() && self.detail.is_some()
     }
 
     /// The list length the panel sizes for: the editor always takes the
@@ -1326,7 +1341,7 @@ impl PluckApp {
             h.close_form();
         }
         // The Edit and send form goes too, and what was typed in it.
-        if self.in_edit()
+        if self.edit_open()
             && let Some(h) = self.registry.http.as_mut()
         {
             h.close_edit_form();
@@ -2339,7 +2354,7 @@ impl PluckApp {
 
     /// Rows the panel should have room for right now.
     fn wanted_rows(&self, items: usize) -> usize {
-        if self.in_form() || self.in_edit() {
+        if self.in_form() || self.edit_open() {
             return FORM_ROWS.max(self.cfg.panel_rows);
         }
         // A run view keeps the height the panel had (3.16.0: it used to
@@ -2387,12 +2402,14 @@ impl PluckApp {
         }
     }
 
-    /// The reading view shown, by kind (3.22.0): `edit` (Edit and send),
-    /// `code`, `ask` (an answer), `run`, `json`, `text` (a clipboard item
-    /// or note opened with Ctrl+o), `detail` (any other view), `preview`
-    /// (a hit list with its preview). None: a list.
+    /// The reading view shown, by kind (3.22.0): `edit` (Edit and send,
+    /// and the request as sent over it), `code`, `ask` (an answer), `run`,
+    /// `json`, `text` (a clipboard item or note opened with Ctrl+o),
+    /// `detail` (any other view), `preview` (a hit list with its preview).
+    /// None: a list.
     fn reading_kind(&self) -> Option<&'static str> {
-        if self.in_edit() {
+        // The request as sent over the form (3.30.0) is the form's size.
+        if self.edit_open() {
             return Some("edit");
         }
         if self.in_note() || self.in_form() {
@@ -3998,7 +4015,7 @@ impl PluckApp {
     /// The form (its text is HTTP's, loading `http show --json`); Esc comes
     /// back to the row or detail it was opened from.
     fn open_edit_form(&mut self) {
-        let back = if self.in_edit() {
+        let back = if self.edit_open() {
             self.form_back.take()
         } else {
             Some((self.view.clone(), self.selected))
@@ -4040,7 +4057,7 @@ impl PluckApp {
     /// While the form shows: `http show`'s answer, and once a send went,
     /// its run view over where the form was opened from.
     fn drive_edit(&mut self, ctx: &egui::Context) {
-        if !self.visible || !self.in_edit() {
+        if !self.visible || !self.edit_open() {
             return;
         }
         let Some(id) = self
@@ -4080,6 +4097,11 @@ impl PluckApp {
         }
         if consume(Modifiers::NONE, Key::Escape) {
             self.edit_cancel(ctx);
+            return;
+        }
+        // Ctrl+d (3.30.0): the request as sent, over the form.
+        if chord(Key::D) {
+            self.edit_as_sent(ctx);
             return;
         }
         let field = self.edit_ui.field;
@@ -4484,12 +4506,19 @@ impl PluckApp {
     }
 
     /// The form's footer: its keys, and that nothing is saved.
+    /// 3.30.0: send, as sent and back first (a compact footer keeps the
+    /// first keys that fit).
     fn edit_footer_text(&self) -> String {
         let m = MOD_LABEL;
-        let mut v: Vec<String> = vec!["Tab next field".into()];
+        let mut v: Vec<String> = vec![
+            format!("{m}Enter send"),
+            format!("{m}{AS_SENT_KEY} as sent"),
+            "Esc back".into(),
+        ];
         if self.edit_ui.field == EditField::Auth {
-            v.insert(0, "Left/Right auth".into());
+            v.push("Left/Right auth".into());
         }
+        v.push("Tab next field".into());
         if self.edit_ui.field.single_line() {
             v.push("Enter next field".into());
         }
@@ -4497,8 +4526,93 @@ impl PluckApp {
         if self.edit_ui.field.header().is_some() {
             v.push(format!("{m}Backspace remove header"));
         }
-        v.push(format!("{m}Enter send once (not saved)"));
-        v.push("Esc cancel".into());
+        v.join("   ")
+    }
+
+    /// Ctrl+d in the form (3.30.0): the request as sent (`http show`,
+    /// resolved, masked; a flow's with `--entry`), over the form, which
+    /// keeps what was typed.
+    fn edit_as_sent(&mut self, ctx: &egui::Context) {
+        let Some(n) = self
+            .registry
+            .http
+            .as_ref()
+            .and_then(|h| h.edit_form())
+            .map(|f| f.node)
+        else {
+            return;
+        };
+        self.open_detail(ctx, SourceId::Http, n as u64);
+    }
+
+    /// Out of the request as sent: the form, as it was typed.
+    fn back_to_edit(&mut self) {
+        self.drop_detail();
+        self.edit_ui.focus = Some(self.edit_ui.field);
+    }
+
+    /// The request as sent over the form: Esc, Left and Ctrl+d go back to
+    /// the form; Ctrl+Enter sends the form from here; Ctrl+Shift+Enter
+    /// (the form's key before 3.30.0) is the form again. The rest is any
+    /// detail's (scroll, Ctrl+e reveal, Ctrl+c copy).
+    fn handle_as_sent_keys(&mut self, ctx: &egui::Context) {
+        let consume = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
+        let chord = |k: Key| {
+            (cfg!(target_os = "macos") && consume(Modifiers::COMMAND, k))
+                || consume(Modifiers::CTRL, k)
+        };
+        let shift_chord = |k: Key| {
+            (cfg!(target_os = "macos") && consume(Modifiers::COMMAND | Modifiers::SHIFT, k))
+                || consume(Modifiers::CTRL | Modifiers::SHIFT, k)
+        };
+        // Before Ctrl+Enter, which would match it.
+        if shift_chord(Key::Enter) {
+            self.back_to_edit();
+            return;
+        }
+        if chord(Key::Enter) {
+            self.back_to_edit();
+            self.edit_submit(ctx);
+            return;
+        }
+        if consume(Modifiers::NONE, Key::Escape)
+            || chord(Key::D)
+            || (self.json_view().is_none() && consume(Modifiers::NONE, Key::ArrowLeft))
+        {
+            self.back_to_edit();
+            return;
+        }
+        self.handle_detail_keys(ctx);
+    }
+
+    /// The request as sent's title (`As sent: GET ping`, a flow's with
+    /// it), over the form (None: not shown).
+    fn as_sent_title(&self) -> Option<String> {
+        if !self.as_sent() {
+            return None;
+        }
+        let what = self.registry.http.as_ref()?.edit_form()?.title.clone();
+        Some(if self.revealed {
+            format!("As sent: {what} (revealed)")
+        } else {
+            format!("As sent: {what}")
+        })
+    }
+
+    /// The request as sent's footer: back, send, reveal first.
+    fn as_sent_footer_text(&self) -> String {
+        let m = MOD_LABEL;
+        let v = [
+            "Esc back to the form".to_string(),
+            format!("{m}Enter send"),
+            if self.revealed {
+                format!("{m}e hide")
+            } else {
+                format!("{m}e reveal")
+            },
+            format!("{m}c copy"),
+            "Up Down scroll".into(),
+        ];
         v.join("   ")
     }
 
@@ -5094,6 +5208,10 @@ impl PluckApp {
             self.handle_form_keys(ctx);
             return;
         }
+        if self.as_sent() {
+            self.handle_as_sent_keys(ctx);
+            return;
+        }
         if self.in_edit() {
             self.handle_edit_keys(ctx);
             return;
@@ -5634,7 +5752,8 @@ impl PluckApp {
                 ui.label(job);
                 return;
             }
-            let title = d.title;
+            // 3.30.0: over Edit and send, what this is.
+            let title = self.as_sent_title().unwrap_or(d.title);
             let job = LayoutJob {
                 wrap: TextWrapping::truncate_at_width(ui.available_width()),
                 ..LayoutJob::single_section(
@@ -5824,6 +5943,9 @@ impl PluckApp {
         }
         if self.in_edit() {
             return self.edit_footer_text();
+        }
+        if self.as_sent() {
+            return self.as_sent_footer_text();
         }
         let m = MOD_LABEL;
         match self.mode {
@@ -7755,8 +7877,11 @@ mod tests {
         frame(&mut app, &ctx, vec![]);
         assert_eq!(app.edit_ui.field, EditField::Auth);
         assert!(
+            app.footer_text().starts_with(
+                "Ctrl+Enter send   Ctrl+d as sent   Esc back   Left/Right auth   Tab next field"
+            ),
+            "{}",
             app.footer_text()
-                .starts_with("Left/Right auth   Tab next field")
         );
         frame(
             &mut app,
@@ -7889,8 +8014,11 @@ mod tests {
             trail.above = vec![(1, String::new()), (1, String::new()), (0, String::new())];
         }
         app.selected = 0;
+        // 3.30.0: Enter opens the form; Ctrl+Shift+Enter is its alias.
         assert!(
-            app.footer_text().contains("Ctrl+Shift+Enter edit and send"),
+            app.footer_text().starts_with(
+                "Enter open (edit before sending)   Ctrl+Enter send   Ctrl+c copy curl"
+            ),
             "{}",
             app.footer_text()
         );
@@ -7916,7 +8044,7 @@ mod tests {
         });
         assert_eq!(
             app.footer_text(),
-            "Tab next field   Enter next field   Ctrl+n add header   Ctrl+Enter send once (not saved)   Esc cancel"
+            "Ctrl+Enter send   Ctrl+d as sent   Esc back   Tab next field   Enter next field   Ctrl+n add header"
         );
         // Tab goes to the next field, not the one after (3.24.0).
         frame(&mut app, &ctx, vec![key_event(Key::Tab, Modifiers::NONE)]);
@@ -7985,6 +8113,245 @@ mod tests {
             app.status.as_ref().map(|s| s.0.as_str()),
             Some("Edit and send needs Kludge 7.3.0 (this is 7.2.0)")
         );
+    }
+
+    // ───────── 3.30.0: Enter on a request opens it editable ─────────
+
+    /// HTTP on the fake CLI as Kludge `v`, on the level of `GET ping`
+    /// (Collections › cfaas-local › its folder), its row selected.
+    fn ping_app(v: (u32, u32, u32)) -> (PluckApp, Arc<crate::sources::kludge::tests::Fake>) {
+        let mut reg = registry();
+        let (mut h, f) = fake_http();
+        settle(&mut h, &[1], "", |k| k.rows_at(&[1], 0, "").len() > 1);
+        h.set_version(v);
+        reg.http = Some(h);
+        let mut app = PluckApp::for_test(reg);
+        app.visible = true;
+        app.enter_view(View::open(SourceId::Http, 0, true));
+        if let View::In { trail, .. } = &mut app.view {
+            trail.path = vec![1, 1, 0];
+            trail.above = vec![(1, String::new()), (1, String::new()), (0, String::new())];
+        }
+        app.selected = 0;
+        (app, f)
+    }
+
+    fn edit_form_of(app: &PluckApp) -> crate::sources::http::edit::EditSend {
+        app.registry
+            .http
+            .as_ref()
+            .and_then(|h| h.edit_form())
+            .expect("the form")
+            .clone()
+    }
+
+    fn edit_ready(app: &PluckApp) -> bool {
+        app.registry
+            .http
+            .as_ref()
+            .and_then(|h| h.edit_form())
+            .is_some_and(|f| f.state == EditState::Ready)
+    }
+
+    /// The `--edit -` sends the fake took: their patches, oldest first.
+    fn edit_patches(f: &crate::sources::kludge::tests::Fake) -> Vec<String> {
+        f.inputs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(a, _)| a.starts_with(&["http".into(), "send".into()]))
+            .filter(|(a, _)| a.windows(2).any(|w| w == ["--edit", "-"]))
+            .map(|(_, p)| p.clone())
+            .collect()
+    }
+
+    /// "i went to collections, opened a request and pressed enter and
+    /// then right before ctrl enter" (the user, 2026-11-13): Enter is the
+    /// form; Ctrl+Enter with nothing changed sends `{}` once, as Enter then
+    /// Ctrl+Enter did; a header changed sends only that change.
+    #[test]
+    fn enter_on_a_request_opens_it_editable_and_ctrl_enter_sends_only_what_changed() {
+        let ctx = egui::Context::default();
+        let (mut app, f) = ping_app((7, 3, 0));
+        assert!(
+            app.footer_text()
+                .starts_with("Enter open (edit before sending)   Ctrl+Enter send"),
+            "{}",
+            app.footer_text()
+        );
+        key(&mut app, &ctx, Key::Enter);
+        assert_eq!(app.view, View::EditSend);
+        assert!(app.detail.is_none(), "the form, not the request as sent");
+        frames_until(&mut app, &ctx, edit_ready);
+        assert!(edit_ready(&app));
+        assert!(
+            app.footer_text()
+                .starts_with("Ctrl+Enter send   Ctrl+d as sent   Esc back"),
+            "{}",
+            app.footer_text()
+        );
+        // Nothing changed: `{}`, once.
+        frame(&mut app, &ctx, vec![key_event(Key::Enter, Modifiers::CTRL)]);
+        frames_until(&mut app, &ctx, |a| a.detail.is_some());
+        assert_eq!(path(&app), [1, 1, 0], "the run view over the request");
+        assert_eq!(
+            app.detail_content().unwrap().title,
+            "kludge http send GET ping (as saved: nothing changed)"
+        );
+        assert_eq!(edit_patches(&f), ["{}"]);
+        // Again, a header changed: only that change goes.
+        app.close_detail();
+        key(&mut app, &ctx, Key::Enter);
+        frames_until(&mut app, &ctx, edit_ready);
+        let form = app
+            .registry
+            .http
+            .as_mut()
+            .and_then(|h| h.edit_form_mut())
+            .unwrap();
+        assert_eq!(form.headers[0].name, "X-Keep");
+        form.headers[0].value = "k2".into();
+        frame(&mut app, &ctx, vec![key_event(Key::Enter, Modifiers::CTRL)]);
+        frames_until(&mut app, &ctx, |a| a.detail.is_some());
+        assert_eq!(edit_patches(&f), ["{}", r#"{"headers":{"X-Keep":"k2"}}"#]);
+        // Nothing was saved to Kludge.
+        assert!(
+            crate::sources::kludge::tests::calls(&f)
+                .iter()
+                .all(|c| c.iter().all(|a| a != "--save" && a != "save"))
+        );
+    }
+
+    /// Ctrl+d in the form: the request as sent (`http show`, masked;
+    /// Ctrl+e reveals); Esc (or Left, or Ctrl+d) is the form again with
+    /// what was typed; Ctrl+Enter there sends the form.
+    #[test]
+    fn ctrl_d_shows_the_request_as_sent_and_esc_comes_back_to_the_form_as_typed() {
+        let ctx = egui::Context::default();
+        let (mut app, f) = ping_app((7, 3, 0));
+        key(&mut app, &ctx, Key::Enter);
+        frames_until(&mut app, &ctx, edit_ready);
+        let node = edit_form_of(&app).node;
+        app.registry
+            .http
+            .as_mut()
+            .and_then(|h| h.edit_form_mut())
+            .unwrap()
+            .headers[0]
+            .value = "typed".into();
+        frame(&mut app, &ctx, vec![key_event(Key::D, Modifiers::CTRL)]);
+        assert!(app.as_sent() && !app.in_edit());
+        assert_eq!(app.view, View::EditSend, "the form is still open under it");
+        assert_eq!(app.detail.as_ref().map(|d| d.id), Some(node as u64));
+        assert_eq!(app.reading_kind(), Some("edit"), "the form's size");
+        frames_until(&mut app, &ctx, |a| {
+            a.detail_content()
+                .is_some_and(|d| d.body != sources::Body::Loading)
+        });
+        let d = app.detail_content().unwrap();
+        assert_eq!(d.title, "GET ping");
+        assert_eq!(app.as_sent_title().as_deref(), Some("As sent: GET ping"));
+        assert!(
+            matches!(&d.body, sources::Body::Text { text, .. } if text.starts_with("GET cfaas-local")),
+            "{:?}",
+            d.body
+        );
+        assert!(
+            app.footer_text()
+                .starts_with("Esc back to the form   Ctrl+Enter send   Ctrl+e reveal"),
+            "{}",
+            app.footer_text()
+        );
+        // Never `--reveal` until Ctrl+e.
+        let reveals = |f: &crate::sources::kludge::tests::Fake| {
+            crate::sources::kludge::tests::calls(f)
+                .iter()
+                .filter(|c| c.iter().any(|a| a == "--reveal"))
+                .count()
+        };
+        assert_eq!(reveals(&f), 0);
+        frame(&mut app, &ctx, vec![key_event(Key::E, Modifiers::CTRL)]);
+        assert!(app.revealed);
+        frames_until(&mut app, &ctx, |a| {
+            a.detail_content().is_some_and(|d| {
+                d.title.ends_with("(revealed)") && d.body != sources::Body::Loading
+            })
+        });
+        assert_eq!(reveals(&f), 1);
+        assert_eq!(
+            app.as_sent_title().as_deref(),
+            Some("As sent: GET ping (revealed)")
+        );
+        // Esc: the form, as typed, masked again.
+        frame(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::Escape, Modifiers::NONE)],
+        );
+        assert!(app.in_edit() && app.detail.is_none() && !app.revealed);
+        assert_eq!(edit_form_of(&app).headers[0].value, "typed");
+        assert!(app.footer_text().starts_with("Ctrl+Enter send"));
+        // Ctrl+d and Left go back too.
+        frame(&mut app, &ctx, vec![key_event(Key::D, Modifiers::CTRL)]);
+        assert!(app.as_sent());
+        frame(&mut app, &ctx, vec![key_event(Key::D, Modifiers::CTRL)]);
+        assert!(app.in_edit());
+        frame(&mut app, &ctx, vec![key_event(Key::D, Modifiers::CTRL)]);
+        frame(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::ArrowLeft, Modifiers::NONE)],
+        );
+        assert!(app.in_edit());
+        assert_eq!(edit_form_of(&app).headers[0].value, "typed");
+        // Ctrl+Shift+Enter there (the form's old key) is the form, too.
+        frame(&mut app, &ctx, vec![key_event(Key::D, Modifiers::CTRL)]);
+        frame(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::Enter, Modifiers::CTRL | Modifiers::SHIFT)],
+        );
+        assert!(app.in_edit());
+        assert!(edit_patches(&f).is_empty(), "nothing sent yet");
+        // Ctrl+Enter in the request as sent sends the form, as typed.
+        frame(&mut app, &ctx, vec![key_event(Key::D, Modifiers::CTRL)]);
+        frame(&mut app, &ctx, vec![key_event(Key::Enter, Modifiers::CTRL)]);
+        frames_until(&mut app, &ctx, |a| !a.edit_open());
+        assert_eq!(edit_patches(&f), [r#"{"headers":{"X-Keep":"typed"}}"#]);
+        assert!(app.detail.is_some(), "its run view");
+        assert_eq!(path(&app), [1, 1, 0]);
+        // Hiding in the request as sent closes both (nothing typed kept).
+        app.close_detail();
+        key(&mut app, &ctx, Key::Enter);
+        frames_until(&mut app, &ctx, edit_ready);
+        frame(&mut app, &ctx, vec![key_event(Key::D, Modifiers::CTRL)]);
+        assert!(app.as_sent());
+        app.hide(&ctx);
+        assert!(app.detail.is_none());
+        assert!(app.registry.http.as_ref().unwrap().edit_form().is_none());
+    }
+
+    /// Before Kludge 7.3.0 (no `--edit`), Enter is the request as sent,
+    /// as it was.
+    #[test]
+    fn before_kludge_7_3_enter_shows_the_request_as_sent() {
+        let ctx = egui::Context::default();
+        let (mut app, _) = ping_app((7, 2, 0));
+        assert!(
+            app.footer_text()
+                .starts_with("Enter details   Ctrl+Enter send"),
+            "{}",
+            app.footer_text()
+        );
+        key(&mut app, &ctx, Key::Enter);
+        assert_ne!(app.view, View::EditSend);
+        assert!(!app.as_sent());
+        assert!(app.detail.is_some(), "the read view");
+        frames_until(&mut app, &ctx, |a| {
+            a.detail_content()
+                .is_some_and(|d| d.body != sources::Body::Loading)
+        });
+        assert_eq!(app.detail_content().unwrap().title, "GET ping");
     }
 
     // ───────── 3.11.1: the searches, typed ─────────
@@ -8434,7 +8801,7 @@ mod tests {
     }
 
     #[test]
-    fn in_a_collection_with_flows_enter_lists_them_and_shift_enter_edits_one() {
+    fn in_a_collection_with_flows_enter_lists_them_and_enter_or_shift_enter_edits_one() {
         let ctx = egui::Context::default();
         let (mut app, f) = flows_app();
         app.enter_view(View::open(SourceId::Http, 0, true));
@@ -8477,9 +8844,93 @@ mod tests {
         );
         key(&mut app, &ctx, Key::Escape);
         assert_eq!(path(&app), [1, 3, 0], "back on the flows");
-        // Enter on a flow: its send, in a run view.
-        app.selected = 1;
+        // Enter on a flow (3.30.0): the same form, filled from it.
+        assert!(
+            app.footer_text()
+                .starts_with("Enter open (edit before sending)   Ctrl+Enter send with it"),
+            "{}",
+            app.footer_text()
+        );
+        let shows = |f: &crate::sources::kludge::tests::Fake| {
+            crate::sources::kludge::tests::calls(f)
+                .iter()
+                .filter(|c| c.starts_with(&["http".into(), "show".into()]))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let before = shows(&f).len();
         key(&mut app, &ctx, Key::Enter);
+        assert_eq!(app.view, View::EditSend);
+        frames_until(&mut app, &ctx, edit_ready);
+        assert_eq!(
+            edit_form_of(&app).title,
+            "flows/executeFlow · flow nightly-sync"
+        );
+        assert_eq!(
+            shows(&f)[before..],
+            [vec![
+                "http".to_string(),
+                "show".into(),
+                "flows/executeFlow".into(),
+                "--entry".into(),
+                "nightly-sync".into(),
+                "--json".into()
+            ]]
+        );
+        // Ctrl+d: the request as the flow sends it (`--entry`, masked).
+        frame(&mut app, &ctx, vec![key_event(Key::D, Modifiers::CTRL)]);
+        assert!(app.as_sent());
+        assert_eq!(
+            app.as_sent_title().as_deref(),
+            Some("As sent: flows/executeFlow · flow nightly-sync")
+        );
+        frames_until(&mut app, &ctx, |a| {
+            a.detail_content()
+                .is_some_and(|d| d.body != sources::Body::Loading)
+        });
+        assert!(
+            matches!(
+                &app.detail_content().unwrap().body,
+                sources::Body::Text { text, .. } if text.starts_with("GET flows/executeFlow with nightly-sync")
+            ),
+            "{:?}",
+            app.detail_content().unwrap().body
+        );
+        assert!(
+            shows(&f)
+                .last()
+                .unwrap()
+                .ends_with(&["--entry".to_string(), "nightly-sync".into()])
+        );
+        frame(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::Escape, Modifiers::NONE)],
+        );
+        assert!(app.in_edit());
+        frame(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::Escape, Modifiers::NONE)],
+        );
+        assert_eq!(path(&app), [1, 3, 0], "back on the flows");
+        // Enter on `As saved`: the request's own form.
+        app.selected = 0;
+        key(&mut app, &ctx, Key::Enter);
+        assert_eq!(app.view, View::EditSend);
+        frames_until(&mut app, &ctx, edit_ready);
+        assert_eq!(edit_form_of(&app).title, "POST executeFlow");
+        key(&mut app, &ctx, Key::Escape);
+        assert!(
+            crate::sources::kludge::tests::calls(&f)
+                .iter()
+                .all(|c| !c.starts_with(&["http".into(), "send".into()])),
+            "nothing sent by Enter"
+        );
+        // Ctrl+Enter on a flow (3.30.0): its send at once, in a run view.
+        app.selected = 1;
+        press(&mut app, &ctx, Key::Enter, Modifiers::CTRL);
+        assert_ne!(app.view, View::EditSend);
         assert!(app.detail.is_some(), "the send's run view");
         let sent = |f: &crate::sources::kludge::tests::Fake| {
             crate::sources::kludge::tests::calls(f).iter().any(|c| {

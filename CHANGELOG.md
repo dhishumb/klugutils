@@ -1,5 +1,33 @@
 # Changelog
 
+## v3.30.0 — 2026-11-13
+
+- **HTTP: Enter on a request opens it ready to edit.** "when using http
+  once i get to the point where i see the request i am trying to run, i
+  cant edit it at run time" ... "i went to collections, opened a request
+  and pressed enter and then right before ctrl enter". `Enter` on a
+  request now opens **Edit and send** itself (Kludge 7.3.0 or newer):
+  Auth, method, URL, headers and body, filled from `kludge http show
+  --json`'s `edit` object as before. `Ctrl+Enter` sends it once; with
+  nothing changed the edit is `{}`, which sends it as saved, so `Enter`
+  then `Ctrl+Enter` does what it did before. Nothing is saved to Kludge.
+  The row reads `Enter open (edit before sending)   Ctrl+Enter send`.
+  - **The request as sent** (the old `Enter` view: `{{KEY}}` resolved,
+    secrets masked, `Ctrl+e` shows them, `Ctrl+c` copies) is `Ctrl+d`
+    from the form, titled `As sent: GET ping`. `Esc` (or `Left`, or
+    `Ctrl+d` again) goes back to the form with what you typed in it;
+    `Ctrl+Enter` there sends the form. The form's footer starts
+    `Ctrl+Enter send   Ctrl+d as sent   Esc back`.
+  - **Flows:** `Enter` on a request with flows still lists them. `Enter`
+    on a flow or on **As saved** now opens the form, filled from that
+    flow (`http show <request> --entry <name> --json`), as `Shift+Enter`
+    did; `Ctrl+Enter` on a flow sends with it at once. `Ctrl+d` shows a
+    flow's request as sent (`http show <request> --entry <name>`).
+  - **Unchanged:** `Ctrl+Enter` on a request row sends at once (a `REAL
+    AWS` collection still needs it twice); `Ctrl+Shift+Enter` and
+    `Shift+Enter` still open the form. With a Kludge older than 7.3.0,
+    `Enter` shows the request as sent, as before.
+
 ## v3.29.0 — 2026-11-13
 
 - **Repos: browse a GitHub repository and grab what you need, without

@@ -916,6 +916,13 @@ impl Runner for Fake {
                 noted(HISTORY_612, HISTORY_612_STDERR)
             }
             ["http", "history", "show", _] => ok(HISTORY_612_REVEAL),
+            // 3.30.0: a flow's request as sent (text, as Kludge 8.1.0's).
+            ["http", "show", path, "--entry", name, "--reveal", ..] => {
+                ok(&format!("GET {path} with {name}'s secrets"))
+            }
+            ["http", "show", path, "--entry", name, ..] => {
+                ok(&format!("GET {path} with {name}: X-Api-Key: ********"))
+            }
             ["http", "show", path, "--reveal", ..] => ok(&format!("GET {path} with secrets")),
             ["http", "show", path, ..] => ok(&format!("GET {path}")),
             // Kludge prints its help on stderr.
