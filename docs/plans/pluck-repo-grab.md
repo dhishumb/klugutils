@@ -160,3 +160,29 @@ Match the surrounding style and comment density. Header docs quote the user.
 - Run every gate in "Tests that must pass", and the live read-only checks in Measurement (report the numbers and delete the scratch directory).
 - Do not commit.
 - Report every departure from the plan, with its reason, and the keys you chose.
+
+## As built (v3.29.0)
+- **Gates:** all pass. 718 tests; audit clean; the Windows check passes.
+- **Live on tokio-rs/axum, read-only:**
+  - repo call 0.5 s; tree call 0.5 s (697 paths, 162 KB);
+  - whole-repo search under 0.2 ms per keystroke (5 ms on a 100,000-path tree);
+  - preview of a 27 KB file in 0.4 s;
+  - a 16-file folder saved in 1.5 s; a second save skipped all 16.
+  - The first save hit a race between two downloads creating the same folder at once. It was fixed and is now covered by a test.
+- **Keys:**
+  - Ctrl+g on a PR row opens Repos at its head.
+  - Enter opens a folder or previews a file; Left, or Backspace with nothing typed, goes up.
+  - Space, with nothing typed, marks; Ctrl+s saves.
+  - Ctrl+c copies the text; Ctrl+p copies the raw link.
+  - Shift+Enter opens the GitHub page; Ctrl+r reloads.
+  - Save form: Left and Right go through the choices, Enter saves (then opens the folder in a Ply tab, or Finder), Ctrl+Enter overwrites.
+- **Departures, accepted:**
+  - Repos is in the Code group, with `repos`, `github` and `ghgrab` aliases. A fourth root row would make the root scroll.
+  - Space marks only while nothing is typed.
+  - Left from a search hit goes back to the search.
+  - 3.28.0 has no repo rows, so the clones are Repos' own top rows.
+  - A ref containing `/` is resolved by `matching-refs`.
+  - `/pull/N` links open the PR's head.
+  - A big save confirms with a second Enter.
+  - Files are written `O_EXCL | O_NOFOLLOW` with mode 644; execute bits are never applied.
+- **Not verified:** Enterprise, private repos, anything on screen.
