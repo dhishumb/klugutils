@@ -62,7 +62,7 @@ platforms = ["macos"]
 
 [tenant.yoink]
 upstream = "https://github.com/dhishumb/yoink.git"
-tag = ""                                         # no tags yet; see PLAN open questions
+tag = "v1.0.0"
 binaries = ["yoink"]
 version = ["yoink", "--version"]
 install = ["cargo", "install", "--locked", "--path", "."]  # no install script yet

@@ -24,7 +24,7 @@ Asked how, they chose:
 | pluck | pluck | ~/source/rust/clippro/pluck | 3.30.0 (Pluck.app, hoarder) | pluck-codesign, hoarder-codesign |
 | tatami | tatami | ~/source/rust/aerospace | 1.3.6 | tatami-codesign |
 | ermine | ermine | ~/source/rust/qute (current code on origin/main; the checkout itself is an old branch) | 3.2.0 (Ermine.app) | ermine-codesign |
-| yoink | yoink | ~/source/rust/pwdmanager/yoink | 0.1.0 (`cargo install`, no tags, no install script) | none |
+| yoink | yoink | ~/source/rust/pwdmanager/yoink | 0.1.0 (`cargo install`); v1.0.0 released 2026-11-14 at cce4af4 + bump (fd92bcc), desktop only | none |
 
 What this table shows:
 - Each tenant has its own `scripts/install.sh`, and Yoink has none. The installers already do the hard part: backup, prove the Keychain key, swap, check, and roll back on failure.
@@ -136,10 +136,13 @@ machine(key PRIMARY KEY, value)                        -- os, arch, identity fin
 - **Moving certificates resets macOS privacy grants** once per tenant, and asks once per Keychain item. Each installer proves the key before swapping, and the old binary and old certificate stay until the new ones are proven.
 - **The mirror could drift from the originals.** The pre-commit guard and `klug sync`'s check prevent it.
 - **Ply sessions.** plyd's hot-swap must keep your shells. Ply is installed only through its own installer, never with plyd killed.
-- **Yoink.** It has 11 uncommitted files and no release tags. Before importing, ask what its release should be.
+- **Yoink.** v1.0.0 was released 2026-11-14 from the last commit, desktop builds only: the Android APK failed because this Mac's `rust-objcopy` (llvm-tools) can't load `libLLVM.dylib`. The user's 11 uncommitted files (CSV import) aren't in it. Clippy on Rust 1.98 flags two `collapsible_if`s (vault.rs:219, cli.rs:134), left alone because cli.rs is in the user's work in progress.
 - **Ermine.** Building it from source needs CEF. Its installer today takes a release bundle (`ERMINE_BUNDLE`), so `klug install ermine` builds the bundle with Ermine's own `release.sh` first. This is to be confirmed with Ermine's session.
 
+## Decided
+- **GitHub repo:** the user creates `dhishumb/klugutils` themselves; until then klugutils is a local folder only (2026-11-14).
+- **Yoink:** imported at v1.0.0.
+- **Yoink in Pluck:** "maybe add it to pluck as a part of the monorepo move" (the user). Pluck gets a Yoink entry during phase 6. Its shape (search the vault, copy a password into Pluck's secret clips that clear themselves, the master-password prompt) is to be designed with the user before building. Yoink's threat model says it never leaves the machine, and Pluck must keep that true.
+
 ## Open questions
-- Create `dhishumb/klugutils` on GitHub now, or keep it local until phase 2 works?
-- Yoink: which commit or tag to import, given its 11 uncommitted files?
 - Linux: which tenants come first (see the Linux findings).
