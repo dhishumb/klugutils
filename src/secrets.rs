@@ -3,6 +3,7 @@
 //! for a data dir other than `~/.pluck`, see `account`), the label and
 //! slot in `secrets.json` (encrypted like the other data files).
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::SystemTime;
@@ -76,7 +77,7 @@ pub(crate) fn pick_default_store() -> Result<(), keyring_core::Error> {
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub(crate) fn pick_default_store() -> Result<(), keyring_core::Error> {
-    Err(keyring_core::Error::PlatformFailure(std::sync::Arc::new(
+    Err(keyring_core::Error::PlatformFailure(Box::new(
         std::io::Error::other("no keychain store for this platform"),
     )))
 }
