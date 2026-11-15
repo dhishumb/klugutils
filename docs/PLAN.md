@@ -94,7 +94,11 @@ machine(key PRIMARY KEY, value)                        -- os, arch, identity fin
 - **When both pass**, klug tags the repo `klug-YYYY.MM.DD`. The work Mac only ever pulls such a tag.
 
 ### 6. Linux
-- Pending the check that's running now. klug itself is meant to work on Linux, with these differences:
+- Checked 2026-11-14 on megabox and in a container; see docs/linux.md.
+  - **Works today:** Ply and Ermine (once a Secret Service runs) and Yoink.
+  - **Not yet:** Kludge, Issei and Pluck, which have no store key off macOS.
+  - The shared decision, which Secret Service provider to use, is in docs/linux.md.
+- Until then: klug itself is meant to work on Linux, with these differences:
   - no codesigning;
   - systemd user units where macOS uses LaunchAgents;
   - Secret Service where macOS uses the Keychain, if a tenant supports it.

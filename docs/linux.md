@@ -1,0 +1,48 @@
+# Linux: where each tool stands (checked 2026-11-14)
+
+The user asked whether everything except Tatami runs on Linux; their goal is their own window manager in place of dwm. This was checked in a Debian trixie container (aarch64) and on **megabox**: Arch, x86_64, dwm with picom, Rust 1.99.1. Each tool was built from its `klugutils/products` release tag and its tests run in a scratch HOME. Nothing was installed. The raw logs are in this session's scratchpad (`container-logs`, `megabox-logs`).
+
+| Tool | Builds on megabox | Tests | Runs on Linux today |
+|---|---|---|---|
+| Ply 3.5.1 | yes, 96 s | 316 pass, 5 fail (macOS font in tests, scratch-HOME artifact) | **Yes, nearly full.** Missing: IME, primary selection, blur. Vulkan only. |
+| Kludge 8.3.1 | yes, 244 s | 3096 pass, 5 fail (Linux thread-name length, git 2.56, timing) | **No.** A release build refuses to open its store: no key provider off macOS. |
+| Issei 3.1.0 | yes, 63 s | 325 pass, 4 fail (`lsof` missing) | **No.** Same store-key gap. Also uses `pbcopy`, and needs `lsof`. |
+| Pluck 3.30.0 | no; **fixed in e6c2273** | 712 pass, 6 fail with the fix (headless clipboard, window sizing) | **Heavily degraded.** No store key (nothing persists), panel not positioned, integrations gated off, leaks X connections. |
+| Ermine 3.2.0 / 3.3.0 | yes, 145 s | 546 pass, 0 fail; smoke 230 pass | **Yes, full on X11,** once a Secret Service runs. Without one, its store stays closed. |
+| Yoink 1.0.0 | yes, 14 s (core and desktop) | 33 pass | **Yes.** Clipboard copy vanishes on bare X11 (the handle is dropped too early). |
+| Tatami 1.3.6 | no (objc2) | n/a | No, by design (AppKit and Accessibility). |
+
+## The one shared decision: a store key on Linux
+
+Kludge, Issei and Pluck keep their store key in the macOS Keychain and have no Linux equivalent. Kludge's policy forbids a key file. **megabox has no Secret Service running:** no gnome-keyring, KeePassXC or kwallet, and nothing on the user bus. So Ermine's store and Yoink 2.0.0 would fail there today too.
+
+The options:
+1. **Secret Service for everyone (recommended).** Run gnome-keyring standalone under dwm, unlocked at login through PAM (`pam_gnome_keyring`). This is the same model as the macOS login keychain. Ply and Ermine already use it; Kludge, Issei and Pluck add a Secret Service provider (keyring-core has one). The recovery key (`db-key.age`) works unchanged.
+2. Ply's pattern: Secret Service, else a 0600 key file. Simple, but it breaks Kludge's "never a key file" rule.
+3. The kernel keyring (keyutils): per-session, so it doesn't survive a reboot without another source.
+4. A passphrase typed at start: unlike macOS, and every daemon has to ask.
+
+## Work per tool, for a dwm-style box
+- **Pluck: large.**
+  - Small: the clipboard connection leak (keep one context), a systemd user unit and an install.sh path, `xdg-open`, Linux hotkey defaults (Ctrl+Shift+v and Ctrl+Shift+c collide with st), the hotkey reload, the panel shown at start, and a terminal-safe paste chord.
+  - Medium: the key store.
+  - Small to medium: cursor and monitor placement.
+  - Small each: ungating Kludge, Issei and Ermine once those work.
+  - Medium: the terminal and Ply launcher.
+  - The Tatami integration becomes the user's own WM.
+- **Kludge: medium.** The key provider, plus clipboard persistence or OSC 52, the install.sh unlock step, and Linux test fixes.
+- **Issei: small to medium.** The key provider, `pbcopy` replaced with arboard, and `lsof` documented as a dependency or replaced by reading `/proc`.
+- **Ply: small.** Primary selection, a `.desktop` file, the install.sh hot-swap check (`/proc/PID/exe`), a GL fallback and a keyring write timeout. IME is medium.
+- **Ermine: small.** A Secret Service running, `--password-store=gnome-libsecret`, and the Alt pane chords, which collide with dwm's Mod1.
+- **Yoink: small.** A long-lived clipboard handle.
+
+## dwm and custom-WM notes
+- **Key collisions:** Ermine's Linux pane chords use Alt (dwm's default MODKEY), Ply's use Super (if MODKEY is Mod4), and Pluck grabs Ctrl+Shift+v and Ctrl+Shift+c globally.
+- **Focusing windows:** dwm turns `_NET_ACTIVE_WINDOW` into an urgency hint instead of focusing. Your own WM should honour it.
+- **Pluck's panel** can't be resized, so dwm floats it. Match class `pluck` or title "Pluck panel". Its rounded, transparent look and Ply's transparency need a compositor; picom covers that.
+
+## On megabox, to be installed by the user
+`lsof` (Issei), a Secret Service (`gnome-keyring` with PAM, or KeePassXC), and `webkit2gtk-4.1` only for Yoink's mobile preview.
+
+## Where this fits
+Linux support is product work for each tool. It ships as each tool's own releases, not as part of the move into klugutils (PLAN, "The rule"). klug.toml's `platforms` lists Linux only where a tool works there today: ply, ermine and yoink.

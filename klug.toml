@@ -48,7 +48,7 @@ keychain = [["dev.dhishumb.ply", "db-key"]]      # crates/ply-daemon/src/keystor
 sockets = ["~/.ply/run/sock"]                    # crates/ply-daemon/src/sock.rs
 config = ["~/.ply/config.toml", "~/.ply"]        # PLY_CONFIG_DIR's default
 apps = ["/Applications/Plyterm.app"]
-platforms = ["macos", "linux"]                   # linux: the Linux check confirms
+platforms = ["macos", "linux"]                   # linux: works (Secret Service, else a 0600 key file); docs/linux.md
 
 [tenant.kludge]
 upstream = "https://github.com/dhishumb/kludge.git"
@@ -63,7 +63,7 @@ old_identity = "kludge-codesign"
 keychain = [["dev.dhishumb.kludge", "db-key"]]   # crates/kludge-storage/src/key.rs
 sockets = ["~/.kludge/run/server.sock"]          # crates/kludge-core/src/paths.rs
 config = ["~/.kludge"]                           # its config lives in kludge.db
-platforms = ["macos", "linux"]
+platforms = ["macos"]                            # linux: builds, but no store key off macOS yet; docs/linux.md
 
 [tenant.issei]
 upstream = "https://github.com/dhishumb/issei.git"
@@ -75,7 +75,7 @@ upgrade = ["scripts/install.sh", "--upgrade"]
 old_identity = "issei-codesign"
 keychain = [["dev.dhishumb.issei", "db-key"]]    # src/db/key.rs
 config = ["~/.config/issei"]                     # its settings live in issei.db
-platforms = ["macos", "linux"]
+platforms = ["macos"]                            # linux: builds, but no store key off macOS yet; docs/linux.md
 
 [tenant.tatami]
 upstream = "https://github.com/dhishumb/tatami.git"
@@ -111,7 +111,7 @@ keychain = [["dev.dhishumb.ermine", "db-key"], ["dev.dhishumb.ermine", "cookies"
 # Ermine runs, so it is not part of the surface.
 config = ["~/.ermine/config.toml", "~/.ermine/extras.toml", "~/.ermine"]
 apps = ["/Applications/Ermine.app"]
-platforms = ["macos", "linux"]
+platforms = ["macos", "linux"]                   # linux: works on X11; needs a Secret Service for its store
 
 [tenant.yoink]
 upstream = "https://github.com/dhishumb/yoink.git"
@@ -124,7 +124,7 @@ version = ["~/.cargo/bin/yoink", "--version"]
 install = ["cargo", "install", "--locked", "--force", "--path", "crates/yoink-desktop"]
 upgrade = ["cargo", "install", "--locked", "--force", "--path", "crates/yoink-desktop"]
 config = ["~/.yoink"]                            # crates/yoink-desktop/src/storage.rs
-platforms = ["macos", "linux"]
+platforms = ["macos", "linux"]                   # linux: works; clipboard copy needs a fix on bare X11
 
 [tenant.pluck]
 upstream = "https://github.com/dhishumb/pluck.git"
@@ -143,5 +143,5 @@ agents = ["com.dhishumb.pluck"]
 sockets = ["~/.pluck/pluck.sock"]
 config = ["~/.pluck/config.json", "~/.pluck"]
 apps = ["/Applications/Pluck.app"]
-platforms = ["macos", "linux"]
+platforms = ["macos"]                            # linux: compiles since e6c2273; no store key, integrations gated; docs/linux.md
 requires = { kludge = ">=8.3.1", issei = ">=3.1.0" }
