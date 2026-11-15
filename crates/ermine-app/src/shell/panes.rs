@@ -301,6 +301,20 @@ impl Shell {
             }
             return;
         }
+        // In monocle only the focused pane is in sight: a focus report for one of the
+        // hidden ones (X without a window manager sends them as views are mapped and
+        // unmapped under the pointer) must not make a pane nobody sees the focused one.
+        if let Some((t, p)) = self.locate(id)
+            && t == self.current
+            && self.tabs[t].layout() == Layout::Monocle
+            && self.tabs[t].focused() != p
+        {
+            tracing::debug!(id, "focus report for a pane hidden in monocle; ignored");
+            if self.core.modeman.mode != KeyMode::Command {
+                self.focus_page();
+            }
+            return;
+        }
         self.activate_browser_window(id);
         self.pane_focus_browser(id, "got focus");
     }
@@ -692,6 +706,7 @@ impl Shell {
                 self.tabs[cur].toggle_zoom();
                 self.panes_changed();
             }
+            "pane-fullscreen" => self.pane_fullscreen_toggle(),
             "pane-layout" => {
                 let tab = &mut self.tabs[cur];
                 match args.pos(0).unwrap_or("toggle") {

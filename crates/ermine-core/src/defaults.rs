@@ -159,6 +159,7 @@ pub const DEFAULT_BINDINGS: &[(&str, &[(&str, &str)])] = &[
             ("<F1>", "keys"),
             // Ermine: the pane commands behind the leader (0.20's chords, dwm's letters).
             ("<Space>t", "pane-zoom"),
+            ("<Space>f", "pane-fullscreen"),
             ("<Space>h", "pane-focus left"),
             ("<Space>l", "pane-focus right"),
             ("<Space>j", "pane-focus down"),
@@ -459,6 +460,7 @@ pub const PANE_CHORDS: &[(&str, &str)] = &[
     ("<Meta-Right>", "pane-ratio +"),
     ("<Meta-z>", "pane-zoom"),
     ("<Meta-p>z", "pane-zoom"),
+    ("<Meta-p>f", "pane-fullscreen"),
     ("<Meta-Return>", "pane-promote"),
     ("<Meta-p>p", "pane-promote"),
     ("<Meta-p>=", "pane-masters +"),

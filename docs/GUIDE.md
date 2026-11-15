@@ -223,6 +223,7 @@ means the focused pane of the current tab; `tab-*` commands act on whole tabs.
 | `<Meta-h>` `<Meta-j>` `<Meta-k>` `<Meta-l>` | `:pane-focus left` ... | focus by direction (also ⌘⇧ and the arrows) |
 | `<Meta-n>` | `:pane-focus next` | cycle |
 | `<Meta-z>`, `<Meta-p>z` | `:pane-zoom` | show the pane alone (monocle) and back |
+| `<Meta-p>f`, `<Space>f` | `:pane-fullscreen` | the pane alone on the whole screen, no bars; again (or `<Escape>`) to go back |
 | `<Meta-p>t` | `:pane-layout toggle` | switch the tab between tile and monocle |
 | `<Meta-Return>`, `<Meta-p>p` | `:pane-promote` | swap the pane with the master |
 | `<Meta-Left>`, `<Meta-Right>` | `:pane-ratio -`, `+` | resize the master column |

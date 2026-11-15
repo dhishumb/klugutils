@@ -62,6 +62,10 @@ pub fn builtin_commands() -> CommandRegistry {
         "pane-zoom",
         "Show the focused pane alone (monocle) or all panes again (tile).",
     ));
+    r.register(CommandSpec::new(
+        "pane-fullscreen",
+        "Show the focused pane alone on the whole screen, without the bars; again to go back.",
+    ));
     r.register(
         CommandSpec::new("pane-layout", "Set how the current tab shows its panes.").arg(
             ArgSpec::positional("layout", "tile, monocle or toggle.")

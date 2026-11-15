@@ -68,6 +68,7 @@ with Alt on Linux (`<Alt-d>` for `<Meta-d>`). Every binding is in
 | `<Meta-h>` `<Meta-j>` `<Meta-k>` `<Meta-l>`, `<Meta-n>` | focus the pane left, down, up, right; cycle |
 | `<Meta-w>` | close the pane |
 | `<Meta-z>` | zoom the pane to the whole tab and back |
+| `<Meta-p>f`, `<Space>f` | the pane alone on the whole screen, without the bars; again or `<Escape>` to go back |
 | `<Meta-Return>` | swap the pane with the master |
 | `<Meta-Left>` `<Meta-Right>` | narrower, wider master column |
 | `<Meta-p>` then `n` `x` `z` `p` `t` | pane group: new, close, zoom, promote, tile or monocle |

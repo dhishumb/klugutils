@@ -339,6 +339,31 @@ if cli :pane-zoom && retry 5 width_is "$master"; then
 else
     fail ":pane-zoom again: expected $master px, got $(width)"
 fi
+# pane-fullscreen: the pane alone, the bars gone (the page grows taller), and all of it back.
+height() { cli eval 'innerHeight' 2>/dev/null; }
+height_is() { [[ $(height) == "$1" ]]; }
+height_above() { local h; h=$(height) && [[ -n $h ]] && ((h > $1)); }
+tiled_h=$(height)
+if cli :pane-fullscreen && retry 5 height_above "$tiled_h" && width_not "$master"; then
+    pass ":pane-fullscreen: the pane is alone and taller than with the bars ($(height) > $tiled_h px)"
+else
+    fail ":pane-fullscreen: expected more than $tiled_h px high and not $master wide, got $(width)x$(height)"
+fi
+if cli :pane-fullscreen && retry 5 width_is "$master" && retry 5 height_is "$tiled_h"; then
+    pass ":pane-fullscreen again: tiled with the bars ($master x $tiled_h px)"
+else
+    fail ":pane-fullscreen again: expected $master x $tiled_h, got $(width)x$(height)"
+fi
+# Without a window manager the X focus follows the pointer, so on the way back either pane
+# may be the focused one: tiled is the point (a narrower pane, the bars' height).
+if cli :pane-fullscreen && retry 5 height_above "$tiled_h" && cli :tab-prev && cli :tab-next &&
+    retry 5 height_is "$tiled_h" && retry 5 width_below "$full"; then
+    pass ":pane-fullscreen ends with a tab switch: tiled with the bars on return"
+else
+    fail ":pane-fullscreen after a tab switch: expected tiled and $tiled_h px high, got $(width)x$(height)"
+fi
+cli :pane-focus left
+retry 5 width_is "$master"
 if cli :pane-break && retry 5 has_tabs 3 && retry 5 width_is "$full"; then
     pass ":pane-break: 3 tabs, the pane alone in its tab"
 else

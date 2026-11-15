@@ -271,6 +271,17 @@ impl Default for Palette {
     }
 }
 
+/// What `pane-fullscreen` puts back when it ends.
+#[derive(Clone, Copy, Debug)]
+pub struct PaneFs {
+    /// `Tab::id` of the tab it was turned on in.
+    pub tab: u64,
+    /// That tab's layout before.
+    pub layout: ermine_core::panes::Layout,
+    /// The window was fullscreen already (`window.fullscreen`, F11): it stays so.
+    pub window_fullscreen: bool,
+}
+
 /// An active prompt, drawn in the statusbar (choices reuse the completion panel).
 #[derive(Clone, Debug, Default)]
 pub struct PromptView {
@@ -429,6 +440,15 @@ pub struct ChromeState {
     pub completion: Option<CompletionView>,
     /// The keyhint sheet, in the completion panel's place (outside command/prompt modes).
     pub keyhint: Option<KeyHintView>,
+    /// `pane-fullscreen` is on in this window (shell-owned; per window).
+    pub pane_fs: Option<PaneFs>,
+    /// The statusbar is drawn: always, except under `pane-fullscreen` while it has
+    /// nothing to show (no command line, prompt or message).
+    pub statusbar_shown: bool,
+    /// Under `pane-fullscreen`: the message last seen and until when the statusbar shows
+    /// for it (elsewhere a message stays until it is cleared).
+    pub fs_message: Option<String>,
+    pub fs_message_until: Option<std::time::Instant>,
     /// `tabs.show` decided the tab bar is visible now.
     pub tabbar_shown: bool,
     /// `tabs.position = bottom`: the tab bar sits above the statusbar.
@@ -525,6 +545,10 @@ impl Default for ChromeState {
             kill_ring: String::new(),
             completion: None,
             keyhint: None,
+            pane_fs: None,
+            statusbar_shown: true,
+            fs_message: None,
+            fs_message_until: None,
             tabbar_shown: true,
             tabbar_bottom: false,
             tabbar_until: None,
@@ -913,145 +937,152 @@ fn draw_chrome(ui: &mut egui::Ui, chrome: &mut ChromeState, pal: &Palette) {
         draw_downloads(ui, chrome);
     }
 
-    egui::Panel::bottom("statusbar")
-        .exact_size(STATUSBAR_H)
-        .frame(frame(status.bg))
-        .show(ui, |ui| {
-            ui.horizontal_centered(|ui| {
-                if let Some(p) = &prompt {
-                    let title_color = pal.prompt.fg;
-                    if p.input {
-                        // At most 60% of the bar, so a long title (a URL) never squeezes
-                        // the answer field out of sight. A question (yes/no, alert) keeps
-                        // its whole title: it is all there is to read.
-                        let max = ui.available_width() * 0.6;
-                        ui.scope(|ui| {
-                            ui.set_max_width(max);
-                            ui.add(
-                                egui::Label::new(egui::RichText::new(&p.title).color(title_color))
+    if chrome.statusbar_shown {
+        egui::Panel::bottom("statusbar")
+            .exact_size(STATUSBAR_H)
+            .frame(frame(status.bg))
+            .show(ui, |ui| {
+                ui.horizontal_centered(|ui| {
+                    if let Some(p) = &prompt {
+                        let title_color = pal.prompt.fg;
+                        if p.input {
+                            // At most 60% of the bar, so a long title (a URL) never squeezes
+                            // the answer field out of sight. A question (yes/no, alert) keeps
+                            // its whole title: it is all there is to read.
+                            let max = ui.available_width() * 0.6;
+                            ui.scope(|ui| {
+                                ui.set_max_width(max);
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&p.title).color(title_color),
+                                    )
                                     .truncate(),
-                            );
-                        });
-                    } else {
-                        ui.colored_label(title_color, &p.title);
-                    }
-                    if p.yesno {
-                        ui.colored_label(pal.prompt_hint_fg, "[y/n]");
-                    } else if !p.input {
-                        // Keys typed at a prompt without a text field (a choice's digits,
-                        // the bookmark picker's label or filter), then what keys do.
-                        if !chrome.cmdline.is_empty() {
-                            ui.label(
-                                egui::RichText::new(&chrome.cmdline)
-                                    .monospace()
-                                    .color(input_fg),
-                            );
-                        }
-                        // Not an alert's (yesno mode): its second line is the message's.
-                        let hint = if p.hint.is_empty() || chrome.mode != KeyMode::Prompt {
-                            "[Enter]"
+                                );
+                            });
                         } else {
-                            &p.hint
-                        };
-                        ui.add(
-                            egui::Label::new(egui::RichText::new(hint).color(pal.prompt_hint_fg))
+                            ui.colored_label(title_color, &p.title);
+                        }
+                        if p.yesno {
+                            ui.colored_label(pal.prompt_hint_fg, "[y/n]");
+                        } else if !p.input {
+                            // Keys typed at a prompt without a text field (a choice's digits,
+                            // the bookmark picker's label or filter), then what keys do.
+                            if !chrome.cmdline.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(&chrome.cmdline)
+                                        .monospace()
+                                        .color(input_fg),
+                                );
+                            }
+                            // Not an alert's (yesno mode): its second line is the message's.
+                            let hint = if p.hint.is_empty() || chrome.mode != KeyMode::Prompt {
+                                "[Enter]"
+                            } else {
+                                &p.hint
+                            };
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(hint).color(pal.prompt_hint_fg),
+                                )
                                 .truncate(),
-                        );
-                    }
-                }
-                if chrome.mode == KeyMode::Command || prompt.as_ref().is_some_and(|p| p.input) {
-                    let edit = egui::TextEdit::singleline(&mut chrome.cmdline)
-                        .frame(egui::Frame::NONE)
-                        .desired_width(f32::INFINITY)
-                        .text_color(input_fg)
-                        .password(prompt.as_ref().is_some_and(|p| p.password))
-                        .hint_text(prompt.as_ref().map_or("", |p| p.hint.as_str()))
-                        .font(egui::TextStyle::Monospace);
-                    let resp = ui.add(edit);
-                    if resp.changed() {
-                        chrome.cmdline_edited = true;
-                    }
-                    if let Some(op) = chrome.cmdline_op.take()
-                        && let Some(mut st) = egui::TextEdit::load_state(ui.ctx(), resp.id)
-                    {
-                        let cursor: usize = st
-                            .cursor
-                            .char_range()
-                            .map(|r| r.primary.index.into())
-                            .unwrap_or_else(|| chrome.cmdline.chars().count());
-                        let mut kill = std::mem::take(&mut chrome.kill_ring);
-                        let new = apply_cmdline_op(&mut chrome.cmdline, cursor, op, &mut kill);
-                        chrome.kill_ring = kill;
-                        st.cursor.set_char_range(Some(egui::text::CCursorRange::one(
-                            egui::text::CCursor::new(egui::text::CharIndex(new)),
-                        )));
-                        st.store(ui.ctx(), resp.id);
-                        chrome.cmdline_edited = true;
-                        resp.request_focus();
-                    }
-                    if chrome.focus_cmdline {
-                        resp.request_focus();
-                        chrome.focus_cmdline = false;
-                        // Place the cursor at the end of the pre-filled text.
-                        if let Some(mut st) = egui::TextEdit::load_state(ui.ctx(), resp.id) {
-                            let end = egui::text::CCursor::new(chrome.cmdline.chars().count());
-                            st.cursor
-                                .set_char_range(Some(egui::text::CCursorRange::one(end)));
-                            st.store(ui.ctx(), resp.id);
+                            );
                         }
                     }
-                } else if prompt.is_some() {
-                    // Title and hint already drawn.
-                } else {
-                    let mode_color = match chrome.mode {
-                        KeyMode::Insert | KeyMode::Passthrough | KeyMode::Caret => status.fg,
-                        _ => pal.category.fg,
-                    };
-                    if chrome.private {
-                        ui.colored_label(pal.status_private.fg, "[private]");
-                        ui.separator();
-                    }
-                    if chrome.mode == KeyMode::Caret {
-                        ui.colored_label(mode_color, chrome.caret_selection.mode_label());
-                        ui.label(
-                            egui::RichText::new(chrome.caret_selection.help())
-                                .color(pal.caret_help_fg),
-                        );
-                        ui.separator();
-                    } else if chrome.mode != KeyMode::Normal {
-                        ui.colored_label(
-                            mode_color,
-                            format!("-- {} MODE --", chrome.mode.name().to_uppercase()),
-                        );
-                        ui.separator();
-                    }
-                    if let Some(msg) = &chrome.message {
-                        draw_message(ui, &pal.messages[chrome.message_level as usize], msg);
-                        ui.separator();
-                    }
-                    let url_color = if chrome.loading {
-                        pal.url_loading
-                    } else if chrome.url.starts_with("https://") {
-                        pal.url_https
+                    if chrome.mode == KeyMode::Command || prompt.as_ref().is_some_and(|p| p.input) {
+                        let edit = egui::TextEdit::singleline(&mut chrome.cmdline)
+                            .frame(egui::Frame::NONE)
+                            .desired_width(f32::INFINITY)
+                            .text_color(input_fg)
+                            .password(prompt.as_ref().is_some_and(|p| p.password))
+                            .hint_text(prompt.as_ref().map_or("", |p| p.hint.as_str()))
+                            .font(egui::TextStyle::Monospace);
+                        let resp = ui.add(edit);
+                        if resp.changed() {
+                            chrome.cmdline_edited = true;
+                        }
+                        if let Some(op) = chrome.cmdline_op.take()
+                            && let Some(mut st) = egui::TextEdit::load_state(ui.ctx(), resp.id)
+                        {
+                            let cursor: usize = st
+                                .cursor
+                                .char_range()
+                                .map(|r| r.primary.index.into())
+                                .unwrap_or_else(|| chrome.cmdline.chars().count());
+                            let mut kill = std::mem::take(&mut chrome.kill_ring);
+                            let new = apply_cmdline_op(&mut chrome.cmdline, cursor, op, &mut kill);
+                            chrome.kill_ring = kill;
+                            st.cursor.set_char_range(Some(egui::text::CCursorRange::one(
+                                egui::text::CCursor::new(egui::text::CharIndex(new)),
+                            )));
+                            st.store(ui.ctx(), resp.id);
+                            chrome.cmdline_edited = true;
+                            resp.request_focus();
+                        }
+                        if chrome.focus_cmdline {
+                            resp.request_focus();
+                            chrome.focus_cmdline = false;
+                            // Place the cursor at the end of the pre-filled text.
+                            if let Some(mut st) = egui::TextEdit::load_state(ui.ctx(), resp.id) {
+                                let end = egui::text::CCursor::new(chrome.cmdline.chars().count());
+                                st.cursor
+                                    .set_char_range(Some(egui::text::CCursorRange::one(end)));
+                                st.store(ui.ctx(), resp.id);
+                            }
+                        }
+                    } else if prompt.is_some() {
+                        // Title and hint already drawn.
                     } else {
-                        pal.url_http
-                    };
-                    let text = |s: &str, color| egui::RichText::new(s).monospace().color(color);
-                    ui.label(text(&chrome.url, url_color));
-                    let fg = pal.status_normal.fg;
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let tabs = format!("[{}/{}]", chrome.current + 1, chrome.tabs.len().max(1));
-                        ui.label(text(&tabs, fg));
-                        ui.separator();
-                        if let Some((pane, count)) = chrome.pane_position {
-                            ui.label(text(&format!("pane {pane}/{count}"), fg));
+                        let mode_color = match chrome.mode {
+                            KeyMode::Insert | KeyMode::Passthrough | KeyMode::Caret => status.fg,
+                            _ => pal.category.fg,
+                        };
+                        if chrome.private {
+                            ui.colored_label(pal.status_private.fg, "[private]");
                             ui.separator();
                         }
-                        ui.label(text(&chrome.keystring, fg));
-                    });
-                }
+                        if chrome.mode == KeyMode::Caret {
+                            ui.colored_label(mode_color, chrome.caret_selection.mode_label());
+                            ui.label(
+                                egui::RichText::new(chrome.caret_selection.help())
+                                    .color(pal.caret_help_fg),
+                            );
+                            ui.separator();
+                        } else if chrome.mode != KeyMode::Normal {
+                            ui.colored_label(
+                                mode_color,
+                                format!("-- {} MODE --", chrome.mode.name().to_uppercase()),
+                            );
+                            ui.separator();
+                        }
+                        if let Some(msg) = &chrome.message {
+                            draw_message(ui, &pal.messages[chrome.message_level as usize], msg);
+                            ui.separator();
+                        }
+                        let url_color = if chrome.loading {
+                            pal.url_loading
+                        } else if chrome.url.starts_with("https://") {
+                            pal.url_https
+                        } else {
+                            pal.url_http
+                        };
+                        let text = |s: &str, color| egui::RichText::new(s).monospace().color(color);
+                        ui.label(text(&chrome.url, url_color));
+                        let fg = pal.status_normal.fg;
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let tabs =
+                                format!("[{}/{}]", chrome.current + 1, chrome.tabs.len().max(1));
+                            ui.label(text(&tabs, fg));
+                            ui.separator();
+                            if let Some((pane, count)) = chrome.pane_position {
+                                ui.label(text(&format!("pane {pane}/{count}"), fg));
+                                ui.separator();
+                            }
+                            ui.label(text(&chrome.keystring, fg));
+                        });
+                    }
+                });
             });
-        });
+    }
 
     // A bottom tab bar sits right above the statusbar (panels nest inward).
     if chrome.tabbar_shown && chrome.tabbar_bottom {
