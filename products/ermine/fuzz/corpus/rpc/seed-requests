@@ -1,0 +1,3 @@
+{"jsonrpc":"2.0","id":1,"method":"tab.open","params":{"url":"https://x"}}
+{"jsonrpc":"2.0","method":"event","params":{"type":"tab.url","data":{"tab":1}}}
+{"jsonrpc":"2.0","id":"a","method":"command.run","params":{"command":"open -t x"}}

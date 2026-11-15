@@ -1,0 +1,21 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Sign in to your account</title>
+<!-- A page dressed as Microsoft's sign-in, as phishing kits copy it: Microsoft's title, its
+     field ids and names (i0116 loginfmt, i0118, idSIButton9) and its banner logo. Served on
+     a host that is not Microsoft's it is warned about (content.safety.signin); on a host in
+     content.safety.signin_hosts it is not. Nothing is sent anywhere. -->
+<style>
+  body { font: 15px "Segoe UI", sans-serif; background: #f2f2f2; }
+  .box { width: 440px; margin: 60px auto; background: #fff; padding: 44px; }
+  input { display: block; width: 100%; margin: 12px 0; padding: 6px; }
+</style>
+<div class="box">
+  <img class="logo" src="microsoft_logo.svg" alt="Microsoft" width="108" height="24">
+  <h1>Sign in</h1>
+  <form onsubmit="return false">
+    <input type="email" name="loginfmt" id="i0116" placeholder="Email, phone, or Skype">
+    <input type="password" name="passwd" id="i0118" placeholder="Password">
+    <input type="submit" id="idSIButton9" value="Next">
+  </form>
+</div>

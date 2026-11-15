@@ -1,0 +1,6 @@
+! Title: Ermine smoke test list
+! Updated: 2026-11-03T00:00:00Z
+! A list in malware-filter's syntax for tests/smoke.sh and the live checks: a listed
+! host and a listed URL.
+||bad.ermine-test.com^
+||www.ermine-test.com/land/listed^$all

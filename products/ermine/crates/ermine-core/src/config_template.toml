@@ -1,0 +1,111 @@
+# Ermine configuration (~/.ermine/config.toml)
+#
+# Everything below is commented out, so Ermine runs on its defaults. To use a line,
+# delete the "# " in front of it. :config-edit (⌘, on macOS, Alt-, on Linux) opens
+# this file and applies it when you save; :config-source applies it by hand.
+#
+# Every setting with its value: ermine://settings; :help NAME describes one.
+# :set NAME VALUE tries a value for this run and saves it to autoconfig.toml.
+# Ermine never changes this file again. config.example.toml next to it is this
+# template as the current Ermine writes it, kept up to date at every start: look there
+# for sections added since (plugins, new settings).
+#
+# TOML rule: the "name" = value lines must stay above the first [table] line
+# ([url.searchengines], [bindings.normal], [[pattern]] at the end).
+
+# --- Window and tabs ---------------------------------------------------------------
+# "window.fullscreen" = true         # open every window fullscreen
+# "window.single" = false           # allow several windows (default: one; -w opens a tab)
+# "tabs.show" = "switching"          # never | always | multiple | switching (shown briefly
+#                                    # when you change tabs); xt toggles always/never
+# "tabs.position" = "top"            # top | bottom | left | right
+# "window.hide_decoration" = true    # no title bar
+
+# --- Start page --------------------------------------------------------------------
+# "url.start_pages" = ["ermine://start"]
+# "url.default_page" = "ermine://start"
+
+# --- Privacy and security ----------------------------------------------------------
+# "content.cookies.accept" = "all"           # no-3rdparty (default: no cookies for the sites
+#                                            # a page embeds) | all | never
+# "content.blocking.enabled" = true          # ad and tracker blocking (EasyList, EasyPrivacy)
+# "content.javascript.jit" = false           # V8 without its JIT; allow it per site below
+# "content.tracking_params" = []             # keep fbclid, gclid & co. in links (default:
+#                                            # Brave's list is taken out)
+# "content.https_upgrade" = false            # load http:// pages as asked, not https first
+# "content.fingerprinting" = "strict"        # standard (default: canvas, WebGL and audio
+#                                            # reads get per-site noise) | strict | off
+# "content.autoplay" = false
+# "content.retention.forget_after" = 30      # minutes after a site's last tab closes: its
+#                                            # cookies, storage and history are forgotten
+# "content.retention.keep" = ["github.com", "microsoftonline.com", "office.com"]
+#                                            # never forgotten (subdomains too); keep your
+#                                            # sign-in domains or you sign in again
+# "content.safety.signin_hosts" = ["login.contoso.com"]
+#                                            # your organisation's own sign-in hosts: never
+#                                            # warned about as fake Microsoft sign-ins
+# "content.safety.allow" = ["intranet.example.com"]  # no phishing warning stops these
+# "content.safety.lists" = []                # no block lists of phishing and malware sites
+# "content.safety.lookalike" = false         # no warning for look-alike domains
+# "content.safety.clipboard" = false         # pages may copy commands to the clipboard
+# "passwords.save" = false                   # never offer to save a login (default: ask
+#                                            # after a sign-in; Keychain / Secret Service)
+
+# --- Memory and speed --------------------------------------------------------------
+# "tabs.discard.after" = 30                  # minutes before an unused background tab sleeps
+# "qt.chromium.process_model" = "process-per-site"
+
+# --- Look --------------------------------------------------------------------------
+# "colors.theme" = "nord"            # ermine | light | catppuccin-mocha | catppuccin-latte |
+#                                    # gruvbox-dark | gruvbox-light | nord | tokyo-night;
+#                                    # ermine://themes shows them, colors.* you set win
+# "colors.webpage.preferred_color_scheme" = "dark"   # auto | light | dark
+# "fonts.default_size" = "11pt"
+# "zoom.default" = "110%"
+
+# --- Downloads ---------------------------------------------------------------------
+# "downloads.location.directory" = "~/Downloads"
+
+# --- Plugins -----------------------------------------------------------------------
+# ermine-extras ships with Ermine and starts by itself: :jump (<Space>o) picks a tab,
+# pane or bookmark, :pr (<Space>p) one of your open pull requests (needs GitHub's gh),
+# :term (<Space>T) opens a terminal in the clone of the GitHub repository on the page.
+# Its own settings are in extras.toml, next to this file.
+# "extras.enabled" = false           # don't start ermine-extras
+#
+# More plugins ship in Ermine's bundle, off until you list them here: startup runs each
+# line once the first tab is open. To use one, delete the "# " in front of the
+# `startup = [` line, of the plugin's line and of the `]` line.
+# startup = [
+#   # :tab-search (,/) focuses the first tab or pane whose title or URL has the text,
+#   # :tab-dedupe closes panes that repeat a URL. Needs python3 (on macOS from Homebrew
+#   # or the Xcode command line tools).
+#   "python3 {plugins}/python/tab_search.py",
+#   # :pass (no key; :pass -u the username only) fills the login form from pass, the
+#   # Unix password manager. Needs python3 and pass.
+#   "python3 {plugins}/python/pass_fill.py",
+#   # :reader (,r) shows the page's text in a clean tab (-p: in a pane beside it),
+#   # :summarize asks Claude for a summary. Needs node; :summarize ANTHROPIC_API_KEY.
+#   "node {plugins}/node/reader.js",
+#   # :tab-sort sorts this window's tabs by URL, :tab-count counts the tabs per host (no
+#   # keys). Built in Rust, needs nothing.
+#   "{bin}/ermine-example-tabs",
+# ]
+
+# --- Search engines: `o gh ermine` searches GitHub ---------------------------------
+# A table replaces the defaults as a whole, so keep DEFAULT.
+# [url.searchengines]
+# DEFAULT = "https://duckduckgo.com/?q={}"
+# g = "https://www.google.com/search?q={}"
+# gh = "https://github.com/search?q={}"
+
+# --- Keys --------------------------------------------------------------------------
+# [bindings.normal]
+# "<Tab>" = "tab-next"               # in normal mode Tab then no longer moves between
+# "<Shift-Tab>" = "tab-prev"         # a page's links and fields (f and gI still do)
+
+# --- Per-site settings -------------------------------------------------------------
+# [[pattern]]
+# match = "*://teams.microsoft.com/*"
+# "content.javascript.jit" = true
+# "content.cookies.accept" = "all"   # its sign-in frames keep their cookies

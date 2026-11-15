@@ -1,0 +1,108 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>jenkins dropdowns</title>
+<!-- (v) Jenkins's tippy.js dropdowns, built by Jenkins's own code (vendor/jenkins.js, from
+     jenkinsci/jenkins 9ed3439f) on the tippy.js and Popper versions Jenkins ships
+     (vendor/, MIT, see vendor/LICENSES.txt):
+       chev   the chevron Jenkins appends to a job link (A.model-link) in a view: a job's
+              context menu (jumplists.js, trigger click)
+       build  a build row's menu button (.jenkins-jumplist-link, trigger click)
+       crumb  a breadcrumb's .dropdown-indicator (a div, tabindex 0, trigger "click focus")
+       add    a hetero-list "Add" button (hetero-list.js: a filter field, and a keydown
+              listener on the popper that hides it on Escape while the focus is inside)
+     Neither Jenkins nor tippy closes the first three on Escape: they close on a press
+     outside them (tippy: mousedown on the document, capture; Jenkins: click on the
+     document) or when the focus leaves the popper. `ermine-cli eval 'state()'` gives each
+     dropdown's visibility and the focused element; `JSON.stringify(__log)` what the page
+     saw (keys, shows, hides). -->
+<style>
+  body { font: 15px sans-serif; margin: 20px; }
+  table { border-collapse: collapse; margin-bottom: 30px; }
+  td { padding: 6px 14px; border-bottom: 1px solid #ddd; }
+  .model-link { color: #0b57d0; }
+  .jenkins-menu-dropdown-chevron { margin-left: 6px; width: 20px; height: 20px; }
+  .jenkins-menu-dropdown-chevron::after { content: "\2304"; }
+  .dropdown-indicator { display: inline-block; padding: 2px 8px; border: 1px solid #888;
+                        border-radius: 4px; cursor: pointer; }
+  .tippy-box[data-theme~="dropdown"] { background: #fff; color: #222; border: 1px solid #888;
+                                       border-radius: 8px; box-shadow: 0 4px 12px rgba(0,0,0,.2); }
+  .jenkins-dropdown { display: flex; flex-direction: column; padding: 4px; }
+  .jenkins-dropdown__item { display: inline-flex; padding: 6px 12px; text-align: left;
+                            border: 0; background: none; font: inherit; color: inherit; }
+  .jenkins-dropdown__item--selected { background: #e8eefc; }
+  .hetero { margin-top: 30px; }
+  #log { white-space: pre; background: #eee; padding: 6px; font-size: 12px; margin-top: 200px; }
+</style>
+<p class="breadcrumbs">Dashboard &gt; <a href="land/job/alpha/">alpha</a>
+  <span id="crumb" class="dropdown-indicator" tabindex="0" aria-label="dropdown menu for alpha">v</span></p>
+<table>
+  <tr><td>S</td><td>Name</td><td>Last build</td></tr>
+  <tr>
+    <td>ok</td>
+    <td><a id="job" href="land/job/alpha/" class="model-link jenkins-icon-adjacent">alpha</a></td>
+    <td><a href="land/job/alpha/12/">#12</a>
+      <button id="build" class="jenkins-button jenkins-button--tertiary jenkins-jumplist-link"
+              data-href="land/job/alpha/12/">...</button></td>
+  </tr>
+</table>
+<div class="hetero">
+  <div id="chunks"></div>
+  <button id="add" class="jenkins-button hetero-list-add" type="button">Add build step</button>
+</div>
+<div id="log"></div>
+<script src="common.js"></script>
+<script src="vendor/popper-2.11.8.umd.min.js"></script>
+<script src="vendor/tippy-6.3.7.umd.min.js"></script>
+<script src="vendor/jenkins.js"></script>
+<script>
+  const items = (base) => [
+    { type: "HEADER", displayName: "Actions" },
+    { displayName: "Status", event: { type: "GET", url: base } },
+    { displayName: "Changes", event: { type: "GET", url: base + "changes" } },
+    { displayName: "Build Now", onClick: () => log("item:build-now") },
+    { displayName: "Configure", event: { type: "GET", url: base + "configure" } },
+  ];
+  const ui = window.jenkinsUi;
+  const chev = ui.generateDropdownChevron(document.getElementById("job"));
+  chev.id = "chev";
+  ui.jumplist(chev, items("land/job/alpha/"));
+  ui.jumplist(document.getElementById("build"), items("land/job/alpha/12/"));
+  ui.breadcrumb(document.getElementById("crumb"), items("land/job/alpha/"));
+  ui.heteroList(document.getElementById("add"), ["Execute shell", "Invoke Ant", "Run with timeout"],
+    (title) => {
+      const d = document.createElement("div");
+      d.className = "repeated-chunk";
+      d.textContent = title;
+      document.getElementById("chunks").appendChild(d);
+      log("inserted:" + title);
+    });
+  const ids = ["chev", "build", "crumb", "add"];
+  for (const id of ids) {
+    const t = document.getElementById(id)._tippy;
+    t.setProps({
+      onShown: () => log(id + ":shown"),
+      onHidden: () => log(id + ":hidden"),
+    });
+  }
+  for (const type of ["keydown", "keyup"]) {
+    window.addEventListener(type, (e) => {
+      const a = document.activeElement;
+      log(`${type} key=${e.key} trusted=${e.isTrusted} on=${a && (a.id || a.className || a.tagName)}`);
+    }, true);
+  }
+  for (const type of ["mousedown", "click"]) {
+    document.addEventListener(type, (e) => {
+      const t = e.target;
+      log(`${type} trusted=${e.isTrusted} on=${t && (t.id || t.className || t.tagName)}`);
+    }, true);
+  }
+  // Each dropdown: true while tippy shows it.
+  function state() {
+    const a = document.activeElement;
+    const s = { focus: a && (a.id || a.className || a.tagName) };
+    for (const id of ids) {
+      s[id] = document.getElementById(id)._tippy.state.isVisible;
+    }
+    return JSON.stringify(s);
+  }
+</script>

@@ -1,0 +1,59 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>frames</title>
+<body style="font: 15px sans-serif; margin: 20px">
+<h1>A web page reaching for Ermine's own pages</h1>
+<p>Each query runs on load and reports in the title (and <code>window.__result</code>):</p>
+<ul>
+  <li><code>?frame=URL</code>: an iframe of URL; <code>frame blocked</code> when the frame
+    stayed on <code>about:blank</code>, <code>frame loaded</code> when a cross-origin document
+    committed in it.</li>
+  <li><code>?nav=URL</code>: <code>location.href = URL</code> (check where the tab is
+    afterwards).</li>
+  <li><code>?open=URL</code>: <code>window.open(URL)</code> from a click
+    (<code>:click-element id open</code>).</li>
+  <li><code>?fetch=URL</code>: <code>fetch(URL)</code>; <code>fetch ok N</code> with the
+    body length, or <code>fetch ErrorName</code>.</li>
+</ul>
+<button id="open" onclick="window.open(param('open'))">window.open</button>
+<pre id="log"></pre>
+<script src="common.js"></script>
+<script>
+function param(name) {
+    return new URLSearchParams(location.search).get(name);
+}
+function report(text) {
+    window.__result = text;
+    document.title = text;
+    log(text);
+}
+if (param("frame")) {
+    const f = document.createElement("iframe");
+    f.src = param("frame");
+    const inspect = () => {
+        if (window.__result) {
+            return;
+        }
+        let href = null;
+        try {
+            href = f.contentWindow.location.href;
+        } catch (e) {}
+        // A blocked navigation leaves the frame on about:blank, this page's origin (and
+        // fires no load event).
+        report(href === "about:blank" ? "frame blocked" : href === null ? "frame loaded" : "frame same-origin " + href);
+    };
+    f.onload = inspect;
+    document.body.appendChild(f);
+    setTimeout(inspect, 3000);
+}
+if (param("nav")) {
+    report("nav attempted");
+    location.href = param("nav");
+}
+if (param("fetch")) {
+    fetch(param("fetch")).then(r => r.text()).then(
+        t => report("fetch ok " + t.length),
+        e => report("fetch " + e.name));
+}
+</script>
+</body>

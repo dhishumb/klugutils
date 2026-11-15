@@ -1,0 +1,13 @@
+# cargo-audit's project config (read by `scripts/audit.sh`, the release gate). An advisory
+# Ermine cannot get rid of goes in `ignore` with a one-line reason, the same reason in
+# docs/SECURITY.md ("Dependencies"). 0 vulnerabilities since 2.0.0.
+[advisories]
+ignore = [
+    # basic-toml (unmaintained): parses age's i18n.toml inside age's i18n proc macros at
+    # compile time only (i18n-config); not in the binary. age 0.12 keeps it and adds a
+    # vulnerable crypto-bigint, no age feature drops it.
+    "RUSTSEC-2026-0374",
+    # proc-macro-error2 (unmaintained): error reporting of age 0.11's i18n-embed-fl proc
+    # macro, compile time only; not in the binary (age 0.12 trades it for the above).
+    "RUSTSEC-2026-0173",
+]

@@ -1,0 +1,76 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>frame page</title>
+<!-- Framed by frame-nav.html (?name=NAME): three links at the top (each loads this page
+     again with &landed=N), a field, and enough text to scroll. ?nest=1 puts a frame of
+     the other site (#inner, name `nested`) under the field (?nest=URL: that one); ?bare=1 has neither links
+     nor field. Reports {name, scrollY, active, value, landed, href, sel} to the top page as
+     results[name] on load, scroll, focus and input, and every 300 ms. -->
+<style>
+  body { font: 15px sans-serif; margin: 8px; }
+  iframe { display: block; border: 1px solid #888; }
+  .filler { height: 1200px; background: linear-gradient(#eef, #fee); }
+</style>
+<p id="links"></p>
+<input id="field" placeholder="a field in a frame">
+<div class="filler"></div>
+<script>
+const q = new URLSearchParams(location.search);
+const name = q.get("name") || "frame";
+const links = document.getElementById("links");
+const field = document.getElementById("field");
+if (q.get("bare")) {
+  links.remove();
+  field.remove();
+} else {
+  for (let i = 1; i <= 3; i++) {
+    const a = document.createElement("a");
+    a.id = "l" + i;
+    a.href = `frame-page.html?name=${name}&landed=${i}`;
+    a.textContent = `${name} link ${i}`;
+    links.append(a, " ");
+  }
+}
+if (q.get("nest")) {
+  const other = location.hostname === "localhost" ? "127.0.0.1" : "localhost";
+  const f = document.createElement("iframe");
+  f.id = "inner";
+  f.width = 360;
+  f.height = 90;
+  // ?nest=URL: that page instead (frame-site.html, served on port 80 by name).
+  f.src = q.get("nest") === "1"
+    ? `http://${other}:${location.port}/frame-page.html?name=nested`
+    : q.get("nest");
+  field.after(f);
+}
+function report() {
+  const a = document.activeElement;
+  top.postMessage({
+    frameNav: name,
+    scrollY: Math.round(scrollY),
+    active: a ? (a.id || a.tagName.toLowerCase()) : "",
+    value: q.get("bare") ? "" : field.value,
+    landed: q.get("landed") || "",
+    href: location.href,
+    sel: String(getSelection()),
+  }, "*");
+}
+for (const ev of ["scroll", "focusin", "input"]) {
+  addEventListener(ev, () => setTimeout(report, 0), true);
+}
+addEventListener("load", report);
+setInterval(report, 300);
+// {hang: MS} from the top page: keep this renderer busy for MS ms (a hung frame);
+// {blur: true}: the field lets the focus go (the frame keeps it).
+addEventListener("message", (e) => {
+  if (e.data && e.data.blur && document.activeElement) {
+    document.activeElement.blur();
+  }
+  if (e.data && e.data.hang) {
+    setTimeout(() => {
+      const end = Date.now() + e.data.hang;
+      while (Date.now() < end) {}
+    }, 0);
+  }
+});
+</script>

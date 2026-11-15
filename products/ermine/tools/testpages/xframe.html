@@ -1,0 +1,40 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>xframe</title>
+<body style="font: 15px sans-serif; margin: 20px">
+<h1>Cross-site frames</h1>
+<p>Served from <code>127.0.0.1</code>, <code>#cross</code> frames the other host of this
+server (<code>localhost</code> and <code>127.0.0.1</code> are different sites, so under site
+isolation it is an out-of-process iframe) and <code>#same</code> this host. Each holds a
+text field filling the frame (<code>xframe-field.html</code>), which reports to this page
+on load, focus, blur and input: <code>window.results.cross</code> /
+<code>.same</code> hold <code>{loaded, host, value, focused}</code>.
+<code>?src=URL</code> puts URL in
+<code>#cross</code> instead (a framed fake sign-in, a framed clipboard trap); a path is
+served by the other host.</p>
+<p><input id="top" placeholder="a field of the page"> <button id="plain">not editable</button></p>
+<iframe id="cross" allow="clipboard-write" width="420" height="70"></iframe>
+<iframe id="same" width="420" height="70"></iframe>
+<pre id="log"></pre>
+<script>
+const other = location.hostname === "localhost" ? "127.0.0.1" : "localhost";
+const q = new URLSearchParams(location.search);
+window.results = {};
+addEventListener("message", (e) => {
+  if (e.data && e.data.xframe) {
+    window.results[e.data.xframe] = e.data;
+    document.getElementById("log").textContent = JSON.stringify(window.results, null, 1);
+  }
+});
+const cross = document.getElementById("cross");
+cross.onload = () => { window.results.crossLoad = true; };
+// A path is served by the other host; a full URL is taken as it is.
+const src = q.get("src") || "xframe-field.html?name=cross";
+cross.src = /^[a-z]+:/.test(src) ? src : `http://${other}:${location.port}/${src}`;
+if (q.get("src")) {
+  cross.width = 900;
+  cross.height = 600;
+}
+document.getElementById("same").src = "/xframe-field.html?name=same";
+</script>
+</body>

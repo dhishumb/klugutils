@@ -1,0 +1,27 @@
+# Cargo build artefacts
+/target
+debug
+**/*.rs.bk
+*.pdb
+rustc-ice-*.txt
+
+# `cargo xtask bundle` output (Ermine.app / ermine + CEF runtime, ~350 MB)
+/bundle
+
+# scripts/release.sh staging + tarball output
+dist/
+
+# Local-only state never useful in tree
+.DS_Store
+.claude/settings.local.json
+.claude/worktrees/
+__pycache__/
+
+# Never committed: databases and environment files (they hold user data or secrets)
+*.db
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+.env
+.env.*

@@ -1,0 +1,6 @@
+[[tabs]]
+url = "a"
+panes = [{url = "b"}, {url = "c"}]
+ratio = nan
+masters = -1
+focused = 99999999999

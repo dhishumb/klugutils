@@ -1,0 +1,12 @@
+[package]
+name = "ermine-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Engine-agnostic core of Ermine: key sequences, modal input, commands, config"
+
+[dependencies]
+tracing.workspace = true
+toml.workspace = true
+serde_json.workspace = true
+url.workspace = true

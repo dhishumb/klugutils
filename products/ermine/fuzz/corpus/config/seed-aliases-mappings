@@ -1,0 +1,9 @@
+aliases = { w = "session-save", q = "close" }
+startup = [":open ermine://start"]
+[bindings]
+key_mappings = { "<Ctrl-[>" = "<Escape>", "<Ctrl-m>" = "<Return>" }
+[bindings.normal]
+"gh" = "open ermine://help"
+"<Meta-h>" = ""
+[auth.cookies]
+persist_session = ["https://*.corp.example/*"]

@@ -1,0 +1,36 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>frame site</title>
+<!-- Frames of the page's site but another origin: served as http://a.ermine-test.com
+     (smoke maps *.ermine-test.com:80 onto the pages server), framing b.ermine-test.com.
+     Such a frame shares the page's renderer (no DevTools session of its own) and the
+     page's JavaScript cannot reach into it. In document order:
+       #site      frame-page.html from b.ermine-test.com (name `site`)
+       #siteouter the same with a frame of another site nested in it (127.0.0.1 on the
+                  pages port, ?port=N; reported as `sitenested`)
+     The page has one link and one field and scrolls. Every frame reports {name, scrollY,
+     active, value, landed, href} as window.results[name] (frame-page.html). -->
+<style>
+  body { font: 15px sans-serif; margin: 20px; }
+  iframe { display: block; margin: 6px 0; border: 1px solid #888; }
+  .tall { height: 2400px; }
+</style>
+<h1>Frames of the same site</h1>
+<p><a id="toplink" href="/land/sitetop">a link of the page</a>
+  <input id="topfield" placeholder="a field of the page"></p>
+<iframe id="site" width="460" height="140"></iframe>
+<iframe id="siteouter" width="460" height="200"></iframe>
+<div class="tall"></div>
+<script>
+const port = new URLSearchParams(location.search).get("port") || "8790";
+const b = "http://b.ermine-test.com";
+window.results = {};
+addEventListener("message", (e) => {
+  if (e.data && e.data.frameNav) {
+    window.results[e.data.frameNav] = e.data;
+  }
+});
+const nested = encodeURIComponent(`http://127.0.0.1:${port}/frame-page.html?name=sitenested`);
+document.getElementById("site").src = `${b}/frame-page.html?name=site`;
+document.getElementById("siteouter").src = `${b}/frame-page.html?name=siteouter&nest=${nested}`;
+</script>

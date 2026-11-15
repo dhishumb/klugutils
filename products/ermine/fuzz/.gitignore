@@ -1,0 +1,6 @@
+target/
+artifacts/
+coverage/
+# Only the seeds are committed (`seed-*`); what libFuzzer adds to a corpus stays local.
+corpus/*/*
+!corpus/*/seed-*

@@ -1,0 +1,60 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "examples/rust", "extras"]
+
+[workspace.package]
+# Single source of truth for the release version: every crate inherits it
+# (`version.workspace = true`) and `ermine --version` prints it. Bump at every tag;
+# see docs/RELEASING.md.
+version = "3.2.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+authors = ["vikram <vikramgupta2@gmail.com>"]
+repository = "https://github.com/dhishumb/ermine"
+
+[workspace.dependencies]
+adblock = { version = "0.13", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
+cef = { version = "156.4.0", default-features = false, features = ["sandbox", "build-util", "resources"] }
+# X11 only on Linux (Ermine forces it: CEF parents only into X11 windows; Wayland runs
+# through XWayland). Without winit's Wayland client-side decorations the tree loses
+# sctk-adwaita and with it ttf-parser (RUSTSEC-2026-0192, unmaintained).
+winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11"] }
+egui = { version = "0.37", features = ["default_fonts"] }
+egui-wgpu = { version = "0.37", features = ["winit"] }
+# The system clipboard through arboard (X11), without smithay-clipboard (Wayland) and
+# without `links` (egui's own hyperlinks, which Ermine's chrome has none of).
+egui-winit = { version = "0.37", default-features = false, features = ["arboard", "x11"] }
+raw-window-handle = "0.6"
+pollster = "1"
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+anyhow = "1"
+url = "2"
+toml = "1"
+arboard = "3"
+ermine-core = { path = "crates/ermine-core" }
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-app-kit = { version = "0.3", default-features = false }
+objc2-authentication-services = { version = "0.3", default-features = false }
+x11rb = "0.13"
+glib-sys = "0.22"
+libc = "0.2"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
+
+# Release profile shared by every crate (cargo only honours it at the workspace root).
+# Thin LTO rather than fat: the CEF wrapper is C++ and the Rust side is small, so fat LTO
+# buys little and costs minutes. Symbols stripped; panics unwind so CEF callbacks stay sound.
+[profile.release]
+codegen-units = 1
+lto = "thin"
+opt-level = 3
+strip = true

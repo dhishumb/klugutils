@@ -1,0 +1,14 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>cookie frame</title>
+<body style="font: 13px sans-serif">
+<p id="out"></p>
+<script>
+// A fresh value each time: an old cookie must not answer for a blocked one.
+const v = String(Math.random()).slice(2);
+document.cookie = `ermine3p=${v}; SameSite=None; Secure; Path=/`;
+const got = document.cookie.includes(`ermine3p=${v}`) ? "3pc allowed" : "3pc blocked";
+document.getElementById("out").textContent = `${location.host}: ${got}`;
+parent.postMessage(got, "*");
+</script>
+</body>

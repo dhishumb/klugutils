@@ -1,0 +1,59 @@
+[package]
+name = "ermine-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+build = "build.rs"
+
+[[bin]]
+name = "ermine"
+path = "src/main.rs"
+
+[[bin]]
+name = "ermine-helper"
+path = "src/bin/ermine_helper.rs"
+
+[package.metadata.cef.bundle]
+helper_name = "ermine-helper"
+
+[features]
+default = ["sandbox"]
+sandbox = ["cef/sandbox"]
+
+[dependencies]
+ermine-core.workspace = true
+ermine-rpc = { path = "../ermine-rpc" }
+cef.workspace = true
+url.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+arboard.workspace = true
+winit.workspace = true
+egui.workspace = true
+egui-wgpu.workspace = true
+egui-winit.workspace = true
+raw-window-handle.workspace = true
+pollster.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+anyhow.workspace = true
+# SQLCipher 4 from the bundled amalgamation: CommonCrypto on macOS (no OpenSSL), the
+# system libcrypto on Linux. The key lives in the Keychain (`store.rs`).
+rusqlite = { version = "0.42.0", features = ["bundled-sqlcipher"] }
+# The recovery seal: the store key age-encrypted (X25519) to the user's recovery key.
+age = { version = "0.11", default-features = false }
+# The Keychain account of a scratch data directory (sha256 of its path); age needs it too.
+sha2 = "0.10"
+libc.workspace = true
+adblock.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2.workspace = true
+objc2-foundation = { workspace = true, features = ["NSGeometry", "NSURL", "NSURLResponse", "NSError", "NSDictionary", "NSString", "NSArray", "NSObject", "NSEnumerator"] }
+objc2-app-kit = { workspace = true, features = ["NSApplication", "NSEvent", "NSResponder", "NSView", "NSWindow"] }
+objc2-authentication-services = { workspace = true, features = ["std", "ASAuthorization", "ASAuthorizationController", "ASAuthorizationRequest", "ASAuthorizationSingleSignOnProvider", "ASAuthorizationSingleSignOnRequest", "ASAuthorizationSingleSignOnCredential", "ASAuthorizationCredential", "ASAuthorizationOpenIDRequest", "ASAuthorizationError"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb.workspace = true
+glib-sys.workspace = true

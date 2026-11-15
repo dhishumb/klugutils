@@ -1,0 +1,39 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>popover menu</title>
+<!-- (c) Menus on the popover API (GitHub's Primer does this): `popovertarget` and
+     showPopover(). Popovers live in the top layer; an auto popover closes on Escape or on a
+     click outside. -->
+<style>
+  body { font: 15px sans-serif; margin: 20px; }
+  [popover] { border: 1px solid #888; border-radius: 6px; padding: 8px; margin: 0;
+              position: fixed; top: 60px; left: 20px; }
+  [role=menuitem] { padding: 6px 12px; cursor: default; }
+  #log { white-space: pre; background: #eee; padding: 6px; }
+</style>
+<button popovertarget="menu" id="open">Open popover menu</button>
+<button id="open2">Open manual popover (script)</button>
+<div id="log"></div>
+<div id="fill"></div>
+<div popover id="menu" role="menu">
+  <div role="menuitem" tabindex="-1" data-name="Copy">Copy</div>
+  <div role="menuitem" tabindex="-1" data-name="Paste">Paste</div>
+  <a role="menuitem" href="/land/from-popover">Open page</a>
+</div>
+<div popover="manual" id="menu2" style="top: 200px">
+  <button id="m2a">Manual one</button>
+  <button id="m2close">Close</button>
+</div>
+<script src="common.js"></script>
+<script>
+  filler(document.getElementById("fill"), 40);
+  const menu = document.getElementById("menu");
+  menu.addEventListener("toggle", (e) => log("menu:" + e.newState));
+  for (const it of menu.querySelectorAll("div[role=menuitem]")) {
+    it.addEventListener("click", () => { log("item:" + it.dataset.name); menu.hidePopover(); });
+  }
+  const menu2 = document.getElementById("menu2");
+  document.getElementById("open2").onclick = () => { menu2.showPopover(); log("menu2:open"); };
+  document.getElementById("m2a").onclick = () => log("item:Manual one");
+  document.getElementById("m2close").onclick = () => { menu2.hidePopover(); log("menu2:closed"); };
+</script>

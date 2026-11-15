@@ -1,0 +1,65 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>escape menu</title>
+<!-- (n) Click-to-open menus that close on an Escape keydown, as most sites build them (a
+     div shown by a click handler, no popover API): one with plain items, one that focuses
+     its filter field when it opens. `ermine-cli eval 'JSON.stringify(__log)'` shows what
+     the page saw; `ermine-cli eval 'state()'` whether each menu is open. -->
+<style>
+  body { font: 15px sans-serif; margin: 20px; }
+  .menu { display: none; position: absolute; border: 1px solid #888; background: #fff;
+          border-radius: 6px; padding: 6px; box-shadow: 0 4px 12px rgba(0,0,0,.2); }
+  .menu.open { display: block; }
+  .menu div { padding: 4px 10px; }
+  #log { white-space: pre; background: #eee; padding: 6px; margin-top: 160px; }
+</style>
+<button id="open">Open menu</button>
+<div class="menu" id="menu" role="menu">
+  <div role="menuitem">Rename</div>
+  <div role="menuitem">Duplicate</div>
+  <div role="menuitem">Delete</div>
+</div>
+<button id="open2" style="margin-left: 160px">Open menu with a filter</button>
+<div class="menu" id="menu2" style="left: 200px">
+  <input id="filter" placeholder="filter">
+  <div>Alpha</div>
+  <div>Beta</div>
+</div>
+<div id="log"></div>
+<script src="common.js"></script>
+<script>
+  const menu = document.getElementById("menu");
+  const menu2 = document.getElementById("menu2");
+  function state() {
+    return JSON.stringify({menu: menu.classList.contains("open"),
+                           menu2: menu2.classList.contains("open"),
+                           focus: document.activeElement && document.activeElement.id});
+  }
+  document.getElementById("open").addEventListener("click", (e) => {
+    e.stopPropagation();
+    menu.classList.add("open");
+    log("menu:open");
+  });
+  document.getElementById("open2").addEventListener("click", (e) => {
+    e.stopPropagation();
+    menu2.classList.add("open");
+    document.getElementById("filter").focus();
+    log("menu2:open");
+  });
+  document.addEventListener("keydown", (e) => {
+    log("keydown:" + e.key);
+    if (e.key !== "Escape") {
+      return;
+    }
+    for (const m of [menu, menu2]) {
+      if (m.classList.contains("open")) {
+        m.classList.remove("open");
+        log(m.id + ":closed");
+      }
+    }
+  });
+  document.addEventListener("click", () => {
+    menu.classList.remove("open");
+    menu2.classList.remove("open");
+  });
+</script>

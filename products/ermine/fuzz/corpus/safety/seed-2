@@ -1,0 +1,8 @@
+xn--pypal-4ve.com rnicrosoft.com g00gle.com
+! Title: Phishing URL Blocklist
+! Updated: 2026-11-03T12:02:40Z
+||evil.example^
+||qrco.de/bgcKg6^$all
+0.0.0.0 bad.example
+https://login.evil.example/path/x.php
+title,markup,cdn

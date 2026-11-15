@@ -1,0 +1,756 @@
+//! Ermine: a keyboard-driven browser in the spirit of qutebrowser, on Chromium (CEF).
+//!
+//! Process entry: CLI flags, CEF bootstrap, winit event loop. The architecture:
+//! - CEF (Chromium) in a native child view, pumped from the winit event loop
+//!   (`external_message_pump`), no polling timers.
+//! - egui/wgpu chrome (tab bar + status bar + command line) drawn in the same window.
+//! - Modal keyboard input: `on_pre_key_event` intercepts keys before the page.
+//! - The shell (`shell.rs`, `shell/*.rs`) lives in a main-thread `thread_local` so CEF
+//!   callbacks can route keys and run commands synchronously; `ermine_core` holds the
+//!   engine-agnostic logic, `rpc.rs` serves the socket described in `docs/RPC.md`.
+//!
+//! The binary must run from the bundle `cargo xtask bundle` assembles (the CEF framework
+//! and resources live next to it). `docs/dev/ARCHITECTURE.md` describes the processes,
+//! threads and the paths of keys, commands and RPC requests through this crate;
+//! `docs/dev/BUILDING.md` covers building and running it.
+
+mod auth;
+mod blocking;
+mod cookies;
+mod custom_schemes;
+mod early;
+mod entra;
+mod fetch;
+mod greasemonkey;
+mod hardening;
+mod history;
+mod keymap;
+mod logbuf;
+mod logfiles;
+#[cfg(target_os = "macos")]
+mod mac;
+mod passwords;
+mod private;
+mod process;
+mod qos;
+mod rpc;
+mod safety;
+mod scheme;
+mod session;
+mod shell;
+mod site_settings;
+mod spellcheck;
+mod store;
+mod tracking;
+mod ui;
+mod upgrade;
+
+use cef::{args::Args, *};
+use std::{path::PathBuf, sync::OnceLock};
+use winit::event_loop::EventLoopProxy;
+
+/// Events sent to the winit loop from CEF callbacks or other threads.
+#[derive(Debug)]
+pub enum UserEvent {
+    /// CEF asked for `do_message_loop_work` after `delay_ms` (0 = now).
+    CefWork { delay_ms: i64 },
+    /// CEF's browser-process context is initialized; browsers may be created.
+    CefReady,
+    /// A browser-level event forwarded to the shell.
+    Browser(shell::BrowserEvent),
+    /// Orderly quit (Cmd-Q, `:quit`).
+    Quit,
+    /// Run deferred shell work queued from a re-entrant CEF callback.
+    Wake,
+    /// The history worker finished reading the completion table.
+    HistoryLoaded(Vec<history::Entry>),
+    /// A prompt raised from any thread (CEF's IO thread for HTTP auth).
+    Prompt(shell::Prompt),
+    /// Shell work from another thread (process exit, userscript commands, editor saves).
+    Call(shell::ShellCall),
+}
+
+static PROXY: OnceLock<EventLoopProxy<UserEvent>> = OnceLock::new();
+
+pub fn send(event: UserEvent) {
+    if let Some(proxy) = PROXY.get() {
+        let _ = proxy.send_event(event);
+    }
+}
+
+pub fn request_quit() {
+    send(UserEvent::Quit);
+}
+
+/// Ermine's home directory: `$ERMINE_DIR`, else `~/.ermine`. Holds `config.toml`, the Chromium
+/// profile under `cache/`, logs and sessions (one directory, like `~/.ply` and `~/.kludge`).
+pub fn ermine_dir() -> PathBuf {
+    std::env::var_os("ERMINE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("HOME").expect("HOME is set")).join(".ermine")
+        })
+}
+
+/// The home directory holds history, bookmarks, sessions, cookies and the log: it is this
+/// user's only. Created 0700; an existing one that others could read is tightened to
+/// 0700. Everything in it is made 0600 (directories 0700) by `private::tighten_home`.
+fn make_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    let mode = std::fs::metadata(dir)?.permissions().mode();
+    if mode & 0o077 != 0 {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Where the bundle keeps its plugins and its executables, `(plugins, bin)`: macOS
+/// `Ermine.app/Contents/Resources/plugins` and `Contents/MacOS`, Linux `plugins/` and the
+/// bundle directory (`cargo xtask bundle` copies them there).
+pub fn plugin_dirs() -> (PathBuf, PathBuf) {
+    let bin = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(PathBuf::from))
+        .unwrap_or_default();
+    let plugins = if cfg!(target_os = "macos") {
+        bin.parent()
+            .map(|c| c.join("Resources"))
+            .unwrap_or_default()
+            .join("plugins")
+    } else {
+        bin.join("plugins")
+    };
+    (plugins, bin)
+}
+
+/// The starter `config.toml`, its plugin lines naming this bundle's plugins.
+pub fn config_template() -> String {
+    let (plugins, bin) = plugin_dirs();
+    ermine_core::config::config_template(&plugins.to_string_lossy(), &bin.to_string_lossy())
+}
+
+/// A first start (or one after an older Ermine left only its one-line header) gets a
+/// `config.toml` of commented-out examples to start from: every line is a comment, so
+/// nothing changes until the user uncomments one. A file with anything else in it is
+/// the user's and is never touched; `config.example.toml` is the current template for
+/// them, rewritten when it differs (a new version, a moved bundle). `extras.toml` gets
+/// the bundled ermine-extras' settings, commented out, when it is missing.
+///
+/// Since 1.14.1 a `config.toml` of the user's that predates the template's plugin section
+/// gets that section inserted once (`offer_plugin_section`: comments only, above the first
+/// table). `config-offered` in the home directory records that the offer was made (a line
+/// `plugins`), so a section the user deleted stays deleted.
+fn write_config_template() {
+    let dir = ermine_dir();
+    let path = dir.join("config.toml");
+    let text = std::fs::read_to_string(&path).ok();
+    let (plugins, bin) = plugin_dirs();
+    let offered_path = dir.join("config-offered");
+    let offered = std::fs::read_to_string(&offered_path).unwrap_or_default();
+    let already = offered.lines().any(|l| l == "plugins");
+    let settled = if ermine_core::config::wants_template(text.as_deref()) {
+        std::fs::write(&path, config_template()).is_ok()
+    } else if let Some(text) = text.as_deref().filter(|_| !already) {
+        use ermine_core::config::PluginOffer;
+        match ermine_core::config::offer_plugin_section(
+            text,
+            &plugins.to_string_lossy(),
+            &bin.to_string_lossy(),
+        ) {
+            PluginOffer::Insert(new) => std::fs::write(&path, new).is_ok(),
+            PluginOffer::Settled => true,
+            PluginOffer::Unparsable => false,
+        }
+    } else {
+        false
+    };
+    if settled && !already {
+        let _ = std::fs::write(&offered_path, format!("{offered}plugins\n"));
+    }
+    let example =
+        ermine_core::config::config_example(&plugins.to_string_lossy(), &bin.to_string_lossy());
+    let path = dir.join("config.example.toml");
+    if std::fs::read_to_string(&path).ok().as_deref() != Some(example.as_str()) {
+        let _ = std::fs::write(&path, example);
+    }
+    let path = dir.join("extras.toml");
+    if !path.exists() {
+        let _ = std::fs::write(&path, ermine_core::config::EXTRAS_TEMPLATE);
+    }
+}
+
+/// Test instances (`ERMINE_TEST_BACKGROUND=1`, or `ERMINE_TEST_MOCK_KEYCHAIN=1`) encrypt
+/// the profile's cookies with Chromium's mock key (`--use-mock-keychain`, macOS) instead
+/// of a key in the login Keychain: a scratch home directory would otherwise add a
+/// Keychain item per run, and a test must not touch the user's Keychain.
+pub fn test_mock_keychain() -> bool {
+    test_background() || std::env::var_os("ERMINE_TEST_MOCK_KEYCHAIN").is_some()
+}
+
+/// `ERMINE_TEST_BACKGROUND=1`: a test instance starts behind the app in front and its
+/// windows open inactive, so a test never takes the user's typing (RPC-driven checks need
+/// no activation; macOS only).
+pub fn test_background() -> bool {
+    std::env::var_os("ERMINE_TEST_BACKGROUND").is_some()
+}
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The Chromium version CEF was built from, in full (`156.0.8078.88`). The user agent keeps
+/// Chrome's reduced form (`156.0.0.0`, `spawn.rs`), as Chrome does.
+pub fn chromium_version() -> String {
+    use cef::sys::{
+        CHROME_VERSION_BUILD, CHROME_VERSION_MAJOR, CHROME_VERSION_MINOR, CHROME_VERSION_PATCH,
+    };
+    format!(
+        "{CHROME_VERSION_MAJOR}.{CHROME_VERSION_MINOR}.{CHROME_VERSION_BUILD}.{CHROME_VERSION_PATCH}"
+    )
+}
+
+/// The day the CEF build index (`cef-builds.spotifycdn.com`) published the CEF Ermine is
+/// built with (the macOS arm64 minimal distribution). CEF's headers carry no date, so it
+/// is kept here; `cargo xtask cef-check` fails while it does not match the CEF in use.
+pub const CEF_BUILD_DATE: &str = "2026-11-07";
+
+/// Whole days from `date` (`YYYY-MM-DD`) to `now_secs` (Unix time), or None when `date`
+/// does not parse.
+pub fn days_since(date: &str, now_secs: u64) -> Option<i64> {
+    let mut parts = date.splitn(3, '-').map(|p| p.parse::<i64>());
+    let (y, m, d) = (
+        parts.next()?.ok()?,
+        parts.next()?.ok()?,
+        parts.next()?.ok()?,
+    );
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    // Days from the civil date (Howard Hinnant's days_from_civil).
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    Some(now_secs as i64 / 86400 - days)
+}
+
+/// `--version` / `--help` / `--check-config` answer before CEF is loaded. CEF sub-processes
+/// are launched with `--type=...` as their first argument, so they never match here.
+fn handle_cli_flags() {
+    match std::env::args().nth(1).as_deref() {
+        Some("--version" | "-V") => {
+            println!("ermine {VERSION}");
+            std::process::exit(0);
+        }
+        Some("--check-config") => std::process::exit(check_config()),
+        Some("store") => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            std::process::exit(store::cli::run(&args));
+        }
+        Some("--help" | "-h") => {
+            println!(
+                "ermine {VERSION}\n\nusage: ermine [-f] [URL...] [:command ...]\n\n  -f, --foreground  stay attached to the terminal (default: run in the background,\n                    log to ~/.ermine/ermine.log)\n  -V, --version     print the version\n  --check-config    check config.toml and autoconfig.toml (deprecated and unknown\n                    names, bad values and bindings); exit 1 if anything is listed\n  -h, --help        print this help\n  store VERB        the encrypted store (history, sessions): status, export FILE,\n                    import FILE [--replace], seal [--check], recover, unlock\n                    (`ermine store` lists them)\n\n\
+                 While Ermine runs, `ermine URL` opens the URL in it.\n\
+                 ERMINE_DIR overrides the home directory (default ~/.ermine).\n\
+                 RUST_LOG=ermine=debug traces keys, modes and commands."
+            );
+            std::process::exit(0);
+        }
+        _ => {}
+    }
+}
+
+/// `ermine --check-config`: read the config files the way a start does and print what
+/// `ermine_core::check` finds. 0 when clean, 1 when anything is listed or a file could not
+/// be read.
+fn check_config() -> i32 {
+    let dir = ermine_dir();
+    let mut texts = Vec::new();
+    let mut unreadable = 0;
+    for name in ["config.toml", "autoconfig.toml"] {
+        let path = dir.join(name);
+        match std::fs::read_to_string(&path) {
+            Ok(text) => texts.push((name, text)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                println!("{}: {e}", path.display());
+                unreadable += 1;
+            }
+        }
+    }
+    let files: Vec<(&str, &str)> = texts.iter().map(|(n, t)| (*n, t.as_str())).collect();
+    let findings = ermine_core::check::check(&files);
+    let checked: Vec<&str> = files.iter().map(|(n, _)| *n).collect();
+    print!(
+        "{}",
+        ermine_core::check::report(&dir.display().to_string(), &checked, &findings)
+    );
+    i32::from(!findings.is_empty() || unreadable > 0)
+}
+
+wrap_app! {
+    struct ErmineCefApp;
+
+    impl App {
+        fn on_before_command_line_processing(
+            &self,
+            _process_type: Option<&CefString>,
+            command_line: Option<&mut CommandLine>,
+        ) {
+            let Some(cmd) = command_line else { return };
+            // Cookies and other profile secrets are encrypted with a key from the login
+            // Keychain (`keychain_service_name` in `main`); test instances use Chromium's
+            // fixed mock key instead, so a test never reads or adds a Keychain item.
+            if test_mock_keychain() {
+                cmd.append_switch(Some(&CefString::from("use-mock-keychain")));
+            }
+            // Route HTTP/proxy auth challenges to `RequestHandler::get_auth_credentials` instead
+            // of Chromium's native "Sign in" dialog (verified: without this the callback never fires).
+            cmd.append_switch(Some(&CefString::from("disable-chrome-login-prompt")));
+            // CEF can only be parented into a native window on X11 (CEF issue #2804).
+            if cfg!(target_os = "linux") {
+                cmd.append_switch_with_value(
+                    Some(&CefString::from("ozone-platform")),
+                    Some(&CefString::from("x11")),
+                );
+            }
+            // auth.kerberos.*, content.proxy, the colour scheme, the process model, low-end
+            // mode and smooth scrolling are command-line switches, read from the config
+            // before CEF starts (`early.rs`).
+            if _process_type.is_none_or(|t| t.to_string().is_empty()) {
+                // Device APIs without UI (`hardening.rs`); Chromium passes the switch on to
+                // the renderers.
+                cmd.append_switch_with_value(
+                    Some(&CefString::from("disable-blink-features")),
+                    Some(&CefString::from(hardening::DISABLED_BLINK_FEATURES)),
+                );
+                let mut switches = early::switches(early::load());
+                switches.push(("disable-features", Some(early::DISABLED_FEATURES.into())));
+                switches.push(("disable-features", Some(early::QUIET_FEATURES.into())));
+                switches.extend(early::LEAN_SWITCHES.iter().map(|s| (*s, None)));
+                switches.extend(early::QUIET_SWITCHES.iter().map(|s| (*s, None)));
+                if cfg!(target_os = "macos") {
+                    switches.push(("disable-features", Some(early::MAC_DISABLED_FEATURES.into())));
+                }
+                for (name, value) in switches {
+                    match value {
+                        Some(mut v) => {
+                            // Feature lists add to what the command line already names.
+                            let key = CefString::from(name);
+                            if name.ends_with("-features") && cmd.has_switch(Some(&key)) != 0 {
+                                let had = CefString::from(&cmd.switch_value(Some(&key))).to_string();
+                                if !had.is_empty() {
+                                    v = format!("{had},{v}");
+                                }
+                            }
+                            // A proxy URL may carry a user name and password without
+                            // a scheme the redaction would see.
+                            if name.starts_with("proxy-") {
+                                tracing::info!("switch: --{name}=(set)");
+                            } else {
+                                tracing::info!("switch: --{name}={v}");
+                            }
+                            cmd.append_switch_with_value(
+                                Some(&CefString::from(name)),
+                                Some(&CefString::from(v.as_str())),
+                            )
+                        }
+                        None => {
+                            tracing::info!("switch: --{name}");
+                            cmd.append_switch(Some(&CefString::from(name)))
+                        }
+                    }
+                }
+            }
+        }
+
+        fn on_register_custom_schemes(&self, registrar: Option<&mut SchemeRegistrar>) {
+            let Some(registrar) = registrar else { return };
+            for scheme in scheme::SCHEMES {
+                registrar.add_custom_scheme(Some(&CefString::from(scheme)), scheme::scheme_options());
+            }
+        }
+
+        fn browser_process_handler(&self) -> Option<BrowserProcessHandler> {
+            Some(ErmineBrowserProcessHandler::new())
+        }
+    }
+}
+
+wrap_browser_process_handler! {
+    struct ErmineBrowserProcessHandler;
+
+    impl BrowserProcessHandler {
+        fn on_context_initialized(&self) {
+            send(UserEvent::CefReady);
+        }
+
+        fn on_schedule_message_pump_work(&self, delay_ms: i64) {
+            // May be called from any thread.
+            send(UserEvent::CefWork { delay_ms });
+        }
+    }
+}
+
+/// `ermine URL` while another Ermine owns this home directory: hand the arguments to it
+/// over RPC (`instance.open`, honouring `new_instance_open_target`) and exit. Without
+/// this, Chromium's profile lock makes the second process fail. `ERMINE_NEW_INSTANCE=1`
+/// skips the hand-off (a stale socket is ignored either way).
+fn forward_to_running_instance() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a.starts_with("--type=")) {
+        return; // a CEF sub-process (Linux single-binary mode)
+    }
+    if std::env::var_os("ERMINE_NEW_INSTANCE").is_some() {
+        return;
+    }
+    let path = ermine_rpc::socket_path();
+    let Ok(mut client) = ermine_rpc::Client::connect_to(&path) else {
+        return;
+    };
+    let _ = client.set_timeout(Some(std::time::Duration::from_secs(10)));
+    let (commands, urls): (Vec<String>, Vec<String>) = args
+        .into_iter()
+        .filter(|a| a != "-f" && a != "--foreground")
+        .partition(|a| a.starts_with(':'));
+    let cwd = std::env::current_dir()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    match client.call(
+        "instance.open",
+        serde_json::json!({"urls": urls, "commands": commands, "cwd": cwd}),
+    ) {
+        Ok(result) => {
+            for m in ermine_rpc::messages_of(&result) {
+                eprintln!("ermine: {}: {}", m.level, m.text);
+            }
+            std::process::exit(0);
+        }
+        Err(e) => {
+            eprintln!(
+                "ermine: the running instance did not take the arguments ({e}); starting anew"
+            );
+        }
+    }
+}
+
+/// Started from a terminal: re-launch detached (new process group, output to
+/// `~/.ermine/ermine.log`) and exit, so the shell prompt comes back. `-f`/`--foreground`
+/// or `ERMINE_FOREGROUND=1` keeps the process attached (and the log on stderr).
+fn detach_from_terminal() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a.starts_with("--type=")) {
+        return;
+    }
+    if std::env::var_os("ERMINE_FOREGROUND").is_some()
+        || args.iter().any(|a| a == "-f" || a == "--foreground")
+        || unsafe { libc::isatty(2) } == 0
+    {
+        return;
+    }
+    let dir = ermine_dir();
+    let log = dir.join("ermine.log");
+    let _ = std::fs::create_dir_all(&dir);
+    // Appended to, not rewritten: the last hour stays (errors: a day; `logfiles.rs`).
+    let Ok(file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log)
+    else {
+        return;
+    };
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    use std::os::unix::process::CommandExt;
+    let Ok(out) = file.try_clone() else {
+        return;
+    };
+    let mut cmd = std::process::Command::new(exe);
+    process::restore_umask(&mut cmd);
+    // The store key, read here where a Keychain dialog has a terminal in front of it,
+    // goes to the detached process through a pipe: the browser reads the Keychain
+    // without dialogs (`store::probe_key`), so a build macOS has not been told to trust
+    // yet still opens its store when started from a terminal.
+    let handed = match store::load_key(&dir) {
+        Ok(Some(k)) => store::hand_key(&mut cmd, &dir, &k)
+            .inspect_err(|e| eprintln!("ermine: the store key stays here ({e})"))
+            .ok(),
+        _ => None,
+    };
+    cmd.args(&args)
+        .env("ERMINE_FOREGROUND", "1")
+        .env_remove("__CFBundleIdentifier")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(out))
+        .stderr(std::process::Stdio::from(file))
+        .process_group(0);
+    let spawned = cmd.spawn();
+    drop(handed);
+    match spawned {
+        Ok(_) => {
+            eprintln!(
+                "ermine: running in the background (log: {}); -f keeps it in the terminal",
+                log.display()
+            );
+            std::process::exit(0);
+        }
+        Err(e) => eprintln!("ermine: could not detach ({e}); staying in the foreground"),
+    }
+}
+
+/// A previous Ermine may still be shutting down (`:restart`, a quick relaunch): wait a few
+/// seconds for Chromium's profile lock to go instead of failing `cef::initialize`.
+fn wait_for_profile_unlock() {
+    let lock = ermine_dir()
+        .join("cache")
+        .join("cef")
+        .join("default")
+        .join("SingletonLock");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    let mut waited = false;
+    while lock.symlink_metadata().is_ok() && std::time::Instant::now() < deadline {
+        if !waited {
+            eprintln!("ermine: waiting for the previous instance to release the profile...");
+            waited = true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
+fn main() {
+    // Everything Ermine, Chromium and the processes they start create is this user's
+    // only (`private.rs`).
+    private::set_umask();
+    // A key handed across the exec (the detach below, `:restart`): taken while there is
+    // one thread, so the variable and the pipe reach no helper.
+    store::take_handed_key();
+    // A shell started from another app (plyterm) inherits that app's bundle id from Launch
+    // Services; CoreFoundation would take it as ours. Still single-threaded here.
+    #[cfg(target_os = "macos")]
+    if std::env::var_os("__CFBundleIdentifier").is_some_and(|v| v != "com.dhishumb.ermine") {
+        unsafe { std::env::remove_var("__CFBundleIdentifier") };
+    }
+    handle_cli_flags();
+    forward_to_running_instance();
+    if !std::env::args()
+        .nth(1)
+        .is_some_and(|a| a.starts_with("--type="))
+    {
+        let _ = make_private_dir(&ermine_dir());
+        write_config_template();
+    }
+    detach_from_terminal();
+    let subprocess = std::env::args()
+        .nth(1)
+        .is_some_and(|a| a.starts_with("--type="));
+    if !subprocess {
+        // The logs keep the last hour (errors: a day), trimmed in place: stdout and
+        // stderr append from here on (`logfiles.rs`).
+        logfiles::append_stdio();
+        logfiles::trim_all(&ermine_dir());
+    }
+    wait_for_profile_unlock();
+    // Colour only for a terminal: in a log file the codes are noise that breaks grep.
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
+        .with_writer(logbuf::Tee)
+        .init();
+    logfiles::install_panic_hook();
+    if !subprocess {
+        private::tighten_home(&ermine_dir());
+    }
+
+    tracing::info!(pid = std::process::id(), "ermine {VERSION} starting");
+    // 1. Load the CEF framework (macOS: from the app bundle next to the executable).
+    #[cfg(target_os = "macos")]
+    let _library = {
+        let loader = library_loader::LibraryLoader::new(&std::env::current_exe().unwrap(), false);
+        assert!(
+            loader.load(),
+            "failed to load CEF framework; run via `cargo xtask bundle`"
+        );
+        loader
+    };
+    let _ = api_hash(sys::CEF_API_VERSION_LAST, 0);
+
+    // 2. Install our NSApplication subclass before winit creates NSApp.
+    #[cfg(target_os = "macos")]
+    mac::install_application();
+
+    // 3. Sub-processes (Linux single-binary mode) exit here; the browser process gets -1.
+    let args = Args::new();
+    let mut app = ErmineCefApp::new();
+    let code = execute_process(
+        Some(args.as_main_args()),
+        Some(&mut app),
+        std::ptr::null_mut(),
+    );
+    if code >= 0 {
+        std::process::exit(code);
+    }
+    // $VISUAL/$EDITOR/$PATH from the login shell for a Dock launch (`editor.command`).
+    process::read_login_env();
+    // The encrypted store (history, sessions): its key from the keyring, a plain history
+    // or session files moved in. Closed (and said so in the statusbar) when that fails.
+    // On a thread, overlapping CEF's start; the history worker and the session restore
+    // wait for it (`store::key`). `private::tighten_home` finished with the home
+    // directory above (only `cache/` is walked on a thread), so the migration's files
+    // (`store.db.migrating`, the backup) never meet a walk of their directory; they are
+    // made 0600 themselves.
+    store::init_in_background();
+    let forgot =
+        store::forget_chromium_history(&ermine_dir().join("cache").join("cef").join("default"));
+    tracing::debug!(
+        files = forgot,
+        "store: Chromium's own history files deleted"
+    );
+
+    // 4. winit event loop with a user-event channel for CEF wake-ups.
+    let event_loop = {
+        let mut builder = winit::event_loop::EventLoop::<UserEvent>::with_user_event();
+        #[cfg(target_os = "macos")]
+        {
+            use winit::platform::macos::EventLoopBuilderExtMacOS;
+            builder.with_default_menu(true);
+            // Test instances (`ERMINE_TEST_BACKGROUND=1`) never become the active app, so a
+            // test never takes the user's typing; RPC-driven checks need no activation. Not
+            // activating at launch is not enough: something during CEF's start activates a
+            // regular app about 4 s in; an accessory app (no Dock icon) stays behind.
+            if test_background() {
+                builder.with_activate_ignoring_other_apps(false);
+                builder.with_activation_policy(winit::platform::macos::ActivationPolicy::Accessory);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use winit::platform::x11::EventLoopBuilderExtX11;
+            builder.with_x11();
+        }
+        builder.build().expect("event loop")
+    };
+    PROXY.set(event_loop.create_proxy()).ok();
+    // The RPC socket opens before CEF initializes (which takes seconds): requests queue as
+    // user events until the loop runs, and a second `ermine URL` finds us right away.
+    if let Err(e) = rpc::serve() {
+        tracing::warn!("rpc: {e}; scripts and `ermine URL` hand-off are unavailable");
+    }
+
+    // 5. Initialize CEF with an external message pump driven by winit.
+    #[cfg(target_os = "macos")]
+    tracing::info!(
+        service = store::SERVICE,
+        account = store::cookie_account(&ermine_dir()),
+        mock = test_mock_keychain(),
+        "cookies: Chromium's key in the Keychain"
+    );
+    let cache = ermine_dir().join("cache").join("cef");
+    std::fs::create_dir_all(&cache).ok();
+    #[allow(unused_mut)]
+    let mut settings = Settings {
+        external_message_pump: 1,
+        // auth.cookies.persist_session: session cookies are written to disk only when
+        // some site is allowed to keep them; `cookies::prune` removes the others.
+        persist_session_cookies: early::load().store_cookies as _,
+        no_sandbox: !cfg!(feature = "sandbox") as _,
+        root_cache_path: CefString::from(cache.to_str().unwrap()),
+        cache_path: CefString::from(cache.join("default").to_str().unwrap()),
+        log_file: CefString::from(cache.join("cef.log").to_str().unwrap()),
+        log_severity: LogSeverity::WARNING,
+        // macOS: the Keychain item of the cookie key, Ermine's own rather than Chromium's
+        // shared "Chromium Safe Storage" (`store::cookie_account`; `ermine store unlock`
+        // reads the same item, so one "Always Allow" per build covers the start).
+        keychain_service_name: CefString::from(store::SERVICE),
+        keychain_account_name: CefString::from(store::cookie_account(&ermine_dir()).as_str()),
+        accept_language_list: CefString::from(early::load().accept_languages.as_str()),
+        ..Default::default()
+    };
+    #[cfg(target_os = "linux")]
+    {
+        // Resources (icudtl.dat, *.pak, locales/) sit next to the executable after
+        // `cargo xtask bundle`; for `cargo run` fall back to the directory cef-dll-sys downloaded.
+        let exe_dir = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let res_dir = if exe_dir.join("icudtl.dat").exists() {
+            exe_dir
+        } else {
+            sys::get_cef_dir().expect("CEF directory (set CEF_PATH or run `cargo xtask bundle`)")
+        };
+        settings.resources_dir_path = CefString::from(res_dir.to_str().unwrap());
+        settings.locales_dir_path = CefString::from(res_dir.join("locales").to_str().unwrap());
+    }
+    assert_eq!(
+        initialize(
+            Some(args.as_main_args()),
+            Some(&settings),
+            Some(&mut app),
+            std::ptr::null_mut()
+        ),
+        1,
+        "cef::initialize failed"
+    );
+
+    // 6. Run the shell; winit owns the main thread until quit.
+    shell::install(shell::Shell::new());
+    event_loop
+        .run_app(&mut shell::App)
+        .expect("event loop failed");
+
+    // Drop the shell (tabs, egui, the window) before CEF goes away and before thread-local
+    // destruction: dropping it during TLS teardown panics inside winit/objc2 destructors.
+    let quit_started = std::time::Instant::now();
+    drop(shell::uninstall());
+    rpc::shutdown();
+    // Chromium 156's teardown watchdog (`chrome/browser/shutdown_watchdog_mac.cc`) ends the
+    // process with status 2 and "Teardown watchdog expired" when its part of `shutdown`
+    // takes more than 10 s; these two lines tell such a quit from a slow one of ours. That
+    // part waits on Chromium's background threads, here and in the network service, which
+    // a busy machine starves: `qos::quitting` boosts them (already done by `Shell::quit`
+    // on the usual path; this covers the others).
+    tracing::debug!("cef shutdown");
+    qos::quitting();
+    shutdown();
+    tracing::info!(elapsed = ?quit_started.elapsed(), "shut down");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn home_is_private() {
+        let base = std::env::temp_dir().join(format!("ermine-home-test-{}", std::process::id()));
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let fresh = base.join("new").join(".ermine");
+        make_private_dir(&fresh).unwrap();
+        assert_eq!(mode(&fresh), 0o700);
+        let open = base.join("open");
+        std::fs::create_dir(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
+        make_private_dir(&open).unwrap();
+        assert_eq!(mode(&open), 0o700, "an existing readable home is tightened");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn build_date_age() {
+        let now = 1_793_253_600; // 2026-10-29T06:00:00Z
+        assert_eq!(days_since("2026-10-24", now), Some(5));
+        assert_eq!(days_since("2026-10-29", now), Some(0));
+        assert_eq!(days_since("2026-09-28", now), Some(31));
+        assert_eq!(days_since("1970-01-01", 86_400 * 3), Some(3));
+        assert_eq!(days_since("2024-02-29", 1_709_251_200), Some(1)); // 2024-03-01
+        assert_eq!(days_since("2026-13-01", now), None);
+        assert_eq!(days_since("soon", now), None);
+        assert!(days_since(CEF_BUILD_DATE, now).is_some());
+    }
+}

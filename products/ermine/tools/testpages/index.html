@@ -1,0 +1,40 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>ermine test pages</title>
+<body style="font: 15px sans-serif; margin: 20px">
+<h1>Hint, menu and link test pages</h1>
+<p>Served by <code>python3 -I tools/testpages/serve.py</code>.</p>
+<ul>
+  <li><a href="portal.html">(a) portal menu (MUI/Radix style)</a></li>
+  <li><a href="dialog.html">(b) &lt;dialog&gt;.showModal() menu</a></li>
+  <li><a href="popover.html">(c) popover API menu</a></li>
+  <li><a href="shadow.html">(d) web component with shadow roots</a></li>
+  <li><a href="combobox.html">(e) combobox with a search box in a portal</a></li>
+  <li><a href="links.html">(f) link zoo</a> and <a href="base.html">&lt;base href&gt;</a></li>
+  <li><a href="scroll.html">(g) scrollable div, body overflow hidden</a></li>
+  <li><a href="media.html">(h) camera, microphone, screen sharing, notifications</a></li>
+  <li><a href="popup.html">(i) sign-in style popup: window.open, opener.postMessage, window.close</a>
+    (<a href="popup.html?auto">without a user gesture</a>)</li>
+  <li><a href="devices.html">(j) device APIs: WebUSB, WebHID, Web Serial, Web Bluetooth, MIDI sysex</a></li>
+  <li><a href="frames.html?frame=ermine://version">(k) a web page framing</a>,
+    <a href="frames.html?nav=ermine://version">navigating to</a> and
+    <a href="frames.html?fetch=ermine://version">fetching</a> an <code>ermine://</code> page</li>
+  <li><a href="jit.html">(l) JavaScript JIT micro-benchmark</a></li>
+  <li><a href="search.html">(m) find in page and caret copy</a></li>
+  <li><a href="menu.html">(n) click-to-open menus that close on Escape</a></li>
+  <li><a href="caret.html">(o) caret mode: start position, nav bar, dark text, scrolling box</a></li>
+  <li><a href="cookies.html">(p) third-party cookies: a frame from the other host sets one</a></li>
+  <li><a href="xframe.html">(q) cross-site frames: a text field in an out-of-process iframe</a>
+    (<a href="xframe.html?src=safety/clipboard.html">a framed clipboard trap</a>)</li>
+  <li><a href="caret-frames.html">(r) caret mode in a shadow root, a same-origin frame, a
+    nested frame and a cross-site frame</a></li>
+  <li><a href="fingerprint.html">(s) fingerprint readback: canvas, WebGL, audio, hardware, client hints</a>
+    (<a href="fingerprint.html?frame=fingerprint.html%3Fchild">with a frame</a>)</li>
+  <li><a href="webrtc.html">(t) WebRTC loopback: two peer connections and a data channel</a>
+    (<a href="webrtc.html?media">with camera and microphone</a>)</li>
+  <li><a href="escape.html">(u) search fields whose dropdown closes on Escape, six ways</a></li>
+  <li><a href="jenkins-dropdown.html">(v) Jenkins's tippy.js dropdowns: a job's, a build's, a
+    breadcrumb's, "Add build step" (no Escape handling of their own)</a></li>
+  <li><a href="jenkins-dialog.html">(w) Jenkins's dialogs and command palette</a></li>
+</ul>
+</body>
