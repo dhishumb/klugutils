@@ -6444,7 +6444,7 @@ checksum = "fdd20c5420375476fbd4394763288da7eb0cc0b8c11deed431a91562af7335d3"
 
 [[package]]
 name = "yoink-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "argon2",
  "base64",
@@ -6464,7 +6464,7 @@ dependencies = [
 
 [[package]]
 name = "yoink-desktop"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "arboard",
@@ -6484,7 +6484,7 @@ dependencies = [
 
 [[package]]
 name = "yoink-mobile"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "arboard",
  "dioxus",
