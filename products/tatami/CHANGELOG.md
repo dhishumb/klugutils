@@ -1,0 +1,618 @@
+# Changelog
+
+All notable changes to tatami will be documented here. Format adapted from
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/); tatami follows
+[semantic versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [1.3.6] - 2026-11-12
+
+### Fixed
+
+- **A window left in front of the workspace switched to is hidden
+  within three seconds.** Switching from Chrome's workspace to one with
+  two tiles sometimes showed one tile raised and Chrome still covering
+  the other. Everything tatami knew about a window's place came from
+  its app: the write that answered success, the frame read back after
+  it, the move events. An app that reports a move it did not make, or
+  moves a window back without an event, was believed until the next
+  switch. The 3-second sweep now takes the window server's own frame
+  for every window: one on screen whose workspace is hidden, or parked
+  while its workspace shows, has that workspace laid out again, and
+  the log says so (`window is not where its app said`), with both
+  frames, the first time the two disagree.
+- **Windows in macOS fullscreen survive a profile and a change of
+  desk.** A window in native fullscreen is on no workspace tree, so a
+  saved profile or desk had never heard of it, a restore left it on a
+  Space of its own, and after undocking that Space was somewhere only
+  Mission Control found (Ermine and plyterm, fullscreen at work, every
+  evening at home). Such a window is now saved as a tile of its
+  workspace. `profile restore`, and any change of monitors, asks every
+  fullscreen window back onto the desktop and keeps its saved pane for
+  it until it arrives; one with no saved pane joins its workspace as a
+  tile. Behind a lock, where no window answers, it is asked again
+  every three seconds until it does. Fullscreen is not put back: the
+  window is where the layout says, and the app's own key takes it
+  fullscreen again. A start or a hot swap moves nothing, and leaves
+  fullscreen windows as they are.
+
+## [1.3.5] - 2026-11-09
+
+### Fixed
+
+- **A restored split no longer collapses after a minute.** Outlook can
+  show its Inbox again without saying a window was created, and tatami
+  never looked for one it had not been told about: a profile restore
+  kept the Inbox's pane waiting, gave up when `restore.timeout_s` ran
+  out, and Teams took the whole monitor. A restore now asks every app
+  for its windows before matching, and a window put away and shown again
+  during a restore (Teams' close button) takes its saved pane instead of
+  joining after the focused window.
+- **A window nobody announced is managed.** Besides a missing create
+  event, a window on the desktop is invisible to a scan made while a
+  fullscreen Space is in front (macOS lists a Space's windows only while
+  it is shown), so after a hot swap from a fullscreen app the desktop's
+  windows stayed unmanaged, and no key reached them. The 3-second sweep
+  of the window server's list now notices a window on screen that tatami
+  does not manage and asks its app about it, once per window.
+- **Going back to a fullscreen window brings it back.** From an app in
+  macOS fullscreen, `alt+<n>` to another workspace worked, but coming
+  back raised the workspace's tiles and left the fullscreen window on
+  its Space, reachable only with the mouse. A workspace now remembers
+  that its fullscreen window was the one in use and raises it on return.
+- **A fullscreen window can be moved to another workspace.**
+  `alt+shift+<n>` only renamed its workspace and nothing on screen
+  changed; often it moved a different window, because bringing an app
+  forward to its fullscreen Space was taken as focus on the window left
+  behind (for the third of a second the Space takes to slide in, the
+  window server still has that one in front). The activated app is now
+  asked for its focused window first, and moving a fullscreen window
+  takes it out of fullscreen onto the workspace as a tile.
+
+## [1.3.4] - 2026-11-05
+
+### Changed
+
+- **Errors and panics stay in the log for a day.** With every line cut
+  after an hour, a failure overnight left nothing to look at in the
+  morning. Error lines, and a panic with its message and backtrace, are
+  now kept 24 hours; everything else still goes after one. A panic is
+  written as a timestamped error line first, so it can be dated.
+
+## [1.3.3] - 2026-11-05
+
+### Security
+
+- **The log keeps the last hour.** It grew for as long as tatami ran
+  (weeks, here), and even without titles a long log is a record of
+  which apps were in use when. The daemon now cuts lines older than an
+  hour, on start and every 5 minutes. The file is also plain text now:
+  colour codes are written only to a terminal, so `grep` works on it.
+- **A new signing key is for codesign only.** `install.sh` imported the
+  `tatami-codesign` key with `-A`, which lets every app on the Mac sign
+  with it without asking; whatever that identity signs gets tatami's
+  Accessibility grant. A new identity is now usable by `codesign` alone,
+  which asks once on the first signing ("Always Allow"). An existing
+  identity is left as it is, so the grant still matches; narrow its key
+  once in Keychain Access (`docs/CODE_SIGNING.md`, "Narrowing an older
+  key"). The installer does not check for it, since reading a key's
+  access list means dumping the whole keychain.
+
+## [1.3.2] - 2026-11-05
+
+### Security
+
+- **Window titles are out of the log.** Lines about a window named it
+  by its title, and a title is a document name, a URL or a mail
+  subject, so the log had become a record of what was open all day. A
+  window is now named by its app's bundle id and its window number. A
+  trace log no longer records keys passed through to apps (only chords
+  tatami swallowed), and a failed `exec` no longer logs its command
+  line.
+- **tatami's files are the user's alone.** Its state, config, log and
+  socket directories were `0755` and its files (the log, `config.toml`,
+  `swap-status`) `0644`, readable by any other account on the Mac.
+  Directories are now made `0700` and files `0600`, and the daemon
+  tightens what an older install left on every start.
+  `docs/security.md` lists what tatami keeps, what it reads through
+  Accessibility, and every way data leaves it (no network, ever).
+- Dependencies updated (toml 1, nix 0.31, dirs 7, signal-hook 0.4);
+  `scripts/audit.sh` (RustSec) is a release gate and passes clean.
+
+### Fixed
+
+- **Keys work again while an app is in macOS fullscreen, and its window
+  leaves no hole.** tatami looked for a green-button fullscreen window
+  in its app's window list, and macOS leaves a window that sits on its
+  own fullscreen Space out of that list. The window was never seen as
+  fullscreen: it stayed a tile the size of the whole monitor, an empty
+  hole on the desktop with the other tiles squeezed beside it, and the
+  keys acted on that layout behind the fullscreen app. tatami now asks
+  the window itself, when its frame changes and on every 3 s rescan.
+  From a fullscreen window a direction key goes back to its workspace's
+  tiles, and `alt+<n>` for the workspace behind it brings the desktop
+  back.
+- **A hidden window no longer holds an empty pane.** An app hidden with
+  Cmd-H, or a Teams window "closed" to the background, still exists, so
+  it kept its tile: a pane nobody could see into. Off screen on two
+  rescans in a row (3 s apart), such a window now leaves the layout,
+  the way a minimized one does, and gets its pane back when it is shown
+  or focused again. Windows behind a fullscreen app, or around a screen
+  lock, are off screen too and are left alone. `tatami list-windows`
+  marks such a window `hidden` (`"hidden": true` in `--json`).
+- **Switching workspaces no longer leaves a window in front.** Hiding a
+  workspace moves its windows into a corner, and the move was taken as
+  done whatever the app did with it. An app that ignored or errored on
+  that one write stayed on screen over the workspace you
+  switched to, until you switched away and back. A hide that does not
+  land is now written again, like any other frame, and checked even for
+  a window with a known minimum size.
+
+## [1.3.1] - 2026-10-24
+
+### Fixed
+
+- **Reminders and prompts float instead of taking a pane.** An Outlook
+  reminder, a permissions prompt, a settings window: standard windows
+  by subrole, so each one tiled and pushed the layout around. A window
+  that says it is a dialog, modal or fixed-size with its zoom button
+  greyed out, now floats. Only the window's own word counts: an app
+  still launching that answers nothing about its buttons tiles as
+  always, and a window floated on its word is asked again for ten
+  seconds and tiled the moment it describes itself as a normal window,
+  so nothing can get stuck floating the way launch-time floats once
+  did. A rule that names the window overrides this either way.
+
+## [1.3.0] - 2026-10-23
+
+### Added
+
+- **Picture in Picture floats.** Every Chromium browser's video popout
+  is a standard window with that title, and it was tiled: half a
+  screen for a video. A built-in rule floats it; your own rules still
+  come first.
+
+### Fixed
+
+- **A window Chrome or an Electron app closed is no longer a ghost.**
+  Chromium does not always send the "window destroyed" notification,
+  so a closed Bruno or Chrome window could keep its tile, half a screen
+  of nothing that the keys still moved around. Every 3 s the window
+  server, which needs no Accessibility and is not blinded by a lock, is
+  asked which windows exist, and a managed one it no longer lists is
+  forgotten. A list with none of tatami's windows in it is ignored
+  rather than believed.
+
+## [1.2.0] - 2026-10-23
+
+### Changed
+
+- **A new window no longer takes the master.** With `attach = "master"`
+  as the default, anything that opened a window, a test suite opening
+  files in TextEdit, a link opening in the browser, became the master
+  and pushed yours aside. The default is `attach = "stack"`: a new
+  window goes to the top of the stack and the master stays yours.
+  `alt+shift+h` on a stack window still makes it the master, and
+  `attach = "master"` under `[layout]` brings dwm's own habit back. The
+  installer moves a template-default line along.
+
+### Fixed
+
+- **A lock and unlock no longer loses windows.** macOS reports screen
+  changes around a lock, with no screens and then the same ones as
+  before, while every window's Accessibility element is still invalid.
+  Each one ran a full layout, every write failed with "no window", and
+  that answer was taken as the window closed: it was dropped from the
+  layout and saved that way, and came back on screen unmanaged behind
+  whatever workspace was showing, missing from `list-windows`, the
+  keys dead to it. A screen change that reports nothing, or exactly
+  the monitors already known, now does nothing at all; and a failed
+  write or raise of tatami's own is retried, never proof that a window
+  is gone. Only a destroy event, a dead process, or a close you asked
+  for forgets one.
+- **Only a key moves the pointer.** With `mouse_follows_focus` on, every
+  focus macOS reported dragged the pointer to that window's monitor,
+  including windows that appeared on their own and a close handing
+  focus on, so a test opening files on the big monitor kept taking the
+  cursor away. The pointer now follows the focus keys and overview
+  picks only, as the option says.
+
+## [1.1.0] - 2026-10-22
+
+dwm's shape by default, desks that look after themselves, and a week of
+fixes from two Macs on docks: a new window is always a tile, ghosts and
+old floats cannot come back, and nothing tatami does can wake an app
+you closed.
+
+### Changed
+
+- **Old layouts convert to the dwm shape on restore.** Every desk and
+  profile filed before the master default is a flat row of tiles, and a
+  restore kept it, so a docked monitor came up as three vertical panes.
+  With a master layout as the default, a saved workspace that is a
+  plain row comes back as master and stack. Nested layouts, and a tiles
+  default, are restored exactly as saved. Upgrading at work therefore
+  needs nothing beyond the upgrade.
+- **`alt+d` always gives the dwm shape.** It cycled master left, then
+  master on top, so a second press turned the stack into a row. `alt+d`
+  is the tall master on the left with the rest stacked beside it, every
+  time; `alt+shift+d` is the wide master on top.
+- **dwm out of the box.** New workspaces start as master and stack
+  (`h_master`), a new window opens in the visible workspace and becomes
+  the master, with the old master at the top of the stack, as dwm's
+  attach does. Two settings bring the old shapes back: `[layout]
+  default = "h_tiles"` for i3's equal columns, `[workspaces] new_window
+  = "own-workspace"` for a workspace per new window. `[layout] attach =
+  "stack"` keeps the master and puts a new window atop the stack
+  instead. `scripts/install.sh` moves a config whose lines still carry
+  the template's own comment along with the defaults; a line you
+  rewrote is a choice and stays.
+
+- **Desks look after themselves.** The menu's Profiles section listed
+  every desk as `Default · <monitors>`, so a week of docking showed
+  twenty sets of monitors with no way to clear them from the menu. The
+  menu now lists only the profiles you saved by name. A desk is filed
+  when you leave it only if it has a file already or stood for a
+  minute, so a lead plugged in a moment after the dock leaves nothing
+  behind; a desk not seen for thirty days is forgotten. `tatami desk
+  list` still shows what is on file.
+
+### Fixed
+
+- **tatami cannot wake an app you closed.** Raising a window that had
+  closed a moment earlier activated its app, and a document app with no
+  windows left answers an activation by opening a new one: TextEdit kept
+  coming back as "Untitled 4" after every close. A window is checked
+  before its app is activated for it, and one that is gone is forgotten
+  instead. A hot swap relaunches nothing (below), and every launch the
+  restore does is now in the log, so an app you did not start can be
+  traced to what started it.
+- **A hot swap no longer leaves half a screen empty.** The manifest the
+  old daemon hands over can name a window that closed in the same
+  moment, and the new daemon held that window's slot open for the
+  restore timeout: a minute of half a screen beside the terminal. The
+  manifest is milliseconds old, so an adopting daemon drops every
+  placeholder at once and relaunches nothing.
+- **No more ghosts after a quit and relaunch.** When an app quit and came
+  straight back, the quit was not always reported, so its dead pid stayed
+  in the app list and its old window stayed a tile: the new window tiled
+  beside a ghost at half width, closing the ghost failed with AX error
+  -25212, and only a restart cleared it. Tracked pids are now checked
+  against the kernel on every rescan and on every app launch, and a
+  window any call reports as no longer existing is forgotten on the
+  spot. Reported from the work Mac.
+- **A window whose unpark could not be checked no longer stays parked.**
+  When the frame read during verification answered nothing (the app
+  busy, the window on its way out) the transaction was dropped but the
+  requested on-screen frame was left as the expectation. Every later
+  layout compared against it, took the unpark as already asked for, and
+  skipped the write, so the window sat parked off-screen until the
+  daemon restarted. Nothing read means nothing expected; the next layout
+  writes again. Found and fixed on the work Mac.
+- **An old layout cannot re-float your windows.** Desks and profiles
+  saved before 1.0 recorded windows floated on a launch-time answer, and
+  switching docks restored such a desk with every window floating again.
+  A window saved floating comes back as a tile unless it floats now, by
+  a rule or your own `alt+t` in this session.
+- **A new window is a tile. Always.** An app still launching answers
+  Accessibility with errors, so its first window could say its size was
+  not settable, or refuse the first frame write, and tatami took it at
+  its word: the window floated for good, on top of the tiles, and no
+  move key would touch it until a profile restore re-attached it. Three
+  rules now hold. Every standard window is tiled unless one of your
+  rules floats it; what an app says about its size is not a reason to
+  float. A frame write that errors is retried half a second, two and
+  five seconds later, with the window a tile throughout, its slot kept
+  and the keys live. A size an app refuses is a minimum for thirty
+  seconds, not for life, so a window that ignored writes while launching
+  stops being stuck at its launch size. A focus landing on a hidden
+  window, which shows that workspace, is logged with the app and window,
+  so a workspace that "went away" can be traced.
+- **A laptop carried to a new desk spreads out.** Plugging the work
+  laptop into the home monitors for the first time took the two work
+  monitors away and brought three new ones in one change, and every
+  work workspace folded onto the leftmost remaining screen, the laptop's
+  own: windows piled on top of each other there while the big monitors
+  sat empty. Monitors that leave and monitors that arrive in the same
+  change now pair up left to right, so the work layouts land on the new
+  monitors; only what is left over folds onto the first screen.
+- **A dock is one desk change, not four.** A dock lights its monitors
+  one at a time, a second or so apart, and each half-connected set was
+  taken as a desk of its own: the layout was filed and restored at every
+  step, windows jumped through each intermediate arrangement, and a day
+  of docking left a list of desks that never existed. A screen change is
+  now acted on once the screens have been still for two seconds. The
+  leftovers go with `tatami desk delete <id>`, which the CLI help now
+  lists.
+- **Undocking no longer makes windows refuse to resize.** Parking a
+  window taller than the laptop screen had macOS cut it to fit, and
+  tatami read that as the app refusing the frame: the cut height became
+  the window's minimum, and on the laptop nothing would split or resize
+  again until the daemon restarted. A parking write is accepted wherever
+  it lands; only a visible frame can make a window stubborn.
+
+## [1.0.0] - 2026-10-19
+
+The first release: built and tuned on a four-monitor desk from
+2026-10-10, a daily driver on two Macs since 2026-10-16. Install with
+`./scripts/install.sh`; releases are tagged `v1.0.0` and so on, and
+`scripts/install.sh --upgrade` moves a running daemon to a new build
+without touching a window.
+
+### Added
+
+- **A version you can read.** Every build said `0.1.0`, so a Mac could
+  not tell whether it had last week's daemon or today's. `tatami
+  --version`, `tatami ping` and the daemon's log now say the release
+  and the commit it was built from, `1.0.0 (db350f2)`, with a `+` after
+  the hash when the tree had uncommitted changes. From here the number
+  moves: patch for fixes, minor for features, major for anything that
+  changes what a config or a saved layout means.
+- **dwm's master and stack.** `layout master` (`alt+d`) turns the
+  focused container into one big window with the rest stacked beside it,
+  `h_master`, or on top of a row of them, `v_master`; `alt+d` again
+  flips between the two and `alt+shift+e` goes back to tiles. The
+  master takes `[layout] master_ratio` of the space (0.55) until `alt+←`
+  `alt+→` move the split; `alt+↑` `alt+↓` trade height within the
+  stack. The movement keys keep their meaning: `alt+shift+h` from the
+  stack makes that window the master, as dwm's zoom does, `alt+shift+j`
+  `alt+shift+k` reorder the stack, and `alt+h/j/k/l` cross the split by
+  geometry. A new window still opens after the focused one. The split
+  is saved with the layout; `balance-sizes` puts it back to the default.
+  `[layout] default = "h_master"` makes every new workspace start that way.
+- **A quieter overview.** The title line listed every key and the list
+  repeated what it could show: a window count beside a monitor whose
+  windows were listed under it, a `workspace 1` line under a monitor with
+  nothing else. The title is `desk`, counts appear on collapsed monitors
+  only, a workspace line only where a monitor has several, titles are
+  cut shorter, and the keys are a list `?` adds under the outline and
+  hides again.
+- **The overview shows what you are pointing at.** Arrowing through the
+  list told you a window's name and monitor and nothing else, so picking
+  between two Chrome windows was a guess. Now a window row is outlined on
+  the desk where the window stands, and resting on a window whose
+  workspace is hidden switches its monitor to that workspace after a
+  moment, and a window behind another (a floating one under a tile)
+  comes to the front: a peek, with nothing focused. Close the overview
+  without picking it and the monitor goes back to what it showed, the
+  front window back in front. A header still outlines its monitor.
+- **Close or move a window from the overview.** `q` closes the
+  highlighted window (no window is lettered `q`; `⇧⌫` while searching).
+  Hold shift to send it, the way a chord sends the focused one:
+  `⇧←`/`⇧→` to the monitor beside, `⇧1`…`⇧9` to that workspace of its
+  monitor (made if need be). The
+  window is not followed: the list stays open with the highlight on it
+  in its new place, so a desk can be sorted out from one sheet instead
+  of a focus, a chord and another `alt+o` per window.
+- **Named profiles, from the menu.** The menu bar item has a Profiles
+  section: the Default entries are the desks (one layout per set of
+  monitors, kept by itself, the present one checked), the named ones
+  follow, picking any applies it, "Save profile…" asks for the name on
+  the sheet (type, Enter), and "Delete profile" lists them. Checkpoints were the
+  same thing without a way in from the menu or a name you could type;
+  `tatami profile …` replaces `tatami checkpoint …` (still accepted) and
+  the files move from `checkpoints/` to `profiles/` on first start.
+- **A layout per desk.** A laptop docked to two monitors at work and
+  three at home kept one layout: unplugging folded the missing monitor's
+  workspaces into the rest, plugging back in did not undo it, and a
+  restart on the other set of monitors mapped windows onto whatever was
+  there. Each set of connected monitors is now a desk with its own
+  layout file, written along with every save. Unplugging files the
+  layout you were on and, if the desk you are now on was ever saved,
+  applies that one to the windows present; plugging back in does the
+  reverse. A desk switch launches nothing. The menu bar item lists the
+  saved desks with the present one checked, picking one applies it, and
+  `tatami desk list|save|restore|delete` does the same from a shell.
+- **Start at login is a switch.** The installer turned it on with no
+  way to turn it off short of `tatami service uninstall`, which also
+  stops the daemon. "Start at login" in the menu bar item (checked when
+  the launchd agent is installed) and `tatami service enable|disable`
+  flip it without touching the running daemon; `tatami service
+  start|stop` run it under launchd.
+- **"Edit config…" always has a file to open.** The menu item ran
+  `open -t` on `~/.config/tatami/config.toml` and, with no file there,
+  TextEdit said so and nothing happened. `edit-config` (the menu,
+  `tatami edit-config`) first writes the template when the file is
+  missing, every option at its default with a comment, then opens it in
+  TextEdit or in `editor` under `[general]` (`"code"`, `"zed"`).
+  `tatami config-template` prints the same, and the installer seeds a
+  missing config from it. `[general] start_at_login`, which did nothing,
+  is gone.
+- **The install checks the daemon came up.** After installing the agent
+  the script waits for `tatami ping` and prints what it said (version,
+  Accessibility, counts); without Accessibility it says so and opens the
+  System Settings pane. `tatami ping` itself now answers in words
+  (`pong: tatamid 0.1.0, Accessibility granted, 8 windows on 6
+  workspaces`) instead of `pong`.
+- **The sheet is a little see-through** (84% instead of 94%).
+- **Upgrades hot-swap the daemon.** `scripts/install.sh --upgrade` used
+  to quit the daemon (every hidden window came back on screen for a
+  moment) and start the new build, which restored the layout. The daemon
+  now starts the new `tatamid`, hands it the socket and the layout in a
+  manifest, and exits once it is serving: no window moves and nothing
+  for launchd to notice. (It briefly exec'd the new binary over itself
+  instead, which turned out to cost the menu bar item: macOS never shows
+  a status item to a process that exec'd itself, so after the first swap
+  the icon was gone until a cold start.) `tatami hot-swap`, `alt+s u`, the menu bar item or
+  `SIGUSR1` do it at any time; the installer falls back to the cold
+  restart for a daemon from before this change, and once more the first
+  time you install this one. A saved layout is now also restored without
+  a first tiling pass, so a start no longer flashes the interim layout.
+- **New windows get their own workspace.** A window opens on the lowest
+  empty workspace of its monitor and fills it; the tenth tiles into the
+  visible one. Tiling is a move into another window's workspace
+  (`alt+shift+N`, `alt+m N`). `new_window = "tile"` under `[workspaces]`
+  keeps i3's open-beside-the-focused-tile behaviour.
+- **The laptop alone shows one app at a time.** Unplugging every
+  monitor folded four monitors' worth of windows into the laptop's
+  workspaces by name, so workspace 1 held every app that had been on a
+  1, tiled nine-up on a 14-inch screen. Arriving on a desk never saved
+  now gives every app a workspace of its own on its monitor, its windows
+  tiled together there as macOS groups them, when `new_window = "own"`
+  (the default); nine workspaces go a long way that way. `"tile"` keeps
+  the fold. A desk saved before is restored as it was.
+- **The overview outlines the monitor you are on.** Walking the `alt+o`
+  list, the number and name of a header say which monitor it is, and on
+  a desk of four that still meant counting. The monitor the highlight is
+  on (a header, or the monitor of the highlighted window) now has a blue
+  border on screen, the way Displays settings marks the display you
+  pick; it follows the highlight and goes when the overview closes.
+- **The overview searches your keys too.** Forgetting a chord meant
+  `alt+/` and reading. In the overview's search (`alt+o` `/`), the text
+  now also matches bindings by chord, command or mode, listed under
+  `keys` as you would press them (`alt+s u  hot-swap`), and `Enter` on
+  one runs it. Keys match on word starts, so `h` lists what the `h` key
+  does and a stray letter inside a word stays quiet.
+- **The overview is an outline.** Monitor tabs switched with `←`/`→`
+  put the arrows at odds with each other; now `↑`/`↓` walk one list of
+  monitor headers and windows, `→` expands the highlighted monitor, `←`
+  collapses it (from a window too), and `Enter` focuses a window or
+  toggles a header. The highlight starts on the window you're in, with
+  that monitor expanded and the others folded; `1`-`9` expand monitor N.
+  A search looks under every monitor, folded or not. The list is set
+  without the `→` on every line, with a blank line between monitors and
+  a fixed column for the highlight, and it may use half the screen.
+- **A tiling window manager for macOS in the shape of AeroSpace**, using
+  only the public Accessibility API: a daemon (`tatamid`) that owns every
+  window on the main thread's run loop, and a thin CLI (`tatami`) over a
+  Unix socket speaking length-prefixed JSON. Commands use AeroSpace's
+  names, so its configs port.
+- **Workspaces per monitor.** Each monitor has its own `1`…`9`; `alt+3`
+  switches the monitor under the pointer, and two monitors can show a
+  `2` at once. AeroSpace's shared pool is `model = "shared"`. Hidden
+  workspaces park their windows one point inside their own monitor's
+  edge, in a corner no neighbour touches; quitting, a signal, or the
+  next start after a crash puts everything back.
+- **plyterm-shaped keys with Alt.** One-press chords for the daily set,
+  four group chords (`alt+w` workspaces, `alt+m` move, `alt+r` resize,
+  `alt+s` service), sticky and one-shot modes, `[modes."*"]`, presets
+  with `extends`, and the which-key sheet: hold Alt 300 ms and it lists
+  the chords on the monitor under the pointer. `alt+n`/`alt+p` cycle the
+  tiles; `alt+arrows` resize and `alt+shift+arrows` move, as in plyterm.
+- **`flip` (`alt+e`)**, the one-key split: the focused tile and its
+  neighbour become a stacked pair; again to undo, back at the row's
+  usual share. `alt+shift+e` flips the whole container. `alt+v`/`alt+b`
+  choose where the next window opens.
+- **Layouts that survive a restart.** `state.json` is written a second
+  after every change; on start, windows go back to their slots and
+  missing apps are relaunched and slotted in as they appear. Named
+  checkpoints: `tatami checkpoint save|restore|list|delete`.
+- **A menu bar item** with each monitor's workspaces and the service
+  actions, and a status flash naming why a chord did nothing.
+- **`alt+o`, the desk overview and switcher:** the sheet, always on the
+  main monitor, lists every monitor with its workspaces (visible one
+  starred) and a lettered line per window. A letter, or `/` then typing
+  with `↑`/`↓` and `Enter`, focuses that window wherever it is; lines
+  and headers can be clicked too. Cmd-tab cannot reach an app macOS has
+  lost track of (plyterm after a hot swap); this can. `Esc`, a chord, or
+  `alt+o` again closes it. `focus --window-id <n>` and `overview <n>`
+  are the commands behind the clicks. It opens on the main display by
+  default; `overview_monitor` under `[general]` picks another (`pointer`,
+  `focused`, a number, part of a name) for desks where the laptop lid
+  makes the wrong display "main".
+- **Mouse:** drag a tile onto another monitor to move it there, over
+  another tile to swap, anywhere else to snap back.
+- **Minimum sizes belong to the layout.** A window that refuses a width
+  keeps it and the other tiles pay; when the minimums alone exceed the
+  monitor the tiles overlap evenly rather than leaving the screen.
+  Fixed-size windows and System Settings, Calculator, Archive Utility,
+  Installer and Digital Color Meter float by built-in rules; a user's
+  `[[rules]]` are checked first.
+- **Installer** in plyterm's shape: `scripts/install.sh` builds, installs
+  to `~/.local/bin`, signs with a one-time `tatami-codesign` identity so
+  the Accessibility grant survives upgrades, seeds the config, installs
+  the launchd agent, and on `--upgrade` restarts a changed daemon cleanly.
+
+### Fixed
+
+- **A floating window moved to another monitor now belongs there.** It
+  kept the workspace it was floated in, so a terminal floated on the left
+  monitor and put on the centre one was hidden by `alt+2` on the left and
+  brought back by `alt+1` fitted into the left monitor, while the app's
+  own window placement pulled it to the centre again. A float that comes
+  to rest with its centre on another monitor joins the workspace showing
+  there, where it stands; the window itself is not moved.
+- **Two identical monitors are two monitors.** macOS derives a display's
+  uuid from its EDID, and identical panels without a serial share one.
+  Matched by uuid, the pair was a single monitor to the daemon: the one
+  listed last won the frame, so `alt+2` then `alt+1` on the left one laid
+  its windows out on the right. A shared uuid now gets `#2`, `#3`…
+  appended left to right, the same way on every connection, so saved
+  desks still match. Every screen change also logs the monitors it sees
+  (`screens: 1 <name> <geometry> <uuid>; …`), the one record of a desk
+  elsewhere when a report comes in.
+- **Focusing a window from the overview no longer flips workspaces on
+  other monitors.** Raising a window activates its app, and macOS
+  reports the app's previous key window as focused first. When that
+  window was parked on a hidden workspace of another monitor (Chrome
+  with a window per monitor), the daemon took the report as a Cmd-tab
+  onto it and switched that workspace in, so an `alt+o` pick could
+  change what two monitors showed and leave the wrong window focused.
+  A focus report for a parked window of the app we just raised, within
+  a second, is now ignored and the asked-for window raised again; a
+  real Cmd-tab or Dock click a moment later still switches.
+- **A workspace picked from the menu switches the monitor it is listed
+  under.** The rows sit under their monitor's header but sent a bare
+  `workspace N`, which acts on the focused monitor, and clicking the menu
+  bar never changes that; so picking "2" under the second monitor could
+  switch the first one instead, and two monitors ended up showing the
+  same workspace. Each row now names its monitor (`focus-monitor N ;
+  workspace W`), focus goes there, and the other monitors keep theirs.
+- **Granting Accessibility slots the windows back.** A daemon that
+  started without the grant kept the saved layout waiting, but when trust
+  arrived it rescanned the screen and treated every window it found as
+  new, opening a workspace per window; the saved slots then timed out a
+  minute later. A window found by a rescan now takes its saved slot like
+  one that just opened.
+- **A start without Accessibility keeps the saved layout.** A daemon
+  that starts untrusted sees no window, and the restore session gave up
+  after a minute and the next save wrote the empty desk over the real
+  one. The session now waits for trust and gets its full timeout from
+  then, and nothing is saved while untrusted.
+- **`tatami quit` quits.** launchd's `KeepAlive` brought the daemon
+  straight back (every quit in the log was followed by a restore two
+  hundred milliseconds later). The agent now restarts a crash only;
+  `tatami service start` or the next login brings it back.
+- **Going to another monitor by keyboard sticks.** `alt+w n` and
+  `alt+h/l` across an edge moved focus, but the next chord snapped back
+  to the monitor under the pointer. The pointer now follows keyboard
+  focus across monitors (`[general] mouse_follows_focus`, default on).
+- **A config written after the daemon started is hot-reloaded.** The
+  watcher gave up when `~/.config/tatami/` did not exist yet; it now
+  creates the directory and watches it from the start.
+- **`tatami subscribe --all` works.** The daemon checked the raw topic
+  list and refused `--all`; it now expands to every topic.
+- **Saving a checkpoint from `alt+s c` or the menu works.** Only the CLI
+  path reached the daemon's checkpoint code; keys and the menu now hand
+  the request over.
+- **A floating window left parked by a killed daemon comes back.** Tiled
+  strays always did, through the layout; floating ones were adopted where
+  they were, one point inside a corner, and stayed there.
+- **A resize always wins over a neighbour's minimum.** Growing a pair
+  beside Bruno and Claude stopped once those two reached their minimum
+  widths. The weighted share is now a floor for every tile: a neighbour
+  that cannot shrink keeps its minimum and is overlapped instead, the
+  focused tile is raised on top, and the row still ends at the screen
+  edge.
+- **Resizing works in a crowded row.** When a row's minimum widths
+  already exceed the monitor (four Electron-style apps on a 1920 px
+  display), every tile was pinned to exactly its minimum and resize did
+  nothing. A tile now gets the larger of its minimum and its weighted
+  share, so growing it makes it wider and it overlaps its neighbours
+  more; everything stays on screen.
+- **Resizing no longer tops out.** Growing a tile took equally from its
+  siblings and stopped once the smallest would fall below a tenth of the
+  row, so a tile in a row of four could never pass about 70%. The share
+  floor is now a sliver; the real floor is each window's own minimum
+  size, which the layout enforces.
+
+### Known limitations
+
+- The key table is the ANSI US layout; other layouts map by position.
+- Resizing a tile by dragging its edge snaps back (resize with the keys).
+- macOS's own fullscreen (the green button) takes a window out of
+  tatami's hands until it leaves that mode.
+- Hot-plugging a monitor is handled but has not been exercised much.
+- No `.app` bundle: the Dock never shows tatami; the menu bar item is
+  the way in.
