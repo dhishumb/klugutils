@@ -147,7 +147,13 @@ They come from the certificate move, which is part of installing. Phase 3 can ru
 2. **klug and the registry.** `status`, `select`, `adopt`, `plan`, `install`, `history`.
    - **Built 2026-11-14** (`tools/klug` 0.2.0, plan `docs/klug-phase2.md`): 24 tests, audit clean, also `snapshot`, `verify` and `sync`.
    - **Live, read-only, on the home Mac:** status read all seven versions; adopt took six and refused yoink (0.1.0 against a pin of 1.0.0); plan is yoink only; snapshot has 41 entries and verify finds 0 failures.
-   - **Not yet done:** one real install through klug.
+   - **First real install, 2026-11-14:**
+     - `klug snapshot` (41 entries), then `adopt` (6 tenants), then `install` (yoink 0.1.0 → 1.0.0 via cargo install, 37 s, build dir removed), then `status` (all seven `ok`).
+     - `verify` flagged yoink's version change, the intended upgrade, and the binary's hash and size as expected. `~/.yoink` was unchanged. Yoink's core and desktop code is identical between v0.1.0 and v1.0.0.
+     - The registry lives in `~/.klugutils`.
+   - **Follow-ups:**
+     - `verify` should treat a version change as expected when klug's own history records that install.
+     - `~/.yoink/vault.yoink` is mode 644. Yoink 2.0.0 makes it 600, per the security baseline.
    - Adopt the home Mac's current installs.
    - `klug plan` must show nothing to do.
    - Then install one real tenant upgrade through klug from start to finish.
