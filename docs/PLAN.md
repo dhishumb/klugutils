@@ -100,6 +100,38 @@ machine(key PRIMARY KEY, value)                        -- os, arch, identity fin
   - Secret Service where macOS uses the Keychain, if a tenant supports it.
 - Each tenant gets `platforms` in klug.toml. Tatami is macOS only by design; the user plans their own Linux window manager to replace dwm.
 
+## The rule: only installing and code layout change
+
+The user (2026-11-14): "once proven i will use this to upgrade all of this. from mypersepective nothing should have changed other than install process and code organization".
+
+So moving to klugutils must leave all of the following exactly as they were:
+- command names and where they live (`~/.local/bin`, `/Applications/*.app`);
+- versions: klug installs the same release tags the tools' own repos make;
+- data and config dirs, and the files in them;
+- Keychain items (service and account names);
+- sockets, LaunchAgents and their labels;
+- key bindings, menus and behaviour.
+
+klug's first run on a Mac adopts what is installed; it doesn't reinstall it.
+
+**Proof: `klug snapshot` and `klug verify`.** Before klug's first install on a Mac, `klug snapshot` records the visible surface. After the install, `klug verify` diffs against it and fails on any difference that isn't on the expected list. The snapshot records:
+- each binary's path, `--version` and size;
+- the `.app` bundles and their `CFBundleShortVersionString`;
+- the LaunchAgent plists, by label;
+- the socket paths;
+- the config and data files, by path, mode and sha256 (store contents are never read);
+- the Keychain items, by service and account only (`security dump-keychain` without `-d`; never a value).
+
+**Expected differences:** the code signature (phase 3, a new certificate) and the binaries' own hashes (they are rebuilt).
+
+**The one-time visible effects,** which the user is told about before phase 3 runs:
+- the Keychain asks "Always Allow" once per item;
+- Accessibility must be granted again for Pluck and Tatami.
+
+They come from the certificate move, which is part of installing. Phase 3 can run later than phases 1–2, so klug works first with the six existing certificates.
+
+**Not covered by this rule:** product changes the user asks for separately, such as Yoink 2.0.0's storage (docs/yoink-2.0.md). They ship as their own releases, before or after the move, never bundled into it.
+
 ## Phases
 
 0. **Scaffold (done 2026-11-14):** this folder, `git init`, this plan, a draft `klug.toml`.
