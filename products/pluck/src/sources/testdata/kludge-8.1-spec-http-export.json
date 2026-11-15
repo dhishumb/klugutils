@@ -1,0 +1,11 @@
+{
+  "_fixture": "Kludge 8.1.0's contract for `http export <c> --format postman --out <path> --json` (as pinned by Kludge, 70213c4), not a live read; the fake answers with the --out it was given",
+  "collection": "flows",
+  "format": "postman",
+  "path": "/Users/me/Downloads/flows.postman_collection.json",
+  "requests": 2,
+  "folders": 0,
+  "entries": 2,
+  "vars": ["BASE", "FLOW_ID", "OKTA_TOKEN"],
+  "secrets_omitted": ["API_KEY", "OKTA_TOKEN"]
+}

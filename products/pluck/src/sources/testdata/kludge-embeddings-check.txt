@@ -1,0 +1,5 @@
+embedder: ollama nomic-embed-text (768-dim)
+probe: ok, 768-dim, 42 ms
+coder/index/chunks  2 rows  768-dim  nomic-embed-text  ok
+notes/items  3 rows  768-dim  nomic-embed-text  ok
+verdict: ok

@@ -1,0 +1,6 @@
+embedder: bundled bge-small-en-v1.5 (dim unknown)
+probe: failed - bundled embedder init: missing /tmp/pluck-scratch/home/.kludge/models/bge-small-en-v1.5/model.onnx; run `kludge fetch-models` or drop the bundle into /tmp/pluck-scratch/home/.kludge/models/bge-small-en-v1.5
+coder/index/chunks  2 rows  768-dim  nomic-embed-text  MISMATCH - written by ollama nomic-embed-text, the active model is bundled bge-small-en-v1.5
+notes/items  3 rows  768-dim  nomic-embed-text  MISMATCH - written by ollama nomic-embed-text, the active model is bundled bge-small-en-v1.5
+verdict: FAILED - bundled embedder init: missing /tmp/pluck-scratch/home/.kludge/models/bge-small-en-v1.5/model.onnx; run `kludge fetch-models` or drop the bundle into /tmp/pluck-scratch/home/.kludge/models/bge-small-en-v1.5
+fix: kludge fetch-models (a running server picks the files up on its next search)

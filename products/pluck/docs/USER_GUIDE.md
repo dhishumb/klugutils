@@ -1,0 +1,2374 @@
+# Pluck — User Guide
+
+Every key, setting and flow. Pluck has two faces on one history: the
+**panel** (`Ctrl+Shift+v`) for picking an item and pasting it where you were,
+and the **command line** (`pluck copy`, `pluck paste`, …) for scripts
+and terminals. Both talk to the same background daemon, which launchd
+keeps running. Since 3.4.0 the same panel is also a small **launcher**
+(`Ctrl+Shift+Space`): a list of sources (Clipboard, Notes, Processes,
+Tatami, Containers) to search and act on, and `pluck menu` turns it into
+a dmenu for shell scripts.
+
+## The panel
+
+`Ctrl+Shift+v` (or `pluck show`) opens the panel **centred on the
+screen your mouse cursor is on**, its top edge a third of the way down.
+It has three parts:
+
+- a **header** with the search field and the `TEXT · MEDIA · PINNED · SECRETS`
+  tabs;
+- the **list**, one row per item: the item's name if it has one, a
+  one-line preview, a small thumbnail for images, and the slot hotkey if
+  one is bound;
+- a **footer** with the keys: `Enter paste  Ctrl+p pin  Ctrl+s secret  Ctrl+n name
+  Ctrl+, settings  esc`.
+
+The panel is as tall as the rows it shows: it shrinks while you type and
+fewer items match, and grows up to **Panel rows** (Settings →
+Appearance, default 8) before the list scrolls. Width is Settings →
+Appearance → **Panel width** (default 640).
+
+- **Text** tab — text items, newest first; pinned ones are marked with
+  a dot. Each row is one line; newlines collapse to spaces and long text
+  is cut with an ellipsis.
+- **Media** tab — images and files (documents, folders), newest first,
+  with a thumbnail for images and the file names for files. Pinned ones
+  are marked the same way.
+- **Pinned** tab — items you pinned with `Ctrl+p`. They never get
+  evicted and survive restarts.
+- **Secrets** tab — one line per saved secret showing its label. The
+  value stays in the keychain until you paste it.
+
+`Tab` / `Shift+Tab` (or clicking a tab name) cycles through the three. A dim
+`paused` appears next to the tabs while capture is paused. Without an
+explicit binding, slot 1 of the slot hotkeys `Ctrl+Shift+1`–`Ctrl+Shift+9` is the first
+pinned item, then recent items, then secrets.
+
+Clicking a row selects it, the same as `Enter`.
+
+The panel stays open when you click somewhere else (3.22.1): a run in it
+keeps going and stays on screen. `Esc` closes it (in a view opened from
+another one, `Esc` goes back first), and so does `Ctrl+Shift+v`. When it
+is open behind another app, `Ctrl+Shift+v` (or any Pluck hotkey) brings
+it back where it is, as it was; clicking on it does too. A paste then
+goes to the app you were in last. To get it out of the way without
+closing anything, press `Ctrl+Shift+h`: the panel is tucked away with
+everything kept (the view, a run still going, what you typed, a pending
+`pluck menu`), and `Ctrl+Shift+h` again, from any app, or `Ctrl+Shift+v`
+brings it back exactly as it was, on the screen under the mouse. A run
+that ends while it is tucked away does not bring it back; its result
+waits for you. Values shown with `Ctrl+e` are hidden again when the panel
+is tucked away.
+
+What is tucked is kept until you bring it back (3.25.3: "the tuck away
+works great but when i bring it back its a new start i have lost what i
+was tucking away"). Any other Pluck hotkey (the launcher, Browser, HTTP
+…), `pluck show` or a menu opens its own view as usual, and what was
+tucked waits beside it: a run keeps going and keeps all it prints. Every
+view's footer then starts with `Ctrl+Shift+h back to <what>` (for
+example `Ctrl+Shift+h back to HTTP run: kludge http send get-items`),
+and `Ctrl+Shift+h` brings it back, in the panel or, after `Esc`, from
+any app. Only what cannot wait goes as before: a pending `pluck menu` is
+answered by the other view, and the Import curl or Edit and send form
+closes (what is typed in it can hold a token); the view it was opened
+from waits instead. `Ctrl+Shift+h` is taken from other apps only while
+something is tucked; the rest of the time it is theirs. If another app
+holds it, the footer says so once, and `Ctrl+Shift+v` still brings it
+back.
+
+The panel never gets tiled by tatami, yabai or AeroSpace: it declares
+itself a floating window and stays above the tiles. Its window title is
+`Pluck panel` if you want a window rule for it anyway (see the
+README).
+
+Every chord is written out as `Ctrl+`, `Shift+`, `Cmd+`, never as the
+⌃ ⌘ ⇧ glyphs. Control is the leader inside the panel and for the global
+keys; on macOS Cmd works inside the panel too, unlabelled.
+
+## Selecting and pasting
+
+`Enter` or a click closes the panel, hands focus back to the app you came
+from and pastes the item there. The slot hotkeys do the same without
+opening the panel.
+
+On macOS the paste keystroke needs Accessibility permission. Until it is
+granted, selecting puts the item on the clipboard and returns you to your
+app, and the footer reads `Cmd+v to paste · click to enable Accessibility`:
+press `Cmd+v` yourself, or click the footer to open the right System
+Settings pane. The footer goes back to the key hints the next time the
+panel opens after the grant.
+
+If you'd rather always paste yourself, turn off **Settings → General →
+"Paste on select"**.
+
+## The launcher
+
+`Ctrl+Shift+Space` (Settings → Hotkeys → **Show launcher**), or `pluck
+menu` typed in a terminal, opens the panel one level up, on the **main
+menu**. `Ctrl+Shift+p` (**Show processes**) skips it and opens Processes
+directly; `Ctrl+Shift+n` (**New note**) opens the [note editor](#notes).
+
+Since 3.22.0 ("i also think it would be a good time to maybe organize
+the dmenu a little since it is getting big. we should also maybe rename
+the items to more generic terms rather than products that i have") the
+main menu is seven rows, named by what they do, four of them groups:
+
+```
+┌──────────────────────────────────────────────────────────┐
+│ Search                                                   │
+│ Clipboard      copy history                              │
+│ Notes          quick notes                               │
+│ Browser        tabs, panes, search the web               │
+│ Code           repos, search code, ask, knowledge notes › │
+│ Data & cloud   cloud storage, databases, HTTP requests  › │
+│ Run            projects, containers, artifacts         › │
+│ System         windows, processes, settings            › │
+│ Enter open   Ctrl+, settings   Esc                       │
+└──────────────────────────────────────────────────────────┘
+```
+
+| Group | Holds |
+|---|---|
+| Code | Repos (3.29.0: a GitHub repository without a clone, see [Repos](#repos)), Search code (Kludge's `kg`), Ask, Knowledge notes (Kludge's notes), Open editor (Kludge in one of your terminal sessions) |
+| Data & cloud | Cloud (S3, DynamoDB, Valkey, Vault, then Account: Profile, Login, Logout), Databases (Kludge's DB), HTTP |
+| Run | Projects (Issei), Containers, Artifacts (Artifactory's trash can) |
+| System | Windows (Tatami), Processes, Settings (`Ctrl+,`), Check tools (Kludge's check) |
+
+A member shows only when its tool is installed (Search code, Ask,
+Knowledge notes, Open editor, Cloud, Databases, HTTP and Check tools need
+`kludge`; Projects `issei`; Containers Podman or Docker; Artifacts
+`/usr/bin/curl`; Windows `tatami`), and a group with no member is not
+listed. Browser is always there (without Ermine it searches in your
+default browser), and so is Repos (without `gh` it says how to install
+it), so Code always shows. Labels are generic; the product shows in grey hints,
+errors and version messages (`kludge cloud logout`, `needs Kludge
+7.4.0`), where it says what to install.
+
+- `Enter` or `Right` opens the highlighted entry or group; inside it the
+  search field says where you are (`Search Cloud (local)`, `Search
+  Projects`), and the footer gains `Left back`.
+- `Left` (with an empty search field; otherwise it moves the cursor) or
+  `Esc` goes back one level: an entry to its group, a group to the main
+  menu, with where you came from highlighted; `Esc` at the main menu
+  closes the panel.
+- A source can have levels of its own (Kludge's menus): `Enter` or
+  `Right` opens a group, `Left` or `Esc` goes back up one level and puts
+  the highlight back where it was. See [Kludge](#kludge).
+- The tab strip appears only for a source with sections: the Clipboard
+  keeps `TEXT · MEDIA · PINNED · SECRETS`, Processes has none.
+- **Typing at the main menu still searches everything**: the entries
+  and groups whose name matches, then up to 20 matches from each source
+  (the clipboard's TEXT tab, the notes, the processes, Tatami's windows,
+  the containers, Kludge's notes, HTTP's requests), each after its
+  source's name in grey. `Enter` acts on a match directly: a clip is
+  pasted, a note opens in the editor, a process is sent SIGTERM, a
+  window is focused, a container's shell opens.
+- **The old names still work.** Each entry answers to the product names
+  and obvious synonyms: `kludge` lists Code, Cloud and Databases, `issei`
+  Projects, `tatami` Windows, `artifactory` Artifacts, `ermine` Browser,
+  `aws` and `s3` Cloud, `db` and `sql` Databases; the word you typed shows
+  grey after the entry (`Cloud · kludge`).
+- **Two or more characters typed add a web search** at the end of the
+  list: `Search Google: <what you typed>` (and one per engine you added,
+  such as Confluence). `Enter` opens the results in a new tab of Ermine,
+  `Shift+Enter` in a new pane, `Ctrl+Enter` private. See
+  [Browser](#browser).
+- The clipboard's `Ctrl+` keys (`Ctrl+p Ctrl+s Ctrl+n Ctrl+1–9 Ctrl+Backspace`) work only inside the
+  Clipboard; `Ctrl+,` works everywhere.
+- The first time 3.22.0 opens the main menu its footer says once: "The
+  menu is grouped now: type to find anything, or Settings › Help for
+  where things went."
+
+`Ctrl+Shift+v` and `pluck show` still open straight into the Clipboard,
+with no root above it and no `Left back`: the everyday path has no extra
+step.
+
+### Where things went (3.22.0)
+
+| Before | Now |
+|---|---|
+| Processes | System › Processes |
+| Tatami | System › Windows |
+| Containers | Run › Containers |
+| Kludge › Code index (kg) | Code › Search code |
+| Kludge › Ask Kludge… | Code › Ask |
+| Kludge › Notes | Code › Knowledge notes |
+| Kludge › Open Kludge | Code › Open editor |
+| Kludge › Cloud | Data & cloud › Cloud |
+| Kludge › Profile | Data & cloud › Cloud › Account › Profile |
+| Kludge › DB | Data & cloud › Databases |
+| Kludge › Check Kludge | System › Check tools |
+| Kludge › "HTTP moved to the main menu" | gone (it was for 3.18.0 only) |
+| HTTP | Data & cloud › HTTP |
+| Issei | Run › Projects (its Open Issei row: Open project runner) |
+| Artifactory | Run › Artifacts |
+| `Ctrl+,` | still works; also System › Settings |
+
+The hotkeys follow: **Show Code** (`kludge_hotkey`) opens the Code
+group, **Show Projects** (`issei_hotkey`) Projects, **Show Artifacts**
+(`artifactory_hotkey`) Artifacts, **Show Windows** (`tatami_hotkey`)
+Windows. Config keys, the log's names and the `pluck` commands are
+unchanged.
+
+### The expanded viewer (3.22.0)
+
+"cant we increase the size of the viewing area. sort of like a floating
+pane. something that is still keeps the spirit and is easy on the eyes".
+Lists stay the compact panel. The expanded viewer is the same panel,
+grown in place and centred on its screen, 72 % × 78 % of the screen's
+visible area (Settings: `viewer_width`, `viewer_height`), at most
+1400 × 1000 points and never smaller than the compact panel.
+
+Since 3.25.3 only code search opens expanded: a code hit's lines and the
+code search's list with its preview (the preview beside the list) ("the
+pane that opens for response is really large. i think it might be too
+large for most things that require pluck. code search yes but rest of
+them its too much"). The JSON viewer, a run's output (an HTTP send
+too), Ask's answer, a clipboard item or note opened with `Ctrl+o`, any
+other detail, and Edit and send open compact; `Ctrl+Shift+m` gives one
+more room, and that kind opens expanded from then on. A kind you set
+before 3.25.3 keeps your setting.
+
+- 13 pt monospace with lines 1.35 high, 16 pt inside the frame, the text
+  column about 110 characters wide and centred.
+- Same theme, keys and search field; still a floating window, so a tiler
+  (Tatami) leaves it alone. Going back to a list shrinks it again.
+- **`Ctrl+Shift+m`** flips the view between expanded and compact, and the
+  choice sticks for that kind of view (`viewer_expand` in config.json):
+  expand the JSON viewer and a run's output still opens compact.
+  (`Ctrl+Shift+f`, the first choice, formats JSON in the note editor;
+  in the note editor `Ctrl+Shift+m` is still monospace.)
+- A compact reading view's footer shows its keys in order until they no
+  longer fit and ends with `Ctrl+Shift+m more room`; expanded, it has
+  room for all of them. Each view's Help lists them all.
+- Secrets are masked as before in both sizes: a multi-line secret is one
+  masked block until `Ctrl+e`.
+
+## Browser
+
+3.22.0: "can i also get an entry for ermine browser, with submenu to
+create tab, pane, maybe search something in google. if possibe
+searching something on work confluence, maybe have shortcuts for tools,
+extensions we have built". The **Browser** entry drives Ermine through
+`ermine-cli` (found in `/Applications/Ermine.app`, `PATH`,
+`~/.local/bin`, `/opt/homebrew/bin` or `/usr/local/bin`; once, so the
+main menu opens without starting anything):
+
+3.23.0: "the browser has too many entries for blank opening. i think
+maybe they can be oraganized a little better. maybe we keep a key bind
+for new tab/pane and it is just tied to each entry where its opened".
+Browser opens on at most five rows, and the search field says what
+typing does (`type to search Google / Confluence, or a URL`):
+
+```
+New tab                   Enter: new tab · Shift+Enter: new pane · Ctrl+Enter: private
+Tabs                    › every tab, its panes under it; Enter goes to it
+Bookmarks               › Ermine's bookmarks by folder
+Extensions              › Jump to a tab or bookmark (:jump), Pull requests (:prs),
+                          Terminal for this repo (:term)
+Help                      the keys; setting up Confluence search
+```
+
+3.28.0: "seconding the browser stuff is just not helpful right now ...
+the idea is to use ermine and broser in pluck for easy access ... the
+:jump is good but i want to that and search in pluck and not use ermines
+if it makes sense. also can pluck have its own search to get to where i
+want to go". Browser's top is now a jump list, and Tabs, Extensions and
+Help are gone (setting up Confluence is in Settings › Browser):
+
+```
+Browser          type: tabs, bookmarks, PRs, PROJ-12, @user, words
+  t1   Jira board · work.atlassian.net
+  t2   PR #812 fix retry · github.com
+  t2.2 Grafana · grafana.work
+  ──
+  Pull requests  ›   mine · review · my repos · orgs
+  Bookmarks      ›
+  New tab
+```
+
+- **The jump rows** are every tab and pane of every Ermine window
+  (`ermine-cli --json tabs`), labelled as Ermine's `:jump` labels them:
+  `t3` a tab of the active window, `t3.2` its second pane (panes are
+  listed only for a tab with several), `w2:t1` the first tab of window
+  2. `Enter` goes to it and raises Ermine. They are read once each time
+  the panel shows, with Ermine running, never on a key; `Ctrl+r` at the
+  top reads them again. Ermine not running: the section is one row,
+  `Ermine isn't running · Enter starts it`.
+- **Typing** in Browser lists, in this order: `Open PROJ-2134 in Jira`,
+  `Jira: assigned to …` and `Open: <address>`; every tab and pane it
+  matches; the bookmarks it matches (five, then `N more in Bookmarks`);
+  the pull requests it matches (five, then `N more in Pull requests`,
+  which opens Pull requests searched for the same text); the
+  `Search <engine>: …` rows. Each word you type must appear, in order and
+  in any case, in the label, the title or the address (a bookmark's
+  folder too; a pull request's `owner/repo#N`, title and author), so
+  `work board` finds `Work/Jira/Board` but not `Board/Work`; rows whose
+  label starts with what you typed come first. `#812` is pull request
+  812.
+- **`pr`**: a leading `pr` or `prs` (any case, then a space or nothing)
+  lists only pull requests, the rest of what you typed filtering them:
+  `pr`, `PR retry`. A Jira key such as `PRAB-21` is not one (no space
+  after `pr`), nor is `print`.
+- **Pull requests** has four lists, each `gh search prs --state=open`
+  (100 at most), newest first, each row `owner/repo#812  title` with
+  `author · 3h · draft` at the right:
+
+  | List | What it asks `gh` |
+  | --- | --- |
+  | Mine | `--author=@me` |
+  | Waiting on my review | `--review-requested=@me` |
+  | My repos | `--repo owner/name` for each local clone |
+  | Orgs | `--owner <org>` for each org in Settings › Browser › Pull request orgs |
+
+  A pull request opens as any page (`Enter` a new tab, `Shift+Enter` a
+  pane, `Ctrl+Enter` private) and starts Ermine when it is not running.
+  "Assigned to me" is not offered. The GitHub host is Settings › Browser
+  › **GitHub host**, else Ermine's `~/.ermine/extras.toml` `[github]
+  host`, else `github.com`, and every `gh` call runs with `GH_HOST` set
+  to it. A local clone is a directory up to four levels under Settings ›
+  Browser › **Clone roots** (else extras.toml's `[repos] roots`, else
+  `~/source`) whose `.git/config` names a repository on that host as
+  `origin`; hidden directories, `node_modules`, `target`, `vendor`,
+  `build`, `dist` and `Library` are skipped. The clones are found once
+  per run (and again on `Ctrl+r` in Pull requests), and asked for in
+  batches, since GitHub caps how long a search can be. Without `gh`, or
+  without a login, each list is one grey row saying what to run (`brew
+  install gh`, `gh auth login --hostname <host>`); Pluck never runs `gh
+  auth` itself.
+- **Cached for 5 minutes.** Browser's top and Pull requests show what
+  was read last at once (`updated 3 min ago`) and read again in the
+  background when it is older; `Ctrl+r` in Pull requests reads it now.
+  The main menu reads Mine and Review again when they are 15 minutes
+  old. Typing never runs `gh`.
+- **The main menu's search** (two characters or more) lists, after the
+  Search rows, three tabs or panes (tagged `tab`, `pane`), three
+  bookmarks (`bookmark`) and three pull requests (`PR · author · age`)
+  at most; `pr` works there too.
+
+- **Where a page opens.** On every row that opens a page (New tab, a
+  search, Open, a bookmark, a pull request, and the main menu's `Search
+  Google: …` rows) the keys are the same:
+
+  | Key           | Opens it                                  |
+  | ------------- | ----------------------------------------- |
+  | `Enter`       | in a new tab                              |
+  | `Shift+Enter` | in a new pane beside the page, in the current tab |
+  | `Ctrl+Enter`  | private                                   |
+
+  The footer shows them while such a row is selected. On a tab or a
+  pane, `Enter` goes to it; `Shift+Enter` and `Ctrl+Enter` there only
+  say they do nothing.
+- **Searching.** Type in Browser's search field: the rows are
+  `Search Google: <what you typed>` (one per engine), then the rows above
+  that match. When what you typed is an address (it starts with a scheme
+  such as `https://`, or has no space and a dot, `localhost` or a
+  `:port`: `docs.rs/serde`, `localhost:3000`), `Open: <it>` comes first.
+  Words always go to the Search rows. Pluck builds the address itself
+  (your words percent-encoded), so Google is Google whatever Ermine's
+  own default engine is. **Show Browser** (`browser_hotkey`, off by
+  default) opens Browser ready to type: the hotkey, the words, `Enter`.
+- **Private.** With an Ermine that has private tabs (its `ermine-cli
+  --json version` lists `private-tabs`), `Ctrl+Enter` opens the page in
+  a private tab; its jump row says `private`. With an older Ermine,
+  `Ctrl+Enter` on New tab opens Ermine's private window, and on a page
+  the footer says `private tabs need a newer Ermine` and nothing opens.
+  Pluck asks Ermine once per run (the first time Browser shows with
+  Ermine running), not on every key.
+- **Confluence.** Settings › Browser › **Confluence address**: type the
+  address you open it at (`https://wiki.work.example`). A host ending in
+  `atlassian.net` gets Cloud's search (`/wiki/search?text=`), any other
+  the Server and Data Center one (`/dosearchsite.action?queryString=`);
+  the line under the field says which, and you can edit the template in
+  the engine list. Pluck never calls Confluence: Ermine opens the page
+  and signs in as it does. Any other `https://` address with `{}` where
+  the words go can be added as an engine (a Jira search, a docs site).
+- **Jira** (3.26.0): "jira needs a little more help our tickets have
+  format like PR....-21... the text and number with a - in the middle. i
+  also want to pull up stories by userid." Type a Jira key, in any case
+  (`proj-2134`): the first row is **Open PROJ-2134 in Jira**
+  (`<jira>/browse/PROJ-2134`). Type `@userid` (or `@me`): **Jira:
+  assigned to userid**, their issues newest first
+  (`<jira>/issues/?jql=assignee = "userid" ORDER BY updated DESC`,
+  encoded; `@me` is `assignee = currentUser()`). Both take `Enter`,
+  `Shift+Enter` and `Ctrl+Enter` as any page, and the search rows follow.
+  A key is letters, digits or `_` starting with a letter, a `-`, then
+  digits, and nothing else typed (`PROJ-` or `2134-PROJ` is not one).
+  The Jira address is Settings › Browser › **Jira address**; left empty,
+  it is Issei's `jira-url` (`issei settings get jira-url`, Issei 3.1.0),
+  read once per run in the background, never on a key. With neither,
+  there are no Jira rows.
+- **Bookmarks as you type** (3.27.0): "lastly for ermine. can we also get
+  bookmarks to show". What you type in Browser also lists the bookmarks
+  whose name, address or folder holds it (in any case, as Bookmarks'
+  own search), after the Jira rows and `Open: …` and before the Search
+  rows, each with its folder in grey at the right:
+
+  ```
+  Open: docs.example.com
+  Docs 1 · docs.example.com                            Docs/API
+  …                                                    (five at most)
+  2 more in Bookmarks                                  (grey)
+  Search Google: docs.example.com
+  ```
+
+  `Enter`, `Shift+Enter` and `Ctrl+Enter` open one as any bookmark.
+  `Enter` on **2 more in Bookmarks** opens Bookmarks searched for the
+  same text. In the main menu's search (two characters or more), up to
+  three come after the Search rows, tagged `bookmark`. Pluck reads the
+  bookmarks once each time the panel shows (`ermine-cli --json
+  bookmarks`, when Browser opens or when the main menu opens with Ermine
+  running), never on a key; Bookmarks lists that same read until the
+  panel shows again (`Ctrl+r` there reads it now). With Ermine not
+  running, or when the read fails, no bookmarks are listed as you type,
+  and nothing says so there: Bookmarks itself says why.
+- **Tabs and Bookmarks** are read once each time the panel shows
+  (`ermine-cli --json tabs`, `--json bookmarks`), not on every key;
+  typing filters what was read.
+- **Ermine not running:** a search, an address or a pull request starts
+  Ermine on it; the tab section, Bookmarks and New tab say `Ermine isn't
+  running · Enter starts it`, and nothing typed starts it. `Ctrl+Enter`
+  on a page says to start Ermine first: a page meant to be private is
+  never opened as a normal one. Pull requests need no Ermine.
+- **Ermine not installed:** searches, addresses and pull requests open
+  in your default browser (`Enter`); the jump rows are replaced by a
+  grey note, and `Ctrl+Enter` says private needs Ermine.
+- Safety: every value goes to `ermine-cli` and `gh` as its own
+  argument, never through a shell, and nothing you type becomes an
+  Ermine `:command` (the only one Pluck sends is the fixed `:open -p`).
+  The log has the verb, the exit code and the time, never an address, a
+  repository or a token.
+
+## Repos
+
+3.29.0: "can you take a look and maybe see if can build a sort of
+ghgrab in pluck", and "i do like the idea of not cloning the repo and
+just seeing what i need quickly like it does without going through the
+steps of opening a broswer typing url then fiding repo and then looking
+for file. it has some super cool options that make life easy". **Code ›
+Repos** browses a GitHub repository and saves the files or folders you
+pick, with no clone, through `gh` (logged in once with `gh auth login
+--hostname <host>` in a terminal; Pluck never runs `gh auth`). The host
+is Settings › Browser's **GitHub host**, else Ermine's extras.toml,
+else `github.com`, so a GitHub Enterprise login works as it is.
+
+```
+Repos                type owner/repo, a GitHub link, or words to search GitHub
+  From clipboard: rust-lang/cargo/src/cargo/core
+  tokio-rs/axum                                         recent
+  dhishumb/pluck                                        clone
+typed "axum"         tokio-rs/axum  HTTP routing and …  ★ 28k · 2d
+                     (after you stop typing)
+
+Search Repos › tokio-rs/axum @ main /
+  ▸ axum/                                               folder
+  ▸ examples/                                           folder
+  Cargo.toml                                            1.6 KB
+  README.md  symlink (can't be grabbed)                 (grey)
+typed "rout mod"     axum/src/routing/mod.rs
+                     axum/src/routing/tests/mod.rs
+```
+
+- **The top:** `From clipboard: …` when the newest clip is a GitHub link
+  on the host; the last 10 repositories you browsed (`recent`;
+  `Ctrl+Backspace` forgets one); your clones (`clone`, the same scan as
+  Pull requests' My repos). Typing filters them, and:
+  - `owner/repo` or a link (`https://github.com/o/r`, `…/tree/<ref>/<path>`,
+    `…/blob/<ref>/<path>`, `…/pull/N`) is a row of its own, first;
+  - words (3 characters or more) search GitHub (`gh search repos`, 20 at
+    most) once you stop typing for 400 ms. Typing on cancels the search
+    running; only one `gh` runs at a time.
+- **Other ways in:** a GitHub link typed in Browser or at the main menu
+  offers `Browse owner/repo/path in Repos`; `Ctrl+g` on a pull request
+  row opens its code at its head branch (a fork's pull request opens the
+  fork).
+- **Inside a repository:** folders first, sizes at the right. `Enter`
+  goes into a folder, `Left` (or `Backspace` with nothing typed) back. A
+  link opens at its folder, with its file highlighted. Submodules and
+  symlinks are grey and can't be previewed, marked or saved. The
+  repository and its file list are kept for 10 minutes (`Ctrl+r` reads
+  them again).
+- **Typing searches the whole repository**, not just the folder you are
+  in: each word in order (`rout mod`), names that start with what you
+  typed first, 200 rows at most. `Enter` on a folder found goes into it;
+  `Left` comes back to the search.
+- **Preview:** `Enter` on a file shows it in the code view (coloured,
+  expanded; `Ctrl+f` find, `Ctrl+y` a line). Files over 1 MB, binary
+  files and Git LFS pointers say what they are instead. `Esc` comes back
+  with your search and the row as they were.
+- **Copy:** `Ctrl+c` copies a file's text (up to 1 MB; it becomes a clip
+  like any other), `Ctrl+p` its raw link (on a folder, its page), in the
+  list or the preview. `Shift+Enter` opens the file's or folder's page
+  in a pane of the browser.
+- **Saving:** `Space` (with nothing typed) marks a file or a folder; the
+  footer counts them. `Ctrl+s` saves what is marked, or the highlighted
+  row. The search field becomes **Destination**, starting at the folder
+  of the focused pane of your most recently used Ply session, else
+  `~/Downloads`; `Left` and `Right` go through that folder,
+  `~/Downloads/<repo>` and the last place you saved, or type another.
+  `Enter` saves:
+  - each file keeps its path below the folder you marked it in (mark
+    `routing/` inside `axum/src` and you get `routing/mod.rs`, …); a
+    single file goes straight into the destination;
+  - files already there are never overwritten: they are skipped and
+    listed, and `Ctrl+Enter` saves again overwriting them;
+  - more than 500 files or 100 MB asks for a second `Enter`;
+  - four files download at a time, the count in the form; `Esc` stops
+    (what is written stays);
+  - done, `Enter` opens the folder in a new tab of that Ply session (in
+    Finder without one); `Esc` closes the form.
+- **Safety:** nothing is written outside the destination (a path with
+  `..`, an absolute path, or a symlink on the way is refused, and a
+  symlink where a file would go is never followed), files are never made
+  executable, and nothing runs from them. Every value goes to `gh` as
+  its own argument, never through a shell. The log has the calls, exit
+  codes, counts and times, never a file's contents or a path below
+  `owner/repo`.
+- Without `gh`, or not logged in, the top (or the repository) says what
+  to run. A repository that is not there says `not found, or no access
+  on <host>`; a branch or tag GitHub does not have says so and offers
+  the default branch.
+
+## Processes
+
+The Processes source lists **your own** running processes (`ps -x -U
+<you>`; killing anyone else's needs root), busiest first: the name (an
+app shows as the app, `Safari`, not its executable path), then in grey
+the pid, `% cpu` and `% mem`. Type part of a name or a pid to filter.
+
+| Key       | Action                                                              |
+| --------- | ------------------------------------------------------------------- |
+| `Enter`   | Send `SIGTERM` (ask it to quit)                                     |
+| `Ctrl+Backspace`      | Send `SIGKILL` (force quit)                                         |
+| `Left` `Esc` | Back to the root                                                 |
+
+The panel stays open after a signal so you can stop several in a row;
+the footer says `sent TERM to 1234 Safari` (or why it failed, e.g.
+`Operation not permitted`) for two seconds. The list refreshes every
+2 s while it is open, and the highlight stays on the same process. Pluck's
+own daemon is listed but refuses to be signalled from here: use `pluck
+daemon stop`.
+
+## Notes
+
+Short notes you write on purpose, kept next to the clipboard history but
+apart from it: the history size, "Persist history", `pluck clear` and
+deleting clips never touch them.
+
+**Writing one.** `Ctrl+Shift+n` (Settings → Hotkeys → **New note**, or
+`pluck note`) opens the panel as a small editor:
+
+```
+┌────────────────────────────────────────┐
+│ Label  standup                         │
+│ ────────────────────────────────────── │
+│ ask about the cache bust               │
+│ ping ops re: certs                     │
+│                                        │
+│ Ctrl+/ editing keys  Ctrl+f find  …   Ln 2, Col 18 │
+└────────────────────────────────────────┘
+```
+
+| Key | Action |
+| --- | --- |
+| type | The cursor starts in **Label** (one line, optional) |
+| `Enter` or `Tab` (in Label) | Go to the body. So a quick note is `Ctrl+Shift+n`, `Enter`, type |
+| `Enter` (in the body) | A new line, with the line's indent |
+| `Ctrl+l` (in the body) | Back to Label (`Shift+Tab` outdents since 3.19.0) |
+| `Ctrl+Enter` | Save and close (`Cmd+Enter` works too on macOS) |
+| `Esc` | Save and close; opened from the Notes list, save and go back to it |
+| `Ctrl+Shift+n` again | Save and close (with the panel behind another app: bring it back) |
+| `Ctrl+Shift+h` | Tuck the panel away; `Ctrl+Shift+h` again (from any app) or `Ctrl+Shift+v` brings the note back |
+
+The note is also saved one second after you stop typing, so nothing is
+lost if Pluck stops.
+
+### Editing
+
+The body is a small editor (3.19.0): enough to keep snippets, find in
+them and tidy them, without being a full one. `Ctrl+/` shows these keys
+in the editor itself; `Esc` or `Ctrl+/` closes the list. `Cmd` works in
+place of `Ctrl` on macOS.
+
+| Key | Action |
+| --- | --- |
+| `Ctrl+f` | Find in the note: every match is lit, and the bar says `3 of 7`. `Enter` or `Ctrl+g` goes to the next, `Shift+Enter` or `Ctrl+Shift+g` to the previous (both wrap). Case doesn't matter. `Esc` closes the bar and leaves the match selected |
+| `Ctrl+h` | Find and replace: `Tab` moves between Find and Replace; in Replace, `Enter` replaces the match and goes to the next, `Alt+Enter` replaces them all (`replaced 3`) |
+| `Ctrl+d` | Duplicate the line, or every line the selection touches |
+| `Ctrl+Shift+k` | Delete the line (or the lines selected) |
+| `Alt+Up` · `Alt+Down` | Move the line (or the lines selected) up or down |
+| `Tab` · `Shift+Tab` | Indent or outdent the line, or every line selected, by two spaces. With nothing selected, `Tab` puts two spaces at the caret. `Tab` never leaves the body |
+| `Enter` | A new line that starts with the current line's indent |
+| `Ctrl+Shift+l` | A `- ` bullet at the start of the line (again: removes it) |
+| `Ctrl+Shift+x` | A `- [ ] ` box at the start of the line; again ticks it (`- [x] `), and again unticks it |
+| `Ctrl+Shift+f` | Format JSON: the selection, or the whole note when nothing is selected, re-indented by two spaces, keys in their order, numbers and strings as written. Not JSON: the footer says `not JSON` and nothing changes |
+| `Ctrl+c` · `Ctrl+x` · `Ctrl+v` | Copy, cut, paste. With nothing selected, copy takes the whole line (cut too). The global `Ctrl+Shift+c` copies the same way |
+| `Ctrl+z` · `Ctrl+Shift+z` · `Ctrl+a` | Undo, redo, select all |
+| `Ctrl+Shift+m` | Monospace for this note (for code and JSON). Each note remembers it |
+| `Ctrl+Shift+w` | Wrap long lines, or let them run on and scroll sideways. On by default; it is one setting for every note (`note_wrap` in the config) |
+| `Ctrl+Shift+e` | **Open in Kludge**, or in your own editor (below) |
+
+The footer shows where the caret is, `Ln 3, Col 7 · 12 lines`, and how
+many characters are selected when there is a selection. egui's editor
+already moves by word (`Alt+Left`/`Alt+Right` on macOS, `Ctrl` elsewhere)
+and to the line's ends (`Cmd+Left`/`Cmd+Right`, `Home`/`End`), and selects
+with `Shift`.
+
+**Open in Kludge, or your editor.** `Ctrl+Shift+e` writes the note to a
+file only you can read (`0600`, in a `0700` folder of its own in the
+temp directory; nowhere else) and opens it:
+
+- with Kludge installed, `kludge <file>` in a Ply pane, where Open Kludge
+  went last (else a new pane of the Ply window that is open, or a new
+  session);
+- without Kludge, `$VISUAL`, else `$EDITOR`, through your login shell, in
+  the same Ply pane;
+- without Ply (2.7.0 or newer), TextEdit.
+
+Each time you save there, the note in Pluck takes the new text and is
+saved as usual (an editor's last newline is dropped when the note had
+none). When the editor exits, the file is deleted; a file left by a
+Pluck that stopped meanwhile is deleted at its next start. The panel
+closes when Ply comes forward, as it does for any other app; the note
+is saved first. The footer says where it went (`open in Kludge: Ply
+work · tab 3; saves come back here`). A new note with an empty label and body is not
+kept; an existing note you empty stays (delete it from the list). A
+note without a label is listed by its first line.
+
+**The Notes list.** In the launcher, open **Notes**: newest change
+first, each as its label, then in grey the start of its body and its
+age (`now`, `5 m`, `2 h`, `3 d`, `4 w`). Typing filters on label and
+body.
+
+| Key | Action |
+| --- | --- |
+| `Enter` | Open the note in the editor (`Esc` there comes back here) |
+| `Ctrl+Enter` | Paste the note's body into the app you came from, as a clip pastes (with "Paste on select" off, it goes to the clipboard) |
+| `Ctrl+n` | A new note |
+| `Ctrl+Backspace` | Delete the note; the footer says `deleted standup` |
+| `Left` `Esc` | Back to the root |
+
+Notes are stored encrypted in `~/.pluck/notes.json`, like the history.
+Their text never goes into the log (it says `note saved (id 7, 42
+chars)`).
+
+## Tatami
+
+If you use [Tatami](https://github.com/dhishumb/tatami) (the tiling
+window manager), the launcher has a **Tatami** source: the list its own
+`Alt+o` overview shows, every window on every monitor and workspace.
+It appears when Pluck finds the `tatami` command in your `PATH`,
+`~/.local/bin`, `/opt/homebrew/bin` or `/usr/local/bin` (macOS only).
+
+```
+┌────────────────────────────────────────────────────────┐
+│ Search Tatami                                          │
+│ ▸ Plyterm         ply                  1 · CQ32G4  focused │
+│   Google Chrome   dhishumb/hippo: …    2 · ZOWIE RL LCD    │
+│ Enter focus  Ctrl+1–9 to workspace  Ctrl+Backspace close  Left back
+└────────────────────────────────────────────────────────┘
+```
+
+Each row is the app, then in grey the window title, `<workspace> ·
+<monitor>`, and `focused` or `minimized`. Rows are in the overview's
+order (monitor, then workspace). Typing filters on app, title,
+workspace or monitor name. The list refreshes every 2 s while it is
+open.
+
+| Key | Action |
+| --- | --- |
+| `Enter` | Focus the window (switching its monitor to its workspace) |
+| `Ctrl+1` … `Ctrl+9` | Send the window to workspace N |
+| `Ctrl+Backspace` | Close the window |
+| `Left` `Esc` | Back to the root |
+
+Each action closes the panel first, then runs `tatami focus --window-id
+<id>` and, for the last two, `tatami move-node-to-workspace N` or
+`tatami close`. If Tatami is not running, the list is empty and the
+footer says `tatami is not running`.
+
+**A hotkey for it.** Settings → Hotkeys → **Show Tatami windows**
+(`tatami_hotkey` in `config.json`) opens the panel straight into this
+list. It is **off** (empty) by default, because Tatami's own overview
+holds `Alt+o`. To let Pluck take `Alt+o`:
+
+1. Take `Alt+o` away from Tatami. The binding `"alt+o" = "overview"`
+   comes from its preset: unbind it under `[keys]` in
+   `~/.config/tatami/config.toml`, or delete that line if you keep your
+   own keymap file, then run `tatami reload-config`:
+
+   ```toml
+   [keys]
+   preset = "tatami"
+   "alt+o" = []                    # Pluck's Tatami source takes it
+   ```
+
+2. In Pluck Settings → Hotkeys, set **Show Tatami windows** to `Alt+o`
+   and leave the field.
+
+Clearing the field turns the hotkey off again. If the `tatami` command
+is not found, the hotkey is not registered and the log says so.
+
+## Containers
+
+With [Podman](https://podman.io) or Docker installed, the launcher has a
+**Containers** source: your running containers, and a shell inside one
+in a terminal window, like ssh. Pluck looks for `podman` in your `PATH`,
+`/opt/homebrew/bin`, `/usr/local/bin` and `/opt/podman/bin`, and for
+`docker` in your `PATH`, `/usr/local/bin`,
+`/Applications/Docker.app/Contents/Resources/bin` and `~/.docker/bin`,
+once when the daemon starts (macOS only). With neither, the source is
+not in the launcher.
+
+```
+┌────────────────────────────────────────────────────────────────┐
+│ Search Containers                                               │
+│ ▸ searxng          searxng/searxng:latest   Up 16 hours  podman │
+│   podman machine   podman-machine-default   running             │
+│ Enter shell  Ctrl+l logs  Ctrl+s stop  Ctrl+a show all  Left back  │
+└────────────────────────────────────────────────────────────────┘
+```
+
+Each row is the container's name, then in grey its image (without the
+registry and any `@sha256:` digest), its status and, when both Podman
+and Docker are installed, which one runs it. The newest started comes
+first. A running Podman machine is listed last as `podman machine`.
+Typing filters on name, image or the start of the id. The list says
+`loading…` until the first answer and then refreshes every 2 s while it
+is open; the CLIs run in the background, so the panel never waits for
+them. When nothing runs, a grey line says `no running containers`.
+
+| Key | Action |
+| --- | --- |
+| `Enter` | Open a shell inside the container in a terminal window (`bash` if the image has it, else `sh`) |
+| `Ctrl+l` | Follow the container's logs (the last 200 lines, then new ones) in a terminal window |
+| `Ctrl+s` | Stop the container; the panel stays open and the footer says `stopped <name>` |
+| `Ctrl+a` | Show stopped containers too; again: running ones only |
+| `Enter` (on `podman machine`) | `podman machine ssh` into the Podman VM |
+| `Left` `Esc` | Back to the root |
+
+**Stopped containers.** `Ctrl+a` lists them after the running ones,
+newest created first, as `Exited 18 h ago` (or just `Exited` when the
+engine does not know when), and the search field says `Search
+Containers (all)`. The choice is saved (`containers_show_all`, also a
+checkbox in Settings), so it sticks across opens and restarts. On a
+stopped container `Enter` or `Ctrl+s` starts it (`started <name>`);
+`Enter` again once it runs opens the shell.
+
+**The terminal.** A shell, the logs and the machine's ssh open in the
+first installed of Plyterm, Ghostty, kitty and Terminal, or in the one
+picked in Settings → Containers → **Terminal** (`terminal` in
+`config.json`: `auto`, `plyterm`, `ghostty`, `kitty`, `terminal`). The
+panel hides first and the terminal takes the focus. In Plyterm the
+window is a session named `pluck-<name>`; the command is typed into its
+shell once that shell is up (a few seconds with a heavy shell
+configuration), and when the command ends (`exit` in the shell, or
+`Ctrl+c` on the logs) the window closes and the session is deleted. A
+`pluck-…` session whose window you closed while it still ran is deleted
+the next time Pluck starts, opens Containers or opens a terminal;
+sessions with other names are never touched.
+`Ctrl+c` in the container's shell stops what runs in the container, as
+over ssh, and leaves the shell open.
+
+**Podman and Docker together.** Docker can have a context that points
+at the Podman socket, which lists the same containers; a container
+Podman already listed (same id) is not listed again from Docker. If
+Podman's VM is down the footer says `podman is not running`; Docker not
+running while Podman works stays out of the footer (the log notes it
+once per open). Only the default connection of each is listed; images,
+pods, volumes and removing containers are not part of it.
+
+**A hotkey for it.** Settings → Hotkeys → **Show containers**
+(`containers_hotkey`) opens the panel straight into this list. It is off
+(empty) by default; for example `Ctrl+Shift+d`.
+
+## Kludge
+
+With Kludge installed (Pluck looks for `kludge` in
+your `PATH`, `~/.local/bin`, `/opt/homebrew/bin` and `/usr/local/bin`
+once when the daemon starts; macOS only), the launcher has a **Kludge**
+source: Kludge's command-line quick access as menus and submenus. It
+complements the command line rather than replacing it: anything with
+many flags stays there.
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│ Search Kludge (local)                                          │
+│ ▸ Profile: local      Kludge's active profile                  │
+│   HTTP moved to the main menu                                  │
+│ ▸ Notes                                                     3  │
+│ ▸ Code index (kg)                                              │
+│ ▸ Cloud                                                        │
+│ ▸ DB                                                           │
+│   Help                kludge --help                            │
+│ ▸ Open Kludge         in one of your Ply sessions              │
+│ Enter open   Ctrl+r reload   Left back   Esc                   │
+└──────────────────────────────────────────────────────────────┘
+```
+
+The dim `HTTP moved to the main menu` row stands where Kludge's HTTP
+used to be: `Enter` on it opens [HTTP](#http). It goes away in a later
+release.
+
+**Levels.** `Enter` or `Right` on a row with `▸` opens it; `Left` (with
+an empty search field) or `Esc` goes back up one level, with the row
+you were on highlighted again; from the top, back to the launcher (or
+closed, when a hotkey opened it). The search field shows the way down,
+`Search Kludge (local) › Code index (kg) › Search`, cut from the left
+with `…` when it is long. A grey number at the right counts what is
+listed below a group. A level loads the first time you open it (a grey
+`loading…` row meanwhile; the panel never waits for Kludge) and is kept
+while the source stays open; `Ctrl+r` loads it again. When Kludge
+fails, the row shows the first line of its message, and `Enter` on it
+shows all of it.
+
+**Searching.** Typing searches everything loaded below the level you are
+on and lists the matches with their path in grey on the right; clearing
+the search brings back the level with the same row highlighted. Typing
+at the launcher's root also finds Kludge's note titles (prefixed
+`Kludge`); HTTP requests are found under [HTTP](#http) now (prefixed
+`HTTP`).
+
+**Asking Kludge.** Ask questions about your notes, code and HTTP history
+("what does the ping endpoint answer"). **Ask Kludge…** (a row at
+Kludge's top), typing at Kludge's top, and **Ask Kludge** in the root's
+search all lead to the same list. As you type, the code search and the
+note searches answer below (grouped Code, then Notes). The first row is
+**Ask: *your question***. Only `Enter` on it asks Kludge's agent
+(`kludge ask`, Kludge 6.10.0 or newer). That is one model call per
+question you ask, never one per key you type.
+
+With Kludge 6.12.0 the Ask row's hint names the agent that would
+answer: `Enter: ask aalpaca from your notes, code and HTTP history`.
+Pluck learns it from `kludge ask --dry-run --json` the first time you
+type a question, then at most once a minute. The dry run retrieves
+nothing and calls no model. With no agent the hint says so before you
+ask: `no agent configured: set [search] ask_agent (kludge config
+edit)`, or ``no agent `x` in [[agents]] ([search] ask_agent)`` when
+`ask_agent` names an agent that is not there.
+
+The answer streams into a run view. Kludge's notes come first, in grey:
+`vectors unavailable: …; text matches only` when the embedder is down,
+`ask: nothing in the store matched; answering without context`. Then
+the answer, then the sources in grey: `code  fakeproj:main.py:1-5
+fibonacci  0.43`, `note  Ping endpoint`, `http  GET http://…/ping
+#1793849043217181`. Only code shows a score (its cosine). A note's and
+an HTTP row's scores do not compare with it, so they are left out.
+
+- `Ctrl+k` stops the answer. `Esc` goes back and leaves it running: the
+  row's grey tag says `running 3 s`, and the footer says when it is done
+  (`Ask: answered by tiny · sources note 6, code 8, http 1 · 2.4 s`).
+- `Ctrl+c` copies the answer, kept out of Pluck's history.
+- `Ctrl+Enter` asks again.
+
+Once the answer ends, its sources are rows under the **Ask:** row,
+tagged `Source · code 0.43`, `Source · note` or `Source · http`.
+
+- `Enter` on a code source shows its lines (`kg show`), and
+  `Ctrl+Enter` opens Kludge's editor at that file and line in a Ply
+  session you pick (a new tab, with Ply 2.7.0), as on a code search hit.
+- `Enter` on a note shows the note.
+- `Enter` on an HTTP source shows that history entry (`kludge http
+  history show`), with secret headers and token fields hidden until
+  `Ctrl+e`. Kludge 6.12.0 masks them itself: Authorization keeps its
+  scheme (`Bearer ••••••••`), Cookie, Set-Cookie and secret-named
+  headers and secret JSON fields are masked in place, and `masked by
+  Kludge` is in grey below. `Ctrl+e` then fetches the entry again with
+  `--reveal`; it is masked again when you leave it or the panel hides.
+  `Ctrl+c` copies the revealed entry without recording it in the
+  history. With an older Kludge, Pluck hides what looks secret itself.
+
+`Enter` (or `Ctrl+o`) on an **Ask:** row you already asked shows its
+answer again. With nothing typed, **Ask Kludge…** offers **Last
+answer: …**.
+
+When Kludge cannot answer, the view says why, in Kludge's words, with
+what to do: `Kludge could not answer: no agent configured: set [search]
+ask_agent or add an [[agents]] entry (kludge config edit)`. Kludge picks
+the agent from `[search] ask_agent`, else the chat's default, and gives
+it 180 s, as Pluck does.
+
+Kludge masks what it retrieves before the model sees it and leaves out
+files whose names look secret. The question goes to Kludge on stdin, so
+it never shows in `ps`. Pluck's log has only the exit code, the time,
+the number of sources of each kind and the agent's name, never the
+question, the answer or a source. With an older Kludge the Ask row is a
+grey `Ask: needs a newer Kludge (update Kludge)` line at the bottom, and
+the searches work as before.
+
+**Details.** `Enter` on most rows opens a detail view in the list area:
+Kludge's output, scrollable with `Up`, `Down`, `PageUp` and `PageDown`;
+`Ctrl+c` copies all of it; `Left` or `Esc` goes back. Output over 1 MiB
+is cut, with a grey `… truncated` line.
+
+**Runs, in the panel.** Nothing in Kludge (or HTTP) opens a terminal.
+Login, Logout and an index here, and HTTP's sends, collection runs,
+imports and token fetches, run in the background with no
+terminal attached, and their output streams into a run view in the
+list area: a spinner and the time while it runs, then `exit 0 · 1.2 s`;
+what Kludge prints on stderr is grey, colours are stripped. `Esc` goes
+back without stopping it: the row's grey tag says `running 12 s`, then
+how it ended, the footer tells you when it is done, and `Ctrl+o` on the
+row (or `Enter` on Login, Logout and Index) shows it again. `Ctrl+k`
+stops a run; `Ctrl+Enter` in a finished one runs it again. Time limits:
+2 minutes for a send, a token or an import, 90 s for Login, 10 minutes
+for an index or a collection run.
+
+**Costs money: press twice.** A collection whose name has `REAL AWS` in
+it (`cfaas-aws (REAL AWS - costs money - …)`) is never run or sent on
+one key. The first `Ctrl+Enter` on it, or on a request in it, says
+`costs money: Ctrl+Enter again within 3 s to run`; only a second one
+within 3 s starts it.
+
+**Hidden until you reveal.** A token, the value of an `Authorization`,
+`Cookie` or `Set-Cookie` header (or any header named with `token`,
+`secret` or `key`), and a JSON field named with `token`, `secret` or
+`password` in a response are shown as `••••••••` and their last four
+characters (only dots when shorter than 12). `Ctrl+e` reveals them in
+that view and hides them again; leaving the view or closing the panel
+hides them. `Ctrl+c` copies the real values whether revealed or not,
+and Pluck's history skips anything copied with a secret in it. A token
+is dropped when its view closes; none is ever written to the log.
+
+| Menu | What it does |
+| --- | --- |
+| **Profile: local** | The profile Kludge's Cloud uses (`--profile`; `kludge_profile`). `Enter` lists `kludge profile list`; picking one saves it as `kludge_profile`; **Kludge's active** follows Kludge's own `[profiles] active`. The search field then says `Search Kludge (dev)`. |
+| **Profile › *name* env** | After the profiles, one level per profile with its keys (`kludge profile show`, Kludge 5.19.0 or newer), in two groups, **HTTP** (the HTTP tab's `{{KEY}}`s) and **Env** (the environment of what a Kludge session starts). Each row is `KEY  value`; a secret value, or one Kludge hides because its name looks secret, shows as `••••••••` until `Ctrl+e`, which fetches the real values for that profile and hides them again on a second press, when you leave the profile's levels or when the panel closes. `Ctrl+c` copies a key's real value, kept out of Pluck's history. `Enter` edits a value: the search field becomes the value (dots for a secret until `Ctrl+e`), filled with the real value; `Ctrl+s` turns secret on or off; `Enter` saves it (`kludge profile set`, the value on stdin, never on a command line), `Esc` cancels. `Ctrl+n` in **HTTP** or **Env** adds a key: type its name (letters, digits and `_`, not starting with a digit), `Enter`, then its value as above. `Ctrl+Backspace` deletes a key once you press it a second time within 3 s (`kludge profile unset`). With an older Kludge the level says `needs a newer Kludge (update Kludge)` and nothing else. |
+| **Notes** | **Search text…** and **Related (vector)…** (type, and `kludge notes search` runs after a short pause), then the category tree (`a/b/c` → nested levels; pinned notes first, then newest), then **Help**. `Enter` on a note shows its markdown (`notes show --raw`); `Ctrl+c` copies it. |
+| **Code index (kg)** | The verbs of `kludge kg --help`, in its order. **Search** and **Symbol**: type, and the hits come back (a newer search stops the older one), in colour: the symbol, its kind in grey brackets (`[fn]`, `[class]`), the path in grey with the file's name in the text colour, the lines as a number, the score faint; `Enter` shows the symbol's lines (`kg show`), coloured and browsable (see [Browsing code](#browsing-code)), `Ctrl+Enter` asks which Ply session to open Kludge's editor at the line in (see **Open Kludge**), `Ctrl+c` copies `path:line`. **Show**, **Why**, **Neighbourhood**, **Links**: type the argument, `Enter` runs it. **Hub**, **Deps**, **Roots**: lists (a hub's and a dependency's names in the accent, paths grey, as is a hub's report). **Help**: Pluck's keys for the code index, then `kludge kg --help`. **Index**: `Ctrl+Enter` indexes a root (or all) in a run view. |
+| **Cloud** | **Login** runs `kludge cloud login` in a run view: it gets the profile's credentials (stored ones while they are valid, else the login command) and stores them, with no AWS call, then says `logged in: dev · stored · expires in 54m` (`static keys` for fixed keys) and the Cloud levels reload. A login command that asks for something (MFA) fails there with its message; use the command line for it. **Logout** removes the stored credentials; S3 and DynamoDB list only the buckets and tables the profile names (Kludge's `cloud s3 ls` and `cloud ddb ls`); **S3** (buckets, then one level per `/`; `Enter` on a key shows it when it is text under 1 MiB), **DynamoDB** (tables, then the first 50 items; `Enter` shows one as JSON), **Valkey** (keys; `Enter` shows a value), **Vault** (paths only; values are never read). All read-only. Without credentials each shows Kludge's message. |
+| **DB** | `kludge db list`: one level per table, its rows and size in grey (the full-text indexes are not tables); a vector table also shows the dimension and model that wrote it (`403 rows  1.3 MiB  (768-dim, nomic-embed-text)`, Kludge 6.8.0 or newer). `Enter` on a table lists its rows (`kludge db rows`, Kludge 6.2.0 or newer), 200 at a time: each row is its key, then its size and the start of its value (`812 B · {"env":…`), or `••••••••` when Kludge masked a secret in it. The search field shows the table's rows and size (`… › DB › env/profiles · 5 rows  4.2 KiB`). Typing lists the keys that start with what you typed (Kludge filters, after a short pause). A last **more…** row loads the next 200 with `Enter`. A key that is not text shows as Kludge gives it, `hex:` and its bytes; the 8-byte time keys of `http/history` also show their time in grey (`2026-11-04 04:20:19 UTC · 1.3 KiB · ••••••••`), and typing `hex:` and digits lists the keys that start with them. `Ctrl+c` on a row copies its key. `Enter` on a row shows its value (`kludge db get`), pretty JSON when it is JSON; a value Kludge masked (cloud credentials, OAuth tokens, a profile's secrets and cookies, HTTP headers and parameters, any field whose name looks secret) is hidden until `Ctrl+e`, which fetches it with the secrets (`--reveal`) and hides it again on a second press or when you leave the view or close the panel. `Ctrl+c` there copies the real value, fetched with the secrets when only the masked one is shown, and kept out of Pluck's history. A value over 1 MiB is cut in the view (`… truncated`); `Ctrl+c` copies all of it. Nothing that deletes, drops or compacts is offered. With an older Kludge a table's level says `needs a newer Kludge (update Kludge)` and nothing else. |
+| **Help** | In every group: that group's `kludge <group> --help`. |
+| **Open Kludge** | Where to open Kludge. With Ply 2.7.0 or later it opens in a **new tab**, never typed into a pane that is there (`ply run <session> --tab --cwd <dir> -- kludge [<file>:<line>]`): from a code hit, first the Ply sessions with a pane inside the hit's root (`demo · tab 1 · ~/src/demo · idle`: the pane, where it is, and `idle` when only its shell runs there), then your other live sessions, most recently used first, then the sessions on disk (Ply brings one back), then **New Ply session demo in ~/src/demo**, named after the root and made unique (`demo-2`); type a name to get a row for that session instead. The tab opens in the root (in your home for Open Kludge itself). The place you picked last for that root is highlighted, so `Enter` twice opens it there again. With Ply 3.3.0 the pane rows of the Issei picker (`new pane next to <session> · tab N …`, see [Issei](#issei)) come first here too. There is no "here in Pluck" choice for the editor. With an older Ply, the level lists your sessions (`ply ls`; Pluck's own `pluck-…` ones left out), each marked `window open` or `no window`, and says `Ply 2.7.0 or later runs this in a Ply tab`; `Enter` types `kludge` (or `kludge <file>:<line>`) into that session's focused pane with `ply send` and brings Plyterm forward, so pick a session at a shell prompt. With no session open (or no Plyterm) it says `no Ply session open: start one in Plyterm first`. |
+
+**When a search is empty, partial or failed.** A search never shows a
+blank list. Kludge's own line comes first, grey. When the embedder does
+not answer, or its model is missing, Kludge 6.8.0's code search (and
+Neighbourhood) still gives its full-text hits: a grey `kludge: vectors
+unavailable: <why>; text matches only` row sits above them. The related
+note search has no such fallback in 6.8.0, so it shows Kludge's error
+instead (`notes search --related: embed: …`, `` `notes/items` holds
+768-dim embeddings, the query has 2048 ``). Kludge 6.11.0 falls back to
+text matches there too. The hits it falls back to show `text` in place
+of a score (`Code · function text`, `Notes · text`), since they were
+matched on words, not meaning. A second grey row may follow with what
+Pluck asked Kludge about it:
+
+- `re-embedding notes/items for nomic-embed-text: 19% (77/404)… results
+  may be partial until it ends`: the Kludge server found the table
+  written by another model and is re-embedding it by itself (`kludge
+  server status`, read as `--json` from Kludge 6.11.0). While it runs,
+  every vector search asks again, so the row follows the progress and
+  goes away when it is done. For the code index, Kludge's own grey line
+  says it (`index: re-embedding (1/2 repos, 59/307 chunks) - results may
+  be partial until it ends`).
+- `embeddings check: notes/items written by ollama nomic-embed-text at
+  768-dim, the active model makes 2048; start or restart the server …`:
+  with no server re-embedding, an empty or failed vector search runs
+  `kludge embeddings check` (at most once a minute, since it embeds a
+  probe) and shows what it found about that table, with Kludge's fix.
+
+`Enter` on any of these rows (`Enter: check embeddings`) opens **Check
+embeddings**, `kludge embeddings check --json` as readable rows: the
+embedder and its probe (`embedder  ollama nomic-embed-text (768-dim),
+probe ok in 35 ms`), one row per vector table starting with `ok`,
+`empty`, `unknown`, `MISMATCH` (with Kludge's reason) or, from Kludge
+6.11.0, `re-embed` with how far the server is (`re-embed
+notes/items  403 rows  768-dim  nomic-embed-text: 37% (153/403)…`), the
+verdict, what the server is re-embedding when it is, and Kludge's fix.
+While the server re-embeds, 6.11.0's verdict is `re-embedding by the
+server: …`. That is healthy and in progress, not a mismatch, so the fix
+line says `none needed`. Exit 1 is
+how Kludge reports a mismatch, so the view shows it as an answer, not an
+error, and the footer sums it up (`kludge embeddings check: MISMATCH ·
+ollama llama3.2:1b (2048-dim) · mismatched: notes/items`). A Kludge
+whose check has no `--json` shows its text; one with no check at all
+says `needs a newer Kludge (update Kludge)`.
+
+**Check Kludge** (the last row of Kludge's top) and `pluck doctor
+kludge` also run the check, `kludge server status` and `kludge ask
+--dry-run --json`. Each adds one line: `embeddings: MISMATCH · ollama
+llama3.2:1b (2048-dim) · mismatched: notes/items`; `server: running ·
+embeddings ollama nomic-embed-text (768-dim), remote · re-embedding
+notes/items …`; `ask: available (agent aalpaca, ollama, from chat
+default)` (the agent, its kind, and where Kludge chose it: `--agent`,
+`[search] ask_agent` or `chat default`), or Kludge's reason there is
+none (`ask: no agent configured: …`). With Kludge 6.10.0 or 6.11.0 they
+run `kludge ask --help` instead and say `ask: available (agent tiny)` or
+`ask: needs a newer Kludge`; the agent is then `[search] ask_agent`,
+read from the file `KLUDGE_CONFIG_PATH` names, or else from `kludge
+config export config`. They never run a real ask, which would cost a
+model call. They never show the probe's error, the
+store's path or anything from a note.
+
+Every call runs `kludge` directly (no shell) in the background with a
+time limit; the log notes the verb, exit code and time
+(`kludge: http ls exit 0 in 38 ms`), never what it printed. Only
+`Ctrl+Enter`, Login, Logout, token fetches, Open Kludge, the imports and
+a profile key's save or delete change anything.
+
+**A hotkey for it.** Settings → Hotkeys → **Show Kludge**
+(`kludge_hotkey`) opens the panel straight into Kludge. It is off
+(empty) by default; for example `Ctrl+Shift+k`.
+
+### Browsing code
+
+Since 3.20.0 a code hit's lines (`Enter` on a **Search** or **Symbol**
+hit, or on an answer's code source) are drawn like a small read-only
+editor, with the same keys as [Browsing JSON](#browsing-json) where they
+mean the same thing. Each line has its number in a grey gutter. The
+hit's line (the symbol's declaration, or the line the hit names) is lit
+in the accent and the view opens on it, in the middle. A hit with no
+symbol shows its snippet the same way, numbered from its line.
+
+The code is coloured by the file's extension, lightly: keywords, strings,
+comments, numbers, and types and capitalised names. Pluck knows Rust,
+Python, JavaScript and TypeScript, Go, Java, Kotlin and C#, shell, TOML,
+YAML and JSON; anything else is plain. A comment or a string that runs
+over several lines (a block comment, a Python docstring, a Rust raw
+string) stays coloured on every line. The colours are worked out once
+when the lines arrive, not on every frame, and code over 5,000 lines is
+shown plain.
+
+Blocks fold by indentation: a line with lines indented under it (a
+function, an `if`, a class) gets a marker, and folding it hides them and
+the `}` that closes them, reading `fn main() {…}  12 lines`. Notes that
+link the symbol, and what Kludge said (`the file has changed since it
+was indexed`), are below the code, without numbers.
+
+| Key | Action |
+| --- | --- |
+| `Up` · `Down` · `PageUp` · `PageDown` · `Home` · `End` | Move the cursor line |
+| `Shift` with any of those | Select lines, from where the cursor was |
+| `Left` | Fold the block at the cursor, or go up to the block it is in. With nothing to fold or climb, back, as always |
+| `Right` · `Enter` | Unfold, or go into the block · fold or unfold the one at the cursor |
+| `Ctrl+-` · `Ctrl+=` (or `Ctrl+0`) · `Ctrl+1` .. `Ctrl+4` | Fold everything · unfold everything · show that many levels |
+| `Ctrl+f` | Find: matches lit everywhere, `2 of 5`; `Enter` or `Ctrl+g` next, `Shift+Enter` or `Ctrl+Shift+g` previous, `Esc` closes the bar. A match inside a fold opens it |
+| `Ctrl+y` | Copy the cursor's line, or the lines selected |
+| `Ctrl+p` | Copy where it is: `repo/path:line` (`python/main.py:23`), the cursor's line |
+| `Ctrl+c` | Copy all the code (not the notes below it) |
+| `Ctrl+Shift+e` | Open Kludge at the cursor's line: `kludge <file>:<line>` in the Ply place you pick, as `Ctrl+Enter` does |
+| `Ctrl+Enter` | Open Kludge at the hit's line (as before) |
+| `Alt+Down` · `Alt+Up` | The next or previous code hit of the same list, shown in place; its row is selected when you go back |
+
+The footer shows the main ones: `Ctrl+f find   Ctrl+y line   Ctrl+p
+path   Ctrl+Shift+e Kludge here   Alt+Down next hit   Ctrl+c copy`.
+**Code index (kg) › Help** lists them all before Kludge's own help.
+
+### The hit preview
+
+Since 3.21.0 a list of code hits (**Search**, **Symbol**, an answer's
+code sources) shows the hit under the cursor without opening it. At the
+usual width the preview sits below the list and the panel grows by six
+rows; from 960 points wide it sits to the right of the list. Its first
+line is the symbol in the accent, its kind in grey (`function`,
+`method`, `class`), then where it is. Below that is its code, numbered
+and coloured as in [Browsing code](#browsing-code), as many lines as
+fit, then a grey `… 12 more lines`. When Kludge says which lines of a
+chunk are the symbol you searched for (a method inside its class's
+chunk), those lines are lit. A chunk that is in no symbol says `outside
+any symbol`. `Enter` and the code view work as before.
+
+Nothing runs as you move the cursor: a search's hit already holds its
+code. A **Symbol** hit holds only its signature, so after the cursor has
+rested on it for a moment Pluck asks Kludge for its lines once
+(`kludge kg show`) and keeps them. Kludge's search does not give the
+signature of the function a chunk sits in, only its name and kind, so
+the header shows those.
+
+Hit rows read file first: `main.rs:20-28` in the text colour, then
+`repo › src/sources/` in grey, the repo by its name, never its full
+path. When the row is narrow, the middle directories go first
+(`src/…/kludge/`, then `…/kludge/`), then the directories, then the end
+of the repo's name. Hover a row for its whole `repo/path:line`, and
+`Ctrl+p` on it copies that (`Ctrl+c` still copies the full path on
+disk). The code view's header reads the same way.
+
+## HTTP
+
+With Kludge installed, the launcher has an **HTTP** entry beside Kludge
+(3.18.0; before that it was a row inside Kludge). It is the same `kludge`
+CLI, so it is present whenever `kludge` is found, and it has a hotkey of
+its own: `http_hotkey`, set in Settings › Hotkeys › **Show HTTP**; empty
+(the default) is off. It has its own profile, `http_profile` (Settings ›
+HTTP › Profile); a config from before 3.18.0 starts with
+`kludge_profile`. `http_import_collection` replaces
+`kludge_import_collection`, which still loads. Levels, searching, details,
+runs, hidden values and the press-twice rule for `REAL AWS` collections
+work as described under [Kludge](#kludge).
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│ Search HTTP (local)                                            │
+│ ▸ Profile: local      Kludge's active profile                  │
+│ ▸ Collections                                              48  │
+│ ▸ Token presets                                                │
+│ ▸ History                                                      │
+│ ▸ Providers                                                    │
+│   Import curl                                                  │
+│ ▸ Import file…                                                 │
+│ ▸ Import from a link… an OpenAPI or Swagger link               │
+│ ▸ Export a collection… Postman, curl or Hurl, into ~/Downloads │
+│   Help                kludge http --help                       │
+│ Enter open   Ctrl+r reload   Left back   Esc                   │
+└──────────────────────────────────────────────────────────────┘
+```
+
+| Menu | What it does |
+| --- | --- |
+| **Profile: local** | The profile HTTP uses (`--profile`). `Enter` lists `kludge profile list`; picking one saves it as `http_profile`; **Kludge's active** follows Kludge's own `[profiles] active`. |
+| **Collections** | Your collections, folders and requests (`kludge http ls`). `Ctrl+Enter` on a collection or folder runs every request in it (`kludge http run`, with `--env <profile>` when you picked one under Profile) into a run view: a line per step (`PASS  GET  ping  200  0 ms`), then `run …: 1 passed, 1 failed`, which the footer repeats; `Ctrl+o` shows the last run; its grey tag says how it ended. On a request: `Enter` opens it ready to edit (3.30.0: **Edit and send**, below; Kludge 7.3.0), and `Ctrl+Enter` there sends it; `Ctrl+d` in the form shows it as it would be sent, `{{KEY}}` resolved and secrets masked (`http show`), which is what `Enter` shows with an older Kludge; `Ctrl+e` there shows it with the secrets (`http show --reveal`), and `Ctrl+c` copies it that way; `Ctrl+Enter` on the row sends it at once (`http send -i`) into a run view, the headers and body as received with auth headers and cookies hidden — never `Enter`, because some requests cost money; `Ctrl+o` shows the last send; `Ctrl+c` copies it as curl; `Ctrl+t` copies its bearer token. |
+| **Token presets** | The profile's token presets (`kludge http presets`): each with its expiry, grant and host (`expires in 54m · client_credentials · login.example.com`, or `no token cached`). `Enter` fetches the token (`http token --preset`, Kludge caches it so later sends are fast) and shows it, hidden until `Ctrl+e`, with its source and expiry; `Ctrl+c` fetches it and copies it; **Fetch all** fetches each in turn (`3 fetched, 1 failed`). A copied token or curl command is kept out of Pluck's history. With a Kludge older than 5.18.0 the level says `needs a newer Kludge (update Kludge)`. |
+| **History** | The last 50 sends (`kludge http history -n 50 --json`), newest first. `Enter` shows one, with its secrets hidden until `Ctrl+e`. |
+| **Providers** | Kludge's runprovider bodies (below). |
+| **Import curl** | Opens the **Import curl form** (below). Its grey text names the newest curl command on your clipboard by method and URL only (`from the clipboard: POST https://api.example.com/items?…`; headers and body can hold tokens, so they are never shown). A curl command is text that starts with `curl ` once trimmed (a `$ ` prompt in front is fine); clipboard Secrets are never offered. In the **Clipboard**, `Ctrl+i` on such an item opens the form on that one (the footer shows the key only on a curl command, and only with Kludge installed); `pluck import-curl` opens it from a terminal. |
+| **Import file…** | Type a path (`~` works) for an **Import …** row, or pick one of the files offered below: what `kludge http import` takes in `~/Downloads` and `~/Desktop` (and one folder level below), changed in the last 30 days, newest first — `.json` exports from Postman or Insomnia, OpenAPI `.yaml`/`.yml`, `.har`, and Bruno folders (with a `bruno.json`). A `.json` or `.yaml` is offered only when its start looks like such an export. Typing filters them. `Enter` imports into a run view (`imported Fake API (OpenAPI 3): 4 request(s), 1 folder(s)`), then HTTP loads again with the new collection; on a Bruno folder `Ctrl+Enter` imports it linked (`--link`: Kludge re-reads it later). The first time, macOS may ask whether Pluck may read Downloads and Desktop. |
+| **Import from a link…** | (3.24.0, Kludge 7.7.0) Type or paste a link to an API's definition, such as `http://localhost:8000/docs`, then `Enter` on **Import …**: `kludge http import <link> --json`, the link passed as it is, never through a shell. Typing runs nothing. The row then reads `Imported Orders API: 12 added, 3 updated, 1 removed, 4 kept`, and `Enter` on it opens the collection. When the link answers 401 or 403, the level shows Kludge's line and offers your token presets (`kludge http presets`), each with `cached, 12m left` or `fetches a token`; a preset that does not resolve shows dim with Kludge's reason and cannot be picked; with none, the level says the profile has none. `Enter` on a preset imports again with `--preset <PREFIX>`. **Paste a token** turns the search field into a hidden field (`Ctrl+e` shows it); the token you copied last (a JWT, or a long string with no spaces) is already in it, still hidden, and the hint says so. Type over it to use another. `Enter` imports with `--token -`: the token goes on stdin, never on a command line, never in Pluck's log, and is never saved. A link must start with `http://` or `https://`. With an older Kludge the row says `needs Kludge 7.7.0`. |
+| **Export a collection…** | (3.26.0, Kludge 8.1.0) "now that i have an import i need export :)". Pick a collection, then **Postman** (a Postman v2.1 `.postman_collection.json`) or **curl** (a `.sh` with one commented curl per request). Pluck runs `kludge http export <collection> --format postman\|curl --out <path> --json`, where `<path>` is a free name in `~/Downloads`: `flows.postman_collection.json`, then `flows-2.postman_collection.json`, `-3` and so on. It never overwrites (never `--force`); if another app takes the name meanwhile, the next one is tried once. The footer says `exported 2 requests (2 entries) to /Users/you/Downloads/…` and, when Kludge left secrets out (they are written as `{{NAME}}` with no value), `left out: API_KEY, OKTA_TOKEN (set them after importing)`. The path is copied to the clipboard. With an older Kludge the row says `Export needs Kludge 8.1.0 (this is 8.0.0)` and nothing runs. 3.27.0: **Hurl** (a `.hurl` file, Kludge 8.2.0) after curl: `--format hurl`, `flows.hurl`, then `flows-2.hurl` …, the same rules and the same footer; with Kludge 8.1.0 its row is grey and says `Hurl needs Kludge 8.2.0 (this is 8.1.0)`, and nothing runs. |
+| **Profile › *name* env** | After the profiles, one level per profile with its keys (`kludge profile show`, Kludge 5.19.0 or newer), in two groups, **HTTP** (the HTTP tab's `{{KEY}}`s) and **Env** (the environment of what a Kludge session starts). Each row is `KEY  value`; a secret value, or one Kludge hides because its name looks secret, shows as `••••••••` until `Ctrl+e`, which fetches the real values for that profile and hides them again on a second press, when you leave the profile's levels or when the panel closes. `Ctrl+c` copies a key's real value, kept out of Pluck's history. `Enter` edits a value: the search field becomes the value (dots for a secret until `Ctrl+e`), filled with the real value; `Ctrl+s` turns secret on or off; `Enter` saves it (`kludge profile set`, the value on stdin, never on a command line), `Esc` cancels. `Ctrl+n` in **HTTP** or **Env** adds a key: type its name (letters, digits and `_`, not starting with a digit), `Enter`, then its value as above. `Ctrl+Backspace` deletes a key once you press it a second time within 3 s (`kludge profile unset`). With an older Kludge the level says `needs a newer Kludge (update Kludge)` and nothing else. |
+| **Help** | `kludge http --help`. |
+
+### Flows (3.26.0)
+
+"i have a collection to run workflows. the endpoints are two
+excuteFlow/{{flowid}} and previewFlowid{{flowid}}. i need a way to
+persist something like name of flow/ flowid, requestbody and headers.
+... selecting each of them would give me a list of flow names that i
+have selected." With Kludge 8.1.0 a collection can keep **flows**
+(Kludge's entries): a name, vars (`FLOW_ID=1234`), a body and extra
+headers, kept beside the collection, never as a request.
+
+- **Which requests.** When you open a collection, Pluck asks Kludge once
+  which flows it has (`kludge http entries <collection> --json`; again
+  only after HTTP lists again). With any, each of its requests opens a
+  level (its grey tag reads `flows`) instead of its details. Kludge
+  decides which flows apply to a request (those whose vars its URL
+  uses), so `executeFlow/{{FLOW_ID}}` and `previewFlow{{FLOW_ID}}` list
+  the same ones. A collection without flows is as before.
+- **The level** (`kludge http entries <request> --json`, once when you
+  open it): **As saved** first, then a row per flow, its vars in grey.
+
+  | Key | On a flow | On **As saved** |
+  | --- | --- | --- |
+  | `Enter` | (3.30.0) open it ready to edit: Edit and send, filled from the flow (`http show <request> --entry <name> --json`), sent with `--entry <name> --edit -`; the Auth row as always; `Ctrl+d` there shows it as sent (`http show <request> --entry <name>`) | open the request ready to edit |
+  | `Ctrl+Enter` | send it with the flow at once (`kludge http send <request> --entry <name>`), into a run view, as any send | send the request as saved |
+  | `Shift+Enter` | the same as `Enter` (before 3.30.0 the only way) | the same as `Enter` |
+  | `Ctrl+Backspace` twice | delete the flow (`kludge http entries delete <collection> <name>`) | — |
+
+  The rule everywhere: `Enter` shows the request ready to edit, and
+  `Ctrl+Enter` sends. On the request's own row `Enter` lists its flows,
+  `Ctrl+Enter` still sends it as saved, and `Ctrl+Shift+Enter`, `Ctrl+c`
+  and `Ctrl+Shift+e` work as before. A value
+  Kludge masks (`********`) stays masked; Pluck never asks for
+  `--reveal`.
+- **Adding one** is importing a curl into the collection (see the Import
+  curl form).
+
+### Sends, formatted
+
+A send's view (`Ctrl+Enter` on a request) shows the status line, then
+each response header on its own line, then the body. A body is shown as
+pretty JSON when its content type says JSON or when it parses: two-space
+indent, keys in the order they came, in muted colours (keys, strings,
+numbers, `true`/`false`/`null`, and dimmer punctuation). A body over 2 MB,
+or one that is not JSON, is shown as it came, with a note for the 2 MB
+case. The view is cut at 1 MiB with `… truncated`. Kludge's own stderr
+notes are dim below the body.
+
+Secrets stay masked as before until `Ctrl+e`: secret headers and now
+every secret-named JSON field. `Ctrl+c` copies the body as received and
+`Ctrl+j` the pretty form (not `Ctrl+Shift+c`: that is the global copy
+chord). Both are kept out of the clipboard history when something was
+masked.
+
+### Browsing JSON
+
+Since 3.19.0 a JSON body in HTTP or Kludge (a send's view, a provider's
+body, a history entry's response, a DB value) can be folded, walked and
+searched. Each object and array has a marker; click it, or use the keys.
+A cursor line shows where you are. A body over 2,000 lines opens with
+its arrays of more than 50 items folded. A folded line reads
+`"items": […],  40 items` or `"user": {…},  3 keys`. Colours and masks
+are as above. A body over 2 MB is still shown as it came.
+
+| Key | Action |
+| --- | --- |
+| `Up` · `Down` · `PageUp` · `PageDown` · `Home` · `End` | Move the cursor line |
+| `Left` | Fold the object or array at the cursor, or go up to its parent. With nothing to fold or climb, back, as always |
+| `Right` | Unfold, or go down to the first child |
+| `Enter` | Fold or unfold the one at the cursor |
+| `Ctrl+-` · `Ctrl+=` (or `Ctrl+0`) | Fold everything · unfold everything |
+| `Ctrl+1` .. `Ctrl+4` | Show that many levels; deeper ones folded |
+| `Ctrl+f` | Find: matches are lit everywhere, the bar says `2 of 5`; `Enter` or `Ctrl+g` next, `Shift+Enter` or `Ctrl+Shift+g` previous. A match inside a fold opens it. `Esc` closes the bar. Until `Ctrl+e`, what is masked is searched as it shows |
+| `Ctrl+y` | Copy the value at the cursor: a string without its quotes, a number as written, an object or array pretty |
+| `Ctrl+p` | Copy its path, jq style: `.data.items[3].id` |
+| `Ctrl+c` · `Ctrl+j` | The whole body, as received · pretty (as before) |
+| `Ctrl+Shift+e` | The JSON in Kludge, for its own folding and vim search |
+
+A copied value or path is always masked where the view masks it, revealed
+or not: copying never shows a secret. (`Ctrl+c` and `Ctrl+j` copy the
+real body as before, kept out of the history.)
+
+Since 3.21.0 the same view is everywhere JSON shows, not only in HTTP:
+Kludge's **Cloud** (an S3 object, a Valkey value, a DynamoDB item), a
+**DB** value, a Kludge note, any detail whose text is JSON, and the
+read-only views below of a clipboard item and of a note. Each is pretty
+and coloured as a send's body, with the same masks, and `Ctrl+j` copies
+it pretty where the view offers it. A string inside the JSON that is JSON
+itself (a DynamoDB attribute, a Valkey value holding a JSON document) is
+shown formatted below the block, under a grey line naming it by its path:
+`.payload: formatted from a JSON string`. A value that is one JSON string
+holding JSON starts with `formatted from a JSON string`. Each is a block
+of its own: it folds, and `Ctrl+y`, `Ctrl+p` and `Ctrl+Shift+e` work on
+it. A string whose JSON holds a secret (a `password` or `token` field) is
+masked on its own line too, and a string whose name says secret is never
+expanded. A DB value you reveal with `Ctrl+e` is formatted with every
+piece of it secret: shown, but masked in every copy the view makes.
+Vault values are still never read. A secret that runs over several lines
+(a clipboard secret, a DB value Kludge masked) is shown whole and masked
+until `Ctrl+e`, and only then browsed. `Ctrl+Shift+e` from a view outside
+Kludge opens Kludge's place picker the same way.
+
+**A clipboard item or a note as JSON.** `Ctrl+o` on a text item in the
+clipboard, or on a note, shows it read-only in this view (the footer says
+`Ctrl+o view JSON` when it looks like JSON); text that is not JSON shows
+as it is. It is for reading only: what is stored, what `Enter` pastes and
+the note itself stay exactly as they were. `Ctrl+c` there copies the text
+as it is stored.
+
+`Ctrl+Shift+e` writes the JSON block at the cursor, pretty and masked, to
+a private temp `.json` file (as for a note above) and offers the places
+of Ply's picker; `Enter` opens `kludge <file>` there. Nothing comes back
+from Kludge. The file is deleted 30 seconds after Kludge starts on it
+(it has read it by then), or at Pluck's next start if no place was
+picked. It never holds an unmasked secret.
+
+### Open a request in Kludge
+
+`Ctrl+Shift+e` on a request (or in its details) opens it in Kludge's
+HTTP tab, in a Ply place you pick: with Kludge 7.4.0 or newer `kludge
+--tab http --request <collection/folder/name> --profile <HTTP's
+profile>` (the request itself; nothing is sent or saved; a path Kludge
+does not find still opens the tab), and before 7.4.0 `kl http`, the tab
+alone, with `Kludge 7.4.0 opens the request itself` in the footer.
+
+### Edit and send
+
+3.30.0: "when using http once i get to the point where i see the
+request i am trying to run, i cant edit it at run time". `Enter` on a
+request (or a flow, or **As saved**) opens a form to send it once with
+changes; `Ctrl+Shift+Enter` on a request, or in its details, does the
+same. It needs Kludge 7.3.0 or newer; with older, `Enter` shows the
+request as sent (as before 3.30.0) and `Ctrl+Shift+Enter` says `Edit and
+send needs Kludge 7.3.0 (this is 7.2.0)`. Left alone, the form sends
+the request as saved, so `Enter` then `Ctrl+Enter` sends it as it is.
+The fields, top to bottom:
+
+| Field | What it is |
+| --- | --- |
+| **Auth** | (3.24.0, Kludge 7.7.0) How this one send authenticates. `Left` and `Right` cycle: **As saved** (`bearer (preset QA, from collection Orders API)`), each other token preset of the profile with its expiry, and **Paste a token**, which adds a hidden field holding the token you copied last (type over it to use another). A preset or pasted token goes to Kludge in the edit on stdin (`{"auth": {"preset": "QA"}}`, `{"auth": {"bearer": "…"}}`), for this send only; nothing is saved. When Auth is not As saved, the `Authorization` header row is dim, tagged `set by Auth`: Kludge's auth wins over it. A token field still holding `********` is refused before anything is sent. With an older Kludge there is no Auth row. |
+| **Method** | The request's method. |
+| **URL** | Its URL, `{{KEY}}`s kept. |
+| **Headers** | One row per header of the request itself; a disabled one carries an `off` tag. |
+| **Also sent** | Read-only: the headers the collection and folder add. |
+| **Body** | The body, pretty when it is JSON. A form or multipart body is read-only. |
+
+| Key | Does |
+| --- | --- |
+| `Tab` · `Shift+Tab` | Next field · previous field |
+| `Left` · `Right` | On Auth: the previous or next choice |
+| `Enter` | The next field, in a single-line field |
+| `Ctrl+n` | Add a header |
+| `Ctrl+Backspace` | Remove the header with focus |
+| `Ctrl+Enter` | Send once (nothing changed: as saved) |
+| `Ctrl+d` | The request as sent (3.30.0), below |
+| `Esc` | Back, nothing sent |
+
+**The request as sent** (`Ctrl+d`, titled `As sent: GET ping`) is what
+`kludge http show` prints: `{{KEY}}` resolved, secrets masked; a flow's
+with `--entry <name>`. `Ctrl+e` shows the secrets (`--reveal`) and hides
+them again, `Ctrl+c` copies it with them (kept out of the clipboard
+history). `Esc`, `Left` or `Ctrl+d` goes back to the form with what you
+typed in it; `Ctrl+Enter` sends the form from there. The form's footer
+starts `Ctrl+Enter send   Ctrl+d as sent   Esc back`.
+
+The form says `Nothing here is saved to Kludge: it changes this one send
+only.` Only what changed is sent: `kludge http send <path> -i --json
+--edit -` with a JSON object on stdin, `{}` when nothing changed.
+
+A value shown as `********` that you leave alone keeps Kludge's saved
+one. If you change a field that still holds `********`, Pluck refuses it
+under the field: `this field holds a secret; edit it in Kludge`. When
+Kludge itself refuses the edit, its line (`kludge: http send --edit: …`)
+shows under the form, which stays open. Otherwise the send's view opens
+over the request, titled `kludge http send <request> (edited)`, or
+`(as saved: nothing changed)`.
+
+### Providers
+
+**Providers** lists Kludge's "adapt" runprovider bodies, kept in Valkey
+(it needs Kludge's Cloud addon). Type to filter the names. `Enter` shows
+a body formatted, with `provider X · body from the schema` dim above it.
+`Ctrl+Enter` sends the runprovider request with `--provider <name>`, into
+the same send view.
+
+The runprovider request is the collection request whose URL's last
+segment is `runprovider`. With one, it is used. With more, the first row,
+**Pick the runprovider request**, lists them; the pick is kept per
+profile (`http_runprovider`) and the row then reads `Runprovider request:
+<path>`. With none, the row is Kludge's own line: `no runprovider request
+open or in a collection - make one first (POST {{BASE}}/runprovider)`.
+Without Valkey or the Cloud addon the level shows Kludge's stderr line,
+for example `http providers: providers (needs the Cloud addon) (exit
+1)`. A collection named `REAL AWS` still needs `Ctrl+Enter` twice.
+
+### The Import curl form
+
+HTTP › **Import curl** (see [HTTP](#http)), `Ctrl+i` on a curl command in the Clipboard, or
+`pluck import-curl` opens the panel as a small form, the way
+`Ctrl+Shift+n` opens it as the note editor. Top to bottom:
+
+| Field | What it is |
+| --- | --- |
+| **Curl command** | The newest curl command you copied (or the item you pressed `Ctrl+i` on), or empty with `paste a curl command`. Edit it, or paste another one. |
+| **Preview** | What Kludge will store, worked out by Kludge without writing anything (`kludge http import --curl - --dry-run --json`) a moment after you stop typing: method and URL, headers, query, the body's kind and start, the auth. Secret values show as dots. 3.28.0 (Kludge 8.3.1, which never imports a credential): a last line says what Kludge left out, `Left out: Authorization (your presets supply it)` when a credential (`Authorization`, `Proxy-Authorization`) is among them, else `Left out: Cookie, X-Tenant`; nothing left out, no line. When Kludge cannot read the command, its message stands here instead. |
+| **Collection** | Required, so nothing lands in a collection called `curl` by accident. Your collections are offered as you type; a name that is not there yet says `new collection`, and the import makes it. Case does not matter (`Shop` is your `shop`, as in Kludge). No `/` in it. The last collection you imported into is filled in. |
+| **Folder** | Optional. That collection's folders are offered (`v1`, `v1/admin`); a new one is made. No empty part (`a//b`). |
+| **Request name** | Kludge's name for it (from the preview) until you type your own. |
+
+Keys (the footer spells out the ones for the field you are in):
+
+| Key | Does |
+| --- | --- |
+| `Tab` · `Shift+Tab` | Next field · previous field (round the four) |
+| `Up` `Down`, then `Tab` or `Enter` | Highlight one of the suggestions under Collection or Folder, then put it in the field and move on |
+| `Enter` | A new line in the curl command; the next field anywhere else |
+| `Ctrl+Enter` | Import |
+| `Esc` | Drop a highlighted suggestion; otherwise cancel (back where you opened the form, or the panel closes) |
+
+When the import goes through, the form closes and the panel opens at
+HTTP › Collections › the collection › the folder with the new request
+highlighted; the footer says `added <name> to <collection>`. When Kludge
+refuses (a name already taken, say), the form stays and its message
+sits under that field; for a taken name, `Ctrl+Enter again replaces it`
+(`--replace`) until you change the name, collection or folder. The
+command goes to Kludge on stdin, never on a command line or in the log,
+and closing the panel drops it.
+
+**A curl that matches a request** (3.26.0, Kludge 8.1.0): "uploading a
+curl to this collection would just create entries for flowname and not
+add anymore endpoints to collections". The preview names the collection
+(`--collection <c> --dry-run`). When Kludge says the curl matches one of
+its requests, the form becomes Curl command, Collection and **Flow
+name**: the preview says what it matched, the vars it captured, the
+headers the flow keeps and those it drops (Authorization, Cookie, Host,
+Content-Length, and any the request has already; since 3.28.0 on its
+`Left out:` line). The flow name starts
+as Kludge's (the first value captured; empty, `required`, when it
+captured none). `Ctrl+Enter` adds it (`--entry <name>`), and the footer
+says `added flow 9012 to executeFlow`; the panel opens at that request.
+A name the collection has already is said under the field, and
+`Ctrl+Enter` again replaces it (`--replace`), or type another name. A
+curl that matches no request imports as a request, as before.
+
+Naming the collection and request, the preview and `--replace` need a
+Kludge 6.4.0 or newer. With 6.3.1 or older the form has the
+command and its method and URL only, says `needs a newer Kludge to name
+the collection and request`, and `Ctrl+Enter` imports it into `curl`
+under Kludge's own name, then shows it there.
+
+## Issei
+
+With Issei installed (Pluck looks for `issei` in your `PATH`,
+`~/.local/bin`, `/opt/homebrew/bin` and `/usr/local/bin` once when the
+daemon starts; macOS only), the launcher has an **Issei** entry: your
+projects, their env values, their launches and your stories, as menus
+over Issei's command line. It needs Issei 1.4.0 or newer; with an older
+one every level but Help and Open Issei says `needs a newer Issei (1.4.0
+or later)`.
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│ Search Issei                                                   │
+│ ▸ Projects                                                  2  │
+│ ▸ Env                 each project's values per env         2  │
+│ ▸ Run                 profiles and launches                    │
+│ ▸ Stories                                                   1  │
+│ ▸ Lint                Enter runs issei lint      6 errors · 9 … │
+│   Doctor              issei doctor: model servers, ACP comma…  │
+│   Help                issei --help                             │
+│ ▸ Open Issei          in one of your Ply sessions              │
+│ Enter open   Ctrl+r reload   Left back   Esc                   │
+└──────────────────────────────────────────────────────────────┘
+```
+
+| Menu | What it does |
+| --- | --- |
+| **Projects** | `issei list`: each project with its app count and root (`1 app · ~/src/demo-shop`); `Ctrl+c` copies the root. Inside, each app as `id  kind · role · port` (the local port). `Enter` on an app shows its dir, `.env` target, sample, the port in each env, its run, test and debug commands and its required keys. With Issei 1.8.0 an app opens to two rows: **Details** (that) and **Env policy: replace (inherited)** (see **Env policy** below). |
+| **Env** | Each project › **local**, **dev**, **qa**, **prod** › each app › its keys (`issei env show`), each row `KEY  value`. Exactly like a [Kludge profile's keys](#kludge): a secret shows as `••••••••` until `Ctrl+e`, which fetches the project's values with the secrets and hides them again on a second press, when you leave the project's levels or when the panel closes. `Ctrl+c` copies a key's real value (never the dots), kept out of Pluck's history. `Enter` edits a value in the search field (dots for a secret until `Ctrl+e`), filled with the real value; `Ctrl+s` turns secret on or off; `Enter` saves it (`issei env set`, the value on stdin, never on a command line); Issei's own line says what happened (`demo-shop/demo-api local API_TOKEN: set (secret)`). Secret on or off is passed only when you changed it, because Issei applies it to the key in every env of the app; a new key is otherwise marked secret by its name, as Issei does. `Ctrl+n` in an app's keys (or on an app in an env) adds a key: its name, `Enter`, then its value. `Ctrl+Backspace` pressed twice within 3 s deletes a key (`issei env unset`). |
+| **Run** | Launches running in Ply tabs first (**Running in Ply**, below). Then one row per saved run profile (`(profile) · run · 3 apps`) and one per project (`2 apps`); the env each one launches in is its grey tag (`local`). Profiles that Issei 3.0 makes for each app on its own are left out (the app's project row already launches it). `Left` and `Right` change the env on the row, `local → dev → qa → prod` and round; Pluck remembers it per project and per profile (`run_envs` in config.json), and a profile starts on its own env. `Enter` runs it: `issei launch <project> --env <env> --mode run`, or for a profile `issei launch --profile <name>` (its own env and mode; `--env <env>` added when you changed the env). `Ctrl+t` tests it (`--mode test`). `Shift+Enter` debugs it in a Debug tab (**The Debug tab**, below). With Issei 1.8.0 the row's hint ends with the env policy its launch will use (`· env policy replace`). With Ply 2.7.0 `Enter` first asks where it should run (**Where a launch runs**, below); **Here in Pluck** is what follows: a run view, `starting api:8000 web:3000`, each app's output as `web  \| <line>` (its stderr dim, `!`), `api  up`, `all up`, a failure as `fail api: …`, and at the end `torn down · 2 files restored`. A launch keeps going when you leave the view (`Esc`) or close the panel: it belongs to Pluck's daemon. Its row's tag adds how it is going (`local · running 3 m · 3 up`, `local · test: stopped`, `qa · local: failed` when the run is in another env than the one now on the row); `Enter` on a running one shows it, `Ctrl+o` shows the last one. `Ctrl+k` in the view stops it with one SIGTERM, never a kill: Issei stops every app and puts each `.env` back, and the view says `stopping…`, then `still stopping…` after 20 s (Pluck still sends nothing more; Issei's own grace kills what does not stop). On **prod** the first `Enter` (or `Ctrl+t`) says `Enter again runs on prod · Esc cancels`; the second within 3 s goes on (the place picker then runs it on one `Enter`), and `Esc` forgets it and stays on the row. When pre-flight warnings refuse a launch (a `.env.local` next to the `.env`, say), the view lists them and `Ctrl+Enter` (on the row or in the view) launches it with `--force`; pre-flight errors (a port in use, a blank required value) cannot be forced. Of the apps' output the last 1 MiB is kept (the oldest lines go first); Issei's own lines are always kept. |
+| **Run › Restore after a crash** | With Issei 1.6.0 or later, opening it lists what `issei restore --dry-run` finds open, one row per run: `run 2 · demo-web`, then when it started, its owner (`owner dead (pid 4569)`: the issei that ran it is gone; `owner alive`: a launch running now, in Issei's TUI, a terminal or Pluck; `owner unknown`: a run from before Issei 1.6.0), how many files and apps, and `restore` or `skip`. `Enter` on a run shows its `.env` files and their backups and its apps. The last row, **Restore 2 runs**, pressed twice within 3 s, restores exactly the runs listed as `restore` (`issei restore --run 1 --run 4` with Issei 1.6.1): it stops the apps they left and puts their `.env` files back. A running launch is always skipped. A run with `owner unknown` is restored too, and its hint says so: if it is in fact a launch running now, it is stopped. The view has a line per run, then Issei's summary (`restored 1 file(s), stopped 0 app(s), skipped 1 run(s) still running`) and each error on its own line; the log keeps the counts. With Issei 1.6.2, a restore that could not put a file back (its `.env.issei.bak` is gone, or its directory cannot be written) ends with its errors listed and a summary like `no file put back, stopped 0 app(s), 1 error`. Issei keeps that run open with just that file, and its row then starts with `1 file could not be put back: fix it by hand, then restore again` (`Enter` shows the error). Fix the file by hand, then restore again: that closes the run. With Issei 1.6.3 the list itself says so before any restore: a run whose `.env.issei.bak` is gone while its `.env` still holds what issei wrote starts with `1 file LOST (backup gone): fix it by hand, then restore again`, a run with files back already says `1 file (1 back already)`, and `Enter` shows each file's state (`backup`: its backup goes back over it; `delete`: there was no original, so issei's file is deleted; `resolved`: back already, nothing to do; `LOST`). The summaries count those files (`would restore 2 file(s), 1 back already, 1 LOST (backup gone), stop 0 app(s)`; after a restore `… 1 not put back …`), and a restore that put nothing back never says `restored`. A file in a directory Issei could not write is listed as `backup` again; its row keeps `1 file could not be put back` from the last restore. With Issei 1.7.0 Issei says itself why: the row starts with `last restore failed: Permission denied: fix it, then restore again` (also after Pluck's daemon restarts, or after a restore in Issei's TUI), `Enter` shows the whole message under the file, and a restore's summary counts each outcome on its own (`put back 1 file(s), deleted 1 (no original), 1 back already, 1 LOST (backup gone), 1 error, stopped 0 app(s)`): LOST is a lost backup, an error anything else, such as a directory it cannot write. If a run closed between the list and the restore, the list is simply read again. It is refused while one of Pluck's own launches runs. With Issei 1.4 or 1.5 it is one row: `issei restore` on a second `Enter`, which treats every launch that is not over as crashed (use it when none is running). |
+| **Stories** | (3.26.0) Type a Jira key in any case (`proj-2134`): **Add story PROJ-2134** comes first, and `Enter` runs `issei story add PROJ-2134` and lists your stories again; a key you have already is just its row. Type `@userid` (or `@me`): **Find @userid's open Jira issues**; `Enter` (never a key you type) lists them (`issei story find @userid --json`, Issei 3.1.0): `KEY  status  summary  assignee`, a grey `stored` on the ones you have. `Enter` adds one, or opens one you have, as below; **Include done** lists them with `--all`. When Issei has no Jira address or token (or Jira says 401 or 403), the level says to set them in Run › Projects › Token (Settings › Jira URL, then Set Jira token); an unknown user shows Issei's line; none says `no open issues for @userid`. Before Issei 3.1.0 the `@` row says it needs 3.1.0. `issei story list`: `KEY  summary`, its state and status in grey. `Enter` shows the story (`issei story show`): state, status, type, source, URL, its repos and their branches, the text, the notes. `Ctrl+Enter` (Issei 3.0.0) is **Branch in Kludge's Git tab**: Pluck reads the story's repos (`issei story show --json`), asks which one when there are several, then where to open it (the place picker), and runs `kludge --tab g` there; before Issei 3.0.0 it puts every repo on its feature branch (`issei story prep`) in a run view. `Ctrl+c` copies the story's URL. |
+| **Lint** | Opening it runs `issei lint`: errors first (`error  demo-shop/demo-api/qa PORT: duplicate port (…)`), then warnings; its row says how many (`6 errors · 9 warnings`, `clean`); `no findings` when there are none. `Enter` shows a finding in full and where to edit it. `Ctrl+r` runs it again. |
+| **Doctor** | `issei doctor`: the local model servers and their model counts, the ACP command, Kludge's store, the agent setting and the verdict. |
+| **Token** | (Issei 2.2.0, Pluck 3.19.0.) The first row says where Issei's work token came from and when it expires (`token: cached, expires in 42m · auth.example.com`), or the line Issei said when it could not get one (`issei: no token endpoint set (Settings › token: url)`); `Enter` on it shows the details, `Ctrl+r` checks again. **Refresh** fetches a new one. **Test** runs `issei token test`: type a story KEY first to test with it (the row becomes **Test with KEY**), then `Enter`; the view shows a line per step (the token, the call and its status, what was found) and Issei's error when it failed. **Set Jira token** and **Set client secret** open the value field, typed hidden; the value goes to Issei on stdin only, never on a command line or into Pluck's log. **Clear…** lists the Jira token, the client secret and the cached token; `Enter` twice within 3 s clears one. **Settings** lists the work settings (Jira, the story API, the token endpoint) with their values, a secret one as `********`; `Enter` edits one in the value field (a secret one starts empty and goes on stdin), and what Issei refused (`issei: jira-auth: basic or bearer`) shows under the setting. Pluck never asks Issei for the token itself. With an Issei before 2.2.0 the level says `needs Issei 2.2.0`. |
+| **Help** | `issei --help`; in each group, that group's (`issei env --help`, `issei launch --help`, …). |
+| **Open Issei** | Where to open Issei's TUI, as in Open Kludge: with Ply 2.7.0 a new tab of the session you pick (from your home); with an older Ply, `Enter` types `issei` into that session's focused pane. |
+
+**Where a launch runs (Ply 2.7.0).** A launch's logs read better in a
+terminal than in the panel. With Ply 2.7.0 or later, `Enter` on a
+launch or a profile opens **Where should this run?**:
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│ Issei › Run › demo-shop › Where should this run?               │
+│   demo · tab 1 · ~/src/demo-shop/api · idle   in the project…  │
+│   notes               a new tab · no window (Ply opens one) …  │
+│   old                 on disk: Ply brings it back, then a ne…  │
+│   New Ply session demo-shop in ~/src/demo-shop  or type a name │
+│   Here in Pluck       the run view in the panel                │
+│ Enter run it there   Left back   Esc                           │
+└──────────────────────────────────────────────────────────────┘
+```
+
+In order: the Ply sessions with a pane inside the project's root (the
+pane named by its tab, where it is, and `idle` when only its shell runs
+there, else what runs there); your other live sessions, most recently
+used first; the sessions on disk; a new session named after the project
+(made unique: `demo-shop-2`), or, when you type, a session of the name
+you typed; and **Here in Pluck**, the run view as before. The place you
+picked last for the project (kept in `config.json` as `run_places`) is
+highlighted, so `Enter` twice launches there again. A prod launch asks
+for a second `Enter` on the place, within 3 s.
+
+**With Ply 3.3.0** the picker first offers one row per pane of a live
+Ply session inside the project: `new pane next to demo · tab N · <dir> ·
+idle` (or the process that runs there), the sessions with a window open
+first. `Enter` runs `ply run <session> --split right --at <pane>` (with
+`--at-title` when Pluck named that pane), and the new pane lands beside
+it, in whichever tab holds it. Then come each open window's `<session> ·
+new pane here`, then `<session> · new tab`, then the rest as above. The
+default highlight is the first such pane in an open window. A remembered
+new pane is kept by session (`ply-at:<session>`), since pane ids change.
+If Ply says the pane changed, Pluck lists again and tries once more. If
+the pane is floating or gone, the run goes to a new tab of that session
+and the footer says so (`(pane 7 is floating, so a new tab)`); any other
+refusal is shown as Ply said it. Ply 3.3.0 does not mark floating panes
+in `ls --json`, so one may be offered and then refused. Below Ply 3.3.0
+the picker is as above.
+
+A launch in Ply without a pane choice always gets a **new tab** in the project's root, titled
+`demo-shop · local · run`, never typed into a pane that is there: `ply
+run <session> --tab --cwd <root> --title … --keep -- issei launch
+demo-shop --env local --mode run`, with the launch PATH below. Ply
+focuses the tab and raises its window (or opens one). Issei's output is
+its own, in the terminal, as on the command line. When it ends, the tab
+stays with `[… exited 0 — press any key to close]` so you can read it.
+
+**Running in Ply.** Each launch Pluck started in Ply is a row at the
+top of **Run**: `demo-shop · local · run`, `in Ply demo · tab 2 · pane
+7`, and `running 3 m 5 s`, then `ended · ran 12 m` once its tab is gone
+(Pluck reads `ply ls` every 2 s while the panel shows Issei) or `ended ·
+its tab is held` while Ply keeps it for you to read. The launch's own
+row says `in Ply · running …`. `Enter` shows where it is. `Ctrl+k`
+stops it: Pluck asks Ply to close that pane (`ply close-pane`), Ply
+sends it SIGHUP, and Issei stops the apps and puts each `.env` back, as
+on `Ctrl+c`; on an ended one whose tab is held, `Ctrl+k` closes the
+tab. Pluck only ever closes a pane it started, and only once `ply ls`
+shows that pane with the title Pluck gave it. With Ply 2.8.0 or later,
+Pluck also tells Ply which session and title the pane must have
+(`ply close-pane 7 --session demo --title "demo-shop · local · run"`),
+so Ply itself closes nothing if the pane has changed hands in between;
+the footer then says `that tab is no longer Pluck's launch; nothing
+closed`. A launch in Ply belongs to
+Ply, not to Pluck: quitting Pluck leaves it running, and the restore at
+daemon start leaves it alone (its issei, in the pane, is alive).
+
+With an older Ply, or without one, a launch runs in the panel as
+before, and its view starts with `Ply 2.7.0 or later runs this in a Ply
+tab`.
+
+**Env policy (Issei 1.8.0).** What a launch does with an app's own
+`.env`: `replace` (Issei's values only; Issei's default), `issei-wins`
+(the project's file kept line for line, Issei's keys written over it)
+or `project-wins` (the project's non-blank keys kept, Issei fills in the
+rest). Whichever it is, Issei backs the file up and puts it back when
+the launch ends. Under **Projects › project › app**, **Env policy:
+project-wins (set)** (or `replace (inherited)`, when the app follows
+Issei's *env policy* setting) opens the four choices, the app's own
+tagged `current`; `Enter` on one sets it (`issei app set <project>
+<app> --env-policy <policy>`), and **inherit** goes back to the setting.
+For one launch only, `Ctrl+p` on its row steps through `replace`,
+`issei-wins`, `project-wins` and back to each app's own; the hint says
+`env policy issei-wins (one-off)`, and the next launch passes
+`--env-policy issei-wins` (here or in Ply), then it is forgotten. The
+run view's `.env` line says what was done: `demo-api  .env written (the
+original kept aside), project-wins, 3 keys kept`. With an older Issei
+there are no policy rows and `Ctrl+p` says `env policies need Issei
+1.8.0 or later`.
+
+**The run view's size.** A run view (an Issei launch here, a story's
+prep, Restore after a crash; a Kludge send, run or answer) keeps the
+panel at the height it had when it opened, at least five rows and at
+most your **Rows** setting, in a smaller monospace font than other
+details (11 pt). It follows the output as it comes; scrolling up
+(`Up`, `PageUp`, `Home`, the wheel) stops following, and `End` (or
+scrolling back to the bottom) follows again. The `running · 12 s` line
+stays above the output.
+
+**A launch's PATH.** Pluck's daemon runs under launchd, whose PATH is
+`/usr/bin:/bin:/usr/sbin:/sbin`, where `npm`, `uv` or `cargo` are not;
+a launch with it fails pre-flight (`` `npm` not found ``). So a launch
+gets the directories that exist of `~/.local/bin`, `~/.cargo/bin`,
+nvm's default node (`~/.nvm/alias/default`, else the newest installed),
+`~/.bun/bin`, `~/.deno/bin`, `~/go/bin`, `/opt/homebrew/bin`,
+`/opt/homebrew/sbin` and `/usr/local/bin`, then the daemon's own. To use
+another, set `issei_path` in `config.json` (`"issei_path":
+"/Users/me/.local/bin:/opt/homebrew/bin:/usr/bin:/bin"`); Pluck never
+asks your login shell, which would run your shell's startup files.
+Issei 1.6.0 has its own setting for this, **launch PATH** on its
+Settings tab (`launch_path`): when it is set, Issei starts every app
+with it and pre-flight looks programs up on it, whoever started the
+launch, so `issei_path` then does nothing.
+
+**When Pluck stops.** Quitting Pluck (Settings → Daemon → Quit, `pluck
+daemon stop`) or launchd stopping it (logging out, `pluck daemon
+restart`, an upgrade) first sends each running launch its SIGTERM and
+waits up to 4 s for it to tear down. With Issei 1.6.0 a launch also
+tears down by itself when Pluck goes away (its parent exited, or nothing
+reads its output), and its view says why (`stopping: the process that
+started it exited`). If a launch's issei is killed anyway, its apps can
+be left running with their `.env` replaced: with Issei 1.6.1, the next
+time Pluck's daemon starts it restores the runs whose issei is gone,
+by id, in the background (never one with no owner recorded, never while
+a launch of Pluck's runs), and the log says what it did in counts
+(`issei: at start: 1 run(s) whose issei was gone: restored 1 file(s),
+stopped 0 app(s)`). With Issei 1.6.0 it does so only when every open
+run it would touch has a dead owner. Anything else waits for **Run ›
+Restore after a crash**. When a file could not be put back (Issei
+1.6.2), the log counts the errors (`…; 1 error(s); Run › Restore after
+a crash shows them`) but never their text, and that run's row in
+Restore after a crash says what to fix. With Issei 1.6.3 every run
+whose issei is gone is restored, whatever its files' states: one whose
+files are all back already is simply closed, and a lost file is
+counted (`…, 1 not put back, …; lost 1; Run › Restore after a crash
+shows them`), never treated as a failure. With Issei 1.7.0 the line
+counts each outcome (`…, 1 LOST (backup gone), 1 error, stopped 0
+app(s); Run › Restore after a crash shows them`).
+
+Every call runs `issei` directly (no shell) in the background with a
+time limit (none for a launch); the log notes the verb, exit code and
+time (`issei: env show exit 0 in 13 ms`, `issei: launch demo-shop
+stopped (SIGTERM), exit 0 in 898 ms · 1 up · 1 file restored`), never a
+value or what it printed. Only a launch, a story's prep, Restore after a
+crash, Open Issei and a key's save or delete change anything.
+
+**A hotkey for it.** Settings → Hotkeys → **Show Issei**
+(`issei_hotkey`) opens the panel straight into Issei. It is off (empty)
+by default; for example `Ctrl+Shift+i`.
+
+### The Debug tab
+
+(3.25.0; needs Issei 3.0.0, Kludge 8.0.0 and Ply 3.5.0, each read once)
+`Shift+Enter` on a project or a profile in **Run** debugs it in a new
+tab of the Ply session `debug` (made when missing), Issei on the right
+and Kludge on the left (65%), attached to each app's debugger. With an
+older one the footer names what needs updating (`Debug needs Kludge
+8.0.0 (this is 7.7.0)`) and nothing runs.
+
+- **Which apps.** A profile, or a project with several apps, first shows
+  a chooser: each app with `debug`, `run`, or `run (no debugger)` (its
+  `debug_kind` is not debugpy or node). `Space` flips debug and run;
+  `Enter` starts. The first time every app with a debugger is debugged;
+  your choice is kept per project or profile (`debug_apps` in
+  config.json). A project with one app starts at once.
+- **The launch.** `ply run debug --new --tab --tiling manual --title
+  "debug: <name>" -- issei launch <project | --profile name> [--env e]
+  --mode debug` (every app debugged) or `--debug-apps api,web` (some),
+  with `--events <file>`: Issei shows its usual text in the pane and
+  writes its events to a 0600 file of Pluck's, removed when the launch
+  ends (or at Pluck's next start). On prod, `Shift+Enter` asks twice.
+- **Kludge beside it.** Once every debugged app's debugger listens (or
+  failed), `ply run debug --split left --size 65% --at <issei pane> --
+  kludge debug --set <name> --app <app>=<dir>:<port>:<adapter>…`. An app
+  whose debugger failed is named in the footer with Issei's reason, and
+  Kludge opens with the others. An lldb app is said ("no debugger Kludge
+  can attach") and runs.
+- **Already running.** A `debug: <name>` tab in the `debug` session is
+  gone to (`ply focus-pane`), never started twice (the ports would
+  clash). The tab is also a **Running in Ply** row (`Ctrl+g`, `Ctrl+k`).
+- **Inside Kludge** (Kludge 8.0.0): one workspace per app, attached;
+  `<leader> w 1..9` switches workspace; `<leader> d d` turns a debugger
+  off or on; a stop switches to that workspace, and `<leader> d g` goes
+  to a second stop; it reattaches by itself after an app restarts.
+
+## Artifactory
+
+The launcher's last entry (macOS) is **Artifactory**: what was deleted
+into Artifactory's trash can under your alias, and putting one version
+back. Set two things first, in Settings → Artifactory: the **URL**
+(`artifactory_url`, the base, such as
+`https://artifactory.example.com/artifactory`) and the **Alias**
+(`artifactory_alias`, the package-name prefix, such as `xxx-xxxxxxx-`;
+a comma-separated list for more than one). Until both are set the top
+row says `Set the URL and alias in Settings`, and `Enter` on it opens
+Settings.
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│ Search Artifactory                                             │
+│ ▸ xxx-xxxxxxx-auth-client  1 deleted version · newest dele… 1  │
+│ ▸ xxx-xxxxxxx-billing      4 deleted versions · newest del… 4  │
+│   Update credentials       user •••••••• · Enter: the user…    │
+│   Test connection          ping, the login, the trash can, AQL │
+│   Refresh                  read the trash can again · listed…  │
+│   Help                     what this does, the config keys     │
+│ Enter open   Ctrl+r reload   Left back   Esc                   │
+└──────────────────────────────────────────────────────────────┘
+```
+
+**Your login.** The first time, the top row is `Set credentials`.
+`Enter` on it (or on **Update credentials** later) asks for your user ID
+in the search field, then, after `Enter`, your password, shown as dots
+(`Ctrl+e` shows what you type). An API key or an identity token works
+as the password: Artifactory takes either with your user ID. When you
+update them, an empty field keeps what is saved, so you can change only
+the password. They are saved encrypted in `~/.pluck/artifactory.json`
+(owner-only, the same encryption as your history), never written to the
+log and never put on a command line: Pluck runs `/usr/bin/curl` with
+its settings on its standard input, so `ps` never shows them. The user
+ID is shown masked (`••••••••`, or the dots and its last four
+characters when it is long); the password is never shown.
+
+| Level | What it shows |
+| --- | --- |
+| **Artifactory** | One row per package under the alias, newest deletion first: its name (as Python normalises it, `xxx-xxxxxxx-billing`), how many versions of it are in the trash can and when the newest was deleted. Typing filters the packages. Then **Update credentials**, **Test connection**, **Refresh** and **Help**. A failed listing says why on a grey row (`Enter` shows all of it), never an empty list: `401: the user ID or password was refused (Update credentials)`, `403: this login may not do that`, `Could not resolve host: …`. |
+| **› a package** | Its deleted versions, newest deletion first. Each row: the version, its files (`tar.gz · whl`, `tar.gz · 3 whl`, or `whl only (no tar.gz)` when one is missing), when and by whom it was deleted (UTC) and the repo it was deleted from. The same version deleted from two repos is two rows. |
+| **› a version** | `Enter`: each file's name, its original path (`pypi-local/xxx-xxxxxxx-billing/2.4.1/…whl`), its size and when it was deleted, and how the last restore of it went. |
+
+**Restoring a version.** `Ctrl+Enter` on a version's row (or in its
+detail) says `Ctrl+Enter again within 3 s to restore xxx-xxxxxxx-billing
+2.4.1 (tar.gz · whl) to pypi-local`; pressing it again within 3 s
+restores that version only, all of its files (its `.tar.gz` and its
+`.whl`), each back to the repo and path it was deleted from. A press on
+another version, or after 3 s, starts over. The row says `restoring…`,
+then the footer says how it went, file by file:
+
+- `xxx-xxxxxxx-billing 2.4.1: restored tar.gz · whl to pypi-local`;
+- `… 1 of 2 restored · <file>: pypi-local/… already exists: left as it
+  is`: a file is never restored over one that is there (Pluck looks
+  first; a 409 says the same);
+- `… already gone from the trash can`: someone restored or emptied it
+  meanwhile (404);
+- `… not allowed (400: …): restoring needs Manage permission on
+  pypi-local`: Artifactory lets an admin, or a user with Manage
+  permission on the repo, restore.
+
+The row keeps `restored`, `1 of 2 restored` or `not restored`, and the
+trash can is read again after every restore.
+
+**How Pluck lists the trash can.** It asks AQL for the files in
+`auto-trashcan` whose name starts with the alias, with their `trash.*`
+properties (when and by whom it was deleted, and from where). Many
+corporate instances refuse AQL to non-admin users: then Pluck lists the
+trash can's files (`api/storage/auto-trashcan?list&deep=1`) and asks
+each matching file's properties, which is slower on a big trash can.
+The Refresh row says which it used (`listed 12 s ago via AQL`, or `via
+the file list (AQL refused: 403)`). Names are matched as Python
+normalises them: `-`, `_` and `.` count as the same and case is
+ignored, so `xxx_xxxxxxx_billing-2.4.1-py3-none-any.whl` and
+`xxx-xxxxxxx-billing-2.4.1.tar.gz` are one version of one package, and
+versions are compared as PEP 440 says (`1.0-1` is `1.0.post1`). Only
+`.tar.gz` and `.whl` files are listed; the Refresh row counts any other
+file under the alias it left out (a `.asc` signature, say).
+
+**Test connection** asks, one line each: the server (`api/system/ping`,
+no login), your login (`api/system/version`: `ok (200): Artifactory
+7.104.5`, or `401`), the trash can (`readable`, or `404: no
+auto-trashcan here: is the trash can turned on?`) and AQL (`allowed`,
+or `refused (403): Pluck lists the trash can's files instead`).
+
+Each call is logged as its verb, its HTTP status and its time, and a
+listing as its counts (`artifactory: POST api/search/aql → 200 in 85 ms`,
+`artifactory: restore of xxx-xxxxxxx-billing 2.4.1: 2 of 2 files
+restored`), never your user ID or password. A listing is kept for a
+minute across opens; `Ctrl+r` or Refresh reads it again.
+
+**A hotkey for it.** Settings → Hotkeys → **Show Artifactory**
+(`artifactory_hotkey`) opens the panel straight into Artifactory. It is
+off (empty) by default; for example `Ctrl+Shift+a`.
+
+## `pluck menu`
+
+dmenu for the panel: pipe lines in, pick one, get it back on stdout.
+
+```bash
+host=$(grep '^Host ' ~/.ssh/config | cut -d' ' -f2 | pluck menu --prompt 'Pick a host') \
+  && ssh "$host"
+git branch --format='%(refname:short)' | pluck menu | xargs git switch
+```
+
+- The panel opens straight into the lines (no root, no `Left back`), with
+  `--prompt TEXT` (or `-p`) as the search field's hint (default
+  `Search`). Typing filters (case-insensitive substring).
+- `Enter` prints the highlighted line plus a newline and exits **0**;
+  `Esc` or `Ctrl+Shift+v` print nothing and exit **1** (clicking elsewhere
+  leaves the menu open, 3.22.1; `Ctrl+Shift+h` tucks it away, still
+  waiting); any
+  error (no daemon, empty or non-UTF-8 input, too much input) exits
+  **2**. Focus goes back to the terminal that ran it.
+- Lines are split on newlines; the final newline is dropped, empty
+  lines in between are kept. The lines are never stored, pasted or
+  written to the log.
+- A second `pluck menu` while one is open replaces it (the first exits
+  1). `pluck menu` with a terminal on stdin opens the launcher's root
+  instead.
+
+## Keybinds
+
+
+### Global (work anywhere on the system)
+
+| Key             | Action                                                                  |
+| --------------- | ----------------------------------------------------------------------- |
+| `Ctrl+Shift+c`   | Copy in the current app (sends Cmd+c / Ctrl+c for you), so the whole flow stays on Control |
+| `Ctrl+Shift+v`   | Toggle the panel, on the Clipboard (rebindable in Settings); open behind another app, bring it back; tucked away, bring it back as it was |
+| `Ctrl+Shift+h`   | Only while something is tucked away (3.25.3): bring it back as it was; the rest of the time other apps keep it |
+| `Ctrl+Shift+Space` | Open the launcher's root: Clipboard, Notes, Processes, Tatami, Containers (rebindable) |
+| `Ctrl+Shift+p`   | Open the panel straight into Processes (rebindable)                    |
+| `Ctrl+Shift+n`   | Open the note editor on a new note (rebindable)                        |
+| (off)            | Open the panel straight into Tatami's windows: set **Show Tatami windows**, e.g. `Alt+o` |
+| (off)            | Open the panel straight into Containers: set **Show containers**, e.g. `Ctrl+Shift+d` |
+| `Ctrl+Shift+1..9`| Copy slot N to the clipboard, no UI (bound item, else positional)      |
+
+### Inside the panel (input focused)
+
+| Key             | Action                                                                  |
+| --------------- | ----------------------------------------------------------------------- |
+| Type text       | Filter the list (case-insensitive substring on item text / secret label)|
+| `Up` / `Down`   | Move selection within the filtered list                                 |
+| `Enter`         | Select the highlighted item: paste it into your app (without Accessibility: copy it; Cmd+v pastes) |
+| `Esc`           | Hide the panel                                                          |
+| `Ctrl+Shift+h`  | Tuck the panel away, everything kept (any view; 3.22.1); `Ctrl+Shift+h` again or `Ctrl+Shift+v` brings it back as it was. With something tucked while another view shows (3.25.3), back to it |
+| `Tab` / `Shift+Tab`  | Cycle through the Text, Media, Pinned and Secrets tabs                  |
+| `Ctrl+p`            | Pin / unpin the highlighted clip                                        |
+| `Ctrl+n`            | Name the highlighted clip / pinned item (rename a secret)               |
+| `Ctrl+1`..`Ctrl+9`      | Bind the highlighted pinned item or secret to slot N (`Ctrl+Shift+N`)   |
+| `Ctrl+s`            | Convert the highlighted clip into a Secret (enter Save-Secret mode)     |
+| `Ctrl+Backspace`            | Delete the highlighted clip, pinned item or secret (also `Cmd+` + forward delete) |
+| `Ctrl+o`            | On a secret: view it, hidden until `Ctrl+e`; on a text item: view it read-only, JSON formatted (3.21.0) |
+| `Ctrl+i`            | On a curl command (with Kludge installed): the Import curl form on it   |
+| `Ctrl+,`            | Close the panel and open the Settings window                            |
+
+The `Ctrl+p Ctrl+n Ctrl+1–9 Ctrl+s Ctrl+Backspace` rows apply inside the
+Clipboard only; on macOS `Cmd` works in place of `Ctrl` for them.
+
+### In the launcher
+
+| Key             | Action                                                                  |
+| --------------- | ----------------------------------------------------------------------- |
+| Type text       | At the main menu: its entries, then every source's matches, then `Search Google: …` |
+| `Enter` / `Right` | Open the highlighted entry or group (main menu), or group (a tree level); act on a search hit |
+| `Left`          | Up one level: an entry to its group, a group to the main menu (with an empty search field) |
+| `Esc`           | The same; close at the main menu                                        |
+| `Enter` · `Shift+Enter` · `Ctrl+Enter` (Browser: New tab, a search, an address or a bookmark) | Open it in a new tab of Ermine · in a new pane beside the page · private |
+| `Enter` (Browser, Tabs) | Go to the tab or the pane                                       |
+| `Ctrl+g` (a pull request row: Browser, Pull requests, the main menu) | Its code in Repos, at its head branch (3.29.0) |
+| `Enter` · `Ctrl+Backspace` (Repos' top) | Open the repository · forget a recent one (3.29.0) |
+| `Enter` · `Left` or `Backspace` · `Space` (Repos, a repository) | Open a folder or preview a file · back up (with nothing typed) · mark a file or folder (with nothing typed) |
+| `Ctrl+s` · `Ctrl+c` · `Ctrl+p` · `Shift+Enter` (Repos, a file or folder) | Save what is marked, or the row · copy the file's text · copy its raw link (a folder: its page) · open it on GitHub in a pane |
+| `Enter` · `Ctrl+Enter` · `Left` `Right` · `Esc` (Repos' save form) | Save (done: open the folder) · save, overwriting · the destination's choices · stop a save, or close the form |
+| `Ctrl+Shift+m` (a reading view) | Expanded or compact, kept for that kind of view (3.22.0; 3.25.3: only code search opens expanded until then) |
+| `Enter` (Processes) | Send `SIGTERM` to the highlighted process; the panel stays open     |
+| `Ctrl+Backspace` (Processes)   | Send `SIGKILL`                                                      |
+| `Enter` · `Ctrl+Enter` (Notes) | Open the note · paste its body                                  |
+| `Ctrl+n` · `Ctrl+Backspace` (Notes) | New note · delete the note                                 |
+| `Ctrl+o` (Notes) | View the note read-only, JSON formatted; the note is not changed (3.21.0) |
+| `Enter` (Tatami) | Focus the window                                                      |
+| `Ctrl+1`..`Ctrl+9` · `Ctrl+Backspace` (Tatami) | Send the window to workspace N · close it     |
+| `Enter` (Containers) | Shell inside the container in a terminal; on a stopped one: start it; on `podman machine`: `podman machine ssh` |
+| `Ctrl+l` · `Ctrl+s` (Containers) | Follow the logs in a terminal · stop (a stopped one: start) |
+| `Ctrl+a` (Containers) | Show stopped containers too, or running ones only again (saved)  |
+| `Enter` (`pluck menu`) | Print the highlighted line and close; `Esc` cancels (exit 1)     |
+| `Enter` · `Right` (Kludge) | Open a group; on a row, its details                          |
+| `Left` · `Esc` (Kludge) | Up one level (`Left` with an empty search field)                |
+| `Ctrl+Enter` (Kludge) | Run the collection or folder / index, in a run view (`REAL AWS`: press twice within 3 s); on a code hit: pick where to open Kludge at the line (a new Ply tab, with Ply 2.7.0) |
+| `Ctrl+c` (Kludge) | Copy (note text, `path:line`, a detail's text) |
+| `Ctrl+p` (Kludge, a code hit) | Copy `repo/path:line` (3.21.0); hovering the row shows it |
+| `Ctrl+o` (Kludge) | The row's last run (token, Login, Logout, index) |
+| `Enter` · `Ctrl+Enter` · `Ctrl+c` · `Ctrl+t` · `Ctrl+Shift+e` (HTTP, a request) | Open it ready to edit (Edit and send, 3.30.0, Kludge 7.3.0; older: details, `http show`; `Ctrl+Shift+Enter` does the same) · send at once, in the panel (`REAL AWS`: press twice within 3 s) · copy as curl · copy its token · open it in Kludge's HTTP tab |
+| `Enter` · `Ctrl+Enter` (HTTP, a flow or As saved) | Open it ready to edit, filled from the flow (3.30.0; `Shift+Enter` does the same) · send with it at once |
+| `Up` `Down` · `Left` `Right` · `Ctrl+f` · `Ctrl+y` · `Ctrl+p` · `Ctrl+Shift+e` (a JSON body) | Move · fold or unfold · find · copy the value · copy its jq path · open it in Kludge (see Browsing JSON) |
+| `Up` `Down` (`Shift`: select) · `Left` `Right` · `Ctrl+f` · `Ctrl+y` · `Ctrl+p` · `Ctrl+c` · `Ctrl+Shift+e` · `Alt+Down` `Alt+Up` (a code hit's lines) | Move · fold or unfold a block · find · copy the line or lines · copy `repo/path:line` · copy all the code · open Kludge at the line · the next or previous hit (see Browsing code) |
+| `Ctrl+c` · `Ctrl+j` · `Ctrl+e` (HTTP, a send's view or a provider's body) | Copy the body as received · copy it pretty-printed · show the masked values |
+| `Tab` `Shift+Tab` · `Left` `Right` · `Ctrl+n` · `Ctrl+Backspace` · `Ctrl+Enter` · `Ctrl+d` · `Esc` (Edit and send form) | Next or previous field · on Auth, its choice (Kludge 7.7.0) · add a header · remove the header with focus · send once (nothing saved; nothing changed: as saved) · the request as sent (3.30.0; `Esc` there is the form again, as typed) · back |
+| `Enter` · `Ctrl+Enter` · `Ctrl+o` (HTTP › Providers, a provider) | Its body, formatted · send the runprovider request with it · its last send |
+| `Enter` · `Ctrl+c` (HTTP › Token presets, a preset) | Fetch it and show it (hidden) · fetch and copy it |
+| `Ctrl+Enter` · `Ctrl+o` (HTTP, a collection or folder) | Run it (`http run`), in the panel · its last run |
+| `Enter` · `Ctrl+Enter` (HTTP › Import file…) | Import the file or folder · a Bruno folder, kept linked |
+| `Enter` (HTTP › Import from a link…) | Import the link; after a 401 or 403, with the preset picked, or Paste a token (hidden, on stdin); on the result, open the collection |
+| `Enter` · `Ctrl+c` (Kludge, a profile's key) | Edit its value · copy the real value          |
+| `Enter` · `Ctrl+c` (Kludge, a DB table's row) | Show its value · copy its key; on **more…**, `Enter` loads the next 200 rows |
+| `Ctrl+e` · `Ctrl+c` (Kludge, a DB value) | Reveal or hide what Kludge masked · copy the real value |
+| `Ctrl+e` · `Ctrl+n` · `Ctrl+Backspace` (Kludge, a profile's keys) | Reveal or hide the values · new key · delete it (press twice within 3 s) |
+| `Ctrl+s` · `Ctrl+e` · `Enter` · `Esc` (editing a value) | Secret on or off · show what you type · save · cancel |
+| `Ctrl+r` (Kludge, Issei, Artifactory) | Load the level again                               |
+| `Enter` · `Ctrl+c` (Issei, Projects) | Open a project · copy its root; on an app, its details |
+| `Enter` · `Ctrl+c` · `Ctrl+e` · `Ctrl+n` · `Ctrl+Backspace` (Issei, Env) | Edit a value · copy the real value · reveal or hide the project's values · new key · delete it (press twice within 3 s) |
+| `Enter` · `Ctrl+t` · `Shift+Enter` · `Left` `Right` (Issei, Run › a project or a profile) | Run it in the env on the row (with Ply 2.7.0, pick where first; prod: press twice, `Esc` cancels) · test it · debug it in the Debug tab (Issei 3.0.0, Kludge 8.0.0, Ply 3.5.0) · the env (`local`, `dev`, `qa`, `prod`, remembered) |
+| `Space` · `Enter` (Issei, Debug *name*: the chooser) | Debug or run the app · start the Debug tab |
+| `Enter` · `Ctrl+Enter` · `Ctrl+o` (Issei, Run) | On Restore after a crash: press twice · launch with `--force` after pre-flight warnings · its last run |
+| `Ctrl+p` (Issei, Run › a project or a profile) | Its next launch's env policy, one-off: `replace`, `issei-wins`, `project-wins`, then each app's own (Issei 1.8.0) |
+| `Enter` (Issei, Where should this run?) | Run it there (prod: press twice); type a name for a new Ply session of that name |
+| `Enter` · `Ctrl+k` (Issei, Run › Running in Ply) | Where it runs · stop it (`ply close-pane`: SIGHUP, and Issei puts the `.env` back); an ended one held by Ply: close its tab |
+| `Enter` (Issei, Projects › app › Env policy) | Set the app's env policy (`inherit`: Issei's setting) |
+| `Enter` · `Ctrl+Enter` · `Ctrl+c` (Issei, Stories) | Show the story · Branch in Kludge's Git tab (Issei 3.0.0; before, `story prep` in a run view) · copy its URL |
+| `Enter` · `Ctrl+r` (Issei, Token) | Refresh, test (type a KEY first), set a secret (hidden, on stdin), clear (press twice within 3 s), edit a setting · check the token again |
+| `Enter` · `Ctrl+Enter` (Artifactory, a version) | Its files · restore that version only, its `.tar.gz` and `.whl` (press twice within 3 s; also in its detail) |
+| `Enter` (Artifactory, Update credentials) | Your user ID, `Enter`, then your password or API key (dots), `Enter` |
+| `Ctrl+e` (detail view) | Reveal its hidden values, or hide them again                     |
+| `Ctrl+k` (run view) | Stop the run (an Issei launch: one SIGTERM, then it tears down)    |
+| `Home` · `End` (detail or run view) | The first line · the last (a run view follows its output again) |
+
+### Naming (after `Ctrl+n`)
+
+| Key       | Action                                                   |
+| --------- | -------------------------------------------------------- |
+| Type text | The new name (shown before the preview, searchable)      |
+| `Enter`   | Save. An empty name removes the name from a clip         |
+| `Esc`     | Cancel                                                   |
+
+### Slot hotkeys
+
+`Ctrl+Shift+1`–`Ctrl+Shift+9` select a slot without opening the panel
+(paste it; with "Paste on select" off, copy it). By default
+slot 1 is the first pinned item (in the order the Pinned tab shows them,
+newest copy first), then recent clips, then secrets. To make
+a slot always mean one specific item, highlight it in the Pinned or
+Secrets tab and press `Ctrl+N`: the row gets a `Ctrl+Shift+N` badge and that key is
+taken away from whatever had it. Press `Ctrl+N` again on the same item to
+unbind. On an unpinned item (Text or Media tab) `Ctrl+N` pins it first.
+
+### Save-Secret mode (after `Ctrl+s`)
+
+| Key       | Action                                |
+| --------- | ------------------------------------- |
+| Type text | The label for the new secret          |
+| `Enter`   | Commit — move into keychain & persist |
+| `Esc`     | Cancel — back to search mode          |
+
+### No tray icon
+
+Pluck has no menu-bar or tray icon and no Dock icon. Open the panel with
+`Ctrl+Shift+v`, `pluck show` or a bare `pluck` in a terminal. Open
+Settings from Spotlight (Pluck), with `pluck settings`, or with
+`Ctrl+,` in the panel. Stop the daemon with Settings → Daemon → Quit
+daemon or `pluck daemon stop`.
+
+## Command line
+
+The `pluck` binary is also a client for the running Pluck. It talks
+to it over `~/.pluck/pluck.sock` (owner-only); it never reads the
+store files itself. If the daemon is not running every command says
+`daemon not running; start it with pluck daemon` and exits 1
+(`pluck daemon start` starts it in the background).
+
+| Command | What it does |
+| --- | --- |
+| `pluck copy` | Store stdin as text and put it on the clipboard (like `pbcopy`). |
+| `pluck copy --image` | Store stdin (PNG bytes) as an image. |
+| `pluck copy FILE...` | Store the files (as absolute paths) — pasting into Finder copies them. |
+| `pluck copy --image FILE.png` | Store the image in `FILE.png`. |
+| `echo hi \| pluck` | No subcommand with something piped in: same as `pluck copy`. |
+| `pluck paste [-n N]` | Print item N (0 = newest): text as-is, an image as PNG bytes, files one path per line. |
+| `pluck paste --image > out.png` | The newest image (with `-n N`: fail unless item N is an image). |
+| `pluck paste -n N --clipboard` | Put item N on the clipboard instead of printing it (it moves to the top). |
+| `pluck ls [-n N]` | One line per item: `index  kind  age  preview`, newest first. |
+| `pluck rm N` | Remove item N (and its image file). |
+| `pluck pin N` | Pin or unpin item N. |
+| `pluck clear` | Remove every unpinned item. Pinned items and secrets stay. |
+| `pluck show` | Open the panel (on the Clipboard; if a menu or the launcher is up, switch to the Clipboard). |
+| `pluck note` | Open the panel as the note editor on a new note (what `Ctrl+Shift+n` does). See [Notes](#notes). |
+| `pluck import-curl` | Open the panel on the Import curl form, with the newest curl command you copied in it. See [The Import curl form](#the-import-curl-form). |
+| `… \| pluck menu [--prompt TEXT]` | Show stdin's lines in the panel; print the picked one (exit 0), nothing on `Esc` (exit 1); errors exit 2. See [`pluck menu`](#pluck-menu). |
+| `pluck menu` | In a terminal (nothing piped in): open the launcher's root. |
+| `pluck status` | `running`, pid, uptime, item / pinned / secret counts, hotkeys, version, then `agent: installed, loaded, pid …` (the LaunchAgent) and `restarts since <time>: N` (daemon starts in the current `pluck.log`, which keeps the last hour). Without a daemon it prints `not running` and the agent lines, and exits 1. |
+| `pluck settings` | Open the Settings window (what opening Pluck.app does). |
+| `pluck daemon` | Run the daemon in this terminal (what the LaunchAgent runs). |
+| `pluck daemon install` | Write `~/Library/LaunchAgents/com.dhishumb.pluck.plist` and load it: the daemon starts now, at every login, and within 5 s of any exit. Same as Settings → Launch at login. |
+| `pluck daemon uninstall` | Unload the agent (stopping the daemon it runs) and remove the plist. |
+| `pluck daemon start` | Start the daemon: through the agent when it is installed, otherwise in the background without supervision. |
+| `pluck daemon stop` | Unload the agent (so launchd does not restart it), then ask a daemon that still answers to quit. The agent loads again at the next login. |
+| `pluck daemon restart` | `launchctl kickstart -k` the agent; without one, quit and start again. |
+| `pluck daemon status` | The agent's state (installed, loaded, pid, runs, last exit), its plist path, and whether a daemon answers. |
+
+Item numbers are positions in the list `pluck ls` prints, which holds
+pinned and unpinned items newest first. Secrets are never reachable from
+the command line. Kinds: `¶` text, `▣` image, `▤` files. A wrong option
+prints the usage and exits 2; any other failure exits 1.
+
+`pluck` with no arguments picks what to do: launched by Finder,
+Spotlight or the Dock it opens Settings; with something piped in it
+copies it; in a terminal it opens the panel, or, when no daemon is
+running yet, runs the daemon (so a bare `pluck` works on a fresh
+machine). A `pluck copy` is recorded even while capture is paused (you
+asked for it explicitly), and is not recorded a second time when it
+lands on the clipboard. The command line is macOS-only for now.
+
+## Sections explained
+
+### Recent (FIFO history)
+
+Every clipboard copy is captured here, newest at top. When a copy
+carries several kinds, copied files (`▤`, kept as their paths) win over
+text (`¶`), which wins over an image (`▣`, kept as PNG): copying a file
+in Finder records the file, not its icon or name, and copying cells in
+Excel, a slide in Keynote or a selection in a browser records the text,
+not the picture those apps put next to it. An image is recorded only
+when the copy has no text. Image rows show a small thumbnail; file rows show the
+file names. The search box matches text, names and file names. The cap
+is configurable (`history_size`, default 100, max 1000) and counts
+unpinned items only; when it is exceeded the oldest unpinned item is
+evicted (an image's file with it).
+
+Copying something that is already in Recent moves that item back to the
+top (same id, fresh timestamp) rather than adding a duplicate — the same
+text, the same image bytes, or the same list of files. Copying something
+that matches a Pinned item leaves Recent alone. Text larger than **Max
+item size** (default 1 MiB) and images whose PNG is larger than
+`max_image_bytes` in `config.json` (default 20 MiB) are skipped.
+
+Selecting an image pastes the image; selecting files pastes file
+references (into Finder: a copy of the files). Only text can become a
+Secret.
+
+Items are persisted to `~/.pluck/items.json`, image bytes to
+`~/.pluck/blobs/<id>.png` (all encrypted with XChaCha20-Poly1305).
+With **Persist history across restarts** off, only pinned items are
+written to `items.json`.
+
+### Pinned
+
+Highlight any item and press `Ctrl+p` (or run `pluck pin N`) to pin
+it: it gets a dot on its Text or Media tab and appears on the Pinned tab. Pinned
+items are flagged in `items.json` and never get evicted by FIFO.
+`Ctrl+p` on a pinned row un-pins it; it stays at its place in the
+newest-first order.
+
+### Secrets
+
+Highlight a clip and press `Ctrl+s` to convert it into a Secret. The search
+field becomes a name field (`Name this secret, then Enter`); type a label and
+press `Enter`. The secret then shows up on the Secrets tab. The value is removed from the encrypted JSON files and stored in
+the **macOS Keychain** under service `Pluck`, keyed by the entry id.
+Only metadata (id + label + timestamp) lives in `secrets.json`.
+
+Pasting a Secret (press `Enter` or use the slot hotkey) fetches the value
+from the keychain on demand and synthesizes `Cmd+v` into the previously
+focused app.
+
+`Ctrl+o` on a Secret shows it: the value as `••••••••` and its last four
+characters until `Ctrl+e`; `Ctrl+c` copies it without it entering the
+history; leaving the view drops the value again.
+
+`Ctrl+Backspace` (or `Cmd+` + forward delete) on a highlighted Secret removes
+both the keychain entry and the metadata.
+
+## Settings
+
+Settings is its own window, **Pluck Settings**: open Pluck from
+Spotlight or Finder, run `pluck settings`, or press `Ctrl+,` in the
+panel. While it is open Pluck has a Dock icon (the daemon itself never
+does), and a tiling window manager tiles the window like any other.
+Only one opens at a time; opening it again brings the open one forward.
+
+Every change is saved to `~/.pluck/config.json` at once and the
+running daemon re-reads it (a `Reload` request on its socket; the log
+says `config reloaded (<fields>)`). Theme, panel size, capture settings
+and hotkeys all apply without a restart. With no daemon running the
+window still edits `config.json`; the daemon reads it when it starts.
+
+### General
+
+- **Launch at login** — installs `~/Library/LaunchAgents/com.dhishumb.pluck.plist`
+  (label `com.dhishumb.pluck`) and loads it with `launchctl`, like `pluck daemon
+  install`: the daemon starts now, at every login, and launchd restarts
+  it within 5 s if it ever exits. Turning it off removes the plist; a
+  daemon launchd is running keeps running until you quit it or log out.
+  macOS only; on macOS Sequoia+ you'll see a background-item notice the
+  first time.
+- **Paste on select** — on by default. Selecting an item also sends the
+  paste keystroke to the app you came from. Needs Accessibility on macOS;
+  without it Pluck copies only and the footer says so. Off: the item
+  goes to the clipboard and you press `Cmd+v` yourself.
+- **Trim surrounding line breaks** — on by default. Newlines at the very
+  start or end of a copied item are dropped (a whole-line selection in a
+  terminal otherwise pastes with an extra Enter). Lines inside the item
+  are kept. Applied when capturing and again when you select an item, so
+  clips recorded before this setting existed are cleaned too.
+
+### Capture
+
+- **History size** — 1 to 1000 unpinned items. Lowering it evicts the
+  oldest unpinned items at once.
+- **Text cap (KB)** — 1 KB to 64 MB, default 1024 KB. Larger text copies
+  are not recorded (the clipboard itself is untouched). Together with
+  History size this bounds how much memory Pluck can hold. Lowering it
+  also drops oversized items from the persisted history on the next
+  start.
+- **Image cap (MB)** — 1 to 256, default 20. Images whose PNG is larger
+  are not recorded.
+- **Skip password-manager copies** — on by default. Pluck reads the
+  pasteboard's UTI list and drops any payload tagged
+  `org.nspasteboard.ConcealedType`, `org.nspasteboard.TransientType`,
+  `org.nspasteboard.AutoGeneratedType`,
+  `com.agilebits.onepassword.concealed`, or `com.apple.is-sensitive`.
+- **Pause capture** — when on, the clipboard watcher discards everything.
+  Existing history is preserved. A dim `paused` shows next to the tabs.
+- **Keep history across restarts** — on by default. Turning it off
+  rewrites `items.json` with the pinned items only and keeps future
+  captures in memory.
+
+### Hotkeys
+
+- **Show panel** — the global hotkey, default `Ctrl+Shift+v`. Format is
+  `global-hotkey`'s accelerator syntax: modifiers joined by `+`, ending
+  with the key — e.g. `CmdOrCtrl+Shift+v`, `Ctrl+Space`, `Super+P`.
+  `CmdOrCtrl` resolves to Cmd on macOS and Ctrl elsewhere.
+- **Show launcher** — default `Ctrl+Shift+Space`: the panel's root,
+  listing the sources (see [The launcher](#the-launcher)). Same syntax.
+- **Show processes** — default `Ctrl+Shift+p`: straight into
+  [Processes](#processes).
+- **New note** — default `Ctrl+Shift+n`: the [note editor](#notes) on
+  a new note.
+- **Show Windows** — off (empty) by default: straight into
+  [Tatami](#tatami)'s window list (System › Windows; `tatami_hotkey`). Set it to `Alt+o` once Tatami's own
+  overview no longer uses that key; clear the field to turn it off.
+- **Show containers** — off (empty) by default: straight into
+  [Containers](#containers). Registered only when Podman or Docker was
+  found.
+- **Show Code** — off (empty) by default: the Code group (Search code,
+  Ask, Knowledge notes, Open editor; `kludge_hotkey`; before 3.22.0
+  Kludge's own top level). Registered only when `kludge` was found.
+- **Show HTTP** — off (empty) by default: straight into
+  [HTTP](#http) (`http_hotkey`). Registered only when `kludge` was found.
+- **Show Projects** — off (empty) by default: straight into
+  [Issei](#issei) (Run › Projects; `issei_hotkey`). Registered only when
+  `issei` was found.
+- **Show Artifacts** — off (empty) by default: straight into
+  [Artifactory](#artifactory) (Run › Artifacts; `artifactory_hotkey`).
+  Registered only when `/usr/bin/curl` is there (macOS).
+- **Show Browser** — off (empty) by default: straight into
+  [Browser](#browser), ready to type a search (`browser_hotkey`).
+- **Copy chord** — default `Ctrl+Shift+c`. Pluck sends the OS copy
+  keystroke to the app you're in; plain `Ctrl+c` is deliberately not
+  used because it is the interrupt key in terminals.
+- **Slot modifier** — the modifier(s) in front of `1`–`9` for the slot
+  hotkeys, default `Ctrl+Shift` (so `Ctrl+Shift+1` … `Ctrl+Shift+9`).
+  `CmdOrCtrl+Shift` works too.
+
+A hotkey is applied when you leave its field or press Enter (a
+half-typed chord is never registered): the daemon unregisters every
+global hotkey and registers them again from the new values. There is no
+quit hotkey (2.8.0).
+
+### Containers
+
+- **Show stopped containers too** — off by default: the Containers
+  source lists running containers only. `Ctrl+a` in the panel flips the
+  same setting.
+- **Terminal** — where a container's shell, its logs and the Podman
+  machine's ssh open: **Automatic** (the first installed of Plyterm,
+  Ghostty, kitty, Terminal; the menu says which), or one of them.
+
+### Kludge
+
+- **Profile** — the Kludge profile the Cloud menu passes as
+  `--profile` (`kludge_profile`). Empty (the default) follows Kludge's
+  own `[profiles] active`. Kludge › Profile in the panel sets it too.
+
+### HTTP
+
+- **Profile** — the Kludge profile the HTTP entry passes as `--profile`
+  (`http_profile`). Empty follows Kludge's own `[profiles] active`; a
+  config from before 3.18.0 starts with its `kludge_profile`. HTTP ›
+  Profile in the panel sets it too.
+
+### Artifactory
+
+- **URL** — Artifactory's base URL (`artifactory_url`), such as
+  `https://artifactory.example.com/artifactory`; a trailing `/` is
+  dropped.
+- **Alias** — the package-name prefix the trash can is listed under
+  (`artifactory_alias`), such as `xxx-xxxxxxx-`; a comma-separated list
+  for more than one. `-`, `_` and `.` count as the same, case is
+  ignored.
+
+Each is saved when you leave its field or press Enter. The user ID and
+password are not here: set them in the panel (Artifactory › Update
+credentials). See [Artifactory](#artifactory).
+
+### Browser
+
+- **Confluence address** — the address you open your Confluence at
+  (`https://wiki.work.example`, or `https://work.atlassian.net`). Saving
+  it adds (or updates) a **Confluence** engine; the line under the field
+  says which search path it took (Cloud's `/wiki/search` for
+  `atlassian.net`, Server and Data Center's `/dosearchsite.action`
+  otherwise). `http://` is refused.
+- **Jira address** (3.26.0, `browser_jira`) — where a typed key
+  (`PROJ-2134`) or `@userid` opens (`https://jira.work.example`). Saving
+  it empty means Issei's `jira-url`, read once per run; the line under
+  the field says which.
+- **GitHub host** (3.28.0, `browser_github_host`) — the host Pull
+  requests (and, 3.29.0, Repos) asks (`github.work.example` for GitHub
+  Enterprise); every `gh` call runs with `GH_HOST` set to it. Empty means Ermine's
+  `~/.ermine/extras.toml` `[github] host`, else `github.com`.
+- **Clone roots** (3.28.0, `browser_repo_roots`) — where My repos (and
+  Repos' clone rows) look for local clones, comma-separated (`~/source,
+  ~/work`). Empty means
+  extras.toml's `[repos] roots`, else `~/source`.
+- **Pull request orgs** (3.28.0, `browser_pr_orgs`) — the orgs Pull
+  requests › Orgs lists (`acme, octo`). Empty: that row says to set
+  them.
+- **The engines** — one field each (`browser_engines`): an `https://`
+  address with `{}` once, where the words go. Edit one in place, remove
+  it, or add another (a name and its address). Google is there by
+  default.
+- The Browser's hotkey is in Hotkeys (**Show Browser**). See
+  [Browser](#browser).
+
+### Help
+
+Where the main menu's entries went in 3.22.0 (the table in [Where things
+went](#where-things-went-3220)).
+
+### Appearance
+
+- **Follow system theme** — on by default. The panel tracks the OS
+  Light/Dark mode in real time, with a slightly translucent background
+  (about 85 % opaque).
+- **Background** / **Text colour** — used when "Follow system theme" is
+  off. Accept `#rgb`, `#rrggbb`, `#rrggbbaa`, `rgb(...)`, `rgba(...)` or
+  a basic color name (`white`, `black`, `transparent`).
+- **Panel width (pt)** — 360 to 1200, default 640. Drag the number or
+  click it to type.
+- **Panel rows** — the most rows the panel shows before the list
+  scrolls, 3 to 20, default 8. With fewer matches the panel is shorter.
+
+(`popup_width`, `popup_height`, `margin_top`, `margin_right` and
+`quit_hotkey` from Hoarder's config are dropped when it is migrated.)
+
+### Daemon
+
+Whether the daemon answers (pid, uptime, version, item counts, whether
+its hotkeys registered), the LaunchAgent's state (`agent: installed,
+loaded, pid …`) and `restarts since <first log line>: N`, refreshed every
+2 s. **Restart daemon** (`launchctl kickstart -k` when the agent is
+loaded), **Quit daemon** (unloads the agent first, like `pluck daemon
+stop`), **Open log** (`~/.pluck/pluck.log`). When it is not running:
+**Start daemon** (through the agent if installed, else a background
+`pluck daemon`).
+
+### About
+
+Version, data directory, socket, config and log paths, and the
+LaunchAgent's label and plist path.
+
+## Privacy & security
+
+- **History on disk is encrypted.** XChaCha20-Poly1305 with a fresh
+  24-byte random nonce per file write. The key is 32 random bytes in
+  your login keychain (service `dev.dhishumb.pluck`, account `db-key`);
+  no key file is kept (3.17.0 moves an old `~/.pluck/.key` there on its
+  first start, checks it, then deletes the file). `~/.pluck` is `0700`
+  and every file in it `0600`.
+- **Notes are encrypted the same way** (`~/.pluck/notes.json`), and
+  their text is never written to the log.
+- **What you type into a Kludge search goes to Kludge on its standard
+  input**, never on a command line where other programs could see it
+  (Kludge 7.1.0 or later: notes search, code search, symbol search and
+  `kg show`; an older Kludge still gets it as an argument).
+- **Your Artifactory login is encrypted the same way**
+  (`~/.pluck/artifactory.json`, mode `0600`). It goes to `curl` on its
+  standard input, never on a command line, and neither the user ID nor
+  the password is ever logged; the user ID is shown masked, the
+  password never.
+- **Secret values never touch disk in plaintext.** They live in the OS
+  keychain, fetched on demand.
+- **Secrets don't stay on the system clipboard.** Saving one clears the
+  clipboard if it still holds the value. Selecting one puts it on the
+  clipboard for your `Cmd+v`, then restores whatever was there before (or
+  clears it) after 30 s or as soon as you copy something else; with
+  "Paste on select" that happens half a second after the paste. Pluck
+  does not record the secret while it passes through.
+- **Hidden values stay hidden until you ask.** Kludge tokens, auth
+  headers and cookies, and a Secret you view (`Ctrl+o`) are masked until
+  `Ctrl+e`, never logged, and dropped when their view closes. `Ctrl+c`
+  on one puts the real value on the clipboard without recording it; it
+  stays there until you copy something else.
+- **Sensitive clipboard payloads are skipped at the source.** Password
+  managers tag their clipboard items with community UTIs; Pluck
+  respects them before the text ever enters memory.
+- **Manually-typed passwords**, however, look like regular text to the
+  clipboard. Either pause capture before copying them, or use `Ctrl+s` to
+  immediately move the item from history into the keychain.
+
+Without the Keychain (an SSH session, a locked login keychain) Pluck
+says so in its log and in `pluck doctor` and leaves the encrypted files
+closed: it reads, moves and writes nothing until the Keychain is back.
+If the Keychain item is lost, or does not open the files, Pluck never
+makes a new key over them; it says to run `pluck store recover` or
+`pluck store import`.
+
+**After an upgrade, macOS asks once (3.17.1).** Every new build is a new
+program to the Keychain, so the first read of the store key by a new
+build needs your OK. `./scripts/install.sh --upgrade` asks for it in the
+terminal, before it changes anything: it prints that macOS will ask
+once, runs `pluck store unlock`, and you choose *Always Allow* (macOS
+asks for your login password). If you choose *Deny*, or anything fails,
+the install stops and the running Pluck and the installed app stay as
+they were. Then the installer copies your data files, encrypted, to
+`~/.pluck/backup/pre-<version>/` (the newest two are kept), keeps the
+installed app as `/Applications/Pluck.app.prev`, swaps in the new one,
+restarts the daemon and checks with `pluck doctor --json` that the store
+is open and the counts are the same as before. If not, it puts
+`Pluck.app.prev` back and says why.
+
+The daemon, `pluck doctor` and every other command read the key with
+Keychain dialogs off and give up after about 5 seconds, so they never
+put a dialog up or hang. A build that has not been allowed yet keeps the
+store closed and says, in the panel, in `pluck doctor` and in the log:
+
+    Pluck's data is locked: run `pluck store unlock` in a terminal
+
+Run `pluck store unlock` in a terminal, choose *Always Allow*, then
+`pluck daemon restart`. `store unlock` only reads the key and checks it
+against your files. It never makes a new key. If you chose *Allow*
+instead of *Always Allow*, it says so (the daemon would still be locked).
+
+### Recovery key, moving to a new Mac
+
+- **Recovery key.** `pluck recovery create` (or Settings › Security ›
+  Create recovery key) makes a key pair and shows the secret half,
+  `AGE-SECRET-KEY-1…`, once. Write it down or keep it in a password
+  manager, offline; Pluck keeps it nowhere. In Settings it is masked:
+  `Ctrl+e` reveals it, `Ctrl+c` copies it without it entering your
+  clipboard history, closing the view clears it. The public half goes to
+  `~/.config/dhishumb/recovery.pub`, and Pluck seals its data key to it
+  (`~/.pluck/db-key.age`) at every start. `pluck recovery rotate` (press
+  Rotate twice in Settings) makes a new pair; copies sealed before still
+  open with the old secret. `pluck recovery status` (and Settings ›
+  Security) lists each installed product with its version: sealed to the
+  current key, to an old one, or unknown. Ply 3.0.0+ is read from `ply
+  store status --json` (with "Ply's saved state is locked: run `ply store
+  unlock`" when it is), Kludge 7.1.0+ from `kludge db seal --check
+  --json`, Issei 2.0.0+ from `issei doctor --json` (never `--apply`),
+  and Ermine 2.0.0+ from `ermine store status --json`. An older version
+  says what it needs (`needs Issei 2.0.0`). These are read-only calls.
+- **The Keychain item is gone** (a password reset, a new Mac with
+  `~/.pluck` copied over): `pluck daemon stop`, then `pluck store
+  recover` and type the recovery key (it is not echoed; or pipe it as
+  one line). Pluck checks that the key opens your files before it puts
+  it into the Keychain, and never replaces an item that already does.
+- **A new Mac.** `pluck store export ~/pluck.export` writes your
+  history, images, notes, Secrets (with their values) and Artifactory
+  login into one file, encrypted with a passphrase you type twice (12
+  characters or more; never on the command line). On the new Mac:
+  `pluck daemon stop`, `pluck store import ~/pluck.export`, the
+  passphrase, `pluck daemon start`. An import refuses a Pluck that
+  already has data unless you add `--replace`, which keeps the current
+  files in `~/.pluck/before-import-<time>/`, still encrypted. A wrong
+  passphrase changes nothing.
+
+## Troubleshooting
+
+**Pasting goes into the terminal that launched Pluck, not where my cursor
+is.** Pluck snapshots the frontmost app before stealing focus and
+re-activates it before synthesizing `Cmd+v`. If you still see this, it's
+usually that the source app is no longer the frontmost — Pluck uses
+macOS's `NSWorkspace.frontmostApplication` at the moment you press the
+hotkey.
+
+**The panel opens but arrow keys / Enter do nothing.** The search input
+needs to be focused. Pluck puts the focus there on every show and
+whenever nothing else in the panel has it — click once on the field if
+it ever gets lost.
+
+**My toggle hotkey doesn't work after changing it.** Check the log
+(`~/.pluck/pluck.log`): each change logs `registered global shortcut
+…` or `FAILED to parse hotkey …` / `FAILED to register …` (another app
+already owns that chord). An unparseable toggle falls back to
+`Ctrl+Shift+v`.
+
+**The synthesized `Cmd+v` doesn't paste** (the item lands on the clipboard,
+but you have to press `Cmd+v` yourself). Pluck lacks Accessibility
+permission. The panel's footer says `Cmd+v to paste · click to enable
+Accessibility` while that is the case; click it (or go to System Settings
+→ Privacy & Security → Accessibility) and enable Pluck. The footer
+goes back to the key hints the next time the panel opens. If Pluck is
+already toggled on there and pastes still don't land, the entry is stale
+(an earlier build signed differently, e.g. `PLUCK_SKIP_CODESIGN=1`):
+
+```bash
+tccutil reset Accessibility com.dhishumb.pluck
+```
+
+then enable it again when the dialog appears. `~/.pluck/pluck.log`
+(written by the daemon whenever its stderr is not a terminal; each
+line timestamped, kept across launches for one hour, ERROR and panic
+lines for a day) says `accessibility: trusted` or `NOT trusted` at startup, and
+records each paste attempt.
+
+**`pluck` exits immediately with "another instance is already running".**
+That's the single-instance lock (`~/.pluck/pluck.lock`). Use the one
+that's running (Ctrl+Shift+v), or stop it first (`pluck daemon stop`).
+
+**The panel says "Pluck's data is locked".** This build of Pluck has
+not been allowed to read its store key yet. That happens after an
+upgrade when the installer's prompt was skipped, or after a hand-made
+build. Run `pluck store unlock` in a terminal, choose *Always Allow*,
+then run `pluck daemon restart`.
+
+**A Kludge, Issei or Ply row says to unlock something.** Each tool reads
+its own key without a dialog when Pluck calls it. When it can't, the row
+shows the tool's own line or what to run: "Open a terminal and run
+`kludge db unlock`", Issei's `issei store unlock` line, or "Ply's saved
+state is locked: run `ply store unlock`" next to every Ply session.
+Pluck never runs these itself. "issei: the store is in use by …" means
+another Issei is upgrading its store, so try again in a moment.
+
+**A Keychain prompt appears when pasting a Secret.** Either the secret
+came from Hoarder and is being moved to the `Pluck` keychain service (once
+per secret; the log says `secret #N: moved from keychain service
+"Hoarder" to "Pluck"`), or it was saved by a build with a different code
+identity. Click *Always Allow*; builds installed via
+`scripts/install.sh` share one identity from then on. If you deny it,
+the secret keeps being read from the old entry and Pluck asks again next
+time.
+
+## Coming from Hoarder
+
+Pluck is Hoarder renamed (3.0.0). `scripts/install.sh` stops Hoarder and
+removes its LaunchAgent, login item and `hoarder` command; the first
+start of the Pluck daemon copies `~/.hoarder` into `~/.pluck` — the
+encryption key, history and pins, image blobs, secret labels and
+settings — and writes `~/.hoarder/MIGRATED-TO-PLUCK`. The installer
+then removes what is left of Hoarder (3.2.0+): the app, `~/.hoarder`,
+the Keychain entries, the `hoarder-codesign` certificate. What changes
+for you:
+
+- the command is `pluck`, the data directory `~/.pluck`, the log
+  `~/.pluck/pluck.log`, the app `Pluck.app`;
+- macOS asks for Accessibility again (new bundle id,
+  `com.dhishumb.pluck`); until you allow it, picks go to the clipboard;
+- each Secret's value moves from the `Hoarder` to the `Pluck` keychain
+  service when the installer runs `pluck migrate` (there may be one
+  Keychain prompt per secret; click *Always Allow*). A secret whose
+  prompt you dismiss stays under the old service, is still readable, and
+  moves the first time you paste it or run `pluck migrate` again;
+- nothing of Hoarder is deleted until its data has been carried over:
+  `~/.hoarder` stays while the marker is missing or names a skipped
+  file, the old Keychain entries while a secret still points at them.
+  The installer says what it kept; `./scripts/install.sh --upgrade`
+  later finishes the removal. `PLUCK_KEEP_HOARDER=1` keeps all of it.

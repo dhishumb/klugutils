@@ -1,0 +1,36 @@
+kludge profile - profiles (KEY=value sets, stored in ~/.kludge/kludge.db)
+
+A profile has two parts: http (the HTTP tab's {{KEY}}) and env (the
+environment of what a session spawns: the inline terminal, chat !sh,
+debug launches, git, the coder loop's test command).
+
+USAGE:
+  kludge profile list
+      Profiles: http / env var counts, secrets, last saved.
+  kludge profile show <name> [--http|--env|--all] [--reveal] [--json]
+      Every var as `part  KEY  value` (http part first, default --all);
+      secret values masked unless --reveal. --json gives the values exactly.
+  kludge profile set <name> <KEY> [--http|--env] [--secret|--plain] [--json]
+      Create or overwrite KEY; the value comes from stdin, never argv (one
+      trailing newline dropped): printf %s VALUE | kludge profile set dev KEY.
+      Without --http / --env the part that has KEY; a new key needs one.
+  kludge profile unset <name> <KEY>... [--http|--env] [--json]
+      Remove the keys (each from the part that has it, without a flag);
+      one missing or in both parts and nothing is removed.
+  kludge profile export <name> [--http|--env|--all]
+      Print a part as .env text (real values; default --env; --all marks
+      both with # [http] / # [env]).
+  kludge profile import <name> <file> [--http|--env]
+      Merge a .env file (`-` = stdin) into a part (default --env;
+      # [http] / # [env] markers in the file win); existing keys are
+      overwritten, bad lines refused.
+
+show / set / unset: --json for JSON; exit 0 ok, 1 failed, 2 usage.
+A secret value is never taken from argv, never printed without
+show --reveal, never logged.
+
+Each session's active profile is its own (profile:<name> in the tab bar;
+`s` in the Settings tab, Enter in the HTTP sidebar's Profiles view);
+[profiles] active is where a session starts. With a server running,
+import / set / unset save through it and every session re-reads.
+profile: unknown or malformed subcommand - see above

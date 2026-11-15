@@ -1,0 +1,13 @@
+{"type":"text","text":"The "}
+{"type":"text","text":"fibonacci "}
+{"type":"text","text":"helper "}
+{"type":"text","text":"adds "}
+{"type":"text","text":"the two numbers before it [1][5].\n\n"}
+{"type":"text","text":"GET /ping answers pong [7]."}
+{"type":"source","kind":"note","ref":"Ping endpoint","score":0.0328}
+{"type":"source","kind":"note","ref":"Fibonacci notes","score":0.0161}
+{"type":"source","kind":"code","ref":"fakeproj:main.py:8-9  ping","score":0.6585}
+{"type":"source","kind":"code","ref":"fakeproj:settings_fake.py:4-4","score":0.5894}
+{"type":"source","kind":"code","ref":"fakeproj:main.py:1-5  fibonacci","score":0.43}
+{"type":"source","kind":"http","ref":"GET http://127.0.0.1:18080/ping  #1793849043217181","score":0.0}
+{"type":"done","agent":"echo"}

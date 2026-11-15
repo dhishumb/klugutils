@@ -1,0 +1,11 @@
+{
+  "_fixture": "Kludge 8.2.0's contract for `http export <c> --format hurl --out <path> --json` (as pinned by Kludge for 8.2.0, not yet released): follows the spec, not a live read; the fake answers with the --out it was given",
+  "collection": "flows",
+  "format": "hurl",
+  "path": "/Users/me/Downloads/flows.hurl",
+  "requests": 2,
+  "folders": 0,
+  "entries": 2,
+  "vars": ["BASE", "FLOW_ID", "OKTA_TOKEN"],
+  "secrets_omitted": ["API_KEY", "OKTA_TOKEN"]
+}

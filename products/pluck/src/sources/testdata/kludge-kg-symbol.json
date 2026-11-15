@@ -1,0 +1,14 @@
+[
+  {
+    "depth": 1,
+    "doc": "",
+    "end": 28,
+    "kind": "function",
+    "name": "main",
+    "path": "main.py",
+    "qualname": "main",
+    "repo": "/Users/vgupta/source/python",
+    "signature": "def main() -> None",
+    "start": 20
+  }
+]

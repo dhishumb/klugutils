@@ -1,0 +1,5 @@
+error: unrecognized subcommand 'bogus'
+
+Usage: issei [COMMAND]
+
+For more information, try '--help'.

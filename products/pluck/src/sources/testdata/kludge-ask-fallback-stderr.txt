@@ -1,0 +1,1 @@
+vectors unavailable: error sending request for url (http://127.0.0.1:1/api/embeddings); text matches only

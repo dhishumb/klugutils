@@ -1,0 +1,63 @@
+[package]
+name = "pluck"
+version = "3.30.0"
+edition = "2024"
+build = "build.rs"
+description = "Pluck: one key to reach everything: clipboard history, notes and secrets, Kludge, Issei, Ply, Tatami, containers and Artifactory (macOS; Windows compiles)"
+homepage = "https://github.com/dhishumb/pluck"
+repository = "https://github.com/dhishumb/pluck"
+license = "MIT"
+keywords = ["clipboard", "xclip", "pbcopy", "macos", "cli"]
+categories = ["command-line-utilities"]
+
+[dependencies]
+age = "0.11"
+argon2 = "0.6"
+base64 = "0.23"
+chacha20poly1305 = "0.10.1"
+clipboard-rs = "0.3.4"
+directories = "6.0.0"
+eframe = { version = "0.36", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+egui = "0.36"
+enigo = "0.6.1"
+global-hotkey = "0.9"
+# PNG only: decodes clipboard images for panel thumbnails and validates
+# `pluck copy --image` input. Same version clipboard-rs already pulls in.
+image = { version = "0.25", default-features = false, features = ["png"] }
+keyring-core = "1.0.0"
+raw-window-handle = "0.6"
+serde = { version = "1.0.228", features = ["derive", "rc"] }
+serde_json = "1.0.149"
+sha2 = "0.11"
+zeroize = "1.9"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store = { version = "1.0.2", features = ["keychain"] }
+dispatch2 = "0.3.1"
+objc2 = "0.6"
+objc2-app-kit = "0.3.2"
+objc2-foundation = "0.3.2"
+# Already under apple-native-keyring-store: the data key is read with
+# Keychain dialogs off (`SecKeychainSetUserInteractionAllowed(false)`).
+security-framework = "3.7"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.186"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+windows-native-keyring-store = "1.1.0"
+
+[build-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[profile.release]
+# A panic anywhere aborts the process (after the panic hook has logged it)
+# instead of leaving a half-dead app; launchd's KeepAlive restarts it.
+panic = "abort"

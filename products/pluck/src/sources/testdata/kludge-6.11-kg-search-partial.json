@@ -1,0 +1,38 @@
+[
+  {
+    "end": 3,
+    "fused": 0.016393441706895828,
+    "kind": "function",
+    "path": "w185.py",
+    "repo": "/tmp/pluck-scratch/code/bulkproj",
+    "score": 0.3865845203399658,
+    "snippet": "def widget_185(x):\n    \"\"\"Fake widget 185.\"\"\"\n    return x * 185\n",
+    "start": 1,
+    "symbol": "widget_185",
+    "symbol_lines": null
+  },
+  {
+    "end": 3,
+    "fused": 0.016393441706895828,
+    "kind": "function",
+    "path": "w31.py",
+    "repo": "/tmp/pluck-scratch/code/bulkproj",
+    "score": 0.0,
+    "snippet": "def widget_31(x):\n    \"\"\"Fake widget 31.\"\"\"\n    return x * 31\n",
+    "start": 1,
+    "symbol": "widget_31",
+    "symbol_lines": null
+  },
+  {
+    "end": 3,
+    "fused": 0.016129031777381897,
+    "kind": "function",
+    "path": "w186.py",
+    "repo": "/tmp/pluck-scratch/code/bulkproj",
+    "score": 0.38320887088775635,
+    "snippet": "def widget_186(x):\n    \"\"\"Fake widget 186.\"\"\"\n    return x * 186\n",
+    "start": 1,
+    "symbol": "widget_186",
+    "symbol_lines": null
+  }
+]

@@ -1,0 +1,10 @@
+{"type":"_fixture","_fixture":"Issei 3.0.0's contract for `launch --events` (planned, spawned, debug_ready x2, output, up, all_up; all_up after every debug_ready), not a live read; web's root holds ':'"}
+{"type":"planned","apps":[{"app":"api","kind":"python","role":"service","port":8000,"debug_port":5678,"argv":["uv","run","app"],"venv":null,"mode":"debug","adapter":"debugpy"},{"app":"web","kind":"node","role":"web","port":3000,"debug_port":9229,"argv":["npm","run","dev"],"venv":null,"mode":"debug","adapter":"node"}]}
+{"type":"spawned","app":"api","pid":4101}
+{"type":"spawned","app":"web","pid":4102}
+{"type":"debug_ready","app":"api","adapter":"debugpy","port":5678,"pid":4101,"root":"/Users/me/src/demo-shop","cwd":"/Users/me/src/demo-shop/api","launch_json":"/Users/me/src/demo-shop/.vscode/launch.json","config":"issei: api"}
+{"type":"debug_ready","app":"web","adapter":"node","port":9229,"pid":4102,"root":"/Users/me/src/demo:shop","cwd":"/Users/me/src/demo:shop/web","launch_json":"/Users/me/src/demo:shop/.vscode/launch.json","config":"issei: web"}
+{"type":"output","app":"web","stream":"stdout","line":"ready on :3000"}
+{"type":"up","app":"api"}
+{"type":"up","app":"web"}
+{"type":"all_up"}

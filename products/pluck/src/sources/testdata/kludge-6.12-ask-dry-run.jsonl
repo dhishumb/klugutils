@@ -1,0 +1,1 @@
+{"type":"plan","agent":{"kind":"echo","name":"echo","source":"[search] ask_agent"},"embedder":{"backend":"ollama","model":"nomic-embed-text"},"budget":2000,"k":{"code":8,"http":3,"notes":6}}

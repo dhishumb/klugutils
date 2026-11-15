@@ -1,0 +1,57 @@
+{
+  "body": "{\n  \"ok\": true,\n  \"access_token\": \"********\",\n  \"user\": {\n    \"name\": \"fake-user\",\n    \"password\": \"********\"\n  },\n  \"note\": \"pong\"\n}",
+  "body_cut": false,
+  "elapsed_ms": 0,
+  "id": 1793855605755165,
+  "masked": true,
+  "method": "POST",
+  "profile": "local",
+  "request": "scratch/login",
+  "request_body": "{\"username\":\"fake-user\",\"password\":\"********\",\"keep\":true}",
+  "request_headers": [
+    [
+      "Authorization",
+      "Bearer ********"
+    ],
+    [
+      "Cookie",
+      "********"
+    ],
+    [
+      "Content-Type",
+      "application/json"
+    ]
+  ],
+  "response_headers": [
+    [
+      "server",
+      "BaseHTTP/0.6 Python/3.13.5"
+    ],
+    [
+      "date",
+      "Thu, 05 Nov 2026 05:13:25 GMT"
+    ],
+    [
+      "content-type",
+      "application/json"
+    ],
+    [
+      "set-cookie",
+      "********"
+    ],
+    [
+      "x-api-key",
+      "********"
+    ],
+    [
+      "content-length",
+      "149"
+    ]
+  ],
+  "size_bytes": 149,
+  "snippet": null,
+  "status": 200,
+  "status_text": "OK",
+  "time": "2026-11-05 05:13",
+  "url": "http://127.0.0.1:18081/login"
+}

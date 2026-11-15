@@ -1,0 +1,16 @@
+/target
+# build outputs: dist/Pluck.app, dist/Pluck-<version>.dmg
+dist/
+*.dmg
+# never committed: env files, keys, exports, databases (docs/security.md)
+.env
+.env.*
+*.key
+*.pem
+*.p12
+*.age
+*.export
+*.db
+*.sqlite
+# agent worktrees
+/.claude/worktrees/

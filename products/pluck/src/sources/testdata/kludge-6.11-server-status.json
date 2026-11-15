@@ -1,0 +1,64 @@
+{
+  "embeddings": {
+    "backend": "ollama",
+    "dim": null,
+    "last_used_secs": null,
+    "model": "nomic-embed-text",
+    "state": "remote"
+  },
+  "help_docs": null,
+  "index": {
+    "detail": "index: up to date (2 roots)",
+    "progress": null,
+    "roots": 2,
+    "state": "up_to_date"
+  },
+  "llm": {
+    "bytes": null,
+    "compute": null,
+    "error": null,
+    "line": "llm: not loaded",
+    "model": null,
+    "state": "not_loaded"
+  },
+  "reembed": null,
+  "server": {
+    "pid": 60668,
+    "protocol": 19,
+    "version": "6.11.0"
+  },
+  "sessions": {
+    "attached": 0,
+    "detached": 0,
+    "list": []
+  },
+  "store": {
+    "bytes": 7716920,
+    "path": "/tmp/pluck-scratch/home/.kludge/kludge.db"
+  },
+  "tables": [
+    {
+      "backend": "ollama",
+      "detail": "",
+      "dim": 768,
+      "model": "nomic-embed-text",
+      "progress": null,
+      "rows": 307,
+      "state": null,
+      "table": "coder/index/chunks",
+      "verdict": "ok"
+    },
+    {
+      "backend": "ollama",
+      "detail": "",
+      "dim": 768,
+      "model": "nomic-embed-text",
+      "progress": null,
+      "rows": 403,
+      "state": null,
+      "table": "notes/items",
+      "verdict": "ok"
+    }
+  ],
+  "threads": 11
+}

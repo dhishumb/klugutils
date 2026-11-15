@@ -1,0 +1,82 @@
+{
+  "embeddings": {
+    "backend": "ollama",
+    "dim": 2048,
+    "last_used_secs": null,
+    "model": "llama3.2:1b",
+    "state": "remote"
+  },
+  "help_docs": null,
+  "index": {
+    "detail": "index: re-embedding (1/2 repos, 152/307 chunks)",
+    "progress": {
+      "chunks_done": 152,
+      "chunks_total": 307,
+      "repos_done": 0,
+      "repos_total": 2
+    },
+    "roots": 0,
+    "state": "reembedding"
+  },
+  "llm": {
+    "bytes": null,
+    "compute": null,
+    "error": null,
+    "line": "llm: not loaded",
+    "model": null,
+    "state": "not_loaded"
+  },
+  "reembed": {
+    "done": 153,
+    "model": "llama3.2:1b",
+    "running": true,
+    "state": "running",
+    "table": "notes/items",
+    "total": 403
+  },
+  "server": {
+    "pid": 60935,
+    "protocol": 19,
+    "version": "6.11.0"
+  },
+  "sessions": {
+    "attached": 0,
+    "detached": 0,
+    "list": []
+  },
+  "store": {
+    "bytes": 21247688,
+    "path": "/tmp/pluck-scratch/home/.kludge/kludge.db"
+  },
+  "tables": [
+    {
+      "backend": "ollama",
+      "detail": "rebuilt for llama3.2:1b",
+      "dim": 2048,
+      "model": "llama3.2:1b",
+      "progress": {
+        "done": 152,
+        "total": 307
+      },
+      "rows": 152,
+      "state": null,
+      "table": "coder/index/chunks",
+      "verdict": "reembedding"
+    },
+    {
+      "backend": "ollama",
+      "detail": "written by ollama nomic-embed-text at 768-dim, the active model makes 2048",
+      "dim": 768,
+      "model": "nomic-embed-text",
+      "progress": {
+        "done": 153,
+        "total": 403
+      },
+      "rows": 403,
+      "state": null,
+      "table": "notes/items",
+      "verdict": "reembedding"
+    }
+  ],
+  "threads": 12
+}

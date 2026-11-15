@@ -1,0 +1,1 @@
+{"profile": "qa", "source": "login", "expires_at": 1000, "vault": {"ok": true, "lease_secs": 3600}}

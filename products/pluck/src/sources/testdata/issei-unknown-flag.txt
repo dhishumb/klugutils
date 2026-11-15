@@ -1,0 +1,5 @@
+error: unexpected argument '--bogus' found
+
+Usage: issei list [OPTIONS]
+
+For more information, try '--help'.

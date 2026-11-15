@@ -1,0 +1,1 @@
+{"user":"fake-user-7","session":"{\"api_token\":\"fake-valkey-token-0002\",\"scopes\":[\"read\",\"write\"]}","ttl":3600}

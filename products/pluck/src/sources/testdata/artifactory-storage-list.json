@@ -1,0 +1,199 @@
+{
+  "uri": "https://artifactory.example.com/artifactory/api/storage/auto-trashcan",
+  "created": "2024-03-12T10:01:13.554Z",
+  "files": [
+    {
+      "uri": "/pypi-local",
+      "size": -1,
+      "lastModified": "2025-11-04T08:15:43.010Z",
+      "folder": true
+    },
+    {
+      "uri": "/pypi-local/xxx-xxxxxxx-billing",
+      "size": -1,
+      "lastModified": "2025-11-04T08:15:43.010Z",
+      "folder": true
+    },
+    {
+      "uri": "/pypi-local/xxx-xxxxxxx-billing/2.4.1",
+      "size": -1,
+      "lastModified": "2025-11-04T08:15:43.010Z",
+      "folder": true
+    },
+    {
+      "uri": "/pypi-local/xxx-xxxxxxx-billing/2.4.1/xxx-xxxxxxx-billing-2.4.1.tar.gz",
+      "size": 24117,
+      "lastModified": "2025-11-03T14:02:11.123Z",
+      "folder": false,
+      "sha1": "00000000000000000000000026285507ebc1679c"
+    },
+    {
+      "uri": "/pypi-local/xxx-xxxxxxx-billing/2.4.1/xxx_xxxxxxx_billing-2.4.1-py3-none-any.whl",
+      "size": 18734,
+      "lastModified": "2025-11-03T14:02:12.480Z",
+      "folder": false,
+      "sha1": "0000000000000000000000004908f91e14e2edc5"
+    },
+    {
+      "uri": "/pypi-local/xxx-xxxxxxx-billing/2.4.1/xxx-xxxxxxx-billing-2.4.1.tar.gz.asc",
+      "size": 833,
+      "lastModified": "2025-11-03T14:02:12.611Z",
+      "folder": false,
+      "sha1": "0000000000000000000000000e7a0afc37d1bbb2"
+    },
+    {
+      "uri": "/pypi-local/xxx-xxxxxxx-billing/2.4.0",
+      "size": -1,
+      "lastModified": "2025-11-04T08:15:43.010Z",
+      "folder": true
+    },
+    {
+      "uri": "/pypi-local/xxx-xxxxxxx-billing/2.4.0/xxx-xxxxxxx-billing-2.4.0.tar.gz",
+      "size": 23980,
+      "lastModified": "2025-10-28T09:41:05.007Z",
+      "folder": false,
+      "sha1": "0000000000000000000000001e4e09771a30a78c"
+    },
+    {
+      "uri": "/pypi-local/xxx-xxxxxxx-billing/2.4.0/xxx_xxxxxxx_billing-2.4.0-py3-none-any.whl",
+      "size": 18610,
+      "lastModified": "2025-10-28T09:41:05.912Z",
+      "folder": false,
+      "sha1": "0000000000000000000000007ff560adb9a438dc"
+    },
+    {
+      "uri": "/pypi-release",
+      "size": -1,
+      "lastModified": "2025-11-04T08:15:43.010Z",
+      "folder": true
+    },
+    {
+      "uri": "/pypi-release/xxx-xxxxxxx-billing",
+      "size": -1,
+      "lastModified": "2025-11-04T08:15:43.010Z",
+      "folder": true
+    },
+    {
+      "uri": "/pypi-release/xxx-xxxxxxx-billing/2.4.0",
+      "size": -1,
+      "lastModified": "2025-11-04T08:15:43.010Z",
+      "folder": true
+    },
+    {
+      "uri": "/pypi-release/xxx-xxxxxxx-billing/2.4.0/xxx_xxxxxxx_billing-2.4.0-py3-none-any.whl",
+      "size": 18610,
+      "lastModified": "2025-10-28T09:45:30.250Z",
+      "folder": false,
+      "sha1": "0000000000000000000000007ff560adb9a438dc"
+    },
+    {
+      "uri": "/pypi-local/xxx-xxxxxxx-billing/2.3.0rc1",
+      "size": -1,
+      "lastModified": "2025-11-04T08:15:43.010Z",
+      "folder": true
+    },
+    {
+      "uri": "/pypi-local/xxx-xxxxxxx-billing/2.3.0rc1/xxx_xxxxxxx_billing-2.3.0rc1-py3-none-any.whl",
+      "size": 17902,
+      "lastModified": "2025-09-15T16:20:00.000Z",
+      "folder": false,
+      "sha1": "0000000000000000000000005da49fe21b292c49"
+    },
+    {
+      "uri": "/pypi-local/xxx-xxxxxxx-auth-client",
+      "size": -1,
+      "lastModified": "2025-11-04T08:15:43.010Z",
+      "folder": true
+    },
+    {
+      "uri": "/pypi-local/xxx-xxxxxxx-auth-client/0.9.2",
+      "size": -1,
+      "lastModified": "2025-11-04T08:15:43.010Z",
+      "folder": true
+    },
+    {
+      "uri": "/pypi-local/xxx-xxxxxxx-auth-client/0.9.2/xxx_xxxxxxx_auth_client-0.9.2.tar.gz",
+      "size": 9120,
+      "lastModified": "2025-11-04T08:15:42.664Z",
+      "folder": false,
+      "sha1": "00000000000000000000000071604aef0e1e06b0"
+    },
+    {
+      "uri": "/pypi-local/xxx-xxxxxxx-auth-client/0.9.2/xxx_xxxxxxx_auth_client-0.9.2-py3-none-any.whl",
+      "size": 7408,
+      "lastModified": "2025-11-04T08:15:43.010Z",
+      "folder": false,
+      "sha1": "00000000000000000000000008394de474bb131d"
+    },
+    {
+      "uri": "/pypi-local/xxx-xxxxxxx2-other",
+      "size": -1,
+      "lastModified": "2025-11-04T08:15:43.010Z",
+      "folder": true
+    },
+    {
+      "uri": "/pypi-local/xxx-xxxxxxx2-other/1.0",
+      "size": -1,
+      "lastModified": "2025-11-04T08:15:43.010Z",
+      "folder": true
+    },
+    {
+      "uri": "/pypi-local/xxx-xxxxxxx2-other/1.0/xxx-xxxxxxx2-other-1.0.tar.gz",
+      "size": 4100,
+      "lastModified": "2025-10-02T11:00:00.000Z",
+      "folder": false,
+      "sha1": "0000000000000000000000005fc8fcf14fddafb4"
+    },
+    {
+      "uri": "/pypi-local/xxx-xxxxxxx-legacy",
+      "size": -1,
+      "lastModified": "2025-11-04T08:15:43.010Z",
+      "folder": true
+    },
+    {
+      "uri": "/pypi-local/xxx-xxxxxxx-legacy/0.1.0",
+      "size": -1,
+      "lastModified": "2025-11-04T08:15:43.010Z",
+      "folder": true
+    },
+    {
+      "uri": "/pypi-local/xxx-xxxxxxx-legacy/0.1.0/xxx-xxxxxxx-legacy-0.1.0.tar.gz",
+      "size": 3021,
+      "lastModified": "2025-08-01T10:00:00.000Z",
+      "folder": false,
+      "sha1": "0000000000000000000000000b677732adb7be64"
+    },
+    {
+      "uri": "/pypi-prereleases-local",
+      "size": -1,
+      "lastModified": "2025-07-15T09:30:01.000Z",
+      "folder": true
+    },
+    {
+      "uri": "/pypi-prereleases-local/xxx-xxxxxxx-scheduler",
+      "size": -1,
+      "lastModified": "2025-07-15T09:30:01.000Z",
+      "folder": true
+    },
+    {
+      "uri": "/pypi-prereleases-local/xxx-xxxxxxx-scheduler/0.3.0.dev2",
+      "size": -1,
+      "lastModified": "2025-07-15T09:30:01.000Z",
+      "folder": true
+    },
+    {
+      "uri": "/pypi-prereleases-local/xxx-xxxxxxx-scheduler/0.3.0.dev2/xxx-xxxxxxx-scheduler-0.3.0.dev2.tar.gz",
+      "size": 5120,
+      "lastModified": "2025-07-15T09:30:00.000Z",
+      "folder": false,
+      "sha1": "0000000000000000000000000000000000000000"
+    },
+    {
+      "uri": "/pypi-prereleases-local/xxx-xxxxxxx-scheduler/0.3.0.dev2/xxx_xxxxxxx_scheduler-0.3.0.dev2-py3-none-any.whl",
+      "size": 4096,
+      "lastModified": "2025-07-15T09:30:01.000Z",
+      "folder": false,
+      "sha1": "0000000000000000000000000000000000000000"
+    }
+  ]
+}

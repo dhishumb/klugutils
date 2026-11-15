@@ -1,0 +1,1 @@
+"{\"theme\":\"dark\",\"panel\":{\"rows\":8}}"

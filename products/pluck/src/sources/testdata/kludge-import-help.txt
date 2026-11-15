@@ -1,0 +1,14 @@
+kludge http import <path> [--link]
+kludge http import --curl <cmd|-> [--collection <name>] [--folder <a/b>] [--name <request name>] [--replace] [--dry-run] [--json]
+Import a collection: a Bruno folder (with bruno.json), a Postman v2.1
+export, an OpenAPI 3 file, an Insomnia v4 export or a HAR 1.2 file; --link
+keeps a Bruno folder linked.
+--curl adds the request one curl command makes (- reads it from stdin):
+into --collection (default `curl`, made when missing), --folder a/b (made
+when missing), named --name (default `METHOD /path`). A --name already
+used in that folder is refused (exit 1) unless --replace, which overwrites
+that request; a default name is made unique. --dry-run parses only and
+prints the request, secret values masked; nothing is saved and no server
+is needed. --json prints {collection, folder, name, path, created_collection}
+(path exactly as `kludge http ls` prints it). With a server running the
+request is saved through it before this exits.

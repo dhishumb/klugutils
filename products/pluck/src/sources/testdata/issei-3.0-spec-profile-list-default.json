@@ -1,0 +1,42 @@
+[
+  {
+    "_fixture": "Issei 3.0.0's contract (a default profile per app, \"default\": true), not a live read",
+    "apps": [
+      {
+        "app": "demo-api",
+        "project": "demo-shop"
+      }
+    ],
+    "created_at": "2026-11-11T09:00:00Z",
+    "default": true,
+    "env": "local",
+    "mode": "run",
+    "name": "demo-api"
+  },
+  {
+    "apps": [
+      {
+        "app": "demo-api",
+        "project": "demo-shop"
+      }
+    ],
+    "created_at": "2026-11-05T00:42:27Z",
+    "default": false,
+    "env": "dev",
+    "mode": "debug",
+    "name": "shop-dev-debug"
+  },
+  {
+    "apps": [
+      {
+        "app": "demo-api",
+        "project": "demo-shop"
+      }
+    ],
+    "created_at": "2026-11-05T00:42:27Z",
+    "default": false,
+    "env": "local",
+    "mode": "run",
+    "name": "shop-local"
+  }
+]

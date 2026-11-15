@@ -1,0 +1,12 @@
+{"apps":[{"app":"demo-api","argv":["npm","run","start"],"debug_port":null,"kind":"node","port":4517,"role":"service"}],"type":"planned"}
+{"app":"demo-api","backed_up":true,"type":"env"}
+{"app":"demo-api","pid":43072,"type":"spawned"}
+{"app":"demo-api","line":"","stream":"stdout","type":"output"}
+{"app":"demo-api","line":"> demo-api@0.0.1 start","stream":"stdout","type":"output"}
+{"app":"demo-api","line":"> node server.js","stream":"stdout","type":"output"}
+{"app":"demo-api","line":"","stream":"stdout","type":"output"}
+{"app":"demo-api","line":"fake crash for the test","stream":"stderr","type":"output"}
+{"app":"demo-api","code":3,"signal":null,"type":"exited"}
+{"app":"demo-api","reason":"service exited (code 3)","type":"fail"}
+{"culprits":["demo-api"],"reason":"service exited","type":"teardown"}
+{"errors":[],"restored":1,"type":"down"}

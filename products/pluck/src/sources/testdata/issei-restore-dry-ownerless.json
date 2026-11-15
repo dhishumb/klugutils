@@ -1,0 +1,54 @@
+{
+  "dry_run": true,
+  "errors": [],
+  "restored": 1,
+  "runs": [
+    {
+      "action": "skip",
+      "apps": [
+        {
+          "app": "demo-api",
+          "pid": 5367,
+          "program": "npm",
+          "running": false
+        }
+      ],
+      "files": [
+        {
+          "backup": "/Users/me/src/demo-shop/api/.env.issei.bak",
+          "target": "/Users/me/src/demo-shop/api/.env"
+        }
+      ],
+      "owner": {
+        "alive": true,
+        "pid": 5357
+      },
+      "project": "demo-shop",
+      "run": 3,
+      "started_at": "2026-11-05T02:28:13Z"
+    },
+    {
+      "action": "restore",
+      "apps": [
+        {
+          "app": "demo-api",
+          "pid": 5396,
+          "program": "npm",
+          "running": false
+        }
+      ],
+      "files": [
+        {
+          "backup": "/Users/me/src/demo-web/api/.env.issei.bak",
+          "target": "/Users/me/src/demo-web/api/.env"
+        }
+      ],
+      "owner": null,
+      "project": "demo-web",
+      "run": 4,
+      "started_at": "2026-11-05T02:28:13Z"
+    }
+  ],
+  "skipped": 1,
+  "stopped": 0
+}

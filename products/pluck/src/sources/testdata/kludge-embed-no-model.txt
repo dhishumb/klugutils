@@ -1,0 +1,1 @@
+notes search --related: embeddings unavailable: bundled embedder init: missing /tmp/pluck-scratch/home/.kludge/models/bge-small-en-v1.5/model.onnx; run `kludge fetch-models` or drop the bundle into /tmp/pluck-scratch/home/.kludge/models/bge-small-en-v1.5

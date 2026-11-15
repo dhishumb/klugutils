@@ -1,0 +1,13 @@
+[search]
+# Agent that answers Ask mode - one-shot, off the chat transcript.
+# Must name an [[agents]] entry. Empty = the chat's default agent.
+ask_agent = ""
+# Paths the Files / Text modes and `!index` skip, on top of .gitignore.
+# Gitignore syntax, relative to the root being searched: `target/` is any
+# directory named target, `/build` only the root's, `!keep.lock`
+# re-includes. A repo can add its own in .kludge/search-ignore.
+# exclude = ["target/", "*.lock", "node_modules/"]
+# Tokens the RAG / Ask modes pack the code graph's neighbourhood to (the
+# chat's packer; = / - in the modal change it for that open). 0 = the
+# [chat] rag_budget_tokens.
+rag_budget_tokens = 0

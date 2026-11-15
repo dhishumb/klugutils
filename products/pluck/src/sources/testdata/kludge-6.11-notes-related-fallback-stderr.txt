@@ -1,0 +1,1 @@
+kludge: vectors unavailable: sqlite search: `notes/items` holds 768-dim embeddings, the query has 2048; text matches only

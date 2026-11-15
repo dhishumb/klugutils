@@ -1,0 +1,11 @@
+kludge server: running (pid 4242, kludge 6.8.0, protocol v18)
+  sessions: 0 attached, 0 detached
+  embeddings: ollama nomic-embed-text (768-dim), remote
+    coder/index/chunks  302 rows  768-dim  nomic-embed-text  ok
+    notes/items  404 rows  768-dim  nomic-embed-text  ok
+  threads: 11
+  store: /tmp/pluck-scratch/home/.kludge/kludge.db (29728376 bytes)
+  embeddings: re-embedded for nomic-embed-text - the code index (1 repo queued), 404 notes (9s)
+  index: re-embedded 1 repo (7s)
+  llm: not loaded
+no kludge sessions running

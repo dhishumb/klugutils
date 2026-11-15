@@ -1,0 +1,37 @@
+[
+  {
+    "key": "baseUrl",
+    "masked": false,
+    "part": "http",
+    "secret": false,
+    "value": "http://127.0.0.1:8080"
+  },
+  {
+    "key": "API_TOKEN",
+    "masked": true,
+    "part": "http",
+    "secret": true,
+    "value": "********"
+  },
+  {
+    "key": "AWS_REGION",
+    "masked": false,
+    "part": "env",
+    "secret": false,
+    "value": "us-east-1"
+  },
+  {
+    "key": "MY_SECRET_THING",
+    "masked": true,
+    "part": "env",
+    "secret": false,
+    "value": "********"
+  },
+  {
+    "key": "DB_PASSWORD",
+    "masked": true,
+    "part": "env",
+    "secret": true,
+    "value": "********"
+  }
+]

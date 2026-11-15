@@ -1,0 +1,1 @@
+{"_fixture": "Kludge 8.1.0's contract for `http entries delete <collection> <name> --json` (as pinned by Kludge), not a live read", "collection": "flows", "entry": "nightly-sync", "deleted": true}

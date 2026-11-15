@@ -1,0 +1,18 @@
+{
+  "_fixture": "Kludge 8.1.0's contract for a dry run that matches no request: `kind: request` plus the request-import fields (as pinned by Kludge), not a live read",
+  "kind": "request",
+  "collection": "flows",
+  "matched": null,
+  "entry": null,
+  "vars": {},
+  "dropped": [],
+  "created": false,
+  "updated": false,
+  "method": "GET",
+  "url": "https://flows.example.test/health",
+  "name": "GET /health",
+  "headers": [{"key": "Accept", "masked": false, "value": "application/json"}],
+  "query": [],
+  "body": {"kind": "none", "preview": ""},
+  "auth": null
+}

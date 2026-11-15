@@ -1,0 +1,9 @@
+kludge: search failed: vec search: sqlite search: `coder/index/chunks` holds 768-dim embeddings, the query has 2048
+Error: 
+   0: [91mkg: failed - see above[0m
+
+Location:
+   [35mcrates/kludge-core/src/kg_cmd.rs[0m:[35m177[0m
+
+Backtrace omitted. Run with RUST_BACKTRACE=1 environment variable to display it.
+Run with RUST_BACKTRACE=full to include source snippets.

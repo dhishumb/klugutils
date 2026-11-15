@@ -1,0 +1,38 @@
+[
+  {
+    "end": 6,
+    "fused": 1.0327868461608887,
+    "kind": "function",
+    "path": "src/fib.py",
+    "repo": "/tmp/pluck-scratch/repo",
+    "score": 0.7603459358215332,
+    "snippet": "def fibonacci(n):\n    \"\"\"Return the nth Fibonacci number.\"\"\"\n    a, b = 0, 1\n    for _ in range(n):\n        a, b = b, a + b\n    return a\n",
+    "start": 1,
+    "symbol": "fibonacci",
+    "symbol_lines": null
+  },
+  {
+    "end": 10,
+    "fused": 0.032258063554763794,
+    "kind": "function",
+    "path": "src/fib.py",
+    "repo": "/tmp/pluck-scratch/repo",
+    "score": 0.7440357804298401,
+    "snippet": "def fib_table(k):\n    return [fibonacci(i) for i in range(k)]\n",
+    "start": 9,
+    "symbol": "fib_table",
+    "symbol_lines": null
+  },
+  {
+    "end": 3,
+    "fused": 0.01587301678955555,
+    "kind": "class",
+    "path": "src/greet.py",
+    "repo": "/tmp/pluck-scratch/repo",
+    "score": 0.38105058670043945,
+    "snippet": "class Greeter:\n    def hello(self, name):\n        return f\"hello {name}\"\n",
+    "start": 1,
+    "symbol": "Greeter",
+    "symbol_lines": null
+  }
+]

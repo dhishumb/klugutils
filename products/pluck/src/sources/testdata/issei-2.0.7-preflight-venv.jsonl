@@ -1,0 +1,1 @@
+{"app":"demo-py","level":"warn","text":"python app: no .venv (or venv) found in the app's dir or the project root, so its packages will not be found; run `uv sync` (or create one)","type":"preflight"}

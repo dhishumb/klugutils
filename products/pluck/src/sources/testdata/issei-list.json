@@ -1,0 +1,91 @@
+[
+  {
+    "added_at": "2026-11-05T00:42:02Z",
+    "apps": [
+      {
+        "debug": [
+          "node",
+          "--inspect=127.0.0.1:{debug_port}",
+          "server.js"
+        ],
+        "debug_kind": "node",
+        "debug_pre": [],
+        "debug_program": null,
+        "default_port": 4517,
+        "dir": "api",
+        "enabled": true,
+        "env_target": "api/.env",
+        "id": "demo-api",
+        "kind": "node",
+        "name": "demo-api",
+        "port_key": "PORT",
+        "ports": {
+          "dev": 4517,
+          "local": 4517,
+          "prod": 4517,
+          "qa": 4517
+        },
+        "required_keys": [
+          "PORT"
+        ],
+        "role": "service",
+        "run": [
+          "npm",
+          "run",
+          "start"
+        ],
+        "sample": "api/.env.example",
+        "test": [
+          "npm",
+          "test"
+        ]
+      }
+    ],
+    "name": "demo-shop",
+    "root": "/Users/me/src/demo-shop",
+    "slug": "demo-shop"
+  },
+  {
+    "added_at": "2026-11-05T00:57:37Z",
+    "apps": [
+      {
+        "debug": [
+          "node",
+          "--inspect=127.0.0.1:{debug_port}",
+          "web.js"
+        ],
+        "debug_kind": "node",
+        "debug_pre": [],
+        "debug_program": null,
+        "default_port": 4517,
+        "dir": ".",
+        "enabled": true,
+        "env_target": ".env",
+        "id": "demo-web",
+        "kind": "node",
+        "name": "demo-web",
+        "port_key": "PORT",
+        "ports": {
+          "dev": 4517,
+          "local": 4517,
+          "prod": 4517,
+          "qa": 4517
+        },
+        "required_keys": [
+          "PORT"
+        ],
+        "role": "service",
+        "run": [
+          "npm",
+          "run",
+          "start"
+        ],
+        "sample": ".env.example",
+        "test": []
+      }
+    ],
+    "name": "demo-web",
+    "root": "/Users/me/src/demo-web",
+    "slug": "demo-web"
+  }
+]

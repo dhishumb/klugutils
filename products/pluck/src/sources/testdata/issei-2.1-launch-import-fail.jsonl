@@ -1,0 +1,12 @@
+{"app":"api","level":"info","text":"venv: /Users/me/src/demo-py/.venv (found in /Users/me/src/demo-py)","type":"preflight"}
+{"app":"worker","level":"info","text":"venv: /Users/me/src/demo-py/venvs/worker (set), via bin/activate","type":"preflight"}
+{"apps":[{"app":"api","argv":["uvicorn","app:app","--port","4518"],"debug_port":null,"kind":"python","port":4518,"role":"service","venv":{"found_in":"/Users/me/src/demo-py","path":"/Users/me/src/demo-py/.venv","source":"found","via":"env"}},{"app":"worker","argv":["python","worker.py"],"debug_port":null,"kind":"python","port":null,"role":"service","venv":{"found_in":null,"path":"/Users/me/src/demo-py/venvs/worker","source":"set","via":"activate"}},{"app":"web","argv":["npm","run","start"],"debug_port":null,"kind":"node","port":4519,"role":"service","venv":null}],"type":"planned"}
+{"app":"api","backed_up":true,"kept":0,"policy":"replace","restored_run":null,"type":"env"}
+{"app":"api","pid":61210,"type":"spawned"}
+{"app":"api","line":"Traceback (most recent call last):","stream":"stderr","type":"output"}
+{"app":"api","line":"  File \"/Users/me/src/demo-py/app.py\", line 1, in <module>","stream":"stderr","type":"output"}
+{"app":"api","line":"ModuleNotFoundError: No module named 'fastapi'","stream":"stderr","type":"output"}
+{"app":"api","code":1,"signal":null,"type":"exited"}
+{"app":"api","reason":"service exited (code 1); python could not import a package (ModuleNotFoundError: No module named 'fastapi'): venv /Users/me/src/demo-py/.venv (found in /Users/me/src/demo-py); python resolves to /Users/me/src/demo-py/.venv/bin/python; install into that venv (uv sync, or pip install into it) or name the right one: issei app set demo-py api --venv <path> (pyproject: [tool.issei] venv = \"<path>\")","type":"fail"}
+{"culprits":["api"],"reason":"service exited","type":"teardown"}
+{"errors":[],"restored":1,"type":"down"}

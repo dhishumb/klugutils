@@ -1,0 +1,1 @@
+{"_fixture": "Issei 3.1.0's `settings get jira-url --json` as shipped (tag v3.1.0), not a live read", "key": "jira-url", "label": "Jira URL", "kind": "text", "secret": false, "value": "https://jira.work.example/"}

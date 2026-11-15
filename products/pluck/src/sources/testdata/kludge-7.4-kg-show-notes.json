@@ -1,0 +1,26 @@
+{
+  "end": 28,
+  "file": "/Users/vgupta/source/python/main.py",
+  "kind": "function",
+  "name": "main",
+  "notes": [
+    {
+      "file": false,
+      "id": "n1",
+      "line": 3,
+      "title": "Decision: cache users"
+    },
+    {
+      "file": true,
+      "id": "n2",
+      "line": 1,
+      "title": "main.py overview"
+    }
+  ],
+  "path": "main.py",
+  "qualname": "main",
+  "repo": "/Users/vgupta/source/python",
+  "signature": "def main() -> None",
+  "source": "def main() -> None:\n    numbers = [1, 5, 10, 15, 20]\n    total = 0\n    for n in numbers:\n        fib = fibonacci(n)\n        label = classify(fib)\n        print(f\"fib({n}) = {fib} [{label}]\")\n        total += fib\n    print(f\"total = {total}\")\n",
+  "start": 20
+}

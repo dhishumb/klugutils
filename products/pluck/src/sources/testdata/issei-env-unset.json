@@ -1,0 +1,9 @@
+{
+  "app": "demo-api",
+  "env": "dev",
+  "project": "demo-shop",
+  "removed": [
+    "K1",
+    "K2"
+  ]
+}

@@ -1,0 +1,15 @@
+{
+  "_fixture": "Kludge 8.1.0's contract for a dry run that matches but captures nothing: `entry` null, exit 0 (as pinned by Kludge, db28e36), not a live read",
+  "kind": "entry",
+  "collection": "flows",
+  "matched": "flows/listFlows",
+  "entry": null,
+  "vars": {},
+  "headers": [],
+  "dropped": ["Authorization"],
+  "created": false,
+  "updated": false,
+  "method": "GET",
+  "url": "https://flows.example.test/listFlows",
+  "name": "GET listFlows"
+}

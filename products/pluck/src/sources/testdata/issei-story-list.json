@@ -1,0 +1,20 @@
+[
+  {
+    "created_at": "2026-11-05T00:42:59Z",
+    "fetched_at": null,
+    "issue_type": null,
+    "key": "DEMO-1",
+    "repos": [
+      {
+        "branch": null,
+        "project": "demo-shop",
+        "root": "/Users/me/src/demo-shop"
+      }
+    ],
+    "source": "manual",
+    "state": "new",
+    "status": null,
+    "summary": "Add a fake refund endpoint",
+    "url": null
+  }
+]

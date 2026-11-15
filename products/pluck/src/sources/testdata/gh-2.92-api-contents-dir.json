@@ -1,0 +1,79 @@
+[
+ {
+  "name": "future.rs",
+  "path": "axum/src/routing/future.rs",
+  "sha": "5c05bd3bfdf630e035717f1ae2fa7c077f62bd75",
+  "size": 134,
+  "type": "file"
+ },
+ {
+  "name": "into_make_service.rs",
+  "path": "axum/src/routing/into_make_service.rs",
+  "sha": "36da73a21e729046f3125ff0fa087dbd19eb1881",
+  "size": 1143,
+  "type": "file"
+ },
+ {
+  "name": "method_filter.rs",
+  "path": "axum/src/routing/method_filter.rs",
+  "sha": "527d2731f15ac1a5ec59bf9445f465635b47a5cd",
+  "size": 5278,
+  "type": "file"
+ },
+ {
+  "name": "method_routing.rs",
+  "path": "axum/src/routing/method_routing.rs",
+  "sha": "140507efb195fdad95cff26987b35ebab038d9e7",
+  "size": 54845,
+  "type": "file"
+ },
+ {
+  "name": "mod.rs",
+  "path": "axum/src/routing/mod.rs",
+  "sha": "9c068352eba8b44cdb7e9d99eb3a3eb91ff42165",
+  "size": 27716,
+  "type": "file"
+ },
+ {
+  "name": "not_found.rs",
+  "path": "axum/src/routing/not_found.rs",
+  "sha": "dc3fec46ac99ce62fa20f832597e1a23848b151e",
+  "size": 913,
+  "type": "file"
+ },
+ {
+  "name": "path_router.rs",
+  "path": "axum/src/routing/path_router.rs",
+  "sha": "1b0e20f5f5687c54387cb869e12fd776b367996e",
+  "size": 12971,
+  "type": "file"
+ },
+ {
+  "name": "route.rs",
+  "path": "axum/src/routing/route.rs",
+  "sha": "63367921b64073403b310af697385132f3e56a63",
+  "size": 9586,
+  "type": "file"
+ },
+ {
+  "name": "strip_prefix.rs",
+  "path": "axum/src/routing/strip_prefix.rs",
+  "sha": "4bdf23c986c70eaabb76634825d17e509a0d2993",
+  "size": 14624,
+  "type": "file"
+ },
+ {
+  "name": "tests",
+  "path": "axum/src/routing/tests",
+  "sha": "d341c17db621b923109dd848197ac6fc24125ad8",
+  "size": 0,
+  "type": "dir"
+ },
+ {
+  "name": "url_params.rs",
+  "path": "axum/src/routing/url_params.rs",
+  "sha": "9d5b92cf78bbd4e64a6328319fbff7481f5aeb61",
+  "size": 1911,
+  "type": "file"
+ }
+]

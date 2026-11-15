@@ -1,0 +1,24 @@
+{
+  "next": null,
+  "rows": [
+    {
+      "bytes": 203,
+      "key": "54acfce858fdbce5",
+      "masked": false,
+      "preview": "{\"attachments\":[],\"body_md\":\"Unrelated fake note about the weather and coffee.\\n\",\"category\":\"scratch\",\"created_at\":1..."
+    },
+    {
+      "bytes": 245,
+      "key": "6b4fa056e0e0458d",
+      "masked": false,
+      "preview": "{\"attachments\":[],\"body_md\":\"Fibonacci is computed iteratively in fib.py; the table helper builds a list.\\n\",\"categor..."
+    },
+    {
+      "bytes": 232,
+      "key": "eaa663780ad70b12",
+      "masked": false,
+      "preview": "{\"attachments\":[],\"body_md\":\"The greeter says hello to a name. Test note for the scratch store.\\n\",\"category\":\"scratc..."
+    }
+  ],
+  "table": "notes/items"
+}

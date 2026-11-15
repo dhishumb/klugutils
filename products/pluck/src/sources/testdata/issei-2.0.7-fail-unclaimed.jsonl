@@ -1,0 +1,3 @@
+{"apps":[{"app":"demo-api","argv":["npm","run","start"],"debug_port":null,"kind":"node","port":4517,"role":"service"}],"type":"planned"}
+{"app":"demo-api","reason":"/Users/me/src/demo-shop/api/.env.issei.bak already exists and no open run in issei's journal claims it, so which file is the original is not known; keep the original as /Users/me/src/demo-shop/api/.env, remove the other, and launch again","type":"fail"}
+{"errors":[],"restored":0,"type":"down"}

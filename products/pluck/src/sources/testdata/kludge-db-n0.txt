@@ -1,0 +1,7 @@
+-n: at least 1
+
+usage:
+  kludge db rows <table> [--prefix <key>] [-n 200] [--after <key>] [--json]
+  Rows in key order, at most -n: `key  bytes  preview` (the value on one
+  line, cut at 120 characters, secrets masked); `next: <key>` when more
+  follow - pass it to --after. A key that is not text reads hex:<hex>.

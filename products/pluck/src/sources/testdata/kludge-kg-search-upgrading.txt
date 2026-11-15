@@ -1,0 +1,1 @@
+kludge: index: upgrading in the background (0 repos left) - results may be partial until it ends

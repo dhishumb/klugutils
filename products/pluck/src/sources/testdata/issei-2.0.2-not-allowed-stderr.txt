@@ -1,0 +1,1 @@
+issei: this build of issei is not yet allowed to read the store key from the Keychain (account db-key); run once in a terminal: issei store unlock

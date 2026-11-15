@@ -1,0 +1,4 @@
+[
+  {"_fixture": "Kludge 8.1.0's contract for `http entries <collection | path> --json` (as pinned by Kludge, 70213c4), not a live read; header values masked by Kludge's secret rules", "name": "nightly-sync", "collection": "flows", "request": "flows/executeFlow", "vars": {"FLOW_ID": "1234"}, "body": "{\"mode\":\"full\"}", "body_kind": "json", "headers": {"X-Tenant": "acme"}, "saved_at": 1762900000, "masked": false},
+  {"name": "5678", "collection": "flows", "request": null, "vars": {"FLOW_ID": "5678", "REGION": "us-east-1"}, "body": null, "body_kind": null, "headers": {"X-Api-Key": "********"}, "saved_at": 1762900100, "masked": true}
+]

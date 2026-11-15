@@ -1,0 +1,473 @@
+{
+  "results": [
+    {
+      "repo": "auto-trashcan",
+      "path": "pypi-local/xxx-xxxxxxx-billing/2.4.1",
+      "name": "xxx-xxxxxxx-billing-2.4.1.tar.gz",
+      "size": 24117,
+      "created": "2025-11-03T14:02:11.123Z",
+      "modified": "2025-10-01T09:12:44.501Z",
+      "properties": [
+        {
+          "key": "trash.time",
+          "value": "1762178531123"
+        },
+        {
+          "key": "trash.deletedBy",
+          "value": "user1"
+        },
+        {
+          "key": "trash.originalRepository",
+          "value": "pypi-local"
+        },
+        {
+          "key": "trash.originalRepositoryType",
+          "value": "local"
+        },
+        {
+          "key": "trash.originalPath",
+          "value": "xxx-xxxxxxx-billing/2.4.1/xxx-xxxxxxx-billing-2.4.1.tar.gz"
+        },
+        {
+          "key": "pypi.name",
+          "value": "xxx-xxxxxxx-billing"
+        },
+        {
+          "key": "pypi.version",
+          "value": "2.4.1"
+        }
+      ]
+    },
+    {
+      "repo": "auto-trashcan",
+      "path": "pypi-local/xxx-xxxxxxx-billing/2.4.1",
+      "name": "xxx_xxxxxxx_billing-2.4.1-py3-none-any.whl",
+      "size": 18734,
+      "created": "2025-11-03T14:02:12.480Z",
+      "modified": "2025-10-01T09:12:44.501Z",
+      "properties": [
+        {
+          "key": "trash.time",
+          "value": "1762178532480"
+        },
+        {
+          "key": "trash.deletedBy",
+          "value": "user1"
+        },
+        {
+          "key": "trash.originalRepository",
+          "value": "pypi-local"
+        },
+        {
+          "key": "trash.originalRepositoryType",
+          "value": "local"
+        },
+        {
+          "key": "trash.originalPath",
+          "value": "xxx-xxxxxxx-billing/2.4.1/xxx_xxxxxxx_billing-2.4.1-py3-none-any.whl"
+        },
+        {
+          "key": "pypi.name",
+          "value": "xxx-xxxxxxx-billing"
+        },
+        {
+          "key": "pypi.version",
+          "value": "2.4.1"
+        }
+      ]
+    },
+    {
+      "repo": "auto-trashcan",
+      "path": "pypi-local/xxx-xxxxxxx-billing/2.4.1",
+      "name": "xxx-xxxxxxx-billing-2.4.1.tar.gz.asc",
+      "size": 833,
+      "created": "2025-11-03T14:02:12.611Z",
+      "modified": "2025-10-01T09:12:44.501Z",
+      "properties": [
+        {
+          "key": "trash.time",
+          "value": "1762178532611"
+        },
+        {
+          "key": "trash.deletedBy",
+          "value": "user1"
+        },
+        {
+          "key": "trash.originalRepository",
+          "value": "pypi-local"
+        },
+        {
+          "key": "trash.originalRepositoryType",
+          "value": "local"
+        },
+        {
+          "key": "trash.originalPath",
+          "value": "xxx-xxxxxxx-billing/2.4.1/xxx-xxxxxxx-billing-2.4.1.tar.gz.asc"
+        },
+        {
+          "key": "pypi.name",
+          "value": "xxx-xxxxxxx-billing"
+        },
+        {
+          "key": "pypi.version",
+          "value": "2.4.1"
+        }
+      ]
+    },
+    {
+      "repo": "auto-trashcan",
+      "path": "pypi-local/xxx-xxxxxxx-billing/2.4.0",
+      "name": "xxx-xxxxxxx-billing-2.4.0.tar.gz",
+      "size": 23980,
+      "created": "2025-10-28T09:41:05.007Z",
+      "modified": "2025-10-01T09:12:44.501Z",
+      "properties": [
+        {
+          "key": "trash.time",
+          "value": "1761644465007"
+        },
+        {
+          "key": "trash.deletedBy",
+          "value": "ci-cleanup"
+        },
+        {
+          "key": "trash.originalRepository",
+          "value": "pypi-local"
+        },
+        {
+          "key": "trash.originalRepositoryType",
+          "value": "local"
+        },
+        {
+          "key": "trash.originalPath",
+          "value": "xxx-xxxxxxx-billing/2.4.0/xxx-xxxxxxx-billing-2.4.0.tar.gz"
+        },
+        {
+          "key": "pypi.name",
+          "value": "xxx-xxxxxxx-billing"
+        },
+        {
+          "key": "pypi.version",
+          "value": "2.4.0"
+        }
+      ]
+    },
+    {
+      "repo": "auto-trashcan",
+      "path": "pypi-local/xxx-xxxxxxx-billing/2.4.0",
+      "name": "xxx_xxxxxxx_billing-2.4.0-py3-none-any.whl",
+      "size": 18610,
+      "created": "2025-10-28T09:41:05.912Z",
+      "modified": "2025-10-01T09:12:44.501Z",
+      "properties": [
+        {
+          "key": "trash.time",
+          "value": "1761644465912"
+        },
+        {
+          "key": "trash.deletedBy",
+          "value": "ci-cleanup"
+        },
+        {
+          "key": "trash.originalRepository",
+          "value": "pypi-local"
+        },
+        {
+          "key": "trash.originalRepositoryType",
+          "value": "local"
+        },
+        {
+          "key": "trash.originalPath",
+          "value": "xxx-xxxxxxx-billing/2.4.0/xxx_xxxxxxx_billing-2.4.0-py3-none-any.whl"
+        },
+        {
+          "key": "pypi.name",
+          "value": "xxx-xxxxxxx-billing"
+        },
+        {
+          "key": "pypi.version",
+          "value": "2.4.0"
+        }
+      ]
+    },
+    {
+      "repo": "auto-trashcan",
+      "path": "pypi-release/xxx-xxxxxxx-billing/2.4.0",
+      "name": "xxx_xxxxxxx_billing-2.4.0-py3-none-any.whl",
+      "size": 18610,
+      "created": "2025-10-28T09:45:30.250Z",
+      "modified": "2025-10-01T09:12:44.501Z",
+      "properties": [
+        {
+          "key": "trash.time",
+          "value": "1761644730250"
+        },
+        {
+          "key": "trash.deletedBy",
+          "value": "ci-cleanup"
+        },
+        {
+          "key": "trash.originalRepository",
+          "value": "pypi-release"
+        },
+        {
+          "key": "trash.originalRepositoryType",
+          "value": "local"
+        },
+        {
+          "key": "trash.originalPath",
+          "value": "xxx-xxxxxxx-billing/2.4.0/xxx_xxxxxxx_billing-2.4.0-py3-none-any.whl"
+        },
+        {
+          "key": "pypi.name",
+          "value": "xxx-xxxxxxx-billing"
+        },
+        {
+          "key": "pypi.version",
+          "value": "2.4.0"
+        }
+      ]
+    },
+    {
+      "repo": "auto-trashcan",
+      "path": "pypi-local/xxx-xxxxxxx-billing/2.3.0rc1",
+      "name": "xxx_xxxxxxx_billing-2.3.0rc1-py3-none-any.whl",
+      "size": 17902,
+      "created": "2025-09-15T16:20:00.000Z",
+      "modified": "2025-10-01T09:12:44.501Z",
+      "properties": [
+        {
+          "key": "trash.time",
+          "value": "1757953200000"
+        },
+        {
+          "key": "trash.deletedBy",
+          "value": "user2"
+        },
+        {
+          "key": "trash.originalRepository",
+          "value": "pypi-local"
+        },
+        {
+          "key": "trash.originalRepositoryType",
+          "value": "local"
+        },
+        {
+          "key": "trash.originalPath",
+          "value": "xxx-xxxxxxx-billing/2.3.0rc1/xxx_xxxxxxx_billing-2.3.0rc1-py3-none-any.whl"
+        },
+        {
+          "key": "pypi.name",
+          "value": "xxx-xxxxxxx-billing"
+        },
+        {
+          "key": "pypi.version",
+          "value": "2.3.0rc1"
+        }
+      ]
+    },
+    {
+      "repo": "auto-trashcan",
+      "path": "pypi-local/xxx-xxxxxxx-auth-client/0.9.2",
+      "name": "xxx_xxxxxxx_auth_client-0.9.2.tar.gz",
+      "size": 9120,
+      "created": "2025-11-04T08:15:42.664Z",
+      "modified": "2025-10-01T09:12:44.501Z",
+      "properties": [
+        {
+          "key": "trash.time",
+          "value": "1762244142664"
+        },
+        {
+          "key": "trash.deletedBy",
+          "value": "user1"
+        },
+        {
+          "key": "trash.originalRepository",
+          "value": "pypi-local"
+        },
+        {
+          "key": "trash.originalRepositoryType",
+          "value": "local"
+        },
+        {
+          "key": "trash.originalPath",
+          "value": "xxx-xxxxxxx-auth-client/0.9.2/xxx_xxxxxxx_auth_client-0.9.2.tar.gz"
+        },
+        {
+          "key": "pypi.name",
+          "value": "xxx-xxxxxxx-auth-client"
+        },
+        {
+          "key": "pypi.version",
+          "value": "0.9.2"
+        }
+      ]
+    },
+    {
+      "repo": "auto-trashcan",
+      "path": "pypi-local/xxx-xxxxxxx-auth-client/0.9.2",
+      "name": "xxx_xxxxxxx_auth_client-0.9.2-py3-none-any.whl",
+      "size": 7408,
+      "created": "2025-11-04T08:15:43.010Z",
+      "modified": "2025-10-01T09:12:44.501Z",
+      "properties": [
+        {
+          "key": "trash.time",
+          "value": "1762244143010"
+        },
+        {
+          "key": "trash.deletedBy",
+          "value": "user1"
+        },
+        {
+          "key": "trash.originalRepository",
+          "value": "pypi-local"
+        },
+        {
+          "key": "trash.originalRepositoryType",
+          "value": "local"
+        },
+        {
+          "key": "trash.originalPath",
+          "value": "xxx-xxxxxxx-auth-client/0.9.2/xxx_xxxxxxx_auth_client-0.9.2-py3-none-any.whl"
+        },
+        {
+          "key": "pypi.name",
+          "value": "xxx-xxxxxxx-auth-client"
+        },
+        {
+          "key": "pypi.version",
+          "value": "0.9.2"
+        }
+      ]
+    },
+    {
+      "repo": "auto-trashcan",
+      "path": "pypi-local/xxx-xxxxxxx2-other/1.0",
+      "name": "xxx-xxxxxxx2-other-1.0.tar.gz",
+      "size": 4100,
+      "created": "2025-10-02T11:00:00.000Z",
+      "modified": "2025-10-01T09:12:44.501Z",
+      "properties": [
+        {
+          "key": "trash.time",
+          "value": "1759402800000"
+        },
+        {
+          "key": "trash.deletedBy",
+          "value": "user3"
+        },
+        {
+          "key": "trash.originalRepository",
+          "value": "pypi-local"
+        },
+        {
+          "key": "trash.originalRepositoryType",
+          "value": "local"
+        },
+        {
+          "key": "trash.originalPath",
+          "value": "xxx-xxxxxxx2-other/1.0/xxx-xxxxxxx2-other-1.0.tar.gz"
+        },
+        {
+          "key": "pypi.name",
+          "value": "xxx-xxxxxxx2-other"
+        },
+        {
+          "key": "pypi.version",
+          "value": "1.0"
+        }
+      ]
+    },
+    {
+      "repo": "auto-trashcan",
+      "path": "pypi-local/xxx-xxxxxxx-legacy/0.1.0",
+      "name": "xxx-xxxxxxx-legacy-0.1.0.tar.gz",
+      "size": 3021,
+      "created": "2025-08-01T10:00:00.000Z",
+      "modified": "2025-10-01T09:12:44.501Z"
+    },
+    {
+      "repo": "auto-trashcan",
+      "path": "pypi-prereleases-local/xxx-xxxxxxx-scheduler/0.3.0.dev2",
+      "name": "xxx-xxxxxxx-scheduler-0.3.0.dev2.tar.gz",
+      "size": 5120,
+      "created": "2025-07-15T09:30:00.000Z",
+      "modified": "2025-07-01T08:00:00.000Z",
+      "properties": [
+        {
+          "key": "trash.time",
+          "value": "1752571800000"
+        },
+        {
+          "key": "trash.deletedBy",
+          "value": "ci-prerelease"
+        },
+        {
+          "key": "trash.originalRepository",
+          "value": "pypi-prereleases-local"
+        },
+        {
+          "key": "trash.originalRepositoryType",
+          "value": "local"
+        },
+        {
+          "key": "trash.originalPath",
+          "value": "xxx-xxxxxxx-scheduler/0.3.0.dev2/xxx-xxxxxxx-scheduler-0.3.0.dev2.tar.gz"
+        },
+        {
+          "key": "pypi.name",
+          "value": "xxx-xxxxxxx-scheduler"
+        },
+        {
+          "key": "pypi.version",
+          "value": "0.3.0.dev2"
+        }
+      ]
+    },
+    {
+      "repo": "auto-trashcan",
+      "path": "pypi-prereleases-local/xxx-xxxxxxx-scheduler/0.3.0.dev2",
+      "name": "xxx_xxxxxxx_scheduler-0.3.0.dev2-py3-none-any.whl",
+      "size": 4096,
+      "created": "2025-07-15T09:30:01.000Z",
+      "modified": "2025-07-01T08:00:00.000Z",
+      "properties": [
+        {
+          "key": "trash.time",
+          "value": "1752571801000"
+        },
+        {
+          "key": "trash.deletedBy",
+          "value": "ci-prerelease"
+        },
+        {
+          "key": "trash.originalRepository",
+          "value": "pypi-prereleases-local"
+        },
+        {
+          "key": "trash.originalRepositoryType",
+          "value": "local"
+        },
+        {
+          "key": "trash.originalPath",
+          "value": "xxx-xxxxxxx-scheduler/0.3.0.dev2/xxx_xxxxxxx_scheduler-0.3.0.dev2-py3-none-any.whl"
+        },
+        {
+          "key": "pypi.name",
+          "value": "xxx-xxxxxxx-scheduler"
+        },
+        {
+          "key": "pypi.version",
+          "value": "0.3.0.dev2"
+        }
+      ]
+    }
+  ],
+  "range": {
+    "start_pos": 0,
+    "end_pos": 13,
+    "total": 13
+  }
+}

@@ -1,0 +1,26 @@
+[
+  {
+    "apps": [
+      {
+        "app": "demo-api",
+        "project": "demo-shop"
+      }
+    ],
+    "created_at": "2026-11-05T00:42:27Z",
+    "env": "dev",
+    "mode": "debug",
+    "name": "shop-dev-debug"
+  },
+  {
+    "apps": [
+      {
+        "app": "demo-api",
+        "project": "demo-shop"
+      }
+    ],
+    "created_at": "2026-11-05T00:42:27Z",
+    "env": "local",
+    "mode": "run",
+    "name": "shop-local"
+  }
+]

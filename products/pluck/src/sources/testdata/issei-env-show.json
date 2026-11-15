@@ -1,0 +1,106 @@
+[
+  {
+    "app": "demo-api",
+    "env": "local",
+    "key": "PORT",
+    "masked": false,
+    "secret": false,
+    "value": "4517"
+  },
+  {
+    "app": "demo-api",
+    "env": "local",
+    "key": "GREETING",
+    "masked": false,
+    "secret": false,
+    "value": "hello"
+  },
+  {
+    "app": "demo-api",
+    "env": "local",
+    "key": "API_TOKEN",
+    "masked": true,
+    "secret": true,
+    "value": "********"
+  },
+  {
+    "app": "demo-api",
+    "env": "local",
+    "key": "ORIGINAL_ENV",
+    "masked": false,
+    "secret": false,
+    "value": "keep-me"
+  },
+  {
+    "app": "demo-api",
+    "env": "dev",
+    "key": "PORT",
+    "masked": false,
+    "secret": false,
+    "value": "4517"
+  },
+  {
+    "app": "demo-api",
+    "env": "dev",
+    "key": "GREETING",
+    "masked": false,
+    "secret": false,
+    "value": "hi-from-dev"
+  },
+  {
+    "app": "demo-api",
+    "env": "dev",
+    "key": "API_TOKEN",
+    "masked": true,
+    "secret": true,
+    "value": "********"
+  },
+  {
+    "app": "demo-api",
+    "env": "qa",
+    "key": "PORT",
+    "masked": false,
+    "secret": false,
+    "value": "4517"
+  },
+  {
+    "app": "demo-api",
+    "env": "qa",
+    "key": "GREETING",
+    "masked": false,
+    "secret": false,
+    "value": "hello"
+  },
+  {
+    "app": "demo-api",
+    "env": "qa",
+    "key": "API_TOKEN",
+    "masked": true,
+    "secret": true,
+    "value": "********"
+  },
+  {
+    "app": "demo-api",
+    "env": "prod",
+    "key": "PORT",
+    "masked": false,
+    "secret": false,
+    "value": ""
+  },
+  {
+    "app": "demo-api",
+    "env": "prod",
+    "key": "GREETING",
+    "masked": false,
+    "secret": false,
+    "value": "hello"
+  },
+  {
+    "app": "demo-api",
+    "env": "prod",
+    "key": "API_TOKEN",
+    "masked": true,
+    "secret": true,
+    "value": "********"
+  }
+]

@@ -1,0 +1,1 @@
+kludge: vectors unavailable: error sending request for url (http://localhost:1/api/embeddings); text matches only

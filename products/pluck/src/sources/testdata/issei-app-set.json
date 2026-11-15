@@ -1,0 +1,6 @@
+{
+  "app": "demo-api",
+  "env_policy": "project-wins",
+  "env_policy_effective": "project-wins",
+  "project": "demo"
+}

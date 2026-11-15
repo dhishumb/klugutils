@@ -1,0 +1,10 @@
+ask: no question on stdin
+
+usage:
+  kludge ask <question|-> [--agent <name>] [--profile <p>] [--repo <root>] [--k <n>] [--budget <tokens>] [--json]
+  A one-shot answer from the store: the code and notes around the question
+  (every indexed root, or --repo) and the HTTP history's best rows, secrets
+  masked, sent to --agent (else [search] ask_agent, else the chat's default).
+  The answer streams to stdout, then `sources:`. `-` reads the question from
+  stdin. --k caps the hits per source (code 8, notes 6, http 3); --budget the
+  packed tokens (default [search] rag_budget_tokens). --json: JSON lines.

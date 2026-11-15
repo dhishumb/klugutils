@@ -1,0 +1,24 @@
+POST http://127.0.0.1:18081/login  (2026-11-05 05:13, scratch/login, profile local)
+Authorization: Bearer fake-token-123
+Cookie: sid=fake-cookie-222
+Content-Type: application/json
+
+{"username":"fake-user","password":"fake-body-pass-333","keep":true}
+
+HTTP 200 OK  0 ms  149 B
+server: BaseHTTP/0.6 Python/3.13.5
+date: Thu, 05 Nov 2026 05:13:25 GMT
+content-type: application/json
+set-cookie: session=fake-session-abc; Path=/
+x-api-key: fake-resp-key-321
+content-length: 149
+
+{
+  "ok": true,
+  "access_token": "fake-resp-token-456",
+  "user": {
+    "name": "fake-user",
+    "password": "fake-pass-789"
+  },
+  "note": "pong"
+}

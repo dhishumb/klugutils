@@ -1,0 +1,6 @@
+PROFILE               HTTP   ENV  SECRETS  LAST SAVED (UTC)
+local                    0     9        1  2026-11-05 00:07:55  ([profiles] active)
+dev                      0     9        1  2026-11-05 00:07:55
+qa                       0     9        1  2026-11-05 00:07:55
+prod                     0     9        1  2026-11-05 00:07:55
+sandbox                  0     9        1  2026-11-05 00:07:55

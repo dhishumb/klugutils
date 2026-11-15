@@ -1,0 +1,2 @@
+[2m2026-11-05T17:04:34.110920Z[0m [32m INFO[0m [2mply::client[0m[2m:[0m spawning daemon [3mcmd_path[0m[2m=[0m"/Users/me/.local/bin/plyd"
+[{"last_used":0,"live":false,"name":"proj","tabs":[{"active":false,"index":0,"name":"1","panes":[{"cwd":"/Users/me/src/proj","focused":false,"id":0,"idle":false,"index":1,"name":"","process":"","title":""}]},{"active":true,"index":1,"name":"3","panes":[{"cwd":"/Users/me/src/proj/sub","focused":false,"id":2,"idle":false,"index":1,"name":"quick","process":"","title":""}]}],"windows_open":0}]

@@ -1,0 +1,38 @@
+[
+ {
+  "Name": "podman-machine-default",
+  "Default": true,
+  "Created": "2026-10-17T13:37:39.552762-04:00",
+  "Running": true,
+  "Starting": false,
+  "LastUp": "0001-01-01T00:00:00Z",
+  "Stream": "default",
+  "VMType": "applehv",
+  "CPUs": 4,
+  "Memory": "8589934592",
+  "Swap": "0",
+  "DiskSize": "64424509440",
+  "Port": 62531,
+  "RemoteUsername": "core",
+  "IdentityPath": "/Users/vgupta/.local/share/containers/podman/machine/machine",
+  "UserModeNetworking": true
+ },
+ {
+  "Name": "old-machine",
+  "Default": false,
+  "Created": "2026-10-17T13:37:39.552762-04:00",
+  "Running": false,
+  "Starting": false,
+  "LastUp": "0001-01-01T00:00:00Z",
+  "Stream": "default",
+  "VMType": "applehv",
+  "CPUs": 4,
+  "Memory": "8589934592",
+  "Swap": "0",
+  "DiskSize": "64424509440",
+  "Port": 62999,
+  "RemoteUsername": "core",
+  "IdentityPath": "/Users/vgupta/.local/share/containers/podman/machine/machine",
+  "UserModeNetworking": true
+ }
+]

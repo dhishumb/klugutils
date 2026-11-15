@@ -1,0 +1,4 @@
+[
+  {"prefix": "OKTA", "name": "Okta (client credentials)", "grant": "client_credentials", "host": "example.okta.test", "expires_at": 1000},
+  {"prefix": "AUTH0_DEV", "name": "Auth0 dev", "grant": "password", "host": "dev.auth0.test", "expires_at": 0}
+]

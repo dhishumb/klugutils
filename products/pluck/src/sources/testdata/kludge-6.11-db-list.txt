@@ -1,0 +1,21 @@
+TABLE                    ROWS        SIZE
+coder/index/chunks        288     2.3 MiB  (2048-dim, llama3.2:1b, re-embedding 288/307)
+coder/index/meta            4    53.5 KiB
+env/meta                   13       367 B
+env/profiles                5     2.4 KiB  (config)
+http/collections            1       773 B
+http/history                1     1.2 KiB
+http/history_body           1        13 B
+kg/meta                     3       190 B
+kg/names                  618    67.5 KiB
+kg/repos                    2       958 B
+kg/symbols                309   101.7 KiB
+notes/items               403     1.3 MiB  (768-dim, nomic-embed-text)
+vec/meta                    2       139 B
+vec/reembed                 0         0 B
+total (14 tables)        1669     4.0 MiB
+fts_notes: 403 row(s), 29.3 KiB of text (full-text index)
+fts_http_history: 1 row(s), 38 B of text (full-text index)
+fts_kg_symbols: 309 row(s), 35.2 KiB of text (full-text index)
+fts_kg_chunks: 307 row(s), 24.0 KiB of text (full-text index)
+/tmp/pluck-scratch/home/.kludge/kludge.db: 20.7 MiB on disk (with its write-ahead log)

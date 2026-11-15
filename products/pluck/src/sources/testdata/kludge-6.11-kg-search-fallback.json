@@ -1,0 +1,15 @@
+[
+  {
+    "end": 5,
+    "fused": 1.0163934230804443,
+    "kind": "function",
+    "path": "main.py",
+    "repo": "/tmp/pluck-scratch/code/fakeproj",
+    "score": 0.0,
+    "snippet": "def fibonacci(n):\n    \"\"\"The n-th fibonacci number.\"\"\"\n    if n < 2:\n        return n\n    return fibonacci(n - 1) + fibonacci(n - 2)\n",
+    "start": 1,
+    "symbol": "fibonacci",
+    "symbol_lines": null,
+    "vectors": false
+  }
+]

@@ -1,0 +1,12 @@
+{
+  "_fixture": "Kludge 8.1.0's contract for `http import --curl - --collection flows --entry <name> --json` (as pinned by Kludge), not a live read; the fake sets entry, created and updated",
+  "kind": "entry",
+  "collection": "flows",
+  "matched": "flows/executeFlow",
+  "entry": "9012",
+  "vars": {"FLOW_ID": "9012"},
+  "headers": ["X-Tenant"],
+  "dropped": ["Authorization", "Cookie", "Content-Length"],
+  "created": true,
+  "updated": false
+}

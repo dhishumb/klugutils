@@ -1,0 +1,1 @@
+{"ok":true,"source":"jira","site":"example.atlassian.net","token":null,"call":{"method":"GET","host":"example.atlassian.net","path":"/rest/api/2/issue/DEMO-1","status":200},"found":{"key":"DEMO-1","summary_chars":31,"status":"In Progress","issue_type":"Story"},"error":null}

@@ -1,0 +1,67 @@
+{
+  "dry_run": false,
+  "errors": [],
+  "lost": 0,
+  "resolved": 0,
+  "restored": 1,
+  "runs": [
+    {
+      "action": "restore",
+      "apps": [
+        {
+          "app": "demo-ro-api",
+          "pid": 49802,
+          "program": "npm",
+          "running": false
+        }
+      ],
+      "files": [
+        {
+          "backup": "/Users/me/src/demo-ro/api/.env.issei.bak",
+          "error": null,
+          "last_error": null,
+          "outcome": "put_back",
+          "state": "backup",
+          "target": "/Users/me/src/demo-ro/api/.env"
+        }
+      ],
+      "owner": {
+        "alive": false,
+        "pid": 49702
+      },
+      "project": "demo-ro",
+      "run": 2,
+      "started_at": "2026-11-05T04:36:02Z"
+    },
+    {
+      "action": "skip",
+      "apps": [
+        {
+          "app": "demo-shop-api",
+          "pid": 52132,
+          "program": "npm",
+          "running": true
+        }
+      ],
+      "files": [
+        {
+          "backup": "/Users/me/src/demo-shop/api/.env.issei.bak",
+          "error": null,
+          "last_error": null,
+          "outcome": null,
+          "state": "backup",
+          "target": "/Users/me/src/demo-shop/api/.env"
+        }
+      ],
+      "owner": {
+        "alive": true,
+        "pid": 52109
+      },
+      "project": "demo-shop",
+      "run": 6,
+      "started_at": "2026-11-05T04:37:40Z"
+    }
+  ],
+  "skipped": 1,
+  "stopped": 0
+}

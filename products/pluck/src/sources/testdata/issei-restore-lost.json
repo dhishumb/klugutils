@@ -1,0 +1,35 @@
+{
+  "dry_run": false,
+  "errors": [
+    "/Users/me/src/demo-web/api/.env: backup /Users/me/src/demo-web/api/.env.issei.bak is gone and the file still holds what issei wrote; the original is lost"
+  ],
+  "restored": 0,
+  "runs": [
+    {
+      "action": "restore",
+      "apps": [
+        {
+          "app": "demo-web-api",
+          "pid": 83201,
+          "program": "npm",
+          "running": false
+        }
+      ],
+      "files": [
+        {
+          "backup": "/Users/me/src/demo-web/api/.env.issei.bak",
+          "target": "/Users/me/src/demo-web/api/.env"
+        }
+      ],
+      "owner": {
+        "alive": false,
+        "pid": 83189
+      },
+      "project": "demo-web",
+      "run": 1,
+      "started_at": "2026-11-05T02:58:57Z"
+    }
+  ],
+  "skipped": 0,
+  "stopped": 0
+}

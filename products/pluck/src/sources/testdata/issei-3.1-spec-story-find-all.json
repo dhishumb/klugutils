@@ -1,0 +1,4 @@
+[
+  {"_fixture": "Issei 3.1.0's `story find @<userid> --all --json` as shipped: done issues too, not a live read", "key": "PROJ-2134", "summary": "Retry the nightly flow sync", "status": "In Progress", "type": "Story", "assignee": "Fake User", "updated": "2026-11-11T18:02:00Z", "url": "https://jira.work.example/browse/PROJ-2134", "stored": false},
+  {"key": "PROJ-12", "summary": "Shipped last week", "status": "Done", "type": "Story", "assignee": "Fake User", "updated": "2026-11-04T10:00:00Z", "url": "https://jira.work.example/browse/PROJ-12", "stored": false}
+]

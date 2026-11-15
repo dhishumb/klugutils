@@ -1,0 +1,33 @@
+{
+  "dry_run": false,
+  "errors": [],
+  "restored": 1,
+  "runs": [
+    {
+      "action": "restore",
+      "apps": [
+        {
+          "app": "demo-api",
+          "pid": 3769,
+          "program": "npm",
+          "running": false
+        }
+      ],
+      "files": [
+        {
+          "backup": "/Users/me/src/demo-shop/api/.env.issei.bak",
+          "target": "/Users/me/src/demo-shop/api/.env"
+        }
+      ],
+      "owner": {
+        "alive": false,
+        "pid": 3758
+      },
+      "project": "demo-shop",
+      "run": 2,
+      "started_at": "2026-11-05T02:26:42Z"
+    }
+  ],
+  "skipped": 0,
+  "stopped": 0
+}

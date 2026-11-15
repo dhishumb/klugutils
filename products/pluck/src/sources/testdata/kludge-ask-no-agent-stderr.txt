@@ -1,0 +1,1 @@
+ask: no agent configured: set [search] ask_agent or add an [[agents]] entry

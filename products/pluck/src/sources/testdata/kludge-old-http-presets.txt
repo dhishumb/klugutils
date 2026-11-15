@@ -1,0 +1,68 @@
+kludge http - the HTTP tab's collections from the command line
+
+USAGE:
+  kludge http import <path> [--link]
+  kludge http import --curl '<curl command>' | --curl -
+      Import a collection: a Bruno folder (with bruno.json; its
+      environments/*.bru go into the same-named profiles' [http] part,
+      existing keys kept), a Postman v2.1 export (.json), an OpenAPI 3
+      file (YAML or JSON), an Insomnia v4 export or a HAR 1.2 file.
+      --link keeps a Bruno folder linked: R in the HTTP sidebar
+      re-reads it ([http] watch_linked = true watches it).
+      --curl adds one request (the command, or - for stdin) to the
+      `curl` collection; a file holding a curl command works too.
+  kludge http run <collection[/folder]> [--data rows.csv|rows.json]
+      [--env <profile>] [--report out.xml|out.json] [--iterations n]
+      [--delay ms] [--bail]
+      Run every request in it, in tree order, as the tab's runner does
+      (scripts, checks; a data file's rows as {{column}} vars, one per
+      iteration). Prints a line per step, writes the report (JUnit XML,
+      or JSON for .json) and exits 1 when a step failed. Read-only.
+
+With a server running, the import saves through it and every session's
+HTTP tab re-reads its collections.
+
+QUICK ACCESS (`kl http <verb>`; `kl http` alone opens the tab). A <path> is
+collection/folder/name; --profile (or --env) picks the profile, default the
+[profiles] active one; data goes to stdout, messages to stderr; --json on
+every verb; exit 0 ok, 1 failed (not found, a check, --fail), 2 usage:
+  kludge http ls [collection[/folder]] [--json]
+      The requests in tree order: METHOD  collection/folder/name  url.
+  kludge http show <path> [--reveal] [--profile p] [--var K=V]... [--json]
+      The request as it would go on the wire, {{KEY}} resolved; secret
+      values masked unless --reveal.
+  kludge http send <path> [-i] [--fail] [--provider <name>] [--profile p] [--var K=V]... [--json]
+      Send it: the status line to stderr, the body to stdout (pretty JSON on
+      a terminal, as received when piped); -i adds the headers; checks print
+      to stderr. Exit 1 when a check failed, or a non-2xx with --fail.
+      --provider fills the runprovider request's body from that provider first.
+  kludge http token <path> [--profile p] [--var K=V]... [--json]
+      The bearer token the request's auth produces (its token preset, OAuth
+      2.0 or Bearer), alone on stdout; --json adds the expiry and the source
+      (cache / fetched / request).
+  kludge http curl <path> [--profile p] [--var K=V]... [--json]
+      The request as a curl command (the tab's yc).
+  kludge http code <path> --lang py|js|go|rust|httpie [--profile p] [--var K=V]... [--json]
+      The request as code (the tab's yC).
+  kludge http hurl <path|collection[/folder]> [-o file] [--run [-- hurl args]] [--profile p] [--var K=V]... [--json]
+      The request (or every request in a folder or collection) as a hurl file,
+      {{KEY}} kept and auth over variables ({{kludge_token}}); scripts, Digest /
+      NTLM / SigV4 auth and checks hurl cannot say become comments, one warning
+      each on stderr. --run runs `hurl --test` on it with the profile's values and
+      a fresh token in a 0600 variables file (removed afterwards; never argv).
+  kludge http history [-n 20] [query] [--json]
+  kludge http history show <id> [--json]
+      Recent sends, newest first; a query matches the line or (full text) the
+      response body. `show` prints one entry: request, status, headers, body.
+  kludge http providers [filter] [--profile p] [--json]
+  kludge http providers show <name> [--profile p] [--json]
+      The provider names from Valkey ([http.providers]), a saved entry marked
+      `saved`; `show` prints the body the tab would fill for one.
+Error: 
+   0: [91mhttp: unknown subcommand `presets` - see above[0m
+
+Location:
+   [35mcrates/kludge-core/src/http_cmd.rs[0m:[35m113[0m
+
+Backtrace omitted. Run with RUST_BACKTRACE=1 environment variable to display it.
+Run with RUST_BACKTRACE=full to include source snippets.

@@ -1,0 +1,204 @@
+{
+ "sha": "3ebdbe686c3d828dd8daff49c1a0d1516f102a02",
+ "url": "https://api.github.com/repos/tokio-rs/axum/git/trees/3ebdbe686c3d828dd8daff49c1a0d1516f102a02",
+ "tree": [
+  {
+   "path": ".clippy.toml",
+   "mode": "100644",
+   "type": "blob",
+   "sha": "b22159d2ecc99eaa47aa4c1e51dee32ecf485357",
+   "size": 169
+  },
+  {
+   "path": "Cargo.toml",
+   "mode": "100644",
+   "type": "blob",
+   "sha": "f4b4a64f77616a940fd3f02ccab6bcb0af15dbd8",
+   "size": 1641
+  },
+  {
+   "path": "README.md",
+   "mode": "120000",
+   "type": "blob",
+   "sha": "7deece5a2a87d7497a4f6fea4571502ec56c6003",
+   "size": 14
+  },
+  {
+   "path": "assets",
+   "mode": "040000",
+   "type": "tree",
+   "sha": "2f0e3dad99908345f7439f8ffabdffc4b3a2c9b4"
+  },
+  {
+   "path": "assets/big.bin",
+   "mode": "100644",
+   "type": "blob",
+   "sha": "4f0e3dad99908345f7439f8ffabdffc4b3a2c9b4",
+   "size": 3400000
+  },
+  {
+   "path": "assets/logo.png",
+   "mode": "100644",
+   "type": "blob",
+   "sha": "3f0e3dad99908345f7439f8ffabdffc4b3a2c9b4",
+   "size": 48213
+  },
+  {
+   "path": "assets/model.onnx",
+   "mode": "100644",
+   "type": "blob",
+   "sha": "5f0e3dad99908345f7439f8ffabdffc4b3a2c9b4",
+   "size": 132
+  },
+  {
+   "path": "axum",
+   "mode": "040000",
+   "type": "tree",
+   "sha": "60f3e6c738cca5ca799994c1ec0df3eb28837cc4"
+  },
+  {
+   "path": "axum-core",
+   "mode": "040000",
+   "type": "tree",
+   "sha": "757ae43a0549cb0003fd5d5b3d33e5ca2d15da92"
+  },
+  {
+   "path": "axum-core/src",
+   "mode": "040000",
+   "type": "tree",
+   "sha": "e32676d1fa6f8e0959459896213266806c30ea2e"
+  },
+  {
+   "path": "axum-core/src/lib.rs",
+   "mode": "100644",
+   "type": "blob",
+   "sha": "1fd4534710dac71ef500d083c3829f84fa495dde",
+   "size": 1030
+  },
+  {
+   "path": "axum/Cargo.toml",
+   "mode": "100644",
+   "type": "blob",
+   "sha": "20333333d07cea08f659508d64d9e600eb600319",
+   "size": 6874
+  },
+  {
+   "path": "axum/LICENSE",
+   "mode": "120000",
+   "type": "blob",
+   "sha": "ea5b60640b01f74e295037aa8a6b7d4ea278a739",
+   "size": 10
+  },
+  {
+   "path": "axum/src",
+   "mode": "040000",
+   "type": "tree",
+   "sha": "704e3b44d0d04056ef46ddff416819c864aea236"
+  },
+  {
+   "path": "axum/src/lib.rs",
+   "mode": "100644",
+   "type": "blob",
+   "sha": "4b7cfc4186cbf0a9afae9d15bf25f89ec7315a4e",
+   "size": 20333
+  },
+  {
+   "path": "axum/src/routing",
+   "mode": "040000",
+   "type": "tree",
+   "sha": "82fc326495fc254815738a7f160e3b6d1db1970d"
+  },
+  {
+   "path": "axum/src/routing/future.rs",
+   "mode": "100644",
+   "type": "blob",
+   "sha": "5c05bd3bfdf630e035717f1ae2fa7c077f62bd75",
+   "size": 134
+  },
+  {
+   "path": "axum/src/routing/method_routing.rs",
+   "mode": "100644",
+   "type": "blob",
+   "sha": "140507efb195fdad95cff26987b35ebab038d9e7",
+   "size": 54845
+  },
+  {
+   "path": "axum/src/routing/mod.rs",
+   "mode": "100644",
+   "type": "blob",
+   "sha": "9c068352eba8b44cdb7e9d99eb3a3eb91ff42165",
+   "size": 27716
+  },
+  {
+   "path": "axum/src/routing/tests",
+   "mode": "040000",
+   "type": "tree",
+   "sha": "d341c17db621b923109dd848197ac6fc24125ad8"
+  },
+  {
+   "path": "axum/src/routing/tests/mod.rs",
+   "mode": "100644",
+   "type": "blob",
+   "sha": "f72d466db59a6a48ecd1963509331a476eb66e31",
+   "size": 41234
+  },
+  {
+   "path": "bin",
+   "mode": "040000",
+   "type": "tree",
+   "sha": "6f0e3dad99908345f7439f8ffabdffc4b3a2c9b4"
+  },
+  {
+   "path": "bin/run.sh",
+   "mode": "100755",
+   "type": "blob",
+   "sha": "7f0e3dad99908345f7439f8ffabdffc4b3a2c9b4",
+   "size": 58
+  },
+  {
+   "path": "examples",
+   "mode": "040000",
+   "type": "tree",
+   "sha": "7298860dbee5220ce465bf2fb85e32b0a6881c56"
+  },
+  {
+   "path": "examples/hello-world",
+   "mode": "040000",
+   "type": "tree",
+   "sha": "7a78d1ece34408ba6c6ac9758af6602706ce3e67"
+  },
+  {
+   "path": "examples/hello-world/Cargo.toml",
+   "mode": "100644",
+   "type": "blob",
+   "sha": "6fbee18a76ace20a95a6f697eff3492eae23ce34",
+   "size": 186
+  },
+  {
+   "path": "examples/hello-world/src",
+   "mode": "040000",
+   "type": "tree",
+   "sha": "bab7553fc40ebb0e538b7ede95e94289e67f060f"
+  },
+  {
+   "path": "examples/hello-world/src/main.rs",
+   "mode": "100644",
+   "type": "blob",
+   "sha": "a0971bb74464abeca58518ed593dc8f422c3ed5b",
+   "size": 561
+  },
+  {
+   "path": "vendor",
+   "mode": "040000",
+   "type": "tree",
+   "sha": "1f0e3dad99908345f7439f8ffabdffc4b3a2c9b4"
+  },
+  {
+   "path": "vendor/fixtures",
+   "mode": "160000",
+   "type": "commit",
+   "sha": "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+  }
+ ],
+ "truncated": false
+}

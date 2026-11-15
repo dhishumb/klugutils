@@ -1,0 +1,9 @@
+{
+  "profile": "pluck-scratch",
+  "removed": [
+    {
+      "key": "MY_SECRET_THING",
+      "part": "env"
+    }
+  ]
+}

@@ -1,0 +1,14 @@
+# cargo-audit reads this file (.cargo/audit.toml). Each ignored advisory
+# has a one-line reason here and in docs/security.md.
+[advisories]
+ignore = [
+    # basic-toml is unmaintained (informational, no vulnerability). It is a
+    # build-time dependency of age's i18n proc macro (i18n-embed-fl), which
+    # parses age's own bundled i18n.toml at compile time; it is not linked
+    # into Pluck and never parses input at run time.
+    "RUSTSEC-2026-0374",
+    # proc-macro-error2 is unmaintained (informational, no vulnerability).
+    # Also only in i18n-embed-fl, a proc macro run by the compiler; not in
+    # the binary.
+    "RUSTSEC-2026-0173",
+]

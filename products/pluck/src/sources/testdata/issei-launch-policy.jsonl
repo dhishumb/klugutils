@@ -1,0 +1,9 @@
+{"apps":[{"app":"demo-api","argv":["npm","run","dev"],"debug_port":null,"kind":"node","port":4517,"role":"service"}],"type":"planned"}
+{"app":"demo-api","backed_up":true,"kept":3,"policy":"project-wins","type":"env"}
+{"app":"demo-api","pid":11065,"type":"spawned"}
+{"app":"demo-api","type":"up"}
+{"type":"all_up"}
+{"signal":"SIGTERM","type":"stopping"}
+{"culprits":[],"reason":"stopped","type":"teardown"}
+{"app":"demo-api","code":null,"signal":15,"type":"exited"}
+{"errors":[],"restored":1,"type":"down"}

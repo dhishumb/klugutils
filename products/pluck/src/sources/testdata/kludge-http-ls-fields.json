@@ -1,0 +1,42 @@
+[
+  {
+    "collection": "shop",
+    "folder": "orders/new",
+    "method": "POST",
+    "name": "POST /v1/items",
+    "path": "shop/orders/new/POST /v1/items",
+    "url": "https://h.test/v1/login"
+  },
+  {
+    "collection": "shop",
+    "folder": "orders/new",
+    "method": "POST",
+    "name": "second",
+    "path": "shop/orders/new/second",
+    "url": "https://h.test/v1/login"
+  },
+  {
+    "collection": "shop",
+    "folder": null,
+    "method": "POST",
+    "name": "GET a/b",
+    "path": "shop/GET a/b",
+    "url": "https://h.test/v1/login"
+  },
+  {
+    "collection": "shop",
+    "folder": null,
+    "method": "POST",
+    "name": "POST /v1/login",
+    "path": "shop/POST /v1/login",
+    "url": "https://h.test/v1/login"
+  },
+  {
+    "collection": "shop",
+    "folder": null,
+    "method": "POST",
+    "name": "POST /v1/login (2)",
+    "path": "shop/POST /v1/login (2)",
+    "url": "https://h.test/v1/login"
+  }
+]

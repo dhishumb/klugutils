@@ -1,0 +1,2 @@
+ask: code and notes unavailable: error sending request for url (http://127.0.0.1:1/api/embeddings)
+ask: nothing in the store matched; answering without context

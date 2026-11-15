@@ -1,0 +1,21 @@
+{"apps":[{"app":"demo-api","argv":["npm","run","start"],"debug_port":null,"kind":"node","port":4517,"role":"service"}],"type":"planned"}
+{"app":"demo-api","backed_up":true,"type":"env"}
+{"app":"demo-api","pid":42367,"type":"spawned"}
+{"app":"demo-api","line":"","stream":"stdout","type":"output"}
+{"app":"demo-api","line":"> demo-api@0.0.1 start","stream":"stdout","type":"output"}
+{"app":"demo-api","line":"> node server.js","stream":"stdout","type":"output"}
+{"app":"demo-api","line":"","stream":"stdout","type":"output"}
+{"app":"demo-api","line":"demo api listening on 127.0.0.1:4517","stream":"stdout","type":"output"}
+{"app":"demo-api","line":"a line on stderr","stream":"stderr","type":"output"}
+{"app":"demo-api","type":"up"}
+{"type":"all_up"}
+{"signal":"SIGTERM","type":"stopping"}
+{"culprits":[],"reason":"stopped","type":"teardown"}
+{"app":"demo-api","line":"demo api got SIGTERM","stream":"stdout","type":"output"}
+{"app":"demo-api","line":"npm notice","stream":"stderr","type":"output"}
+{"app":"demo-api","line":"npm notice New major version of npm available! 11.12.1 -> 12.2.2","stream":"stderr","type":"output"}
+{"app":"demo-api","line":"npm notice Changelog: https://github.com/npm/cli/releases/tag/v12.2.2","stream":"stderr","type":"output"}
+{"app":"demo-api","line":"npm notice To update run: npm install -g npm@12.2.2","stream":"stderr","type":"output"}
+{"app":"demo-api","line":"npm notice","stream":"stderr","type":"output"}
+{"app":"demo-api","code":0,"signal":null,"type":"exited"}
+{"errors":[],"restored":1,"type":"down"}

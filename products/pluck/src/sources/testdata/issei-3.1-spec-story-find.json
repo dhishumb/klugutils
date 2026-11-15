@@ -1,0 +1,5 @@
+[
+  {"_fixture": "Issei 3.1.0's `story find @<userid> --json` as shipped (tag v3.1.0, 68c1f2b), not a live read", "key": "PROJ-2134", "summary": "Retry the nightly flow sync", "status": "In Progress", "type": "Story", "assignee": "Fake User", "updated": "2026-11-11T18:02:00Z", "url": "https://jira.work.example/browse/PROJ-2134", "stored": false},
+  {"key": "DEMO-1", "summary": "Add a fake refund endpoint", "status": "To Do", "type": "Task", "assignee": "Fake User", "updated": "2026-11-10T09:00:00Z", "url": "https://jira.work.example/browse/DEMO-1", "stored": true},
+  {"key": "PROJ-77", "summary": "No status yet", "status": null, "type": null, "assignee": null, "updated": null, "url": "https://jira.work.example/browse/PROJ-77", "stored": false}
+]
