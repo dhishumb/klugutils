@@ -1,0 +1,21 @@
+# Changelog
+
+## v1.0.0 (2026-11-14)
+
+The first release under the version scheme the other tools use, made from
+the last commit before Yoink joins klugutils.
+
+- **Android:** `yoink-mobile` gates `arboard` to the targets that have it,
+  and the Android build script patches itself.
+- **README:** a banner. `dist/` is ignored.
+
+## v0.1.0 (2026-05-14)
+
+The first release:
+- **Interfaces:** a terminal UI and a scriptable CLI over one encrypted vault.
+- **Encryption:** Argon2id derives the key from the master password, and
+  ChaCha20-Poly1305 seals the vault, with the header bound as AAD.
+- **Organising entries:** categories, custom categories, tags and search.
+- **Safe saving:** atomic writes and a rotating backup.
+- **Builds** for macOS (Apple Silicon and Intel) and Windows, plus an
+  Android APK.
