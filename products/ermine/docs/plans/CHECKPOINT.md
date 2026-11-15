@@ -4,6 +4,14 @@ Plan: `docs/plans/road-to-1.0.md` (done). Now: 1.1.0, driven by the user's feedb
 
 ## State (2026-11-05)
 
+- **3.3.0** (2026-11-14): `:pane-fullscreen` (`⌘p f`, `<Space>f`), asked for through the
+  Pluck session before the move into the klugutils monorepo. State is `ChromeState::pane_fs`
+  (per window); `chrome.rs` has toggle/leave/check (`sync_chrome` ends it when its tab is
+  not current or not monocle) and the statusbar rule (shown only for command line, prompt,
+  message; decided before each frame). `fullscreen --leave` under it asks the page first.
+  Not run on macOS (a test instance going fullscreen would take the user's screen); the
+  smoke test covers it on megabox. A session saved while on stores monocle.
+
 - **3.2.0** (2026-11-13): extras' `:prs` renamed `:pr` (the user, through the Pluck
   session: ":pr please"); no alias kept, since a hidden command would need a new RPC
   field. The same thread's "lost pane close key" was a misremembered key: `⌘p x` and `⌘w`

@@ -138,7 +138,8 @@ commands. A tab has one or more panes (one web view each); commands that act on 
 page act on the focused pane of the current tab, `tab-*` commands on whole tabs:
 
 - `pane-new [URL]`, `pane-close [-f]`, `pane-focus [left|right|up|down|next|prev|master]`
-  (count repeats), `pane-zoom`, `pane-layout tile|monocle|toggle`, `pane-promote`,
+  (count repeats), `pane-zoom`, `pane-fullscreen` (since 3.3; `<Meta-p>f`, `<Space>f`),
+  `pane-layout tile|monocle|toggle`, `pane-promote`,
   `pane-ratio [N|+|-]`, `pane-masters [N|+|-]`, `pane-break`, `pane-move [INDEX|new]`
   (asks without an index), `pane-rename [NAME]`;
 - `tab-merge [INDEX]` (asks without an index), `tab-rename [NAME]`;

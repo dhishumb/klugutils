@@ -1453,6 +1453,7 @@ impl Shell {
                 self.stats.redraws += 1;
                 self.report_stats();
                 self.state.mode = self.core.modeman.mode;
+                self.pane_fullscreen_statusbar();
                 let started = Instant::now();
                 let pal = &self.core.palette;
                 if let Some(mut out) = self
@@ -1531,12 +1532,17 @@ impl Shell {
             (0.0, downloads)
         };
         let top = tab_top + dl_top;
+        let statusbar = if self.state.statusbar_shown {
+            STATUSBAR_H as f64
+        } else {
+            0.0
+        };
         Rect {
             x: 0,
             y: top as i32,
             width: size.width as i32,
-            height: (size.height - top - STATUSBAR_H as f64 - tab_bottom - dl_bottom - completion)
-                .max(1.0) as i32,
+            height: (size.height - top - statusbar - tab_bottom - dl_bottom - completion).max(1.0)
+                as i32,
         }
     }
 
@@ -2153,6 +2159,7 @@ impl Shell {
 
     /// Mirror the tab list and the current tab into the chrome state.
     fn sync_chrome(&mut self) {
+        self.pane_fullscreen_check();
         if self.update_tabbar() {
             self.relayout();
         }
@@ -3295,8 +3302,20 @@ impl Shell {
             // `--leave` (Escape in normal mode) leaves only fullscreen a page asked for, as in
             // qutebrowser: a video's or a slideshow's element fullscreen. It used to take the
             // window out of fullscreen too, which `window.fullscreen` users hit at every Escape.
-            "fullscreen" if args.flag("leave") => {
+            "fullscreen" if args.flag("leave") && self.state.pane_fs.is_none() => {
                 self.eval_js("document.fullscreenElement && document.exitFullscreen()");
+            }
+            // Under `pane-fullscreen` Escape first ends a page's own fullscreen (a video),
+            // and only when there was none the pane's.
+            "fullscreen" if args.flag("leave") => {
+                self.eval_js_result(
+                    "document.fullscreenElement ? (document.exitFullscreen(), true) : false",
+                    |s, r| {
+                        if !matches!(r, Ok(serde_json::Value::Bool(true))) {
+                            s.pane_fullscreen_leave();
+                        }
+                    },
+                );
             }
             "fullscreen" => {
                 if let Some(w) = &self.window {
@@ -3809,9 +3828,9 @@ impl Shell {
                 self.open_tab("https://github.com/dhishumb/ermine/issues/new", false, pos);
             }
             "config-clear" => self.cmd_config_clear(args.flag("save")),
-            "pane-new" | "pane-close" | "pane-focus" | "pane-zoom" | "pane-layout"
-            | "pane-promote" | "pane-ratio" | "pane-masters" | "pane-break" | "pane-move"
-            | "tab-merge" | "pane-rename" | "tab-rename" => self.cmd_pane(&inv),
+            "pane-new" | "pane-close" | "pane-focus" | "pane-zoom" | "pane-fullscreen"
+            | "pane-layout" | "pane-promote" | "pane-ratio" | "pane-masters" | "pane-break"
+            | "pane-move" | "tab-merge" | "pane-rename" | "tab-rename" => self.cmd_pane(&inv),
             "tab-discard" => self.cmd_tab_discard(&inv),
             "retention-forget" => self.cmd_retention_forget(args.pos(0)),
             "password-fill" => self.cmd_password_fill(args.flag("username-only")),

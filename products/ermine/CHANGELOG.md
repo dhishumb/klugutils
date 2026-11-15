@@ -9,6 +9,36 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+## [3.3.0] — 2026-11-14
+
+### Added
+
+- `:pane-fullscreen` (`⌘p f`, `<Space>f`; Linux `Alt-p f`): the focused pane alone on the
+  whole screen. Zoom (`⌘z`) showed one pane but kept the window, the tab bar and the
+  statusbar; this takes the window fullscreen and hides both bars, in one key. The same
+  key, or `<Escape>` in normal mode, puts back what was there: the tab's layout (tile or
+  monocle), the window (it stays fullscreen if it already was, as with
+  `window.fullscreen` or F11) and the bars.
+  - The statusbar comes back for as long as it has something to show: the command line
+    (`:`, `/`, `o`), a prompt, or a new message for 3 seconds. The keyhint sheet and
+    completion work as usual.
+  - A page's own fullscreen (a video) is left alone and now covers the whole screen.
+    `<Escape>` ends the page's fullscreen first; the next one ends the pane's.
+  - It belongs to its tab. Switching to another tab, opening a tab in the foreground or
+    closing the tab ends it and restores everything; so does `⌘z` or `:pane-layout`
+    (which keep the layout they chose). Closing the pane shows the tab's next pane
+    fullscreen; a background tab changes nothing.
+  - A session saved while it is on (quit, `:session-save`, an upgrade) records the tab
+    as monocle: the layout from before is not kept across a restart.
+
+### Fixed
+
+- In monocle, a focus report from Chromium for one of the hidden panes made that pane
+  the tab's focused one while another stayed on screen: commands then acted on a page
+  nobody saw. Seen on X11 without a window manager, where views mapped and unmapped under
+  the pointer report focus (`:pane-zoom` twice, then `:pane-fullscreen`). Such a report
+  is now ignored and the keyboard returns to the pane in sight.
+
 ## [3.2.0] — 2026-11-13
 
 ### Upgrading

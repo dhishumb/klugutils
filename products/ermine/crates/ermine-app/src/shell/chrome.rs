@@ -5,6 +5,9 @@
 use super::*;
 use ermine_core::keyhint;
 
+/// How long a new message keeps the statusbar up under `pane-fullscreen`.
+const FS_MESSAGE: Duration = Duration::from_secs(3);
+
 impl Shell {
     // --- keyhint ----------------------------------------------------------------------------
 
@@ -66,10 +69,114 @@ impl Shell {
         })
     }
 
+    // --- pane-fullscreen -------------------------------------------------------------------
+
+    /// `pane-fullscreen`: the focused pane alone (monocle), the window fullscreen, no tab
+    /// bar and no statusbar; again, everything back as it was. It belongs to the tab it
+    /// was turned on in (`pane_fullscreen_check`).
+    pub(super) fn pane_fullscreen_toggle(&mut self) {
+        if self.state.pane_fs.is_some() {
+            return self.pane_fullscreen_leave();
+        }
+        let Some(tab) = self.tabs.get_mut(self.current) else {
+            return;
+        };
+        let fs = ui::PaneFs {
+            tab: tab.id(),
+            layout: tab.layout(),
+            window_fullscreen: self
+                .window
+                .as_ref()
+                .is_some_and(|w| w.fullscreen().is_some()),
+        };
+        tab.set_layout(Layout::Monocle);
+        if let Some(w) = self.window.as_ref().filter(|_| !fs.window_fullscreen) {
+            w.set_fullscreen(Some(Fullscreen::Borderless(None)));
+        }
+        tracing::debug!(tab = fs.tab, "pane-fullscreen on");
+        self.state.pane_fs = Some(fs);
+        // A message from before is old news: only new ones bring the statusbar back.
+        self.state.fs_message = self.state.message.clone();
+        self.state.fs_message_until = None;
+        self.pane_fullscreen_statusbar();
+        self.update_tabbar();
+        self.panes_changed();
+    }
+
+    /// End `pane-fullscreen`: the tab's layout (unless it was changed meanwhile), the
+    /// window's fullscreen state and the bars come back.
+    pub(super) fn pane_fullscreen_leave(&mut self) {
+        let Some(fs) = self.state.pane_fs.take() else {
+            return;
+        };
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id() == fs.tab)
+            && tab.layout() == Layout::Monocle
+        {
+            tab.set_layout(fs.layout);
+        }
+        if let Some(w) = self.window.as_ref().filter(|_| !fs.window_fullscreen) {
+            w.set_fullscreen(None);
+        }
+        tracing::debug!(tab = fs.tab, "pane-fullscreen off");
+        self.state.statusbar_shown = true;
+        self.update_tabbar();
+        self.panes_changed();
+    }
+
+    /// It ends by itself when its tab is no longer the current one (a tab switch, a new
+    /// tab, the tab closed) or no longer monocle (`pane-zoom`, `pane-layout`).
+    pub(super) fn pane_fullscreen_check(&mut self) {
+        let Some(fs) = self.state.pane_fs else {
+            return;
+        };
+        let holds = self
+            .tabs
+            .get(self.current)
+            .is_some_and(|t| t.id() == fs.tab && t.layout() == Layout::Monocle);
+        if !holds {
+            self.pane_fullscreen_leave();
+        }
+    }
+
+    /// Under `pane-fullscreen` the statusbar shows only while it has something to say: the
+    /// command line, a prompt, a new message for 3 s (a message otherwise
+    /// stays until cleared, which would keep the bar up for good). Runs before every frame.
+    pub(super) fn pane_fullscreen_statusbar(&mut self) {
+        let now = Instant::now();
+        let mut message = false;
+        if self.state.pane_fs.is_some() {
+            if self.state.message != self.state.fs_message {
+                self.state.fs_message = self.state.message.clone();
+                self.state.fs_message_until =
+                    self.state.message.is_some().then(|| now + FS_MESSAGE);
+            }
+            if let Some(until) = self.state.fs_message_until.filter(|t| *t > now) {
+                message = true;
+                // Come back when it runs out (`redraw_tick`).
+                let at = self.state.redraw_at.map_or(until, |t| t.min(until));
+                self.state.redraw_at = Some(at);
+            }
+        }
+        let shown = self.state.pane_fs.is_none()
+            || matches!(
+                self.core.modeman.mode,
+                KeyMode::Command | KeyMode::Prompt | KeyMode::Yesno
+            )
+            || message
+            || self.state.prompt.is_some();
+        if shown != self.state.statusbar_shown {
+            self.state.statusbar_shown = shown;
+            self.relayout();
+        }
+    }
+
     // --- tab bar ----------------------------------------------------------------------------
 
     /// `tabs.show` for the active window, now.
     fn tabbar_visible(&self) -> bool {
+        if self.state.pane_fs.is_some() {
+            return false;
+        }
         match self.core.config.get_string("tabs.show").as_str() {
             "never" => false,
             "multiple" => self.tabs.len() > 1,
