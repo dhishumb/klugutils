@@ -1,0 +1,289 @@
+//! klug: installs the klugutils tenants through their own installers, keeps
+//! a registry of what this machine has, and proves with snapshot/verify that
+//! nothing visible changed. See docs/PLAN.md and docs/klug-phase2.md.
+
+pub mod install;
+pub mod live;
+pub mod manifest;
+pub mod plan;
+pub mod probe;
+pub mod registry;
+pub mod snapshot;
+pub mod sync;
+pub mod util;
+
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::Command;
+
+use manifest::Manifest;
+use registry::Registry;
+use util::{Result, timestamp};
+
+/// Where klug works and what it may touch.
+pub struct Ctx {
+    /// The klugutils checkout (klug.toml, products/).
+    pub repo: PathBuf,
+    /// The user's home: `~/` in klug.toml.
+    pub home: PathBuf,
+    /// The registry, logs and snapshots (`KLUG_HOME`, default ~/.klugutils).
+    pub klug_home: PathBuf,
+    /// Set in every child process, over klug's own environment (tests).
+    pub env: Vec<(String, String)>,
+    pub probe: Box<dyn probe::Probe>,
+    /// Show installer output on the terminal as well as in the log.
+    pub echo: bool,
+    /// `macos` or `linux`.
+    pub os: String,
+}
+
+impl Ctx {
+    /// A variable from `env`, else from klug's environment.
+    pub fn var(&self, key: &str) -> Option<String> {
+        self.env
+            .iter()
+            .rev()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.clone())
+            .or_else(|| std::env::var(key).ok())
+    }
+
+    pub fn child_env(&self, cmd: &mut Command) {
+        for (k, v) in &self.env {
+            cmd.env(k, v);
+        }
+    }
+}
+
+pub const USAGE: &str = "\
+klug: install the klugutils tenants, only what changed
+
+usage: klug <command> [args]
+
+  status [--json]          each tenant: selected, installed, pinned, changed, state
+  select <t...>            install these tenants on this machine
+  deselect <t...>          leave these tenants alone on this machine
+  adopt [t...]             record what is installed when it is the pinned version (runs nothing)
+  plan [t...]              what install would do, in order, and why (touches nothing)
+  install [t...] [--dry-run]
+                           run the plan through each tenant's scripts/install.sh
+  history                  the runs and their steps
+  snapshot [name]          record the visible surface (default name before-<date>)
+  verify [name]            compare the surface with a snapshot (default the newest)
+  sync <t> <tag>           git subtree pull a tenant's tag into products/<t>
+
+environment: KLUG_HOME (default ~/.klugutils), KEEP_BUILD=1 keeps build dirs
+";
+
+fn w(e: std::io::Error) -> String {
+    e.to_string()
+}
+
+/// Runs a klug command; returns its exit code.
+pub fn run(args: &[String], ctx: &Ctx, out: &mut dyn Write) -> i32 {
+    match dispatch(args, ctx, out) {
+        Ok(code) => code,
+        Err(e) => {
+            let _ = writeln!(out, "klug: {e}");
+            2
+        }
+    }
+}
+
+fn names(args: &[String]) -> Result<Vec<String>> {
+    for a in args {
+        if a.starts_with('-') {
+            return Err(format!("unknown option {a}\n\n{USAGE}"));
+        }
+    }
+    Ok(args.to_vec())
+}
+
+fn dispatch(args: &[String], ctx: &Ctx, out: &mut dyn Write) -> Result<i32> {
+    let Some((cmd, rest)) = args.split_first() else {
+        write!(out, "{USAGE}").map_err(w)?;
+        return Ok(2);
+    };
+    match cmd.as_str() {
+        "help" | "-h" | "--help" => {
+            write!(out, "{USAGE}").map_err(w)?;
+            Ok(0)
+        }
+        "--version" | "version" => {
+            writeln!(out, "klug {}", env!("CARGO_PKG_VERSION")).map_err(w)?;
+            Ok(0)
+        }
+        "status" => {
+            let json = rest.iter().any(|a| a == "--json");
+            names(
+                &rest
+                    .iter()
+                    .filter(|a| *a != "--json")
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            )?;
+            status(ctx, out, json)
+        }
+        "select" | "deselect" => {
+            let ts = names(rest)?;
+            if ts.is_empty() {
+                return Err(format!("{cmd} needs tenant names"));
+            }
+            select(ctx, out, &ts, cmd == "select")
+        }
+        "adopt" => install::adopt(ctx, out, &names(rest)?),
+        "plan" => {
+            let m = Manifest::load(&ctx.repo)?;
+            let reg = Registry::open_read(&ctx.klug_home)?;
+            let p = plan::make(ctx, &m, &reg, &names(rest)?)?;
+            install::show_plan(out, &p)?;
+            Ok(0)
+        }
+        "install" => {
+            let dry = rest.iter().any(|a| a == "--dry-run");
+            let ts: Vec<String> = rest.iter().filter(|a| *a != "--dry-run").cloned().collect();
+            install::install(ctx, out, &names(&ts)?, dry)
+        }
+        "history" => history(ctx, out),
+        "snapshot" | "verify" => {
+            let ts = names(rest)?;
+            if ts.len() > 1 {
+                return Err(format!("{cmd} takes at most one name"));
+            }
+            let name = ts.first().map(String::as_str);
+            if cmd == "snapshot" {
+                snapshot::snapshot(ctx, out, name)
+            } else {
+                snapshot::verify(ctx, out, name)
+            }
+        }
+        "sync" => match names(rest)?.as_slice() {
+            [t, tag] => sync::sync(ctx, out, t, tag),
+            _ => Err("usage: klug sync <tenant> <tag>".to_string()),
+        },
+        other => Err(format!("unknown command {other}\n\n{USAGE}")),
+    }
+}
+
+fn status(ctx: &Ctx, out: &mut dyn Write, json: bool) -> Result<i32> {
+    let m = Manifest::load(&ctx.repo)?;
+    let reg = Registry::open_read(&ctx.klug_home)?;
+    let mut rows = Vec::new();
+    for n in m.names() {
+        let t = m.get(&n)?;
+        let i = live::Info::gather(ctx, &reg, &n, t)?;
+        rows.push(serde_json::json!({
+            "tenant": n,
+            "selected": i.selected,
+            "installed": i.installed,
+            "pinned": t.tag,
+            "changed": i.changed(),
+            "state": i.state(),
+        }));
+    }
+    if json {
+        let s = serde_json::to_string_pretty(&rows).map_err(|e| e.to_string())?;
+        writeln!(out, "{s}").map_err(w)?;
+        return Ok(0);
+    }
+    writeln!(
+        out,
+        "{:<8} {:<9} {:<10} {:<9} {:<8} state",
+        "tenant", "selected", "installed", "pinned", "changed"
+    )
+    .map_err(w)?;
+    for r in rows {
+        let changed = match r["changed"].as_bool() {
+            Some(true) => "yes",
+            Some(false) => "no",
+            None => "-",
+        };
+        writeln!(
+            out,
+            "{:<8} {:<9} {:<10} {:<9} {:<8} {}",
+            r["tenant"].as_str().unwrap_or(""),
+            if r["selected"].as_bool() == Some(true) {
+                "yes"
+            } else {
+                "no"
+            },
+            r["installed"].as_str().unwrap_or("-"),
+            r["pinned"].as_str().unwrap_or(""),
+            changed,
+            r["state"].as_str().unwrap_or("")
+        )
+        .map_err(w)?;
+    }
+    Ok(0)
+}
+
+fn select(ctx: &Ctx, out: &mut dyn Write, ts: &[String], on: bool) -> Result<i32> {
+    let m = Manifest::load(&ctx.repo)?;
+    for t in ts {
+        let tenant = m.get(t)?;
+        if on && !tenant.allowed_on(&ctx.os) {
+            return Err(format!(
+                "{t} is not for {} (platforms in klug.toml)",
+                ctx.os
+            ));
+        }
+    }
+    let reg = Registry::open(&ctx.klug_home)?;
+    for t in ts {
+        reg.set_selected(t, on)?;
+    }
+    writeln!(
+        out,
+        "{}: {}",
+        if on { "selected" } else { "deselected" },
+        ts.join(" ")
+    )
+    .map_err(w)?;
+    Ok(0)
+}
+
+fn history(ctx: &Ctx, out: &mut dyn Write) -> Result<i32> {
+    let reg = Registry::open_read(&ctx.klug_home)?;
+    let runs = reg.runs()?;
+    if runs.is_empty() {
+        writeln!(out, "no runs yet").map_err(w)?;
+    }
+    for r in runs {
+        let took = r
+            .finished
+            .map(|f| format!(", {}s", f - r.started))
+            .unwrap_or_default();
+        writeln!(
+            out,
+            "run {}  {}  {}  {}{took}  ({})",
+            r.id,
+            timestamp(r.started),
+            r.command,
+            r.result.as_deref().unwrap_or("unfinished"),
+            r.host
+        )
+        .map_err(w)?;
+        for s in reg.steps(r.id)? {
+            let log = s
+                .log_path
+                .map(|p| {
+                    format!(
+                        "  log: {}",
+                        util::tilde(std::path::Path::new(&p), &ctx.home)
+                    )
+                })
+                .unwrap_or_default();
+            writeln!(
+                out,
+                "  {:<8} {} -> {}  {}  {}s{log}",
+                s.tenant,
+                s.from_version.as_deref().unwrap_or("none"),
+                s.to_version.as_deref().unwrap_or("none"),
+                s.result,
+                s.seconds
+            )
+            .map_err(w)?;
+        }
+    }
+    Ok(0)
+}

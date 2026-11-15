@@ -1,0 +1,707 @@
+//! `klug snapshot` and `klug verify`: the visible surface, per "The rule"
+//! in docs/PLAN.md, recorded and compared.
+//!
+//! Recorded: each binary (where it lives, its version, size, sha256,
+//! signature), each .app (version, signature), LaunchAgent plists and
+//! systemd units (mode, sha256), sockets (present or not), config files
+//! (mode, sha256), config and data directories (their top-level names, modes
+//! and sizes; nothing inside a store is read) and Keychain items (whether
+//! they exist; never a value).
+
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::Ctx;
+use crate::live::version_of;
+use crate::manifest::Manifest;
+use crate::registry::Registry;
+use crate::util::{Result, expand, hostname, now_secs, private_dir, sha256_file, timestamp};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Snapshot {
+    pub name: String,
+    pub created: String,
+    pub host: String,
+    pub os: String,
+    pub entries: Vec<Entry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DirItem {
+    pub name: String,
+    pub kind: String,
+    pub mode: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Entry {
+    Binary {
+        tenant: String,
+        path: String,
+        exists: bool,
+        link: Option<String>,
+        version: Option<String>,
+        size: Option<u64>,
+        sha256: Option<String>,
+        signature: Option<String>,
+    },
+    App {
+        tenant: String,
+        path: String,
+        exists: bool,
+        version: Option<String>,
+        signature: Option<String>,
+    },
+    Agent {
+        tenant: String,
+        label: String,
+        path: String,
+        exists: bool,
+        mode: Option<String>,
+        sha256: Option<String>,
+    },
+    Systemd {
+        tenant: String,
+        unit: String,
+        path: String,
+        exists: bool,
+        mode: Option<String>,
+        sha256: Option<String>,
+    },
+    Socket {
+        tenant: String,
+        path: String,
+        exists: bool,
+    },
+    File {
+        tenant: String,
+        path: String,
+        exists: bool,
+        mode: Option<String>,
+        sha256: Option<String>,
+    },
+    Dir {
+        tenant: String,
+        path: String,
+        exists: bool,
+        mode: Option<String>,
+        items: Vec<DirItem>,
+    },
+    Keychain {
+        tenant: String,
+        service: String,
+        account: String,
+        exists: bool,
+    },
+}
+
+impl Entry {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Entry::Binary { .. } => "binary",
+            Entry::App { .. } => "app",
+            Entry::Agent { .. } => "agent",
+            Entry::Systemd { .. } => "systemd",
+            Entry::Socket { .. } => "socket",
+            Entry::File { .. } => "file",
+            Entry::Dir { .. } => "dir",
+            Entry::Keychain { .. } => "keychain",
+        }
+    }
+
+    /// What identifies the entry across snapshots, as printed.
+    pub fn key(&self) -> String {
+        let (tenant, what) = match self {
+            Entry::Binary { tenant, path, .. }
+            | Entry::App { tenant, path, .. }
+            | Entry::Socket { tenant, path, .. }
+            | Entry::File { tenant, path, .. }
+            | Entry::Dir { tenant, path, .. } => (tenant, path.clone()),
+            Entry::Agent { tenant, label, .. } => (tenant, label.clone()),
+            Entry::Systemd { tenant, unit, .. } => (tenant, unit.clone()),
+            Entry::Keychain {
+                tenant,
+                service,
+                account,
+                ..
+            } => (tenant, format!("{service} / {account}")),
+        };
+        format!("{tenant} {} {what}", self.kind())
+    }
+}
+
+fn mode_of(md: &std::fs::Metadata) -> String {
+    format!("{:04o}", md.mode() & 0o7777)
+}
+
+fn file_facts(path: &Path) -> (bool, Option<String>, Option<String>) {
+    match std::fs::metadata(path) {
+        Ok(md) if md.is_file() => (true, Some(mode_of(&md)), sha256_file(path).ok()),
+        Ok(md) => (true, Some(mode_of(&md)), None),
+        Err(_) => (false, None, None),
+    }
+}
+
+/// `CFBundleShortVersionString` from an XML Info.plist; a binary one goes
+/// through plutil first (macOS).
+fn app_version(app: &Path) -> Option<String> {
+    let plist = app.join("Contents/Info.plist");
+    let bytes = std::fs::read(&plist).ok()?;
+    let text = if bytes.starts_with(b"bplist") {
+        let out = std::process::Command::new("/usr/bin/plutil")
+            .args(["-convert", "xml1", "-o", "-"])
+            .arg(&plist)
+            .output()
+            .ok()?;
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    } else {
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+    let at = text.find("<key>CFBundleShortVersionString</key>")?;
+    let rest = &text[at..];
+    let start = rest.find("<string>")? + "<string>".len();
+    let end = rest[start..].find("</string>")?;
+    Some(rest[start..start + end].trim().to_string())
+}
+
+fn dir_entry(tenant: &str, shown: &str, path: &Path) -> Entry {
+    let Ok(md) = std::fs::metadata(path) else {
+        return Entry::Dir {
+            tenant: tenant.to_string(),
+            path: shown.to_string(),
+            exists: false,
+            mode: None,
+            items: vec![],
+        };
+    };
+    let mut items = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(path) {
+        for e in rd.flatten() {
+            let Ok(m) = e.path().symlink_metadata() else {
+                continue;
+            };
+            let ft = m.file_type();
+            let kind = if ft.is_symlink() {
+                "link"
+            } else if ft.is_dir() {
+                "dir"
+            } else if ft.is_file() {
+                "file"
+            } else if ft.is_socket() {
+                "socket"
+            } else {
+                "other"
+            };
+            items.push(DirItem {
+                name: e.file_name().to_string_lossy().into_owned(),
+                kind: kind.to_string(),
+                mode: mode_of(&m),
+                size: ft.is_file().then_some(m.len()),
+            });
+        }
+    }
+    items.sort_by(|a, b| a.name.cmp(&b.name));
+    Entry::Dir {
+        tenant: tenant.to_string(),
+        path: shown.to_string(),
+        exists: true,
+        mode: Some(mode_of(&md)),
+        items,
+    }
+}
+
+fn config_entry(tenant: &str, shown: &str, path: &Path) -> Entry {
+    if path.is_dir() {
+        return dir_entry(tenant, shown, path);
+    }
+    let (exists, mode, sha256) = file_facts(path);
+    Entry::File {
+        tenant: tenant.to_string(),
+        path: shown.to_string(),
+        exists,
+        mode,
+        sha256,
+    }
+}
+
+/// The surface as it is now, for the selected tenants (and `[klug] config`).
+pub fn take(ctx: &Ctx, m: &Manifest, reg: &Registry) -> Result<Vec<Entry>> {
+    let mac = ctx.os == "macos";
+    let mut entries = Vec::new();
+    for p in &m.klug.config {
+        entries.push(config_entry("shared", p, &expand(p, &ctx.home)));
+    }
+    for name in m.names() {
+        let t = m.get(&name)?;
+        let selected =
+            reg.tenant(&name)?.and_then(|r| r.selected).unwrap_or(true) && t.allowed_on(&ctx.os);
+        if !selected {
+            continue;
+        }
+        let tenant = name.as_str();
+        for b in &t.binaries {
+            let path = expand(b, &ctx.home);
+            let lmd = path.symlink_metadata().ok();
+            let link = lmd
+                .as_ref()
+                .filter(|m| m.file_type().is_symlink())
+                .and_then(|_| std::fs::read_link(&path).ok())
+                .map(|l| l.display().to_string());
+            let md = std::fs::metadata(&path).ok();
+            let exists = md.is_some();
+            entries.push(Entry::Binary {
+                tenant: tenant.to_string(),
+                path: b.clone(),
+                exists,
+                link,
+                version: if exists {
+                    version_of(ctx, &[b.clone(), "--version".to_string()])
+                } else {
+                    None
+                },
+                size: md.as_ref().map(|m| m.len()),
+                sha256: if exists {
+                    sha256_file(&path).ok()
+                } else {
+                    None
+                },
+                signature: if exists {
+                    ctx.probe.signature(&path)
+                } else {
+                    None
+                },
+            });
+        }
+        if mac {
+            for a in &t.apps {
+                let path = expand(a, &ctx.home);
+                let exists = path.is_dir();
+                entries.push(Entry::App {
+                    tenant: tenant.to_string(),
+                    path: a.clone(),
+                    exists,
+                    version: if exists { app_version(&path) } else { None },
+                    signature: if exists {
+                        ctx.probe.signature(&path)
+                    } else {
+                        None
+                    },
+                });
+            }
+            for label in &t.agents {
+                let shown = format!("~/Library/LaunchAgents/{label}.plist");
+                let (exists, mode, sha256) = file_facts(&expand(&shown, &ctx.home));
+                entries.push(Entry::Agent {
+                    tenant: tenant.to_string(),
+                    label: label.clone(),
+                    path: shown,
+                    exists,
+                    mode,
+                    sha256,
+                });
+            }
+            for (service, account) in &t.keychain {
+                entries.push(Entry::Keychain {
+                    tenant: tenant.to_string(),
+                    service: service.clone(),
+                    account: account.clone(),
+                    exists: ctx.probe.keychain_item_exists(service, account)?,
+                });
+            }
+        } else {
+            for unit in &t.systemd {
+                let shown = format!("~/.config/systemd/user/{unit}");
+                let (exists, mode, sha256) = file_facts(&expand(&shown, &ctx.home));
+                entries.push(Entry::Systemd {
+                    tenant: tenant.to_string(),
+                    unit: unit.clone(),
+                    path: shown,
+                    exists,
+                    mode,
+                    sha256,
+                });
+            }
+        }
+        for s in &t.sockets {
+            let exists = expand(s, &ctx.home)
+                .symlink_metadata()
+                .map(|m| m.file_type().is_socket())
+                .unwrap_or(false);
+            entries.push(Entry::Socket {
+                tenant: tenant.to_string(),
+                path: s.clone(),
+                exists,
+            });
+        }
+        for c in &t.config {
+            entries.push(config_entry(tenant, c, &expand(c, &ctx.home)));
+        }
+    }
+    Ok(entries)
+}
+
+fn snapshots_dir(ctx: &Ctx) -> PathBuf {
+    ctx.klug_home.join("snapshots")
+}
+
+fn check_name(name: &str) -> Result<()> {
+    let ok = !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+        && !name.starts_with('.');
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "snapshot name {name:?}: use letters, digits, '-', '_' and '.'"
+        ))
+    }
+}
+
+/// Counts per kind, in a fixed order.
+pub fn counts(entries: &[Entry]) -> Vec<(&'static str, usize)> {
+    let kinds = [
+        "binary", "app", "agent", "systemd", "socket", "file", "dir", "keychain",
+    ];
+    kinds
+        .iter()
+        .map(|k| (*k, entries.iter().filter(|e| e.kind() == *k).count()))
+        .filter(|(_, n)| *n > 0)
+        .collect()
+}
+
+pub fn snapshot(ctx: &Ctx, out: &mut dyn Write, name: Option<&str>) -> Result<i32> {
+    let w = |e: std::io::Error| e.to_string();
+    let now = now_secs();
+    let name = name
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("before-{}", crate::util::local_date()));
+    check_name(&name)?;
+    let m = Manifest::load(&ctx.repo)?;
+    let reg = Registry::open_read(&ctx.klug_home)?;
+    let entries = take(ctx, &m, &reg)?;
+    let snap = Snapshot {
+        name: name.clone(),
+        created: timestamp(now),
+        host: hostname(),
+        os: ctx.os.clone(),
+        entries,
+    };
+    let dir = snapshots_dir(ctx);
+    private_dir(&ctx.klug_home)?;
+    private_dir(&dir)?;
+    let file = dir.join(format!("{name}.json"));
+    let json = serde_json::to_string_pretty(&snap).map_err(|e| e.to_string())?;
+    crate::util::write_private(&file, json.as_bytes())?;
+    let summary: Vec<String> = counts(&snap.entries)
+        .iter()
+        .map(|(k, n)| format!("{n} {k}"))
+        .collect();
+    writeln!(
+        out,
+        "snapshot {name}: {} entries ({}), {} bytes, {}",
+        snap.entries.len(),
+        summary.join(", "),
+        json.len(),
+        crate::util::tilde(&file, &ctx.home)
+    )
+    .map_err(w)?;
+    Ok(0)
+}
+
+/// The newest snapshot's name.
+fn newest(ctx: &Ctx) -> Result<String> {
+    let dir = snapshots_dir(ctx);
+    let rd =
+        std::fs::read_dir(&dir).map_err(|_| "no snapshots yet: run `klug snapshot`".to_string())?;
+    rd.flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .max()
+        .and_then(|(_, p)| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
+        .ok_or_else(|| "no snapshots yet: run `klug snapshot`".to_string())
+}
+
+#[derive(Default)]
+struct Diff {
+    failures: Vec<String>,
+    expected: Vec<String>,
+}
+
+fn opt(v: &Option<String>) -> &str {
+    v.as_deref().unwrap_or("none")
+}
+
+fn short(h: &Option<String>) -> String {
+    h.as_deref()
+        .map(|h| h[..h.len().min(12)].to_string())
+        .unwrap_or_else(|| "none".to_string())
+}
+
+/// Compares one entry. Gone is a failure; appeared is noted.
+fn compare(before: &Entry, now: &Entry, d: &mut Diff) {
+    let key = before.key();
+    let (fails, expect) = changes(before, now);
+    d.failures
+        .extend(fails.into_iter().map(|f| format!("{key}: {f}")));
+    d.expected
+        .extend(expect.into_iter().map(|e| format!("{key}: {e}")));
+}
+
+/// Existence first: gone fails, appeared is expected. True when it differs.
+fn existence(e0: bool, e1: bool, fails: &mut Vec<String>, expect: &mut Vec<String>) -> bool {
+    if e0 == e1 {
+        return false;
+    }
+    if e0 {
+        fails.push("missing".to_string());
+    } else {
+        expect.push("appeared".to_string());
+    }
+    true
+}
+
+/// (failures, expected differences) between two states of one entry.
+fn changes(before: &Entry, now: &Entry) -> (Vec<String>, Vec<String>) {
+    let mut fails: Vec<String> = Vec::new();
+    let mut expect: Vec<String> = Vec::new();
+    match (before, now) {
+        (
+            Entry::Binary {
+                exists: e0,
+                link: l0,
+                version: v0,
+                size: s0,
+                sha256: h0,
+                signature: g0,
+                ..
+            },
+            Entry::Binary {
+                exists: e1,
+                link: l1,
+                version: v1,
+                size: s1,
+                sha256: h1,
+                signature: g1,
+                ..
+            },
+        ) => {
+            if existence(*e0, *e1, &mut fails, &mut expect) {
+                return (fails, expect);
+            }
+            if l0 != l1 {
+                fails.push(format!("link {} -> {}", opt(l0), opt(l1)));
+            }
+            if v0 != v1 {
+                fails.push(format!("version {} -> {}", opt(v0), opt(v1)));
+            }
+            if h0 != h1 {
+                expect.push(format!("sha256 {} -> {}", short(h0), short(h1)));
+            }
+            if s0 != s1 {
+                expect.push(format!("size {} -> {}", s0.unwrap_or(0), s1.unwrap_or(0)));
+            }
+            if g0 != g1 {
+                expect.push(format!("signature {} -> {}", opt(g0), opt(g1)));
+            }
+        }
+        (
+            Entry::App {
+                exists: e0,
+                version: v0,
+                signature: g0,
+                ..
+            },
+            Entry::App {
+                exists: e1,
+                version: v1,
+                signature: g1,
+                ..
+            },
+        ) => {
+            if existence(*e0, *e1, &mut fails, &mut expect) {
+                return (fails, expect);
+            }
+            if v0 != v1 {
+                fails.push(format!("version {} -> {}", opt(v0), opt(v1)));
+            }
+            if g0 != g1 {
+                expect.push(format!("signature {} -> {}", opt(g0), opt(g1)));
+            }
+        }
+        (
+            Entry::Agent {
+                exists: e0,
+                mode: m0,
+                sha256: h0,
+                ..
+            },
+            Entry::Agent {
+                exists: e1,
+                mode: m1,
+                sha256: h1,
+                ..
+            },
+        )
+        | (
+            Entry::Systemd {
+                exists: e0,
+                mode: m0,
+                sha256: h0,
+                ..
+            },
+            Entry::Systemd {
+                exists: e1,
+                mode: m1,
+                sha256: h1,
+                ..
+            },
+        )
+        | (
+            Entry::File {
+                exists: e0,
+                mode: m0,
+                sha256: h0,
+                ..
+            },
+            Entry::File {
+                exists: e1,
+                mode: m1,
+                sha256: h1,
+                ..
+            },
+        ) => {
+            if existence(*e0, *e1, &mut fails, &mut expect) {
+                return (fails, expect);
+            }
+            if m0 != m1 {
+                fails.push(format!("mode {} -> {}", opt(m0), opt(m1)));
+            }
+            if h0 != h1 {
+                fails.push(format!(
+                    "contents changed (sha256 {} -> {})",
+                    short(h0),
+                    short(h1)
+                ));
+            }
+        }
+        (Entry::Socket { exists: e0, .. }, Entry::Socket { exists: e1, .. })
+        | (Entry::Keychain { exists: e0, .. }, Entry::Keychain { exists: e1, .. }) => {
+            existence(*e0, *e1, &mut fails, &mut expect);
+        }
+        (
+            Entry::Dir {
+                exists: e0,
+                mode: m0,
+                items: i0,
+                ..
+            },
+            Entry::Dir {
+                exists: e1,
+                mode: m1,
+                items: i1,
+                ..
+            },
+        ) => {
+            if existence(*e0, *e1, &mut fails, &mut expect) {
+                return (fails, expect);
+            }
+            if m0 != m1 {
+                fails.push(format!("mode {} -> {}", opt(m0), opt(m1)));
+            }
+            let now: BTreeMap<&str, &DirItem> = i1.iter().map(|i| (i.name.as_str(), i)).collect();
+            let was: BTreeMap<&str, &DirItem> = i0.iter().map(|i| (i.name.as_str(), i)).collect();
+            for (n, a) in &was {
+                match now.get(n) {
+                    None => fails.push(format!("{n} is gone")),
+                    Some(b) => {
+                        if a.kind != b.kind {
+                            fails.push(format!("{n} was a {}, now a {}", a.kind, b.kind));
+                        } else if a.mode != b.mode {
+                            fails.push(format!("{n} mode {} -> {}", a.mode, b.mode));
+                        } else if a.size != b.size {
+                            expect.push(format!(
+                                "{n} size {} -> {}",
+                                a.size.unwrap_or(0),
+                                b.size.unwrap_or(0)
+                            ));
+                        }
+                    }
+                }
+            }
+            for n in now.keys() {
+                if !was.contains_key(n) {
+                    expect.push(format!("{n} is new"));
+                }
+            }
+        }
+        _ => fails.push(format!("is now a {}", now.kind())),
+    }
+    (fails, expect)
+}
+
+/// Diffs two surfaces: failures and expected differences.
+fn diff(before: &[Entry], now: &[Entry]) -> Diff {
+    let mut d = Diff::default();
+    let now_by: BTreeMap<String, &Entry> = now.iter().map(|e| (e.key(), e)).collect();
+    let before_keys: std::collections::BTreeSet<String> = before.iter().map(|e| e.key()).collect();
+    for b in before {
+        match now_by.get(&b.key()) {
+            Some(n) => compare(b, n, &mut d),
+            None => d.failures.push(format!(
+                "{}: no longer checked (klug.toml or selection changed)",
+                b.key()
+            )),
+        }
+    }
+    for n in now {
+        if !before_keys.contains(&n.key()) {
+            d.expected.push(format!(
+                "{}: not in the snapshot (new in klug.toml)",
+                n.key()
+            ));
+        }
+    }
+    d
+}
+
+pub fn verify(ctx: &Ctx, out: &mut dyn Write, name: Option<&str>) -> Result<i32> {
+    let w = |e: std::io::Error| e.to_string();
+    let name = match name {
+        Some(n) => n.to_string(),
+        None => newest(ctx)?,
+    };
+    check_name(&name)?;
+    let file = snapshots_dir(ctx).join(format!("{name}.json"));
+    let text = std::fs::read_to_string(&file).map_err(|e| format!("snapshot {name}: {e}"))?;
+    let snap: Snapshot =
+        serde_json::from_str(&text).map_err(|e| format!("snapshot {name}: {e}"))?;
+    let m = Manifest::load(&ctx.repo)?;
+    let reg = Registry::open_read(&ctx.klug_home)?;
+    let now = take(ctx, &m, &reg)?;
+    let d = diff(&snap.entries, &now);
+    for e in &d.expected {
+        writeln!(out, "  expected  {e}").map_err(w)?;
+    }
+    for f in &d.failures {
+        writeln!(out, "  FAIL      {f}").map_err(w)?;
+    }
+    writeln!(
+        out,
+        "verify {name} (taken {}): {} entries, {} failures, {} expected differences",
+        snap.created,
+        snap.entries.len(),
+        d.failures.len(),
+        d.expected.len()
+    )
+    .map_err(w)?;
+    Ok(if d.failures.is_empty() { 0 } else { 1 })
+}

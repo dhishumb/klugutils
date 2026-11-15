@@ -68,11 +68,11 @@ machine(key PRIMARY KEY, value)                        -- os, arch, identity fin
   - If it isn't selected, klug warns and goes on, since every tenant already degrades when another is missing.
 - **Order:** a topological sort of `requires`, with ties broken as ply, kludge, issei, tatami, ermine, yoink, pluck. Pluck goes last because it talks to all the others.
 - **`klug plan`** prints what would happen and why, and touches nothing. **`klug install [tenants]`** then:
-  - runs `products/<t>/scripts/install.sh` (`--upgrade` when the tenant is installed) with `CARGO_TARGET_DIR=klugutils/target/<t>`, `KLUG=1` and, from phase 3, `SIGN_IDENTITY=klugutils-codesign`;
+  - runs `products/<t>/scripts/install.sh` (`--upgrade` when the tenant is installed) with `KLUG=1` and, from phase 3, `SIGN_IDENTITY=klugutils-codesign`. It unsets `CARGO_TARGET_DIR`, because every installer reads `target/release` from its own checkout;
   - writes the log to `~/.klugutils/logs/<run>/<t>.log`;
   - checks `--version` afterwards and records the result.
 - **The first failure stops the run.** The tenant's installer has already rolled itself back, and the registry says `failed`. Running `klug install` again carries on from there.
-- **No leftovers:** a tenant's target dir is removed after it installs (`KEEP_BUILD=1` keeps it).
+- **No leftovers:** a tenant's `build_dirs` (`target`, plus `dist` or `bundle` where it has them, all git-ignored) are removed after it installs, whether it succeeded or failed (`KEEP_BUILD=1` keeps them).
 - **Other commands:** `klug status` lists each tenant (selected, installed, pinned, changed, state). `klug history` shows the runs.
 
 ### 4. One certificate
@@ -145,6 +145,9 @@ They come from the certificate move, which is part of installing. Phase 3 can ru
    - A pre-commit hook refuses edits under `products/`, except subtree merges (`KLUG_SYNC=1`), so the mirror can't drift from the originals.
    - `klug sync [t]` pulls a tenant's newer tag into the mirror.
 2. **klug and the registry.** `status`, `select`, `adopt`, `plan`, `install`, `history`.
+   - **Built 2026-11-14** (`tools/klug` 0.2.0, plan `docs/klug-phase2.md`): 24 tests, audit clean, also `snapshot`, `verify` and `sync`.
+   - **Live, read-only, on the home Mac:** status read all seven versions; adopt took six and refused yoink (0.1.0 against a pin of 1.0.0); plan is yoink only; snapshot has 41 entries and verify finds 0 failures.
+   - **Not yet done:** one real install through klug.
    - Adopt the home Mac's current installs.
    - `klug plan` must show nothing to do.
    - Then install one real tenant upgrade through klug from start to finish.
@@ -172,7 +175,7 @@ They come from the certificate move, which is part of installing. Phase 3 can ru
 - **The mirror could drift from the originals.** The pre-commit guard and `klug sync`'s check prevent it.
 - **Ply sessions.** plyd's hot-swap must keep your shells. Ply is installed only through its own installer, never with plyd killed.
 - **Yoink.** v1.0.0 was released 2026-11-14 from the last commit, desktop builds only: the Android APK failed because this Mac's `rust-objcopy` (llvm-tools) can't load `libLLVM.dylib`. The user's 11 uncommitted files (CSV import) aren't in it. Clippy on Rust 1.98 flags two `collapsible_if`s (vault.rs:219, cli.rs:134), left alone because cli.rs is in the user's work in progress.
-- **Ermine.** Building it from source needs CEF. Its installer today takes a release bundle (`ERMINE_BUNDLE`), so `klug install ermine` builds the bundle with Ermine's own `release.sh` first. This is to be confirmed with Ermine's session.
+- **Ermine.** Building it from source needs CEF. With `ERMINE_BUNDLE` unset, its installer builds the bundle itself (`cargo xtask bundle --release`), so klug needs no extra step.
 
 ## Decided
 - **GitHub repo:** the user creates `dhishumb/klugutils` themselves; until then klugutils is a local folder only (2026-11-14).

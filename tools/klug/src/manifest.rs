@@ -1,0 +1,233 @@
+//! klug.toml: the tenants, their pins and what each one installs.
+
+use std::collections::BTreeMap;
+use std::path::{Component, Path};
+
+use serde::Deserialize;
+
+use crate::util::{Result, tag_version};
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Manifest {
+    pub klug: Klug,
+    #[serde(default)]
+    pub tenant: BTreeMap<String, Tenant>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Klug {
+    /// The shared signing identity (phase 3).
+    pub identity: Option<String>,
+    /// Tenants developed here rather than mirrored (phase 6; read by the hook).
+    #[serde(default)]
+    pub moved: Vec<String>,
+    /// Ties in the install order are broken by this list.
+    #[serde(default)]
+    pub order: Vec<String>,
+    /// Surface no single tenant owns (snapshot as tenant `shared`).
+    #[serde(default)]
+    pub config: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Tenant {
+    pub upstream: String,
+    pub tag: String,
+    #[serde(default)]
+    pub binaries: Vec<String>,
+    pub version: Vec<String>,
+    pub install: Vec<String>,
+    pub upgrade: Option<Vec<String>>,
+    pub build_dirs: Option<Vec<String>>,
+    pub old_identity: Option<String>,
+    #[serde(default)]
+    pub keychain: Vec<(String, String)>,
+    #[serde(default)]
+    pub agents: Vec<String>,
+    #[serde(default)]
+    pub systemd: Vec<String>,
+    #[serde(default)]
+    pub sockets: Vec<String>,
+    #[serde(default)]
+    pub config: Vec<String>,
+    #[serde(default)]
+    pub apps: Vec<String>,
+    #[serde(default)]
+    pub platforms: Vec<String>,
+    #[serde(default)]
+    pub requires: BTreeMap<String, String>,
+}
+
+impl Tenant {
+    /// The pinned version: tag `v3.5.1` pins `3.5.1`.
+    pub fn pin(&self) -> &str {
+        tag_version(&self.tag)
+    }
+
+    /// The command for an installed tenant (`upgrade`, else `install`).
+    pub fn command(&self, installed: bool) -> &[String] {
+        match (&self.upgrade, installed) {
+            (Some(up), true) => up,
+            _ => &self.install,
+        }
+    }
+
+    pub fn build_dirs(&self) -> Vec<String> {
+        self.build_dirs
+            .clone()
+            .unwrap_or_else(|| vec!["target".to_string()])
+    }
+
+    /// Whether this OS (`macos`, `linux`) is one of its platforms; no list
+    /// means every platform.
+    pub fn allowed_on(&self, os: &str) -> bool {
+        self.platforms.is_empty() || self.platforms.iter().any(|p| p == os)
+    }
+}
+
+impl Manifest {
+    pub fn load(repo: &Path) -> Result<Manifest> {
+        let path = repo.join("klug.toml");
+        let text =
+            std::fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        Self::parse(&text)
+    }
+
+    pub fn parse(text: &str) -> Result<Manifest> {
+        let m: Manifest = toml::from_str(text).map_err(|e| format!("klug.toml: {e}"))?;
+        m.check()?;
+        Ok(m)
+    }
+
+    fn check(&self) -> Result<()> {
+        for (name, t) in &self.tenant {
+            if t.version.is_empty() || t.install.is_empty() {
+                return Err(format!(
+                    "klug.toml: tenant {name} needs `version` and `install`"
+                ));
+            }
+            if t.upgrade.as_ref().is_some_and(|u| u.is_empty()) {
+                return Err(format!("klug.toml: tenant {name} has an empty `upgrade`"));
+            }
+            for dep in t.requires.keys() {
+                if !self.tenant.contains_key(dep) {
+                    return Err(format!(
+                        "klug.toml: {name} requires {dep}, which is not a tenant"
+                    ));
+                }
+            }
+            for d in t.build_dirs() {
+                let p = Path::new(&d);
+                let inside =
+                    !d.is_empty() && p.components().all(|c| matches!(c, Component::Normal(_)));
+                if !inside {
+                    return Err(format!(
+                        "klug.toml: {name} build_dirs entry {d:?} must be a path inside products/{name}"
+                    ));
+                }
+            }
+        }
+        for name in &self.klug.order {
+            if !self.tenant.contains_key(name) {
+                return Err(format!(
+                    "klug.toml: order names {name}, which is not a tenant"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Every tenant, in `order` (then by name).
+    pub fn names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.tenant.keys().cloned().collect();
+        names.sort_by_key(|n| (self.rank(n), n.clone()));
+        names
+    }
+
+    /// A tenant's place in `order` (unlisted ones go last).
+    pub fn rank(&self, name: &str) -> usize {
+        self.klug
+            .order
+            .iter()
+            .position(|n| n == name)
+            .unwrap_or(usize::MAX)
+    }
+
+    pub fn get(&self, name: &str) -> Result<&Tenant> {
+        self.tenant
+            .get(name)
+            .ok_or_else(|| format!("no tenant {name} in klug.toml"))
+    }
+}
+
+/// Replaces `tag = "..."` in `[tenant.<name>]`, keeping everything else
+/// (comments, order) as it was.
+pub fn set_tag(text: &str, name: &str, tag: &str) -> Result<String> {
+    let header = format!("[tenant.{name}]");
+    let mut out = String::with_capacity(text.len());
+    let mut in_section = false;
+    let mut done = false;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            in_section = trimmed == header;
+        }
+        let key = trimmed.split('=').next().unwrap_or("").trim();
+        if in_section && !done && key == "tag" {
+            let nl = if line.ends_with('\n') { "\n" } else { "" };
+            out.push_str(&format!("tag = \"{tag}\"{nl}"));
+            done = true;
+        } else {
+            out.push_str(line);
+        }
+    }
+    if done {
+        Ok(out)
+    } else {
+        Err(format!("klug.toml has no tag line in [tenant.{name}]"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_repo_manifest_parses() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let m = Manifest::load(&path).unwrap();
+        assert_eq!(
+            m.names(),
+            [
+                "ply", "kludge", "issei", "tatami", "ermine", "yoink", "pluck"
+            ]
+        );
+        assert_eq!(m.get("ply").unwrap().pin(), "3.5.1");
+        assert!(!m.get("tatami").unwrap().allowed_on("linux"));
+        assert_eq!(m.get("ermine").unwrap().build_dirs(), ["target", "bundle"]);
+        assert_eq!(m.get("issei").unwrap().build_dirs(), ["target"]);
+    }
+
+    #[test]
+    fn rejects_unknown_fields_and_bad_paths() {
+        let base = "[klug]\n[tenant.a]\nupstream='u'\ntag='v1.0.0'\nversion=['a']\ninstall=['x']\n";
+        assert!(Manifest::parse(base).is_ok());
+        assert!(Manifest::parse(&format!("{base}after=['x']\n")).is_err());
+        assert!(Manifest::parse(&format!("{base}build_dirs=['../x']\n")).is_err());
+        assert!(Manifest::parse(&format!("{base}requires={{b='>=1.0.0'}}\n")).is_err());
+    }
+
+    #[test]
+    fn set_tag_touches_one_line() {
+        let text = "[tenant.a]\ntag = \"v1.0.0\" # pin\n\n[tenant.b]\ntag = \"v1.0.0\"\n";
+        let out = set_tag(text, "b", "v1.1.0").unwrap();
+        assert_eq!(
+            out,
+            "[tenant.a]\ntag = \"v1.0.0\" # pin\n\n[tenant.b]\ntag = \"v1.1.0\"\n"
+        );
+        assert!(set_tag(text, "c", "v1").is_err());
+    }
+}

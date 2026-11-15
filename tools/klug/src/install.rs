@@ -1,0 +1,372 @@
+//! `klug install`: runs the plan through each tenant's own installer.
+
+use std::fs::File;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use crate::Ctx;
+use crate::live::{self, Info};
+use crate::manifest::{Manifest, Tenant};
+use crate::plan::{self, Plan};
+use crate::registry::{Registry, Step, TenantRow};
+use crate::util::{Result, expand, hostname, now_secs, private_dir, tilde};
+
+/// The argv for a step, with a relative script resolved in the tenant's dir.
+fn argv(dir: &Path, cmd: &[String]) -> (PathBuf, Vec<String>) {
+    let prog = &cmd[0];
+    let p = Path::new(prog);
+    let prog = if p.is_relative() && p.components().count() > 1 {
+        dir.join(p)
+    } else {
+        PathBuf::from(prog)
+    };
+    (prog, cmd[1..].to_vec())
+}
+
+fn print_plan(out: &mut dyn Write, plan: &Plan) -> Result<()> {
+    let w = |e: std::io::Error| e.to_string();
+    for (i, s) in plan.steps.iter().enumerate() {
+        writeln!(
+            out,
+            "  {}. {:<7} {} -> {}  ({})",
+            i + 1,
+            s.tenant,
+            s.from.as_deref().unwrap_or("none"),
+            s.to,
+            s.reasons.join("; ")
+        )
+        .map_err(w)?;
+    }
+    Ok(())
+}
+
+pub fn show_plan(out: &mut dyn Write, plan: &Plan) -> Result<()> {
+    let w = |e: std::io::Error| e.to_string();
+    if plan.steps.is_empty() {
+        writeln!(out, "klug plan: nothing to install").map_err(w)?;
+    } else {
+        writeln!(
+            out,
+            "klug plan: {} to install, in this order:",
+            plan.steps.len()
+        )
+        .map_err(w)?;
+        print_plan(out, plan)?;
+    }
+    for (n, note) in &plan.current {
+        if note == "current" {
+            continue;
+        }
+        writeln!(out, "  note: {n}: {note}").map_err(w)?;
+    }
+    let current: Vec<&str> = plan
+        .current
+        .iter()
+        .filter(|(_, note)| note == "current")
+        .map(|(n, _)| n.as_str())
+        .collect();
+    if !current.is_empty() {
+        writeln!(out, "  current: {}", current.join(" ")).map_err(w)?;
+    }
+    for warning in &plan.warnings {
+        writeln!(out, "  warning: {warning}").map_err(w)?;
+    }
+    Ok(())
+}
+
+/// Where a child's output is echoed (our stdout or stderr).
+type Echo = Box<dyn Write + Send>;
+
+/// Copies a child's stream to the log and, when echoing, to ours.
+fn tee(
+    mut from: impl Read + Send + 'static,
+    log: Arc<Mutex<File>>,
+    echo: Option<Echo>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut echo = echo;
+        let mut buf = [0u8; 8192];
+        while let Ok(n) = from.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            if let Ok(mut f) = log.lock() {
+                let _ = f.write_all(&buf[..n]);
+            }
+            if let Some(e) = echo.as_mut() {
+                let _ = e.write_all(&buf[..n]);
+                let _ = e.flush();
+            }
+        }
+    })
+}
+
+/// Runs one tenant's installer, its output tee'd to `log`. Returns whether it
+/// exited 0.
+fn run_installer(ctx: &Ctx, dir: &Path, cmd: &[String], log: &Path) -> Result<bool> {
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(log)
+            .map_err(|e| format!("open {}: {e}", log.display()))?
+    };
+    let log = Arc::new(Mutex::new(file));
+    let (prog, args) = argv(dir, cmd);
+    let mut c = Command::new(&prog);
+    c.args(&args)
+        .current_dir(dir)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        // The installers read target/release/<bin> from their own checkout
+        // (and Ermine's xtask reads <root>/target), so a CARGO_TARGET_DIR
+        // elsewhere would leave them without a binary.
+        .env_remove("CARGO_TARGET_DIR")
+        .env("KLUG", "1");
+    ctx.child_env(&mut c);
+    let mut child = c
+        .spawn()
+        .map_err(|e| format!("run {}: {e}", prog.display()))?;
+    let (o, e): (Option<Echo>, Option<Echo>) = if ctx.echo {
+        (
+            Some(Box::new(std::io::stdout())),
+            Some(Box::new(std::io::stderr())),
+        )
+    } else {
+        (None, None)
+    };
+    let t1 = tee(child.stdout.take().expect("piped"), log.clone(), o);
+    let t2 = tee(child.stderr.take().expect("piped"), log, e);
+    let status = child.wait().map_err(|e| e.to_string())?;
+    let _ = t1.join();
+    let _ = t2.join();
+    Ok(status.success())
+}
+
+/// Removes what the build left in the tenant's dir, unless KEEP_BUILD=1.
+fn clean(ctx: &Ctx, out: &mut dyn Write, name: &str, t: &Tenant, dir: &Path) {
+    if ctx.var("KEEP_BUILD").as_deref() == Some("1") {
+        let _ = writeln!(out, "  KEEP_BUILD=1: keeping the build in products/{name}");
+        return;
+    }
+    for d in t.build_dirs() {
+        let p = dir.join(&d);
+        if p.symlink_metadata().is_ok() {
+            match std::fs::remove_dir_all(&p) {
+                Ok(()) => {
+                    let _ = writeln!(out, "  removed products/{name}/{d}");
+                }
+                Err(e) => {
+                    let _ = writeln!(out, "  could not remove products/{name}/{d}: {e}");
+                }
+            }
+        }
+    }
+}
+
+fn record_ok(ctx: &Ctx, reg: &Registry, name: &str, t: &Tenant, version: &str) -> Result<()> {
+    let first = t.binaries.first().map(|b| expand(b, &ctx.home));
+    reg.record(&TenantRow {
+        name: name.to_string(),
+        selected: None,
+        state: "ok".to_string(),
+        installed_version: Some(version.to_string()),
+        installed_tree: Some(live::mirror_tree(ctx, name)?),
+        installed_commit: live::mirror_commit(ctx, name).ok(),
+        binaries: t.binaries.clone(),
+        sha256: live::binary_hashes(ctx, t),
+        identity: first.and_then(|p| ctx.probe.signature(&p)),
+        installed_at: Some(now_secs()),
+    })
+}
+
+pub fn install(ctx: &Ctx, out: &mut dyn Write, only: &[String], dry_run: bool) -> Result<i32> {
+    let w = |e: std::io::Error| e.to_string();
+    let m = Manifest::load(&ctx.repo)?;
+    if dry_run {
+        let reg = Registry::open_read(&ctx.klug_home)?;
+        let plan = plan::make(ctx, &m, &reg, only)?;
+        show_plan(out, &plan)?;
+        if !plan.steps.is_empty() {
+            writeln!(out, "would run:").map_err(w)?;
+        }
+        for s in &plan.steps {
+            let t = m.get(&s.tenant)?;
+            let cmd = t.command(s.upgrade);
+            writeln!(
+                out,
+                "  (cd products/{} && KLUG=1 {})  # log: logs/<run>/{}.log",
+                s.tenant,
+                cmd.join(" "),
+                s.tenant
+            )
+            .map_err(w)?;
+            writeln!(out, "  then check: {}", t.version.join(" ")).map_err(w)?;
+            if ctx.var("KEEP_BUILD").as_deref() != Some("1") {
+                let dirs: Vec<String> = t
+                    .build_dirs()
+                    .iter()
+                    .map(|d| format!("products/{}/{d}", s.tenant))
+                    .collect();
+                writeln!(out, "  then remove: {}", dirs.join(" ")).map_err(w)?;
+            }
+        }
+        return Ok(0);
+    }
+
+    let reg = Registry::open(&ctx.klug_home)?;
+    let plan = plan::make(ctx, &m, &reg, only)?;
+    show_plan(out, &plan)?;
+    if plan.steps.is_empty() {
+        return Ok(0);
+    }
+    let mut command = "install".to_string();
+    for n in only {
+        command.push(' ');
+        command.push_str(n);
+    }
+    let run = reg.start_run(&hostname(), &command)?;
+    let logs = ctx.klug_home.join("logs").join(run.to_string());
+    private_dir(&logs)?;
+    writeln!(out, "run {run}: logs in {}", tilde(&logs, &ctx.home)).map_err(w)?;
+
+    let total = plan.steps.len();
+    for (i, s) in plan.steps.iter().enumerate() {
+        let t = m.get(&s.tenant)?;
+        let dir = ctx.repo.join("products").join(&s.tenant);
+        let log = logs.join(format!("{}.log", s.tenant));
+        let info: &Info = &plan.info[&s.tenant];
+        writeln!(
+            out,
+            "==> [{}/{total}] {} {} -> {} ({})",
+            i + 1,
+            s.tenant,
+            s.from.as_deref().unwrap_or("none"),
+            s.to,
+            s.reasons.join("; ")
+        )
+        .map_err(w)?;
+        out.flush().map_err(w)?;
+        let started = Instant::now();
+        let ran = run_installer(ctx, &dir, t.command(s.upgrade), &log);
+        let seconds = started.elapsed().as_secs() as i64;
+        let after = live::installed_version(ctx, t);
+        let failure = match (&ran, &after) {
+            (Err(e), _) => Some(e.clone()),
+            (Ok(false), _) => Some("its installer failed".to_string()),
+            (Ok(true), None) => Some(format!("{} printed no version", t.version.join(" "))),
+            (Ok(true), Some(v)) if v != t.pin() => {
+                Some(format!("installed version is {v}, expected {}", t.pin()))
+            }
+            _ => None,
+        };
+        reg.add_step(&Step {
+            run_id: run,
+            tenant: s.tenant.clone(),
+            from_version: s.from.clone(),
+            to_version: after.clone(),
+            from_tree: info.row.as_ref().and_then(|r| r.installed_tree.clone()),
+            to_tree: Some(info.tree.clone()),
+            result: if failure.is_some() { "failed" } else { "ok" }.to_string(),
+            log_path: Some(log.display().to_string()),
+            seconds,
+        })?;
+        clean(ctx, out, &s.tenant, t, &dir);
+        if let Some(why) = failure {
+            reg.set_state(&s.tenant, "failed")?;
+            reg.finish_run(run, "failed")?;
+            writeln!(
+                out,
+                "klug: {} failed: {why}. Its log: {}",
+                s.tenant,
+                tilde(&log, &ctx.home)
+            )
+            .map_err(w)?;
+            let rest: Vec<&str> = plan.steps[i + 1..]
+                .iter()
+                .map(|s| s.tenant.as_str())
+                .collect();
+            if !rest.is_empty() {
+                writeln!(out, "  not run: {}", rest.join(" ")).map_err(w)?;
+            }
+            writeln!(out, "  `klug install` again carries on from {}", s.tenant).map_err(w)?;
+            return Ok(1);
+        }
+        record_ok(ctx, &reg, &s.tenant, t, t.pin())?;
+        writeln!(out, "  ok: {} {} ({seconds}s)", s.tenant, t.pin()).map_err(w)?;
+    }
+    reg.finish_run(run, "ok")?;
+    writeln!(out, "klug: run {run} ok, {total} installed").map_err(w)?;
+    Ok(0)
+}
+
+/// `klug adopt`: records what is installed when it is the pinned version.
+/// Nothing runs.
+pub fn adopt(ctx: &Ctx, out: &mut dyn Write, only: &[String]) -> Result<i32> {
+    let w = |e: std::io::Error| e.to_string();
+    let m = Manifest::load(&ctx.repo)?;
+    let reg = Registry::open(&ctx.klug_home)?;
+    let names: Vec<String> = if only.is_empty() {
+        let mut v = Vec::new();
+        for n in m.names() {
+            if Info::gather(ctx, &reg, &n, m.get(&n)?)?.selected {
+                v.push(n);
+            }
+        }
+        v
+    } else {
+        for n in only {
+            m.get(n)?;
+        }
+        only.to_vec()
+    };
+    let mut adopted = Vec::new();
+    let mut refused = false;
+    for n in &names {
+        let t = m.get(n)?;
+        match live::installed_version(ctx, t) {
+            None => writeln!(out, "  {n}: not installed, nothing to adopt").map_err(w)?,
+            Some(v) if v != t.pin() => {
+                refused = true;
+                writeln!(
+                    out,
+                    "  {n}: installed {v} is not the pin {}; not adopted (`klug install {n}` installs the pin)",
+                    t.tag
+                )
+                .map_err(w)?;
+            }
+            Some(v) => {
+                record_ok(ctx, &reg, n, t, &v)?;
+                adopted.push(n.clone());
+                writeln!(out, "  {n}: adopted {v}").map_err(w)?;
+            }
+        }
+    }
+    if !adopted.is_empty() {
+        let run = reg.start_run(&hostname(), &format!("adopt {}", adopted.join(" ")))?;
+        for n in &adopted {
+            let row = reg.tenant(n)?.unwrap_or_default();
+            reg.add_step(&Step {
+                run_id: run,
+                tenant: n.clone(),
+                from_version: row.installed_version.clone(),
+                to_version: row.installed_version,
+                from_tree: None,
+                to_tree: row.installed_tree,
+                result: "adopted".to_string(),
+                log_path: None,
+                seconds: 0,
+            })?;
+        }
+        reg.finish_run(run, "ok")?;
+    }
+    writeln!(out, "klug adopt: {} adopted", adopted.len()).map_err(w)?;
+    // Refusing a tenant the user named is a failure; in a sweep it is a note.
+    Ok(if refused && !only.is_empty() { 1 } else { 0 })
+}

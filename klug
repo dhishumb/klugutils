@@ -1,0 +1,13 @@
+#!/bin/sh
+# klug: builds tools/klug (release) when its binary is missing or older than
+# its sources, then runs it with these arguments. See docs/PLAN.md.
+set -e
+root=$(cd "$(dirname "$0")" && pwd)
+src="$root/tools/klug"
+bin="$src/target/release/klug"
+if [ ! -x "$bin" ] || [ -n "$(find "$src/src" "$src/Cargo.toml" "$src/Cargo.lock" -newer "$bin" 2>/dev/null | head -n 1)" ]; then
+    echo "klug: building tools/klug (release)" >&2
+    # The binary must land in tools/klug/target, whatever the shell has set.
+    env -u CARGO_TARGET_DIR cargo build --release --quiet --locked --manifest-path "$src/Cargo.toml" >&2
+fi
+KLUG_REPO="$root" exec "$bin" "$@"

@@ -1,81 +1,147 @@
-# klugutils manifest (draft, phase 0). See docs/PLAN.md.
+# klugutils manifest. See docs/PLAN.md and docs/klug-phase2.md.
+#
 # A tenant's `tag` is the upstream release the mirror holds; `klug sync`
 # moves it. `requires` are hard minimums klug orders and checks installs by.
+#
+# Paths may start with `~/` (the user's home). Per tenant:
+#   binaries   the commands it installs, where they live (snapshot, hashes)
+#   version    the command whose output names the installed version (the
+#              first x.y.z token is taken, so banners and build hashes are fine)
+#   install    run in products/<t> when the tenant is not installed
+#   upgrade    run in products/<t> when it is
+#   build_dirs what a build leaves in products/<t>; removed after the install
+#              unless KEEP_BUILD=1 (default ["target"])
+#   keychain   [service, account] items it owns; only their existence is checked
+#   agents     LaunchAgent labels (~/Library/LaunchAgents/<label>.plist)
+#   systemd    systemd user units (~/.config/systemd/user/<unit>), Linux
+#   sockets    socket paths (XDG_RUNTIME_DIR is unset on macOS, so the
+#              tenants use these)
+#   config     files are recorded by mode and sha256; directories by a listing
+#              of their top-level names, modes and sizes (contents never read)
+#   apps       .app bundles (CFBundleShortVersionString, signature)
+#   platforms  where it is selected by default: "macos", "linux"
+#
+# The installers build in products/<t>/target and read target/release/<bin>
+# from there (ermine's xtask reads <root>/target too), so klug does not set
+# CARGO_TARGET_DIR; it removes the build_dirs afterwards instead.
 
 [klug]
 identity = "klugutils-codesign"
-registry = "~/.klugutils/registry.db"
 moved = []                      # tenants developed here (phase 6); the rest are mirrors
 order = ["ply", "kludge", "issei", "tatami", "ermine", "yoink", "pluck"]
+# Shared by every tenant with a store: the recovery recipient (a public key).
+config = ["~/.config/dhishumb/recovery.pub"]
 
 [tenant.ply]
 upstream = "https://github.com/dhishumb/plyterm.git"
 tag = "v3.5.1"
-binaries = ["ply", "plyd"]
-version = ["ply", "--version"]
+# scripts/install.sh: BIN_DIR=$PREFIX/bin (~/.local/bin); installs ply, plyd, ply-ai.
+binaries = ["~/.local/bin/ply", "~/.local/bin/plyd", "~/.local/bin/ply-ai"]
+version = ["~/.local/bin/ply", "--version"]
 install = ["scripts/install.sh"]
-upgrade = ["scripts/install.sh", "--upgrade"]   # to confirm with Ply's session
+upgrade = ["scripts/install.sh", "--upgrade"]
+build_dirs = ["target", "dist"]                  # dist/Plyterm.app (scripts/macapp.sh)
+# Plyterm.app is signed ply-codesign; the binaries use pyre-codesign when that
+# older cert exists (scripts/install.sh step "Default identity"), as on the home Mac.
 old_identity = "ply-codesign"
-platforms = ["macos"]                            # linux: pending the check
+keychain = [["dev.dhishumb.ply", "db-key"]]      # crates/ply-daemon/src/keystore.rs
+sockets = ["~/.ply/run/sock"]                    # crates/ply-daemon/src/sock.rs
+config = ["~/.ply/config.toml", "~/.ply"]        # PLY_CONFIG_DIR's default
+apps = ["/Applications/Plyterm.app"]
+platforms = ["macos", "linux"]                   # linux: the Linux check confirms
 
 [tenant.kludge]
 upstream = "https://github.com/dhishumb/kludge.git"
 tag = "v8.3.1"
-binaries = ["kludge"]
-version = ["kludge", "--version"]
+# scripts/install.sh installs kludge and links kl -> kludge. It stops and
+# starts the server itself, so nothing runs after it.
+binaries = ["~/.local/bin/kludge", "~/.local/bin/kl"]
+version = ["~/.local/bin/kludge", "--version"]
 install = ["scripts/install.sh"]
 upgrade = ["scripts/install.sh", "--upgrade"]
-after = ["kludge", "server", "restart"]
 old_identity = "kludge-codesign"
-platforms = ["macos"]
+keychain = [["dev.dhishumb.kludge", "db-key"]]   # crates/kludge-storage/src/key.rs
+sockets = ["~/.kludge/run/server.sock"]          # crates/kludge-core/src/paths.rs
+config = ["~/.kludge"]                           # its config lives in kludge.db
+platforms = ["macos", "linux"]
 
 [tenant.issei]
 upstream = "https://github.com/dhishumb/issei.git"
 tag = "v3.1.0"
-binaries = ["issei"]
-version = ["issei", "--version"]
+binaries = ["~/.local/bin/issei"]
+version = ["~/.local/bin/issei", "--version"]
 install = ["scripts/install.sh"]
-upgrade = ["scripts/install.sh", "--upgrade"]   # to confirm with Issei's session
+upgrade = ["scripts/install.sh", "--upgrade"]
 old_identity = "issei-codesign"
-platforms = ["macos"]
+keychain = [["dev.dhishumb.issei", "db-key"]]    # src/db/key.rs
+config = ["~/.config/issei"]                     # its settings live in issei.db
+platforms = ["macos", "linux"]
 
 [tenant.tatami]
 upstream = "https://github.com/dhishumb/tatami.git"
 tag = "v1.3.6"
-binaries = ["tatami"]
-version = ["tatami", "--version"]
+# scripts/install.sh: BINS=(tatamid tatami), LABEL=com.vgupta.tatami.
+binaries = ["~/.local/bin/tatami", "~/.local/bin/tatamid"]
+version = ["~/.local/bin/tatami", "--version"]
 install = ["scripts/install.sh"]
-upgrade = ["scripts/install.sh", "--upgrade"]   # to confirm with Tatami's session
+upgrade = ["scripts/install.sh", "--upgrade"]
 old_identity = "tatami-codesign"
+agents = ["com.vgupta.tatami"]
+sockets = ["~/.tatami/run/sock"]                 # crates/tatami-protocol/src/sock.rs
+config = ["~/.config/tatami/config.toml", "~/.config/tatami/keymaps", "~/.local/state/tatami"]
 platforms = ["macos"]                            # macOS only by design
 
 [tenant.ermine]
 upstream = "https://github.com/dhishumb/ermine.git"
 tag = "v3.2.0"
-binaries = ["ermine", "ermine-cli"]
-version = ["ermine", "--version"]
-# Its installer takes a release bundle (ERMINE_BUNDLE); klug builds one with
-# scripts/release.sh first. To confirm with Ermine's session.
+# ~/.local/bin/ermine and ermine-cli are launchers into Ermine.app.
+binaries = ["~/.local/bin/ermine", "~/.local/bin/ermine-cli"]
+version = ["~/.local/bin/ermine", "--version"]
+# With ERMINE_BUNDLE unset, scripts/install.sh builds the bundle itself
+# (`cargo xtask bundle --release` into bundle/, its step 1), which is also
+# all scripts/release.sh does before making a tarball. So there is no
+# prepare step.
 install = ["scripts/install.sh"]
 upgrade = ["scripts/install.sh", "--upgrade"]
+build_dirs = ["target", "bundle"]
 old_identity = "ermine-codesign"
-platforms = ["macos"]
+# crates/ermine-app/src/store.rs: the store key and the cookie key.
+keychain = [["dev.dhishumb.ermine", "db-key"], ["dev.dhishumb.ermine", "cookies"]]
+# The RPC socket is $TMPDIR/ermine-<uid>/<hash>.sock and exists only while
+# Ermine runs, so it is not part of the surface.
+config = ["~/.ermine/config.toml", "~/.ermine/extras.toml", "~/.ermine"]
+apps = ["/Applications/Ermine.app"]
+platforms = ["macos", "linux"]
 
 [tenant.yoink]
 upstream = "https://github.com/dhishumb/yoink.git"
 tag = "v1.0.0"
-binaries = ["yoink"]
-version = ["yoink", "--version"]
-install = ["cargo", "install", "--locked", "--path", "."]  # no install script yet
-platforms = ["macos"]
+binaries = ["~/.cargo/bin/yoink"]
+version = ["~/.cargo/bin/yoink", "--version"]
+# No install script yet. The root is a virtual workspace; the yoink binary is
+# crates/yoink-desktop. --force because cargo refuses a same-version reinstall.
+# cargo install builds in a temporary target dir and removes it.
+install = ["cargo", "install", "--locked", "--force", "--path", "crates/yoink-desktop"]
+upgrade = ["cargo", "install", "--locked", "--force", "--path", "crates/yoink-desktop"]
+config = ["~/.yoink"]                            # crates/yoink-desktop/src/storage.rs
+platforms = ["macos", "linux"]
 
 [tenant.pluck]
 upstream = "https://github.com/dhishumb/pluck.git"
 tag = "v3.30.0"
-binaries = ["pluck"]
-version = ["pluck", "--version"]
+# ~/.local/bin/pluck links into /Applications/Pluck.app.
+binaries = ["~/.local/bin/pluck"]
+version = ["~/.local/bin/pluck", "--version"]
 install = ["scripts/install.sh"]
 upgrade = ["scripts/install.sh", "--upgrade"]
-old_identity = "pluck-codesign"                  # and hoarder-codesign
-platforms = ["macos"]
+build_dirs = ["target", "dist"]
+old_identity = "pluck-codesign"                  # and hoarder-codesign, which its installer removes
+# src/brand.rs: the data key. Secret values sit under service "Pluck", one
+# account per secret; their names are user data, so they are not listed.
+keychain = [["dev.dhishumb.pluck", "db-key"]]
+agents = ["com.dhishumb.pluck"]
+sockets = ["~/.pluck/pluck.sock"]
+config = ["~/.pluck/config.json", "~/.pluck"]
+apps = ["/Applications/Pluck.app"]
+platforms = ["macos", "linux"]
 requires = { kludge = ">=8.3.1", issei = ">=3.1.0" }
