@@ -1,0 +1,25 @@
+[package]
+name = "kludge-tab-settings"
+version.workspace = true
+edition = "2024"
+description = "kludge Settings tab - the config documents as a property grid, raw TOML and history (addon, feature `tab-settings`)"
+license = "MIT"
+
+[dependencies]
+kludge-tab-api = { path = "../kludge-tab-api" }
+kludge-storage = { path = "../kludge-storage" }
+kludge-buffer  = { path = "../kludge-buffer" }
+kludge-config  = { path = "../kludge-config" }
+
+crossterm = "0.29.0"
+ratatui = "0.30.0"
+# Already in the tree via `toml` 0.8 (same 0.22 line, default features
+# `parse` + `display`); the grid edits a `DocumentMut` so comments and
+# ordering survive.
+toml_edit = "0.22"
+# Already in the tree (kludge-core, the editor / git tabs).
+arboard = "3"
+similar = "2"
+
+[dev-dependencies]
+tokio = { version = "1.52.1", features = ["rt-multi-thread"] }

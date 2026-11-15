@@ -1,0 +1,12 @@
+[package]
+name = "kludge-oauth"
+version.workspace = true
+edition = "2024"
+description = "kludge OAuth token presets - discovery from profile keys, resolution, token request / response shapes and the cache key. Pure: no HTTP client, no storage, no UI."
+license = "MIT"
+
+[dependencies]
+# All already in the tree (kludge-tab-http, kludge-profiles use them).
+serde = { version = "1.0.219", features = ["derive"] }
+serde_json = "1.0.149"
+sha2 = "0.10"

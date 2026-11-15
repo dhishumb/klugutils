@@ -1,0 +1,67 @@
+{
+  "info": {
+    "_postman_id": "0b8c7d52-1a2b-4c3d-9e8f-000000000001",
+    "name": "Petstore (Postman)",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "item": [
+    {
+      "name": "Pets",
+      "item": [
+        {
+          "name": "List pets",
+          "request": {
+            "method": "GET",
+            "header": [
+              { "key": "Accept", "value": "application/json" },
+              { "key": "X-Old", "value": "1", "disabled": true }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/pets?limit=10&tag=cat",
+              "host": ["{{baseUrl}}"],
+              "path": ["pets"],
+              "query": [
+                { "key": "limit", "value": "10" },
+                { "key": "tag", "value": "cat", "disabled": true }
+              ]
+            }
+          }
+        },
+        {
+          "name": "Create pet",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": { "type": "text/javascript", "exec": ["console.log('pre');"] }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\":\"Rex\",\"tag\":\"dog\"}",
+              "options": { "raw": { "language": "json" } }
+            },
+            "url": "{{baseUrl}}/pets",
+            "description": "Adds a pet."
+          }
+        }
+      ]
+    },
+    {
+      "name": "Delete pet",
+      "request": {
+        "method": "DELETE",
+        "auth": {
+          "type": "bearer",
+          "bearer": [{ "key": "token", "value": "{{token}}", "type": "string" }]
+        },
+        "url": { "raw": "{{baseUrl}}/pets/42" }
+      }
+    }
+  ],
+  "variable": [
+    { "key": "baseUrl", "value": "https://petstore.example.com/v1" }
+  ]
+}

@@ -1,0 +1,23 @@
+Write the GitHub pull request description for merging `feature/retries` into `main`.
+Describe what the change does and why, from the diff below. The commit subjects at the end are context only - do not list or restate them.
+
+=== FILES CHANGED (git diff --stat) ===
+ src/lib.rs | 3 ++-
+ Cargo.lock | 4 ++--
+ 2 files changed, 4 insertions(+), 3 deletions(-)
+
+=== DIFF (1 of 2 files, at most 80 lines each) ===
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1 +1,2 @@
+-pub const RETRIES: u32 = 5;
++/// How often a request is retried.
++pub const RETRIES: u32 = 3;
+
+=== CHANGED BUT NOT IN THE DIFF ABOVE ===
+- Cargo.lock (+1 -1, lock / generated file)
+
+=== COMMIT SUBJECTS (context only, not the outline) ===
+abc1234 cap retries at three
+def5678 document the retry constant

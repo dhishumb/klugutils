@@ -1,0 +1,39 @@
+[package]
+name = "kludge-tab-notes"
+version.workspace = true
+edition = "2024"
+description = "kludge Notes tab — vector-searchable markdown + images (addon, feature `tab-notes`)"
+license = "MIT"
+
+[dependencies]
+kludge-tab-api = { path = "../kludge-tab-api" }
+kludge-storage = { path = "../kludge-storage" }
+kludge-buffer  = { path = "../kludge-buffer" }
+kludge-agents  = { path = "../kludge-agents", default-features = false }
+# The code index (K2): symbols for `[[repo:path#symbol]]`, `uses` edges
+# for the graph, `RepoHub` for the hub notes. Already in the tree through
+# kludge-agents: zero added bytes.
+kludge-kg      = { path = "../kludge-kg" }
+# `Tab::config_changed`'s argument, forwarded to the embedded DB view.
+kludge-config  = { path = "../kludge-config" }
+
+crossterm = "0.29.0"
+ratatui = "0.30.0"
+ratatui-image = { version = "10.0.8", default-features = false, features = ["image-defaults", "crossterm"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+tokio = { version = "1.52.1", features = ["rt-multi-thread", "sync", "time"] }
+serde = { version = "1.0.219", features = ["derive"] }
+serde_json = "1.0.149"
+sha2 = "0.10"
+dirs = "5"
+# The vault folder's watcher - already in the tree (kludge-core, the HTTP
+# tab's linked folders): zero added bytes.
+notify = { version = "6", default-features = false, features = ["macos_fsevent"] }
+# Local dates for `{{date}}` / `{{time}}` and the daily note (before 4.0
+# it also came with the LanceDB stack; small on its own).
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+# `EditorMode` for the `[[` autocomplete (insert mode only) - the
+# vendored crate kludge-buffer wraps: zero added bytes.
+edtui = "0.11.3"
+
+[dev-dependencies]

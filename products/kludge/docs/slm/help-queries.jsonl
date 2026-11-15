@@ -1,0 +1,421 @@
+{"source": "ref:Global keys > Global", "q": ["how do i get out of kludge without it asking me first", "what are the letter shortcuts to bring a tab up", "whats the key to suspend and drop into my shell"]}
+{"source": "ref:Global keys > Workspace search", "q": ["only search python files under src in the finder", "search a different folder than the project root", "move between the files grep and ask modes of search"]}
+{"source": "ref:Global keys > Workspace search - RAG", "q": ["bump the token budget on the rag results", "send the rag hits to chat as context", "it says no index for this root, what now"]}
+{"source": "ref:Global keys > Session switcher", "q": ["move this terminal over to a detached session", "kill off an old detached session from the switcher", "spin up a fresh session from the session list"]}
+{"source": "ref:Global keys > System popup (~)", "q": ["kill a runaway process from inside kludge", "filter the process list by name", "show cpu and memory graphs"]}
+{"source": "ref:Global keys > Chat (when focused)", "q": ["send my chat message", "get out of the chat box"]}
+{"source": "ref:Global keys > Terminal (when focused)", "q": ["leave the shell pane but keep it running", "does ctrl c go to the embedded shell"]}
+{"source": "ref:Editor tab > Editor - buffers", "q": ["save every modified file at once", "throw away changes and close this buffer", "open a blank scratch buffer"]}
+{"source": "ref:Editor tab > Editor - splits", "q": ["split the editor side by side", "make one pane bigger with the keyboard", "close every pane except the one im in"]}
+{"source": "ref:Editor tab > Editor - markdown preview", "q": ["see rendered markdown next to the file", "open the readme in mdx", "scroll around inside the markdown preview"]}
+{"source": "ref:Editor tab > Editor - leaving the editor", "q": ["question mark just types a ? in the buffer, how do i get help", "switch to another kludge tab while editing a file", "start over on a buffer and drop my edits"]}
+{"source": "ref:Editor tab > Editor - test + ship workflow", "q": ["have the agent add tests for the file im editing", "kick off the ship pipeline from the editor", "run format and pre-commit on this file from the editor"]}
+{"source": "ref:Editor tab > Editor - clipboard / display", "q": ["turn on relative line numbers", "hide the line number gutter", "does yank go to the system clipboard in the editor"]}
+{"source": "ref:Editor tab > Editor - folding", "q": ["collapse every block in the file", "unfold everything again", "where do my folds come from, lsp or indent"]}
+{"source": "ref:Editor tab > Vim - counts, find, WORD, screen", "q": ["jump to line 120", "hop to the next comma on this line", "move cursor to the bottom of what's visible"]}
+{"source": "ref:Editor tab > Vim - operators and text objects", "q": ["delete everything inside the quotes", "change a single function argument", "remove a whole html tag and its contents"]}
+{"source": "ref:Editor tab > Vim - repeat, search word, small edits", "q": ["redo without ctrl r", "uppercase a whole word", "glue two lines together without a space"]}
+{"source": "ref:Editor tab > Vim - comment, surround, substitute", "q": ["toggle // on the current line", "wrap a word in parentheses", "find and replace across the whole file with confirmation"]}
+{"source": "ref:Editor tab > Vim - registers, macros, marks, jumps", "q": ["record a macro and replay it", "delete a line without clobbering my clipboard", "insert text on many lines at once with block select"]}
+{"source": "ref:Editor tab > Editor - LSP", "q": ["rename a function everywhere", "show the docs for the thing under my cursor", "list every usage of this symbol"]}
+{"source": "ref:Editor tab > Editor - git in the editor", "q": ["who last changed this line", "stage only the chunk my cursor is on from the editor", "jump to the next modified hunk in the file"]}
+{"source": "ref:Editor tab > Editor - LSP extras, snippets, diagnostics", "q": ["show the type hints inline", "read the full error message on this line", "big file has no highlighting, turn it back on"]}
+{"source": "ref:Editor tab > Editor - buffers, recent files, file tree edits", "q": ["rename a file in the editor file tree", "pick from my open buffers", "make a new folder from the editor sidebar"]}
+{"source": "ref:Editor tab > Vim - pass 2 staples", "q": ["sort lines alphabetically and drop duplicates", "add one to the number under the cursor", "wrap a long paragraph at 80 columns"]}
+{"source": "ref:Editor tab > Editor - agent and selection", "q": ["have the ai write a docstring for this function", "send highlighted code to the chat", "push the selected lines into the shell pane"]}
+{"source": "ref:Editor tab > Editor - notes about the code", "q": ["write up a design decision for this function", "which notes mention the symbol under my cursor", "why is this code the way it is"]}
+{"source": "ref:Editor tab > Editor - insert-mode aids", "q": ["stop the editor from inserting closing brackets", "new line doesnt keep my indentation", "typing a quote adds two quotes"]}
+{"source": "ref:Editor tab > Editor - workspace search", "q": ["grep the project from an ex command", "grep a folder outside the project", "fuzzy find a file by path while editing"]}
+{"source": "ref:Editor tab > Editor - file explorer (sidebar)", "q": ["show the file tree next to my code", "show dotfiles in the editor tree", "make the tree panel wider"]}
+{"source": "ref:Editor tab > Editor - top-level tab nav", "q": ["ex command to go to the next kludge tab", "go back to the previous top level tab with a colon command", "open the command palette while in insert mode"]}
+{"source": "ref:Editor tab > Editor - workspaces", "q": ["save my open files and splits as a named layout", "restore a saved layout of buffers", "flip between my saved workspaces"]}
+{"source": "ref:Editor tab > Editor - debug (F-keys, with <leader> d fallback)", "q": ["set a breakpoint on this line", "step into a function while debugging, f11 doesnt work on mac", "run the program to where my cursor is"]}
+{"source": "ref:Editor tab > Editor - debug pane focus + clipboard", "q": ["change a variable's value while paused", "evaluate an expression in the debugger repl", "copy all the variables from the debugger"]}
+{"source": "ref:Git tab > Git tab - navigation", "q": ["switch to a different repo in the git tab", "jump straight to the log pane", "look at the diff of a stash"]}
+{"source": "ref:Git tab > Git tab - review view", "q": ["view the diff side by side", "mark a file as reviewed", "show more lines around a folded unchanged block in the diff"]}
+{"source": "ref:Git tab > Git tab - ship pipeline (W, !ship --commit / --pr)", "q": ["let the agent fix the failing step in the pipeline", "skip a step in the ship flow", "run every step until it needs a write"]}
+{"source": "ref:Git tab > Git tab - Status pane", "q": ["stage several files at once with marks", "add more to my last commit without changing the message", "throw away changes to a file"]}
+{"source": "ref:Git tab > Git tab - Branches pane", "q": ["create a branch from here", "rebase my branch onto main", "set the upstream for my current branch"]}
+{"source": "ref:Git tab > Git tab - Log pane", "q": ["cherry pick a commit onto my branch", "undo my last commit with reset", "find commits by a certain author"]}
+{"source": "ref:Git tab > Git tab - bisect (B in Log)", "q": ["mark this commit as good while bisecting", "stop bisecting and go back", "skip a commit during bisect"]}
+{"source": "ref:Git tab > Git tab - reflog (Z in Log)", "q": ["recover from a bad reset", "see where head used to point", "copy a sha from the reflog"]}
+{"source": "ref:Git tab > Git tab - tags (T in Log)", "q": ["push a tag to origin", "delete a local tag", "copy a tag name"]}
+{"source": "ref:Git tab > Git tab - worktrees (w in Branches)", "q": ["add a git worktree for a branch", "where does a new worktree get created by default", "remove a worktree"]}
+{"source": "ref:Git tab > Git tab - submodules (M in Branches)", "q": ["update submodules from the git tab", "browse into a submodule", "reload the submodule list"]}
+{"source": "ref:Git tab > Git tab - PRs pane", "q": ["squash merge a pull request", "checkout someone's pr branch locally", "open the pr on github in my browser"]}
+{"source": "ref:Git tab > Git tab - custom commands ([git] commands)", "q": ["where do i see the output of a custom git key", "pass the selected commit sha into a custom git command", "my custom git key does nothing because it clashes"]}
+{"source": "ref:Git tab > Git tab - custom command output", "q": ["scroll the output of my custom git command", "copy everything a custom command printed", "find text in the custom command output"]}
+{"source": "ref:Git tab > Git tab - Stashes pane", "q": ["pop the stash", "stash including untracked files", "review what a stash contains before applying it"]}
+{"source": "ref:Git tab > Git tab - Preview pane", "q": ["discard just a few lines from the diff", "show blame from the diff preview", "fold all the hunks in the diff preview"]}
+{"source": "ref:Git tab > Git tab - push / pull", "q": ["overwrite the remote branch with lease", "pull with rebase", "prune deleted remote branches"]}
+{"source": "ref:Git tab > Git tab - prompts", "q": ["move to the next field in a git dialog", "flip a checkbox in a git prompt", "back out of a git prompt"]}
+{"source": "ref:Git tab > Git tab - error view (opens on a failure with more than one line; ge)", "q": ["git command failed, see the whole message again", "copy the git failure output", "search inside a long git error"]}
+{"source": "ref:Git tab > Git tab - pull requests (requires `gh`)", "q": ["open a pull request in the browser", "reply to a review thread", "resolve a pr conversation"]}
+{"source": "ref:Git tab > Git tab - stash popup", "q": ["apply a stash from the popup", "see what's in a stash before applying", "drop a stash from the popup"]}
+{"source": "ref:Git tab > Git tab - interactive rebase", "q": ["squash a few commits together", "reorder commits before pushing", "add an exec line to the rebase todo"]}
+{"source": "ref:Git tab > Git tab - conflict resolution", "q": ["abort a rebase that went wrong", "keep both sides of a merge conflict", "put the conflict markers back after resolving wrong"]}
+{"source": "ref:HTTP tab > HTTP - focus & global", "q": ["yank just the host part of the url", "paste a curl command to build a request", "move focus from the sidebar to the response"]}
+{"source": "ref:HTTP tab > HTTP - providers", "q": ["fill the runprovider body from a valkey provider", "save a provider entry", "filter the provider list"]}
+{"source": "ref:HTTP tab > HTTP - sidebar", "q": ["duplicate a request", "export a collection to postman", "run all requests in a folder"]}
+{"source": "ref:HTTP tab > HTTP - runner", "q": ["save a junit report from a collection run", "look at an earlier collection run", "what counts as pass in the runner"]}
+{"source": "ref:HTTP tab > HTTP - cookies", "q": ["delete all cookies for one domain", "add a cookie by hand", "see cookie values unmasked"]}
+{"source": "ref:HTTP tab > HTTP - history", "q": ["find an old request i sent", "wipe the send history", "load a past response back into the tab"]}
+{"source": "ref:HTTP tab > HTTP - response diff", "q": ["compare this response with the last one", "swap the sides of the response diff", "make the response diff full screen"]}
+{"source": "ref:HTTP tab > HTTP - sidebar profiles", "q": ["use one profile just for http requests", "mark a profile var as secret", "load a .env into a profile from the http tab"]}
+{"source": "ref:HTTP tab > HTTP - URL bar", "q": ["go down from the url bar to the request pane", "edit the url", "cycle the http method backwards"]}
+{"source": "ref:HTTP tab > HTTP - request pane", "q": ["reindent the json body in the editor", "send form data or multipart", "add an assertion that status is 200"]}
+{"source": "ref:HTTP tab > HTTP - response pane", "q": ["pretty json search in the response", "drill into one json field of the response", "save the response body to a file"]}
+{"source": "ref:HTTP tab > HTTP - variables", "q": ["which wins, collection var or profile var", "use a placeholder in the url", "where do i edit collection variables"]}
+{"source": "ref:HTTP tab > HTTP - pre/post scripts", "q": ["set a header from a pre request script", "do scripts need node installed", "where does script stdout show up"]}
+{"source": "ref:Cloud tab > Cloud", "q": ["switch to the s3 view", "auto refresh valkey keys every few seconds", "upload a file to a bucket"]}
+{"source": "ref:Cloud tab > Cloud detail", "q": ["show dynamodb item as raw typed json", "load more of a big s3 object", "filter a json value by path in the cloud detail"]}
+{"source": "ref:Cloud tab > Cloud Vault", "q": ["show a hidden vault secret", "look at an older version of a vault secret", "copy a vault value"]}
+{"source": "ref:Cloud tab > Cloud Lambda", "q": ["see a lambda's env vars", "read lambda logs", "filter lambda functions by runtime"]}
+{"source": "ref:Cloud tab > Cloud Adapt", "q": ["get back to valkey from the adapt view", "diff a version against latest in adapt", "export the adapt provider json"]}
+{"source": "ref:Notes tab > Notes tab - browse", "q": ["edit the note under the cursor", "search note contents", "filter notes by tag"]}
+{"source": "ref:Notes tab > Notes tab - links", "q": ["link to another note at a heading", "show backlinks", "show the link graph"]}
+{"source": "ref:Notes tab > Notes tab - decisions, code, repo hubs", "q": ["add a note from the command line", "link a note to a function in a repo", "what's a repo hub note"]}
+{"source": "ref:Notes tab > Notes tab - trash, templates, daily", "q": ["restore a deleted note", "open today's daily note", "how long are trashed notes kept"]}
+{"source": "ref:Notes tab > Notes tab - import and vault", "q": ["import my obsidian folder", "keep notes as markdown files on disk too", "dry run a notes import"]}
+{"source": "ref:Notes tab > Notes tab - edit", "q": ["save and close the note editor", "throw away my edits to a note", "esc wont close the note popup"]}
+{"source": "ref:Notes tab > Notes tab - image attachments", "q": ["attach a screenshot to a note", "remove an image from a note", "max image size for notes"]}
+{"source": "ref:Notes tab > Notes tab - views", "q": ["open the database browser", "flip between notes and db views"]}
+{"source": "ref:Notes tab > DB tab - navigation", "q": ["refresh the row counts of the tables", "open a table's rows", "move between tables entries and detail"]}
+{"source": "ref:Notes tab > DB tab - edit", "q": ["edit a row in the database browser", "unmask secrets in the db viewer", "close the row editor without saving"]}
+{"source": "ref:Notes tab > DB tab - clean up", "q": ["shrink a table after deleting rows", "drop a whole table", "delete one row from the store"]}
+{"source": "ref:Notes tab > DB tab - search", "q": ["vector search the code index from the db view", "load more keys in the db browser", "get more vector results"]}
+{"source": "ref:Settings tab > Settings - grid", "q": ["add a new config setting", "save config and reload all sessions", "copy the whole config document"]}
+{"source": "ref:Settings tab > Settings - raw mode", "q": ["drop to the text version of a settings document", "save raw toml and go back", "config has a syntax error on save"]}
+{"source": "ref:Settings tab > Settings - profiles", "q": ["copy a var to another profile", "switch this session to a profile from settings", "export a profile as a .env file"]}
+{"source": "ref:Settings tab > Settings - history", "q": ["roll back my config to an older version", "see what restoring would change", "leave the history list"]}
+{"source": "ref:Explorer tab > Files - browse", "q": ["bookmark a folder", "sort files by size", "jump to the root of the git repo from files"]}
+{"source": "ref:Explorer tab > Files - file ops", "q": ["move files to another folder", "delete permanently instead of trash", "select every file in this dir"]}
+{"source": "ref:Explorer tab > Files - bulk rename", "q": ["give many marked files new names in a vim buffer", "cancel a bulk rename", "what happens if two new names clash"]}
+{"source": "ref:Explorer tab > Files - editor (vim-modal)", "q": ["edit a file right in the files tab", "save and quit the inline file editor", "hand the file off to my own editor"]}
+{"source": "docs/guides/http.md#HTTP tab", "q": ["where does the http client keep my saved requests", "is there a postman like thing built in", "where do the {{KEY}} values in requests come from"]}
+{"source": "docs/guides/http.md#Layout", "q": ["what are the three parts of the http screen", "how do i get to the cookie jar from the sidebar", "which pane has focus in the http tab, how can i tell"]}
+{"source": "docs/guides/http.md#Navigation", "q": ["how do i jump from the sidebar over to the response", "arrow keys wont take me out of the request pane", "how do i get back up to the url bar from the params"]}
+{"source": "docs/guides/http.md#Cursor editing in text fields", "q": ["how do i move the cursor inside the url field", "delete a character in the middle of a header value", "swap between key and value while editing a param cell"]}
+{"source": "docs/guides/http.md#Sidebar — collections + requests", "q": ["how do i rename or clone a saved request", "expand all the collections in the tree at once", "move a request into a different folder"]}
+{"source": "docs/guides/http.md#Collection vars", "q": ["where do i set variables for a whole collection", "the vars sub tab is gone, where did collection variables go", "mark a collection variable as secret"]}
+{"source": "docs/guides/http.md#Providers", "q": ["what is the providers checkbox at the top of collections", "fill my runprovider body from a valkey schema", "save a filled provider body so i can reuse it later"]}
+{"source": "docs/guides/http.md#Import", "q": ["bring in my postman collection", "can i load an openapi spec or a har file as requests", "what happens to bruno environments when i import a bruno folder"]}
+{"source": "docs/guides/http.md#Linked folders", "q": ["keep a bruno folder in sync after importing it", "reload a linked collection after the .bru files changed", "auto refresh linked folders when files change on disk"]}
+{"source": "docs/guides/http.md#Export", "q": ["save a collection out as a postman file", "generate an openapi json from my requests", "export to bruno format, which key"]}
+{"source": "docs/guides/http.md#Inheritance", "q": ["set one bearer token for every request in a folder", "add a header to the whole collection so all requests get it", "which wins, a folder var or a profile var"]}
+{"source": "docs/guides/http.md#URL bar", "q": ["change GET to POST", "how do i type a new url", "what http verbs can i pick"]}
+{"source": "docs/guides/http.md#Request pane", "q": ["what sub tabs does the request have", "switch to the headers sub tab", "flip between params and body quickly"]}
+{"source": "docs/guides/http.md#Params, Headers (KV tables)", "q": ["turn off one query param without deleting it", "fill in :id in the url path from a param", "add a new header row"]}
+{"source": "docs/guides/http.md#Recursive variable substitution", "q": ["can a variable refer to another variable", "what if two vars reference each other in a loop", "nested {{vars}} inside other vars"]}
+{"source": "docs/guides/http.md#Dynamic variables", "q": ["put a random uuid in every request", "current unix timestamp in a request body", "fake email or random number generator vars"]}
+{"source": "docs/guides/http.md#Body", "q": ["send form urlencoded data", "upload a file as multipart", "change the body type from raw to json"]}
+{"source": "docs/guides/http.md#The body editor", "q": ["pretty format the json body i pasted", "how do i close the body editor and keep my changes", "it says body saved but not valid json, is that ok"]}
+{"source": "docs/guides/http.md#GraphQL", "q": ["send a graphql query with variables", "why did my graphql request turn into a POST", "attach a file part when uploading, what if the path is wrong"]}
+{"source": "docs/guides/http.md#Auth", "q": ["use basic auth with username and password", "sign requests with aws credentials", "put an api key in the query string instead of a header"]}
+{"source": "docs/guides/http.md#OAuth 2.0", "q": ["get an oauth token with client credentials", "authorization code flow with pkce, how do i paste the code back", "does the oauth token refresh by itself when it expires"]}
+{"source": "docs/guides/http.md#Token presets", "q": ["define an oauth endpoint once in the profile and reuse it across requests", "what profile keys does a token preset need", "paste a bunch of oauth settings from a .env file"]}
+{"source": "docs/guides/http.md#Service accounts: one endpoint, several users", "q": ["several service accounts sharing one token endpoint", "force a fresh token for the preset instead of the cached one", "let a folder pick the token preset for all its requests"]}
+{"source": "docs/guides/http.md#Scripts", "q": ["run javascript before sending a request", "does kludge support bru.setVar in scripts", "write a python post response script"]}
+{"source": "docs/guides/http.md#Assert", "q": ["check the response status is 200 automatically", "assert a json field exists in the response", "fail if the request takes longer than 500ms"]}
+{"source": "docs/guides/http.md#Vars", "q": ["grab a token from the response body and store it as a variable", "set a variable just for this one request", "capture a response header into a var without a script"]}
+{"source": "docs/guides/http.md#Docs", "q": ["write notes or documentation on a request", "where do bruno docs blocks end up"]}
+{"source": "docs/guides/http.md#Settings", "q": ["change the timeout for one request", "go through a corporate proxy", "use a client certificate for mutual tls"]}
+{"source": "docs/guides/http.md#Script mutation contract", "q": ["what json should my script print to change the request", "where do i see my script output and errors", "read the response inside a script without the shim"]}
+{"source": "docs/guides/http.md#Sending", "q": ["which key actually sends the http call", "what does the colored badge after a send show", "how do i know my request is still in flight"]}
+{"source": "docs/guides/http.md#Streaming", "q": ["watch server sent events come in live", "stop a long streaming response", "does a chunked response render while it is still arriving"]}
+{"source": "docs/guides/http.md#Runner", "q": ["run every request in a folder in order", "run a collection in ci from the command line", "loop a collection over rows of a csv file"]}
+{"source": "docs/guides/http.md#WebSocket", "q": ["connect to a websocket", "type and send a message over a ws connection", "close the websocket connection"]}
+{"source": "docs/guides/http.md#Response pane", "q": ["see the response headers", "where do i see script logs after a send", "make the response fill the whole screen"]}
+{"source": "docs/guides/http.md#The body view", "q": ["search inside a big json response", "copy the whole response body", "fold a json object in the response"]}
+{"source": "docs/guides/http.md#Response tools", "q": ["compare this response with an earlier one", "filter the response down to one json path", "save a response as an example"]}
+{"source": "docs/guides/http.md#Cookie jar", "q": ["does it remember cookies between requests", "my own Cookie header got overwritten?", "are cookies kept after restart"]}
+{"source": "docs/guides/http.md#Cookies", "q": ["edit or delete a cookie", "clear all cookies", "see the value of a cookie, it shows stars"]}
+{"source": "docs/guides/http.md#Profiles", "q": ["switch between dev and prod environments", "use a different profile only for http requests", "create a new environment from the http tab"]}
+{"source": "docs/guides/http.md#Variables", "q": ["where can i use {{host}} style placeholders", "what happens if my profile does not define a var", "variable in the bearer token field"]}
+{"source": "docs/guides/http.md#Curl import", "q": ["paste a curl command and turn it into a request", "copy my request as curl", "which curl flags does it understand"]}
+{"source": "docs/guides/http.md#Request history", "q": ["see requests i sent earlier", "search old responses by body text", "how many history entries are kept"]}
+{"source": "docs/guides/http.md#Saving / persistence", "q": ["save my request changes", "which database tables hold http stuff", "how big can the history get before it trims"]}
+{"source": "docs/guides/http.md#Yank chord", "q": ["copy just the hostname of the url", "copy the query string to the clipboard", "copy the url path only"]}
+{"source": "docs/guides/http.md#Copy as code", "q": ["turn the request into python requests code", "generate a fetch snippet for javascript", "export a request as go or rust code"]}
+{"source": "docs/guides/http.md#Request tabs", "q": ["open several requests side by side in tabs", "close a request tab", "are my open http tabs restored next time"]}
+{"source": "docs/guides/http.md#Help overlay", "q": ["list all the http tab shortcuts", "pressing ? just types a question mark in a field", "show only the keys for the pane im in"]}
+{"source": "docs/guides/cloud.md#Cloud tab", "q": ["what can the cloud tab browse", "what are the three panes in the cloud view showing", "where do i see if my aws login is still valid in the cloud tab"]}
+{"source": "docs/guides/cloud.md#Setting it up", "q": ["where do i put my aws settings for the cloud tab", "the cloud keys are blank in my profile, do i have to type the names myself", "empty AWS_REGION in my profile is clobbering my shell's region?"]}
+{"source": "docs/guides/cloud.md#AWS (S3, DynamoDB, Valkey IAM auth)", "q": ["which aws keys are required to browse s3 from kludge", "point s3 at minio or localstack running locally", "i have iam user access keys at home, what do i set"]}
+{"source": "docs/guides/cloud.md#Account login: Ping SSO", "q": ["log into aws through pingfederate sso without a browser", "ping says it wants a second factor otp, what now", "saml offers several roles, how do i pick one"]}
+{"source": "docs/guides/cloud.md#Account login: a credential process", "q": ["use my own script that prints aws credentials json", "what placeholders can the login command template use", "how often does kludge rerun my credential script before the token expires"]}
+{"source": "docs/guides/cloud.md#Resource-scoped roles", "q": ["my role can't list buckets but can read a couple, how do i browse them", "access denied on ListTables, how do i name the dynamodb tables myself", "error says the role needs s3:ListBucket, what does that mean"]}
+{"source": "docs/guides/cloud.md#Valkey (legacy profile keys)", "q": ["is VALKEY_URL in the profile still used", "connect valkey without tls in host mode", "change the valkey connect timeout"]}
+{"source": "docs/guides/cloud.md#Vault", "q": ["how do i point kludge at our hashicorp vault", "show a masked vault secret value and copy it", "step to an older version of a secret in vault"]}
+{"source": "docs/guides/cloud.md#Lambda", "q": ["browse lambda functions read only", "see the latest cloudwatch log lines of a lambda", "my role can't call ListFunctions, how do i still see some functions"]}
+{"source": "docs/guides/cloud.md#Valkey connections", "q": ["add a new redis connection with a username and password", "list elasticache caches in the valkey view", "aws cache connect complains no IAM user"]}
+{"source": "docs/guides/cloud.md#Checking a profile: `kludge cloud check`", "q": ["test whether my cloud credentials work from the command line", "probe every valkey connection at once from the shell", "what exit code does the cloud check return on failure"]}
+{"source": "docs/guides/cloud.md#Reading from the shell: `kl cloud <service> <verb>`", "q": ["list s3 objects from the terminal without opening the tab", "dump a dynamodb item as json from the command line", "grab a redis key value in a shell script"]}
+{"source": "docs/guides/cloud.md#Everywhere", "q": ["switch between s3 and dynamodb inside the cloud tab", "move to the next pane in the cloud tab", "pressing a digit in the cloud detail doesn't change view"]}
+{"source": "docs/guides/cloud.md#The lists (left and middle)", "q": ["filter dynamodb items by any attribute text", "load every page of keys until the end", "copy the s3 url of the object under the cursor"]}
+{"source": "docs/guides/cloud.md#The namespace tree", "q": ["group redis keys by their colon prefix", "expand a node in the valkey key tree", "why does the type and ttl badge load late for keys"]}
+{"source": "docs/guides/cloud.md#Watching keys (`w`)", "q": ["auto refresh redis keys every few seconds", "change how often the valkey watch polls", "stop live watching valkey keys"]}
+{"source": "docs/guides/cloud.md#Refreshing (`R`)", "q": ["reload the valkey value without losing my cursor and filter", "what happens when the key i'm viewing was deleted and i refresh", "does refreshing the connections reconnect valkey"]}
+{"source": "docs/guides/cloud.md#The detail (right)", "q": ["fold json in the cloud value viewer", "filter the shown json by a path like .a.b[0]", "see the raw typed dynamodb json of an item"]}
+{"source": "docs/guides/cloud.md#DynamoDB queries and filter expressions", "q": ["run a dynamodb query on a secondary index", "scan a table with a condition like age > 30", "reserved word status breaks my dynamodb filter"]}
+{"source": "docs/guides/cloud.md#Valkey value search (`?`)", "q": ["find redis keys whose value contains some text", "how many keys does the value search go through at most", "cancel a value search that is taking long"]}
+{"source": "docs/guides/cloud.md#Export", "q": ["save a whole dynamodb table to csv", "download an s3 object to a local file", "will exporting overwrite a file that's already there"]}
+{"source": "docs/guides/cloud.md#Adapt", "q": ["open the adapt view for a provider", "A says not an adapt provider hash", "what does the adapt view join together"]}
+{"source": "docs/guides/cloud.md#The tables", "q": ["how does adapt find its dynamodb tables", "two deployments match in one account, which tables does adapt use", "override the provider store table name for adapt"]}
+{"source": "docs/guides/cloud.md#The panes", "q": ["diff a provider version against LATEST", "see which users are admins of a provider", "check what's live vs staging for a provider"]}
+{"source": "docs/guides/cloud.md#Health", "q": ["what do the warn flags in adapt mean", "how do i know the cached provider is stale", "adapt shows [?] next to a check, why"]}
+{"source": "docs/guides/cloud.md#Writes", "q": ["delete an s3 object from the cloud tab", "upload a local file to a bucket", "the cloud tab says read-only, how do i enable changes"]}
+{"source": "docs/guides/cloud.md#Stored credentials", "q": ["where are my temporary aws credentials kept", "clear the cached aws login for every profile", "do all my terminals share one aws login"]}
+{"source": "docs/guides/cloud.md#Credentials and safety", "q": ["can secrets show up on screen in the cloud tab", "does kludge use the aws sdk", "is any cloud data cached on disk"]}
+{"source": "docs/guides/cloud.md#Not yet", "q": ["can i invoke a lambda from kludge", "can i write to valkey keys", "does vault support engines other than kv v2"]}
+{"source": "docs/guides/cloud.md#Limits", "q": ["how big an s3 object can the detail show", "max size of a file i can put to s3 from kludge", "how many rows does G load at most"]}
+{"source": "docs/guides/terminal.md#Inline terminal", "q": ["is there a built in shell inside kludge", "run a quick command without leaving the app"]}
+{"source": "docs/guides/terminal.md#Toggle / resize", "q": ["make the embedded terminal full screen", "does hiding the terminal kill my shell", "get the chat back while the terminal is open"]}
+{"source": "docs/guides/terminal.md#What it runs", "q": ["which shell does the inline terminal start", "what TERM value does the embedded shell get", "the terminal pane closed by itself after exit"]}
+{"source": "docs/guides/terminal.md#Key handling", "q": ["does ctrl-c reach the program in the inner shell", "how are alt keys sent to the embedded shell", "send eof to the inline shell"]}
+{"source": "docs/guides/terminal.md#Implementation notes", "q": ["is quitting kludge going to leave the inline shell running", "running zellij inside the inline terminal", "what library renders the inline terminal"]}
+{"source": "docs/guides/terminal.md#When to use vs `!` (suspend) vs `!sh`", "q": ["should i use the inline terminal or suspend to my shell", "feed a command's output to the chat agent", "best way to do a long interactive shell session"]}
+{"source": "docs/guides/env.md#env", "q": ["where did environment profiles go", "env profiles renamed?"]}
+{"source": "docs/guides/editor.md#Editor guide: the daily-driver keys", "q": ["why are there no ctrl shortcuts in the editor", "where do i find the full list of editor keys", "what does the editor guide page cover"]}
+{"source": "docs/guides/editor.md#Typing: auto-indent and auto-pairs", "q": ["stop the editor adding closing brackets for me", "turn off automatic indentation when i hit enter", "why doesnt a single quote get paired in rust files"]}
+{"source": "docs/guides/editor.md#Editing", "q": ["comment out a block of lines in the editor", "find and replace across the whole file with confirm each one", "editor picked up changes made to the file by another program, what happens to my unsaved work"]}
+{"source": "docs/guides/editor.md#Every editable box is a full vim box", "q": ["do vim text objects work in the notes and http body editors too", "can i use surround and dot repeat outside the main editor", "are all text fields real vim or just the editor"]}
+{"source": "docs/guides/editor.md#Snippets, inlay hints, diagnostics", "q": ["how do i jump to the next placeholder after a snippet completion", "hide the type hints the language server draws after lines", "see the full error message for the current line in a popup"]}
+{"source": "docs/guides/editor.md#Git in the editor", "q": ["what do the plus and tilde marks in the gutter mean", "stage only the chunk my cursor is on without leaving the editor", "who last changed this line, show blame inline"]}
+{"source": "docs/guides/editor.md#Buffers, recent files, the file tree", "q": ["quickly switch between open files", "create a new folder from the editor sidebar tree", "list files i opened recently in this project"]}
+{"source": "docs/guides/editor.md#The agent and your selection", "q": ["have the ai write docstrings for this function", "send my highlighted code to the next chat message", "paste selected lines into the built in terminal"]}
+{"source": "docs/guides/editor.md#Notes about the code", "q": ["write a decision record for the function under my cursor", "which notes reference this symbol", "show a count of linked notes at the end of a definition line"]}
+{"source": "docs/guides/editor.md#Large files, colours, `.editorconfig`, view options", "q": ["big file opens with no syntax colours, how do i get them back", "change the editor colour theme to gruvbox", "does the editor respect editorconfig indent settings"]}
+{"source": "docs/guides/editor.md#Registers and macros", "q": ["record a macro and play it back several times", "delete text without overwriting my clipboard", "paste what i yanked before the last delete"]}
+{"source": "docs/guides/editor.md#Marks and the jump list", "q": ["go back to where i was before jumping to a definition", "set a bookmark in a file i can return to from another file", "what replaces ctrl-o and ctrl-i in the editor"]}
+{"source": "docs/guides/editor.md#LSP", "q": ["rename a variable everywhere in the project", "format the current file with the language server", "show an outline of the functions in this file"]}
+{"source": "docs/guides/editor.md#Markdown preview", "q": ["see my readme rendered next to the source while i type", "open the markdown file in glow instead", "how do i scroll and copy inside the rendered markdown pane"]}
+{"source": "docs/guides/editor.md#Project replace", "q": ["rename a string in every file of the repo", "preview a search and replace before applying it across files", "skip one match during a project wide replace"]}
+{"source": "docs/guides/editor.md#Debugging: `F5` and `.vscode/launch.json`", "q": ["can i reuse my vscode launch.json to debug in kludge", "pressing f5 does nothing inside the vscode terminal", "attach the debugger to a uvicorn server that is already running"]}
+{"source": "docs/guides/keybindings.md#Keybinding cheatsheet", "q": ["where did the tab bar go", "bring back the tab bar at the top", "what is shown on the bottom status row"]}
+{"source": "docs/guides/keybindings.md#Global (any tab, no widget capturing input)", "q": ["i hit space then a wrong key, what happens", "why does the quit key ask me before closing", "which leader chords work in every tab"]}
+{"source": "docs/guides/keybindings.md#Tab jumps", "q": ["ctrl+h deletes instead of switching to http", "why do ctrl tab jumps not work while the chat is focused", "get the ctrl tab shortcuts back into my existing keymaps"]}
+{"source": "docs/guides/keybindings.md#Every text viewer (read-only)", "q": ["copy part of a response body without editing it", "why does pressing a digit not switch tabs in the preview pane", "which panes let me select text with v and yank"]}
+{"source": "docs/guides/keybindings.md#Files tab — browse", "q": ["jump to the top of the git repo in the file browser", "show dotfiles in the file browser", "sort the file list by size"]}
+{"source": "docs/guides/keybindings.md#Files tab — multi-select & file ops", "q": ["mass rename marked entries by editing their names as text", "permanently delete files instead of trashing them", "select every file in the current folder"]}
+{"source": "docs/guides/keybindings.md#Files tab — internal editor", "q": ["save and close a file opened from the files browser", "throw away my edits in the files tab editor", "hand the file over to my own editor from the files view"]}
+{"source": "docs/guides/keybindings.md#HTTP tab — focus & global", "q": ["move between the sidebar and the response in the http client", "copy just the host part of the request url", "paste a curl command from the clipboard as a request"]}
+{"source": "docs/guides/keybindings.md#HTTP tab — sidebar", "q": ["expand every collection in the request tree", "export a collection to postman format", "keep the request tree open the way i left it"]}
+{"source": "docs/guides/keybindings.md#Cookies view (`C`)", "q": ["see the cookies stored for my http profile", "remove all cookies for one domain", "unmask cookie values in the jar"]}
+{"source": "docs/guides/keybindings.md#Run view (`Enter` on a collection / folder, `gr`)", "q": ["export results of a collection run as junit xml", "open the request behind one step of a run", "stop a collection run that is still going"]}
+{"source": "docs/guides/keybindings.md#History overlay (`'`)", "q": ["find a request i sent last week", "load a past request along with its response", "wipe the http send history"]}
+{"source": "docs/guides/keybindings.md#HTTP tab — URL bar", "q": ["switch from get to post", "start typing in the url field", "go back to the previous http verb"]}
+{"source": "docs/guides/keybindings.md#HTTP tab — request pane", "q": ["move to the headers sub tab of a request", "get from the params tab back up to the url", "which keys go left and right between request sub tabs"]}
+{"source": "docs/guides/keybindings.md#KV sub-tabs (Params, Headers, a Form body)", "q": ["disable a header without deleting it", "add a query parameter row", "flip between key and value while editing a header"]}
+{"source": "docs/guides/keybindings.md#Body sub-tab", "q": ["change the request body to json", "edit graphql variables", "how do i finish editing the body text"]}
+{"source": "docs/guides/keybindings.md#Auth / Settings sub-tabs, the Headers token-preset row", "q": ["pick basic auth for a request", "fetch an oauth token from the auth tab", "turn off following redirects for one request"]}
+{"source": "docs/guides/keybindings.md#Scripts sub-tab", "q": ["write the pre-request script in python instead of js", "switch between pre and post scripts", "how to start editing a request script"]}
+{"source": "docs/guides/keybindings.md#HTTP tab — response pane", "q": ["compare this response with an older one", "copy the response headers", "fold sections of a big json response"]}
+{"source": "docs/guides/keybindings.md#WebSocket (when method = `WS`)", "q": ["send a message over a websocket connection", "close the websocket session", "type into the websocket input bar"]}
+{"source": "docs/guides/keybindings.md#Editor tab (tab 1)", "q": ["change the leader key from space", "what is the default leader key in the editor"]}
+{"source": "docs/guides/keybindings.md#Buffers + ex commands", "q": ["open a scratch buffer with no file", "close all other buffers but this one", "save my open files as a named workspace"]}
+{"source": "docs/guides/keybindings.md#Folding", "q": ["collapse every function in the file", "hide the fold plus and minus signs next to line numbers", "where do folds come from, lsp or indentation"]}
+{"source": "docs/guides/keybindings.md#Vim motions", "q": ["is there a key to redo since ctrl r is taken", "repeat my last edit", "delete up to the next closing paren"]}
+{"source": "docs/guides/keybindings.md#Splits + leader chords", "q": ["split the editor vertically", "make one pane take the whole screen", "resize a split pane with the keyboard"]}
+{"source": "docs/guides/keybindings.md#Git in the editor", "q": ["turn off git change markers in the editor gutter", "preview the diff of one hunk from inside a file", "throw away my change to this hunk and go back to the index"]}
+{"source": "docs/guides/keybindings.md#Selection, agent, files", "q": ["explain why this code is the way it is from the editor", "set scrolloff in the editor for this session", "document every public item in this file with the ai"]}
+{"source": "docs/guides/keybindings.md#Test + ship workflow", "q": ["run tests and formatter on the file i have open", "open the git ship pipeline from the editor to make a pr", "what does leader t s do in the editor"]}
+{"source": "docs/guides/keybindings.md#LSP", "q": ["show hover docs for the symbol under the cursor", "open quick fixes for an error", "accept a completion suggestion"]}
+{"source": "docs/guides/keybindings.md#Debugger: the `F5` picker", "q": ["run my launch config without breakpoints", "why are some launch.json entries missing from the f5 list", "start debugging the third config in the picker"]}
+{"source": "docs/guides/keybindings.md#Git tab (tab 2)", "q": ["git bisect to find which commit broke things", "amend the last commit but keep its message", "reply to a review comment on a pull request"]}
+{"source": "docs/guides/keybindings.md#DB view (inside the Notes tab, tab 5)", "q": ["drop a table from the embedded database", "semantic search over stored rows", "load more keys in the database browser"]}
+{"source": "docs/guides/keybindings.md#Notes tab (tab 5)", "q": ["see a graph of the links around a note", "what link formats can a note follow", "attach a picture to a note"]}
+{"source": "docs/guides/keybindings.md#Cloud tab (tab 4)", "q": ["reveal a lambda function's environment variables", "copy every lambda env value at once", "add a new valkey connection"]}
+{"source": "docs/guides/keybindings.md#Settings tab (tab 6)", "q": ["where are the settings tab keys listed", "which help screen do i get pressing ? in settings"]}
+{"source": "docs/guides/keybindings.md#Commands (typed into the input)", "q": ["skip a step of a plan before confirming it", "feed shell command output into my next chat message", "see how many tokens each agent used this session"]}
+{"source": "docs/guides/keybindings.md#Browsing the transcript", "q": ["scroll up through the chat history", "make the chat follow new messages again", "jump to the very first message in the chat"]}
+{"source": "docs/guides/keybindings.md#Apply confirmation (after `!apply`)", "q": ["skip one step of the plan when applying", "apply the rest of the plan without asking each step", "abort an apply halfway through"]}
+{"source": "docs/guides/keybindings.md#Inline terminal (`` ` ``)", "q": ["get out of the embedded shell without closing it", "how do i type a backtick in the embedded shell", "do my keystrokes go straight to the shell in the terminal pane"]}
+{"source": "docs/guides/keybindings.md#Workspace search modal", "q": ["grep the whole project for a string", "make the rag search pack more tokens", "only search python files and skip tests"]}
+{"source": "docs/guides/config.md#Config (the `config` document)", "q": ["where is the config file stored now", "how do i dump my settings to a toml file and load them back", "reload settings without restarting the server"]}
+{"source": "docs/guides/config.md#Bundles", "q": ["move my whole kludge setup to a new laptop", "export everything including http collections in one file", "does importing a bundle wipe profiles i already have"]}
+{"source": "docs/guides/config.md#Top-level structure", "q": ["what tables can go in the config", "list of config sections and what each is for", "which section controls the search modal"]}
+{"source": "docs/guides/config.md#`[profile]`", "q": ["merge a work overlay on top of my base config", "difference between profile and profiles in config", "read overlays from a folder of toml files instead of the db"]}
+{"source": "docs/guides/config.md#`[chat]`", "q": ["send every question to all agents at once", "stop attaching code chunks to help answers", "how many tokens of code context does chat add"]}
+{"source": "docs/guides/config.md#`[router]`", "q": ["which agent gets used when routing times out", "switch routing to use embeddings", "default router mode setting"]}
+{"source": "docs/guides/config.md#`[router.embeddings]`", "q": ["keep the embedding model loaded in memory all the time", "point routing at a different ollama url", "limit how many cpu threads the bundled embedder uses"]}
+{"source": "docs/guides/config.md#`[[agents]]`", "q": ["add a new agent block to the config", "give an agent a timeout so it falls back", "pass env vars to an agent process"]}
+{"source": "docs/guides/config.md#Built-in `echo`", "q": ["test chat without a real llm hooked up", "is it ok to delete the echo agent", "what should router fallback point to if i delete echo"]}
+{"source": "docs/guides/config.md#ACP example", "q": ["hook up claude code as an agent", "what protocol must an acp agent command speak", "example config for a long context review agent"]}
+{"source": "docs/guides/config.md#`[routes]`", "q": ["send rust file questions to a specific agent", "route prompts containing a word to an agent", "what happens when none of my route rules match"]}
+{"source": "docs/guides/config.md#`[coder]`", "q": ["turn off automatic indexing when opening a file", "disable the !agent and !search commands", "how many chunks does !search retrieve"]}
+{"source": "docs/guides/config.md#`[coder.roles]`", "q": ["pick which agent plans and which writes the code", "set a reviewer agent for diffs", "what if i leave the planner role empty"]}
+{"source": "docs/guides/config.md#`[coder.index]`", "q": ["skip huge files during indexing", "exclude node_modules and dist from the code index", "index extra folders with --all"]}
+{"source": "docs/guides/config.md#`[coder.test]`", "q": ["override the test command the coder runs", "how does it figure out which test runner to use", "tests take too long, raise the cutoff"]}
+{"source": "docs/guides/config.md#`[coder.iteration]`", "q": ["cap the number of steps the agent breaks work into", "how many times does it retry a failing step", "keep going after a step keeps failing"]}
+{"source": "docs/guides/config.md#`[editor]`", "q": ["switch to relative line numbers", "change the syntax color theme to gruvbox", "auto format the file every time i save"]}
+{"source": "docs/guides/config.md#`[lsp]`", "q": ["language server keeps running forever, shut it down when idle", "keep language servers alive permanently", "when does an unused language server get stopped"]}
+{"source": "docs/guides/config.md#`[search]`", "q": ["ignore lock files in workspace search", "per repo ignore list for search and indexing", "which agent answers ask mode in the search popup"]}
+{"source": "docs/guides/config.md#`[ui]`", "q": ["reorder the tabs so files comes first", "dont ask before quitting", "popups unreadable on a transparent terminal background"]}
+{"source": "docs/guides/config.md#`[files]`", "q": ["make delete in files skip the trash", "start the file list sorted by newest", "where do deleted files go on linux"]}
+{"source": "docs/guides/config.md#`[http]`", "q": ["auto reload a collection linked to a bruno folder", "keep the collection tree expanded like i left it", "how much of each response does history keep"]}
+{"source": "docs/guides/config.md#`[http.providers]`", "q": ["fill the runprovider request body from valkey", "where do i paste the long security context json", "set the key prefix for providers"]}
+{"source": "docs/guides/config.md#`[cloud]`", "q": ["let the cloud tab delete s3 objects", "cloud tab says read only when i try to put", "change how often the valkey key watch refreshes"]}
+{"source": "docs/guides/config.md#`[profiles]`", "q": ["choose the profile a new terminal starts with", "is the old [env] table still supported", "switch profile for just one terminal"]}
+{"source": "docs/guides/config.md#Rules (`rules` document + `rules.toml`)", "q": ["per project lint rules checked into the repo", "which wins, my global rules or the repo ones", "where do user level coder rules live"]}
+{"source": "docs/guides/config.md#Env var overrides", "q": ["use a different database file location", "env var to pick the overlay at launch", "which editor does the files tab launch with e"]}
+{"source": "docs/guides/config.md#init", "q": ["first time setup wizard", "rerun setup even though i changed the config", "what does kludge init ask me"]}
+{"source": "docs/guides/config.md#Session restore", "q": ["does kludge remember which tab i was on", "reopen the project i was in last time", "turn off restoring the last session"]}
+{"source": "docs/guides/config.md#Tips", "q": ["config has a typo and now everything is defaults", "try another agent just for this session", "stop sending tab context with each chat message"]}
+{"source": "docs/guides/git.md#Git tab", "q": ["git tab opened the wrong repo", "which repo does the git tab show when i launch outside a repo", "switch to a different repository in git"]}
+{"source": "docs/guides/git.md#Default view", "q": ["stage everything at once in git tab", "make a commit from the git tab", "why is the pr pane saying gh not found"]}
+{"source": "docs/guides/git.md#Commits (Status and Log)", "q": ["amend the last commit without changing the message", "fix the message of an older commit", "edit a commit in the middle of an interactive rebase"]}
+{"source": "docs/guides/git.md#Branches", "q": ["create a new branch and switch to it", "pull main into my feature branch", "push with lease after rewriting history"]}
+{"source": "docs/guides/git.md#Log", "q": ["see the history of a single file", "find which commit added some string", "cherry pick a range of commits"]}
+{"source": "docs/guides/git.md#Reflog: undo", "q": ["i messed up a hard reset, how do i get it back", "undo a bad rebase", "browse where head has been"]}
+{"source": "docs/guides/git.md#Bisect", "q": ["find which commit broke things", "mark a commit good or bad while hunting a regression", "stop bisecting"]}
+{"source": "docs/guides/git.md#Worktrees and submodules", "q": ["add a second working copy for another branch", "init a submodule that shows not initialized", "switch the tab to another worktree"]}
+{"source": "docs/guides/git.md#PRs pane", "q": ["squash merge a pull request from kludge", "check out someone's pr branch locally", "open a pr in the browser"]}
+{"source": "docs/guides/git.md#Custom commands", "q": ["bind my own shell command to a key in git", "use the commit sha in a custom command", "custom key not working, says skipped"]}
+{"source": "docs/guides/git.md#Stashes", "q": ["why did my renamed stash move to stash@{0}", "stash only what is staged", "rename a stash"]}
+{"source": "docs/guides/git.md#Discarding parts of a file", "q": ["throw away a few changed lines but keep the rest", "delete an untracked file from status", "jump from the diff to the file in the editor"]}
+{"source": "docs/guides/git.md#When something fails", "q": ["pre-commit hook failed and i cant see the full output", "show the last git error again", "push was rejected, where is the message"]}
+{"source": "docs/guides/git.md#Review view", "q": ["add only part of a file to the next commit", "side by side diff", "mark files as viewed while reviewing"]}
+{"source": "docs/guides/git.md#Resolving conflicts", "q": ["take their version for a conflict", "accept both sides of a merge conflict", "put the conflict markers back"]}
+{"source": "docs/guides/git.md#Reviewing a PR", "q": ["leave an inline comment on a pull request", "approve a pr from the terminal", "post a code suggestion on a pr line"]}
+{"source": "docs/guides/git.md#Creating a PR", "q": ["open a new pull request from my branch", "change the base branch of the pr i'm making", "preview what will go in the pr before writing it"]}
+{"source": "docs/guides/git.md#Ship pipeline", "q": ["run tests commit push and open a pr in one go", "rerun the step that failed in ship", "ask the agent to fix a failed ship step"]}
+{"source": "docs/guides/files.md#Files tab", "q": ["what does the file explorer look like", "which pane has focus in files"]}
+{"source": "docs/guides/files.md#Layout", "q": ["what are the three columns in the files tab", "where does the preview show up in the explorer", "is the parent folder shown next to the current one"]}
+{"source": "docs/guides/files.md#Browsing", "q": ["show hidden dotfiles", "go to my home folder in the file browser", "jump to the top of the git repo"]}
+{"source": "docs/guides/files.md#Filter and sort", "q": ["narrow the file list as i type", "sort files by size biggest first", "reverse the sort order"]}
+{"source": "docs/guides/files.md#Bookmarks", "q": ["save a folder so i can jump back later", "list my saved directory bookmarks", "are bookmarks shared between terminals"]}
+{"source": "docs/guides/files.md#Sizes and symlinks", "q": ["how big is this folder", "go to where a symlink points", "cancel a size calculation"]}
+{"source": "docs/guides/files.md#Multi-select", "q": ["select a bunch of files", "select all files in this directory", "unselect everything"]}
+{"source": "docs/guides/files.md#Yank / cut / paste", "q": ["copy files to another folder", "move a file by cut and paste", "paste when a file with that name already exists"]}
+{"source": "docs/guides/files.md#Create / rename / delete", "q": ["make a new folder", "rename many files at once in vim", "permanently delete without the trash"]}
+{"source": "docs/guides/files.md#Open files", "q": ["open a pdf in the default app", "copy the full path of a file", "edit a file in my own $EDITOR"]}
+{"source": "docs/guides/files.md#Fuzzy grep (`fzf`)", "q": ["grep file contents with fzf from the explorer", "slash does nothing in the files tab", "what tools does fuzzy grep need installed"]}
+{"source": "docs/guides/files.md#Internal modal editor", "q": ["save and close a file opened from the explorer", "quit without saving in the files editor", "hand the open file off to my real editor"]}
+{"source": "docs/guides/files.md#LSP", "q": ["which languages get diagnostics out of the box", "no red squiggles, language server missing", "where do i see error and warning counts"]}
+{"source": "docs/guides/files.md#Preview", "q": ["images not showing in preview under tmux", "see raw markdown instead of rendered", "copy text out of the preview pane"]}
+{"source": "docs/guides/files.md#Help modal", "q": ["show the keys for files", "search the keybindings list in files", "where did the hint bar go"]}
+{"source": "docs/guides/agents.md#Chat agents and routing - sample config", "q": ["where are the example agent config snippets now", "how do i paste a sample routing block into my config", "edit the config as a toml file and load it back in"]}
+{"source": "docs/guides/agents.md#Agents", "q": ["added an agent block, how do i make chat pick it up", "check that my new agent got registered", "steps after pasting an agents snippet"]}
+{"source": "docs/guides/agents.md#Field reference", "q": ["what fields does an agents entry take", "pass an api key env var to the agent process", "what does top_k mean for the embeddings router"]}
+{"source": "docs/guides/agents.md#Routes", "q": ["send prompts starting with /lint to a specific bot", "regex patterns in the routes table", "embeddings mode compares the prompt with what"]}
+{"source": "docs/guides/agents.md#echo - the bundled in-process agent (default)", "q": ["what is the echo agent for", "test the chat pane without installing any llm", "do i need to configure echo myself"]}
+{"source": "docs/guides/agents.md#acp-agent - any binary that speaks ACP over stdio (claude / aider / opencode / copilot)", "q": ["template for hooking up aider or opencode", "get the agent to answer with a plan card format", "pull an env variable from my shell into the agent config"]}
+{"source": "docs/guides/agents.md#ollama-local - local Ollama via an ACP shim", "q": ["talk to a llama model running in ollama from chat", "what do i need installed for an ollama backed agent", "point the agent at a different OLLAMA_HOST"]}
+{"source": "docs/guides/agents.md#broadcast - two agents + broadcast strategy + routes", "q": ["ask two agents at once and keep the better reply", "example config for fanning out to a second opinion", "make /review prompts skip the fan out and hit one agent"]}
+{"source": "docs/guides/agents.md#coder-loop - wire `[coder.roles]` for the `!agent` loop", "q": ["which agent plans, which writes code, which reviews", "sample setup for planner coder reviewer agents", "stop the agent run when a step keeps failing its retries"]}
+{"source": "docs/guides/agents.md#Routing", "q": ["which config sections control where prompts go", "swap routing modes without breaking my existing routes", "three routing setups to choose from"]}
+{"source": "docs/guides/agents.md#Inspect what the router decided", "q": ["how can i tell which agent got my message", "did my routing change actually work", "the line above each reply saying router > something"]}
+{"source": "docs/guides/agents.md#Per-session overrides", "q": ["try out an agent without touching the config", "go back to normal routing after pinning one agent", "change the merge strategy just for now"]}
+{"source": "docs/guides/agents.md#rules mode - regex-style patterns map prompts to agent lists", "q": ["route by file extension of the attached file", "nothing matched my rules, where does the prompt go", "send anything mentioning bug or fix to aider"]}
+{"source": "docs/guides/agents.md#embeddings mode - the prompt is embedded and cosine-matched against agent descriptions", "q": ["let a model choose the agent based on descriptions", "how should i word agent descriptions so routing picks well", "what happens if ollama is down in embeddings routing"]}
+{"source": "docs/guides/agents.md#tab-aware - routes that fire on the active tab + attachment extension", "q": ["different agent depending on which tab i am in", "use a fast local model only for generating http payloads", "route rust files in the editor to two agents"]}
+{"source": "docs/guides/chat.md#Chat & agents", "q": ["what can the chat pane at the bottom do", "which coding agents can chat talk to", "can chat run the steps an agent suggests"]}
+{"source": "docs/guides/chat.md#Focus", "q": ["start typing into the chat box", "hide or show the chat panel", "what does the chat title bar tell me"]}
+{"source": "docs/guides/chat.md#Browsing the transcript", "q": ["scroll back through the chat history", "chat keeps jumping to the bottom while i read", "what is the yellow more below thing in chat"]}
+{"source": "docs/guides/chat.md#Setting up an agent", "q": ["connect claude to the chat", "only an echo agent answers, how do i get a real one", "make claude the default agent when kludge starts"]}
+{"source": "docs/guides/chat.md#Routing", "q": ["always send every prompt to every agent", "pin chat to one agent for this session", "what values can default_routing take"]}
+{"source": "docs/guides/chat.md#Modes (`[router] mode`)", "q": ["difference between rules and embeddings routing", "what does embeddings routing need running", "is rules the default routing mode"]}
+{"source": "docs/guides/chat.md#Broadcasting", "q": ["how are answers from several agents combined", "keep all the fanned out replies side by side", "what happens to the losing answers"]}
+{"source": "docs/guides/chat.md#Attachments", "q": ["give the agent a file as context", "send the output of a shell command along with my question", "only lines 10 to 40 of a file into the next prompt"]}
+{"source": "docs/guides/chat.md#The code graph in the chat", "q": ["what code context does the ollama help agent get", "how big is the rag context sent with a question", "order the rag pieces are packed in"]}
+{"source": "docs/guides/chat.md#`!design <question>`", "q": ["ask an architecture question across all my repos", "save the answer as a decision note", "design context keeps saying some left out"]}
+{"source": "docs/guides/chat.md#`!why <symbol | path> [--explain]`", "q": ["why is this function written like this", "show who calls a symbol and the commits that changed it", "editor shortcut for the why card on the word under cursor"]}
+{"source": "docs/guides/chat.md#Plans", "q": ["how does an agent hand back structured steps", "plan card says heuristic instead of json", "json format for a plan block"]}
+{"source": "docs/guides/chat.md#Applying a plan", "q": ["run the steps the agent proposed", "apply everything without confirming each step", "keys while confirming plan steps"]}
+{"source": "docs/guides/chat.md#Cancelling", "q": ["agent is rambling, interrupt the streaming reply", "throw away the agent session and start fresh", "kill all cached agent sessions"]}
+{"source": "docs/guides/chat.md#Timeouts and fallback", "q": ["agent takes forever, can i set a time limit", "what happens when an agent times out", "retry with a backup agent automatically"]}
+{"source": "docs/guides/chat.md#Token / usage accounting", "q": ["how many tokens did that reply use", "running token totals for the session", "where do token counts come from when the agent reports none"]}
+{"source": "docs/guides/chat.md#Persisted transcripts", "q": ["save this chat conversation for later", "bring back an old conversation", "list my saved chats"]}
+{"source": "docs/guides/chat.md#Command reference", "q": ["list of all bang commands in chat", "clear the chat screen without killing the agents", "see per agent token spend"]}
+{"source": "docs/guides/chat.md#Browsing what got persisted (DB tab)", "q": ["look at what chat saved in the database", "visual version of the search command", "jump from a vector search hit to the file"]}
+{"source": "docs/guides/coder.md#What it does", "q": ["can kludge make a multi step code change for me", "what happens when tests fail during an agent run", "abort the coding agent halfway"]}
+{"source": "docs/guides/coder.md#What's wired today (Phases A · A.5 · B · C · D · E + v2 polish)", "q": ["which coder commands work right now", "see what the agent would do before it runs", "ship files changed in the last few commits"]}
+{"source": "docs/guides/coder.md#`!ship` (test + format workflow)", "q": ["generate tests and format the files i touched", "how does ship figure out the test and format commands", "override the formatter ship uses or turn it off"]}
+{"source": "docs/guides/coder.md#`!ship --commit` / `--pr` (the Git tab pipeline)", "q": ["test format and commit my changes in one go", "go all the way to opening a pull request from chat", "cheap agents at work, better ones at home"]}
+{"source": "docs/guides/coder.md#v2 polish details", "q": ["pick up an agent run after kludge restarted", "lint rule that flags unwrap only outside tests", "what do the g1 g2 tags on plan steps mean"]}
+{"source": "docs/guides/coder.md#Configuration (the `config` document)", "q": ["settings for the coding agent loop", "how many retries per step by default", "turn off auto indexing when i open a file"]}
+{"source": "docs/guides/coder.md#The rules layer", "q": ["teach the agent my style guide", "project rules vs my personal rules, which wins", "regex checks on the generated diff"]}
+{"source": "docs/guides/coder.md#End-to-end loop", "q": ["walk through of a full agent run", "drop one step from the plan before accepting", "keep going to the next step after a failed one"]}
+{"source": "docs/guides/coder.md#FAQ", "q": ["will the agent commit for me", "why use separate agents for each role", "can i see the prompt sent to the agent"]}
+{"source": "docs/guides/indexing.md#Repository indexing (`!index` / `!search` / `kludge kg`)", "q": ["what is the code index used for", "where is the code index stored", "what does kludge pull out of my source files"]}
+{"source": "docs/guides/indexing.md#Quick start", "q": ["index my repo for the first time", "first index run hangs forever", "search my code from the terminal"]}
+{"source": "docs/guides/indexing.md#Upgrading from 4.x: rebuild once", "q": ["search says index from 4.x, what do i do", "rebuild every indexed repo after upgrading", "does an old index from 4.x still give results"]}
+{"source": "docs/guides/indexing.md#Commands", "q": ["find where a function is declared from the shell", "wipe the index and start over", "does reindexing redo unchanged files"]}
+{"source": "docs/guides/indexing.md#Symbols", "q": ["which languages get symbol scanning", "does it pick up jenkinsfile stages", "how is the end of a python function detected"]}
+{"source": "docs/guides/indexing.md#Chunks", "q": ["how is code split into chunks", "what happens with a really long class", "files with no functions like markdown or config"]}
+{"source": "docs/guides/indexing.md#Hybrid search", "q": ["how are search results ranked", "searching an exact function name puts it first", "is search vectors only or keywords too"]}
+{"source": "docs/guides/indexing.md#`uses` edges", "q": ["does the index know which function calls which", "call graph between symbols", "names with several definitions in the graph"]}
+{"source": "docs/guides/indexing.md#Roots", "q": ["add more repos to index --all", "index a symlinked folder", "can i use ~ in the list of index roots"]}
+{"source": "docs/guides/indexing.md#RAG for chat turns", "q": ["skip the code context for one question", "how much code gets attached to a help question", "long class crowding out my question in a small context window"]}
+{"source": "docs/guides/indexing.md#Directory map", "q": ["show the file tree the index saw", "cap how many lines tree prints", "what repo layout does the agent planner get"]}
+{"source": "docs/guides/indexing.md#What gets indexed", "q": ["keep node_modules out of the index", "are big files or binaries indexed", "does indexing honor gitignore"]}
+{"source": "docs/guides/indexing.md#Tuning", "q": ["change chunk size for indexing", "rag budget settings for chat", "how many search hits does the planner get"]}
+{"source": "docs/guides/indexing.md#Where it lives in the store", "q": ["which database tables hold the code index", "where are symbols and edges saved", "browse the index tables"]}
+{"source": "docs/guides/indexing.md#Embedding model", "q": ["which embedding model does indexing use", "switched embedding models, now search is garbage", "better recall embedding model for code"]}
+{"source": "docs/guides/indexing.md#Performance", "q": ["how fast is indexing a big repo", "how long does a search take", "is the new index slower than the old windows"]}
+{"source": "docs/guides/indexing.md#What this enables", "q": ["what features use the code index", "notes showing related code", "rag and ask views in the search modal"]}
+{"source": "docs/guides/local-model.md#The local model", "q": ["run a small llm inside kludge itself", "what is the built in model good for", "does the local model stay in memory forever"]}
+{"source": "docs/guides/local-model.md#1. Fetch the model (once)", "q": ["download the local model file", "github is blocked, how do i install the gguf", "check whether the llm is loaded"]}
+{"source": "docs/guides/local-model.md#2. Add the local agent", "q": ["config block for the local agent", "compare two gguf models side by side", "context size and reply length of the local agent"]}
+{"source": "docs/guides/local-model.md#3. Who drafts commits and PRs: the role order", "q": ["make the local model write my commit messages first", "big diffs go to copilot instead of local", "local model failed, who drafts the commit"]}
+{"source": "docs/guides/local-model.md#4. The chat: routing by description", "q": ["route chat questions by agent description", "force refactor questions to copilot", "does chat use the local model by default"]}
+{"source": "docs/guides/local-model.md#Questions about kludge, and small unit tests (6.3)", "q": ["let the local model answer how-to questions about kludge", "send only the selected function to chat for tests", "local model got cut off by repeating itself"]}
+{"source": "docs/guides/local-model.md#5. Rate it: `kludge slm eval`", "q": ["compare commit drafts from different agents blind", "when should i keep local first for commits", "where are eval results saved"]}
+{"source": "docs/guides/local-model.md#6. Measure it: `kludge slm bench`", "q": ["benchmark the local model speed", "time to first words for chat answers", "metal vs cpu speed of the gguf"]}
+{"source": "docs/guides/local-model.md#7. Roll back", "q": ["stop using the local model for commit drafts", "build kludge without the llm feature", "send chat questions back to copilot"]}
+{"source": "docs/guides/local-model.md#Reference: `[router.local]`", "q": ["all the router.local settings", "keep the model loaded and never unload it", "use only cpu threads for the llm"]}
+{"source": "docs/guides/db.md#The database (the DB view and `kludge db`)", "q": ["where does kludge store all its data", "can i put the kludge database somewhere else", "is everything in one sqlite file or spread around"]}
+{"source": "docs/guides/db.md#Upgrading from 3.x: the migration and its backup", "q": ["kludge refuses to start and says a 3.x store is at ~/.kludge/lance", "can i delete the lance.bak folder", "upgrading from a really old version, what do i install first"]}
+{"source": "docs/guides/db.md#Why it grows, and how to shrink it", "q": ["db file keeps getting bigger even after deleting stuff", "reclaim disk space from kludge.db", "does a deleted secret stay in the file"]}
+{"source": "docs/guides/db.md#The DB view (inside the Notes tab)", "q": ["where is the database browser now", "see how big each table is", "drop a whole table from the ui"]}
+{"source": "docs/guides/db.md#Editing a row: `e`", "q": ["change a value straight in the database", "why cant i edit a notes row in the db view", "show the masked secret in the db detail pane"]}
+{"source": "docs/guides/db.md#From a shell: `kludge db`", "q": ["list tables and sizes from the command line", "trim old config history from a script without prompts", "dump one row as json from bash"]}
+{"source": "docs/guides/notes.md#Notes tab", "q": ["what can i keep in the notebook", "how are notes stored", "can notes link to each other wiki style"]}
+{"source": "docs/guides/notes.md#Two views: Notes | DB", "q": ["switch between notes and the db browser", "pressing 2 in notes just types a 2", "bracket keys cycle views in notes?"]}
+{"source": "docs/guides/notes.md#Browse / edit", "q": ["make a new note", "pin a note so it stays at the top", "export all my notes as markdown files"]}
+{"source": "docs/guides/notes.md#Links", "q": ["link a note to a function in my code", "link to a heading inside another note", "autocomplete note titles while typing brackets"]}
+{"source": "docs/guides/notes.md#The Links section: backlinks and Related", "q": ["which notes point at this one", "related says embedder idle press L", "show code similar to this note"]}
+{"source": "docs/guides/notes.md#The graph", "q": ["visualize note connections", "how deep does the note graph go", "what does the hash row mean in the graph"]}
+{"source": "docs/guides/notes.md#Decision notes", "q": ["template for recording an architecture decision", "create a note from the command line with a code link", "replace the builtin decision template with mine"]}
+{"source": "docs/guides/notes.md#Repo hub notes", "q": ["where did the repo: notes come from", "my edits to a generated repo note got wiped", "which part of the repo hub note is safe to edit"]}
+{"source": "docs/guides/notes.md#Trash", "q": ["get back a note i deleted", "permanently delete a trashed note", "auto empty the notes trash after a while"]}
+{"source": "docs/guides/notes.md#Templates and the daily note", "q": ["open today's journal note", "set up note templates with the date filled in", "which placeholders work in a template"]}
+{"source": "docs/guides/notes.md#Import a folder", "q": ["bring my obsidian vault into kludge", "preview a notes import without writing anything", "will importing the same folder twice make duplicates"]}
+{"source": "docs/guides/notes.md#The vault folder", "q": ["keep notes as plain md files on disk", "what happens if i edit a note and its file at the same time", "two way sync between notes and a folder"]}
+{"source": "docs/guides/notes.md#Front-matter", "q": ["set tags and category in the note header", "yaml block at the top of a note", "does front matter override the heading title"]}
+{"source": "docs/guides/notes.md#Categories", "q": ["organize notes into folders", "filter notes by category path", "why are notes grouped together in the list"]}
+{"source": "docs/guides/notes.md#Image attachments", "q": ["add a picture to a note", "move an image to another spot in the note", "remove an attached image"]}
+{"source": "docs/guides/notes.md#Search", "q": ["semantic search over my notes", "find notes by tag", "vector search says embedder off"]}
+{"source": "docs/guides/notes.md#Persistence", "q": ["which tables hold notes and images", "will old notes still load after an upgrade", "does changing the vault path resync from scratch"]}
+{"source": "docs/guides/profiles.md#Profiles", "q": ["what is a profile in kludge", "difference between profile and overlay", "which profiles come out of the box"]}
+{"source": "docs/guides/profiles.md#Which profile is active", "q": ["switch to prod in just this terminal", "pick a different profile", "which profile does a new session start on"]}
+{"source": "docs/guides/profiles.md#`{{KEY}}` in the HTTP tab", "q": ["where does a {{BASE_URL}} variable get its value", "values shared across all profiles", "my {{AWS_REGION}} shows up literally in the request"]}
+{"source": "docs/guides/profiles.md#What gets the `[env]` part", "q": ["env vars for the inline shell", "do language servers see my profile env vars", "remove a proxy setting for one terminal"]}
+{"source": "docs/guides/profiles.md#Secrets", "q": ["hide a token value on screen", "are profile secrets encrypted", "copy the real value of a masked var"]}
+{"source": "docs/guides/profiles.md#The profile grid", "q": ["add a variable to a profile", "pull variables from a dotenv file into my dev set", "clone a profile"]}
+{"source": "docs/guides/profiles.md#Pasting from the terminal", "q": ["paste a bunch of KEY=value lines into a profile", "cmd+v into a form field", "pasted text was refused on the grid"]}
+{"source": "docs/guides/profiles.md#Raw `.env` mode (`R`)", "q": ["edit a whole profile as text", "not saved: line 4 expected KEY=value", "keep a secret unchanged in raw text mode"]}
+{"source": "docs/guides/profiles.md#`.env` format", "q": ["what syntax does the env file import accept", "single vs double quotes in a .env value", "is a # inside a value treated as a comment"]}
+{"source": "docs/guides/profiles.md#Command line", "q": ["set a profile token from a script without it showing in ps", "print a profile's vars in the shell", "remove a key from a profile via cli"]}
+{"source": "docs/guides/rules.md#Rules layer (the `rules` document + `<repo>/.kludge/rules.toml`)", "q": ["what are rules in kludge", "are coding rules actually used by the agent", "where's the rules reference"]}
+{"source": "docs/guides/rules.md#Where they live", "q": ["per project rules file location", "which wins, my rules or the repo's", "see the merged rules currently loaded"]}
+{"source": "docs/guides/rules.md#Schema", "q": ["what kinds of rules can i write", "rules text vs lint checks"]}
+{"source": "docs/guides/rules.md#Free-form rules", "q": ["tell the coding agent my style preferences", "guidance that goes into the system prompt", "can i name the rules sections anything"]}
+{"source": "docs/guides/rules.md#Machine-checkable lints", "q": ["write a regex lint that bans unwrap", "require a doc comment above public functions", "fields for a lints entry"]}
+{"source": "docs/guides/rules.md#AST-based lints (Rust)", "q": ["lint that skips test code", "flag panic or todo macros in production", "syntax tree checks for rust"]}
+{"source": "docs/guides/rules.md#Severity", "q": ["does a block lint stop the agent", "what colors are lint findings", "info vs warn vs block"]}
+{"source": "docs/guides/rules.md#Enforcement summary", "q": ["order of steps in the coder loop", "what actually makes the agent loop retry", "are reviewer comments enforced"]}
+{"source": "docs/guides/rules.md#Examples for kludge itself", "q": ["sample rules.toml for the kludge repo", "lint to catch ctrl keybinds", "example agent_use rules"]}
+{"source": "docs/guides/rules.md#Sample files", "q": ["where did examples/rules go", "where do the sample rules files belong", "is the project rules sample a file or a config document"]}
+{"source": "docs/guides/rules.md#User rules (the `rules` document)", "q": ["starter user level rules config", "lint that flags console.log in ts", "import a rules file into config"]}
+{"source": "docs/guides/rules.md#Project rules (`<repo>/.kludge/rules.toml`)", "q": ["starter rules to commit into my repo", "lint for blocking io in render code", "rule against adding new dependencies"]}
+{"source": "docs/guides/settings.md#Settings tab (tab 6)", "q": ["how do i open settings", "change config inside kludge instead of a file", "config edit opens vim instead of the settings tab"]}
+{"source": "docs/guides/settings.md#The tree", "q": ["what's in the settings sidebar", "why does a config say built-in default", "where are overlays in settings"]}
+{"source": "docs/guides/settings.md#The property grid", "q": ["change tab width in settings", "add a new key to the editor table", "search for a setting by name"]}
+{"source": "docs/guides/settings.md#Copying tables between machines", "q": ["copy my editor settings to another computer", "paste a toml snippet into a table", "replace the whole config from clipboard"]}
+{"source": "docs/guides/settings.md#Raw mode (`R`)", "q": ["type the toml by hand in the settings tab", "settings raw mode says not saved invalid type", "leave raw mode without saving"]}
+{"source": "docs/guides/settings.md#Saving", "q": ["do config changes apply right away", "which settings need a reopen after saving", "another window overwrote my settings"]}
+{"source": "docs/guides/settings.md#History (`u`)", "q": ["roll back a config change", "what did the config look like last week", "restore refused because of unsaved edits"]}
+{"source": "docs/guides/settings.md#Profiles", "q": ["copy a var from dev profile to qa", "yank an entire profile with real secret values", "the cloud tab says not configured, where do i fill it in"]}
+{"source": "docs/guides/settings.md#From the command line", "q": ["open settings from the shell", "kludge config edit without a server running", "move all my settings in one file"]}

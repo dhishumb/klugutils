@@ -1,0 +1,22 @@
+meta {
+  name: users
+  seq: 1
+}
+
+headers {
+  X-Folder: users
+  X-Team: users-team
+}
+
+auth {
+  mode: basic
+}
+
+auth:basic {
+  username: ada
+  password: {{pw}}
+}
+
+vars:pre-request {
+  pw: s3cret
+}

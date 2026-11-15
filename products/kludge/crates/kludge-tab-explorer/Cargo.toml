@@ -1,0 +1,29 @@
+[package]
+name = "kludge-tab-explorer"
+version.workspace = true
+edition = "2024"
+description = "kludge Explorer tab — yazi-style file browser (core, always built)"
+license = "MIT"
+
+[dependencies]
+kludge-buffer  = { path = "../kludge-buffer" }
+kludge-lsp     = { path = "../kludge-lsp" }
+kludge-tab-api = { path = "../kludge-tab-api" }
+# `Tab::config_changed`'s argument (`[ui] markdown_viewer`); in-repo.
+kludge-config  = { path = "../kludge-config" }
+# `files/bookmarks` (shared directory bookmarks); in-repo.
+kludge-storage = { path = "../kludge-storage" }
+
+crossterm = "0.29.0"
+ratatui = "0.30.0"
+ratatui-image = { version = "10.0.8", default-features = false, features = ["image-defaults", "crossterm"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+resvg = { version = "0.47.0", default-features = false, features = ["text", "raster-images"] }
+edtui = "0.11.3"
+ignore = "0.4"
+arboard = "3"
+shell-words = "1"
+
+[dev-dependencies]
+# Already in the tree via kludge-lsp — only to build an `LspManager` in tests.
+tokio = { version = "1.52.1", features = ["rt"] }

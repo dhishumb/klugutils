@@ -1,0 +1,12 @@
+meta {
+  name: users
+  seq: 1
+}
+
+script:pre-request {
+  bru.setVar("order", bru.getVar("order") + "f-pre,");
+}
+
+script:post-response {
+  bru.setVar("order", bru.getVar("order") + "f-post,");
+}

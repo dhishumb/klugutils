@@ -1,0 +1,36 @@
+# sqlite-vec 0.1.10-alpha.4 (https://github.com/asg017/sqlite-vec, MIT OR
+# Apache-2.0 - redistributed here under MIT, see LICENSE-MIT), vendored
+# by kludge 4.0: the crates.io package's C file `#include`s
+# `sqlite-vec-diskann.c` and `sqlite-vec-rescore.c`, which the package
+# does not ship, so it fails to compile. The C sources are unchanged;
+# `build.rs` compiles them with those two optional index types off
+# (`SQLITE_VEC_ENABLE_DISKANN=0`, `SQLITE_VEC_ENABLE_RESCORE=0`) - kludge
+# uses vec0's flat (exact) KNN only. The upstream dev-dependency and its
+# smoke test are dropped (kludge-storage's tests cover the extension).
+# kludge 7.0: the package's copies of `sqlite3.h` / `sqlite3ext.h` are
+# gone; `build.rs` compiles against libsqlite3-sys's (the SQLCipher
+# amalgamation the store links), which is why that crate is a dependency
+# here - its build-script metadata, `DEP_SQLITE3_INCLUDE`, reaches only
+# direct dependents.
+# Drop this directory for the crates.io package once a release builds.
+[package]
+name = "sqlite-vec"
+version = "0.1.10-alpha.4"
+edition = "2021"
+authors = ["Alex Garcia <alexsebastian.garcia@gmail.com>"]
+description = "FFI bindings to the sqlite-vec SQLite extension (vendored by kludge)"
+license = "MIT OR Apache-2.0"
+publish = false
+build = "build.rs"
+
+[lib]
+name = "sqlite_vec"
+path = "src/lib.rs"
+
+[dependencies]
+# Only for `DEP_SQLITE3_INCLUDE` (build.rs). No features: kludge-storage
+# picks them (bundled SQLCipher) and Cargo unifies.
+libsqlite3-sys = "0.39"
+
+[build-dependencies]
+cc = "1.0"

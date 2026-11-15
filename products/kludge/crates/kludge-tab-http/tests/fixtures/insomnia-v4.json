@@ -1,0 +1,124 @@
+{
+  "_type": "export",
+  "__export_format": 4,
+  "__export_date": "2026-10-01T10:00:00.000Z",
+  "__export_source": "insomnia.desktop.app:v2023.5.8",
+  "resources": [
+    {
+      "_id": "wrk_1",
+      "_type": "workspace",
+      "parentId": null,
+      "name": "Shop API",
+      "description": ""
+    },
+    {
+      "_id": "env_base",
+      "_type": "environment",
+      "parentId": "wrk_1",
+      "name": "Base Environment",
+      "data": { "baseUrl": "https://shop.example.com", "api": { "version": "v2" } }
+    },
+    {
+      "_id": "env_staging",
+      "_type": "environment",
+      "parentId": "env_base",
+      "name": "Staging",
+      "data": { "token": "stage-token", "baseUrl": "https://staging.shop.example.com" }
+    },
+    {
+      "_id": "fld_orders",
+      "_type": "request_group",
+      "parentId": "wrk_1",
+      "name": "orders"
+    },
+    {
+      "_id": "fld_admin",
+      "_type": "request_group",
+      "parentId": "fld_orders",
+      "name": "admin"
+    },
+    {
+      "_id": "req_list",
+      "_type": "request",
+      "parentId": "fld_orders",
+      "name": "list orders",
+      "method": "GET",
+      "url": "{{ _.baseUrl }}/{{ _.api.version }}/orders",
+      "parameters": [
+        { "name": "page", "value": "1" },
+        { "name": "debug", "value": "true", "disabled": true }
+      ],
+      "headers": [{ "name": "Accept", "value": "application/json" }],
+      "body": {},
+      "authentication": { "type": "bearer", "token": "{{ token }}", "prefix": "" },
+      "description": "Lists the orders."
+    },
+    {
+      "_id": "req_create",
+      "_type": "request",
+      "parentId": "fld_orders",
+      "name": "create order",
+      "method": "POST",
+      "url": "{{ _.baseUrl }}/orders",
+      "headers": [{ "name": "Content-Type", "value": "application/json" }],
+      "body": { "mimeType": "application/json", "text": "{\"sku\":\"A1\",\"qty\":2}" },
+      "authentication": { "type": "basic", "username": "ada", "password": "{{ _.pw }}" },
+      "preRequestScript": "insomnia.environment.set('t', Date.now());"
+    },
+    {
+      "_id": "req_refund",
+      "_type": "request",
+      "parentId": "fld_admin",
+      "name": "refund",
+      "method": "POST",
+      "url": "{{ _.baseUrl }}/refunds",
+      "body": {
+        "mimeType": "application/x-www-form-urlencoded",
+        "params": [
+          { "name": "order", "value": "42" },
+          { "name": "reason", "value": "damaged" }
+        ]
+      },
+      "authentication": { "type": "apikey", "key": "X-Api-Key", "value": "k", "addTo": "header" }
+    },
+    {
+      "_id": "req_upload",
+      "_type": "request",
+      "parentId": "wrk_1",
+      "name": "upload invoice",
+      "method": "PUT",
+      "url": "{{ _.baseUrl }}/invoices",
+      "body": {
+        "mimeType": "multipart/form-data",
+        "params": [
+          { "name": "note", "value": "march" },
+          { "name": "file", "type": "file", "fileName": "/tmp/invoice.pdf" }
+        ]
+      },
+      "authentication": { "type": "iam", "accessKeyId": "AK", "secretAccessKey": "SK", "region": "eu-west-1", "service": "execute-api" }
+    },
+    {
+      "_id": "req_gql",
+      "_type": "request",
+      "parentId": "wrk_1",
+      "name": "products",
+      "method": "POST",
+      "url": "{{ _.baseUrl }}/graphql",
+      "body": {
+        "mimeType": "application/graphql",
+        "text": "{\"query\":\"{ products { id } }\",\"variables\":{\"first\":10}}"
+      },
+      "authentication": { "type": "digest", "username": "u", "password": "p" }
+    },
+    {
+      "_id": "req_tag",
+      "_type": "request",
+      "parentId": "wrk_1",
+      "name": "with a tag",
+      "method": "GET",
+      "url": "{{ _.baseUrl }}/x?ts={% now 'millis' %}",
+      "body": {},
+      "authentication": {}
+    }
+  ]
+}

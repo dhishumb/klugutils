@@ -1,0 +1,21 @@
+[package]
+name = "kludge-dap"
+version.workspace = true
+edition = "2024"
+description = "Debug Adapter Protocol client for kludge — actor + stdio framing, mirrors kludge-lsp"
+license = "MIT"
+
+[dependencies]
+# The `.env` parser for launch.json's `envFile` (pure; already in the tree).
+kludge-profiles = { path = "../kludge-profiles" }
+# 7.1: the trace's line stamp and the log writers' lock (`dap.log` is
+# trimmed to the last hour by the server).
+kludge-log = { path = "../kludge-log" }
+serde = { version = "1.0.219", features = ["derive"] }
+serde_json = "1.0.149"
+tokio = { version = "1.52.1", features = ["rt-multi-thread", "macros", "sync", "process", "io-util", "time", "net"] }
+toml = "0.8"
+dirs = "5"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

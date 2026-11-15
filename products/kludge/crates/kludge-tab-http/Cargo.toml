@@ -1,0 +1,57 @@
+[package]
+name = "kludge-tab-http"
+version.workspace = true
+edition = "2024"
+description = "kludge HTTP tab — Bruno-style request browser (addon, feature `tab-http`)"
+license = "MIT"
+
+[dependencies]
+kludge-storage = { path = "../kludge-storage" }
+kludge-tab-api = { path = "../kludge-tab-api" }
+# The vim buffer for the Profiles view's raw `.env` mode (`R`), as the
+# Settings tab has it. In-repo; already in every build via kludge-core.
+kludge-buffer = { path = "../kludge-buffer" }
+
+crossterm = "0.29.0"
+ratatui = "0.30.0"
+tokio = { version = "1.52.1", features = ["rt-multi-thread", "macros", "sync", "process", "io-util", "time", "fs"] }
+serde = { version = "1.0.219", features = ["derive"] }
+serde_json = "1.0.149"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "gzip", "cookies", "multipart"] }
+serde_urlencoded = "0.7"
+shell-words = "1"
+base64 = "0.22"
+sha2 = "0.10"
+similar = "2"
+# The Assert sub-tab's `matches` (already in the tree: kludge-profiles,
+# kludge-core; same major).
+regex = "1"
+arboard = "3"
+# WebSocket client for the WS pseudo-method. rustls-only to match
+# the rest of the workspace (no native-tls anywhere). No URL crate
+# feature; the user-typed URL is passed through verbatim.
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+# OpenAPI 3 YAML import. Already in every build (syntect's YAML syntax
+# loader pulls it in), so it adds no crate.
+yaml-rust = "0.4"
+# `[http] watch_linked`: a watcher on linked Bruno folders. Same version
+# and features as kludge-core's (the coder index), so no new crate.
+notify = { version = "6", default-features = false, features = ["macos_fsevent"] }
+# `[http] watch_linked` is read from the shared config (`Tab::config_changed`).
+kludge-config = { path = "../kludge-config" }
+# OAuth token presets (the table, profile-key resolution, the cache key).
+# In-repo and pure: serde / serde_json / sha2, all already here.
+kludge-oauth = { path = "../kludge-oauth" }
+# The AWS SigV4 auth type (in-repo, shared with the Cloud tab).
+kludge-sigv4 = { path = "../kludge-sigv4" }
+# Digest auth's MD5 and NTLMv2's HMAC-MD5 (before 4.0 it also came with
+# the LanceDB stack; a tiny crate of its own). MD4 (the NT hash) is not
+# in the tree: `auth/ntlm.rs` implements it (RFC 1320).
+md-5 = "0.10"
+
+[dev-dependencies]
+# The client-certificate tests' loopback TLS server (same version and ring
+# provider as the Cloud tab's; in the tree via reqwest's hyper-rustls).
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+tokio = { version = "1.52.1", features = ["net"] }

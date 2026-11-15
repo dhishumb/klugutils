@@ -1,0 +1,35 @@
+[package]
+name = "kludge-tab-git"
+version.workspace = true
+edition = "2024"
+description = "kludge Git tab — lazygit-flavoured browser + LLM commit drafter (core)"
+license = "MIT"
+
+[dependencies]
+# 7.1: draft.log's stamp and lock (the server trims it to the last hour).
+kludge-log = { path = "../kludge-log" }
+kludge-agents  = { path = "../kludge-agents", default-features = false }
+kludge-buffer  = { path = "../kludge-buffer" }
+kludge-config  = { path = "../kludge-config" }
+kludge-storage = { path = "../kludge-storage" }
+kludge-tab-api = { path = "../kludge-tab-api" }
+
+crossterm = "0.29.0"
+ratatui = "0.30.0"
+tokio = { version = "1.52.1", features = ["rt-multi-thread", "macros", "sync", "process", "fs", "time", "io-util"] }
+serde = { version = "1.0.219", features = ["derive"] }
+serde_json = "1.0.149"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+dirs = "5.0.1"
+# Review view: in-process line / word diffs (already in the tree via
+# kludge-core and kludge-tab-http).
+similar = "2"
+# Review view `y`: yank the line (already in the tree via the editor /
+# explorer tabs).
+arboard = "3"
+
+[dev-dependencies]
+# The role-walk tests draft through a real `local` agent on the tiny
+# fixture GGUF (vendor/aalpaca-lite), never a network model.
+kludge-agents = { path = "../kludge-agents", default-features = false, features = ["bundled-llm"] }
+aalpaca-lite  = { path = "../../vendor/aalpaca-lite" }

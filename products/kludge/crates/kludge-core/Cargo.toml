@@ -1,0 +1,130 @@
+[package]
+name = "kludge-core"
+version.workspace = true
+description = "kludge — terminal workbench (app shell + agent layer + storage glue)"
+authors = ["Vikram Gupta <dhishumb@users.noreply.github.com>"]
+license = "MIT"
+edition = "2024"
+
+# Phase 1 keeps every source file in this single crate. Later phases peel
+# layers (tab-api, storage, buffer, lsp, per-tab crates) out into sibling
+# workspace members; for now this crate IS the binary.
+[[bin]]
+name = "kludge"
+path = "src/main.rs"
+
+[features]
+# Default features mirror the current monolithic build. Each addon tab
+# is wired to its own crate so `--no-default-features` produces a slim
+# build of just the core tabs (Explorer, Editor, Git).
+default = ["tab-http", "tab-db", "tab-notes", "tab-settings", "tab-cloud", "bundled-embeddings", "bundled-llm"]
+tab-http      = ["dep:kludge-tab-http"]
+# The DB browser: the Notes tab's second view (`Notes | DB`), so it
+# brings the Notes tab with it.
+tab-db        = ["dep:kludge-tab-db", "tab-notes"]
+tab-notes     = ["dep:kludge-tab-notes"]
+tab-settings  = ["dep:kludge-tab-settings"]
+# Tab 8: Valkey / S3 / DynamoDB (no AWS SDK; SigV4 + RESP in-crate).
+tab-cloud     = ["dep:kludge-tab-cloud"]
+# Forward the in-process ONNX embedder feature to kludge-agents. Opt out
+# with `--no-default-features` to drop the ~50MB ORT native lib.
+bundled-embeddings = ["kludge-agents/bundled-embeddings"]
+# The in-process LLM behind `kind = "local"` agents (vendor/aalpaca-lite)
+# and `kludge slm bench`. Nothing loads until a local turn; opt out with
+# `--no-default-features`.
+bundled-llm = ["kludge-agents/bundled-llm"]
+# Azure OpenAI (via APIM) + OAuth agent. Default-off — opt in at work
+# with `cargo build --features agent-azure`. Stage-2 skeleton reads a
+# bearer token from $AZURE_GW_TOKEN (override via `env.AZURE_TOKEN_ENV`
+# in the agent config). Stage-3 OAuth integration lives behind a
+# sub-feature of the addon crate and pulls in the work-only crates
+# there, not here.
+agent-azure = ["dep:kludge-agent-azure-oauth"]
+
+[dependencies]
+# Workspace members
+# 7.1: log stamps, the writers' lock and the retention trim.
+kludge-log     = { path = "../kludge-log" }
+kludge-ipc     = { path = "../kludge-ipc" }
+kludge-tab-api = { path = "../kludge-tab-api" }
+kludge-storage = { path = "../kludge-storage" }
+kludge-lsp     = { path = "../kludge-lsp" }
+kludge-buffer  = { path = "../kludge-buffer" }
+kludge-config  = { path = "../kludge-config" }
+kludge-dap     = { path = "../kludge-dap" }
+kludge-tab-explorer = { path = "../kludge-tab-explorer" }
+kludge-tab-editor   = { path = "../kludge-tab-editor" }
+kludge-tab-git      = { path = "../kludge-tab-git" }
+kludge-tab-http     = { path = "../kludge-tab-http",  optional = true }
+kludge-tab-db       = { path = "../kludge-tab-db",    optional = true }
+kludge-tab-notes    = { path = "../kludge-tab-notes", optional = true }
+kludge-tab-settings = { path = "../kludge-tab-settings", optional = true }
+kludge-tab-cloud    = { path = "../kludge-tab-cloud", optional = true }
+kludge-agents       = { path = "../kludge-agents", default-features = false }
+kludge-kg           = { path = "../kludge-kg" }
+kludge-agent-azure-oauth = { path = "../kludge-agent-azure-oauth", optional = true }
+
+# External
+color-eyre = "0.6.3"
+# Fuzzy matching for the `?` keybinding modal. NEW DEPENDENCY — the
+# same matcher plyterm uses; gives matched character indices, which
+# is what lets the modal highlight what your query hit.
+nucleo-matcher = "0.3"
+crossterm = "0.29.0"
+ratatui = "0.30.0"
+ratatui-image = { version = "10.0.8", default-features = false, features = ["image-defaults", "crossterm"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+resvg = { version = "0.47.0", default-features = false, features = ["text", "raster-images"] }
+edtui = "0.11.3"
+tokio = { version = "1.52.1", features = ["rt-multi-thread", "macros", "sync", "process", "io-util", "time", "fs"] }
+async-lsp = { version = "0.2.4", features = ["tokio"] }
+serde_json = "1.0.149"
+futures = "0.3.32"
+tokio-util = { version = "0.7.18", features = ["compat"] }
+lsp-types = "0.95.1"
+tower = "0.5.3"
+tui-term = "0.3.4"
+portable-pty = "0.9.0"
+vt100 = "0.16.2"
+serde = { version = "1.0.219", features = ["derive"] }
+dirs = "5.0.1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "gzip", "cookies", "multipart"] }
+toml = "0.8"
+similar = "2"
+arboard = "3"
+ignore = "0.4"
+sha2 = "0.10"
+regex = "1"
+globset = "0.4"
+# AST-based lint engine (Phase 12/5). Rust-only via syn; tree-sitter
+# for other languages is queued. `full` enables item parsing
+# (fn / struct / impl / mod), `visit` provides the AST walker.
+# `span-locations` on proc-macro2 gives us Span::start().line for
+# finding-positioning when running outside a proc-macro context.
+syn = { version = "2", features = ["full", "visit", "extra-traits"] }
+proc-macro2 = { version = "1", features = ["span-locations"] }
+base64 = "0.22"
+serde_urlencoded = "0.7"
+# `kludge fetch-models` downloads + extracts the bundled embedder
+# tarball. Before 4.0 these came free with the LanceDB stack; now they
+# are real (small) dependencies of their own (flate2 also comes with
+# reqwest's gzip).
+flate2 = "1"
+tar = "0.4"
+shell-words = "1"
+sysinfo = { version = "0.32", default-features = false, features = ["system"] }
+# File-watcher for auto-reindex on save. `notify` 6 ships native
+# backends (FSEvents on macOS, inotify on Linux, ReadDirectoryChangesW
+# on Windows).
+notify = { version = "6", default-features = false, features = ["macos_fsevent"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+# 7.1: `db_recovery_tests` make a scratch age pair (the recovery key);
+# the crate is kludge-storage's already (no new package).
+age = { version = "0.11.5", default-features = false }
+# 7.1: the upgrade verbs' tests write a plaintext (6.x-shaped) store;
+# kludge-storage's rusqlite already (features unify, no new package).
+rusqlite = "0.41"

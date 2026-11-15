@@ -1,0 +1,10 @@
+=== copilot framing=None
+Some("# kludge - terminal workbench\n\n## Global keys\n### Global\n- `?` - Open the keybinding modal\n- `<leader> p` - Profile picker\n\n## Git tab (#2)\n### Preview pane\n- `zM` - Fold all\n\n\nBe brief.")
+=== copilot-full framing=None
+Some("# kludge - terminal workbench\n\n## Global keys\n### Global\n- `?` - Open the keybinding modal\n- `<leader> p` - Profile picker\n\n## Git tab (#2)\n### Preview pane\n- `zM` - Fold all\n")
+=== copilot framing=Some("FRAMING: design question.")
+Some("# kludge - terminal workbench\n\n## Global keys\n### Global\n- `?` - Open the keybinding modal\n- `<leader> p` - Profile picker\n\n## Git tab (#2)\n### Preview pane\n- `zM` - Fold all\n\n\nBe brief.\n\nFRAMING: design question.")
+=== coder framing=None
+Some("Write code.")
+=== coder framing=Some("FRAMING: why.")
+Some("Write code.\n\nFRAMING: why.")

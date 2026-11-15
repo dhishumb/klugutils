@@ -1,0 +1,55 @@
+[package]
+name = "kludge-storage"
+version.workspace = true
+edition = "2024"
+description = "Storage layer for kludge — KV + vector + full-text traits over one SQLCipher file (sqlite-vec, FTS5)"
+license = "MIT"
+
+[dependencies]
+# The store: `rusqlite` with the bundled SQLCipher 4 amalgamation (7.0;
+# the target tables below pick its crypto - FTS5, dbstat and JSON1
+# compiled in, no system library needed) and `sqlite-vec`, which compiles
+# the vec0 extension's single C file with `cc` and links it statically -
+# vendored under `vendor/sqlite-vec` (the crates.io 0.1.10-alpha.4
+# package does not compile: it misses two of its C files; see that
+# Cargo.toml).
+sqlite-vec = { path = "../../vendor/sqlite-vec" }
+
+# The pure profile model (EnvProfile, .env text), re-exported.
+kludge-profiles = { path = "../kludge-profiles" }
+# The free-text masker (`mask_text`); already in the tree (kludge-profiles).
+regex = "1"
+# Misc
+dirs = "5.0.1"
+serde = { version = "1.0.219", features = ["derive"] }
+serde_json = "1.0.149"
+# 7.0: the Keychain account of a data dir that is not the default one
+# (`key::keychain_account`: 12 hex of its path's sha256). Already in the
+# tree (kludge-tab-cloud, kludge-kg).
+sha2 = "0.10"
+# 7.0: the real home directory (`getpwuid_r`, never `$HOME`) for the
+# Keychain account rule, and the key's random bytes off macOS. Already in
+# the tree (kludge-core).
+libc = "0.2"
+# 7.1: the recovery blob (`recovery.rs`): the store's key sealed to the
+# user's age X25519 recipient (`~/.config/dhishumb/recovery.pub`), opened
+# by `kludge db recover` with the secret half. NEW DIRECT DEPENDENCY;
+# no default features (no armor, ssh, plugin or CLI parts).
+age = { version = "0.11.5", default-features = false }
+
+# 7.0: SQLCipher on macOS is built against CommonCrypto (the Security
+# framework; `otool -L` of the binary shows no libcrypto), and the key
+# lives in the Keychain through `security-framework` - NEW DIRECT
+# DEPENDENCY, already in Cargo.lock at 3.7 (rustls-native-certs).
+# `OSX_10_15` exposes `kSecUseDataProtectionKeychain` (key.rs tries it
+# first).
+[target.'cfg(target_os = "macos")'.dependencies]
+rusqlite = { version = "0.41", features = ["bundled-sqlcipher", "backup"] }
+security-framework = { version = "3.7", features = ["OSX_10_15"] }
+
+# Elsewhere (the ubuntu CI) SQLCipher needs a crypto library: OpenSSL,
+# vendored (`openssl-src` joins Cargo.lock). Those targets have no
+# Keychain, so a release build there refuses to open a store; tests run
+# on the debug test key.
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+rusqlite = { version = "0.41", features = ["bundled-sqlcipher-vendored-openssl", "backup"] }

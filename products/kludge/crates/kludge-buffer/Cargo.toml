@@ -1,0 +1,41 @@
+[package]
+name = "kludge-buffer"
+version.workspace = true
+edition = "2024"
+description = "Vim-modal text buffer used by every kludge editing surface"
+license = "MIT"
+
+[dependencies]
+kludge-lsp = { path = "../kludge-lsp" }
+kludge-tab-api = { path = "../kludge-tab-api" }
+
+crossterm = "0.29.0"
+ratatui = "0.30.0"
+edtui = "0.11.3"
+syntect = "5.3.0"
+# NEW DEPENDENCY — bat's syntax set (TOML, TypeScript, Dockerfile, …) as
+# a syntect dump. `syntect-onig` matches the onig engine syntect already
+# uses in this tree, so no second regex engine gets pulled in.
+two-face = { version = "0.5.2", default-features = false, features = ["syntect-onig"] }
+lsp-types = "0.95.1"
+# Already in the tree at 0.2.2 via edtui/ratatui — the decorations
+# screen map has to measure chars exactly the way edtui does.
+unicode-width = "0.2"
+# `json` (the pretty printer, error positions, path lookups) and
+# `json_view`, moved from kludge-tab-http to share with the Cloud tab.
+# Both already in every build (kludge-core, the tab crates).
+serde = "1.0.219"
+serde_json = "1.0.149"
+# `:s` substitute and the project replace's apply step. Already in the tree
+# (kludge-core, ignore, globset) - zero added bytes.
+regex = "1"
+# `merge3`: the line diffs of a dirty buffer's three-way merge with its
+# file. Already in the tree (kludge-core and five tab crates, default
+# features as they ask) - zero added bytes.
+similar = "2"
+
+[dev-dependencies]
+# The host table test opens buffers the way the Editor and the Files tab
+# do (`Buffer::open` needs an `LspManager`, which needs a runtime). Already
+# in the tree (kludge-lsp) - test-only.
+tokio = { version = "1.52.1", features = ["rt-multi-thread"] }

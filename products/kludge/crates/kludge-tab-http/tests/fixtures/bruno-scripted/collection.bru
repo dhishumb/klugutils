@@ -1,0 +1,21 @@
+meta {
+  name: scripted
+}
+
+script:pre-request {
+  bru.setVar("order", "c-pre,");
+}
+
+script:post-response {
+  bru.setVar("order", bru.getVar("order") + "c-post,");
+}
+
+tests {
+  test("collection: not a server error", () => {
+    expect(res.getStatus()).to.be.below(500);
+  });
+}
+
+docs {
+  A collection with scripts at every level.
+}

@@ -1,0 +1,50 @@
+[package]
+name = "kludge-tab-cloud"
+version.workspace = true
+edition = "2024"
+description = "kludge Cloud tab - Valkey / S3 / DynamoDB browser (addon, feature `tab-cloud`)"
+license = "MIT"
+
+# No AWS SDK: S3 and DynamoDB are plain HTTPS APIs signed with SigV4
+# (in-crate, `auth/sigv4.rs`), Valkey is RESP over TCP / TLS. Every
+# external crate below is already in the tree (versions checked against
+# Cargo.lock), so this crate adds no new one.
+[dependencies]
+kludge-tab-api = { path = "../kludge-tab-api" }
+kludge-storage = { path = "../kludge-storage" }
+kludge-config  = { path = "../kludge-config" }
+# The detail pane is the HTTP tab's response viewer, shared through
+# `kludge_buffer::json_view` (+ `json`: pretty printer, path lookups).
+# In-repo; already in every build via kludge-core.
+kludge-buffer  = { path = "../kludge-buffer" }
+
+crossterm = "0.29.0"
+ratatui = "0.30.0"
+tokio = { version = "1.52.1", features = ["rt-multi-thread", "macros", "sync", "net", "io-util", "time", "fs", "process"] }
+serde_json = "1.0.149"
+# SigV4 hashes; HMAC-SHA256 is built over it in `auth/sigv4.rs` (the
+# `hmac` crate is not in the tree).
+sha2 = "0.10"
+# SigV4 itself (in-repo, shared with the HTTP tab; `auth/sigv4.rs`
+# re-exports it).
+kludge-sigv4 = { path = "../kludge-sigv4" }
+# S3 / DynamoDB (same features as the HTTP tab's, a subset).
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+# Valkey over TLS (`rediss://`, and IAM auth, which requires TLS).
+# In the tree via reqwest's hyper-rustls, with the ring provider - no
+# aws-lc here.
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+webpki-roots = "1"
+# The Ping login's SAMLResponse (`auth/saml.rs`). Already in the tree
+# (kludge-core and the HTTP tab use the same 0.22).
+base64 = "0.22"
+# S3's XML listings and STS / SAML XML. In the tree via resvg -> usvg.
+roxmltree = "0.21"
+# `y` copies (as the Settings / HTTP tabs).
+arboard = "3"
+# The Adapt view's version diff (mappings vs `$LATEST`). Already in the
+# tree: kludge-core and three other tab crates use the same 2.x.
+similar = "2"
+
+[dev-dependencies]
+tokio = { version = "1.52.1", features = ["rt-multi-thread", "macros", "net", "io-util"] }

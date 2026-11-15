@@ -1,0 +1,8 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index d3503d2..6e38516 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1 +1,2 @@
+-pub const RETRIES: u32 = 5;
++/// How often a request is retried.
++pub const RETRIES: u32 = 3;

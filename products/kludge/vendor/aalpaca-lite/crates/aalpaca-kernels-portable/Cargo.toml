@@ -1,0 +1,13 @@
+# Vendored from aalpaca 6252f9b (MIT) - see vendor/aalpaca-lite/VENDORED.md.
+[package]
+name = "aalpaca-kernels-portable"
+description = "Portable-SIMD kernels for aalpaca; vendored by kludge from aalpaca 6252f9b"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+bytemuck = { version = "1", features = ["derive"] }
+half     = { version = "2", features = ["bytemuck"] }
+memmap2  = "0.9"

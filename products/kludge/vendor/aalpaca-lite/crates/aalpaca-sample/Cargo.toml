@@ -1,0 +1,12 @@
+# Vendored from aalpaca 6252f9b (MIT) - see vendor/aalpaca-lite/VENDORED.md.
+[package]
+name = "aalpaca-sample"
+description = "Token sampler and the JSON / JSON-schema output constraint; vendored by kludge from aalpaca 6252f9b"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+thiserror  = "2"
+serde_json = "1"

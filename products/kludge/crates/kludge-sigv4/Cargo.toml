@@ -1,0 +1,12 @@
+[package]
+name = "kludge-sigv4"
+version.workspace = true
+edition = "2024"
+description = "kludge - AWS Signature Version 4 (shared by the Cloud and HTTP tabs)"
+license = "MIT"
+
+# Only `sha2` (already in the tree; HMAC-SHA256 is built over it). Used
+# by `kludge-tab-cloud` and `kludge-tab-http`, both optional deps of
+# kludge-core, so a slim build (`--no-default-features`) never builds it.
+[dependencies]
+sha2 = "0.10"
