@@ -1,0 +1,42 @@
+[package]
+name = "ply-daemon"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "plyd"
+path = "src/main.rs"
+
+[dependencies]
+ply-protocol = { workspace = true }
+ply-mux = { workspace = true }
+
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+portable-pty = { workspace = true }
+libc = { workspace = true }
+serde = { workspace = true }
+ply-config = { workspace = true }
+ply-term = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+redb = { workspace = true }
+postcard = { workspace = true }
+sha2 = { workspace = true }
+rusqlite = { version = "0.41.1", features = ["bundled-sqlcipher"] }
+age = "0.11"
+getrandom = "0.4.3"
+
+[dev-dependencies]
+tokio = { workspace = true }
+ply-protocol = { workspace = true }
+tempfile = "3"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3.7.0"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3", default-features = false, features = ["sync-secret-service"] }

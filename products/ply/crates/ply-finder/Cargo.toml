@@ -1,0 +1,11 @@
+[package]
+name = "ply-finder"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+nucleo-matcher = { workspace = true }
+ignore = { workspace = true }
+grep = { workspace = true }

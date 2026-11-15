@@ -1,0 +1,28 @@
+# Cargo build artefacts
+/target
+debug
+**/*.rs.bk
+
+# scripts/release.sh staging + tarball output
+dist/
+
+# Local-only state never useful in tree
+.DS_Store
+.aider.chat.history.md
+.aider.input.history
+.aider.tags.cache.v*
+__debug_bin*
+
+# Per-user permission caches
+.claude/settings.local.json
+
+# Rustc / cargo PDB on Windows
+*.pdb
+
+# State and secrets never belong in the tree
+*.redb
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.*

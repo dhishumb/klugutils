@@ -1,0 +1,144 @@
+# zellij's default modes on top of the ply chords — the "zellij" preset.
+#
+# Ctrl+<letter> enters a mode, single keys act inside it, Esc / Enter
+# (or the same Ctrl chord again) return to normal, Ctrl+g locks. Alt
+# chords are zellij's direct shortcuts — turn them off if your window
+# manager owns Alt. See ply.toml for the file format.
+
+extends = "ply"
+passthrough = ["locked"]
+
+# ---- Direct: mode switches and zellij's Alt shortcuts.
+"ctrl+p" = "mode pane"
+"ctrl+t" = "mode tab"
+"ctrl+n" = "mode resize"
+"ctrl+h" = "mode move"
+"ctrl+s" = "mode scroll"
+"ctrl+o" = "mode session"
+"ctrl+b" = "mode tmux"
+"ctrl+g" = "mode locked"
+"ctrl+q" = "quit"
+"alt+h" = "focus left"
+"alt+j" = "focus down"
+"alt+k" = "focus up"
+"alt+l" = "focus right"
+"alt+left" = "focus left"
+"alt+down" = "focus down"
+"alt+up" = "focus up"
+"alt+right" = "focus right"
+"alt+n" = "new pane"
+"alt+=" = "grow"
+"alt++" = "grow"
+"alt+-" = "shrink"
+"alt+i" = "move tab left"
+"alt+o" = "move tab right"
+"alt+s" = "stack"
+"alt+f" = "floating"
+
+# ---- In every mode (except passthrough ones): switch modes directly,
+# lock, or go home. Pressing the current mode's chord again leaves it.
+[modes."*"]
+"ctrl+p" = "mode pane"
+"ctrl+t" = "mode tab"
+"ctrl+n" = "mode resize"
+"ctrl+h" = "mode move"
+"ctrl+s" = "mode scroll"
+"ctrl+o" = "mode session"
+"ctrl+b" = "mode tmux"
+"ctrl+g" = "mode locked"
+"esc" = "normal"
+"enter" = "normal"
+
+[modes.locked]
+"ctrl+g" = "normal"
+
+[modes.pane]
+"h" = "focus left"
+"j" = "focus down"
+"k" = "focus up"
+"l" = "focus right"
+"left" = "focus left"
+"down" = "focus down"
+"up" = "focus up"
+"right" = "focus right"
+"p" = "focus next"
+"n" = ["new pane", "normal"]
+"d" = ["split down", "normal"]
+"r" = ["split right", "normal"]
+"x" = ["close pane", "normal"]
+"f" = ["zoom", "normal"]
+"c" = ["rename pane", "normal"]
+"w" = ["floating", "normal"]
+"e" = ["float", "normal"]
+"space" = "layout next"
+"s" = ["stack", "normal"]
+"S" = ["new stacked pane", "normal"]
+
+[modes.tab]
+"h" = "prev tab"
+"k" = "prev tab"
+"left" = "prev tab"
+"up" = "prev tab"
+"j" = "next tab"
+"l" = "next tab"
+"right" = "next tab"
+"down" = "next tab"
+"1" = ["tab 1", "normal"]
+"2" = ["tab 2", "normal"]
+"3" = ["tab 3", "normal"]
+"4" = ["tab 4", "normal"]
+"5" = ["tab 5", "normal"]
+"6" = ["tab 6", "normal"]
+"7" = ["tab 7", "normal"]
+"8" = ["tab 8", "normal"]
+"9" = ["tab 9", "normal"]
+"n" = ["new tab", "normal"]
+"x" = ["close tab", "normal"]
+"r" = ["rename tab", "normal"]
+"s" = ["sync", "normal"]
+"b" = ["break pane", "normal"]
+
+# resize and move come from ply.toml.
+
+[modes.scroll]
+"j" = "scroll down"
+"k" = "scroll up"
+"down" = "scroll down"
+"up" = "scroll up"
+"d" = "half down"
+"u" = "half up"
+"ctrl+f" = "page down"
+"pagedown" = "page down"
+"l" = "page down"
+"right" = "page down"
+"ctrl+b" = "page up"
+"pageup" = "page up"
+"h" = "page up"
+"left" = "page up"
+"ctrl+c" = ["scroll bottom", "normal"]
+"s" = ["search", "normal"]
+"/" = ["search", "normal"]
+"[" = "prompt prev"
+"]" = "prompt next"
+
+[modes.session]
+"w" = ["sessions", "normal"]
+
+[modes.tmux]
+'"' = ["split down", "normal"]
+"%" = ["split right", "normal"]
+"c" = ["new tab", "normal"]
+"x" = ["close pane", "normal"]
+"," = ["rename tab", "normal"]
+"[" = "mode scroll"
+"z" = ["zoom", "normal"]
+"n" = ["next tab", "normal"]
+"p" = ["prev tab", "normal"]
+"h" = ["focus left", "normal"]
+"j" = ["focus down", "normal"]
+"k" = ["focus up", "normal"]
+"l" = ["focus right", "normal"]
+"left" = ["focus left", "normal"]
+"down" = ["focus down", "normal"]
+"up" = ["focus up", "normal"]
+"right" = ["focus right", "normal"]

@@ -1,0 +1,1503 @@
+# Changelog
+
+All notable changes to plyterm will be documented here. Format adapted from
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/); plyterm follows
+[semantic versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [3.5.1] — 2026-11-11
+
+### Fixed
+
+- **The installer relaunches a window that started its own daemon.**
+  After a cold start, the window that started plyd is plyd's parent,
+  and so an ancestor of every shell in a pane. macOS `pgrep` and
+  `pkill` leave out their caller's ancestors, so an install run inside
+  plyterm found no window, swapped the daemon and never relaunched
+  the window: it stayed on the old build until you quit it yourself.
+  The installer now counts and closes ancestor windows too, the way it
+  already found the daemon.
+
+## [3.5.0] — 2026-11-11
+
+### Added
+
+- **`ply run` can build a fixed layout.** `--split` took only `right`
+  and `down`, always at half, so a launcher that has to start a program
+  first and then put its debugger beside it, on the left, at two
+  thirds of the width, had no way to say so. `--split left` and
+  `--split up` now put the new pane before the one it splits, and
+  `--size N%` gives the new pane that share. dwm tiling, the default,
+  puts every new pane in dwm order and ignores where it was asked to
+  go, so `--tab --tiling manual` opens a tab that keeps splits where
+  `--split` puts them (`--tiling master` forces dwm instead), whatever
+  `[layout] tiling` says. Pluck's debug tab is built this way.
+
+### Fixed
+
+- **`ply run --new --tab` makes a session holding just the command.**
+  A session `ply run` had to create came with a shell as its first tab,
+  and the command opened in a second one, so every fresh session started
+  with a shell nobody asked for. The command is now the session's only
+  tab. With `--split`, the shell is still made, since there has to be a
+  pane to split.
+
+- **A session opened while the state is locked no longer erases its
+  saved tabs.** When plyd starts cold and the keychain won't hand it the
+  key without asking, it runs locked, and the window's last session
+  can't be read, so it comes up as one new tab. Once `ply store unlock`
+  opened the state, the next save wrote that one tab over the session's
+  real layout: every saved tab, split and screen of it was gone, with
+  the only copy in a backup. Such a session now saves nothing until the
+  state opens, and then its saved tabs come back ahead of the new one:
+  fresh shells in their saved folders, their old screens, their names.
+  The new tab keeps its shell and the focus.
+
+## [3.4.1] — 2026-11-09
+
+### Security
+
+- **A test daemon never seals to your recovery key.** Ply's tests run
+  debug builds of plyd, each with a throwaway state key. Their HOME was
+  already cleared, so none found `~/.config/dhishumb/recovery.pub`. But
+  one started from a shell with `DHISHUMB_RECOVERY_PUB` set would still
+  have sealed its throwaway key to your real recovery recipient. That
+  leaked nothing, since only the public half is ever on the machine, but
+  it put stray blobs sealed to your key into scratch dirs. A debug build
+  now reads neither the variable nor the file, only
+  `PLY_TEST_RECOVERY_PUB`, the same way it already keeps keys out of
+  the real keychain. Release builds are unchanged.
+
+## [3.4.0] — 2026-11-09
+
+### Added
+
+- **`ply ls --json` says which panes float.** Each pane has a
+  `floating` field. `ply run --at` refuses to split a floating pane. A
+  launcher offering split targets used to find that out only from the
+  refusal, and then had to fall back to a new tab. Now it can leave
+  those panes out up front. Protocol 22.
+
+## [3.3.0] — 2026-11-09
+
+### Added
+
+- **`ply run --split right|down --at <pane id> [--at-title T]`.**
+  `--split` always split the session's focused pane, so a launcher
+  couldn't put a command beside the pane where the project was already
+  running. It had to land wherever you happened to be. `--at` names the
+  pane to split beside, in whichever tab holds it; without `--cwd` the
+  command starts in that pane's directory. As with `focus-pane`, the
+  pane must exist, be in the session given, and carry the `--at-title`
+  label if one is given. Otherwise the run is refused and nothing is
+  created. A floating pane is refused, as before. The tab becomes the
+  active one, the new pane takes the focus, and the windows come
+  forward, as with any `ply run`. Protocol 21.
+
+## [3.2.2] — 2026-11-09
+
+### Fixed
+
+- **Copy mode reaches the scrollback.** `⌘g [` put the cursor on the
+  screen and kept it there: `k` stopped at the top line, `g` went to
+  the top of the screen, and the only way through a long log was the
+  mouse wheel. The cursor now moves through the whole scrollback, and
+  the view scrolls to follow it. `Ctrl+u`/`Ctrl+d` move half a page,
+  `Ctrl+b`/`Ctrl+f` and `PgUp`/`PgDn` a whole page, and `g` goes to the
+  oldest line. A selection can span more than one screen, and `y`
+  copies all of it, including the lines scrolled out of view. `G` was
+  matched after lowercasing, so it went to the top like `g`; it now
+  goes to the bottom. Leaving copy mode returns to the live screen.
+
+## [3.2.1] — 2026-11-06
+
+### Fixed
+
+- **A bare `ply` from a script doesn't open a window.** A script or an
+  agent that ran `ply` to see its usage got a full Ply window on your
+  last session instead, and one more every time it ran. These windows
+  show nothing new and just pile up. With its output going to a pipe, a
+  file or a socket, and no terminal on its input, a bare `ply` now
+  prints the help and exits 2. Typing `ply` in a terminal and launching
+  Plyterm from the Dock still open a window. `ply attach <name>` still
+  opens one from a script, and so does `PLY_FOREGROUND=1`.
+
+## [3.2.0] — 2026-11-06
+
+### Added
+
+- **`ply focus-pane <id> [--session S] [--title T] [--no-window] [--json]`.**
+  A launcher could start a command with `ply run` and close it with
+  `ply close-pane`, but it couldn't get back to one already running.
+  The choices were to start it a second time, or `ply send` keystrokes
+  into whatever had focus. `focus-pane` makes the pane's tab active,
+  gives the pane the focus in every window on its session, and raises
+  those windows. When no window is open on that session, it opens one
+  there, as `ply run` does. `--session` and `--title` are checked the
+  way `close-pane` checks them: a mismatch changes nothing and exits 1
+  with the reason.
+
+## [3.1.0] — 2026-11-06
+
+### Added
+
+- **Fullscreen, `⌃⌘f`.** There was no way to take the window
+  fullscreen: `fullscreen` in the palette was another name for pane
+  zoom (`⌘z`), and no chord did it. `⌃⌘f`, the macOS shortcut, and
+  `fullscreen` in the palette now toggle the window's own fullscreen
+  Space, as the green button does. A keymap of your own that bound
+  `fullscreen` to mean zoom should say `zoom`.
+
+### Changed
+
+- **The session picker is names, not a summary.** Every row carried
+  pane and tab counts, "· active", "· attached" and the title of every
+  pane, and a query matched those titles too. In a session of agent
+  panes, that meant a screen of near-identical lines like
+  "✳ Terminal crash", and typing a letter matched them, so the one tab
+  name you came for was hard to find. The picker now lists every
+  session and every tab, by name only. A query matches session and tab
+  names. Pane titles are searched only after Tab shows a session's
+  panes. Typing a session's name lists its tabs. Letters must still
+  come in order, so "klugde" used to find nothing; when a query finds
+  nothing, the picker now tries it with each pair of neighbouring
+  letters swapped.
+
+## [3.0.4] — 2026-11-05
+
+### Fixed
+
+- **A build that fails the key check isn't left installed.** When the
+  new plyd couldn't read the state key before a swap, 3.0.3 kept the
+  daemon on the old build but left the new binaries in place, so the
+  next `ply` command would have the old daemon swap itself onto them
+  without the check. The previous build's three binaries are now put
+  back (and the daemon is no longer counted as stale), so what is
+  installed is what runs; run the installer again where you can answer
+  the keychain prompt.
+
+## [3.0.3] — 2026-11-05
+
+### Fixed
+
+- **An upgrade can't take a running session out of a known-good
+  state.** 3.0.1's swap came up locked and flattened every tab, because
+  the layout lived only in the state it couldn't open. Now:
+  - each session's layout crosses the swap in the handoff manifest, so
+    even a new image that can't open the state rebuilds every tab,
+    split and name as it was;
+  - the installer has the new `plyd --check-key` read the key in the
+    foreground before swapping (the one keychain prompt a new build
+    needs), and leaves the daemon on the old build if it can't;
+  - after the swap, a state that isn't open makes the installer put the
+    previous build back and swap the daemon onto it;
+  - the first time a new version opens the state it keeps an encrypted
+    copy, `state.db.pre-<version>`; the newest two are kept.
+- **A pane opened while the state was locked stays in its tab** when the
+  saved layout is put back, split beside the pane it shares that tab
+  with, instead of getting a tab of its own at the end.
+
+## [3.0.2] — 2026-11-05
+
+### Fixed
+
+- **An upgrade no longer locks the state.** A self-signed build is a new
+  binary to the keychain every time (its partition is its cdhash), so
+  after 3.0.1's install the swapped-in daemon couldn't read the key
+  without a prompt, ran with persistence off, and adopted every pane
+  into a tab of its own, having no layout to read. The old image now
+  hands the key to the new one across the exec, in a pipe named by
+  `--key-fd`, so a hot-swap never asks the keychain. A cold start after
+  an install still does: `ply store unlock` once, Always Allow.
+- **A locked hot-swap gives the layout back.** Sessions adopted while
+  the state was locked no longer save their one-tab-per-pane stopgap
+  over the real layout, and when the state opens (`ply store unlock`,
+  `recover`) the saved tabs and splits are put back on the live panes.
+- **`ply store unlock` on an open state** still asks the keychain once,
+  so the build that was handed the key can read it at the next cold
+  start.
+
+## [3.0.1] — 2026-11-05
+
+### Security
+
+- **A new signing identity's key is usable by codesign only.** The
+  installer imported the self-signed `pyre-codesign` key with `-A`, so
+  any app could use it without asking; since 3.0 the state key's
+  keychain item trusts plyd as signed by that identity, so any app could
+  have signed its own "plyd" and read the state key. New identities are
+  imported for `/usr/bin/codesign` alone. An existing identity is left
+  as it is: narrow its private key's access in Keychain Access (the key
+  under `pyre-codesign`, Access Control, remove "Allow all applications"
+  and keep only codesign).
+
+## [3.0.0] — 2026-11-05
+
+The session state is encrypted, and the change is one way: 2.x can't
+read `state.db`, and has no `ply store import` to bring an export back.
+
+### Security
+
+- **The session state is encrypted.** `~/.ply/state.redb` held every
+  pane's screen and scrollback, which is terminal output and can hold
+  any secret a program printed, as a plaintext file. It is now
+  `state.db`, an SQLCipher 4 database whose 32-byte key is a generic
+  password in the login keychain (`dev.dhishumb.ply`), made and read
+  only by plyd; on Linux, the Secret Service or a 0600 key file. The
+  first start of this version migrates `state.redb`, checks the copy
+  (integrity, row counts, and a fresh open with the key read back from
+  the keychain) and only then deletes it; old checkpoints are converted
+  too. plyd never waits on the keychain: if the key can't be read
+  without asking, it runs with persistence off and `ply ls` says
+  `state: locked (run: ply store unlock)`. It never falls back to
+  plaintext and never makes a new key over a state it can't open.
+- **AI context files are kept an hour.** `~/.ply/run/ctx-<pane>.txt`
+  and the AI's diff files are deleted once they're an hour old, as well
+  as on a cold daemon start.
+- **Secrets on screen no longer go to a remote AI provider.** The AI
+  sidecar sends the origin pane's last 40 lines with every question,
+  so an `env`, a `cat .env` or a curl with an `Authorization` header
+  still on screen went to Anthropic, OpenAI or Copilot along with an
+  unrelated question. For any provider not on localhost, the context,
+  the question and the earlier turns now pass through a redactor first:
+  AWS key ids, private key blocks, `Authorization` and `Bearer` values,
+  GitHub, Slack, OpenAI and Anthropic tokens, JWTs, and the values of
+  `TOKEN=` / `password:` style assignments become `[redacted]`, and a
+  dim `[N secrets redacted before sending to …]` line says so. Ollama on
+  localhost sees the text as before, and the local history keeps what
+  you typed. The rules leave ordinary code and command output alone, so
+  a secret in no known shape still goes out.
+- **A pane asks before it reads your clipboard.** Any program in a
+  pane, or the remote host behind an ssh, could read the whole
+  clipboard with an OSC 52 query, silently, because answering was on by
+  default for neovim's paste over ssh. `[clipboard] osc52_read` now
+  defaults to `"ask"`: the first query in a session holds the reply and
+  puts a y / n question on the window naming the pane, its program and
+  title. `y` answers it and every later one in that session; `n` or Esc
+  answers each with an empty clipboard, so the asker never hangs. Only
+  a deliberate `y` counts (not Enter, not one typed as the question
+  appeared), since it opens while you may be typing. `"allow"` and
+  `"deny"` are the old behaviours, and the old `true` / `false` still
+  parse as them.
+
+- **A pane's answers to its own queries go to that pane only.** The
+  replies ply types back for DA, DSR, colour and OSC 52 clipboard
+  queries went through plain input, which a tab with synchronized input
+  copies into every pane, so one pane's clipboard answer was typed into
+  the others too, ssh sessions included. They now go to the pane that
+  asked.
+
+### Added
+
+- **`ply store`**: `status [--json]`, `unlock` (let macOS ask for the
+  key), `export <file>` and `import <file> [--replace]` (the state under
+  a passphrase of 12 characters or more, for moving to a new Mac),
+  `recover` (open it with an age recovery key) and `seal`. With an age
+  recipient in `~/.config/dhishumb/recovery.pub` or
+  `DHISHUMB_RECOVERY_PUB`, plyd keeps the key sealed to it as
+  `db-key.age`. Secrets are read from the terminal with echo off or one
+  line of stdin, never argv or the environment.
+
+### Changed
+
+- **`ply checkpoint` asks the daemon for its copy of the state**, which
+  is consistent while it runs, instead of reading the file twice and
+  hoping. `ply restore` clears a stale `-wal` beside the restored file.
+
+## [2.9.0] — 2026-11-05
+
+### Security
+
+- **Dependencies have no known vulnerability.** `cargo audit` found 10
+  in the AI sidecar's TLS stack (quinn-proto, rustls, rustls-webpki,
+  webpki-roots) and unsound or yanked warnings for tokio and
+  clipboard-win; `cargo update` clears all of them, and postcard no
+  longer pulls the unmaintained atomic-polyfill. `scripts/audit.sh`
+  (`cargo audit --deny warnings`) is now a release gate. The warnings
+  left, all in the GPU text stack, are listed with reasons in
+  `.cargo/audit.toml` and `docs/security.md`.
+- **Ply's files are owner-only.** `~/.ply` and everything in it were
+  created 0755 / 0644, so any user on the Mac could read `state.redb`,
+  which holds every pane's scrollback, the checkpoints copying it, the AI
+  history and the config backups. New files are 0600 in 0700
+  directories, and `ply` and `plyd` tighten what is already there on
+  every start, without following symlinks. Shells keep your own umask.
+- **The AI sidecar's hand-off files no longer pile up.** Each pane shown
+  to the AI left `~/.ply/run/ctx-<pane>.txt`, its last 40 lines, and
+  every proposed diff left a patch, forever. A cold daemon start now
+  removes them; a hot-swap keeps them for the panes it adopts.
+
+### Added
+
+- **`docs/security.md`**: what ply stores, who can read it, and a table
+  of every way data leaves it: the environment shells get, AI providers
+  and what each is sent, clipboard and OSC 52, URLs, spawned processes.
+
+## [2.8.0] — 2026-11-05
+
+### Added
+
+- **`ply daemon stop [--force]`.** The only way to stop a plyd was to
+  signal its pid, so a launcher's test suite that started scratch
+  daemons under a temp `HOME` couldn't end them, and they piled up
+  (and every one of them made the installer skip its hot-swap). The
+  command stops the daemon on the current environment's socket the way
+  SIGTERM does, saving every session first, and refuses while any
+  session has running panes unless `--force`.
+- **`ply close-pane <id> --session S --title T`.** Pane ids start over
+  when the daemon does, so an id read from `ply ls --json` before a
+  restart could close an unrelated pane. With either flag the close is
+  refused, and nothing signalled, unless the pane is in that session or
+  carries that `ply run --title` label.
+
+### Fixed
+
+- **`ply ls --json` is only JSON.** When `ply ls` had to start the
+  daemon, its "spawning daemon" log line went to stdout ahead of the
+  output. Logs now go to stderr, as `ply -f`'s help always said.
+- **`ply ls` says what `*` means.** It marked every session running in
+  the daemon, which read as "a window is open on it". `*` still means
+  running; a session with a window open now also shows `(1 window)`.
+
+## [2.7.0] — 2026-11-05
+
+### Added
+
+- **`ply run`, `ply ls --json` and `ply close-pane`, for launchers.** A
+  script could only `ply send` keystrokes into a session's focused pane,
+  which may be busy in an editor or an agent. `ply run <session> -- <cmd>`
+  starts the command in a new tab (or `--split right|down`) in `--cwd`,
+  labels it `--title`, focuses it in every window on that session and
+  brings them forward, or opens one if none is; `--new` creates the
+  session first, `--keep` holds the pane open after the command exits.
+  `ply ls --json` reports every session's tabs and panes with each pane's
+  cwd, foreground process, title and whether it is an idle shell, so a
+  launcher can offer the session already sitting in a project.
+  `ply close-pane <id>` closes one.
+
+### Changed
+
+- **Closing a pane gives its program 5 s to tidy up.** ⌘w, closing a
+  tab and `ply close-pane` sent SIGHUP and then SIGKILL 200 ms later, too
+  soon for a program that restores state on hangup (Issei puts the
+  user's `.env` back). The foreground job now gets SIGHUP too, and
+  SIGKILL waits 5 s.
+
+### Fixed
+
+- **The session picker finds a pane by its title.** The daemon reported
+  every pane's title as empty, so the picker's search, which 2.6.0 said
+  matched what a pane is running, only matched names. Titles now come
+  from the daemon's own view of each pane.
+
+## [2.6.0] — 2026-11-05
+
+### Changed
+
+- **The session picker searches every tab and pane.** Typing only
+  filtered the session names, because a session's tabs and panes were
+  rows only after you expanded it with Tab, so getting to a pane in
+  another session took a scroll, a Tab and another scroll. A query now
+  matches every session, tab and pane by session, tab and pane name and
+  by what the pane is running, and shows each hit under its session and
+  tab with the best one highlighted. Enter goes there. `*` works as a
+  wildcard; the match is fuzzy anyway. With nothing typed it is the
+  same collapsible tree as before.
+
+### Fixed
+
+- **A pane comes back whole after the screen locks.** While a display
+  goes away, macOS can report the window as a sliver a few pixels wide
+  rather than zero, and only zero was being ignored. The shells were
+  resized to a column or two, the scrollback reflowed into dozens of
+  rows per line, the history cap evicted most of it, and when the real
+  size returned there was too little left to fill the screen: old
+  output on the top half, blank below, new output landing in the
+  middle. A window too small to hold a 20×4 grid is now treated like a
+  zero-sized one, and the shells keep the last real size.
+- **A running command's output re-wraps on every resize, not just the
+  first.** With shell integration on, a resize leaves the prompt and
+  command line to the shell and re-wraps the output after them, but the
+  reflow dropped the mark where that output starts. The next resize
+  took the whole command, output included, for the shell's rows and
+  copied them as they were. So a long-running program that was
+  narrowed and widened again (a screen lock that shrinks the window,
+  then gives it back) kept its old output wrapped at half the width,
+  with new output at full width below it. The output mark now survives
+  the reflow.
+
+## [2.5.1] — 2026-10-23
+
+### Fixed
+
+- **Italic text stays in the configured font.** A family with no italic
+  face (FiraCode Nerd Font Mono, Monaco) matched nothing when a row
+  asked for `Style::Italic`, and cosmic-text shaped the run in whatever
+  proportional system font claimed the glyphs: Copilot's "thinking"
+  status and kludge's search prompt came out in a sans, misaligned from
+  the rest of the row. The renderer now checks the family once per font
+  change and shapes italic cells with its italic face, its oblique face,
+  or, when it has neither, its upright face.
+
+## [2.5.0] — 2026-10-22
+
+### Changed
+
+- **A new pane joins the stack.** With dwm tiling on by default, every
+  split took the master spot and pushed the pane being worked in down
+  into the stack, so the cursor was never where the big pane was.
+  `new_pane` now defaults to `"stack"`: the new pane goes to the bottom
+  of the stack and the master stays put. `[layout] new_pane = "master"`
+  brings dwm's attach-at-master back.
+
+### Fixed
+
+- **Leaked test daemons no longer block the hot-swap.** The installer
+  hot-swaps the running daemon only when it is the one plyd on the
+  machine, and it counted every process named plyd, including
+  `target/debug/plyd` left behind by an integration test whose
+  assertion failed before it killed its daemon. With seven of those
+  around, three installs in a row marked the real daemon stale and
+  left the window on the old build, until a newer `ply ls` tripped the
+  daemon's own upgrade and stranded that window. Only daemons running
+  the installed binary count now.
+- **The font picker only offers fonts that can draw text.** macOS ships
+  `GB18030 Bitmap`, monospaced and upright but with no outlines, and
+  the picker listed it after Courier New; stepping onto it previewed a
+  window of unreadable blocks. The picker and `font <name>` now require
+  an outline for `M`, which also drops icon fonts, and `font <name>`
+  for a family that is not installed says so instead of handing the
+  window to the fallback.
+
+## [2.4.0] — 2026-10-21
+
+### Changed
+
+- **dwm tiling is the default.** A tab now starts in master tiling, so
+  the first `⌘d` gives a master and a stack without `layout master`
+  first; the chord (`⌘p t`) turns it off and on per tab as before, and
+  any one-shot `layout …` still turns it off. `[layout] tiling =
+  "manual"` in config.toml brings back free splitting for new tabs.
+  `[layout] masters` now also sets the count a new tab starts with.
+- **Existing tabs convert once on upgrade.** When the daemon comes up
+  on this build — hot-swap or restart — every tab a pre-2.4.0 daemon
+  left in free tiling comes back in master shape, in its pane order,
+  with `[layout] masters` master panes. Layouts now carry the protocol
+  that wrote them, so a tab you turn the tiling off in under this build
+  stays off across later restarts: the stamp is what tells "never had
+  the choice" from "chose". Protocol 16.
+
+## [2.3.0] — 2026-10-19
+
+### Added
+
+- **More than one master pane (dwm's nmaster).** The master column held
+  exactly one pane; two editors side by side over a stack of shells
+  meant leaving the mode. `masters +` / `masters -` (`⌘p =` / `⌘p -`)
+  grow and shrink the master column of the tab one pane at a time,
+  never below one: the first *n* panes of the order share the left
+  column, the rest the stack, and with no more panes than masters the
+  column is the whole tab, as in dwm. The order is untouched, so a
+  pane promoted is still the first master and zoom from the first
+  master still hands over to the next. The chip reads `MASTER×2`. The
+  count is saved per tab and survives a restart. Protocol 15; layouts
+  saved by 2.2.0 load with one master.
+- **`[layout]` in config.toml.** `new_pane = "stack"` sends a new pane
+  (a split, an embedded float, a pane moved in) to the bottom of the
+  stack instead of the master spot — dwm's attachbottom patch, for
+  keeping the master where it is. `masters = 2` is the count a tab
+  starts with when `layout master` turns the tiling on. Both are read
+  by the daemon per operation, so an edit applies to the next pane.
+
+## [2.2.0] — 2026-10-19
+
+### Added
+
+- **dwm tiling per tab.** The layout presets were one-shot: `layout
+  main-vertical` arranged what was there, and the next split went
+  wherever you split, so a tab drifted out of shape within minutes.
+  `layout master` (`⌘p t`) is sticky, the way dwm tiles a workspace:
+  one master pane on the left, every other pane stacked in a column on
+  the right, re-tiled after every change. A new pane — a split, an
+  embedded float, a pane moved in from another tab — becomes the
+  master and the old master heads the stack; closing a pane closes the
+  gap, and closing the master hands the spot to the first of the
+  stack. `promote` (`⌘⏎`, `⌘p p`) is dwm's zoom: the focused pane moves
+  to master, and from the master itself the next pane takes over;
+  outside the mode it swaps the pane with the first in the tree. `⌘←`
+  `⌘→` set the master's share and it is kept across re-tiles, as is a
+  resized stack. `⌘p w` reorders, `float` takes a pane out of the
+  tiling and `embed` brings it back as master; stacked panes move as
+  one unit. A MASTER chip shows in the title strip, the flag is saved
+  per tab and survives a daemon restart, and any one-shot `layout …`
+  turns it off. Protocol 14; layouts saved by older daemons load as
+  before with the flag off.
+
+## [2.1.0] — 2026-10-17
+
+### Added
+
+- **The popular themes are built in.** `[theme] preset` and the `themes`
+  picker only knew ply's three presets unless Ghostty was installed to
+  borrow themes from, so a fresh machine had no Tokyo Night. Twenty-two
+  themes now ship inside the binary (the Ghostty copies of the
+  iTerm2-Color-Schemes files): Tokyo Night with its Storm, Moon and Day
+  variants, Catppuccin Mocha and Latte, Gruvbox Dark and Light, Nord,
+  Monokai Pro and Classic, Solarized Dark and Light, Rose Pine, Kanagawa
+  Wave, Everforest Dark, GitHub Dark and Light, Ayu Mirage, Night Owl,
+  Snazzy and Material Ocean. Names match loosely (`tokyo-night`,
+  `TokyoNight`, `Tokyo Night`) and a family word (`monokai`,
+  `catppuccin`) means its headline variant. The picker lists the
+  built-ins first, in that order, then what is on disk.
+- **Your own themes in `~/.ply/themes/`.** Any Ghostty-format colour
+  file dropped there is a theme named after the file, listed in the
+  picker and accepted by `preset`; one spelled like a built-in replaces
+  it. No rebuild, no Ghostty.
+- **A font picker.** `fonts` in the palette lists every installed
+  monospace face and draws the whole window in each one as you move
+  through the list, the way `themes` does; it opens on the face in use.
+  `font <family>` switches by name. `font size 15` (or `13.5`) sets the
+  size; `⌘=` / `⌘-` zoom a point at a time and `⌘0` goes back, for this
+  run only (`font bigger`, `font smaller`, `font reset` in the palette).
+  A zoom survives a config reload.
+- **A Ghostty-style title bar.** With decorations on, the macOS title
+  bar sat above the window as a translucent band with blurred traffic
+  lights and a blurred "ply" in it: on a transparent window the system
+  bar is glass over the wallpaper. Now the lights float in plyterm's own
+  tab strip, over the terminal's colours, with no title text; the strip
+  takes the bar's height and its chips start right of the lights.
+  `[window] titlebar = "native"` keeps the plain system bar. Clicking
+  the strip anywhere but a chip drags the window, borderless or not.
+
+### Fixed
+
+- **A half-installed font no longer blanks every pane.** Picking
+  `MesloLGS NF` on a machine that had only its Italic file left made
+  the window draw colours and no text at all. cosmic-text matches a
+  family's faces by exact style, so with no upright face the rows shaped
+  in the system sans; every cell misfit its column, and the glyphs
+  scaled to fit grew an ascent taller than the row, which cosmic-text
+  took as a line below the buffer and dropped. A family without an
+  upright face now falls back to the platform monospace with a warning
+  in the log, the `fonts` picker leaves such families out, and a row's
+  shaped text is never culled by its height again.
+- **Pickers and the help open from the palette.** `themes`, `files`,
+  `sessions`, `help` and `mode <name>` typed in the `⌘:` palette did
+  nothing: the action opened the overlay and the palette, closing after
+  a successful command, put the mode back to the terminal on the spot.
+  The chords (`⌘g t`, `⌘e`, `⌘?`) never went through that path, which is
+  why nobody missed it. The palette now leaves whatever the command
+  opened on screen.
+
+### Changed
+
+- **Picking a theme or font sticks.** Enter in the `themes` picker used
+  to keep the theme for the run and leave a hint to edit the config by
+  hand. Enter in either picker, `theme <name>`, `font <name>` and `font
+  size <n>` now write the choice to `~/.ply/config.toml` (the one key;
+  comments and everything else stay as written) and say so on the title
+  strip. Esc still reverts.
+- **`[font] size` alone keeps rows in proportion.** `size = 16` without
+  a `line_height` kept the 18 px rows of the 14 pt default, clipping
+  tall glyphs. The line height now follows the size (14 → 18, 16 → 20.5)
+  unless the file sets one; saving a size scales a hand-set line height
+  by the same ratio.
+
+## [2.0.1] — 2026-10-09
+
+### Fixed
+
+- **The rename cursor sits where you are typing.** In the sessions
+  picker and the tab/pane editor the cursor bar was drawn one letter
+  short: on `Signals` it sat on the final `s`, so the name looked
+  stuck with one character that Backspace would not take. The field
+  was fine; the bar was placed by counting cells, and the `→` in the
+  prompt is a cell and a half wide in Iosevka, pushing the whole name
+  half a cell right of the bar. The bar is now placed from the shaped
+  glyphs, so it lands after the last letter in any font. The command
+  palette's bar is placed the same way.
+- **The rename editors take arrow keys.** Renaming a session, tab or
+  pane, and typing in any picker, only ever edited at the end of the
+  line: to fix one letter in the middle you deleted back to it and
+  retyped the rest. ←/→ now move a character, ⌥←/⌥→ a word, ⌘←/⌘→ and
+  Home/End go to the ends, forward Delete removes the character after
+  the cursor and ⌥⌫ the word before it. A letter typed with ⌘ or Ctrl
+  held is a chord and no longer also lands in the text.
+- **The installer sees the daemon from a shell inside plyterm.** macOS
+  `pgrep` leaves out the caller's own ancestors, and a shell in a
+  plyterm pane has plyd above it. Run from there, the installer found
+  no daemon, skipped the in-place switch and reported the daemon as
+  unchanged, while the daemon swapped itself on the new window's
+  handshake. Run from another terminal it behaved. It now asks pgrep
+  for ancestors too, so the switch is done and reported by the
+  installer wherever it runs.
+
+## [2.0.0] — 2026-10-07
+
+### Added
+
+- **Upgrading the daemon no longer ends a shell.** plyd owns every PTY,
+  so until now the only way onto new daemon code was to stop it, and
+  every shell went with it — the installer held back and left you to
+  pick the moment with `restart now`. The daemon now replaces its own
+  code in place: it checks the new `plyd` (`--version`), saves every
+  session, writes each pane's screen to a handoff file and execs the
+  new binary over itself, carrying the PTYs and the listening socket
+  across. Same pid, so every shell, editor and build in a pane keeps
+  running, with its scrollback; the window loses the connection for a
+  moment and reattaches to the same panes. The installer does this on
+  its own when it installs a changed daemon (SIGUSR1), `upgrade` in the
+  palette does it by hand ("already current" if nothing new is
+  installed), and a new window meeting an older daemon triggers it
+  instead of restarting the daemon. If anything fails before the exec,
+  it is undone and the old daemon keeps serving. The first install of
+  this release is the last one that has to restart the daemon the old
+  way: the daemon running now predates the feature. Protocol 13.
+
+### Changed
+
+- **Installing no longer ends every shell.** `install.sh` SIGTERMed
+  the window and then the daemon on every run, and the daemon owns
+  every PTY: each install, even one that only touched the GUI, killed
+  every shell, including the one the installer was running in. It now
+  compares each fresh build with the one it installed last time (by
+  hash of the unsigned build, since the installed copies are
+  re-signed). If the daemon is unchanged, only the window is relaunched
+  and every shell keeps running. If the daemon changed, nothing is
+  restarted — a new window meeting the old daemon could replace it on
+  the spot — and the installer says so. The moment is yours: type
+  `restart now` in the palette (`⌘;`) to quit the window, restart the
+  daemon and open plyterm again, with sessions, tabs, layout and
+  scrollback restored. `restart` alone only explains what that does.
+  `PLY_NO_RELAUNCH=1` still leaves a running plyterm alone.
+
+### Fixed
+
+- **A coding agent no longer comes back from a locked screen as a
+  heap of stale frames.** The GUI draws from its own copy of each
+  pane's terminal, fed by the daemon's output stream. Two things could
+  put that copy a step out of line with the daemon's: output that
+  arrived while a resize was in flight was wrapped at the old width on
+  one side and the new on the other, and a client that fell behind the
+  stream (a long lock, a busy spinner) was sent a clean re-render and
+  then the queued output the re-render already included, so it landed
+  twice. Claude Code and Copilot repaint only the lines they believe
+  changed, so once the copy drifted it never healed — quitting the
+  agent was the only way out. The daemon now publishes each chunk and
+  each resize from inside the same critical section that applied it,
+  stamps every event with a per-pane sequence, and a re-render tells
+  the client which sequence it reflects so the stale tail is dropped.
+  Every re-render is also preceded by the pane's size, so a hidden
+  tab's split pane is no longer rebuilt at the window's width. A
+  zero-sized window (a display going away on lock) no longer rounds to
+  a 1×1 PTY. Protocol 12; the daemon restarts on first launch.
+- **A renamed tab shows its name, not `2:name`.** The tab bar kept the
+  index in front of the name you gave it, and nothing you typed could
+  remove it. Unnamed tabs still read `Tab 2`; a named one reads as the
+  name alone. The sessions picker keeps `Tab 2: name`, since there
+  the number is what `⌘g 2` jumps to.
+- **Renaming a tab keeps the name you typed.** `⌘t r` dropped you
+  into the command palette with `rename tab ` already typed, and the
+  palette lowercased the whole line and split it on spaces and
+  hyphens before reading the name: `Build` became `build`, and
+  `My-Work` or `build logs` were rejected as unknown commands.
+  Backspace ate the command, and the current name was nowhere to be
+  seen. `⌘t r` now opens the same inline editor `⌘r` gives a pane,
+  seeded with the tab's name (empty for an unnamed `Tab N`), and Enter
+  on an empty name says so instead of closing. The palette still
+  matches commands loosely, but `rename tab`, `rename`/`rename
+  session`, `new`/`new session` and `theme` now take their name
+  exactly as typed — case, hyphens and spaces — so `theme one-dark`
+  and `theme Catppuccin Mocha` resolve too.
+
+### Known limitations
+
+- The first install of 2.0.0 onto a running 1.x daemon still restarts
+  that daemon once — it predates the swap and has no code to hot-swap
+  with. The installer says so instead of claiming a swap it can't do.
+- Hot-swap is verified on macOS only.
+- A window still attached two swaps back, that never reconnected in
+  between, is stepped aside for rather than adopted — the handoff
+  manifest it would need is already gone.
+
+## [1.5.1] — 2026-09-27
+
+### Fixed
+
+- **Borders no longer break on rows with symbols the font lacks.** A
+  row is shaped as one run of text, so every glyph sits where the
+  advances before it put it. A character drawn from a fallback font
+  (`⎇` from the system font, a Nerd Font icon, a CJK or emoji glyph)
+  is rarely exactly one cell wide, and everything after it on the row
+  slid sideways while the backgrounds and the cursor stayed on the
+  grid — a lazygit or kludge frame came apart at the first `⎇`, and
+  kept drifting for every such glyph after it. Each shaped row is now
+  measured against the grid, and a cell whose glyph misses its width
+  by more than half a pixel is reshaped at the font size that makes it
+  fit, so the rest of the row lands back on its cells. Rows where
+  every glyph already fits, which is nearly all of them, take no
+  second pass. `PLY_GLYPH_SNAP=off` turns it off for comparison.
+
+## [1.5.0] — 2026-09-22
+
+### Changed
+
+- **The which-key sheet replaces the hint bar.** The bottom strip cost
+  a terminal row all day, reflowed every shell when toggled, and in
+  normal mode tried to fit thirty chords on one line and clipped most
+  of them — the one place nobody needed a list. Now the keys appear
+  the way doom-emacs shows them: pause after a group chord (`⌘p`) and
+  a sheet lays over the bottom of the grid with that level's letters
+  in alphabetical columns, prefixes spelled `+resize`; hold ⌘ by
+  itself and the same sheet lists the direct chords with the groups
+  marked `+panes`. Each key walks a level deeper (`⌘p` then `r` shows
+  the resize keys) and the sheet closes the moment the chord completes
+  or `Esc` backs out. A chord typed at speed never sees it, because the
+  clock restarts on every key; `which_key_delay_ms` under `[keys]` sets
+  the pause (300, or 0 for at once). Copy, search and confirm show
+  their keys the same way, with the search query or the warning on the
+  sheet's title row. Nothing is reserved: the PTY never resizes because
+  ⌘ paused, and pane text is clipped out from under the sheet. `⌘.`
+  (`keys` in the palette, `hints` still accepted) opens the sheet for
+  the current level and holds it until `Esc`. `⌘?` fuzzy help is
+  unchanged. A daemon refusal, which used to show on the bar, now shows
+  on the title strip for six seconds.
+
+### Fixed
+
+- **The window no longer holds gigabytes of fonts it never uses.** The
+  text shaper keeps one font system per core so rows reshape in
+  parallel, and each one fully loaded every monospaced face on the
+  machine the moment it was built — for the fallback path of a
+  `family`-less config, which a named family never takes. With a big
+  collection installed (Iosevka ships 162 faces a file) that was 2.4 GB
+  allocated at startup and never touched again; Activity Monitor showed
+  it as a slow climb as macOS compressed it. Every font system is now
+  cloned from one scan, and with a named `family` none of them loads
+  faces up front: the four the grid draws with are warmed on each core
+  instead, and fallback still picks the same font for every glyph. The
+  window drops to about 100 MB and opens in half the time (1.2 s → 0.5 s
+  to the first frame here); shaping speed is unchanged.
+
+## [1.4.1] — 2026-09-17
+
+### Changed
+
+- **`install.sh` relaunches a running plyterm.** An upgrade used to
+  install the binaries and leave the old client and daemon running the
+  old code, so you quit and relaunched by hand — and a `ply` typed
+  before you did met the old daemon, which exits on the version mismatch
+  and takes every shell with it at a moment nobody chose. The installer
+  now says so and does it: SIGTERM the client, then the daemon (its
+  clean-shutdown save keeps layout and scrollback), then `open` the app
+  from a helper that outlives the shell the script ran in — because
+  that shell is usually a plyterm pane. `PLY_NO_RELAUNCH=1` opts out.
+- **`install.sh` warns when another `ply` shadows the one it installed.**
+  Being on `PATH` was checked; being *first* on it was not, so an older
+  copy in a previous prefix or a tarball directory kept winning every
+  `ply` command — and an old enough one treats an unknown argument as a
+  session name and opens a window. The installer now names both paths.
+
+## [1.4.0] — 2026-09-16
+
+### Changed
+
+- **Keymap: the ⌘ chord you already press is the prefix, and `⌘;` is
+  gone.** Nothing is longer than two keys. `⌘p` panes, `⌘t` tabs, `⌘s`
+  sessions, `⌘g` go/find — press one, then a single letter (`⌘p s`
+  split down, `⌘p m` move pane to…, `⌘t n` new tab, `⌘g [` copy mode,
+  `⌘g /` search). The old shape was a separate leader key *then* a
+  letter, which is three presses for everything that isn't a fast path
+  and puts `;` under the little finger before you have even started.
+  The things you do every minute stay one chord: `⌘d` `⌘w` `⌘z` `⌘n`,
+  `⌘hjkl`, `⌘`+arrows, `⌘[` `⌘]` `⌘1-9`, `⌘o` `⌘e` `⌘f` `⌘i`. The
+  palette moves to `⌘:` (bound as `⌘;` too — with ⌘ held, macOS reports
+  the unshifted key) and maximise to `⌘u`; `⌘p` and `⌘t` are groups
+  now rather than "new pane" / "new tab", which are `⌘p n` and `⌘t n`.
+  The hint bar lists a group's letters while it waits, so the map is
+  discoverable rather than memorised. No code changed — modes were
+  always an open, string-keyed set, so this is the preset TOML plus the
+  help text.
+
+### Added
+
+- **Move a running pane to another tab — or another session — with
+  `⌘; M`.** The sessions picker opens and asks where it should go;
+  Enter on a session sends it to that session's active tab, Enter on a
+  tab row sends it to exactly that tab, and you stay where you are. The
+  process keeps running throughout: a pane's PTY lives in its session's
+  pane map rather than in a window tree, so the move is bookkeeping
+  plus pointing the pane's output at its new session's clients. The
+  screen is re-rendered on arrival instead of sitting blank until the
+  program next prints. A session that exists only on disk is brought up
+  to receive the pane. Moving a single-window session's last pane is
+  refused — it would leave a session with nothing in it — and so is
+  moving the last tiled pane out of a tab that has floating panes, which
+  would close the tab and kill them. A refusal shows in the hint bar.
+  Protocol version 11 (`MovePaneTo`).
+
+## [1.3.0] — 2026-09-15
+
+### Fixed
+
+- **The sessions picker showed no tabs for a session you weren't
+  attached to.** `ListSessions` described the live sessions from memory
+  and everything else as `pane_count: 0` with an empty window list, so
+  every detached session read as `(0 panes)` with nothing under it —
+  its tabs appeared only once you attached, which looks exactly like a
+  session that lost them. A detached session now describes itself from
+  its saved layout, which is the layout it will come back with. The
+  pane ids in those rows are the saved ones and get remapped on attach,
+  so the tab index is what actually moves you; focusing a stale id was
+  already a no-op.
+- **Zoom follows the focus.** A zoomed window renders exactly one
+  pane, but `set_focus` never touched `zoomed` — so focusing a
+  neighbour while zoomed left the old pane on screen and sent your
+  keystrokes to one you couldn't see. Focus now drags the zoom with
+  it, floats excepted (they're drawn over the zoom anyway), which is
+  what makes cycling panes full-screen work at all.
+- **Terminal text no longer draws over popup cards.** Every text area
+  in a frame — terminal rows included — goes into one
+  `text_renderer.render()` that runs after the quad pass, and the
+  finder and help modals draw their scrim and card as quads, so the
+  grid's glyphs painted straight over the card and tangled with the
+  text on it. It read as washed-out modal text; no alpha value could
+  have fixed it, because the interference was layering, not
+  transparency. Pane rows, stack bars, images and the block cursor now
+  sit out a frame that a full-screen modal owns. The card itself is
+  opaque — the scrim still honours `bg_opacity`, so the desktop shows
+  through around it — and dim text mixes 70% toward fg against the
+  card's own ground instead of 50% against the window bg.
+- **The rename prompt stopped printing the name twice.** The prefix
+  spelled out the old name and the input was *also* seeded with it, so
+  renaming read `rename work → work`. On a tab row it was worse: the
+  prefix ran through `tab_display_name`, so the picker's `Tab 2: `
+  decoration leaked into the prompt as `rename Tab 2: foo → foo`. The
+  prefix now names the kind being renamed — `rename session → `,
+  `rename tab → `, `rename pane → ` — and the editable name stays in
+  the input where it can be edited. The hint line under it said "the
+  highlighted session's name" for tabs and panes too; it names the
+  right thing now.
+- **`⌘b` reclaims the title-bar space.** Toggling decorations left the
+  window frame exactly where it was, so dropping the title bar opened
+  a strip of dead space at the top of the screen instead of the grid
+  growing into it. The zoom is re-applied across the toggle, reading
+  `is_maximized()` first — because once the title bar is gone macOS
+  stops reporting the frame as zoomed.
+- **Resizing a split no longer leaves prompt fragments behind.** The
+  reflow now passes the shell's own rows (its current prompt and
+  command line, delimited by the OSC 133 marks) through unchanged —
+  clipped when narrowing, never re-wrapped — so zsh's post-SIGWINCH
+  repaint (cursor-up its own line count, clear) lands on the right
+  rows. A two-line prompt with a right-aligned clock used to gain a
+  row on every narrowing, leaving purple `~` blocks strewn around the
+  pane. Prompt marks now survive a resize instead of being dropped.
+
+### Added
+
+- **Scrollback survives a daemon restart.** Restoring a session put the
+  panes back in the right places and then started every one of them at a
+  bare prompt: the layout was on disk, what you had been reading was not.
+  plyd now dumps each pane's screen and history alongside the layout, and
+  paints it back before the replacement shell writes a byte, so a restart
+  (or a crash) comes back to the output you were looking at. The shells
+  themselves are still new — plyd owns the PTYs, so nothing that was
+  running can outlive it — and panes still respawn in their saved cwd.
+  Saved every 30s and on clean shutdown, gated on the panes' `Term`
+  revisions so an idle session writes nothing; `PLY_REPLAY_FLUSH_SECS`
+  tunes the interval. 1000 rows per pane, and a pane whose dump is
+  outsized is trimmed hard rather than allowed to bloat the state file.
+- **`⌘n` creates a session from the sessions picker.** Creating one
+  only worked through the "no matches — Enter creates with this name"
+  fallback, so as soon as what you typed was a prefix of an existing
+  session the picker attached to that one and there was no way to make
+  the new one at all. `⌘n` (or `Ctrl-n`) now creates outright: named
+  from whatever is typed, or the first unused `session-N` when the box
+  is empty. Footer and help updated to say so.
+- **`ply checkpoint [--stop] [name]`**, `ply checkpoints`, `ply restore
+  <name>`: copy state + config under `~/.ply/checkpoints/<name>/` with
+  a README of the sessions and how to resume, for the moment before a
+  reboot or OS upgrade. Without `--stop` the daemon keeps running and
+  `state.redb` is copied via two identical reads; with it plyd is
+  stopped first (every shell ends) for a guaranteed-consistent copy.
+- **plyd saves every session on SIGTERM / SIGINT** before exiting, so
+  a shutdown, `pkill plyd`, or `ply checkpoint --stop` never loses the
+  last few seconds of layout changes (the periodic flush is 5s).
+
+### Changed
+
+- **Persisted scrollback is a re-render, not a recording.** What goes to
+  disk is the primary screen and its history — never the alt screen,
+  mouse tracking, bracketed paste, application cursor keys or the charset.
+  The program that set those is gone by definition, and the fresh shell
+  taking its place has no way to turn them back off.
+- **`⌘z` zooms, `⌘n` focuses the next pane** (`⌘;` Tab for the
+  leader), so `⌘z` then `⌘n` walks a tab's panes one full-screen at a
+  time. `FocusNext` already existed as a palette action with no key on
+  it.
+- **The title strip drops the "pane 1 of 2" counter.** The focused
+  pane is already the one wearing the active border, so a count of
+  where it sits in the layout told you nothing you couldn't see. The
+  strip shows just the pane's label, and `PaneRender::index` goes with
+  it — nothing else read it.
+- `⌘⇧p` splits down (beside `⌘p` new pane); leader `s` still works.
+- **Resize is finer and consistent.** Each `⌘`-arrow press moves the
+  divider 2% of the parent split (was 5%), and it always moves in the
+  direction pressed — previously `⌘←` moved the divider right when the
+  focused pane was on the right of it.
+
+- **Daily chords on ⌘ + arrows.** `⌘p` new pane, `⌘←↑↓→` resize,
+  `⌘⇧←↑↓→` move focus (`⌘hjkl` still works); the file picker moves to
+  `⌘e`; prompt jumps are leader `<` / `>`. After a day of real use the
+  leader-only resize and focus were too slow for the things you do
+  every minute.
+- **`ply` from a shell returns immediately.** A GUI launch typed at a
+  prompt re-launches through `/Applications/Plyterm.app` when it's
+  installed (proper Dock icon, no process pinned to the shell), else
+  spawns itself detached. `ply -f` keeps the old attached behaviour
+  for logs.
+
+- **Keymap: leader instead of ⌘⇧.** The default preset keeps the
+  unshifted ⌘ fast paths (`⌘d` `⌘w` `⌘hjkl` `⌘p` `⌘f` `⌘o` `⌘i` `⌘r`
+  …) and adds a tmux-style leader: `⌘;` then one key (`s` split down,
+  `x` close, `z` zoom, `r` / `m` sticky resize / move, `t` `w` `n` `p`
+  `1-9` `,` `b` `y` tabs, `o` `e` `g` finders, `/` search, `[` copy
+  mode, `:` palette, `?` help, `a` `i` AI, `u` maximise, `!` wipe
+  sessions). Every ⌘⇧ chord is gone; `⌘t` is now new tab (was a file
+  picker alias), `⌘x` closes it, `⌘1`-`⌘9` jump to tabs, `⌘[` / `⌘]`
+  cycle them. Alt
+  is unused so AeroSpace-style window managers keep it. The chord that
+  entered a mode now leaves it again.
+- **Keymaps are TOML files.** The `ply` and `zellij` presets live in
+  `crates/ply-config/keymaps/*.toml` (embedded in the binary). Drop
+  your own in `~/.ply/keymaps/<name>.toml` and set `[keys] preset =
+  "<name>"` (a user file with a built-in's name replaces it; a path
+  works too). Files may `extends` another preset, set
+  `ctrl_shift_alias` / `passthrough`, and bind `[modes."*"]` into every
+  mode. `ply keymaps` lists presets, `ply keymap <name>` prints one.
+- **Session picker** lists session → tabs → panes (Enter on a tab row
+  switches to it; `⌘r` renames a tab of the attached session), uses
+  the same border, input field, dim and accent colours as the help
+  modal, and its footer says `⌘r` / `⌘⌫` instead of `⌘R` / `⌘Del`.
+  Protocol version 10: `SessionInfo.windows` carries per-tab pane
+  lists (older daemons still work; their panes show as one tab).
+- **Help overlay** is a fixed-size bordered modal with a category
+  sidebar and fzf-style fuzzy search (nucleo) across every binding and
+  recipe; `↑↓` walk categories or hits, the selected hit expands to its
+  full text. Recipes now cover tabs and the leader; the stale "plyterm
+  doesn't have tabs" line is gone.
+
+## [1.2.0] — 2026-09-13
+
+### Changed
+
+- **Renamed to plyterm.** The project, repo and app bundle are
+  `plyterm`; the commands are `ply` (GUI + CLI), `plyd` (daemon) and
+  `ply-ai` (sidecar); config and state live in `~/.ply/`; env vars
+  are `PLY_*`; shells see `PLY=1`; the zsh hooks are `ply.zsh`. The
+  first `ply` launch moves an existing `~/.pyre/` to `~/.ply/` and
+  stops the old `pyred` (sessions return from disk with fresh shells,
+  like any upgrade). `preset = "pyre"` in `[theme]` still works as an
+  alias of `ply`. New icon: four tiled panes, one lit.
+
+### Added
+
+- Diff viewer: `diff [staged | <rev> | <a> <b> | <file.patch>]` opens a
+  pane running `delta` (side by side when wide), `bat -l diff`, or
+  `less`; copy-mode `d d` uses it too; `/diff` in the AI sidecar shows
+  the last answer's diff (`SplitPaneIn`, protocol version 9).
+- Stacked panes (zellij-style): `stack` / `unstack`, `new stacked
+  pane`, `stack next` / `stack prev`; collapsed members show as
+  clickable one-row title bars, up / down focus walks the stack, and
+  stacks persist across restarts. zellij preset `Ctrl+p s` / `S`,
+  `Alt+s`. Protocol version 8.
+- `themes` in the palette: a theme picker listing the presets and
+  every Ghostty theme, applied live to the window as you move through
+  the list. Enter keeps it, Esc puts the previous theme back.
+
+## [1.1.0] — 2026-09-12
+
+The daily-driver release: everything in
+[docs/plans/daily-driver.md](docs/plans/daily-driver.md) except
+scrollback recall. Terminal correctness for nvim / emacs / lazygit,
+snappiness work, zellij-parity multiplexing (tabs, zoom, sync,
+floating panes, layout presets, prefix-mode keymaps, per-client
+focus), shell integration, and the AI sidecar with terminal context.
+Protocol version 7: the first launch restarts the daemon and restores
+sessions from disk with clean prompts. Docs and installer refreshed
+for the private-repo download flow (`gh release download`), the
+zellij preset, and every feature above; the tarball now ships
+`docs/USER_GUIDE.md`.
+
+### Added
+
+- tmux-style attach: the daemon keeps a terminal state machine per
+  pane and sends a clean re-render on attach (and to resync a client
+  that fell behind) instead of replaying raw output. A daemon
+  restart gives a fresh shell in each pane's saved directory with
+  no stale text.
+- `[window] blur` — macOS background blur behind a translucent
+  window, matching Ghostty's `background-blur`.
+- Kitty keyboard protocol, level 1 (disambiguate escape codes):
+  push / pop / set / query with one flag stack per screen. Esc and
+  every Ctrl / Alt modified key become `CSI codepoint ; mods u` when
+  an app opts in.
+- Modifier parameters on arrows / Home / End / F-keys / tilde keys
+  (`CSI 1 ; m A`), so Ctrl+Arrow word-jump, Shift+Arrow and
+  Alt+Arrow reach the application. DECCKM `ESC O` forms honoured.
+  Ctrl+Backspace, F13–F20.
+- Mouse forwarding: press / release / drag / motion go to any app
+  that asked for DEC 1000 / 1002 / 1003 (SGR or X10 encoding), with
+  Shift as the "select anyway" override. Middle / right buttons too.
+- DEC 1004 focus reporting (`CSI I` / `CSI O`) on window focus and
+  when focus moves between panes.
+- DEC 2026 synchronized output: a TUI's repaint is held until ESU
+  and drawn in one frame. 1 s / 4 MiB safety release.
+- DECRQM replies for every tracked DEC mode.
+- Underline styles (double, curly, dotted, dashed) and colour
+  (SGR 58 / 59); strikethrough and hidden are now drawn.
+- `[shell] program` and `[shell] login` in `config.toml`. Login
+  shell defaults on for macOS so `path_helper` runs.
+- New panes open in the source pane's cwd; restored sessions respawn
+  each shell in its saved cwd; fresh sessions start in `$HOME`.
+- Release-version handshake: a daemon from another release replies
+  `VersionMismatch`, persists and exits, and the client spawns the
+  matching `plyd` next to its own binary. Upgrading no longer kills
+  the window silently. Protocol version is now 2.
+- `ply send [-n] <session> <text>` types into a session's focused pane
+  without attaching (new `SendInputTo` message; protocol version 3).
+- Snappiness: idle blink frames went from ~14 ms to ~0.4 ms (per-row
+  revision cache, cursor drawn as an overlay above the text, hint bar
+  reshaped only on change, blink timer gated on cursor style). Surface
+  loss is recovered instead of wedging the window; window drags
+  reconfigure once per frame. The daemon runs multi-threaded,
+  coalesces PTY reads, and resyncs a lagging client from screen state.
+  ⌘f ripgrep is debounced and cancelled when superseded; ⌘p reuses a
+  walk from the last minute.
+- Windows (tabs) inside a session, zellij/tmux style: new / close /
+  next / prev / go-to-N / rename / move, zoom (one pane at full size),
+  synchronized input across a window's panes, and break-pane (move a
+  pane into its own tab). The tab bar shows the attached session's
+  windows; the strip meta shows `ZOOM` / `SYNC`. Persisted across
+  daemon restarts. Protocol version 4.
+- Layout presets: `layout even-horizontal | even-vertical |
+  main-vertical | main-horizontal | tiled | next` (zellij preset:
+  `Ctrl+p Space` cycles). Protocol version 7.
+- Themes: `theme <name>` and `[theme] preset` accept any Ghostty theme
+  name (the 400+ in the Ghostty.app bundle and `~/.config/ghostty/themes`)
+  or a path to a Ghostty-format theme file. Opacity stays yours.
+- `[window] cols` / `rows` set the initial grid size.
+- OSC 52 read side: clipboard queries are answered (neovim's OSC 52
+  provider pastes over ssh this way); `[clipboard] osc52_read = false`
+  answers with an empty clipboard instead.
+- Floating panes: a per-window layer drawn above the tiles (float /
+  embed / toggle / new / move / resize), persisted across restarts.
+  Protocol version 6.
+- File picker and ripgrep show a preview column: the first lines of the
+  highlighted file, or the lines around the hit.
+- Two windows on one session run at the smaller window's size and
+  grow back when it detaches (tmux semantics); before, the last
+  resize won and the other window was cut off.
+- Each attached client keeps its own active window and focused pane,
+  so two plyterm windows on one session can sit on different windows /
+  panes. New attaches land on the session's last activity, which is
+  also what gets persisted.
+- `theme <name>` in the palette switches the colour preset live.
+- Scrollback search (`⌘⇧f`, palette `search`, zellij scroll-mode `s`):
+  incremental, case-insensitive, matches highlighted, Enter / ⇧Enter
+  step older / newer.
+- The `⌘?` help overlay now lists the live key bindings (preset +
+  overrides, per key mode) ahead of the static recipes.
+- Pane swap (`move pane <dir>`, zellij Ctrl+h move mode).
+- `[font] ligatures`.
+- AI sidecar: `kind = "aalpaca"` provider (auto-starts `aalpaca serve`,
+  identity header, readable policy denials); terminal context (cwd,
+  last command exit + output, screen) from the origin pane sent with
+  every turn; `/ctx`, `/paste`, `/run`. The sidecar also knows plyterm
+  itself: a current feature summary in the system prompt plus the
+  live key bindings and palette command list written at launch
+  (`PLY_AI_KEYMAP`, `/keys`), so "which key does X?" is answered
+  from the user's actual keymap with any provider. Ollama requests
+  use an 8k context.
+- Shell integration for zsh via a ZDOTDIR shim (no dotfile edits):
+  OSC 7 cwd and OSC 133 prompt marks. Jump to previous / next prompt
+  (`⌘↑` / `⌘↓`), copy last command output, pickers open in the pane's
+  directory, copy-mode command injection refuses to type into a pane
+  that isn't at a prompt. `⌘`-click opens URLs, OSC 8 hyperlinks and
+  `path:line` references.
+- Reflow on resize: soft-wrapped rows are rejoined and re-wrapped at
+  the new width, in the screen and the scrollback, so narrowing the
+  window no longer truncates text and widening un-wraps it. Soft
+  wraps survive an attach (the daemon's screen dump preserves them).
+- Configurable keybindings: `[keys] preset = "plyterm" | "zellij"` plus
+  per-chord overrides and zellij-style key modes (`[keys.modes.<name>]`).
+  Every binding maps to a palette action, so the `⌘⇧p` palette now
+  reaches everything (it covered 6 of 18 chords before).
+- Config: `[font] family`, `[window] padding`, `[cursor] shape` /
+  `blink`, `[scrollback] lines`, `[bell] visual` / `audible`.
+- Daemon socket is owner-only (dir 0700, socket 0600) and connections
+  from other uids are rejected.
+- CI runs `cargo fmt --check` and `cargo clippy -D warnings`.
+
+### Fixed
+
+- `CSI > 1 u` (nvim / fish / helix startup) ran DECRC and jumped the
+  cursor; `CSI > 4 ; 2 m` (modifyOtherKeys) was applied as SGR
+  underline + faint.
+- A wide character printed in the last column overwrote it instead
+  of wrapping; U+FE0F emoji presentation stayed one cell wide; ZWJ
+  emoji sequences split across cells.
+- Reachable panic when a staged diff path contained a multi-byte
+  character at the hint bar's truncation point.
+- Bracketed paste strips an embedded end marker.
+- `pane_exit` integration test was flaky under parallel load.
+- Reattaching showed garbled "random" text: the replay ring was cut
+  at an arbitrary byte and could start inside an escape sequence.
+- Docs: probe script that nothing generates, `⌘⇧m` / `⌘t`,
+  `[mouse]`, palette `rename` semantics, AI prompt's wipe chord.
+
+## [1.0.0] — 2026-05-25
+
+The daily-driver milestone. No functional changes from 0.1.4 — the
+version bump marks plyterm as feature-complete for everyday use on
+Apple Silicon macOS. Subsequent breaking changes will require a
+major bump per [semver](https://semver.org/spec/v2.0.0.html).
+
+What's considered stable as of 1.0:
+
+- GPU-accelerated terminal emulator (vte-based parser, wgpu +
+  glyphon renderer, sRGB-correct compositing, parallel reshape via
+  rayon).
+- tmux-style multiplexer with sessions, splits, named panes, vim-
+  style copy mode, scrollback ring buffers that survive a daemon
+  kill (priming via `\e[?1049l` + dim "[restored from previous
+  session]" separator).
+- Mouse: drag-select + copy-on-release, double/triple-click word
+  and line, click-to-focus pane, drag pane dividers to resize.
+  Configurable via `[mouse] enabled`.
+- Live config hot-reload: theme / font / cursor / mouse /
+  decorations all apply on save of `~/.ply/config.toml`.
+- Session tab bar across the top strip; click-to-switch.
+- AI sidecar (`ply-ai`) with Ollama (default, auto-detected
+  models), Anthropic, OpenAI-compatible gateways, and GitHub
+  Copilot providers, plus `[ai.profiles.<name>]` for home/work
+  splits.
+- Kitty graphics protocol — full pipeline: APC capture, chunked
+  transmits, rayon decode, wgpu texture upload, draw quads with
+  `c=`/`r=`/`z=`/`X=`/`Y=` honored, cell masking under images,
+  `a=t`/`a=p`/`a=d`/`a=q` actions, 256 MiB byte-budget eviction.
+- Code signing for TCC grant persistence: `install.sh`
+  auto-generates a `ply-codesign` self-signed cert on first
+  run and signs every binary + bundle thereafter, so macOS
+  Documents/Downloads/Desktop access grants survive rebuilds.
+
+Known limits in 1.0:
+
+- macOS Apple Silicon only. Linux + x86_64 Mac builds work from
+  source but daemon integration tests aren't shaken out there;
+  release tarballs are aarch64-apple-darwin only.
+- Not notarized (no Apple Developer ID). Other machines see a
+  Gatekeeper warning on first launch of a downloaded tarball.
+- Cold-launch session picker still blocked on the macOS winit
+  visibility/maximize composite issue (see `project_backlog`);
+  the in-session picker (`⌘ p t`) is the production path.
+
+[1.0.0]: https://github.com/dhishumb/plyterm/releases/tag/v1.0.0
+
+## [0.1.4] — 2026-05-24
+
+Two macOS install-quality fixes that shipped tooling-only changes —
+no new in-app features.
+
+### Fixed
+
+- **Shell inside plyterm was running under Rosetta 2 on Apple Silicon.**
+  `/bin/zsh` and `/bin/bash` ship as universal binaries with `arm64e`
+  + `x86_64` slices but no plain `arm64` slice. plyd is built as
+  plain `arm64`, and `portable-pty` spawns through Rust's
+  fork+exec path without calling `posix_spawnattr_setbinpref_np`.
+  dyld then didn't fall through to `arm64e` and picked `x86_64`,
+  leaving the shell translated. The visible symptom was `brew
+  install <pkg>` refusing to run with "Cannot install under
+  Rosetta 2 in ARM default prefix". Fix: wrap the spawn in
+  `/usr/bin/arch -arm64` on macOS aarch64 builds so the loader
+  is told an arm64-class child is wanted.
+
+### Added
+
+- **Auto-create the `ply-codesign` cert.** `install.sh` now
+  generates a 2048-bit self-signed code-signing cert, imports it
+  into the login keychain, and marks it as trusted on first run.
+  The macOS TCC framework keys access grants to the cert's
+  identity — without one, every rebuild changes the cdhash and
+  re-prompts the user for Documents/Downloads/Desktop access.
+  Cert generation uses `openssl req` + `openssl pkcs12` (a
+  non-empty PKCS#12 password sidesteps macOS's
+  "MAC verification failed" import bug; non-critical keyUsage
+  sidesteps codesign's "Invalid Key Usage for policy" rejection).
+  Set `PLY_SKIP_CODESIGN=1` to opt out.
+- **`scripts/install.sh` and `scripts/macapp.sh` now sign**
+  `~/.local/bin/{ply,plyd,ply-ai}` and `/Applications/Plyterm.app`
+  with the `ply-codesign` identity (or whatever
+  `PLY_CODESIGN_CERT` points at).
+- **`docs/CODE_SIGNING.md`** — what TCC is, what the cert does,
+  the env vars, and a Keychain Access fallback for users who'd
+  rather create the cert by hand.
+
+[0.1.4]: https://github.com/dhishumb/plyterm/releases/tag/v0.1.4
+
+## [0.1.3] — 2026-05-24
+
+General mouse support, live config reload, a session tab bar across
+the top, and a sanity-net CI workflow. No breaking changes — every
+new knob defaults to the v0.1.2 behavior.
+
+### Added — mouse
+
+- **Drag-select + copy-on-release.** Click and drag inside a pane to
+  select text; on mouse-up the selection lands on the system clipboard
+  (Ghostty/iTerm default). Cmd+V to paste, as before.
+- **Double-click → word, triple-click → line.** Two clicks on the
+  same cell within 400 ms expand to the surrounding non-whitespace
+  run; three clicks expand to the full line.
+- **Drag pane dividers to resize.** Drop the cursor on a split
+  boundary and drag — plyterm walks the pane tree to find the right
+  ancestor split and streams incremental `ResizeSplit` messages so
+  the daemon reflows live.
+- **`[mouse] enabled = true` config knob.** Single toggle (default
+  on) that gates all of the above. Existing per-pane SGR mouse
+  forwarding to TUI apps (vim/htop) is untouched — it's driven by
+  the app's own DECSET requests and stays always-on.
+
+### Added — config hot-reload
+
+- `~/.ply/config.toml` is now file-watched
+  (`notify-debouncer-mini`). Saving the file re-applies theme colors,
+  font size + line height, cursor blink interval, mouse toggle, and
+  window decorations live — no relaunch.
+- `bg_opacity` crossing the 1.0 (transparent ↔ opaque) threshold
+  still requires a restart (winit can't toggle that flag after
+  window creation) and logs a warn so the user knows.
+
+### Added — UI
+
+- **Session tab bar.** The top strip now shows every session the
+  daemon knows about as a horizontal tab; the attached one is
+  filled with the orange ember accent. Click a tab to switch — uses
+  the new mouse plumbing under the hood (`ClientMsg::Attach`).
+- **One-line help footer.** The bottom hint bar is constrained to a
+  single row at every window width — chips past the right edge get
+  clipped instead of wrapping to a second line (the old 2-row layout
+  looked odd at narrow widths).
+
+### Added — CI
+
+- `.github/workflows/ci.yml` runs `cargo check` + `cargo test`
+  (workspace-wide, `--locked`, `--test-threads=1`) on every push to
+  main and every PR. macos-14 (M1) runner, free on public repos.
+  Release path stays "build locally → tag → upload" via
+  `scripts/release.sh` — CI is purely a safety net.
+
+### Fixed
+
+- `crates/ply-daemon/tests/scrollback_persistence.rs` was last
+  touched in v0.1.0 and still asserted the pre-v0.1.2 "scrollback
+  is discarded on daemon restart" behavior, which contradicted the
+  v0.1.2 changelog. Flipped to assert the actual restore behavior
+  (renamed to `scrollback_restored_after_daemon_restart`).
+
+### Internal
+
+- `ply_mux::split_rect` is now `pub` so the divider hit-test in
+  `ply-gui` can compute child rects without duplicating the
+  layout math.
+
+[0.1.3]: https://github.com/dhishumb/plyterm/releases/tag/v0.1.3
+
+## [0.1.2] — 2026-05-23
+
+Patch release: session scrollback now actually survives a daemon
+restart, plus AI profiles + GitHub Copilot support so one config
+can drive different environments (home → ollama, work → copilot,
+etc.).
+
+### Added — multiplexer
+
+- **Scrollback restoration on daemon restart.** Previously the
+  daemon's `recreate_from_saved` deliberately discarded saved replay
+  buffers because they could overlay on top of a fresh shell. It now
+  primes each new pane's replay from the saved bytes with a
+  `\e[?1049l` prelude (so a daemon kill mid-nvim doesn't strand the
+  user in a stale alt-screen) and a dim `[restored from previous
+  session]` separator. Reopening plyterm brings back the previous
+  output above the new prompt.
+
+### Added — chords
+
+- **`⌘⇧M`** toggles window maximize. `⌘M` is left alone for the
+  macOS minimize-to-Dock global.
+
+### Added — AI
+
+- **Profiles** (`[ai.profiles.<name>]` + `default_profile` +
+  `PLY_AI_PROFILE` env + `--profile <name>` flag). Resolution chain:
+  `--provider` → active profile's `default` → `[ai].default` →
+  first provider. Lets one config serve home / work / wherever
+  without editing the providers themselves.
+- **GitHub Copilot provider** (`kind = "copilot"`). Calls
+  `gh auth token` once per session, exchanges via
+  `/copilot_internal/v2/token`, caches the short-lived Copilot
+  session token in-memory (refreshes 60 s before expiry), streams
+  through `api.githubcopilot.com/chat/completions` with the
+  required `Editor-Version` + `Copilot-Integration-Id` headers.
+  Free Copilot models (`gpt-4o-mini`, `claude-3.5-sonnet`, etc.)
+  work out of the box on any Copilot subscription.
+- README + `docs/USER_GUIDE.md` cover the new config shape plus
+  a generic `kind = "openai"` block for corporate gen-AI gateways.
+
+### Fixed
+
+- `scripts/macapp.sh` no longer fails inside a release tarball where
+  `Cargo.toml` doesn't exist — falls back to parsing
+  `ply --version` for the bundle version.
+
+### Tests
+
+- 4 new profile-resolution cases in `ply-ai`'s lib tests; all 7
+  green.
+
+[0.1.2]: https://github.com/dhishumb/plyterm/releases/tag/v0.1.2
+
+## [0.1.1] — 2026-05-22
+
+Patch release: app icon support in the OS chrome + an opt-out for the
+`TERM_PROGRAM=ghostty` masquerade.
+
+### Added
+
+- **Window icon** baked into the GUI binary (`include_bytes!` of the
+  256×256 PNG) so the macOS title-bar and Linux/Windows taskbars all
+  show the plyterm flame.
+- **macOS `.app` bundle support** — new `scripts/macapp.sh` builds
+  `dist/Plyterm.app` (or `--install` drops it in `/Applications`). The
+  bundle is a 6 KiB shim around the installed binary so Dock /
+  Launchpad / ⌘-Tab pick up the proper icon via
+  `Contents/Resources/plyterm.icns` + `Info.plist`.
+- **Generated `assets/plyterm.icns`** — multi-size iconset produced from
+  the SVG via `rsvg-convert` + `iconutil`. Shipped in release tarballs
+  so end users can build the .app without a working svg toolchain.
+- **`PLY_TERM_PROGRAM` env knob** (read by `plyd` on shell spawn).
+  Defaults to `"ghostty"` so image-preview detection keeps working;
+  setting it to `"plyterm"` (or anything non-ghostty) drops the
+  Kitty hint env vars too. Lets users opt out when a shell's
+  Ghostty-integration script gets in the way.
+- **`--version` / `-V`** on every binary (`plyterm`, `plyd`, `ply-ai`).
+  Release script smoke-tests them before tarballing.
+
+### Changed
+
+- `scripts/install.sh` runs `scripts/macapp.sh --install` on macOS by
+  default — both fresh installs and `--upgrade` refreshes. Skip with
+  `PLY_SKIP_MACAPP=1`.
+- `scripts/release.sh` bundles `assets/plyterm.icns` + `scripts/macapp.sh`
+  into the tarball alongside the existing payload.
+
+### Fixed
+
+- Resize chord arrow mapping was inverted relative to the divider
+  naming convention. `⌘⇧← / →` now resizes side-by-side splits
+  (`|`); `⌘⇧↑ / ↓` resizes stacked splits (`—`).
+- Split-creation chord aligned with the help text + Ghostty
+  convention: `⌘d` / `⌘i` create side-by-side; `⌘⇧d` / `⌘⇧i`
+  create stacked.
+- `⌘⇧Q` chord (clear-all-sessions) moved to `⌘⇧X` to dodge the
+  macOS Log-Out global shortcut.
+
+[0.1.1]: https://github.com/dhishumb/plyterm/releases/tag/v0.1.1
+
+## [0.1.0] — 2026-05-19
+
+Initial public release. Everything below is the surface area plyterm ships
+with — the project has been iterated in private up to this point.
+
+### Added — runtime
+
+- **GPU rendering pipeline** (wgpu + glyphon, Bgra8UnormSrgb surface,
+  cosmic-text Advanced shaping). Per-row buffer cache; rayon-parallel
+  reshape with a thread-local FontSystem per worker. p95 ~60 ms on a
+  76×302 maximised grid.
+- **Multiplexer** — sessions, splits (horizontal / vertical), panes,
+  named pane labels, named sessions, focus navigation (`⌘h/j/k/l`),
+  resize chords (`⌘⇧← → ↑ ↓`). Sessions persist across daemon /
+  client restarts via redb.
+- **Vim-flavoured copy mode** — `⌘⇧K` to enter; `hjkl`/arrows,
+  `v`/`Ctrl+v` visual modes, `y` yank, `d`/`t` selection-aware
+  actions (delta diff staging / gtrash).
+- **Finders** — `⌘p` file picker (built-in walker or `fd`),
+  `⌘f` ripgrep with inline fuzzy refine, `⌘o` session picker,
+  `⌘⇧p` command palette.
+- **OSC 52 clipboard bridging** so nested apps that emit clipboard
+  writes (neovim, tmux configs) land in the system clipboard.
+- **Theme**: Dracula bg / Tokyo-Night ANSI / orange ember accent,
+  reverse-video block cursor, configurable opacity.
+
+### Added — Kitty graphics
+
+- **APC pre-filter** (`ply-term`) that captures `\e_G…\e\\` payloads
+  vte 0.13 would otherwise drop.
+- **Phases 1–5**: decode pipeline (PNG / JPEG / RGB / RGBA + base64
+  off-thread on a rayon worker), textured-quad render pipeline with
+  alpha-blending and per-image bind groups, `r=` / `c=` cell sizing,
+  `z=` ordering, `X=` / `Y=` sub-cell offsets, `a=p` place-by-id,
+  `a=d` delete (`d=I`/`d=A`), `a=q` query → OK response, per-cell
+  coverage so glyphs and bg rects don't overdraw images, 256 MiB
+  LRU eviction.
+- **XTVERSION** (`CSI > q`) response identifying as `ghostty
+  <version>` so ratatui-image / yazi / kitten-style probes detect
+  Kitty graphics. `TERM_PROGRAM=ghostty` + `KITTY_WINDOW_ID=plyterm`
+  set on every shell spawn.
+
+### Added — AI sidecar (`ply-ai`)
+
+- New crate / binary that runs as a pane command.
+- **Providers**: Ollama (default; model auto-picked from
+  `/api/tags`), Anthropic (`/v1/messages` SSE), OpenAI-compatible
+  (`/chat/completions` SSE).
+- **`⌘i` toggle** — first press opens a sidecar (right split), second
+  press closes it. `⌘⇧i` opens it below.
+- **Selection-as-context** — a copy-mode selection rides into the
+  sidecar via `PLY_AI_SEED`; the REPL prints it as captured
+  context and combines it with the user's first prompt.
+- **Per-ply-session history** at
+  `~/.ply/ai_history/<session>.jsonl`. Resumes on reopen.
+- **Slash commands**: `/models [name]`, `/reset`, `/q` · `/quit`
+  · `/exit`, `/help`.
+- **Plyterm-aware default system prompt** so questions like "what
+  does ⌘i do?" get ply-specific answers.
+
+### Added — daemon
+
+- **Persistent state** under `~/.ply/state.redb` (layouts + replay
+  ring buffers).
+- **Protocol** (`postcard`) covers attach / split (with custom
+  `cmd` + `env` for AI panes) / resize / rename / delete / clear-all.
+- **`⌘⇧X`** chord wipes every session on the daemon and re-creates
+  a fresh one under the attached name in a single round trip.
+
+### Added — tooling
+
+- `scripts/install.sh` — installs `plyterm`, `plyd`, `ply-ai` into
+  `~/.local/bin` (or `$PREFIX/bin`) and seeds `~/.ply/`.
+- `scripts/release.sh` — builds the workspace, stages a per-host-triple
+  tarball, generates a SHA-256, optional `gh release upload`.
+
+### Known limitations
+
+- macOS launch occasionally hides the window through the maximize
+  animation — by design (`with_visible(false)` + show-on-stable-size).
+- No mouse-drag resize for split dividers yet — keyboard only.
+- Multiplexer detection by some image-preview tools may still refuse
+  inline graphics inside tmux/zellij when nested.
+
+[0.1.0]: https://github.com/dhishumb/plyterm/releases/tag/v0.1.0

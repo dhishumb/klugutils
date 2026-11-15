@@ -1,0 +1,340 @@
+# plyterm architecture
+
+How the code is organised, what each crate owns, and the reasoning
+behind the non-obvious choices. Read this when you want to change
+something below `ply-gui::app.rs` — most user-facing changes don't
+need it.
+
+## Process model
+
+Two long-running processes plus on-demand workers:
+
+```
+                       ┌──────────────┐
+                       │  plyterm (GUI)  │   one per OS window
+                       │  winit/wgpu  │
+                       └──────┬───────┘
+                              │ postcard frames over Unix socket
+                              │ (~/.ply/plyd.sock)
+                       ┌──────▼───────┐
+                       │   plyd      │   one per user account
+                       │  (daemon)    │
+                       └──────┬───────┘
+                              │ PTY master ↔ slave per pane
+                              │
+                       ┌──────▼───────┐  ┌──────────────┐
+                       │ user shell   │  │ ply-ai      │   pane commands
+                       │   (zsh/…)    │  │ (when ⌘i)    │
+                       └──────────────┘  └──────────────┘
+```
+
+- **GUI** owns the wgpu surface, glyph atlas, input dispatch, and
+  the ANSI parser. It's stateless across runs: the next launch
+  re-attaches to the daemon's view of the world.
+- **Daemon** owns the PTYs and keeps a `ply-term` state machine per
+  pane. On attach it sends a clean re-render of each screen
+  (`Term::dump_state`) rather than raw output bytes, the way tmux
+  does — so a client never starts mid-escape-sequence. Layouts (tree,
+  names, each pane's cwd, its last screen) persist to the encrypted state. A daemon
+  restart respawns every shell in its saved directory with a fresh
+  prompt.
+- **ply-ai** is just another process the daemon spawns into a pane.
+  No special integration — the GUI uses the existing `SplitPane`
+  protocol with a `cmd` override.
+
+## Crate map
+
+```
+crates/
+├── ply-core/         # PaneId, Color, NamedColor, Cell, Flags
+├── ply-protocol/     # postcard wire types (ClientMsg, ServerMsg, …)
+├── ply-mux/          # Session/window/pane tree + layout math
+├── ply-config/       # ~/.ply/config.toml schema + defaults
+├── ply-term/         # vte-based ANSI parser + grid + scrollback
+│                      # + Kitty graphics decoder
+├── ply-palette/      # `:`-prefix command parser
+├── ply-finder/       # file walker / ripgrep / nucleo fuzzy
+├── ply-daemon/       # plyd main + connection handlers + storage
+├── ply-gui/          # plyterm main + renderer + app event loop
+└── ply-ai/           # ply-ai REPL + provider clients
+```
+
+Dependency rules:
+
+- Nothing in `ply-protocol`, `ply-core`, `ply-mux`, or
+  `ply-config` knows about rendering or PTYs. They are leaf libs
+  consumed by everyone.
+- `ply-term` is the parser; it has zero networking / PTY code.
+- Both `ply-daemon` and `ply-gui` depend on `ply-term`. The daemon
+  parses to keep screen state for attach / resync; the GUI parses to
+  render. (Version-mismatch restart in the handshake means a parser
+  change bounces the daemon automatically on next launch.)
+- `ply-ai` depends only on `ply-protocol` (pane ids in the
+  `PLY_AI_ORIGIN_PANE` handshake) — it runs and tests standalone
+  with no GUI / daemon.
+
+## Rendering pipeline (`ply-gui::render`)
+
+Per frame, in order:
+
+1. **Pre-pass: image bucket + coverage.** Walk `decoded_images`,
+   group by pane, sort each pane's group by `z_index`. Compute
+   per-pane `HashSet<(col, row)>` of cells under any image so the
+   bg-rect + glyph passes can skip them.
+2. **Pane pass**: `update_pane` for each pane. Per-row content
+   hash → if unchanged, reuse the cached buffer. Otherwise, mark
+   row for parallel reshape. Within the loop, push:
+   - cell bg rects (suppressed for covered cells),
+   - cursor decorations (block fill / bar / underline / hollow),
+   - copy-mode cursor outline,
+   - underline rects only when there's a visible glyph and the
+     cell isn't covered.
+3. **Parallel reshape**: rayon `par_iter_mut` over rows flagged in
+   the previous step. Each rayon worker uses a thread-local
+   `FontSystem` since cosmic-text isn't Sync. p95 ~60 ms maximised.
+   Glyph x comes only from shaper advances, so after the first shape
+   `RowShaper::shape` sums each cell's glyph advances and, for any
+   cell more than 0.5 px off `cols × cell_width` (fallback fonts),
+   gives that cell its own span at `font_size × expected / actual`
+   (clamped 0.25–2.5, wide enough for powerline arrows) and shapes once more. Rows that already fit take
+   one pass. `PLY_GLYPH_SNAP=off` skips it.
+4. **Solid quads**: `quads.update` — uploads `Vec<Rect>` to a
+   single vertex buffer; one draw call.
+5. **Image pipeline**: `image_pipeline.prepare` writes vertex data
+   for the per-frame `Vec<ImageDraw>`; per-image `BindGroup` is
+   bound at draw time. Drawn between bg quads and text glyphs.
+6. **Text**: `glyphon::TextRenderer` renders the per-row buffers
+   into the atlas; one draw call.
+7. **Overlays**: title strip, palette, finder card, which-key sheet,
+   help overlay — each contributes more rects + text areas. The sheet
+   lays over the grid rather than reserving rows (the PTY must not
+   resize because ⌘ paused), so pane text is clipped out from under it.
+
+### Why per-row buffers?
+
+A whole-pane single `Buffer` triggered `set_rich_text` over ~5000
+cells on every keystroke (600 ms+ release). Switching to one
+buffer per row + an FNV content hash gates reshape to just the
+rows that actually changed. Combined with rayon parallelism, this
+took p95 frame time from 269 ms → ~60 ms on the worst-case
+maximised grid.
+
+### Why thread-local FontSystem?
+
+`cosmic_text::FontSystem` isn't `Sync` and `set_rich_text` /
+`shape_until_scroll` both take it as `&mut`. Serialising behind
+a Mutex would erase the parallelism. Each rayon worker gets its
+own; `prewarm_font_systems()` runs at startup so the first heavy
+frame doesn't pay the initial font-scan cost.
+
+## ANSI parser (`ply-term::Term`)
+
+`vte` 0.13 tokenises the byte stream into events; plyterm handles them:
+
+- `Perform::print` writes a cell.
+- `Perform::execute` handles control characters (BEL, BS, CR, LF,
+  HT, …).
+- `Perform::csi_dispatch` implements cursor moves, SGR, DA1/DA2,
+  DSR, XTVERSION, DECSCUSR, DECSET/DECRST, scroll regions, …
+- `Perform::osc_dispatch` handles OSC 0/1/2 (title), OSC 10/11/12
+  (color queries), OSC 52 (clipboard — sniffed downstream in the
+  GUI, not in the parser).
+- `Perform::esc_dispatch` covers ESC ( <final> (SCS for charset
+  switches; emacs needs `ESC ( 0` → DEC Special Graphics).
+
+### APC pre-filter
+
+vte 0.13 maps every byte of an APC payload (`\e_…\e\\`) to
+`Action::Ignore`. The Kitty graphics protocol rides inside APCs,
+so we'd lose every image transmission to the parser.
+
+Solution: an `ApcScanner` state machine inside `Term::feed`
+pre-filters the byte stream. False ESC + `_` sequences flush the
+buffered bytes back to vte in order. Real APCs accumulate into
+the scanner's own buffer; on terminator we split into `(keys,
+payload)` and run the Kitty graphics handler.
+
+### Kitty graphics phases
+
+Implemented in five layered passes:
+
+1. **APC pre-filter** + key parsing (`i`, `m`, `f`, `a`, `s`, `v`).
+2. **Decode pipeline** — base64 + image-crate decode on a rayon
+   worker; emits `UserEvent::ImageDecoded` into the GUI's event loop.
+3. **Textured-quad render** — one `wgpu::Texture` per image,
+   per-image `BindGroup`, drawn between bg quads and glyphs.
+4. **Placement protocol** — `r=` / `c=` cell sizing, `z=` order,
+   `a=d` delete, cell coverage hashing (so glyphs don't overdraw).
+5. **Query / transmit-store / LRU** — `a=q` OK responses, `a=t`
+   transmit-only with `hidden=true`, `a=p` place-by-id flipping
+   `hidden=false` + updating coords, 256 MiB byte-budgeted LRU
+   over `decoded_images`.
+
+Code lives in `ply-term/src/term.rs` (parsing) and
+`ply-gui/src/{app.rs,render.rs,image_pipeline.rs}` (rendering).
+See [`feedback_kitty_apc_filter.md`](../../.claude/projects/-Users-vgupta-source-rust-term/memory/feedback_kitty_apc_filter.md)
+in the auto-memory for phase-by-phase implementation notes.
+
+## Multiplexer (`ply-mux` + `ply-daemon::mux`)
+
+`PaneTree` is a tree of leaves, splits, and stacks (`Stack { panes,
+active }`: one slot, only the active member gets a content rect from
+`layout`; `stack_bars` yields the one-row title bars of the rest). Leaves are
+`PaneId`s; splits carry a `SplitDir` (vertical line → side-by-side
+panes, horizontal line → stacked) and a ratio.
+
+`Tree::layout(rect)` walks the tree into a `Vec<(PaneId, Rect)>`.
+`Tree::resize(pane, dir, delta)` finds the nearest ancestor split
+matching `dir` and bumps its ratio.
+
+The daemon's `Session` holds:
+
+- `windows: Vec<Window>` + `active` — tabs. Each `Window` has its own
+  `tree: PaneTree`, `focused`, `zoomed: Option<PaneId>`, `sync` flag,
+  and a `floating` list of `(PaneId, Rect)` drawn above the tree
+  when `floating_visible`. A pane belongs to exactly one window,
+  either in its tree or its floating list.
+- `Window::master` — dwm tiling. The tree stays the source of truth;
+  `Session::apply_layout` (which every mutation path reaches before it
+  persists or broadcasts) calls `Window::retile`, and
+  `PaneTree::retile_master` rebuilds the tree in master shape from its
+  *units* (leaves and whole stacks, in order) only when the shape is
+  off — so a resized stack keeps its ratios. Arrivals go through
+  `Window::place`, which inserts at the head (the master) in this mode
+  — or at the tail when `[layout] new_pane = "stack"` — and splits off
+  the anchor otherwise. `Window::masters` is dwm's nmaster: the shape
+  check and the rebuild take it, so the first *n* units form the left
+  column; it is set from `[layout] masters` when the mode comes on and
+  moved by `IncMasters`. `Window::new` reads `[layout] tiling` so a
+  tab starts in the mode (the default), and `LayoutSnapshot::protocol`
+  stamps every saved layout: `Mux::rebuild_windows` converts the free
+  tabs of a layout stamped below 16 once, on both the restore and the
+  hot-swap path, and leaves a current daemon's "off" alone.
+- `client_focus: HashMap<conn, PaneId>` — per attached client. The
+  session's `active` / `Window::focused` are the default (last
+  activity) used for new attaches and persistence; every op takes the
+  connection id and every `Layout` is sent as `snapshot_for(conn)`,
+  so two windows on one session keep independent focus.
+- `client_sizes` — the session runs at the smallest attached window.
+- `PaneTree::from_preset` rebuilds a window's tree for the `layout`
+  command (even / main / tiled shapes).
+- `panes: HashMap<PaneId, Arc<Pane>>` — actual PTY-owning struct,
+  shared across windows.
+- `pane_names: HashMap<PaneId, String>` — user-visible labels.
+- `events_tx: broadcast::Sender<SessionEvent>` — what the GUI
+  subscribes to.
+
+A pane's PTY reader thread loops on `read`, feeds the daemon-side
+`Term`, and broadcasts `Output { pane, seq, bytes }` — feed and
+publish under the one term lock, so events are in the order the
+daemon's screen saw them. `Pane::resize` publishes `Resized` the same
+way, and a dump (`Pane::dump`) records the `seq` it reflects. A client
+that attaches, or falls behind the broadcast, gets `PaneResized` +
+`PaneReplay` per pane and its connection task then drops queued events
+at or below that `seq` — nothing is applied twice. The rest is
+forwarded as `ServerMsg::PaneOutput` / `PaneResized`, and the GUI's
+main thread feeds its per-pane `Term` replica; `PaneResized` is the
+only thing that sizes a replica, never the `Layout` that follows it.
+
+Persistence: `Storage` (SQLCipher, `state.db`; the key in the keychain,
+`keystore.rs`) saves layouts (`postcard::to_allocvec` of
+`LayoutSnapshot`, including per-pane cwd) on every mutation and every
+5 s when the snapshot changed, and each pane's screen every 30 s and on
+a clean shutdown. A state it can't open leaves persistence off for the
+run; see `docs/security.md`.
+
+### Daemon upgrade (hot-swap)
+
+plyd owns every PTY, so stopping it ends every shell. Instead it
+replaces its own code in place (`mux::hot_swap`): same pid, so the
+shells stay its children and `waitpid` / `tcgetpgrp` keep working.
+Three triggers share the one path — `SIGUSR1` (the installer, no
+socket needed), `ClientMsg::UpgradeDaemon` (the palette's `upgrade`),
+and a `Hello` from another release when the plyd on disk is no longer
+the file this image started from (sha256 taken at startup). It only
+ever execs its own path (`current_exe`, or `PLYD_EXEC_PATH` in tests).
+
+1. Preflight: `<path> --version` must say `plyd …` and `handoff 1`,
+   so a truncated file or a plyd from before hot-swap is refused
+   before anything is touched.
+2. `persist_with_replay` and collect each session's panes, one
+   session lock at a time; then, synchronously, lock every pane's term
+   and dump it (`Term::dump_state`, scrollback included).
+3. Write the handoff manifest (`handoff.rs`: magic, framed postcard)
+   next to the socket; clear `FD_CLOEXEC` on the PTY masters and the
+   listening socket only; `execv` itself with `--adopt <manifest>`,
+   with SIGTERM/SIGINT/SIGUSR1 blocked across the exec.
+4. The new image installs its signal handlers, unblocks them, wraps
+   the inherited listener (clients that connected meanwhile wait in
+   its backlog, so `ply` never sees a refused connect and never spawns
+   a second daemon) and rebuilds each session from its saved layout
+   with pane ids kept, attaching `pty_adopt::AdoptedMaster` /
+   `AdoptedChild` to the inherited fds and pids. It writes `ok <ver>`
+   to `swap-status` for the installer.
+
+If anything fails before the exec returns, it is all undone (CLOEXEC
+restored, manifest removed, `failed <why>` in `swap-status`) and the
+old image keeps serving. Clients see EOF and reconnect (`client.rs`,
+connect-only with backoff); a window of the release the daemon was
+swapped *from* is served rather than stepped aside for. Known gap: a
+chunk the old reader had already `read()` but not fed when the terms
+were locked is lost from the daemon's screen — at most one per pane,
+healed by the program's next repaint.
+
+## AI sidecar (`ply-ai`)
+
+`lib.rs` (providers + streaming), `repl.rs`, `config.rs`,
+`history.rs`, `main.rs`.
+
+- **Provider enum** — `Ollama`, `Aalpaca` (Ollama wire plus identity
+  header, auto-start and policy-denial reporting), `Anthropic`,
+  `Openai` (any compatible gateway), `Copilot` (token exchange via
+  `gh`). Runtime-dispatched; no `Box<dyn ...>` or `async-trait`.
+  Profiles in `[ai]` pick the default per environment.
+- **Streaming primitives** — `bytes_stream` from reqwest plus a
+  shared `drive_sse` that handles SSE-event framing across partial
+  HTTP chunks. NDJSON (Ollama) is a separate parser; ends with
+  `done: true` instead of `[DONE]`.
+- **System prompt** — `DEFAULT_SYSTEM_PROMPT` describes plyterm's
+  features without hardcoding chords. The GUI writes the live keymap
+  (`Keymap::help_sections`) plus `ply_palette::COMMAND_REFERENCE`
+  to `~/.ply/run/keymap.txt` and passes `PLY_AI_KEYMAP`;
+  `system_prompt_with_reference` appends it, so "how do I X in
+  plyterm?" is answered from the user's actual bindings. Ollama
+  requests set `num_ctx = 8192` to fit it.
+- **Terminal context** — the GUI writes `~/.ply/run/ctx-<pane>.txt`
+  (cwd, last exit status, last command output, screen) at spawn and
+  at every prompt of the origin pane (`PLY_AI_CONTEXT`); the REPL
+  sends it with each turn, outside the stored history. `/paste` and
+  `/run` go back through the daemon's `SendInputTo`.
+- **History** — JSONL appended per-session under
+  `~/.ply/ai_history/<session>.jsonl`. Sanitised filenames; load
+  is forgiving (malformed lines are warn-logged, skipped).
+
+## Performance notes
+
+Key timings on an M-series MacBook, release build, maximised plyterm
+window:
+
+| Scenario                            | p50    | p95    |
+| ----------------------------------- | ------ | ------ |
+| Idle redraw                         | < 1 ms | < 2 ms |
+| Single char typed (cached row)      | ~4 ms  | ~6 ms  |
+| Doom emacs splash (heavy reshape)   | ~28 ms | ~60 ms |
+| `nvim :%y +` over 5 K-line file     | ~32 ms | ~70 ms |
+| Kitty graphics PNG (256×256)        | ~5 ms  | ~9 ms  |
+
+The instrumentation tag is `PLY_LATENCY=1 ply` — that opts in a
+per-frame `tracing::info!(render_us=…, "frame")` line.
+
+## Conventions
+
+- Internal lib calls return `anyhow::Result<…>`; boundary types
+  (protocol) carry their own error enums.
+- Naming: `super_key()` for ⌘ (winit's term), `alt_key()` for ⌥;
+  "Cmd" + "Option" in user-facing docs.
+- Coordinates: row-major, top-to-bottom, 0-indexed inside the
+  parser; CSI uses 1-indexed (we convert at the boundary).
+- Colors: 8-bit RGB `[u8; 3]` in config, converted to
+  `glyphon::Color` (`u8` channels) and `wgpu::Color` (linear `f64`)
+  at boundaries.

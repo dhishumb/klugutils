@@ -1,0 +1,64 @@
+# Plyterm CI — sanity checks on every push.
+#
+# Free-tier only: macOS runners are free on public repos with no minute
+# cap. We deliberately don't build/upload release artifacts here — the
+# release flow stays "build locally → tag → upload" per scripts/release.sh
+# and docs/RELEASING.md, so this workflow is purely a safety net.
+#
+# Why macOS-14 (M1) and not Linux: ply is macOS-first today (winit +
+# wgpu against Metal, Plyterm.app bundle, code paths that special-case
+# Darwin). Linux builds would mostly succeed but the daemon integration
+# tests rely on a working PTY / fsevents stack we haven't shaken out.
+# Re-enable a linux job here once cross-platform support actually
+# materialises (it's a roadmap item, not a now item).
+
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+# Cancel an in-flight CI run when a newer commit on the same branch
+# lands — keeps the queue clean and stops two runs racing on the cache.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-test:
+    name: build & test
+    runs-on: macos-14
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo + target
+        uses: Swatinem/rust-cache@v2
+        with:
+          # Bump this key when CI behaviour changes in a way the existing
+          # cache might mask (e.g. a toolchain upgrade, a deps bump that
+          # invalidates a lot of artifacts).
+          shared-key: ply-ci-v1
+
+      - name: cargo fmt
+        run: cargo fmt --all --check
+
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: cargo check
+        run: cargo check --workspace --all-targets --locked
+
+      - name: cargo test
+        # Daemon integration tests spin up real `plyd` processes and
+        # talk to Unix sockets in /tmp/p<pid>b/ — keep them serial so
+        # two concurrent harness runs don't fight over the same socket.
+        run: cargo test --workspace --locked -- --test-threads=1

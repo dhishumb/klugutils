@@ -1,0 +1,4898 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::{Arc, RwLock};
+
+use anyhow::{Context, Result};
+use glyphon::{
+    Attrs, Buffer, Cache, Color, Family, FontSystem, Metrics, Resolution, Shaping, Style,
+    SwashCache, TextArea, TextAtlas, TextBounds, TextRenderer, Viewport, Weight, fontdb,
+};
+use rayon::prelude::*;
+
+/// The font database every `FontSystem` in the process is cloned from:
+/// the main thread's and each rayon worker's. System fonts are scanned
+/// once, and every system sees the same face IDs by construction.
+///
+/// cosmic-text 0.12's `FontSystem` fully loads every *monospaced* face
+/// the moment it's built (rustybuzz tables and all), to serve its
+/// `Family::Monospace` fallback. With a large collection installed (324
+/// Iosevka faces is ~220 MB) and one system per core, that was ~2.4 GB
+/// of heap allocated at startup and never read again. Those tables are
+/// only consulted when the family is `Monospace`, so for a named family
+/// `db` carries the same faces, in the same order, with `monospaced`
+/// cleared: nothing is loaded up front and shaping picks the same fonts.
+struct FontDb {
+    /// Bumped on every rebuild; a worker holding an older system rebuilds.
+    generation: u64,
+    named_family: bool,
+    locale: String,
+    /// The scan, flags untouched.
+    base: fontdb::Database,
+    db: fontdb::Database,
+}
+
+impl FontDb {
+    fn font_system(&self) -> FontSystem {
+        FontSystem::new_with_locale_and_db(self.locale.clone(), self.db.clone())
+    }
+}
+
+static FONT_DB: RwLock<Option<Arc<FontDb>>> = RwLock::new(None);
+static FONT_DB_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// An empty database with the generic families cosmic-text's
+/// `FontSystem::new` sets, so `Family::Monospace` etc. resolve alike.
+fn new_font_db() -> fontdb::Database {
+    let mut db = fontdb::Database::new();
+    db.set_monospace_family("Fira Mono");
+    db.set_sans_serif_family("Fira Sans");
+    db.set_serif_family("DejaVu Serif");
+    db
+}
+
+/// `base`'s faces re-pushed in order into a fresh database, so both
+/// variants assign identical IDs (glyph caches key on them). A named
+/// family drops the `monospaced` flag; see `FontDb`.
+fn font_db_variant(base: &fontdb::Database, named_family: bool) -> fontdb::Database {
+    let mut db = new_font_db();
+    for face in base.faces() {
+        let mut face = face.clone();
+        face.monospaced &= !named_family;
+        db.push_face_info(face);
+    }
+    db
+}
+
+/// The shared database for a configured family (`""` = `Monospace`),
+/// scanning system fonts on first use and re-deriving the variant when
+/// the family switches between named and generic.
+fn font_db(family: &str) -> Arc<FontDb> {
+    let named_family = !family.is_empty();
+    let mut slot = FONT_DB.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(cur) = slot.as_ref()
+        && cur.named_family == named_family
+    {
+        return cur.clone();
+    }
+    let (locale, base) = match slot.as_ref() {
+        Some(cur) => (cur.locale.clone(), cur.base.clone()),
+        None => {
+            let locale = sys_locale::get_locale().unwrap_or_else(|| "en-US".into());
+            let mut base = new_font_db();
+            base.load_system_fonts();
+            (locale, base)
+        }
+    };
+    let generation = FONT_DB_GENERATION.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+    let fonts = Arc::new(FontDb {
+        generation,
+        named_family,
+        locale,
+        db: font_db_variant(&base, named_family),
+        base,
+    });
+    *slot = Some(fonts.clone());
+    fonts
+}
+
+/// Whether an upright face of `family` is installed. cosmic-text picks
+/// a family's faces by exact style (`Attrs::matches`), so a family whose
+/// regular face is missing never matches the `Style::Normal` rows ask for.
+fn has_upright_face(db: &fontdb::Database, family: &str) -> bool {
+    db.faces().any(|f| {
+        f.style == fontdb::Style::Normal && f.families.iter().any(|(name, _)| name == family)
+    })
+}
+
+/// The style italic cells are shaped in for `family`: its italic face,
+/// its oblique face, or its upright face when it has neither. Style is
+/// the one attribute cosmic-text matches exactly (weight is nearest),
+/// so asking a family with no italic face for `Style::Italic` matches
+/// nothing and the run lands in whatever proportional system font
+/// claims the glyphs: Copilot's italic "thinking" line and kludge's
+/// search prompt came out in a sans with FiraCode Nerd Font Mono. The
+/// platform monospace (`""`) is left to cosmic-text, which resolves it
+/// to a family that ships every style.
+fn italic_style(family: &str) -> Style {
+    if family.is_empty() {
+        return Style::Italic;
+    }
+    let fonts = font_db_scan();
+    let has = |style: fontdb::Style| {
+        fonts
+            .base
+            .faces()
+            .any(|f| f.style == style && f.families.iter().any(|(name, _)| name == family))
+    };
+    if has(fontdb::Style::Italic) {
+        Style::Italic
+    } else if has(fontdb::Style::Oblique) {
+        Style::Oblique
+    } else {
+        tracing::info!(
+            family,
+            "no italic face installed; italic text uses the upright face"
+        );
+        Style::Normal
+    }
+}
+
+/// Whether a face can draw text: it has an outline for `M`. Icon fonts
+/// have no `M`, and bitmap-only fonts (`GB18030 Bitmap` ships with
+/// macOS, flagged monospaced) have no outlines at all; both are
+/// unreadable as a terminal font, and the picker stepped through them.
+fn is_text_face(db: &fontdb::Database, id: fontdb::ID) -> bool {
+    struct Seen(bool);
+    impl ttf_parser::OutlineBuilder for Seen {
+        fn move_to(&mut self, _: f32, _: f32) {
+            self.0 = true;
+        }
+        fn line_to(&mut self, _: f32, _: f32) {
+            self.0 = true;
+        }
+        fn quad_to(&mut self, _: f32, _: f32, _: f32, _: f32) {
+            self.0 = true;
+        }
+        fn curve_to(&mut self, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32) {
+            self.0 = true;
+        }
+        fn close(&mut self) {}
+    }
+    db.with_face_data(id, |data, index| {
+        let Ok(face) = ttf_parser::Face::parse(data, index) else {
+            return false;
+        };
+        let Some(gid) = face.glyph_index('M') else {
+            return false;
+        };
+        let mut seen = Seen(false);
+        face.outline_glyph(gid, &mut seen).is_some() && seen.0
+    })
+    .unwrap_or(false)
+}
+
+/// Whether `family` can be used on screen: an upright face that draws
+/// text. The picker lists only such families, and `font <name>` refuses
+/// the rest instead of handing the window to a fallback.
+pub fn family_usable(family: &str) -> bool {
+    let fonts = font_db_scan();
+    fonts.base.faces().any(|f| {
+        f.style == fontdb::Style::Normal
+            && f.families.iter().any(|(name, _)| name == family)
+            && is_text_face(&fonts.base, f.id)
+    })
+}
+
+/// The shared database as scanned, whatever family is current.
+fn font_db_scan() -> Arc<FontDb> {
+    let slot = FONT_DB.read().unwrap_or_else(|e| e.into_inner());
+    match slot.as_ref() {
+        Some(fonts) => fonts.clone(),
+        None => {
+            drop(slot);
+            font_db("")
+        }
+    }
+}
+
+/// `family` if its upright face is installed, else the platform
+/// monospace (`""`), with a warning. One leftover `MesloLGS NF
+/// Italic.ttf` made that family look installed; every row then shaped in
+/// the system sans that cosmic-text falls back to, and nothing drew.
+fn installed_family(family: &str) -> &str {
+    if family.is_empty() || has_upright_face(&font_db(family).base, family) {
+        return family;
+    }
+    tracing::warn!(
+        family,
+        "no upright face installed for this font family; using the platform monospace"
+    );
+    ""
+}
+
+/// Every installed monospace family with an upright face that draws
+/// text, sorted, for the font picker. Read from the scan the renderer
+/// already did (`FontDb::base`, flags untouched); the outline check
+/// opens one file per family, once per picker.
+pub fn monospace_families() -> Vec<String> {
+    let fonts = font_db_scan();
+    let mut v: Vec<(String, fontdb::ID)> = fonts
+        .base
+        .faces()
+        .filter(|f| f.monospaced && f.style == fontdb::Style::Normal)
+        .filter_map(|f| f.families.first().map(|(name, _)| (name.clone(), f.id)))
+        .collect();
+    v.sort_by(|a, b| a.0.cmp(&b.0));
+    v.dedup_by(|a, b| a.0 == b.0);
+    v.into_iter()
+        .filter(|(_, id)| is_text_face(&fonts.base, *id))
+        .map(|(name, _)| name)
+        .collect()
+}
+
+thread_local! {
+    /// Per-rayon-worker `FontSystem`. cosmic-text's `FontSystem` isn't
+    /// Sync — `set_rich_text` + `shape_until_scroll` both take it as
+    /// `&mut`. So instead of serialising row reshape behind a Mutex (which
+    /// defeats the point of parallelising), each rayon thread keeps its
+    /// own instance, cloned from `FONT_DB` and tagged with its generation.
+    static THREAD_FONT_SYSTEM: RefCell<Option<(u64, FontSystem)>> = const { RefCell::new(None) };
+}
+
+/// Run `f` with this thread's `FontSystem`, (re)building it from the
+/// shared database if it's missing or from an older generation.
+fn with_thread_font_system<R>(f: impl FnOnce(&mut FontSystem) -> R) -> R {
+    THREAD_FONT_SYSTEM.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let current = FONT_DB_GENERATION.load(AtomicOrdering::SeqCst);
+        if slot.as_ref().is_some_and(|(g, _)| *g != current) {
+            *slot = None;
+        }
+        let (_, fs) = slot.get_or_insert_with(|| {
+            let fonts = FONT_DB
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .expect("font_db() runs before any reshape");
+            (fonts.generation, fonts.font_system())
+        });
+        f(fs)
+    })
+}
+
+/// Load the faces rows will be shaped with — regular, bold, italic,
+/// bold italic — so the first real frame doesn't pay for parsing them.
+fn warm_faces(fs: &mut FontSystem, family: &str, slant: Style) {
+    let mut probe = Buffer::new(fs, Metrics::new(14.0, 18.0));
+    let base = Attrs::new().family(fam(family));
+    let spans = [
+        ("M", base),
+        ("M", base.weight(Weight::BOLD)),
+        ("M", base.style(slant)),
+        ("M", base.weight(Weight::BOLD).style(slant)),
+    ];
+    probe.set_rich_text(fs, spans, base, Shaping::Advanced);
+    probe.shape_until_scroll(fs, false);
+}
+
+/// Build (or refresh) every rayon worker's `FontSystem` and warm the
+/// configured faces, so the first real reshape frame pays neither.
+fn prewarm_font_systems(family: &str, slant: Style) {
+    rayon::broadcast(|_| with_thread_font_system(|fs| warm_faces(fs, family, slant)));
+}
+
+/// One row's deferred shape work, captured during the serial rect-build
+/// pass and consumed in parallel afterwards. Owning `text` + `spans` lets
+/// the closure outlive the borrow on `pr.term` without lifetime gymnastics.
+struct ReshapeTask {
+    row_idx: u16,
+    text: String,
+    spans: Vec<SpanEntry>,
+    /// Byte range and column width of every cell in `text`, in order.
+    cells: Vec<CellRange>,
+    new_hash: u64,
+}
+
+/// One grid cell's slice of a row's text and how many columns it owns
+/// (2 for a wide character, whose continuation cell emits no text).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CellRange {
+    start: u32,
+    end: u32,
+    cols: u8,
+}
+
+/// Everything a pane row is shaped with besides its own text.
+#[derive(Clone, Copy)]
+struct RowShaper<'a> {
+    family: &'a str,
+    /// What italic cells ask for (`italic_style`).
+    slant: Style,
+    default_color: [u8; 3],
+    cell_width: f32,
+    font_size: f32,
+    line_height: f32,
+    /// Rescale glyphs that don't fill their cells (`PLY_GLYPH_SNAP`).
+    snap: bool,
+}
+
+/// A cell whose glyphs don't add up to its columns, and the font-size
+/// factor that makes them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Misfit {
+    cell: usize,
+    factor: f32,
+}
+
+/// Cells whose shaped advance is off their grid width by more than half
+/// a pixel, from the last shape of `buffer`.
+///
+/// Glyph x in a row comes purely from summed advances, so one fallback
+/// glyph that's wider or narrower than its cell (`…` from a proportional
+/// symbol font) shifts everything after it while the bg rects and the
+/// cursor stay on the grid. Glyphs covering several cells (ligatures)
+/// are left alone; the main font already puts them on the grid.
+fn measure_misfits(buffer: &Buffer, cells: &[CellRange], cell_width: f32) -> Vec<Misfit> {
+    let mut advance = vec![0.0f32; cells.len()];
+    let mut skip = vec![false; cells.len()];
+    for run in buffer.layout_runs() {
+        for g in run.glyphs {
+            let (start, end) = (g.start as u32, g.end as u32);
+            let i = cells.partition_point(|c| c.end <= start);
+            let Some(cell) = cells.get(i) else { continue };
+            if end > cell.end {
+                // Spans several cells: exempt all of them.
+                let last = cells.partition_point(|c| c.start < end);
+                for s in &mut skip[i..last.max(i + 1)] {
+                    *s = true;
+                }
+                continue;
+            }
+            advance[i] += g.w;
+        }
+    }
+    let mut out = Vec::new();
+    for (i, cell) in cells.iter().enumerate() {
+        let w = advance[i];
+        if skip[i] || w <= 0.0 {
+            continue;
+        }
+        let expected = cell.cols as f32 * cell_width;
+        if (w - expected).abs() > 0.5 {
+            out.push(Misfit {
+                cell: i,
+                // Wide enough for powerline arrows (U+E0B0 wants ~2.1 from
+                // .AlBayanPUA) and emoji/CJK that shape at ~1.2; narrow
+                // enough that a broken advance can't blow a glyph up.
+                factor: (expected / w).clamp(0.25, 2.5),
+            });
+        }
+    }
+    out
+}
+
+/// What shaping one row took.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct RowShapeStats {
+    /// Misfit cells after the first pass (0 = no second pass ran).
+    misfits: usize,
+    /// Cells still off after the second pass.
+    still_off: usize,
+}
+
+impl RowShaper<'_> {
+    fn attrs(&self, color: [u8; 3], bold: bool, italic: bool) -> Attrs<'_> {
+        let mut a = Attrs::new()
+            .family(fam(self.family))
+            .color(Color::rgb(color[0], color[1], color[2]));
+        if bold {
+            a = a.weight(Weight::BOLD);
+        }
+        if italic {
+            a = a.style(self.slant);
+        }
+        a
+    }
+
+    /// Shape one row into `buffer`, then give every misfit cell its own
+    /// span at a font size that makes it exactly its columns wide and
+    /// shape again. Rows where everything fits take one pass.
+    fn shape(
+        &self,
+        fs: &mut FontSystem,
+        buffer: &mut Buffer,
+        text: &str,
+        spans: &[SpanEntry],
+        cells: &[CellRange],
+    ) -> RowShapeStats {
+        let default_attrs = self.attrs(self.default_color, false, false);
+        // A row is one line and the text area clips it, so a height bound
+        // buys nothing and costs the whole row: a snapped glyph at 2.5×
+        // has an ascent taller than the line, and cosmic-text drops a
+        // layout line whose baseline lands below the buffer's height.
+        let (w, h) = buffer.size();
+        if h.is_some() {
+            buffer.set_size(fs, w, None);
+        }
+        if spans.is_empty() {
+            buffer.set_text(fs, "", default_attrs, Shaping::Basic);
+            buffer.shape_until_scroll(fs, false);
+            return RowShapeStats::default();
+        }
+        let shaping = shaping_for(text);
+        let rich = spans.iter().map(|s| {
+            (
+                &text[s.range.clone()],
+                self.attrs(s.color, s.bold, s.italic),
+            )
+        });
+        buffer.set_rich_text(fs, rich, default_attrs, shaping);
+        buffer.shape_until_scroll(fs, false);
+        if !self.snap {
+            return RowShapeStats::default();
+        }
+        let misfits = measure_misfits(buffer, cells, self.cell_width);
+        if misfits.is_empty() {
+            return RowShapeStats::default();
+        }
+
+        // Split each span around the misfit cells inside it. A cell's
+        // bytes never straddle two spans (runs break between cells).
+        let mut rich: Vec<(&str, Attrs)> = Vec::with_capacity(spans.len() + misfits.len() * 2);
+        let mut m = misfits.iter().peekable();
+        for s in spans {
+            let attrs = self.attrs(s.color, s.bold, s.italic);
+            let mut at = s.range.start;
+            while let Some(mf) = m.peek() {
+                let c = cells[mf.cell];
+                let (cs, ce) = (c.start as usize, c.end as usize);
+                if cs >= s.range.end {
+                    break;
+                }
+                if cs > at {
+                    rich.push((&text[at..cs], attrs));
+                }
+                let metrics = Metrics::new(self.font_size * mf.factor, self.line_height);
+                rich.push((&text[cs..ce], attrs.metrics(metrics)));
+                at = ce;
+                m.next();
+            }
+            if at < s.range.end {
+                rich.push((&text[at..s.range.end], attrs));
+            }
+        }
+        buffer.set_rich_text(fs, rich, default_attrs, shaping);
+        buffer.shape_until_scroll(fs, false);
+
+        let still = measure_misfits(buffer, cells, self.cell_width);
+        if !still.is_empty() {
+            tracing::trace!(
+                misfits = misfits.len(),
+                still_off = still.len(),
+                "glyph snap left cells off the grid"
+            );
+        }
+        RowShapeStats {
+            misfits: misfits.len(),
+            still_off: still.len(),
+        }
+    }
+}
+use ply_protocol::PaneId;
+use wgpu::{
+    Backends, CompositeAlphaMode, Device, DeviceDescriptor, Instance, InstanceDescriptor, LoadOp,
+    MultisampleState, Operations, PresentMode, Queue, RenderPassColorAttachment,
+    RenderPassDescriptor, RequestAdapterOptions, StoreOp, Surface, SurfaceConfiguration,
+    TextureFormat, TextureUsages,
+};
+use winit::window::Window;
+
+use crate::app::DecodedImage;
+use crate::image_pipeline::{GpuImage, ImageDraw, ImagePipeline};
+use crate::palette::{self, ThemeColors};
+use crate::quad::{QuadPipeline, Rect};
+use crate::selection::Selection;
+
+pub struct Renderer {
+    surface: Surface<'static>,
+    device: Device,
+    queue: Queue,
+    config: SurfaceConfiguration,
+
+    font_system: FontSystem,
+    swash_cache: SwashCache,
+    /// Configured font family; empty = platform monospace default.
+    family: Arc<str>,
+    /// The style italic cells shape in for `family` (`italic_style`).
+    slant: Style,
+    viewport: Viewport,
+    atlas: TextAtlas,
+    text_renderer: TextRenderer,
+
+    quads: QuadPipeline,
+    /// Rects drawn *above* the text: the cursor block / bar / underline /
+    /// hollow outline and the copy-mode outline. Keeping the cursor out of
+    /// the per-row text means a blink or a cursor move never reshapes a
+    /// row; only this small overlay changes.
+    overlay_quads: QuadPipeline,
+    overlay_rects: Vec<Rect>,
+    /// The glyph under a block cursor, re-rendered in the cell's bg colour
+    /// on top of the block (reverse video). One cell, shaped on the fly.
+    cursor_text: TextRenderer,
+    cursor_buffer: Buffer,
+    /// Pixel origin of `cursor_buffer` this frame, if a glyph is drawn.
+    cursor_glyph: Option<(f32, f32)>,
+    image_pipeline: ImagePipeline,
+    /// GPU textures for decoded Kitty graphics-protocol images. Keyed by
+    /// `(pane, image_id)` so re-transmits of the same id replace the
+    /// previous upload's texture, and pane teardown can evict in one shot.
+    image_textures: HashMap<(PaneId, u32), GpuImage>,
+
+    pane_state: HashMap<PaneId, PaneRenderState>,
+    palette_buffer: Buffer,
+    finder_buffer: Buffer,
+    preview_buffer: Buffer,
+    which_key_buffer: Buffer,
+    /// One buffer per collapsed stack bar, rebuilt every frame (cheap:
+    /// a few words each, and only when stacks exist).
+    bar_buffers: Vec<Buffer>,
+    help_buffer: Buffer,
+    title_buffer: Buffer,
+    title_last: String,
+    /// Last composed which-key sheet (+ width), so it is only reshaped
+    /// when the level or the window width changes.
+    which_key_last: String,
+
+    scale_factor: f32,
+    logical_font_size: f32,
+    logical_line_height: f32,
+    font_size: f32,
+    line_height: f32,
+    cell_width: f32,
+    padding: f32,
+    /// Configured padding in logical px (`[window] padding`).
+    padding_logical: f32,
+    /// Space the native title bar takes when the traffic lights share
+    /// the strip: left of the first chip, and the strip's minimum height.
+    /// Logical points and their physical-pixel form.
+    chrome_left_logical: f32,
+    chrome_top_logical: f32,
+    chrome_left: f32,
+    chrome_top: f32,
+    theme: ThemeColors,
+    /// Rendered tab rectangles from the last frame. Each entry is
+    /// `(session_name, [x, y, w, h])` in physical pixels. Populated
+    /// every frame the title strip draws; queried by the mouse
+    /// handler via `tab_at(px, py)` for click-to-switch.
+    tab_bounds: Vec<(String, [f32; 4])>,
+
+    rects: Vec<Rect>,
+    /// `true` when the surface format is sRGB-encoded; tells the quad
+    /// shader to convert sRGB→linear before writing so the round-trip
+    /// nets to the configured color.
+    apply_srgb: bool,
+    /// A resize arrived since the last `surface.configure`.
+    surface_dirty: bool,
+    /// Scroll bounds of the help overlay as of the last frame, so the app
+    /// can clamp ↑↓/PgUp/PgDn/wheel input without re-running layout.
+    pub help_scroll_max: usize,
+    pub help_page_rows: usize,
+    /// Number of hits in the last search render, so the app can clamp the
+    /// result cursor.
+    pub help_hit_count: usize,
+    /// Body scroll while searching. Owned here (not by the app) because it
+    /// follows the cursor and only the renderer knows how tall each hit is.
+    help_search_scroll: usize,
+    /// Diagnostics (`PLY_LATENCY=1`): rows walked / replayed this frame.
+    stat_rows_walked: u32,
+    stat_rows_cached: u32,
+    stat_rows_walked_why: u32,
+    stat_reshape_us: u64,
+    stat_rows_reshaped: u32,
+}
+
+const PADDING_LOGICAL: f32 = 4.0;
+
+/// Toggle for the "boring terminal" reduced-feature render path. When
+/// `PLY_DIAL_BACK=1` is set, the renderer skips every cosmetic / optimization
+/// layer added beyond the core "cell grid + glyph" — title strip, which-key sheet,
+/// `+1px` cell bg bleed, faint-blend, copy-mode cursor outline. Lets us
+/// A/B against another terminal to figure out which layer is masking a bug
+/// in the cell pipeline.
+/// Shaping policy for pane rows. `PLY_SHAPING=advanced` forces HarfBuzz
+/// everywhere; `basic` forces the cheap shaper; the default (`auto`) uses
+/// Basic for pure-ASCII rows — no ligatures, no complex scripts, nothing
+/// HarfBuzz would change — and Advanced for anything else (emoji, CJK,
+/// combining marks, box drawing mixes).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShapingPolicy {
+    Auto,
+    Basic,
+    Advanced,
+}
+
+static SHAPING_POLICY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+/// `[font] ligatures` → Advanced everywhere; off → Auto. `PLY_SHAPING`
+/// overrides both for measurements.
+pub fn set_ligatures(on: bool) {
+    let v = match std::env::var("PLY_SHAPING").ok().as_deref() {
+        Some("basic") => 1,
+        Some("advanced") => 2,
+        Some("auto") => 0,
+        _ => {
+            if on {
+                2
+            } else {
+                0
+            }
+        }
+    };
+    SHAPING_POLICY.store(v, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn shaping_policy() -> ShapingPolicy {
+    match SHAPING_POLICY.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => ShapingPolicy::Basic,
+        2 => ShapingPolicy::Advanced,
+        _ => ShapingPolicy::Auto,
+    }
+}
+
+fn shaping_for(text: &str) -> Shaping {
+    match shaping_policy() {
+        ShapingPolicy::Basic => Shaping::Basic,
+        ShapingPolicy::Advanced => Shaping::Advanced,
+        ShapingPolicy::Auto => {
+            if text.is_ascii() {
+                Shaping::Basic
+            } else {
+                Shaping::Advanced
+            }
+        }
+    }
+}
+
+static SHAPE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SHAPE_CHARS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SHAPE_SPANS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// cosmic-text family for a configured name (empty = monospace default).
+fn fam(name: &str) -> Family<'_> {
+    if name.is_empty() {
+        Family::Monospace
+    } else {
+        Family::Name(name)
+    }
+}
+
+/// `PLY_LATENCY=1`: per-stage frame timing. Read once.
+fn latency_trace() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("PLY_LATENCY").is_some())
+}
+
+fn dial_back() -> bool {
+    static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHE.get_or_init(|| std::env::var_os("PLY_DIAL_BACK").is_some())
+}
+
+/// `PLY_GLYPH_SNAP=off` skips rescaling glyphs that don't fill their
+/// cells (`RowShaper::shape`'s second pass), for A/B against the raw
+/// shaper advances. On by default.
+fn glyph_snap() -> bool {
+    static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHE.get_or_init(|| std::env::var("PLY_GLYPH_SNAP").as_deref() != Ok("off"))
+}
+
+/// One pane to render this frame.
+pub struct PaneRender<'a> {
+    pub id: PaneId,
+    /// Cell-space rect within the window grid.
+    pub cell_rect: ply_mux::Rect,
+    pub term: &'a ply_term::Term,
+    pub selection: Option<&'a Selection>,
+    pub is_focused: bool,
+    /// Optional user-set label for the pane.
+    pub name: Option<&'a str>,
+    /// Search matches to paint, viewport-relative `(row, col, len,
+    /// is_current)`.
+    pub highlights: &'a [(u16, u16, u16, bool)],
+    /// Drawn above the tiled panes with an opaque background and a border.
+    pub floating: bool,
+    /// Vim copy-mode cursor position (col, row) when the app is in
+    /// `Mode::Copy` and this pane has focus. The renderer draws a high-
+    /// contrast outline at that cell so the user sees their motion keys
+    /// take effect even before they start a visual selection.
+    pub copy_cursor: Option<(u16, u16)>,
+}
+
+/// One entry of the tab bar.
+pub struct TabLabel {
+    pub name: String,
+    pub active: bool,
+}
+
+/// A collapsed stack member's one-row title bar.
+pub struct StackBarRender {
+    pub rect: ply_mux::Rect,
+    pub label: String,
+    /// "2/3": position within the stack.
+    pub position: String,
+}
+
+pub struct WindowRender<'a> {
+    /// Attached session name. None when not yet attached (early-attach gap).
+    pub session: Option<&'a str>,
+    /// Windows (tabs) of the attached session, in order. The active one
+    /// gets the accent. Empty falls back to a single tab named after the
+    /// session.
+    pub tabs: &'a [TabLabel],
+    /// Active window state shown in the strip meta.
+    pub sync: bool,
+    /// The active tab is in dwm master tiling.
+    pub master: bool,
+    /// Its master column's pane count; the chip shows it when not one.
+    pub masters: u16,
+    pub zoomed: bool,
+    /// Path of the first file staged via copy-mode `d` for the two-file
+    /// diff. Shown in the title strip so the user has a visible marker
+    /// that they've selected one and what it was.
+    pub diff_staged: Option<&'a str>,
+    /// Active key mode (zellij-style), shown in the strip so the user knows
+    /// their keys aren't going to the shell right now.
+    pub key_mode: Option<&'a str>,
+    /// Title bars of collapsed stack members.
+    pub stack_bars: &'a [StackBarRender],
+    /// A daemon refusal, shown on the strip's right for a few seconds.
+    pub notice: Option<&'a str>,
+}
+
+/// Optional palette overlay drawn at the bottom of the window.
+pub struct PaletteOverlay<'a> {
+    pub text: &'a str,
+    /// Char-index of the cursor within `text` (post-prompt).
+    pub cursor_col: usize,
+    pub error: Option<&'a str>,
+}
+
+/// One `key: desc` chip of the help overlay.
+pub struct HintChip<'a> {
+    pub key: &'a str,
+    pub desc: &'a str,
+}
+
+/// Cells between two which-key columns.
+const WK_COL_GAP: usize = 3;
+
+/// Packed geometry of the which-key sheet for one frame.
+struct WkLayout {
+    panel_y: f32,
+    panel_h: f32,
+    inner_cols: usize,
+    key_w: usize,
+    desc_w: usize,
+    ncols: usize,
+    nrows: usize,
+}
+
+/// One row of the which-key sheet.
+pub struct WhichKeyItem<'a> {
+    pub key: &'a str,
+    pub desc: &'a str,
+    /// Opens another level rather than doing something; drawn in the
+    /// prefix colour, doom's `+panes`.
+    pub prefix: bool,
+}
+
+/// The which-key sheet: doom's popup, laid over the bottom of the grid
+/// while a prefix is pending. It never reserves grid rows — the shell
+/// must not reflow because ⌘ paused — so the renderer clips pane text
+/// out from under it instead.
+pub struct WhichKeyOverlay<'a> {
+    /// The level: `⌘` at the top, `⌘P  panes` inside a group, or a
+    /// built-in mode's own status (`search: foo  (2/9)`).
+    pub title: &'a str,
+    /// Right-aligned on the header row: how to leave.
+    pub footer: &'a str,
+    pub items: &'a [WhichKeyItem<'a>],
+}
+
+/// Section of the help overlay — a category title plus the chips that live
+/// under it. The app flattens these into `HelpRow`s for the renderer.
+pub struct HelpSection<'a> {
+    pub title: &'a str,
+    pub chips: &'a [HintChip<'a>],
+}
+
+/// One entry in the help sidebar.
+pub struct HelpCategory<'a> {
+    pub title: &'a str,
+    /// Matches inside this category for the live query (all chips when
+    /// the query is empty).
+    pub count: usize,
+}
+
+/// One body row of the help modal, already filtered/ranked by the app.
+pub struct HelpRow<'a> {
+    pub key: &'a str,
+    pub desc: &'a str,
+    /// Category tag, shown dim on the row while a search is active.
+    pub category: Option<&'a str>,
+    /// Char indices in `key` / `desc` the fuzzy pattern matched.
+    pub key_hl: &'a [usize],
+    pub desc_hl: &'a [usize],
+}
+
+pub struct HelpOverlay<'a> {
+    /// Live fuzzy query (fzf-style: space-separated atoms all must match).
+    pub query: &'a str,
+    /// Sidebar entries, in display order.
+    pub categories: &'a [HelpCategory<'a>],
+    /// Highlighted sidebar entry. Ignored while `query` is non-empty —
+    /// search spans every category.
+    pub selected: usize,
+    /// Body rows: the selected category's chips, or the ranked matches.
+    pub rows: &'a [HelpRow<'a>],
+    /// Total chips across every category (for the header count).
+    pub total: usize,
+    /// First visible body row while browsing. The renderer clamps this
+    /// against what fits and publishes the bound via `help_scroll_max`.
+    pub scroll: usize,
+    /// Selected hit while searching; it expands to show its full text and
+    /// the list scrolls to keep it in view.
+    pub cursor: usize,
+}
+
+/// Finder overlay (file picker / session switcher). Rendered as a centered
+/// popup card on top of any panes. Only one of palette / finder is active at
+/// a time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinderKindHint {
+    Files,
+    Ripgrep,
+    Sessions,
+    Themes,
+    Fonts,
+    /// The inline pane / tab rename editor: an input, no list.
+    Rename,
+}
+
+pub struct FinderOverlay<'a> {
+    pub kind: FinderKindHint,
+    pub kind_label: &'a str, // "files", "rg", "sessions"
+    pub input: &'a str,
+    pub cursor_col: usize,
+    /// Visible rows of result text, top-to-bottom. The element at index
+    /// `selected_visible` is the highlighted row.
+    pub visible: Vec<&'a str>,
+    pub selected_visible: usize,
+    pub total_matches: usize,
+    pub total_items: usize,
+    /// When `Some`, the picker is in inline-rename mode for that session
+    /// name. The renderer prefixes the input with "rename <old> →" and
+    /// dims the results below to signal "not a filter".
+    /// `Some("session" | "tab" | "pane")` while a rename is in progress.
+    pub rename_kind: Option<&'a str>,
+    /// Per-row hint shown beneath the input (chord cheat sheet). Optional.
+    pub footer: Option<&'a str>,
+    /// `true` while a background worker is still populating `visible`.
+    /// Triggers the "scanning…" placeholder instead of "no matches".
+    pub pending: bool,
+    /// Short display string for *where* this picker is operating — usually
+    /// the cwd for files/rg. Shown above the prompt so the user knows what
+    /// they're searching against. `None` skips the line entirely (sessions).
+    pub location: Option<&'a str>,
+    /// Preview of the highlighted item (file head / rg context), shown in
+    /// a column to the right of the list.
+    pub preview: Option<&'a str>,
+}
+
+impl Renderer {
+    pub async fn new(
+        window: Arc<Window>,
+        logical_font_size: f32,
+        logical_line_height: f32,
+        family: &str,
+        theme: ThemeColors,
+    ) -> Result<Self> {
+        let family: Arc<str> = Arc::from(installed_family(family));
+        let slant = italic_style(&family);
+        let size = window.inner_size();
+        let width = size.width.max(1);
+        let height = size.height.max(1);
+        let scale_factor = window.scale_factor() as f32;
+        let font_size = logical_font_size * scale_factor;
+        let line_height = logical_line_height * scale_factor;
+        let padding = PADDING_LOGICAL * scale_factor;
+
+        let instance = Instance::new(InstanceDescriptor {
+            backends: Backends::PRIMARY,
+            ..Default::default()
+        });
+        let surface = instance
+            .create_surface(window.clone())
+            .context("create surface")?;
+
+        let adapter = instance
+            .request_adapter(&RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: Some(&surface),
+                force_fallback_adapter: false,
+            })
+            .await
+            .context("no compatible adapter")?;
+
+        let (device, queue) = adapter
+            .request_device(
+                &DeviceDescriptor {
+                    label: Some("ply-device"),
+                    required_features: wgpu::Features::empty(),
+                    required_limits: wgpu::Limits::default(),
+                    memory_hints: wgpu::MemoryHints::Performance,
+                },
+                None,
+            )
+            .await
+            .context("request device")?;
+
+        // Default is sRGB-encoded surface, which means writes to the texture
+        // go through a linear→sRGB encode and any sampler reads back through
+        // sRGB→linear. Glyphon and our quad shader both pre-convert (sRGB→
+        // linear) before writing so the round-trip nets to "displayed color
+        // matches the configured RGB". On a wide-gamut macOS display the
+        // OS color-management layer can sometimes interpret this incorrectly,
+        // squashing mid-luminance colors. `PLY_SURFACE=plain` swaps to
+        // `Bgra8Unorm` (no auto-conversion) and skips the pre-conversions —
+        // useful for diagnosing whether the gamma pipeline is misbehaving on
+        // a given monitor.
+        let plain_surface = std::env::var_os("PLY_SURFACE")
+            .map(|v| v.to_ascii_lowercase())
+            .map(|v| v == "plain" || v == "linear" || v == "unorm")
+            .unwrap_or(false);
+        let surface_format = if plain_surface {
+            TextureFormat::Bgra8Unorm
+        } else {
+            TextureFormat::Bgra8UnormSrgb
+        };
+        // Pick a composite alpha mode the surface actually offers. We prefer
+        // PreMultiplied for transparency; if not advertised, fall back to
+        // Opaque (which silently disables transparency on this platform).
+        let caps = surface.get_capabilities(&adapter);
+        let alpha_mode = if theme.bg_opacity < 1.0
+            && caps
+                .alpha_modes
+                .contains(&CompositeAlphaMode::PreMultiplied)
+        {
+            CompositeAlphaMode::PreMultiplied
+        } else if theme.bg_opacity < 1.0
+            && caps
+                .alpha_modes
+                .contains(&CompositeAlphaMode::PostMultiplied)
+        {
+            CompositeAlphaMode::PostMultiplied
+        } else {
+            CompositeAlphaMode::Opaque
+        };
+        // Mailbox never blocks the event loop on vblank (a new frame
+        // simply replaces the queued one), which is what keeps typing
+        // responsive while a pane is flooding. Fall back to Fifo where
+        // the backend doesn't offer it, but with a one-frame queue so
+        // input-to-pixel stays short.
+        let present_mode = if caps.present_modes.contains(&PresentMode::Mailbox) {
+            PresentMode::Mailbox
+        } else {
+            PresentMode::Fifo
+        };
+        tracing::info!(?present_mode, "surface present mode");
+        let config = SurfaceConfiguration {
+            usage: TextureUsages::RENDER_ATTACHMENT,
+            format: surface_format,
+            width,
+            height,
+            present_mode,
+            alpha_mode,
+            view_formats: vec![],
+            desired_maximum_frame_latency: 1,
+        };
+        surface.configure(&device, &config);
+
+        let mut font_system = font_db(&family).font_system();
+        warm_faces(&mut font_system, &family, slant);
+        // Pre-warm each rayon worker's thread-local FontSystem here so the
+        // first reshape-heavy frame (often doom-emacs / lazyvim startup)
+        // doesn't stall while N workers build systems and parse faces.
+        prewarm_font_systems(&family, slant);
+        let swash_cache = SwashCache::new();
+        let cache = Cache::new(&device);
+        let viewport = Viewport::new(&device, &cache);
+        // Glyphon needs to know whether to do sRGB→linear conversion in its
+        // vertex shader. Match the surface format: sRGB texture → Accurate
+        // (do conversion); plain texture → Web (skip conversion, write the
+        // 8-bit values straight through to what the display expects).
+        let color_mode = if plain_surface {
+            glyphon::ColorMode::Web
+        } else {
+            glyphon::ColorMode::Accurate
+        };
+        let mut atlas =
+            TextAtlas::with_color_mode(&device, &queue, &cache, surface_format, color_mode);
+        let text_renderer =
+            TextRenderer::new(&mut atlas, &device, MultisampleState::default(), None);
+
+        let cell_width = estimate_cell_width(&mut font_system, font_size, line_height, &family);
+        let quads = QuadPipeline::new(&device, surface_format);
+        let overlay_quads = QuadPipeline::new(&device, surface_format);
+        let cursor_text = TextRenderer::new(&mut atlas, &device, MultisampleState::default(), None);
+        let image_pipeline = ImagePipeline::new(&device, surface_format);
+        let palette_buffer = Buffer::new(&mut font_system, Metrics::new(font_size, line_height));
+        let finder_buffer = Buffer::new(&mut font_system, Metrics::new(font_size, line_height));
+        let preview_buffer = Buffer::new(&mut font_system, Metrics::new(font_size, line_height));
+        let which_key_buffer = Buffer::new(&mut font_system, Metrics::new(font_size, line_height));
+        let help_buffer = Buffer::new(&mut font_system, Metrics::new(font_size, line_height));
+        let title_buffer = Buffer::new(&mut font_system, Metrics::new(font_size, line_height));
+        let cursor_buffer = Buffer::new(&mut font_system, Metrics::new(font_size, line_height));
+
+        Ok(Self {
+            surface,
+            device,
+            queue,
+            config,
+            font_system,
+            swash_cache,
+            family,
+            slant,
+            viewport,
+            atlas,
+            text_renderer,
+            quads,
+            overlay_quads,
+            overlay_rects: Vec::new(),
+            cursor_text,
+            cursor_buffer,
+            cursor_glyph: None,
+            image_pipeline,
+            image_textures: HashMap::new(),
+            pane_state: HashMap::new(),
+            palette_buffer,
+            finder_buffer,
+            preview_buffer,
+            which_key_buffer,
+            bar_buffers: Vec::new(),
+            help_buffer,
+            title_buffer,
+            title_last: String::new(),
+            which_key_last: String::new(),
+            surface_dirty: false,
+            help_scroll_max: 0,
+            help_page_rows: 0,
+            help_hit_count: 0,
+            help_search_scroll: 0,
+            stat_rows_walked: 0,
+            stat_rows_cached: 0,
+            stat_rows_walked_why: 0,
+            stat_reshape_us: 0,
+            stat_rows_reshaped: 0,
+            scale_factor,
+            logical_font_size,
+            logical_line_height,
+            font_size,
+            line_height,
+            cell_width,
+            padding,
+            padding_logical: PADDING_LOGICAL,
+            chrome_left_logical: 0.0,
+            chrome_top_logical: 0.0,
+            chrome_left: 0.0,
+            chrome_top: 0.0,
+            theme,
+            tab_bounds: Vec::new(),
+            rects: Vec::new(),
+            apply_srgb: !plain_surface,
+        })
+    }
+
+    /// `[window] padding`: logical px between the window edge and the grid.
+    pub fn set_padding(&mut self, logical: f32) {
+        self.padding_logical = logical.max(0.0);
+        self.padding = self.padding_logical * self.scale_factor;
+    }
+
+    /// What the native title bar reserves, in logical points: the right
+    /// edge of the traffic lights and the bar's height. Zero when the
+    /// strip has the top edge to itself.
+    pub fn set_chrome_inset(&mut self, left: f32, top: f32) {
+        self.chrome_left_logical = left.max(0.0);
+        self.chrome_top_logical = top.max(0.0);
+        self.chrome_left = self.chrome_left_logical * self.scale_factor;
+        self.chrome_top = self.chrome_top_logical * self.scale_factor;
+    }
+
+    /// Height of the title strip in physical pixels (0 when hidden), so
+    /// the mouse handler knows what is strip and what is grid.
+    pub fn strip_height(&self) -> f32 {
+        self.title_strip_height()
+    }
+
+    pub fn set_scale_factor(&mut self, sf: f32) {
+        if (sf - self.scale_factor).abs() < f32::EPSILON {
+            return;
+        }
+        self.scale_factor = sf;
+        self.font_size = self.logical_font_size * sf;
+        self.line_height = self.logical_line_height * sf;
+        self.padding = self.padding_logical * sf;
+        self.chrome_left = self.chrome_left_logical * sf;
+        self.chrome_top = self.chrome_top_logical * sf;
+        self.cell_width = estimate_cell_width(
+            &mut self.font_system,
+            self.font_size,
+            self.line_height,
+            &self.family,
+        );
+        // Drop per-pane buffers — they'll be recreated with new metrics next frame.
+        self.pane_state.clear();
+        self.palette_buffer = Buffer::new(
+            &mut self.font_system,
+            Metrics::new(self.font_size, self.line_height),
+        );
+        self.finder_buffer = Buffer::new(
+            &mut self.font_system,
+            Metrics::new(self.font_size, self.line_height),
+        );
+        self.which_key_buffer = Buffer::new(
+            &mut self.font_system,
+            Metrics::new(self.font_size, self.line_height),
+        );
+        self.help_buffer = Buffer::new(
+            &mut self.font_system,
+            Metrics::new(self.font_size, self.line_height),
+        );
+        self.title_buffer = Buffer::new(
+            &mut self.font_system,
+            Metrics::new(self.font_size, self.line_height),
+        );
+        self.cursor_buffer = Buffer::new(
+            &mut self.font_system,
+            Metrics::new(self.font_size, self.line_height),
+        );
+        self.preview_buffer = Buffer::new(
+            &mut self.font_system,
+            Metrics::new(self.font_size, self.line_height),
+        );
+        self.title_last.clear();
+        self.which_key_last.clear();
+    }
+
+    /// Record a new surface size. The actual `surface.configure` happens
+    /// lazily at the top of the next frame, so a live window drag (dozens
+    /// of `Resized` events per second) costs one reconfigure per drawn
+    /// frame instead of one per event.
+    pub fn resize(&mut self, size: winit::dpi::PhysicalSize<u32>) {
+        let width = size.width.max(1);
+        let height = size.height.max(1);
+        if width == self.config.width && height == self.config.height {
+            return;
+        }
+        self.config.width = width;
+        self.config.height = height;
+        self.surface_dirty = true;
+    }
+
+    pub fn cell_width(&self) -> f32 {
+        self.cell_width
+    }
+
+    pub fn line_height(&self) -> f32 {
+        self.line_height
+    }
+
+    /// Swap in a new theme (used by config hot-reload). Caller must
+    /// `request_redraw` after — this only updates the cached colors
+    /// the next frame will read.
+    pub fn set_theme(&mut self, theme: ThemeColors) {
+        self.theme = theme;
+        // Cached rects and shaped spans bake in resolved colours.
+        for st in self.pane_state.values_mut() {
+            for r in st.rows.iter_mut() {
+                r.content_hash = u64::MAX;
+                r.key = u64::MAX;
+            }
+        }
+        self.title_last.clear();
+        self.which_key_last.clear();
+    }
+
+    /// Swap in new font metrics (used by config hot-reload). Re-creates
+    /// the chrome buffers at the new line height + re-estimates
+    /// cell_width. Returns the new (cell_width, line_height) so the
+    /// caller can recompute the daemon-side grid size and send a
+    /// ResizeWindow. Caller must `request_redraw` after.
+    pub fn set_font(
+        &mut self,
+        logical_size: f32,
+        logical_line_height: f32,
+        family: &str,
+    ) -> (f32, f32) {
+        let family = installed_family(family);
+        if &*self.family != family {
+            // Named ↔ generic changes which faces carry `monospaced`
+            // (see `FontDb`); rebuild ours, and workers follow the bumped
+            // generation. IDs are unchanged, so glyph caches stay valid.
+            if family.is_empty() != self.family.is_empty() {
+                self.font_system = font_db(family).font_system();
+            }
+            self.slant = italic_style(family);
+            warm_faces(&mut self.font_system, family, self.slant);
+            prewarm_font_systems(family, self.slant);
+            self.family = Arc::from(family);
+            // Shaped rows bake in the face.
+            for st in self.pane_state.values_mut() {
+                for r in st.rows.iter_mut() {
+                    r.content_hash = u64::MAX;
+                    r.key = u64::MAX;
+                }
+            }
+        }
+        self.logical_font_size = logical_size;
+        self.logical_line_height = logical_line_height;
+        self.font_size = logical_size * self.scale_factor;
+        self.line_height = logical_line_height * self.scale_factor;
+        self.cell_width = estimate_cell_width(
+            &mut self.font_system,
+            self.font_size,
+            self.line_height,
+            &self.family,
+        );
+        self.palette_buffer = Buffer::new(
+            &mut self.font_system,
+            Metrics::new(self.font_size, self.line_height),
+        );
+        self.finder_buffer = Buffer::new(
+            &mut self.font_system,
+            Metrics::new(self.font_size, self.line_height),
+        );
+        self.which_key_buffer = Buffer::new(
+            &mut self.font_system,
+            Metrics::new(self.font_size, self.line_height),
+        );
+        self.help_buffer = Buffer::new(
+            &mut self.font_system,
+            Metrics::new(self.font_size, self.line_height),
+        );
+        self.title_buffer = Buffer::new(
+            &mut self.font_system,
+            Metrics::new(self.font_size, self.line_height),
+        );
+        self.cursor_buffer = Buffer::new(
+            &mut self.font_system,
+            Metrics::new(self.font_size, self.line_height),
+        );
+        self.preview_buffer = Buffer::new(
+            &mut self.font_system,
+            Metrics::new(self.font_size, self.line_height),
+        );
+        (self.cell_width, self.line_height)
+    }
+
+    /// Hit-test against the session tabs rendered in the top title
+    /// strip. Returns the session name whose tab rectangle contains
+    /// `(px, py)`. The rectangles are populated each frame the strip
+    /// draws (see the title-strip block in `render`).
+    pub fn tab_at(&self, px: f32, py: f32) -> Option<&str> {
+        for (name, [x, y, w, h]) in self.tab_bounds.iter() {
+            if px >= *x && px < *x + *w && py >= *y && py < *y + *h {
+                return Some(name.as_str());
+            }
+        }
+        None
+    }
+
+    pub fn cell_at(&self, px: f32, py: f32) -> (u16, u16) {
+        let (cols, rows) = self.grid_size();
+        let top_chrome = self.padding + self.title_strip_height();
+        let col = (((px - self.padding) / self.cell_width).floor().max(0.0) as u16)
+            .min(cols.saturating_sub(1));
+        let row = (((py - top_chrome) / self.line_height).floor().max(0.0) as u16)
+            .min(rows.saturating_sub(1));
+        (col, row)
+    }
+
+    /// Reserved height at the top for the title strip ("session · pane N/M ·
+    /// split"). Always on so users can see what they're attached to.
+    fn title_strip_height(&self) -> f32 {
+        if dial_back() {
+            return 0.0;
+        }
+        // With the traffic lights in the strip it is as tall as the
+        // native bar they are centred in.
+        (self.line_height + self.padding).max(self.chrome_top)
+    }
+
+    /// Where the which-key sheet goes and how its columns pack. Keys are
+    /// right-aligned to the widest key, descriptions padded to the
+    /// widest description, and as many such columns as fit; the sheet
+    /// grows downward from one row up to half the window.
+    fn which_key_layout(&self, wk: &WhichKeyOverlay) -> WkLayout {
+        let inner_w = (self.config.width as f32 - self.padding * 2.0).max(self.cell_width);
+        let inner_cols = (inner_w / self.cell_width).floor().max(1.0) as usize;
+        let n = wk.items.len();
+        let key_w = wk
+            .items
+            .iter()
+            .map(|i| i.key.chars().count())
+            .max()
+            .unwrap_or(1)
+            .clamp(1, 10);
+        let desc_w = wk
+            .items
+            .iter()
+            .map(|i| i.desc.chars().count())
+            .max()
+            .unwrap_or(1)
+            .clamp(1, inner_cols.saturating_sub(key_w + 3).max(1))
+            .min(36);
+        let col_w = key_w + 3 + desc_w + WK_COL_GAP;
+        let max_rows = ((self.config.height as f32 * 0.5 / self.line_height) as usize).max(1);
+        let ncols = (inner_cols / col_w).clamp(1, n.max(1));
+        let nrows = n.div_ceil(ncols).clamp(1, max_rows);
+        let panel_h = (1 + nrows) as f32 * self.line_height + self.padding * 2.0;
+        WkLayout {
+            panel_y: self.config.height as f32 - panel_h,
+            panel_h,
+            inner_cols,
+            key_w,
+            desc_w,
+            ncols,
+            nrows,
+        }
+    }
+
+    pub fn grid_size(&self) -> (u16, u16) {
+        let (cols, rows) = self.cells_in(self.config.width, self.config.height);
+        (cols.max(1), rows.max(1))
+    }
+
+    /// The grid a window of `size` would hold, or `None` when it is too
+    /// small to be a terminal at all (see `MIN_GRID`).
+    pub fn usable_grid(&self, size: winit::dpi::PhysicalSize<u32>) -> Option<(u16, u16)> {
+        usable_grid(self.cells_in(size.width, size.height))
+    }
+
+    fn cells_in(&self, width: u32, height: u32) -> (u16, u16) {
+        let chrome = (
+            self.padding * 2.0,
+            self.padding * 2.0 + self.title_strip_height(),
+        );
+        cells_in(width, height, chrome, (self.cell_width, self.line_height))
+    }
+
+    /// Drop the buffer for a pane that no longer exists in the layout.
+    pub fn drop_pane(&mut self, id: PaneId) {
+        self.pane_state.remove(&id);
+        self.image_textures.retain(|(p, _), _| *p != id);
+    }
+
+    /// Discard all cached per-pane row buffers. The next frame will rebuild
+    /// them from scratch at the current pane dimensions. Reserved for cases
+    /// where the cell width truly changes (font size, scale factor); a row
+    /// count change alone is handled in `update_pane`.
+    #[allow(dead_code)]
+    pub fn invalidate_panes(&mut self) {
+        self.pane_state.clear();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render(
+        &mut self,
+        panes: &[PaneRender],
+        win: WindowRender,
+        overlay: Option<PaletteOverlay>,
+        finder: Option<FinderOverlay>,
+        which_key: Option<WhichKeyOverlay>,
+        help: Option<HelpOverlay>,
+        decoded_images: &HashMap<(PaneId, u32), DecodedImage>,
+        window_focused: bool,
+        blink_on: bool,
+        bell_flash: bool,
+    ) -> Result<()> {
+        self.rects.clear();
+        self.overlay_rects.clear();
+        self.cursor_glyph = None;
+        // The finder and the help modal lay a full-screen scrim + card over
+        // everything. Every text area — terminal rows included — goes into
+        // one `text_renderer.render()` that runs *after* the quad pass, so
+        // grid glyphs would paint straight over the card and shred the text
+        // on it. Alpha can't fix that; the rows have to stay out of the
+        // frame entirely while a modal owns the screen.
+        let modal_covers_screen = finder.is_some() || help.is_some();
+        let trace = latency_trace();
+        let t0 = std::time::Instant::now();
+        self.stat_rows_walked = 0;
+        self.stat_rows_cached = 0;
+        self.stat_rows_walked_why = 0;
+        self.stat_reshape_us = 0;
+        self.stat_rows_reshaped = 0;
+        let mut t_panes_us = 0u64;
+        let mut t_overlays_us = 0u64;
+
+        let multi = panes.len() > 1;
+        let pane_total = panes.len();
+
+        // ---- Pre-pass: bucket decoded images by pane, sort by z so the
+        // draw order below is back-to-front, and compute the cell rect
+        // each image covers. `update_pane` reads the coverage map so
+        // glyphs and bg rects under an image are suppressed (text would
+        // otherwise overdraw the picture and the per-cell bg layer would
+        // peek through anti-aliased edges).
+        let cell_w = self.cell_width;
+        let line_h = self.line_height;
+        let mut per_pane_images: HashMap<PaneId, Vec<(u32, &DecodedImage)>> = HashMap::new();
+        for ((p, id), dec) in decoded_images.iter() {
+            // Hidden entries are `a=t`-style transmissions waiting for a
+            // later `a=p` to surface them; skip them in both coverage
+            // and draw lists.
+            if dec.hidden {
+                continue;
+            }
+            per_pane_images.entry(*p).or_default().push((*id, dec));
+        }
+        for v in per_pane_images.values_mut() {
+            v.sort_by_key(|(_, d)| d.z_index);
+        }
+        let mut coverage: HashMap<PaneId, std::collections::HashSet<(u16, u16)>> = HashMap::new();
+        for (pane_id, imgs) in per_pane_images.iter() {
+            let set = coverage.entry(*pane_id).or_default();
+            for (_, dec) in imgs {
+                let (cells_w_eff, cells_h_eff) = effective_image_cells(dec, cell_w, line_h);
+                for dy in 0..cells_h_eff {
+                    for dx in 0..cells_w_eff {
+                        set.insert((dec.place_col + dx, dec.place_row + dy));
+                    }
+                }
+            }
+        }
+
+        // Tiled cells under a visible float draw nothing; the float paints
+        // its own opaque background later in the same quad list.
+        for f in panes.iter().filter(|p| p.floating) {
+            for t in panes.iter().filter(|p| !p.floating) {
+                let (fr, tr) = (f.cell_rect, t.cell_rect);
+                let x0 = fr.x.max(tr.x);
+                let x1 = (fr.x + fr.w).min(tr.x + tr.w);
+                let y0 = fr.y.max(tr.y);
+                let y1 = (fr.y + fr.h).min(tr.y + tr.h);
+                if x0 >= x1 || y0 >= y1 {
+                    continue;
+                }
+                let set = coverage.entry(t.id).or_default();
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        set.insert((x - tr.x, y - tr.y));
+                    }
+                }
+            }
+        }
+
+        // ---- Pass 1: update each pane's buffer + collect bg rects + borders.
+        let t_panes = std::time::Instant::now();
+        for pr in panes {
+            let pane_coverage = coverage.get(&pr.id);
+            self.update_pane(
+                pr,
+                &win,
+                window_focused,
+                blink_on,
+                multi,
+                pane_total,
+                pane_coverage,
+            );
+        }
+        for pr in panes {
+            self.push_cursor_overlay(pr, window_focused, blink_on);
+        }
+        if trace {
+            t_panes_us = t_panes.elapsed().as_micros() as u64;
+        }
+        let t_overlays = std::time::Instant::now();
+
+        // ---- Pass 2: build pane text areas — one per ROW per pane.
+        let bounds_w = self.config.width as i32;
+        let bounds_h = self.config.height as i32;
+        // Grid text stops where the which-key sheet starts.
+        let wk_layout = which_key
+            .as_ref()
+            .filter(|_| overlay.is_none() && finder.is_none())
+            .map(|wk| self.which_key_layout(wk));
+        let clip_bottom = wk_layout
+            .as_ref()
+            .map(|l| l.panel_y as i32)
+            .unwrap_or(bounds_h);
+        let default_color = Color::rgb(self.theme.fg[0], self.theme.fg[1], self.theme.fg[2]);
+        let mut text_areas: Vec<TextArea> = Vec::new();
+
+        // ---- Stack title bars: a dim strip with the pane's name for each
+        // collapsed member; clicking one (handled in app) brings it up.
+        self.bar_buffers.clear();
+        for bar in win.stack_bars {
+            let mut buf = Buffer::new(
+                &mut self.font_system,
+                Metrics::new(self.font_size, self.line_height),
+            );
+            let w_px = bar.rect.w as f32 * self.cell_width;
+            buf.set_size(&mut self.font_system, Some(w_px), Some(self.line_height));
+            let dim = Color::rgb(
+                self.theme.border_inactive[0],
+                self.theme.border_inactive[1],
+                self.theme.border_inactive[2],
+            );
+            let fg = Color::rgb(self.theme.fg[0], self.theme.fg[1], self.theme.fg[2]);
+            let base = Attrs::new().family(fam(&self.family));
+            let label = format!(" {}", bar.label);
+            let pos = format!("  {}", bar.position);
+            buf.set_rich_text(
+                &mut self.font_system,
+                [
+                    (label.as_str(), base.color(fg)),
+                    (pos.as_str(), base.color(dim)),
+                ],
+                base,
+                Shaping::Advanced,
+            );
+            buf.shape_until_scroll(&mut self.font_system, false);
+            self.bar_buffers.push(buf);
+            let x = bar.rect.x as f32 * self.cell_width + self.padding;
+            let y = bar.rect.y as f32 * self.line_height + self.padding + self.title_strip_height();
+            self.rects.push(Rect {
+                x,
+                y,
+                w: w_px,
+                h: self.line_height,
+                color: self.theme.finder_select_bg,
+                alpha: 0.6,
+            });
+        }
+        for (bar, buf) in win
+            .stack_bars
+            .iter()
+            .zip(self.bar_buffers.iter())
+            .filter(|_| !modal_covers_screen)
+        {
+            text_areas.push(TextArea {
+                buffer: buf,
+                left: bar.rect.x as f32 * self.cell_width + self.padding,
+                top: bar.rect.y as f32 * self.line_height
+                    + self.padding
+                    + self.title_strip_height(),
+                scale: 1.0,
+                bounds: TextBounds {
+                    left: 0,
+                    top: 0,
+                    right: bounds_w,
+                    bottom: clip_bottom,
+                },
+                default_color,
+                custom_glyphs: &[],
+            });
+        }
+
+        for pr in panes.iter().filter(|_| !modal_covers_screen) {
+            let Some(state) = self.pane_state.get(&pr.id) else {
+                continue;
+            };
+            let pane_left = pr.cell_rect.x as f32 * self.cell_width + self.padding;
+            let pane_top =
+                pr.cell_rect.y as f32 * self.line_height + self.padding + self.title_strip_height();
+            for (row_idx, row) in state.rows.iter().enumerate() {
+                if !row.has_content {
+                    continue;
+                }
+                text_areas.push(TextArea {
+                    buffer: &row.buffer,
+                    left: pane_left,
+                    top: pane_top + row_idx as f32 * self.line_height,
+                    scale: 1.0,
+                    bounds: TextBounds {
+                        left: 0,
+                        top: 0,
+                        right: bounds_w,
+                        bottom: clip_bottom,
+                    },
+                    default_color,
+                    custom_glyphs: &[],
+                });
+            }
+        }
+
+        // ---- Title strip (top): session tab bar on the left, pane info on
+        // the right. Each session in `win.sessions` gets a tab; the one
+        // matching `win.session` is highlighted with the orange accent
+        // (theme.border_active) and dark fg (theme.bg) for contrast against
+        // the fill. Tab rects are stashed in `self.tab_bounds` so the
+        // mouse handler can hit-test via `Renderer::tab_at`.
+        self.tab_bounds.clear();
+        if !dial_back() {
+            let strip_h = self.title_strip_height();
+            let accent = self.scale_factor.max(1.0).round();
+            self.rects.push(Rect {
+                x: 0.0,
+                y: 0.0,
+                w: self.config.width as f32,
+                h: strip_h,
+                color: self.theme.palette_bg,
+                ..Default::default()
+            });
+            self.rects.push(Rect {
+                x: 0.0,
+                y: strip_h - accent,
+                w: self.config.width as f32,
+                h: accent,
+                color: self.theme.border_inactive,
+                ..Default::default()
+            });
+
+            let focused = panes.iter().find(|p| p.is_focused);
+            // Chips start right of the traffic lights when they share
+            // the strip, and the one-row band is centred in it.
+            let x0 = self.padding + self.chrome_left;
+            let (row_h, y_off) = strip_row(strip_h, self.line_height + self.padding);
+
+            // Compose the strip text. Layout: "  <tab1>    <tab2>    ...
+            // <tabN>     · <pane-info> · diff-info?". Single string +
+            // rich-text spans keep cosmic-text happy (one buffer per
+            // frame); per-tab background rects align with each label
+            // via the monospace cell_width.
+            // zellij-style: every label sits in a rounded pill — the
+            // session in green, the active tab on the accent with dark
+            // text, inactive tabs on a soft grey.
+            const TAB_PAD: usize = 1; // single-space padding inside each tab
+            const TAB_GAP: usize = 1; // spaces between tabs
+            const TAB_NAME_MAX: usize = 16;
+
+            // Build the tabs section + collect per-tab char ranges.
+            // `tab_char_ranges[i]` covers tab i's *label only* (no inner
+            // padding); the background rect extends one cell on each
+            // side via TAB_PAD.
+            let mut text = String::new();
+            // (range, kind) where kind: 0=label-inactive, 1=label-active,
+            // 2=separator/padding, 3=meta-right
+            let mut spans: Vec<(std::ops::Range<usize>, u8)> = Vec::new();
+            let mut tab_label_ranges: Vec<(std::ops::Range<usize>, bool, String)> = Vec::new();
+            let mut session_range: Option<std::ops::Range<usize>> = None;
+
+            // Session name leads the strip in its own pill, then the tabs.
+            if let Some(session) = win.session
+                && !win.tabs.is_empty()
+            {
+                let p_start = text.len();
+                text.push(' ');
+                spans.push((p_start..text.len(), 2));
+                let l_start = text.len();
+                text.push_str(session);
+                spans.push((l_start..text.len(), 1));
+                session_range = Some(l_start..text.len());
+                let p_start = text.len();
+                text.push_str("   ");
+                spans.push((p_start..text.len(), 2));
+            }
+            for (i, s) in win.tabs.iter().enumerate() {
+                if i > 0 {
+                    let g_start = text.len();
+                    for _ in 0..TAB_GAP {
+                        text.push(' ');
+                    }
+                    spans.push((g_start..text.len(), 2));
+                }
+                // Left pad
+                let p_start = text.len();
+                for _ in 0..TAB_PAD {
+                    text.push(' ');
+                }
+                spans.push((p_start..text.len(), 2));
+                // Label (truncated). Unnamed tabs carry their index as
+                // the name — show "Tab 1". A tab the user named shows
+                // just that name: the index is what the name replaced.
+                let label = if s.name.is_empty() || s.name == (i + 1).to_string() {
+                    format!("Tab {}", i + 1)
+                } else {
+                    s.name.clone()
+                };
+                let display: String = if label.chars().count() > TAB_NAME_MAX {
+                    let mut t: String = label.chars().take(TAB_NAME_MAX - 1).collect();
+                    t.push('…');
+                    t
+                } else {
+                    label
+                };
+                let is_active = s.active;
+                let l_start = text.len();
+                text.push_str(&display);
+                let l_end = text.len();
+                spans.push((l_start..l_end, if is_active { 1 } else { 0 }));
+                // Hit-box key is the tab index.
+                tab_label_ranges.push((l_start..l_end, is_active, i.to_string()));
+                // Right pad
+                let pr_start = text.len();
+                for _ in 0..TAB_PAD {
+                    text.push(' ');
+                }
+                spans.push((pr_start..text.len(), 2));
+            }
+
+            // Fallback when daemon hasn't replied yet: show the current
+            // session as a single label so the strip isn't empty.
+            if win.tabs.is_empty()
+                && let Some(s) = win.session
+            {
+                let p_start = text.len();
+                for _ in 0..TAB_PAD {
+                    text.push(' ');
+                }
+                spans.push((p_start..text.len(), 2));
+                let l_start = text.len();
+                text.push_str(s);
+                spans.push((l_start..text.len(), 1));
+                tab_label_ranges.push((l_start..text.len(), true, s.to_string()));
+                let pr_start = text.len();
+                for _ in 0..TAB_PAD {
+                    text.push(' ');
+                }
+                spans.push((pr_start..text.len(), 2));
+            }
+
+            // Pane meta on the right. We just append to the same text;
+            // it'll naturally land to the right of the tabs. If there's
+            // not enough width, cosmic-text clips on the right edge of
+            // the buffer (set_size below) and that's OK.
+            // Status chips after the tabs — key mode on the accent, ZOOM /
+            // SYNC on grey — then a dim readout of the focused pane:
+            // "<label> · pane 2 of 3", where the label is the user's name
+            // for the pane, else the shell's title (OSC 2), else nothing.
+            let mut chip_ranges: Vec<(std::ops::Range<usize>, bool)> = Vec::new();
+            let mut chips: Vec<(String, bool)> = Vec::new();
+            if let Some(m) = win.key_mode {
+                chips.push((m.to_uppercase(), true));
+            }
+            if win.zoomed {
+                chips.push(("ZOOM".into(), false));
+            }
+            if win.sync {
+                chips.push(("SYNC".into(), false));
+            }
+            if win.master {
+                let label = match win.masters {
+                    0 | 1 => "MASTER".to_string(),
+                    n => format!("MASTER×{n}"),
+                };
+                chips.push((label, false));
+            }
+            if !chips.is_empty() {
+                let g = text.len();
+                text.push_str("   ");
+                spans.push((g..text.len(), 2));
+            }
+            for (label, accent_chip) in &chips {
+                let g = text.len();
+                text.push(' ');
+                spans.push((g..text.len(), 2));
+                let l = text.len();
+                text.push_str(label);
+                spans.push((l..text.len(), 1));
+                chip_ranges.push((l..text.len(), *accent_chip));
+                let g = text.len();
+                text.push_str("  ");
+                spans.push((g..text.len(), 2));
+            }
+            // Just the focused pane's label. The old "pane 1 of 2" counter
+            // lived here too, but the pane you're typing in is already the
+            // one with the active border — the count said nothing.
+            let meta_text = match focused {
+                Some(p) => p
+                    .name
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| Some(p.term.title()).filter(|s| !s.is_empty()))
+                    .map(|l| format!("    {l}"))
+                    .unwrap_or_default(),
+                None => "    detached".to_string(),
+            };
+            let m_start = text.len();
+            text.push_str(&meta_text);
+            spans.push((m_start..text.len(), 3));
+            if let Some(staged) = win.diff_staged {
+                // Tail-truncate on char boundaries: the staged text is
+                // whatever the user selected, so a fixed byte offset
+                // could land inside a multi-byte char and panic.
+                let n_chars = staged.chars().count();
+                let shown = if n_chars > 40 {
+                    let tail: String = staged.chars().skip(n_chars - 39).collect();
+                    format!("…{tail}")
+                } else {
+                    staged.to_string()
+                };
+                let extra = format!("  ·  diff staged: {shown}  (c to cancel)");
+                let s_start = text.len();
+                text.push_str(&extra);
+                spans.push((s_start..text.len(), 3));
+            }
+            if let Some(n) = win.notice {
+                let s_start = text.len();
+                text.push_str("  ·  ");
+                spans.push((s_start..text.len(), 2));
+                let n_start = text.len();
+                text.push_str(n);
+                spans.push((n_start..text.len(), 4));
+            }
+
+            // Pills. Each label's rect extends one cell either side
+            // (TAB_PAD) and is inset from the strip edges so it reads
+            // as a chip rather than a column. Inactive tabs get a grey
+            // mixed from fg/bg so they show on any theme; the hit-boxes
+            // stay full-height so clicks near the edge still land.
+            let tab_top = 0.0;
+            let tab_h = strip_h - accent;
+            let pill_y = y_off + accent;
+            let pill_h = (row_h - accent * 3.0).max(self.line_height * 0.6);
+            let pill_r = (accent * 3.0).min(pill_h * 0.5);
+            let pad_px = TAB_PAD as f32 * self.cell_width;
+            let mix = |a: [u8; 3], b: [u8; 3], t: f32| -> [u8; 3] {
+                let m = |x: u8, y: u8| (x as f32 * t + y as f32 * (1.0 - t)).round() as u8;
+                [m(a[0], b[0]), m(a[1], b[1]), m(a[2], b[2])]
+            };
+            let inactive_bg = mix(self.theme.palette_fg, self.theme.palette_bg, 0.18);
+            if let Some(range) = &session_range {
+                let x = x0 + (range.start as f32) * self.cell_width - pad_px;
+                let w = (range.len() as f32) * self.cell_width + pad_px * 2.0;
+                push_pill(
+                    &mut self.rects,
+                    x,
+                    pill_y,
+                    w,
+                    pill_h,
+                    pill_r,
+                    self.theme.ansi[2],
+                );
+            }
+            for (range, is_active, name) in &tab_label_ranges {
+                let label_x = x0 + (range.start as f32) * self.cell_width;
+                let label_w = (range.len() as f32) * self.cell_width;
+                let rect_x = label_x - pad_px;
+                let rect_w = label_w + pad_px * 2.0;
+                let color = if *is_active {
+                    self.theme.border_active
+                } else {
+                    inactive_bg
+                };
+                push_pill(
+                    &mut self.rects,
+                    rect_x,
+                    pill_y,
+                    rect_w,
+                    pill_h,
+                    pill_r,
+                    color,
+                );
+                self.tab_bounds
+                    .push((name.clone(), [rect_x, tab_top, rect_w, tab_h]));
+            }
+            for (range, accent_chip) in &chip_ranges {
+                let x = x0 + (range.start as f32) * self.cell_width - pad_px;
+                let w = (range.len() as f32) * self.cell_width + pad_px * 2.0;
+                let color = if *accent_chip {
+                    self.theme.border_active
+                } else {
+                    inactive_bg
+                };
+                push_pill(&mut self.rects, x, pill_y, w, pill_h, pill_r, color);
+            }
+
+            // Build attrs and feed the buffer. We only rebuild the
+            // buffer when the composed text changes (matches the old
+            // `title_last` cache so we don't reshape every frame).
+            if self.title_last != text {
+                let base = Attrs::new().family(fam(&self.family));
+                let inactive_attrs = base.color(Color::rgb(
+                    self.theme.palette_fg[0],
+                    self.theme.palette_fg[1],
+                    self.theme.palette_fg[2],
+                ));
+                let active_attrs = base.color(Color::rgb(
+                    self.theme.bg[0],
+                    self.theme.bg[1],
+                    self.theme.bg[2],
+                ));
+                let sep_attrs = base.color(Color::rgba(
+                    self.theme.palette_fg[0],
+                    self.theme.palette_fg[1],
+                    self.theme.palette_fg[2],
+                    0x80,
+                ));
+                let meta_attrs = base.color(Color::rgba(
+                    self.theme.palette_fg[0],
+                    self.theme.palette_fg[1],
+                    self.theme.palette_fg[2],
+                    0xc0,
+                ));
+                let notice_attrs = base.color(Color::rgb(
+                    self.theme.palette_error_fg[0],
+                    self.theme.palette_error_fg[1],
+                    self.theme.palette_error_fg[2],
+                ));
+                self.title_buffer.set_size(
+                    &mut self.font_system,
+                    Some(self.config.width as f32 - x0 - self.padding),
+                    Some(self.line_height),
+                );
+                let spans_iter = spans.iter().map(|(r, kind)| {
+                    let attrs = match kind {
+                        0 => inactive_attrs,
+                        1 => active_attrs,
+                        2 => sep_attrs,
+                        4 => notice_attrs,
+                        _ => meta_attrs,
+                    };
+                    (&text[r.clone()], attrs)
+                });
+                self.title_buffer.set_rich_text(
+                    &mut self.font_system,
+                    spans_iter,
+                    base,
+                    Shaping::Advanced,
+                );
+                self.title_buffer
+                    .shape_until_scroll(&mut self.font_system, false);
+                self.title_last = text;
+            }
+
+            text_areas.push(TextArea {
+                buffer: &self.title_buffer,
+                left: x0,
+                top: y_off + self.padding * 0.5,
+                scale: 1.0,
+                bounds: TextBounds {
+                    left: 0,
+                    top: 0,
+                    right: bounds_w,
+                    bottom: bounds_h,
+                },
+                default_color: Color::rgb(
+                    self.theme.palette_fg[0],
+                    self.theme.palette_fg[1],
+                    self.theme.palette_fg[2],
+                ),
+                custom_glyphs: &[],
+            });
+        }
+
+        // ---- Palette overlay (bottom strip).
+        let strip_h = self.line_height + self.padding * 2.0;
+        let strip_y = self.config.height as f32 - strip_h;
+        if let Some(ov) = overlay.as_ref() {
+            // Background strip + 1-pixel top accent line. Uses bg_opacity
+            // so the palette bar shows the same wallpaper bleed as the
+            // main canvas.
+            self.rects.push(Rect {
+                x: 0.0,
+                y: strip_y,
+                w: self.config.width as f32,
+                h: strip_h,
+                color: self.theme.palette_bg,
+                alpha: self.theme.bg_opacity,
+            });
+            let accent_thickness = self.scale_factor.max(1.0).round();
+            self.rects.push(Rect {
+                x: 0.0,
+                y: strip_y,
+                w: self.config.width as f32,
+                h: accent_thickness,
+                color: self.theme.border_active,
+                ..Default::default()
+            });
+
+            // Update palette buffer text.
+            let mut prompt = String::with_capacity(2 + ov.text.len());
+            prompt.push(':');
+            prompt.push(' ');
+            prompt.push_str(ov.text);
+            let attrs_color = if ov.error.is_some() {
+                self.theme.palette_error_fg
+            } else {
+                self.theme.palette_fg
+            };
+            let attrs = Attrs::new().family(fam(&self.family)).color(Color::rgb(
+                attrs_color[0],
+                attrs_color[1],
+                attrs_color[2],
+            ));
+            self.palette_buffer.set_size(
+                &mut self.font_system,
+                Some(self.config.width as f32 - self.padding * 2.0),
+                Some(self.line_height),
+            );
+            self.palette_buffer
+                .set_text(&mut self.font_system, &prompt, attrs, Shaping::Basic);
+            self.palette_buffer
+                .shape_until_scroll(&mut self.font_system, false);
+
+            // Cursor bar within the palette text, from the shaped glyphs
+            // (a wide glyph typed into the line would shift everything
+            // after it off the cell grid). Prompt is ": " — 2 bytes.
+            let cursor_byte = 2 + ov
+                .text
+                .char_indices()
+                .nth(ov.cursor_col)
+                .map(|(i, _)| i)
+                .unwrap_or(ov.text.len());
+            let cursor_x = caret_x(&self.palette_buffer, 0, cursor_byte)
+                .map(|x| self.padding + x)
+                .unwrap_or(self.padding + (2 + ov.cursor_col) as f32 * self.cell_width);
+            let cursor_w = self.scale_factor.max(1.0).round() * 2.0;
+            if blink_on && window_focused {
+                self.rects.push(Rect {
+                    x: cursor_x,
+                    y: strip_y + self.padding,
+                    w: cursor_w,
+                    h: self.line_height,
+                    color: self.theme.cursor,
+                    ..Default::default()
+                });
+            }
+
+            text_areas.push(TextArea {
+                buffer: &self.palette_buffer,
+                left: self.padding,
+                top: strip_y + self.padding,
+                scale: 1.0,
+                bounds: TextBounds {
+                    left: 0,
+                    top: 0,
+                    right: bounds_w,
+                    bottom: bounds_h,
+                },
+                default_color: Color::rgb(
+                    self.theme.palette_fg[0],
+                    self.theme.palette_fg[1],
+                    self.theme.palette_fg[2],
+                ),
+                custom_glyphs: &[],
+            });
+        }
+
+        // ---- Finder overlay: centered popup card (matches the help overlay).
+        if let Some(fv) = finder.as_ref() {
+            // Sum the line counts of each item — sessions kind can have
+            // multi-line items (expanded pane drilldown).
+            let lines_per_item: Vec<usize> = fv
+                .visible
+                .iter()
+                .map(|s| s.lines().count().max(1))
+                .collect();
+            let result_rows: usize = lines_per_item.iter().sum::<usize>().max(1);
+            let footer_rows = if fv.footer.is_some() { 2.0 } else { 0.0 };
+            let location_rows = if fv.location.is_some() { 1.0 } else { 0.0 };
+            // location? + input + spacer + results + spacer + footer
+            let preview_lines = fv.preview.map(|p| p.lines().count().min(24)).unwrap_or(0);
+            let content_rows = (location_rows + result_rows as f32 + 3.0 + footer_rows)
+                .max(preview_lines as f32 + 3.0);
+            let card_h = content_rows * self.line_height + self.padding * 4.0;
+            let card_w = if fv.preview.is_some() {
+                (self.config.width as f32 * 0.9).min(self.cell_width * 170.0)
+            } else {
+                (self.config.width as f32 * 0.7).min(self.cell_width * 90.0)
+            };
+            // With a preview, the list takes the left half.
+            let list_w = if fv.preview.is_some() {
+                (card_w * 0.5).round()
+            } else {
+                card_w
+            };
+            let card_x = (self.config.width as f32 - card_w) / 2.0;
+            let card_y = (self.config.height as f32 - card_h) / 2.0;
+            let inner_left = card_x + self.padding * 2.0;
+            let inner_top = card_y + self.padding * 2.0;
+            let accent = self.scale_factor.max(1.0).round();
+
+            // Scrim under the card. Uses the same alpha as the main surface
+            // so the popup respects the user's transparency setting — the
+            // wallpaper bleeds through the popup the same way it does
+            // through ply's canvas.
+            self.rects.push(Rect {
+                x: 0.0,
+                y: 0.0,
+                w: self.config.width as f32,
+                h: self.config.height as f32,
+                color: self.theme.palette_bg,
+                alpha: self.theme.bg_opacity,
+            });
+            // Card body + top accent. Opaque on purpose: the scrim above
+            // still honours `bg_opacity` so the desktop shows through
+            // around the card, but text on the card needs a solid ground.
+            self.rects.push(Rect {
+                x: card_x,
+                y: card_y,
+                w: card_w,
+                h: card_h,
+                color: self.theme.finder_bg,
+                alpha: 1.0,
+            });
+            // Border on all four sides, like the help modal.
+            for (x, y, w, hh) in [
+                (card_x, card_y, card_w, accent),
+                (card_x, card_y + card_h - accent, card_w, accent),
+                (card_x, card_y, accent, card_h),
+                (card_x + card_w - accent, card_y, accent, card_h),
+            ] {
+                self.rects.push(Rect {
+                    x,
+                    y,
+                    w,
+                    h: hh,
+                    color: self.theme.border_active,
+                    ..Default::default()
+                });
+            }
+
+            // Highlight bar behind the selected result row. With expanded
+            // sessions, items above the selected one may span multiple lines —
+            // sum their heights so the bar lands on the right line. Location
+            // line (when present) pushes everything down by 1 row.
+            let location_lines = if fv.location.is_some() { 1 } else { 0 };
+            let header_rows = location_lines + 2; // location? + input + spacer
+            // Input field: a darker bar with an accent stripe, same as the
+            // help modal's search row.
+            let input_y = inner_top + location_lines as f32 * self.line_height;
+            self.rects.push(Rect {
+                x: card_x + self.padding,
+                y: input_y,
+                w: list_w - self.padding * 2.0,
+                h: self.line_height,
+                color: self.theme.bg,
+                ..Default::default()
+            });
+            self.rects.push(Rect {
+                x: card_x + self.padding,
+                y: input_y,
+                w: accent * 2.0,
+                h: self.line_height,
+                color: self.theme.border_active,
+                ..Default::default()
+            });
+            if !fv.visible.is_empty() && fv.selected_visible < fv.visible.len() {
+                let preceding_lines: usize = lines_per_item.iter().take(fv.selected_visible).sum();
+                let row_y = inner_top + (preceding_lines + header_rows) as f32 * self.line_height;
+                self.rects.push(Rect {
+                    x: card_x,
+                    y: row_y,
+                    w: list_w,
+                    h: self.line_height,
+                    color: self.theme.finder_select_bg,
+                    ..Default::default()
+                });
+            }
+
+            // Build the finder content as styled spans. Style tags:
+            //   0 = default fg, 1 = dim (border_inactive), 2 = accent flame
+            //   3 = number (amber), 4 = match (bright red), 5 = prompt (ember)
+            let mut content = String::new();
+            let mut ranges: Vec<(std::ops::Range<usize>, u8)> = Vec::new();
+            let location_lines: usize = if let Some(loc) = fv.location {
+                push_span("in ", 1, &mut content, &mut ranges);
+                push_span(loc, 2, &mut content, &mut ranges);
+                push_span("\n", 1, &mut content, &mut ranges);
+                1
+            } else {
+                0
+            };
+            let prompt_prefix = match fv.rename_kind {
+                Some(kind) => format!("rename {kind} → "),
+                None => format!(":{} ", fv.kind_label),
+            };
+            push_span(&prompt_prefix, 5, &mut content, &mut ranges);
+            // The cursor's byte offset within the input line, for placing
+            // the bar once the line is shaped.
+            let cursor_byte = prompt_prefix.len()
+                + fv.input
+                    .char_indices()
+                    .nth(fv.cursor_col)
+                    .map(|(i, _)| i)
+                    .unwrap_or(fv.input.len());
+            push_span(fv.input, 0, &mut content, &mut ranges);
+            if fv.rename_kind.is_none() {
+                let count_str = format!("   [{}/{}]", fv.total_matches, fv.total_items);
+                push_span(&count_str, 1, &mut content, &mut ranges);
+            }
+            push_span("\n\n", 1, &mut content, &mut ranges);
+            if let Some(kind) = fv.rename_kind {
+                push_span(
+                    &format!("  (edit the {kind} name, then Enter)"),
+                    1,
+                    &mut content,
+                    &mut ranges,
+                );
+            } else if fv.visible.is_empty() && fv.pending {
+                push_span("  ", 1, &mut content, &mut ranges);
+                push_span("scanning…", 3, &mut content, &mut ranges);
+            } else if fv.visible.is_empty() {
+                push_span(
+                    "  (no matches — Enter to create with this name)",
+                    1,
+                    &mut content,
+                    &mut ranges,
+                );
+            } else {
+                for (i, line) in fv.visible.iter().enumerate() {
+                    if i > 0 {
+                        push_span("\n", 0, &mut content, &mut ranges);
+                    }
+                    let selected = i == fv.selected_visible;
+                    let mark = if selected { "▶ " } else { "  " };
+                    let line_start = ranges.len();
+                    push_span(
+                        mark,
+                        if selected { 2 } else { 1 },
+                        &mut content,
+                        &mut ranges,
+                    );
+                    match fv.kind {
+                        FinderKindHint::Files => style_file_line(line, &mut content, &mut ranges),
+                        FinderKindHint::Ripgrep => style_rg_line(line, &mut content, &mut ranges),
+                        FinderKindHint::Sessions => {
+                            style_session_line(line, &mut content, &mut ranges)
+                        }
+                        FinderKindHint::Rename | FinderKindHint::Themes | FinderKindHint::Fonts => {
+                            push_span(line, 0, &mut content, &mut ranges)
+                        }
+                    }
+                    // The highlighted row sits on the accent bar: dark bold
+                    // text there, whatever colours the line was given.
+                    if selected {
+                        for (_, kind) in ranges[line_start..].iter_mut() {
+                            *kind = 6;
+                        }
+                    }
+                }
+            }
+            if let Some(f) = fv.footer {
+                push_span("\n\n  ", 1, &mut content, &mut ranges);
+                push_span(f, 1, &mut content, &mut ranges);
+            }
+
+            let base = Attrs::new().family(fam(&self.family));
+            let default_attrs = base.color(Color::rgb(
+                self.theme.finder_fg[0],
+                self.theme.finder_fg[1],
+                self.theme.finder_fg[2],
+            ));
+            // Dim = 70% of the way to fg, mixed against the CARD's ground
+            // (finder_bg), not the window bg — the old 50/50-against-bg
+            // rule made secondary text on the card wash out.
+            let dim_attrs = base.color(Color::rgb(
+                dim_on_card(self.theme.palette_fg[0], self.theme.finder_bg[0]),
+                dim_on_card(self.theme.palette_fg[1], self.theme.finder_bg[1]),
+                dim_on_card(self.theme.palette_fg[2], self.theme.finder_bg[2]),
+            ));
+            let accent_attrs = base.color(Color::rgb(
+                self.theme.border_active[0],
+                self.theme.border_active[1],
+                self.theme.border_active[2],
+            ));
+            let num_attrs = base.color(Color::rgb(
+                self.theme.ansi[3][0],
+                self.theme.ansi[3][1],
+                self.theme.ansi[3][2],
+            ));
+            let match_attrs = base.color(Color::rgb(
+                self.theme.ansi[1][0],
+                self.theme.ansi[1][1],
+                self.theme.ansi[1][2],
+            ));
+            // Prompt in the accent (not the cursor colour — on themes where
+            // the two differ the popups looked like two different apps).
+            let prompt_attrs = base
+                .color(Color::rgb(
+                    self.theme.border_active[0],
+                    self.theme.border_active[1],
+                    self.theme.border_active[2],
+                ))
+                .weight(Weight::BOLD);
+            self.finder_buffer.set_size(
+                &mut self.font_system,
+                Some(list_w - self.padding * 4.0),
+                Some(card_h - self.padding * 4.0),
+            );
+            let on_select_attrs = base
+                .color(Color::rgb(
+                    self.theme.bg[0],
+                    self.theme.bg[1],
+                    self.theme.bg[2],
+                ))
+                .weight(Weight::BOLD);
+            let spans_iter = ranges.iter().map(|(r, kind)| {
+                let attrs = match kind {
+                    0 => default_attrs,
+                    1 => dim_attrs,
+                    2 => accent_attrs,
+                    3 => num_attrs,
+                    4 => match_attrs,
+                    6 => on_select_attrs,
+                    _ => prompt_attrs,
+                };
+                (&content[r.clone()], attrs)
+            });
+            self.finder_buffer.set_rich_text(
+                &mut self.font_system,
+                spans_iter,
+                base,
+                Shaping::Advanced,
+            );
+            self.finder_buffer
+                .shape_until_scroll(&mut self.font_system, false);
+
+            // Cursor bar in the input line — shifted down when a location
+            // line is shown. Placed from the shaped glyphs, not a cell
+            // count: the prompt's `→` is a cell and a half wide in some
+            // monospace fonts (Iosevka), which pushed the typed name half
+            // a cell right of where the grid math put the bar, so the
+            // bar sat on the last letter and the name looked uneditable.
+            let fallback_x = inner_left
+                + (prompt_prefix.chars().count() + fv.cursor_col) as f32 * self.cell_width;
+            let cursor_x = caret_x(&self.finder_buffer, location_lines, cursor_byte)
+                .map(|x| inner_left + x)
+                .unwrap_or(fallback_x);
+            let cursor_y = inner_top + location_lines as f32 * self.line_height;
+            let cursor_w = accent * 2.0;
+            if blink_on && window_focused {
+                self.rects.push(Rect {
+                    x: cursor_x,
+                    y: cursor_y,
+                    w: cursor_w,
+                    h: self.line_height,
+                    color: self.theme.cursor,
+                    ..Default::default()
+                });
+            }
+
+            text_areas.push(TextArea {
+                buffer: &self.finder_buffer,
+                left: inner_left,
+                top: inner_top,
+                scale: 1.0,
+                bounds: TextBounds {
+                    left: card_x as i32,
+                    top: card_y as i32,
+                    right: (card_x + list_w) as i32,
+                    bottom: (card_y + card_h) as i32,
+                },
+                default_color: Color::rgb(
+                    self.theme.finder_fg[0],
+                    self.theme.finder_fg[1],
+                    self.theme.finder_fg[2],
+                ),
+                custom_glyphs: &[],
+            });
+
+            if let Some(preview) = fv.preview {
+                let split_x = card_x + list_w;
+                self.rects.push(Rect {
+                    x: split_x,
+                    y: card_y + accent,
+                    w: accent,
+                    h: card_h - accent,
+                    color: self.theme.border_inactive,
+                    ..Default::default()
+                });
+                let preview_left = split_x + self.padding * 2.0;
+                self.preview_buffer.set_size(
+                    &mut self.font_system,
+                    Some(card_w - list_w - self.padding * 4.0),
+                    Some(card_h - self.padding * 4.0),
+                );
+                self.preview_buffer.set_text(
+                    &mut self.font_system,
+                    preview,
+                    default_attrs,
+                    Shaping::Basic,
+                );
+                self.preview_buffer
+                    .shape_until_scroll(&mut self.font_system, false);
+                text_areas.push(TextArea {
+                    buffer: &self.preview_buffer,
+                    left: preview_left,
+                    top: inner_top,
+                    scale: 1.0,
+                    bounds: TextBounds {
+                        left: split_x as i32,
+                        top: card_y as i32,
+                        right: (card_x + card_w) as i32,
+                        bottom: (card_y + card_h) as i32,
+                    },
+                    default_color: Color::rgb(
+                        self.theme.finder_fg[0],
+                        self.theme.finder_fg[1],
+                        self.theme.finder_fg[2],
+                    ),
+                    custom_glyphs: &[],
+                });
+            }
+        }
+
+        // ---- Which-key sheet. Header row names the level and says how
+        // to leave; below it the level's keys in alphabetical columns,
+        // filled top to bottom like doom's popup. The grid text under it
+        // was clipped in pass 2, so the sheet can be as translucent as the
+        // palette without glyphs bleeding through.
+        if let (Some(wk), Some(l)) = (which_key.as_ref(), wk_layout.as_ref()) {
+            self.rects.push(Rect {
+                x: 0.0,
+                y: l.panel_y,
+                w: self.config.width as f32,
+                h: l.panel_h,
+                color: self.theme.palette_bg,
+                alpha: self.theme.bg_opacity,
+            });
+            let accent = self.scale_factor.max(1.0).round();
+            self.rects.push(Rect {
+                x: 0.0,
+                y: l.panel_y,
+                w: self.config.width as f32,
+                h: accent,
+                color: self.theme.border_active,
+                ..Default::default()
+            });
+
+            // Styles: 0 key (accent bold), 1 arrow (dim), 2 desc, 3 dim,
+            // 4 title (accent bold), 5 prefix desc.
+            let mut text = String::new();
+            let mut ranges: Vec<(std::ops::Range<usize>, u8)> = Vec::new();
+            let mut push = |s: &str, style: u8| {
+                let start = text.len();
+                text.push_str(s);
+                ranges.push((start..text.len(), style));
+            };
+            let title_len = wk.title.chars().count();
+            let footer_len = wk.footer.chars().count();
+            let title: String = if title_len + 2 + footer_len > l.inner_cols {
+                wk.title
+                    .chars()
+                    .take(l.inner_cols.saturating_sub(footer_len + 3))
+                    .chain(std::iter::once('…'))
+                    .collect()
+            } else {
+                wk.title.to_string()
+            };
+            push(&title, 4);
+            let gap = l
+                .inner_cols
+                .saturating_sub(title.chars().count() + footer_len)
+                .max(2);
+            push(&" ".repeat(gap), 3);
+            push(wk.footer, 3);
+            push("\n", 3);
+            for r in 0..l.nrows {
+                for c in 0..l.ncols {
+                    let Some(it) = wk.items.get(c * l.nrows + r) else {
+                        continue;
+                    };
+                    let key_len = it.key.chars().count();
+                    push(&" ".repeat(l.key_w.saturating_sub(key_len)), 3);
+                    push(it.key, 0);
+                    push(" → ", 1);
+                    let desc: String = if it.desc.chars().count() > l.desc_w {
+                        it.desc
+                            .chars()
+                            .take(l.desc_w.saturating_sub(1))
+                            .chain(std::iter::once('…'))
+                            .collect()
+                    } else {
+                        it.desc.to_string()
+                    };
+                    let desc_len = desc.chars().count();
+                    push(&desc, if it.prefix { 5 } else { 2 });
+                    if c + 1 < l.ncols {
+                        push(
+                            &" ".repeat(l.desc_w.saturating_sub(desc_len) + WK_COL_GAP),
+                            3,
+                        );
+                    }
+                }
+                if r + 1 < l.nrows {
+                    push("\n", 3);
+                }
+            }
+
+            let key_color = Color::rgb(
+                self.theme.border_active[0],
+                self.theme.border_active[1],
+                self.theme.border_active[2],
+            );
+            let desc_color = Color::rgb(
+                self.theme.palette_fg[0],
+                self.theme.palette_fg[1],
+                self.theme.palette_fg[2],
+            );
+            let dim_color = Color::rgba(
+                self.theme.palette_fg[0],
+                self.theme.palette_fg[1],
+                self.theme.palette_fg[2],
+                0x80,
+            );
+            let prefix_color = Color::rgb(
+                self.theme.ansi[13][0],
+                self.theme.ansi[13][1],
+                self.theme.ansi[13][2],
+            );
+            let base = Attrs::new().family(fam(&self.family));
+
+            // Reshape only when the level or the width changes: with the
+            // sheet up the frame is otherwise an idle blink.
+            let mut sheet_key = format!("{}\u{0}{}\u{0}", self.config.width, text);
+            sheet_key.extend(ranges.iter().map(|(_, k)| char::from(b'0' + k)));
+            if self.which_key_last != sheet_key {
+                self.which_key_buffer.set_size(
+                    &mut self.font_system,
+                    Some(self.config.width as f32 - self.padding * 2.0),
+                    Some(l.panel_h),
+                );
+                self.which_key_buffer
+                    .set_wrap(&mut self.font_system, glyphon::cosmic_text::Wrap::None);
+                let spans_iter = ranges.iter().map(|(r, kind)| {
+                    let attrs = match kind {
+                        0 => base.color(key_color).weight(Weight::BOLD),
+                        2 => base.color(desc_color),
+                        4 => base.color(key_color).weight(Weight::BOLD),
+                        5 => base.color(prefix_color).weight(Weight::BOLD),
+                        _ => base.color(dim_color),
+                    };
+                    (&text[r.clone()], attrs)
+                });
+                self.which_key_buffer.set_rich_text(
+                    &mut self.font_system,
+                    spans_iter,
+                    base,
+                    Shaping::Advanced,
+                );
+                self.which_key_buffer
+                    .shape_until_scroll(&mut self.font_system, false);
+                self.which_key_last = sheet_key;
+            }
+
+            text_areas.push(TextArea {
+                buffer: &self.which_key_buffer,
+                left: self.padding,
+                top: l.panel_y + self.padding,
+                scale: 1.0,
+                bounds: TextBounds {
+                    left: 0,
+                    top: l.panel_y as i32,
+                    right: bounds_w,
+                    bottom: bounds_h,
+                },
+                default_color: desc_color,
+                custom_glyphs: &[],
+            });
+        }
+
+        // ---- Help overlay: fixed-size modal — bordered card, search field
+        // on top, category sidebar on the left, and the selected category's
+        // entries (or the fuzzy matches across every category) on the right.
+        // The app does the filtering; this just lays rows out and scrolls.
+        // The card reports its scroll bounds back so key/wheel input can be
+        // clamped against what actually fit this frame.
+        if let Some(h) = help.as_ref() {
+            let searching = !h.query.is_empty();
+
+            // ---- Geometry. Standard size: 80% of the window (capped at 110
+            // columns) by ~70% of the height (capped at 26 body rows), so the
+            // card looks the same whatever category is showing.
+            let accent = self.scale_factor.max(1.0).round();
+            let card_w = (self.config.width as f32 * 0.8).min(self.cell_width * 110.0);
+            let inner_w = card_w - self.padding * 4.0;
+            let inner_cols = ((inner_w / self.cell_width).floor() as usize).max(30);
+            // title, search, blank, blank, footer
+            const FIXED_ROWS: usize = 5;
+            let want_h = self.config.height as f32 * 0.7;
+            let body_rows = ((((want_h - self.padding * 4.0) / self.line_height).floor() as usize)
+                .saturating_sub(FIXED_ROWS))
+            .clamp(8, 26);
+            let inner_rows = FIXED_ROWS + body_rows;
+            let card_h = inner_rows as f32 * self.line_height + self.padding * 4.0;
+            let card_x = ((self.config.width as f32 - card_w) / 2.0).round();
+            let card_y = ((self.config.height as f32 - card_h) / 2.0).round();
+            let inner_left = card_x + self.padding * 2.0;
+            let inner_top = card_y + self.padding * 2.0;
+            // Sidebar: wide enough for the longest title plus a count.
+            let side_cols = h
+                .categories
+                .iter()
+                .map(|c| c.title.chars().count() + 7)
+                .max()
+                .unwrap_or(12)
+                .clamp(12, inner_cols / 3);
+            // " │ " divider between sidebar and body.
+            let body_left_col = side_cols + 3;
+            let body_cols = inner_cols.saturating_sub(body_left_col).max(20);
+
+            // Styles: 0 accent bold (title, section, chord), 2 fg (desc),
+            // 3 dim, 4 fg bold (live query), 5 coral bold (fuzzy hit),
+            // 6 selected sidebar row (fg bold on the accent bar).
+            // Push `s` styled, with the chars at `hl` in the match style.
+            fn push_hl(row: &mut Vec<(String, u8)>, s: &str, style: u8, hl: &[usize]) {
+                if hl.is_empty() {
+                    row.push((s.to_string(), style));
+                    return;
+                }
+                let mut cur = String::new();
+                let mut cur_style = style;
+                for (i, ch) in s.chars().enumerate() {
+                    let st = if hl.binary_search(&i).is_ok() {
+                        5
+                    } else {
+                        style
+                    };
+                    if st != cur_style && !cur.is_empty() {
+                        row.push((std::mem::take(&mut cur), cur_style));
+                    }
+                    cur_style = st;
+                    cur.push(ch);
+                }
+                if !cur.is_empty() {
+                    row.push((cur, cur_style));
+                }
+            }
+            // Word-wrap by cell count (monospace: one char ≈ one cell).
+            // Returns (line, char offset of the line's start in `s`).
+            fn wrap_cols(s: &str, cols: usize) -> Vec<(String, usize)> {
+                let mut out = Vec::new();
+                let mut cur = String::new();
+                let mut cur_len = 0usize;
+                let mut cur_start = 0usize;
+                let mut pos = 0usize;
+                for word in s.split(' ') {
+                    let wl = word.chars().count();
+                    if cur_len > 0 && cur_len + 1 + wl > cols {
+                        out.push((std::mem::take(&mut cur), cur_start));
+                        cur_len = 0;
+                        cur_start = pos;
+                    }
+                    if cur_len > 0 {
+                        cur.push(' ');
+                        cur_len += 1;
+                    }
+                    cur.push_str(word);
+                    cur_len += wl;
+                    pos += wl + 1;
+                }
+                if !cur.is_empty() || out.is_empty() {
+                    out.push((cur, cur_start));
+                }
+                out
+            }
+
+            // ---- Body rows as styled spans (body column only).
+            let mut rows: Vec<Vec<(String, u8)>> = Vec::new();
+            if h.rows.is_empty() {
+                let msg = if searching {
+                    format!("no matches for “{}”", h.query)
+                } else {
+                    "nothing in this category".to_string()
+                };
+                rows.push(vec![(msg, 3)]);
+            }
+            // Truncate `s` to `cols` cells with a trailing ellipsis.
+            fn clip(s: &str, cols: usize) -> String {
+                if s.chars().count() <= cols {
+                    s.to_string()
+                } else {
+                    s.chars()
+                        .take(cols.saturating_sub(1))
+                        .chain(std::iter::once('…'))
+                        .collect()
+                }
+            }
+            // Line range [start, end) of the expanded hit, for the
+            // highlight bar and scroll-follow.
+            let mut sel_lines: (usize, usize) = (0, 0);
+            if searching {
+                // fzf-style: one line per hit — chord, two spaces,
+                // description — clipped to the row, no column alignment
+                // (long recipe labels would otherwise push every
+                // description off the right edge). The category sits in a
+                // fixed-width dim column on the right so tags line up.
+                let tag_cols = h
+                    .categories
+                    .iter()
+                    .map(|c| c.title.chars().count())
+                    .max()
+                    .unwrap_or(0)
+                    .min(body_cols / 3);
+                let text_cols = body_cols.saturating_sub(tag_cols + 2).max(10);
+                let cursor = h.cursor.min(h.rows.len().saturating_sub(1));
+                for (i, r) in h.rows.iter().enumerate() {
+                    let tag = clip(r.category.unwrap_or(""), tag_cols);
+                    if i == cursor {
+                        // Expanded: "▸ chord" on the first line, then the
+                        // full description word-wrapped underneath.
+                        sel_lines.0 = rows.len();
+                        let mut row: Vec<(String, u8)> = Vec::new();
+                        row.push(("▸ ".to_string(), 0));
+                        let key = clip(r.key, text_cols.saturating_sub(2));
+                        push_hl(&mut row, &key, 0, r.key_hl);
+                        let used = 2 + key.chars().count();
+                        let gap = body_cols.saturating_sub(used + tag.chars().count()).max(2);
+                        row.push((" ".repeat(gap), 3));
+                        row.push((tag, 3));
+                        rows.push(row);
+                        for (l, off) in wrap_cols(r.desc, text_cols.saturating_sub(2)) {
+                            let mut row: Vec<(String, u8)> = Vec::new();
+                            row.push(("  ".to_string(), 3));
+                            let hl: Vec<usize> = r
+                                .desc_hl
+                                .iter()
+                                .filter_map(|&i| i.checked_sub(off))
+                                .filter(|&i| i < l.chars().count())
+                                .collect();
+                            push_hl(&mut row, &l, 2, &hl);
+                            rows.push(row);
+                        }
+                        sel_lines.1 = rows.len();
+                        continue;
+                    }
+                    let mut row: Vec<(String, u8)> = Vec::new();
+                    row.push(("  ".to_string(), 3));
+                    let key = clip(r.key, text_cols.saturating_sub(2));
+                    let key_len = key.chars().count();
+                    push_hl(&mut row, &key, 0, r.key_hl);
+                    let rest = text_cols.saturating_sub(key_len + 4);
+                    let mut used = 2 + key_len;
+                    if rest >= 4 {
+                        let desc = clip(r.desc, rest);
+                        row.push(("  ".to_string(), 3));
+                        push_hl(&mut row, &desc, 2, r.desc_hl);
+                        used += 2 + desc.chars().count();
+                    }
+                    let gap = body_cols.saturating_sub(used + tag.chars().count()).max(2);
+                    row.push((" ".repeat(gap), 3));
+                    row.push((tag, 3));
+                    rows.push(row);
+                }
+            } else {
+                // Browse: two aligned columns, descriptions word-wrapped
+                // under their own column.
+                let key_cols = h
+                    .rows
+                    .iter()
+                    .map(|r| r.key.chars().count())
+                    .max()
+                    .unwrap_or(0)
+                    .min(body_cols / 2);
+                let desc_cols = body_cols.saturating_sub(key_cols + 2).max(10);
+                for r in h.rows {
+                    let key = clip(r.key, key_cols);
+                    let pad = key_cols.saturating_sub(key.chars().count());
+                    let lines = wrap_cols(r.desc, desc_cols);
+                    for (i, (l, _)) in lines.iter().enumerate() {
+                        let mut row: Vec<(String, u8)> = Vec::new();
+                        if i == 0 {
+                            row.push((key.clone(), 0));
+                            row.push((" ".repeat(pad + 2), 3));
+                        } else {
+                            row.push((" ".repeat(key_cols + 2), 3));
+                        }
+                        row.push((l.clone(), 2));
+                        rows.push(row);
+                    }
+                }
+            }
+
+            // Clamp the scroll against what fits and publish the bounds.
+            // While searching the scroll follows the cursor instead of the
+            // app's value.
+            let max_scroll = rows.len().saturating_sub(body_rows);
+            let scroll = if searching {
+                let mut sc = self.help_search_scroll;
+                if sel_lines.0 < sc {
+                    sc = sel_lines.0;
+                } else if sel_lines.1 > sc + body_rows {
+                    sc = sel_lines.1.saturating_sub(body_rows);
+                }
+                sc.min(max_scroll)
+            } else {
+                h.scroll.min(max_scroll)
+            };
+            self.help_search_scroll = if searching { scroll } else { 0 };
+            self.help_scroll_max = max_scroll;
+            self.help_page_rows = body_rows;
+            self.help_hit_count = if searching { h.rows.len() } else { 0 };
+
+            // ---- Rects: scrim, card, four-sided border, search field,
+            // sidebar selection bar.
+            self.rects.push(Rect {
+                x: 0.0,
+                y: 0.0,
+                w: self.config.width as f32,
+                h: self.config.height as f32,
+                color: self.theme.palette_bg,
+                alpha: self.theme.bg_opacity,
+            });
+            // Opaque card — see the finder's note above.
+            self.rects.push(Rect {
+                x: card_x,
+                y: card_y,
+                w: card_w,
+                h: card_h,
+                color: self.theme.finder_bg,
+                alpha: 1.0,
+            });
+            for (x, y, w, hh) in [
+                (card_x, card_y, card_w, accent),
+                (card_x, card_y + card_h - accent, card_w, accent),
+                (card_x, card_y, accent, card_h),
+                (card_x + card_w - accent, card_y, accent, card_h),
+            ] {
+                self.rects.push(Rect {
+                    x,
+                    y,
+                    w,
+                    h: hh,
+                    color: self.theme.border_active,
+                    ..Default::default()
+                });
+            }
+            let search_y = inner_top + self.line_height;
+            self.rects.push(Rect {
+                x: inner_left - self.padding,
+                y: search_y,
+                w: inner_w + self.padding * 2.0,
+                h: self.line_height,
+                color: self.theme.bg,
+                ..Default::default()
+            });
+            self.rects.push(Rect {
+                x: inner_left - self.padding,
+                y: search_y,
+                w: accent * 2.0,
+                h: self.line_height,
+                color: self.theme.border_active,
+                ..Default::default()
+            });
+            let body_top = inner_top + 3.0 * self.line_height;
+            // Bar behind the expanded hit while searching (only the
+            // visible part of it).
+            if searching && !h.rows.is_empty() && sel_lines.1 > sel_lines.0 {
+                let first = sel_lines.0.max(scroll);
+                let last = sel_lines.1.min(scroll + body_rows);
+                if last > first {
+                    self.rects.push(Rect {
+                        x: inner_left + body_left_col as f32 * self.cell_width - self.padding,
+                        y: body_top + (first - scroll) as f32 * self.line_height,
+                        w: body_cols as f32 * self.cell_width + self.padding * 2.0,
+                        h: (last - first) as f32 * self.line_height,
+                        color: self.theme.border_inactive,
+                        ..Default::default()
+                    });
+                }
+            }
+            if !searching && h.selected < h.categories.len().min(body_rows) {
+                self.rects.push(Rect {
+                    x: inner_left - self.padding,
+                    y: body_top + h.selected as f32 * self.line_height,
+                    w: side_cols as f32 * self.cell_width + self.padding,
+                    h: self.line_height,
+                    color: self.theme.finder_select_bg,
+                    ..Default::default()
+                });
+            }
+
+            // ---- Text.
+            let pad_between = |left: usize, right: usize| -> String {
+                " ".repeat(inner_cols.saturating_sub(left + right).max(1))
+            };
+            let mut text = String::new();
+            let mut ranges: Vec<(std::ops::Range<usize>, u8)> = Vec::new();
+            let mut push = |s: &str, kind: u8| push_span(s, kind, &mut text, &mut ranges);
+
+            // Row 0: title, entry count on the right.
+            let title = "plyterm help";
+            let count = format!("{} entries", h.total);
+            push(title, 0);
+            push(
+                &pad_between(title.chars().count(), count.chars().count()),
+                3,
+            );
+            push(&count, 3);
+            push("\n", 3);
+            // Row 1: search input with a cursor; hit count on the right while
+            // a query is active.
+            let prompt = " ▸ ";
+            push(prompt, 0);
+            let shown: usize = h.categories.iter().map(|c| c.count).sum();
+            let right = if searching {
+                format!("{shown}/{} ", h.total)
+            } else {
+                String::new()
+            };
+            let left_len = if searching {
+                push(h.query, 4);
+                push("▏", 0);
+                prompt.chars().count() + h.query.chars().count() + 1
+            } else {
+                let placeholder = "type to search (fuzzy, fzf-style)";
+                push(placeholder, 3);
+                prompt.chars().count() + placeholder.chars().count()
+            };
+            push(&pad_between(left_len, right.chars().count()), 3);
+            push(&right, 3);
+            push("\n", 3);
+            push("\n", 3);
+            // Body: sidebar cell | divider | body row, for each body row.
+            for i in 0..body_rows {
+                let mut used = 0usize;
+                if let Some(c) = h.categories.get(i) {
+                    let sel = !searching && i == h.selected;
+                    let title_max = side_cols.saturating_sub(6);
+                    let t: String = if c.title.chars().count() > title_max {
+                        c.title
+                            .chars()
+                            .take(title_max.saturating_sub(1))
+                            .chain(std::iter::once('…'))
+                            .collect()
+                    } else {
+                        c.title.to_string()
+                    };
+                    let n = format!("{}", c.count);
+                    let gap = side_cols.saturating_sub(1 + t.chars().count() + n.chars().count());
+                    let style = if sel {
+                        6
+                    } else if searching && c.count == 0 {
+                        3
+                    } else {
+                        2
+                    };
+                    push(" ", style);
+                    push(&t, style);
+                    push(&" ".repeat(gap), style);
+                    push(&n, if sel { 6 } else { 3 });
+                    used = side_cols;
+                }
+                push(&" ".repeat(side_cols.saturating_sub(used)), 3);
+                push(" │ ", 3);
+                if let Some(row) = rows.get(scroll + i) {
+                    for (s, kind) in row {
+                        push(s, *kind);
+                    }
+                }
+                push("\n", 3);
+            }
+            push("\n", 3);
+            // Footer: key hints left, scroll position right.
+            let hints = if searching {
+                "↑↓ PgUp PgDn move · Backspace edit · Esc close"
+            } else {
+                "↑↓ ←→ Tab category · PgUp PgDn scroll · type to search · Esc close"
+            };
+            let pos = if max_scroll > 0 {
+                format!("{}–{} of {}", scroll + 1, scroll + body_rows, rows.len())
+            } else {
+                String::new()
+            };
+            push(hints, 3);
+            push(&pad_between(hints.chars().count(), pos.chars().count()), 3);
+            push(&pos, 3);
+
+            let key_color = Color::rgb(
+                self.theme.border_active[0],
+                self.theme.border_active[1],
+                self.theme.border_active[2],
+            );
+            let desc_color = Color::rgb(
+                self.theme.palette_fg[0],
+                self.theme.palette_fg[1],
+                self.theme.palette_fg[2],
+            );
+            let dim_color = Color::rgb(
+                dim_on_card(self.theme.palette_fg[0], self.theme.finder_bg[0]),
+                dim_on_card(self.theme.palette_fg[1], self.theme.finder_bg[1]),
+                dim_on_card(self.theme.palette_fg[2], self.theme.finder_bg[2]),
+            );
+            let match_color = Color::rgb(
+                self.theme.ansi[1][0],
+                self.theme.ansi[1][1],
+                self.theme.ansi[1][2],
+            );
+            let on_select = Color::rgb(self.theme.bg[0], self.theme.bg[1], self.theme.bg[2]);
+            let base = Attrs::new().family(fam(&self.family));
+            let spans_iter = ranges.iter().map(|(r, kind)| {
+                let attrs = match kind {
+                    0 => base.color(key_color).weight(Weight::BOLD),
+                    2 => base.color(desc_color),
+                    4 => base.color(desc_color).weight(Weight::BOLD),
+                    5 => base.color(match_color).weight(Weight::BOLD),
+                    6 => base.color(on_select).weight(Weight::BOLD),
+                    _ => base.color(dim_color),
+                };
+                (&text[r.clone()], attrs)
+            });
+            self.help_buffer.set_size(
+                &mut self.font_system,
+                Some(inner_w),
+                Some(card_h - self.padding * 2.0),
+            );
+            // One logical row per line: wrapping is done by hand above so
+            // the row count (and therefore the scroll maths) stays exact.
+            self.help_buffer
+                .set_wrap(&mut self.font_system, glyphon::cosmic_text::Wrap::None);
+            self.help_buffer.set_rich_text(
+                &mut self.font_system,
+                spans_iter,
+                base,
+                Shaping::Advanced,
+            );
+            self.help_buffer
+                .shape_until_scroll(&mut self.font_system, false);
+
+            text_areas.push(TextArea {
+                buffer: &self.help_buffer,
+                left: inner_left,
+                top: inner_top,
+                scale: 1.0,
+                bounds: TextBounds {
+                    left: card_x as i32,
+                    top: card_y as i32,
+                    right: (card_x + card_w) as i32,
+                    bottom: (card_y + card_h) as i32,
+                },
+                default_color: desc_color,
+                custom_glyphs: &[],
+            });
+        }
+
+        // Bell flash: paint a thick border accent for ~120ms after a BEL.
+        if bell_flash {
+            let t = (self.scale_factor * 4.0).max(4.0).round();
+            let w = self.config.width as f32;
+            let h = self.config.height as f32;
+            let c = self.theme.border_active;
+            self.rects.push(Rect {
+                x: 0.0,
+                y: 0.0,
+                w,
+                h: t,
+                color: c,
+                ..Default::default()
+            });
+            self.rects.push(Rect {
+                x: 0.0,
+                y: h - t,
+                w,
+                h: t,
+                color: c,
+                ..Default::default()
+            });
+            self.rects.push(Rect {
+                x: 0.0,
+                y: 0.0,
+                w: t,
+                h,
+                color: c,
+                ..Default::default()
+            });
+            self.rects.push(Rect {
+                x: w - t,
+                y: 0.0,
+                w: t,
+                h,
+                color: c,
+                ..Default::default()
+            });
+        }
+
+        self.viewport.update(
+            &self.queue,
+            Resolution {
+                width: self.config.width,
+                height: self.config.height,
+            },
+        );
+
+        self.quads.update(
+            &self.device,
+            &self.queue,
+            self.config.width as f32,
+            self.config.height as f32,
+            &self.rects,
+            self.apply_srgb,
+        );
+        // The cursor layer renders after the text pass, so the block cursor
+        // would sit on top of a modal card too.
+        // The cursor must not poke through the which-key sheet either.
+        if wk_layout.is_some() {
+            let clip = clip_bottom as f32;
+            self.overlay_rects.retain(|r| r.y + r.h <= clip);
+        }
+        let overlay_rects: &[Rect] = if modal_covers_screen {
+            &[]
+        } else {
+            &self.overlay_rects
+        };
+        self.overlay_quads.update(
+            &self.device,
+            &self.queue,
+            self.config.width as f32,
+            self.config.height as f32,
+            overlay_rects,
+            self.apply_srgb,
+        );
+
+        // ---- Image pipeline: upload any new decoded images, drop entries
+        // for images that vanished (re-transmits show up as the same key
+        // with a fresh RGBA buffer), build a draw list for this frame.
+        //
+        // Sizing honours `c=` / `r=` from the protocol (display size in
+        // cells); when absent we fall back to the image's native pixel
+        // size. Draws are emitted in `z=` order — back-to-front across
+        // the pane so transparent fragments composite correctly.
+        self.image_textures
+            .retain(|key, _| decoded_images.contains_key(key));
+        for (key, dec) in decoded_images.iter() {
+            // Hidden entries don't need a GPU texture yet — they'll
+            // upload lazily on the first `a=p` that surfaces them.
+            // Skipping saves VRAM for emitters that pre-load an image
+            // bank up front.
+            if dec.hidden {
+                continue;
+            }
+            let needs_upload = match self.image_textures.get(key) {
+                Some(gpu) => gpu.width != dec.width || gpu.height != dec.height,
+                None => true,
+            };
+            if needs_upload {
+                let gpu = self.image_pipeline.upload(
+                    &self.device,
+                    &self.queue,
+                    dec.width,
+                    dec.height,
+                    &dec.rgba,
+                );
+                self.image_textures.insert(*key, gpu);
+            }
+        }
+        let mut image_draws: Vec<ImageDraw<'_>> = Vec::new();
+        for pr in panes.iter().filter(|_| !modal_covers_screen) {
+            let pane_left = pr.cell_rect.x as f32 * self.cell_width + self.padding;
+            let pane_top =
+                pr.cell_rect.y as f32 * self.line_height + self.padding + self.title_strip_height();
+            let Some(imgs) = per_pane_images.get(&pr.id) else {
+                continue;
+            };
+            for (id, dec) in imgs {
+                let Some(gpu) = self.image_textures.get(&(pr.id, *id)) else {
+                    continue;
+                };
+                let (w_px, h_px) = effective_image_size(dec, self.cell_width, self.line_height);
+                let x = pane_left + dec.place_col as f32 * self.cell_width + dec.offset_x as f32;
+                let y = pane_top + dec.place_row as f32 * self.line_height + dec.offset_y as f32;
+                image_draws.push(ImageDraw {
+                    gpu,
+                    x,
+                    y,
+                    w: w_px,
+                    h: h_px,
+                });
+            }
+        }
+        if trace {
+            t_overlays_us = t_overlays.elapsed().as_micros() as u64;
+        }
+        let t_gpu = std::time::Instant::now();
+        let text_areas_len = text_areas.len();
+        self.image_pipeline.prepare(
+            &self.device,
+            &self.queue,
+            self.config.width as f32,
+            self.config.height as f32,
+            self.apply_srgb,
+            &image_draws,
+        );
+
+        self.text_renderer
+            .prepare(
+                &self.device,
+                &self.queue,
+                &mut self.font_system,
+                &mut self.atlas,
+                &self.viewport,
+                text_areas,
+                &mut self.swash_cache,
+            )
+            .context("text_renderer.prepare")?;
+        let cursor_area: Vec<TextArea> = match self.cursor_glyph.filter(|_| !modal_covers_screen) {
+            Some((x, y)) => vec![TextArea {
+                buffer: &self.cursor_buffer,
+                left: x,
+                top: y,
+                scale: 1.0,
+                bounds: TextBounds {
+                    left: 0,
+                    top: 0,
+                    right: bounds_w,
+                    bottom: clip_bottom,
+                },
+                default_color,
+                custom_glyphs: &[],
+            }],
+            None => Vec::new(),
+        };
+        self.cursor_text
+            .prepare(
+                &self.device,
+                &self.queue,
+                &mut self.font_system,
+                &mut self.atlas,
+                &self.viewport,
+                cursor_area,
+                &mut self.swash_cache,
+            )
+            .context("cursor_text.prepare")?;
+
+        if self.surface_dirty {
+            self.surface.configure(&self.device, &self.config);
+            self.surface_dirty = false;
+        }
+        let frame = match self.surface.get_current_texture() {
+            Ok(f) => f,
+            // The swapchain is stale (display sleep, monitor change, GPU
+            // reset, a resize we haven't applied). Reconfigure and skip
+            // this frame; the caller asks for another. Before this, every
+            // later frame failed the same way and the window went dead.
+            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                tracing::warn!("surface lost/outdated; reconfiguring");
+                self.surface.configure(&self.device, &self.config);
+                return Err(anyhow::anyhow!("surface reconfigured; frame skipped"));
+            }
+            Err(wgpu::SurfaceError::Timeout) => {
+                return Err(anyhow::anyhow!("surface acquire timed out; frame skipped"));
+            }
+            Err(e) => return Err(anyhow::Error::new(e).context("acquire frame")),
+        };
+        let view = frame.texture.create_view(&Default::default());
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("ply-encoder"),
+            });
+        {
+            let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+                label: Some("ply-pass"),
+                color_attachments: &[Some(RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: Operations {
+                        load: LoadOp::Clear({
+                            // wgpu's clear color is treated as LINEAR when the
+                            // surface is sRGB-encoded (it will be auto-encoded
+                            // to sRGB on write). theme.bg is an 8-bit sRGB
+                            // value — convert it first. With a plain Unorm
+                            // surface, no conversion happens; pass values
+                            // straight through. Premultiplied alpha applies
+                            // when the surface is transparent.
+                            let a = self.theme.bg_opacity.clamp(0.0, 1.0) as f64;
+                            let to_linear = |c: u8| -> f64 {
+                                let s = c as f64 / 255.0;
+                                if s <= 0.04045 {
+                                    s / 12.92
+                                } else {
+                                    ((s + 0.055) / 1.055).powf(2.4)
+                                }
+                            };
+                            let chan = |c: u8| -> f64 {
+                                if self.apply_srgb {
+                                    to_linear(c)
+                                } else {
+                                    c as f64 / 255.0
+                                }
+                            };
+                            wgpu::Color {
+                                r: chan(self.theme.bg[0]) * a,
+                                g: chan(self.theme.bg[1]) * a,
+                                b: chan(self.theme.bg[2]) * a,
+                                a,
+                            }
+                        }),
+                        store: StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            self.quads.render(&mut pass);
+            // Images render between bg quads and text glyphs so glyphs
+            // sit on top of pictures (caret + selection bar are drawn as
+            // quads in `self.quads` so they remain below — fine for now;
+            // when we cover cells under images we'll skip those cells in
+            // the quad/text passes instead of layering visually).
+            self.image_pipeline.render(&mut pass, &image_draws);
+            self.text_renderer
+                .render(&self.atlas, &self.viewport, &mut pass)
+                .context("text_renderer.render")?;
+            // Cursor layer: above the glyphs.
+            self.overlay_quads.render(&mut pass);
+            self.cursor_text
+                .render(&self.atlas, &self.viewport, &mut pass)
+                .context("cursor_text.render")?;
+        }
+        let t_submit = std::time::Instant::now();
+        self.queue.submit(std::iter::once(encoder.finish()));
+        frame.present();
+        self.atlas.trim();
+        if trace {
+            tracing::info!(
+                total_us = t0.elapsed().as_micros() as u64,
+                panes_us = t_panes_us,
+                overlays_us = t_overlays_us,
+                prepare_us = (t_submit - t_gpu).as_micros() as u64,
+                submit_us = t_submit.elapsed().as_micros() as u64,
+                text_areas = text_areas_len,
+                rects = self.rects.len(),
+                rows_walked = self.stat_rows_walked,
+                rows_cached = self.stat_rows_cached,
+                walk_why = self.stat_rows_walked_why,
+                reshape_us = self.stat_reshape_us,
+                rows_reshaped = self.stat_rows_reshaped,
+                shape_call_us = SHAPE_US.swap(0, std::sync::atomic::Ordering::Relaxed),
+                shape_chars = SHAPE_CHARS.swap(0, std::sync::atomic::Ordering::Relaxed),
+                shape_spans = SHAPE_SPANS.swap(0, std::sync::atomic::Ordering::Relaxed),
+                "frame stages"
+            );
+        }
+        Ok(())
+    }
+
+    /// Cursor and copy-mode cursor for one pane, drawn above the text.
+    /// Block cursors are reverse video: a block in the cell's fg with the
+    /// glyph re-rendered in the cell's bg on top.
+    fn push_cursor_overlay(&mut self, pr: &PaneRender, window_focused: bool, blink_on: bool) {
+        if !pr.is_focused {
+            return;
+        }
+        let pane_left = pr.cell_rect.x as f32 * self.cell_width + self.padding;
+        let pane_top =
+            pr.cell_rect.y as f32 * self.line_height + self.padding + self.title_strip_height();
+        let lh = self.line_height;
+        let t1 = self.scale_factor.max(1.0).round();
+        let t2 = (self.scale_factor * 2.0).max(2.0).round();
+        fn outline(rects: &mut Vec<Rect>, x: f32, y: f32, w: f32, h: f32, t: f32, color: [u8; 3]) {
+            let r = |x, y, w, h| Rect {
+                x,
+                y,
+                w,
+                h,
+                color,
+                ..Default::default()
+            };
+            rects.push(r(x, y, w, t));
+            rects.push(r(x, y + h - t, w, t));
+            rects.push(r(x, y, t, h));
+            rects.push(r(x + w - t, y, t, h));
+        }
+        let span = |cell: Option<&ply_term::Cell>| -> f32 {
+            if cell.is_some_and(|c| c.is_wide()) {
+                2.0
+            } else {
+                1.0
+            }
+        };
+
+        if let Some((cc, cr)) = pr.copy_cursor
+            && !dial_back()
+        {
+            let x = pane_left + cc as f32 * self.cell_width;
+            let y = pane_top + cr as f32 * lh;
+            let w = self.cell_width * span(pr.term.cell(cr, cc));
+            outline(
+                &mut self.overlay_rects,
+                x,
+                y,
+                w,
+                lh,
+                t2,
+                self.theme.border_active,
+            );
+        }
+
+        if !pr.term.cursor_visible() {
+            return;
+        }
+        let (cur_row, cur_col) = pr.term.cursor();
+        let style = pr.term.cursor_style();
+        let cell = pr.term.cell(cur_row, cur_col);
+        let x = pane_left + cur_col as f32 * self.cell_width;
+        let y = pane_top + cur_row as f32 * lh;
+        let w = self.cell_width * span(cell);
+        if !window_focused {
+            outline(&mut self.overlay_rects, x, y, w, lh, t1, self.theme.cursor);
+            return;
+        }
+        if style.blink && !blink_on {
+            return;
+        }
+        let rect = |x, y, w, h, color| Rect {
+            x,
+            y,
+            w,
+            h,
+            color,
+            ..Default::default()
+        };
+        match style.shape {
+            ply_term::CursorShape::Bar => {
+                self.overlay_rects
+                    .push(rect(x, y, t2, lh, self.theme.cursor));
+            }
+            ply_term::CursorShape::Underline => {
+                self.overlay_rects
+                    .push(rect(x, y + lh - t2, w, t2, self.theme.cursor));
+            }
+            ply_term::CursorShape::Block => {
+                let (fg, bg) = cell
+                    .map(|c| palette::resolve_fg_bg(c, &self.theme))
+                    .unwrap_or((self.theme.fg, self.theme.bg));
+                self.overlay_rects.push(rect(x, y, w, lh, fg));
+                if let Some(c) = cell {
+                    let raw = c.contents();
+                    if !raw.is_empty() && raw != " " && !c.hidden() {
+                        self.cursor_buffer
+                            .set_size(&mut self.font_system, Some(w * 2.0), Some(lh));
+                        let mut attrs = Attrs::new()
+                            .family(fam(&self.family))
+                            .color(Color::rgb(bg[0], bg[1], bg[2]));
+                        if c.bold() {
+                            attrs = attrs.weight(Weight::BOLD);
+                        }
+                        if c.italic() {
+                            attrs = attrs.style(self.slant);
+                        }
+                        self.cursor_buffer.set_text(
+                            &mut self.font_system,
+                            raw,
+                            attrs,
+                            Shaping::Advanced,
+                        );
+                        self.cursor_buffer
+                            .shape_until_scroll(&mut self.font_system, false);
+                        self.cursor_glyph = Some((x, y));
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn update_pane(
+        &mut self,
+        pr: &PaneRender,
+        win: &WindowRender,
+        window_focused: bool,
+        _blink_on: bool,
+        multi: bool,
+        pane_total: usize,
+        coverage: Option<&std::collections::HashSet<(u16, u16)>>,
+    ) {
+        let pane_w_px = pr.cell_rect.w as f32 * self.cell_width;
+        let pane_h_px = pr.cell_rect.h as f32 * self.line_height;
+        let pane_left = pr.cell_rect.x as f32 * self.cell_width + self.padding;
+        let pane_top =
+            pr.cell_rect.y as f32 * self.line_height + self.padding + self.title_strip_height();
+
+        let (rows, cols) = pr.term.size();
+        let current_revision = pr.term.revision();
+
+        // --- Get-or-create per-pane state. One Buffer per row, with a
+        // content hash so we only reshape rows that actually changed. The
+        // whole-pane single-Buffer approach was the perf killer: every
+        // content change triggered a `set_rich_text` over ~5000 cells which
+        // took 600ms+ in release.
+        let oversize_w = pane_w_px * 4.0;
+        let state = self
+            .pane_state
+            .entry(pr.id)
+            .or_insert_with(|| PaneRenderState {
+                rows: Vec::new(),
+                overall_revision: 0,
+                last_pane_w_px: 0.0,
+            });
+
+        // Resize the row Vec to match the grid's row count. When growing,
+        // ONLY allocate the new tail buffers — existing rows keep their
+        // cached shape and hash so a decorations-toggle (which only adds /
+        // removes ~1 row) doesn't trigger a full-pane reshape. Hash sentinel
+        // u64::MAX guarantees the new rows reshape on their first frame.
+        let target = rows as usize;
+        match state.rows.len().cmp(&target) {
+            std::cmp::Ordering::Less => {
+                while state.rows.len() < target {
+                    let mut buf = Buffer::new(
+                        &mut self.font_system,
+                        Metrics::new(self.font_size, self.line_height),
+                    );
+                    buf.set_size(&mut self.font_system, Some(oversize_w), None);
+                    state.rows.push(RowRender {
+                        buffer: buf,
+                        content_hash: u64::MAX,
+                        key: u64::MAX,
+                        rects: Vec::new(),
+                        has_content: false,
+                    });
+                }
+            }
+            std::cmp::Ordering::Greater => state.rows.truncate(target),
+            std::cmp::Ordering::Equal => {}
+        }
+
+        // Pane width change → resize all row buffers and force reshape.
+        let width_changed = (state.last_pane_w_px - pane_w_px).abs() > 0.5;
+        if width_changed {
+            for r in state.rows.iter_mut() {
+                r.buffer
+                    .set_size(&mut self.font_system, Some(oversize_w), None);
+                r.content_hash = u64::MAX;
+                r.key = u64::MAX;
+            }
+        }
+        state.last_pane_w_px = pane_w_px;
+        let _ = pane_h_px;
+
+        // ---- Border + label strip. We draw the border for every pane (a
+        // single muted line when unfocused / single-pane, a brighter accent
+        // when this pane is the focus). On the focused pane we also paint a
+        // 1-cell-tall label strip showing the session + pane index so the
+        // user always knows what they're looking at.
+        let draw_focus_label = pr.is_focused && window_focused;
+        if pr.floating {
+            // Opaque canvas so whatever is underneath doesn't show through.
+            self.rects.push(Rect {
+                x: pane_left,
+                y: pane_top,
+                w: pane_w_px,
+                h: pane_h_px,
+                color: self.theme.bg,
+                alpha: 1.0,
+            });
+        }
+        if multi || draw_focus_label || pr.floating {
+            let color = if draw_focus_label {
+                self.theme.border_active
+            } else {
+                self.theme.border_inactive
+            };
+            let t = self.scale_factor.max(1.0).round();
+            let x0 = pane_left - t;
+            let y0 = pane_top - t;
+            let w = pane_w_px + 2.0 * t;
+            let h = pane_h_px + 2.0 * t;
+            // top / bottom / left / right
+            self.rects.push(Rect {
+                x: x0,
+                y: y0,
+                w,
+                h: t,
+                color,
+                ..Default::default()
+            });
+            self.rects.push(Rect {
+                x: x0,
+                y: y0 + h - t,
+                w,
+                h: t,
+                color,
+                ..Default::default()
+            });
+            self.rects.push(Rect {
+                x: x0,
+                y: y0,
+                w: t,
+                h,
+                color,
+                ..Default::default()
+            });
+            self.rects.push(Rect {
+                x: x0 + w - t,
+                y: y0,
+                w: t,
+                h,
+                color,
+                ..Default::default()
+            });
+        }
+        // Per-pane labels live in the global title strip; nothing to draw on
+        // the pane itself beyond the border. (See `draw_title_strip` below.)
+        let _ = win;
+        let _ = pane_total;
+        let _ = draw_focus_label;
+
+        // ---- Per-row processing: push rects always, build text + reshape
+        // only for rows whose hash changed. Reshape work (set_rich_text +
+        // shape_until_scroll) is deferred into `reshape_tasks` and executed
+        // in parallel after the serial pass — that's the per-frame cost
+        // bottleneck on heavy bursts (doom-emacs splash, kludge load) and
+        // it scales nearly linearly with cores.
+        let mut reshape_tasks: Vec<ReshapeTask> = Vec::new();
+        // Interactive states that paint per-cell decorations we don't fold
+        // into the row key: fall back to walking every row while they're
+        // active (they're transient).
+        let force_walk = pr.selection.is_some() || coverage.is_some() || !pr.highlights.is_empty();
+        for row in 0..rows {
+            let row_top = pane_top + row as f32 * self.line_height;
+            // ---- Fast path: nothing about this row changed since we last
+            // walked it. Replay the cached rects and move on.
+            let row_key = if force_walk {
+                u64::MAX
+            } else {
+                match pr.term.row_revision(row) {
+                    None => u64::MAX,
+                    Some(rev) => {
+                        let mut k = fnv_mix(0xcbf29ce484222325, rev);
+                        k = fnv_mix(k, pane_w_px.to_bits() as u64);
+                        k
+                    }
+                }
+            };
+            if row_key != u64::MAX && state.rows[row as usize].key == row_key {
+                self.stat_rows_cached += 1;
+                let cached = &state.rows[row as usize].rects;
+                self.rects.extend(cached.iter().map(|r| Rect {
+                    x: r.x + pane_left,
+                    y: r.y + row_top,
+                    ..*r
+                }));
+                continue;
+            }
+            self.stat_rows_walked += 1;
+            if row_key == u64::MAX {
+                self.stat_rows_walked_why |= 1;
+            } else if state.rows[row as usize].key == u64::MAX {
+                self.stat_rows_walked_why |= 2;
+            } else {
+                self.stat_rows_walked_why |= 4;
+            }
+            let rects_start = self.rects.len();
+            // Compute a content hash for the row. Includes cell content +
+            // colors + flags, plus cursor state for the cursor's row and
+            // selection markers for any selected cells — that way any visual
+            // change to the row (typed char, cursor blink toggle on the
+            // cursor row, selection move) invalidates the cache.
+            let mut row_hash: u64 = 0xcbf29ce484222325;
+            for col in 0..cols {
+                let cell = pr.term.cell(row, col);
+                row_hash = fnv_mix(row_hash, cell_key(cell));
+                if pr.selection.map(|s| s.contains(col, row)).unwrap_or(false) {
+                    row_hash = fnv_mix(row_hash, 0x1111_2222_3333_4444);
+                }
+                // Coverage state participates in the row's content hash so
+                // an image arriving / leaving forces the affected rows to
+                // reshape — otherwise the glyphs that were behind the
+                // image would stay cached as "blanks" after eviction.
+                if coverage.map(|s| s.contains(&(col, row))).unwrap_or(false) {
+                    row_hash = fnv_mix(row_hash, 0xa1b2_c3d4_e5f6_0789);
+                }
+            }
+
+            let needs_reshape = state.rows[row as usize].content_hash != row_hash;
+
+            let mut text = String::new();
+            let mut spans: Vec<SpanEntry> = Vec::new();
+            let mut cells: Vec<CellRange> = Vec::new();
+            let mut run_start: usize = 0;
+            let mut run_color: Option<[u8; 3]> = None;
+            let mut run_bold = false;
+            let mut run_italic = false;
+            // Tracks whether the current run is all whitespace. We split on
+            // whitespace/visible transitions so no span ends with trailing
+            // whitespace — glyphon 0.6 / cosmic-text 0.12's Basic shaper
+            // mis-applies per-span colours when adjacent spans share a
+            // whitespace boundary inside a colored run. Splitting here lets
+            // us stay on cheap Basic shaping (vs HarfBuzz-level Advanced).
+            let mut run_is_ws = false;
+            let mut row_has_content = false;
+
+            for col in 0..cols {
+                let cell = pr.term.cell(row, col);
+                // The right half of a wide character is rendered by the left
+                // half — skip it entirely so we don't emit a phantom space
+                // that pushes everything after the wide glyph one cell over.
+                if cell.is_some_and(|c| c.is_wide_continuation()) {
+                    continue;
+                }
+                let is_wide = cell.is_some_and(|c| c.is_wide());
+                let span_cells: f32 = if is_wide { 2.0 } else { 1.0 };
+                // Borrow the glyph as `&str` instead of allocating a fresh
+                // String per cell — a maximised 76×302 reshape allocated
+                // ~23k Strings per frame here, all to feed a `push_str`.
+                let (fg, bg, bold, italic, contents): (_, _, _, _, &str) = match cell {
+                    Some(c) => {
+                        let (fg, bg) = palette::resolve_fg_bg(c, &self.theme);
+                        let raw = c.contents();
+                        // SGR 8 (hidden): paint the cell's bg, no glyph.
+                        let glyph: &str = if raw.is_empty() || c.hidden() {
+                            " "
+                        } else {
+                            raw
+                        };
+                        (fg, bg, c.bold(), c.italic(), glyph)
+                    }
+                    None => (self.theme.fg, self.theme.bg, false, false, " "),
+                };
+                // Cells under a Kitty graphics image render as blanks
+                // with no bg fill — the image draws between bg quads and
+                // glyphs, so we just have to make sure no glyph or per-
+                // cell bg layer sits on top of the picture. Cursor/
+                // selection/underline rects still emit so the user can
+                // move the cursor across an image.
+                let covered = coverage.map(|s| s.contains(&(col, row))).unwrap_or(false);
+                let contents: &str = if covered { " " } else { contents };
+                let bg = if covered { self.theme.bg } else { bg };
+
+                let is_selected = pr
+                    .selection
+                    .map(|s| {
+                        if !s.contains(col, row) {
+                            return false;
+                        }
+                        // Block-mode skips trailing blanks: a cell with no
+                        // glyph or default whitespace inside the rectangle
+                        // stays unhighlighted, so you visually see exactly
+                        // what `y` will yank.
+                        if s.mode == crate::selection::SelectionMode::Block {
+                            let blank = cell
+                                .map(|c| {
+                                    let raw = c.contents();
+                                    raw.is_empty() || raw == " "
+                                })
+                                .unwrap_or(true);
+                            if blank {
+                                return false;
+                            }
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+
+                let highlight = pr
+                    .highlights
+                    .iter()
+                    .find(|(r, c, len, _)| *r == row && col >= *c && col < c + len)
+                    .map(|(_, _, _, current)| *current);
+                let (effective_fg, effective_bg) = match highlight {
+                    // Current match: accent block, glyph in bg colour.
+                    Some(true) => (self.theme.bg, self.theme.border_active),
+                    Some(false) => (fg, self.theme.selection),
+                    None if is_selected => (fg, self.theme.selection),
+                    None => (fg, bg),
+                };
+
+                let cell_x = pane_left + col as f32 * self.cell_width;
+                let cell_y = pane_top + row as f32 * self.line_height;
+
+                let cell_w_px = self.cell_width * span_cells;
+                if effective_bg != self.theme.bg {
+                    let bleed = if dial_back() { 0.0 } else { 1.0 };
+                    self.rects.push(Rect {
+                        x: cell_x,
+                        y: cell_y,
+                        w: cell_w_px + bleed,
+                        h: self.line_height + bleed,
+                        color: effective_bg,
+                        ..Default::default()
+                    });
+                }
+
+                // Underline rendering for cells flagged with SGR underline.
+                // Skip cells with no visible glyph (empty or whitespace-only)
+                // — doom-emacs sets UNDERLINE once and then paints whole rows
+                // of " " across the dashboard without clearing it, which
+                // produces a 2-px stripe on every cell row if we draw under
+                // empty cells. Ghostty and most modern terminals only paint
+                // the underline beneath an actual glyph.
+                if let Some(c) = cell
+                    && c.underline()
+                    && !covered
+                {
+                    let raw = c.contents();
+                    let has_glyph = !raw.is_empty() && raw != " ";
+                    if has_glyph {
+                        let color = match c.underline_color() {
+                            ply_term::Color::Default => effective_fg,
+                            other => crate::palette::term_color_to_rgb(other, true, &self.theme),
+                        };
+                        push_underline(
+                            &mut self.rects,
+                            self.scale_factor,
+                            self.line_height,
+                            c.underline_style(),
+                            cell_x,
+                            cell_y,
+                            cell_w_px,
+                            color,
+                        );
+                    }
+                }
+                // SGR 9 strikethrough: a bar through the x-height.
+                if let Some(c) = cell
+                    && c.strikethrough()
+                    && !covered
+                {
+                    let raw = c.contents();
+                    if !raw.is_empty() && raw != " " {
+                        let t = self.scale_factor.max(1.0).round();
+                        self.rects.push(Rect {
+                            x: cell_x,
+                            y: (cell_y + self.line_height * 0.55 - t / 2.0).round(),
+                            w: cell_w_px,
+                            h: t,
+                            color: effective_fg,
+                            ..Default::default()
+                        });
+                    }
+                }
+
+                // Track whether the row has any visible content. Blank rows
+                // (all default fg/bg, no glyph, no styling) skip TextArea
+                // submission below — cosmic-text's per-buffer prepare cost is
+                // non-trivial and most of a fresh terminal grid is empty.
+                if !row_has_content {
+                    let blank_glyph = contents == " " || contents.is_empty();
+                    let is_default = blank_glyph
+                        && effective_bg == self.theme.bg
+                        && effective_fg == self.theme.fg
+                        && !bold
+                        && !italic;
+                    if !is_default {
+                        row_has_content = true;
+                    }
+                }
+
+                if needs_reshape {
+                    let style_key = (effective_fg, bold, italic);
+                    let is_ws = contents.is_empty() || contents == " ";
+                    let same_run = run_color == Some(style_key.0)
+                        && run_bold == style_key.1
+                        && run_italic == style_key.2
+                        && run_is_ws == is_ws;
+                    if !same_run {
+                        if let Some(color) = run_color
+                            && text.len() > run_start
+                        {
+                            spans.push(SpanEntry {
+                                range: run_start..text.len(),
+                                color,
+                                bold: run_bold,
+                                italic: run_italic,
+                            });
+                        }
+                        run_start = text.len();
+                        run_color = Some(style_key.0);
+                        run_bold = style_key.1;
+                        run_italic = style_key.2;
+                        run_is_ws = is_ws;
+                    }
+                    let start = text.len() as u32;
+                    text.push_str(contents);
+                    cells.push(CellRange {
+                        start,
+                        end: text.len() as u32,
+                        cols: span_cells as u8,
+                    });
+                }
+            }
+            if needs_reshape {
+                // Finalize the last run of this row.
+                if let Some(c) = run_color
+                    && text.len() > run_start
+                {
+                    spans.push(SpanEntry {
+                        range: run_start..text.len(),
+                        color: c,
+                        bold: run_bold,
+                        italic: run_italic,
+                    });
+                }
+                reshape_tasks.push(ReshapeTask {
+                    row_idx: row,
+                    text,
+                    spans,
+                    cells,
+                    new_hash: row_hash,
+                });
+            }
+            let rr = &mut state.rows[row as usize];
+            rr.has_content = row_has_content;
+            rr.key = row_key;
+            rr.rects.clear();
+            rr.rects
+                .extend(self.rects[rects_start..].iter().map(|r| Rect {
+                    x: r.x - pane_left,
+                    y: r.y - row_top,
+                    ..*r
+                }));
+        }
+
+        // ---- Parallel pass: shape rows that need reshape using a
+        // thread-local `FontSystem` per rayon worker. Cosmic-text's
+        // `set_rich_text` + `shape_until_scroll` are the bulk of per-frame
+        // cost on a wide grid; doing them concurrently turns a 250 ms tail
+        // frame on doom-emacs's splash into ~30 ms on an 8-core machine.
+        let t_reshape = std::time::Instant::now();
+        let n_reshape = reshape_tasks.len() as u32;
+        if !reshape_tasks.is_empty() {
+            let default_color = self.theme.fg;
+            let family: Arc<str> = self.family.clone();
+            let slant = self.slant;
+            let (cell_width, font_size, line_height) =
+                (self.cell_width, self.font_size, self.line_height);
+            let snap = glyph_snap();
+            let trace_reshape = latency_trace();
+            let tasks_by_row: HashMap<u16, &ReshapeTask> =
+                reshape_tasks.iter().map(|t| (t.row_idx, t)).collect();
+            state
+                .rows
+                .par_iter_mut()
+                .enumerate()
+                .for_each(|(idx, row_render)| {
+                    let row_idx = idx as u16;
+                    let Some(task) = tasks_by_row.get(&row_idx) else {
+                        return;
+                    };
+                    let shaper = RowShaper {
+                        family: &family,
+                        slant,
+                        default_color,
+                        cell_width,
+                        font_size,
+                        line_height,
+                        snap,
+                    };
+                    with_thread_font_system(|fs| {
+                        let t_sh = std::time::Instant::now();
+                        shaper.shape(
+                            fs,
+                            &mut row_render.buffer,
+                            &task.text,
+                            &task.spans,
+                            &task.cells,
+                        );
+                        if trace_reshape {
+                            SHAPE_US.fetch_add(
+                                t_sh.elapsed().as_micros() as u64,
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
+                            SHAPE_CHARS.fetch_add(
+                                task.text.len() as u64,
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
+                            SHAPE_SPANS.fetch_add(
+                                task.spans.len() as u64,
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
+                        }
+                    });
+                    row_render.content_hash = task.new_hash;
+                });
+        }
+
+        if n_reshape > 0 {
+            self.stat_reshape_us += t_reshape.elapsed().as_micros() as u64;
+            self.stat_rows_reshaped += n_reshape;
+        }
+        state.overall_revision = current_revision;
+        let _ = current_revision;
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SpanEntry {
+    range: std::ops::Range<usize>,
+    color: [u8; 3],
+    bold: bool,
+    italic: bool,
+}
+
+/// Pixel size to actually draw the image at. `c=`/`r=` from the Kitty
+/// protocol override the natural pixel size; when absent we fall back
+/// to 1:1 pixels.
+fn effective_image_size(dec: &DecodedImage, cell_w: f32, line_h: f32) -> (f32, f32) {
+    let w = if dec.cells_w > 0 {
+        dec.cells_w as f32 * cell_w
+    } else {
+        dec.width as f32
+    };
+    let h = if dec.cells_h > 0 {
+        dec.cells_h as f32 * line_h
+    } else {
+        dec.height as f32
+    };
+    (w, h)
+}
+
+/// Cell-rect footprint of one image — used to suppress glyphs + bg
+/// rects under the picture. Mirrors `effective_image_size` but rounded
+/// up so a sub-cell sliver of an image still claims its cell.
+fn effective_image_cells(dec: &DecodedImage, cell_w: f32, line_h: f32) -> (u16, u16) {
+    let cw = if dec.cells_w > 0 {
+        dec.cells_w
+    } else {
+        ((dec.width as f32 / cell_w).ceil() as u16).max(1)
+    };
+    let ch = if dec.cells_h > 0 {
+        dec.cells_h
+    } else {
+        ((dec.height as f32 / line_h).ceil() as u16).max(1)
+    };
+    (cw, ch)
+}
+
+/// Walk one terminal row left-to-right and pack adjacent cells with the same
+/// `(fg, bold, italic)` into a single span. Returns the flattened row text and
+/// the run list (used by `set_rich_text`). Pure — does no rendering — so the
+/// span-building can be unit-tested without spinning up glyphon/wgpu.
+/// The strip's one-row chip band and where it starts: the band is the
+/// natural row height, centred when the native title bar makes the strip
+/// taller than that.
+fn strip_row(strip_h: f32, row_h: f32) -> (f32, f32) {
+    let row_h = row_h.min(strip_h);
+    (row_h, ((strip_h - row_h) * 0.5).floor())
+}
+
+/// Whole cells in a `width` × `height` px window once `chrome` (padding,
+/// title strip) is taken off. Zero when not even one fits.
+fn cells_in(width: u32, height: u32, chrome: (f32, f32), cell: (f32, f32)) -> (u16, u16) {
+    let cols = ((width as f32 - chrome.0) / cell.0).floor().max(0.0) as u16;
+    let rows = ((height as f32 - chrome.1) / cell.1).floor().max(0.0) as u16;
+    (cols, rows)
+}
+
+/// The smallest grid a window resize is passed on to the shells at.
+/// Below it the window isn't a terminal but a transient sliver — a
+/// display going away on lock or sleep reports zero or a few pixels
+/// before the real size returns — and resizing to it destroys the
+/// scrollback: reflowing to a column or two wraps every line into
+/// dozens of rows, the history cap evicts most of them, and when the
+/// real size comes back too little is left to fill the screen.
+const MIN_GRID: (u16, u16) = (20, 4);
+
+fn usable_grid((cols, rows): (u16, u16)) -> Option<(u16, u16)> {
+    (cols >= MIN_GRID.0 && rows >= MIN_GRID.1).then_some((cols, rows))
+}
+
+#[cfg(test)]
+mod grid_tests {
+    use super::{cells_in, usable_grid};
+
+    const CHROME: (f32, f32) = (8.0, 34.0);
+    const CELL: (f32, f32) = (8.4, 18.0);
+
+    #[test]
+    fn a_sliver_of_a_window_is_not_a_grid() {
+        let grid = |w, h| usable_grid(cells_in(w, h, CHROME, CELL));
+        assert_eq!(grid(1728, 1117), Some((204, 60)));
+        // What a locked display reports: nothing, or a few pixels.
+        assert_eq!(grid(0, 0), None);
+        assert_eq!(
+            grid(1, 1117),
+            None,
+            "one column would wrap away the history"
+        );
+        assert_eq!(grid(30, 1117), None);
+        assert_eq!(grid(1728, 1), None);
+        // A small but real window still resizes the shells.
+        assert_eq!(grid(400, 300), Some((46, 14)));
+    }
+}
+
+#[cfg(test)]
+mod strip_row_tests {
+    use super::strip_row;
+
+    #[test]
+    fn band_is_centred_in_a_taller_strip() {
+        // Strip alone: the band is the strip.
+        assert_eq!(strip_row(26.0, 26.0), (26.0, 0.0));
+        // Title bar taller than the band: centred, whole pixels.
+        assert_eq!(strip_row(52.0, 26.0), (26.0, 13.0));
+        assert_eq!(strip_row(53.0, 26.0), (26.0, 13.0));
+        // Never taller than the strip itself.
+        assert_eq!(strip_row(20.0, 26.0), (20.0, 0.0));
+    }
+}
+
+#[cfg(test)]
+fn build_row_spans(
+    term: &ply_term::Term,
+    row: u16,
+    theme: &ThemeColors,
+) -> (String, Vec<SpanEntry>, Vec<CellRange>) {
+    let (_rows, cols) = term.size();
+    let mut text = String::new();
+    let mut spans: Vec<SpanEntry> = Vec::new();
+    let mut cells: Vec<CellRange> = Vec::new();
+    let mut run_start: usize = 0;
+    let mut run_color: Option<[u8; 3]> = None;
+    let mut run_bold = false;
+    let mut run_italic = false;
+    let mut run_is_ws = false;
+    for col in 0..cols {
+        let cell = term.cell(row, col);
+        if cell.is_some_and(|c| c.is_wide_continuation()) {
+            continue;
+        }
+        let (fg, bold, italic, glyph): (_, _, _, &str) = match cell {
+            Some(c) => {
+                let (fg, _bg) = palette::resolve_fg_bg(c, theme);
+                let raw = c.contents();
+                let g: &str = if raw.is_empty() { " " } else { raw };
+                (fg, c.bold(), c.italic(), g)
+            }
+            None => (theme.fg, false, false, " "),
+        };
+        let is_ws = glyph.is_empty() || glyph == " ";
+        let same_run =
+            run_color == Some(fg) && run_bold == bold && run_italic == italic && run_is_ws == is_ws;
+        if !same_run {
+            if let Some(color) = run_color
+                && text.len() > run_start
+            {
+                spans.push(SpanEntry {
+                    range: run_start..text.len(),
+                    color,
+                    bold: run_bold,
+                    italic: run_italic,
+                });
+            }
+            run_start = text.len();
+            run_color = Some(fg);
+            run_bold = bold;
+            run_italic = italic;
+            run_is_ws = is_ws;
+        }
+        let start = text.len() as u32;
+        text.push_str(glyph);
+        cells.push(CellRange {
+            start,
+            end: text.len() as u32,
+            cols: if cell.is_some_and(|c| c.is_wide()) {
+                2
+            } else {
+                1
+            },
+        });
+    }
+    if let Some(c) = run_color
+        && text.len() > run_start
+    {
+        spans.push(SpanEntry {
+            range: run_start..text.len(),
+            color: c,
+            bold: run_bold,
+            italic: run_italic,
+        });
+    }
+    (text, spans, cells)
+}
+
+/// Secondary ("dim") text on a popup card: 70% of the way from the card's
+/// own background to the foreground. Enough separation to read as
+/// secondary, enough contrast to still be legible on any theme.
+fn dim_on_card(fg: u8, card_bg: u8) -> u8 {
+    (card_bg as f32 + (fg as f32 - card_bg as f32) * 0.70).round() as u8
+}
+
+/// FNV-1a mix step. Cheap, decent quality for short row digests.
+/// Append `text` to `content` and record `[start..end] = kind` in `ranges`.
+/// Kind tags align with the match in the finder render block:
+///   0 default · 1 dim · 2 accent · 3 number · 4 match · 5 prompt
+/// A rounded-looking pill from three stacked rects (the quad pipeline
+/// has no corner radius): a full-height core inset by `r`, then two
+/// progressively wider, shorter layers that fake the curve.
+fn push_pill(rects: &mut Vec<Rect>, x: f32, y: f32, w: f32, h: f32, r: f32, color: [u8; 3]) {
+    let layers = [(r, 0.0), (r * 0.45, r * 0.3), (r * 0.12, r * 0.75)];
+    for (dx, dy) in layers {
+        if w > dx * 2.0 && h > dy * 2.0 {
+            rects.push(Rect {
+                x: x + dx,
+                y: y + dy,
+                w: w - dx * 2.0,
+                h: h - dy * 2.0,
+                color,
+                ..Default::default()
+            });
+        }
+    }
+}
+
+/// Where a caret at byte offset `byte` of buffer line `line` sits: the
+/// left edge of the glyph that starts there, or the end of the line when
+/// nothing does. Shaped positions, not cell counts, because a glyph
+/// from the main font can still be wider than a cell (`→` in Iosevka).
+fn caret_x(buffer: &Buffer, line: usize, byte: usize) -> Option<f32> {
+    let mut end = None;
+    for run in buffer.layout_runs().filter(|r| r.line_i == line) {
+        if let Some(g) = run.glyphs.iter().find(|g| g.start <= byte && byte < g.end) {
+            return Some(g.x);
+        }
+        end = Some(run.line_w);
+    }
+    end
+}
+
+fn push_span(
+    text: &str,
+    kind: u8,
+    content: &mut String,
+    ranges: &mut Vec<(std::ops::Range<usize>, u8)>,
+) {
+    let start = content.len();
+    content.push_str(text);
+    ranges.push((start..content.len(), kind));
+}
+
+/// File-picker line: dim the directory portion so the filename pops.
+fn style_file_line(
+    line: &str,
+    content: &mut String,
+    ranges: &mut Vec<(std::ops::Range<usize>, u8)>,
+) {
+    if let Some(idx) = line.rfind('/') {
+        let (dir, file) = line.split_at(idx + 1);
+        push_span(dir, 1, content, ranges);
+        push_span(file, 0, content, ranges);
+    } else {
+        push_span(line, 0, content, ranges);
+    }
+}
+
+/// Ripgrep result line: "path:line: snippet". Path in accent, line number in
+/// amber, the ':' separators dim, the snippet in default fg.
+fn style_rg_line(line: &str, content: &mut String, ranges: &mut Vec<(std::ops::Range<usize>, u8)>) {
+    // Walk to the first ':' (path), then the second ':' (line number).
+    let mut bytes = line.bytes().enumerate();
+    let mut first_colon: Option<usize> = None;
+    for (i, b) in bytes.by_ref() {
+        if b == b':' {
+            first_colon = Some(i);
+            break;
+        }
+    }
+    let Some(p1) = first_colon else {
+        push_span(line, 0, content, ranges);
+        return;
+    };
+    let mut second_colon: Option<usize> = None;
+    for (i, b) in bytes {
+        if b == b':' {
+            second_colon = Some(i);
+            break;
+        }
+    }
+    let Some(p2) = second_colon else {
+        push_span(&line[..p1], 2, content, ranges);
+        push_span(&line[p1..], 0, content, ranges);
+        return;
+    };
+    push_span(&line[..p1], 2, content, ranges);
+    push_span(":", 1, content, ranges);
+    push_span(&line[p1 + 1..p2], 3, content, ranges);
+    push_span(":", 1, content, ranges);
+    push_span(&line[p2 + 1..], 0, content, ranges);
+}
+
+/// Session-picker line. Three shapes:
+///   - session header: "name"                    → bright
+///   - tab row:        "    ▸ name"              → marker dim, name bright
+///   - pane sub-row:   "        └ pane N: label" → arrow dim, body default
+fn style_session_line(
+    line: &str,
+    content: &mut String,
+    ranges: &mut Vec<(std::ops::Range<usize>, u8)>,
+) {
+    if let Some(rest) = line.strip_prefix("    ▸ ") {
+        // Tab row — "▸ Tab N[: name]  (k panes)[ · active]": name bright,
+        // counts dim, "active" in the accent.
+        push_span("    ▸ ", 1, content, ranges);
+        let (name, tail) = match rest.find("  (") {
+            Some(i) => rest.split_at(i),
+            None => (rest, ""),
+        };
+        push_span(name, 0, content, ranges);
+        if let Some(a) = tail.find("active") {
+            push_span(&tail[..a], 1, content, ranges);
+            push_span("active", 2, content, ranges);
+            push_span(&tail[a + "active".len()..], 1, content, ranges);
+        } else {
+            push_span(tail, 1, content, ranges);
+        }
+        return;
+    }
+    if line.starts_with("    ") {
+        // Pane sub-row — entire line dim except the trailing label.
+        if let Some(idx) = line.find(": ") {
+            let (lhs, rhs) = line.split_at(idx + 2);
+            push_span(lhs, 1, content, ranges);
+            push_span(rhs, 0, content, ranges);
+        } else {
+            push_span(line, 1, content, ranges);
+        }
+        return;
+    }
+    // Session header — name up to the first "  " is bright, the rest is dim,
+    // and "attached" gets the accent.
+    if let Some(idx) = line.find("  ") {
+        push_span(&line[..idx], 0, content, ranges);
+        let tail = &line[idx..];
+        if let Some(att) = tail.find("attached") {
+            push_span(&tail[..att], 1, content, ranges);
+            push_span("attached", 2, content, ranges);
+            push_span(&tail[att + "attached".len()..], 1, content, ranges);
+        } else {
+            push_span(tail, 1, content, ranges);
+        }
+    } else {
+        push_span(line, 0, content, ranges);
+    }
+}
+
+fn fnv_mix(mut h: u64, v: u64) -> u64 {
+    h ^= v;
+    h = h.wrapping_mul(0x100000001b3);
+    h
+}
+
+/// Pack a cell into a u64 hash key (content + colors + style flags). `None`
+/// (out-of-bounds) folds in a sentinel so empty space is consistent.
+fn cell_key(cell: Option<&ply_term::Cell>) -> u64 {
+    let Some(c) = cell else {
+        return 0xFEFE_FEFE_FEFE_FEFE;
+    };
+    let mut k: u64 = 0;
+    for b in c.contents().bytes() {
+        k = k.wrapping_mul(131).wrapping_add(b as u64);
+    }
+    k ^= color_key(c.fg()) << 1;
+    k ^= color_key(c.bg()).rotate_left(17);
+    let flags = (c.bold() as u64)
+        | ((c.italic() as u64) << 1)
+        | ((c.underline() as u64) << 2)
+        | ((c.inverse() as u64) << 3)
+        | ((c.is_wide() as u64) << 4)
+        | ((c.is_wide_continuation() as u64) << 5)
+        | ((c.faint() as u64) << 6)
+        | ((c.hidden() as u64) << 7)
+        | ((c.strikethrough() as u64) << 8)
+        | ((c.underline_style() as u64) << 9);
+    k ^= flags << 40;
+    k ^= color_key(c.underline_color()).rotate_left(29);
+    k
+}
+
+fn color_key(c: ply_term::Color) -> u64 {
+    match c {
+        ply_term::Color::Default => 0,
+        ply_term::Color::Named(n) => 0x1000 | n.ansi_idx() as u64,
+        ply_term::Color::Indexed(i) => 0x2000 | i as u64,
+        ply_term::Color::Rgb(r, g, b) => {
+            0x3000 | ((r as u64) << 16) | ((g as u64) << 8) | (b as u64)
+        }
+    }
+}
+
+/// Per-pane render cache. One `Buffer` per row, with a content hash, so only
+/// rows whose cells actually changed get reshaped — keeps cosmic-text
+/// `set_rich_text` (which is O(text length × spans) and slow at ~600ms for a
+/// full maximized grid) off the critical path.
+struct PaneRenderState {
+    rows: Vec<RowRender>,
+    overall_revision: u64,
+    /// Track the pane width we last shaped at; if it changes we need to
+    /// reshape every row to pick up the new buffer width.
+    last_pane_w_px: f32,
+}
+
+struct RowRender {
+    buffer: Buffer,
+    content_hash: u64,
+    /// Everything that influenced this row's rects + text last time it
+    /// was walked: the parser's row revision, cursor state on this row,
+    /// pane width. When it matches, the row is not walked at all and
+    /// `rects` is replayed — this is what makes an idle blink frame cost
+    /// O(rows) instead of O(rows × cols).
+    key: u64,
+    /// Rects produced by the last walk, relative to (pane_left, row_top).
+    rects: Vec<Rect>,
+    /// `true` once this row contained any non-blank glyph or non-default
+    /// attribute since last reset. Rows that are still blank skip TextArea
+    /// submission entirely — empty rows aren't worth the prepare-time cost.
+    has_content: bool,
+}
+
+fn estimate_cell_width(fs: &mut FontSystem, font_size: f32, line_height: f32, family: &str) -> f32 {
+    let mut probe = Buffer::new(fs, Metrics::new(font_size, line_height));
+    probe.set_size(fs, Some(2048.0), Some(line_height));
+    probe.set_text(
+        fs,
+        "MMMMMMMMMM",
+        Attrs::new().family(fam(family)),
+        Shaping::Basic,
+    );
+    probe.shape_until_scroll(fs, false);
+    let mut max_w: f32 = 0.0;
+    for run in probe.layout_runs() {
+        max_w = max_w.max(run.line_w);
+    }
+    let advance = if max_w > 0.0 {
+        max_w / 10.0
+    } else {
+        font_size * 0.6
+    };
+    tracing::info!(
+        font_size,
+        line_height,
+        cell_width = advance,
+        "renderer metrics"
+    );
+    advance
+}
+
+/// Emit the rects for one cell's underline in the requested style.
+/// Everything is built from axis-aligned quads (the only primitive the
+/// solid pipeline has), so curly is a square wave and dotted is a row of
+/// short dashes. A free function so it can run while the renderer's
+/// per-pane state is mutably borrowed.
+#[allow(clippy::too_many_arguments)]
+fn push_underline(
+    rects: &mut Vec<Rect>,
+    scale_factor: f32,
+    line_height: f32,
+    style: ply_term::UnderlineStyle,
+    cell_x: f32,
+    cell_y: f32,
+    cell_w: f32,
+    color: [u8; 3],
+) {
+    use ply_term::UnderlineStyle as U;
+    let t = scale_factor.max(1.0).round();
+    let base = cell_y + line_height - t;
+    let mut bar = |x: f32, y: f32, w: f32, h: f32| {
+        rects.push(Rect {
+            x,
+            y,
+            w,
+            h,
+            color,
+            ..Default::default()
+        });
+    };
+    match style {
+        U::None => {}
+        U::Single => bar(cell_x, base, cell_w, t),
+        U::Double => {
+            bar(cell_x, base - 2.0 * t, cell_w, t);
+            bar(cell_x, base, cell_w, t);
+        }
+        U::Dashed => bar(cell_x, base, (cell_w * 0.6).round(), t),
+        U::Dotted => {
+            let dot = t.max(1.0);
+            let mut x = cell_x;
+            while x < cell_x + cell_w - dot * 0.5 {
+                bar(x, base, dot, t);
+                x += dot * 2.0;
+            }
+        }
+        U::Curly => {
+            // Square-wave approximation: alternate high / low segments,
+            // four per cell, joined by tiny risers so it reads as a
+            // continuous squiggle at normal sizes.
+            let seg = (cell_w / 4.0).max(1.0);
+            let hi = base - t;
+            for i in 0..4 {
+                let x = cell_x + seg * i as f32;
+                let y = if i % 2 == 0 { hi } else { base };
+                bar(x, y, seg.ceil(), t);
+                bar(x, hi, t, 2.0 * t);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The font each glyph of `text` lands on, per style, shaped the way
+    /// rows are (`Shaping::Advanced` so fallback runs per glyph).
+    fn glyph_fonts(fs: &mut FontSystem, family: &str, text: &str) -> Vec<(char, fontdb::ID)> {
+        let base = Attrs::new().family(fam(family));
+        let mut out = Vec::new();
+        for attrs in [base, base.weight(Weight::BOLD), base.style(Style::Italic)] {
+            let mut buf = Buffer::new(fs, Metrics::new(14.0, 18.0));
+            buf.set_size(fs, Some(4096.0), Some(18.0));
+            buf.set_text(fs, text, attrs, Shaping::Advanced);
+            buf.shape_until_scroll(fs, false);
+            for run in buf.layout_runs() {
+                for g in run.glyphs {
+                    out.push((text[g.start..].chars().next().unwrap_or(' '), g.font_id));
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn named_family_db_clears_monospace_and_keeps_face_ids() {
+        // A named family must not make every FontSystem load every
+        // monospaced face (that was ~2.4 GB with Iosevka installed), and
+        // both variants must hand out identical IDs: glyph caches and the
+        // per-worker systems key on them.
+        let mut base = new_font_db();
+        base.load_system_fonts();
+        assert!(
+            base.faces().any(|f| f.monospaced),
+            "no monospaced faces to test with"
+        );
+        let named = font_db_variant(&base, true);
+        let generic = font_db_variant(&base, false);
+        assert!(!named.faces().any(|f| f.monospaced));
+        let ids = |db: &fontdb::Database| db.faces().map(|f| f.id).collect::<Vec<_>>();
+        assert_eq!(ids(&named), ids(&generic));
+        let flags = |db: &fontdb::Database| db.faces().map(|f| f.monospaced).collect::<Vec<_>>();
+        assert_eq!(flags(&generic), flags(&base));
+        let names = |db: &fontdb::Database| {
+            db.faces()
+                .map(|f| f.post_script_name.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&named), names(&base));
+    }
+
+    #[test]
+    fn named_family_db_shapes_with_the_same_fonts() {
+        // Clearing `monospaced` is only safe because cosmic-text reads it
+        // for `Family::Monospace` fallback alone. Prove it: every glyph,
+        // fallback ones included, comes from the same face either way.
+        let mut base = new_font_db();
+        base.load_system_fonts();
+        let locale = sys_locale::get_locale().unwrap_or_else(|| "en-US".into());
+        let mut before =
+            FontSystem::new_with_locale_and_db(locale.clone(), font_db_variant(&base, false));
+        let mut after = FontSystem::new_with_locale_and_db(locale, font_db_variant(&base, true));
+        let text = "ls -la → ✓ ✗ λ≠∞ 漢字 かな 한글 😀 ⠿ ─│┼ ░▒▓ ";
+        let family = "Menlo";
+        let want = glyph_fonts(&mut before, family, text);
+        let faces: std::collections::HashSet<_> = want.iter().map(|(_, id)| *id).collect();
+        assert!(faces.len() > 2, "text should exercise fallback: {want:?}");
+        assert_eq!(glyph_fonts(&mut after, family, text), want);
+    }
+
+    #[test]
+    fn build_row_spans_assigns_each_basic_ansi_word_its_own_color() {
+        // The screenshot bug: every word in
+        // `echo -e "\033[31mRED  \033[32mGREEN  \033[33mYELLOW  \033[34mBLUE  \033[35mMAGENTA  \033[36mCYAN  \033[0m"`
+        // rendered in shades of #ff5555. The renderer now splits spans on
+        // whitespace/visible transitions (so Basic shaping doesn't see a
+        // colored span with trailing whitespace, which it mis-shapes); we
+        // assert here that each WORD lands in its own colored span keyed
+        // to the correct Dracula palette entry. The trailing-space spans
+        // following each word can carry any colour; they're invisible.
+        let theme = ThemeColors::default();
+        let mut t = ply_term::Term::new(1, 50);
+        t.feed(b"\x1b[31mRED  \x1b[32mGREEN  \x1b[33mYELLOW  \x1b[34mBLUE  \x1b[35mMAGENTA  \x1b[36mCYAN  \x1b[0m");
+        let (text, spans, _cells) = build_row_spans(&t, 0, &theme);
+        let visible_words: Vec<_> = spans
+            .iter()
+            .map(|s| (text[s.range.clone()].to_string(), s.color))
+            .filter(|(t, _)| !t.trim().is_empty())
+            .collect();
+        let want = [
+            ("RED".to_string(), theme.ansi[1]),
+            ("GREEN".to_string(), theme.ansi[2]),
+            ("YELLOW".to_string(), theme.ansi[3]),
+            ("BLUE".to_string(), theme.ansi[4]),
+            ("MAGENTA".to_string(), theme.ansi[5]),
+            ("CYAN".to_string(), theme.ansi[6]),
+        ];
+        assert_eq!(visible_words.len(), want.len(), "spans = {visible_words:?}");
+        for (i, (got, exp)) in visible_words.iter().zip(want.iter()).enumerate() {
+            assert_eq!(got, exp, "span #{i} mismatch");
+        }
+    }
+
+    #[test]
+    fn picker_lists_only_fonts_that_draw_text() {
+        // macOS ships `GB18030 Bitmap`, monospaced with no outlines: the
+        // picker previewed it as the family after Courier New and the
+        // window turned to unreadable blocks.
+        let families = monospace_families();
+        assert!(families.contains(&SNAP_FAMILY.to_string()), "{families:?}");
+        assert!(
+            !families.iter().any(|f| f.contains("Bitmap")),
+            "{families:?}"
+        );
+        assert!(family_usable(SNAP_FAMILY));
+        assert!(!family_usable("GB18030 Bitmap"));
+        assert!(!family_usable("Ply No Such Family"));
+    }
+
+    #[test]
+    fn family_without_upright_face_falls_back_to_monospace() {
+        assert_eq!(installed_family(""), "");
+        assert_eq!(installed_family(SNAP_FAMILY), SNAP_FAMILY);
+        assert_eq!(installed_family("Ply No Such Family"), "");
+    }
+
+    #[test]
+    fn italic_cells_stay_in_a_family_that_has_no_italic_face() {
+        // Monaco ships with macOS as a single upright face. Asking it for
+        // `Style::Italic` matched nothing, so an italic run (Copilot's
+        // "thinking" status, kludge's search prompt) shaped in a
+        // proportional sans while the rest of the row stayed monospace.
+        const FAMILY: &str = "Monaco";
+        if !family_usable(FAMILY) {
+            eprintln!("skipped: {FAMILY} is not installed");
+            return;
+        }
+        assert_eq!(italic_style(FAMILY), Style::Normal);
+        assert_eq!(italic_style(SNAP_FAMILY), Style::Italic);
+        assert_eq!(italic_style(""), Style::Italic);
+
+        let mut fs = font_db(FAMILY).font_system();
+        let shaper = RowShaper {
+            family: FAMILY,
+            slant: italic_style(FAMILY),
+            default_color: [255, 255, 255],
+            cell_width: estimate_cell_width(&mut fs, SNAP_FONT, SNAP_LINE, FAMILY),
+            font_size: SNAP_FONT,
+            line_height: SNAP_LINE,
+            snap: false,
+        };
+        let mut t = ply_term::Term::new(1, 20);
+        t.feed(b"\x1b[3mthinking\x1b[0m done");
+        let (text, spans, cells) = build_row_spans(&t, 0, &ThemeColors::default());
+        assert!(spans.iter().any(|s| s.italic), "{spans:?}");
+        let mut buf = Buffer::new(&mut fs, Metrics::new(SNAP_FONT, SNAP_LINE));
+        shaper.shape(&mut fs, &mut buf, &text, &spans, &cells);
+        let strays: Vec<String> = buf
+            .layout_runs()
+            .flat_map(|r| r.glyphs.iter())
+            .filter(|g| {
+                !fs.db()
+                    .face(g.font_id)
+                    .is_some_and(|f| f.families.iter().any(|(n, _)| n == FAMILY))
+            })
+            .map(|g| {
+                let name = fs
+                    .db()
+                    .face(g.font_id)
+                    .map(|f| f.post_script_name.clone())
+                    .unwrap_or_default();
+                format!("{:?} in {name}", &text[g.start..g.end])
+            })
+            .collect();
+        assert!(strays.is_empty(), "glyphs outside {FAMILY}: {strays:?}");
+    }
+
+    #[test]
+    fn snapped_row_keeps_its_glyphs_when_they_outgrow_the_line() {
+        // A proportional face (what a half-installed family degraded to)
+        // misfits every cell. Scaled up to 2.5×, the glyphs' ascent
+        // exceeded the 18 px row and cosmic-text culled the layout run:
+        // a pane with no text at all.
+        const FAMILY: &str = "Helvetica";
+        let mut fs = font_db(FAMILY).font_system();
+        let shaper = RowShaper {
+            family: FAMILY,
+            slant: italic_style(FAMILY),
+            default_color: [255, 255, 255],
+            cell_width: 12.0,
+            font_size: 14.0,
+            line_height: 18.0,
+            snap: true,
+        };
+        let mut t = ply_term::Term::new(1, 12);
+        t.feed(b"Hello world");
+        let (buf, stats, _) = shape_term_row(&mut fs, &t, &shaper);
+        assert!(stats.misfits > 0, "{stats:?}");
+        let drawn = buf.layout_runs().flat_map(|r| r.glyphs.iter()).count();
+        assert_eq!(drawn, 12);
+    }
+
+    const SNAP_FAMILY: &str = "Menlo";
+    const SNAP_FONT: f32 = 26.0;
+    const SNAP_LINE: f32 = 32.0;
+
+    fn snap_shaper(fs: &mut FontSystem, snap: bool) -> RowShaper<'static> {
+        RowShaper {
+            family: SNAP_FAMILY,
+            slant: italic_style(SNAP_FAMILY),
+            default_color: [255, 255, 255],
+            cell_width: estimate_cell_width(fs, SNAP_FONT, SNAP_LINE, SNAP_FAMILY),
+            font_size: SNAP_FONT,
+            line_height: SNAP_LINE,
+            snap,
+        }
+    }
+
+    /// Shape row 0 of `term` the way the renderer does.
+    fn shape_term_row(
+        fs: &mut FontSystem,
+        term: &ply_term::Term,
+        shaper: &RowShaper,
+    ) -> (Buffer, RowShapeStats, Vec<CellRange>) {
+        let (text, spans, cells) = build_row_spans(term, 0, &ThemeColors::default());
+        let mut buf = Buffer::new(fs, Metrics::new(shaper.font_size, shaper.line_height));
+        buf.set_size(fs, Some(8192.0), Some(shaper.line_height));
+        let stats = shaper.shape(fs, &mut buf, &text, &spans, &cells);
+        (buf, stats, cells)
+    }
+
+    /// Grid column where the cell holding byte `at` starts.
+    fn col_of(cells: &[CellRange], at: usize) -> usize {
+        cells
+            .iter()
+            .take_while(|c| (c.end as usize) <= at)
+            .map(|c| c.cols as usize)
+            .sum()
+    }
+
+    /// Every glyph whose x isn't within half a pixel of its cell's left edge.
+    fn off_grid(buf: &Buffer, cells: &[CellRange], cell_width: f32) -> Vec<(usize, f32, f32)> {
+        buf.layout_runs()
+            .flat_map(|r| r.glyphs.iter())
+            .filter_map(|g| {
+                let want = col_of(cells, g.start) as f32 * cell_width;
+                ((g.x - want).abs() > 0.5).then_some((g.start, g.x, want))
+            })
+            .collect()
+    }
+
+    fn face_names(fs: &FontSystem, buf: &Buffer, text: &str) -> Vec<(char, String)> {
+        buf.layout_runs()
+            .flat_map(|r| r.glyphs.iter())
+            .map(|g| {
+                let name = fs
+                    .db()
+                    .face(g.font_id)
+                    .map(|f| f.post_script_name.clone())
+                    .unwrap_or_default();
+                (text[g.start..].chars().next().unwrap_or(' '), name)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn misfit_glyphs_land_on_their_cells() {
+        // `…` `▾` `⎇` `·` come from proportional fallback fonts whose
+        // advances aren't a cell: unsnapped, every glyph after the first
+        // one drifts off the grid the bg rects and cursor are drawn on.
+        let mut fs = font_db(SNAP_FAMILY).font_system();
+        let line = "a\u{2026}b\u{25be}c\u{2387}d \u{b7}e";
+        let mut t = ply_term::Term::new(1, 12);
+        t.feed(line.as_bytes());
+
+        let raw = snap_shaper(&mut fs, false);
+        let (buf, _, cells) = shape_term_row(&mut fs, &t, &raw);
+        let first = measure_misfits(&buf, &cells, raw.cell_width);
+        let (text, _, _) = build_row_spans(&t, 0, &ThemeColors::default());
+        let fonts = face_names(&fs, &buf, &text);
+        eprintln!("cell_width {} fonts {fonts:?}", raw.cell_width);
+        if first.is_empty() {
+            eprintln!("every glyph already fits its cell here; nothing to prove");
+            return;
+        }
+        let drift = off_grid(&buf, &cells, raw.cell_width);
+        eprintln!("unsnapped misfits {first:?}, drift (byte, x, want) {drift:?}");
+        assert!(!drift.is_empty(), "misfits {first:?} but nothing drifted");
+        let raw_line_y = buf.layout_runs().next().map(|r| r.line_y);
+
+        let snapped = snap_shaper(&mut fs, true);
+        let (buf, stats, cells) = shape_term_row(&mut fs, &t, &snapped);
+        assert_eq!(stats.misfits, first.len());
+        assert_eq!(stats.still_off, 0, "{stats:?}");
+        let off = off_grid(&buf, &cells, snapped.cell_width);
+        assert!(
+            off.is_empty(),
+            "glyphs off the grid (byte, x, want): {off:?}"
+        );
+        let line_y = buf.layout_runs().next().map(|r| r.line_y);
+        eprintln!("baseline unsnapped {raw_line_y:?} snapped {line_y:?}");
+    }
+
+    #[test]
+    fn ascii_rows_take_no_second_pass() {
+        let mut fs = font_db(SNAP_FAMILY).font_system();
+        let shaper = snap_shaper(&mut fs, true);
+        let mut t = ply_term::Term::new(1, 30);
+        t.feed(b"fn main() { let x = 1; }");
+        let (buf, stats, cells) = shape_term_row(&mut fs, &t, &shaper);
+        assert_eq!(stats, RowShapeStats::default());
+        assert!(measure_misfits(&buf, &cells, shaper.cell_width).is_empty());
+    }
+
+    #[test]
+    fn wide_cells_expect_two_columns() {
+        // Measured against the glyph's own advance so the test holds on
+        // any CJK fallback: two columns of half its width fit exactly,
+        // one column of it does not.
+        let mut fs = font_db(SNAP_FAMILY).font_system();
+        let shaper = snap_shaper(&mut fs, true);
+        let text = "\u{6f22}";
+        let spans = [SpanEntry {
+            range: 0..text.len(),
+            color: [255, 255, 255],
+            bold: false,
+            italic: false,
+        }];
+        let wide = [CellRange {
+            start: 0,
+            end: text.len() as u32,
+            cols: 2,
+        }];
+        let mut buf = Buffer::new(&mut fs, Metrics::new(SNAP_FONT, SNAP_LINE));
+        buf.set_size(&mut fs, Some(8192.0), Some(SNAP_LINE));
+        RowShaper {
+            snap: false,
+            ..shaper
+        }
+        .shape(&mut fs, &mut buf, text, &spans, &wide);
+        let w: f32 = buf
+            .layout_runs()
+            .flat_map(|r| r.glyphs.iter())
+            .map(|g| g.w)
+            .sum();
+        assert!(w > 0.0);
+        assert!(measure_misfits(&buf, &wide, w / 2.0).is_empty());
+        let narrow = [CellRange { cols: 1, ..wide[0] }];
+        assert_eq!(measure_misfits(&buf, &narrow, w / 2.0).len(), 1);
+    }
+
+    /// Shaping cost of a 200-column row: ASCII, the same row with ten
+    /// misfit glyphs unsnapped, and snapped. `cargo test -p ply-gui
+    /// --release glyph_snap_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn glyph_snap_cost() {
+        let mut fs = font_db(SNAP_FAMILY).font_system();
+        let ascii: String = "abcdefghij".repeat(20);
+        // Ten `⎇` (a fallback glyph two-thirds too wide in Menlo) in the
+        // first ten groups; the rest ASCII.
+        let misfit: String = (0..20)
+            .map(|i| {
+                if i < 10 {
+                    "abcdefghi\u{2387}"
+                } else {
+                    "abcdefghij"
+                }
+            })
+            .collect();
+        for (label, line, snap) in [
+            ("ascii, snap off", &ascii, false),
+            ("ascii, snap on", &ascii, true),
+            ("10 misfits, snap off", &misfit, false),
+            ("10 misfits, snap on", &misfit, true),
+        ] {
+            let shaper = snap_shaper(&mut fs, snap);
+            let mut t = ply_term::Term::new(1, 200);
+            t.feed(line.as_bytes());
+            let (text, spans, cells) = build_row_spans(&t, 0, &ThemeColors::default());
+            let mut buf = Buffer::new(&mut fs, Metrics::new(SNAP_FONT, SNAP_LINE));
+            buf.set_size(&mut fs, Some(8192.0), Some(SNAP_LINE));
+            let mut stats = RowShapeStats::default();
+            for _ in 0..20 {
+                stats = shaper.shape(&mut fs, &mut buf, &text, &spans, &cells);
+            }
+            let iters = 500;
+            let t0 = std::time::Instant::now();
+            for _ in 0..iters {
+                stats = shaper.shape(&mut fs, &mut buf, &text, &spans, &cells);
+            }
+            let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            eprintln!("{label:>22}: {us:7.1} us/row  {stats:?}");
+        }
+    }
+}

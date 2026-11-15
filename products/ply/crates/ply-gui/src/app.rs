@@ -1,0 +1,7338 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crate::whichkey::WhichKey;
+
+use notify_debouncer_mini::{DebounceEventResult, Debouncer, new_debouncer, notify::RecursiveMode};
+
+use arboard::Clipboard;
+use ply_core::input::{
+    Key, KeyEncoding, Mods, MouseButton, MouseEventKind, key_to_bytes, mouse_to_bytes_sgr,
+    mouse_to_bytes_x10,
+};
+use ply_mux::PaneTree;
+use ply_protocol::{ClientMsg, LayoutSnapshot, PaneId, ServerMsg, SplitDir};
+use ply_term::MouseMode;
+use ply_term::Term;
+use tokio::sync::mpsc::UnboundedSender;
+use winit::application::ApplicationHandler;
+use winit::dpi::PhysicalPosition;
+use winit::event::{ElementState, MouseButton as WMouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::ActiveEventLoop;
+use winit::keyboard::ModifiersState;
+use winit::window::{Window, WindowId};
+
+use crate::input_map::translate_key;
+use crate::render::{
+    FinderKindHint, FinderOverlay, HelpCategory, HelpOverlay, HelpRow, HelpSection, HintChip,
+    PaletteOverlay, PaneRender, Renderer, WhichKeyItem, WhichKeyOverlay, WindowRender,
+};
+use crate::selection::{CellPos, Selection, SelectionMode};
+
+use ply_finder::{Finder, RankedMatch, SearchHit};
+use ply_palette::{Action, Direction as PDir, Palette};
+
+use crate::keymap::{KeyChord, Keymap};
+
+pub const INITIAL_COLS: u16 = 100;
+pub const INITIAL_ROWS: u16 = 32;
+const PIXEL_LINES_PER_TICK: f32 = 18.0;
+/// Divider move per ⌘-arrow press, as a fraction of the parent split.
+/// 2% is a couple of cells on a full-width split — nudge, not lurch.
+const RESIZE_STEP: f32 = 0.02;
+
+/// Decoded RGBA buffer for a Kitty graphics protocol image, ready for
+/// the renderer to upload to a wgpu texture and draw at `(place_row,
+/// place_col)`. Kept on `State` keyed by `(pane, id)`.
+#[derive(Debug, Clone)]
+pub struct DecodedImage {
+    pub width: u32,
+    pub height: u32,
+    /// `width * height * 4` bytes, row-major, top-to-bottom.
+    pub rgba: Vec<u8>,
+    pub place_row: u16,
+    pub place_col: u16,
+    /// `c=` / `r=` from the protocol: requested display size in cells.
+    /// Zero means "use the image's native pixel size mapped 1:1 to the
+    /// surface". chafa and `kitty +kitten icat` always set these so
+    /// the image lands on a predictable cell rect.
+    pub cells_w: u16,
+    pub cells_h: u16,
+    /// `z=` from the protocol: relative stacking order when multiple
+    /// images overlap (higher draws on top). Negative is allowed.
+    pub z_index: i32,
+    /// `X=` / `Y=` sub-cell pixel offsets — shift the draw position by
+    /// this many pixels inside the placement cell.
+    pub offset_x: u32,
+    pub offset_y: u32,
+    /// `a=t` transmissions store the RGBA without displaying it; a
+    /// later `a=p` flips this to `false` and supplies fresh placement
+    /// coordinates. Renderer skips hidden entries when building draws
+    /// and coverage.
+    pub hidden: bool,
+    /// Monotonic insertion sequence — used for FIFO eviction when total
+    /// decoded-image RGBA exceeds `IMAGE_BYTE_BUDGET`. Older entries
+    /// (lowest seq) get dropped first.
+    pub insertion_seq: u64,
+}
+
+/// Soft cap on the total RGBA bytes held in `decoded_images`. Beyond
+/// this, the oldest hidden entries get evicted first, then the oldest
+/// visible ones. 256 MiB is comfortable for a handful of full-screen
+/// images plus the typical chafa/icat thumbnail workload, and well
+/// under the per-process address space we want to keep clear for
+/// scrollback + the wgpu atlas.
+const IMAGE_BYTE_BUDGET: usize = 256 * 1024 * 1024;
+
+/// Hand a URL to the OS.
+fn open_url(url: &str) {
+    #[cfg(target_os = "macos")]
+    let prog = "open";
+    #[cfg(not(target_os = "macos"))]
+    let prog = "xdg-open";
+    if let Err(e) = std::process::Command::new(prog)
+        .arg(url)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        tracing::warn!(error = %e, url, "open url failed");
+    }
+}
+
+/// Keep a float's rect inside the window (mirrors the daemon's rule).
+fn clamp_float(r: ply_mux::Rect, win: ply_mux::Rect) -> ply_mux::Rect {
+    let w = r.w.clamp(4, win.w.max(4));
+    let h = r.h.clamp(2, win.h.max(2));
+    let x = r.x.min(win.w.saturating_sub(w));
+    let y = r.y.min(win.h.saturating_sub(h));
+    ply_mux::Rect::new(win.x + x, win.y + y, w, h)
+}
+
+fn cursor_style_from_config(c: &ply_config::Cursor) -> ply_term::CursorStyle {
+    use ply_term::CursorShape as S;
+    ply_term::CursorStyle {
+        shape: match c.shape {
+            ply_config::CursorShape::Block => S::Block,
+            ply_config::CursorShape::Bar => S::Bar,
+            ply_config::CursorShape::Underline => S::Underline,
+        },
+        blink: c.blink,
+    }
+}
+
+/// `PLY_LATENCY=1` — per-frame / per-keystroke timing lines. Read once;
+/// `std::env::var_os` takes the process env lock and this sits on the
+/// output and frame hot paths.
+fn latency_trace() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("PLY_LATENCY").is_some())
+}
+
+/// `PLY_DUMP_PTY=1` — hex-dump every PTY chunk. Read once, as above.
+fn dump_pty() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("PLY_DUMP_PTY").is_some())
+}
+
+#[derive(Debug)]
+pub enum UserEvent {
+    Server(ServerMsg),
+    /// The daemon hung up and the client is reconnecting (a daemon
+    /// upgrade, most often).
+    Reconnecting,
+    /// The client gave up reconnecting to the daemon.
+    Disconnected(String),
+    /// Background file-walker result. Wakes the picker so it can swap in the
+    /// real file list. `cwd` identifies which walk this is for; if the user
+    /// has moved on (closed the picker, opened a different dir) we discard.
+    FilesScanned {
+        cwd: std::path::PathBuf,
+        items: Vec<String>,
+        truncated: bool,
+    },
+    /// Background ripgrep result. Only applied if `query` still matches the
+    /// picker's current input (so a stale slow search doesn't clobber the
+    /// view after the user kept typing).
+    RgScanned {
+        cwd: std::path::PathBuf,
+        query: String,
+        hits: Vec<SearchHit>,
+    },
+    /// A Kitty graphics protocol image finished decoding on a rayon worker
+    /// thread. RGBA is laid out as `width * height * 4` bytes, row-major,
+    /// top-to-bottom. The renderer side keys it by `(pane, id)` and
+    /// places the quad at `(place_row, place_col)`.
+    ImageDecoded {
+        pane: PaneId,
+        id: u32,
+        width: u32,
+        height: u32,
+        place_row: u16,
+        place_col: u16,
+        cells_w: u16,
+        cells_h: u16,
+        z_index: i32,
+        offset_x: u32,
+        offset_y: u32,
+        rgba: Vec<u8>,
+        /// `false` for `a=t` transmissions — the image lands in
+        /// `decoded_images` with `hidden = true` so a later `a=p` can
+        /// place it without re-decoding.
+        display: bool,
+    },
+    /// A Kitty graphics decode failed (bad base64, malformed PNG, etc.).
+    /// Logged once at warn level so the user knows nothing rendered;
+    /// nothing else happens.
+    ImageDecodeFailed {
+        pane: PaneId,
+        id: u32,
+        reason: String,
+    },
+    /// The user saved `~/.ply/config.toml`. The debounced watcher in
+    /// State posts this; the handler re-reads the file via
+    /// `ply_config::load` and re-applies theme / font / cursor / mouse
+    /// settings live. Transparent ↔ opaque transitions (bg_opacity
+    /// crossing 1.0) still require a relaunch — winit can't flip the
+    /// transparent flag after window creation — so we just log a warn
+    /// when that happens.
+    ConfigReload,
+}
+
+/// How long a daemon refusal stays on the title strip.
+const NOTICE_TTL: Duration = Duration::from_secs(6);
+
+/// The which-key sheet's notion of where it is; a change between two
+/// key presses is what re-arms or pins it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WkLevel {
+    /// Terminal mode, no key mode: the ⌘-held level.
+    Top,
+    Mode(String),
+    Copy,
+    Search,
+    Confirm,
+    /// A mode with its own chrome (help, palette, finder, rename).
+    None,
+}
+
+#[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
+enum Mode {
+    Terminal,
+    /// Full-screen help overlay listing every multiplexer chord. `query`
+    /// filters the visible entries; type to search, Esc closes.
+    Help {
+        query: String,
+        /// First visible body row; clamped by the renderer each frame.
+        scroll: usize,
+        /// Sidebar category shown while `query` is empty.
+        category: usize,
+        /// Selected search hit while `query` is non-empty.
+        cursor: usize,
+    },
+    Palette {
+        buffer: Palette,
+        error: Option<String>,
+    },
+    Finder(FinderState),
+    /// Single-line inline editor for renaming a pane or a tab, seeded
+    /// with its current name. Same popup chrome as the picker's inline
+    /// rename. `error` is a refusal shown in place of the footer; the
+    /// editor stays open so the user can fix the name.
+    Rename {
+        target: RenameTarget,
+        input: String,
+        cursor: usize,
+        error: Option<String>,
+    },
+    /// Vim-style "normal mode" overlay: cursor lives on the grid, hjkl
+    /// moves it, `v` starts a visual selection, `y` yanks it to the
+    /// system clipboard, Esc bails out. Browsing scrollback / picking
+    /// text for later AI prompts without touching the mouse.
+    Copy(CopyState),
+    /// Incremental scrollback search in the focused pane.
+    Search(SearchState),
+    /// A y / n question on the which-key sheet: before a destructive
+    /// server-wide action, or when a pane asks to read the clipboard.
+    /// The title row carries the question (`State::confirm_title`);
+    /// Esc / `n` says no.
+    Confirm(ConfirmAction),
+}
+
+#[derive(Debug, Clone)]
+struct SearchState {
+    pane: PaneId,
+    query: String,
+    /// `(abs_row, col, len)` oldest first.
+    matches: Vec<(u64, u16, u16)>,
+    current: Option<usize>,
+}
+
+impl SearchState {
+    /// Recompute matches and pick the nearest one at or above the viewport
+    /// bottom, then scroll to it.
+    fn refresh(&mut self, t: &mut Term) {
+        self.matches = t.find(&self.query);
+        let bottom = t.viewport_top_abs() + t.size().0 as u64;
+        self.current = self
+            .matches
+            .iter()
+            .rposition(|(abs, _, _)| *abs < bottom)
+            .or(if self.matches.is_empty() {
+                None
+            } else {
+                Some(0)
+            });
+        self.show(t);
+    }
+
+    fn step(&mut self, t: &mut Term, delta: i32) {
+        if self.matches.is_empty() {
+            return;
+        }
+        let n = self.matches.len() as i32;
+        let cur = self.current.map(|c| c as i32).unwrap_or(n - 1);
+        self.current = Some(((cur + delta).rem_euclid(n)) as usize);
+        self.show(t);
+    }
+
+    /// Scroll so the current match is visible (a few rows from the top).
+    fn show(&self, t: &mut Term) {
+        let Some(i) = self.current else {
+            return;
+        };
+        let (abs, _, _) = self.matches[i];
+        let top = t.viewport_top_abs();
+        let rows = t.size().0 as u64;
+        if abs < top || abs >= top + rows {
+            t.scroll_to_abs_row(abs.saturating_sub(2).max(t.oldest_abs_row()));
+        }
+    }
+
+    /// Viewport-relative highlights for the renderer.
+    fn highlights(&self, t: &Term) -> Vec<(u16, u16, u16, bool)> {
+        let top = t.viewport_top_abs();
+        let rows = t.size().0 as u64;
+        self.matches
+            .iter()
+            .enumerate()
+            .filter(|(_, (abs, _, _))| *abs >= top && *abs < top + rows)
+            .map(|(i, (abs, col, len))| ((abs - top) as u16, *col, *len, Some(i) == self.current))
+            .collect()
+    }
+}
+
+/// What a `Mode::Confirm` question is about, and so what yes does.
+#[derive(Debug, Clone, Copy)]
+enum ConfirmAction {
+    /// `ClientMsg::ClearAllSessions`; Enter or `y`.
+    ClearAllSessions,
+    /// The OSC 52 read prompt for the queries `osc52_gate` holds. Only
+    /// `y` allows, and not in the first `CLIPBOARD_PROMPT_ARM` after
+    /// `opened`: the prompt appears while the user may be typing, and a
+    /// `y` or Enter meant for the shell must not hand over the clipboard.
+    ClipboardRead { opened: Instant },
+}
+
+/// How long a fresh clipboard prompt ignores `y`. Keys typed ahead of
+/// it are a few tens of ms apart; reading the prompt takes longer.
+const CLIPBOARD_PROMPT_ARM: Duration = Duration::from_millis(400);
+
+#[derive(Debug, Clone, Copy)]
+struct CopyState {
+    /// Cursor position: an absolute row (`Term::abs_rows`) and a column.
+    /// Absolute, not a screen row, so the cursor walks up into the
+    /// scrollback and the view follows it there.
+    cur_row: u64,
+    cur_col: u16,
+    /// Anchor of the visual selection, absolute like the cursor, so it
+    /// holds while the view scrolls away. `None` until `v`/`Ctrl-V`.
+    anchor: Option<(u64, u16)>,
+    /// Shape of the active selection. Re-set when toggling between `v` and
+    /// `Ctrl-V`.
+    mode: SelectionMode,
+}
+
+/// One copy-mode cursor move. Rows are counts, so a page is `Up(rows - 1)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CopyMotion {
+    Left,
+    Right,
+    Up(u64),
+    Down(u64),
+    LineStart,
+    LineEnd,
+    /// The oldest line of the scrollback.
+    Top,
+    /// The screen's last line.
+    Bottom,
+}
+
+impl CopyState {
+    /// Start at the shell's cursor, or at the bottom of the view when the
+    /// pane is already scrolled back and the shell's cursor is out of it.
+    fn enter(t: &Term) -> Self {
+        let (rows, _) = t.size();
+        let (cur, col) = t.cursor();
+        let top = Self::view_top(t);
+        let live = t.abs_rows().1 + 1 - rows as u64 + cur as u64;
+        let (cur_row, cur_col) = if live < top + rows as u64 {
+            (live, col)
+        } else {
+            (top + rows.saturating_sub(1) as u64, 0)
+        };
+        CopyState {
+            cur_row,
+            cur_col,
+            anchor: None,
+            mode: SelectionMode::Linear,
+        }
+    }
+
+    /// The absolute row on the view's top line. On the alt screen
+    /// `viewport_top_abs` can sit above what `cell` shows (the screen has
+    /// no history); the floor of `abs_rows` is the screen's top there.
+    fn view_top(t: &Term) -> u64 {
+        t.viewport_top_abs().max(t.abs_rows().0)
+    }
+
+    /// Move the cursor, then scroll the view just far enough to keep it on
+    /// screen — up into the scrollback, or back down toward the prompt.
+    fn apply(&mut self, t: &mut Term, m: CopyMotion) {
+        let (lo, hi) = t.abs_rows();
+        let (rows, cols) = t.size();
+        let max_col = cols.saturating_sub(1);
+        match m {
+            CopyMotion::Left => self.cur_col = self.cur_col.saturating_sub(1),
+            CopyMotion::Right => self.cur_col = (self.cur_col + 1).min(max_col),
+            CopyMotion::Up(n) => self.cur_row = self.cur_row.saturating_sub(n),
+            CopyMotion::Down(n) => self.cur_row = self.cur_row.saturating_add(n),
+            CopyMotion::LineStart => self.cur_col = 0,
+            CopyMotion::LineEnd => self.cur_col = max_col,
+            CopyMotion::Top => self.cur_row = lo,
+            CopyMotion::Bottom => self.cur_row = hi,
+        }
+        // History rolls off the far end while copy mode is open; clamp
+        // after the move so the cursor never points at a gone row.
+        self.cur_row = self.cur_row.clamp(lo, hi);
+        let rows = rows.max(1) as u64;
+        let top = Self::view_top(t);
+        if self.cur_row < top {
+            t.scroll_to_abs_row(self.cur_row);
+        } else if self.cur_row >= top + rows {
+            t.scroll_to_abs_row(self.cur_row + 1 - rows);
+        }
+    }
+
+    /// The cursor as a (col, row) on the view, if it is on it.
+    fn view_cursor(&self, t: &Term) -> Option<(u16, u16)> {
+        let top = Self::view_top(t);
+        let row = self.cur_row.checked_sub(top)?;
+        (row < t.size().0 as u64).then_some((self.cur_col, row as u16))
+    }
+
+    /// The selection as the view shows it. An end scrolled off the top
+    /// starts the highlight at the view's first line, one off the bottom
+    /// runs it to the last; the yank still reads the whole of it.
+    fn view_selection(&self, t: &Term) -> Option<Selection> {
+        let (ar, ac) = self.anchor?;
+        let top = Self::view_top(t);
+        let (rows, cols) = t.size();
+        let last = rows.saturating_sub(1);
+        let block = self.mode == SelectionMode::Block;
+        let place = |row: u64, col: u16| -> CellPos {
+            if row < top {
+                CellPos::new(if block { col } else { 0 }, 0)
+            } else if row - top > last as u64 {
+                CellPos::new(if block { col } else { cols.saturating_sub(1) }, last)
+            } else {
+                CellPos::new(col, (row - top) as u16)
+            }
+        };
+        let mut sel = Selection::new(place(ar, ac));
+        sel.set_mode(self.mode);
+        sel.extend(place(self.cur_row, self.cur_col));
+        Some(sel)
+    }
+
+    /// The selected text, read by absolute row, so the parts scrolled out
+    /// of view come along.
+    fn selection_text(&self, t: &Term) -> Option<String> {
+        let a = self.anchor?;
+        let b = (self.cur_row, self.cur_col);
+        let (start, end) = match self.mode {
+            SelectionMode::Linear => (a.min(b), a.max(b)),
+            SelectionMode::Block => ((a.0.min(b.0), a.1.min(b.1)), (a.0.max(b.0), a.1.max(b.1))),
+        };
+        let cols = t.size().1;
+        Some(crate::selection::text_between(
+            self.mode,
+            start,
+            end,
+            cols,
+            |row, col| t.abs_cell(row, col),
+        ))
+    }
+}
+
+/// The cursor move a copy-mode key makes, if it is one. `rows` is the
+/// pane's height, for the page keys. Arrow keys mirror hjkl for users
+/// who don't live in vim; Home/End map to 0/$ and PgUp/PgDn to
+/// Ctrl-b/Ctrl-f for the same reason.
+fn copy_motion(key: &winit::keyboard::Key, ctrl: bool, rows: u16) -> Option<CopyMotion> {
+    use winit::keyboard::{Key as WKey, NamedKey};
+    let page = (rows as u64).saturating_sub(1).max(1);
+    let half = (rows as u64 / 2).max(1);
+    let typed = match key {
+        WKey::Named(NamedKey::ArrowLeft) => return Some(CopyMotion::Left),
+        WKey::Named(NamedKey::ArrowRight) => return Some(CopyMotion::Right),
+        WKey::Named(NamedKey::ArrowUp) => return Some(CopyMotion::Up(1)),
+        WKey::Named(NamedKey::ArrowDown) => return Some(CopyMotion::Down(1)),
+        WKey::Named(NamedKey::PageUp) => return Some(CopyMotion::Up(page)),
+        WKey::Named(NamedKey::PageDown) => return Some(CopyMotion::Down(page)),
+        WKey::Named(NamedKey::Home) => return Some(CopyMotion::LineStart),
+        WKey::Named(NamedKey::End) => return Some(CopyMotion::LineEnd),
+        WKey::Character(s) => s.chars().next()?,
+        _ => return None,
+    };
+    // `G` is its own key, so it is matched as typed; the rest are
+    // lowercased so Caps Lock doesn't strand you.
+    if typed == 'G' {
+        return Some(CopyMotion::Bottom);
+    }
+    match (ctrl, typed.to_ascii_lowercase()) {
+        (true, 'b') => Some(CopyMotion::Up(page)),
+        (true, 'f') => Some(CopyMotion::Down(page)),
+        (true, 'u') => Some(CopyMotion::Up(half)),
+        (true, 'd') => Some(CopyMotion::Down(half)),
+        (true, _) => None,
+        (false, 'h') => Some(CopyMotion::Left),
+        (false, 'l') => Some(CopyMotion::Right),
+        (false, 'k') => Some(CopyMotion::Up(1)),
+        (false, 'j') => Some(CopyMotion::Down(1)),
+        (false, '0') => Some(CopyMotion::LineStart),
+        (false, '$') => Some(CopyMotion::LineEnd),
+        (false, 'g') => Some(CopyMotion::Top),
+        _ => None,
+    }
+}
+
+/// Active mouse-drag on a split divider. `pane_in_a` is the first leaf of
+/// the parent split's `a` subtree — passing it to `PaneTree::resize` makes
+/// positive `delta` widen `a` (i.e. drag right/down). `parent_axis_px` is
+/// the pixel extent of the parent split along the resize axis; we convert
+/// cursor displacement to a ratio by dividing by it. `accumulated` tracks
+/// the total ratio delta already sent so we can emit incremental updates.
+#[derive(Debug, Clone, Copy)]
+struct DividerDrag {
+    pane_in_a: PaneId,
+    dir: SplitDir,
+    start_cursor_px: f32,
+    parent_axis_px: f32,
+    accumulated: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FinderKind {
+    Files,
+    Ripgrep,
+    Sessions,
+    /// Theme picker: presets + every Ghostty theme, previewed live.
+    Themes,
+    /// Font picker: every installed monospace family, previewed live.
+    Fonts,
+}
+
+/// One row in the sessions picker. Each visible line is either the session
+/// header itself or, when the user has expanded a session with Tab, one of
+/// its panes. The arrow keys step through both kinds, which lets `⌘r`
+/// rename the right thing and Enter jump straight to a specific pane.
+#[derive(Debug, Clone, Copy)]
+enum SessionRowKind {
+    /// Index into `FinderState.sessions`.
+    Session(usize),
+    /// `(session_idx, tab_idx)` — a tab row under an expanded session.
+    Tab(usize, usize),
+    /// `(session_idx, tab_idx, pane_idx within that tab)`.
+    Pane(usize, usize, usize),
+}
+
+#[derive(Debug, Clone)]
+enum RenameTarget {
+    /// Rename a session — old name kept so the daemon can match it.
+    Session(String),
+    /// Rename a pane — we already know its PaneId from the layout.
+    Pane(PaneId),
+    /// Rename a tab of the *attached* session by 0-based index (the
+    /// daemon's RenameWindow only addresses the current session).
+    Tab(usize),
+}
+
+impl FinderKind {
+    fn label(self) -> &'static str {
+        match self {
+            FinderKind::Files => "files",
+            FinderKind::Ripgrep => "rg",
+            FinderKind::Sessions => "sessions",
+            FinderKind::Themes => "theme",
+            FinderKind::Fonts => "font",
+        }
+    }
+}
+
+#[derive(Debug)]
+struct FinderState {
+    kind: FinderKind,
+    cwd: std::path::PathBuf,
+    input: String,
+    cursor: usize,
+    /// Shared so a cached file walk can be handed to a new picker without
+    /// copying 50k strings.
+    items: Arc<Vec<String>>,
+    /// Parallel to `items` when in Ripgrep mode (used to recover line numbers).
+    hits: Vec<SearchHit>,
+    /// Parallel to `items` when in Sessions mode (so we can show pane counts
+    /// and rename the right one).
+    sessions: Vec<ply_protocol::SessionInfo>,
+    /// Parallel to `items` for the Sessions kind: tells us whether each
+    /// visible row is a session header or one of its panes.
+    rows: Vec<SessionRowKind>,
+    /// Parallel to `items` for the Sessions kind: what a typed query is
+    /// matched against — the names along the row's path (session, tab,
+    /// pane), without the counts and markers the display text carries.
+    keys: Vec<String>,
+    /// When `Some`, the picker is in inline-rename mode. Variants identify
+    /// what's being renamed and the original value; `input` holds the new
+    /// name being typed.
+    rename_target: Option<RenameTarget>,
+    /// Sessions whose pane list is currently expanded inline in the picker.
+    expanded: std::collections::HashSet<String>,
+    matches: Vec<RankedMatch>,
+    selected: usize,
+    /// Whether we're awaiting an asynchronous data fetch (e.g. ListSessions).
+    pending: bool,
+    /// Preview text for the highlighted item, keyed by its item index so
+    /// it is only re-read when the highlight moves.
+    preview: Option<(usize, String)>,
+    /// When `Some`, the sessions picker is choosing a destination for this
+    /// pane rather than a session to attach to: Enter moves it there and
+    /// leaves you where you are.
+    move_pane: Option<PaneId>,
+}
+
+const FINDER_VISIBLE_ROWS: usize = 10;
+const RIPGREP_MAX_RESULTS: usize = 200;
+
+impl FinderState {
+    fn new_files(cwd: std::path::PathBuf, items: Arc<Vec<String>>) -> Self {
+        let matches = (0..items.len())
+            .map(|index| RankedMatch { index, score: 0 })
+            .collect();
+        Self {
+            kind: FinderKind::Files,
+            cwd,
+            input: String::new(),
+            cursor: 0,
+            items,
+            hits: Vec::new(),
+            sessions: Vec::new(),
+            rows: Vec::new(),
+            keys: Vec::new(),
+            rename_target: None,
+            expanded: std::collections::HashSet::new(),
+            matches,
+            selected: 0,
+            pending: false,
+            preview: None,
+            move_pane: None,
+        }
+    }
+
+    fn new_ripgrep(cwd: std::path::PathBuf) -> Self {
+        Self {
+            kind: FinderKind::Ripgrep,
+            cwd,
+            input: String::new(),
+            cursor: 0,
+            items: Arc::new(Vec::new()),
+            hits: Vec::new(),
+            sessions: Vec::new(),
+            rows: Vec::new(),
+            keys: Vec::new(),
+            rename_target: None,
+            expanded: std::collections::HashSet::new(),
+            matches: Vec::new(),
+            selected: 0,
+            pending: false,
+            preview: None,
+            move_pane: None,
+        }
+    }
+
+    /// A plain list of names: the theme and font pickers.
+    fn new_list(kind: FinderKind, names: Vec<String>) -> Self {
+        Self {
+            kind,
+            cwd: std::path::PathBuf::new(),
+            input: String::new(),
+            cursor: 0,
+            items: Arc::new(names),
+            hits: Vec::new(),
+            sessions: Vec::new(),
+            rows: Vec::new(),
+            keys: Vec::new(),
+            rename_target: None,
+            expanded: std::collections::HashSet::new(),
+            matches: Vec::new(),
+            selected: 0,
+            pending: false,
+            preview: None,
+            move_pane: None,
+        }
+    }
+
+    fn new_sessions() -> Self {
+        Self {
+            kind: FinderKind::Sessions,
+            cwd: std::path::PathBuf::new(),
+            input: String::new(),
+            cursor: 0,
+            items: Arc::new(Vec::new()),
+            hits: Vec::new(),
+            sessions: Vec::new(),
+            rows: Vec::new(),
+            keys: Vec::new(),
+            rename_target: None,
+            expanded: std::collections::HashSet::new(),
+            matches: Vec::new(),
+            selected: 0,
+            pending: true,
+            preview: None,
+            move_pane: None,
+        }
+    }
+
+    /// The sessions picker in "where should this pane go" mode.
+    fn new_move_pane(pane: PaneId) -> Self {
+        Self {
+            move_pane: Some(pane),
+            ..Self::new_sessions()
+        }
+    }
+
+    fn rerank(&mut self, finder: &mut Finder) {
+        self.selected = 0;
+        match self.kind {
+            FinderKind::Files | FinderKind::Themes | FinderKind::Fonts => {
+                self.matches = finder.rank(&self.items, &self.input);
+            }
+            FinderKind::Sessions => {
+                // A rename in progress holds the new name in `input`; that
+                // is not a query.
+                let query = if self.rename_target.is_some() {
+                    ""
+                } else {
+                    &self.input
+                };
+                let expanded = |si: usize| {
+                    self.sessions
+                        .get(si)
+                        .is_some_and(|s| self.expanded.contains(&s.name))
+                };
+                (self.matches, self.selected) =
+                    session_matches(&self.rows, &self.keys, query, expanded, finder);
+            }
+            FinderKind::Ripgrep => {
+                // Synchronous part: re-rank existing hits against any fuzzy
+                // refinement. The expensive ripgrep walk happens off-thread
+                // — see `State::spawn_rg_search` and `UserEvent::RgScanned`.
+                let mut parts = self.input.splitn(2, ' ');
+                let _pattern = parts.next().unwrap_or("");
+                let filter = parts.next().unwrap_or("").trim();
+                if filter.is_empty() {
+                    self.matches = (0..self.items.len())
+                        .map(|i| RankedMatch { index: i, score: 0 })
+                        .collect();
+                } else {
+                    self.matches = finder.rank(&self.items, filter);
+                }
+                if self.input.trim().is_empty() {
+                    self.items = Arc::new(Vec::new());
+                    self.hits.clear();
+                    self.matches.clear();
+                }
+            }
+        }
+    }
+
+    /// Make sure `preview` describes the highlighted item (files: the
+    /// first lines; ripgrep: lines around the hit). Cheap and synchronous:
+    /// at most 64 KiB of one file per highlight move.
+    fn ensure_preview(&mut self) {
+        let Some(idx) = self.matches.get(self.selected).map(|m| m.index) else {
+            self.preview = None;
+            return;
+        };
+        if self.preview.as_ref().map(|(i, _)| *i) == Some(idx) {
+            return;
+        }
+        const MAX_BYTES: u64 = 64 * 1024;
+        let read = |path: &std::path::Path| -> Option<String> {
+            let f = std::fs::File::open(path).ok()?;
+            let mut take = std::io::Read::take(f, MAX_BYTES);
+            let mut buf = Vec::new();
+            std::io::Read::read_to_end(&mut take, &mut buf).ok()?;
+            if buf.contains(&0) {
+                return Some("(binary file)".into());
+            }
+            Some(String::from_utf8_lossy(&buf).into_owned())
+        };
+        let clip = |l: &str| -> String { l.chars().take(160).collect() };
+        let text = match self.kind {
+            FinderKind::Files => {
+                let path = self.cwd.join(&self.items[idx]);
+                read(&path).map(|t| t.lines().take(24).map(clip).collect::<Vec<_>>().join("\n"))
+            }
+            FinderKind::Ripgrep => self.hits.get(idx).and_then(|hit| {
+                let path = self.cwd.join(&hit.path);
+                let text = read(&path)?;
+                let line = hit.line.max(1) as usize;
+                let start = line.saturating_sub(11).max(1);
+                Some(
+                    text.lines()
+                        .enumerate()
+                        .skip(start - 1)
+                        .take(22)
+                        .map(|(i, l)| {
+                            let n = i + 1;
+                            let mark = if n == line { "▶" } else { " " };
+                            format!("{mark}{n:>5}  {}", clip(l))
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                )
+            }),
+            // The whole window previews the theme / font; no side column.
+            FinderKind::Sessions | FinderKind::Themes | FinderKind::Fonts => None,
+        };
+        self.preview = text.map(|t| (idx, t));
+    }
+
+    fn move_up(&mut self) {
+        if self.selected > 0 {
+            self.selected -= 1;
+        }
+    }
+
+    fn move_down(&mut self) {
+        if self.selected + 1 < self.matches.len() {
+            self.selected += 1;
+        }
+    }
+
+    /// Resolve the SessionRow under the highlight to the underlying session
+    /// (and pane, if the row is a pane sub-row). Only meaningful when
+    /// `kind == Sessions`.
+    fn selected_row(&self) -> Option<SessionRowKind> {
+        let idx = self.matches.get(self.selected)?.index;
+        self.rows.get(idx).copied()
+    }
+
+    fn selected_session(&self) -> Option<&ply_protocol::SessionInfo> {
+        match self.selected_row()? {
+            SessionRowKind::Session(si)
+            | SessionRowKind::Tab(si, _)
+            | SessionRowKind::Pane(si, _, _) => self.sessions.get(si),
+        }
+    }
+
+    fn selected_pane(&self) -> Option<&ply_protocol::PaneSummary> {
+        if let SessionRowKind::Pane(si, wi, pi) = self.selected_row()? {
+            self.sessions.get(si)?.windows.get(wi)?.panes.get(pi)
+        } else {
+            None
+        }
+    }
+
+    /// Re-derive the row list: every session, each of its tabs and each
+    /// tab's panes, in that order — the session → tab → pane shape of the
+    /// top strip. `self.items[i]` is the display text for `self.rows[i]`
+    /// and `self.keys[i]` what a query matches; `rerank` decides which rows
+    /// show (every session and tab; a session's panes only when Tab has
+    /// expanded it).
+    ///
+    /// The rows are names and nothing else. They used to carry pane and
+    /// tab counts, "· active", "· attached" and every pane's title, which
+    /// for a session of agent panes is a screenful of "✳ Terminal crash"
+    /// to read past for the one tab name you came for.
+    fn rebuild_session_rows(&mut self, pane_names: &HashMap<PaneId, String>) {
+        if self.kind != FinderKind::Sessions {
+            return;
+        }
+        self.rows.clear();
+        self.keys.clear();
+        let mut items: Vec<String> = Vec::new();
+        for (si, s) in self.sessions.iter().enumerate() {
+            self.rows.push(SessionRowKind::Session(si));
+            items.push(s.name.clone());
+            self.keys.push(s.name.clone());
+            for (wi, w) in s.windows.iter().enumerate() {
+                self.rows.push(SessionRowKind::Tab(si, wi));
+                let tab = tab_label(wi, &w.name);
+                items.push(format!("    ▸ {tab}"));
+                self.keys.push(tab);
+                for (pi, p) in w.panes.iter().enumerate() {
+                    self.rows.push(SessionRowKind::Pane(si, wi, pi));
+                    let name = pane_names
+                        .get(&p.id)
+                        .map(|n| n.as_str())
+                        .filter(|n| !n.is_empty());
+                    let label = name.or((!p.title.is_empty()).then_some(p.title.as_str()));
+                    let text = match label {
+                        Some(lbl) => format!("        └ pane {}: {}", p.index, lbl),
+                        None => format!("        └ pane {}", p.index),
+                    };
+                    items.push(text);
+                    self.keys.push(format!(
+                        "pane {} {} {}",
+                        p.index,
+                        name.unwrap_or(""),
+                        p.title
+                    ));
+                }
+            }
+        }
+        self.items = Arc::new(items);
+    }
+
+    /// Build the (visible slice, position within slice) pair shown in the overlay.
+    fn visible_window(&self) -> (Vec<&str>, usize) {
+        if self.matches.is_empty() {
+            return (Vec::new(), 0);
+        }
+        // Center the selected row in a FINDER_VISIBLE_ROWS-tall window where
+        // possible.
+        let half = FINDER_VISIBLE_ROWS / 2;
+        let start = self.selected.saturating_sub(half);
+        let end = (start + FINDER_VISIBLE_ROWS).min(self.matches.len());
+        let start = end.saturating_sub(FINDER_VISIBLE_ROWS);
+        let visible: Vec<&str> = self.matches[start..end]
+            .iter()
+            .map(|m| self.items[m.index].as_str())
+            .collect();
+        let pos = self.selected - start;
+        (visible, pos)
+    }
+}
+
+pub struct App {
+    state: Option<State>,
+    commands: UnboundedSender<ClientMsg>,
+    config: Arc<ply_config::Config>,
+    /// Event proxy for waking the main thread from background workers
+    /// (currently: the file-walker scanning ⌘P file lists).
+    proxy: winit::event_loop::EventLoopProxy<UserEvent>,
+}
+
+struct State {
+    window: Arc<Window>,
+    renderer: Renderer,
+    panes: HashMap<PaneId, Term>,
+    tree: Option<PaneTree>,
+    focused_pane: Option<PaneId>,
+    layout_cols: u16,
+    layout_rows: u16,
+
+    mods: ModifiersState,
+    cursor_px: PhysicalPosition<f64>,
+    pixel_scroll_accum: f32,
+
+    left_pressed: bool,
+    /// A button press that was forwarded to an application with mouse
+    /// reporting on: `(pane, button)`. While set, motion is reported as a
+    /// drag to that pane and the release goes there too, even if the
+    /// cursor has left the pane. Cleared on release.
+    mouse_report: Option<(PaneId, MouseButton)>,
+    /// Last cell we reported motion for, so we send one event per cell
+    /// crossed rather than one per pixel.
+    mouse_last_cell: Option<(PaneId, u16, u16)>,
+    selection: Option<Selection>,
+    clipboard: Option<Clipboard>,
+    /// Master toggle for mouse-driven UI (drag-select + copy, double/
+    /// triple-click word/line, click-to-focus, drag-resize). Mirrors
+    /// `cfg.mouse.enabled` so handlers can short-circuit without
+    /// touching Config every event. Scroll wheel + SGR mouse forwarding
+    /// stay always-on regardless.
+    mouse_enabled: bool,
+    /// Last-click tracking for double/triple-click detection. Tuple is
+    /// (instant, pane, col, row, count) — count saturates at 3.
+    last_click: Option<(Instant, PaneId, u16, u16, u8)>,
+    /// Active divider drag. Set when left-mouse-down lands on a split
+    /// divider; consumed by CursorMoved (which sends incremental
+    /// `ResizeSplit`) and cleared on Released.
+    resize_drag: Option<DividerDrag>,
+    /// Path the watcher is observing. Stashed so the reload handler
+    /// reads from the same place the watcher fires on, even if
+    /// `default_path()` were to change between calls.
+    config_path: PathBuf,
+    /// Background opacity at startup. Remembered so the reload handler
+    /// can warn when the user crosses the transparent ↔ opaque
+    /// threshold (winit can't toggle that flag post-creation).
+    startup_bg_opacity: f32,
+    /// Keep the debouncer alive for the lifetime of State; dropping it
+    /// stops the watcher. Field is read-via-Drop only.
+    #[allow(dead_code)]
+    config_watcher: Option<Debouncer<notify_debouncer_mini::notify::RecommendedWatcher>>,
+
+    focused: bool,
+    blink_anchor: Instant,
+    last_blink_on: bool,
+    blink_half_period_ms: u128,
+    bell_flash_until: Option<Instant>,
+    bell_visual: bool,
+    bell_audible: bool,
+    /// Applied to every new parser; see `new_term`.
+    scrollback_lines: usize,
+    default_cursor: ply_term::CursorStyle,
+
+    mode: Mode,
+    finder_matcher: Finder,
+    /// AI sidecar pane → the pane it was opened from; the origin's
+    /// terminal context is written for the sidecar to read.
+    ai_origin: HashMap<PaneId, PaneId>,
+    /// Origin recorded at ⌘i time, attributed to the newcomer pane.
+    pending_ai_origin: Option<PaneId>,
+    /// Last time a context file was written per origin pane.
+    ctx_written_at: HashMap<PaneId, Instant>,
+    /// Windows (tabs) of the attached session, from the last layout.
+    windows: Vec<ply_protocol::WindowSnapshot>,
+    active_window: usize,
+    /// The last `ServerMsg::Error`, shown on the title strip until the
+    /// instant given — a few seconds. A refused move ("tab 2 would close
+    /// and lose its floating panes") is useless in a log file the user
+    /// isn't reading. `None` stays up: the connection to the daemon is
+    /// gone for good and nothing else on screen says so.
+    notice: Option<(String, Option<Instant>)>,
+    /// Active window's zoomed pane and sync flag.
+    zoomed: Option<PaneId>,
+    sync_on: bool,
+    /// The active tab keeps itself in dwm master shape (MASTER chip).
+    master_on: bool,
+    /// Its master column's pane count (dwm's nmaster), shown on the chip
+    /// when it isn't one.
+    masters: u16,
+    /// Active window's floating panes (window-cell rects) and layer state.
+    floats: Vec<(PaneId, ply_mux::Rect)>,
+    floating_visible: bool,
+    /// Chord → action table (preset + config overrides).
+    keymap: Keymap,
+    /// `[keys] preset` name, reported to the AI sidecar.
+    keymap_preset: String,
+    /// The theme currently applied (config, `theme <name>`, or picker).
+    current_theme: ply_config::Theme,
+    /// Theme to restore if the picker is cancelled.
+    theme_before_picker: Option<ply_config::Theme>,
+    /// Name last previewed by the picker, so moving within the same
+    /// highlight doesn't re-read the theme file.
+    theme_previewed: Option<String>,
+    /// The font on screen: family (empty = platform monospace), size in
+    /// points and line height in logical px. Changed by `font …`, the
+    /// picker, ⌘= / ⌘- and config reloads.
+    font_family: String,
+    font_size: f32,
+    font_line_height: f32,
+    /// ⌘= / ⌘- in points on top of the config file's size, for this run
+    /// only; a reload keeps it, `font reset` and `font size <n>` clear it.
+    font_zoom: f32,
+    /// Family to restore if the font picker is cancelled.
+    font_before_picker: Option<String>,
+    font_previewed: Option<String>,
+    /// Active zellij-style key mode; `None` = normal.
+    key_mode: Option<String>,
+    quit_requested: bool,
+    /// Last ⌘e file walk: (cwd, when, items). See the ⌘e chord.
+    walk_cache: Option<(std::path::PathBuf, Instant, Arc<Vec<String>>)>,
+    /// Ripgrep runs are debounced (typing `foobar` used to launch six full
+    /// recursive greps) and cancelled when a newer query supersedes them.
+    rg_due: Option<Instant>,
+    rg_gen: Arc<std::sync::atomic::AtomicU64>,
+    osc_sniffer: crate::osc52::Sniffer,
+    /// `[clipboard] osc52_read`: whether a pane's clipboard query gets
+    /// the clipboard, and the queries held while the prompt is up.
+    osc52_gate: crate::osc52::ReadGate,
+    decorations_on: bool,
+    /// `[window] titlebar`: how the title bar is dressed when it is on.
+    titlebar: ply_config::Titlebar,
+    last_input_at: Option<Instant>,
+    /// The which-key sheet's clock; its content comes from the keymap
+    /// and the current mode each frame.
+    which_key: WhichKey,
+    /// ⌘ is down and nothing has been pressed with it yet — the top
+    /// level of the sheet is pending. Cleared by the first key, so the
+    /// release of ⌘ after `⌘p` does not close the panes level.
+    super_solo: bool,
+    /// Resolved theme fg/bg/cursor; replayed into every newly-spawned Term so
+    /// it can answer OSC 10/11/12 color queries from `bat`/`less`/`nvim`.
+    fg_rgb: [u8; 3],
+    bg_rgb: [u8; 3],
+    cursor_rgb: [u8; 3],
+    /// Name of the session this window is currently attached to. Set from
+    /// `ServerMsg::Attached`. Drives `:rename` (and any future palette
+    /// commands that operate on the current session).
+    current_session: Option<String>,
+    /// All sessions the daemon knows about. Kept current via
+    /// `ServerMsg::Sessions` (re-requested on startup + after each
+    /// lifecycle event). Drives the top-strip session tab bar.
+    sessions: Vec<ply_protocol::SessionInfo>,
+    /// User-set pane labels (from `ClientMsg::RenamePane` round-trips).
+    pane_names: HashMap<PaneId, String>,
+    /// Vim-mode diff staging. Press `d` in copy mode with a selection to
+    /// stage the selection text as a file path. After two are staged,
+    /// ply injects `delta --side-by-side $f1 $f2` into the focused pane
+    /// and clears the stage. Holds at most 2 entries.
+    pending_diff_files: Vec<String>,
+    /// Decoded Kitty graphics protocol images, keyed by `(pane, id)`.
+    /// Populated when a rayon worker finishes base64 + PNG decode and
+    /// fires `UserEvent::ImageDecoded`. The renderer reads this map per
+    /// frame to upload textures + draw the quads. Entries with
+    /// `hidden = true` are kept around (for `a=p` replay) but skipped
+    /// by the renderer.
+    decoded_images: HashMap<(PaneId, u32), DecodedImage>,
+    /// Pane ids that are running `ply-ai` instead of `$SHELL`. Used
+    /// to make `⌘i` a toggle: if any AI pane already exists in the
+    /// window, the chord closes it; otherwise it opens a new one.
+    /// Populated lazily from `pending_ai_splits` as Layout updates
+    /// surface newly-spawned pane ids.
+    ai_panes: std::collections::HashSet<PaneId>,
+    /// FIFO queue of AI splits we've sent but not yet matched to a
+    /// concrete `PaneId`. Each entry is consumed when a Layout arrives
+    /// containing a new pane id we haven't seen — that pane is the
+    /// one our most-recent AI split produced.
+    pending_ai_splits: usize,
+    /// Monotonic counter stamped into each `DecodedImage.insertion_seq`
+    /// so the LRU pass can evict the oldest entries when total RGBA
+    /// exceeds `IMAGE_BYTE_BUDGET`.
+    image_seq: u64,
+    /// Running sum of `rgba.len()` across `decoded_images`. Maintained
+    /// by `insert_decoded_image` and the eviction paths so we don't
+    /// recompute it every frame.
+    image_bytes_total: usize,
+    commands: UnboundedSender<ClientMsg>,
+    /// Used by background workers (file walker) to wake the main thread.
+    proxy: winit::event_loop::EventLoopProxy<UserEvent>,
+    /// Window is created hidden so the macOS maximize animation isn't
+    /// visible (the focus border would otherwise grow with the window).
+    /// We flip this on after the first frame at a stable inner_size so the
+    /// window appears already-painted.
+    window_shown: bool,
+    /// Previous frame's inner_size + a small "stable" counter. When the
+    /// size matches the previous frame for `stable_size_target` frames in
+    /// a row, the maximize animation is done and we can show the window.
+    last_inner_size: Option<winit::dpi::PhysicalSize<u32>>,
+    stable_size_frames: u8,
+    /// When the window was created. Used as a fallback "show no later than"
+    /// deadline — without an `Attach` driving redraws, the stable-size
+    /// counter may never reach its threshold and the window would stay
+    /// invisible forever. After this deadline we force-show.
+    window_created_at: Instant,
+}
+
+impl App {
+    pub fn new(
+        commands: UnboundedSender<ClientMsg>,
+        config: Arc<ply_config::Config>,
+        proxy: winit::event_loop::EventLoopProxy<UserEvent>,
+    ) -> Self {
+        Self {
+            state: None,
+            commands,
+            config,
+            proxy,
+        }
+    }
+}
+
+fn blink_state(anchor: Instant, half_period_ms: u128) -> bool {
+    (anchor.elapsed().as_millis() / half_period_ms).is_multiple_of(2)
+}
+
+fn bytes_to_hex(b: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(b.len() * 3);
+    for byte in b {
+        write!(&mut out, "{:02x} ", byte).ok();
+    }
+    out
+}
+
+fn bytes_printable(b: &[u8]) -> String {
+    let mut out = String::with_capacity(b.len() * 2);
+    for &byte in b {
+        match byte {
+            0x1b => out.push('⎋'),
+            0x0a => out.push_str("\\n"),
+            0x0d => out.push_str("\\r"),
+            0x07 => out.push_str("\\a"),
+            0x08 => out.push_str("\\b"),
+            0x09 => out.push_str("\\t"),
+            c if c.is_ascii_graphic() || c == b' ' => out.push(c as char),
+            c => {
+                use std::fmt::Write;
+                write!(&mut out, "<{:02x}>", c).ok();
+            }
+        }
+    }
+    out
+}
+
+impl ApplicationHandler<UserEvent> for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.state.is_some() {
+            return;
+        }
+
+        let font_size = self.config.font.size;
+        let line_height = self.config.font.line_height;
+        let want_transparent = self.config.theme.bg_opacity < 1.0;
+        // Start hidden so the macOS maximize animation isn't visible. The
+        // Attach + Layout events drive redraws and `draw_frame` flips the
+        // window to visible after inner_size has been stable for a few
+        // frames.
+        let mut attrs = Window::default_attributes()
+            .with_title("ply")
+            .with_transparent(want_transparent)
+            .with_decorations(self.config.window.decorations)
+            .with_maximized(self.config.window.maximized)
+            .with_visible(false);
+        // Bake the ply icon into the binary so the window has its own
+        // identity in the OS title bar / taskbar / Cmd-Tab switcher.
+        // On macOS this doesn't change the dock icon (that needs a
+        // `.app` bundle or an NSApplication call) but it does mean
+        // the small icon in the window title chrome is ply's flame.
+        // On Linux WMs this is the taskbar icon directly.
+        if let Some(icon) = load_window_icon() {
+            attrs = attrs.with_window_icon(Some(icon));
+        }
+        // Only pin an initial size when we're NOT maximizing — on macOS the
+        // combination of `with_maximized(true)` + `with_inner_size(small)`
+        // can leave the window logically large but the inner_size stuck at
+        // the small value, which then propagates as the PTY size and pins
+        // neovim/emacs into a narrow corner band of the screen.
+        if !self.config.window.maximized {
+            attrs = attrs.with_inner_size(winit::dpi::LogicalSize::new(
+                self.config.window.cols as f32 * (font_size * 0.6),
+                self.config.window.rows as f32 * line_height,
+            ));
+        }
+        let window = match event_loop.create_window(attrs) {
+            Ok(w) => Arc::new(w),
+            Err(e) => {
+                tracing::error!(error = %e, "failed to create window");
+                event_loop.exit();
+                return;
+            }
+        };
+        if want_transparent && self.config.window.blur > 0 {
+            crate::macos::set_background_blur(&window, self.config.window.blur);
+        }
+        let lights_in_strip = self.config.window.decorations
+            && self.config.window.titlebar == ply_config::Titlebar::Transparent;
+        if lights_in_strip {
+            crate::macos::set_transparent_titlebar(&window, true);
+        }
+
+        let theme: crate::palette::ThemeColors = (&self.config.theme).into();
+        let mut renderer = match pollster::block_on(Renderer::new(
+            window.clone(),
+            font_size,
+            line_height,
+            self.config.font.family.as_deref().unwrap_or(""),
+            theme,
+        )) {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::error!(error = ?e, "failed to init renderer");
+                event_loop.exit();
+                return;
+            }
+        };
+        renderer.set_padding(self.config.window.padding);
+        if lights_in_strip && let Some((left, top)) = crate::macos::titlebar_inset(&window) {
+            renderer.set_chrome_inset(left, top);
+        }
+        crate::render::set_ligatures(self.config.font.ligatures);
+
+        let clipboard = Clipboard::new()
+            .map_err(|e| tracing::warn!(error = %e, "clipboard unavailable"))
+            .ok();
+
+        // File-watch the config path so saves can be applied live. The
+        // debouncer collapses editor write-then-rename into one event so
+        // we don't double-apply on each save. Watching the parent dir
+        // (non-recursive) is robust to atomic-rename saves where the file
+        // briefly doesn't exist; the closure filters to just our path.
+        let cfg_path = ply_config::default_path();
+        let watcher = {
+            let proxy = self.proxy.clone();
+            let target = cfg_path.clone();
+            let res = new_debouncer(
+                Duration::from_millis(300),
+                move |res: DebounceEventResult| {
+                    if let Ok(events) = res
+                        && events.iter().any(|e| e.path == target)
+                    {
+                        let _ = proxy.send_event(UserEvent::ConfigReload);
+                    }
+                },
+            );
+            match res {
+                Ok(mut d) => {
+                    let watch_dir = cfg_path
+                        .parent()
+                        .map(|p| p.to_path_buf())
+                        .unwrap_or_else(|| PathBuf::from("."));
+                    if let Err(e) = d.watcher().watch(&watch_dir, RecursiveMode::NonRecursive) {
+                        tracing::warn!(error = %e, ?watch_dir, "config watch failed");
+                        None
+                    } else {
+                        tracing::info!(?watch_dir, "config hot-reload watcher active");
+                        Some(d)
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "couldn't start config debouncer");
+                    None
+                }
+            }
+        };
+
+        self.state = Some(State {
+            window,
+            renderer,
+            panes: HashMap::new(),
+            tree: None,
+            focused_pane: None,
+            layout_cols: INITIAL_COLS,
+            layout_rows: INITIAL_ROWS,
+            mods: ModifiersState::empty(),
+            cursor_px: PhysicalPosition::new(0.0, 0.0),
+            pixel_scroll_accum: 0.0,
+            left_pressed: false,
+            mouse_report: None,
+            mouse_last_cell: None,
+            selection: None,
+            clipboard,
+            mouse_enabled: self.config.mouse.enabled,
+            last_click: None,
+            resize_drag: None,
+            config_path: cfg_path,
+            startup_bg_opacity: self.config.theme.bg_opacity,
+            config_watcher: watcher,
+            focused: true,
+            blink_anchor: Instant::now(),
+            last_blink_on: true,
+            blink_half_period_ms: self.config.cursor.blink_ms as u128,
+            bell_flash_until: None,
+            bell_visual: self.config.bell.visual,
+            bell_audible: self.config.bell.audible,
+            scrollback_lines: self.config.scrollback.lines,
+            default_cursor: cursor_style_from_config(&self.config.cursor),
+            mode: Mode::Terminal,
+            finder_matcher: Finder::new(),
+            ai_origin: HashMap::new(),
+            pending_ai_origin: None,
+            ctx_written_at: HashMap::new(),
+            windows: Vec::new(),
+            active_window: 0,
+            notice: None,
+            zoomed: None,
+            sync_on: false,
+            master_on: false,
+            masters: 1,
+            floats: Vec::new(),
+            floating_visible: false,
+            keymap: Keymap::from_config(&self.config.keys),
+            keymap_preset: self.config.keys.preset.clone(),
+            current_theme: self.config.theme.clone(),
+            theme_before_picker: None,
+            theme_previewed: None,
+            font_family: self.config.font.family.clone().unwrap_or_default(),
+            font_size: self.config.font.size,
+            font_line_height: self.config.font.line_height,
+            font_zoom: 0.0,
+            font_before_picker: None,
+            font_previewed: None,
+            key_mode: None,
+            quit_requested: false,
+            walk_cache: None,
+            rg_due: None,
+            rg_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            osc_sniffer: crate::osc52::Sniffer::new(),
+            osc52_gate: crate::osc52::ReadGate::new(self.config.clipboard.osc52_read),
+            decorations_on: self.config.window.decorations,
+            titlebar: self.config.window.titlebar,
+            last_input_at: None,
+            which_key: WhichKey::new(Duration::from_millis(self.config.keys.which_key_delay_ms)),
+            super_solo: false,
+            fg_rgb: self.config.theme.fg,
+            bg_rgb: self.config.theme.bg,
+            cursor_rgb: self.config.theme.cursor,
+            current_session: None,
+            sessions: Vec::new(),
+            pane_names: HashMap::new(),
+            pending_diff_files: Vec::new(),
+            decoded_images: HashMap::new(),
+            image_seq: 0,
+            image_bytes_total: 0,
+            ai_panes: std::collections::HashSet::new(),
+            pending_ai_splits: 0,
+            commands: self.commands.clone(),
+            proxy: self.proxy.clone(),
+            window_shown: false,
+            last_inner_size: None,
+            stable_size_frames: 0,
+            window_created_at: Instant::now(),
+        });
+
+        // Send the actual grid dimensions to the daemon as soon as the
+        // renderer knows them. On macOS, `with_maximized(true)` doesn't
+        // always trigger a `WindowEvent::Resized`, which would leave the
+        // PTY stuck at `INITIAL_COLS × INITIAL_ROWS`. Without this, neovim
+        // and emacs launched inside the maximized window paint themselves
+        // into a tiny corner band.
+        //
+        // We also forcibly re-query window.inner_size() here and push it
+        // into the renderer — on macOS, `with_maximized(true)` can leave
+        // the renderer's surface config holding the pre-maximization size
+        // even after the OS has actually resized the NSWindow. Without
+        // this resync, `grid_size_with_hint` returns the small startup
+        // dims and the proactive ResizeWindow just re-tells the daemon
+        // the wrong size.
+        if let Some(state) = self.state.as_mut() {
+            let actual = state.window.inner_size();
+            state.renderer.resize(actual);
+            let (cols, rows) = state.renderer.grid_size();
+            let _ = self.commands.send(ClientMsg::ResizeWindow { cols, rows });
+        }
+        // Populate the top-strip session tab bar. The reply comes back
+        // as `ServerMsg::Sessions(list)`; we cache it on State and
+        // re-request after any session lifecycle event (Attach /
+        // Renamed / Cleared) so the tabs stay in sync without the
+        // daemon needing a push channel.
+        let _ = self.commands.send(ClientMsg::ListSessions);
+    }
+
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
+        let Some(state) = self.state.as_mut() else {
+            return;
+        };
+        match event {
+            UserEvent::Server(ServerMsg::Attached { session, layout }) => {
+                // Persist so the next launch attaches here by default
+                // instead of always falling back to "default".
+                save_last_session(&session);
+                // A clipboard answer was for the session it was given in;
+                // a reconnect to the same one (hot-swap) keeps it. What
+                // was held is refused by name, since `SendInput` only
+                // reaches the session we are now attached to.
+                if let Some(old) = state.current_session.clone().filter(|s| *s != session) {
+                    for (p, sel) in state.osc52_gate.new_session() {
+                        let _ = state.commands.send(ClientMsg::SendInputTo {
+                            session: old.clone(),
+                            pane: Some(p),
+                            bytes: crate::osc52::query_reply(&sel, ""),
+                        });
+                    }
+                    state.close_stale_clipboard_prompt();
+                }
+                state.current_session = Some(session);
+                state.apply_layout(layout);
+                // Refresh the tab bar — Attach may have just created a
+                // brand-new session that's not in our cached list, and
+                // even if the name was known the daemon's attached/
+                // pane_count fields just changed.
+                let _ = self.commands.send(ClientMsg::ListSessions);
+                // Tell the daemon our actual window grid size so it can re-lay out.
+                let (cols, rows) = state.renderer.grid_size();
+                if cols != state.layout_cols || rows != state.layout_rows {
+                    let _ = state.commands.send(ClientMsg::ResizeWindow { cols, rows });
+                }
+                state.window.request_redraw();
+            }
+            UserEvent::Server(ServerMsg::Layout(layout)) => {
+                state.apply_layout(layout);
+                // If the sessions picker is open, re-emit its rows so a
+                // pane/session rename that propagated via Layout shows up
+                // immediately. Without this, the daemon's `Sessions` reply
+                // can land BEFORE the `Layout` event in flight, and the
+                // picker rebuilds with stale `pane_names`.
+                if let Mode::Finder(fs) = &mut state.mode
+                    && fs.kind == FinderKind::Sessions
+                {
+                    fs.rebuild_session_rows(&state.pane_names);
+                    fs.rerank(&mut state.finder_matcher);
+                }
+                state.window.request_redraw();
+            }
+            UserEvent::Server(ServerMsg::PaneReplay { pane, bytes }) => {
+                // A replay is a complete re-render from the daemon's own
+                // terminal state (attach, or a resync after we fell
+                // behind), so start from a blank parser rather than
+                // layering it onto whatever we had.
+                let (rows, cols) = state
+                    .panes
+                    .get(&pane)
+                    .map(|t| t.size())
+                    .unwrap_or((state.layout_rows, state.layout_cols));
+                let (fg, bg, cur) = (state.fg_rgb, state.bg_rgb, state.cursor_rgb);
+                let (sb_lines, default_cursor) = (state.scrollback_lines, state.default_cursor);
+                let mut t = Term::new(rows, cols);
+                t.set_palette_colors(fg, bg, cur);
+                t.set_max_history(sb_lines);
+                t.set_default_cursor_style(default_cursor);
+                t.feed(&bytes);
+                state.panes.insert(pane, t);
+                state.decoded_images.retain(|(p, _), _| *p != pane);
+                // Don't sniff replays for OSC 52 — those were already handled
+                // when the daemon first received them, and re-firing them on
+                // reattach would unexpectedly clobber the clipboard.
+                state.window.request_redraw();
+            }
+            UserEvent::Server(ServerMsg::PaneResized { pane, rows, cols }) => {
+                // The daemon's own term just took this size, and this
+                // message sits in the pane's stream exactly where it did,
+                // so the replica wraps what follows the same way. This is
+                // the one place a replica is resized: a Layout can arrive
+                // after a further resize and would put the replica a step
+                // ahead of the bytes still in flight.
+                let (fg, bg, cur) = (state.fg_rgb, state.bg_rgb, state.cursor_rgb);
+                let (sb_lines, default_cursor) = (state.scrollback_lines, state.default_cursor);
+                let parser = state.panes.entry(pane).or_insert_with(|| {
+                    let mut t = Term::new(rows, cols);
+                    t.set_palette_colors(fg, bg, cur);
+                    t.set_max_history(sb_lines);
+                    t.set_default_cursor_style(default_cursor);
+                    t
+                });
+                parser.resize(rows, cols);
+                state.window.request_redraw();
+            }
+            UserEvent::Server(ServerMsg::PaneOutput { pane, bytes }) => {
+                let rows = state.layout_rows;
+                let cols = state.layout_cols;
+                let (fg, bg, cur) = (state.fg_rgb, state.bg_rgb, state.cursor_rgb);
+                let (sb_lines, default_cursor) = (state.scrollback_lines, state.default_cursor);
+                let parser = state.panes.entry(pane).or_insert_with(|| {
+                    let mut t = Term::new(rows, cols);
+                    t.set_palette_colors(fg, bg, cur);
+                    t.set_max_history(sb_lines);
+                    t.set_default_cursor_style(default_cursor);
+                    t
+                });
+                if dump_pty() {
+                    tracing::info!(
+                        bytes_hex = %bytes_to_hex(&bytes),
+                        bytes_str = %bytes_printable(&bytes),
+                        "pty bytes"
+                    );
+                }
+                if latency_trace()
+                    && let Some(t) = state.last_input_at.take()
+                {
+                    let rt_us = t.elapsed().as_micros();
+                    tracing::info!(rt_us = rt_us as u64, "rx output (round-trip)");
+                }
+                parser.feed(&bytes);
+                // Drain any Kitty graphics protocol images this batch just
+                // finalised, and dispatch base64+PNG decode to a rayon
+                // worker. Heavy work stays off the GUI thread; the worker
+                // sends `UserEvent::ImageDecoded` back when done.
+                //
+                // `a=d` (delete) sidesteps the decoder entirely — its
+                // payload is empty and we just need to evict whatever
+                // entries the spec calls out:
+                //   * `d=A` / `d=a` (default) — all images in this pane
+                //   * `d=I` / `d=i`           — only the image with id == i
+                //   * other specs (`p`, `q`, `x`, `y`, `z`, `c`, ...) —
+                //     not yet modelled; treat as "no-op" so a buggy
+                //     emitter doesn't accidentally clear the whole pane.
+                let images = parser.drain_kitty_images();
+                if !images.is_empty() {
+                    let proxy = state.proxy.clone();
+                    for img in images {
+                        match img.action {
+                            b'd' => {
+                                // Delete — evict matching entries from
+                                // the cache (which doubles as the
+                                // a=p replay store).
+                                let removed: Vec<(PaneId, u32)> = match img.delete_spec {
+                                    b'I' | b'i' if img.id != 0 => {
+                                        if state.decoded_images.contains_key(&(pane, img.id)) {
+                                            vec![(pane, img.id)]
+                                        } else {
+                                            Vec::new()
+                                        }
+                                    }
+                                    0 | b'A' | b'a' => state
+                                        .decoded_images
+                                        .keys()
+                                        .filter(|(p, _)| *p == pane)
+                                        .copied()
+                                        .collect(),
+                                    _ => {
+                                        tracing::debug!(
+                                            spec = img.delete_spec,
+                                            "kitty delete: spec not implemented, ignoring"
+                                        );
+                                        Vec::new()
+                                    }
+                                };
+                                for key in removed {
+                                    if let Some(d) = state.decoded_images.remove(&key) {
+                                        state.image_bytes_total =
+                                            state.image_bytes_total.saturating_sub(d.rgba.len());
+                                    }
+                                }
+                                state.window.request_redraw();
+                                continue;
+                            }
+                            b'p' => {
+                                // Place a previously-transmitted image
+                                // at a new location. Reuses the cached
+                                // RGBA — no decode needed.
+                                if let Some(existing) =
+                                    state.decoded_images.get_mut(&(pane, img.id))
+                                {
+                                    existing.place_row = img.place_row;
+                                    existing.place_col = img.place_col;
+                                    existing.offset_x = img.offset_x;
+                                    existing.offset_y = img.offset_y;
+                                    if img.cells_w != 0 {
+                                        existing.cells_w = img.cells_w;
+                                    }
+                                    if img.cells_h != 0 {
+                                        existing.cells_h = img.cells_h;
+                                    }
+                                    existing.z_index = img.z_index;
+                                    existing.hidden = false;
+                                    state.window.request_redraw();
+                                } else {
+                                    tracing::debug!(
+                                        pane = pane.0,
+                                        id = img.id,
+                                        "kitty a=p: no image with that id"
+                                    );
+                                }
+                                continue;
+                            }
+                            _ => {}
+                        }
+                        let proxy = proxy.clone();
+                        let display = img.action != b't';
+                        rayon::spawn(move || decode_kitty_image(pane, img, display, proxy));
+                    }
+                }
+                if parser.take_bells() > 0 {
+                    if state.bell_visual {
+                        state.bell_flash_until =
+                            Some(Instant::now() + std::time::Duration::from_millis(120));
+                    }
+                    if state.bell_audible {
+                        crate::macos::beep();
+                    }
+                }
+                // Echo any DA / DSR / OSC color responses back to the PTY so
+                // programs that issued queries (bat, less, neovim) get answers.
+                let responses = parser.take_responses();
+                if !responses.is_empty() {
+                    let _ = state.commands.send(reply_msg(
+                        state.current_session.as_ref(),
+                        pane,
+                        responses,
+                    ));
+                }
+                if dump_pty() {
+                    let (rows, cols) = parser.size();
+                    let (cr, cc) = parser.cursor();
+                    tracing::info!(rows, cols, cursor_row = cr, cursor_col = cc, "after feed");
+                }
+                // Title from OSC 0/2 is captured by the parser but we don't
+                // surface it in the window chrome — the window is always titled
+                // "ply". Hiding the shell-emitted PWD path was an explicit
+                // preference.
+                for ev in state.osc_sniffer.feed(&bytes) {
+                    match ev {
+                        crate::osc52::Event::Set(text) => {
+                            if let Some(cb) = state.clipboard.as_mut()
+                                && let Err(e) = cb.set_text(text)
+                            {
+                                tracing::warn!(error = %e, "OSC 52 clipboard set failed");
+                            }
+                        }
+                        crate::osc52::Event::Query(sel) => {
+                            // Read side (nvim's provider pastes this way).
+                            match state.osc52_gate.query(pane, sel.clone()) {
+                                crate::osc52::Step::Answer(allow) => {
+                                    state.answer_clipboard_query(pane, &sel, allow)
+                                }
+                                crate::osc52::Step::Ask => {
+                                    // The prompt names the foreground
+                                    // program; the cached session list
+                                    // may predate it.
+                                    let _ = state.commands.send(ClientMsg::ListSessions);
+                                    state.maybe_open_clipboard_prompt();
+                                }
+                                crate::osc52::Step::Held => {}
+                            }
+                        }
+                    }
+                }
+                // Sidecar context follows the origin pane's prompts.
+                state.maybe_refresh_context(pane);
+                state.window.request_redraw();
+            }
+            UserEvent::Server(ServerMsg::PaneExit { pane, .. }) => {
+                state.panes.remove(&pane);
+                state.osc52_gate.forget_pane(pane);
+                state.close_stale_clipboard_prompt();
+                let dropped: Vec<(PaneId, u32)> = state
+                    .decoded_images
+                    .keys()
+                    .filter(|(p, _)| *p == pane)
+                    .copied()
+                    .collect();
+                for key in dropped {
+                    if let Some(d) = state.decoded_images.remove(&key) {
+                        state.image_bytes_total =
+                            state.image_bytes_total.saturating_sub(d.rgba.len());
+                    }
+                }
+                state.renderer.drop_pane(pane);
+                state.window.request_redraw();
+            }
+            UserEvent::Server(ServerMsg::Sessions(list)) => {
+                // Always cache the session list so the top-strip tab
+                // bar has data even when the finder isn't open. The
+                // finder branch below still re-uses it for the picker.
+                let list = normalize_session_tabs(list);
+                state.sessions = list.clone();
+                state.window.request_redraw();
+                if let Mode::Finder(fs) = &mut state.mode
+                    && fs.kind == FinderKind::Sessions
+                {
+                    fs.sessions = list;
+                    fs.hits.clear();
+                    fs.pending = false;
+                    // Drop expansion entries for sessions that disappeared.
+                    let alive: std::collections::HashSet<String> =
+                        fs.sessions.iter().map(|s| s.name.clone()).collect();
+                    fs.expanded.retain(|n| alive.contains(n));
+                    fs.rebuild_session_rows(&state.pane_names);
+                    fs.rerank(&mut state.finder_matcher);
+                    state.window.request_redraw();
+                }
+            }
+            UserEvent::Server(ServerMsg::SessionsCleared { kept }) => {
+                // Daemon wiped every session and made a fresh one for
+                // us under `kept` (same name we were on). Drop client
+                // state so the imminent Attached snapshot rebuilds
+                // from scratch. The actual layout arrives in the
+                // next Attached frame.
+                tracing::info!(session = %kept, "daemon cleared all sessions");
+                state.panes.clear();
+                state.pane_names.clear();
+                // Same name, new session: every pane that asked for the
+                // clipboard is dead, and the answer was for them.
+                state.osc52_gate.new_session();
+                state.close_stale_clipboard_prompt();
+                // Re-fetch the session list so the tab bar reflects
+                // the single surviving session (Attached's follow-up
+                // ListSessions will also refresh this, but doing it
+                // here avoids a moment of stale tabs).
+                state.sessions.clear();
+                let _ = self.commands.send(ClientMsg::ListSessions);
+                state.decoded_images.clear();
+                state.image_bytes_total = 0;
+                state.ai_panes.clear();
+                state.pending_ai_splits = 0;
+                state.focused_pane = None;
+                state.selection = None;
+                state.window.request_redraw();
+            }
+            UserEvent::Server(ServerMsg::SessionRenamed { old, new }) => {
+                if state.current_session.as_deref() == Some(old.as_str()) {
+                    state.current_session = Some(new.clone());
+                }
+                // Patch the cached session list in place so the tab
+                // bar doesn't flicker waiting for a fresh ListSessions
+                // round-trip.
+                for s in state.sessions.iter_mut() {
+                    if s.name == old {
+                        s.name = new.clone();
+                    }
+                }
+                state.window.request_redraw();
+            }
+            UserEvent::Server(ServerMsg::Error(e)) => {
+                tracing::error!(error = %e, "server error");
+                state.notice = Some((e, Some(Instant::now() + NOTICE_TTL)));
+                state.window.request_redraw();
+            }
+            // `ply run` started something here for the user to watch. A
+            // `PLY_NO_FOCUS` scratch window never takes the keyboard.
+            UserEvent::Server(ServerMsg::Raise) => {
+                if std::env::var_os("PLY_NO_FOCUS").is_none() {
+                    state.window.set_minimized(false);
+                    state.window.focus_window();
+                }
+                state.window.request_redraw();
+            }
+            UserEvent::Server(_) => {}
+            UserEvent::Reconnecting => {
+                // Usually a daemon upgrade: the same plyd answers again
+                // in a moment, every shell still running.
+                state.notice = Some((
+                    "plyd restarting — reconnecting…".into(),
+                    Some(Instant::now() + NOTICE_TTL),
+                ));
+                state.window.request_redraw();
+            }
+            UserEvent::Disconnected(reason) => {
+                // The client gave up reconnecting. Keep the window (its
+                // last screen may still be worth reading) and say so.
+                tracing::error!(%reason, "daemon disconnected");
+                let _ = event_loop;
+                state.notice = Some((
+                    format!("lost plyd ({reason}) — quit and reopen plyterm"),
+                    None,
+                ));
+                state.window.request_redraw();
+            }
+            UserEvent::FilesScanned {
+                cwd,
+                items,
+                truncated,
+            } => {
+                if let Mode::Finder(fs) = &mut state.mode {
+                    // Make sure this result is for the picker the user is
+                    // still looking at — otherwise discard.
+                    if fs.kind == FinderKind::Files && fs.cwd == cwd && fs.pending {
+                        let items = Arc::new(items);
+                        state.walk_cache = Some((cwd.clone(), Instant::now(), items.clone()));
+                        fs.items = items;
+                        fs.pending = false;
+                        if truncated {
+                            tracing::warn!(
+                                ?cwd,
+                                "file walker truncated at 50k entries — large dir"
+                            );
+                        }
+                        fs.rerank(&mut state.finder_matcher);
+                        state.window.request_redraw();
+                    }
+                }
+            }
+            UserEvent::RgScanned { cwd, query, hits } => {
+                if let Mode::Finder(fs) = &mut state.mode {
+                    // Drop the result if the user kept typing past this
+                    // query, switched dirs, or closed the picker.
+                    if fs.kind != FinderKind::Ripgrep || fs.cwd != cwd {
+                        return;
+                    }
+                    let current_pattern = fs.input.split(' ').next().unwrap_or("").trim();
+                    if current_pattern != query {
+                        return;
+                    }
+                    fs.items = Arc::new(hits.iter().map(|h| h.display()).collect());
+                    fs.hits = hits;
+                    fs.pending = false;
+                    fs.rerank(&mut state.finder_matcher);
+                    state.window.request_redraw();
+                }
+            }
+            UserEvent::ImageDecoded {
+                pane,
+                id,
+                width,
+                height,
+                place_row,
+                place_col,
+                cells_w,
+                cells_h,
+                z_index,
+                offset_x,
+                offset_y,
+                rgba,
+                display: is_visible,
+            } => {
+                tracing::info!(
+                    pane = pane.0,
+                    id,
+                    width,
+                    height,
+                    cells_w,
+                    cells_h,
+                    visible = is_visible,
+                    "kitty image decoded"
+                );
+                state.insert_decoded_image(
+                    pane,
+                    id,
+                    DecodedImage {
+                        width,
+                        height,
+                        rgba,
+                        place_row,
+                        place_col,
+                        cells_w,
+                        cells_h,
+                        z_index,
+                        offset_x,
+                        offset_y,
+                        hidden: !is_visible,
+                        insertion_seq: 0, // overwritten by insert helper
+                    },
+                );
+                state.window.request_redraw();
+            }
+            UserEvent::ImageDecodeFailed { pane, id, reason } => {
+                tracing::warn!(pane = pane.0, id, %reason, "kitty image decode failed");
+            }
+            UserEvent::ConfigReload => {
+                state.reload_config();
+            }
+        }
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        let Some(state) = self.state.as_mut() else {
+            return;
+        };
+
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+
+            WindowEvent::Resized(size) => {
+                // A window too small to hold a terminal (a display going
+                // away on lock or sleep reports zero or a sliver, a
+                // minimise) is not a size the shells should hear about:
+                // every TUI would rewrap itself into nonsense, and the
+                // reflow to a column or two evicts the scrollback, so the
+                // pane came back from a lock half blank. The real size
+                // follows.
+                if let Some((cols, rows)) = state.renderer.usable_grid(size) {
+                    state.renderer.resize(size);
+                    let _ = state.commands.send(ClientMsg::ResizeWindow { cols, rows });
+                    state.window.request_redraw();
+                }
+            }
+
+            WindowEvent::Focused(f) => {
+                state.focused = f;
+                if f {
+                    state.blink_anchor = Instant::now();
+                } else {
+                    // ⌘-tab away: the release never reaches us.
+                    state.super_solo = false;
+                    if state.key_mode.is_none() {
+                        state.which_key.clear();
+                    }
+                }
+                if let Some(pane) = state.focused_pane {
+                    state.send_focus_report(pane, f);
+                }
+                state.window.request_redraw();
+            }
+
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                state.renderer.set_scale_factor(scale_factor as f32);
+                let (cols, rows) = state.renderer.grid_size();
+                let _ = state.commands.send(ClientMsg::ResizeWindow { cols, rows });
+                state.window.request_redraw();
+            }
+
+            WindowEvent::ModifiersChanged(mods) => {
+                let was = state.mods.super_key();
+                state.mods = mods.state();
+                let now = state.mods.super_key();
+                // ⌘ alone is the top of the which-key sheet: hold it and
+                // the direct chords appear; let go with nothing pressed and
+                // they leave. A key in between (⌘p) hands the sheet to that
+                // level, and releasing ⌘ then means nothing.
+                if now && !was && matches!(state.mode, Mode::Terminal) && state.key_mode.is_none() {
+                    state.super_solo = true;
+                    state.which_key.arm(Instant::now());
+                } else if was && !now {
+                    if state.super_solo && state.key_mode.is_none() && !state.which_key.pinned() {
+                        state.which_key.clear();
+                        state.window.request_redraw();
+                    }
+                    state.super_solo = false;
+                }
+            }
+
+            WindowEvent::KeyboardInput { event, .. } => {
+                if event.state != ElementState::Pressed {
+                    return;
+                }
+                if is_quit_chord(&event, state.mods) {
+                    event_loop.exit();
+                    return;
+                }
+                state.handle_key(event);
+            }
+
+            WindowEvent::CursorMoved { position, .. } => {
+                state.cursor_px = position;
+                // Divider drag takes priority over selection-extend. The
+                // drag handler quantizes sub-pixel deltas and sends
+                // incremental `ResizeSplit` messages; the daemon's
+                // layout reply triggers the redraw.
+                if state.resize_drag.is_some() {
+                    state.handle_divider_drag(position.x as f32, position.y as f32);
+                    return;
+                }
+                if state.report_mouse_motion(position.x as f32, position.y as f32) {
+                    return;
+                }
+                if state.left_pressed
+                    && let Some(rel) =
+                        state.pane_relative_cell(position.x as f32, position.y as f32)
+                    && Some(rel.0) == state.focused_pane
+                    && let Some(sel) = state.selection.as_mut()
+                {
+                    sel.extend(CellPos::new(rel.1, rel.2));
+                    state.window.request_redraw();
+                }
+            }
+
+            WindowEvent::MouseInput {
+                state: bstate,
+                button: wbutton @ (WMouseButton::Middle | WMouseButton::Right),
+                ..
+            } => {
+                let button = if matches!(wbutton, WMouseButton::Middle) {
+                    MouseButton::Middle
+                } else {
+                    MouseButton::Right
+                };
+                match bstate {
+                    ElementState::Pressed => {
+                        let px = state.cursor_px.x as f32;
+                        let py = state.cursor_px.y as f32;
+                        state.report_mouse_press(button, px, py);
+                    }
+                    ElementState::Released => {
+                        state.report_mouse_release(button);
+                    }
+                }
+            }
+
+            WindowEvent::MouseInput {
+                state: bstate,
+                button: WMouseButton::Left,
+                ..
+            } => match bstate {
+                ElementState::Pressed => {
+                    if !state.mouse_enabled {
+                        return;
+                    }
+                    state.left_pressed = true;
+                    let px = state.cursor_px.x as f32;
+                    let py = state.cursor_px.y as f32;
+
+                    // Session-tab click: topmost UI element, so check
+                    // before any pane / divider hit-test. Sending Attach
+                    // for the currently-attached session is harmless
+                    // (the daemon just replies with the same layout),
+                    // so we don't bother filtering that case.
+                    if let Some(index) = state
+                        .renderer
+                        .tab_at(px, py)
+                        .and_then(|n| n.parse::<usize>().ok())
+                    {
+                        let _ = state.commands.send(ClientMsg::FocusWindow { index });
+                        state.left_pressed = false;
+                        return;
+                    }
+
+                    // The rest of the strip drags the window: it is the
+                    // title bar when the lights share it, and the only
+                    // handle a borderless window has.
+                    if py < state.renderer.strip_height() {
+                        let _ = state.window.drag_window();
+                        state.left_pressed = false;
+                        return;
+                    }
+
+                    // A click on a collapsed stack member's title bar
+                    // brings that pane to the front.
+                    if let Some(pane) = state.stack_bar_hit(px, py) {
+                        let _ = state.commands.send(ClientMsg::FocusPane { pane });
+                        state.left_pressed = false;
+                        return;
+                    }
+                    // Divider drag has priority over selection: if the
+                    // cursor is sitting on a split boundary, start a
+                    // resize instead of beginning a selection.
+                    if let Some(drag) = state.divider_hit(px, py) {
+                        state.resize_drag = Some(drag);
+                        return;
+                    }
+
+                    // An application that asked for mouse reporting gets
+                    // the click instead of ply's selection — unless Shift
+                    // is held, which is the universal "let me select
+                    // anyway" override.
+                    // ⌘-click opens links and file:line references.
+                    if state.mods.super_key() && state.open_target_at(px, py) {
+                        state.left_pressed = false;
+                        return;
+                    }
+                    if state.report_mouse_press(MouseButton::Left, px, py) {
+                        return;
+                    }
+
+                    let Some((pane_id, col, row)) = state.pane_relative_cell(px, py) else {
+                        return;
+                    };
+                    if Some(pane_id) != state.focused_pane {
+                        let _ = state.commands.send(ClientMsg::FocusPane { pane: pane_id });
+                    }
+
+                    // Click-count tracking. Two consecutive clicks on
+                    // the same cell within DOUBLE_CLICK_MS promote to
+                    // word (2×) or whole-line (3×) selection. Anything
+                    // else resets to a single-cell drag-start.
+                    const DOUBLE_CLICK_MS: u128 = 400;
+                    let now = Instant::now();
+                    let count = match state.last_click {
+                        Some((t, p, c, r, n))
+                            if p == pane_id
+                                && c == col
+                                && r == row
+                                && now.duration_since(t).as_millis() <= DOUBLE_CLICK_MS
+                                && n < 3 =>
+                        {
+                            n + 1
+                        }
+                        _ => 1,
+                    };
+                    state.last_click = Some((now, pane_id, col, row, count));
+
+                    state.selection = match count {
+                        2 => state
+                            .word_selection_at(pane_id, col, row)
+                            .or_else(|| Some(Selection::new(CellPos::new(col, row)))),
+                        3 => state
+                            .line_selection_at(pane_id, row)
+                            .or_else(|| Some(Selection::new(CellPos::new(col, row)))),
+                        _ => Some(Selection::new(CellPos::new(col, row))),
+                    };
+                    state.window.request_redraw();
+                }
+                ElementState::Released => {
+                    state.left_pressed = false;
+                    if state.report_mouse_release(MouseButton::Left) {
+                        return;
+                    }
+                    // End an in-progress divider drag, if any. Cleared
+                    // unconditionally — gating happens at press time, so
+                    // by the time we get here resize_drag is either Some
+                    // (because mouse_enabled was on at press) or None.
+                    state.resize_drag = None;
+                    if let Some(sel) = state.selection {
+                        if sel.is_empty() {
+                            state.selection = None;
+                            state.window.request_redraw();
+                        } else if state.mouse_enabled {
+                            // Copy-on-release (Ghostty/iTerm default).
+                            // Selection stays painted so the user can
+                            // still see what they grabbed; Cmd-C and the
+                            // existing copy-mode chords keep working.
+                            state.copy_selection_to_clipboard();
+                        }
+                    }
+                }
+            },
+
+            WindowEvent::MouseWheel { delta, .. } => {
+                let lines = match delta {
+                    MouseScrollDelta::LineDelta(_x, y) => y,
+                    MouseScrollDelta::PixelDelta(p) => {
+                        state.pixel_scroll_accum += p.y as f32;
+                        let n = (state.pixel_scroll_accum / PIXEL_LINES_PER_TICK).trunc();
+                        state.pixel_scroll_accum -= n * PIXEL_LINES_PER_TICK;
+                        n
+                    }
+                };
+                let count = lines.abs() as u32;
+                if count == 0 {
+                    return;
+                }
+                let up = lines > 0.0;
+                state.handle_wheel(up, count);
+            }
+
+            WindowEvent::RedrawRequested => {
+                state.draw_frame();
+            }
+
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(state) = self.state.as_mut() else {
+            return;
+        };
+        if state.quit_requested {
+            event_loop.exit();
+            return;
+        }
+        let now = Instant::now();
+        // Earliest of every timer we run; `None` = sleep until an event.
+        let mut wake: Option<Instant> = None;
+        let want = |t: Instant, wake: &mut Option<Instant>| {
+            *wake = Some(wake.map_or(t, |w| w.min(t)));
+        };
+
+        // A program that sent BSU (DEC 2026) and then stalled must not
+        // leave its pane frozen: release anything held past the timeout,
+        // and make sure we wake up to check even with no other events.
+        let mut released = false;
+        let mut sync_pending = false;
+        for t in state.panes.values_mut() {
+            released |= t.flush_expired_sync();
+            sync_pending |= t.synchronized();
+        }
+        if released {
+            state.window.request_redraw();
+        }
+        if sync_pending {
+            want(now + std::time::Duration::from_millis(1100), &mut wake);
+        }
+
+        // Debounced ripgrep: start the search once the input has been
+        // still for the debounce window.
+        if let Some(due) = state.rg_due {
+            if now >= due {
+                state.rg_due = None;
+                state.spawn_rg_search_if_needed();
+            } else {
+                want(due, &mut wake);
+            }
+        }
+
+        // The which-key sheet opens when its idle clock runs out, and a
+        // daemon notice on the title strip leaves after a few seconds.
+        if state.which_key.tick(now) {
+            state.window.request_redraw();
+        }
+        if let Some(due) = state.which_key.due() {
+            want(due, &mut wake);
+        }
+        if let Some((_, Some(gone))) = state.notice {
+            if now >= gone {
+                state.notice = None;
+                state.window.request_redraw();
+            } else {
+                want(gone, &mut wake);
+            }
+        }
+
+        // Only run the blink timer when something on screen actually
+        // blinks: the focused pane's cursor (DECSCUSR steady cursors — nvim,
+        // most TUIs — don't), or an overlay's own caret. Otherwise an idle
+        // window used to redraw twice a second for nothing.
+        let wants_blink = match &state.mode {
+            Mode::Terminal | Mode::Copy(_) => state
+                .focused_pane
+                .and_then(|p| state.panes.get(&p))
+                .map(|t| t.cursor_style().blink && t.cursor_visible())
+                .unwrap_or(false),
+            _ => true,
+        };
+        if state.focused && wants_blink {
+            let now_blink = blink_state(state.blink_anchor, state.blink_half_period_ms);
+            if now_blink != state.last_blink_on {
+                state.window.request_redraw();
+            }
+            // Next wake-up exactly at the next blink toggle.
+            let elapsed_ms = state.blink_anchor.elapsed().as_millis();
+            let half_ms = state.blink_half_period_ms.max(1);
+            let next_count = (elapsed_ms / half_ms) + 1;
+            let next = state.blink_anchor
+                + std::time::Duration::from_millis((next_count * half_ms) as u64);
+            want(next, &mut wake);
+        }
+
+        event_loop.set_control_flow(match wake {
+            Some(t) => winit::event_loop::ControlFlow::WaitUntil(t),
+            None => winit::event_loop::ControlFlow::Wait,
+        });
+    }
+}
+
+/// A terminal's answer to its own query (DA, DSR, colours, OSC 52), for
+/// exactly the pane that asked. Not `SendInput`: in a tab with
+/// synchronized input that types into every pane, so one pane's clipboard
+/// answer would land in the others too, ssh panes included.
+fn reply_msg(session: Option<&String>, pane: PaneId, bytes: Vec<u8>) -> ClientMsg {
+    match session {
+        Some(session) => ClientMsg::SendInputTo {
+            session: session.clone(),
+            pane: Some(pane),
+            bytes,
+        },
+        None => ClientMsg::SendInput { pane, bytes },
+    }
+}
+
+impl State {
+    /// Insert (or replace) a decoded image in `decoded_images`. Stamps
+    /// `insertion_seq`, updates `image_bytes_total`, and evicts the
+    /// oldest entries (hidden first, then visible) when total RGBA
+    /// exceeds `IMAGE_BYTE_BUDGET`.
+    fn insert_decoded_image(&mut self, pane: PaneId, id: u32, mut img: DecodedImage) {
+        self.image_seq = self.image_seq.wrapping_add(1);
+        img.insertion_seq = self.image_seq;
+        let new_bytes = img.rgba.len();
+        if let Some(prev) = self.decoded_images.insert((pane, id), img) {
+            self.image_bytes_total = self.image_bytes_total.saturating_sub(prev.rgba.len());
+        }
+        self.image_bytes_total = self.image_bytes_total.saturating_add(new_bytes);
+        self.evict_to_image_budget();
+    }
+
+    /// FIFO-evict from `decoded_images` until total RGBA is back under
+    /// `IMAGE_BYTE_BUDGET`. Hidden entries (`a=t` only, no current
+    /// placement) get evicted before visible ones so we don't kill
+    /// what the user is currently looking at unless we're truly
+    /// over budget.
+    fn evict_to_image_budget(&mut self) {
+        if self.image_bytes_total <= IMAGE_BYTE_BUDGET {
+            return;
+        }
+        // Collect candidates: hidden first (by oldest seq), then
+        // visible (by oldest seq). Stop adding once we'd be under
+        // budget, then drop them all in one pass.
+        let mut hidden: Vec<((PaneId, u32), u64, usize)> = self
+            .decoded_images
+            .iter()
+            .filter(|(_, d)| d.hidden)
+            .map(|(k, d)| (*k, d.insertion_seq, d.rgba.len()))
+            .collect();
+        hidden.sort_by_key(|(_, seq, _)| *seq);
+        let mut visible: Vec<((PaneId, u32), u64, usize)> = self
+            .decoded_images
+            .iter()
+            .filter(|(_, d)| !d.hidden)
+            .map(|(k, d)| (*k, d.insertion_seq, d.rgba.len()))
+            .collect();
+        visible.sort_by_key(|(_, seq, _)| *seq);
+
+        let mut remaining = self.image_bytes_total;
+        let mut victims: Vec<(PaneId, u32)> = Vec::new();
+        for (k, _, bytes) in hidden.into_iter().chain(visible) {
+            if remaining <= IMAGE_BYTE_BUDGET {
+                break;
+            }
+            victims.push(k);
+            remaining = remaining.saturating_sub(bytes);
+        }
+        for k in &victims {
+            if let Some(d) = self.decoded_images.remove(k) {
+                self.image_bytes_total = self.image_bytes_total.saturating_sub(d.rgba.len());
+            }
+        }
+        if !victims.is_empty() {
+            tracing::info!(
+                evicted = victims.len(),
+                bytes_total = self.image_bytes_total,
+                budget = IMAGE_BYTE_BUDGET,
+                "kitty image LRU eviction"
+            );
+        }
+    }
+
+    fn apply_layout(&mut self, snapshot: LayoutSnapshot) {
+        // Authoritative pane-name map from the daemon.
+        self.pane_names = snapshot.pane_names.clone();
+        let tree = ply_mux::from_wire(&snapshot.tree);
+        // Parsers for every pane in every window stay alive (output keeps
+        // flowing to hidden tabs), but only the active window is laid out.
+        let mut all_leaves: Vec<PaneId> = if snapshot.windows.is_empty() {
+            ply_mux::leaves(&tree)
+        } else {
+            snapshot
+                .windows
+                .iter()
+                .flat_map(|w| {
+                    let mut v = ply_mux::leaves(&ply_mux::from_wire(&w.tree));
+                    v.extend(w.floating.iter().map(|f| f.pane));
+                    v
+                })
+                .collect()
+        };
+        all_leaves.sort();
+        all_leaves.dedup();
+        let active = snapshot.windows.get(snapshot.active);
+        self.zoomed = active.and_then(|w| w.zoomed);
+        self.sync_on = active.map(|w| w.sync).unwrap_or(false);
+        self.master_on = active.map(|w| w.master).unwrap_or(false);
+        self.masters = active.map(|w| w.masters).unwrap_or(1);
+        self.floats = active
+            .map(|w| {
+                w.floating
+                    .iter()
+                    .map(|f| (f.pane, ply_mux::Rect::new(f.x, f.y, f.w, f.h)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.floating_visible = active.map(|w| w.floating_visible).unwrap_or(false);
+        self.windows = snapshot.windows.clone();
+        self.active_window = snapshot.active;
+        let leaves = ply_mux::leaves(&tree);
+
+        // Identify pane ids new to us in this layout BEFORE we update
+        // `self.panes`. If we sent AI splits moments ago, the
+        // newly-appearing pane ids are theirs; record them so `⌘i`
+        // can toggle them closed later. Drop AI bookkeeping for ids
+        // no longer in the tree in the same pass.
+        let known: std::collections::HashSet<PaneId> = self.panes.keys().copied().collect();
+        let mut newcomers: Vec<PaneId> = leaves
+            .iter()
+            .copied()
+            .filter(|id| !known.contains(id))
+            .collect();
+        // Most-recent (highest id) consumed first — matches daemon
+        // pane-id allocation, which is monotonic.
+        newcomers.sort();
+        while self.pending_ai_splits > 0 {
+            let Some(id) = newcomers.pop() else { break };
+            self.ai_panes.insert(id);
+            if let Some(origin) = self.pending_ai_origin {
+                self.ai_origin.insert(id, origin);
+            }
+            self.pending_ai_splits -= 1;
+        }
+        self.pending_ai_origin = None;
+        self.ai_panes.retain(|id| all_leaves.contains(id));
+        self.ai_origin
+            .retain(|ai, origin| all_leaves.contains(ai) && all_leaves.contains(origin));
+        let rect = ply_mux::Rect::new(0, 0, snapshot.cols, snapshot.rows);
+        let mut layout = match self.zoomed {
+            Some(z) if leaves.contains(&z) => vec![(z, rect)],
+            _ => tree.layout(rect),
+        };
+        if self.floating_visible {
+            layout.extend(self.floats.iter().map(|(p, r)| (*p, clamp_float(*r, rect))));
+        }
+
+        // Make sure every laid-out pane has a parser. Its size is the
+        // daemon's call — `PaneResized` lands in the pane's output stream
+        // at the point the daemon resized — so the rect here only seeds a
+        // parser we have not heard about yet; resizing to it as well
+        // would race the bytes still in flight at the previous size.
+        for (id, r) in &layout {
+            let rows = r.h.max(1);
+            let cols = r.w.max(1);
+            let fg = self.fg_rgb;
+            let bg = self.bg_rgb;
+            let cur = self.cursor_rgb;
+            let (sb_lines, default_cursor) = (self.scrollback_lines, self.default_cursor);
+            self.panes.entry(*id).or_insert_with(|| {
+                let mut t = Term::new(rows, cols);
+                t.set_palette_colors(fg, bg, cur);
+                t.set_max_history(sb_lines);
+                t.set_default_cursor_style(default_cursor);
+                t
+            });
+        }
+        // Drop parsers + renderer buffers for panes no longer in the tree.
+        let stale: Vec<PaneId> = self
+            .panes
+            .keys()
+            .copied()
+            .filter(|id| !all_leaves.contains(id))
+            .collect();
+        for id in &stale {
+            self.renderer.drop_pane(*id);
+        }
+        self.panes.retain(|id, _| all_leaves.contains(id));
+        self.decoded_images
+            .retain(|(p, _), _| all_leaves.contains(p));
+
+        self.tree = Some(tree);
+        let new_focus = snapshot.focused;
+        if Some(new_focus) != self.focused_pane {
+            self.selection = None;
+            if self.focused {
+                if let Some(old) = self.focused_pane {
+                    self.send_focus_report(old, false);
+                }
+                self.send_focus_report(new_focus, true);
+            }
+        }
+        self.focused_pane = Some(new_focus);
+        self.layout_cols = snapshot.cols;
+        self.layout_rows = snapshot.rows;
+    }
+
+    fn draw_frame(&mut self) {
+        if self.tree.is_none() {
+            return;
+        }
+        if let Mode::Finder(fs) = &mut self.mode {
+            fs.ensure_preview();
+        }
+        let layout = self.current_layout();
+        let focused_pane = self.focused_pane;
+
+        let copy_cursor = match (&self.mode, self.focused_pane) {
+            (Mode::Copy(cs), Some(p)) => self.panes.get(&p).and_then(|t| cs.view_cursor(t)),
+            _ => None,
+        };
+        let search_hl: Vec<(u16, u16, u16, bool)> = match &self.mode {
+            Mode::Search(st) => self
+                .panes
+                .get(&st.pane)
+                .map(|t| st.highlights(t))
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        let search_pane = match &self.mode {
+            Mode::Search(st) => Some(st.pane),
+            _ => None,
+        };
+        let mut panes: Vec<PaneRender> = Vec::with_capacity(layout.len());
+        for (id, r) in layout.iter() {
+            let Some(parser) = self.panes.get(id) else {
+                continue;
+            };
+            let is_focused = Some(*id) == focused_pane;
+            panes.push(PaneRender {
+                id: *id,
+                cell_rect: *r,
+                term: parser,
+                selection: if is_focused {
+                    self.selection.as_ref()
+                } else {
+                    None
+                },
+                is_focused,
+                name: self.pane_names.get(id).map(|s| s.as_str()),
+                copy_cursor: if is_focused { copy_cursor } else { None },
+                highlights: if search_pane == Some(*id) {
+                    &search_hl
+                } else {
+                    &[]
+                },
+                floating: self.is_float(*id),
+            });
+        }
+
+        let blink_on = blink_state(self.blink_anchor, self.blink_half_period_ms);
+        self.last_blink_on = blink_on;
+        let overlay = match &self.mode {
+            Mode::Palette { buffer, error } => Some(PaletteOverlay {
+                text: buffer.text(),
+                cursor_col: buffer.cursor_col(),
+                error: error.as_deref(),
+            }),
+            _ => None,
+        };
+        // The rename prompt reads "rename <kind> → <editable name>". The
+        // input is seeded with the current name, so the prefix names the
+        // KIND being renamed — spelling the name out here too printed it
+        // twice ("rename work → work", "rename Tab 2: foo → foo").
+        let finder_rename_kind: Option<&'static str> = match &self.mode {
+            Mode::Finder(fs) => match &fs.rename_target {
+                Some(RenameTarget::Session(_)) => Some("session"),
+                Some(RenameTarget::Pane(_)) => Some("pane"),
+                Some(RenameTarget::Tab(_)) => Some("tab"),
+                None => None,
+            },
+            _ => None,
+        };
+        let finder_location: Option<String> = match &self.mode {
+            Mode::Finder(fs) if fs.kind == FinderKind::Files || fs.kind == FinderKind::Ripgrep => {
+                Some(display_path(&fs.cwd))
+            }
+            _ => None,
+        };
+        let finder_overlay = match &self.mode {
+            Mode::Rename {
+                target,
+                input,
+                cursor,
+                error,
+            } => {
+                let (kind_label, kind, footer) = match target {
+                    RenameTarget::Pane(_) => (
+                        "rename pane",
+                        "pane",
+                        "Enter save · Esc cancel · empty value clears the label",
+                    ),
+                    RenameTarget::Tab(_) => ("rename tab", "tab", "Enter rename tab · Esc cancel"),
+                    RenameTarget::Session(_) => (
+                        "rename session",
+                        "session",
+                        "Enter rename session · Esc cancel",
+                    ),
+                };
+                Some(FinderOverlay {
+                    kind: FinderKindHint::Rename,
+                    kind_label,
+                    input: input.as_str(),
+                    cursor_col: input[..*cursor].chars().count(),
+                    visible: Vec::new(),
+                    selected_visible: 0,
+                    total_matches: 0,
+                    total_items: 0,
+                    rename_kind: Some(kind),
+                    footer: Some(error.as_deref().unwrap_or(footer)),
+                    pending: false,
+                    location: None,
+                    preview: None,
+                })
+            }
+            Mode::Finder(fs) => {
+                let (visible, selected_visible) = fs.visible_window();
+                let footer = match (&fs.kind, &fs.rename_target) {
+                    (FinderKind::Sessions, Some(RenameTarget::Pane(_))) => {
+                        Some("Enter save pane label · empty value clears · Esc cancel")
+                    }
+                    (FinderKind::Sessions, Some(RenameTarget::Session(_))) => {
+                        Some("Enter rename session · Esc cancel")
+                    }
+                    (FinderKind::Sessions, Some(RenameTarget::Tab(_))) => {
+                        Some("Enter rename tab · Esc cancel")
+                    }
+                    (FinderKind::Sessions, None) => {
+                        Some("Enter go · Tab panes · ⌘n new · ⌘r rename · ⌘⌫ delete · Esc close")
+                    }
+                    (FinderKind::Files, _) | (FinderKind::Ripgrep, _) => {
+                        Some("Enter open · Esc close")
+                    }
+                    (FinderKind::Themes, _) | (FinderKind::Fonts, _) => {
+                        Some("↑↓ preview live · Enter keep (saved to config.toml) · Esc revert")
+                    }
+                };
+                // Same list, different question — say so, because "Enter
+                // attach" and "Enter move the pane here" are very
+                // different things to do by reflex.
+                let footer = if fs.move_pane.is_some() && fs.rename_target.is_none() {
+                    Some("Enter move the pane here · Esc cancel")
+                } else {
+                    footer
+                };
+                let kind_hint = match fs.kind {
+                    FinderKind::Files => FinderKindHint::Files,
+                    FinderKind::Ripgrep => FinderKindHint::Ripgrep,
+                    FinderKind::Sessions => FinderKindHint::Sessions,
+                    FinderKind::Themes => FinderKindHint::Themes,
+                    FinderKind::Fonts => FinderKindHint::Fonts,
+                };
+                Some(FinderOverlay {
+                    kind: kind_hint,
+                    kind_label: if fs.move_pane.is_some() {
+                        "move pane to"
+                    } else {
+                        fs.kind.label()
+                    },
+                    input: fs.input.as_str(),
+                    cursor_col: fs.input[..fs.cursor].chars().count(),
+                    visible,
+                    selected_visible,
+                    total_matches: fs.matches.len(),
+                    // Sessions: the sessions and tabs a query searches,
+                    // not the panes it only sees once they are expanded.
+                    total_items: match fs.kind {
+                        FinderKind::Sessions => fs
+                            .rows
+                            .iter()
+                            .filter(|r| !matches!(r, SessionRowKind::Pane(..)))
+                            .count(),
+                        _ => fs.items.len(),
+                    },
+                    rename_kind: finder_rename_kind,
+                    footer,
+                    pending: fs.pending,
+                    location: finder_location.as_deref(),
+                    preview: fs.preview.as_ref().map(|(_, t)| t.as_str()),
+                })
+            }
+            _ => None,
+        };
+        let now = Instant::now();
+        let bell_flash = self
+            .bell_flash_until
+            .map(|until| now < until)
+            .unwrap_or(false);
+        // The which-key sheet: what the pending prefix can do from here.
+        // Key modes read the keymap; the built-in modes (copy, search,
+        // confirm) carry their own key lists, and search/confirm use the
+        // title row for the thing you must see — the query, the warning.
+        let wk_entries: Vec<crate::keymap::WhichKeyEntry>;
+        let wk_title: String;
+        let wk_footer: &str;
+        let wk_items: Vec<WhichKeyItem>;
+        let which_key_overlay = if self.which_key.visible() {
+            match &self.mode {
+                Mode::Terminal => {
+                    let level = self.key_mode.as_deref();
+                    wk_entries = self.keymap.which_key(level);
+                    wk_title = match level {
+                        None => "⌘".to_string(),
+                        Some(m) => {
+                            let path = self.keymap.mode_path(m).join(" ");
+                            if path.is_empty() {
+                                m.to_string()
+                            } else {
+                                format!("{path}  {m}")
+                            }
+                        }
+                    };
+                    wk_footer = match level {
+                        None if self.which_key.pinned() => "Esc  close",
+                        None => "release ⌘  close",
+                        Some(_) => "Esc  back",
+                    };
+                }
+                Mode::Copy(_) => {
+                    wk_entries = builtin_mode_keys(&self.mode);
+                    wk_title = "copy mode".to_string();
+                    wk_footer = "Esc  leave";
+                }
+                Mode::Search(st) => {
+                    wk_entries = builtin_mode_keys(&self.mode);
+                    wk_title = match st.current {
+                        Some(i) => {
+                            format!("search: {}  ({}/{})", st.query, i + 1, st.matches.len())
+                        }
+                        None if st.query.is_empty() => "search:".to_string(),
+                        None => format!("search: {}  (no matches)", st.query),
+                    };
+                    wk_footer = "Esc  close";
+                }
+                Mode::Confirm(action) => {
+                    wk_entries = builtin_mode_keys(&self.mode);
+                    wk_title = self.confirm_title(*action);
+                    wk_footer = match action {
+                        ConfirmAction::ClearAllSessions => "Esc  cancel",
+                        ConfirmAction::ClipboardRead { .. } => "Esc  deny",
+                    };
+                }
+                _ => {
+                    wk_entries = Vec::new();
+                    wk_title = String::new();
+                    wk_footer = "";
+                }
+            };
+            wk_items = wk_entries
+                .iter()
+                .map(|e| WhichKeyItem {
+                    key: &e.key,
+                    desc: &e.desc,
+                    prefix: e.prefix,
+                })
+                .collect();
+            (!wk_title.is_empty()).then_some(WhichKeyOverlay {
+                title: &wk_title,
+                footer: wk_footer,
+                items: &wk_items,
+            })
+        } else {
+            None
+        };
+        let notice_label = self
+            .notice
+            .as_ref()
+            .filter(|(_, until)| until.is_none_or(|u| Instant::now() < u))
+            .map(|(m, _)| m.as_str());
+        let help_owned: Vec<(String, Vec<(String, String)>)>;
+        let help_chips: Vec<Vec<HintChip>>;
+        let mut help_sections: Vec<HelpSection>;
+        let help_categories: Vec<HelpCategory>;
+        let help_hl: Vec<(usize, Vec<usize>, Vec<usize>)>;
+        let help_rows: Vec<HelpRow>;
+        let help_overlay = if let Mode::Help {
+            query,
+            scroll,
+            category,
+            cursor,
+        } = &self.mode
+        {
+            // Live bindings first (they reflect the preset + overrides),
+            // then the static recipes.
+            help_owned = self.keymap.help_sections();
+            help_chips = help_owned
+                .iter()
+                .map(|(_, cs)| {
+                    cs.iter()
+                        .map(|(k, d)| HintChip { key: k, desc: d })
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            help_sections = help_owned
+                .iter()
+                .zip(help_chips.iter())
+                .map(|((t, _), cs)| HelpSection {
+                    title: t.as_str(),
+                    chips: cs.as_slice(),
+                })
+                .collect();
+            help_sections.extend(help_overlay_sections());
+            let total: usize = help_sections.iter().map(|s| s.chips.len()).sum();
+            let category = (*category).min(help_sections.len().saturating_sub(1));
+            if query.is_empty() {
+                // Browse: the sidebar category's chips, in definition order.
+                help_categories = help_sections
+                    .iter()
+                    .map(|s| HelpCategory {
+                        title: s.title,
+                        count: s.chips.len(),
+                    })
+                    .collect();
+                help_rows = help_sections
+                    .get(category)
+                    .map(|s| s.chips.iter())
+                    .into_iter()
+                    .flatten()
+                    .map(|c| HelpRow {
+                        key: c.key,
+                        desc: c.desc,
+                        category: None,
+                        key_hl: &[],
+                        desc_hl: &[],
+                    })
+                    .collect();
+            } else {
+                // Search: fuzzy-rank every chip across every category
+                // (nucleo, fzf-style), keeping the matched char positions
+                // so the renderer can highlight them.
+                let flat: Vec<(usize, &HintChip)> = help_sections
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(si, s)| s.chips.iter().map(move |c| (si, c)))
+                    .collect();
+                let hay: Vec<String> = flat
+                    .iter()
+                    .map(|(_, c)| format!("{}  {}", c.key, c.desc))
+                    .collect();
+                let ranked = self.finder_matcher.rank_with_indices(&hay, query);
+                let mut counts = vec![0usize; help_sections.len()];
+                help_hl = ranked
+                    .iter()
+                    .map(|(m, hl)| {
+                        let (si, c) = flat[m.index];
+                        counts[si] += 1;
+                        let klen = c.key.chars().count();
+                        let key_hl: Vec<usize> = hl.iter().copied().filter(|&i| i < klen).collect();
+                        let desc_hl: Vec<usize> =
+                            hl.iter().filter_map(|&i| i.checked_sub(klen + 2)).collect();
+                        (m.index, key_hl, desc_hl)
+                    })
+                    .collect();
+                help_categories = help_sections
+                    .iter()
+                    .zip(counts.iter())
+                    .map(|(s, &n)| HelpCategory {
+                        title: s.title,
+                        count: n,
+                    })
+                    .collect();
+                help_rows = help_hl
+                    .iter()
+                    .map(|(idx, key_hl, desc_hl)| {
+                        let (si, c) = flat[*idx];
+                        HelpRow {
+                            key: c.key,
+                            desc: c.desc,
+                            category: Some(help_sections[si].title),
+                            key_hl,
+                            desc_hl,
+                        }
+                    })
+                    .collect();
+            }
+            Some(HelpOverlay {
+                query: query.as_str(),
+                categories: &help_categories,
+                selected: category,
+                rows: &help_rows,
+                total,
+                scroll: *scroll,
+                cursor: *cursor,
+            })
+        } else {
+            None
+        };
+        let render_start = Instant::now();
+        let tabs: Vec<crate::render::TabLabel> = self
+            .windows
+            .iter()
+            .enumerate()
+            .map(|(i, w)| crate::render::TabLabel {
+                name: w.name.clone(),
+                active: i == self.active_window,
+            })
+            .collect();
+        let stack_bars: Vec<crate::render::StackBarRender> = self
+            .stack_bars()
+            .into_iter()
+            .map(|b| crate::render::StackBarRender {
+                rect: b.rect,
+                label: match self.pane_names.get(&b.pane).filter(|n| !n.is_empty()) {
+                    Some(n) => format!("▸ {n}"),
+                    None => format!("▸ pane {}", b.pane.0),
+                },
+                position: format!("{}/{}", b.index + 1, b.len),
+            })
+            .collect();
+        let window_render = WindowRender {
+            session: self.current_session.as_deref(),
+            tabs: &tabs,
+            sync: self.sync_on,
+            master: self.master_on,
+            masters: self.masters,
+            zoomed: self.zoomed.is_some(),
+            diff_staged: self.pending_diff_files.first().map(|s| s.as_str()),
+            key_mode: self.key_mode.as_deref(),
+            stack_bars: &stack_bars,
+            notice: notice_label,
+        };
+        if let Err(e) = self.renderer.render(
+            &panes,
+            window_render,
+            overlay,
+            finder_overlay,
+            which_key_overlay,
+            help_overlay,
+            &self.decoded_images,
+            self.focused,
+            blink_on,
+            bell_flash,
+        ) {
+            tracing::warn!(error = ?e, "render failed");
+            // A skipped frame (surface reconfigured / acquire timeout)
+            // leaves stale pixels on screen; try again shortly.
+            self.window.request_redraw();
+        }
+        if latency_trace() {
+            tracing::info!(
+                render_us = render_start.elapsed().as_micros() as u64,
+                "frame"
+            );
+        }
+        // Show the window once its inner_size has been stable for a few
+        // frames — that's when the macOS maximize animation is done. The
+        // window started invisible (see `resumed()`) so the user never sees
+        // the focus border expand from a small initial frame; instead the
+        // window appears already painted at its final size. The 3-frame
+        // threshold is small enough to keep startup snappy but large enough
+        // to absorb a stray Resized arriving late.
+        if !self.window_shown {
+            let now_size = self.window.inner_size();
+            if Some(now_size) == self.last_inner_size {
+                self.stable_size_frames = self.stable_size_frames.saturating_add(1);
+            } else {
+                self.stable_size_frames = 0;
+                self.last_inner_size = Some(now_size);
+            }
+            // Show as soon as the size has settled OR a hard 400 ms safety
+            // deadline expires. The deadline matters for picker-on-launch:
+            // there's no Attach driving redraws, so without a fallback the
+            // window can sit invisible forever waiting for stable frames.
+            let stable = self.stable_size_frames >= 3;
+            let timed_out =
+                self.window_created_at.elapsed() >= std::time::Duration::from_millis(400);
+            if stable || timed_out {
+                self.window.set_visible(true);
+                self.window_shown = true;
+            } else {
+                // Keep redrawing so we converge on a stable size quickly
+                // instead of waiting on external events.
+                self.window.request_redraw();
+            }
+        }
+        // Schedule a redraw when the flash is about to end so we actually
+        // un-paint the border.
+        if bell_flash {
+            self.window.request_redraw();
+        }
+    }
+
+    /// If the picker is in Ripgrep mode, kick off (or re-kick) a background
+    /// ripgrep walk for the current input's "pattern" half. Marks the picker
+    /// as pending so the popup shows "scanning…" until results arrive. Stale
+    /// results are dropped by `UserEvent::RgScanned` based on the query
+    /// string match.
+    /// Debounced entry point from the key handler: the search itself
+    /// starts from `about_to_wait` once the input has been still for a
+    /// moment. Marks the picker pending right away so the UI says so.
+    fn schedule_rg_search(&mut self) {
+        let Mode::Finder(fs) = &mut self.mode else {
+            return;
+        };
+        if fs.kind != FinderKind::Ripgrep {
+            return;
+        }
+        let has_pattern = !fs.input.split(' ').next().unwrap_or("").trim().is_empty();
+        fs.pending = has_pattern;
+        self.rg_due = if has_pattern {
+            Some(Instant::now() + std::time::Duration::from_millis(80))
+        } else {
+            None
+        };
+    }
+
+    fn spawn_rg_search_if_needed(&mut self) {
+        let Mode::Finder(fs) = &mut self.mode else {
+            return;
+        };
+        if fs.kind != FinderKind::Ripgrep {
+            return;
+        }
+        let mut parts = fs.input.splitn(2, ' ');
+        let pattern = parts.next().unwrap_or("").trim().to_string();
+        if pattern.is_empty() {
+            // Nothing to search — leave the picker empty and not pending.
+            fs.pending = false;
+            return;
+        }
+        fs.pending = true;
+        let cwd = fs.cwd.clone();
+        let proxy = self.proxy.clone();
+        let query = pattern.clone();
+        let generation = self.rg_gen.clone();
+        let mine = generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        std::thread::Builder::new()
+            .name("ply-rg".into())
+            .spawn(move || {
+                let cancelled = || generation.load(std::sync::atomic::Ordering::SeqCst) != mine;
+                let hits = ply_finder::search(&cwd, &query, RIPGREP_MAX_RESULTS, &cancelled);
+                if cancelled() {
+                    return;
+                }
+                let _ = proxy.send_event(UserEvent::RgScanned { cwd, query, hits });
+            })
+            .ok();
+    }
+
+    /// Enter in the inline rename editor. A pane's empty name clears its
+    /// label; a tab or session can't be nameless, so that is refused here
+    /// (with the editor still open) rather than bounced by the daemon.
+    fn commit_rename(&self, target: &RenameTarget, input: &str) -> Result<(), String> {
+        let name = input.trim().to_string();
+        match target {
+            RenameTarget::Pane(pane) => {
+                let _ = self
+                    .commands
+                    .send(ClientMsg::RenamePane { pane: *pane, name });
+            }
+            RenameTarget::Tab(index) => {
+                if name.is_empty() {
+                    return Err("tab name cannot be empty".into());
+                }
+                let _ = self.commands.send(ClientMsg::RenameWindow {
+                    index: Some(*index),
+                    name,
+                });
+            }
+            RenameTarget::Session(old) => {
+                if name.is_empty() {
+                    return Err("new name cannot be empty".into());
+                }
+                if name != *old {
+                    let _ = self.commands.send(ClientMsg::RenameSession {
+                        old: old.clone(),
+                        new: name,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Translate a parsed palette command into protocol messages. Returns
+    /// `None` on success or `Some(err)` if the command can't run in this
+    /// context (e.g. `:rename` without a focused pane or known session).
+    /// Run one action. Returns an error string for the palette to show.
+    fn run_action(&mut self, action: Action) -> Option<String> {
+        let pane = self.focused_pane;
+        let need_pane = |p: Option<PaneId>| p.ok_or_else(|| "no focused pane".to_string());
+        match action {
+            Action::SplitRight | Action::SplitDown => {
+                let from = match need_pane(pane) {
+                    Ok(p) => p,
+                    Err(e) => return Some(e),
+                };
+                let dir = ply_palette::split_dir(&action).unwrap_or(SplitDir::Vertical);
+                let _ = self.commands.send(ClientMsg::SplitPane {
+                    from,
+                    dir,
+                    cmd: None,
+                    env: Vec::new(),
+                });
+            }
+            Action::NewPane => {
+                let from = match need_pane(pane) {
+                    Ok(p) => p,
+                    Err(e) => return Some(e),
+                };
+                // Split along the longer side so panes stay roughly square.
+                let dir = self
+                    .pane_rect(from)
+                    .map(|r| {
+                        let w_px = r.w as f32 * self.renderer.cell_width();
+                        let h_px = r.h as f32 * self.renderer.line_height();
+                        if w_px >= h_px {
+                            SplitDir::Vertical
+                        } else {
+                            SplitDir::Horizontal
+                        }
+                    })
+                    .unwrap_or(SplitDir::Vertical);
+                let _ = self.commands.send(ClientMsg::SplitPane {
+                    from,
+                    dir,
+                    cmd: None,
+                    env: Vec::new(),
+                });
+            }
+            Action::ClosePane => {
+                let p = match need_pane(pane) {
+                    Ok(p) => p,
+                    Err(e) => return Some(e),
+                };
+                let _ = self.commands.send(ClientMsg::ClosePane { pane: p });
+            }
+            Action::Focus(dir) => {
+                let _ = self.commands.send(ClientMsg::FocusMove(dir.into()));
+            }
+            Action::FocusNext => {
+                if let Some(next) = self.next_pane_in_layout() {
+                    let _ = self.commands.send(ClientMsg::FocusPane { pane: next });
+                }
+            }
+            Action::Resize(dir) => {
+                let p = match need_pane(pane) {
+                    Ok(p) => p,
+                    Err(e) => return Some(e),
+                };
+                let (sdir, delta) = match dir {
+                    PDir::Left => (SplitDir::Vertical, -RESIZE_STEP),
+                    PDir::Right => (SplitDir::Vertical, RESIZE_STEP),
+                    PDir::Up => (SplitDir::Horizontal, -RESIZE_STEP),
+                    PDir::Down => (SplitDir::Horizontal, RESIZE_STEP),
+                };
+                let _ = self.commands.send(ClientMsg::ResizeSplit {
+                    pane: p,
+                    dir: sdir,
+                    delta,
+                });
+            }
+            Action::ResizeGrow | Action::ResizeShrink => {
+                let p = match need_pane(pane) {
+                    Ok(p) => p,
+                    Err(e) => return Some(e),
+                };
+                let sign = if action == Action::ResizeGrow {
+                    1.0
+                } else {
+                    -1.0
+                };
+                for sdir in [SplitDir::Vertical, SplitDir::Horizontal] {
+                    let _ = self.commands.send(ClientMsg::ResizeSplit {
+                        pane: p,
+                        dir: sdir,
+                        delta: sign * RESIZE_STEP,
+                    });
+                }
+            }
+            Action::RenamePane => {
+                let p = match need_pane(pane) {
+                    Ok(p) => p,
+                    Err(e) => return Some(e),
+                };
+                let existing = self.pane_names.get(&p).cloned().unwrap_or_default();
+                let cursor = existing.len();
+                self.mode = Mode::Rename {
+                    target: RenameTarget::Pane(p),
+                    input: existing,
+                    cursor,
+                    error: None,
+                };
+            }
+            Action::RenameSession(new) => {
+                let Some(old) = self.current_session.clone() else {
+                    return Some("not attached to a session".into());
+                };
+                if new.trim().is_empty() {
+                    return Some("new name cannot be empty".into());
+                }
+                let _ = self.commands.send(ClientMsg::RenameSession { old, new });
+            }
+            Action::NewSession(name) => {
+                if name.trim().is_empty() {
+                    return Some("session name cannot be empty".into());
+                }
+                let (cols, rows) = self.renderer.grid_size();
+                let _ = self.commands.send(ClientMsg::Attach {
+                    session: name,
+                    cols,
+                    rows,
+                });
+            }
+            Action::CopyMode => {
+                let p = match need_pane(pane) {
+                    Ok(p) => p,
+                    Err(e) => return Some(e),
+                };
+                let t = self.panes.get(&p)?;
+                self.mode = Mode::Copy(CopyState::enter(t));
+            }
+            Action::WhichKey => {
+                // Open the sheet for this level now, and hold it until a
+                // key resolves it — Esc, or the chord you were looking for.
+                if self.which_key.pinned() {
+                    self.which_key.clear();
+                } else {
+                    self.which_key.pin();
+                }
+            }
+            Action::Palette => {
+                self.mode = Mode::Palette {
+                    buffer: Palette::new(),
+                    error: None,
+                };
+            }
+            Action::Files => self.open_file_picker(),
+            Action::Ripgrep => {
+                let cwd = self.pane_cwd();
+                self.mode = Mode::Finder(FinderState::new_ripgrep(cwd));
+                self.blink_anchor = Instant::now();
+            }
+            Action::Sessions => {
+                let _ = self.commands.send(ClientMsg::ListSessions);
+                self.mode = Mode::Finder(FinderState::new_sessions());
+                self.blink_anchor = Instant::now();
+            }
+            Action::MovePaneTo => {
+                let p = match need_pane(pane) {
+                    Ok(p) => p,
+                    Err(e) => return Some(e),
+                };
+                let _ = self.commands.send(ClientMsg::ListSessions);
+                self.mode = Mode::Finder(FinderState::new_move_pane(p));
+                self.blink_anchor = Instant::now();
+            }
+            Action::Diff(args) => {
+                let p = match need_pane(pane) {
+                    Ok(p) => p,
+                    Err(e) => return Some(e),
+                };
+                self.open_diff_pane(p, &args);
+            }
+            Action::StackPane => {
+                let p = match need_pane(pane) {
+                    Ok(p) => p,
+                    Err(e) => return Some(e),
+                };
+                let _ = self.commands.send(ClientMsg::StackPane { pane: p });
+            }
+            Action::NewStackedPane => {
+                let _ = self.commands.send(ClientMsg::NewStackedPane);
+            }
+            Action::StackNext => {
+                let _ = self.commands.send(ClientMsg::StackCycle { delta: 1 });
+            }
+            Action::StackPrev => {
+                let _ = self.commands.send(ClientMsg::StackCycle { delta: -1 });
+            }
+            Action::Themes => {
+                self.theme_before_picker = Some(self.current_theme.clone());
+                self.theme_previewed = None;
+                let mut fs = FinderState::new_list(FinderKind::Themes, ply_config::theme_names());
+                fs.rerank(&mut self.finder_matcher);
+                self.mode = Mode::Finder(fs);
+                self.blink_anchor = Instant::now();
+            }
+            Action::Fonts => {
+                let names: Vec<String> = crate::render::monospace_families()
+                    .into_iter()
+                    // `.SF NS Mono` and friends: faces macOS keeps to itself.
+                    .filter(|n| !n.starts_with('.'))
+                    .collect();
+                if names.is_empty() {
+                    return Some("no monospace fonts found".into());
+                }
+                self.font_before_picker = Some(self.font_family.clone());
+                self.font_previewed = None;
+                let mut fs = FinderState::new_list(FinderKind::Fonts, names);
+                fs.rerank(&mut self.finder_matcher);
+                // Start on the font in use, so ↑↓ step away from it.
+                if let Some(i) = fs
+                    .matches
+                    .iter()
+                    .position(|m| fs.items[m.index] == self.font_family)
+                {
+                    fs.selected = i;
+                }
+                self.mode = Mode::Finder(fs);
+                self.blink_anchor = Instant::now();
+            }
+            Action::Font(family) => {
+                if !crate::render::family_usable(&family) {
+                    return Some(format!(
+                        "font {family:?} is not installed; `fonts` lists what is"
+                    ));
+                }
+                self.apply_font(&family, self.font_size, self.font_line_height);
+                let saved = ply_config::save_font_family(&self.config_path, &family);
+                self.save_choice(format!("font {family}"), saved);
+            }
+            Action::FontSize(change) => {
+                use ply_palette::FontSize;
+                match change {
+                    FontSize::Set(tenths) => {
+                        let size = (tenths as f32 / 10.0).clamp(6.0, 72.0);
+                        self.font_zoom = 0.0;
+                        self.set_font_size(size);
+                        let saved = ply_config::save_font_size(&self.config_path, size);
+                        self.save_choice(format!("font size {size}"), saved);
+                    }
+                    FontSize::Step(points) => {
+                        let size = (self.font_size + points as f32).clamp(6.0, 72.0);
+                        self.font_zoom += size - self.font_size;
+                        self.set_font_size(size);
+                    }
+                    FontSize::Reset => {
+                        self.font_zoom = 0.0;
+                        let cfg = ply_config::load(&self.config_path).font;
+                        let family = cfg.family.unwrap_or_default();
+                        self.apply_font(&family, cfg.size, cfg.line_height);
+                    }
+                }
+            }
+            Action::ToggleDecorations => {
+                // Read the zoom state first: once the title bar is gone
+                // macOS no longer reports the frame as zoomed, so asking
+                // afterwards would lose it.
+                let was_maximized = self.window.is_maximized();
+                self.decorations_on = !self.decorations_on;
+                self.window.set_decorations(self.decorations_on);
+                self.apply_titlebar();
+                // macOS keeps the old frame when the decorations change,
+                // leaving dead space where the title bar used to be.
+                // Re-zoom so the content reclaims the full screen rect.
+                if was_maximized {
+                    self.window.set_maximized(false);
+                    self.window.set_maximized(true);
+                }
+                // macOS doesn't always fire Resized when only the
+                // decorations toggle; re-sync the renderer + PTY grid.
+                let size = self.window.inner_size();
+                self.renderer.resize(size);
+                let (cols, rows) = self.renderer.grid_size();
+                let _ = self.commands.send(ClientMsg::ResizeWindow { cols, rows });
+            }
+            Action::ToggleMaximize => {
+                let now_maxed = !self.window.is_maximized();
+                self.window.set_maximized(now_maxed);
+            }
+            // On macOS this is the green button's fullscreen: a Space of
+            // its own, menu bar and Dock out of the way.
+            Action::ToggleFullscreen => {
+                let full = self.window.fullscreen().is_some();
+                self.window
+                    .set_fullscreen((!full).then_some(winit::window::Fullscreen::Borderless(None)));
+            }
+            Action::ClearAllSessions => {
+                self.mode = Mode::Confirm(ConfirmAction::ClearAllSessions);
+            }
+            Action::AiRight | Action::AiDown => {
+                let from = match need_pane(pane) {
+                    Ok(p) => p,
+                    Err(e) => return Some(e),
+                };
+                if let Some(victim) = self.find_ai_pane_to_close() {
+                    let _ = self.commands.send(ClientMsg::ClosePane { pane: victim });
+                    self.ai_panes.remove(&victim);
+                } else {
+                    let dir = if action == Action::AiDown {
+                        SplitDir::Horizontal
+                    } else {
+                        SplitDir::Vertical
+                    };
+                    let seed = self.copy_mode_selection_text();
+                    self.send_ai_split(from, dir, seed);
+                }
+            }
+            Action::Help => {
+                self.mode = Mode::Help {
+                    query: String::new(),
+                    scroll: 0,
+                    category: 0,
+                    cursor: 0,
+                };
+            }
+            Action::Copy => self.copy_selection_to_clipboard(),
+            Action::Paste => self.paste_from_clipboard(),
+            Action::Quit => self.quit_requested = true,
+            Action::Restart => {
+                return Some(
+                    "restarts plyterm and every shell (layout and scrollback return) — type `restart now` to go"
+                        .into(),
+                );
+            }
+            Action::RestartNow => {
+                // Quit through the normal path so the window's own
+                // shutdown runs; the helper waits for it, then stops the
+                // daemon and opens the app again.
+                if let Err(e) = crate::restart::spawn_helper() {
+                    return Some(format!("restart failed: {e}"));
+                }
+                self.quit_requested = true;
+            }
+            Action::Upgrade => {
+                // The daemon answers "already current" (shown as a
+                // notice) or swaps itself; then this window loses the
+                // connection for a moment and reattaches on its own.
+                let _ = self.commands.send(ClientMsg::UpgradeDaemon);
+                return Some("switching plyd to the installed build — shells keep running".into());
+            }
+            Action::ScrollUp
+            | Action::ScrollDown
+            | Action::ScrollPageUp
+            | Action::ScrollPageDown
+            | Action::ScrollHalfUp
+            | Action::ScrollHalfDown
+            | Action::ScrollBottom => {
+                let p = match need_pane(pane) {
+                    Ok(p) => p,
+                    Err(e) => return Some(e),
+                };
+                if let Some(t) = self.panes.get_mut(&p) {
+                    let rows = t.size().0.max(2);
+                    match action {
+                        Action::ScrollUp => {
+                            t.scroll_history_up(1);
+                        }
+                        Action::ScrollDown => {
+                            t.scroll_history_down(1);
+                        }
+                        Action::ScrollPageUp => {
+                            t.scroll_history_up(rows - 1);
+                        }
+                        Action::ScrollPageDown => {
+                            t.scroll_history_down(rows - 1);
+                        }
+                        Action::ScrollHalfUp => {
+                            t.scroll_history_up(rows / 2);
+                        }
+                        Action::ScrollHalfDown => {
+                            t.scroll_history_down(rows / 2);
+                        }
+                        _ => t.snap_to_bottom(),
+                    }
+                }
+            }
+            Action::Mode(m) => {
+                if m == "normal" || self.key_mode.as_deref() == Some(m.as_str()) {
+                    // The chord that entered a mode leaves it again.
+                    self.key_mode = None;
+                } else if self.keymap.has_mode(&m) {
+                    self.key_mode = Some(m);
+                } else {
+                    return Some(format!("no key mode named {m}"));
+                }
+            }
+            Action::NewTab => {
+                let _ = self.commands.send(ClientMsg::NewWindow);
+            }
+            Action::CloseTab => {
+                let _ = self.commands.send(ClientMsg::CloseWindow { index: None });
+            }
+            Action::NextTab => {
+                let _ = self.commands.send(ClientMsg::CycleWindow { delta: 1 });
+            }
+            Action::PrevTab => {
+                let _ = self.commands.send(ClientMsg::CycleWindow { delta: -1 });
+            }
+            Action::GoToTab(n) => {
+                let index = n.saturating_sub(1) as usize;
+                if index >= self.windows.len() {
+                    return Some(format!("no tab {n}"));
+                }
+                let _ = self.commands.send(ClientMsg::FocusWindow { index });
+            }
+            Action::RenameTab => {
+                // The pane editor, not a palette prefilled with `rename tab
+                // `: that left backspace eating the command, showed no
+                // current name, and ran the name through the command parser.
+                let index = self.active_window;
+                let Some(w) = self.windows.get(index) else {
+                    return Some("no tab to rename".into());
+                };
+                let input = editable_tab_name(index, &w.name);
+                let cursor = input.len();
+                self.mode = Mode::Rename {
+                    target: RenameTarget::Tab(index),
+                    input,
+                    cursor,
+                    error: None,
+                };
+            }
+            Action::SetTabName(name) => {
+                if name.trim().is_empty() {
+                    return Some("tab name cannot be empty".into());
+                }
+                let _ = self
+                    .commands
+                    .send(ClientMsg::RenameWindow { index: None, name });
+            }
+            Action::ToggleSync => {
+                let _ = self.commands.send(ClientMsg::ToggleSync);
+            }
+            Action::Zoom => {
+                let _ = self.commands.send(ClientMsg::ToggleZoom { pane: None });
+            }
+            Action::BreakPane => {
+                let p = match need_pane(pane) {
+                    Ok(p) => p,
+                    Err(e) => return Some(e),
+                };
+                let _ = self.commands.send(ClientMsg::BreakPane { pane: p });
+            }
+            Action::MoveTab(dir) => {
+                let delta = match dir {
+                    PDir::Left | PDir::Up => -1,
+                    PDir::Right | PDir::Down => 1,
+                };
+                let _ = self
+                    .commands
+                    .send(ClientMsg::MoveWindow { index: None, delta });
+            }
+            Action::MovePane(dir) => {
+                let p = match need_pane(pane) {
+                    Ok(p) => p,
+                    Err(e) => return Some(e),
+                };
+                let _ = self.commands.send(ClientMsg::SwapPane {
+                    pane: p,
+                    dir: dir.map(Into::into),
+                });
+            }
+            Action::Theme(name) => {
+                let Some(mut theme) = ply_config::resolve_theme(&name) else {
+                    return Some(format!(
+                        "unknown theme {name}; `themes` lists every built-in and Ghostty \
+                         theme, or give a file path / a file in ~/.ply/themes"
+                    ));
+                };
+                // Imported themes don't carry opacity; keep the current one.
+                theme.bg_opacity = self.startup_bg_opacity;
+                self.apply_theme(&theme);
+                let saved = ply_config::save_theme_preset(&self.config_path, &name);
+                self.save_choice(format!("theme {name}"), saved);
+            }
+            Action::Layout(name) => {
+                let preset = if name == "next" {
+                    None
+                } else {
+                    match ply_protocol::LayoutPreset::parse(&name) {
+                        Some(p) => Some(p),
+                        None => return Some(format!("unknown layout {name}")),
+                    }
+                };
+                let _ = self.commands.send(ClientMsg::ApplyLayout { preset });
+            }
+            Action::Search => {
+                let p = match need_pane(pane) {
+                    Ok(p) => p,
+                    Err(e) => return Some(e),
+                };
+                self.mode = Mode::Search(SearchState {
+                    pane: p,
+                    query: String::new(),
+                    matches: Vec::new(),
+                    current: None,
+                });
+            }
+            Action::ToggleFloating => {
+                let _ = self.commands.send(ClientMsg::ToggleFloating);
+            }
+            Action::FloatPane => {
+                let p = match need_pane(pane) {
+                    Ok(p) => p,
+                    Err(e) => return Some(e),
+                };
+                let _ = self.commands.send(ClientMsg::FloatPane { pane: p });
+            }
+            Action::Promote => {
+                let p = match need_pane(pane) {
+                    Ok(p) => p,
+                    Err(e) => return Some(e),
+                };
+                let _ = self.commands.send(ClientMsg::PromotePane { pane: p });
+            }
+            Action::Masters(delta) => {
+                let _ = self.commands.send(ClientMsg::IncMasters { delta });
+            }
+            Action::NewFloatingPane => {
+                let _ = self.commands.send(ClientMsg::NewFloatingPane);
+            }
+            Action::MoveFloat(dir) => {
+                let p = match need_pane(pane) {
+                    Ok(p) => p,
+                    Err(e) => return Some(e),
+                };
+                let (dx, dy) = match dir {
+                    PDir::Left => (-4, 0),
+                    PDir::Right => (4, 0),
+                    PDir::Up => (0, -2),
+                    PDir::Down => (0, 2),
+                };
+                let _ = self.commands.send(ClientMsg::MoveFloat { pane: p, dx, dy });
+            }
+            Action::ResizeFloatGrow | Action::ResizeFloatShrink => {
+                let p = match need_pane(pane) {
+                    Ok(p) => p,
+                    Err(e) => return Some(e),
+                };
+                let s: i16 = if action == Action::ResizeFloatGrow {
+                    1
+                } else {
+                    -1
+                };
+                let _ = self.commands.send(ClientMsg::ResizeFloat {
+                    pane: p,
+                    dw: 4 * s,
+                    dh: 2 * s,
+                });
+            }
+            Action::PromptPrev | Action::PromptNext => {
+                let p = match need_pane(pane) {
+                    Ok(p) => p,
+                    Err(e) => return Some(e),
+                };
+                let dir: i8 = if action == Action::PromptPrev { -1 } else { 1 };
+                if let Some(t) = self.panes.get_mut(&p) {
+                    if !t.has_prompt_marks() {
+                        return Some("no prompt marks (shell integration not active)".into());
+                    }
+                    t.jump_prompt(dir);
+                }
+            }
+            Action::CopyLastOutput => {
+                let p = match need_pane(pane) {
+                    Ok(p) => p,
+                    Err(e) => return Some(e),
+                };
+                let text = self.panes.get(&p).and_then(|t| t.last_command_output());
+                match text {
+                    Some(t) if !t.trim().is_empty() => self.set_clipboard_text(t),
+                    _ => return Some("no command output to copy".into()),
+                }
+            }
+            Action::Nop => {}
+        }
+        None
+    }
+
+    /// Type a shell command into a pane — only if the pane's shell is at a
+    /// prompt (OSC 133) and the program exists, so we never feed a command
+    /// line into whatever TUI happens to be running there.
+    fn type_command(&mut self, pane: PaneId, program: &str, cmd: String) {
+        if !ply_finder::which_on_path(program) {
+            tracing::warn!(program, "not on PATH; not typing command");
+            return;
+        }
+        if let Some(t) = self.panes.get(&pane)
+            && !t.at_prompt()
+        {
+            tracing::warn!(program, "pane is not at a shell prompt; not typing command");
+            return;
+        }
+        let _ = self.commands.send(ClientMsg::SendInput {
+            pane,
+            bytes: cmd.into_bytes(),
+        });
+    }
+
+    /// Split `from` with a pane showing a diff (delta / bat / less),
+    /// side by side when there's room. The pane closes with the pager.
+    fn open_diff_pane(&mut self, from: PaneId, args: &[String]) {
+        let cwd = self
+            .panes
+            .get(&from)
+            .and_then(|t| t.cwd())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+        let src = ply_finder::diff::source_from_args(args, &cwd);
+        let rect = self.pane_rect(from);
+        // Split the long way: a wide pane gets the viewer to its right.
+        let dir = match rect {
+            Some(r) if r.w >= r.h * 3 => SplitDir::Vertical,
+            _ => SplitDir::Horizontal,
+        };
+        let new_w = match (dir, rect) {
+            (SplitDir::Vertical, Some(r)) => r.w / 2,
+            (_, Some(r)) => r.w,
+            _ => self.layout_cols,
+        };
+        let cmd = ply_finder::diff::viewer_argv(&src, new_w >= 140);
+        let _ = self.commands.send(ClientMsg::SplitPane {
+            from,
+            dir,
+            cmd: Some(cmd),
+            env: vec![],
+        });
+    }
+
+    /// Where the sidecar reads a pane's terminal context from.
+    /// Write the current key bindings and palette command list for the
+    /// AI sidecar to `~/.ply/run/keymap.txt`.
+    fn write_keymap_file(&self) -> Option<std::path::PathBuf> {
+        let home = std::env::var_os("HOME")?;
+        let path = std::path::Path::new(&home).join(".ply/run/keymap.txt");
+        let mut out = format!("Keymap preset: {}\n", self.keymap_preset);
+        for (title, binds) in self.keymap.help_sections() {
+            out.push_str(&format!("\n## {title}\n"));
+            for (chord, label) in binds {
+                out.push_str(&format!("{chord:<16} {label}\n"));
+            }
+        }
+        out.push_str("\n## Palette commands (⌘: / `palette`)\n");
+        out.push_str(ply_palette::COMMAND_REFERENCE);
+        ply_config::private::write(&path, out).ok()?;
+        Some(path)
+    }
+
+    fn context_path(pane: PaneId) -> Option<std::path::PathBuf> {
+        let home = std::env::var_os("HOME")?;
+        Some(
+            std::path::Path::new(&home)
+                .join(".ply")
+                .join("run")
+                .join(format!("ctx-{}.txt", pane.0)),
+        )
+    }
+
+    /// Write `pane`'s cwd, last command result and recent screen text for
+    /// its AI sidecar. Plain text, sections marked; it only leaves the
+    /// machine if the sidecar's provider is remote.
+    fn write_context_file(&mut self, pane: PaneId) -> Option<std::path::PathBuf> {
+        let path = Self::context_path(pane)?;
+        let t = self.panes.get(&pane)?;
+        let mut out = String::new();
+        if let Some(cwd) = t.cwd() {
+            out.push_str(&format!("cwd: {cwd}\n"));
+        }
+        if let Some(code) = t.last_exit_status() {
+            out.push_str(&format!("last command exit status: {code}\n"));
+        }
+        if let Some(output) = t.last_command_output() {
+            let trimmed = output.trim_end();
+            if !trimmed.is_empty() {
+                let tail: String = if trimmed.len() > 6000 {
+                    let cut = trimmed.len() - 6000;
+                    let start = trimmed
+                        .char_indices()
+                        .map(|(i, _)| i)
+                        .find(|i| *i >= cut)
+                        .unwrap_or(0);
+                    format!("…{}", &trimmed[start..])
+                } else {
+                    trimmed.to_string()
+                };
+                out.push_str("--- last command output ---\n");
+                out.push_str(&tail);
+                out.push('\n');
+            }
+        }
+        let (rows, cols) = t.size();
+        let mut lines: Vec<String> = Vec::new();
+        for r in 0..rows {
+            let line: String = (0..cols)
+                .filter_map(|c| t.cell(r, c))
+                .filter(|c| !c.is_wide_continuation())
+                .map(|c| {
+                    if c.ch.is_empty() {
+                        " ".to_string()
+                    } else {
+                        c.ch.clone()
+                    }
+                })
+                .collect();
+            lines.push(line.trim_end().to_string());
+        }
+        while lines.last().map(|l| l.is_empty()).unwrap_or(false) {
+            lines.pop();
+        }
+        let keep = lines.len().saturating_sub(40);
+        out.push_str("--- screen (last lines) ---\n");
+        for l in &lines[keep..] {
+            out.push_str(l);
+            out.push('\n');
+        }
+        if let Err(e) = ply_config::private::write(&path, out) {
+            tracing::warn!(error = %e, ?path, "write ai context");
+            return None;
+        }
+        self.ctx_written_at.insert(pane, Instant::now());
+        Some(path)
+    }
+
+    /// Refresh the context file for `pane` if a sidecar depends on it and
+    /// the shell is at a prompt (so the last command has finished).
+    fn maybe_refresh_context(&mut self, pane: PaneId) {
+        if !self.ai_origin.values().any(|o| *o == pane) {
+            return;
+        }
+        let at_prompt = self
+            .panes
+            .get(&pane)
+            .map(|t| t.at_prompt())
+            .unwrap_or(false);
+        if !at_prompt {
+            return;
+        }
+        let recent = self
+            .ctx_written_at
+            .get(&pane)
+            .map(|t| t.elapsed() < std::time::Duration::from_millis(500))
+            .unwrap_or(false);
+        if !recent {
+            self.write_context_file(pane);
+        }
+    }
+
+    /// Apply a theme live: renderer colours, and the parsers' idea of the
+    /// default fg/bg/cursor (for OSC 10/11/12 replies).
+    /// Apply the theme under the picker's highlight, if it changed.
+    fn preview_highlighted_theme(&mut self) {
+        let name = match &self.mode {
+            Mode::Finder(fs) if fs.kind == FinderKind::Themes => fs
+                .matches
+                .get(fs.selected)
+                .and_then(|m| fs.items.get(m.index))
+                .cloned(),
+            _ => return,
+        };
+        let Some(name) = name else {
+            return;
+        };
+        if self.theme_previewed.as_deref() == Some(name.as_str()) {
+            return;
+        }
+        if let Some(mut t) = ply_config::resolve_theme(&name) {
+            t.bg_opacity = self.startup_bg_opacity;
+            self.apply_theme(&t);
+            self.theme_previewed = Some(name);
+        }
+    }
+
+    /// Leave the theme picker: keep the previewed theme, written to the
+    /// config file so it is there next launch, or put the old one back.
+    fn end_theme_picker(&mut self, keep: bool) {
+        let previewed = self.theme_previewed.take();
+        let before = self.theme_before_picker.take();
+        match (keep, previewed, before) {
+            (true, Some(name), _) => {
+                let saved = ply_config::save_theme_preset(&self.config_path, &name);
+                self.save_choice(format!("theme {name}"), saved);
+            }
+            (false, _, Some(t)) => self.apply_theme(&t),
+            _ => {}
+        }
+    }
+
+    /// The name under the font picker's highlight, if it changed.
+    fn highlighted_font(&self) -> Option<String> {
+        match &self.mode {
+            Mode::Finder(fs) if fs.kind == FinderKind::Fonts => fs
+                .matches
+                .get(fs.selected)
+                .and_then(|m| fs.items.get(m.index))
+                .filter(|name| self.font_previewed.as_deref() != Some(name.as_str()))
+                .cloned(),
+            _ => None,
+        }
+    }
+
+    /// Put the font under the picker's highlight on the whole window.
+    fn preview_highlighted_font(&mut self) {
+        if let Some(name) = self.highlighted_font() {
+            self.apply_font(&name, self.font_size, self.font_line_height);
+            self.font_previewed = Some(name);
+        }
+    }
+
+    /// Leave the font picker: keep the previewed family, written to the
+    /// config file, or put the old one back.
+    fn end_font_picker(&mut self, keep: bool) {
+        let previewed = self.font_previewed.take();
+        let before = self.font_before_picker.take();
+        match (keep, previewed, before) {
+            (true, Some(name), _) => {
+                let saved = ply_config::save_font_family(&self.config_path, &name);
+                self.save_choice(format!("font {name}"), saved);
+            }
+            (false, Some(_), Some(family)) => {
+                self.apply_font(&family, self.font_size, self.font_line_height)
+            }
+            _ => {}
+        }
+    }
+
+    /// Put `family` at `size` pt / `line_height` px on screen: the
+    /// renderer, then the daemon, whose grid changed with the cell size.
+    fn apply_font(&mut self, family: &str, size: f32, line_height: f32) {
+        self.renderer.set_font(size, line_height, family);
+        self.font_family = family.to_string();
+        self.font_size = size;
+        self.font_line_height = line_height;
+        let (cols, rows) = self.renderer.grid_size();
+        let _ = self.commands.send(ClientMsg::ResizeWindow { cols, rows });
+        self.window.request_redraw();
+    }
+
+    /// Resize the font in place, rows scaling with it.
+    fn set_font_size(&mut self, size: f32) {
+        let line_height = (self.font_line_height * size / self.font_size * 2.0).round() / 2.0;
+        let family = self.font_family.clone();
+        self.apply_font(&family, size, line_height);
+    }
+
+    /// The config file's font with the session zoom (⌘= / ⌘-) on top.
+    fn zoomed_font(&self, cfg: &ply_config::Font) -> (f32, f32) {
+        if self.font_zoom == 0.0 {
+            return (cfg.size, cfg.line_height);
+        }
+        let size = (cfg.size + self.font_zoom).clamp(6.0, 72.0);
+        let line_height = (cfg.line_height * size / cfg.size * 2.0).round() / 2.0;
+        (size, line_height)
+    }
+
+    /// Say on the title strip whether a picked theme / font reached the
+    /// config file. Either way it is on screen; the watcher reloads a
+    /// written file, which re-applies what is already there.
+    fn save_choice(&mut self, what: String, result: Result<(), ply_config::ConfigError>) {
+        let path = self.config_path.display().to_string();
+        let path = match std::env::var("HOME") {
+            Ok(home) if !home.is_empty() => path.replacen(&home, "~", 1),
+            _ => path,
+        };
+        let text = match result {
+            Ok(()) => format!("{what} · saved to {path}"),
+            Err(e) => format!("{what} · this run only: could not write {path}: {e}"),
+        };
+        self.notice = Some((text, Some(Instant::now() + NOTICE_TTL)));
+    }
+
+    fn apply_theme(&mut self, theme: &ply_config::Theme) {
+        self.current_theme = theme.clone();
+        let colors: crate::palette::ThemeColors = theme.into();
+        self.renderer.set_theme(colors);
+        self.fg_rgb = theme.fg;
+        self.bg_rgb = theme.bg;
+        self.cursor_rgb = theme.cursor;
+        for t in self.panes.values_mut() {
+            t.set_palette_colors(theme.fg, theme.bg, theme.cursor);
+        }
+        self.window.request_redraw();
+    }
+
+    fn set_clipboard_text(&mut self, text: String) {
+        if let Some(cb) = self.clipboard.as_mut()
+            && let Err(e) = cb.set_text(text)
+        {
+            tracing::warn!(error = %e, "clipboard set failed");
+        }
+    }
+
+    /// Working directory to use for pickers: what the focused shell
+    /// reported via OSC 7, else the GUI process's own cwd.
+    fn pane_cwd(&self) -> std::path::PathBuf {
+        self.focused_pane
+            .and_then(|p| self.panes.get(&p))
+            .and_then(|t| t.cwd().map(std::path::PathBuf::from))
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| ".".into()))
+    }
+
+    /// ⌘-click: open an OSC 8 hyperlink, or a `path[:line]` token, under
+    /// the cursor. Returns true if something was opened.
+    fn open_target_at(&mut self, px: f32, py: f32) -> bool {
+        let Some((pane, col, row)) = self.pane_relative_cell(px, py) else {
+            return false;
+        };
+        let Some(t) = self.panes.get(&pane) else {
+            return false;
+        };
+        if let Some(url) = t.link_at(row, col).map(|s| s.to_string()) {
+            open_url(&url);
+            return true;
+        }
+        // Whitespace-delimited token around the click.
+        let (_, cols) = t.size();
+        let line: Vec<String> = (0..cols)
+            .map(|c| {
+                t.cell(row, c)
+                    .map(|c| {
+                        if c.ch.is_empty() {
+                            " ".to_string()
+                        } else {
+                            c.ch.clone()
+                        }
+                    })
+                    .unwrap_or_else(|| " ".to_string())
+            })
+            .collect();
+        let is_ws = |s: &str| s.trim().is_empty();
+        let col = col as usize;
+        if col >= line.len() || is_ws(&line[col]) {
+            return false;
+        }
+        let mut a = col;
+        while a > 0 && !is_ws(&line[a - 1]) {
+            a -= 1;
+        }
+        let mut b = col;
+        while b + 1 < line.len() && !is_ws(&line[b + 1]) {
+            b += 1;
+        }
+        let token: String = line[a..=b].concat();
+        let token = token
+            .trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | ';' | '"' | '\''));
+        if token.starts_with("http://") || token.starts_with("https://") {
+            open_url(token);
+            return true;
+        }
+        // path[:line[:col]]
+        let mut parts = token.splitn(3, ':');
+        let path = parts.next().unwrap_or("").to_string();
+        let line_no = parts.next().and_then(|l| l.parse::<u64>().ok());
+        if path.is_empty() {
+            return false;
+        }
+        let cwd = t.cwd().map(std::path::PathBuf::from);
+        let resolved = if path.starts_with('/') {
+            std::path::PathBuf::from(&path)
+        } else if let Some(c) = cwd {
+            c.join(&path)
+        } else {
+            std::path::PathBuf::from(&path)
+        };
+        if !resolved.exists() {
+            return false;
+        }
+        if !t.at_prompt() {
+            tracing::info!(%path, "not at a prompt; not opening in $EDITOR");
+            return false;
+        }
+        let shown = resolved.to_string_lossy().into_owned();
+        self.open_via_editor_at(&shown, line_no.unwrap_or(1));
+        true
+    }
+
+    /// What is on screen right now: the zoomed pane alone, or the active
+    /// window's tree laid out over the grid.
+    fn current_layout(&self) -> Vec<(PaneId, ply_mux::Rect)> {
+        let Some(tree) = self.tree.as_ref() else {
+            return Vec::new();
+        };
+        let rect = ply_mux::Rect::new(0, 0, self.layout_cols, self.layout_rows);
+        let mut v = match self.zoomed {
+            Some(z) if ply_mux::leaves(tree).contains(&z) => vec![(z, rect)],
+            _ => tree.layout(rect),
+        };
+        if self.floating_visible {
+            v.extend(self.floats.iter().map(|(p, r)| (*p, clamp_float(*r, rect))));
+        }
+        v
+    }
+
+    /// Title bars of collapsed stack members (none when zoomed).
+    fn stack_bars(&self) -> Vec<ply_mux::StackBar> {
+        let Some(tree) = self.tree.as_ref() else {
+            return Vec::new();
+        };
+        if self.zoomed.is_some() {
+            return Vec::new();
+        }
+        let rect = ply_mux::Rect::new(0, 0, self.layout_cols, self.layout_rows);
+        ply_mux::stack_bars(tree, rect)
+    }
+
+    /// The collapsed stack member whose title bar is under the cursor.
+    fn stack_bar_hit(&self, px: f32, py: f32) -> Option<PaneId> {
+        let (gcol, grow) = self.renderer.cell_at(px, py);
+        // Floats sit on top of everything: a bar under a float isn't hit.
+        if self.floating_visible
+            && self.current_layout().iter().any(|(id, r)| {
+                self.is_float(*id)
+                    && gcol >= r.x
+                    && gcol < r.x + r.w
+                    && grow >= r.y
+                    && grow < r.y + r.h
+            })
+        {
+            return None;
+        }
+        self.stack_bars()
+            .into_iter()
+            .find(|b| gcol >= b.rect.x && gcol < b.rect.x + b.rect.w && grow == b.rect.y)
+            .map(|b| b.pane)
+    }
+
+    fn is_float(&self, id: PaneId) -> bool {
+        self.floating_visible && self.floats.iter().any(|(p, _)| *p == id)
+    }
+
+    /// Cell rect of a pane in the current layout.
+    fn pane_rect(&self, id: PaneId) -> Option<ply_mux::Rect> {
+        self.current_layout()
+            .into_iter()
+            .find(|(p, _)| *p == id)
+            .map(|(_, r)| r)
+    }
+
+    /// The pane after the focused one in layout order (wrapping).
+    fn next_pane_in_layout(&self) -> Option<PaneId> {
+        let ids: Vec<PaneId> = self.current_layout().into_iter().map(|(p, _)| p).collect();
+        let cur = self.focused_pane?;
+        let idx = ids.iter().position(|p| *p == cur)?;
+        ids.get((idx + 1) % ids.len()).copied()
+    }
+
+    /// ⌘p: open the file picker, reusing a walk from the last minute.
+    fn open_file_picker(&mut self) {
+        let cwd = self.pane_cwd();
+        if let Some((ccwd, at, items)) = &self.walk_cache
+            && *ccwd == cwd
+            && at.elapsed() < std::time::Duration::from_secs(60)
+        {
+            self.mode = Mode::Finder(FinderState::new_files(cwd, items.clone()));
+            self.blink_anchor = Instant::now();
+            return;
+        }
+        let mut fs = FinderState::new_files(cwd.clone(), Arc::new(Vec::new()));
+        fs.pending = true;
+        self.mode = Mode::Finder(fs);
+        self.blink_anchor = Instant::now();
+        let proxy = self.proxy.clone();
+        let worker_cwd = cwd.clone();
+        std::thread::Builder::new()
+            .name("ply-walker".into())
+            .spawn(move || {
+                const MAX: usize = 50_000;
+                let mut items = ply_finder::walk_files(&worker_cwd);
+                let truncated = items.len() > MAX;
+                if truncated {
+                    items.truncate(MAX);
+                }
+                let _ = proxy.send_event(UserEvent::FilesScanned {
+                    cwd: worker_cwd,
+                    items,
+                    truncated,
+                });
+            })
+            .ok();
+    }
+
+    /// Key-binding dispatch for terminal mode. Returns true if the event
+    /// was consumed (bound, or swallowed by an active key mode).
+    fn dispatch_keymap(&mut self, event: &winit::event::KeyEvent) -> bool {
+        let Some(chord) = KeyChord::from_event(event, self.mods) else {
+            return false;
+        };
+        let actions: Option<Vec<Action>> = self
+            .keymap
+            .lookup(self.key_mode.as_deref(), &chord)
+            .map(|a| a.to_vec());
+        match actions {
+            Some(acts) => {
+                for a in acts {
+                    if let Some(err) = self.run_action(a) {
+                        tracing::info!(%err, "action");
+                    }
+                }
+                true
+            }
+            None => match &self.key_mode {
+                // In a mode, unbound keys don't reach the shell.
+                Some(m) => !self.keymap.is_passthrough(m),
+                None => false,
+            },
+        }
+    }
+
+    /// Every key press goes through here so the which-key sheet follows
+    /// the prefix: a key that moves to another level re-arms it (an open
+    /// sheet just changes content), one that resolves the prefix closes
+    /// it, and the built-in modes that need their title visible at once
+    /// pin it.
+    fn handle_key(&mut self, event: winit::event::KeyEvent) {
+        use winit::keyboard::{Key as WKey, NamedKey};
+
+        // A key with ⌘ down is a chord, not a held ⌘: whatever it does,
+        // releasing ⌘ afterwards should not close the sheet.
+        self.super_solo = false;
+        if self.which_key.pinned()
+            && matches!(self.mode, Mode::Terminal)
+            && self.key_mode.is_none()
+            && matches!(event.logical_key, WKey::Named(NamedKey::Escape))
+        {
+            self.which_key.clear();
+            self.window.request_redraw();
+            self.maybe_open_clipboard_prompt();
+            return;
+        }
+        let before = self.which_key_level();
+        self.handle_key_inner(event);
+        let after = self.which_key_level();
+        match after {
+            WkLevel::Top | WkLevel::None => self.which_key.clear(),
+            WkLevel::Search | WkLevel::Confirm => {
+                if after != before {
+                    self.which_key.pin();
+                }
+            }
+            // A sticky key mode (resize, move) keeps its sheet up until
+            // Esc: the keys repeat and the sheet is what says so.
+            WkLevel::Mode(_) => {
+                if after != before {
+                    self.which_key.arm(Instant::now());
+                }
+            }
+            // Copy mode shows its keys once, on entry; the first move
+            // takes the sheet down again, or it would sit over the rows
+            // the cursor is heading for.
+            WkLevel::Copy => {
+                if after != before {
+                    self.which_key.arm(Instant::now());
+                } else {
+                    self.which_key.clear();
+                }
+            }
+        }
+        // A query that arrived mid-palette, mid-chord or under another
+        // question gets its prompt once the user is back at the terminal.
+        self.maybe_open_clipboard_prompt();
+    }
+
+    /// Reply to an OSC 52 query: the clipboard if `allow`, otherwise an
+    /// empty one, which is what a terminal without OSC 52 reads looks
+    /// like. Always a reply, so the program that asked never hangs.
+    fn answer_clipboard_query(&mut self, pane: PaneId, selection: &str, allow: bool) {
+        let text = if allow {
+            self.clipboard
+                .as_mut()
+                .and_then(|cb| cb.get_text().ok())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let reply = crate::osc52::query_reply(selection, &text);
+        let _ = self
+            .commands
+            .send(reply_msg(self.current_session.as_ref(), pane, reply));
+    }
+
+    /// Put the clipboard prompt up if a query is waiting on it and the
+    /// window is free to ask: not over the palette, a finder, another
+    /// question, or a ⌘ group waiting for its letter, which would eat
+    /// the key. Called again after every key, so a deferred one follows.
+    fn maybe_open_clipboard_prompt(&mut self) {
+        if self.osc52_gate.asker().is_none()
+            || !matches!(self.mode, Mode::Terminal)
+            || self.key_mode.is_some()
+        {
+            return;
+        }
+        self.mode = Mode::Confirm(ConfirmAction::ClipboardRead {
+            opened: Instant::now(),
+        });
+        self.which_key.pin();
+        self.window.request_redraw();
+    }
+
+    /// Take the clipboard prompt down once nobody is waiting on it (the
+    /// asking panes closed, or the session changed under it).
+    fn close_stale_clipboard_prompt(&mut self) {
+        if matches!(
+            self.mode,
+            Mode::Confirm(ConfirmAction::ClipboardRead { .. })
+        ) && self.osc52_gate.asker().is_none()
+        {
+            self.mode = Mode::Terminal;
+            self.which_key.clear();
+            self.window.request_redraw();
+        }
+    }
+
+    /// The question on a `Mode::Confirm` sheet's title row.
+    fn confirm_title(&self, action: ConfirmAction) -> String {
+        match action {
+            ConfirmAction::ClearAllSessions => {
+                "clear ALL sessions on the server? this kills every shell.".to_string()
+            }
+            ConfirmAction::ClipboardRead { .. } => {
+                let who = match self.osc52_gate.asker() {
+                    Some(pane) => {
+                        let summary = self
+                            .sessions
+                            .iter()
+                            .find(|s| Some(s.name.as_str()) == self.current_session.as_deref())
+                            .and_then(|s| s.panes.iter().find(|p| p.id == pane));
+                        pane_identity(
+                            pane,
+                            self.pane_names.get(&pane).map(|s| s.as_str()),
+                            summary,
+                            self.panes.get(&pane).map(|t| t.title()),
+                        )
+                    }
+                    None => "a pane".to_string(),
+                };
+                format!("{who} wants to read your clipboard. allow for this session?")
+            }
+        }
+    }
+
+    /// Where the which-key sheet would look for its content right now.
+    fn which_key_level(&self) -> WkLevel {
+        match &self.mode {
+            Mode::Terminal => match &self.key_mode {
+                Some(m) => WkLevel::Mode(m.clone()),
+                None => WkLevel::Top,
+            },
+            Mode::Copy(_) => WkLevel::Copy,
+            Mode::Search(_) => WkLevel::Search,
+            Mode::Confirm(_) => WkLevel::Confirm,
+            _ => WkLevel::None,
+        }
+    }
+
+    fn handle_key_inner(&mut self, event: winit::event::KeyEvent) {
+        use winit::keyboard::{Key as WKey, NamedKey};
+
+        match std::mem::replace(&mut self.mode, Mode::Terminal) {
+            Mode::Terminal => {
+                if is_copy_chord(&event, self.mods) {
+                    self.copy_selection_to_clipboard();
+                    return;
+                }
+                if is_paste_chord(&event, self.mods) {
+                    self.paste_from_clipboard();
+                    return;
+                }
+                if self.dispatch_keymap(&event) {
+                    self.window.request_redraw();
+                    return;
+                }
+                let enc = self.focused_key_encoding();
+                if let Some(bytes) = translate_key(&event, self.mods, enc) {
+                    if let Some(pane) = self.focused_pane {
+                        if latency_trace() {
+                            tracing::info!(
+                                t_us = Instant::now().elapsed().as_micros() as u64,
+                                bytes = bytes.len(),
+                                "tx input"
+                            );
+                            self.last_input_at = Some(Instant::now());
+                        }
+                        let _ = self.commands.send(ClientMsg::SendInput { pane, bytes });
+                        // Snap any scrollback view back to live — the user is
+                        // actively interacting and expects to see the prompt.
+                        if let Some(p) = self.panes.get_mut(&pane) {
+                            p.snap_to_bottom();
+                        }
+                    }
+                    self.blink_anchor = Instant::now();
+                    if self.selection.is_some() {
+                        self.selection = None;
+                        self.window.request_redraw();
+                    }
+                }
+            }
+
+            Mode::Copy(mut cs) => {
+                let Some(pane_id) = self.focused_pane else {
+                    self.mode = Mode::Terminal;
+                    self.window.request_redraw();
+                    return;
+                };
+                let rows = self.panes.get(&pane_id).map(|t| t.size().0).unwrap_or(1);
+                let ch = match &event.logical_key {
+                    WKey::Character(s) => s.chars().next().map(|c| c.to_ascii_lowercase()),
+                    _ => None,
+                };
+                let ctrl = self.mods.control_key();
+                let mut exit = false;
+                let mut yank = false;
+                let mut stage_diff = false;
+                let mut stage_trash = false;
+                let motion = copy_motion(&event.logical_key, ctrl, rows);
+                if let Some(m) = motion {
+                    if let Some(t) = self.panes.get_mut(&pane_id) {
+                        cs.apply(t, m);
+                    }
+                } else if matches!(event.logical_key, WKey::Named(NamedKey::Escape)) {
+                    exit = true;
+                } else {
+                    match ch {
+                        // `v` → linear visual; Ctrl-V → block visual.
+                        // Pressing the same chord again toggles the anchor
+                        // off; switching shapes re-anchors at the cursor.
+                        Some('v') => {
+                            let new_mode = if ctrl {
+                                SelectionMode::Block
+                            } else {
+                                SelectionMode::Linear
+                            };
+                            cs.anchor = match cs.anchor {
+                                Some(_) if cs.mode == new_mode => None,
+                                _ => Some((cs.cur_row, cs.cur_col)),
+                            };
+                            cs.mode = new_mode;
+                        }
+                        Some('y') if cs.anchor.is_some() => {
+                            yank = true;
+                        }
+                        // Stage a file path for `delta`. Uses the visual
+                        // selection if there is one, otherwise grabs the
+                        // whitespace-delimited word under the cursor (so
+                        // you can just point and press, no `v…motion` dance
+                        // required for a path).
+                        Some('d') => {
+                            stage_diff = true;
+                        }
+                        // Trash the file path at the cursor (or selection)
+                        // via `gtrash put`. Fires immediately, exits copy
+                        // mode.
+                        Some('t') => {
+                            stage_trash = true;
+                        }
+                        // Cancel a diff stage when the user picked the
+                        // wrong first file. Clears the pending list and
+                        // drops the visual marker in the title strip.
+                        Some('c') if !self.pending_diff_files.is_empty() => {
+                            self.pending_diff_files.clear();
+                        }
+                        _ => {}
+                    }
+                }
+                if yank
+                    && let Some(text) = self.panes.get(&pane_id).and_then(|t| cs.selection_text(t))
+                {
+                    self.copy_text_to_clipboard(text);
+                    exit = true;
+                }
+                // Shell-quote a path for safe injection — wraps in single
+                // quotes and escapes embedded single quotes as `'\''`.
+                let shell_quote = |p: &str| format!("'{}'", p.replace('\'', r"'\''"));
+                // Extract the staged text — visual selection if there is
+                // one, otherwise the whitespace-delimited word under the
+                // cursor. Returns None if neither yields a non-empty path.
+                let staged_text = |cs: &CopyState, parser: &ply_term::Term| -> Option<String> {
+                    if let Some(t) = cs.selection_text(parser) {
+                        let t = t.trim().to_string();
+                        if !t.is_empty() {
+                            return Some(t);
+                        }
+                    }
+                    let (col, row) = cs.view_cursor(parser)?;
+                    word_at_cursor(parser, row, col)
+                };
+                if stage_diff {
+                    if let Some(parser) = self.panes.get(&pane_id)
+                        && let Some(text) = staged_text(&cs, parser)
+                    {
+                        self.pending_diff_files.push(text);
+                    }
+                    if self.pending_diff_files.len() >= 2 {
+                        let f1 = self.pending_diff_files.remove(0);
+                        let f2 = self.pending_diff_files.remove(0);
+                        self.pending_diff_files.clear();
+                        // A viewer pane beside this one (delta side by side
+                        // when installed, else bat / less) — nothing is
+                        // typed into the shell, so it works mid-TUI too.
+                        self.open_diff_pane(pane_id, &[f1, f2]);
+                        // Drop selection + exit copy mode; the user is back
+                        // in normal terminal flow with the diff scrolling in.
+                        self.selection = None;
+                        exit = true;
+                    } else {
+                        // Clear visual selection but keep cursor parked so
+                        // the user can navigate to the second file without
+                        // re-entering copy mode.
+                        cs.anchor = None;
+                    }
+                }
+                if stage_trash
+                    && let Some(parser) = self.panes.get(&pane_id)
+                    && let Some(text) = staged_text(&cs, parser)
+                {
+                    let cmd = format!("gtrash put {}\r", shell_quote(&text));
+                    self.type_command(pane_id, "gtrash", cmd);
+                    self.selection = None;
+                    exit = true;
+                }
+                if exit {
+                    // Leaving copy mode goes back to the live screen, the
+                    // way typing into the pane does.
+                    self.selection = None;
+                    if let Some(t) = self.panes.get_mut(&pane_id) {
+                        t.snap_to_bottom();
+                    }
+                    self.mode = Mode::Terminal;
+                } else {
+                    self.selection = self.panes.get(&pane_id).and_then(|t| cs.view_selection(t));
+                    self.mode = Mode::Copy(cs);
+                }
+                self.blink_anchor = Instant::now();
+                self.window.request_redraw();
+            }
+
+            Mode::Rename {
+                target,
+                mut input,
+                mut cursor,
+                mut error,
+            } => {
+                let mut done = false;
+                match &event.logical_key {
+                    WKey::Named(NamedKey::Escape) => done = true,
+                    WKey::Named(NamedKey::Enter) => match self.commit_rename(&target, &input) {
+                        Ok(()) => done = true,
+                        Err(e) => error = Some(e),
+                    },
+                    key => {
+                        if edit_line(&mut input, &mut cursor, key, self.mods) != LineEdit::Ignored {
+                            error = None;
+                        }
+                    }
+                }
+                self.mode = if done {
+                    Mode::Terminal
+                } else {
+                    Mode::Rename {
+                        target,
+                        input,
+                        cursor,
+                        error,
+                    }
+                };
+                self.blink_anchor = Instant::now();
+                self.window.request_redraw();
+            }
+
+            Mode::Help {
+                mut query,
+                mut scroll,
+                mut category,
+                mut cursor,
+            } => {
+                // Type to fuzzy-search, Esc closes. Browsing: ↑↓/←→/Tab walk
+                // the sidebar, PgUp/PgDn scroll the category. Searching:
+                // ↑↓ move the result cursor, PgUp/PgDn jump a page of hits.
+                // Ctrl/⌘ + j k d u mirror the arrows/pages. Bounds come from
+                // the renderer's last layout pass.
+                let max = self.renderer.help_scroll_max;
+                let page = self.renderer.help_page_rows.max(1);
+                let hits = self.renderer.help_hit_count;
+                let ncat = self.help_category_count().max(1);
+                let ctrl_or_cmd = self.mods.control_key() || self.mods.super_key();
+                let shift = self.mods.shift_key();
+                let searching = !query.is_empty();
+                let mut close = false;
+                // One "down"/"up" step, in whichever list is active.
+                let step = |down: bool,
+                            n: usize,
+                            category: &mut usize,
+                            scroll: &mut usize,
+                            cursor: &mut usize| {
+                    if searching {
+                        *cursor = if down {
+                            (*cursor + n).min(hits.saturating_sub(1))
+                        } else {
+                            cursor.saturating_sub(n)
+                        };
+                    } else if n == 1 {
+                        *category = if down {
+                            (*category + 1) % ncat
+                        } else {
+                            (*category + ncat - 1) % ncat
+                        };
+                        *scroll = 0;
+                    } else {
+                        *scroll = if down {
+                            (*scroll + n).min(max)
+                        } else {
+                            scroll.saturating_sub(n)
+                        };
+                    }
+                };
+                match &event.logical_key {
+                    WKey::Named(NamedKey::Escape) => close = true,
+                    WKey::Named(NamedKey::Backspace) => {
+                        query.pop();
+                        scroll = 0;
+                        cursor = 0;
+                    }
+                    WKey::Named(NamedKey::Space) => query.push(' '),
+                    WKey::Named(NamedKey::ArrowRight) => {
+                        category = (category + 1) % ncat;
+                        scroll = 0;
+                    }
+                    WKey::Named(NamedKey::ArrowLeft) => {
+                        category = (category + ncat - 1) % ncat;
+                        scroll = 0;
+                    }
+                    WKey::Named(NamedKey::Tab) => {
+                        category = if shift {
+                            (category + ncat - 1) % ncat
+                        } else {
+                            (category + 1) % ncat
+                        };
+                        scroll = 0;
+                    }
+                    WKey::Named(NamedKey::ArrowDown) => {
+                        step(true, 1, &mut category, &mut scroll, &mut cursor)
+                    }
+                    WKey::Named(NamedKey::ArrowUp) => {
+                        step(false, 1, &mut category, &mut scroll, &mut cursor)
+                    }
+                    WKey::Named(NamedKey::PageDown) => {
+                        step(true, page, &mut category, &mut scroll, &mut cursor)
+                    }
+                    WKey::Named(NamedKey::PageUp) => {
+                        step(false, page, &mut category, &mut scroll, &mut cursor)
+                    }
+                    WKey::Named(NamedKey::Home) => {
+                        scroll = 0;
+                        cursor = 0;
+                    }
+                    WKey::Named(NamedKey::End) => {
+                        scroll = max;
+                        cursor = hits.saturating_sub(1);
+                    }
+                    WKey::Character(s) if ctrl_or_cmd => match s.as_str() {
+                        "j" => step(true, 1, &mut category, &mut scroll, &mut cursor),
+                        "k" => step(false, 1, &mut category, &mut scroll, &mut cursor),
+                        "d" => step(true, page, &mut category, &mut scroll, &mut cursor),
+                        "u" => step(false, page, &mut category, &mut scroll, &mut cursor),
+                        _ => {}
+                    },
+                    WKey::Character(s) => {
+                        let mut typed = false;
+                        for c in s.chars() {
+                            if !c.is_control() {
+                                query.push(c);
+                                typed = true;
+                            }
+                        }
+                        if typed {
+                            scroll = 0;
+                            cursor = 0;
+                        }
+                    }
+                    _ => {}
+                }
+                self.mode = if close {
+                    Mode::Terminal
+                } else {
+                    Mode::Help {
+                        query,
+                        scroll,
+                        category,
+                        cursor,
+                    }
+                };
+                self.window.request_redraw();
+            }
+
+            Mode::Finder(mut fs) => {
+                // Sessions-only: ⌘r / Ctrl-r / F2 starts inline rename on
+                // the highlighted row — renames the SESSION when on a
+                // session header and the PANE when on an expanded pane row.
+                let ctrl_or_cmd =
+                    (self.mods.control_key() || self.mods.super_key()) && !self.mods.shift_key();
+                // Not while choosing where a pane goes: those chords manage
+                // sessions, and the footer is promising a move.
+                if fs.kind == FinderKind::Sessions
+                    && fs.rename_target.is_none()
+                    && fs.move_pane.is_none()
+                {
+                    let rename_chord = matches!(&event.logical_key, WKey::Named(NamedKey::F2))
+                        || (ctrl_or_cmd
+                            && matches!(&event.logical_key, WKey::Character(s) if s.eq_ignore_ascii_case("r")));
+                    if rename_chord {
+                        if let Some(row) = fs.selected_row() {
+                            match row {
+                                SessionRowKind::Session(_) => {
+                                    if let Some(info) = fs.selected_session() {
+                                        let name = info.name.clone();
+                                        fs.input.clear();
+                                        fs.input.push_str(&name);
+                                        fs.cursor = fs.input.len();
+                                        fs.rename_target = Some(RenameTarget::Session(name));
+                                    }
+                                }
+                                SessionRowKind::Tab(si, wi) => {
+                                    // The daemon renames tabs of the
+                                    // attached session only.
+                                    let is_current = fs
+                                        .sessions
+                                        .get(si)
+                                        .map(|s| {
+                                            Some(s.name.as_str()) == self.current_session.as_deref()
+                                        })
+                                        .unwrap_or(false);
+                                    let name = fs
+                                        .sessions
+                                        .get(si)
+                                        .and_then(|s| s.windows.get(wi))
+                                        .map(|w| w.name.clone());
+                                    if is_current && let Some(name) = name {
+                                        fs.input.clear();
+                                        fs.input.push_str(&name);
+                                        fs.cursor = fs.input.len();
+                                        fs.rename_target = Some(RenameTarget::Tab(wi));
+                                    }
+                                }
+                                SessionRowKind::Pane(_, _, _) => {
+                                    if let Some(p) = fs.selected_pane() {
+                                        let pane_id = p.id;
+                                        let existing = self
+                                            .pane_names
+                                            .get(&pane_id)
+                                            .cloned()
+                                            .unwrap_or_default();
+                                        fs.input.clear();
+                                        fs.input.push_str(&existing);
+                                        fs.cursor = fs.input.len();
+                                        fs.rename_target = Some(RenameTarget::Pane(pane_id));
+                                    }
+                                }
+                            }
+                        }
+                        self.mode = Mode::Finder(fs);
+                        self.blink_anchor = Instant::now();
+                        self.window.request_redraw();
+                        return;
+                    }
+                    // Sessions-only: ⌘n / Ctrl-n creates a session named by
+                    // whatever is typed (or an unused `session-N` when the
+                    // box is empty) and attaches to it. Enter only created
+                    // one when NOTHING matched, so typing a name that was a
+                    // prefix of an existing session left no way to make it.
+                    let new_chord = fs.move_pane.is_none()
+                        && ctrl_or_cmd
+                        && matches!(&event.logical_key, WKey::Character(s) if s.eq_ignore_ascii_case("n"));
+                    if new_chord {
+                        let typed = fs.input.trim();
+                        let name = if typed.is_empty() {
+                            let taken: Vec<&str> =
+                                fs.sessions.iter().map(|s| s.name.as_str()).collect();
+                            (1..)
+                                .map(|n| format!("session-{n}"))
+                                .find(|c| !taken.contains(&c.as_str()))
+                                .expect("an unused session-N always exists")
+                        } else {
+                            typed.to_string()
+                        };
+                        let (cols, rows) = self.renderer.grid_size();
+                        let _ = self.commands.send(ClientMsg::Attach {
+                            session: name,
+                            cols,
+                            rows,
+                        });
+                        self.mode = Mode::Terminal;
+                        self.window.request_redraw();
+                        return;
+                    }
+                    // Sessions-only: Cmd+Backspace (or Cmd+Delete) deletes
+                    // the highlighted session — kills its shells, removes
+                    // on-disk state, refreshes the picker. Only fires on a
+                    // session row (not an expanded pane row); use
+                    // `ply delete <name>` for the currently-attached
+                    // session. macOS emits either Backspace or Delete for
+                    // the physical Delete key depending on context, so we
+                    // accept both.
+                    let is_delete_key = matches!(
+                        &event.logical_key,
+                        WKey::Named(NamedKey::Backspace) | WKey::Named(NamedKey::Delete)
+                    );
+                    let delete_chord = fs.move_pane.is_none() && ctrl_or_cmd && is_delete_key;
+                    if delete_chord {
+                        tracing::info!(
+                            super_ = self.mods.super_key(),
+                            ctrl = self.mods.control_key(),
+                            shift = self.mods.shift_key(),
+                            logical = ?event.logical_key,
+                            "session-picker delete chord fired"
+                        );
+                        if let Some(SessionRowKind::Session(_)) = fs.selected_row()
+                            && let Some(info) = fs.selected_session()
+                        {
+                            let name = info.name.clone();
+                            let attached_to_self = self
+                                .current_session
+                                .as_deref()
+                                .map(|s| s == name)
+                                .unwrap_or(false);
+                            tracing::info!(
+                                session = %name,
+                                attached_to_self,
+                                "session-picker deleting"
+                            );
+                            if !attached_to_self {
+                                let _ = self.commands.send(ClientMsg::DeleteSession { name });
+                                // Refresh so the deleted row disappears.
+                                let _ = self.commands.send(ClientMsg::ListSessions);
+                                fs.pending = true;
+                            }
+                        }
+                        self.mode = Mode::Finder(fs);
+                        self.window.request_redraw();
+                        return;
+                    }
+                    // Tab shows or hides the panes of the highlighted
+                    // session (from its header or any of its tabs).
+                    if matches!(&event.logical_key, WKey::Named(NamedKey::Tab)) {
+                        if let Some(info) = fs.selected_session() {
+                            let name = info.name.clone();
+                            if !fs.expanded.remove(&name) {
+                                fs.expanded.insert(name);
+                            }
+                            fs.rebuild_session_rows(&self.pane_names);
+                            fs.rerank(&mut self.finder_matcher);
+                        }
+                        self.mode = Mode::Finder(fs);
+                        self.blink_anchor = Instant::now();
+                        self.window.request_redraw();
+                        return;
+                    }
+                }
+                match &event.logical_key {
+                    WKey::Named(NamedKey::Escape) => {
+                        if fs.rename_target.is_some() {
+                            // Cancel the rename, restore plain picker.
+                            fs.rename_target = None;
+                            fs.input.clear();
+                            fs.cursor = 0;
+                            fs.rerank(&mut self.finder_matcher);
+                            self.mode = Mode::Finder(fs);
+                        } else {
+                            match fs.kind {
+                                FinderKind::Themes => self.end_theme_picker(false),
+                                FinderKind::Fonts => self.end_font_picker(false),
+                                _ => {}
+                            }
+                            self.mode = Mode::Terminal;
+                        }
+                    }
+                    WKey::Named(NamedKey::Enter) => {
+                        if let Some(target) = fs.rename_target.take() {
+                            let new = fs.input.trim().to_string();
+                            match target {
+                                RenameTarget::Session(old) => {
+                                    if !new.is_empty() && new != old {
+                                        let _ = self
+                                            .commands
+                                            .send(ClientMsg::RenameSession { old, new });
+                                    }
+                                }
+                                RenameTarget::Pane(pane) => {
+                                    let _ = self
+                                        .commands
+                                        .send(ClientMsg::RenamePane { pane, name: new });
+                                }
+                                RenameTarget::Tab(index) => {
+                                    let _ = self.commands.send(ClientMsg::RenameWindow {
+                                        index: Some(index),
+                                        name: new,
+                                    });
+                                }
+                            }
+                            // Refresh the list so the rename shows up.
+                            let _ = self.commands.send(ClientMsg::ListSessions);
+                            fs.input.clear();
+                            fs.cursor = 0;
+                            fs.pending = true;
+                            self.mode = Mode::Finder(fs);
+                        } else {
+                            self.dispatch_finder_selection(&fs);
+                            match fs.kind {
+                                FinderKind::Themes => self.end_theme_picker(true),
+                                FinderKind::Fonts => self.end_font_picker(true),
+                                _ => {}
+                            }
+                            self.mode = Mode::Terminal;
+                        }
+                    }
+                    WKey::Named(NamedKey::ArrowUp) => {
+                        if fs.rename_target.is_none() {
+                            fs.move_up();
+                        }
+                        self.mode = Mode::Finder(fs);
+                    }
+                    WKey::Named(NamedKey::ArrowDown) => {
+                        if fs.rename_target.is_none() {
+                            fs.move_down();
+                        }
+                        self.mode = Mode::Finder(fs);
+                    }
+                    key => {
+                        let edit = edit_line(&mut fs.input, &mut fs.cursor, key, self.mods);
+                        if edit == LineEdit::Changed && fs.rename_target.is_none() {
+                            fs.rerank(&mut self.finder_matcher);
+                        }
+                        self.mode = Mode::Finder(fs);
+                        if edit == LineEdit::Changed {
+                            self.schedule_rg_search();
+                        }
+                    }
+                }
+                self.preview_highlighted_theme();
+                self.preview_highlighted_font();
+                self.blink_anchor = Instant::now();
+                self.window.request_redraw();
+            }
+
+            Mode::Palette {
+                mut buffer,
+                error: _,
+            } => {
+                let mut redraw = true;
+                match &event.logical_key {
+                    WKey::Named(NamedKey::Escape) => {
+                        self.mode = Mode::Terminal;
+                    }
+                    WKey::Named(NamedKey::Enter) => {
+                        let result = buffer.submit();
+                        match result {
+                            Ok(cmd) => {
+                                // The mode is Terminal going in (taken
+                                // above), so after a successful action it
+                                // is either still that or whatever the
+                                // action opened: the theme / font / file
+                                // picker, the help, a key mode. Setting
+                                // Terminal here closed those on the spot,
+                                // which made `themes` and `help` typed in
+                                // the palette do nothing.
+                                if let Some(err) = self.run_action(cmd) {
+                                    self.mode = Mode::Palette {
+                                        buffer,
+                                        error: Some(err),
+                                    };
+                                }
+                            }
+                            Err(e) => {
+                                self.mode = Mode::Palette {
+                                    buffer,
+                                    error: Some(e.to_string()),
+                                };
+                            }
+                        }
+                    }
+                    WKey::Named(NamedKey::Backspace) => {
+                        buffer.backspace();
+                        self.mode = Mode::Palette {
+                            buffer,
+                            error: None,
+                        };
+                    }
+                    WKey::Named(NamedKey::ArrowLeft) => {
+                        buffer.move_left();
+                        self.mode = Mode::Palette {
+                            buffer,
+                            error: None,
+                        };
+                    }
+                    WKey::Named(NamedKey::ArrowRight) => {
+                        buffer.move_right();
+                        self.mode = Mode::Palette {
+                            buffer,
+                            error: None,
+                        };
+                    }
+                    WKey::Named(NamedKey::Home) => {
+                        buffer.move_home();
+                        self.mode = Mode::Palette {
+                            buffer,
+                            error: None,
+                        };
+                    }
+                    WKey::Named(NamedKey::End) => {
+                        buffer.move_end();
+                        self.mode = Mode::Palette {
+                            buffer,
+                            error: None,
+                        };
+                    }
+                    WKey::Character(s) => {
+                        for c in s.chars() {
+                            buffer.insert_char(c);
+                        }
+                        self.mode = Mode::Palette {
+                            buffer,
+                            error: None,
+                        };
+                    }
+                    WKey::Named(NamedKey::Space) => {
+                        buffer.insert_char(' ');
+                        self.mode = Mode::Palette {
+                            buffer,
+                            error: None,
+                        };
+                    }
+                    _ => {
+                        self.mode = Mode::Palette {
+                            buffer,
+                            error: None,
+                        };
+                        redraw = false;
+                    }
+                }
+                if redraw {
+                    self.blink_anchor = Instant::now();
+                    self.window.request_redraw();
+                }
+            }
+            Mode::Search(mut st) => {
+                let shift = self.mods.shift_key();
+                let mut close = false;
+                let mut changed = false;
+                match &event.logical_key {
+                    WKey::Named(NamedKey::Escape) => close = true,
+                    WKey::Named(NamedKey::Enter) | WKey::Named(NamedKey::ArrowDown) if !shift => {
+                        // Older match (toward history).
+                        if let Some(t) = self.panes.get_mut(&st.pane) {
+                            st.step(t, -1);
+                        }
+                    }
+                    WKey::Named(NamedKey::Enter) | WKey::Named(NamedKey::ArrowUp) => {
+                        if let Some(t) = self.panes.get_mut(&st.pane) {
+                            st.step(t, 1);
+                        }
+                    }
+                    WKey::Named(NamedKey::Backspace) => {
+                        st.query.pop();
+                        changed = true;
+                    }
+                    WKey::Named(NamedKey::Space) => {
+                        st.query.push(' ');
+                        changed = true;
+                    }
+                    WKey::Character(c) if !self.mods.super_key() && !self.mods.control_key() => {
+                        st.query.push_str(c);
+                        changed = true;
+                    }
+                    _ => {}
+                }
+                if changed && let Some(t) = self.panes.get_mut(&st.pane) {
+                    st.refresh(t);
+                }
+                self.mode = if close {
+                    Mode::Terminal
+                } else {
+                    Mode::Search(st)
+                };
+                self.blink_anchor = Instant::now();
+                self.window.request_redraw();
+            }
+            Mode::Confirm(on_confirm) => {
+                match confirm_verdict(on_confirm, &event.logical_key, Instant::now()) {
+                    Some(accept) => {
+                        match on_confirm {
+                            ConfirmAction::ClearAllSessions if accept => {
+                                let _ = self.commands.send(ClientMsg::ClearAllSessions);
+                            }
+                            ConfirmAction::ClearAllSessions => {}
+                            ConfirmAction::ClipboardRead { .. } => {
+                                for (pane, sel) in self.osc52_gate.decide(accept) {
+                                    self.answer_clipboard_query(pane, &sel, accept);
+                                }
+                            }
+                        }
+                        self.mode = Mode::Terminal;
+                        self.window.request_redraw();
+                    }
+                    // Keep the modal up for anything that wasn't an answer.
+                    None => self.mode = Mode::Confirm(on_confirm),
+                }
+            }
+        }
+    }
+
+    /// Given a physical pixel position, find (pane_id, pane-relative col, row).
+    fn pane_relative_cell(&self, px: f32, py: f32) -> Option<(PaneId, u16, u16)> {
+        let (gcol, grow) = self.renderer.cell_at(px, py);
+        let layout = self.current_layout();
+        // Floats come last in the layout and sit on top: test them first.
+        for (id, r) in layout.iter().rev() {
+            if gcol >= r.x && gcol < r.x + r.w && grow >= r.y && grow < r.y + r.h {
+                return Some((*id, gcol - r.x, grow - r.y));
+            }
+        }
+        None
+    }
+
+    fn dispatch_finder_selection(&self, fs: &FinderState) {
+        let Some(idx) = fs.matches.get(fs.selected).map(|m| m.index) else {
+            return;
+        };
+        match fs.kind {
+            // Already applied live by the preview; Enter just keeps it.
+            FinderKind::Themes | FinderKind::Fonts => {}
+            FinderKind::Files => {
+                if let Some(path) = fs.items.get(idx) {
+                    self.open_via_editor(path);
+                }
+            }
+            FinderKind::Ripgrep => {
+                if let Some(hit) = fs.hits.get(idx) {
+                    self.open_via_editor_at(&hit.path, hit.line);
+                }
+            }
+            FinderKind::Sessions => {
+                let (cols, rows) = self.renderer.grid_size();
+                let row = fs.rows.get(idx).copied();
+                // "Move this pane where?" rather than "attach where?": the
+                // highlighted row names a destination tab, the pane goes
+                // there with whatever it is running, and you stay put.
+                if let Some(moving) = fs.move_pane {
+                    let dest = match row {
+                        Some(SessionRowKind::Session(si)) => fs.sessions.get(si).and_then(|info| {
+                            // No tab picked, so the session's active one. For
+                            // the session this window is attached to that
+                            // means *this client's* active tab — the daemon's
+                            // `active` is whichever tab any client touched
+                            // last — and the pane being moved is the focused
+                            // one, so it is already there: nothing to send.
+                            let mine = Some(info.name.as_str()) == self.current_session.as_deref();
+                            if mine {
+                                None
+                            } else {
+                                let wi = info.windows.iter().position(|w| w.active).unwrap_or(0);
+                                Some((info.name.clone(), wi))
+                            }
+                        }),
+                        Some(SessionRowKind::Tab(si, wi))
+                        | Some(SessionRowKind::Pane(si, wi, _)) => {
+                            fs.sessions.get(si).map(|info| (info.name.clone(), wi))
+                        }
+                        // Typing a name that matches nothing would mean
+                        // moving into a session that doesn't exist yet;
+                        // the daemon creates it, so let it through.
+                        None => {
+                            let typed = fs.input.trim();
+                            (!typed.is_empty()).then(|| (typed.to_string(), 0))
+                        }
+                    };
+                    if let Some((session, window)) = dest {
+                        let _ = self.commands.send(ClientMsg::MovePaneTo {
+                            pane: moving,
+                            session,
+                            window,
+                        });
+                    }
+                    // The caller drops us back to the terminal.
+                    return;
+                }
+                match row {
+                    // Session row: attach (creating if needed).
+                    Some(SessionRowKind::Session(si)) => {
+                        if let Some(info) = fs.sessions.get(si) {
+                            let _ = self.commands.send(ClientMsg::Attach {
+                                session: info.name.clone(),
+                                cols,
+                                rows,
+                            });
+                        }
+                    }
+                    // Tab row: attach to the parent session and switch to
+                    // that tab. Attach + FocusWindow go back-to-back so the
+                    // daemon receives them in order.
+                    Some(SessionRowKind::Tab(si, wi)) => {
+                        if let Some(info) = fs.sessions.get(si) {
+                            let _ = self.commands.send(ClientMsg::Attach {
+                                session: info.name.clone(),
+                                cols,
+                                rows,
+                            });
+                            let _ = self.commands.send(ClientMsg::FocusWindow { index: wi });
+                        }
+                    }
+                    // Pane row: attach, switch to its tab, focus the pane.
+                    Some(SessionRowKind::Pane(si, wi, pi)) => {
+                        if let (Some(info), Some(p)) = (
+                            fs.sessions.get(si),
+                            fs.sessions
+                                .get(si)
+                                .and_then(|s| s.windows.get(wi))
+                                .and_then(|w| w.panes.get(pi)),
+                        ) {
+                            let _ = self.commands.send(ClientMsg::Attach {
+                                session: info.name.clone(),
+                                cols,
+                                rows,
+                            });
+                            let _ = self.commands.send(ClientMsg::FocusWindow { index: wi });
+                            let _ = self.commands.send(ClientMsg::FocusPane { pane: p.id });
+                        }
+                    }
+                    // No row highlighted — fall back to "type a name + Enter
+                    // creates that session".
+                    None => {
+                        let trimmed = fs.input.trim();
+                        if !trimmed.is_empty() {
+                            let _ = self.commands.send(ClientMsg::Attach {
+                                session: trimmed.to_string(),
+                                cols,
+                                rows,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Send `$EDITOR <path>\n` to the focused pane (defaults to `vi`).
+    fn open_via_editor(&self, path: &str) {
+        let Some(pane) = self.focused_pane else {
+            return;
+        };
+        let editor = std::env::var("EDITOR").unwrap_or_else(|_| "vi".into());
+        let escaped = path.replace('\'', "'\\''");
+        let line = format!("{editor} '{escaped}'\n");
+        let _ = self.commands.send(ClientMsg::SendInput {
+            pane,
+            bytes: line.into_bytes(),
+        });
+    }
+
+    /// Send `$EDITOR +<line> <path>\n` to the focused pane.
+    fn open_via_editor_at(&self, path: &str, line: u64) {
+        let Some(pane) = self.focused_pane else {
+            return;
+        };
+        let editor = std::env::var("EDITOR").unwrap_or_else(|_| "vi".into());
+        let escaped = path.replace('\'', "'\\''");
+        let cmd = format!("{editor} +{line} '{escaped}'\n");
+        let _ = self.commands.send(ClientMsg::SendInput {
+            pane,
+            bytes: cmd.into_bytes(),
+        });
+    }
+
+    /// Read the system clipboard and send to the focused pane, wrapping in
+    /// bracketed paste (\x1b[200~ … \x1b[201~) when the focused parser has
+    /// DEC mode 2004 enabled.
+    fn current_mods(&self) -> Mods {
+        Mods {
+            ctrl: self.mods.control_key(),
+            alt: self.mods.alt_key(),
+            shift: self.mods.shift_key(),
+        }
+    }
+
+    /// Encode a mouse event for `pane` in whichever flavour its
+    /// application negotiated and send it. Returns false if the pane
+    /// isn't reporting the mouse at all.
+    fn send_mouse(
+        &self,
+        pane: PaneId,
+        button: MouseButton,
+        kind: MouseEventKind,
+        col: u16,
+        row: u16,
+    ) -> bool {
+        let Some(t) = self.panes.get(&pane) else {
+            return false;
+        };
+        let mode = t.mouse_mode();
+        if mode == MouseMode::Off {
+            return false;
+        }
+        // X10 (DEC 9) is presses only.
+        if mode == MouseMode::X10 && kind != MouseEventKind::Press {
+            return true;
+        }
+        let mods = self.current_mods();
+        let bytes = if t.mouse_sgr() {
+            mouse_to_bytes_sgr(button, kind, col, row, mods)
+        } else {
+            mouse_to_bytes_x10(button, kind, col, row, mods)
+        };
+        let _ = self.commands.send(ClientMsg::SendInput { pane, bytes });
+        true
+    }
+
+    /// Forward a button press to the application under the cursor if it
+    /// asked for mouse reporting and Shift isn't held. Focuses that pane
+    /// first, the way tmux does. Returns true if the press was consumed.
+    fn report_mouse_press(&mut self, button: MouseButton, px: f32, py: f32) -> bool {
+        if self.mods.shift_key() {
+            return false;
+        }
+        let Some((pane, col, row)) = self.pane_relative_cell(px, py) else {
+            return false;
+        };
+        if !self.send_mouse(pane, button, MouseEventKind::Press, col, row) {
+            return false;
+        }
+        if Some(pane) != self.focused_pane {
+            let _ = self.commands.send(ClientMsg::FocusPane { pane });
+        }
+        self.mouse_report = Some((pane, button));
+        self.mouse_last_cell = Some((pane, col, row));
+        true
+    }
+
+    /// Release goes to the pane that got the press, at the cursor's
+    /// current cell clamped into that pane. Returns true if consumed.
+    fn report_mouse_release(&mut self, button: MouseButton) -> bool {
+        let Some((pane, pressed)) = self.mouse_report else {
+            return false;
+        };
+        if pressed != button {
+            return false;
+        }
+        self.mouse_report = None;
+        let (col, row) = self.cell_in_pane(pane, self.cursor_px.x as f32, self.cursor_px.y as f32);
+        self.send_mouse(pane, button, MouseEventKind::Release, col, row);
+        self.mouse_last_cell = None;
+        true
+    }
+
+    /// Motion: a drag to the pressed pane (DEC 1002 / 1003), or bare
+    /// motion to the pane under the cursor (DEC 1003 only). One event per
+    /// cell crossed. Returns true if the motion belonged to an app.
+    fn report_mouse_motion(&mut self, px: f32, py: f32) -> bool {
+        if let Some((pane, button)) = self.mouse_report {
+            let (col, row) = self.cell_in_pane(pane, px, py);
+            if self.mouse_last_cell == Some((pane, col, row)) {
+                return true;
+            }
+            let wants_drag = self
+                .panes
+                .get(&pane)
+                .map(|t| {
+                    matches!(
+                        t.mouse_mode(),
+                        MouseMode::ButtonMotion | MouseMode::AnyMotion
+                    )
+                })
+                .unwrap_or(false);
+            if wants_drag {
+                self.send_mouse(pane, button, MouseEventKind::Drag, col, row);
+            }
+            self.mouse_last_cell = Some((pane, col, row));
+            return true;
+        }
+        if self.mods.shift_key() {
+            return false;
+        }
+        let Some((pane, col, row)) = self.pane_relative_cell(px, py) else {
+            return false;
+        };
+        let any_motion = self
+            .panes
+            .get(&pane)
+            .map(|t| t.mouse_mode() == MouseMode::AnyMotion)
+            .unwrap_or(false);
+        if !any_motion {
+            return false;
+        }
+        if self.mouse_last_cell != Some((pane, col, row)) {
+            // No button held: SGR reports motion as button 35 (3 + 32).
+            // Our encoder derives 32 from the kind; use Left+Move for the
+            // conventional value apps expect.
+            self.send_mouse(pane, MouseButton::Left, MouseEventKind::Move, col, row);
+            self.mouse_last_cell = Some((pane, col, row));
+        }
+        true
+    }
+
+    /// Cell coordinates of a pixel position relative to `pane`, clamped
+    /// into the pane's rect (so drags that leave the pane keep reporting
+    /// its edge cell, like xterm).
+    fn cell_in_pane(&self, pane: PaneId, px: f32, py: f32) -> (u16, u16) {
+        let (gcol, grow) = self.renderer.cell_at(px, py);
+        for (id, r) in self.current_layout() {
+            if id == pane {
+                let c = gcol.clamp(r.x, r.x + r.w.saturating_sub(1)) - r.x;
+                let rr = grow.clamp(r.y, r.y + r.h.saturating_sub(1)) - r.y;
+                return (c, rr);
+            }
+        }
+        (0, 0)
+    }
+
+    /// How keys should be encoded for the focused pane right now: DECCKM
+    /// and the Kitty keyboard protocol flags its parser has recorded.
+    fn focused_key_encoding(&self) -> KeyEncoding {
+        self.focused_pane
+            .and_then(|p| self.panes.get(&p))
+            .map(|t| KeyEncoding {
+                app_cursor: t.app_cursor(),
+                kitty_flags: t.kitty_keyboard_flags(),
+            })
+            .unwrap_or_default()
+    }
+
+    /// DEC 1004 focus reporting: `CSI I` on focus in, `CSI O` on focus
+    /// out, only if the pane's application asked for it. nvim's autoread
+    /// and lazygit's refresh-on-focus depend on this.
+    fn send_focus_report(&self, pane: PaneId, focused: bool) {
+        let Some(t) = self.panes.get(&pane) else {
+            return;
+        };
+        if !t.focus_reporting() {
+            return;
+        }
+        let bytes = if focused { b"\x1b[I" } else { b"\x1b[O" };
+        let _ = self.commands.send(ClientMsg::SendInput {
+            pane,
+            bytes: bytes.to_vec(),
+        });
+    }
+
+    fn paste_from_clipboard(&mut self) {
+        let Some(pane) = self.focused_pane else {
+            return;
+        };
+        let Some(parser) = self.panes.get(&pane) else {
+            return;
+        };
+        let bracketed = parser.bracketed_paste();
+        let Some(cb) = self.clipboard.as_mut() else {
+            return;
+        };
+        let text = match cb.get_text() {
+            Ok(t) => t,
+            Err(e) => {
+                tracing::warn!(error = %e, "clipboard get failed");
+                return;
+            }
+        };
+        let bytes = if bracketed {
+            // A pasted `ESC [ 2 0 1 ~` would end the paste early and let
+            // the rest run as keystrokes; strip it like other terminals.
+            let text = text.replace("\x1b[201~", "");
+            let mut out = Vec::with_capacity(text.len() + 12);
+            out.extend_from_slice(b"\x1b[200~");
+            out.extend_from_slice(text.as_bytes());
+            out.extend_from_slice(b"\x1b[201~");
+            out
+        } else {
+            text.into_bytes()
+        };
+        let _ = self.commands.send(ClientMsg::SendInput { pane, bytes });
+    }
+
+    /// Extract the current visible-selection text when copy-mode has an
+    /// active anchor — used to seed an AI pane with whatever the user
+    /// last highlighted. Returns `None` when there's no selection.
+    fn copy_mode_selection_text(&self) -> Option<String> {
+        let pane_id = self.focused_pane?;
+        let parser = self.panes.get(&pane_id)?;
+        // In copy mode the selection can run past the view; read all of it.
+        let text = match &self.mode {
+            Mode::Copy(cs) => cs.selection_text(parser)?,
+            _ => {
+                let sel = self.selection.as_ref()?;
+                if sel.is_empty() {
+                    return None;
+                }
+                sel.to_text(parser)
+            }
+        };
+        if text.trim().is_empty() {
+            None
+        } else {
+            Some(text)
+        }
+    }
+
+    /// Pick which AI pane the `⌘i` toggle should close. Prefers an AI
+    /// pane in the focused window — falling back to any AI pane we
+    /// know about — so the chord feels local to where the user is
+    /// looking.
+    fn find_ai_pane_to_close(&self) -> Option<PaneId> {
+        if self.ai_panes.is_empty() {
+            return None;
+        }
+        if let Some(focus) = self.focused_pane
+            && self.ai_panes.contains(&focus)
+        {
+            return Some(focus);
+        }
+        // Otherwise close the most-recently-spawned AI pane (highest
+        // id under the daemon's monotonic id allocation).
+        self.ai_panes.iter().copied().max()
+    }
+
+    /// Send a `SplitPane` request with `ply-ai` as the spawned command.
+    /// Resolves the binary path so the daemon doesn't depend on
+    /// `$PATH` matching the GUI's PATH — useful in dev builds where
+    /// the binary lives in `target/...` next to the running GUI.
+    /// Tags the spawn with the attached session name so ply-ai can
+    /// persist chat history per session.
+    fn send_ai_split(&mut self, from: PaneId, dir: SplitDir, seed: Option<String>) {
+        let bin = ai_binary_path();
+        let mut env: Vec<(String, String)> = Vec::new();
+        if let Some(s) = seed {
+            env.push(("PLY_AI_SEED".into(), s));
+        }
+        // ply-ai reads `PLY_AI_SESSION` to scope its on-disk history
+        // file. Match the attached session so reopening the sidecar
+        // resumes the same conversation; fall back to `default` so an
+        // unattached client still gets persistent history.
+        let session_tag = self
+            .current_session
+            .clone()
+            .unwrap_or_else(|| "default".into());
+        env.push(("PLY_AI_SESSION".into(), session_tag));
+        // Terminal context for the sidecar: written now and refreshed at
+        // each prompt of the origin pane.
+        env.push(("PLY_AI_ORIGIN_PANE".into(), from.0.to_string()));
+        if let Some(path) = self.write_context_file(from) {
+            env.push(("PLY_AI_CONTEXT".into(), path.to_string_lossy().into_owned()));
+        }
+        // Self-knowledge: the live keymap (preset + overrides) and the
+        // palette commands, so the sidecar answers "how do I…" from
+        // this user's actual bindings.
+        if let Some(path) = self.write_keymap_file() {
+            env.push(("PLY_AI_KEYMAP".into(), path.to_string_lossy().into_owned()));
+        }
+        self.pending_ai_origin = Some(from);
+        let _ = self.commands.send(ClientMsg::SplitPane {
+            from,
+            dir,
+            cmd: Some(vec![bin]),
+            env,
+        });
+        // The daemon allocates the new pane id and reports it back via
+        // the next Layout. Bump a pending counter so `apply_layout`
+        // can attribute the newcomer to our AI bucket.
+        self.pending_ai_splits = self.pending_ai_splits.saturating_add(1);
+    }
+
+    /// Expand a click at (col,row) into a word-bounded selection. A
+    /// "word" here is the maximal run of non-whitespace cells that
+    /// includes (col,row). Returns `None` if the click landed on
+    /// whitespace (the caller falls back to a single-cell selection).
+    fn word_selection_at(&self, pane: PaneId, col: u16, row: u16) -> Option<Selection> {
+        let term = self.panes.get(&pane)?;
+        let (_rows, cols) = term.size();
+        if cols == 0 {
+            return None;
+        }
+        let is_ws = |c: u16| -> bool {
+            match term.cell(row, c) {
+                Some(cell) => {
+                    let s = cell.contents();
+                    s.is_empty() || s.chars().all(|ch| ch.is_whitespace())
+                }
+                None => true,
+            }
+        };
+        if is_ws(col) {
+            return None;
+        }
+        let mut lo = col;
+        while lo > 0 && !is_ws(lo - 1) {
+            lo -= 1;
+        }
+        let mut hi = col;
+        while hi + 1 < cols && !is_ws(hi + 1) {
+            hi += 1;
+        }
+        let mut sel = Selection::new(CellPos::new(lo, row));
+        sel.extend(CellPos::new(hi, row));
+        Some(sel)
+    }
+
+    /// Expand a click at row `row` into a full-line selection covering
+    /// every column from 0 through the last non-blank cell on that row.
+    /// Returns `None` if the row is blank (caller falls back to a
+    /// single-cell selection at the click point).
+    fn line_selection_at(&self, pane: PaneId, row: u16) -> Option<Selection> {
+        let term = self.panes.get(&pane)?;
+        let (_rows, cols) = term.size();
+        if cols == 0 {
+            return None;
+        }
+        let mut last: Option<u16> = None;
+        for c in 0..cols {
+            if let Some(cell) = term.cell(row, c) {
+                let s = cell.contents();
+                if !(s.is_empty() || s.chars().all(|ch| ch.is_whitespace())) {
+                    last = Some(c);
+                }
+            }
+        }
+        let last = last?;
+        let mut sel = Selection::new(CellPos::new(0, row));
+        sel.extend(CellPos::new(last, row));
+        Some(sel)
+    }
+
+    /// Hit-test the cursor against split dividers. Walks the pane tree;
+    /// at each internal node the divider sits at the boundary between
+    /// the `a` and `b` subtrees. We treat anything within `tol_cells`
+    /// of that boundary along the perpendicular axis (and inside the
+    /// parent rect along the parallel axis) as a divider hit. Returns
+    /// the first match found in pre-order, which is also the
+    /// shallowest (matters when nested splits stack their dividers).
+    fn divider_hit(&self, px: f32, py: f32) -> Option<DividerDrag> {
+        let tree = self.tree.as_ref()?;
+        let (gcol, grow) = self.renderer.cell_at(px, py);
+        let rect = ply_mux::Rect::new(0, 0, self.layout_cols, self.layout_rows);
+        const TOL_CELLS: u16 = 1;
+
+        fn first_leaf(tree: &PaneTree) -> PaneId {
+            match tree {
+                PaneTree::Leaf(id) => *id,
+                PaneTree::Split { a, .. } => first_leaf(a),
+                PaneTree::Stack { panes, active } => panes[*active],
+            }
+        }
+
+        fn rec(
+            tree: &PaneTree,
+            rect: ply_mux::Rect,
+            gcol: u16,
+            grow: u16,
+            tol: u16,
+            cell_width: f32,
+            line_height: f32,
+        ) -> Option<DividerDrag> {
+            match tree {
+                PaneTree::Leaf(_) | PaneTree::Stack { .. } => None,
+                PaneTree::Split { dir, ratio, a, b } => {
+                    let (ra, _rb) = ply_mux::split_rect(rect, *dir, *ratio);
+                    let pane_in_a = first_leaf(a);
+                    let hit = match dir {
+                        SplitDir::Vertical => {
+                            // Side-by-side: divider is the vertical
+                            // line at `rect.x + ra.w`, spanning the
+                            // parent's full height. `grow` must be
+                            // inside the parent; `gcol` must be within
+                            // `tol` of the boundary.
+                            let bx = rect.x + ra.w;
+                            let in_band = gcol + tol >= bx && gcol < bx + tol;
+                            let in_extent = grow >= rect.y && grow < rect.y + rect.h;
+                            if in_band && in_extent {
+                                Some(DividerDrag {
+                                    pane_in_a,
+                                    dir: *dir,
+                                    start_cursor_px: 0.0,
+                                    parent_axis_px: rect.w as f32 * cell_width,
+                                    accumulated: 0.0,
+                                })
+                            } else {
+                                None
+                            }
+                        }
+                        SplitDir::Horizontal => {
+                            // Stacked: divider is the horizontal line
+                            // at `rect.y + ra.h`.
+                            let by = rect.y + ra.h;
+                            let in_band = grow + tol >= by && grow < by + tol;
+                            let in_extent = gcol >= rect.x && gcol < rect.x + rect.w;
+                            if in_band && in_extent {
+                                Some(DividerDrag {
+                                    pane_in_a,
+                                    dir: *dir,
+                                    start_cursor_px: 0.0,
+                                    parent_axis_px: rect.h as f32 * line_height,
+                                    accumulated: 0.0,
+                                })
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                    if hit.is_some() {
+                        return hit;
+                    }
+                    let (ra, rb) = ply_mux::split_rect(rect, *dir, *ratio);
+                    rec(a, ra, gcol, grow, tol, cell_width, line_height)
+                        .or_else(|| rec(b, rb, gcol, grow, tol, cell_width, line_height))
+                }
+            }
+        }
+
+        let mut drag = rec(
+            tree,
+            rect,
+            gcol,
+            grow,
+            TOL_CELLS,
+            self.renderer.cell_width(),
+            self.renderer.line_height(),
+        )?;
+        // Stamp the press-time cursor position on the relevant axis so
+        // CursorMoved can compute incremental ratio deltas.
+        drag.start_cursor_px = match drag.dir {
+            SplitDir::Vertical => px,
+            SplitDir::Horizontal => py,
+        };
+        Some(drag)
+    }
+
+    /// Advance an in-progress divider drag. Computes the total cursor
+    /// displacement along the resize axis, converts it to a ratio of
+    /// the parent split's pixel extent, and sends an *incremental*
+    /// `ResizeSplit` to the daemon (the difference between this frame
+    /// and the previous frame's ratio). Cumulative tracking lives in
+    /// `DividerDrag.accumulated`.
+    fn handle_divider_drag(&mut self, px: f32, py: f32) {
+        let Some(mut drag) = self.resize_drag else {
+            return;
+        };
+        if drag.parent_axis_px <= f32::EPSILON {
+            return;
+        }
+        let now_px = match drag.dir {
+            SplitDir::Vertical => px,
+            SplitDir::Horizontal => py,
+        };
+        let total_delta = (now_px - drag.start_cursor_px) / drag.parent_axis_px;
+        let incremental = total_delta - drag.accumulated;
+        // Quantize to a small step so we don't flood the daemon with
+        // sub-pixel updates that the tree.resize clamp would round
+        // back to the same ratio.
+        if incremental.abs() < 0.002 {
+            return;
+        }
+        drag.accumulated = total_delta;
+        self.resize_drag = Some(drag);
+        let _ = self.commands.send(ClientMsg::ResizeSplit {
+            pane: drag.pane_in_a,
+            dir: drag.dir,
+            delta: incremental,
+        });
+    }
+
+    /// Dress the title bar for the current decorations state. With
+    /// `titlebar = "transparent"` the traffic lights float over our own
+    /// canvas and the strip moves aside for them; otherwise, or with no
+    /// title bar at all, the strip has the top edge to itself.
+    fn apply_titlebar(&mut self) {
+        let on = self.decorations_on && self.titlebar == ply_config::Titlebar::Transparent;
+        crate::macos::set_transparent_titlebar(&self.window, on);
+        let (left, top) = if on {
+            crate::macos::titlebar_inset(&self.window).unwrap_or((0.0, 0.0))
+        } else {
+            (0.0, 0.0)
+        };
+        self.renderer.set_chrome_inset(left, top);
+    }
+
+    /// Re-read `~/.ply/config.toml` and apply the changes live. Called
+    /// by `UserEvent::ConfigReload` (which is in turn posted by the
+    /// debounced file watcher set up in `App::resumed`). Per-knob
+    /// behavior:
+    ///
+    /// - theme colors / opacity → renderer + state caches.
+    /// - font size / line height → renderer rebuild + ResizeWindow ping
+    ///   so the daemon redraws PTYs at the new grid.
+    /// - cursor.blink_ms → state blink anchor.
+    /// - mouse.enabled → state toggle (also clears any in-progress
+    ///   click/drag so disabling mid-interaction doesn't strand state).
+    /// - window.decorations → live via winit's `set_decorations`.
+    /// - bg_opacity crossing 1.0 ↔ <1.0 → can't toggle live (winit
+    ///   can't flip the transparent flag after window creation); we
+    ///   log a warn so the user knows a restart is needed for that
+    ///   specific transition.
+    fn reload_config(&mut self) {
+        let cfg = ply_config::load(&self.config_path);
+
+        let theme: crate::palette::ThemeColors = (&cfg.theme).into();
+        self.renderer.set_theme(theme);
+        self.fg_rgb = cfg.theme.fg;
+        self.bg_rgb = cfg.theme.bg;
+        self.cursor_rgb = cfg.theme.cursor;
+
+        let was_transparent = self.startup_bg_opacity < 1.0;
+        let is_transparent = cfg.theme.bg_opacity < 1.0;
+        if was_transparent != is_transparent {
+            tracing::warn!(
+                startup = self.startup_bg_opacity,
+                now = cfg.theme.bg_opacity,
+                "bg_opacity crossed the 1.0 (transparent ↔ opaque) \
+                 threshold — winit can't toggle this post-creation; \
+                 restart ply for the new window mode to take effect."
+            );
+        }
+
+        let (size, line_height) = self.zoomed_font(&cfg.font);
+        let family = cfg.font.family.clone().unwrap_or_default();
+        self.apply_font(&family, size, line_height);
+
+        self.blink_half_period_ms = cfg.cursor.blink_ms as u128;
+        self.bell_visual = cfg.bell.visual;
+        self.bell_audible = cfg.bell.audible;
+        self.scrollback_lines = cfg.scrollback.lines;
+        self.default_cursor = cursor_style_from_config(&cfg.cursor);
+        for t in self.panes.values_mut() {
+            t.set_max_history(cfg.scrollback.lines);
+            t.set_default_cursor_style(self.default_cursor);
+        }
+        self.renderer.set_padding(cfg.window.padding);
+        crate::render::set_ligatures(cfg.font.ligatures);
+        self.keymap = Keymap::from_config(&cfg.keys);
+        self.which_key
+            .set_delay(Duration::from_millis(cfg.keys.which_key_delay_ms));
+        if let Some(m) = &self.key_mode
+            && !self.keymap.has_mode(m)
+        {
+            self.key_mode = None;
+        }
+
+        self.mouse_enabled = cfg.mouse.enabled;
+        if !cfg.mouse.enabled {
+            self.left_pressed = false;
+            self.selection = None;
+            self.resize_drag = None;
+            self.last_click = None;
+        }
+
+        let chrome_changed =
+            cfg.window.decorations != self.decorations_on || cfg.window.titlebar != self.titlebar;
+        if cfg.window.decorations != self.decorations_on {
+            self.window.set_decorations(cfg.window.decorations);
+            self.decorations_on = cfg.window.decorations;
+        }
+        self.titlebar = cfg.window.titlebar;
+        if chrome_changed {
+            self.apply_titlebar();
+            let (cols, rows) = self.renderer.grid_size();
+            let _ = self.commands.send(ClientMsg::ResizeWindow { cols, rows });
+        }
+        if is_transparent {
+            crate::macos::set_background_blur(&self.window, cfg.window.blur);
+        }
+
+        self.window.request_redraw();
+        tracing::info!(path = ?self.config_path, "config reloaded");
+    }
+
+    fn copy_selection_to_clipboard(&mut self) {
+        let Some(sel) = &self.selection else {
+            return;
+        };
+        if sel.is_empty() {
+            return;
+        }
+        let Some(pane_id) = self.focused_pane else {
+            return;
+        };
+        let Some(parser) = self.panes.get(&pane_id) else {
+            return;
+        };
+        let text = sel.to_text(parser);
+        self.copy_text_to_clipboard(text);
+    }
+
+    fn copy_text_to_clipboard(&mut self, text: String) {
+        if let Some(cb) = self.clipboard.as_mut()
+            && let Err(e) = cb.set_text(text)
+        {
+            tracing::warn!(error = %e, "clipboard set failed");
+        }
+    }
+
+    /// Either scroll local history or forward to the PTY, depending on the
+    /// focused pane's mouse mode.
+    /// Number of sidebar categories in the help modal: one per keymap
+    /// section (direct chords + each key mode) plus the static recipes.
+    fn help_category_count(&self) -> usize {
+        self.keymap.help_sections().len() + help_overlay_sections().len()
+    }
+
+    fn handle_wheel(&mut self, up: bool, count: u32) {
+        // The help modal eats the wheel while it's open.
+        if let Mode::Help {
+            query,
+            scroll,
+            cursor,
+            ..
+        } = &mut self.mode
+        {
+            // Searching: the wheel moves the result cursor (the list
+            // follows it). Browsing: it scrolls the category body.
+            let n = count as usize;
+            if !query.is_empty() {
+                let hits = self.renderer.help_hit_count;
+                *cursor = if up {
+                    cursor.saturating_sub(n)
+                } else {
+                    (*cursor + n).min(hits.saturating_sub(1))
+                };
+            } else {
+                let max = self.renderer.help_scroll_max;
+                *scroll = if up {
+                    scroll.saturating_sub(n)
+                } else {
+                    (*scroll + n).min(max)
+                };
+            }
+            self.window.request_redraw();
+            return;
+        }
+        let Some(pane_id) = self.focused_pane else {
+            return;
+        };
+        let mouse_on = match self.panes.get(&pane_id) {
+            Some(p) => p.mouse_enabled(),
+            None => false,
+        };
+        if !mouse_on {
+            if let Some(p) = self.panes.get_mut(&pane_id) {
+                if up {
+                    p.scroll_history_up(count as u16);
+                } else {
+                    p.scroll_history_down(count as u16);
+                }
+            }
+            self.window.request_redraw();
+            return;
+        }
+        self.send_scroll(up, count);
+    }
+
+    fn send_scroll(&mut self, up: bool, count: u32) {
+        let Some(pane_id) = self.focused_pane else {
+            return;
+        };
+        let Some(parser) = self.panes.get(&pane_id) else {
+            return;
+        };
+        let mouse_on = parser.mouse_enabled();
+        let sgr = parser.mouse_sgr();
+
+        let (col, row) = self
+            .pane_relative_cell(self.cursor_px.x as f32, self.cursor_px.y as f32)
+            .map(|(_, c, r)| (c, r))
+            .unwrap_or((0, 0));
+
+        let mods = Mods {
+            ctrl: self.mods.control_key(),
+            alt: self.mods.alt_key(),
+            shift: self.mods.shift_key(),
+        };
+        let button = if up {
+            MouseButton::WheelUp
+        } else {
+            MouseButton::WheelDown
+        };
+        let bytes_per_tick: Vec<u8> = if mouse_on && sgr {
+            mouse_to_bytes_sgr(button, MouseEventKind::Press, col, row, mods)
+        } else if mouse_on {
+            mouse_to_bytes_x10(button, MouseEventKind::Press, col, row, mods)
+        } else {
+            let key = if up { Key::Up } else { Key::Down };
+            key_to_bytes(&key, Mods::default(), self.focused_key_encoding())
+        };
+        let mut payload = Vec::with_capacity(bytes_per_tick.len() * count as usize);
+        for _ in 0..count {
+            payload.extend_from_slice(&bytes_per_tick);
+        }
+        let _ = self.commands.send(ClientMsg::SendInput {
+            pane: pane_id,
+            bytes: payload,
+        });
+    }
+}
+
+fn is_quit_chord(event: &winit::event::KeyEvent, mods: ModifiersState) -> bool {
+    use winit::keyboard::Key as WKey;
+    let is_q = matches!(&event.logical_key, WKey::Character(s) if s.eq_ignore_ascii_case("q"));
+    if !is_q {
+        return false;
+    }
+    // Cmd+Q (macOS) or Ctrl+Shift+Q (cross-platform).
+    mods.super_key() || (mods.control_key() && mods.shift_key())
+}
+
+fn is_copy_chord(event: &winit::event::KeyEvent, mods: ModifiersState) -> bool {
+    is_clipboard_chord(event, mods, "c")
+}
+
+fn is_paste_chord(event: &winit::event::KeyEvent, mods: ModifiersState) -> bool {
+    is_clipboard_chord(event, mods, "v")
+}
+
+fn is_clipboard_chord(event: &winit::event::KeyEvent, mods: ModifiersState, key: &str) -> bool {
+    use winit::keyboard::Key as WKey;
+    let matches_key =
+        matches!(&event.logical_key, WKey::Character(s) if s.eq_ignore_ascii_case(key));
+    if !matches_key {
+        return false;
+    }
+    let ctrl_shift = mods.control_key() && mods.shift_key();
+    let cmd = mods.super_key();
+    ctrl_shift || cmd
+}
+
+/// Render a filesystem path in a friendly shorthand: `$HOME/foo` becomes
+/// `~/foo`. Used in the picker's "in <location>" line so paths don't blow
+/// out the popup width when the user is deep in their home tree.
+fn display_path(p: &std::path::Path) -> String {
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = std::path::Path::new(&home);
+        if let Ok(rest) = p.strip_prefix(home) {
+            if rest.as_os_str().is_empty() {
+                return "~".to_string();
+            }
+            return format!("~/{}", rest.display());
+        }
+    }
+    p.display().to_string()
+}
+
+/// Load the ply app icon (baked into the binary at compile time) into
+/// a `winit::window::Icon`. Returns `None` if decoding fails — the
+/// window just falls back to the platform default, which is a degraded
+/// experience but never a launch blocker.
+fn load_window_icon() -> Option<winit::window::Icon> {
+    // 256×256 is the largest size winit will use on most platforms;
+    // baking the smallest sufficient PNG keeps the binary slim.
+    const ICON_PNG: &[u8] = include_bytes!("../../../assets/plyterm-256.png");
+    let img = image::load_from_memory(ICON_PNG).ok()?.to_rgba8();
+    let (w, h) = img.dimensions();
+    winit::window::Icon::from_rgba(img.into_raw(), w, h).ok()
+}
+
+/// Resolve the absolute path to the `ply-ai` binary. Precedence:
+///   1. `$PLY_AI_BIN` — explicit override (used in tests / installs
+///      that put ply-ai somewhere unusual).
+///   2. A `ply-ai` next to the current ply executable — covers
+///      `cargo run` dev builds where both binaries land in
+///      `target/debug/`.
+///   3. The literal string `"ply-ai"` — relies on `$PATH` lookup at
+///      `spawn_command` time. Used for installed builds.
+fn ai_binary_path() -> String {
+    if let Ok(v) = std::env::var("PLY_AI_BIN")
+        && !v.is_empty()
+    {
+        return v;
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join("ply-ai");
+        if sibling.exists() {
+            return sibling.to_string_lossy().into_owned();
+        }
+    }
+    "ply-ai".to_string()
+}
+
+/// Return the whitespace-delimited token at (row, col) in the focused
+/// pane's grid. Used as the implicit selection in copy-mode commands that
+/// take a path (`d` for delta, `t` for gtrash). Returns `None` if the
+/// cursor sits on whitespace or off-grid.
+fn word_at_cursor(parser: &ply_term::Term, row: u16, col: u16) -> Option<String> {
+    let (_rows, cols) = parser.size();
+    let char_at = |c: u16| -> Option<char> {
+        parser
+            .cell(row, c)
+            .and_then(|cell| cell.contents().chars().next())
+    };
+    let is_word = |c: char| !c.is_whitespace();
+    let cursor_ch = char_at(col)?;
+    if !is_word(cursor_ch) {
+        return None;
+    }
+    let mut start = col;
+    while start > 0 {
+        let prev = start - 1;
+        match char_at(prev) {
+            Some(c) if is_word(c) => start = prev,
+            _ => break,
+        }
+    }
+    let mut end = col;
+    while end + 1 < cols {
+        match char_at(end + 1) {
+            Some(c) if is_word(c) => end += 1,
+            _ => break,
+        }
+    }
+    let mut out = String::new();
+    for c in start..=end {
+        if let Some(ch) = char_at(c) {
+            out.push(ch);
+        }
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+/// Decode a Kitty graphics protocol image off the main thread. Runs on a
+/// rayon worker. Base64-decodes the payload, then PNG/JPEG-decodes (or
+/// accepts raw RGB/RGBA), and sends the resulting RGBA buffer back to
+/// the GUI thread via `proxy.send_event(UserEvent::ImageDecoded)`.
+/// Failures are reported via `UserEvent::ImageDecodeFailed` and logged on
+/// the GUI side at warn level.
+fn decode_kitty_image(
+    pane: PaneId,
+    img: ply_term::KittyImage,
+    display: bool,
+    proxy: winit::event_loop::EventLoopProxy<UserEvent>,
+) {
+    use base64::Engine as _;
+    let ply_term::KittyImage {
+        id,
+        payload,
+        format,
+        raw_width,
+        raw_height,
+        place_row,
+        place_col,
+        cells_w,
+        cells_h,
+        z_index,
+        offset_x,
+        offset_y,
+        ..
+    } = img;
+    // The spec mandates base64 over the wire — even the "raw RGB(A)" formats.
+    let raw = match base64::engine::general_purpose::STANDARD.decode(&payload) {
+        Ok(b) => b,
+        Err(e) => {
+            let _ = proxy.send_event(UserEvent::ImageDecodeFailed {
+                pane,
+                id,
+                reason: format!("base64: {e}"),
+            });
+            return;
+        }
+    };
+    let (width, height, rgba) = match format {
+        ply_term::KittyFormat::Png => match image::load_from_memory(&raw) {
+            Ok(img) => {
+                let rgba = img.to_rgba8();
+                (rgba.width(), rgba.height(), rgba.into_raw())
+            }
+            Err(e) => {
+                let _ = proxy.send_event(UserEvent::ImageDecodeFailed {
+                    pane,
+                    id,
+                    reason: format!("png: {e}"),
+                });
+                return;
+            }
+        },
+        ply_term::KittyFormat::Rgba => {
+            if raw_width == 0 || raw_height == 0 {
+                let _ = proxy.send_event(UserEvent::ImageDecodeFailed {
+                    pane,
+                    id,
+                    reason: "rgba transmission missing s=/v= dims".into(),
+                });
+                return;
+            }
+            (raw_width, raw_height, raw)
+        }
+        ply_term::KittyFormat::Rgb => {
+            if raw_width == 0 || raw_height == 0 {
+                let _ = proxy.send_event(UserEvent::ImageDecodeFailed {
+                    pane,
+                    id,
+                    reason: "rgb transmission missing s=/v= dims".into(),
+                });
+                return;
+            }
+            // Expand RGB → RGBA so the renderer's textured-quad pipeline
+            // only has to deal with one pixel format.
+            let mut rgba = Vec::with_capacity(raw.len() / 3 * 4);
+            for triple in raw.as_chunks::<3>().0 {
+                rgba.extend_from_slice(triple);
+                rgba.push(0xff);
+            }
+            (raw_width, raw_height, rgba)
+        }
+    };
+    let _ = proxy.send_event(UserEvent::ImageDecoded {
+        pane,
+        id,
+        width,
+        height,
+        place_row,
+        place_col,
+        cells_w,
+        cells_h,
+        z_index,
+        offset_x,
+        offset_y,
+        rgba,
+        display,
+    });
+}
+
+/// Atomically remember which session this window is attached to so the
+/// next ply launch can reattach to the same one instead of always picking
+/// "default". Best-effort — failures are logged and ignored.
+fn save_last_session(name: &str) {
+    let path = crate::last_session_path();
+    if let Err(e) = ply_config::private::write(&path, name) {
+        tracing::warn!(error = %e, ?path, "couldn't persist last_session");
+    }
+}
+
+/// Which session-picker rows to show, and which to highlight first.
+///
+/// With no query it is the tree of names: every session and every tab,
+/// and the panes of the sessions `expanded` says are open. A query matches
+/// session names, tab names and the panes on show, and lists the hits in
+/// tree order under their session (a session hit brings its tabs along,
+/// so typing a session's name lists what is in it). The best match is
+/// highlighted. `*` is accepted as a wildcard; the matcher is fuzzy, so it
+/// already means "anything here".
+///
+/// Fuzzy means the letters must come in order, so "klugde" finds nothing
+/// in "kludge". Two neighbouring letters swapped is the commonest slip, so
+/// when the query finds nothing, each such swap is tried instead.
+fn session_matches(
+    rows: &[SessionRowKind],
+    keys: &[String],
+    query: &str,
+    expanded: impl Fn(usize) -> bool,
+    finder: &mut Finder,
+) -> (Vec<RankedMatch>, usize) {
+    let session_of = |r: &SessionRowKind| match *r {
+        SessionRowKind::Session(si) | SessionRowKind::Tab(si, _) | SessionRowKind::Pane(si, ..) => {
+            si
+        }
+    };
+    let on_show =
+        |r: &SessionRowKind| !matches!(r, SessionRowKind::Pane(..)) || expanded(session_of(r));
+    let query = query.replace('*', "");
+    if query.trim().is_empty() {
+        let matches = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| on_show(r))
+            .map(|(index, _)| RankedMatch { index, score: 0 })
+            .collect();
+        return (matches, 0);
+    }
+    let mut score: Vec<Option<u32>> = vec![None; rows.len()];
+    let mut rank = |q: &str, score: &mut Vec<Option<u32>>| {
+        for m in finder.rank(keys, q) {
+            if on_show(&rows[m.index]) {
+                let s = &mut score[m.index];
+                *s = Some(s.map_or(m.score, |old| old.max(m.score)));
+            }
+        }
+    };
+    rank(&query, &mut score);
+    if score.iter().all(Option::is_none) {
+        let chars: Vec<char> = query.chars().collect();
+        for i in 1..chars.len() {
+            if chars[i - 1] != chars[i] {
+                let mut swapped = chars.clone();
+                swapped.swap(i - 1, i);
+                rank(&swapped.iter().collect::<String>(), &mut score);
+            }
+        }
+    }
+    // A hit keeps its session's header and its tab's row on screen, and a
+    // session hit keeps its tabs.
+    let mut keep: Vec<bool> = score.iter().map(Option::is_some).collect();
+    let mut session_row = HashMap::new();
+    let mut tab_row = HashMap::new();
+    for (i, r) in rows.iter().enumerate() {
+        match *r {
+            SessionRowKind::Session(si) => {
+                session_row.entry(si).or_insert(i);
+            }
+            SessionRowKind::Tab(si, wi) => {
+                tab_row.insert((si, wi), i);
+                if session_row.get(&si).is_some_and(|&h| score[h].is_some()) {
+                    keep[i] = true;
+                }
+            }
+            SessionRowKind::Pane(si, wi, _) => {
+                if score[i].is_some()
+                    && let Some(&t) = tab_row.get(&(si, wi))
+                {
+                    keep[t] = true;
+                }
+            }
+        }
+        if score[i].is_some()
+            && let Some(&h) = session_row.get(&session_of(r))
+        {
+            keep[h] = true;
+        }
+    }
+    let matches: Vec<RankedMatch> = (0..rows.len())
+        .filter(|&i| keep[i])
+        .map(|index| RankedMatch {
+            index,
+            score: score[index].unwrap_or(0),
+        })
+        .collect();
+    // The best hit, the first of equals; a kept parent is not a hit.
+    let mut best: Option<(usize, u32)> = None;
+    for (pos, m) in matches.iter().enumerate() {
+        if let Some(s) = score[m.index]
+            && best.is_none_or(|(_, b)| s > b)
+        {
+            best = Some((pos, s));
+        }
+    }
+    (matches, best.map_or(0, |(pos, _)| pos))
+}
+
+/// What a key did to a one-line editor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LineEdit {
+    Ignored,
+    Moved,
+    Changed,
+}
+
+/// One-line editing shared by the rename editor and the finder's input:
+/// `text` with a byte `cursor`. ←/→ move a character, ⌥←/⌥→ a word,
+/// ⌘←/⌘→ and Home/End to the ends; Backspace and forward Delete take
+/// the character on their side. A character typed with ⌘ or Ctrl held
+/// is a chord, not text, and control characters never go in.
+fn edit_line(
+    text: &mut String,
+    cursor: &mut usize,
+    key: &winit::keyboard::Key,
+    mods: ModifiersState,
+) -> LineEdit {
+    use winit::keyboard::{Key as WKey, NamedKey};
+    let chord = mods.super_key() || mods.control_key();
+    let at = (*cursor).min(text.len());
+    match key {
+        WKey::Named(NamedKey::ArrowLeft) => {
+            *cursor = if mods.super_key() {
+                0
+            } else if mods.alt_key() {
+                prev_word(text, at)
+            } else {
+                prev_char(text, at)
+            };
+            LineEdit::Moved
+        }
+        WKey::Named(NamedKey::ArrowRight) => {
+            *cursor = if mods.super_key() {
+                text.len()
+            } else if mods.alt_key() {
+                next_word(text, at)
+            } else {
+                next_char(text, at)
+            };
+            LineEdit::Moved
+        }
+        WKey::Named(NamedKey::Home) => {
+            *cursor = 0;
+            LineEdit::Moved
+        }
+        WKey::Named(NamedKey::End) => {
+            *cursor = text.len();
+            LineEdit::Moved
+        }
+        WKey::Named(NamedKey::Backspace) => {
+            if at == 0 {
+                return LineEdit::Moved;
+            }
+            let from = if mods.alt_key() {
+                prev_word(text, at)
+            } else {
+                prev_char(text, at)
+            };
+            text.replace_range(from..at, "");
+            *cursor = from;
+            LineEdit::Changed
+        }
+        WKey::Named(NamedKey::Delete) => {
+            if at >= text.len() {
+                return LineEdit::Moved;
+            }
+            let to = if mods.alt_key() {
+                next_word(text, at)
+            } else {
+                next_char(text, at)
+            };
+            text.replace_range(at..to, "");
+            *cursor = at;
+            LineEdit::Changed
+        }
+        WKey::Named(NamedKey::Space) if !chord => {
+            text.insert(at, ' ');
+            *cursor = at + 1;
+            LineEdit::Changed
+        }
+        WKey::Character(s) if !chord => {
+            let mut buf = [0u8; 4];
+            let mut c_at = at;
+            for c in s.chars().filter(|c| !c.is_control()) {
+                let enc = c.encode_utf8(&mut buf);
+                text.insert_str(c_at, enc);
+                c_at += enc.len();
+            }
+            *cursor = c_at;
+            if c_at == at {
+                LineEdit::Ignored
+            } else {
+                LineEdit::Changed
+            }
+        }
+        _ => LineEdit::Ignored,
+    }
+}
+
+fn prev_char(text: &str, at: usize) -> usize {
+    text[..at]
+        .char_indices()
+        .last()
+        .map(|(i, _)| i)
+        .unwrap_or(0)
+}
+
+fn next_char(text: &str, at: usize) -> usize {
+    text[at..]
+        .chars()
+        .next()
+        .map(|c| at + c.len_utf8())
+        .unwrap_or(text.len())
+}
+
+/// Back over any spaces, then over the word before them.
+fn prev_word(text: &str, at: usize) -> usize {
+    let head = &text[..at];
+    let trimmed = head.trim_end_matches(' ');
+    trimmed.rfind(' ').map(|i| i + 1).unwrap_or(0)
+}
+
+/// Forward over any spaces, then to the end of the word after them.
+fn next_word(text: &str, at: usize) -> usize {
+    let tail = &text[at..];
+    let skipped = tail.len() - tail.trim_start_matches(' ').len();
+    let rest = &tail[skipped..];
+    at + skipped + rest.find(' ').unwrap_or(rest.len())
+}
+
+/// What the tab rename editor starts with: the tab's name, or nothing for
+/// an unnamed tab — its name is the daemon's index placeholder, and
+/// seeding "3" would only make the user delete it first.
+fn editable_tab_name(wi: usize, name: &str) -> String {
+    if name.is_empty() || name == (wi + 1).to_string() {
+        String::new()
+    } else {
+        name.to_string()
+    }
+}
+
+/// A tab's name, or "Tab 3" for an unnamed one (the daemon names them by
+/// index).
+fn tab_label(wi: usize, name: &str) -> String {
+    if name.is_empty() || name == (wi + 1).to_string() {
+        format!("Tab {}", wi + 1)
+    } else {
+        name.to_string()
+    }
+}
+
+/// Daemons older than protocol 10 send panes without tabs; show them as
+/// one tab so the picker's session → tab → pane shape holds.
+fn normalize_session_tabs(
+    mut list: Vec<ply_protocol::SessionInfo>,
+) -> Vec<ply_protocol::SessionInfo> {
+    for s in &mut list {
+        if s.windows.is_empty() && !s.panes.is_empty() {
+            s.windows.push(ply_protocol::WindowSummary {
+                index: 0,
+                name: String::new(),
+                active: true,
+                panes: s.panes.clone(),
+            });
+        }
+    }
+    list
+}
+
+/// Build the hint-bar chips for the current mode. The full keymap with
+/// instructions lives in the help overlay (⌘?). Chips are lowercase to match
+/// the keys you actually press (⌘ prefixes everything; no need to hold shift for
+/// most commands).
+/// The which-key rows for a built-in mode. These are not in the keymap,
+/// so they carry their own list; Esc lives on the sheet's header instead.
+fn builtin_mode_keys(mode: &Mode) -> Vec<crate::keymap::WhichKeyEntry> {
+    let rows: &[(&str, &str)] = match mode {
+        Mode::Copy(_) => &[
+            ("hjkl ←↓↑→", "move"),
+            ("0 $", "line start / end"),
+            ("g G", "oldest line / bottom"),
+            ("PgUp PgDn ^b ^f", "page up / down"),
+            ("^u ^d", "half page up / down"),
+            ("v", "linear visual"),
+            ("Ctrl+v", "block visual"),
+            ("y", "yank to clipboard"),
+            ("d", "stage file for delta diff (twice = run)"),
+            ("c", "cancel diff staging"),
+            ("t", "gtrash put file at cursor"),
+        ],
+        Mode::Search(_) => &[
+            ("type", "search scrollback"),
+            ("Enter ↓", "older match"),
+            ("⇧Enter ↑", "newer match"),
+        ],
+        Mode::Confirm(ConfirmAction::ClearAllSessions) => {
+            &[("y Enter", "confirm — destructive"), ("n", "cancel")]
+        }
+        Mode::Confirm(ConfirmAction::ClipboardRead { .. }) => &[
+            ("y", "allow clipboard reads for this session"),
+            ("n Esc", "refuse them for this session"),
+        ],
+        _ => &[],
+    };
+    rows.iter()
+        .map(|(k, d)| crate::keymap::WhichKeyEntry {
+            key: (*k).to_string(),
+            desc: (*d).to_string(),
+            prefix: false,
+        })
+        .collect()
+}
+
+/// Static help overlay content. Reads top-to-bottom as a guided "how to do
+/// X" — first the answer in plain English, then the chord. Cmd is the
+/// The ⌘ chord you already press is the group prefix, so nothing is ever
+/// more than two keys; Ctrl+Shift works everywhere as a fallback.
+fn help_overlay_sections() -> Vec<HelpSection<'static>> {
+    static LEADER: &[HintChip] = &[
+        HintChip {
+            key: "Two keys, never three",
+            desc: "⌘p panes · ⌘t tabs · ⌘s sessions · ⌘g go — then one letter; pause and the which-key sheet lists them (hold ⌘ alone for the direct chords), Esc backs out",
+        },
+        HintChip {
+            key: "Fast paths",
+            desc: "one press, no second key: ⌘d split · ⌘⇧p split ↓ · ⌘w close · ⌘z zoom · ⌘n cycle · ⌘←↑↓→ resize · ⌘⇧←↑↓→ or ⌘hjkl focus · ⌘[ ⌘] ⌘1-9 tabs · ⌘o ⌘e ⌘f finders",
+        },
+        HintChip {
+            key: "Sticky modes",
+            desc: "⌘p r resize · ⌘p w move — hjkl repeats until Esc / Enter",
+        },
+        HintChip {
+            key: "Change any of it",
+            desc: "`ply keymap ply > ~/.ply/keymaps/mine.toml`, edit, then [keys] preset = \"mine\" — or override single chords under [keys]",
+        },
+        HintChip {
+            key: "zellij muscle memory",
+            desc: "[keys] preset = \"zellij\" adds Ctrl+p/t/n/h/s/o/b modes on top (uses Alt for focus)",
+        },
+    ];
+    static SPLITS: &[HintChip] = &[
+        HintChip {
+            key: "Make a new pane",
+            desc: "⌘p  — splits the focused pane to the right (⌘d does the same)",
+        },
+        HintChip {
+            key: "Make a new split below",
+            desc: "⌘⇧p  · ⌘p s",
+        },
+        HintChip {
+            key: "Close the focused pane",
+            desc: "⌘w  · ⌘p x  (or Ctrl+Shift+W)",
+        },
+        HintChip {
+            key: "Move focus left / down / up / right",
+            desc: "⌘⇧← ⌘⇧↓ ⌘⇧↑ ⌘⇧→  · ⌘h ⌘j ⌘k ⌘l",
+        },
+        HintChip {
+            key: "Resize the active split",
+            desc: "⌘← ⌘↓ ⌘↑ ⌘→  — or ⌘p r for a sticky resize mode (hjkl, Esc when done)",
+        },
+        HintChip {
+            key: "Swap the pane with a neighbour",
+            desc: "⌘p w then hjkl; Esc when done",
+        },
+        HintChip {
+            key: "Zoom the pane to the full window",
+            desc: "⌘z  · ⌘p z  (again to unzoom)",
+        },
+        HintChip {
+            key: "Cycle through the tab's panes",
+            desc: "⌘n  — while zoomed the zoom follows, so each one fills the window",
+        },
+        HintChip {
+            key: "Float / embed · stack / unstack",
+            desc: "⌘p f  ·  ⌘p v",
+        },
+        HintChip {
+            key: "Rename the focused pane",
+            desc: "⌘r  · ⌘p c  → popup; Enter saves; empty value clears",
+        },
+        HintChip {
+            key: "Rename any pane from the session popup",
+            desc: "⌘o → Tab to expand → ↑↓ to the pane row → ⌘r",
+        },
+        HintChip {
+            key: "Cycle the tiling layout",
+            desc: "⌘p Space  — or `layout tiled|main-vertical|…` in the palette",
+        },
+        HintChip {
+            key: "dwm tiling: a master pane, the rest stacked beside it",
+            desc: "on by default; ⌘p t  turns it off / on for the tab (MASTER chip) — new panes take the master spot, closing one closes the gap; ⌘← ⌘→ set the master's share; float (⌘p f) takes a pane out; `[layout] tiling = \"manual\"` for free splits",
+        },
+        HintChip {
+            key: "More / fewer master panes (dwm's nmaster)",
+            desc: "⌘p =  ⌘p -  — the first n panes share the master column; `[layout] masters = 2` starts tabs that way, `new_pane = \"stack\"` sends new panes below instead of to master",
+        },
+        HintChip {
+            key: "Promote the pane to master (dwm zoom)",
+            desc: "⌘⏎  · ⌘p p  — from the master itself, the next pane takes over; outside dwm tiling it swaps with the first pane",
+        },
+    ];
+    static TABS: &[HintChip] = &[
+        HintChip {
+            key: "New tab",
+            desc: "⌘t n  — each tab has its own pane tree; click a tab in the top strip to switch",
+        },
+        HintChip {
+            key: "Next / previous tab",
+            desc: "⌘]  ⌘[  · ⌘t l  ⌘t h",
+        },
+        HintChip {
+            key: "Jump to tab 1-9",
+            desc: "⌘1 … ⌘9  · ⌘t 1-9",
+        },
+        HintChip {
+            key: "Close the tab",
+            desc: "⌘x  · ⌘t x",
+        },
+        HintChip {
+            key: "Rename the tab",
+            desc: "⌘t r  — or `rename tab <name>` in the palette",
+        },
+        HintChip {
+            key: "Break the pane out into its own tab",
+            desc: "⌘p b",
+        },
+        HintChip {
+            key: "Move the pane to another tab or session",
+            desc: "⌘p m  (or ⌘s m)  — the picker opens; Enter on a session or tab sends the pane there, still running, and leaves you where you are",
+        },
+        HintChip {
+            key: "Type into every pane of the tab at once",
+            desc: "⌘t y  toggles sync — a SYNC chip shows in the title strip",
+        },
+        HintChip {
+            key: "Move the tab left / right",
+            desc: "`move tab left|right` in the palette",
+        },
+    ];
+    static SESSIONS: &[HintChip] = &[
+        HintChip {
+            key: "Open the session manager",
+            desc: "⌘o  · ⌘s o  — popup lists every session and its panes",
+        },
+        HintChip {
+            key: "Navigate the popup",
+            desc: "↑ ↓ moves through sessions AND their (expanded) panes",
+        },
+        HintChip {
+            key: "Expand a session to see its tabs and panes",
+            desc: "Tab on a session row toggles the drilldown: session → tabs → panes",
+        },
+        HintChip {
+            key: "Switch to a session",
+            desc: "highlight a session row → Enter",
+        },
+        HintChip {
+            key: "Create a session",
+            desc: "⌘n — uses whatever you've typed as the name, or picks session-N when empty",
+        },
+        HintChip {
+            key: "Jump straight to a tab or pane",
+            desc: "expand the session with Tab → highlight the tab or pane row → Enter",
+        },
+        HintChip {
+            key: "Rename whatever is highlighted",
+            desc: "⌘r renames the session, tab (attached session only) or pane under the cursor",
+        },
+        HintChip {
+            key: "Delete a session",
+            desc: "⌘⌫ on its row — kills its shells and its saved state; not the attached one",
+        },
+        HintChip {
+            key: "Make a brand-new session",
+            desc: "type a name not in the list → Enter (or ⌘: then `new <name>`)",
+        },
+        HintChip {
+            key: "Make a session from the shell",
+            desc: "`ply attach <name>` in any pane — opens a second window",
+        },
+        HintChip {
+            key: "List / rename sessions on the CLI",
+            desc: "`ply ls`  ·  `ply rename <old> <new>`",
+        },
+        HintChip {
+            key: "Detach the current session",
+            desc: "close the window — the daemon keeps it running",
+        },
+        HintChip {
+            key: "Sessions vs tabs",
+            desc: "a session is a workspace that survives the window; tabs live inside it, panes inside tabs",
+        },
+    ];
+    static FIND: &[HintChip] = &[
+        HintChip {
+            key: "Open a file in cwd (fzf-style picker)",
+            desc: "⌘e  · ⌘g f  — uses `fd` if installed, else built-in walker; nucleo fuzzy ranks",
+        },
+        HintChip {
+            key: "Grep across cwd",
+            desc: "⌘f  · ⌘g g  → type `pat` for ripgrep, add ` filter` to fuzzy-refine like `rg pat | fzf filter`",
+        },
+        HintChip {
+            key: "See what the picker is searching",
+            desc: "the popup header shows `in <cwd>` for files/rg",
+        },
+        HintChip {
+            key: "Open the command palette",
+            desc: "⌘:  — try: sp · vsp · close · focus h|j|k|l · rename <name> · new <name>",
+        },
+        HintChip {
+            key: "Search the scrollback",
+            desc: "⌘g /  — Enter/↓ older match, ⇧Enter/↑ newer, Esc leaves the viewport there",
+        },
+        HintChip {
+            key: "Jump between shell prompts",
+            desc: "⌘g k  ⌘g j",
+        },
+    ];
+    static CLIPBOARD: &[HintChip] = &[
+        HintChip {
+            key: "Copy selection",
+            desc: "⌘c  (or Ctrl+Shift+C)",
+        },
+        HintChip {
+            key: "Paste",
+            desc: "⌘v  (or Ctrl+Shift+V)",
+        },
+        HintChip {
+            key: "Select text (mouse)",
+            desc: "drag in the pane",
+        },
+        HintChip {
+            key: "Scroll back through history",
+            desc: "Shift+scroll wheel",
+        },
+        HintChip {
+            key: "Vim-style copy mode",
+            desc: "⌘g [ → hjkl or arrows · v linear · Ctrl+v block · y yank · Esc exit",
+        },
+    ];
+    static MISC: &[HintChip] = &[
+        HintChip {
+            key: "Toggle window decorations",
+            desc: "⌘b",
+        },
+        HintChip {
+            key: "Toggle maximize",
+            desc: "⌘u  — ⌘m stays as macOS minimize-to-Dock",
+        },
+        HintChip {
+            key: "Open the which-key sheet and hold it",
+            desc: "⌘.  — the sheet also opens by itself when you pause after ⌘p / ⌘t / ⌘s / ⌘g, or hold ⌘ alone",
+        },
+        HintChip {
+            key: "Show / hide this help",
+            desc: "⌘?  · ⌘/",
+        },
+        HintChip {
+            key: "Close any overlay (help, palette, finder)",
+            desc: "Esc",
+        },
+        HintChip {
+            key: "Quit ply completely",
+            desc: "⌘q  — sessions live on; reattach next launch",
+        },
+        HintChip {
+            key: "Switch to a newly installed daemon",
+            desc: "⌘: then `upgrade` — in place; every shell keeps running",
+        },
+        HintChip {
+            key: "Restart plyterm and its daemon",
+            desc: "⌘: then `restart now` — every shell ends; layout and scrollback come back",
+        },
+        HintChip {
+            key: "Wipe every session on the server",
+            desc: "⌘s !  — kills all shells across all sessions; confirmation required",
+        },
+    ];
+    static AI: &[HintChip] = &[
+        HintChip {
+            key: "Toggle AI sidecar (right split)",
+            desc: "⌘i  · ⌘g a  — opens if none; closes the focused (or most-recent) AI pane otherwise",
+        },
+        HintChip {
+            key: "Toggle AI sidecar (split below)",
+            desc: "⌘g i",
+        },
+        HintChip {
+            key: "Read a diff in a pane",
+            desc: "`diff` (working tree), `diff staged`, `diff HEAD~1`, `diff a b` in the palette",
+        },
+        HintChip {
+            key: "Try a theme (live preview, Esc reverts, Enter saves)",
+            desc: "`themes` in the palette — Tokyo Night, Catppuccin, Gruvbox, Nord, Monokai… built in, plus every Ghostty theme",
+        },
+        HintChip {
+            key: "Pick a font and size",
+            desc: "`fonts` previews every monospace face · `font size 15` · ⌘= ⌘- ⌘0 zoom this run",
+        },
+        HintChip {
+            key: "Seed prompt with the current selection",
+            desc: "select text in copy-mode (⌘g [ then v) then ⌘i — text rides in via PLY_AI_SEED",
+        },
+        HintChip {
+            key: "List available models",
+            desc: "`ply-ai --list-models`",
+        },
+        HintChip {
+            key: "Switch model on the fly",
+            desc: "`ply-ai --model <name>` or edit [ai.providers.<name>].model",
+        },
+        HintChip {
+            key: "Configure providers",
+            desc: "~/.ply/config.toml under [ai] — see `ply-ai --help`",
+        },
+        HintChip {
+            key: "Default backend",
+            desc: "Ollama at http://localhost:11434; model auto-picked from your installed list",
+        },
+    ];
+    vec![
+        HelpSection {
+            title: "How the keys work",
+            chips: LEADER,
+        },
+        HelpSection {
+            title: "Splits & panes",
+            chips: SPLITS,
+        },
+        HelpSection {
+            title: "Tabs",
+            chips: TABS,
+        },
+        HelpSection {
+            title: "Sessions",
+            chips: SESSIONS,
+        },
+        HelpSection {
+            title: "Finding files & commands",
+            chips: FIND,
+        },
+        HelpSection {
+            title: "Selection & clipboard",
+            chips: CLIPBOARD,
+        },
+        HelpSection {
+            title: "AI sidecar  (Ollama by default)",
+            chips: AI,
+        },
+        HelpSection {
+            title: "Window & overlays",
+            chips: MISC,
+        },
+    ]
+}
+
+/// A key's answer to a `Mode::Confirm` question: `Some(true)` yes,
+/// `Some(false)` no, `None` not an answer (the question stays up). Esc
+/// and `n` always say no. The clipboard prompt takes only `y`, and not
+/// in its first `CLIPBOARD_PROMPT_ARM`, because it opens on its own
+/// while the user may be typing into a shell.
+fn confirm_verdict(
+    action: ConfirmAction,
+    key: &winit::keyboard::Key,
+    now: Instant,
+) -> Option<bool> {
+    use winit::keyboard::{Key as WKey, NamedKey};
+    let is_char = |want: char| {
+        matches!(
+            key,
+            WKey::Character(s) if s.chars().next().is_some_and(|c| c.eq_ignore_ascii_case(&want))
+        )
+    };
+    if matches!(key, WKey::Named(NamedKey::Escape)) || is_char('n') {
+        return Some(false);
+    }
+    let yes = match action {
+        ConfirmAction::ClearAllSessions => {
+            is_char('y') || matches!(key, WKey::Named(NamedKey::Enter))
+        }
+        ConfirmAction::ClipboardRead { opened } => {
+            is_char('y') && now.saturating_duration_since(opened) >= CLIPBOARD_PROMPT_ARM
+        }
+    };
+    yes.then_some(true)
+}
+
+/// A pane as the clipboard prompt names it: its label or number, then
+/// what runs in it and its title. Over ssh the program is `ssh` and the
+/// title, set by the remote shell, usually names the host. `summary` is
+/// the session list's row for it, only as fresh as the last
+/// `ListSessions`, so the live terminal title wins over the row's copy.
+fn pane_identity(
+    id: PaneId,
+    name: Option<&str>,
+    summary: Option<&ply_protocol::PaneSummary>,
+    live_title: Option<&str>,
+) -> String {
+    let name = name
+        .filter(|n| !n.is_empty())
+        .or_else(|| summary.map(|s| s.name.as_str()).filter(|n| !n.is_empty()));
+    let label = match (name, summary) {
+        (Some(n), _) => format!("pane “{n}”"),
+        (None, Some(s)) => format!("pane {}", s.index),
+        (None, None) => format!("pane {}", id.0),
+    };
+    let title = live_title
+        .filter(|t| !t.is_empty())
+        .or_else(|| summary.map(|s| s.title.as_str()));
+    let mut about: Vec<String> = Vec::new();
+    if let Some(p) = summary
+        .map(|s| s.process.as_str())
+        .filter(|p| !p.is_empty())
+    {
+        about.push(p.to_string());
+    }
+    if let Some(t) = title.filter(|t| !t.is_empty() && !about.iter().any(|a| a == t)) {
+        // The title is the program's to set and can be long; the sheet's
+        // title row is one line.
+        let short: String = t.chars().take(48).collect();
+        about.push(if short.len() < t.len() {
+            format!("{short}…")
+        } else {
+            short
+        });
+    }
+    if about.is_empty() {
+        label
+    } else {
+        format!("{label} ({})", about.join(" · "))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A 4-row pane with `n` numbered lines fed through it: line `i`
+    /// reads `L{i}`, the last few on screen and the rest in history.
+    fn copy_pane(n: usize) -> Term {
+        let mut t = Term::new(4, 10);
+        let lines: Vec<String> = (0..n).map(|i| format!("L{i}")).collect();
+        t.feed(lines.join("\r\n").as_bytes());
+        t
+    }
+
+    fn view_line(t: &Term, row: u16) -> String {
+        (0..10)
+            .filter_map(|c| t.cell(row, c).map(|c| c.contents().to_string()))
+            .collect::<String>()
+            .trim_end()
+            .to_string()
+    }
+
+    #[test]
+    fn copy_mode_walks_up_into_the_scrollback() {
+        let mut t = copy_pane(40);
+        let mut cs = CopyState::enter(&t);
+        assert_eq!(cs.view_cursor(&t), Some((3, 3)), "starts on the prompt");
+        // Up past the top of the screen scrolls the view with the cursor.
+        for _ in 0..5 {
+            cs.apply(&mut t, CopyMotion::Up(1));
+        }
+        assert_eq!(cs.view_cursor(&t), Some((3, 0)));
+        assert_eq!(view_line(&t, 0), "L34");
+        // `g` goes to the oldest line, `G` back to the screen's last.
+        cs.apply(&mut t, CopyMotion::Top);
+        assert_eq!(view_line(&t, 0), "L0");
+        assert_eq!(cs.view_cursor(&t), Some((3, 0)));
+        cs.apply(&mut t, CopyMotion::Down(3));
+        cs.apply(&mut t, CopyMotion::Down(3));
+        assert_eq!(view_line(&t, 3), "L6");
+        assert_eq!(cs.view_cursor(&t), Some((3, 3)));
+        cs.apply(&mut t, CopyMotion::Bottom);
+        assert_eq!(t.scrollback_offset(), 0);
+        assert_eq!(cs.view_cursor(&t), Some((3, 3)));
+        // Nothing past either end.
+        cs.apply(&mut t, CopyMotion::Down(100));
+        assert_eq!(cs.view_cursor(&t), Some((3, 3)));
+        cs.apply(&mut t, CopyMotion::Up(1000));
+        assert_eq!(view_line(&t, 0), "L0");
+    }
+
+    #[test]
+    fn copy_mode_yanks_lines_scrolled_out_of_view() {
+        let mut t = copy_pane(40);
+        let mut cs = CopyState::enter(&t);
+        cs.apply(&mut t, CopyMotion::Top);
+        cs.apply(&mut t, CopyMotion::LineStart);
+        cs.anchor = Some((cs.cur_row, cs.cur_col));
+        cs.apply(&mut t, CopyMotion::Down(9));
+        cs.apply(&mut t, CopyMotion::LineEnd);
+        let want: Vec<String> = (0..10).map(|i| format!("L{i}")).collect();
+        assert_eq!(cs.selection_text(&t).unwrap(), want.join("\n"));
+        // The highlight is clipped to the view, starting on its top line.
+        let sel = cs.view_selection(&t).unwrap();
+        assert_eq!(sel.ordered().0, CellPos::new(0, 0));
+        assert_eq!(sel.ordered().1, CellPos::new(9, 3));
+    }
+
+    #[test]
+    fn copy_mode_keys_page_and_tell_g_from_shift_g() {
+        use winit::keyboard::{Key, NamedKey, SmolStr};
+        let ch = |c: &str| Key::Character(SmolStr::new(c));
+        assert_eq!(copy_motion(&ch("g"), false, 24), Some(CopyMotion::Top));
+        assert_eq!(copy_motion(&ch("G"), false, 24), Some(CopyMotion::Bottom));
+        assert_eq!(copy_motion(&ch("K"), false, 24), Some(CopyMotion::Up(1)));
+        assert_eq!(copy_motion(&ch("u"), true, 24), Some(CopyMotion::Up(12)));
+        assert_eq!(copy_motion(&ch("d"), true, 24), Some(CopyMotion::Down(12)));
+        assert_eq!(copy_motion(&ch("b"), true, 24), Some(CopyMotion::Up(23)));
+        assert_eq!(copy_motion(&ch("f"), true, 24), Some(CopyMotion::Down(23)));
+        assert_eq!(
+            copy_motion(&Key::Named(NamedKey::PageUp), false, 24),
+            Some(CopyMotion::Up(23))
+        );
+        // Plain `d` stages a diff and Ctrl-V starts a block: not motions.
+        assert_eq!(copy_motion(&ch("d"), false, 24), None);
+        assert_eq!(copy_motion(&ch("v"), true, 24), None);
+    }
+
+    #[test]
+    fn clipboard_prompt_takes_only_a_deliberate_y() {
+        use winit::keyboard::{Key, NamedKey, SmolStr};
+        let opened = Instant::now();
+        let ask = ConfirmAction::ClipboardRead { opened };
+        let later = opened + CLIPBOARD_PROMPT_ARM;
+        let ch = |c: &str| Key::Character(SmolStr::new(c));
+        assert_eq!(confirm_verdict(ask, &ch("y"), later), Some(true));
+        assert_eq!(confirm_verdict(ask, &ch("Y"), later), Some(true));
+        // A `y` typed for the shell just as the prompt opened is not one.
+        assert_eq!(confirm_verdict(ask, &ch("y"), opened), None);
+        // Nor is Enter, which ends every command line.
+        assert_eq!(
+            confirm_verdict(ask, &Key::Named(NamedKey::Enter), later),
+            None
+        );
+        assert_eq!(confirm_verdict(ask, &ch("x"), later), None);
+        // No needs no deliberation.
+        assert_eq!(confirm_verdict(ask, &ch("n"), opened), Some(false));
+        assert_eq!(
+            confirm_verdict(ask, &Key::Named(NamedKey::Escape), opened),
+            Some(false)
+        );
+        // The destructive confirm is as it was.
+        let clear = ConfirmAction::ClearAllSessions;
+        assert_eq!(
+            confirm_verdict(clear, &Key::Named(NamedKey::Enter), opened),
+            Some(true)
+        );
+        assert_eq!(confirm_verdict(clear, &ch("y"), opened), Some(true));
+        assert_eq!(confirm_verdict(clear, &ch("n"), opened), Some(false));
+    }
+
+    #[test]
+    fn clipboard_prompt_names_the_asking_pane() {
+        let mut row = session("s", &[("1", &["zsh", "vg@box: ~/src"])], 0).panes[1].clone();
+        row.process = "ssh".into();
+        // The program and the host the remote shell put in the title.
+        assert_eq!(
+            pane_identity(row.id, None, Some(&row), Some("vg@box: ~/src")),
+            "pane 2 (ssh · vg@box: ~/src)"
+        );
+        // The live title is newer than the session list's.
+        assert_eq!(
+            pane_identity(row.id, None, Some(&row), Some("vg@other: ~")),
+            "pane 2 (ssh · vg@other: ~)"
+        );
+        // A label the user gave it; a title that only repeats the program.
+        assert_eq!(
+            pane_identity(row.id, Some("prod"), Some(&row), Some("ssh")),
+            "pane “prod” (ssh)"
+        );
+        // A pane the session list hasn't caught up with yet.
+        assert_eq!(pane_identity(PaneId(7), None, None, None), "pane 7");
+        let long = "x".repeat(80);
+        assert_eq!(
+            pane_identity(PaneId(7), None, None, Some(&long)),
+            format!("pane 7 ({}…)", "x".repeat(48))
+        );
+    }
+
+    fn session(name: &str, tabs: &[(&str, &[&str])], first_id: u64) -> ply_protocol::SessionInfo {
+        let mut id = first_id;
+        let windows: Vec<ply_protocol::WindowSummary> = tabs
+            .iter()
+            .enumerate()
+            .map(|(wi, (tab, titles))| ply_protocol::WindowSummary {
+                index: wi as u32,
+                name: tab.to_string(),
+                active: wi == 0,
+                panes: titles
+                    .iter()
+                    .enumerate()
+                    .map(|(pi, title)| {
+                        id += 1;
+                        ply_protocol::PaneSummary {
+                            id: PaneId(id),
+                            title: title.to_string(),
+                            index: pi as u32 + 1,
+                            cwd: String::new(),
+                            process: String::new(),
+                            idle: false,
+                            focused: false,
+                            name: String::new(),
+                            floating: false,
+                        }
+                    })
+                    .collect(),
+            })
+            .collect();
+        let panes: Vec<_> = windows.iter().flat_map(|w| w.panes.clone()).collect();
+        ply_protocol::SessionInfo {
+            name: name.into(),
+            pane_count: panes.len() as u32,
+            attached: false,
+            panes,
+            windows,
+            clients: 0,
+            last_used: 0,
+        }
+    }
+
+    fn shown(fs: &FinderState) -> Vec<String> {
+        fs.matches
+            .iter()
+            .map(|m| fs.items[m.index].trim().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn a_session_picker_query_searches_every_tab() {
+        let mut fs = FinderState::new_sessions();
+        fs.sessions = vec![
+            session("main", &[("1", &["zsh"]), ("edit", &["nvim", "zsh"])], 0),
+            session("work", &[("logs", &["docker compose up"])], 10),
+        ];
+        let mut finder = Finder::new();
+        fs.rebuild_session_rows(&HashMap::new());
+        fs.rerank(&mut finder);
+        // No query: every session and tab, by name and nothing else.
+        assert_eq!(shown(&fs), ["main", "▸ Tab 1", "▸ edit", "work", "▸ logs"]);
+
+        // A tab in another session, shown under it and highlighted.
+        fs.input = "logs".into();
+        fs.rerank(&mut finder);
+        assert_eq!(shown(&fs), ["work", "▸ logs"]);
+        assert!(matches!(fs.selected_row(), Some(SessionRowKind::Tab(1, 0))));
+
+        // A session's name lists its tabs.
+        fs.input = "main".into();
+        fs.rerank(&mut finder);
+        assert_eq!(shown(&fs), ["main", "▸ Tab 1", "▸ edit"]);
+        assert!(matches!(
+            fs.selected_row(),
+            Some(SessionRowKind::Session(0))
+        ));
+
+        // What a pane runs is not a name to search by until Tab shows it.
+        fs.input = "docker".into();
+        fs.rerank(&mut finder);
+        assert!(shown(&fs).is_empty());
+        fs.expanded.insert("work".into());
+        fs.rerank(&mut finder);
+        assert_eq!(
+            shown(&fs),
+            ["work", "▸ logs", "└ pane 1: docker compose up"]
+        );
+
+        // Clearing the query brings the tree back, with the expanded panes.
+        fs.input.clear();
+        fs.rerank(&mut finder);
+        assert_eq!(fs.matches.len(), 6);
+    }
+
+    #[test]
+    fn a_session_picker_query_forgives_two_letters_swapped() {
+        let mut fs = FinderState::new_sessions();
+        fs.sessions = vec![
+            session(
+                "claude-dev",
+                &[("kludge", &["✳ Terminal crash"]), ("signals", &["zsh"])],
+                0,
+            ),
+            session("editor", &[("flowsmith", &["nvim"])], 10),
+        ];
+        let mut finder = Finder::new();
+        fs.rebuild_session_rows(&HashMap::new());
+        fs.input = "klugde".into();
+        fs.rerank(&mut finder);
+        assert_eq!(shown(&fs), ["claude-dev", "▸ kludge"]);
+        assert!(matches!(fs.selected_row(), Some(SessionRowKind::Tab(0, 0))));
+    }
+
+    #[test]
+    fn tab_rename_editor_seeds_only_a_real_name() {
+        // The daemon's placeholder for tab 3 is "3": start empty.
+        assert_eq!(editable_tab_name(2, "3"), "");
+        assert_eq!(editable_tab_name(0, ""), "");
+        assert_eq!(editable_tab_name(0, "Build Logs"), "Build Logs");
+        // "2" is a real name on tab 1, not its placeholder.
+        assert_eq!(editable_tab_name(0, "2"), "2");
+    }
+
+    fn named(k: winit::keyboard::NamedKey) -> winit::keyboard::Key {
+        winit::keyboard::Key::Named(k)
+    }
+
+    fn chr(s: &str) -> winit::keyboard::Key {
+        winit::keyboard::Key::Character(s.into())
+    }
+
+    #[test]
+    fn line_editor_moves_the_cursor_into_the_text() {
+        use winit::keyboard::NamedKey::*;
+        let none = ModifiersState::empty();
+        let mut t = String::from("Signals");
+        let mut c = t.len();
+        // Before the fix the editors had no ← at all: the only way to
+        // change a letter in the middle was to delete back to it.
+        assert_eq!(
+            edit_line(&mut t, &mut c, &named(ArrowLeft), none),
+            LineEdit::Moved
+        );
+        assert_eq!(c, 6);
+        assert_eq!(
+            edit_line(&mut t, &mut c, &named(Backspace), none),
+            LineEdit::Changed
+        );
+        assert_eq!(t, "Signas");
+        assert_eq!(
+            edit_line(&mut t, &mut c, &chr("l"), none),
+            LineEdit::Changed
+        );
+        assert_eq!(t, "Signals");
+        assert_eq!(c, 6);
+        // Forward delete takes the character after the cursor.
+        assert_eq!(
+            edit_line(&mut t, &mut c, &named(Delete), none),
+            LineEdit::Changed
+        );
+        assert_eq!(t, "Signal");
+        assert_eq!(c, 6);
+        assert_eq!(
+            edit_line(&mut t, &mut c, &named(Delete), none),
+            LineEdit::Moved
+        );
+        // Home / End and the ⌘-arrow spellings go to the ends.
+        edit_line(&mut t, &mut c, &named(Home), none);
+        assert_eq!(c, 0);
+        edit_line(&mut t, &mut c, &named(ArrowRight), ModifiersState::SUPER);
+        assert_eq!(c, t.len());
+        edit_line(&mut t, &mut c, &named(ArrowLeft), ModifiersState::SUPER);
+        assert_eq!(c, 0);
+        edit_line(&mut t, &mut c, &named(End), none);
+        assert_eq!(c, t.len());
+        // Backspace at the start and → at the end are no-ops, not errors.
+        edit_line(&mut t, &mut c, &named(ArrowRight), none);
+        assert_eq!(c, t.len());
+        c = 0;
+        assert_eq!(
+            edit_line(&mut t, &mut c, &named(Backspace), none),
+            LineEdit::Moved
+        );
+        assert_eq!(t, "Signal");
+    }
+
+    #[test]
+    fn line_editor_steps_by_word_and_by_char_in_utf8() {
+        use winit::keyboard::NamedKey::*;
+        let alt = ModifiersState::ALT;
+        let none = ModifiersState::empty();
+        let mut t = String::from("build  logs → här");
+        let mut c = t.len();
+        edit_line(&mut t, &mut c, &named(ArrowLeft), none);
+        assert_eq!(&t[c..], "r");
+        edit_line(&mut t, &mut c, &named(ArrowLeft), none);
+        assert_eq!(&t[c..], "är");
+        edit_line(&mut t, &mut c, &named(ArrowLeft), alt);
+        assert_eq!(&t[c..], "här");
+        edit_line(&mut t, &mut c, &named(ArrowLeft), alt);
+        assert_eq!(&t[c..], "→ här");
+        edit_line(&mut t, &mut c, &named(ArrowLeft), alt);
+        assert_eq!(&t[c..], "logs → här");
+        edit_line(&mut t, &mut c, &named(ArrowRight), alt);
+        assert_eq!(&t[c..], " → här");
+        // ⌥⌫ takes the word before the cursor, spaces included.
+        edit_line(&mut t, &mut c, &named(Backspace), alt);
+        assert_eq!(t, "build   → här");
+        edit_line(&mut t, &mut c, &named(Backspace), alt);
+        assert_eq!(t, " → här");
+        assert_eq!(c, 0);
+    }
+
+    #[test]
+    fn line_editor_ignores_chords_and_control_characters() {
+        let mut t = String::from("ab");
+        let mut c = 1;
+        // ⌘n in the picker makes a session; it must not also type an n.
+        assert_eq!(
+            edit_line(&mut t, &mut c, &chr("n"), ModifiersState::SUPER),
+            LineEdit::Ignored
+        );
+        assert_eq!(
+            edit_line(&mut t, &mut c, &chr("\u{8}"), ModifiersState::empty()),
+            LineEdit::Ignored
+        );
+        assert_eq!(t, "ab");
+        assert_eq!(
+            edit_line(&mut t, &mut c, &chr("é"), ModifiersState::empty()),
+            LineEdit::Changed
+        );
+        assert_eq!(t, "aéb");
+        assert_eq!(c, 3);
+    }
+
+    #[test]
+    fn a_terminal_reply_goes_to_the_pane_that_asked_only() {
+        // `SendInput` would fan out across a synchronized tab.
+        match reply_msg(Some(&"work".to_string()), PaneId(3), b"\x1b[?62c".to_vec()) {
+            ClientMsg::SendInputTo {
+                session,
+                pane: Some(PaneId(3)),
+                bytes,
+            } => assert!(session == "work" && bytes == b"\x1b[?62c"),
+            other => panic!("{other:?}"),
+        }
+    }
+}

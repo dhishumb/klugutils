@@ -1,0 +1,222 @@
+# plyterm's default keymap — the "ply" preset.
+#
+# Copy this file to ~/.ply/keymaps/<name>.toml, edit it, and set
+# `[keys] preset = "<name>"` in ~/.ply/config.toml. Or keep the preset
+# and just override a few chords in the `[keys]` table of config.toml.
+#
+# Shape:
+#   "chord" = "action"                # a direct chord (works from the shell)
+#   "chord" = ["action", "normal"]    # a list runs in order; "normal" leaves a mode
+#   [modes.<name>]                    # single keys that work inside a mode
+#   [modes."*"]                       # keys bound into every mode
+#
+# Chords: cmd / ctrl / alt / shift + a key ("cmd+d", "ctrl+shift+p",
+# "space", "left", "f5", "?"). Actions are the palette's words: run
+# `ply keymap ply` to print this file, `⌘?` inside plyterm for the live
+# list, or see docs/USER_GUIDE.md.
+#
+# Two keys, never three: the ⌘ chord you already press *is* the prefix.
+# ⌘p is panes, ⌘t tabs, ⌘s sessions, ⌘g go/find — press one, then a
+# single letter. There is no separate leader key to hit first. The
+# things you do every minute stay one chord (⌘d ⌘w ⌘z ⌘n ⌘hjkl, ⌘+arrows).
+#
+# Header options:
+#   extends = "<preset>"        start from another preset, then apply this file
+#   ctrl_shift_alias = true     every unshifted cmd+<key> direct chord also
+#                               binds ctrl+shift+<key> (for non-mac keyboards)
+#   passthrough = ["locked"]    modes whose unbound keys go to the terminal
+
+ctrl_shift_alias = true
+
+# ---- Direct ⌘ chords: one press, one action. These are the ones you do
+# every minute — splitting, closing, moving focus, resizing, zooming.
+# ⌘z zooms the focused pane and ⌘n cycles panes; the zoom follows
+# focus, so ⌘z then ⌘n walks the tab one pane at a time, each full screen.
+# ⌘⏎ is dwm's zoom: the focused pane takes the master spot (⌘p t turns
+# the master layout on for the tab). Alt is left alone for window
+# managers like AeroSpace.
+
+"cmd+?" = "help"
+"cmd+/" = "help"
+"cmd+." = "keys"
+# vim's `:`. With ⌘ held macOS reports the unshifted key, so ⌘⇧; arrives
+# here as cmd+; — bound alongside, the way cmd+/ twins cmd+? above. (⌘k
+# is focus-up, so the palette can't have it.)
+"cmd+:" = "palette"
+"cmd+;" = "palette"
+# panes
+"cmd+d" = "split right"
+"cmd+shift+p" = "split down"
+"cmd+w" = "close pane"
+"cmd+z" = "zoom"
+"cmd+n" = "focus next"
+"cmd+enter" = "promote"
+"cmd+r" = "rename pane"
+"cmd+h" = "focus left"
+"cmd+j" = "focus down"
+"cmd+k" = "focus up"
+"cmd+l" = "focus right"
+"cmd+shift+left" = "focus left"
+"cmd+shift+down" = "focus down"
+"cmd+shift+up" = "focus up"
+"cmd+shift+right" = "focus right"
+"cmd+left" = "resize left"
+"cmd+down" = "resize down"
+"cmd+up" = "resize up"
+"cmd+right" = "resize right"
+# tabs
+"cmd+x" = "close tab"
+"cmd+[" = "prev tab"
+"cmd+]" = "next tab"
+"cmd+1" = "tab 1"
+"cmd+2" = "tab 2"
+"cmd+3" = "tab 3"
+"cmd+4" = "tab 4"
+"cmd+5" = "tab 5"
+"cmd+6" = "tab 6"
+"cmd+7" = "tab 7"
+"cmd+8" = "tab 8"
+"cmd+9" = "tab 9"
+# finders & window
+"cmd+e" = "files"
+"cmd+f" = "ripgrep"
+"cmd+o" = "sessions"
+"cmd+i" = "ai"
+"cmd+b" = "borders"
+"cmd+u" = "maximize"
+"ctrl+cmd+f" = "fullscreen"
+# ⌘+ arrives as cmd+shift+= (⌘ reports the unshifted key); bind both.
+"cmd+=" = "font bigger"
+"cmd+shift+=" = "font bigger"
+"cmd+-" = "font smaller"
+"cmd+0" = "font reset"
+
+# ---- The four group chords. Press one, then a single letter; Esc backs
+# out. Pause after the chord and the which-key panel lists the letters
+# (hold ⌘ alone for the direct chords), so the groups are
+# self-documenting — you never have to remember a whole map, only which
+# of the four nouns you are talking about.
+#
+# The mode names are plural on purpose: the zellij preset extends this
+# one and owns `pane` / `tab` / `session`, and modes merge per key across
+# presets. Sharing a name would pour these bindings into zellij's Ctrl
+# modes.
+
+"cmd+p" = "mode panes"
+"cmd+t" = "mode tabs"
+"cmd+s" = "mode sessions"
+"cmd+g" = "mode go"
+
+# Esc / Enter leave any mode.
+[modes."*"]
+"esc" = "normal"
+"enter" = "normal"
+
+# ---- ⌘p — panes. `r` and `w` enter the sticky resize / move modes below,
+# which repeat until Esc.
+
+[modes.panes]
+"n" = ["new pane", "normal"]
+"d" = ["split right", "normal"]
+"s" = ["split down", "normal"]
+"x" = ["close pane", "normal"]
+"z" = ["zoom", "normal"]
+"c" = ["rename pane", "normal"]
+"f" = ["float", "normal"]
+"v" = ["stack", "normal"]
+"b" = ["break pane", "normal"]
+# Move the focused pane, still running, into any tab of any session —
+# the picker opens and asks where.
+"m" = ["move pane to", "normal"]
+"space" = ["layout next", "normal"]
+# dwm: `t` tiles the tab around a master pane (toggle; on by default);
+# `p` promotes the focused pane to master, as ⌘⏎ does without the group
+# chord; `=` / `-` are dwm's incnmaster, one more / one fewer pane in
+# the master column.
+"t" = ["layout master", "normal"]
+"p" = ["promote", "normal"]
+"=" = ["masters +", "normal"]
+"+" = ["masters +", "normal"]
+"-" = ["masters -", "normal"]
+"r" = "mode resize"
+"w" = "mode move"
+
+# ---- ⌘t — tabs.
+
+[modes.tabs]
+"n" = ["new tab", "normal"]
+"x" = ["close tab", "normal"]
+"h" = ["prev tab", "normal"]
+"l" = ["next tab", "normal"]
+"r" = ["rename tab", "normal"]
+"y" = ["sync", "normal"]
+"H" = ["move tab left", "normal"]
+"L" = ["move tab right", "normal"]
+"1" = ["tab 1", "normal"]
+"2" = ["tab 2", "normal"]
+"3" = ["tab 3", "normal"]
+"4" = ["tab 4", "normal"]
+"5" = ["tab 5", "normal"]
+"6" = ["tab 6", "normal"]
+"7" = ["tab 7", "normal"]
+"8" = ["tab 8", "normal"]
+"9" = ["tab 9", "normal"]
+
+# ---- ⌘s — sessions. `m` is here as well as under ⌘p: moving a pane is
+# as much a session thought as a pane one, and you shouldn't have to
+# remember which.
+
+[modes.sessions]
+"o" = ["sessions", "normal"]
+"m" = ["move pane to", "normal"]
+"!" = ["clear all sessions", "normal"]
+
+# ---- ⌘g — go: finding things, and moving around inside the pane.
+
+[modes.go]
+"f" = ["files", "normal"]
+"g" = ["ripgrep", "normal"]
+"/" = ["search", "normal"]
+"[" = ["copy mode", "normal"]
+"t" = ["themes", "normal"]
+"k" = ["prompt prev", "normal"]
+"j" = ["prompt next", "normal"]
+"y" = ["copy output", "normal"]
+"a" = ["ai", "normal"]
+"i" = ["ai down", "normal"]
+
+# ---- Resize: hjkl / arrows push the divider; stays until Esc / Enter.
+
+[modes.resize]
+"h" = "resize left"
+"j" = "resize down"
+"k" = "resize up"
+"l" = "resize right"
+"left" = "resize left"
+"down" = "resize down"
+"up" = "resize up"
+"right" = "resize right"
+"+" = "grow"
+"=" = "grow"
+"-" = "shrink"
+"f" = "grow float"
+"F" = "shrink float"
+
+# ---- Move: hjkl / arrows swap the pane with a neighbour; H J K L nudge
+# a float; stays until Esc / Enter.
+
+[modes.move]
+"h" = "move pane left"
+"j" = "move pane down"
+"k" = "move pane up"
+"l" = "move pane right"
+"left" = "move pane left"
+"down" = "move pane down"
+"up" = "move pane up"
+"right" = "move pane right"
+"n" = "move pane"
+"tab" = "move pane"
+"H" = "move float left"
+"J" = "move float down"
+"K" = "move float up"
+"L" = "move float right"

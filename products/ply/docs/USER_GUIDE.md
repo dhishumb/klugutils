@@ -1,0 +1,870 @@
+# plyterm user guide
+
+This is the day-to-day reference — task recipes, not a tour. If
+you're brand new, read the README's [Quick start](../README.md#quick-start)
+first. Everything here assumes plyterm 1.5.0 or newer.
+
+## Contents
+
+- [Installing and upgrading](#installing-and-upgrading)
+- [Starting and quitting](#starting-and-quitting)
+- [Key bindings and presets](#key-bindings-and-presets)
+- [Working with splits](#working-with-splits)
+- [Tabs](#tabs)
+- [Floating panes](#floating-panes)
+- [Stacked panes](#stacked-panes)
+- [Layouts](#layouts)
+- [Working with sessions](#working-with-sessions)
+- [Finding files and text](#finding-files-and-text)
+- [Searching scrollback](#searching-scrollback)
+- [Selecting and yanking](#selecting-and-yanking)
+- [Reading diffs](#reading-diffs)
+- [Shell integration](#shell-integration)
+- [The command palette](#the-command-palette)
+- [The AI sidecar](#the-ai-sidecar)
+- [Configuration recipes](#configuration-recipes)
+- [Diagnostics](#diagnostics)
+- [Uninstalling](#uninstalling)
+
+## Installing and upgrading
+
+The repository is private, so downloads go through the GitHub CLI
+with a logged-in account (`gh auth login` once).
+
+```sh
+# fresh machine
+gh release download v3.5.1 --repo dhishumb/plyterm -p '*.tar.gz'
+tar xzf ply-3.5.1-aarch64-apple-darwin.tar.gz
+cd ply-3.5.1-aarch64-apple-darwin
+PLY_BIN=. ./scripts/install.sh            # binaries + ~/.ply/config.toml + Plyterm.app
+
+# upgrading an existing install (config untouched)
+PLY_BIN=. ./scripts/install.sh --upgrade
+```
+
+From a source checkout, `./scripts/install.sh` builds with cargo
+first (needs Rust 1.85+ from https://rustup.rs) and
+`SKIP_BUILD=1 ./scripts/install.sh --upgrade` reuses an existing
+`target/release/`.
+
+What the installer does:
+
+- copies `plyterm`, `plyd`, `ply-ai` to `~/.local/bin/` (`PREFIX=` to
+  change), and warns if that directory is not on your `PATH`;
+- on macOS, signs the binaries with a local self-signed certificate
+  so Documents / Downloads permission grants survive upgrades (one
+  password prompt the first time; `PLY_SKIP_CODESIGN=1` skips), and
+  installs `/Applications/Plyterm.app` for the Dock (`PLY_SKIP_MACAPP=1`
+  skips);
+- in full mode, creates `~/.ply/` with a starter `config.toml`.
+  An existing config is never touched.
+
+The installer never ends a running shell (run it from inside plyterm
+if you like). If the daemon is unchanged it relaunches just the window
+and every shell keeps running. If the daemon changed, the running
+daemon switches to the new build in place — same process, every shell
+and program in a pane still running — and then the window is
+relaunched. `upgrade` in the palette (`⌘;`) does the same switch by
+hand. A daemon from before hot-swap can't do that, so the installer
+restarts nothing and leaves the moment to you: `restart now` in the
+palette quits the window, restarts the daemon and opens plyterm again,
+and your sessions come back from disk with a clean prompt in each
+pane's saved directory. `restart` on its own only explains.
+`PLY_NO_RELAUNCH=1` leaves a running plyterm alone. If nothing was
+running, just launch plyterm. [UPGRADING.md](UPGRADING.md) has a
+verify-and-fix checklist for the machine you upgraded.
+
+## Starting and quitting
+
+```sh
+ply                       # re-attach to the last session you used
+ply attach <name>         # attach (or create) a named session
+ply ls                    # list sessions: * running, (N windows) open on it
+ply rename <old> <new>    # rename a session
+ply delete <name>         # destroy a session (kills shells)
+ply send <name> 'cmd'     # type into a session's focused pane (-n: no newline)
+PLY_SESSION=foo ply      # one-shot override of which session to land in
+```
+
+A bare `ply` opens a window when you type it or launch Plyterm from the
+Dock. Run from a script or an agent, with its output piped or in a file,
+it prints this help and exits 2 instead; `ply attach <name>` is how a
+script opens a window on purpose.
+
+### Scripting: `ply run`, `ply ls --json`, `ply close-pane`, `ply focus-pane`, `ply daemon stop`
+
+For launchers and scripts that start a long-running job where the user
+can watch it, without typing into whatever pane has focus:
+
+```sh
+ply run <name> [--tab [--tiling master|manual] | \
+        --split right|down|left|up [--size N%] [--at <id> [--at-title T]]] \
+        [--cwd DIR] [--title T] [--keep] [--new] [--no-window] [--json] \
+        -- <cmd> [args…]
+ply ls --json
+ply close-pane <id> [--session S] [--title T]
+ply focus-pane <id> [--session S] [--title T] [--no-window] [--json]
+ply daemon stop [--force]
+```
+
+- **`ply run`** starts the command in a new tab of the session (the
+  default) or a split of its focused pane, and prints the new pane's id
+  (`--json`: `{"session", "pane", "tab"}`). The command is run directly,
+  not through a shell, so quote nothing extra; a bare name is looked up
+  on *your* `PATH`, which is also passed to it. It starts in `--cwd`,
+  else the focused pane's directory, and `--title` labels the pane.
+  The new pane takes the focus of every window on that session and
+  those windows come forward; with none open, a window is opened on the
+  session (`--no-window` skips that). A missing session is an error and
+  nothing is created, unless `--new`: then the session is made with the
+  command as its only tab (for `--split`, with a shell in `--cwd` as its
+  first tab, which the command splits).
+  `--keep` leaves the pane open after the command exits, on a
+  `[… exited N — press any key to close]` line, so its last output can
+  be read.
+  `--split … --at <id>` splits beside that pane instead of the focused
+  one, in whatever tab holds it, and starts in its directory unless
+  `--cwd` says otherwise. The pane must be in `<name>`, and with
+  `--at-title T` carry the label T; a mismatch, or a floating pane, is
+  refused and nothing is created: `run: no such pane: 7`,
+  `run: pane 7 is in session work, not main`,
+  `run: pane 7 is named "", not "build"`, `run: pane 7 is floating;
+  split a tiled pane`.
+  `--split left|up` puts the new pane before the one it splits, and
+  `--size N%` gives it that share of the split (half without it). Both,
+  like the direction itself, apply in a manually tiled tab only: a dwm
+  tab puts every new pane in dwm order. `--tab --tiling manual` (or
+  `master`) makes the new tab tile that way whatever `[layout] tiling`
+  says, so a launcher can build a fixed layout in it:
+
+  ```sh
+  app=$(ply run debug --new --tab --tiling manual --title "debug: web" --json -- app | jq .pane)
+  ply run debug --split left --size 65% --at "$app" --title kludge -- kludge
+  ply run debug --split down --at "$app" -- zsh
+  ```
+- **`ply ls --json`** lists every session with its tabs and panes. A
+  session has `name`, `live` (running, rather than only on disk),
+  `windows_open` (windows attached now), `last_used` (unix seconds of
+  the last attach or keystroke since the daemon started; 0 if none) and
+  `tabs`. A pane has `id`, `index`, `cwd`, `process` (its foreground
+  process), `idle`, `title`, `name`, `focused` and `floating` (in the
+  tab's floating layer, so `run --at` won't split it). `idle` means the
+  pane's own shell has the terminal (a prompt is waiting), so typing into
+  it starts a command; a `ply run` pane is never idle. One caveat: after
+  a daemon hot-swap a pane is taken to have been started as a shell, so a
+  `ply run` whose own process is a shell script can read as idle.
+- **`ply close-pane`** closes a pane the way closing a terminal does:
+  SIGHUP to its foreground job and to its own process, then SIGKILL if
+  anything is still there after 5 s. ⌘w and closing a tab do the same, so
+  a program that tidies up on hangup gets to finish. With `--session S`
+  or `--title T` it refuses, closing nothing, unless the pane is in
+  session S and carries the label T (what `ply run --title` set, `name`
+  in `ls --json`). Pane ids start over when the daemon does, so a
+  launcher holding an id from before a restart can't close someone
+  else's pane by mistake.
+- **`ply focus-pane`** goes to a pane that is already running, for a
+  launcher whose command is still going in a pane it started: the pane's
+  tab becomes the active one, the pane takes the focus in every window
+  on its session, and those windows come forward. With none open, a
+  window is opened on the session (`--no-window` skips that).
+  `--session` and `--title` are checked as for `close-pane`, and a
+  mismatch changes nothing. It prints nothing (`--json`:
+  `{"session", "pane", "tab"}`). Like every `ply` command, a refusal
+  exits 1 with `Error: <reason>` on stderr: `no such pane: 7`,
+  `pane 7 is in session work, not main`, `pane 7 is named "", not "build"`.
+- **`ply daemon stop`** saves every session and stops the daemon on this
+  environment's socket (`$XDG_RUNTIME_DIR/ply/sock`, else
+  `$HOME/.ply/run/sock`), the way SIGTERM does, and waits for it to go.
+  It refuses while any session has running panes, naming them, unless
+  `--force`; layouts and scrollback come back on the next start, running
+  programs don't. It never starts a daemon and never touches another
+  socket, so a test suite that ran a scratch plyd under its own `HOME`
+  or `XDG_RUNTIME_DIR` can end it without knowing its pid.
+
+In plain `ply ls`, `*` marks a session that is running in the daemon
+(rather than only saved on disk), and `(1 window)` that a window is open
+on it.
+
+On macOS, `open -a Plyterm` (or the Dock icon) launches the same
+binary; use that rather than running `Plyterm.app/Contents/MacOS/plyterm`
+directly so the Dock icon behaves.
+
+- `⌘q` quits the window. The daemon keeps every session running.
+- Closing the window with the OS chrome does the same.
+- Two plyterm windows can attach to one session; each keeps its own
+  active tab and focused pane.
+- `⌘s !` then `y` wipes **every** session on the daemon (destructive;
+  confirmation required).
+
+## Key bindings and presets
+
+Bindings come from a preset plus your overrides in
+`~/.ply/config.toml`. `⌘?` (or `help` in the palette) opens the help
+overlay listing the live bindings, per mode, with fuzzy search.
+
+The default `ply` preset has two layers, and nothing in it is longer
+than two keys. ⌘ fast paths for the daily set (`⌘d` split right, `⌘w`
+close, `⌘z` zoom, `⌘n` cycle panes, `⌘←↑↓→` resize, `⌘⇧←↑↓→` /
+`⌘hjkl` focus, `⌘[` `⌘]` `⌘1-9` tabs, `⌘o` sessions, `⌘e` files,
+`⌘f` grep, `⌘i` AI); and four group chords, where the ⌘ chord you
+already press *is* the prefix — `⌘p` panes, `⌘t` tabs, `⌘s` sessions,
+`⌘g` go/find — followed by one letter (`⌘p s` split down, `⌘p x`
+close, `⌘p z` zoom, `⌘t n` new tab, `⌘g [` copy mode, `⌘g /` search,
+…). There is no separate leader key. Pause after a group chord and a
+which-key sheet (the doom-emacs popup) lists the letters over the
+bottom of the grid, prefixes spelled `+resize`; hold ⌘ by itself and
+it lists the direct chords. A chord typed at speed never sees it.
+`Esc` backs out; `⌘p r` / `⌘p w` enter sticky resize / move modes. Alt
+is untouched. `⌘.` (`keys` in the palette) opens the sheet for the
+current level and holds it until `Esc`; `which_key_delay_ms` under
+`[keys]` sets the pause (300 by default, 0 for at once).
+
+Presets are TOML files: the built-ins (`ply`, `zellij`) are embedded,
+and any `~/.ply/keymaps/<name>.toml` can be selected by name (a user
+file with a built-in's name replaces it). `ply keymaps` lists them,
+`ply keymap ply` prints one to copy. A keymap file uses the `[keys]`
+shape below plus a header: `extends = "ply"` to start from another
+preset, `ctrl_shift_alias = true` to mirror every `cmd+<key>` as
+`ctrl+shift+<key>`, `passthrough = ["locked"]` for modes whose unbound
+keys reach the terminal, and a `[modes."*"]` table bound into every
+mode.
+
+```toml
+[keys]
+preset = "zellij"           # "ply" (default), "zellij", ~/.ply/keymaps/<name>.toml, or a path
+which_key_delay_ms = 300    # pause before the which-key sheet opens; 0 = at once
+"cmd+d" = "split down"      # any chord → an action (or a list of actions)
+[keys.modes.pane]           # zellij-style modes
+"z" = ["zoom", "normal"]    # plain keys run actions; "normal" leaves the mode
+```
+
+The `zellij` preset mirrors zellij's defaults:
+
+| Mode    | Enter    | Keys                                                                                  |
+| ------- | -------- | ------------------------------------------------------------------------------------- |
+| pane    | `Ctrl+p` | `h j k l` focus · `n` new · `d` split down · `r` split right · `x` close · `f` zoom · `c` rename · `w` floats · `e` float/embed · `s` stack/unstack · `S` new stacked · `Space` next layout · `p` next pane |
+| tab     | `Ctrl+t` | `n` new · `x` close · `1-9` jump · `h/l` prev/next · `r` rename · `s` sync · `b` break pane |
+| resize  | `Ctrl+n` | `h j k l` resize · `+`/`-` grow/shrink · `f`/`F` grow/shrink float               |
+| move    | `Ctrl+h` | `h j k l` swap pane · `n` or `Tab` swap with the next · `H J K L` nudge a float      |
+| scroll  | `Ctrl+s` | `j/k` line · `d/u` half page · `Ctrl+f/b` page · `s` or `/` search · `[`/`]` prompt jump · `Ctrl+c` back to bottom |
+| session | `Ctrl+o` | `w` session picker                                                                    |
+| tmux    | `Ctrl+b` | `"` split down · `%` split right · `c` new tab · `x` close · `,` rename tab · `z` zoom · `n`/`p` next/prev tab · `[` scroll |
+| locked  | `Ctrl+g` | everything passes through to the application until `Ctrl+g` again                    |
+
+`Esc` or `Enter` leaves any mode. Direct chords in that preset:
+`Alt+h/j/k/l` focus, `Alt+n` new pane, `Alt+=`/`Alt+-` grow / shrink,
+`Alt+f` toggle floats, `Alt+s` stack / unstack, `Alt+i`/`Alt+o` move
+the tab left / right,
+`Ctrl+q` quit. The ⌘ chords from the `plyterm` preset still work on top.
+
+Action names are the palette's words (`split right`, `focus left`,
+`new tab`, `layout tiled`, `mode scroll`, …). Changes to `[keys]`
+apply on the next launch; theme, font and cursor changes apply live.
+
+## Working with splits
+
+| Goal                       | plyterm preset       | zellij preset               |
+| -------------------------- | ----------------- | --------------------------- |
+| New pane / split right     | `⌘d` · `⌘p n`     | `Ctrl+p r` · `Alt+n`         |
+| Split down (stacked)       | `⌘⇧p` · `⌘p s`    | `Ctrl+p d`                  |
+| Close focused pane         | `⌘w`              | `Ctrl+p x`                  |
+| Move focus                 | `⌘⇧← → ↑ ↓` · `⌘h ⌘j ⌘k ⌘l` | `Alt+h j k l` · `Ctrl+p h j k l` |
+| Resize the divider         | `⌘← → ↑ ↓` · `⌘p r` + `h j k l` | `Ctrl+n h j k l`      |
+| Zoom the pane to full size | `⌘z` · `⌘p z`     | `Ctrl+p f`                  |
+| Swap with a neighbour      | `⌘p w` + `h j k l` | `Ctrl+h h j k l`            |
+| Rename a pane              | `⌘r`              | `Ctrl+p c`                  |
+
+New panes start in the focused pane's working directory (shell
+integration keeps it current). Clicking a pane focuses it; dragging a
+divider resizes it.
+
+## Tabs
+
+A session holds one or more tabs, each with its own pane tree. The
+strip at the top shows them; click one to switch.
+
+Palette: `new tab`, `close tab`, `next tab`, `prev tab`, `tab <n>`,
+`rename tab <name>`, `move tab left|right`, `sync` (type into every
+pane of the tab at once; a `SYNC` chip shows in the title strip),
+`break pane` (move the focused pane into a new tab). zellij preset:
+`Ctrl+t` then `n x 1-9 h l r s b`.
+
+## Floating panes
+
+Each tab has a floating layer drawn above the tiles.
+
+| Action                            | Palette              | zellij preset             |
+| --------------------------------- | -------------------- | ------------------------- |
+| Float the focused tile / embed it | `float` / `embed`    | `Ctrl+p e`                |
+| Show / hide the layer             | `floating`           | `Ctrl+p w` · `Alt+f`       |
+| New floating shell                | `new floating pane`  | `Alt+n` while a float is focused |
+| Nudge                             | `move float <dir>`   | `Ctrl+h H J K L`          |
+| Resize                            | `grow float` / `shrink float` | `Ctrl+n f` / `F`  |
+
+Floats open centred at 60% of the window and cascade. Directional
+focus moves among floats while the layer is up and among tiles
+otherwise. Floats survive daemon restarts.
+
+## Stacked panes
+
+Several panes can share one slot: only the active member shows its
+content, the others collapse to a one-row title bar above or below it.
+
+| Action                                   | Palette             | zellij preset          |
+| ---------------------------------------- | ------------------- | ---------------------- |
+| Stack the focused pane with its neighbour / split it back out | `stack` / `unstack` | `Ctrl+p s` · `Alt+s` |
+| New shell in the stack                   | `new stacked pane`  | `Ctrl+p S`             |
+| Show another member                      | `stack next` / `stack prev` | focus up / down, or click its bar |
+
+`stack` needs a plain pane or another stack next to it in the tree
+(split first). Splitting from a stacked pane splits the whole slot;
+closing a member keeps the stack; a stack of one becomes a plain pane.
+Stacks persist across daemon restarts.
+
+## Layouts
+
+`layout even-horizontal | even-vertical | main-vertical |
+main-horizontal | tiled` rebuilds the tab's tiles in that shape; the
+focused pane becomes the main pane in the main-* shapes. `layout
+next` cycles through them — `Ctrl+p Space` in the zellij preset,
+which stays in pane mode so you can keep tapping.
+
+### dwm tiling (master layout)
+
+Those are one-shot: the next split goes wherever you split. dwm
+tiling is sticky, the way dwm tiles a workspace, and it is how a tab
+starts. The tab keeps one master pane on the left and stacks
+everything else in a column on the right, and re-tiles itself after
+every change:
+
+| What                                  | Palette            | Keys            |
+| ------------------------------------- | ------------------ | --------------- |
+| Turn it off / on for the tab          | `layout master`    | `⌘p t`          |
+| Promote the focused pane to master    | `promote`          | `⌘⏎` · `⌘p p`   |
+| More / fewer master panes (nmaster)   | `masters +` / `-`  | `⌘p =` · `⌘p -` |
+| Master's share of the width           | `resize left/right`| `⌘←` `⌘→`       |
+| Reorder within the stack              | `move pane up/down`| `⌘p w` then `j` `k` |
+| Take a pane out of the tiling / back  | `float` / `embed`  | `⌘p f`          |
+
+A new pane (a split, an embedded float, a pane moved in from another
+tab) becomes the master and the old master heads the stack. Closing a
+pane closes the gap; closing the master hands the spot to the first
+pane of the stack. `promote` from the master itself promotes the next
+pane instead (dwm's zoom); outside the master layout it swaps the pane
+with the first one in the tree. Stacked panes (`stack`) move as one
+unit. The flag is per tab, shows as a MASTER chip in the title strip,
+survives a daemon restart, and any one-shot `layout …` turns it off.
+Tabs from before 2.4.0 are converted once, the first time the daemon
+comes up on it; a tab you turn it off in stays off.
+
+`masters +` / `masters -` are dwm's nmaster: the first *n* panes of
+the order share the master column (two editors over a stack of
+shells), never fewer than one, and with no more panes than masters
+the column is the whole tab. The chip reads `MASTER×2`; the count is
+saved with the tab. Two `[layout]` keys in `config.toml` tune the
+mode, read by the daemon per operation so an edit applies to the next
+pane:
+
+```toml
+[layout]
+tiling = "master"     # "manual": new tabs split freely, as before 2.4.0;
+                      # ⌘p t still turns dwm tiling on for a tab
+new_pane = "stack"    # a new pane goes to the bottom of the stack and the
+                      # master stays put; "master": it takes the master spot
+masters = 1           # master panes a tab starts with
+```
+
+## Working with sessions
+
+`⌘o` (zellij: `Ctrl+o w`, palette: `sessions`) opens the session
+picker.
+
+- **Type to search everything**: a query matches every session, tab
+  and pane — expanded or not — by session name, tab name, pane name and
+  what the pane is running (its title). Hits show under their session
+  and tab, the best one highlighted. The match is fuzzy, so `wlogs`
+  finds tab `logs` in session `work`; `*` works as a wildcard too.
+- **↑ ↓** moves through the rows; **Tab** expands a session to show
+  its tabs, and each tab's panes under it — the same session → tab →
+  pane shape as the top strip.
+- **Enter** on a session attaches to it; on a tab row switches to that
+  tab; on a pane row focuses that pane.
+- **`⌘r`** renames the highlighted row (session, tab of the attached
+  session, or pane). **`⌘⌫`** deletes a session (not the attached one).
+- **Type a name that matches nothing** + Enter creates a new session
+  (or `⌘n`).
+
+Sessions live in `~/.ply/state.db`, encrypted (see below): tabs, pane
+trees, floats, pane names, each pane's directory and its last screen
+and scrollback. A daemon restart gives fresh shells in the right places,
+with the old screen above the new prompt.
+
+### The encrypted state: `ply store`
+
+`state.db` is an SQLCipher database whose key lives in your login
+keychain (Linux: the Secret Service, else a `0600` key file); only
+`plyd` ever reads it. Upgrading from 2.x converts `state.redb` on the
+first start and deletes it once the new file has been checked.
+
+```sh
+ply store status [--json]    # open or locked, where the key is, recovery
+ply store unlock             # read the key again, letting macOS ask
+ply store export <file>      # the state under a passphrase, for a new Mac
+ply store import <file> [--replace]
+ply store recover            # open it with your age recovery key
+ply store seal               # seal the key to your recovery recipient now
+```
+
+- **Locked.** When the key can't be read without asking (a locked
+  keychain, an ssh session, or the first cold start after an install:
+  each build is a new binary to the keychain), plyd runs with
+  persistence off: everything works but nothing is saved, and `ply ls`
+  says `state: locked (run: ply store unlock)`. `ply store unlock`
+  brings up the macOS prompt; choose Always Allow. It never falls back
+  to an unencrypted file. An upgrade's hot-swap doesn't need the
+  keychain: the old daemon hands the key to the new one, and the
+  installer has the new build read it first (that is when macOS asks),
+  leaving the daemon on the old build if it can't.
+- **Backups.** Each new version keeps a copy of the state as it found
+  it, `~/.ply/state.db.pre-<version>`, encrypted the same way; the
+  newest two are kept.
+- **A new Mac.** `ply store export move.plystate` asks for a passphrase
+  (12 characters or more) twice; copy the file over and run `ply store
+  import move.plystate` there. Import refuses a state that already has
+  sessions unless `--replace`, which keeps it aside as
+  `state.db.bak-<time>`. From a script, pipe the passphrase in as one
+  line: neither verb takes it from the command line or the environment.
+- **Recovery.** If `~/.config/dhishumb/recovery.pub` (or
+  `DHISHUMB_RECOVERY_PUB`) names an age recipient, plyd keeps the key
+  sealed to it in `db-key.age`. On a machine whose keychain doesn't have
+  the key, copy `~/.ply` over and run `ply store recover`, then type the
+  `AGE-SECRET-KEY-…` line (or pipe it in).
+- Exit status is 0 on success and 1 on any failure, with one line on
+  stderr, e.g. `Error: wrong passphrase, or not a ply export`.
+
+## Finding files and text
+
+- **`⌘e`** (`files`) — file picker in the pane's directory. Uses `fd`
+  if installed, otherwise the built-in walker; nucleo ranks fuzzy
+  matches; the right column previews the highlighted file. Enter
+  opens it in `$EDITOR` in the pane.
+- **`⌘f`** (`rg`) — ripgrep over the pane's directory. Type `pat`
+  for raw matches; add ` filter` after a space to refine fuzzy-style.
+  The preview shows the lines around the hit; Enter opens
+  `$EDITOR` at that line.
+- **`⌘`-click** a URL, an OSC 8 hyperlink, or a `path:line` token in
+  any pane to open it.
+
+The picker header shows `in <cwd>` so you know what's being searched.
+
+## Searching scrollback
+
+`⌘g /` (`search`; zellij scroll mode `s` or `/`) searches the focused
+pane incrementally. `Enter` / `↓` for an older match, `⇧Enter` / `↑`
+for a newer one, `Esc` closes and leaves the viewport where it is.
+
+`⌘g k` / `⌘g j` (`prompt prev` / `prompt next`; scroll mode `[` / `]`)
+jump between shell prompts. Shift+scroll-wheel browses scrollback;
+`scroll bottom` snaps back.
+
+## Selecting and yanking
+
+`⌘g [` (`copy mode` in the palette) enters vim-style copy mode. Pause and the which-key sheet lists everything; the high-value chords:
+
+- **`hjkl`** / arrows move; past the top or bottom of the screen the
+  view scrolls with the cursor, through the whole scrollback.
+- **`Ctrl+u`/`Ctrl+d`** half a page, **`Ctrl+b`/`Ctrl+f`** (or
+  `PgUp`/`PgDn`) a page; **`g`** the oldest line, **`G`** the bottom;
+  **`0`/`$`** line ends.
+- **`v`** linear visual; **`Ctrl+v`** block visual.
+- **`y`** copies the selection to the system clipboard.
+- **`d`** stages the word at cursor as a file path; `d` on a second
+  path opens the two in a diff viewer pane. `c` cancels staging.
+- **`t`** runs `gtrash put` on the file at the cursor.
+- **`Esc`** exits copy mode without yanking, back to the live screen.
+
+`d` and `t` only type into a pane that is sitting at a shell prompt
+and only if the tool is installed. `copy output` in the palette puts
+the last command's output on the clipboard. Mouse drag selects and
+copies on release; `⌘c` / `⌘v` copy and paste.
+
+## Reading diffs
+
+`diff` in the palette opens a viewer pane beside the focused pane:
+
+```
+diff                 git diff of the pane's directory (working tree)
+diff staged          the index (git diff --cached)
+diff HEAD~1 -- src   anything git diff accepts
+diff a.rs b.rs       two files
+diff fix.patch       a unified-diff file
+```
+
+The viewer is `delta` when installed (side by side when the pane is
+wide), else `bat -l diff`, else `less -R`; `q` closes the pane. An
+empty diff says so instead of flashing a blank pane. Inside the AI
+sidecar, `/diff` shows the last answer's diff the same way.
+
+## Shell integration
+
+zsh panes get plyterm's hooks automatically through a `ZDOTDIR` shim
+in `~/.ply/shell/`: your own `.zshenv` / `.zshrc` / `.zprofile` /
+`.zlogin` run first, then `ply.zsh`. Nothing in your dotfiles
+changes. Frameworks like powerlevel10k keep working.
+
+The hooks emit the working directory (OSC 7) and prompt marks
+(OSC 133), which power prompt jumps, `copy output`, pickers opening
+in the right directory, the "only type at a prompt" guard, and the
+terminal context the AI sidecar receives.
+
+Turn it off with `[shell] integration = false`. For other shells,
+source `~/.ply/shell/ply.zsh` from an equivalent hook or emit the
+same OSCs yourself. A change here needs the daemon restarted
+(`pkill plyd`, then relaunch; sessions persist).
+
+## The command palette
+
+`⌘:` (`palette`) opens it; type a command and Enter. Esc cancels.
+
+```
+split | sp            split the focused pane downward
+vsplit | vsp          split the focused pane to the right
+new pane              new pane (split right)
+close | x             close the focused pane
+focus left|right|up|down|next
+resize left|right|up|down | grow | shrink
+move pane [dir]       swap the pane with its neighbour
+zoom                  toggle zoom of the focused pane
+sync                  toggle synchronized input for the tab
+break pane            move the pane to its own tab
+float | embed         move the pane into / out of the floating layer
+floating              show / hide the floating layer
+new floating pane     spawn a shell as a float
+move float <dir>, grow float, shrink float
+stack | unstack       stack the pane with its sibling / split it back out
+new stacked pane      spawn a shell stacked on the focused pane
+stack next | stack prev
+layout even-horizontal|even-vertical|main-vertical|main-horizontal|tiled|next
+layout master         toggle dwm tiling for the tab: a master pane left, the rest stacked right
+promote | master      make the pane the master (dwm zoom); from the master, the next pane takes over
+masters + | masters - one more / one fewer pane in the master column (dwm's nmaster)
+new tab, close tab, next tab, prev tab, tab <n>, move tab left|right
+rename pane | rename tab <name> | rename session <name>
+sessions              session picker
+new session <name>    create / switch to a session
+copy mode             enter copy mode
+copy | paste
+search | find         incremental scrollback search
+scroll up|down|page up|page down|half up|half down|bottom
+prompt prev | prompt next
+copy output           copy the last command's output
+files | open          file picker
+rg | grep             ripgrep picker
+ai | ai down          open the AI sidecar right / below
+theme <name>          switch theme and save it (built-in, Ghostty name, or file)
+themes                theme picker with live preview; Enter saves, Esc reverts
+font <family>         switch font and save it (any installed face)
+fonts                 font picker with live preview; Enter saves, Esc reverts
+font size <pt>        set and save the size; font bigger | smaller | reset zoom this run
+keys                  open the which-key sheet for this level (Esc closes)
+decorations           toggle the title bar (⌘b); see `[window] titlebar`
+maximize              toggle maximized
+fullscreen            toggle fullscreen (⌃⌘f)
+mode <name> | normal  enter / leave a key mode
+help                  the help overlay
+clear all sessions    wipe every session on the daemon
+```
+
+The same words are what `[keys]` bindings map to.
+
+## The AI sidecar
+
+**`⌘i`** (`ai`) toggles a `ply-ai` pane to the right; **`⌘g i`**
+(`ai down`) one below. A second press closes it.
+
+If you have text selected in copy mode when you press `⌘i`, that
+selection is sent into the sidecar as context: it prints under a
+`selection captured` heading and is combined with your first prompt.
+
+Every sidecar opened from a pane also gets **terminal context**: that
+pane's directory, the last command's exit status and output, and the
+visible screen, refreshed whenever the pane returns to a prompt. It
+is sent with each turn and kept out of the on-disk history.
+
+For any provider not on this machine (anything but `localhost`,
+`127.x`, `::1`), secret-looking text in the context, your question and
+the earlier turns (API keys, tokens, private key blocks, `PASSWORD=…`
+style assignments) is replaced with `[redacted]` before it is sent, and
+a dim `[N secrets redacted before sending to …]` line says so. Ollama
+on localhost gets the text unchanged; the list of patterns is in
+`docs/security.md`.
+
+The sidecar **knows plyterm**: its system prompt describes the
+multiplexer, palette, config and providers, and each launch hands it
+your live key bindings and the palette list
+(`~/.ply/run/keymap.txt`). Ask "how do I float this pane?" and it
+answers with the chord you actually have bound, with any provider.
+
+### Slash commands inside the pane
+
+| Command          | Effect                                                                  |
+| ---------------- | ----------------------------------------------------------------------- |
+| `/models [name]` | List installed Ollama models. With a name, switch right away.           |
+| `/ctx [on\|off]` | Show / toggle the terminal context sent with each turn.                 |
+| `/paste`         | Type the last answer's code block into the origin pane (no Enter).      |
+| `/run`           | Same, and press Enter. Nothing runs without one of these two.           |
+| `/keys`          | Print plyterm's current key bindings and palette commands.                 |
+| `/diff`          | Open the last answer's diff in a viewer pane beside the origin pane.     |
+| `/reset`         | Clear history (in-memory **and** the per-session log file).             |
+| `/q` / `/quit`   | Close the pane.                                                         |
+| `/help`          | Reminder list.                                                          |
+
+Colon prefixes (`:models`, `:q`) also work.
+
+### Picking a provider
+
+Default is Ollama, no API key needed (`brew install ollama`,
+`ollama serve`, `ollama pull llama3.2`). Configure others in
+`~/.ply/config.toml`:
+
+```toml
+[ai]
+default = "ollama"
+
+[ai.providers.ollama]
+kind = "ollama"
+# url   = "http://localhost:11434"
+# model = "llama3.2"   # omit → auto-detect from `ollama list`
+
+[ai.providers.aalpaca]
+kind  = "aalpaca"      # local, policy-gated, Ollama-compatible
+url   = "http://127.0.0.1:11435"
+model = "qwen3-30b-a3b"
+# bin  = "/path/to/aalpaca"   # if not on PATH; `aalpaca serve` is started for you
+# config = "/path/to/aalpaca.toml"
+# tier = "default"
+
+[ai.providers.claude]
+kind        = "anthropic"
+api_key_env = "ANTHROPIC_API_KEY"
+model       = "claude-sonnet-4-6"
+
+[ai.providers.gpt]
+kind        = "openai"    # also any OpenAI-compatible gateway via `url`
+api_key_env = "OPENAI_API_KEY"
+model       = "gpt-4o"
+
+[ai.providers.copilot]
+kind  = "copilot"         # GitHub Copilot via the gh CLI
+model = "gpt-4o-mini"
+```
+
+Switch with `default = "..."`, or per launch with
+`ply-ai --provider claude`. Resolution order: `--provider` → active
+profile's `default` → `[ai].default` → first provider.
+
+### Profiles — home vs work
+
+```toml
+[ai]
+default_profile = "home"
+
+[ai.profiles.home]
+default = "ollama"
+
+[ai.profiles.work]
+default = "copilot"
+```
+
+Active profile: `ply-ai --profile work` → `PLY_AI_PROFILE` →
+`[ai].default_profile`.
+
+### GitHub Copilot
+
+`kind = "copilot"` needs the `gh` CLI logged in and a Copilot license
+on that account. Optional knobs for corporate policies: `gh_bin`,
+`editor_version`, `integration_id`, `token_exchange_url`. Tokens are
+exchanged per session and never written to disk.
+
+### Chat history
+
+`~/.ply/ai_history/<session>.jsonl`, append-only; `/reset`
+truncates it. Reopening the sidecar resumes the conversation. Running
+`ply-ai` from a plain shell keeps everything in memory.
+
+### Standalone use
+
+```sh
+ply-ai --once "explain $(cat err.log)"
+ply-ai --provider aalpaca --model qwen3-30b-a3b
+ply-ai --list-models
+ply-ai --help
+```
+
+## Configuration recipes
+
+`~/.ply/config.toml`; every section optional. The README's
+[Configuration](../README.md#configuration) block lists every key.
+
+### Look like Ghostty with Dracula at 85% and blur
+
+```toml
+[theme]
+preset     = "dracula"
+bg_opacity = 0.85
+
+[window]
+blur       = 20
+decorations = false
+maximized  = true
+```
+
+### Pick a theme
+
+`themes` in the palette opens a picker; each theme is drawn on the
+whole window as you move through the list. Enter writes it to
+`[theme] preset` in `config.toml`, so it is there next launch; Esc
+puts the old one back. `theme tokyo night` does the same for a name
+you already know.
+
+Built in, so nothing needs installing: `ply`, `dracula`, `one_dark`,
+Tokyo Night (and Storm, Moon, Day), Catppuccin Mocha and Latte,
+Gruvbox Dark and Light, Nord, Monokai Pro and Classic, Solarized Dark
+and Light, Rose Pine, Kanagawa Wave, Everforest Dark, GitHub Dark and
+Light, Ayu Mirage, Night Owl, Snazzy, Material Ocean. Spelling is
+loose: `tokyo-night`, `TokyoNight` and `Tokyo Night` are one theme,
+and a family word (`monokai`, `catppuccin`, `gruvbox`) means its
+headline variant.
+
+Any other theme: drop a Ghostty-format file in `~/.ply/themes/` (its
+file name is the theme's name), or give a path. With Ghostty installed
+its 400+ bundled themes are in the list too.
+
+```toml
+[theme]
+preset = "Catppuccin Mocha"     # or a file in ~/.ply/themes/, a Ghostty
+                                # theme name, or a path to a theme file
+```
+
+### Pick a font and size
+
+`fonts` lists every installed monospace face and previews each one on
+the window as you move; Enter saves it to `[font] family`, Esc
+reverts. `font JetBrains Mono` does the same by name. `font size 15`
+sets and saves a size (`13.5` works); the line height follows it
+unless you set one. `⌘=` and `⌘-` zoom a point at a time for this run
+only, `⌘0` goes back to the file (`font bigger`, `font smaller`,
+`font reset` are the same words in the palette).
+
+```toml
+[font]
+size        = 14.0
+line_height = 18.0              # optional; follows size when left out
+family      = "Iosevka"         # any installed face; setting one avoids
+                                # a fallback scan and keeps typing snappy
+ligatures   = true
+```
+
+### zellij muscle memory
+
+```toml
+[keys]
+preset = "zellij"
+```
+
+### Initial window size
+
+```toml
+[window]
+cols = 120
+rows = 40
+```
+
+### Opaque window
+
+```toml
+[theme]
+bg_opacity = 1.0
+```
+
+### Title bar
+
+With `decorations = true` (or after `⌘b`) the traffic lights sit in
+plyterm's own tab strip, over the terminal's colours, with no title
+text: the Ghostty look. The strip grows to the title bar's height and
+its chips start right of the lights. Drag the strip to move the
+window; that works on a borderless window too. For the plain system
+bar above the window instead:
+
+```toml
+[window]
+titlebar = "native"
+```
+
+### Clipboard reads by programs in panes
+
+A program in a pane can ask the terminal for the clipboard with OSC 52;
+neovim's OSC 52 provider pastes over ssh this way. So can anything
+else in a pane, including the remote host at the other end of an ssh.
+The first time a program asks in a session, ply asks you on the sheet
+at the bottom of the window, naming the pane, what runs in it and its
+title (over ssh the title usually names the host):
+
+```
+pane 2 (ssh · vg@box: ~/src) wants to read your clipboard. allow for this session?
+  y       allow clipboard reads for this session
+  n Esc   refuse them for this session
+```
+
+`y` lets every pane of the session read it until the window closes or
+moves to another session; `n` or Esc refuses them all, and each asker
+gets an empty clipboard, as if the terminal had no OSC 52. Enter, and a
+`y` in the first moment the sheet is up, don't count: it opens on its
+own, maybe while you are typing. The question waits while the palette,
+a picker or a ⌘ group is open, and the program waits with it. Writes
+(a program setting the clipboard) are never asked about.
+
+```toml
+[clipboard]
+osc52_read = "ask"     # default; "allow" answers every query, "deny"
+                       # answers with an empty clipboard (true / false
+                       # from 2.8 still mean allow / deny)
+```
+
+### Debug logging
+
+```sh
+RUST_LOG=info ply 2> plyterm.log
+RUST_LOG=ply_ai=debug,ply_gui=info ply 2> plyterm.log
+PLY_LATENCY=1 ply                    # per-frame render timings
+```
+
+## Diagnostics
+
+[UPGRADING.md](UPGRADING.md) walks through checks with expected output
+and the fix for each; the short version:
+
+```sh
+ply --version
+ply ls                     # what sessions does the daemon know about?
+pgrep -laf plyd            # is the daemon running? from which binary?
+gh release view v3.5.1 --repo dhishumb/plyterm --json assets
+```
+
+- A version or protocol mismatch between `plyterm` and a running `plyd`
+  restarts the daemon automatically on launch.
+- Image previews refusing to render in a third-party tool: open a
+  fresh pane first (detection env only reaches shells spawned after
+  launch); `chafa some.png` is the direct check.
+- `⌘i` opens and closes at once: `ply-ai` is not next to `plyterm` and
+  not on `PATH`. `PLY_AI_BIN=/path/to/ply-ai ply` overrides.
+- AI sidecar problems: the per-session history file is the first
+  place to look; malformed lines are logged, never fatal.
+
+## Uninstalling
+
+```sh
+rm ~/.local/bin/{ply,plyd,ply-ai}
+rm -rf /Applications/Plyterm.app
+rm -rf ~/.ply/               # also drops every session, config and AI history
+```

@@ -1,0 +1,45 @@
+[package]
+name = "ply-gui"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "ply"
+path = "src/main.rs"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+
+[dependencies]
+ply-core = { workspace = true }
+ply-protocol = { workspace = true }
+ply-mux = { workspace = true }
+ply-palette = { workspace = true }
+ply-finder = { workspace = true }
+ply-config = { workspace = true }
+ply-term = { workspace = true }
+vte = { workspace = true }
+# vt100 was replaced by our own ply-term crate.
+base64 = { workspace = true }
+
+anyhow = { workspace = true }
+serde_json = { workspace = true }
+libc = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+tokio = { workspace = true }
+
+winit = { workspace = true }
+wgpu = { workspace = true }
+glyphon = { workspace = true }
+ttf-parser = { workspace = true }
+sys-locale = { workspace = true }
+pollster = { workspace = true }
+bytemuck = { workspace = true }
+arboard = { workspace = true }
+notify-debouncer-mini = { workspace = true }
+rayon = { workspace = true }
+image = { workspace = true }
+age = "0.11"
