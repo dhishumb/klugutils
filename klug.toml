@@ -5,6 +5,7 @@
 [klug]
 identity = "klugutils-codesign"
 registry = "~/.klugutils/registry.db"
+moved = []                      # tenants developed here (phase 6); the rest are mirrors
 order = ["ply", "kludge", "issei", "tatami", "ermine", "yoink", "pluck"]
 
 [tenant.ply]

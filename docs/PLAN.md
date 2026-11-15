@@ -103,6 +103,9 @@ machine(key PRIMARY KEY, value)                        -- os, arch, identity fin
 ## Phases
 
 0. **Scaffold (done 2026-11-14):** this folder, `git init`, this plan, a draft `klug.toml`.
+   - **Import done 2026-11-14:** the seven tenants were imported with `git subtree add` from the local clones, at ply v3.5.1, kludge v8.3.1, issei v3.1.0, tatami v1.3.6, ermine v3.2.0, yoink v1.0.0 and pluck v3.30.0. That is 1,496 commits and an 18 MB `.git`.
+   - **Secret scan** (`products/kludge/scripts/secret-scan.sh`, which prints locations only, never values): 64 pattern hits (52 assignments, 5 JWTs, 4 `sk-` keys, 3 private keys). By path they are all tests, fixtures (including Kludge's test TLS keys) and masking or redaction code, the same files as in the original repos. Each value is still to be confirmed fake before anything is pushed.
+   - **Mirror guard:** `scripts/hooks/pre-commit` (`core.hooksPath`) refuses a commit that touches `products/<t>` unless `KLUG_SYNC=1` is set or `<t>` is in klug.toml's `moved`. Tested: it refuses.
 1. **Import.**
    - `git subtree add --prefix products/<t> <upstream> <pinned tag>` for the seven, with full history.
    - Scan the whole history for secrets before anything is pushed.
