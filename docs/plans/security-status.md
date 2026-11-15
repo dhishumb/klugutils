@@ -99,3 +99,7 @@ Work Mac: done 2026-11-06. The user upgraded each product by hand (not upgrade-a
   - **Pluck 3.27.1 → 3.30.0:** includes 3.28.0 (Browser jump list, PRs), 3.29.0 (Repos) and 3.30.0 (edit before send). Upgraded in place; the daemon runs 3.30.0, hotkeys ok, the store open with counts as before; the build was removed.
   - **Kludge 8.3.1:** installed earlier by its session.
   - **Work Mac:** not yet.
+- **2026-11-14:**
+  - **Ermine 3.3.0** is published (`:pane-fullscreen`, ⌘p f and Space f). Not yet installed; it waits for the user to be there for the Keychain prompt.
+  - **klugutils:** `klug sync ermine v3.3.0` has pulled it into the mirror, and `klug plan` lists Ermine as the one install to do.
+  - **Yoink 1.0.0** was installed through klug, its first real install.
