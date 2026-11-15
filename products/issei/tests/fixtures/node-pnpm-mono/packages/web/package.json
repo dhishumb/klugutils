@@ -1,0 +1,4 @@
+{
+  "name": "web",
+  "scripts": { "dev": "vite --port 5173", "build": "vite build", "test": "echo \"Error: no test specified\" && exit 1" }
+}

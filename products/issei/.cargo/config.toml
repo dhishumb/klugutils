@@ -1,0 +1,22 @@
+# The store is SQLCipher with its key in the macOS Keychain (db::key).
+# Under cargo (tests, `cargo run`) a *scratch* store takes this fixed
+# key instead, so no test touches the Keychain; a debug binary honours
+# it for scratch directories only, the real store never does, and a
+# release binary ignores it altogether.
+[env]
+ISSEI_TEST_KEY = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+# kludge's store is read through kludge's CLI (work::kludge_cli). Under
+# cargo no test reaches the user's kludge: the command is one that is
+# not there, and a test that wants the stand-in sets this itself to
+# `<issei> fake kludge`.
+ISSEI_KLUDGE_COMMAND = "issei-no-kludge-under-cargo"
+# The recovery recipient the store key is sealed to on a first open:
+# under cargo a fixture recipient nobody holds the private half of, so
+# no test reads the user's ~/.config/dhishumb/recovery.pub or seals a
+# scratch key to it (a test of recovery itself points this at its own
+# pair).
+DHISHUMB_RECOVERY_PUB = { value = "tests/fixtures/recovery.pub", relative = true }
+# uv's venv override (launch::venv) is read from issei's environment;
+# under cargo it is empty (= unset) whatever the developer's shell has,
+# so a fixture's venv is the one found. A test that wants it sets it.
+UV_PROJECT_ENVIRONMENT = { value = "", force = true }

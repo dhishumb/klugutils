@@ -1,0 +1,7 @@
+# A venv with no pyvenv.cfg: issei runs the command through this script.
+# Besides the standard three, it sets a variable of its own.
+VIRTUAL_ENV="$(cd "$(dirname "${BASH_SOURCE:-$0}")/.." 2>/dev/null && pwd)"
+export VIRTUAL_ENV
+export PATH="$VIRTUAL_ENV/bin:$PATH"
+unset PYTHONHOME
+export PROBE_FROM_ACTIVATE=1

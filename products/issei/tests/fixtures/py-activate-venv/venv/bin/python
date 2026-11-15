@@ -1,0 +1,8 @@
+#!/bin/sh
+# A stand-in interpreter: prints what a python in this venv sees.
+echo "python=$0"
+echo "VIRTUAL_ENV=${VIRTUAL_ENV-unset}"
+echo "PYTHONHOME=${PYTHONHOME-unset}"
+echo "PROBE_FROM_ACTIVATE=${PROBE_FROM_ACTIVATE-unset}"
+echo "PATH=$PATH"
+exit 0

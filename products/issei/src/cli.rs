@@ -1,0 +1,2154 @@
+//! Command line surface. No subcommand = the TUI. The verbs a program
+//! drives (Pluck's launcher does) follow [`crate::cli_out`]: data on
+//! stdout, `--json` for one JSON value, exit 1 when the thing failed
+//! and 2 for a usage error.
+
+use std::path::PathBuf;
+
+use clap::{Parser, Subcommand};
+
+use crate::{
+    cli_out::{self, print_json},
+    config::Config,
+    db::Db,
+};
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "issei",
+    version,
+    about = "one env store and launcher for all your projects"
+)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Option<Command>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum Command {
+    /// Onboard a project from its path (scan for apps and env samples).
+    Add {
+        path: PathBuf,
+        /// Only print what would be stored.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// List stored projects and their apps.
+    List {
+        /// One JSON array: projects with their apps and ports per env.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Env values: show them (secrets masked), set one from stdin,
+    /// unset some.
+    Env {
+        #[command(subcommand)]
+        cmd: EnvCmd,
+    },
+    /// Remove a project from the store (the repo is untouched).
+    Remove { slug: String },
+    /// An app's settings: `app set <slug> <app> --env-policy …`.
+    App {
+        #[command(subcommand)]
+        cmd: AppCmd,
+    },
+    /// The store itself: move it to another Mac (`export` / `import`
+    /// with a passphrase), the recovery key (`seal` / `recover`).
+    Store {
+        #[command(subcommand)]
+        cmd: StoreCmd,
+    },
+    /// Give a project a short name to go by everywhere (sidebar, CLI,
+    /// stories), e.g. `issei alias payments-service-backend pay`.
+    Alias { slug: String, alias: String },
+    /// Check env hygiene across every project (exit 1 on errors).
+    Lint {
+        /// `{"findings": [...], "errors": n}`.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show the agents kludge's store knows and, with `--apply`, copy
+    /// them into the settings (local servers, ACP command; never claude).
+    Kludge {
+        #[arg(long)]
+        apply: bool,
+    },
+    /// What this machine has for the work half: the local model servers
+    /// asked, the ACP command looked up, kludge's store. `--apply` pins
+    /// *work: agent* when it is `auto` and only one kind is there (`acp`
+    /// on a machine without aalpaca or Ollama). The install script runs it.
+    Doctor {
+        #[arg(long)]
+        apply: bool,
+        /// The report as one JSON object.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Launch the apps of one or more projects headlessly, together;
+    /// Ctrl-C or SIGTERM stops them all and puts the `.env` files back.
+    /// `--profile` starts a saved run profile.
+    Launch {
+        /// Project slugs; several start as one set.
+        slugs: Vec<String>,
+        /// A saved run profile (its apps, env and mode; `--env` /
+        /// `--mode` override).
+        #[arg(long, short = 'p')]
+        profile: Option<String>,
+        #[arg(long)]
+        env: Option<crate::model::EnvName>,
+        #[arg(long)]
+        mode: Option<crate::model::Mode>,
+        /// Comma-separated app ids (default: every enabled app); one
+        /// project only.
+        #[arg(long, value_delimiter = ',')]
+        apps: Vec<String>,
+        /// Start even when pre-flight reports warnings.
+        #[arg(long)]
+        force: bool,
+        /// What to do with each app's own env file for this launch:
+        /// `replace` (issei's values only), `issei-wins` (the file
+        /// kept, issei's keys written over it) or `project-wins` (its
+        /// non-blank keys kept); over the apps' own and the setting.
+        #[arg(long, value_name = "POLICY")]
+        env_policy: Option<crate::model::EnvPolicy>,
+        /// Comma-separated app ids, as `planned` names them (`api`, or
+        /// `slug/api` when the launch spans projects): these run in
+        /// debug mode, the rest in run mode, in one launch. Not with
+        /// `--mode debug` (every app) or `--mode test`.
+        #[arg(long, value_delimiter = ',', value_name = "IDS")]
+        debug_apps: Vec<String>,
+        /// Debugged apps wait for a debugger before their first line
+        /// (debugpy `--wait-for-client`, node `--inspect-brk`); their
+        /// port may open after the ready timeout without failing it.
+        #[arg(long)]
+        debug_wait: bool,
+        /// One JSON event per line instead of text (`type`: preflight,
+        /// planned, env, pre, spawned, output, up, done, exited, fail,
+        /// debug_ready, debug_fail, all_up, launch_json, teardown, down).
+        #[arg(long)]
+        json: bool,
+        /// The same JSON event lines as `--json`, written to this file
+        /// (created or truncated, mode 0600); stdout keeps the text
+        /// unless `--json` is given too.
+        #[arg(long, value_name = "PATH")]
+        events: Option<PathBuf>,
+    },
+    /// Run profiles: a named set of apps with an env and a mode, started
+    /// with one pick on the Run tab or `issei launch --profile`.
+    Profile {
+        #[command(subcommand)]
+        cmd: ProfileCmd,
+    },
+    /// Merge a .env-style file (or stdin with `-`) into one env of an app.
+    Import {
+        slug: String,
+        app: String,
+        file: PathBuf,
+        #[arg(long, default_value = "local")]
+        env: crate::model::EnvName,
+    },
+    /// Undo a run that never ended (issei was killed): stop the apps it
+    /// left running and put back their `.env` files. A run whose issei
+    /// is still running is left alone.
+    Restore {
+        /// Say what would be done; change nothing.
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+        /// Only this run (an id from `--dry-run`); repeatable. A run
+        /// whose issei is alive is still skipped.
+        #[arg(long = "run", value_name = "ID")]
+        runs: Vec<i64>,
+    },
+    /// Stories (the work half): add from Jira or a file, find in Jira,
+    /// list, show, write the plan file, remove.
+    Story {
+        #[command(subcommand)]
+        cmd: StoryCmd,
+    },
+    /// The story API's bearer token: get it the way a story fetch
+    /// would (the store's while it is good, else fetched and kept) and
+    /// say its state, never the token itself; `set`, `clear` and
+    /// `test` manage the Jira token and the client secret.
+    Token {
+        #[command(subcommand)]
+        cmd: Option<TokenCmd>,
+        /// Fetch a new token even when the store's is still good.
+        #[arg(long)]
+        refresh: bool,
+        /// Write the bare token to stdout, for a pipe only (refused at
+        /// a terminal); the status line goes to stderr.
+        #[arg(long, conflicts_with = "json")]
+        print: bool,
+        /// `{"source":"cache"|"fetched","expires_at":<unix>|null,"expires_in":<secs>|null,"endpoint_host":"…"}`.
+        #[arg(long)]
+        json: bool,
+    },
+    /// The settings as the Settings tab lists them, by key
+    /// (`jira-url`, `token-client-id`, …): `get` shows (secrets masked),
+    /// `set` changes; a secret comes on stdin (`-`), never argv.
+    Settings {
+        #[command(subcommand)]
+        cmd: SettingsCmd,
+    },
+    #[command(hide = true, subcommand)]
+    Fake(crate::fake::Fake),
+}
+
+#[derive(Subcommand, Debug)]
+pub enum TokenCmd {
+    /// Store the Jira token (Cloud API token or Data Center PAT) or the
+    /// token endpoint's client secret, read from stdin: `-` is the
+    /// only value taken (a terminal prompts without echo).
+    #[command(group = clap::ArgGroup::new("which").required(true))]
+    Set {
+        /// The Jira token (*work: jira token*).
+        #[arg(long, group = "which")]
+        jira: bool,
+        /// The OAuth client secret (*token: client secret*); the cached
+        /// bearer token is dropped with it.
+        #[arg(long, group = "which")]
+        client_secret: bool,
+        /// Must be `-`: the value is read from stdin.
+        value: String,
+        /// `{"setting":"jira token"|"client secret","chars":<n>}`.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Forget the Jira token, the client secret and/or every cached
+    /// bearer token; no flag = all three.
+    Clear {
+        #[arg(long)]
+        jira: bool,
+        #[arg(long)]
+        client_secret: bool,
+        /// The cached bearer tokens in the store.
+        #[arg(long)]
+        cached: bool,
+        /// `{"jira_token_cleared":bool,"client_secret_cleared":bool,"cached_dropped":<n>}`.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Try the settings: the token (when a token endpoint is set), then
+    /// one story by KEY the way a fetch would (the story API, else
+    /// Jira), or Jira's `/myself` without a KEY. Prints the HTTP status
+    /// and what came back, never the story's text. Exit 1 when a step
+    /// fails.
+    Test {
+        /// A story key (or issue URL); the story API needs one.
+        key: Option<String>,
+        /// One object: `ok`, `source`, `site`, `token`, `call`, `found`, `error`.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum SettingsCmd {
+    /// One setting, or every one without a KEY; secrets masked.
+    Get {
+        key: Option<String>,
+        /// `{"key","label","kind","secret","value"}` (an array without a KEY).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Change one setting. `-` reads the value from stdin (a terminal
+    /// prompts; without echo for a secret); a secret takes nothing else.
+    Set {
+        key: String,
+        value: String,
+        /// The same object as `get`, plus `"set":true`.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum EnvCmd {
+    /// The env values of a project's apps, secrets masked unless
+    /// `--reveal`.
+    Show {
+        slug: String,
+        /// One app only.
+        #[arg(long)]
+        app: Option<String>,
+        /// One env only.
+        #[arg(long)]
+        env: Option<crate::model::EnvName>,
+        /// Print secret values instead of the mask.
+        #[arg(long)]
+        reveal: bool,
+        /// `[{"app","env","key","value","secret","masked"}]`.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Set (or create) one value; the value is read from stdin, never
+    /// from the command line (a terminal stdin is an error).
+    Set {
+        slug: String,
+        app: String,
+        env: crate::model::EnvName,
+        key: String,
+        /// Mark the key secret (masked) in every env of the app.
+        #[arg(long, conflicts_with = "plain")]
+        secret: bool,
+        /// Mark the key not secret in every env of the app.
+        #[arg(long)]
+        plain: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove keys from one env of an app, all or nothing.
+    Unset {
+        slug: String,
+        app: String,
+        env: crate::model::EnvName,
+        #[arg(required = true)]
+        keys: Vec<String>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ProfileCmd {
+    /// List the saved profiles.
+    List {
+        /// One JSON array: name, env, mode, apps.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Save (or replace) a profile from project slugs; `--apps` picks
+    /// within one project.
+    Save {
+        name: String,
+        #[arg(required = true)]
+        slugs: Vec<String>,
+        #[arg(long, default_value = "local")]
+        env: crate::model::EnvName,
+        #[arg(long, default_value = "run")]
+        mode: crate::model::Mode,
+        /// Comma-separated app ids (default: every enabled app); one
+        /// project only.
+        #[arg(long, value_delimiter = ',')]
+        apps: Vec<String>,
+    },
+    /// Delete a profile (the projects stay).
+    Rm { name: String },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum StoryCmd {
+    /// Add a story by Jira key or issue URL (fetched when a Jira token
+    /// is set), or from a text file (first line = summary).
+    Add {
+        reference: String,
+        #[arg(long)]
+        from_file: Option<PathBuf>,
+        /// Comma-separated project slugs the story is worked on in.
+        #[arg(long, value_delimiter = ',')]
+        repos: Vec<String>,
+    },
+    /// Look issues up in Jira without storing them: a key in any case
+    /// (`proj-2134`), an issue URL, `@<userid>` (the assignee: the
+    /// username on Server / Data Center, the email, name or account id
+    /// on Cloud) or `@me`. A search lists open issues (`--all` adds
+    /// done ones), newest updated first, at most 50; a known user with
+    /// none is an empty list. Exit 3 when there is no Jira URL / token
+    /// or Jira refuses it, 1 when the issue or user is not found.
+    Find {
+        query: String,
+        /// Include done issues in a search.
+        #[arg(long)]
+        all: bool,
+        /// One JSON array: `[{key, summary, status, type, assignee,
+        /// updated, url, stored}]`.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List stored stories with their state, repos and branches.
+    List {
+        /// One JSON array of stories.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print a story: text, state, repos, branches, transcript size.
+    Show {
+        key: String,
+        /// The story as one JSON object (with its text and notes).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Write the plan file (`.issei/<KEY>.md` in the story's first repo)
+    /// when it is not there yet, and print its path.
+    Plan {
+        key: String,
+        /// Rewrite it from the story even when it exists.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Remove a story and its transcript (repos and branches are untouched).
+    Remove { key: String },
+}
+
+pub fn main() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+    // A program's call (`--json`) never waits on a Keychain dialog: a
+    // read the item does not allow fails at once with the line that
+    // names `issei store unlock` (`db::key::Refused`).
+    crate::db::key::set_interactive(!crate::db::key::non_interactive(std::env::args_os()));
+    // A CLI call writes no log of its own, but keeps the retention
+    // rule for the file the TUI writes (the TUI sweeps as it runs).
+    if cli.command.is_some()
+        && let Ok(root) = crate::db::store_root()
+        && root.join("logs").is_dir()
+    {
+        crate::logs::sweep(&root.join("logs"));
+    }
+    match cli.command {
+        None => {
+            crate::db::set_quiet();
+            tui_main()
+        }
+        Some(Command::Story { cmd }) => story(cmd),
+        Some(Command::Token {
+            cmd,
+            refresh,
+            print,
+            json,
+        }) => token_cmd(cmd, refresh, print, json),
+        Some(Command::Settings { cmd }) => settings_cmd(cmd),
+        Some(Command::Add { path, dry_run }) => add(&path, dry_run),
+        Some(Command::List { json }) => list(json),
+        Some(Command::Env { cmd }) => env_cmd(cmd),
+        Some(Command::Lint { json }) => lint(json),
+        Some(Command::Kludge { apply }) => kludge(apply),
+        Some(Command::Doctor { apply, json }) => doctor(apply, json),
+        Some(Command::Launch {
+            slugs,
+            profile,
+            env,
+            mode,
+            apps,
+            force,
+            env_policy,
+            debug_apps,
+            debug_wait,
+            json,
+            events,
+        }) => launch(LaunchArgs {
+            slugs,
+            profile,
+            env,
+            mode,
+            apps,
+            force,
+            env_policy,
+            debug_apps,
+            debug_wait,
+            json,
+            events,
+        }),
+        Some(Command::App { cmd }) => app_cmd(cmd),
+        Some(Command::Store { cmd }) => store_cmd(cmd),
+        Some(Command::Profile { cmd }) => profile(cmd),
+        Some(Command::Import {
+            slug,
+            app,
+            file,
+            env,
+        }) => import(&slug, &app, &file, env),
+        Some(Command::Restore {
+            dry_run,
+            json,
+            runs,
+        }) => restore(dry_run, json, &runs),
+        Some(Command::Fake(f)) => crate::fake::run(f),
+        Some(Command::Remove { slug }) => {
+            let db = Db::open_default()?;
+            if db.delete_project(&slug)? {
+                println!("removed {slug}");
+            } else {
+                anyhow::bail!("no project `{slug}`");
+            }
+            Ok(())
+        }
+        Some(Command::Alias { slug, alias }) => {
+            let db = Db::open_default()?;
+            let new = db.rename_project(&slug, &alias)?;
+            println!("{slug} → {new}");
+            Ok(())
+        }
+    }
+}
+
+fn add(path: &std::path::Path, dry_run: bool) -> anyhow::Result<()> {
+    let db = Db::open_default()?;
+    let cfg = Config::load(&db)?;
+    let draft = crate::detect::scan(path, &cfg)?;
+    println!("{}  ({})", draft.name, draft.root.display());
+    for a in &draft.apps {
+        println!(
+            "  {:<18} {:<7} {:<8} {:<24} port {:<12} run: {}",
+            a.app_id,
+            a.kind.to_string(),
+            a.role.to_string(),
+            a.dir.display(),
+            match (&a.port_key, a.default_port) {
+                (Some(k), Some(p)) => format!("{k}={p}"),
+                (Some(k), None) => k.clone(),
+                _ => "-".into(),
+            },
+            a.run.join(" ")
+        );
+        if let Some(s) = &a.sample {
+            println!("  {:<18} sample: {}", "", s.display());
+        }
+    }
+    for n in &draft.notes {
+        println!("  note: {n}");
+    }
+    if dry_run {
+        return Ok(());
+    }
+    let (_, report) = crate::onboard::onboard(&db, draft)?;
+    println!(
+        "stored as `{}`: {} app(s), {} env value(s) seeded",
+        report.slug, report.apps, report.env_rows
+    );
+    Ok(())
+}
+
+fn import(
+    slug: &str,
+    app: &str,
+    file: &std::path::Path,
+    env: crate::model::EnvName,
+) -> anyhow::Result<()> {
+    let db = Db::open_default()?;
+    let project = db
+        .get_project(slug)?
+        .ok_or_else(|| anyhow::anyhow!("no project `{slug}`"))?;
+    let id = project
+        .apps
+        .iter()
+        .find(|a| a.app_id == app)
+        .and_then(|a| a.id)
+        .ok_or_else(|| anyhow::anyhow!("no app `{app}` in `{slug}`"))?;
+    let text = if file.as_os_str() == "-" {
+        let mut s = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut s)?;
+        s
+    } else {
+        std::fs::read_to_string(file)
+            .map_err(|e| anyhow::anyhow!("read {}: {e}", file.display()))?
+    };
+    let c = crate::envops::import_values(&db, id, env, &text)?;
+    println!(
+        "{slug}/{app} {env}: {} new key(s), {} value(s) changed, {} line(s) skipped",
+        c.added, c.changed, c.errors
+    );
+    Ok(())
+}
+
+fn list(json: bool) -> anyhow::Result<()> {
+    let db = Db::open_default()?;
+    let projects = db.list_projects()?;
+    if json {
+        let v: Vec<_> = projects
+            .iter()
+            .map(|p| cli_out::project_json(&db, p))
+            .collect();
+        print_json(&serde_json::Value::Array(v));
+        return Ok(());
+    }
+    if projects.is_empty() {
+        println!("no projects yet — `issei add <path>`");
+        return Ok(());
+    }
+    for p in projects {
+        println!("{}  ({})", p.slug, p.root.display());
+        for a in &p.apps {
+            println!(
+                "  {:<18} {:<7} {:<8} {}{}",
+                a.app_id,
+                a.kind.to_string(),
+                a.role.to_string(),
+                a.dir.display(),
+                if a.enabled { "" } else { "  [disabled]" }
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The app row id of `app` in `slug`.
+fn app_row(db: &Db, slug: &str, app: &str) -> anyhow::Result<i64> {
+    let project = db
+        .get_project(slug)?
+        .ok_or_else(|| anyhow::anyhow!("no project `{slug}`"))?;
+    project
+        .apps
+        .iter()
+        .find(|a| a.app_id == app)
+        .and_then(|a| a.id)
+        .ok_or_else(|| anyhow::anyhow!("no app `{app}` in `{slug}`"))
+}
+
+/// `env set`'s value: all of stdin less one trailing newline. A
+/// terminal stdin is a usage error: the value is never typed in the
+/// clear or passed on the command line.
+fn value_from_stdin() -> anyhow::Result<String> {
+    use std::io::{IsTerminal, Read};
+    let stdin = std::io::stdin();
+    if stdin.is_terminal() {
+        cli_out::usage(
+            "env set reads the value from stdin: pipe it, e.g. printf '%s' 'the value' | issei env set …",
+        );
+    }
+    let mut s = String::new();
+    stdin.lock().read_to_string(&mut s)?;
+    Ok(strip_one_newline(&s).to_string())
+}
+
+/// `s` without one trailing `\n` or `\r\n` (what `echo` and a heredoc
+/// add; a value that ends in a newline on purpose sends two).
+fn strip_one_newline(s: &str) -> &str {
+    s.strip_suffix("\r\n")
+        .or_else(|| s.strip_suffix('\n'))
+        .unwrap_or(s)
+}
+
+fn env_cmd(cmd: EnvCmd) -> anyhow::Result<()> {
+    let db = Db::open_default()?;
+    match cmd {
+        EnvCmd::Show {
+            slug,
+            app,
+            env,
+            reveal,
+            json,
+        } => {
+            let project = db
+                .get_project(&slug)?
+                .ok_or_else(|| anyhow::anyhow!("no project `{slug}`"))?;
+            if let Some(a) = &app
+                && !project.apps.iter().any(|x| &x.app_id == a)
+            {
+                anyhow::bail!("no app `{a}` in `{slug}`");
+            }
+            let rows = cli_out::env_rows(&db, &project, app.as_deref(), env, reveal)?;
+            if json {
+                print_json(&serde_json::to_value(&rows)?);
+                return Ok(());
+            }
+            for r in &rows {
+                println!(
+                    "{:<14} {:<5} {:<28} {}",
+                    r.app,
+                    r.env,
+                    r.key,
+                    if r.value.is_empty() {
+                        "(blank)"
+                    } else {
+                        &r.value
+                    }
+                );
+            }
+            Ok(())
+        }
+        EnvCmd::Set {
+            slug,
+            app,
+            env,
+            key,
+            secret,
+            plain,
+            json,
+        } => {
+            if !crate::envfile::is_valid_key(&key) {
+                anyhow::bail!(
+                    "`{key}` is not an env key (letters, digits and _, not starting with a digit)"
+                );
+            }
+            let id = app_row(&db, &slug, &app)?;
+            let value = value_from_stdin()?;
+            let existed = db.env_get(id, env, &key)?.is_some();
+            db.env_set_across(&[id], env, &key, &value)?;
+            if secret || plain {
+                db.env_set_secret(id, &key, secret)?;
+            }
+            let flag = db
+                .env_get(id, env, &key)?
+                .map(|v| v.secret)
+                .unwrap_or(false);
+            if json {
+                print_json(&serde_json::json!({
+                    "project": slug,
+                    "app": app,
+                    "env": env.as_str(),
+                    "key": key,
+                    "action": if existed { "set" } else { "created" },
+                    "secret": flag,
+                }));
+                return Ok(());
+            }
+            println!(
+                "{slug}/{app} {env} {key}: {}{}",
+                if existed { "set" } else { "created" },
+                if flag { " (secret)" } else { "" }
+            );
+            Ok(())
+        }
+        EnvCmd::Unset {
+            slug,
+            app,
+            env,
+            keys,
+            json,
+        } => {
+            let id = app_row(&db, &slug, &app)?;
+            match db.env_remove_many(id, env, &keys)? {
+                Ok(()) => {
+                    if json {
+                        print_json(&serde_json::json!({
+                            "project": slug,
+                            "app": app,
+                            "env": env.as_str(),
+                            "removed": keys,
+                        }));
+                        return Ok(());
+                    }
+                    println!("{slug}/{app} {env}: removed {}", keys.join(" "));
+                    Ok(())
+                }
+                Err(missing) => anyhow::bail!(
+                    "{slug}/{app} {env} has no {}; nothing removed",
+                    missing.join(", ")
+                ),
+            }
+        }
+    }
+}
+
+fn lint(json: bool) -> anyhow::Result<()> {
+    use crate::lint::Severity;
+    let db = Db::open_default()?;
+    let projects = db.list_projects()?;
+    let findings = crate::lint::lint(&db, &projects)?;
+    let errors = findings
+        .iter()
+        .filter(|f| f.severity == Severity::Error)
+        .count();
+    if json {
+        print_json(&serde_json::json!({
+            "findings": findings.iter().map(cli_out::finding_json).collect::<Vec<_>>(),
+            "errors": errors,
+        }));
+        if errors > 0 {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    for f in &findings {
+        println!(
+            "{:<5} {:<18} {}/{} {:<5} {:<24} {}",
+            match f.severity {
+                Severity::Error => "error",
+                Severity::Warn => "warn",
+            },
+            f.kind.label(),
+            f.project,
+            f.app_id,
+            f.env.map(|e| e.as_str()).unwrap_or("-"),
+            f.key.clone().unwrap_or_default(),
+            f.detail
+        );
+    }
+    println!("{} finding(s), {errors} error(s)", findings.len());
+    if errors > 0 {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+fn doctor(apply: bool, json: bool) -> anyhow::Result<()> {
+    use std::io::IsTerminal;
+
+    use crate::work::doctor::{self, Verdict};
+    let db = Db::open_default()?;
+    let mut cfg = Config::load(&db)?;
+    let rt = tokio::runtime::Runtime::new()?;
+    let report = rt.block_on(doctor::report(&cfg.work));
+    let verdict = doctor::verdict(&report);
+    let mut applied = false;
+    if apply && let Verdict::Set(to, _) = &verdict {
+        cfg.work.agent = to.clone();
+        cfg.save(&db)?;
+        applied = true;
+    }
+    // This issei opened the store and did its work: the post-check of
+    // an upgrade, and the plaintext kept for a rollback can go. Only
+    // when asked (`--apply`, what install.sh runs) or by a person at a
+    // terminal: a program's `doctor --json` is a status query (Pluck's
+    // recovery status, in the background) and deletes nothing, it
+    // reports `store.rollback` instead.
+    let cleared = if apply || (!json && std::io::stdout().is_terminal()) {
+        crate::db::upgrade::clear_rollback(db.root())?
+    } else {
+        None
+    };
+    if json {
+        let mut v = cli_out::doctor_json(&report, &verdict, applied);
+        v["store"] = cli_out::store_json(db.root());
+        v["store"]["rollback_deleted"] = serde_json::json!(cleared);
+        print_json(&v);
+        return Ok(());
+    }
+    for l in doctor::lines(&report, &verdict, applied) {
+        println!("{l}");
+    }
+    println!("{}", cli_out::store_line(db.root()));
+    if let Some(p) = cleared {
+        println!(
+            "store: the plaintext copy from before the migration ({}) is deleted",
+            p.display()
+        );
+    }
+    Ok(())
+}
+
+fn kludge(apply: bool) -> anyhow::Result<()> {
+    let db = Db::open_default()?;
+    let mut cfg = Config::load(&db)?;
+    let source = crate::work::kludge_cli::Source::from(&cfg.work);
+    let Some(agents) = crate::work::kludge::agents_via(&cfg.work)? else {
+        println!("no kludge here (no `kludge` on PATH, no store)");
+        return Ok(());
+    };
+    println!("kludge: {}", source.describe());
+    if agents.is_empty() {
+        println!("no agents configured there");
+    }
+    for a in &agents {
+        let what = if a.kind == "acp" {
+            a.command.join(" ")
+        } else {
+            format!("{} {}", a.endpoint, a.model).trim().to_string()
+        };
+        println!("  {:<10} {:<7} {what}", a.name, a.kind);
+    }
+    let lines = crate::work::kludge::apply(&mut cfg.work, &agents);
+    if lines.is_empty() {
+        println!("the settings match already");
+    } else if apply {
+        cfg.work.kludge_agents_imported = true;
+        cfg.save(&db)?;
+        for l in &lines {
+            println!("set {l}");
+        }
+    } else {
+        for l in &lines {
+            println!("would set {l}");
+        }
+        println!("(--apply writes them)");
+    }
+    Ok(())
+}
+
+#[derive(Subcommand, Debug)]
+pub enum AppCmd {
+    /// Change an app's settings (its env policy, venv, run and debug
+    /// commands); prints the app's env policy (the stored one and the
+    /// one a launch would use), its venv setting and its commands.
+    Set {
+        slug: String,
+        app: String,
+        /// `replace`, `issei-wins`, `project-wins`, or `inherit` to
+        /// use the *env policy* setting again.
+        #[arg(long, value_name = "POLICY")]
+        env_policy: Option<String>,
+        /// The Python venv the app's commands run in: a path (relative
+        /// to the app's dir, or absolute), `off`, or `auto` to look for
+        /// one again (`.venv`, `venv`, or a dir with bin/activate and
+        /// pyvenv.cfg, from the command's dir up to the project root).
+        #[arg(long, value_name = "PATH|off|auto")]
+        venv: Option<String>,
+        /// `on`: run the commands through the venv's bin/activate
+        /// (`/bin/sh -c '. "$0/bin/activate" && exec "$@"'`) instead of
+        /// setting VIRTUAL_ENV / PATH; `off`: only when the venv has no
+        /// pyvenv.cfg (the default).
+        #[arg(long, value_name = "on|off")]
+        venv_activate: Option<String>,
+        /// The run command, one shell-style line (`'python server.py
+        /// --port {port}'`; quotes group, no shell runs it).
+        #[arg(long, value_name = "CMD", allow_hyphen_values = true)]
+        run: Option<String>,
+        /// The debug command, the same way (`{debug_port}` is the port
+        /// issei picks); `''` clears it, so a debug launch derives one
+        /// from a Python run command.
+        #[arg(long, value_name = "CMD", allow_hyphen_values = true)]
+        debug: Option<String>,
+        /// `{"project","app","env_policy","env_policy_effective","venv","venv_activate","run","debug"}`.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+fn app_cmd(cmd: AppCmd) -> anyhow::Result<()> {
+    use crate::model::EnvPolicy;
+    let db = Db::open_default()?;
+    match cmd {
+        AppCmd::Set {
+            slug,
+            app,
+            env_policy,
+            venv,
+            venv_activate,
+            run,
+            debug,
+            json,
+        } => {
+            use crate::model::{DebugKind, shell_join, shell_split};
+            let run = run.map(|r| shell_split(&r));
+            if run.as_ref().is_some_and(|r| r.is_empty()) {
+                cli_out::usage("--run: an empty command (name the program and its arguments)");
+            }
+            let debug = debug.map(|d| shell_split(&d));
+            let venv_activate = match venv_activate.as_deref().map(str::trim) {
+                None => None,
+                Some("on" | "true" | "yes" | "1") => Some(true),
+                Some("off" | "false" | "no" | "0") => Some(false),
+                Some(v) => cli_out::usage(&format!("--venv-activate {v}: on or off")),
+            };
+            let policy = match env_policy.as_deref().map(str::trim) {
+                None => None,
+                Some("inherit") | Some("") => Some(None),
+                Some(p) => match p.parse::<EnvPolicy>() {
+                    Ok(p) => Some(Some(p)),
+                    Err(_) => cli_out::usage(&format!(
+                        "--env-policy {p}: one of replace, issei-wins, project-wins, inherit"
+                    )),
+                },
+            };
+            let project = db
+                .get_project(&slug)?
+                .ok_or_else(|| anyhow::anyhow!("no project `{slug}`"))?;
+            let mut a = project
+                .apps
+                .into_iter()
+                .find(|a| a.app_id == app)
+                .ok_or_else(|| anyhow::anyhow!("no app `{app}` in `{slug}`"))?;
+            let mut changed = false;
+            if let Some(p) = policy {
+                a.env_policy = p;
+                changed = true;
+            }
+            if let Some(v) = &venv {
+                a.venv = v.parse().unwrap_or_default();
+                changed = true;
+            }
+            if let Some(on) = venv_activate {
+                a.venv_activate = on;
+                changed = true;
+            }
+            if let Some(r) = run {
+                a.run = r;
+                changed = true;
+            }
+            if let Some(d) = debug {
+                // The adapter follows the command when none is set.
+                if a.debug_kind == DebugKind::None {
+                    a.debug_kind = crate::launch::debugcmd::infer_kind(&d);
+                }
+                a.debug = d;
+                changed = true;
+            }
+            if changed {
+                db.update_app(&a)?;
+            }
+            let cfg = Config::load(&db)?;
+            let effective = a.env_policy.unwrap_or_else(|| cfg.env_policy_value());
+            if json {
+                print_json(&serde_json::json!({
+                    "project": slug,
+                    "app": app,
+                    "env_policy": a.env_policy.map(|p| p.to_string()),
+                    "env_policy_effective": effective.to_string(),
+                    "venv": a.venv.to_string(),
+                    "venv_activate": a.venv_activate,
+                    "run": a.run,
+                    "debug": a.debug,
+                }));
+            } else {
+                match a.env_policy {
+                    Some(p) => println!("{slug}/{app}: env policy {p}"),
+                    None => println!("{slug}/{app}: env policy {effective} (the setting)"),
+                }
+                println!(
+                    "{slug}/{app}: venv {}{}",
+                    a.venv,
+                    if a.venv_activate {
+                        ", via bin/activate"
+                    } else {
+                        ""
+                    }
+                );
+                println!("{slug}/{app}: run {}", shell_join(&a.run));
+                if a.debug.is_empty() {
+                    println!(
+                        "{slug}/{app}: debug (none; a debug launch derives one from a Python run command)"
+                    );
+                } else {
+                    println!("{slug}/{app}: debug {}", shell_join(&a.debug));
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+#[derive(Subcommand, Debug)]
+pub enum StoreCmd {
+    /// Write a copy of the store encrypted with a passphrase (asked
+    /// twice on a terminal; one line on stdin otherwise; 12+ chars).
+    /// The file is 0600; this Mac's key is never in it.
+    Export {
+        file: PathBuf,
+        /// `{"file","tables","rows"}`.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Take such a copy as this Mac's store, re-encrypted under this
+    /// Mac's own key. Refuses a store with data unless `--replace`,
+    /// which keeps the current one aside, still encrypted.
+    Import {
+        file: PathBuf,
+        #[arg(long)]
+        replace: bool,
+        /// Project roots that start with OLD get NEW there (repeatable).
+        #[arg(long, value_name = "OLD=NEW")]
+        rewrite: Vec<crate::db::transfer::Rewrite>,
+        /// `{"file","tables","rows","replaced","missing_roots":[{"project","root"}]}`.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Seal the store key to the recovery recipient
+    /// (~/.config/dhishumb/recovery.pub); `--check` only reports.
+    Seal {
+        #[arg(long)]
+        check: bool,
+        /// `{"recovery":"sealed"|"stale"|"none","recipient","sealed_to","blob"}`.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Put the store key back into this Mac's Keychain from the sealed
+    /// copy, with the recovery secret (asked on a terminal; one line on
+    /// stdin otherwise).
+    Recover {
+        /// `{"account","changed"}`.
+        #[arg(long)]
+        json: bool,
+    },
+    /// The dry run of the next open, for the installer: the store as it
+    /// is, whether this build reads its key (read or made here, in the
+    /// foreground), who has it open, and what the next open would do
+    /// (encrypt, migrate the schema, keep a copy first). The plaintext
+    /// migration is tried on a scratch copy and thrown away; nothing
+    /// else changes. Exit 1 when something stands in the way.
+    Check {
+        /// `{"path","exists","encrypted","schema","schema_wanted","tables","rows","key_account","key_readable","key_error","holders":[{"pid","what"}],"dry_run","would_encrypt","would_migrate_schema","backup","rollback","ok","reason"}`.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Let this build of issei read the store key: opens the store once
+    /// with the Keychain allowed to ask. A rebuilt issei is a new binary
+    /// to the Keychain and gets one dialog (answer "Always Allow");
+    /// install.sh takes it for you, this does the same by hand.
+    Unlock,
+}
+
+/// A passphrase or a secret, never from argv or env: one line from
+/// stdin when stdin is not a terminal (a program driving issei), else
+/// from `/dev/tty` with echo off, asked again when `confirm` says so.
+fn secret_input(prompt: &str, confirm: Option<&str>) -> anyhow::Result<String> {
+    use std::io::{BufRead, IsTerminal, Write};
+    if !std::io::stdin().is_terminal() {
+        let mut line = String::new();
+        std::io::stdin().lock().read_line(&mut line)?;
+        return Ok(strip_one_newline(&line).to_string());
+    }
+    let ask = |prompt: &str| -> anyhow::Result<String> {
+        use nix::sys::termios::{LocalFlags, SetArg, tcgetattr, tcsetattr};
+        let mut tty = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/tty")
+            .map_err(|e| anyhow::anyhow!("open /dev/tty: {e}"))?;
+        let saved = tcgetattr(&tty)?;
+        let mut quiet = saved.clone();
+        quiet.local_flags.remove(LocalFlags::ECHO);
+        tcsetattr(&tty, SetArg::TCSANOW, &quiet)?;
+        write!(tty, "{prompt}: ")?;
+        tty.flush()?;
+        let mut line = String::new();
+        let read = std::io::BufReader::new(&tty).read_line(&mut line);
+        let _ = tcsetattr(&tty, SetArg::TCSANOW, &saved);
+        let _ = writeln!(tty);
+        read?;
+        Ok(strip_one_newline(&line).to_string())
+    };
+    let first = ask(prompt)?;
+    if let Some(again) = confirm
+        && ask(again)? != first
+    {
+        cli_out::usage("the two passphrases differ");
+    }
+    Ok(first)
+}
+
+fn store_cmd(cmd: StoreCmd) -> anyhow::Result<()> {
+    use crate::db::{recovery, transfer};
+    let root = crate::db::store_root()?;
+    match cmd {
+        StoreCmd::Export { file, json } => {
+            let pass = secret_input("passphrase for the export", Some("again"))?;
+            if let Err(e) = transfer::check_passphrase(&pass) {
+                cli_out::usage(&format!("store export: {e}"));
+            }
+            let db = Db::open(&root)?;
+            let e = transfer::export(&db, &file, &pass)?;
+            if json {
+                print_json(
+                    &serde_json::json!({"file": e.file, "tables": e.tables, "rows": e.rows}),
+                );
+            } else {
+                println!(
+                    "exported: {} ({} table(s), {} row(s))",
+                    e.file.display(),
+                    e.tables,
+                    e.rows
+                );
+            }
+            Ok(())
+        }
+        StoreCmd::Import {
+            file,
+            replace,
+            rewrite,
+            json,
+        } => {
+            let pass = secret_input("passphrase of the export", None)?;
+            let i = transfer::import(&root, &file, &pass, replace, &rewrite)?;
+            if json {
+                print_json(&serde_json::json!({
+                    "file": i.file, "tables": i.tables, "rows": i.rows,
+                    "replaced": i.replaced,
+                    "missing_roots": i.missing_roots.iter().map(|(p, r)| serde_json::json!({"project": p, "root": r})).collect::<Vec<_>>(),
+                }));
+            } else {
+                println!(
+                    "imported: {} ({} table(s), {} row(s))",
+                    i.file.display(),
+                    i.tables,
+                    i.rows
+                );
+                if let Some(a) = &i.replaced {
+                    println!("replaced: the store that was here is at {}", a.display());
+                }
+                if !i.missing_roots.is_empty() {
+                    println!("projects whose directory is missing on this Mac:");
+                    for (slug, r) in &i.missing_roots {
+                        println!("  {slug:<16} {}", r.display());
+                    }
+                    println!("(clone them there, or import again with --rewrite OLD=NEW)");
+                }
+            }
+            Ok(())
+        }
+        StoreCmd::Seal { check, json } => {
+            if !check {
+                if recovery::recipient().is_none() {
+                    anyhow::bail!(
+                        "store seal: no recovery key (put its public half in ~/.config/dhishumb/recovery.pub)"
+                    );
+                }
+                let k = crate::db::key::load(&root)?.ok_or_else(|| {
+                    anyhow::anyhow!("store seal: this Mac's Keychain has no key for the store")
+                })?;
+                recovery::seal(&root, &k)?;
+            }
+            let st = recovery::status(&root);
+            if json {
+                print_json(&cli_out::recovery_json(&st));
+            } else {
+                println!("{}", st.line());
+            }
+            Ok(())
+        }
+        StoreCmd::Check { json } => {
+            let c = crate::db::upgrade::check(&root)?;
+            if json {
+                print_json(&serde_json::to_value(&c)?);
+            } else {
+                for l in c.lines() {
+                    println!("{l}");
+                }
+            }
+            if !c.ok {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
+        StoreCmd::Unlock => {
+            // No `--json` here, so the Keychain may ask; a refusal is the
+            // `key::Refused` line, exit 1.
+            let db = Db::open(&root)?;
+            println!(
+                "unlocked: this build of issei reads the store key (account {})",
+                crate::db::key::account_for(db.root())
+            );
+            Ok(())
+        }
+        StoreCmd::Recover { json } => {
+            let secret = secret_input("recovery secret (AGE-SECRET-KEY-1...)", None)?;
+            if !secret.trim().starts_with("AGE-SECRET-KEY-1") {
+                cli_out::usage("store recover: not an age secret key (AGE-SECRET-KEY-1...)");
+            }
+            let r = recovery::recover(&root, &secret)?;
+            if json {
+                print_json(&serde_json::json!({"account": r.account, "changed": r.changed}));
+            } else if r.changed {
+                println!(
+                    "recovered: the store key is in this Mac's Keychain (account {})",
+                    r.account
+                );
+            } else {
+                println!(
+                    "recovered: nothing to do, this Mac's Keychain key already opens the store"
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+fn restore(dry_run: bool, json: bool, only: &[i64]) -> anyhow::Result<()> {
+    use crate::launch::envwrite;
+    let db = Db::open_default()?;
+    let cfg = Config::load(&db)?;
+    let only = (!only.is_empty()).then_some(only);
+    let r = if dry_run {
+        envwrite::restore_dry_run(&db, only)?
+    } else {
+        envwrite::restore_runs(
+            &db,
+            std::time::Duration::from_secs(cfg.timeouts.term_grace_secs.max(1)),
+            only,
+        )?
+    };
+    if json {
+        print_json(&cli_out::restore_json(&r, dry_run));
+    } else if r.runs.is_empty() {
+        println!("nothing to restore");
+    } else {
+        for e in &r.errors {
+            eprintln!("{e}");
+        }
+        if dry_run {
+            for p in &r.runs {
+                println!("{}", cli_out::run_plan_text(p));
+            }
+            println!("{}", r.dry_line());
+        } else {
+            println!("{}", r.line());
+        }
+    }
+    // A file that could not be put back is a failure (its run stays
+    // open), whatever else went right.
+    if !r.errors.is_empty() {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+/// The projects and app ids a launch names: a profile's apps (grouped
+/// by project, in its order), then the slugs given (every enabled app,
+/// or `--apps` within one project).
+fn launch_selection(
+    db: &Db,
+    slugs: &[String],
+    profile: Option<&crate::model::Profile>,
+    apps: &[String],
+) -> anyhow::Result<Vec<(crate::model::Project, Vec<String>)>> {
+    if slugs.len() > 1 && !apps.is_empty() {
+        anyhow::bail!("--apps picks within one project; name one slug");
+    }
+    let mut out: Vec<(crate::model::Project, Vec<String>)> = Vec::new();
+    if let Some(p) = profile {
+        for (slug, app) in &p.apps {
+            let i = match out.iter().position(|(pr, _)| &pr.slug == slug) {
+                Some(i) => i,
+                None => {
+                    let pr = db.get_project(slug)?.ok_or_else(|| {
+                        anyhow::anyhow!("profile {}: no project `{slug}`", p.name)
+                    })?;
+                    out.push((pr, Vec::new()));
+                    out.len() - 1
+                }
+            };
+            if !out[i].0.apps.iter().any(|a| &a.app_id == app) {
+                anyhow::bail!("profile {}: {slug} has no app `{app}`", p.name);
+            }
+            out[i].1.push(app.clone());
+        }
+    }
+    for slug in slugs {
+        if out.iter().any(|(pr, _)| &pr.slug == slug) {
+            continue;
+        }
+        let pr = db
+            .get_project(slug)?
+            .ok_or_else(|| anyhow::anyhow!("no project `{slug}`"))?;
+        out.push((pr, apps.to_vec()));
+    }
+    if out.is_empty() {
+        anyhow::bail!("name project slugs or --profile <name>");
+    }
+    Ok(out)
+}
+
+/// `issei launch`'s flags.
+struct LaunchArgs {
+    slugs: Vec<String>,
+    profile: Option<String>,
+    env: Option<crate::model::EnvName>,
+    mode: Option<crate::model::Mode>,
+    apps: Vec<String>,
+    force: bool,
+    env_policy: Option<crate::model::EnvPolicy>,
+    debug_apps: Vec<String>,
+    debug_wait: bool,
+    json: bool,
+    events: Option<PathBuf>,
+}
+
+/// Where a headless launch's lines go: stdout (text, or JSON with
+/// `--json`) and, with `--events`, the JSON lines to a 0600 file too.
+struct Sink {
+    json: bool,
+    tty: bool,
+    file: Option<(PathBuf, std::fs::File)>,
+}
+
+impl Sink {
+    /// Open the events file: created or truncated, 0600 from its
+    /// creation (and set so when it was there, before a line is in it).
+    fn open_events(path: &std::path::Path) -> anyhow::Result<std::fs::File> {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|e| anyhow::anyhow!("--events {}: {e}", path.display()))?;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| anyhow::anyhow!("--events {}: {e}", path.display()))?;
+        Ok(f)
+    }
+
+    /// One line: `text` on stdout unless `--json`, `value` on stdout
+    /// with `--json` and in the events file. Only stdout's error comes
+    /// back (its reader went away); the file's is said once on stderr
+    /// and the file is dropped, the run goes on.
+    fn line(&mut self, value: &serde_json::Value, text: &str) -> std::io::Result<()> {
+        use std::io::Write;
+        if let Some((path, f)) = &mut self.file
+            && let Err(e) = writeln!(f, "{value}")
+        {
+            eprintln!(
+                "issei: --events {}: {e}; no more events are written there",
+                path.display()
+            );
+            self.file = None;
+        }
+        let mut out = std::io::stdout().lock();
+        if self.json {
+            writeln!(out, "{value}")
+        } else {
+            writeln!(out, "{text}")
+        }
+    }
+
+    fn event(&mut self, ev: &crate::launch::RunEvent) -> std::io::Result<()> {
+        let text = if self.json {
+            String::new()
+        } else {
+            cli_out::run_event_text(ev, self.tty)
+        };
+        self.line(&cli_out::run_event_json(ev), &text)
+    }
+
+    fn stopping(&mut self, sig: &str) {
+        let _ = self.line(
+            &serde_json::json!({"type": "stopping", "signal": sig}),
+            &format!("issei: {sig}: stopping…"),
+        );
+    }
+}
+
+fn launch(args: LaunchArgs) -> anyhow::Result<()> {
+    use std::io::IsTerminal;
+
+    use crate::launch::{RunEvent, plan, ports, preflight};
+    use crate::model::Mode;
+    let LaunchArgs {
+        slugs,
+        profile,
+        env,
+        mode,
+        apps,
+        force,
+        env_policy,
+        debug_apps,
+        debug_wait,
+        json,
+        events,
+    } = args;
+    let debug_apps: Vec<String> = debug_apps
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !debug_apps.is_empty() && matches!(mode, Some(Mode::Debug | Mode::Test)) {
+        cli_out::usage(
+            "--debug-apps picks the debugged apps of a run; not with --mode debug (every app) or --mode test",
+        );
+    }
+    let db = Db::open_default()?;
+    let cfg = Config::load(&db)?;
+    let profile = match profile.as_deref() {
+        Some(name) => Some(
+            db.get_profile(name)?
+                .ok_or_else(|| anyhow::anyhow!("no profile `{name}` (issei profile list)"))?,
+        ),
+        None => None,
+    };
+    let env = env
+        .or(profile.as_ref().map(|p| p.env))
+        .unwrap_or(crate::model::EnvName::Local);
+    // With `--debug-apps` the rest run; else the flag, the profile's, run.
+    let mode = if debug_apps.is_empty() {
+        mode.or(profile.as_ref().map(|p| p.mode))
+            .unwrap_or(Mode::Run)
+    } else {
+        Mode::Run
+    };
+    let projects = launch_selection(&db, &slugs, profile.as_ref(), &apps)?;
+    let selection: Vec<(&crate::model::Project, &[String])> = projects
+        .iter()
+        .map(|(p, ids)| (p, ids.as_slice()))
+        .collect();
+    let opts = plan::Opts {
+        policy: env_policy,
+        debug_apps: debug_apps.clone(),
+        debug_wait,
+        // A run profile starts in its order, each app once the one
+        // before it is up.
+        order: profile.as_ref().map(|p| p.apps.clone()),
+    };
+    let plan = plan::build_many_opts(&db, &cfg, &selection, env, mode, &opts, &ports::is_free)?;
+    let unknown: Vec<&String> = debug_apps
+        .iter()
+        .filter(|id| !plan.apps.iter().any(|a| &a.app_id == *id))
+        .collect();
+    if !unknown.is_empty() {
+        cli_out::usage(&format!(
+            "--debug-apps: no app {} in this launch (its apps: {})",
+            unknown
+                .iter()
+                .map(|s| format!("`{s}`"))
+                .collect::<Vec<_>>()
+                .join(", "),
+            plan.apps
+                .iter()
+                .map(|a| a.app_id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    let mut sink = Sink {
+        json,
+        tty: std::io::stdout().is_terminal(),
+        file: match &events {
+            Some(p) => Some((p.clone(), Sink::open_events(p)?)),
+            None => None,
+        },
+    };
+    let findings = preflight::check(&plan, &ports::is_free);
+    for f in &findings {
+        let text = format!(
+            "{:<5} {:<16} {}",
+            f.level.as_str(),
+            f.app_id.clone().unwrap_or_default(),
+            f.text
+        );
+        let _ = sink.line(&cli_out::preflight_json(f), &text);
+    }
+    if preflight::has_errors(&findings) {
+        anyhow::bail!("pre-flight failed");
+    }
+    if preflight::has_warnings(&findings) && !force {
+        anyhow::bail!("pre-flight has warnings; pass --force to start anyway");
+    }
+    let tty = sink.tty;
+    let root = db.root().to_path_buf();
+    drop(db);
+    let rt = tokio::runtime::Runtime::new()?;
+    rt.block_on(async move {
+        use tokio::signal::unix::{SignalKind, signal};
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let sup = crate::launch::spawn_supervisor(root, tx);
+        // SIGTERM (a parent that stops us, `kill`) tears down like Ctrl-C:
+        // every child group is killed and every .env put back.
+        let mut term = signal(SignalKind::terminate())?;
+        let mut hup = signal(SignalKind::hangup())?;
+        // The program that started us going away is a hang-up too: its
+        // death re-parents us (ppid changes), or the pipe it read our
+        // events from closes. Either way: tear down and restore.
+        let parent = nix::unistd::getppid();
+        let mut watch = tokio::time::interval(std::time::Duration::from_millis(500));
+        watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        sup.launch(plan, cfg);
+        let mut failed = false;
+        let mut stopping = false;
+        loop {
+            tokio::select! {
+                _ = watch.tick(), if !stopping => {
+                    if nix::unistd::getppid() != parent {
+                        sink.stopping("parent exited");
+                        stopping = true;
+                        sup.stop();
+                    } else if !tty && stdout_closed() {
+                        sink.stopping("stdout closed");
+                        stopping = true;
+                        sup.stop();
+                    }
+                }
+                _ = tokio::signal::ctrl_c(), if !stopping => {
+                    sink.stopping("SIGINT");
+                    stopping = true;
+                    sup.stop();
+                }
+                _ = term.recv(), if !stopping => {
+                    sink.stopping("SIGTERM");
+                    stopping = true;
+                    sup.stop();
+                }
+                _ = hup.recv(), if !stopping => {
+                    sink.stopping("SIGHUP");
+                    stopping = true;
+                    sup.stop();
+                }
+                ev = rx.recv() => {
+                    let Some(ev) = ev else { break };
+                    // Written, not printed: a reader that went away
+                    // (EPIPE) must tear the run down, not panic past
+                    // the restore.
+                    if sink.event(&ev).is_err() && !stopping {
+                        sink.stopping("stdout closed");
+                        stopping = true;
+                        sup.stop();
+                    }
+                    match &ev {
+                        RunEvent::Failed { .. } => failed = true,
+                        RunEvent::AllReady => {
+                            if mode == Mode::Test {
+                                sup.stop();
+                                stopping = true;
+                            }
+                        }
+                        RunEvent::Stopped { .. } => break,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let _ = sup.shutdown().await;
+        if failed {
+            std::process::exit(1);
+        }
+        Ok(())
+    })
+}
+
+/// Whether nobody reads our stdout any more: the pipe's other end is
+/// closed, which `poll` reports as a hang-up (macOS) or an error
+/// (Linux) when asked whether the pipe is writable; asked for nothing,
+/// macOS says nothing. A terminal or a file never says so.
+fn stdout_closed() -> bool {
+    use std::os::fd::AsFd;
+
+    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+    let out = std::io::stdout();
+    let mut fds = [PollFd::new(out.as_fd(), PollFlags::POLLOUT)];
+    match poll(&mut fds, PollTimeout::ZERO) {
+        Ok(n) if n > 0 => fds[0].revents().is_some_and(|r| {
+            r.intersects(PollFlags::POLLERR | PollFlags::POLLHUP | PollFlags::POLLNVAL)
+        }),
+        _ => false,
+    }
+}
+
+fn tui_main() -> anyhow::Result<()> {
+    crate::tui::host::run_tui()
+}
+
+fn profile(cmd: ProfileCmd) -> anyhow::Result<()> {
+    let db = Db::open_default()?;
+    match cmd {
+        ProfileCmd::List { json } => {
+            let all = db.list_profiles()?;
+            if json {
+                print_json(&serde_json::Value::Array(
+                    all.iter().map(cli_out::profile_json).collect(),
+                ));
+                return Ok(());
+            }
+            if all.is_empty() {
+                println!("no profiles (issei profile save <name> <slugs…>, or p on the Run tab)");
+            }
+            for p in all {
+                let apps: Vec<String> = p.apps.iter().map(|(s, a)| format!("{s}/{a}")).collect();
+                println!(
+                    "{:<16} {:<6} {:<6} {}",
+                    p.name,
+                    p.env,
+                    p.mode,
+                    apps.join(" ")
+                );
+            }
+            Ok(())
+        }
+        ProfileCmd::Save {
+            name,
+            slugs,
+            env,
+            mode,
+            apps,
+        } => {
+            let projects = launch_selection(&db, &slugs, None, &apps)?;
+            let mut pairs = Vec::new();
+            for (p, ids) in &projects {
+                let ids: Vec<String> = if ids.is_empty() {
+                    p.apps
+                        .iter()
+                        .filter(|a| a.enabled)
+                        .map(|a| a.app_id.clone())
+                        .collect()
+                } else {
+                    for id in ids {
+                        if !p.apps.iter().any(|a| &a.app_id == id) {
+                            anyhow::bail!("{} has no app `{id}`", p.slug);
+                        }
+                    }
+                    ids.clone()
+                };
+                pairs.extend(ids.into_iter().map(|id| (p.slug.clone(), id)));
+            }
+            let mut profile = crate::model::Profile {
+                id: None,
+                name,
+                env,
+                mode,
+                apps: pairs,
+                created_at: String::new(),
+                default: false,
+            };
+            db.save_profile(&mut profile)?;
+            println!(
+                "{}: {} app(s), {} {}",
+                profile.name,
+                profile.apps.len(),
+                profile.env,
+                profile.mode
+            );
+            Ok(())
+        }
+        ProfileCmd::Rm { name } => {
+            if db.delete_profile(&name)? {
+                println!("deleted {name}");
+                Ok(())
+            } else {
+                anyhow::bail!("no profile `{name}`")
+            }
+        }
+    }
+}
+
+fn story(cmd: StoryCmd) -> anyhow::Result<()> {
+    use crate::{
+        model::{Story, StoryRepo, StorySource},
+        work::jira,
+    };
+    let db = Db::open_default()?;
+    let cfg = Config::load(&db)?;
+    match cmd {
+        StoryCmd::Add {
+            reference,
+            from_file,
+            repos,
+        } => {
+            let r = jira::parse_ref(&reference)
+                .ok_or_else(|| anyhow::anyhow!("`{reference}` is not a Jira key or issue URL"))?;
+            let mut s = Story::new(r.key.clone());
+            let site = jira::site(&cfg.work, &r);
+            if let Some(b) = &site {
+                s.url = Some(format!("{b}/browse/{}", r.key));
+            }
+            if let Some(f) = &from_file {
+                let text = std::fs::read_to_string(f)?;
+                let (summary, description) = crate::tui::views::stories::parse_story_text(&text);
+                s.summary = summary;
+                s.description = description;
+                s.source = StorySource::Manual;
+            } else if let Ok(src) = crate::work::story_api::source(&cfg.work, &r) {
+                let rt = tokio::runtime::Runtime::new()?;
+                let f = rt.block_on(crate::work::story_api::fetch(
+                    &cfg.work,
+                    &src,
+                    &r.key,
+                    Some(db.root()),
+                ))?;
+                s.summary = f.summary;
+                s.description = f.description;
+                s.status = f.status;
+                s.issue_type = f.issue_type;
+                s.url = Some(f.url);
+                s.source = StorySource::Jira;
+                s.fetched_at = Some(crate::db::now());
+            } else {
+                anyhow::bail!(
+                    "no Jira URL / token in settings: pass --from-file <text> (first line = summary)"
+                );
+            }
+            for slug in &repos {
+                let p = db
+                    .get_project(slug)?
+                    .ok_or_else(|| anyhow::anyhow!("no project `{slug}`"))?;
+                s.repos.push(StoryRepo {
+                    project_id: p.id.unwrap_or_default(),
+                    slug: p.slug,
+                    root: p.root,
+                    branch: None,
+                });
+            }
+            db.insert_story(&mut s)?;
+            println!(
+                "{}: {} ({} repo(s))",
+                s.key,
+                if s.summary.is_empty() {
+                    "(no summary)"
+                } else {
+                    &s.summary
+                },
+                s.repos.len()
+            );
+            Ok(())
+        }
+        StoryCmd::Find { query, all, json } => {
+            use crate::work::find;
+            let q = find::parse_query(&query).unwrap_or_else(|| {
+                cli_out::usage(&format!(
+                    "`{query}` is not a Jira key (PROJ-2134, any case), an issue URL, @<userid> or @me"
+                ))
+            });
+            let rt = tokio::runtime::Runtime::new()?;
+            let rows = match rt.block_on(find::find(&cfg.work, &q, all, Some(db.root()))) {
+                Ok(rows) => rows,
+                Err(e) => {
+                    eprintln!("issei: {e}");
+                    std::process::exit(e.code());
+                }
+            };
+            let stored = |k: &str| db.get_story(k).ok().flatten().is_some();
+            if json {
+                print_json(&serde_json::Value::Array(
+                    rows.iter()
+                        .map(|f| cli_out::find_row_json(f, stored(&f.key)))
+                        .collect(),
+                ));
+                return Ok(());
+            }
+            if rows.is_empty() {
+                eprintln!("issei: no {}", if all { "issues" } else { "open issues" });
+            }
+            for f in &rows {
+                println!(
+                    "{:<12} {:<14} {:<50} {}{}",
+                    f.key,
+                    crate::tui::text::truncate(f.status.as_deref().unwrap_or("-"), 14),
+                    crate::tui::text::truncate(&f.summary, 50),
+                    f.assignee.as_deref().unwrap_or("-"),
+                    if stored(&f.key) { "  (stored)" } else { "" }
+                );
+            }
+            Ok(())
+        }
+        StoryCmd::List { json } => {
+            let all = db.list_stories()?;
+            if json {
+                print_json(&serde_json::Value::Array(
+                    all.iter()
+                        .map(|s| cli_out::story_json(s, None, false))
+                        .collect(),
+                ));
+                return Ok(());
+            }
+            for s in all {
+                println!(
+                    "{:<12} {:<9} {:<40} {}",
+                    s.key,
+                    s.state.as_str(),
+                    crate::tui::text::truncate(&s.summary, 40),
+                    s.repos
+                        .iter()
+                        .map(|r| match &r.branch {
+                            Some(b) => format!("{}@{b}", r.slug),
+                            None => r.slug.clone(),
+                        })
+                        .collect::<Vec<_>>()
+                        .join(",")
+                );
+            }
+            Ok(())
+        }
+        StoryCmd::Plan { key, force } => {
+            let s = db
+                .get_story(&key)?
+                .ok_or_else(|| anyhow::anyhow!("no story `{key}`"))?;
+            let Some(first) = s.repos.first() else {
+                anyhow::bail!("{key} has no repos (story add --repos, or p in the TUI)");
+            };
+            let (path, fresh, used) = if force || !crate::work::plan::exists(&first.root, &s.key) {
+                let rt = tokio::runtime::Runtime::new()?;
+                let (doc, used) = rt.block_on(crate::work::plan::document_rich(&cfg.work, &s));
+                (
+                    crate::work::plan::write(&first.root, &s.key, &doc)?,
+                    true,
+                    Some(used),
+                )
+            } else {
+                (crate::work::plan::path(&first.root, &s.key), false, None)
+            };
+            println!(
+                "{} ({}{})",
+                path.display(),
+                if fresh {
+                    "written"
+                } else {
+                    "kept; --force rewrites it"
+                },
+                match used {
+                    Some(crate::work::knowledge::Used::Vectors(e)) =>
+                        format!("; related code by vectors: {e}"),
+                    Some(crate::work::knowledge::Used::Terms(why)) =>
+                        format!("; related code by terms: {why}"),
+                    Some(crate::work::knowledge::Used::Kludge(b)) =>
+                        format!("; related code from kludge ({b})"),
+                    None => String::new(),
+                }
+            );
+            Ok(())
+        }
+        StoryCmd::Show { key, json } => {
+            let s = db
+                .get_story(&key)?
+                .ok_or_else(|| anyhow::anyhow!("no story `{key}`"))?;
+            if json {
+                let turns = db.list_turns(s.id.unwrap_or_default())?;
+                print_json(&cli_out::story_json(&s, Some(turns.len()), true));
+                return Ok(());
+            }
+            println!("{}: {}", s.key, s.summary);
+            println!(
+                "state: {}   source: {}",
+                s.state.as_str(),
+                s.source.as_str()
+            );
+            if let Some(u) = &s.url {
+                println!("url: {u}");
+            }
+            if let (Some(st), Some(t)) = (&s.status, &s.issue_type) {
+                println!("jira: {st} ({t})");
+            }
+            for r in &s.repos {
+                println!(
+                    "repo: {} {} {}",
+                    r.slug,
+                    r.root.display(),
+                    r.branch.as_deref().unwrap_or("(no branch)")
+                );
+            }
+            let turns = db.list_turns(s.id.unwrap_or_default())?;
+            println!("transcript: {} line(s)", turns.len());
+            if !s.description.is_empty() {
+                println!("\n{}", s.description);
+            }
+            Ok(())
+        }
+        StoryCmd::Remove { key } => {
+            if db.delete_story(&key)? {
+                println!("removed {key}");
+                Ok(())
+            } else {
+                anyhow::bail!("no story `{key}`")
+            }
+        }
+    }
+}
+
+/// `issei token …`: the bearer token's state, the Jira token and the
+/// client secret, a test of the work settings. Nothing here prints a
+/// token or a secret except `--print`, which writes the bare token to
+/// a pipe.
+fn token_cmd(cmd: Option<TokenCmd>, refresh: bool, print: bool, json: bool) -> anyhow::Result<()> {
+    use std::io::IsTerminal;
+
+    use crate::{
+        db::now_secs,
+        work::{jira, oauth, story_api},
+    };
+    let db = Db::open_default()?;
+    let mut cfg = Config::load(&db)?;
+    let Some(cmd) = cmd else {
+        let Some(tc) = story_api::token_config(&cfg.work)? else {
+            anyhow::bail!("no token endpoint set (Settings › token: url)");
+        };
+        if print && std::io::stdout().is_terminal() {
+            cli_out::usage(
+                "token --print writes the token to a pipe only (issei token --print | …); at a terminal it is not shown",
+            );
+        }
+        let rt = tokio::runtime::Runtime::new()?;
+        let t = rt
+            .block_on(oauth::obtain(
+                &story_api::client()?,
+                &tc,
+                Some(db.root()),
+                refresh,
+            ))
+            .map_err(anyhow::Error::msg)?;
+        let now = now_secs();
+        if json {
+            print_json(&cli_out::token_json(&t, &tc.host(), now));
+            return Ok(());
+        }
+        let line = cli_out::token_line(&t, now);
+        if print {
+            eprintln!("{line}");
+            use std::io::Write;
+            let mut out = std::io::stdout().lock();
+            let _ = writeln!(out, "{}", t.access_token);
+            let _ = out.flush();
+        } else {
+            println!("{line}");
+        }
+        return Ok(());
+    };
+    match cmd {
+        TokenCmd::Set {
+            jira,
+            client_secret,
+            value,
+            json,
+        } => {
+            let (name, prompt) = if jira {
+                ("jira token", "Jira token")
+            } else {
+                ("client secret", "client secret")
+            };
+            if value != "-" {
+                cli_out::usage(&format!(
+                    "the {name} comes on stdin, never argv: printf '%s' \"$VALUE\" | issei token set --{} -",
+                    if jira { "jira" } else { "client-secret" }
+                ));
+            }
+            let v = secret_input(prompt, None)?;
+            if v.is_empty() {
+                cli_out::usage(&format!(
+                    "empty {name}; use `issei token clear` to forget one"
+                ));
+            }
+            if jira {
+                cfg.work.jira_token = v.clone();
+            } else {
+                // The old secret's bearer token may still be good, but a
+                // rotated secret means it should not be trusted.
+                if let Ok(tc) = oauth::TokenConfig::from_work(&cfg.work) {
+                    oauth::forget(&tc, Some(db.root()));
+                }
+                cfg.work.token_client_secret = v.clone();
+            }
+            cfg.save(&db)?;
+            let _ = client_secret;
+            if json {
+                print_json(&serde_json::json!({"setting": name, "chars": v.chars().count()}));
+            } else {
+                println!("{name}: set ({} chars)", v.chars().count());
+            }
+            Ok(())
+        }
+        TokenCmd::Clear {
+            jira,
+            client_secret,
+            cached,
+            json,
+        } => {
+            let all = !(jira || client_secret || cached);
+            let mut jira_cleared = false;
+            let mut secret_cleared = false;
+            let mut dropped = 0;
+            if jira || all {
+                jira_cleared = !cfg.work.jira_token.is_empty();
+                cfg.work.jira_token.clear();
+            }
+            if client_secret || all {
+                secret_cleared = !cfg.work.token_client_secret.is_empty();
+                cfg.work.token_client_secret.clear();
+            }
+            if jira || client_secret || all {
+                cfg.save(&db)?;
+            }
+            if cached || all {
+                dropped = db.token_forget_all()?;
+            }
+            if json {
+                print_json(&serde_json::json!({
+                    "jira_token_cleared": jira_cleared,
+                    "client_secret_cleared": secret_cleared,
+                    "cached_dropped": dropped,
+                }));
+                return Ok(());
+            }
+            let was = |cleared: bool| if cleared { "cleared" } else { "was not set" };
+            if jira || all {
+                println!("jira token: {}", was(jira_cleared));
+            }
+            if client_secret || all {
+                println!("client secret: {}", was(secret_cleared));
+            }
+            if cached || all {
+                println!("cached tokens: {dropped} dropped");
+            }
+            Ok(())
+        }
+        TokenCmd::Test { key, json } => {
+            let r = match &key {
+                Some(k) => jira::parse_ref(k)
+                    .ok_or_else(|| anyhow::anyhow!("`{k}` is not a Jira key or issue URL"))?,
+                None => jira::JiraRef {
+                    base: None,
+                    key: String::new(),
+                },
+            };
+            let rt = tokio::runtime::Runtime::new()?;
+            let report = rt.block_on(cli_out::token_test(&cfg.work, &r, Some(db.root())));
+            if json {
+                print_json(&report.json());
+                if report.error.is_some() {
+                    std::process::exit(1);
+                }
+                return Ok(());
+            }
+            for l in report.lines() {
+                println!("{l}");
+            }
+            if let Some(e) = report.error {
+                anyhow::bail!("{e}");
+            }
+            Ok(())
+        }
+    }
+}
+
+/// `issei settings get|set`: the Settings tab's fields by key.
+fn settings_cmd(cmd: SettingsCmd) -> anyhow::Result<()> {
+    use crate::tui::views::settings::{self as tab, FIELDS};
+    let db = Db::open_default()?;
+    let mut cfg = Config::load(&db)?;
+    match cmd {
+        SettingsCmd::Get { key: None, json } => {
+            if json {
+                print_json(&serde_json::Value::Array(
+                    FIELDS
+                        .iter()
+                        .map(|f| cli_out::setting_json(f, &cfg))
+                        .collect(),
+                ));
+                return Ok(());
+            }
+            for f in FIELDS {
+                println!("{:<24} {}", tab::key_of(f.label), tab::shown(f, &cfg));
+            }
+            Ok(())
+        }
+        SettingsCmd::Get { key: Some(k), json } => {
+            let f = setting_field(&k);
+            if json {
+                print_json(&cli_out::setting_json(f, &cfg));
+            } else {
+                println!("{}: {}", tab::key_of(f.label), tab::shown(f, &cfg));
+            }
+            Ok(())
+        }
+        SettingsCmd::Set { key, value, json } => {
+            let f = setting_field(&key);
+            let k = tab::key_of(f.label);
+            let v = if value == "-" {
+                secret_input(f.label, None)?
+            } else if tab::is_secret(f) {
+                cli_out::usage(&format!(
+                    "`{k}` is a secret: it comes on stdin, never argv: printf '%s' \"$VALUE\" | issei settings set {k} -"
+                ));
+            } else {
+                value
+            };
+            if let Err(e) = (f.set)(&mut cfg, &v) {
+                anyhow::bail!("{k}: {e}");
+            }
+            cfg.save(&db)?;
+            if json {
+                let mut j = cli_out::setting_json(f, &cfg);
+                j["set"] = serde_json::Value::Bool(true);
+                print_json(&j);
+                return Ok(());
+            }
+            if tab::is_secret(f) {
+                let n = (f.get)(&cfg).chars().count();
+                if n == 0 {
+                    println!("{k}: cleared");
+                } else {
+                    println!("{k}: set ({n} chars)");
+                }
+            } else {
+                println!("{k}: {}", tab::shown(f, &cfg));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// The field `key` names, or the usage error that lists them (exit 2).
+fn setting_field(key: &str) -> &'static crate::tui::views::settings::Field {
+    use crate::tui::views::settings::{FIELDS, field, key_of};
+    field(key).unwrap_or_else(|| {
+        let keys: Vec<String> = FIELDS.iter().map(|f| key_of(f.label)).collect();
+        cli_out::usage(&format!(
+            "no setting `{key}`; the keys are: {}",
+            keys.join(", ")
+        ))
+    })
+}

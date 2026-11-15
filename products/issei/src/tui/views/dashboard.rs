@@ -1,0 +1,629 @@
+//! The running set (shown by the Run tab once a run starts) — one row per app, the selected app's
+//! output (or everything merged) beside it.
+
+use std::collections::VecDeque;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::{
+    Frame,
+    layout::{Constraint, Layout, Rect},
+    style::{Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, List, ListItem, ListState},
+};
+
+use crate::{
+    launch::{AppStatus, Phase, RunEvent},
+    model::{AppRole, DebugKind},
+    tui::{
+        app::{KeyOutcome, View},
+        event::{LogLine, UiSender},
+        msg::{ConfirmId, Msg},
+        theme::Theme,
+        widgets::{Confirm, LogTail, LogTailState, plain},
+        workspace::Shared,
+    },
+};
+
+use super::{Nav, empty_hint, nav, step, with_notice};
+
+pub struct DashboardView {
+    ws: Shared,
+    tx: UiSender<Msg>,
+    sel: usize,
+    tail: LogTailState,
+    merged: bool,
+    filter_edit: Option<String>,
+    /// `true`: the keyboard scrolls the log (`l` from the app list).
+    log_pane: bool,
+    /// Where `y` looks for `pbcopy`; `None` = `$PATH`.
+    search_path: Option<std::ffi::OsString>,
+}
+
+impl DashboardView {
+    pub fn new(ws: Shared, tx: UiSender<Msg>) -> Self {
+        Self {
+            ws,
+            tx,
+            sel: 0,
+            tail: LogTailState::default(),
+            merged: false,
+            filter_edit: None,
+            log_pane: false,
+            search_path: None,
+        }
+    }
+
+    /// Look for `pbcopy` (the `y` key) on this path instead of `$PATH`.
+    pub fn search_path(mut self, path: impl Into<std::ffi::OsString>) -> Self {
+        self.search_path = Some(path.into());
+        self
+    }
+
+    /// The log as the pane shows it (the selected app's, or every
+    /// app's merged with each line's app in front), filter applied,
+    /// all of the ring rather than the screenful: a file-name stem and
+    /// the lines. `None` with nothing running.
+    fn shown_log(&self) -> Option<(String, Vec<String>)> {
+        let ws = self.ws.borrow();
+        let run = ws.run.as_ref()?;
+        let merged = self.merged || run.apps.is_empty();
+        let (stem, mut lines): (String, Vec<&LogLine>) = if merged {
+            (
+                format!("{}-all", run.project_slug),
+                run.apps.iter().flat_map(|a| a.logs.iter()).collect(),
+            )
+        } else {
+            let a = &run.apps[self.sel.min(run.apps.len() - 1)];
+            let stem = if a.app_id.contains('/') {
+                a.app_id.clone()
+            } else {
+                format!("{}-{}", run.project_slug, a.app_id)
+            };
+            (stem, a.logs.iter().collect())
+        };
+        if merged {
+            lines.sort_by_key(|l| l.at);
+        }
+        let text = lines
+            .into_iter()
+            .filter(|l| self.tail.matches(l))
+            .map(|l| {
+                if merged {
+                    format!("{}: {}", l.target, l.text)
+                } else {
+                    l.text.clone()
+                }
+            })
+            .collect();
+        let stem = stem
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        Some((stem, text))
+    }
+
+    /// `y`: the shown log to the clipboard through `pbcopy`, on a
+    /// thread; `Msg::LogExported` says how it went.
+    fn copy_log(&self) {
+        let Some((_, lines)) = self.shown_log() else {
+            self.ws
+                .borrow_mut()
+                .notice("nothing running — no log to copy");
+            return;
+        };
+        let path = self
+            .search_path
+            .clone()
+            .or_else(|| std::env::var_os("PATH"))
+            .unwrap_or_default();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let n = lines.len();
+            let res = (|| -> Result<(), String> {
+                let cwd = std::env::temp_dir();
+                let bin = which::which_in("pbcopy", Some(&path), &cwd)
+                    .map_err(|_| "pbcopy is not on PATH — w saves the log to a file".to_string())?;
+                let mut child = std::process::Command::new(&bin)
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .map_err(|e| format!("pbcopy: {e}"))?;
+                if let Some(mut stdin) = child.stdin.take() {
+                    use std::io::Write;
+                    let mut text = lines.join("\n");
+                    text.push('\n');
+                    stdin
+                        .write_all(text.as_bytes())
+                        .map_err(|e| format!("pbcopy: {e}"))?;
+                }
+                match child.wait() {
+                    Ok(s) if s.success() => Ok(()),
+                    Ok(s) => Err(format!("pbcopy exited with {s}")),
+                    Err(e) => Err(format!("pbcopy: {e}")),
+                }
+            })();
+            tx.app(Msg::LogExported(
+                res.map(|()| format!("copied {n} line(s) to the clipboard")),
+            ));
+        });
+    }
+
+    /// `w`: the shown log to `<store>/logs/saved/<slug>-<app>-<stamp>.log`
+    /// (0600; `saved/` because `logs::sweep` deletes any file directly
+    /// under `logs/` but issei.log after a day), on a thread;
+    /// `Msg::LogExported` names the file.
+    fn save_log(&self) {
+        let Some((stem, lines)) = self.shown_log() else {
+            self.ws
+                .borrow_mut()
+                .notice("nothing running — no log to save");
+            return;
+        };
+        let dir = self.ws.borrow().db.root().join("logs").join("saved");
+        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+        let path = dir.join(format!("{stem}-{stamp}.log"));
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let n = lines.len();
+            let res = (|| -> anyhow::Result<()> {
+                use std::{io::Write, os::unix::fs::OpenOptionsExt};
+                crate::db::private_dir(&dir)?;
+                let mut f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .mode(0o600)
+                    .open(&path)?;
+                for l in &lines {
+                    writeln!(f, "{l}")?;
+                }
+                Ok(())
+            })();
+            tx.app(Msg::LogExported(
+                res.map(|()| format!("saved {n} line(s) to {}", path.display()))
+                    .map_err(|e| format!("save log {}: {e:#}", path.display())),
+            ));
+        });
+    }
+
+    fn attach_hint(&self) -> String {
+        let ws = self.ws.borrow();
+        let Some(run) = &ws.run else {
+            return String::new();
+        };
+        let mut parts = Vec::new();
+        for a in &run.apps {
+            match (a.debug_port, a.pid) {
+                (Some(p), _) => parts.push(format!("{} → 127.0.0.1:{p}", a.app_id)),
+                (None, Some(pid)) if a.adapter == Some(DebugKind::Lldb) => {
+                    parts.push(format!("{} → pid {pid}", a.app_id))
+                }
+                _ => {}
+            }
+        }
+        if parts.is_empty() {
+            "no debug listeners in this run".into()
+        } else {
+            format!(
+                "attach: {}{}",
+                parts.join(", "),
+                run.launch_json
+                    .as_ref()
+                    .map(|p| format!(" ({})", p.display()))
+                    .unwrap_or_default()
+            )
+        }
+    }
+}
+
+fn glyph(s: &AppStatus) -> (&'static str, fn(&Theme) -> ratatui::style::Color) {
+    match s {
+        AppStatus::Pending => ("·", |t| t.muted),
+        AppStatus::Building => ("⚙", |t| t.warn),
+        AppStatus::Starting => ("…", |t| t.warn),
+        AppStatus::Ready => ("●", |t| t.ok),
+        AppStatus::Done => ("✓", |t| t.ok),
+        AppStatus::Exited(_) => ("○", |t| t.muted),
+        AppStatus::Failed(_) => ("✗", |t| t.error),
+    }
+}
+
+impl View<Msg> for DashboardView {
+    fn title(&self) -> &str {
+        "run"
+    }
+
+    fn captures_input(&self) -> bool {
+        self.filter_edit.is_some()
+    }
+
+    fn quit_guard(&self) -> Option<String> {
+        let ws = self.ws.borrow();
+        let run = ws.run.as_ref()?;
+        if !run.is_active() {
+            return None;
+        }
+        let n = run
+            .apps
+            .iter()
+            .filter(|a| {
+                matches!(
+                    a.status,
+                    AppStatus::Ready | AppStatus::Starting | AppStatus::Building
+                )
+            })
+            .count();
+        Some(format!(
+            "Stop {n} running app(s), restore their .env files and quit?"
+        ))
+    }
+
+    fn hints(&self) -> Vec<(&'static str, &'static str)> {
+        if self.filter_edit.is_some() {
+            return vec![("Enter", "keep filter"), ("Esc", "clear")];
+        }
+        if self.log_pane {
+            return vec![
+                ("j/k", "scroll"),
+                ("G", "follow"),
+                ("/", "filter"),
+                ("y", "copy the log (pbcopy)"),
+                ("w", "save the log to a file"),
+                ("h", "back to the apps"),
+            ];
+        }
+        vec![
+            ("j/k", "app"),
+            ("l", "its log"),
+            ("/", "filter"),
+            ("y", "copy the log (pbcopy)"),
+            ("w", "save the log to a file"),
+            ("a", "merged"),
+            ("x", "stop all"),
+            ("r", "relaunch"),
+            ("o", "editor"),
+            ("c", "attach info"),
+        ]
+    }
+
+    fn render(&mut self, f: &mut Frame, area: Rect, theme: &Theme) {
+        let ws = self.ws.borrow();
+        let area = with_notice(f, area, &ws, theme);
+        let Some(run) = &ws.run else {
+            empty_hint(f, area, "nothing running — start a set in Launch", theme);
+            return;
+        };
+        let [left, right] =
+            Layout::horizontal([Constraint::Length(44), Constraint::Min(20)]).areas(area);
+        let elapsed = crate::tui::text::human_duration(run.started.elapsed());
+        let phase = match &run.phase {
+            Phase::Starting => ("starting", theme.warn),
+            Phase::Ready => ("all up", theme.ok),
+            Phase::Failed(_) => ("failed", theme.error),
+            Phase::Stopping => ("stopping", theme.warn),
+            Phase::Stopped => ("stopped", theme.muted),
+        };
+        let items: Vec<ListItem> = run
+            .apps
+            .iter()
+            .map(|a| {
+                let (g, color) = glyph(&a.status);
+                let detail = match &a.status {
+                    AppStatus::Failed(r) | AppStatus::Exited(r) => r.clone(),
+                    AppStatus::Ready => a
+                        .ready_at
+                        .map(|t| format!("up {}", crate::tui::text::human_duration(t.elapsed())))
+                        .unwrap_or_default(),
+                    _ => String::new(),
+                };
+                ListItem::new(vec![
+                    Line::from(vec![
+                        Span::styled(format!("{g} "), Style::default().fg(color(theme))),
+                        Span::styled(
+                            format!("{:<16}", a.app_id),
+                            Style::default().add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            format!(
+                                "{}{}",
+                                a.port.map(|p| format!(":{p} ")).unwrap_or_default(),
+                                a.debug_port
+                                    .map(|p| format!("dbg:{p} "))
+                                    .unwrap_or_default()
+                            ),
+                            Style::default().fg(theme.muted),
+                        ),
+                        Span::styled(
+                            a.pid.map(|p| format!("pid {p}")).unwrap_or_default(),
+                            Style::default().fg(theme.muted),
+                        ),
+                    ]),
+                    Line::from(Span::styled(
+                        format!("  {}", crate::tui::text::truncate(&detail, 40)),
+                        Style::default().fg(theme.muted),
+                    )),
+                ])
+            })
+            .collect();
+        let mut st = ListState::default()
+            .with_selected(Some(self.sel.min(run.apps.len().saturating_sub(1))));
+        f.render_stateful_widget(
+            List::new(items)
+                .highlight_style(Style::default().bg(theme.selection))
+                .block(
+                    Block::bordered()
+                        .title(Line::from(vec![
+                            Span::raw(format!(" {} {} {} · ", run.project_slug, run.env, run.mode)),
+                            Span::styled(
+                                phase.0,
+                                Style::default().fg(phase.1).add_modifier(Modifier::BOLD),
+                            ),
+                            Span::raw(format!(" · {elapsed} ")),
+                        ]))
+                        .border_style(Style::default().fg(theme.muted)),
+                ),
+            left,
+            &mut st,
+        );
+
+        let merged: VecDeque<LogLine>;
+        let (lines, title): (&VecDeque<LogLine>, String) = if self.merged || run.apps.is_empty() {
+            let mut all: Vec<LogLine> = run
+                .apps
+                .iter()
+                .flat_map(|a| a.logs.iter().cloned())
+                .collect();
+            all.sort_by_key(|l| l.at);
+            merged = all.into_iter().collect();
+            (&merged, " all apps ".to_string())
+        } else {
+            let a = &run.apps[self.sel.min(run.apps.len() - 1)];
+            (&a.logs, format!(" {} ", a.app_id))
+        };
+        let title = match (&self.filter_edit, self.tail.filter()) {
+            (Some(e), _) => format!("{title}/{e}▏ "),
+            (None, Some(fl)) => format!("{title}/{fl} "),
+            (None, None) if self.tail.following() => title,
+            (None, None) => format!("{title}(G to follow) "),
+        };
+        // The pane's keys, where the eye already is.
+        let title = if self.filter_edit.is_some() {
+            title
+        } else if self.log_pane {
+            format!("{title}— y copy · w save · h back ")
+        } else {
+            format!("{title}— l to scroll · y copy · w save ")
+        };
+        let block = Block::bordered()
+            .title(title)
+            .border_style(Style::default().fg(if self.log_pane {
+                theme.accent
+            } else {
+                theme.muted
+            }));
+        let tail = LogTail::new(lines, *theme)
+            .block(block)
+            .show_target(self.merged);
+        f.render_stateful_widget(tail, right, &mut self.tail);
+        if let Some(r) = &run.last_reason
+            && matches!(run.phase, Phase::Failed(_))
+        {
+            let rect = Rect::new(
+                right.x + 2,
+                right.y + right.height.saturating_sub(1),
+                right.width.saturating_sub(4),
+                1,
+            );
+            f.render_widget(
+                ratatui::widgets::Paragraph::new(Line::from(Span::styled(
+                    format!(
+                        " {} ",
+                        crate::tui::text::truncate(r, rect.width.saturating_sub(2) as usize)
+                    ),
+                    Style::default().fg(theme.error),
+                ))),
+                rect,
+            );
+        }
+    }
+
+    fn on_key(&mut self, key: KeyEvent) -> KeyOutcome<Msg> {
+        if let Some(e) = &mut self.filter_edit {
+            match key.code {
+                KeyCode::Char(c) if plain(&key) => e.push(c),
+                KeyCode::Backspace => {
+                    e.pop();
+                }
+                KeyCode::Enter => {
+                    self.filter_edit = None;
+                    return KeyOutcome::Consumed;
+                }
+                KeyCode::Esc => {
+                    self.filter_edit = None;
+                    self.tail.set_filter(None);
+                    return KeyOutcome::Consumed;
+                }
+                _ => return KeyOutcome::Consumed,
+            }
+            let f = e.clone();
+            self.tail.set_filter(Some(f));
+            return KeyOutcome::Consumed;
+        }
+        if !plain(&key) {
+            return KeyOutcome::Pass;
+        }
+        let n = self
+            .ws
+            .borrow()
+            .run
+            .as_ref()
+            .map(|r| r.apps.len())
+            .unwrap_or(0);
+        if let Some(nv) = nav(&key) {
+            match (nv, self.log_pane) {
+                (Nav::Right, false) => self.log_pane = true,
+                (Nav::Right, true) => {}
+                (Nav::Left, true) => self.log_pane = false,
+                (Nav::Left, false) => return KeyOutcome::Pass,
+                (nv, true) => {
+                    let code = match nv {
+                        Nav::Down => KeyCode::Down,
+                        Nav::Up => KeyCode::Up,
+                        Nav::PageDown => KeyCode::PageDown,
+                        Nav::PageUp => KeyCode::PageUp,
+                        Nav::Top => KeyCode::Home,
+                        _ => KeyCode::End,
+                    };
+                    self.tail.on_key(KeyEvent::new(code, KeyModifiers::NONE));
+                }
+                (nv, false) => {
+                    if let Some(s) = step(self.sel, n, nv) {
+                        self.sel = s;
+                        self.tail.follow();
+                    }
+                }
+            }
+            return KeyOutcome::Consumed;
+        }
+        match key.code {
+            KeyCode::Char('/') => {
+                self.filter_edit = Some(self.tail.filter().unwrap_or_default().to_string())
+            }
+            KeyCode::Char('a') => self.merged = !self.merged,
+            KeyCode::Char('y') => self.copy_log(),
+            KeyCode::Char('w') => self.save_log(),
+            KeyCode::Char('x') => {
+                let active = self.ws.borrow().run.as_ref().is_some_and(|r| r.is_active());
+                if !active {
+                    return KeyOutcome::Consumed;
+                }
+                let tx = self.tx.clone();
+                return KeyOutcome::Overlay(Box::new(Confirm::new(
+                    "stop",
+                    "Stop every app in this run and restore the .env files?",
+                    false,
+                    tx,
+                    |yes| Some(Msg::Confirm(ConfirmId::StopRun, yes)),
+                )));
+            }
+            KeyCode::Char('r') => {
+                let mut ws = self.ws.borrow_mut();
+                if ws.run.as_ref().is_some_and(|r| r.is_active()) {
+                    ws.error("still running — stop it first (x)");
+                    return KeyOutcome::Consumed;
+                }
+                let Some(plan) = ws.last_plan.clone() else {
+                    ws.error("nothing to relaunch");
+                    return KeyOutcome::Consumed;
+                };
+                let Some(engine) = &ws.engine else {
+                    ws.error("the launch engine is not running");
+                    return KeyOutcome::Consumed;
+                };
+                let cfg = ws.cfg.clone();
+                let state = crate::launch::RunState::new(
+                    plan.project_slug.clone(),
+                    plan.env,
+                    plan.mode,
+                    cfg.log_lines_per_app,
+                );
+                engine.launch(plan, cfg);
+                ws.run = Some(state);
+                ws.notice("relaunching");
+                self.sel = 0;
+                self.tail.follow();
+            }
+            KeyCode::Char('o') => return super::open_editor(&self.ws),
+            KeyCode::Char('c') => {
+                let hint = self.attach_hint();
+                self.ws.borrow_mut().notice(hint);
+            }
+            _ => return KeyOutcome::Pass,
+        }
+        KeyOutcome::Consumed
+    }
+
+    fn on_msg(&mut self, msg: &Msg) -> bool {
+        match msg {
+            Msg::Run(ev) => {
+                let mut ws = self.ws.borrow_mut();
+                let Some(run) = ws.run.as_mut() else {
+                    return false;
+                };
+                run.apply(ev);
+                match ev {
+                    RunEvent::AllReady => {
+                        let n = run.apps.len();
+                        ws.notice(format!("all {n} app(s) up"));
+                    }
+                    RunEvent::Teardown { reason, culprits } if !culprits.is_empty() => {
+                        ws.error(format!(
+                            "{reason}: {} — stopping everything",
+                            culprits.join(", ")
+                        ));
+                    }
+                    RunEvent::Stopped { restored, errors } => {
+                        if errors.is_empty() {
+                            ws.notice(format!("stopped; {restored} .env file(s) restored"));
+                        } else {
+                            ws.error(format!("stopped; restore errors: {}", errors.join(", ")));
+                        }
+                    }
+                    RunEvent::LaunchJsonWritten(p) => {
+                        ws.notice(format!("attach configs written to {}", p.display()));
+                        if ws.cfg.editor.open_on_debug && !ws.cfg.editor.terminal {
+                            let root = ws.project().map(|p| p.root.clone()).unwrap_or_default();
+                            let argv = ws.cfg.editor_argv(&root, &[]);
+                            if let Err(e) = crate::debug::editor::open_detached(&argv) {
+                                ws.error(format!("editor: {e}"));
+                            }
+                        } else if ws.cfg.editor.open_on_debug {
+                            ws.notice(format!(
+                                "attach configs written to {} — press o to open the editor",
+                                p.display()
+                            ));
+                        }
+                    }
+                    RunEvent::Failed { app_id, reason } if app_id.is_empty() => {
+                        ws.error(reason.clone());
+                    }
+                    _ => {}
+                }
+                true
+            }
+            Msg::Confirm(ConfirmId::StopRun, true) => {
+                let ws = self.ws.borrow();
+                if let Some(e) = &ws.engine {
+                    e.stop();
+                }
+                true
+            }
+            Msg::LogExported(res) => {
+                let mut ws = self.ws.borrow_mut();
+                match res {
+                    Ok(s) => ws.notice(s.clone()),
+                    Err(e) => ws.error(e.clone()),
+                }
+                true
+            }
+            Msg::EditorDone { files, error } if files.is_empty() => {
+                if let Some(e) = error {
+                    self.ws.borrow_mut().error(format!("editor: {e}"));
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn _role_unused(_: AppRole, _: DebugKind) {}

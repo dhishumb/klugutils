@@ -1,0 +1,89 @@
+[package]
+name = "issei"
+version = "3.1.0"
+edition = "2024"
+rust-version = "1.91"
+description = "issei (一斉) — one place for every project's local/dev/qa/prod env, and a launcher that brings a set of apps up together or not at all."
+license = "MIT"
+authors = ["Vikram Gupta <dhishumb@users.noreply.github.com>"]
+repository = "https://github.com/dhishumb/issei"
+default-run = "issei"
+
+[lib]
+name = "issei"
+path = "src/lib.rs"
+
+[[bin]]
+name = "issei"
+path = "src/main.rs"
+
+[dependencies]
+# TUI (same pins as kludge / sono)
+ratatui = "0.30"
+crossterm = "0.29"
+unicode-width = "0.2"
+
+# Async + processes
+tokio = { version = "1", features = ["rt-multi-thread", "process", "sync", "io-util", "time", "net", "macros", "signal"] }
+nix = { version = "0.31", features = ["signal", "process", "hostname", "poll", "fs", "user", "term"] }
+
+# Store
+# SQLCipher 4 (the bundled amalgamation; CommonCrypto on macOS, no OpenSSL):
+# the store holds env values, so it is encrypted at rest. The key lives
+# in the macOS Keychain (`db::key`).
+rusqlite = { version = "0.42", features = ["bundled-sqlcipher"] }
+
+# Errors
+anyhow = "1"
+thiserror = "2"
+
+# Serialization (toml only reads pyproject / Cargo.toml during detection)
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+# kludge's vendored sqlite-vec (the crates.io package does not compile): vec0 KNN
+# over kludge's repo index, when there is one. Copied, not path-linked to kludge.
+sqlite-vec = { path = "vendor/sqlite-vec" }
+
+# CLI + logging
+clap = { version = "4", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-appender = "0.2"
+
+# HTTP (Jira REST). rustls with the OS trust store so corporate CAs work.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "json"] }
+
+# Misc
+# sha256 for the Keychain account of a scratch store (already in the
+# tree under rustls).
+ring = "0.17"
+# The recovery key: the store key sealed to an age X25519 recipient
+# (`db::recovery`); no plugins, no ssh keys.
+age = { version = "0.12", default-features = false }
+which = "8"
+directories = "6"
+regex = "1"
+glob = "0.3"
+chrono = { version = "0.4", features = ["serde"] }
+
+# The store key: a generic password in the login keychain (the same two
+# crates as pluck's secrets; the legacy keychain, which never syncs).
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring-core = "1"
+apple-native-keyring-store = { version = "1.0", features = ["keychain"] }
+# Already under apple-native-keyring-store: the OSStatus of a refused
+# read, and the per-process switch for Keychain dialogs.
+security-framework = "3"
+security-framework-sys = "2"
+
+[dev-dependencies]
+tempfile = "3"
+assert_cmd = "2"
+predicates = "3"
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true

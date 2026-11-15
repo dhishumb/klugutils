@@ -1,0 +1,29 @@
+//! Launching a set of apps together.
+//!
+//! - [`plan`]: a [`LaunchPlan`] from stored apps + env + mode (commands
+//!   expanded, env resolved, ports and debug ports chosen).
+//! - [`preflight`]: what would go wrong before anything is started.
+//! - [`envwrite`]: the `.env` handed to each app, with backup/restore.
+//! - [`child`]: spawning in a process group, streaming output, killing.
+//! - [`orchestrator`]: the supervisor: start everything, wait for every
+//!   service port and every task exit, tear it all down on the first
+//!   failure, put the `.env` files back.
+//! - [`state`]: the UI's mirror of a run, fed by [`RunEvent`]s.
+//! - [`venv`]: the Python venv an app's commands run in.
+//! - [`debugcmd`]: the plan-time rewrites of an app's commands (`uv
+//!   run --no-sync`, debugpy's flags, a debug command derived from a
+//!   Python run command, `--debug-wait`).
+
+pub mod child;
+pub mod debugcmd;
+pub mod envwrite;
+pub mod orchestrator;
+pub mod plan;
+pub mod ports;
+pub mod preflight;
+pub mod state;
+pub mod venv;
+
+pub use orchestrator::{AppSummary, Cmd, RunEvent, Stream, Supervisor, spawn_supervisor};
+pub use plan::{AppLaunch, LaunchPlan, ReadyCheck};
+pub use state::{AppRun, AppStatus, Phase, RunState};

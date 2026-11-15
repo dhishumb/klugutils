@@ -1,0 +1,4 @@
+[project]
+name = "perf"
+version = "0.1.0"
+dependencies = ["locust>=2.20"]

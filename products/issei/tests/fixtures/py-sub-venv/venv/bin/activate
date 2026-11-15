@@ -1,0 +1,4 @@
+# A stand-in activate: never run (pyvenv.cfg is there, so issei sets the variables itself).
+export VIRTUAL_ENV="$(cd "$(dirname "$0")/.." && pwd)"
+export PATH="$VIRTUAL_ENV/bin:$PATH"
+unset PYTHONHOME

@@ -1,0 +1,1307 @@
+# Changelog
+
+All notable changes to issei are recorded here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions
+follow [SemVer](https://semver.org/spec/v2.0.0.html), and every change
+ships as one (see CLAUDE.md).
+
+## [Unreleased]
+
+## [3.1.0] — 2026-11-12
+
+**3.1.0** (minor: a new verb). Look Jira issues up by key or by
+person; SQLCipher 4.20 for a SQLite advisory. *Upgrading:* nothing to
+run (the store's form is unchanged; 3.0.0 still opens it).
+
+### Added
+- `issei story find <query> [--all] [--json]`: a key in any case
+  (`proj-2134`), an issue URL, `@<userid>` (the assignee: the username
+  on Server / Data Center; the email, a name or the account id on
+  Cloud, looked up) or `@me`. A search lists open issues
+  (`statusCategory != Done`; `--all` adds done ones), newest updated
+  first, at most 50. `--json`: `[{key, summary, status, type, assignee,
+  updated, url, stored}]` (`updated` RFC 3339 UTC, `stored` = the store
+  has it). Nothing is stored. Exit 3 when there is no Jira URL / token
+  or Jira refuses it (401 / 403), 1 when the issue or user is not
+  found, 2 on a usage error. Cloud searches go to `/search/jql` (the
+  old `/search` is gone there).
+- `issei fake story --cloud`, and the fake Jira answers `serverInfo`,
+  `user/search` and a search, for the tests.
+
+### Security
+- rusqlite 0.42: SQLCipher 4.20.0 on SQLite 3.54.1, for RUSTSEC-2026-0502
+  (CVE-2026-119375 in C SQLite). Checked both ways: a store written by
+  3.0.0 opens under 3.1.0 and 3.0.0 reads one 3.1.0 wrote.
+
+### Changed
+- A story key is documented as `[A-Za-z][A-Za-z0-9_]*-[0-9]+` in any
+  case; `story add pay-12` stores `PAY-12` (it already did; now tested
+  and said).
+
+## [3.0.0] — 2026-11-11
+
+**3.0.0** (major: the story flow, keys and the store change). The story
+flow is four steps you move through, with no git: get the story (edit
+it in place), select the repos (suggested from your stored projects
+when a local model answers), answer four required questions, read and
+edit the plan in the Agent tab, then `s` starts the agent; `b` opens
+kludge's Git tab when the story is ready to test. Every app gets its
+own run profile, profiles start in order (each app once the one before
+it is up), and one launch can debug some apps and run the rest, with a
+`debug_ready` event once each debugger listens. `uv run` never syncs.
+
+### Upgrading
+
+`git fetch --tags && git checkout v3.0.0 && ./scripts/install.sh
+--upgrade`. Nothing to run: the store migrates itself (schema v11, kept
+as `issei.db.pre-3.0.0` first) and every existing app gets its default
+run profile once. `issei story prep` is gone (Pluck 3.25.0 stops
+offering it); the *branch template* and *base branch* settings are gone
+too (a stored value is ignored). launch.json entries are now named
+`issei: …`; the next debug run replaces the old `pr: …` ones.
+
+### Changed
+- **The story flow has no git.** Pick-up no longer fetches,
+  fast-forwards, checks out or cuts branches, refuses no dirty tree and
+  needs no git repo at all; the agent works in the repos as they are.
+  `issei story prep`, the story tab's old `b` (cut branches),
+  `work::git::prepare` and the *branch template* / *base branch*
+  settings are removed. The plan's rules say "work in the repos as they
+  are; never switch branches, commit or push unless asked".
+- **Four visible steps in the Agent tab.** Repos (a local model, when
+  one answers, suggests stored projects: Enter accepts; without one the
+  chat says so in one line), then the four planning questions, now all
+  required (an empty answer asks again; `s` no longer skips them), then
+  the plan written and shown in a plan pane, then `the agent has not
+  started — press s to start`. `s` starts the agent on the file as it
+  is on disk.
+- **The plan and the story text are edited inside the TUI.** A new
+  text area (`e`; Esc saves; no chords) replaces the jump to the
+  external editor for the plan (`w`, which now writes it and shows it
+  in the Agent tab) and for the story text (`e`, and `a` / `n` with
+  nothing to fetch). `r` (fetch again) asks before it replaces text that
+  differs from what is stored.
+- **`b` on the story tab opens kludge's Git tab** (`kludge --tab g`,
+  foreground, in the repo; a picker when the story has several). Without
+  kludge on `PATH` it says so.
+- **Every `uv run` issei spawns gets `--no-sync`** (run, test, debug,
+  pre-steps), so a launch never syncs against an index first.
+  `planned.argv` shows it; the stored command is unchanged.
+- **Run profiles start in order.** A profile keeps its apps' order
+  across projects, and a profile launch starts each app once the one
+  before it is up (a service) or has exited 0 (a task). In the Run
+  tab's picker the order apps are checked in is the set's order,
+  numbered beside each check; `p` saves it.
+- **launch.json entries are `issei: <app> (<env>)`** (was `pr: …`);
+  old `pr: ` entries are replaced on the next write. A debug launch
+  writes entries for its debugged apps only.
+- **`A` in the env grid opens one file** with `[local]` / `[dev]` /
+  `[qa]` / `[prod]` sections instead of four editor tabs. A section you
+  delete leaves that env alone; an unknown or duplicate section imports
+  nothing and says which line.
+- `done` events are now sent (they were documented and never emitted).
+
+### Added
+- **A default run profile per app**, made when the app is stored (named
+  after the app, or `<project>/<app>` when taken; local, run). Existing
+  apps get theirs once with the v11 migration; a profile you delete is
+  never made again, one you save over is yours. Removing an app or a
+  project drops it from profiles; renaming a project follows in them.
+  `issei profile list --json` gains `"default": true|false`.
+- **Mixed debug and run in one launch:** `issei launch … --debug-apps
+  api,web` (ids as `planned.apps[].app`; the others run). `--debug-wait`
+  holds debugged apps before their first line until a debugger attaches
+  (debugpy `--wait-for-client`, node `--inspect-brk`). `planned.apps[]`
+  gains `mode` and `adapter`.
+- **`debug_ready`** `{app, adapter, port, pid, root, cwd, launch_json,
+  config}` once a debugged app's debugger is listening (debugpy: its
+  LISTEN socket, never a connect, which would use up debugpy's one
+  client; node: `/json/version`; lldb: at spawn, `port` null), and
+  **`debug_fail`** `{app, adapter, port, reason}` when it never does,
+  followed by the usual `fail` and teardown. `all_up` waits for every
+  `debug_ready`. The Run tab shows a line for each.
+- **`issei launch --events <path>`:** the JSON event lines to a file
+  created `0600`, while the terminal gets text.
+- **debugpy without the index:** when the app's venv has debugpy, the
+  debug command runs the venv's python directly (no `uv run … --with
+  debugpy`); otherwise pre-flight says uv will fetch it. Every debugpy
+  command gets `-Xfrozen_modules=off` (no "frozen modules" warning).
+- **A debug command for hand-set apps:** an empty debug command is
+  derived from a Python run command (`python server.py`, `python -m
+  pkg`, `uv run python …`, `streamlit run x.py`, `uvicorn …`); one
+  that cannot be is a pre-flight error, never a run without the
+  debugger. Detection also guesses `server.py`.
+- **`issei app set <slug> <app> --run '<cmd>' --debug '<cmd>'`** (`--json`
+  gains `run`, `debug`).
+- **Run tab log: `y` copies** the shown log (`pbcopy`) and **`w` saves**
+  it to `logs/saved/<slug>-<app>-<stamp>.log` (`0600`); both work from
+  the app list, and the pane's title names them.
+- **The TUI sees outside writes:** a story, project, profile or setting
+  changed by the CLI or Pluck while the TUI is open shows within a
+  second (`PRAGMA data_version` plus a fingerprint of what the views
+  show), the selection kept.
+
+### Fixed
+- The plan file's `.issei/` is excluded in the git repo the root
+  actually sits in (walking up; worktrees followed), not only a `.git`
+  at the root; a root in no repo needs nothing.
+
+## [2.2.1] — 2026-11-10
+
+**2.2.1** (patch): a uv project's venv is found where uv puts it. When
+nothing is found from the command's dir up to the project root, the
+look goes on to the uv project the app belongs to (the nearest
+directory up holding `uv.lock` or a `pyproject.toml` with
+`[tool.uv.workspace]`, never past `$HOME`) and uses its `.venv`: a
+uv workspace (an app plus custom packages, one lock and one `.venv` at
+the workspace root) whose root sits above issei's project root now
+runs in that venv. `UV_PROJECT_ENVIRONMENT`, when set in issei's
+environment, names the venv as it does for uv (relative to that
+directory, or absolute) and wins over the look.
+
+### Upgrading
+
+`git fetch --tags && git checkout v2.2.1 && ./scripts/install.sh
+--upgrade`. Nothing to run: no store change (schema stays v10).
+
+### Fixed
+- **A uv workspace's venv above the project root.** `launch::venv::look`:
+  the look up to the root first, as before, then `uv_root` (the nearest
+  `uv.lock` or `[tool.uv.workspace]` from the command's dir up; bounded
+  by `$HOME` when the dir is under it, else by the root) and its
+  `.venv`. The nearest uv root decides: one with no `.venv` means none,
+  not a venv further up. The plan line keeps its shape: `venv: <ws>/.venv
+  (found in <ws>)`; `planned.venv` is `"source": "found"`, `"found_in":
+  <ws>`.
+- **`UV_PROJECT_ENVIRONMENT`.** With a uv root above the command's dir
+  and the variable naming a venv (`bin/activate` or `bin/python`), that
+  venv is used ahead of the look: `venv: <path> (found in <uv root>)`.
+  Empty, or naming no venv yet (not synced), it is ignored. Under cargo
+  it is set empty so the developer's shell never reaches a test.
+- The no-venv pre-flight warning names the uv look too; it still starts
+  `python app: no venv found`.
+
+## [2.2.0] — 2026-11-09
+
+**2.2.0** (minor): the work half's token and settings from the shell,
+so a launcher can drive them: `issei token` (the story API's bearer
+token, cached or fetched, never shown; `--refresh`, `--print` for a
+pipe, `--json`), `issei token set --jira - | --client-secret -` (the
+secret on stdin, never argv), `issei token clear`, `issei token test
+[KEY]` (the token, then one story or Jira's `/myself`: the HTTP status
+and what came back, no story text), and `issei settings get|set <key>`
+for every field of the Settings tab, secrets masked and taken from
+stdin only. Under cargo, tests seal a scratch store's key to a fixture
+recipient, never to the user's recovery key.
+
+### Upgrading
+
+`git fetch --tags && git checkout v2.2.0 && ./scripts/install.sh
+--upgrade`. Nothing to run: no store change (schema stays v10).
+
+### Added
+- **`issei token [--refresh] [--print] [--json]`.** The story API's
+  bearer token the way a story fetch gets it: the store's while it is
+  still good, else fetched from *token: url* and kept; `--refresh`
+  always fetches. Prints its state only: `token: cached, expires in
+  42m` / `token: fetched, expires in 1h 0m` / `token: fetched, no
+  expiry given (reused for 60s)`. `--json` is
+  `{"source":"cache"|"fetched","expires_at":<unix>|null,"expires_in":<secs>|null,"endpoint_host":"host[:port]"}`.
+  `--print` writes the bare token to stdout for a pipe (the status
+  line goes to stderr) and is refused at a terminal (exit 2); it is
+  never logged. No endpoint: `issei: no token endpoint set (Settings ›
+  token: url)`, exit 1; a failed fetch is one scrubbed stderr line,
+  exit 1, as the Story tab shows it.
+- **`issei token set --jira - | --client-secret -`.** The Jira token
+  (Cloud API token or Data Center PAT) or the OAuth client secret,
+  read from stdin (a terminal prompts without echo); `-` is the only
+  value taken, anything else is exit 2. Prints `jira token: set (n
+  chars)` / `client secret: set (n chars)`; `--json`
+  `{"setting":"jira token"|"client secret","chars":n}`. A new client
+  secret drops the cached bearer token.
+- **`issei token clear [--jira] [--client-secret] [--cached] [--json]`.**
+  No flag = all three. `jira token: cleared | was not set`, `client
+  secret: …`, `cached tokens: n dropped`; `--json`
+  `{"jira_token_cleared","client_secret_cleared","cached_dropped"}`.
+- **`issei token test [KEY] [--json]`.** The settings tried the way a
+  fetch uses them: the story API when *work: story api url* is set
+  (the token first, then `KEY` through the configured method and
+  body; without a KEY only the token), else Jira (`GET
+  /rest/api/2/issue/KEY`, or `/rest/api/2/myself` without a KEY).
+  Prints `source: …`, `token: cached|fetched, expires in …` (or `none
+  needed`), `METHOD host/path → HTTP n`, and `found: KEY (summary n
+  chars, status …, type …)` or `found: user <display name>`: never the
+  story's text. A failed step is one stderr line and exit 1 (`--json`
+  prints the object with `"ok":false,"error":"…"` and exits 1). JSON:
+  `{"ok","source":"api"|"jira","site","token":{"source","expires_in"}|null,"call":{"method","host","path","status"}|null,"found":{…}|null,"error":null|"…"}`.
+- **`issei settings get [KEY] [--json]` / `settings set KEY VALUE|-`.**
+  Every field of the Settings tab by key: the label with its `work:`
+  dropped and spaces as `-` (`jira-url`, `jira-user`, `jira-token`,
+  `jira-auth`, `story-api-url`, `story-api-method`, `story-api-body`,
+  `token-url`, `token-client-id`, `token-client-secret`, `token-scope`,
+  `token-audience`, `token-payload`, `token-extra`, …; the tab's label
+  is accepted too). `get` shows a secret as `********` and masks the
+  secret values of a pairs field; `--json` is
+  `{"key","label","kind":"text|bool|number|list|pairs|secret","secret":bool,"value"}`
+  (an array without a KEY). `set` takes a secret from stdin only (`-`;
+  a terminal prompts without echo), exit 2 for one on argv; the tab's
+  own validation applies (`jira-auth: basic or bearer`, exit 1); an
+  unknown key is exit 2 with the list of keys. Prints `KEY: value`
+  (`KEY: set (n chars)` for a secret).
+- **`issei fake story` is a Jira too:** `GET /rest/api/2/myself` and
+  `/rest/api/2/issue/<KEY>` under basic `fake-user` / `fake-jira-token`
+  or bearer `fake-pat`.
+
+### Changed
+- **Tests never read the user's recovery key.** `.cargo/config.toml`
+  points `DHISHUMB_RECOVERY_PUB` at `tests/fixtures/recovery.pub`, a
+  recipient nobody holds the private half of, so a scratch store made
+  under cargo seals its test key to that and never to
+  `~/.config/dhishumb/recovery.pub` (before, every CLI test that opened
+  a fresh store did, public key only).
+- Internals: `work::oauth::obtain` (the token with where it came from
+  and its expiry; `token` wraps it), `work::jira::get` and
+  `work::story_api::call` return the status instead of failing on it
+  (`fetch` keeps its behaviour), one HTTP client builder
+  (`story_api::client`), the Settings tab's field table is `pub` with
+  `key_of` / `field` / `shown` for the CLI.
+
+## [2.1.0] — 2026-11-09
+
+**2.1.0** (minor): every app runs in the Python venv found from its
+command's directory up to the project root, or the one its new *venv*
+setting names; the venv is shown in the plan, the pre-flight and
+`launch --json`; an exit on an import error names the venv and the fix.
+SQLCipher 4.19 (rusqlite 0.41) for RUSTSEC-2026-0459.
+
+### Upgrading
+
+`git fetch --tags && git checkout v2.1.0 && ./scripts/install.sh
+--upgrade`. Nothing to run: the store migrates itself (schema v10, two
+columns on `apps`; `issei.db.pre-2.1.0` is kept first, the installer's
+`store check` and `doctor --apply` gate it as before). New per-app
+settings: *venv* and *venv activate* on the Apps tab, `issei app set
+<project> <app> --venv <path|off|auto> --venv-activate on|off`, and in
+`pyproject.toml` `[tool.issei] venv = "<path>"` (relative to that dir)
+or `venv = false`, `venv_activate = true`.
+
+### Added
+- **The venv, for every app.** 2.0.7 applied a venv to apps detected as
+  Python when `.venv` or `venv` sat in the app's dir or the project
+  root. Now every app, whatever its kind (a hand-written `python …`
+  command included), gets the venv found by looking from the directory
+  its command runs in up through each parent to the project root: in
+  each, `.venv`, then `venv`, then any directory holding `bin/activate`
+  and `pyvenv.cfg`. Applied as `source bin/activate` would:
+  `VIRTUAL_ENV`, the venv's `bin` first on `PATH` (so `python` is the
+  venv's), `PYTHONHOME` taken out, for the run, test and debug commands
+  and the debug pre-steps, `uv run …` included.
+- **The *venv* setting** per app: a path (relative to the app's dir, or
+  absolute) wins over the look; `off` turns it off (and the no-venv
+  warning with it); `auto` (the default) looks. A path that is not a
+  venv is a pre-flight error: `venv: <path> (set) is not a venv: no
+  bin/activate or bin/python there; fix the app's venv setting …`.
+- **Through `bin/activate` when that is what it takes.** A venv with a
+  `bin/activate` but no `pyvenv.cfg` may set more than the standard
+  three variables, so its commands run as `/bin/sh -c '. "$0/bin/activate"
+  && exec "$@"' <venv> <argv…>`: the script runs, then `exec` replaces
+  the shell, so the pid issei journals is the program's own. The *venv
+  activate* setting forces that form for any venv; otherwise a venv with
+  `pyvenv.cfg` gets the variables and no shell.
+- **Visible.** Pre-flight has a new level, `info`, with one line per
+  app that has a venv: `venv: <path> (found in <dir>)` or `venv: <path>
+  (set)`, `, via bin/activate` appended when the script runs. It is
+  printed by `launch` (`info  <app>  venv: …`), shown in the TUI's
+  launch confirm, and in `launch --json` as `{"type":"preflight",
+  "level":"info","app":…,"text":…}`; an info line never needs `--force`.
+  The `planned` event's apps gain `venv`: `{"path", "source":
+  "found"|"set", "found_in": <dir>|null, "via": "env"|"activate"}` or
+  `null`. `list --json` apps and `app set --json` gain `venv` (`auto`,
+  `off` or the path) and `venv_activate`.
+- **An import error is explained.** When an app exits after printing
+  `ModuleNotFoundError` / `No module named`, the fail reason goes on:
+  `; python could not import a package (<that line>): venv <path>
+  (found in <dir>|set[, via bin/activate]) | no venv; python resolves to
+  <path>|nothing on PATH; install into that venv (uv sync, or pip
+  install into it) or name the right one: issei app set <project> <app>
+  --venv <path> (pyproject: [tool.issei] venv = "<path>")`. For that,
+  an exit now waits up to 500 ms for the app's last output lines before
+  it is reported.
+- Fixtures `py-sub-venv` (the app in `svc/`, `venv/` one level up at
+  the root) and `py-activate-venv` (a `venv/` with `bin/activate` and no
+  `pyvenv.cfg`, whose script sets a variable of its own that the
+  stand-in interpreter reports).
+
+### Changed
+- The no-venv warning is for apps that run Python (kind `python`, or a
+  command whose program is `python`, `python3`, `uv`, `uvicorn`,
+  `gunicorn`, `pytest`, `flask`, … or names a `.py` file), never for one
+  whose *venv* is `off`, and reads `python app: no venv found (.venv,
+  venv, or a dir with bin/activate and pyvenv.cfg, from the command's
+  dir up to the project root), so its packages will not be found; run
+  \`uv sync\` or create one there, or name it: issei app set <project>
+  <app> --venv <path>` (2.0.7's text began `python app: no .venv (or
+  venv) found`).
+
+### Security
+- rusqlite 0.38 → 0.41 (`libsqlite3-sys` 0.36 → 0.39.1, SQLCipher
+  4.14.0 → 4.19.0, SQLite 3.51.3 → 3.53.4) for RUSTSEC-2026-0459 /
+  CVE-2026-119375 (uninitialized page-cache memory read when a database
+  is opened with a crafted sibling `-wal`; local, needs write access to
+  the victim's files). `cargo audit` is clean again; the SQLCipher
+  bundle is still on SQLite 3.53.4, which the advisory's own text marks
+  affected, so `docs/security.md` records issei's exposure (its own
+  0600 files only) and that the next SQLCipher bump is wanted.
+
+
+## [2.0.7] — 2026-11-06
+
+**2.0.7** (patch): a Python app runs in its venv, and a `.env` backup
+already beside the file is never written over.
+
+### Upgrading
+
+`git fetch --tags && git checkout v2.0.7 && ./scripts/install.sh
+--upgrade`. Nothing to run. A Python app with no venv now gets a
+pre-flight warning (a headless `launch` needs `--force` past it, as for
+every warning); `uv sync` makes one.
+
+### Fixed
+- **Python apps see their venv.** issei never activated one, so a
+  `python` / `uvicorn` / `pytest` command found no packages. Now every
+  command of a Python app (run, test, debug and its pre-steps, `uv run
+  …` too) runs the way `source bin/activate` would: `VIRTUAL_ENV` set
+  to the venv, its `bin` first on `PATH` (so `python` is the venv's),
+  `PYTHONHOME` taken out of the environment. The venv is `.venv` or
+  `venv` holding `bin/python`, in the app's directory first, then the
+  project root (a uv workspace's members share the root's); uv takes a
+  `VIRTUAL_ENV` that is its project's environment without a word. With
+  none, pre-flight warns `python app: no .venv (or venv) found in the
+  app's dir or the project root, so its packages will not be found; run
+  \`uv sync\` (or create one)` instead of the import error later.
+  Fixtures `py-uv-venv` (`.venv`) and `py-pip-venv` (`venv`) carry a
+  stand-in `bin/python` that prints what it sees.
+- **A `.env.issei.bak` already there is never written over.** A launch
+  that found a backup beside `.env` (a second launch of the same app
+  while the first ran, or a crash nobody restored) renamed the live
+  `.env`, by then issei's text, over the original, which was lost. Now
+  `write_with_backup` refuses when both files are there, and the
+  launcher asks the journal first: the run that made the backup
+  crashed → its original is put back and the launch goes on (`launch
+  --json`'s `env` event gains `restored_run`: that run's id, else
+  `null`; the text line ends `, the backup run N left was put back
+  first`); the run is still going → the app fails with `<.env>: a
+  launch of <slug> (run N, issei pid M) still holds it and <.env.issei.bak>
+  is its original; stop that launch first`; no open run claims it → `<bak>
+  already exists and no open run in issei's journal claims it, so which
+  file is the original is not known; keep the original as <.env>, remove
+  the other, and launch again`. Nothing is touched on a refusal. A
+  backup there with no `.env` beside it is kept as the run's backup and
+  goes back at the end. Ten launches in a row still leave one backup,
+  put back after each.
+
+
+## [2.0.6] — 2026-11-05
+
+**2.0.6** (patch): kludge's store is read through kludge's CLI; issei
+never opens the encrypted `kludge.db` (kludge 7.x) and never holds its
+key.
+
+### Upgrading
+
+`git fetch --tags && git checkout v2.0.6 && ./scripts/install.sh
+--upgrade`. Nothing to run. A new setting, *work: kludge command*
+(default `kludge`), names the CLI.
+
+### Changed
+- **kludge through its CLI.** The indexed roots (`kludge kg roots
+  --json`), the related code for a brief (`kludge kg search - --repo
+  <root> --k n --json`, the query on stdin) and the `[[agents]]` for the
+  one-time import (`kludge config export config`, of which only the
+  agent fields are taken) come from the `kludge` binary on `PATH`,
+  bounded at 10 s. A plaintext `kludge.db` of a kludge older than 7 is
+  still read in place when there is no `kludge` to ask; an encrypted
+  one is never opened.
+- **doctor says what it found**: `kludge  <binary> (N repo(s) indexed;
+  store <path>)`, or kludge's own line when it did not answer (its
+  Keychain refusal, `kludge db unlock`), or `kludge store <path> is
+  encrypted (kludge 7.x); read through kludge, which is not on PATH`
+  instead of 2.0.5's `0 repo(s) indexed`. `doctor --json`'s `kludge`
+  keeps `path` and `repos` (now null when it did not answer) and gains
+  `via` (`cli` | `file` | `encrypted`), `command` and `error`.
+- The pick-up's "kludge's index covers it" comes from the roots the
+  engine asked kludge for once at start (`WorkEvent::KludgeRoots`), so
+  no view spawns a process.
+
+### Added
+- *work: kludge command* setting; `ISSEI_KLUDGE_COMMAND` overrides it
+  (tests); the `issei fake kludge` stand-in.
+
+## [2.0.5] — 2026-11-05
+
+**2.0.5** (patch): `doctor --json` is a status query and never deletes
+the rollback copy.
+
+### Upgrading
+
+`git fetch --tags && git checkout v2.0.5 && ./scripts/install.sh
+--upgrade`. Nothing to run.
+
+### Changed
+- **The rollback copy is deleted only by `doctor --apply`** (what
+  `install.sh` runs as its post-check) **or by `doctor` at a
+  terminal.** A plain `issei doctor --json` (Pluck's recovery status, in
+  the background) deletes nothing and reports `store.rollback: <path>`
+  while the copy is there, so an interrupted install's plaintext is
+  still in place when the user wants it back. 2.0.4 had every doctor
+  run delete it.
+
+## [2.0.4] — 2026-11-05
+
+**2.0.4** (patch): the 2.0 migration keeps the plaintext as
+`issei.db.rollback-1x` until `issei doctor` has passed, and the
+installer puts it back (with the previous binary) when its check fails
+after the migration, so the user is where they started.
+
+### Upgrading
+
+`git fetch --tags && git checkout v2.0.4 && ./scripts/install.sh
+--upgrade`. Nothing to run: the installer's last step, `issei doctor
+--apply`, deletes the rollback copy once it has opened the store.
+
+### Changed
+- **The plaintext is no longer deleted by the migrating open.** It is
+  renamed to `issei.db.rollback-1x` (0600, its WAL with it) beside the
+  encrypted store, and `issei doctor` (the installer's post-check)
+  deletes it once this issei has opened the store, saying so: `store:
+  the plaintext copy from before the migration (…) is deleted`
+  (`doctor --json`: `store.rollback_deleted`). A copy left by an
+  interrupted install is named by `store check` (`rollback copy: …`,
+  JSON `rollback`), by `doctor` and `doctor --json` (`store.rollback`),
+  and by a log line on every open; nothing deletes it silently.
+- **The installer's rollback restores the store too.** When the
+  post-check fails and the rollback copy is there, the previous binary
+  goes back, the encrypted store is set aside as
+  `issei.db.failed-<version>` and the plaintext goes back in its place.
+  Before, the previous issei (1.x) was left with a store it could not
+  read.
+
+## [2.0.3] — 2026-11-05
+
+**2.0.3** (patch): an upgrade never leaves the issei you have worse off:
+a copy of the store before a migration, no migration under a running
+issei, `store check` as the installer's dry run, and an installer that
+proves the new build before it swaps and rolls back if the first open
+fails.
+
+### Upgrading
+
+`git fetch --tags && git checkout v2.0.3 && ./scripts/install.sh
+--upgrade`. Nothing to run. Quit a running issei TUI (or let a launch
+finish) first, or the installer stops before changing anything and
+says so.
+
+### Added
+- **`issei.db.pre-<version>`**: before a release first changes the
+  store (encrypting a pre-2.0 one, bumping the schema) the store as it
+  was is kept beside it, encrypted under the same key, `0600`,
+  integrity and counts checked; the newest two stay. Announced on
+  stderr (`store: a copy from before the migration is kept at …`).
+- **`issei store check [--json]`**: the dry run of the next open. The
+  store as it is (form, schema, tables, rows), whether this build reads
+  its key (read or made here, in the foreground, so a rebuilt binary's
+  Keychain prompt comes now), who has the store open, and what the open
+  would do (encrypt: tried on a scratch copy and deleted; migrate the
+  schema; keep the copy first). Changes nothing else. Exit 1 with
+  `not ok: <reason>` when something stands in the way. JSON fields:
+  `path`, `exists`, `encrypted`, `schema`, `schema_wanted`, `tables`,
+  `rows`, `key_account`, `key_readable`, `key_error`, `holders`
+  (`[{pid, what}]`), `dry_run`, `would_encrypt`, `would_migrate_schema`,
+  `backup`, `ok`, `reason`.
+
+### Changed
+- **No store migration under a running issei.** While the TUI holds the
+  lock or an open run's issei is alive, an open that would encrypt the
+  store fails with `issei: the store is in use by the issei TUI (pid N)
+  and a launch of <project> (pid M); it is left as it is until they are
+  gone (quit the TUI, let the launch finish), then run issei again`,
+  exit 1, and nothing is touched: their journal keeps going into the
+  file they have open.
+- **The installer** stages the binary as `issei.new`, signs it, runs
+  `issei.new store check` in the foreground and stops (nothing
+  installed) if it is not ok; swaps by rename (a running issei keeps its
+  own file) keeping the previous binary as `issei.prev`; opens the store
+  once with `doctor --apply`, and if that fails puts the previous binary
+  back and says why.
+
+## [2.0.2] — 2026-11-05
+
+**2.0.2** (patch): a `--json` call never waits on a Keychain dialog, and
+`store unlock` takes the one prompt a rebuilt issei gets.
+
+### Upgrading
+
+`git fetch --tags && git checkout v2.0.2 && ./scripts/install.sh
+--upgrade`. Nothing to run: the installer opens the store once in the
+foreground at the end, which is where the new build's one Keychain
+prompt comes (answer *Always Allow*).
+
+### Added
+- **`issei store unlock`**: opens the store once with the Keychain
+  allowed to ask. Every rebuild is a new binary to the Keychain (a
+  self-signed identity has no team ID, so the item goes by cdhash;
+  found by Ply), and this is the by-hand way to take its one prompt.
+  Prints `unlocked: this build of issei reads the store key (account
+  …)`; a refusal is the line below, exit 1.
+
+### Changed
+- **A call made with `--json` reads the key with interaction off**
+  (Pluck's calls, a headless `launch --json`). A build the Keychain
+  does not yet allow fails at once, exit 1, with one line on stderr:
+  `issei: this build of issei is not yet allowed to read the store key
+  from the Keychain (account <account>); run once in a terminal: issei
+  store unlock`. A locked keychain says `issei: the login keychain is
+  locked, so the store key cannot be read (account <account>); unlock
+  it and run issei again`. Before, such a call raised the Keychain's
+  dialog and waited for it.
+
+## [2.0.1] — 2026-11-05
+
+**2.0.1** (patch): a panic reaches the log as a dated record, and the
+log trim keeps whole records.
+
+### Upgrading
+
+`git fetch --tags && git checkout v2.0.1 && ./scripts/install.sh
+--upgrade`. Nothing to run.
+
+### Fixed
+- **A panic's message was dropped by the next log trim**: Rust's own
+  panic line has no timestamp, so it counted as older than an hour. A
+  panic hook now writes a stamped `ERROR … panic: <message> at
+  <file:line>` record first.
+- **The trim works by record**: a stamped line with the unstamped lines
+  after it (a backtrace) stays or goes together. A record is kept a day
+  when its level is `ERROR` or it contains `panicked at `; an `INFO`
+  line that merely mentions ERROR is not.
+
+## [2.0.0] — 2026-11-05
+
+**2.0.0** (major): the store is encrypted at rest (SQLCipher, key in the
+macOS Keychain), with an export for another Mac and a recovery key; the
+dependency audit is a release gate; `docs/security.md` lists every way
+data leaves issei.
+
+### Upgrading
+
+`git fetch --tags && git checkout v2.0.0 && ./scripts/install.sh
+--upgrade`. The installer creates the `issei-codesign` signing identity
+once (macOS asks for your password to trust it) and signs the binary;
+the first `issei` after that makes the store key (one Keychain prompt,
+*Always Allow*) and **migrates your store in place**: the plaintext
+`issei.db` is copied into a SQLCipher file, checked (integrity, row
+counts, and that the key read back from the Keychain opens it), swapped
+in, and the plaintext deleted with its `-wal`/`-shm`. Nothing else to
+run. Over SSH or with the login keychain locked, issei says so and does
+not open the store. **Back up the key**: `pluck recovery create` once,
+then `issei store seal` (or just start issei) writes `db-key.age`.
+
+### Added
+- **Encrypted store.** `issei.db` is SQLCipher 4 (raw 32-byte key,
+  `cipher_memory_security`), the key a generic password in the login
+  keychain (`dev.dhishumb.issei` / `db-key`), made once and never on
+  disk. No Keychain, no store: there is no plaintext fallback. A scratch
+  data directory gets its own Keychain account, so tests and scratch
+  runs cannot touch the real key; under cargo they use `ISSEI_TEST_KEY`
+  (debug builds, scratch directories only).
+- **`issei store export <file>` / `issei store import <file>
+  [--replace] [--rewrite OLD=NEW]`**: move the store to another Mac. The
+  export is the store re-encrypted with a passphrase (12+ characters,
+  asked twice on a terminal, one line on stdin otherwise; never argv or
+  env), `0600`, without the raw key. The import checks the passphrase,
+  the file's integrity and row counts, then re-encrypts under this Mac's
+  key; it refuses a store with data unless `--replace` (the old one is
+  kept aside, encrypted); `--rewrite` moves project roots that changed
+  and the report lists projects whose directory is missing here.
+- **Recovery key**: `issei store seal [--check]` seals the store key to
+  the recipient in `~/.config/dhishumb/recovery.pub` as `db-key.age`
+  (done on every store open too, when missing or stale);
+  `issei store recover` reads the age secret (terminal or stdin) and
+  puts the key back into this Mac's Keychain. `--json` on both, in the
+  shape every dhishumb tool prints; `doctor --json` gains `store`
+  (encrypted, key service/account, recovery state).
+- **`scripts/audit.sh`** (`cargo audit --deny warnings`) runs in
+  `scripts/check.sh`; `scripts/codesign-lib.sh` (pluck's pattern) signs
+  the installed binary with the stable `issei-codesign` identity.
+- **`docs/security.md`**: what is kept where and how, and the table of
+  everything that leaves the process (apps, `.env` files, git, Jira,
+  the story API, model servers, the ACP agent, the editor).
+- `umask 077` from the first line of `main`.
+- **Log retention**: `logs/issei.log` keeps one hour of lines and a day
+  of `ERROR` / panic lines, trimmed from the front in place on every
+  start and every five minutes while the TUI runs; any other file in
+  `logs/` goes after a day. App output was never written there.
+
+### Changed
+- rusqlite 0.37 → 0.38 (`bundled-sqlcipher`: SQLCipher 4.14.0 on SQLite
+  3.51.3, CommonCrypto on macOS); `cargo update` (rustls-webpki 0.103.16
+  closes RUSTSEC-2026-0382). `cargo audit`: 0 vulnerabilities, 0
+  warnings; two advisories reached only through `age` (P-256 code issei
+  never runs; a compile-time toml reader) are kept with their reasons in
+  `.cargo/audit.toml` and `docs/security.md`.
+
+## [1.8.0] — 2026-11-05
+
+**1.8.0** (minor): an env policy says what a launch does with an app's
+own `.env`: replace it (as before), or merge with issei's keys or the
+project's keys winning.
+
+### Upgrading
+
+`git fetch --tags && git checkout v1.8.0 && ./scripts/install.sh
+--upgrade`. **Nothing to run**: the store migrates itself (v9 adds
+`env_policy` to `apps`); every app keeps today's behaviour (`replace`)
+until a policy is set.
+
+### Added
+- **Env policy.** Until now a launch replaced an app's `.env` wholesale
+  with the store's values (backed up and put back after), and the
+  project's own file was never read, so none of its values were seen
+  during a run. Three policies now: `replace` (the default, as before),
+  `issei-wins` (the project's file kept line for line, comments and
+  all; the store's keys written over matching keys and added when
+  missing) and `project-wins` (the project's non-blank keys stay as
+  they are; the store fills the missing and blank ones). The merged
+  file is still written over a backup of the original and the original
+  comes back on exit. Under a merge policy the process env is the
+  merged file's pairs, so the app sees the same values whether it reads
+  the file or the environment; PATH and the command's leading
+  `KEY=value` tokens are set by issei on top as before. Set per app
+  (the Apps tab's *env policy* field; `issei app set <slug> <app>
+  --env-policy replace|issei-wins|project-wins|inherit`), for every app
+  without one as the *env policy* setting (launch group), and for one
+  launch with `issei launch --env-policy <p>`; the flag wins over the
+  app's, the app's over the setting.
+- **`issei app set … --json`** prints `{"project","app","env_policy"
+  (the stored one, `null` = inherits),"env_policy_effective"}`;
+  `list --json` apps carry the same two fields; the `launch --json`
+  `env` event gains `"policy"` and `"kept"` (keys of the project's file
+  kept with their own value; 0 under `replace`).
+
+## [1.7.1] — 2026-11-04
+
+**1.7.1** (patch): a file put back by hand no longer keeps the reason
+its restore once failed.
+
+### Upgrading
+
+`git fetch --tags && git checkout v1.7.1 && ./scripts/install.sh
+--upgrade`. Nothing to run.
+
+### Fixed
+- **`last_error` outlived the fix.** A lost file the user rewrote by
+  hand was `state: resolved` in the next dry run but still carried its
+  `last_error`, and the plain dry run still printed `last restore
+  failed: …` under the run. Planning a restore (the dry run, the TUI's
+  prompt at start, a real restore) now clears the stored reason of a
+  file it finds back already; a file still waiting keeps its reason.
+
+## [1.7.0] — 2026-11-04
+
+**1.7.0** (minor): `restore` says per file what it did and remembers why
+a file could not go back; the dry run's summary counts every file.
+
+### Upgrading
+
+`git fetch --tags && git checkout v1.7.0 && ./scripts/install.sh
+--upgrade`. **Nothing to run**: the store migrates itself (v8 adds a
+`last_error` column to `run_backups`).
+
+### Added
+- **`restore --json`: `files[].outcome`** in a real restore: `put_back`,
+  `deleted`, `resolved`, `lost` or `error`, with **`files[].error`**
+  holding the message for the last two (`null` otherwise, and in a dry
+  run or for a skipped run, where nothing was tried). A program no
+  longer has to match `errors[]` text to paths.
+- **`files[].last_error`**: why the last restore could not put that
+  file back (a permission error, a lost original), kept in the store
+  (v8) so a later `--dry-run` can still say it, in JSON and as an
+  indented `…/.env: last restore failed: …` line under the run's line.
+  Cleared when the file goes back.
+- **The plain dry run's last line** (`would restore N file(s), stop M
+  app(s), skip K run(s)`) now ends with `, N file(s) back already` and
+  `, N LOST (backup gone)` like the run lines above it; the restore
+  line gains the `LOST` count too.
+
+### Fixed
+- **A real restore's `lost` counted every file error**, a permission
+  error included. It counts only files whose original is lost
+  (`state: lost`) now; other failures are in `errors` and `outcome:
+  error` alone.
+
+## [1.6.3] — 2026-11-04
+
+**1.6.3** (patch): `restore` says per file what it will do, and tells a
+file put back by hand from one it put back.
+
+### Upgrading
+
+`git fetch --tags && git checkout v1.6.3 && ./scripts/install.sh
+--upgrade`. Nothing to run.
+
+### Added
+- **`restore --json`: `files[].state`** on every file, in the dry run
+  too: `backup` (the backup goes back over it), `delete` (no original;
+  issei's file is deleted), `resolved` (back already: put back by hand
+  or changed since, nothing to do) or `lost` (the backup is gone and
+  the file still holds what issei wrote: an error in a real restore).
+  Two new counts next to `restored`: **`resolved`** and **`lost`**.
+  `restored` is now only files actually put back or deleted; a file
+  found back already was counted in it before. A dry run never fills
+  `errors` and exits 0; `lost` is how it warns. The plain dry run says
+  `…, 1 LOST (backup gone)` and the restore line `…, 1 file(s) back
+  already` when either applies.
+
+## [1.6.2] — 2026-11-04
+
+**1.6.2** (patch): `restore` sees an app behind its interpreter, reports
+what is running in a live run too, and no longer calls a lost original
+a success.
+
+### Upgrading
+
+`git fetch --tags && git checkout v1.6.2 && ./scripts/install.sh
+--upgrade`. **Nothing to run**: the store migrates itself (v7 adds a
+fingerprint column to `run_backups`).
+
+### Fixed
+- **A journaled app spawned as a script was never "running"**: `ps`
+  shows the interpreter first (`node /opt/homebrew/bin/npm run start`
+  for `npm run start`, `/bin/sh ./run.sh`), and the check compared only
+  that first token with the journaled program. It now matches the
+  program against the first few tokens, by file name, with a script
+  extension ignored, so `restore` stops an orphaned npm app and
+  `--dry-run --json` says `running: true` for it.
+- **`restore --dry-run --json` said `running: false` for every app of a
+  run whose issei is alive**, because the liveness check was skipped
+  with the run. It is reported for every run now; a skipped run is
+  still left alone.
+- **A restore whose backup was gone counted the file as put back.**
+  Each backup row now carries a fingerprint of the `.env` issei wrote
+  (v7), and a missing backup is "already restored" only when the target
+  no longer holds that text; otherwise it is an error: *backup … is
+  gone and the file still holds what issei wrote; the original is
+  lost*. A run with such a file **stays open with just that file** (its
+  stopped groups and the files that did go back are dropped), so the
+  next `restore` and the TUI's prompt show it again until it is fixed by
+  hand. **`issei restore` exits 1 when `errors` is not empty**, plain or
+  `--json`; it exited 0 before.
+
+
+## [1.6.1] — 2026-11-04
+
+**1.6.1** (patch): `issei restore --run <id>` restores one run.
+
+### Upgrading
+
+`git fetch --tags && git checkout v1.6.1 && ./scripts/install.sh
+--upgrade`. Nothing to run.
+
+### Added
+- **`issei restore --run <id>`** (repeatable, with `--dry-run` and
+  `--json` as before) acts on, and reports, only the runs named: ids
+  from `--dry-run`. An id that is not an open run is an error (exit 1)
+  before anything is touched. Naming a run never overrides the owner
+  rule: one whose issei is alive is still skipped. For a launcher that
+  restores the runs it chooses (Pluck leaves runs with no recorded
+  owner to a manual step).
+
+### Fixed
+- **The owner check fails safe**: when `ps` answers nothing for a
+  recorded owner pid that the kernel still knows, the run counts as
+  alive and is skipped, rather than restored under a running issei.
+- **The gate's flaky launch test** (pre-flight: "port N is already in
+  use", for a port nobody held) was the test's own port probe: macOS
+  has no `SOCK_CLOEXEC`, so the probe's listening socket is briefly
+  inheritable, and a process another test thread spawned in that moment
+  kept the port until it exited. Tests now take ports from a run
+  outside the ephemeral range and check them with a connect, never a
+  listener; sixty runs in a row pass where one in ten failed.
+
+## [1.6.0] — 2026-11-04
+
+**1.6.0** (minor): `issei restore` is safe to run unattended, a
+headless launch tears down when whoever started it goes away, a
+*launch PATH* setting, and `--json` on `env set` / `env unset`. What
+Pluck's Issei tab asked for after driving 1.5.0.
+
+### Upgrading
+
+`git fetch --tags && git checkout v1.6.0 && ./scripts/install.sh
+--upgrade`. **Nothing to run**: the store migrates itself (v6 adds the
+owner columns to `runs`).
+
+### Added
+- **A run knows its issei.** The supervisor records the pid of the issei
+  that started a run and that process's start stamp (what `ps -o
+  lstart` prints) in `runs`. **`issei restore`** and the TUI's prompt at
+  start now act only on runs whose issei is gone: a launch still going
+  in a TUI or another terminal is skipped, stays open, and is reported
+  (`…, skipped 1 run(s) still running` on the line, which is otherwise
+  as before). A run from before this version has no owner and counts as
+  crashed, as it did.
+- **`issei restore --dry-run`** says what would be done, run by run,
+  and changes nothing. **`issei restore --json`** (with or without
+  `--dry-run`) prints one object: `dry_run`, `restored`, `stopped`,
+  `skipped`, `errors`, and `runs`, each with `run`, `project`,
+  `started_at`, `owner` (`{pid, alive}` or null), `action` (`restore`
+  or `skip`), `files` (`target`, `backup`) and `apps` (`app`, `pid`,
+  `program`, `running`). Exit 0 either way; nothing open is an empty
+  `runs` (plain: `nothing to restore`, as before).
+- **A headless `launch` notices its launcher dying.** Twice a second it
+  checks that its parent is the one that started it and, when stdout is
+  a pipe, that someone still reads it; a change tears the run down like
+  SIGHUP (every group stopped, every `.env` restored) with a `stopping`
+  event whose `signal` is `parent exited` or `stdout closed`. A write to
+  a closed stdout is handled the same way instead of panicking past the
+  restore, which is what left `.env` replaced when an orphaned launch
+  was sent SIGINT.
+- **A *launch PATH* setting** (Settings tab, *launch* group; `~`
+  expands): the PATH apps are started with and pre-flight looks their
+  programs up on. Empty, issei's own PATH is used as before. For an
+  issei that a daemon runs outside a login shell, where PATH is the
+  system's and `npm` is not on it. A node app still gets its
+  `node_modules/.bin` dirs in front.
+- **`env set --json`** prints `{project, app, env, key, action
+  (created|set), secret}` and **`env unset --json`** `{project, app,
+  env, removed: [keys]}`.
+
+
+## [1.5.0] — 2026-11-04
+
+**1.5.0** (minor): `issei restore` stops the apps a killed issei left
+running, not only puts the `.env` files back.
+
+### Upgrading
+
+`git fetch --tags && git checkout v1.5.0 && ./scripts/install.sh
+--upgrade`. **Nothing to run**: the store migrates itself (v5 adds the
+`run_pids` table).
+
+### Added
+- **The supervisor journals every app's process group** (`run_pids`:
+  run, app, pid, program) when it spawns it, next to the `.env`
+  backups. **`issei restore`**, and the TUI's prompt at start, now stop
+  those groups first (SIGTERM, the *term grace* setting, SIGKILL) and
+  then put the files back, so an issei that was SIGKILLed, or whose
+  launcher died with it, leaves nothing running once `restore` has
+  run. A journaled pid is signalled only while it still leads a
+  process group of its own and runs the same program (checked with
+  `ps`), so a pid the system reused since is left alone. `restore`
+  prints `restored N file(s), stopped M app(s)`; its exit code is
+  unchanged (0; restore errors go to stderr). A run that started
+  processes but touched no `.env` counts as open too.
+
+### Changed
+- The gate prints the fresh clone's whole test log when a test fails
+  there (it showed the last five lines, which hid the panic).
+- The headless-launch test drains issei's stderr and shows it on
+  failure, and waits up to a minute for the apps to come up.
+
+## [1.4.0] — 2026-11-04
+
+**1.4.0** (minor): a CLI a program can drive. Pluck's launcher gets an
+issei entry the way it has a kludge one: `--json` on the listing
+verbs, `env show | set | unset`, and a headless `launch` that streams
+events and stops cleanly on SIGTERM.
+
+### Upgrading
+
+`git fetch --tags && git checkout v1.4.0 && ./scripts/install.sh
+--upgrade`. **Nothing to run.** Nothing in the TUI or the store moved.
+
+### Added
+- **`--json`** on `list` (projects, apps, each app's port per env and
+  its run / test / debug commands), `profile list`, `story list`,
+  `story show` (with the text and the notes), `lint`
+  (`{"findings": [...], "errors": n}`, still exit 1 on errors) and
+  `doctor` (servers, ACP command, kludge store, agent, verdict). One
+  pretty-printed value with stable field names; see `cli_out`.
+- **`issei env show <project> [--app <id>] [--env <env>] [--reveal]
+  [--json]`**: `[{"app","env","key","value","secret","masked"}]`;
+  secrets are the mask unless `--reveal`.
+- **`issei env set <project> <app> <env> <KEY> [--secret|--plain]`**:
+  the value on stdin (one trailing newline dropped), never on the
+  command line; a terminal stdin is refused with exit 2. A new key is
+  created and flagged secret by its name; `--secret` / `--plain` set
+  the flag in every env of the app.
+- **`issei env unset <project> <app> <env> <KEY>...`**: all or nothing;
+  the missing keys are named and nothing is removed.
+- **`issei launch --json`**: one event per line (`preflight`, `planned`,
+  `env`, `pre`, `spawned`, `output`, `up`, `done`, `exited`, `fail`,
+  `all_up`, `teardown`, `stopping`, `down`).
+- Exit codes a program can rely on: 1 when the thing failed (an unknown
+  project / app / story, lint errors, an app that died), 2 for a usage
+  error (clap's `unrecognized …` on stderr for an unknown verb or flag).
+
+### Fixed
+- **A headless `launch` ignored SIGTERM**: only Ctrl-C (SIGINT) stopped
+  it, so a launcher or `kill` that sent SIGTERM left the apps running
+  and the `.env` files replaced. SIGTERM and SIGHUP now tear down like
+  Ctrl-C and put every `.env` back before exit (tested end to end:
+  `issei launch` under SIGTERM restores the file and leaves no open
+  run).
+- Its progress lines are the same words for every event (no `Debug`
+  dumps), and plain ASCII when stdout is not a terminal.
+
+## [1.3.1] — 2026-10-30
+
+**1.3.1** (patch): the story API's bearer token is fetched once and
+reused until it expires.
+
+### Upgrading
+
+`git fetch --tags && git checkout v1.3.1 && ./scripts/install.sh
+--upgrade`. **Nothing to run**: the store migrates itself (v4 adds the
+`tokens` table).
+
+### Fixed
+- **The token endpoint was asked on every call.** The token was only
+  held in memory, so each `issei story add`, and each start of the
+  TUI, took a new one. It now lives in the store's `tokens` table
+  (keyed by endpoint, client, scope and audience, masked in the store
+  tab like every secret) and is reused by every call, in this process
+  and the next, until 30 s before its `expires_in`; a token without
+  one is reused for a minute. A 401 from the API drops it, and an
+  expired row is deleted the moment it is found. The shape is kludge's
+  HTTP-tab token table. Two fetches at once are serialised, so the
+  second finds the first one's token.
+
+## [1.3.0] — 2026-10-27
+
+**1.3.0** (minor): the install knows a machine without aalpaca or
+Ollama. `issei doctor` looks at what is there and `--apply`, which the
+install script runs, pins *work: agent* to `acp` on a work machine
+with Copilot and no local server.
+
+### Upgrading
+
+`git fetch --tags && git checkout v1.3.0 && ./scripts/install.sh
+--upgrade`. **Nothing to run**: the upgrade itself runs `issei doctor
+--apply`. It changes *work: agent* only when it is still `auto`.
+
+### Added
+- **`issei doctor [--apply]`**: the local model servers asked for their
+  models, the ACP command looked up on `PATH`, kludge's store looked
+  for (and how many repos it has indexed), *work: agent* as set, and a
+  verdict. With `--apply`, `auto` becomes `acp` when no server answers
+  and the ACP binary is there, or `local` when a server answers and
+  the binary is not; an explicit `acp` or `local` is only checked
+  (`set to acp but copilot is not on PATH`). The install script runs
+  it at the end of both a first install and an upgrade.
+
+## [1.2.0] — 2026-10-27
+
+**1.2.0** (minor): issei asks the planning questions before the agent
+starts.
+
+### Upgrading
+
+`git fetch --tags && git checkout v1.2.0 && ./scripts/install.sh
+--upgrade`. **Nothing to run.**
+
+### Added
+- **Planning questions in the chat.** After the repos, an empty line
+  moves on to four questions, one at a time: what should be true when
+  it is done, where the change goes, what must stay untouched, how it
+  is verified. An answer is kept with the story (`done when: …` lines
+  in its notes) and heads the plan file's Plan section, so the agent
+  proposes the steps under your outline instead of from nothing; the
+  story tab shows the outline. An empty answer skips a question, `s`
+  skips the rest and starts the agent. The handover tells the agent to
+  wait for a yes when the steps are not filled in.
+
+### Changed
+- An empty line in the intake no longer starts the agent at once; `s`
+  does.
+
+## [1.1.0] — 2026-10-27
+
+**1.1.0** (minor): the story is picked up in the chat. A story that
+has its text opens the Agent tab asking for repos and instructions, a
+directory you name becomes a project, the branches are cut and the
+agent starts, with its changes as lines in the chat. Run profiles start
+a working set with one pick. kludge's index is asked by vectors.
+
+### Upgrading
+
+`git fetch --tags && git checkout v1.1.0 && ./scripts/install.sh
+--upgrade`. **Nothing to run.** The store adds the story notes column
+and the profiles table itself (schema v3). The build now compiles the
+vendored sqlite-vec extension from C, next to SQLite as before, so a C
+compiler is still all it needs.
+
+### Added
+- **Picking a story up.** Once a story has its text (fetched from the
+  story API or Jira, or saved from your editor) the Agent tab opens
+  with the chat ready to type: issei asks which repos the story touches
+  and whether you have anything to add. A line is a stored project's
+  name, a directory, a git URL, or an instruction for the agent. A
+  directory issei does not know is scanned off the UI thread and
+  added to your projects; a URL is cloned under *clone dir* and the
+  same; instructions are kept with the story (the story tab shows
+  them, the brief carries them under *Instructions from the
+  developer*). An empty line or `s` puts every repo on its feature
+  branch and starts the configured agent on the plan file; `s` on the
+  story tab and `i` on the agent tab with nothing running do the same.
+  The whole exchange is in the story's transcript. Repos kludge has
+  indexed are said so as they are added.
+- **Changes in the chat.** Every diff the agent lands and every file
+  it writes is a line in the conversation (`± src/pay.rs (+12 −3)`,
+  `wrote src/new.rs`), stored with the transcript; the activity feed
+  keeps the detail.
+- **Run profiles.** `p` on the Run tab saves the checked apps with the
+  env and mode under a name; profiles are rows at the top of the
+  picker (Space or Enter loads one, `d` deletes it). `issei launch
+  --profile <name>` (with `--env` / `--mode` to override) starts one
+  from the shell; `issei profile list | save <name> <slugs…> | rm
+  <name>` manage them.
+- **kludge's index by vectors.** When the brief is built (`s`, `w`,
+  `issei story plan`), the story, its description and your
+  instructions are embedded with the embedder kludge's config names
+  (Ollama `nomic-embed-text` by default, or its OpenAI-compatible
+  endpoint with its key) and kludge's `vec0` table answers the nearest
+  chunks of each repo, through the same sqlite-vec extension kludge
+  uses (vendored from it, `vendor/sqlite-vec`). A `bundled` or
+  `disabled` embedder, or one that does not answer within a few
+  seconds, falls back to the term ranking, and the chat says which
+  was used. The brief is built by the engine, so the UI never waits on
+  it.
+- Store schema v3: `stories.notes`, `profiles`.
+
+### Changed
+- `s` on the story tab means "whatever is next": ask for repos in the
+  chat, cut the branches, start the agent. `b` and `p` still do one
+  step on their own. The hint texts that named `r` for the repo
+  picker say `p`.
+- The agent tab's transcript shows tool turns (the change lines)
+  instead of hiding them.
+
+## [1.0.0] — 2026-10-26
+
+**1.0.0** (major): the first versioned release. Everything since 0.1.0
+lands here: the work half (stories, feature branches, a coding agent
+driven from the TUI, the plan file it is handed), the store tab, launches
+across projects, and the keys and layout settled into one vocabulary.
+From here every change ships as a version bump and a `vX.Y.Z` tag.
+
+### Upgrading
+
+`git fetch --tags && git checkout v1.0.0 && ./scripts/install.sh
+--upgrade`. **Nothing to run.** The store upgrades itself when it is
+opened (schema v2 adds the story tables); settings a 0.1.0 store does
+not have take their defaults.
+
+### Added
+- **The work tabs** (*story* `4` and *agent* `5`): stories, feature
+  branches and a coding agent, next to the env store.
+  - *Stories*: `a` adds one by Jira key or issue URL and fetches it (the
+    story API below, else Jira's v2 REST API with a Cloud API token or
+    Data Center PAT, else your editor opens to paste the text). `n`
+    writes one from scratch, `e` edits, `r` fetches again, `d` removes.
+    `issei story add|list|show|prep|plan|remove` for scripts.
+  - *Repos and branches*: `p` picks the repos a story touches among the
+    stored projects or clones one by URL (then onboards it); `b` puts
+    each on a feature branch (`feature/{key}-{slug}` by default, base =
+    the remote's default branch) after a fetch and fast-forward, refusing
+    dirty trees.
+  - *Agent*: `s` starts the agent in the story's first repo with the plan
+    file (below). The agent tab shows the chat on the left and the
+    activity on the right: plan, tool calls with status, diffs with line
+    counts, files written, stderr. Permission requests are answered with
+    `y` / `Y` / `n` or by *auto approve*; `c` cancels mid-turn; `i`
+    types. The transcript is stored with the story.
+  - *Settings*: Jira URL / user / token / auth, the story API and its
+    token endpoint, agent and agent env, clone dir, branch template,
+    base branch, coding standards, auto approve, kludge db, index
+    chunks. Tokens and secrets are masked.
+  - The ACP client is written to the protocol: newline-delimited
+    JSON-RPC, the agent's own requests (permission, file read / write)
+    answered, `session/cancel` while a turn runs. `issei fake acp` is a
+    scripted agent for tests.
+- **The plan file**: the handover to the agent is `.issei/<KEY>.md` at
+  the root of the story's first repo (the story, repos and branches,
+  rules, coding standards, related code from kludge's index when there
+  is one, and a Plan section). `w` on the story tab writes it and opens
+  it in the editor; `s` writes it when missing and sends the agent the
+  file as it is on disk, asking it to propose a plan there and wait for
+  a yes when the section is empty. A second `w` asks before rewriting.
+  `.issei/` goes into the repo's `.git/info/exclude`, never its
+  `.gitignore`. `issei story plan <KEY>` does the same from the shell.
+- **Agents**: *work: agent* is `auto` (the local model servers first:
+  `aalpaca=http://127.0.0.1:11435`, then `ollama=http://127.0.0.1:11434`;
+  else the ACP command, `copilot --acp`), `local` or `acp`. On aalpaca
+  or Ollama issei runs the coding loop itself over the chat-with-tools
+  wire: `read_file`, `list_files`, `search`, `write_file`, `run`,
+  confined to the story's repos, writes and commands asking first like
+  an ACP agent (or *auto approve*), thoughts and text streamed, cancel
+  mid-turn. *work: local model* picks the model; empty takes the best
+  the server lists. Claude is not offered: a `claude…` agent command is
+  refused in Settings. `issei fake ollama` plays the server in tests.
+- **kludge's agents, once**: the first start on a machine with kludge
+  copies its `ollama`-kind agents into *work: local servers* (aalpaca
+  first) and its `copilot` ACP agent into *work: agent command*; claude
+  is never copied. `issei kludge` shows what it would do, `--apply`
+  does it again. kludge's code index is read lexically for the plan
+  file; nothing in issei needs kludge to exist.
+- **Story API**: a work service that answers with the Jira issue for a
+  key, called with a bearer token from an OAuth endpoint (client
+  credentials; the plumbing is copied from kludge's `kludge-oauth`).
+  Settings: *work: story api url / method / body* (`{key}` is the story
+  key) and *token: url / client id / client secret / scope / audience /
+  payload / extra* (`extra` can rename `grant_type` for an odd
+  endpoint). The token is cached until it expires; the reply is read as
+  a Jira issue wherever the document sits, else kept as text. `issei
+  fake story` plays the API and its token endpoint in tests.
+- **Store tab** (`8`): a read-only look at issei's own SQLite store.
+  Every table with its row count on the left; the selected table's rows
+  on the right (first 500, one line each); Enter shows one row in full.
+  Secret values are masked: env vars marked secret, and settings whose
+  key names a token, secret or password. A setting that holds
+  `KEY=value` pairs (*work: agent env*, *token: extra*) keeps its keys
+  and hides a secret key's value, on the Settings tab too, since
+  kludge's agent env can carry a token. `r` reloads.
+- **Launch across projects**: the Run tab lists every project's apps;
+  Space checks an app or a whole project, and the checked apps of
+  several projects start as one set (ids `project/app`), share the
+  port checks and the debug-port pool, and go down together. Each
+  repo gets its own `launch.json` entries. `issei launch a b c` does
+  the same headlessly.
+- **Alias**: `e` on a project in the tree (or `issei alias <slug>
+  <name>`) renames it; the new name is what the list, stories and the
+  CLI use.
+- **Import**: onboarding takes a filled-in `.env` in the app directory
+  as the local env, and supplies the keys (port key, default port) when
+  the app has no sample: the review says `.env is used instead`, local
+  gets its values and dev / qa / prod get the keys blank, and the
+  notice after storing names the apps whose `.env` was imported. `I` in
+  the env grid merges any `.env`-style file into the current column
+  through the file browser (or a typed path); `issei import <project>
+  <app> --env <env> <file|->` does the same for scripts. A merge adds
+  keys, overwrites differing values, never removes a key or blanks a
+  value.
+- **Env grid**: `#` marks the current key secret (or not) in every env,
+  for names the secret rule misses; a secret stays masked while editing
+  until `*` reveals it.
+- **Project browser**: `a` in the projects tree opens a directory
+  browser instead of a path prompt. It starts where issei was launched
+  (or where you left it last time; *browser start dir* in Settings),
+  tags each directory with what issei sees (`git node py rust locust`)
+  and whether it is stored already, `s` lists every repo under the
+  current tree, `/` filters, Enter picks the selected repo, `.` the
+  current one, `p` still takes a typed path. A `..` row goes up (`h`
+  and `~` as well) and `?` lists the keys. An empty store opens the
+  browser at start.
+- **The gate**: `scripts/check.sh` (fmt, clippy, tests, an ignore
+  audit, then a fresh clone of HEAD built and tested) is the pre-push
+  hook; there is no CI, the repo is private and teammates clone and
+  build it.
+- Store schema v2: `stories`, `story_repos`, `story_turns`.
+
+### Changed
+- **Layout**: nine flat tabs, `1`-`9`, visible and reachable from
+  anywhere: *1 apps 2 env 3 run │ 4 story 5 agent │ 6 lint 7 settings
+  8 store 9 logs*. The projects list is a sidebar on every project tab
+  (a tree of projects and their apps) and the stories list on the two
+  work tabs; moving the cursor selects, `Tab` swaps focus with the
+  content. The old Projects, Project, Launch, Run and Debug tabs are
+  folded into these: the Apps tab is the selected app's fields (the
+  debugger fields are its last group), the Run tab is the launch
+  picker until a run starts and the dashboard after (`n` on a finished
+  run returns to the picker; `w` writes the `launch.json` attach
+  entries before any run, and a debug run rewrites them with live
+  pids).
+- **Keys: one vocabulary everywhere.** `hjkl` and the arrows move in
+  every list, grid and pane; `l` / Right / Enter go in, `h` / Left go
+  back and finally to the projects or stories list; `g` `G` Home End
+  and `J` `K` PgUp PgDn work in every list; Esc closes a popup, cancels
+  an edit, and otherwise goes back to the list on the left. No view
+  takes a digit, `[` `]` `?` or `q`. Letters mean the same thing on
+  every tab: `a` add, `e` edit, `d` delete (asks), `r` refresh, Space
+  toggle, `w` write a file. Values you cycle (the Run picker's env and
+  mode, an app's role) are rows Enter or Space flips, not letters. `?`
+  on any tab lists what applies there.
+- **One level inside a tab, one cursor on screen.** The tree on the left
+  is the only selector of project, app or story; a tab is one list or
+  grid under it (no second cursor over what the tree lists). Only the
+  pane with the keyboard shows a selection bar, and the bar is a slate
+  blue that can be seen on a dark terminal. The tree is folded: `j` /
+  `k` go project to project, `l` opens a project's apps, `h` folds
+  them, Enter goes into the tab; the count after a folded project says
+  how many apps. Letters act on the row under the cursor: on an app row
+  Space turns the app on or off and `e` goes to its fields; on a project
+  row Space turns every app on or off, `e` aliases, `d` removes. The
+  footer under the tree says which.
+- **Settings in groups.** The table is headed: editor, debug ports,
+  timeouts, env store, jira, story API, token endpoint, agent, branches
+  and handover, kludge. The cursor skips the headings.
+- **Token endpoint: client credentials only.** A client id and secret
+  are what the story API's endpoint takes; there is no password grant.
+- No CI: the GitHub Actions workflow is gone and the check loop runs
+  locally (see *The gate* above).
+
+### Fixed
+- `src/debug/` was never committed: the `debug` ignore rule meant for
+  Cargo output matched the module, so a fresh clone failed to build.
+  Build-output rules are anchored now, and the gate audits ignored
+  files and builds a fresh clone of HEAD.
+- Digit keys never reached a view: the shell switched tabs first. The
+  active view now sees a key before the shell's own bindings (and no
+  view takes a digit any more).
+- The store directory stayed 0755 when the log directory was created
+  first (a first TUI start); every store directory is now created or
+  tightened to 0700 and the log file is 0600.
+- Coming back from the external editor no longer asks the terminal for
+  the cursor position (ratatui's clear does since 0.30), which killed
+  the TUI under a terminal that does not answer.
+
+## [0.1.0] — 2026-10-13
+
+First usable version.
+
+### Added
+- **Store**: one SQLite file (`~/.config/issei/issei.db`, `ISSEI_HOME`
+  override) holding settings, projects, apps, env values for
+  local/dev/qa/prod, the run journal and a single-instance lock. 0600 in
+  a 0700 directory.
+- **Onboarding** (`issei add <path>`, `a` in the TUI): detects Node
+  (npm/pnpm/yarn/bun, workspace containers skipped), Python/uv (console
+  scripts, FastAPI, Flask, Django, `main.py`, `[tool.issei]` overrides),
+  Rust (one app per binary, workspace target dir) and Locust apps; finds
+  env samples; picks the port key and default port; seeds four env
+  skeletons (secrets and placeholders blanked).
+- **Env grid**: keys × envs, in-place editing, new/delete key, copy
+  column, yank/paste, secret masking, filter, external editor round trip
+  (one env or all four), set one key across many apps, re-sync from the
+  sample.
+- **Lint** (`issei lint`, view 6): blanks (required = error), keys
+  missing in some envs, drift against the sample, duplicate ports per
+  env across projects, unparsable samples.
+- **Launch** (view 4, `issei launch`): plan with placeholder expansion,
+  pre-flight (ports distinct and free, required values, commands on
+  PATH, `.env.local` overrides, git-tracked `.env`), `.env` written with
+  backup and restored on stop, process-group children, readiness by TCP
+  probe or exit 0, all-or-nothing teardown with SIGTERM → SIGKILL,
+  crash-recovery journal (`issei restore`, offered on next start).
+- **Run view**: per-app status, output tails (per app or merged),
+  stop/relaunch, attach hints; quitting while apps run asks first and
+  always restores `.env` files.
+- **Debug mode**: `--inspect` / debugpy listeners with allocated ports,
+  Rust built then attached by pid, `.vscode/launch.json` attach entries
+  (`pr: …`) merged JSONC-tolerantly and copied to the store, optional
+  editor open.
+- **Settings view**: editor command/args, debug port bases, timeouts,
+  sample names, masking, rust launch fallback.
+- Vendored ratatui shell from sono-tui with `Suspend`, `Goto`,
+  `take_overlay` and `quit_guard` additions; `scripts/install.sh` /
+  `scripts/release.sh` in the kludge style.

@@ -1,0 +1,208 @@
+# issei — agent instructions
+
+issei (一斉, "all at once") is a single-binary ratatui tool with two
+halves: **env**, one SQLite store for every project's local/dev/qa/prod
+env values plus a launcher that brings a selected set of apps up
+together or not at all; **work**, a story (Jira, the story API or
+pasted) → its repos → a plan the user reads and edits in the TUI → a
+coding agent (local model or ACP) driven from a chat + activity view,
+transcript stored with the story. No git in that flow: branches are
+made at the end, in kludge's Git tab.
+
+This file is the short contract for anyone editing the code. The README
+says what it does for users; the CHANGELOG says what changed.
+
+## Check loop
+
+```sh
+./scripts/check.sh          # fmt, clippy, test, cargo audit, ignore audit, fresh-clone build + test
+./scripts/check.sh --quick  # the same without the fresh clone
+```
+
+Every change leaves this green. There is no CI: the repo is private and
+teammates clone and build it, so the script is the gate. It also clones
+HEAD into a temp dir and builds and tests *that*, because only a clone
+proves every needed file is committed (`src/debug/` once vanished behind
+a `debug` ignore rule meant for build output). Enable it as the push
+gate once per clone:
+
+```sh
+git config core.hooksPath scripts/hooks
+```
+
+`cargo test` spawns real processes (the hidden `issei fake …`
+subcommand) for the orchestrator tests (loopback TCP) and the ACP
+client tests (`issei fake acp`, a scripted agent on stdio); the story
+flow tests (`tests/story_flow.rs`) run on plain fixture copies with no
+git at all.
+`.gitignore` rules for build output are anchored (`/target/`, `/debug/`);
+never add a bare name that could match a module or a fixture.
+
+## Layout
+
+| Module | Role |
+|---|---|
+| `envfile` | `.env` text: line-preserving `EnvDoc`, value grammar, secret-key rule. Import/export only. |
+| `db/` | the SQLite store: `user_version` migrations, projects/apps/env_vars/runs, settings, lock, stories, `profiles` (run profiles: an ordered `(slug, app)` list; `is_default` marks the one made per app on insert, `save_profile` always clears it; removing an app or project drops it from profiles and deletes one left empty), `watch` (`data_version` + a fingerprint of what the views show: the TUI reloads on outside writes, once a second at most); `browse` reads any table for the store tab with secrets masked. **SQLCipher** since 2.0: `key` (the 32-byte key in the login keychain, service `dev.dhishumb.issei`, account `db-key` for the real dir only, `db-key-<hash>` for any other; `ISSEI_TEST_KEY` for scratch dirs in debug builds, set by `.cargo/config.toml` for cargo; every rebuild is a new binary to the Keychain, so a `--json` call reads with interaction off and a refused read is the `Refused` line naming `store unlock`, which takes the one prompt by hand as `install.sh`'s foreground `doctor --apply` does), the one-time plaintext migration in `mod.rs`, `recovery` (the key sealed with age to `~/.config/dhishumb/recovery.pub`, `store seal` / `store recover`), `transfer` (`store export` / `store import` under a passphrase), `upgrade` (`holders`: the TUI's lock and live run owners, no migration under them; `issei.db.pre-<version>` kept before a form or schema migration, the last two; `check` = `store check`, the installer's dry run; `ROLLBACK` = `issei.db.rollback-1x`, the plaintext kept by the 2.0 migration until `doctor --apply`, or `doctor` on a TTY, clears it; `doctor --json` alone never deletes) |
+| `detect/` | repo path → `Draft` (apps, commands, port key, sample); `browse` lists directories and repos for the TUI's picker. Pure filesystem. |
+| `envops`, `onboard`, `lint` | skeletons, re-sync, editor import/export; storing a draft; hygiene checks |
+| `launch/` | `plan` (`build_many_opts`: one plan may span projects, app ids then `slug/app`, each `AppLaunch` carries its project and root and its own `mode` (`--debug-apps` mixes run and debug in one launch); a profile's order is kept and makes the plan `ordered`; `debugcmd` rewrites argv at plan time, never the stored command: `uv run` gets `--no-sync`, debugpy gets `-Xfrozen_modules=off`, the venv's own debugpy drops `uv run … --with debugpy`, an empty debug command is derived from a Python run command or is a pre-flight error, `--debug-wait` adds `--wait-for-client` / `--inspect-brk`) → `venv` (the Python venv of every app, whatever its kind: the app's *venv* setting, else `look`: `UV_PROJECT_ENVIRONMENT`'s venv when a `uv_root` is above, else `find` from the command's dir up to the root: `.venv`, `venv`, a dir with `bin/activate` + `pyvenv.cfg`, else the `uv_root`'s `.venv` (nearest `uv.lock` / `[tool.uv.workspace]`, never past `$HOME`); `apply` = `VIRTUAL_ENV` + `bin` first on PATH + `env_unset` PYTHONHOME; `wrap` = through `bin/activate` with `exec` when there is no `pyvenv.cfg` or *venv activate* is on, so the journaled pid is the program's; `no_venv` the warning for an app that runs Python (`looks_python`); the orchestrator's `import_hint` explains an exit after `is_import_error`) → `preflight` (levels `Info` for the venv line, `Warn`, `Error`) → `orchestrator` (tokio supervisor; an `ordered` plan spawns each app once the one before it is `up` / `done`; a debugged app's `DebugReady` comes when its debugger listens, found by `ports::debugpy_listening` (lsof on the LISTEN socket, never a connect: a bare connect uses up debugpy's one client) or `inspector_answers` (node `/json/version`), lldb at spawn; `DebugFailed` otherwise; `all_up` waits for every `DebugReady`) with `envwrite` (`write_with_backup` never writes over a backup that is there; `held_by` asks the journal: a crashed run's original goes back first, a live or unclaimed one refuses), `child`, `ports`; `state` is the UI mirror |
+| `debug/` | `launch.json` attach entries (JSONC-tolerant merge, one file per repo in the plan), editor hook |
+| `work/` | the work half, all standalone: `jira` (ref parsing: a key is `[A-Za-z][A-Za-z0-9_]*-[0-9]+`, any case, kept upper case; v2 REST fetch, wiki/ADF → text), `find` (`story find`: a key / URL, `@userid` or `@me` → rows, nothing stored; Cloud vs Server from `serverInfo` else the host: `/search/jql` vs `/search`, an account id vs a username; `FindError::code` 3 = no Jira / refused, 1 = not found), `git` (clone, `dirs` = the git dir a root sits in; the `git` binary; nothing else: the flow never fetches, checks out or branches), `story_api` (a work API that answers with the issue; `source` decides API vs Jira vs paste), `oauth` (the bearer token for it: client credentials grant, kept in the store's `tokens` table until it expires like kludge's HTTP-tab token table, copied from kludge-oauth without its profile presets or password grant; never logs a secret), `acp` (the ACP client: newline JSON-RPC child, answers permission / fs requests, cancel), `local` (the agent on a local model server: Ollama chat wire with tools, aalpaca → Ollama, five tools confined to the story's repos, the same `AgentEvent`s / `AgentHandle`), `AgentBackend` + `spawn_agent` (auto = local servers, else ACP), `session` (the agent state the UI shows: chat, activity, plan, pending permission; writes turns to the store), `prompt` (the brief and the first message), `plan` (the brief as `.issei/<KEY>.md` in the story's first repo, kept out of git via the `info/exclude` of the repo the root sits in (none needed outside git); `document` is sync and by terms, `document_rich` adds kludge's vectors and is what the engine builds), `intake` (what a line typed while picking a story up means: project, path, URL, note; the planning `QUESTIONS`, all four required (`first_missing`), whose answers live in the story's notes as `key: answer` lines and head the plan file's Plan section; pure), `suggest` (the repos a story touches, asked once of the first local model server that answers: the story and the stored projects' slugs, names, root dir names, app ids and kinds; only stored slugs kept; it suggests, never drafts), `kludge_cli` (the one place that spawns `kludge` (also `git_tab` / `run_git_tab`: `kludge --tab g` in the repo, foreground, for `b`): kludge 7.x encrypts its store under its own key, which issei never holds, so the indexed roots, the related code and the config come from `kg roots --json`, `kg search - … --json` (query on stdin) and `config export config`; `Source` = CLI on PATH, else a plaintext `kludge.db` of kludge < 7 read in place, else "encrypted, read through kludge"; `ISSEI_KLUDGE_COMMAND` overrides the setting, set under cargo to a name that is not there so no test reaches the user's kludge, tests that want one set it to `<issei> fake kludge`), `knowledge` (`Index` over that source: `roots`, `search`, `search_rich`; the file path's `search` by terms and vectors through the vendored sqlite-vec stays for kludge < 7), `kludge` (its `[[agents]]`: `agents_via` the source, copied into the settings once at start, `issei kludge`; the config text may hold secrets, only the agent fields are taken), `doctor` (what the machine has for the agent: servers asked, ACP command on PATH, kludge; `issei doctor --apply` pins `auto` to the one kind present, run by `install.sh`) |
+| `tui/` | the shell (vendored), `engine` (tokio runtime + supervisor + the work jobs: fetch, clone, suggest, brief, agent), `workspace` (shared state), `msg`, `views/`: `sidebar` wraps the three project tabs (`project_detail`, `env_grid`, `run` = `launch` + `dashboard`, with run profiles) around the projects tree; `stories` wraps the two work tabs (`story`, `agent`) around the stories list; `pickup` is the flow between them, four visible steps (repos, suggested when a model answers → the four questions → the plan written and shown in the Agent tab's plan pane, edited there with `widgets::text_area` → `the agent has not started — press s to start`), shared by `s`, `i` and a fetch that just landed; the story text is edited in place too (`e`), `r` asks before replacing changed text, `b` opens kludge's Git tab; `lint`, `settings`, `store` (the SQLite tables, read-only, secrets masked via `db::browse`) and the log view are shared by both halves |
+| `cli`, `cli_out`, `fake` | subcommands; what they print for a program (kludge's contract: data on stdout, `--json` one value with stable fields, `launch --json` one event per line, exit 1 failed / 2 usage, secrets masked unless `--reveal`; Pluck's launcher drives issei through it); `token` (the story API's bearer token: state only, `--print` to a pipe; `set --jira - \| --client-secret -` from stdin; `clear`; `test [KEY]` = `cli_out::token_test`, status and fields, no story text) and `settings get\|set <key>` over the Settings tab's own `FIELDS` (`tui::views::settings::{key_of, field, shown}`: one table for the tab and the CLI, a secret taken from stdin only); stand-in apps for tests (`fake story` is the story API, its token endpoint and a Jira) |
+| `vendor/sqlite-vec` | the `vec0` extension, copied from kludge's vendored copy (the crates.io package does not compile); built with `cc`, registered once via `sqlite3_auto_extension` in `work::knowledge` |
+| `scripts/` | `install.sh` (stages `issei.new`, signs with `issei-codesign` via `codesign-lib.sh`, pluck's pattern, has the new build run `store check` in the foreground, swaps by rename keeping `issei.prev`, opens via `doctor --apply` and rolls the binary back if that fails), `release.sh`, `check.sh` (the gate), `audit.sh` (`cargo audit --deny warnings`), `hooks/pre-push` |
+
+## Architecture rules
+
+- `src/tui/{app,event,overlay,text,theme,widgets/{confirm,help,kv_table,
+  list_detail,log_tail,spinner,status_bar}}` are **vendored from
+  sono-tui** (`~/source/rust/audio/crates/sono-tui`, MIT). Local edits are
+  marked `issei addition` (`Suspend`, `Goto`, `take_overlay`,
+  `quit_guard`, `push_overlay`, `try_recv`, `take_suspend`,
+  `take_goto`, `set_tab_dividers`); keep them small so upstream fixes
+  can be re-copied.
+- The UI loop is sync and single-threaded. Engines (the launch
+  supervisor, detection threads) reach the UI **only** through
+  `UiSender<Msg>`; views share `Rc<RefCell<Workspace>>` and never hand it
+  to a background task.
+- Nothing may write to stdout/stderr while the alternate screen is up.
+  Log through `tracing`; `TuiLogLayer` routes it to the Logs view and
+  `logs/issei.log` gets WARN+ (`ISSEI_LOG` overrides).
+- The projects sidebar (`views::sidebar::ProjectTab`) is the only place
+  that adds, removes or rescans projects, and only the *primary* wrapper
+  (the Apps tab) acts on those messages, since every tab sees every
+  message. The stories sidebar (`views::stories::StoryTab`, primary = the
+  Story tab) is the same for stories; the Agent view alone folds agent
+  events into `Workspace::agent`. Selection and focus live in
+  `Workspace` (`sel_project`, `sel_app`, `side`, `sel_story`, `wside`),
+  never in a view.
+- Views never block: disk, network and child processes belong in an
+  engine that posts a `Msg` back (the brief, which may call kludge's
+  embedder, is `Engine::brief` → `WorkEvent::Brief`; a directory typed
+  in the chat is scanned on a thread → `WorkEvent::Scanned`). Dialogs
+  opened from a message handler go through `take_overlay`, a tab
+  switch through `take_goto`. Without an engine (tests, headless) the
+  pick-up builds the brief inline, by terms.
+- Keys: plain keys and function keys only. No Alt/Ctrl chords except
+  Ctrl-C (zellij and AeroSpace own them). `?` lists a view's keys. The
+  active view sees a key before the shell (`q ? [ ] 1-9 Esc` take what
+  it passes), so return `Pass` for anything you do not handle.
+  Navigation is one vocabulary (`views::nav` / `Nav` / `step`): `hjkl`
+  + arrows, `g G` Home End, `J K` PgUp PgDn; every list and pane uses
+  it instead of its own bindings. Right / `l` goes in, Left / `h` goes
+  back; a view that has nothing to the left returns `Pass` on Left
+  (and on Esc) and the sidebar wrapper takes the focus back. The nine
+  tabs are flat and `1`-`9` always reach them: **no view consumes a
+  digit**, `[` `]` `?` `q` or Esc-with-nothing-open (the one exception:
+  a text area or prompt being typed into takes every printable key,
+  and Esc leaves it; a text area saves on that Esc). Letters are the
+  same on every tab: `a` add, `e` edit (in place: the story text and
+  the plan never leave the TUI; only env values go to the external
+  editor), `d` delete (always a Confirm), `r` refresh, Space toggle,
+  `w` write a file (the Run tab's `launch.json` or the shown log, the
+  story tab's plan file), `y` copy (the Run tab's log), `b` kludge's
+  Git tab (the story tab); a new key must fit that or go in `?` with
+  a reason. Inside a tab there is **one level**: the sidebar tree is
+  the only selector of project / app / story (folded: `j` / `k` are
+  one project per press, `l` opens a project's apps, `h` folds them,
+  Enter goes into the tab), and a tab is one list or grid under it (the run dashboard's log pane is the one exception).
+  Do not add a second cursor over the same things the tree lists, and
+  only the pane with the keyboard shows a selection bar (the wrappers
+  call `dim_cursor` on the other). A letter pressed in the tree acts
+  on the row under the cursor (an app row: Space on / off, `e` its
+  fields; a project row: `e` alias, `d` remove), never on something
+  the cursor is not on.
+- The store is encrypted and its key is the Keychain's: `Db::open` is
+  the only way in, it never falls back to plaintext, never makes a
+  fresh key over an encrypted store, and a test or scratch run never
+  touches the real Keychain item (the account rule in `db::key`). A
+  secret never goes on a command line issei builds (stdin, env or a
+  0600 file). `docs/security.md` is the inventory of everything that
+  leaves the process; a new destination goes in that table. A migration
+  of the store (its form or its schema) keeps `issei.db.pre-<version>`
+  first and never runs while another issei holds it (`db::upgrade`);
+  `store check` must stay a dry run that changes nothing but the key.
+- The store is the only persistent state. `.env` text is produced only
+  at launch and for the editor round trip; blank values are never
+  exported (blank = unset, lint flags them). At launch the app's own
+  file is read only under a merge env policy (`plan::merge`:
+  `issei-wins` / `project-wins`; the flag > the app's > the setting);
+  the default `replace` never reads it, and the process env is always
+  the written file's pairs plus PATH and the command's `KEY=value`
+  tokens (the app's venv on top, `launch::venv`: `VIRTUAL_ENV`, its
+  `bin` first on PATH, `PYTHONHOME` removed, or the command through its
+  `bin/activate`; a Node app's `node_modules/.bin`).
+- The supervisor owns every child: `setsid` per app, `killpg` on
+  teardown (SIGTERM, grace, SIGKILL), backups journaled *before* a file
+  is touched (and a backup already beside the file never written over:
+  `envwrite::held_by`) and every spawned group's pid journaled at spawn
+  (`run_pids`), restore on every exit path including `q` and crashes,
+  and in a headless launch also when the parent dies (ppid changes) or
+  stdout's reader goes away (`poll`, or EPIPE on a write: never
+  `println!` in the event loop). A run records its issei's pid and
+  start stamp (`child::start_stamp`, `ps -o lstart`); `issei restore`
+  (and the TUI's prompt at start) acts only on runs whose issei is
+  gone (`envwrite::restore_plan`), and stops a journaled group only
+  while it still leads a group running the same program
+  (`child::looks_like`), so a reused pid is never signalled.
+- Secrets: env files 0600; masked in the grid; never logged; never in
+  `launch.json` unless `rust_launch_fallback` is on. A setting that
+  holds `KEY=value` pairs (agent env, the token endpoint's extra
+  fields) is rendered through `db::browse::mask_pairs`, which hides the
+  value of a key `envfile::is_secret_key` matches and keeps the keys
+  readable; a setting that is one secret is masked whole, never split
+  on `=` (a token may be base64).
+- issei is standalone: borrow code from kludge/sono by **copying**, never
+  by path dependency. Nothing in the work half may require kludge, a
+  particular agent, a model server, or Jira access to exist: read what
+  is there, say what is missing.
+- ACP: the agent is a child on stdio, one JSON-RPC message per line (no
+  `Content-Length` framing: kludge and flowsmith got that wrong). Every
+  request the agent sends gets an answer (`session/request_permission`,
+  `fs/read_text_file`, `fs/write_text_file`; the rest `-32601`), and
+  `session/cancel` is a notification sent while the prompt is in flight.
+  Keep `work::acp` and `work::local` free of UI types; the UI sees
+  `AgentEvent`s only. Agents: the default is `auto` = the local servers
+  (aalpaca on 11435, then Ollama on 11434) and `copilot --acp` as the
+  fallback; **claude is never offered or defaulted to** (the user's
+  rule), and the work half tests against `issei fake ollama` / `fake
+  acp`, never a real model.
+
+## Conventions
+
+- Edition 2024, `rustfmt.toml` style edition 2024, MSRV 1.91.
+- **Every change ships as a version bump** (kludge's rule). Size it:
+  fix → patch (`1.0.0 → 1.0.1`), feature → minor (`1.0 → 1.1`), a
+  change that moves what the user has (keys, layout, settings, the
+  store) → major. Work lands as `wip:` commits; the release is one
+  commit: bump `[package] version` in `Cargo.toml` (+ `cargo update
+  -w`), turn the CHANGELOG's `[Unreleased]` into `## [X.Y.Z] — date`
+  with a one-line summary and an *Upgrading* line (what to run after
+  it; "Nothing to run" when the store migrates itself), update the
+  `git checkout vX.Y.Z` / `--version` pins in README and INSTALL,
+  commit `release: vX.Y.Z — …` (body: the size, what to run, the
+  gate's result), annotated-tag `vX.Y.Z`, push `main` and the tag.
+  `scripts/check.sh` fails when `Cargo.toml`, the CHANGELOG's latest
+  dated entry and the pins disagree. No tarball upload: teammates
+  clone and build.
+- `main.rs` stays thin; modules by concern (see `src/lib.rs`).
+- Add dependencies only when needed; prefer what is already in the tree.
+- Schema changes: append a migration to `db::MIGRATIONS`, bump
+  `SCHEMA_VERSION`, never edit an applied script (v2 added the story
+  tables, v3 the story notes and the profiles, v4 the tokens, v5 the
+  run pids, v6 the run owner, v7 the backup fingerprint, v8 the last restore
+  error, v9 the app env policy, v10 the app venv setting, v11 the
+  default run profiles: `profiles.is_default`, one seeded per existing
+  app).
+- Tests: fixtures under `tests/fixtures/`; `.cargo/config.toml` gives
+  cargo the scratch store key, a kludge command that is not there, and
+  `DHISHUMB_RECOVERY_PUB` = `tests/fixtures/recovery.pub` (a recipient
+  nobody holds), so no test touches the Keychain, the user's kludge or
+  their recovery key; views are tested headlessly
+  with `TestBackend` (`tests/views.rs`); the orchestrator against
+  `issei fake` (`tests/orchestrator.rs`). A test that writes into a
+  repo (the plan file, `launch.json`, branches) works on a temp copy of
+  a fixture, never the fixture itself: a story repo's root is its
+  project's root, whatever `StoryRepo::root` was passed in.
