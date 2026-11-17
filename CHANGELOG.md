@@ -1,5 +1,51 @@
 # Changelog
 
+## v3.31.0 — 2026-11-16
+
+- **HTTP: a provider opens ready to edit, and `Ctrl+s` saves its body.**
+  "kludge has access to providers which i run through pluck. they work
+  sort of similarly as flows. the providers once saved are fetched from
+  sqlite. can it also get similar treatment where if i load a provider
+  and edit it. it can be saved if i choose to". `Enter` on a provider
+  (HTTP › Providers, Kludge 7.3.0 or newer) now opens **Edit and send**
+  for the runprovider request: method, URL, headers and Auth from `http
+  show <runprovider> --json`, the body the provider's (`http providers
+  show <name> --json`). The title names the provider and where the body
+  came from: `provider-001 · body from the saved entry` (or `the
+  schema`). The row reads `Enter open (edit before sending)   Ctrl+Enter
+  send`.
+  - **`Ctrl+Enter`** sends `http send <runprovider> -i --json --provider
+    <name> --edit -`, only what changed on stdin. Kludge fills the
+    provider's body first, then applies the edit, so a changed body wins.
+    Left alone, the edit is `{}`, which is `Ctrl+Enter` on the row.
+    Sending never saves.
+  - **`Ctrl+s`** saves the body, and only the body, as the provider's
+    entry: `http providers save <name> - --json` (Kludge 8.4.0), the body
+    on stdin, never in argv. Over a saved entry the first `Ctrl+s` asks
+    under the form (`Ctrl+s again replaces the saved entry for
+    provider-001 · Esc keeps it`), and only the second writes; `Esc`
+    keeps it, and the form. A body left as Kludge gave it is saved as
+    Kludge gave it, not as the form's pretty copy. Method, URL, header
+    and Auth changes stay for this send, and the line says so: `saved
+    the body; header and URL changes are not saved`. After a save the
+    title reads `body from the saved entry` and the Providers rows list
+    again (the saved marker). Kludge's error shows under the form, which
+    stays open; an empty body is refused before Kludge.
+  - **`Ctrl+d`** shows the old read view, the body as Kludge fills it
+    (`As filled: …`); `Esc` goes back to the form with the edits kept.
+  - The form's footer starts `Ctrl+Enter send   Ctrl+s save body
+    Ctrl+d as filled   Esc back`; its last line says nothing is saved
+    unless `Ctrl+s` is pressed.
+  - **Older Kludge:** before 8.4.0 the form opens and sends, the footer
+    leaves `Ctrl+s` out, and `Ctrl+s` says `saving a provider needs
+    Kludge 8.4.0 (this is 8.3.1)`. Before 7.3.0, `Enter` shows the body,
+    as before. With no runprovider request, `Enter` says Kludge's line
+    (`no runprovider request open or in a collection - …`); with more
+    than one and none picked, it says to pick one first.
+  - The read view's dim line says `body from the saved entry` where it
+    said `body from the saved`.
+  - Flows are unchanged.
+
 ## v3.30.0 — 2026-11-13
 
 - **HTTP: Enter on a request opens it ready to edit.** "when using http

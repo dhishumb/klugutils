@@ -1,0 +1,1 @@
+{"_fixture": "Kludge 8.4.0's contract for `http providers save <name> - --json` (plan docs/plans/pluck-provider-edit-save.md, 4a534f4), not a live read: Kludge 8.4.0 is being built", "name": "provider-001", "saved": true, "replaced": false, "bytes": 96}

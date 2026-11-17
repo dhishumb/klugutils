@@ -27,6 +27,10 @@ pub(crate) const SEND_TEXT_JSON: &str = include_str!("../testdata/kludge-7.2-htt
 pub(crate) const PROVIDERS: &str = include_str!("../testdata/kludge-7.2-http-providers.json");
 pub(crate) const PROVIDERS_SHOW: &str =
     include_str!("../testdata/kludge-7.2-http-providers-show.json");
+/// 3.31.0: `http providers save <name> - --json` as the plan pins Kludge
+/// 8.4.0's contract (being built): a spec fixture, not a live read.
+pub(crate) const PROVIDERS_SAVE_84: &str =
+    include_str!("../testdata/kludge-8.4-http-providers-save.json");
 pub(crate) const PROVIDERS_NO_CLOUD: &str =
     include_str!("../testdata/kludge-7.2-http-providers-no-cloud-stderr.txt");
 pub(crate) const SHOW_JSON: &str = include_str!("../testdata/kludge-7.3-http-show.json");
@@ -269,6 +273,11 @@ pub struct Fake {
     /// 3.26.0: `http export --out <path>` says these exist (another app
     /// took the name after Pluck looked).
     pub export_taken: Mutex<Vec<String>>,
+    /// 3.31.0 (Kludge 8.4.0): the providers with a saved entry, and its
+    /// body (`providers show` says `saved`; `providers save` adds one).
+    pub provider_entries: Mutex<Vec<(String, String)>>,
+    /// `providers save` refuses the name (exit 1, Kludge's line).
+    pub refuse_save: AtomicBool,
 }
 
 /// Kludge 7.7.0's import from a link (its contract, not a live read).
@@ -555,6 +564,44 @@ impl Runner for Fake {
             let cmd = input.map(String::from_utf8_lossy).unwrap_or_default();
             return self.import(&a, &cmd);
         }
+        // 3.31.0 (Kludge 8.4.0's contract): the body on stdin, never
+        // echoed; an entry there is replaced (its header kept).
+        if let ["http", "providers", "save", name, "-", ..] = a.as_slice() {
+            self.calls.lock().unwrap().push(args.to_vec());
+            let body = input.map(String::from_utf8_lossy).unwrap_or_default();
+            if self.refuse_save.load(Ordering::Relaxed) {
+                return (
+                    Some(1),
+                    Err(Failure::Exit(format!(
+                        "http providers: provider {name}: not a provider\n"
+                    ))),
+                );
+            }
+            if body.trim().is_empty() {
+                return (
+                    Some(2),
+                    Err(Failure::Exit(
+                        "kludge: http providers save: the body is empty\n".into(),
+                    )),
+                );
+            }
+            let mut entries = self.provider_entries.lock().unwrap();
+            let replaced = entries.iter().any(|(n, _)| n == name);
+            entries.retain(|(n, _)| n != name);
+            entries.push((name.to_string(), body.to_string()));
+            let mut v: serde_json::Value = serde_json::from_str(PROVIDERS_SAVE_84).unwrap();
+            v["name"] = (*name).into();
+            v["replaced"] = replaced.into();
+            v["bytes"] = body.len().into();
+            return (
+                Some(0),
+                Ok(Output {
+                    text: v.to_string(),
+                    truncated: false,
+                    stderr: String::new(),
+                }),
+            );
+        }
         if a.starts_with(&["ask", "-"]) && !self.old_ask.load(Ordering::Relaxed) {
             self.calls.lock().unwrap().push(args.to_vec());
             let q = input.map(String::from_utf8_lossy).unwrap_or_default();
@@ -709,16 +756,25 @@ impl Runner for Fake {
             }
             ["http", "presets", ..] => ok(PRESETS),
             ["http", "token", "--preset", ..] => ok(TOKEN_PRESET),
-            // 3.18.0: `--json`, the status line on stderr; `--provider`
-            // says where the body came from first.
-            ["http", "send", .., "--provider", name] => noted(
-                SEND_JSON,
-                &format!("provider {name}: body from the schema\nHTTP 200 OK  12 ms  120 B\n"),
-            ),
             ["http", "send", ..]
                 if a.contains(&"--edit") && self.refuse_edit.load(Ordering::Relaxed) =>
             {
                 usage(2, "kludge: http send --edit: unknown field `bogus`\n")
+            }
+            // 3.18.0: `--json`, the status line on stderr; `--provider`
+            // says where the body came from first (3.31.0: `--edit -` may
+            // follow it).
+            ["http", "send", ..] if a.contains(&"--provider") => {
+                let name = a
+                    .iter()
+                    .position(|x| *x == "--provider")
+                    .and_then(|i| a.get(i + 1))
+                    .copied()
+                    .unwrap_or("");
+                noted(
+                    SEND_JSON,
+                    &format!("provider {name}: body from the schema\nHTTP 200 OK  12 ms  120 B\n"),
+                )
             }
             ["http", "send", path, ..] if a.contains(&"--json") => noted(
                 if path.contains("text") {
@@ -735,11 +791,36 @@ impl Runner for Fake {
                     &format!("http providers: provider {name} (needs the Cloud addon)\n"),
                 )
             }
-            ["http", "providers", "show", ..] => ok(PROVIDERS_SHOW),
+            // 3.31.0: a saved entry's body when there is one.
+            ["http", "providers", "show", name, ..] => {
+                let mut v: serde_json::Value = serde_json::from_str(PROVIDERS_SHOW).unwrap();
+                v["name"] = (*name).into();
+                if let Some((_, body)) = self
+                    .provider_entries
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|(n, _)| n == name)
+                {
+                    v["source"] = "saved".into();
+                    v["body"] = body.clone().into();
+                }
+                ok(&serde_json::to_string_pretty(&v).unwrap())
+            }
             ["http", "providers", ..] if self.no_cloud.load(Ordering::Relaxed) => {
                 usage(1, PROVIDERS_NO_CLOUD)
             }
-            ["http", "providers", ..] => ok(PROVIDERS),
+            // 3.31.0: a provider saved here is marked saved.
+            ["http", "providers", ..] => {
+                let mut v: serde_json::Value = serde_json::from_str(PROVIDERS).unwrap();
+                let saved = self.provider_entries.lock().unwrap();
+                for row in v.as_array_mut().unwrap() {
+                    if saved.iter().any(|(n, _)| row["name"] == n.as_str()) {
+                        row["saved"] = true.into();
+                    }
+                }
+                ok(&v.to_string())
+            }
             ["http", "history", "-n", ..] => ok(HISTORY_LIST),
             // 3.26.0 (Kludge 8.1.0): flows and export.
             ["http", "entries", "delete", _, name, "--json"] => {
@@ -1027,6 +1108,8 @@ pub fn fake_runner(old: bool) -> Arc<Fake> {
         version: Mutex::new(""),
         v77: AtomicBool::new(false),
         export_taken: Mutex::new(Vec::new()),
+        provider_entries: Mutex::new(Vec::new()),
+        refuse_save: AtomicBool::new(false),
     })
 }
 

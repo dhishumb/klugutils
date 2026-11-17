@@ -2822,3 +2822,380 @@ fn left_out_names_what_kludge_dropped_and_that_the_presets_supply_a_credential()
     );
     assert_eq!(form::left_out(&[]), None);
 }
+
+// ───────── 3.31.0: a provider opens editable; Ctrl+s saves its body ─────────
+
+use super::edit::{EMPTY_BODY, EditState};
+
+/// Providers' level on the fake Kludge `version`, with a runprovider
+/// request: the source, the fake, and provider-001's row.
+fn providers_on(version: &'static str) -> (KludgeSource, std::sync::Arc<Fake>, Row) {
+    let (mut k, f) = fake_http();
+    *f.version.lock().unwrap() = version;
+    runprovider(&f, "providers");
+    settle(&mut k, &[4], "", |k| {
+        !loading(k, &[4]) && k.runprovider_candidates().is_some() && k.version.is_some()
+    });
+    let row = k.rows_at(&[4], 0, "001").remove(0);
+    (k, f, row)
+}
+
+/// Enter on `row` (a provider), then its form until it is filled.
+fn provider_form(k: &mut KludgeSource, row: &Row) -> usize {
+    let Action::Http(Op::EditSend(n)) = k.activate(row) else {
+        panic!("Enter on a provider opens the form")
+    };
+    k.begin_edit_send(n, &waker()).unwrap();
+    drive_edit(k, |k| k.edit_form().unwrap().state != EditState::Loading);
+    n
+}
+
+/// Drive the form until a save is no longer on its way.
+fn drive_save(k: &mut KludgeSource) {
+    drive_edit(k, |k| {
+        k.edit_form()
+            .and_then(|f| f.provider.as_ref())
+            .is_none_or(|p| p.saving.is_none())
+    });
+}
+
+fn save_calls(f: &Fake) -> Vec<Vec<String>> {
+    calls(f)
+        .into_iter()
+        .filter(|c| c.len() >= 3 && c[..3] == ["http", "providers", "save"])
+        .collect()
+}
+
+fn provider_line(k: &KludgeSource) -> Option<String> {
+    k.edit_form()?.provider.as_ref()?.line.clone()
+}
+
+/// "if i load a provider and edit it" (the user, 2026-11-16): Enter on a
+/// provider opens the runprovider request with its body; Ctrl+Enter left
+/// alone sends `{}` with `--provider`, once; a changed body sends only
+/// `body`; sending never saves; Ctrl+Enter on the row still sends at once.
+#[test]
+fn enter_on_a_provider_opens_its_body_editable_and_ctrl_enter_sends_only_what_changed() {
+    let (mut k, f, row) = providers_on("kludge 8.4.0");
+    assert_eq!(
+        k.keys(&row),
+        ["Enter open (edit before sending)", "Ctrl+Enter send"]
+    );
+    let n = provider_form(&mut k, &row);
+    let form = k.edit_form().unwrap();
+    assert!(form.is_provider());
+    assert_eq!(form.node, n);
+    assert_eq!(form.title, "provider-001 · body from the schema");
+    assert!(form.body.starts_with("{\n  \"input\": {"), "{}", form.body);
+    assert_eq!(form.headers[0].name, "X-Keep", "the runprovider request's");
+    assert_eq!(form.orig.body_kind, "json", "Kludge's fill makes it JSON");
+    assert!(calls(&f).contains(&args(&["http", "show", "providers/runprovider", "--json"])));
+    assert!(calls(&f).contains(&args(&[
+        "http",
+        "providers",
+        "show",
+        "provider-001",
+        "--json"
+    ])));
+    // Left alone: `{}`, once, with --provider.
+    k.submit_edit_send(&waker()).unwrap();
+    let id = drive_edit(&mut k, |_| false).expect("it went");
+    let d = finished(&mut k, id);
+    assert_eq!(
+        d.title,
+        "provider provider-001: kludge http send providers/runprovider (as filled: nothing changed)"
+    );
+    let sends: Vec<(Vec<String>, String)> = f
+        .inputs
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(a, _)| a.starts_with(&args(&["http", "send"])))
+        .cloned()
+        .collect();
+    assert_eq!(sends.len(), 1);
+    assert_eq!(
+        sends[0].0,
+        args(&[
+            "http",
+            "send",
+            "providers/runprovider",
+            "-i",
+            "--json",
+            "--provider",
+            "provider-001",
+            "--edit",
+            "-"
+        ])
+    );
+    assert_eq!(sends[0].1, "{}");
+    // A changed body: only `body` goes (its kind is Kludge's, JSON).
+    provider_form(&mut k, &row);
+    k.edit_form_mut().unwrap().body = "{\"providername\": \"provider-001\", \"x\": 1}".into();
+    k.submit_edit_send(&waker()).unwrap();
+    let id = drive_edit(&mut k, |_| false).expect("it went");
+    finished(&mut k, id);
+    assert_eq!(
+        f.inputs.lock().unwrap().last().unwrap().1,
+        r#"{"body":"{\"providername\": \"provider-001\", \"x\": 1}"}"#
+    );
+    // Sending never saves.
+    assert!(save_calls(&f).is_empty());
+    // Ctrl+Enter on the row still sends at once.
+    assert_eq!(
+        k.ctrl_enter(id_of(&row)),
+        Some(Op::Run(id_of(&row) as usize))
+    );
+}
+
+/// Ctrl+s on a body from the schema saves it at once (`providers save
+/// <name> -`, the body on stdin only); the title then reads from the
+/// saved entry and Providers lists again. Over a saved entry the first
+/// Ctrl+s asks, Esc keeps it, a second Ctrl+s replaces it.
+#[test]
+fn ctrl_s_saves_the_body_on_stdin_and_asks_before_replacing_a_saved_entry() {
+    let (mut k, f, row) = providers_on("kludge 8.4.0");
+    provider_form(&mut k, &row);
+    let typed = "{\"providername\": \"provider-001\", \"edited\": true}";
+    k.edit_form_mut().unwrap().body = typed.into();
+    assert_eq!(k.save_provider(&waker()), Ok("saving…".into()));
+    drive_save(&mut k);
+    assert_eq!(
+        save_calls(&f),
+        [args(&[
+            "http",
+            "providers",
+            "save",
+            "provider-001",
+            "-",
+            "--json"
+        ])],
+        "once"
+    );
+    let (_, sent) = f
+        .inputs
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(a, _)| a.contains(&"save".to_string()))
+        .cloned()
+        .unwrap();
+    assert_eq!(sent, typed, "the body on stdin");
+    assert!(
+        calls(&f).iter().flatten().all(|a| !a.contains("edited")),
+        "never in argv"
+    );
+    let form = k.edit_form().unwrap();
+    assert_eq!(form.title, "provider-001 · body from the saved entry");
+    assert_eq!(
+        provider_line(&k).as_deref(),
+        Some(
+            format!(
+                "saved the body as the entry for provider-001 ({} bytes)",
+                typed.len()
+            )
+            .as_str()
+        )
+    );
+    assert!(form.error.is_none());
+    // Kludge fills what was saved now: left alone, the send is `{}`.
+    assert_eq!(k.edit_form().unwrap().patch().as_deref(), Ok("{}"));
+    // Providers lists again (the saved marker).
+    let providers = k.find(&Item::Providers).unwrap();
+    assert!(matches!(
+        k.nodes[providers].kids,
+        Kids::Lazy(Load::Idle | Load::Loading)
+    ));
+    settle(&mut k, &[4], "", |k| !loading(k, &[4]));
+    let listed = k.rows_at(&[4], 0, "001");
+    assert_eq!(hint_of(&listed[0]), "saved entry");
+    let row = listed[0].clone();
+    // Now over a saved entry: it opens from it, and Ctrl+s asks first.
+    k.close_edit_form();
+    provider_form(&mut k, &row);
+    assert_eq!(
+        k.edit_form().unwrap().title,
+        "provider-001 · body from the saved entry"
+    );
+    assert_eq!(
+        k.edit_form().unwrap().body,
+        "{\n  \"providername\": \"provider-001\",\n  \"edited\": true\n}"
+    );
+    k.edit_form_mut().unwrap().body = "{\"v\": 2}".into();
+    let q = "Ctrl+s again replaces the saved entry for provider-001 · Esc keeps it";
+    assert_eq!(k.save_provider(&waker()), Ok(q.into()));
+    assert_eq!(provider_line(&k).as_deref(), Some(q));
+    assert_eq!(save_calls(&f).len(), 1, "asking runs nothing");
+    // Esc keeps it: nothing saved, the form stays.
+    assert!(k.keep_provider_entry());
+    assert_eq!(
+        provider_line(&k).as_deref(),
+        Some("kept the saved entry for provider-001")
+    );
+    assert!(
+        !k.keep_provider_entry(),
+        "nothing asked now: Esc closes the form"
+    );
+    assert_eq!(save_calls(&f).len(), 1);
+    // Asked again, a second Ctrl+s replaces it.
+    assert_eq!(k.save_provider(&waker()), Ok(q.into()));
+    assert_eq!(k.save_provider(&waker()), Ok("saving…".into()));
+    drive_save(&mut k);
+    assert_eq!(save_calls(&f).len(), 2);
+    assert_eq!(f.inputs.lock().unwrap().last().unwrap().1, "{\"v\": 2}");
+    assert_eq!(
+        provider_line(&k).as_deref(),
+        Some("replaced the saved entry for provider-001 (8 bytes)")
+    );
+    // Left as Kludge gave it, the body saved is Kludge's own (not the
+    // form's pretty copy).
+    k.close_edit_form();
+    let (mut k, f, row) = providers_on("kludge 8.4.0");
+    provider_form(&mut k, &row);
+    k.save_provider(&waker()).unwrap();
+    drive_save(&mut k);
+    let shown: serde_json::Value = serde_json::from_str(include_str!(
+        "../testdata/kludge-7.2-http-providers-show.json"
+    ))
+    .unwrap();
+    assert_eq!(
+        f.inputs.lock().unwrap().last().unwrap().1,
+        shown["body"].as_str().unwrap()
+    );
+}
+
+/// Only the body is saved: a changed header or URL stays for the send,
+/// and the line says so. Kludge's refusal shows under the form, which
+/// stays; an empty body is refused before Kludge.
+#[test]
+fn ctrl_s_saves_only_the_body_and_kludges_error_shows_under_the_form() {
+    let (mut k, f, row) = providers_on("kludge 8.4.0");
+    provider_form(&mut k, &row);
+    {
+        let form = k.edit_form_mut().unwrap();
+        form.headers[0].value = "k2".into();
+        form.url = "{{BASE}}/runprovider/v2".into();
+        form.body = "{\"a\": 1}".into();
+    }
+    k.save_provider(&waker()).unwrap();
+    drive_save(&mut k);
+    assert_eq!(f.inputs.lock().unwrap().last().unwrap().1, "{\"a\": 1}");
+    assert_eq!(
+        provider_line(&k).as_deref(),
+        Some("saved the body; header and URL changes are not saved")
+    );
+    // The header and URL are still changed for the send.
+    let patch = k.edit_form().unwrap().patch().unwrap();
+    assert!(
+        patch.contains("\"X-Keep\":\"k2\"") && patch.contains("runprovider/v2"),
+        "{patch}"
+    );
+    assert!(
+        !patch.contains("\"body\""),
+        "the body is the saved one: {patch}"
+    );
+    // Kludge refuses (exit 1): its line under the form, which stays.
+    f.refuse_save.store(true, Ordering::Relaxed);
+    k.close_edit_form();
+    let (mut k, f, row) = providers_on("kludge 8.4.0");
+    f.refuse_save.store(true, Ordering::Relaxed);
+    provider_form(&mut k, &row);
+    k.save_provider(&waker()).unwrap();
+    drive_save(&mut k);
+    let form = k.edit_form().expect("the form stays");
+    assert_eq!(form.state, EditState::Ready);
+    assert_eq!(
+        form.error,
+        Some((
+            None,
+            "http providers: provider provider-001: not a provider".into()
+        ))
+    );
+    assert_eq!(
+        form.title, "provider-001 · body from the schema",
+        "nothing saved"
+    );
+    // An empty body: said under the body, nothing runs.
+    let before = save_calls(&f).len();
+    k.edit_form_mut().unwrap().body = "  ".into();
+    assert_eq!(k.save_provider(&waker()), Err(EMPTY_BODY.into()));
+    assert_eq!(save_calls(&f).len(), before);
+}
+
+/// Before Kludge 8.4.0 the form opens and sends, but Ctrl+s runs nothing
+/// and says what it needs; before 7.3.0 Enter is the body, as before. No
+/// runprovider request: Enter says so.
+#[test]
+fn saving_needs_kludge_8_4_and_enter_needs_a_runprovider_request() {
+    let (mut k, f, row) = providers_on("kludge 8.3.1");
+    provider_form(&mut k, &row);
+    let why = "saving a provider needs Kludge 8.4.0 (this is 8.3.1)";
+    assert_eq!(
+        k.edit_form()
+            .unwrap()
+            .provider
+            .as_ref()
+            .unwrap()
+            .save_refused
+            .as_deref(),
+        Some(why)
+    );
+    assert_eq!(k.save_provider(&waker()), Err(why.into()));
+    assert_eq!(k.edit_form().unwrap().error, Some((None, why.into())));
+    assert!(save_calls(&f).is_empty());
+    k.submit_edit_send(&waker()).unwrap();
+    assert!(drive_edit(&mut k, |_| false).is_some(), "it still sends");
+    // 7.2.0: Enter is the body Kludge would fill (the read view).
+    let (k, _, row) = providers_on(":(){:k|:l|:u|:d|:g|:e&};: 7.2.0");
+    assert_eq!(k.keys(&row), ["Enter body", "Ctrl+Enter send"]);
+    assert_eq!(k.activate(&row), Action::Detail(id_of(&row)));
+    // No runprovider request: Enter says Kludge's words; no form.
+    let (mut k, f) = fake_http();
+    *f.version.lock().unwrap() = "kludge 8.4.0";
+    settle(&mut k, &[4], "", |k| {
+        !loading(k, &[4]) && k.runprovider_candidates().is_some() && k.version.is_some()
+    });
+    let row = k.rows_at(&[4], 0, "001").remove(0);
+    let Action::Http(Op::EditSend(n)) = k.activate(&row) else {
+        panic!()
+    };
+    assert_eq!(
+        k.begin_edit_send(n, &waker()),
+        Err(super::NO_RUNPROVIDER.into())
+    );
+    assert!(k.edit_form().is_none());
+}
+
+#[test]
+fn the_save_answer_and_the_words_follow_kludges_contract() {
+    use super::edit::{ProviderSaved, provider_saved, provider_title, saved_line};
+    let s = provider_saved(include_str!(
+        "../testdata/kludge-8.4-http-providers-save.json"
+    ))
+    .unwrap();
+    assert_eq!(
+        s,
+        ProviderSaved {
+            name: "provider-001".into(),
+            replaced: false,
+            bytes: 96
+        }
+    );
+    assert_eq!(
+        saved_line(&s, &[]),
+        "saved the body as the entry for provider-001 (96 bytes)"
+    );
+    assert_eq!(
+        saved_line(&s, &["auth", "method", "header"]),
+        "saved the body; auth, method and header changes are not saved"
+    );
+    assert_eq!(
+        provider_title("p", Some("saved")),
+        "p · body from the saved entry"
+    );
+    assert_eq!(
+        provider_title("p", Some("sample")),
+        "p · body from the sample"
+    );
+    assert_eq!(provider_title("p", None), "p");
+}

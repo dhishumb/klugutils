@@ -1783,6 +1783,31 @@ each:
     `--reveal`). `Ctrl+d` because egui's `TextEdit` binds no `Ctrl+D`
     (it takes Ctrl+A/E/B/F/N/P, H, K, U, W) and it reads "details", the
     old `Enter details`.
+47. **A provider opens editable; Ctrl+s saves its body (3.31.0, plan
+    `docs/plans/pluck-provider-edit-save.md`).** `activate_node` gives
+    `Op::EditSend` for `Item::Provider` too when `opens_editable`. The
+    form's node is the provider's (so a send is `launch_with`'s Provider
+    arm, which takes the patch on stdin like a request, and `Ctrl+d`
+    opens that node's detail, `open_provider`, titled `As filled:`);
+    `EditSend::provider` (`ProviderForm`) holds the name, Kludge's
+    `source`, the 8.4.0 gate (`PROVIDER_SAVE`, worked out when the form
+    opens), the replace question and a save under way. One thread asks
+    `http show <runprovider> --json` then `http providers show <name>
+    --json` (`Payload::EditProvider`), so the form is ready with both;
+    `fill_provider` makes the provider's body `orig.body` with kind
+    `json` (Kludge's fill sets it), so a changed body never adds
+    `body_kind`. `save_provider` (`Target::ProviderSave`, handled before
+    the epoch check, like a flow's delete) sends `orig.body` when the
+    form's text is still `body_start` (the pretty copy is not what
+    Kludge has), and on success moves `orig.body`/`body_start` to what
+    was saved, so a later `Ctrl+Enter` left alone is `{}` again;
+    `reload_providers` marks the level idle (or stale while it loads),
+    as `reload_http` does. Esc while the question is up is
+    `keep_provider_entry` (the form stays). `Ctrl+s` is free in the form:
+    egui's `TextEdit` binds no `Ctrl+S`. Kludge 8.4.0's `--json` answer
+    is a spec fixture (`kludge-8.4-http-providers-save.json`); the fake
+    keeps saved entries (`provider_entries`) so `providers show` and the
+    list read them back.
 40. **The expanded viewer (3.22.0).** "cant we increase the size of the
     viewing area. sort of like a floating pane." One window, resized: a
     reading view (`reading_kind`: `edit`, `code`, `ask`, `run`, `json`,

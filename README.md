@@ -200,9 +200,16 @@ short-lived clients that talk to it over a private Unix socket
   token (hidden; the token you copied last is already in it), for this
   send only; the `Authorization` header is then dim, "set by Auth".
   **Providers** (Kludge's "adapt" runprovider bodies, from Valkey; needs
-  the Cloud addon): type to filter the names; `Enter` shows the body
-  Kludge would fill, formatted; `Ctrl+Enter` sends the runprovider
-  request with it (`--provider`), into the same send view. The
+  the Cloud addon): type to filter the names; `Enter` (3.31.0, Kludge
+  7.3.0) opens the runprovider request in Edit and send with the
+  provider's body, titled `provider-001 · body from the saved entry` (or
+  `the schema`); `Ctrl+Enter` there sends it (`--provider <name> --edit
+  -`, only what changed), and `Ctrl+s` saves the body, only the body, as
+  the provider's entry (`http providers save <name> -`, Kludge 8.4.0;
+  over a saved entry, a second `Ctrl+s` replaces it and `Esc` keeps it);
+  sending never saves; `Ctrl+d` shows the body as Kludge fills it.
+  `Ctrl+Enter` on the row sends the runprovider request with it
+  (`--provider`) at once, into the same send view. The
   runprovider request is the one in your collections whose URL ends in
   `runprovider`; with more than one, the first row picks it, kept per
   profile. Anything in a collection named `REAL AWS` needs `Ctrl+Enter`
@@ -450,7 +457,8 @@ command line.
 | `Up` `Down` · `Left` `Right` · `Enter` · `Ctrl+-` `Ctrl+=` · `Ctrl+f` · `Ctrl+y` · `Ctrl+p` · `Ctrl+Shift+e` | a JSON body (any view since 3.21.0; `Ctrl+o` shows a clipboard item or a note read-only) | Move the cursor line · fold or go up, unfold or go down · fold or unfold · fold all, unfold all · find · copy the value (masked) · copy its jq path · open it in Kludge (masked) |
 | `Up` `Down` (`Shift`: select) · `Left` `Right` · `Ctrl+f` · `Ctrl+y` · `Ctrl+p` · `Ctrl+c` · `Ctrl+Shift+e` · `Alt+Down` `Alt+Up` | a code hit's lines (Kludge › Code index) | Move the cursor line · fold a block or go up, unfold or go in · find · copy the line (or the lines selected) · copy `repo/path:line` · copy all the code · open Kludge at the cursor's line · the next or previous hit |
 | `Tab` `Shift+Tab` · `Left` `Right` · `Ctrl+n` · `Ctrl+Backspace` · `Ctrl+Enter` · `Ctrl+d` · `Esc` | Edit and send form | Next or previous field · on Auth, its choice (Kludge 7.7.0) · add a header · remove the header · send once (nothing saved; nothing changed: as saved) · the request as sent (3.30.0; `Esc` there is the form again, as typed) · back |
-| `Enter` · `Ctrl+Enter` · `Ctrl+o` | HTTP › Providers, a provider | Its body, formatted · send the runprovider request with it · its last send |
+| `Enter` · `Ctrl+Enter` · `Ctrl+o` | HTTP › Providers, a provider | Open the runprovider request ready to edit, with its body (3.31.0, Kludge 7.3.0; older: its body, formatted) · send the runprovider request with it at once · its last send |
+| `Ctrl+Enter` · `Ctrl+s` · `Ctrl+d` · `Esc` | Edit and send form, a provider's (3.31.0) | Send once (`--provider`; nothing changed: as Kludge fills it) · save the body as the provider's entry (Kludge 8.4.0; over a saved entry: `Ctrl+s` again replaces it, `Esc` keeps it) · the body as Kludge fills it · back |
 | `Enter` · `Ctrl+c` | HTTP › Token presets, a preset | Fetch it and show it (hidden) · fetch and copy it |
 | `Ctrl+Enter` · `Ctrl+o` | HTTP, a collection or folder | Run it (`http run`), in the panel · its last run |
 | `Enter` · `Ctrl+Enter` | HTTP › Import file… | Import the file or folder · a Bruno folder, kept linked |

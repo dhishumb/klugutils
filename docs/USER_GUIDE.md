@@ -1307,10 +1307,44 @@ over the request, titled `kludge http send <request> (edited)`, or
 ### Providers
 
 **Providers** lists Kludge's "adapt" runprovider bodies, kept in Valkey
-(it needs Kludge's Cloud addon). Type to filter the names. `Enter` shows
-a body formatted, with `provider X · body from the schema` dim above it.
-`Ctrl+Enter` sends the runprovider request with `--provider <name>`, into
-the same send view.
+(it needs Kludge's Cloud addon). Type to filter the names. `Ctrl+Enter`
+on a provider sends the runprovider request with `--provider <name>` at
+once, into the same send view. The row says `saved entry` when the
+provider has one.
+
+3.31.0: "kludge has access to providers which i run through pluck. they
+work sort of similarly as flows. the providers once saved are fetched
+from sqlite. can it also get similar treatment where if i load a
+provider and edit it. it can be saved if i choose to". `Enter` on a
+provider opens [Edit and send](#edit-and-send) for the runprovider
+request: its method, URL, headers and Auth as for any request (`http
+show <runprovider> --json`), and its body the provider's (`kludge http
+providers show <name> --json`). The title names the provider and where
+the body came from: `Edit and send: provider-001 · body from the saved
+entry`, or `the schema`. With a Kludge older than 7.3.0, `Enter` shows
+the body formatted, with `provider X · body from the schema` dim above
+it, as before.
+
+| Key | Does |
+| --- | --- |
+| `Ctrl+Enter` | Send once: `kludge http send <runprovider> -i --json --provider <name> --edit -`, only what changed on stdin. Kludge fills the provider's body (and its entry's header) first, then applies the edit, so a changed body wins. Left alone, the edit is `{}`, which is `Ctrl+Enter` on the row. Sending never saves. |
+| `Ctrl+s` | (Kludge 8.4.0) Save the body as the provider's entry: `kludge http providers save <name> - --json`, the body on stdin, never on the command line. Over a saved entry the first `Ctrl+s` asks under the form, `Ctrl+s again replaces the saved entry for provider-001 · Esc keeps it`, and only the second writes; `Esc` keeps the entry and the form. A body from the schema saves at once. |
+| `Ctrl+d` | The body as Kludge fills it (`As filled: provider-001 · body from the schema`), the old `Enter` view; `Esc` goes back to the form with what you typed |
+| `Esc` | Back, nothing sent or saved |
+
+Only the body is saved. Changes to the method, URL, headers or Auth stay
+for this send, and the line after a save says so: `saved the body;
+header and URL changes are not saved`. Otherwise it says `saved the body
+as the entry for provider-001 (96 bytes)` or `replaced the saved entry
+for provider-001 (…)`. After a save the title reads `body from the saved
+entry` and the Providers rows list again, with the saved marker. Kludge's
+error (`http providers: provider x: not a provider`) shows under the
+form, which stays open; an empty body is refused before Kludge (`an
+empty body is not saved; type one first`). The form's footer starts
+`Ctrl+Enter send   Ctrl+s save body   Ctrl+d as filled   Esc back`, and
+the line at its bottom says nothing is saved unless you press `Ctrl+s`.
+With a Kludge older than 8.4.0 the footer leaves `Ctrl+s` out, and
+`Ctrl+s` says `saving a provider needs Kludge 8.4.0 (this is 8.3.1)`.
 
 The runprovider request is the collection request whose URL's last
 segment is `runprovider`. With one, it is used. With more, the first row,
@@ -1802,7 +1836,8 @@ Clipboard only; on macOS `Cmd` works in place of `Ctrl` for them.
 | `Up` `Down` (`Shift`: select) · `Left` `Right` · `Ctrl+f` · `Ctrl+y` · `Ctrl+p` · `Ctrl+c` · `Ctrl+Shift+e` · `Alt+Down` `Alt+Up` (a code hit's lines) | Move · fold or unfold a block · find · copy the line or lines · copy `repo/path:line` · copy all the code · open Kludge at the line · the next or previous hit (see Browsing code) |
 | `Ctrl+c` · `Ctrl+j` · `Ctrl+e` (HTTP, a send's view or a provider's body) | Copy the body as received · copy it pretty-printed · show the masked values |
 | `Tab` `Shift+Tab` · `Left` `Right` · `Ctrl+n` · `Ctrl+Backspace` · `Ctrl+Enter` · `Ctrl+d` · `Esc` (Edit and send form) | Next or previous field · on Auth, its choice (Kludge 7.7.0) · add a header · remove the header with focus · send once (nothing saved; nothing changed: as saved) · the request as sent (3.30.0; `Esc` there is the form again, as typed) · back |
-| `Enter` · `Ctrl+Enter` · `Ctrl+o` (HTTP › Providers, a provider) | Its body, formatted · send the runprovider request with it · its last send |
+| `Enter` · `Ctrl+Enter` · `Ctrl+o` (HTTP › Providers, a provider) | Open the runprovider request ready to edit, with its body (3.31.0, Kludge 7.3.0; older: its body, formatted) · send the runprovider request with it at once · its last send |
+| `Ctrl+Enter` · `Ctrl+s` · `Ctrl+d` · `Esc` (Edit and send, a provider's) | Send once (`--provider`) · save the body as the provider's entry (3.31.0, Kludge 8.4.0; over a saved entry, `Ctrl+s` again replaces it, `Esc` keeps it) · the body as Kludge fills it · back |
 | `Enter` · `Ctrl+c` (HTTP › Token presets, a preset) | Fetch it and show it (hidden) · fetch and copy it |
 | `Ctrl+Enter` · `Ctrl+o` (HTTP, a collection or folder) | Run it (`http run`), in the panel · its last run |
 | `Enter` · `Ctrl+Enter` (HTTP › Import file…) | Import the file or folder · a Bruno folder, kept linked |

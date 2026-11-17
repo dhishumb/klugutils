@@ -33,7 +33,8 @@
 //! Providers ("kludge runs adapt which is a very customized way of
 //! running"): the names Kludge reads from Valkey (`[http.providers]`),
 //! filtered as typed; Enter shows the body Kludge would fill (`providers
-//! show --json`), `Ctrl+Enter` sends the runprovider request with it
+//! show --json`; 3.31.0: the form, below, and this is its `Ctrl+d`),
+//! `Ctrl+Enter` sends the runprovider request with it
 //! (`send … --provider <name>`). The runprovider request is the
 //! collections' request whose URL ends in `runprovider`; with more than
 //! one, the one picked is kept per profile (config `http_runprovider`).
@@ -55,6 +56,20 @@
 //! form the same way; Ctrl+Enter on any of them sends at once.
 //! Ctrl+Shift+Enter and Shift+Enter still open the form. Before Kludge
 //! 7.3.0, Enter is the request as sent, as it was.
+//!
+//! 3.31.0 (plan `docs/plans/pluck-provider-edit-save.md`): "kludge has
+//! access to providers which i run through pluck. they work sort of
+//! similarly as flows. the providers once saved are fetched from sqlite.
+//! can it also get similar treatment where if i load a provider and edit
+//! it. it can be saved if i choose to" (the user). Enter on a provider
+//! opens Edit and send for the runprovider request, its body the
+//! provider's (`providers show --json`), titled `provider-001 · body from
+//! the saved entry` (or `the schema`); Ctrl+Enter sends `--provider
+//! <name> --edit -` (left alone: `{}`, as Ctrl+Enter on the row). Ctrl+s
+//! saves the body as the provider's entry (`http providers save <name>
+//! -`, Kludge 8.4.0, `PROVIDER_SAVE`), the body on stdin; over an entry
+//! that is there, the first Ctrl+s asks. Sending never saves. Ctrl+d is
+//! the read view (the body Kludge would fill), `Esc` back to the form.
 //!
 //! Flows (3.26.0, Kludge 8.1.0, plan `docs/plans/pluck-flows-export-jira.md`):
 //! "i have a collection to run workflows. the endpoints are two
@@ -128,11 +143,16 @@ pub const EDIT: (u32, u32, u32) = (7, 3, 0);
 pub const OPEN_REQUEST: (u32, u32, u32) = (7, 4, 0);
 /// What Open in Kludge says with an older Kludge (`kl http`: the tab).
 pub const OPEN_OLDER: &str = "Kludge 7.4.0 opens the request itself";
+/// The first Kludge that saves a provider's entry (3.31.0): `http
+/// providers save <name> - [--json]`, the body on stdin.
+pub const PROVIDER_SAVE: (u32, u32, u32) = (8, 4, 0);
 /// A request row's Enter (3.30.0): the form, ready to edit.
 pub const ENTER_OPEN: &str = "Enter open (edit before sending)";
 /// The key in Edit and send that shows the request as sent (3.30.0); Esc
 /// (or the key again) comes back to the form.
 pub const AS_SENT_KEY: &str = "d";
+/// The key in a provider's form that saves its body (3.31.0).
+pub const SAVE_KEY: &str = "s";
 /// A body bigger than this is shown as it came, not formatted.
 pub const PRETTY_CAP: usize = 2 * 1024 * 1024;
 /// Most of a send's `--json` answer kept (Kludge cuts a body at 16 MB;
@@ -177,8 +197,17 @@ HTTP in Pluck (3.18.0): Kludge's HTTP verbs, the same kludge CLI.
                  Ctrl+Shift+e: the JSON (masked) in Kludge, read-only
   Token presets  Enter: fetch and show (hidden)   Ctrl+c: fetch and copy
   History        the last 50 sends; Enter: one, its secrets masked
-  Providers      type to filter; Enter: the body Kludge would fill
-                 Ctrl+Enter: send the runprovider request with it (--provider)
+  Providers      type to filter; Enter: open it, ready to edit (Kludge 7.3.0):
+                   the runprovider request, its body the provider's (from the
+                   saved entry, or the schema); Ctrl+Enter there sends it once
+                   (nothing changed: as Kludge fills it); sending never saves
+                   Ctrl+s there: save the body as the provider's entry (Kludge
+                   8.4.0; over a saved entry, Ctrl+s again replaces it, Esc
+                   keeps it); only the body is saved, never the method, URL,
+                   headers or Auth
+                   Ctrl+d there: the body Kludge would fill; Esc: back to the form
+                 Ctrl+Enter: send the runprovider request with it at once
+                   (--provider)
                  with more than one runprovider request, the first row picks it
   Import curl    the form: the curl command you copied last, then where it goes
   Import file…   a Postman, Insomnia, OpenAPI, HAR or Bruno export
@@ -592,8 +621,9 @@ pub fn provider_view(json: &str) -> Result<Formatted, String> {
     let s: Shown = serde_json::from_str(json).map_err(|e| format!("http providers show: {e}"))?;
     let mut f = Formatted::default();
     f.spans.push(Span::dim(format!(
-        "provider {} · body from the {}\n\n",
-        s.name, s.source
+        "provider {} · body from {}\n\n",
+        s.name,
+        edit::source_words(&s.source)
     )));
     body_spans(&s.body, false, &mut f);
     f.truncated = cap_spans(&mut f.spans);
@@ -803,7 +833,8 @@ impl KludgeSource {
 
     /// Enter on a request opens Edit and send (3.30.0): HTTP's tree, and
     /// a Kludge that takes `--edit` (7.3.0). Otherwise Enter is the
-    /// request as sent, as before.
+    /// request as sent, as before. 3.31.0: a provider's too (otherwise
+    /// its body).
     pub fn opens_editable(&self) -> bool {
         self.menu == Menu::Http && self.edit_refused().is_none()
     }

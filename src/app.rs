@@ -33,9 +33,9 @@ use crate::sources::browser::Where;
 use crate::sources::clipboard::Tab;
 use crate::sources::containers::{INFO_ROW, RowKind};
 use crate::sources::env::KeyEditor;
-use crate::sources::http::AS_SENT_KEY;
 use crate::sources::http::edit::{AuthPick, EditField, EditState};
 use crate::sources::http::form::{self, Field};
+use crate::sources::http::{AS_SENT_KEY, SAVE_KEY};
 use crate::sources::root::{self, GroupId, Node};
 use crate::sources::{self, Action, ContainerOp, Registry, Source, SourceId, TatamiThen, menu};
 use crate::store::{self, Item, Kind, SlotItem};
@@ -4076,6 +4076,29 @@ impl PluckApp {
         self.open_detail(ctx, SourceId::Http, id);
     }
 
+    /// The form is a provider's (3.31.0): the runprovider request, its
+    /// body the provider's.
+    fn edit_is_provider(&self) -> bool {
+        self.registry
+            .http
+            .as_ref()
+            .and_then(|h| h.edit_form())
+            .is_some_and(|f| f.is_provider())
+    }
+
+    /// Ctrl+s in a provider's form (3.31.0): its body saved as the
+    /// provider's entry (over a saved one, a second Ctrl+s); what it says
+    /// shows under the form, which stays open.
+    fn edit_save(&mut self, ctx: &egui::Context) {
+        let wake = self.waker(ctx);
+        let Some(h) = self.registry.http.as_mut() else {
+            return;
+        };
+        if let Err(e) = h.save_provider(&wake) {
+            self.status = Some((e, Instant::now()));
+        }
+    }
+
     fn edit_fields(&self) -> Vec<EditField> {
         self.registry
             .http
@@ -4096,12 +4119,26 @@ impl PluckApp {
             return;
         }
         if consume(Modifiers::NONE, Key::Escape) {
-            self.edit_cancel(ctx);
+            // 3.31.0: while Ctrl+s asks, Esc keeps the saved entry (the
+            // form stays).
+            let kept = self
+                .registry
+                .http
+                .as_mut()
+                .is_some_and(|h| h.keep_provider_entry());
+            if !kept {
+                self.edit_cancel(ctx);
+            }
             return;
         }
         // Ctrl+d (3.30.0): the request as sent, over the form.
         if chord(Key::D) {
             self.edit_as_sent(ctx);
+            return;
+        }
+        // Ctrl+s (3.31.0): a provider's body saved as its entry.
+        if self.edit_is_provider() && chord(Key::S) {
+            self.edit_save(ctx);
             return;
         }
         let field = self.edit_ui.field;
@@ -4481,16 +4518,23 @@ impl PluckApp {
                         said(ui, Some(EditField::Body));
                     }
                     said(ui, None);
+                    // 3.31.0: Ctrl+s's question, or how a save went.
+                    if let Some(line) = form.provider.as_ref().and_then(|p| p.line.as_ref()) {
+                        ui.add(
+                            egui::Label::new(RichText::new(line).size(11.5).color(pal.accent))
+                                .wrap(),
+                        );
+                    }
                     ui.add_space(6.0);
+                    let saved = match &form.provider {
+                        Some(p) if p.save_refused.is_none() => format!(
+                            "Nothing here is saved to Kludge unless you press {MOD_LABEL}{SAVE_KEY}: it saves the body, and only the body, as {}'s entry. Sending never saves.",
+                            p.name
+                        ),
+                        _ => "Nothing here is saved to Kludge: it changes this one send only.".into(),
+                    };
                     ui.add(
-                        egui::Label::new(
-                            RichText::new(
-                                "Nothing here is saved to Kludge: it changes this one send only.",
-                            )
-                            .size(11.0)
-                            .color(pal.dim),
-                        )
-                        .wrap(),
+                        egui::Label::new(RichText::new(saved).size(11.0).color(pal.dim)).wrap(),
                     );
                 });
         });
@@ -4510,11 +4554,29 @@ impl PluckApp {
     /// first keys that fit).
     fn edit_footer_text(&self) -> String {
         let m = MOD_LABEL;
-        let mut v: Vec<String> = vec![
-            format!("{m}Enter send"),
-            format!("{m}{AS_SENT_KEY} as sent"),
-            "Esc back".into(),
-        ];
+        // 3.31.0: a provider's form saves its body (Kludge 8.4.0) and
+        // shows the body as Kludge fills it.
+        let provider = self
+            .registry
+            .http
+            .as_ref()
+            .and_then(|h| h.edit_form())
+            .and_then(|f| f.provider.as_ref());
+        let mut v: Vec<String> = match provider {
+            Some(p) => {
+                let mut v = vec![format!("{m}Enter send")];
+                if p.save_refused.is_none() {
+                    v.push(format!("{m}{SAVE_KEY} save body"));
+                }
+                v.extend([format!("{m}{AS_SENT_KEY} as filled"), "Esc back".into()]);
+                v
+            }
+            None => vec![
+                format!("{m}Enter send"),
+                format!("{m}{AS_SENT_KEY} as sent"),
+                "Esc back".into(),
+            ],
+        };
         if self.edit_ui.field == EditField::Auth {
             v.push("Left/Right auth".into());
         }
@@ -4591,11 +4653,18 @@ impl PluckApp {
         if !self.as_sent() {
             return None;
         }
-        let what = self.registry.http.as_ref()?.edit_form()?.title.clone();
-        Some(if self.revealed {
-            format!("As sent: {what} (revealed)")
+        let form = self.registry.http.as_ref()?.edit_form()?;
+        let what = form.title.clone();
+        // 3.31.0: a provider's is the body Kludge fills.
+        let label = if form.is_provider() {
+            "As filled"
         } else {
-            format!("As sent: {what}")
+            "As sent"
+        };
+        Some(if self.revealed {
+            format!("{label}: {what} (revealed)")
+        } else {
+            format!("{label}: {what}")
         })
     }
 
@@ -8329,6 +8398,167 @@ mod tests {
         app.hide(&ctx);
         assert!(app.detail.is_none());
         assert!(app.registry.http.as_ref().unwrap().edit_form().is_none());
+    }
+
+    /// HTTP on the fake CLI as Kludge `version`, a runprovider request
+    /// listed, on Providers' level, provider-001's row selected (3.31.0).
+    fn providers_app(
+        version: &'static str,
+    ) -> (PluckApp, Arc<crate::sources::kludge::tests::Fake>) {
+        let mut reg = registry();
+        let (mut h, f) = fake_http();
+        *f.version.lock().unwrap() = version;
+        f.imported.lock().unwrap().push(serde_json::json!({
+            "collection": "providers", "folder": null, "name": "runprovider", "method": "POST",
+            "path": "providers/runprovider", "url": "{{BASE}}/runprovider/"
+        }));
+        settle(&mut h, &[4], "", |k| {
+            k.runprovider_path().is_some()
+                && k.version_known().is_some()
+                && k.rows_at(&[4], 0, "").len() > 1
+        });
+        reg.http = Some(h);
+        let mut app = PluckApp::for_test(reg);
+        app.visible = true;
+        app.enter_view(View::open(SourceId::Http, 0, true));
+        if let View::In { trail, .. } = &mut app.view {
+            trail.path = vec![4];
+            trail.above = vec![(4, String::new())];
+        }
+        app.selected = 3;
+        (app, f)
+    }
+
+    fn provider_saves(f: &crate::sources::kludge::tests::Fake) -> usize {
+        crate::sources::kludge::tests::calls(f)
+            .iter()
+            .filter(|c| c.len() >= 3 && c[..3] == ["http", "providers", "save"])
+            .count()
+    }
+
+    fn provider_line(app: &PluckApp) -> Option<String> {
+        edit_form_of(app).provider.and_then(|p| p.line)
+    }
+
+    /// "if i load a provider and edit it. it can be saved if i choose to"
+    /// (the user, 2026-11-16): Enter opens the form, its title the
+    /// provider and where the body came from; Ctrl+s saves the body (over
+    /// a saved entry: asked first, Esc keeps it); Ctrl+Enter sends `{}`.
+    #[test]
+    fn enter_on_a_provider_opens_the_form_and_ctrl_s_saves_its_body() {
+        let ctx = egui::Context::default();
+        let (mut app, f) = providers_app("kludge 8.4.0");
+        assert!(
+            app.footer_text()
+                .starts_with("Enter open (edit before sending)   Ctrl+Enter send"),
+            "{}",
+            app.footer_text()
+        );
+        key(&mut app, &ctx, Key::Enter);
+        assert_eq!(app.view, View::EditSend);
+        frames_until(&mut app, &ctx, edit_ready);
+        let form = edit_form_of(&app);
+        assert_eq!(form.title, "provider-001 · body from the schema");
+        assert!(form.body.starts_with("{\n  \"input\""), "{}", form.body);
+        assert!(
+            app.footer_text()
+                .starts_with("Ctrl+Enter send   Ctrl+s save body   Ctrl+d as filled   Esc back"),
+            "{}",
+            app.footer_text()
+        );
+        // Ctrl+s: a body from the schema saves at once.
+        frame(&mut app, &ctx, vec![key_event(Key::S, Modifiers::CTRL)]);
+        frames_until(&mut app, &ctx, |a| {
+            edit_form_of(a).provider.is_some_and(|p| p.saving.is_none())
+        });
+        assert_eq!(provider_saves(&f), 1);
+        assert_eq!(
+            edit_form_of(&app).title,
+            "provider-001 · body from the saved entry"
+        );
+        assert!(app.edit_open(), "the form stays");
+        // Again: now over the saved entry, it asks; Esc keeps it and the
+        // form stays; Esc again goes back to the row.
+        frame(&mut app, &ctx, vec![key_event(Key::S, Modifiers::CTRL)]);
+        assert_eq!(
+            provider_line(&app).as_deref(),
+            Some("Ctrl+s again replaces the saved entry for provider-001 · Esc keeps it")
+        );
+        frame(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::Escape, Modifiers::NONE)],
+        );
+        assert!(app.edit_open(), "Esc answers the question; the form stays");
+        assert_eq!(provider_saves(&f), 1, "nothing saved");
+        frame(&mut app, &ctx, vec![key_event(Key::S, Modifiers::CTRL)]);
+        frame(&mut app, &ctx, vec![key_event(Key::S, Modifiers::CTRL)]);
+        frames_until(&mut app, &ctx, |a| {
+            edit_form_of(a).provider.is_some_and(|p| p.saving.is_none())
+        });
+        assert_eq!(provider_saves(&f), 2, "the second Ctrl+s replaces it");
+        // Ctrl+Enter left alone: `{}` with --provider, never a save.
+        frame(&mut app, &ctx, vec![key_event(Key::Enter, Modifiers::CTRL)]);
+        frames_until(&mut app, &ctx, |a| a.detail.is_some());
+        assert_eq!(path(&app), [4], "the run view over Providers");
+        assert_eq!(edit_patches(&f), ["{}"]);
+        assert_eq!(provider_saves(&f), 2);
+        app.close_detail();
+        key(&mut app, &ctx, Key::Escape);
+        assert!(!app.edit_open());
+    }
+
+    /// Ctrl+d in a provider's form: the body Kludge would fill (`As
+    /// filled:`); Esc comes back with the edits kept. Before Kludge 8.4.0
+    /// the footer leaves Ctrl+s out and Ctrl+s says what it needs.
+    #[test]
+    fn a_providers_ctrl_d_is_the_body_as_filled_and_saving_needs_kludge_8_4() {
+        let ctx = egui::Context::default();
+        let (mut app, f) = providers_app("kludge 8.3.1");
+        key(&mut app, &ctx, Key::Enter);
+        frames_until(&mut app, &ctx, edit_ready);
+        assert!(
+            app.footer_text()
+                .starts_with("Ctrl+Enter send   Ctrl+d as filled   Esc back"),
+            "{}",
+            app.footer_text()
+        );
+        frame(&mut app, &ctx, vec![key_event(Key::S, Modifiers::CTRL)]);
+        assert_eq!(provider_saves(&f), 0);
+        let why = "saving a provider needs Kludge 8.4.0 (this is 8.3.1)";
+        assert_eq!(edit_form_of(&app).error, Some((None, why.into())));
+        assert_eq!(app.status.as_ref().map(|s| s.0.as_str()), Some(why));
+        app.registry
+            .http
+            .as_mut()
+            .and_then(|h| h.edit_form_mut())
+            .unwrap()
+            .body = "{\"typed\": 1}".into();
+        frame(&mut app, &ctx, vec![key_event(Key::D, Modifiers::CTRL)]);
+        assert!(app.as_sent());
+        frames_until(&mut app, &ctx, |a| {
+            a.detail_content()
+                .is_some_and(|d| d.body != sources::Body::Loading)
+        });
+        assert_eq!(
+            app.as_sent_title().as_deref(),
+            Some("As filled: provider-001 · body from the schema")
+        );
+        let d = app.detail_content().unwrap();
+        assert!(
+            matches!(&d.body, sources::Body::Rich { spans, .. }
+                if spans.iter().map(|s| s.text.as_str()).collect::<String>()
+                    .starts_with("provider provider-001 · body from the schema")),
+            "{:?}",
+            d.body
+        );
+        frame(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::Escape, Modifiers::NONE)],
+        );
+        assert!(app.in_edit());
+        assert_eq!(edit_form_of(&app).body, "{\"typed\": 1}");
     }
 
     /// Before Kludge 7.3.0 (no `--edit`), Enter is the request as sent,
