@@ -6771,6 +6771,10 @@ fn preview_job(p: &form::Preview, older: bool, pal: &Palette) -> LayoutJob {
             }
         }
         form::Preview::Ready(p) => {
+            // 3.31.2 (Kludge 8.5.0): why the curl is not a flow, first.
+            if let Some(l) = form::not_a_flow(p.near.as_ref()) {
+                job.append(&format!("{l}\n"), 0.0, bad.clone());
+            }
             job.append(&format!("{} {}", p.method, p.url), 0.0, fg.clone());
             let pairs = |job: &mut LayoutJob, what: &str, list: &[sources::kludge::Pair]| {
                 for (i, h) in list.iter().enumerate() {
@@ -12628,5 +12632,34 @@ mod tests {
             "{t}"
         );
         assert!(!t.contains("dropped"), "{t}");
+        assert!(!t.contains("Not a flow"), "{t}");
+    }
+
+    #[test]
+    fn the_import_preview_says_why_a_curl_is_not_a_flow() {
+        use crate::sources::kludge::parse::curl_preview;
+        let app = PluckApp::for_test(registry());
+        let pal = app.palette(&egui::Context::default());
+        let near = include_str!("sources/testdata/kludge-8.5-import-near.json");
+        let p = curl_preview(near).unwrap();
+        assert!(!p.is_flow());
+        let t = preview_job(&form::Preview::Ready(Box::new(p.clone())), false, &pal).text;
+        assert_eq!(
+            t.lines().next(),
+            Some("Not a flow: nearest flows/cfaas/runFlow: segment 3: runFlwo is not runFlow"),
+            "{t}"
+        );
+        assert!(
+            t.lines()
+                .any(|l| l.starts_with("POST http://localhost:8002/")),
+            "{t}"
+        );
+        // Nothing close (null), or a Kludge before 8.5.0 (no key): no line.
+        let mut none = p;
+        none.near = None;
+        let t = preview_job(&form::Preview::Ready(Box::new(none)), false, &pal).text;
+        assert!(!t.contains("Not a flow"), "{t}");
+        let old = include_str!("sources/testdata/kludge-8.3.1-spec-import-dropped.json");
+        assert_eq!(curl_preview(old).unwrap().near, None);
     }
 }

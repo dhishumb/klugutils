@@ -40,6 +40,14 @@
 //! Authorization (your presets supply it)` when a credential is among
 //! them, else `Left out: Cookie, X-Tenant`; nothing left out, no line.
 //!
+//! 3.31.2 (Kludge 8.5.0): "flow imports did not work at all … they just
+//! created simple imports" (the user: the saved URL starts with
+//! `{{CFAAS_HOST}}`, which the profile resolved, and the curls came from
+//! other hosts; Kludge 8.5.0 now lets a leading `{{VAR}}` take any
+//! origin). When the curl still is not a flow, the dry run's `near` says
+//! which request was closest and why; the preview's first line is then
+//! `Not a flow: nearest <path>: <why>` (`not_a_flow`).
+//!
 //! The text fields live here, with the preview and Kludge's refusals;
 //! which field has the keyboard is the panel's.
 
@@ -60,6 +68,18 @@ pub const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(400);
 pub const SUGGESTIONS: usize = 5;
 /// What the form says when this Kludge cannot name things.
 pub const OLDER: &str = "needs a newer Kludge to name the collection and request";
+
+/// The preview's line when the curl is not a flow but nearly matched a
+/// request (3.31.2, Kludge 8.5.0's `near`): `Not a flow: nearest
+/// flows/cfaas/runFlow: segment 3: runFlwo is not runFlow`.
+pub fn not_a_flow(near: Option<&parse::Near>) -> Option<String> {
+    let n = near.filter(|n| !n.why.is_empty())?;
+    Some(if n.path.is_empty() {
+        format!("Not a flow: {}", n.why)
+    } else {
+        format!("Not a flow: nearest {}: {}", n.path, n.why)
+    })
+}
 
 /// The headers Kludge 8.3.1 leaves out as credentials (the presets
 /// supply them); any case.
