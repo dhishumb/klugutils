@@ -122,3 +122,23 @@ Match the existing style. Header docs quote the user.
 - Run all gates, the Linux check included.
 - Don't commit.
 - Report every departure from this plan.
+
+## As built (Kludge v8.4.0 4c6cdba, Pluck v3.31.0 fa6ffe9, 2026-11-16)
+- **Kludge:**
+  - The JSON is as planned.
+  - Error lines start `kludge: http providers save: `.
+  - A whitespace-only body counts as empty (exit 2), and so does a terminal stdin.
+  - One trailing newline is dropped from stdin.
+  - A name with no entry when Valkey can't be listed is exit 1.
+  - The save goes through the server as protocol 25, so an older server must be restarted (`kludge server restart`).
+- **Pluck:**
+  - The send is `http send <runprovider> -i --json --provider <name> --edit -`.
+  - Esc during the replace question keeps the entry and the form.
+  - Ctrl+s refuses an empty or masked body itself.
+  - An untouched body saves Kludge's own text.
+  - Ctrl+d's title is "As filled".
+  - 728 tests.
+- **Open:**
+  - The form shows a provider body unmasked, as Kludge's tab does. The user was told.
+  - Nothing has been sent or saved for real yet.
+- **Synced into klugutils** (b7f65a1c) and pushed.
