@@ -210,6 +210,8 @@ pub enum CurlDone {
     WouldAddRequest {
         collection: String,
         created_collection: bool,
+        /// 8.5: the request it came closest to, and why it is not one.
+        near: Option<super::Near>,
     },
     /// A match: an entry.
     Entry(EntryImported),
@@ -237,6 +239,7 @@ pub fn import_curl_matched(
             .or_else(|| all.iter().position(|c| c.name.eq_ignore_ascii_case(want)))
             .map(|i| all[i].clone())
     };
+    let mut near = None;
     if let Some(c) = found.filter(|c| !c.requests.is_empty()) {
         let profile = crate::entries::profile_vars(
             kv,
@@ -254,10 +257,14 @@ pub fn import_curl_matched(
             return entry_of_match(kv, &c, m, &curl, left_out, &opts, dry_run)
                 .map(CurlDone::Entry);
         }
+        near = super::curl_match::nearest(&c, &profile, &curl);
         if opts.entry.is_some() {
             return Err(CurlError::Failed(format!(
-                "the curl matches no request of {}",
-                c.name
+                "the curl matches no request of {}{}",
+                c.name,
+                near.as_ref()
+                    .map(|n| format!(" (nearest {}: {})", n.path, n.why))
+                    .unwrap_or_default()
             )));
         }
     } else if opts.entry.is_some() {
@@ -274,11 +281,13 @@ pub fn import_curl_matched(
         return Ok(CurlDone::WouldAddRequest {
             collection: found.map_or_else(|| want.to_string(), |c| c.name.clone()),
             created_collection: found.is_none(),
+            near,
         });
     }
     place_request(kv, curl, &opts)
         .map(|mut done| {
             done.dropped = left_out;
+            done.near = near;
             CurlDone::Request(done)
         })
         .map_err(CurlError::Request)
@@ -415,6 +424,10 @@ pub struct CurlImported {
     /// The credential headers the command had and the import left out
     /// ([`without_credentials`]).
     pub dropped: Vec<String>,
+    /// 8.5: the collection's request the command came closest to, and why
+    /// it is not one (no match only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub near: Option<super::Near>,
 }
 
 /// Whether `text` is a curl command (the format detection's rule: `curl`
@@ -599,6 +612,7 @@ pub(crate) fn place_request(
         created_collection,
         replaced,
         dropped: Vec::new(),
+        near: None,
     })
 }
 
@@ -1142,6 +1156,7 @@ mod tests {
             CurlDone::WouldAddRequest {
                 collection: "flows".into(),
                 created_collection: false,
+                near: None,
             }
         );
         let CurlDone::Request(r) = import_curl_matched(&kv, put, &mopts(None, false), false).unwrap()

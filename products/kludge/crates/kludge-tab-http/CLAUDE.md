@@ -1752,15 +1752,29 @@ collection.
 opts, dry_run) -> Result<CurlDone, CurlError>` in `curl_import.rs`;
 `CurlImportOpts` gained `entry` / `profile`): `matches` per request of
 the collection (`requests_in_order`): the same method; the URL with `:id`
-params filled, resolved over `inherit::vars_for` + the profile's;
-`Url::parse` keeps the origin (scheme, host, port - default by scheme -
-lower-cased) or, for a URL still starting `{{VAR}}`, none (it absorbs the
-curl's origin and leading segments); segments from the right - literal
+params filled, resolved over `inherit::vars_for` + the profile's except a
+leading `{{VAR}}` (`leading_var`, 8.5: kept, so it absorbs the curl's
+origin and leading segments whether or not the profile resolves it - the
+host is the environment's); `Url::parse` keeps the origin (scheme, host,
+port - default by scheme - lower-cased) of a URL typed out, which must
+equal the curl's; segments from the right - literal
 equal (counted in `literals`), else `glob` over `pieces` (each var one or
 more characters, the shortest first) capturing; query params that are
 one `{{VAR}}` capture the curl's value of that name, a literal one must
-equal; a var captured twice must agree. `best`: the most `literals`, a
-tie names the first two (`CurlError::Failed`). A match ->
+equal; a var captured twice must agree. `best`: the most `literals`, then
+the one whose fully resolved origin is the curl's (`Match::home`); still
+tied, the first two (`CurlError::Failed`). No match: `nearest` -> `Near {
+path, why }` (`CurlDone::WouldAddRequest::near`, `CurlImported::near`, the
+`--entry` refusal's `(nearest <path>: <why>)`): among the method's
+requests whose miss is close (`Miss::close`: a segment agrees and every
+differing one is a near spelling - `similar`, edit distance <= 2 any case;
+so only the host, the count or a query param may differ otherwise), the
+most agreeing segments from the right; `why` names the first reason -
+`host dev.test is not localhost:8002` / `origin https://h is not http://h`
+/ `4 segments, the curl has 6` / `segment 3: runFlwo is not runFlow` (the
+saved side first) / `query token: the curl's value differs` (never a
+value). Tests: `curls_from_two_environments_match_a_resolved_host_var`,
+`the_curls_own_origin_breaks_a_tie`, `near_names_the_closest_request_and_why`. A match ->
 `entry_of_match`: vars = the captures (URL order), the body when it is
 not `same_body` (JSON-equal or trimmed) as the request's with the vars
 substituted (a `text` body that parses as JSON is `json`), the headers
