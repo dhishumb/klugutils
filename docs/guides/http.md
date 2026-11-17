@@ -358,6 +358,26 @@ and on stderr: `http import: left out Authorization (your presets and
 profiles supply credentials)`. A curl file imported with `kludge http
 import <file>` or `I` follows the same rule.
 
+**A curl that is one of your requests becomes an entry** of it (8.1)
+when `--collection` holds requests: the same method, path segments
+compared from the right, `{{VAR}}` segments and query params captured as
+the entry's vars. A saved URL starting with `{{VAR}}` (`{{CFAAS_HOST}}/api/v1/executeFlow/{{FLOW_ID}}`)
+takes the curl's host whatever the profile sets it to (8.5), so a curl
+copied from `localhost:8002` and one from the dev host both land on that
+request; a URL with its host typed out must have the curl's. When two
+requests match equally, the one whose host under `--profile` is the
+curl's wins. When nothing matches but one request nearly does, stderr
+says why and `--json` carries it as `near` (`null` otherwise):
+
+```
+http import: not an entry - nearest flows/runFlow: segment 3: runFlwo is not runFlow
+"near": {"path": "flows/runFlow", "why": "segment 3: runFlwo is not runFlow"}
+```
+
+Other reasons read `host dev.test is not localhost:8002` (a host typed
+out), `4 segments, the curl has 6` and `query mode: the curl's value
+differs` - the saved request's side first, never a value.
+
 The command is read the way curl, Bruno, Postman and Insomnia write it:
 `--url <URL>` / `--url=<URL>` as well as a bare URL, `--name=value` for
 any long flag, combined short flags (`-sSL`), an attached value

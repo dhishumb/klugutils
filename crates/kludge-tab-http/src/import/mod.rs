@@ -24,6 +24,7 @@
 pub mod bruno;
 pub mod curl_import;
 mod curl_match;
+pub use curl_match::Near;
 pub mod har;
 pub mod insomnia;
 pub mod openapi;

@@ -6,6 +6,18 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [8.5.0] — 2026-11-17
+
+Upgrading: `git fetch --tags && git checkout v8.5.0 && ./scripts/install.sh --upgrade && kludge server restart` - nothing else (no protocol or data change).
+
+### Changed
+
+- **A curl from another environment still imports as a flow.** A saved request URL that starts with `{{VAR}}` (`{{CFAAS_HOST}}//api/v1/executeFlow/{{FLOW_ID}}`) now takes the curl's host and any leading path segments whether or not the profile resolves the variable, so a curl copied from `localhost:8002` and one from the dev host both become entries of that request (they were new requests whenever the profile set the host to a third one). A URL with its host typed out still has to match the curl's. When two requests match equally, the one whose resolved host is the curl's wins; only a tie that leaves stays exit 1.
+
+### Added
+
+- When a curl matches no request but one nearly does, the import says why: `--json` carries `near: {path, why}` (`null` with a match or nothing close), stderr `http import: not an entry - nearest <path>: <why>`, and `--entry`'s refusal ends `(nearest <path>: <why>)`. Reasons: `segment 3: runFlwo is not runFlow`, `host dev.test is not localhost:8002`, `origin https://h is not http://h`, `4 segments, the curl has 6`, `query <name>: the curl has none` / `the curl's value differs` - the saved request's side first, never a value. Close means a segment agrees and every differing segment is within two letters (any case), so another endpoint is never offered.
+
 ## [8.4.0] — 2026-11-16
 
 Upgrading: `git fetch --tags && git checkout v8.4.0 && ./scripts/install.sh --upgrade && kludge server restart` - nothing else (no data change). The client/server protocol is now 25, so restart the server (the install does).

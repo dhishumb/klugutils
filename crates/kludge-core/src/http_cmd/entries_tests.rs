@@ -88,8 +88,8 @@ fn wire(fx: &Fixture) -> Vec<Wire> {
 }
 
 /// `kludge http import --curl <cmd> --collection flows --profile local
-/// [extra]`: `local` has no `BASE`, so `{{BASE}}` absorbs the origin (with
-/// `dev`'s, the fixture server's origin would have to match).
+/// [extra]`: `local` has no `BASE`; resolved or not, `{{BASE}}` absorbs the
+/// curl's origin (8.5).
 fn import(env: &CliEnv, cmd: &str, extra: &[&str]) -> Out {
     let mut a = vec![
         "import",
@@ -131,6 +131,7 @@ fn the_curl_import_matches_into_entries() {
             "dropped": ["Authorization", "X-Tenant"],
             "created": true,
             "updated": false,
+            "near": null,
         })
     );
     let out = import(&env, NIGHTLY, &["--entry", "nightly"]);
@@ -193,6 +194,37 @@ fn the_curl_import_matches_into_entries() {
         out.notes,
         ["kludge: http import: the curl matches no request of flows"]
     );
+    // 8.5: no match, but one came close - `near` in the dry run's JSON,
+    // the same line on stderr, the reason in --entry's refusal; another
+    // host under `dev`'s resolved `{{BASE}}` still matches.
+    let typo = "curl -X POST https://h.test/executeFlo/1234";
+    let out = import(&env, typo, &["--dry-run", "--json"]);
+    assert_eq!(out.code(), 0, "{:?}", out.notes);
+    assert_eq!(out.value["kind"], "request");
+    assert_eq!(
+        out.value["near"],
+        json!({"path": "flows/runs/executeFlow", "why": "segment 1: executeFlow is not executeFlo"})
+    );
+    let out = import(&env, typo, &["--dry-run"]);
+    assert!(
+        out.notes.iter().any(|n| n
+            == "http import: not an entry - nearest flows/runs/executeFlow: segment 1: executeFlow is not executeFlo"),
+        "{:?}",
+        out.notes
+    );
+    let out = import(&env, typo, &["--entry", "x"]);
+    assert_eq!(
+        out.notes,
+        ["kludge: http import: the curl matches no request of flows (nearest flows/runs/executeFlow: segment 1: executeFlow is not executeFlo)"]
+    );
+    let out = import(&env, "curl -X PUT https://h.test/executeFlow/1", &["--dry-run", "--json"]);
+    assert_eq!(out.value["near"], serde_json::Value::Null);
+    let out = verb(
+        &env,
+        &["import", "--curl", NIGHTLY, "--collection", "flows", "--profile", "dev", "--dry-run", "--json"],
+    );
+    assert_eq!(out.code(), 0, "{:?}", out.notes);
+    assert_eq!(out.value["matched"], "flows/runs/executeFlow", "{}", out.value);
     // --entry with --name: exit 2.
     assert_eq!(
         import(&env, NIGHTLY, &["--entry", "x", "--name", "y"]).code(),

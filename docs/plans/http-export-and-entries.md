@@ -215,14 +215,16 @@ An entry never holds `Authorization`, `Cookie`, `Host` or
   3. Path segments compared **from the right**: a literal segment equals
      (case-sensitive); a segment holding `{{VAR}}` with literal text
      around it (`previewFlow{{FLOW_ID}}`) matches by that text and
-     captures the middle; a URL that still starts with a `{{VAR}}` (an
-     unresolved `{{BASE}}`) absorbs the curl's origin and any leading
-     segments, uncaptured; a resolved origin must equal the curl's
-     (scheme, host, port; any case).
+     captures the middle; a URL that starts with a `{{VAR}}` absorbs the
+     curl's origin and any leading segments, uncaptured - since 8.5
+     whether or not the profile resolves it (a curl from local and one
+     from dev land on the same request); an origin typed out must equal
+     the curl's (scheme, host, port; any case).
   4. Query: every request param whose value is `{{VAR}}` captures the
      curl's value of that name (missing: no match); a literal param must
      be equal.
-  5. Several match: the one with the most literal segments; still tied:
+  5. Several match: the one with the most literal segments, then (8.5)
+     the one whose resolved origin is the curl's; still tied:
      exit 1, `kludge: http import: the curl matches flows/a and flows/b
      - pass --name to import it as a request` (no change).
   - **Match**: an entry - vars = the captures; body = the curl's body

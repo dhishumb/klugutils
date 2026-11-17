@@ -287,18 +287,26 @@ definition, created, requests, added, updated, removed, kept, paths}.
 --curl (- reads the command from stdin) is matched first against the
 requests of --collection (default `curl`): same method, the URL resolved
 over the collection's and --profile's vars, path segments from the right
-(an unresolved {{BASE}} absorbs the origin; {{VAR}} captures, also inside a
-segment like previewFlow{{FLOW_ID}}), {{VAR}} query params captured. A
+(a URL starting with {{VAR}} - {{BASE}}/x - absorbs the curl's origin and
+leading segments whether or not the profile resolves it, so a curl from any
+host matches; an origin typed out must equal the curl's; {{VAR}} captures,
+also inside a segment like previewFlow{{FLOW_ID}}), {{VAR}} query params
+captured. A
 match is an ENTRY of the collection, no request added: vars = the captures,
 the body when it differs, the headers minus Authorization / Cookie / Host /
 Content-Length and minus the request's own; named --entry, else the first
-captured value (none: exit 2); a taken name is exit 1 unless --replace; two
-equal matches are exit 1 (--name imports a request). Stdout: `added entry
+captured value (none: exit 2); a taken name is exit 1 unless --replace; of
+two equal matches the one whose resolved origin is the curl's wins, else
+exit 1 (--name imports a request). Stdout: `added entry
 <name> to <collection> (matches <path>; VAR=value; N headers, body)`.
 No match (or --name): the request the command makes, into --folder a/b
 (made when missing), named --name (default `METHOD /path`); a --name
 already used in that folder is refused (exit 1) unless --replace; a default
 name is made unique; stdout the path. --entry with no match is exit 1.
+No match but a close one (a segment agrees, every differing one a near
+spelling, or only the host / segment count / a query param differs): stderr
+`http import: not an entry - nearest <path>: <why>`, --json `near: {path,
+why}` (else null).
 --dry-run decides the same, saves nothing (an entry's name: --entry, else
 the first captured value, else null; a taken name not checked); a request
 prints the parsed request, secret values masked. --json prints {kind,
@@ -1966,6 +1974,7 @@ fn run_curl(
             CurlDone::WouldAddRequest {
                 collection: opts.collection.clone().unwrap_or_else(|| "curl".into()),
                 created_collection: true,
+                near: None,
             }
         }
     };
@@ -1998,7 +2007,12 @@ fn run_curl(
                 CurlError::Request(e.to_string())
             }
         })?;
-        return Ok((from_wire(done), true));
+        // The plan's `near` (the server's reply carries none).
+        let mut done = from_wire(done);
+        if let (CurlDone::Request(d), CurlDone::WouldAddRequest { near, .. }) = (&mut done, plan) {
+            d.near = near;
+        }
+        return Ok((done, true));
     }
     let cli = crate::config_cmd::open_store().map_err(|e| CurlError::Request(e.to_string()))?;
     let kv: Arc<dyn KvStore> = cli.kv.clone();
@@ -2039,6 +2053,7 @@ fn from_wire(d: kludge_ipc::CurlImported) -> CurlDone {
         created_collection: d.created_collection,
         replaced: d.replaced,
         dropped: d.dropped,
+        near: None,
     })
 }
 
@@ -2066,6 +2081,7 @@ fn entry_json(e: &kludge_tab_http::import::EntryImported) -> serde_json::Value {
         "dropped": e.dropped,
         "created": e.created,
         "updated": e.updated,
+        "near": null,
     })
 }
 
@@ -2134,6 +2150,7 @@ fn curl_import_out(
         CurlDone::WouldAddRequest {
             collection,
             created_collection,
+            near,
         } => match kludge_tab_http::import::preview_curl(text, cmd.opts.name.as_deref()) {
             Err(e) => Out::failure(format!("http import: {e}")),
             Ok(p) => {
@@ -2159,11 +2176,15 @@ fn curl_import_out(
                     ("folder", json!(folder)),
                     ("path", json!(path)),
                     ("created_collection", json!(created_collection)),
+                    ("near", json!(near)),
                 ] {
                     value[k] = v;
                 }
                 let mut out = Out::data(cmd.json, value, preview_text(&p));
                 if let Some(n) = left_out_note(&p.dropped) {
+                    out = out.note(n);
+                }
+                if let Some(n) = near_note(near.as_ref()) {
                     out = out.note(n);
                 }
                 out.note(note)
@@ -2184,6 +2205,7 @@ fn curl_import_out(
                 "name": d.name,
                 "path": d.path,
                 "created_collection": d.created_collection,
+                "near": d.near,
             });
             let place = match &d.folder {
                 Some(f) => format!("{}/{f}", d.collection),
@@ -2204,9 +2226,18 @@ fn curl_import_out(
             if let Some(n) = left_out_note(&d.dropped) {
                 out = out.note(n);
             }
+            if let Some(n) = near_note(d.near.as_ref()) {
+                out = out.note(n);
+            }
             out.note(note)
         }
     }
+}
+
+/// `http import: not an entry - nearest <path>: <why>` when the curl
+/// matched no request but one came close (8.5).
+fn near_note(near: Option<&kludge_tab_http::import::Near>) -> Option<String> {
+    near.map(|n| format!("http import: not an entry - nearest {}: {}", n.path, n.why))
 }
 
 /// `http import: left out Authorization (your presets and profiles
@@ -2992,6 +3023,7 @@ pub(crate) mod tests {
                 "name": "create item",
                 "path": "shop/orders/new/create item",
                 "created_collection": true,
+                "near": null,
             })
         );
         assert_eq!(
@@ -3121,6 +3153,7 @@ pub(crate) mod tests {
                 "folder": null,
                 "path": "curl/POST /v1/login",
                 "created_collection": true,
+                "near": null,
             })
         );
         let all = format!("{}{}", out.stdout, out.notes.join("\n"));
