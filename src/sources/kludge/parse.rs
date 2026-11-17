@@ -2023,6 +2023,22 @@ pub struct CurlPreview {
     /// Content-Length, and those the request has already).
     #[serde(default)]
     pub dropped: Vec<String>,
+    /// 3.31.2 (Kludge 8.5.0): with `kind: "request"`, the request the
+    /// curl nearly matched and why it did not; None with a match, with
+    /// nothing close, or before 8.5.0.
+    #[serde(default)]
+    pub near: Option<Near>,
+}
+
+/// `near` of an import dry run (Kludge 8.5.0): the closest request's
+/// `http ls` path and why the curl is not a flow of it (`segment 3:
+/// runFlwo is not runFlow`, `host dev.test is not localhost:8002`).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct Near {
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub why: String,
 }
 
 impl CurlPreview {

@@ -1,0 +1,19 @@
+{
+  "_fixture": "Kludge 8.5.0's contract for `http import --curl - --collection flows --dry-run --json` when no request matches but one is close (`near`), as Kludge's session gave it, not a live read",
+  "kind": "request",
+  "collection": "flows",
+  "matched": null,
+  "entry": null,
+  "vars": {},
+  "dropped": ["Authorization"],
+  "near": {"path": "flows/cfaas/runFlow", "why": "segment 3: runFlwo is not runFlow"},
+  "created": false,
+  "updated": false,
+  "method": "POST",
+  "url": "http://localhost:8002/api/v1/runFlow/fake-flow-1",
+  "name": "POST /api/v1/runFlow/fake-flow-1",
+  "headers": [{"key": "Content-Type", "masked": false, "value": "application/json"}],
+  "query": [],
+  "body": {"kind": "json", "preview": "{\"a\":1}"},
+  "auth": null
+}

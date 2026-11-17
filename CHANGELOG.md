@@ -1,5 +1,20 @@
 # Changelog
 
+## v3.31.2 — 2026-11-17
+
+- **HTTP › Import curl: why a curl is not a flow.** "flow imports did not
+  work at all … they just created simple imports". The cause was
+  Kludge's: a saved URL starting with `{{CFAAS_HOST}}`, which the profile
+  defines, only matched a curl from that exact host, and the curls came
+  from `localhost:8002` and the dev host. Kludge 8.5.0 lets a leading
+  `{{VAR}}` take any host, so both now become flows of the saved request.
+  When a curl still is not a flow, Kludge 8.5.0 says which request was
+  closest and why, and the preview's first line shows it before
+  `Ctrl+Enter`: `Not a flow: nearest flows/cfaas/runFlow: segment 3:
+  runFlwo is not runFlow` (or `host dev.test is not localhost:8002`,
+  `4 segments, the curl has 6`). Before 8.5.0, or with nothing close, no
+  line.
+
 ## v3.31.1 — 2026-11-17
 
 - **Cloud › S3: wildcard search in a folder.** "the s3 bucket view is
