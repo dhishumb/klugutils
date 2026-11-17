@@ -6,6 +6,14 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [8.4.0] — 2026-11-16
+
+Upgrading: `git fetch --tags && git checkout v8.4.0 && ./scripts/install.sh --upgrade && kludge server restart` - nothing else (no data change). The client/server protocol is now 25, so restart the server (the install does).
+
+### Added
+
+- **`kludge http providers save <name> -`** saves an edited provider body as that provider's entry (Pluck 3.31's Ctrl+s in its Edit and send form). The body comes from stdin only, never argv; it is stored exactly as the tab's `s` stores it - `{{KEY}}` placeholders as typed, the entry's `security_context` header kept (a new entry has none), one trailing newline dropped. The name must be a provider `kl http providers` lists or one with an entry already (exit 1 `provider <name>: not a provider`); an empty body or a terminal stdin is exit 2. Output `provider <name>: entry saved (N bytes)` / `entry replaced`, `--json` `{name, saved: true, replaced, bytes}`; the body is never printed or logged. With a server running the save goes through it (`HttpProviderSave`), and every open HTTP tab shows the `[x]` on its next frame - no `r`. An entry saved with `s` in one session now shows in the others the same way.
+
 ## [8.3.1] — 2026-11-13
 
 Upgrading: `git fetch --tags && git checkout v8.3.1 && ./scripts/install.sh --upgrade && kludge server restart` - nothing else (no protocol or data change).

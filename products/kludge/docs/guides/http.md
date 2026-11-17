@@ -219,6 +219,24 @@ none, a request-level `security_context` header is removed so the
 collection's applies. `d` then `y` deletes the entry; the row goes back
 to `[ ]`.
 
+From the shell (8.4; Pluck's Ctrl+s saves through it), `kl http providers
+save <name> -` saves the body on stdin as the provider's entry - the same
+row `s` writes, `{{KEY}}` placeholders stored as typed, the entry's
+`security_context` header kept when it had one (a new entry has none):
+
+```
+printf %s '{"input": {"symbols": "AAPL"}}' | kl http providers save getMarketMovers -
+provider getMarketMovers: entry saved (30 bytes)
+```
+
+`entry replaced` when there was one; `--json` prints `{"name", "saved":
+true, "replaced", "bytes"}`, never the body. The name must be one `kl
+http providers` lists or one with an entry already (`kludge: http
+providers save: provider x: not a provider`, exit 1); an empty body or a
+terminal stdin is exit 2; one trailing newline is dropped. With a server
+running the save goes through it, so an open HTTP tab shows the `[x]` on
+its next frame, no `r`.
+
 **The sample from the schema.** For a provider without an entry the tab
 asks `TYPE <prefix><name>`: a hash is read with `HGET <prefix><name>
 schema`, anything else with `GET <prefix><name>:schema` (then

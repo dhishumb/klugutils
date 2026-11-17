@@ -1532,7 +1532,16 @@ serde defaults): `load_entries` at `HttpTab::new` and on every listing;
 the saved entry`. `s`: the target's body and its own enabled `<header>`
 value (the active tab's live fields, another slot's, or the saved
 request's - `s` opens nothing), status `provider <name>: entry saved (N
-bytes)`.
+bytes)`. `store_provider_entry(kv, name, body) -> ProviderSaved { name,
+replaced, bytes }` (8.4, `kludge http providers save`; the server's
+`HttpProviderSave` and the no-server CLI both call it) writes the same
+row with the body as given and the old entry's `header` kept (`None` for
+a new one); the caller checks the name. Every entry write - `s`, `d`,
+`store_provider_entry` - bumps `providers_generation()`, and
+`poll_providers` re-reads the entries when it moved
+(`ProvidersState::seen_gen`), so a save through the server shows its
+`[x]` in every open tab without `r`. Test:
+`a_stored_entry_keeps_the_header_and_an_open_tab_marks_it_on_poll`.
 
 Valkey goes through `kludge_tab_api::ValkeyReader` (`with_valkey`;
 kludge-core's `CloudValkeyReader` behind `tab-cloud`, none in the slim

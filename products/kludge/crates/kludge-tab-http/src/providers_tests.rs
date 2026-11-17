@@ -997,3 +997,67 @@ fn only_valkey_and_prefix_are_required() {
     assert!(t.providers.on);
     assert_eq!(m.calls(), vec![format!("SCAN dev-cache {PREFIX}*")]);
 }
+
+/// 8.4: `store_provider_entry` (`kludge http providers save`) writes the
+/// row `s` writes - the body as given, `{{KEY}}` kept, no header for a new
+/// entry -, a replace keeps the old entry's header and says so, and an
+/// open tab shows the `[x]` on its next poll, no `r`.
+#[test]
+fn a_stored_entry_keeps_the_header_and_an_open_tab_marks_it_on_poll() {
+    let rt = rt();
+    let m = mock();
+    let kv: Arc<dyn KvStore> = Arc::new(MemKv::default());
+    put_api(&*kv);
+    let mut t = tab(&rt, kv.clone(), Some(m.clone()), cfg());
+    listed(&mut t);
+    let sc = screen(&mut t, 120, 30);
+    assert!(
+        !row_of(&sc, "getMarketMovers").contains("[x]"),
+        "{sc}"
+    );
+    let body = r#"{"input": {"token": "{{API_TOKEN}}"}}"#;
+    let done = store_provider_entry(&*kv, "getMarketMovers", body).unwrap();
+    assert_eq!(
+        done,
+        ProviderSaved {
+            name: "getMarketMovers".into(),
+            replaced: false,
+            bytes: body.len(),
+        }
+    );
+    let read = |kv: &dyn KvStore| -> ProviderEntry {
+        serde_json::from_slice(&kv.get(TREE_PROVIDERS, b"getMarketMovers").unwrap().unwrap())
+            .unwrap()
+    };
+    let e = read(&*kv);
+    assert_eq!(
+        (e.v, e.name.as_str(), e.body.as_str(), e.header.as_deref()),
+        (1, "getMarketMovers", body, None)
+    );
+    assert!(e.saved_at > 0);
+    assert!(t.poll_providers(), "the poll re-reads and asks for a draw");
+    let sc = screen(&mut t, 120, 30);
+    assert!(
+        row_of(&sc, "getMarketMovers").contains("[x] getMarketMovers"),
+        "{sc}"
+    );
+    assert!(!t.poll_providers(), "nothing new: no re-read");
+
+    // A replace keeps the header the entry had.
+    let mut with_header = read(&*kv);
+    with_header.header = Some("{\"user\":\"me\"}".into());
+    kv.put(
+        TREE_PROVIDERS,
+        b"getMarketMovers",
+        &serde_json::to_vec(&with_header).unwrap(),
+    )
+    .unwrap();
+    let done = store_provider_entry(&*kv, "getMarketMovers", "{}").unwrap();
+    assert!(done.replaced);
+    assert_eq!(done.bytes, 2);
+    let e = read(&*kv);
+    assert_eq!(
+        (e.body.as_str(), e.header.as_deref()),
+        ("{}", Some("{\"user\":\"me\"}"))
+    );
+}

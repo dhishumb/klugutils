@@ -46,6 +46,7 @@ mod schema;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::TryRecvError;
 
 use crossterm::event::{KeyCode, KeyEvent};
@@ -147,6 +148,71 @@ pub(crate) struct ProviderEntry {
 
 fn entry_version() -> u32 {
     1
+}
+
+static PROVIDERS_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Bumped by every provider-entry write in this process (the tab's `s` /
+/// `d`, [`store_provider_entry`]); every HTTP tab re-reads its entries on
+/// `poll` when it moved, so a save through the server shows its `[x]`
+/// without `r`.
+pub fn providers_generation() -> u64 {
+    PROVIDERS_GEN.load(Ordering::Relaxed)
+}
+
+fn bump_providers() {
+    PROVIDERS_GEN.fetch_add(1, Ordering::Relaxed);
+}
+
+/// What [`store_provider_entry`] did (never the body).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProviderSaved {
+    pub name: String,
+    /// There was an entry already.
+    pub replaced: bool,
+    /// The stored body's length in bytes.
+    pub bytes: usize,
+}
+
+/// Save `body` as provider `name`'s entry (`kludge http providers save`,
+/// 8.4): the row the tab's `s` writes - `v` 1, the name, the body as
+/// given (`{{KEY}}` kept), `saved_at` now - with the existing entry's
+/// `header` kept (a new entry: none). The caller checks the name.
+pub fn store_provider_entry(
+    kv: &dyn KvStore,
+    name: &str,
+    body: &str,
+) -> Result<ProviderSaved, String> {
+    let old = kv
+        .get(TREE_PROVIDERS, name.as_bytes())
+        .map_err(|e| format!("provider {name}: {e}"))?;
+    let header = old
+        .as_deref()
+        .and_then(|b| serde_json::from_slice::<ProviderEntry>(b).ok())
+        .and_then(|e| e.header);
+    let entry = ProviderEntry {
+        v: 1,
+        name: name.to_string(),
+        body: body.to_string(),
+        header,
+        saved_at: now_secs(),
+    };
+    let bytes = serde_json::to_vec(&entry).map_err(|e| format!("provider {name}: {e}"))?;
+    kv.put(TREE_PROVIDERS, name.as_bytes(), &bytes)
+        .map_err(|e| format!("provider {name}: save failed: {e}"))?;
+    let _ = kv.flush();
+    bump_providers();
+    Ok(ProviderSaved {
+        name: name.to_string(),
+        replaced: old.is_some(),
+        bytes: body.len(),
+    })
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 /// Every saved entry, by name; a row that does not parse is skipped.
@@ -265,6 +331,8 @@ pub(crate) struct ProvidersState {
     pub(crate) query: Option<String>,
     /// The saved entries, by provider name.
     pub(crate) entries: BTreeMap<String, ProviderEntry>,
+    /// [`providers_generation`] when `entries` was read.
+    pub(crate) seen_gen: u64,
     pub(crate) cfg: ProvidersConfig,
     pub(crate) reader: Option<Arc<dyn ValkeyReader>>,
     listing: Option<Reply<Vec<String>>>,
@@ -479,6 +547,7 @@ impl HttpTab {
 
     /// Read the saved entries again (construction, `r`).
     pub(crate) fn load_provider_entries(&mut self) {
+        self.providers.seen_gen = providers_generation();
         self.providers.entries = load_entries(&*self.kv);
     }
 
@@ -945,9 +1014,7 @@ impl HttpTab {
             name: name.clone(),
             body,
             header,
-            saved_at: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs()),
+            saved_at: now_secs(),
         };
         let bytes = match serde_json::to_vec(&entry) {
             Ok(b) => b,
@@ -964,6 +1031,7 @@ impl HttpTab {
             return;
         }
         let _ = self.kv.flush();
+        bump_providers();
         let n = entry.body.len();
         self.providers.entries.insert(name.clone(), entry);
         self.set_status(
@@ -994,6 +1062,7 @@ impl HttpTab {
             return;
         }
         let _ = self.kv.flush();
+        bump_providers();
         self.providers.entries.remove(name);
         self.set_status(format!("provider {name}: entry deleted"), StatusKind::Info);
     }
@@ -1089,7 +1158,12 @@ impl HttpTab {
 
     /// Merge the listing and the schema reads. Whether anything changed.
     pub(crate) fn poll_providers(&mut self) -> bool {
-        let mut changed = false;
+        // An entry written anywhere in this process (`kludge http
+        // providers save` through the server, another session's `s`).
+        let mut changed = self.providers.seen_gen != providers_generation();
+        if changed {
+            self.load_provider_entries();
+        }
         if let Some(rx) = &self.providers.listing {
             match rx.try_recv() {
                 Err(TryRecvError::Empty) => {}
@@ -1285,6 +1359,7 @@ impl HttpTab {
         }
         self.providers = ProvidersState {
             reader: Some(m),
+            seen_gen: providers_generation(),
             ..ProvidersState::default()
         };
         self.prompt = None;

@@ -148,6 +148,7 @@ pub use headless::{
     send_headless, show_headless, token_headless, token_preset_headless,
 };
 pub use headless::entries_headless;
+pub use providers::{ProviderSaved, providers_generation, store_provider_entry};
 pub use request_edit::{AuthOverride, EditableAuth, EditableHeader, EditableRequest, RequestEdit};
 pub use oauth::{Pruned, prune_expired};
 pub use runner::{HeadlessOutcome, HeadlessRun, run_headless};
