@@ -1,5 +1,44 @@
 # Changelog
 
+## v3.31.1 — 2026-11-17
+
+- **Cloud › S3: wildcard search in a folder.** "the s3 bucket view is
+  good. can it have wildcard search within a folder?" At a bucket or a
+  prefix, typed text with `*` or `?` is a wildcard over that folder's
+  names: the keys (without the prefix) and the subfolders. `*` matches
+  any run of characters and `?` one; the match ignores case and covers
+  the whole name, so `*.json` is the names ending in `.json` and
+  `report-2026*` the names starting with it. A wildcard never crosses a
+  `/`: it covers this folder, not the folders below it.
+  - **The whole folder is searched.** A plain listing is one page, so the
+    first wildcard at a folder lists it with `kludge cloud s3 ls
+    <bucket/prefix> --all --json`, once, on a thread; the rows say
+    `searching all keys…` meanwhile. That listing becomes the folder's
+    rows, so later wildcards there ask nothing, and with nothing typed
+    the folder now lists every key. `Ctrl+r` lists it as one page again;
+    the next wildcard lists it whole again.
+  - Text without `*` or `?` filters as before.
+  - The search field's hint at a folder ends `* and ? match names in
+    this folder`.
+  - Nothing matching says `no name in this folder matches <pattern>`; a
+    listing that fails shows Kludge's first line.
+- **Repos: the preview follows its cursor.** "once i open the preview
+  pane for git preview. it shows the file but the cursor goes beyond the
+  screen and the view does not move". Down, Up, Page Down, Page Up, Home,
+  End and a find's match now keep the cursor's line on screen, from the
+  frame the preview opens on. Scrolling with the mouse still moves the
+  view freely; the next key that moves the cursor brings its line back.
+  - **The cause:** the view placed the cursor's line one line height
+    apart per line, but lines are drawn 4 points further apart than that
+    (the list's spacing), so it reckoned the cursor higher than it was
+    drawn, and the further down the file, the further off it was. In
+    the test's panel, with the old reckoning, Down from line 1 of a
+    400-line file put the cursor on line 31, below the bottom, with the
+    view not yet moved.
+  - **Also fixed:** the same view draws a code hit's lines (Search code)
+    and every JSON viewer (a clipboard item, an HTTP response, Cloud's
+    values), which had the same fault.
+
 ## v3.31.0 — 2026-11-16
 
 - **HTTP: a provider opens ready to edit, and `Ctrl+s` saves its body.**

@@ -68,11 +68,16 @@ pub(super) struct JsonView {
     focus_find: bool,
     /// Bring the cursor line into view (centred for a match).
     scroll: Option<Align>,
-    /// Last frame's scroll offset and height of the rows, and a row's
-    /// height (3.22.0: taller expanded).
+    /// Last frame's scroll offset and height of the rows, and the
+    /// distance from one row to the next (3.22.0: taller expanded; 3.31.1:
+    /// with the spacing `show_rows` puts between them).
     offset: f32,
     height: f32,
     row_h: f32,
+    /// Where the last frame drew the rows and the cursor's line (None:
+    /// not drawn), measured by the tests.
+    #[cfg(test)]
+    pub(super) drawn: (Rect, Option<Rect>),
     /// Code (3.20.0): where it is from; None for JSON.
     code: Option<CodeView>,
     /// Code: the other end of the lines selected (Shift with a move).
@@ -209,6 +214,8 @@ impl PluckApp {
                         offset: 0.0,
                         height: 0.0,
                         row_h: 0.0,
+                        #[cfg(test)]
+                        drawn: (Rect::NOTHING, None),
                         code,
                         anchor: None,
                     }
@@ -652,16 +659,29 @@ impl PluckApp {
             Some(l) => l,
             None => ui.fonts_mut(|f| f.row_height(&font)) + 2.0,
         };
+        // 3.31.1: "the cursor goes beyond the screen and the view does not
+        // move" (the user). `show_rows` puts the item spacing between rows,
+        // so row `n` is at `n * pitch`, not `n * row_h`: reckoned without
+        // it, the cursor's line was placed higher than it is drawn, and
+        // the further down the file, the further it ran off the bottom.
+        let pitch = row_h + ui.spacing().item_spacing.y;
         let mut area = egui::ScrollArea::both()
             .auto_shrink([false, false])
             .id_salt("pluck-json");
         if let Some(align) = v.scroll.take()
             && let Some(row) = shown.iter().position(|&i| i == v.folds.cursor)
         {
-            let y = row as f32 * row_h;
-            let h = v.height.max(row_h);
+            let y = row as f32 * pitch;
+            // Before the first frame has measured the rows: the room the
+            // area is about to take.
+            let h = if v.height > 0.0 {
+                v.height
+            } else {
+                ui.available_height()
+            }
+            .max(row_h);
             let off = match align {
-                Align::Center => (y - h / 2.0).max(0.0),
+                Align::Center => (y + row_h / 2.0 - h / 2.0).max(0.0),
                 _ if y < v.offset => y,
                 _ if y + row_h > v.offset + h => y + row_h - h,
                 _ => v.offset,
@@ -682,6 +702,8 @@ impl PluckApp {
             .map(|cv| cv.hit.saturating_sub(cv.first) as usize)
             .filter(|&h| h < doc.code);
         let selected = v.anchor.map(|_| v.selection());
+        #[cfg(test)]
+        let mut cursor_rect = None;
         let out = area.show_rows(ui, row_h, shown.len(), |ui, rows| {
             for row in rows {
                 let i = shown[row];
@@ -700,6 +722,10 @@ impl PluckApp {
                 }
                 if i == cursor {
                     ui.painter().rect_filled(rect, 3.0, pal.selection);
+                    #[cfg(test)]
+                    {
+                        cursor_rect = Some(rect);
+                    }
                 }
                 let marker = Rect::from_min_size(rect.min, egui::vec2(14.0, row_h));
                 if let Kind::Open { .. } = line.kind {
@@ -765,7 +791,11 @@ impl PluckApp {
         });
         v.offset = out.state.offset.y;
         v.height = out.inner_rect.height();
-        v.row_h = row_h;
+        v.row_h = pitch;
+        #[cfg(test)]
+        {
+            v.drawn = (out.inner_rect, cursor_rect);
+        }
         if let Some((i, on_marker)) = clicked {
             v.folds.cursor = i;
             v.anchor = None;
@@ -815,6 +845,20 @@ impl PluckApp {
 }
 
 impl JsonView {
+    /// Whether the last frame drew the cursor's line whole inside the
+    /// rows' area (3.31.1, measured in tests).
+    #[cfg(test)]
+    pub(super) fn cursor_on_screen(&self) -> bool {
+        let (area, cursor) = self.drawn;
+        cursor.is_some_and(|c| c.top() >= area.top() - 0.5 && c.bottom() <= area.bottom() + 0.5)
+    }
+
+    /// Last frame's scroll offset (3.31.1, measured in tests).
+    #[cfg(test)]
+    pub(super) fn offset(&self) -> f32 {
+        self.offset
+    }
+
     /// Whole lines the last frame showed without scrolling (3.22.0's
     /// "room to read", measured in tests).
     #[cfg(test)]

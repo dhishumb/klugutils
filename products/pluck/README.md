@@ -66,7 +66,8 @@ short-lived clients that talk to it over a private Unix socket
   clones, a link from the clipboard, `owner/repo` or a link typed, or
   words to search GitHub. Inside, folders first; typing finds any file
   in the repository (`rout mod`); `Enter` previews a file in the code
-  view, `Ctrl+c` copies its text, `Ctrl+p` its raw link, `Shift+Enter`
+  view (3.31.1: the view follows the cursor; the mouse scrolls it
+  freely), `Ctrl+c` copies its text, `Ctrl+p` its raw link, `Shift+Enter`
   opens it on GitHub. `Space` marks, `Ctrl+s` saves into your terminal's
   folder, `~/Downloads/<repo>` or the last place (`Left`/`Right`), never
   overwriting unless `Ctrl+Enter`. `Ctrl+g` on a pull request opens its
@@ -142,7 +143,11 @@ short-lived clients that talk to it over a private Unix socket
   `main.rs:20-28  repo › src/…/`), **Cloud** (Login, which only stores
   credentials, Logout, S3, DynamoDB, Valkey, Vault, read-only; 3.21.0:
   an S3 object, a Valkey value and a DynamoDB item that are JSON shown
-  formatted, a JSON string inside them formatted below, masks kept),
+  formatted, a JSON string inside them formatted below, masks kept;
+  3.31.1: at an S3 bucket or prefix, `*` and `?` typed are a wildcard
+  over that folder's names, `*.json`, `report-2026*`, case ignored,
+  never across a `/`, the first one listing the whole folder with `cloud
+  s3 ls --all`),
   **DB** (each table's rows, filtered by key prefix, and a row's value,
   pretty JSON when it is JSON, Kludge's masked secrets hidden until
   `Ctrl+e`; read-only), a

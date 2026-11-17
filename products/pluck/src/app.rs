@@ -593,7 +593,13 @@ fn hint_text(view: &View, reg: &Registry, mode: Mode) -> String {
             } if trail.path.is_empty() => sources::repos::TOP_HINT.into(),
             View::Group { id, .. } => format!("Search {}", root::group_of(*id).label),
             View::In { source, trail, .. } => match reg.get(*source) {
-                Some(s) if s.is_tree() => format!("Search {}", s.crumbs(&trail.path).join(" › ")),
+                Some(s) if s.is_tree() => {
+                    let crumbs = format!("Search {}", s.crumbs(&trail.path).join(" › "));
+                    match s.search_tip(&trail.path) {
+                        Some(tip) => format!("{crumbs} · {tip}"),
+                        None => crumbs,
+                    }
+                }
                 Some(s) => s.hint(),
                 None => "Search".into(),
             },
@@ -601,6 +607,25 @@ fn hint_text(view: &View, reg: &Registry, mode: Mode) -> String {
             View::ImportCurl | View::EditSend => String::new(),
         },
     }
+}
+
+/// The breadcrumb hint with what typing does there (3.31.1, `tip`: an S3
+/// folder's wildcard) after it, whole crumbs going from the left to make
+/// room; without the tip (`fit_crumbs`) when even the last crumb and it
+/// do not fit.
+fn fit_hint(crumbs: &[String], tip: Option<&str>, fits: impl Fn(&str) -> bool) -> String {
+    if let Some(tip) = tip {
+        for skip in 0..crumbs.len().max(1) {
+            let t = match skip {
+                0 => format!("Search {} · {tip}", crumbs.join(" › ")),
+                _ => format!("Search … › {} · {tip}", crumbs[skip..].join(" › ")),
+            };
+            if fits(&t) {
+                return t;
+            }
+        }
+    }
+    fit_crumbs(crumbs, fits)
 }
 
 /// The breadcrumb hint cut to what `fits`: whole crumbs go from the left
@@ -5851,13 +5876,11 @@ impl PluckApp {
             (View::In { source, trail, .. }, Mode::Search)
                 if self.registry.get(*source).is_some_and(|s| s.is_tree()) =>
             {
-                let crumbs = self
-                    .registry
-                    .get(*source)
-                    .map(|s| s.crumbs(&trail.path))
-                    .unwrap_or_default();
+                let s = self.registry.get(*source);
+                let crumbs = s.map(|s| s.crumbs(&trail.path)).unwrap_or_default();
+                let tip = s.and_then(|s| s.search_tip(&trail.path));
                 let font = FontId::proportional(15.0);
-                fit_crumbs(&crumbs, |t| {
+                fit_hint(&crumbs, tip, |t| {
                     ui.fonts_mut(|f| f.layout_no_wrap(t.to_string(), font.clone(), pal.dim))
                         .size()
                         .x
@@ -7676,6 +7699,60 @@ mod tests {
         );
         assert_eq!(fit_crumbs(&crumbs, fits(15)), "Search …ddition");
         assert_eq!(fit_crumbs(&crumbs, fits(3)), "Search …");
+    }
+
+    /// 3.31.1: an S3 folder's hint says what a wildcard does, after the
+    /// crumbs; crumbs go first to make room, then the tip.
+    #[test]
+    fn an_s3_folders_hint_says_what_a_wildcard_does() {
+        use crate::sources::kludge::S3_TIP;
+        let crumbs: Vec<String> = ["Cloud (dev)", "S3", "fake-bucket", "logs/"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let fits = |n: usize| move |t: &str| t.chars().count() <= n;
+        assert_eq!(
+            fit_hint(&crumbs, Some(S3_TIP), fits(100)),
+            "Search Cloud (dev) › S3 › fake-bucket › logs/ · * and ? match names in this folder"
+        );
+        assert_eq!(
+            fit_hint(&crumbs, Some(S3_TIP), fits(60)),
+            "Search … › logs/ · * and ? match names in this folder"
+        );
+        assert_eq!(
+            fit_hint(&crumbs, Some(S3_TIP), fits(25)),
+            "Search … › logs/"
+        );
+        assert_eq!(
+            fit_hint(&crumbs, None, fits(100)),
+            fit_crumbs(&crumbs, fits(100))
+        );
+        // In the panel: at a folder of the fake bucket, not at S3's top.
+        let (mut k, f) = crate::sources::kludge::tests::fake();
+        f.s3.store(true, std::sync::atomic::Ordering::Relaxed);
+        k.start_at(root::Start::Cloud);
+        crate::sources::kludge::tests::rows_of(&mut k, &[0], "");
+        crate::sources::kludge::tests::rows_of(&mut k, &[0, 0], "");
+        let mut reg = registry();
+        reg.kludge = Some(k);
+        let at = |path: Vec<usize>| View::In {
+            source: SourceId::Kludge,
+            section: 0,
+            from_root: false,
+            trail: Trail {
+                path,
+                above: Vec::new(),
+            },
+            group: None,
+        };
+        assert_eq!(
+            super::hint_text(&at(vec![0, 0]), &reg, Mode::Search),
+            "Search Cloud (local) › S3 › fake-bucket · * and ? match names in this folder"
+        );
+        assert_eq!(
+            super::hint_text(&at(vec![0]), &reg, Mode::Search),
+            "Search Cloud (local) › S3"
+        );
     }
 
     /// Glyphs the user reads as keys of their own (decision 10).
@@ -10710,6 +10787,156 @@ mod tests {
         );
     }
 
+    /// 3.31.1: "once i open the preview pane for git preview. it shows the
+    /// file but the cursor goes beyond the screen and the view does not
+    /// move" (the user). In a Repos file's preview the view follows the
+    /// cursor from the frame it opens on: Down past the last line shown,
+    /// Page Down, End, Up past the top, Home. The mouse scrolls it freely
+    /// while the cursor stays put.
+    #[cfg(unix)]
+    #[test]
+    fn a_repos_preview_follows_its_cursor_and_the_mouse_scrolls_it_freely() {
+        use crate::sources::repos::tests as rt;
+        let ctx = egui::Context::default();
+        // axum/src/lib.rs, 400 lines long.
+        let long: String = (1..=400).map(|i| format!("pub fn f{i}() {{}}\n")).collect();
+        let mut routes = vec![(
+            "api repos/tokio-rs/axum/contents/axum/src/lib.rs?ref=main \
+             -H Accept: application/vnd.github.raw"
+                .to_string(),
+            rt::Answer::Out(long.into_bytes()),
+        )];
+        routes.extend(rt::axum_routes());
+        let gh = rt::FakeGh::new("app-repos-scroll", routes);
+        let (r, _) = rt::source(Some(&gh), None);
+        let (mut reg, _, _) = full_registry();
+        reg.repos = Some(r);
+        let mut app = PluckApp::for_test(reg);
+        app.visible = true;
+        app.monitor = Some(laptop());
+        app.enter_view(View::Root);
+        app.query = "https://github.com/tokio-rs/axum/tree/main/axum/src".into();
+        app.selected = texts(&app)
+            .iter()
+            .position(|t| t == "Browse tokio-rs/axum/axum/src in Repos")
+            .expect("the main menu offers the link");
+        key(&mut app, &ctx, Key::Enter);
+        settle_app(&mut app, &ctx, |a| path(a).len() == 3);
+        app.selected = texts(&app).iter().position(|t| t == "lib.rs").unwrap();
+        // Each frame at the size the panel last asked for, as the window
+        // follows it.
+        let live = |app: &mut PluckApp, events: Vec<egui::Event>| {
+            let size = app.frame_size.unwrap_or((760.0, 400.0));
+            frame_in(app, &ctx, size, events);
+        };
+        live(&mut app, vec![]);
+        live(&mut app, vec![key_event(Key::Enter, Modifiers::NONE)]);
+        let t = Instant::now();
+        while app.code_view().is_none() && t.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(5));
+            live(&mut app, vec![]);
+        }
+        let v = |app: &PluckApp| {
+            let v = app.json_view().expect("the preview's code view");
+            (
+                v.cursor(),
+                v.cursor_on_screen(),
+                v.offset(),
+                v.lines_shown(),
+            )
+        };
+        // The frame it opened on: line 1, on screen.
+        assert_eq!(app.code_view().unwrap().lines, 400);
+        let (cursor, on, ..) = v(&app);
+        assert!(cursor == 0 && on, "the first frame: {:?}", v(&app));
+        live(&mut app, vec![]);
+        let shown = v(&app).3;
+        assert!(shown > 5 && shown < 100, "{shown} lines shown");
+        let press = |app: &mut PluckApp, k: Key, times: usize| {
+            for n in 0..times {
+                live(app, vec![key_event(k, Modifiers::NONE)]);
+                let (cursor, on, offset, _) = v(app);
+                assert!(
+                    on,
+                    "{k:?} #{}: line {cursor} off screen (offset {offset})",
+                    n + 1
+                );
+            }
+        };
+        // Down past the last line shown, and well on.
+        press(&mut app, Key::ArrowDown, 2 * shown + 5);
+        assert_eq!(v(&app).0, 2 * shown + 5);
+        assert!(v(&app).2 > 0.0, "the view moved");
+        press(&mut app, Key::PageDown, 3);
+        press(&mut app, Key::End, 1);
+        assert_eq!(v(&app).0, 399);
+        // Up past the top of what is shown, then Home.
+        press(&mut app, Key::ArrowUp, 2 * shown + 5);
+        assert_eq!(v(&app).0, 399 - (2 * shown + 5));
+        press(&mut app, Key::PageUp, 2);
+        press(&mut app, Key::Home, 1);
+        assert_eq!((v(&app).0, v(&app).2), (0, 0.0));
+        // The mouse scrolls down; the cursor stays on line 1 and the view
+        // is not pulled back to it.
+        let area = app.json_view().unwrap().drawn.0;
+        let wheel = vec![
+            egui::Event::PointerMoved(area.center()),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -600.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: Modifiers::NONE,
+            },
+        ];
+        live(&mut app, wheel);
+        for _ in 0..30 {
+            live(&mut app, vec![]);
+        }
+        let (cursor, on, scrolled, _) = v(&app);
+        assert!(cursor == 0 && scrolled > 100.0, "{:?}", v(&app));
+        assert!(!on, "line 1 is above the view now");
+        for _ in 0..10 {
+            live(&mut app, vec![]);
+        }
+        assert_eq!(v(&app).2, scrolled, "left where the mouse put it");
+        // A key that moves the cursor brings its line back.
+        press(&mut app, Key::ArrowDown, 1);
+        assert_eq!(v(&app).0, 1);
+    }
+
+    /// 3.31.1: the JSON viewer is the same view (`draw_json`) and had the
+    /// same fault; its cursor stays on screen too.
+    #[test]
+    fn the_json_viewer_follows_its_cursor_too() {
+        let ctx = egui::Context::default();
+        let (mut app, _f) = json_clipboard_app();
+        let body: Vec<String> = (0..200).map(|i| format!("\"k{i}\": {i}")).collect();
+        app.registry.clipboard = ClipboardSource::new(Snapshot {
+            items: vec![text_item(9, &format!("{{{}}}", body.join(",")))],
+            secrets: Vec::new(),
+        });
+        app.monitor = Some(laptop());
+        let live = |app: &mut PluckApp, events: Vec<egui::Event>| {
+            let size = app.frame_size.unwrap_or((760.0, 400.0));
+            frame_in(app, &ctx, size, events);
+        };
+        live(&mut app, vec![]);
+        live(&mut app, vec![key_event(Key::O, Modifiers::CTRL)]);
+        live(&mut app, vec![]);
+        let on = |app: &PluckApp| app.json_view().unwrap().cursor_on_screen();
+        assert!(on(&app));
+        for k in [Key::ArrowDown; 80]
+            .into_iter()
+            .chain([Key::PageDown, Key::End])
+            .chain([Key::ArrowUp; 80])
+            .chain([Key::Home])
+        {
+            live(&mut app, vec![key_event(k, Modifiers::NONE)]);
+            let v = app.json_view().unwrap();
+            assert!(on(&app), "{k:?}: line {} off screen", v.cursor());
+        }
+    }
+
     #[test]
     fn groups_list_their_members_in_order_and_hide_when_empty() {
         let (reg, _, _) = full_registry();
@@ -11481,7 +11708,9 @@ mod tests {
             seen.push((code, json));
         }
         let ((c0, j0), (c1, j1)) = (seen[0], seen[1]);
-        // Measured 2026-11-11: 14 vs 35 lines, both views.
+        // Measured 2026-11-11: 14 vs 35 lines, both views. 3.31.1 counts
+        // the spacing between rows (`JsonView::row_h`), so the same
+        // frames measure 11 vs 30 (2026-11-17): nothing drawn changed.
         assert!(c1 >= 2 * c0 && j1 >= 2 * j0 && c1 >= 30, "{seen:?}");
     }
 

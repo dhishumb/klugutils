@@ -411,6 +411,12 @@ pub trait Source {
     fn crumbs(&self, _path: &[usize]) -> Vec<String> {
         vec![self.name().to_string()]
     }
+    /// What typing does at `path` when it is more than a filter, said in
+    /// the search field's hint after the breadcrumb (3.31.1: an S3
+    /// folder's wildcard).
+    fn search_tip(&self, _path: &[usize]) -> Option<&'static str> {
+        None
+    }
     /// The detail view of row `id` (after `Action::Detail`).
     fn detail(&self, _id: u64) -> Option<Detail> {
         None

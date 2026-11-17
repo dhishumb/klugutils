@@ -103,3 +103,4 @@ Work Mac: done 2026-11-06. The user upgraded each product by hand (not upgrade-a
   - **Ermine 3.3.0** is published (`:pane-fullscreen`, ⌘p f and Space f). Not yet installed; it waits for the user to be there for the Keychain prompt.
   - **klugutils:** `klug sync ermine v3.3.0` has pulled it into the mirror, and `klug plan` lists Ermine as the one install to do.
   - **Yoink 1.0.0** was installed through klug, its first real install.
+- **2026-11-16:** the home Mac is on Kludge 8.4.0, Pluck 3.31.0 and Ermine 3.3.0, each installed from its own repo or release, not through klug. The user wants klug proven on megabox by hand first. Kludge backed up its store (`kludge.db.pre-8.4.0`) and restarted its server; Pluck's store and counts were unchanged after the upgrade.

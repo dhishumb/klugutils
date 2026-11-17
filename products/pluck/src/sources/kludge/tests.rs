@@ -278,6 +278,33 @@ pub struct Fake {
     pub provider_entries: Mutex<Vec<(String, String)>>,
     /// `providers save` refuses the name (exit 1, Kludge's line).
     pub refuse_save: AtomicBool,
+    /// 3.31.1: S3 has a bucket (`S3_*`) instead of no credentials.
+    pub s3: AtomicBool,
+}
+
+/// 3.31.1: `cloud s3 ls --json` with `s3` set (the shapes of Kludge's
+/// `cloud_cmd/quick.rs`, fake keys): one bucket, its top, and `logs/`
+/// over two pages; without `--all` only the first (and Kludge's note).
+pub(crate) const S3_BUCKETS: &str = r#"[{"name":"fake-bucket","created":"2026-01-02T03:04:05Z"}]"#;
+pub(crate) const S3_TOP: &str = r#"[{"type":"prefix","key":"logs/"},
+    {"type":"object","key":"README.md","size":12,"modified":"2026-11-01T00:00:00Z","etag":"e0"}]"#;
+pub(crate) const S3_LOGS_PAGE1: &str = r#"[{"type":"prefix","key":"logs/2026/"},
+    {"type":"object","key":"logs/app.json","size":10,"modified":"2026-11-01T00:00:00Z","etag":"e1"},
+    {"type":"object","key":"logs/abc","size":3,"modified":"2026-11-01T00:00:00Z","etag":"e2"},
+    {"type":"object","key":"logs/abbc","size":4,"modified":"2026-11-01T00:00:00Z","etag":"e3"},
+    {"type":"object","key":"logs/notes.txt","size":5,"modified":"2026-11-01T00:00:00Z","etag":"e4"}]"#;
+pub(crate) const S3_LOGS_PAGE2: &str = r#"[{"type":"prefix","key":"logs/archive.json/"},
+    {"type":"object","key":"logs/Report-2026-11.JSON","size":20,"modified":"2026-11-02T00:00:00Z","etag":"e5"},
+    {"type":"object","key":"logs/app.json.bak","size":10,"modified":"2026-11-02T00:00:00Z","etag":"e6"}]"#;
+pub(crate) const S3_LOGS_2026: &str = r#"[{"type":"object","key":"logs/2026/jan.json","size":7,"modified":"2026-01-31T00:00:00Z","etag":"e7"}]"#;
+pub(crate) const S3_ONE_PAGE: &str =
+    "cloud s3 ls: one page of s3://fake-bucket/logs/ (--all lists every page)";
+
+/// Both pages of `logs/` as one array (`--all`).
+pub(crate) fn s3_logs_all() -> String {
+    let mut v: Vec<serde_json::Value> = serde_json::from_str(S3_LOGS_PAGE1).unwrap();
+    v.extend(serde_json::from_str::<Vec<serde_json::Value>>(S3_LOGS_PAGE2).unwrap());
+    serde_json::to_string(&v).unwrap()
 }
 
 /// Kludge 7.7.0's import from a link (its contract, not a live read).
@@ -679,6 +706,7 @@ impl Runner for Fake {
             )
         };
         let ask = !self.old_ask.load(Ordering::Relaxed);
+        let s3 = self.s3.load(Ordering::Relaxed);
         let wait_for_cancel = || {
             let t = Instant::now();
             while t.elapsed() < Duration::from_secs(2) {
@@ -1016,6 +1044,22 @@ impl Runner for Fake {
                 }),
             ),
             ["cloud", "s3", "get", "fake-bucket/config/app.json", ..] => ok(S3_GET_JSON),
+            // 3.31.1: a bucket to browse (`s3`).
+            ["cloud", "s3", "ls", "--json", ..] if s3 => ok(S3_BUCKETS),
+            ["cloud", "s3", "ls", "fake-bucket", "--json", ..] if s3 => ok(S3_TOP),
+            ["cloud", "s3", "ls", "fake-bucket/logs/", "--json", ..] if s3 => {
+                noted(S3_LOGS_PAGE1, S3_ONE_PAGE)
+            }
+            [
+                "cloud",
+                "s3",
+                "ls",
+                "fake-bucket/logs/",
+                "--all",
+                "--json",
+                ..,
+            ] if s3 => ok(&s3_logs_all()),
+            ["cloud", "s3", "ls", "fake-bucket/logs/2026/", ..] if s3 => ok(S3_LOGS_2026),
             ["cloud", "valkey", "get", "session:7", ..] => ok(VALKEY_JSON),
             ["cloud", "valkey", "get", "prefs:7", ..] => ok(VALKEY_STRING),
             ["cloud", "valkey", "get", "motd", ..] => ok("hello {not json}\n"),
@@ -1110,6 +1154,7 @@ pub fn fake_runner(old: bool) -> Arc<Fake> {
         export_taken: Mutex::new(Vec::new()),
         provider_entries: Mutex::new(Vec::new()),
         refuse_save: AtomicBool::new(false),
+        s3: AtomicBool::new(false),
     })
 }
 
@@ -1405,6 +1450,22 @@ fn help_rows_show_what_kludge_prints_on_stderr() {
     ] {
         assert!(KG_HELP.contains(key), "{key}");
     }
+    // 3.31.1: Cloud's Help (its last row) starts with the S3 wildcard.
+    let rows = k.rows_at(&[4], 0, "");
+    let Action::Detail(id) = k.activate(rows.last().unwrap()) else {
+        panic!("Help opens a detail")
+    };
+    k.open_detail(id, &waker());
+    let d = loaded(&mut k, id);
+    assert_eq!(
+        d.body,
+        Body::Text {
+            text: format!("{CLOUD_HELP}\nkludge cloud - help"),
+            truncated: false
+        }
+    );
+    assert!(CLOUD_HELP.contains("* and ?") && CLOUD_HELP.contains("Ctrl+r"));
+    assert!(KG_HELP.contains("kept on screen"));
     // The profile row has no count.
     settle(&mut k, &[], "", |k| k.active.is_some());
     assert!(matches!(&k.rows_at(&[], 0, "")[0], Row::Node { tag, .. } if tag.is_empty()));
@@ -5087,4 +5148,163 @@ fn a_hits_preview_is_built_from_its_snippet_with_no_call() {
     assert!(k.has_lines(sym) && !k.wants_lines(sym));
     let p = k.hit_preview(sym).unwrap();
     assert_eq!((p.first, p.total), (20, 9));
+}
+
+// ───────── 3.31.1: wildcard search in an S3 folder ─────────
+
+/// The rows at `path` for `q` once the folder's whole listing is in.
+fn s3_rows(k: &mut KludgeSource, path: &[usize], q: &str) -> Vec<Row> {
+    let searching = format!("({S3_SEARCHING})");
+    settle(k, path, q, |k| {
+        !texts(&k.rows_at(path, 0, q))
+            .iter()
+            .any(|t| t == "(loading…)" || *t == searching)
+    });
+    k.rows_at(path, 0, q)
+}
+
+/// The `--all` listings made so far.
+fn s3_all_calls(f: &Fake) -> Vec<Vec<String>> {
+    calls_of(f, ["cloud", "s3"])
+        .into_iter()
+        .filter(|c| c.iter().any(|a| a == "--all"))
+        .collect()
+}
+
+/// 3.31.1: "the s3 bucket view is good. can it have wildcard search
+/// within a folder?" (the user). A `*` or `?` typed at an S3 folder lists
+/// it whole once (`--all`: the fake's second page too) and matches its
+/// names, anchored, any case, never across a `/`; plain text filters as
+/// before.
+#[test]
+fn a_wildcard_at_an_s3_folder_lists_it_whole_once_and_matches_its_names() {
+    let (mut k, f) = fake();
+    f.s3.store(true, Ordering::Relaxed);
+    // Cloud › S3 › fake-bucket › logs/ (and logs/2026/ loaded too).
+    let (s3, bucket, logs, y2026) = ([4, 0], [4, 0, 0], [4, 0, 0, 0], [4, 0, 0, 0, 0]);
+    assert_eq!(texts(&rows_of(&mut k, &s3, "")), ["fake-bucket"]);
+    assert_eq!(texts(&rows_of(&mut k, &bucket, "")), ["logs/", "README.md"]);
+    // One page, as Kludge lists it without --all.
+    assert_eq!(
+        texts(&rows_of(&mut k, &logs, "")),
+        ["2026/", "app.json", "abc", "abbc", "notes.txt"]
+    );
+    assert_eq!(texts(&rows_of(&mut k, &y2026, "")), ["jan.json"]);
+    // The hint at a folder (a bucket, a prefix), not at S3's buckets.
+    assert_eq!(k.search_tip(&logs), Some(S3_TIP));
+    assert_eq!(k.search_tip(&bucket), Some(S3_TIP));
+    assert_eq!(k.search_tip(&s3), None);
+    assert_eq!(S3_TIP, "* and ? match names in this folder");
+
+    // Plain text filters as before: the loaded rows, subfolders' too,
+    // and lists nothing.
+    assert_eq!(
+        texts(&rows_of(&mut k, &logs, "json")),
+        ["jan.json", "app.json"]
+    );
+    assert!(s3_all_calls(&f).is_empty(), "plain text lists nothing");
+
+    // The first wildcard: `searching all keys…` while the whole folder is
+    // listed, on a thread.
+    k.visit(&logs, "*.json", &waker());
+    assert_eq!(
+        texts(&k.rows_at(&logs, 0, "*.json")),
+        [format!("({S3_SEARCHING})")]
+    );
+    // `*.json`: the names ending in `.json`, any case, the second page's
+    // too (a subfolder by its name); not `app.json.bak`, and not the
+    // subfolder's `jan.json` (a wildcard stays in its folder).
+    assert_eq!(
+        texts(&s3_rows(&mut k, &logs, "*.json")),
+        ["app.json", "archive.json/", "Report-2026-11.JSON"]
+    );
+    assert_eq!(
+        s3_all_calls(&f),
+        [args(&[
+            "cloud",
+            "s3",
+            "ls",
+            "fake-bucket/logs/",
+            "--all",
+            "--json"
+        ])]
+    );
+    // `?` is one character; `report-2026*` anchored at the start.
+    assert_eq!(texts(&s3_rows(&mut k, &logs, "a?c")), ["abc"]);
+    assert_eq!(
+        texts(&s3_rows(&mut k, &logs, "REPORT-2026*")),
+        ["Report-2026-11.JSON"]
+    );
+    assert_eq!(texts(&s3_rows(&mut k, &logs, "*bak")), ["app.json.bak"]);
+    // Never across a `/`: the subfolder's key is no name here.
+    assert_eq!(
+        texts(&s3_rows(&mut k, &logs, "2026/j*")),
+        ["(no name in this folder matches 2026/j*)"]
+    );
+    assert_eq!(texts(&s3_rows(&mut k, &logs, "2026*")), ["2026/"]);
+    // Later wildcards reuse the listing: still the one call.
+    assert_eq!(s3_all_calls(&f).len(), 1, "one --all per folder");
+
+    // The page-2 rows are the folder's own: Enter on a subfolder goes in,
+    // on a key opens it.
+    let rows = s3_rows(&mut k, &logs, "*.json");
+    let Action::Descend(i) = k.activate(&rows[1]) else {
+        panic!("Enter on a subfolder descends")
+    };
+    let sub = k.resolve(&[4, 0, 0, 0, i]).unwrap();
+    assert_eq!(
+        k.nodes[sub].item,
+        Item::S3Prefix {
+            bucket: "fake-bucket".into(),
+            prefix: "logs/archive.json/".into()
+        }
+    );
+    let Row::Node { id, .. } = &rows[2] else {
+        unreachable!()
+    };
+    assert_eq!(
+        k.nodes[*id as usize].item,
+        Item::S3Key {
+            bucket: "fake-bucket".into(),
+            key: "logs/Report-2026-11.JSON".into()
+        }
+    );
+    // The folder now lists all of it with nothing typed, and plain text
+    // filters that.
+    assert_eq!(texts(&rows_of(&mut k, &logs, "")).len(), 8);
+    assert_eq!(texts(&rows_of(&mut k, &logs, "bak")), ["app.json.bak"]);
+
+    // Ctrl+r: the folder is one page again, and the next wildcard lists
+    // it whole again.
+    k.reload(&logs);
+    assert_eq!(texts(&rows_of(&mut k, &logs, "")).len(), 5);
+    assert_eq!(texts(&s3_rows(&mut k, &logs, "a?c")), ["abc"]);
+    assert_eq!(s3_all_calls(&f).len(), 2);
+}
+
+/// 3.31.1: a failed whole listing says why, once; a wildcard elsewhere
+/// (S3's buckets, any other level) is plain text.
+#[test]
+fn a_failed_s3_listing_says_why_and_a_wildcard_elsewhere_is_text() {
+    let (mut k, f) = fake();
+    f.s3.store(true, Ordering::Relaxed);
+    // fake-bucket's own `--all` is not in the fake: Kludge's credentials
+    // error.
+    let bucket = [4, 0, 0];
+    rows_of(&mut k, &bucket, "");
+    let rows = s3_rows(&mut k, &bucket, "*.md");
+    assert_eq!(rows.len(), 1);
+    assert!(
+        texts(&rows)[0].starts_with("(cloud s3 ls: profile local has no AWS credentials"),
+        "{:?}",
+        texts(&rows)
+    );
+    s3_rows(&mut k, &bucket, "README*");
+    assert_eq!(s3_all_calls(&f).len(), 1, "not asked again until a reload");
+    // At S3's buckets `*` is text: nothing has a `*` in its name.
+    assert_eq!(
+        texts(&rows_of(&mut k, &[4, 0], "fake*")),
+        Vec::<String>::new()
+    );
+    assert_eq!(s3_all_calls(&f).len(), 1);
 }
