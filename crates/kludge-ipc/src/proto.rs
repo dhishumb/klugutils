@@ -19,7 +19,7 @@ use crate::glyphs::GlyphWidths;
 /// most likely failure while developing this. The handshake rejects it
 /// with an actionable message rather than letting the two sides
 /// misinterpret each other's bytes.
-pub const PROTOCOL_VERSION: u32 = 24;
+pub const PROTOCOL_VERSION: u32 = 25;
 
 /// Stable identifier for a session, handed out at attach.
 pub type SessionId = u32;
@@ -622,6 +622,12 @@ pub enum ClientMsg {
     /// its entries. [`ServerMsg::HttpEntryDeleted`] or `Refused { reason
     /// }` (no such entry: nothing changed).
     HttpEntryDelete { collection: String, name: String },
+    /// Save a provider's entry (control connection only; protocol 25):
+    /// `kludge http providers save <name> -` sends this when a server runs,
+    /// so every session's HTTP tab marks it `[x]` on its next poll. The CLI
+    /// checked the name. [`ServerMsg::HttpProviderSaved`] or `Refused {
+    /// reason }` (nothing saved). Its `Debug` shows the body's length only.
+    HttpProviderSave { name: String, body: String },
 }
 
 /// Server → client. Its `Debug` counts a frame's cells (the screen can
@@ -712,6 +718,13 @@ pub enum ServerMsg {
     /// Reply to [`ClientMsg::HttpEntryDelete`]: deleted (the collection and
     /// the entry's name as stored).
     HttpEntryDeleted { collection: String, entry: String },
+    /// Reply to [`ClientMsg::HttpProviderSave`]: saved (`replaced`: there
+    /// was an entry; `bytes`: the body's length).
+    HttpProviderSaved {
+        name: String,
+        replaced: bool,
+        bytes: u64,
+    },
 }
 
 /// `<N bytes, not shown>` for a `Debug` field.
@@ -887,6 +900,11 @@ impl std::fmt::Debug for ClientMsg {
                 .field("collection", collection)
                 .field("name", name)
                 .finish(),
+            ClientMsg::HttpProviderSave { name, body } => f
+                .debug_struct("HttpProviderSave")
+                .field("name", name)
+                .field("body", &Len(body.len()))
+                .finish(),
         }
     }
 }
@@ -961,6 +979,16 @@ impl std::fmt::Debug for ServerMsg {
                 .debug_struct("HttpEntryDeleted")
                 .field("collection", collection)
                 .field("entry", entry)
+                .finish(),
+            ServerMsg::HttpProviderSaved {
+                name,
+                replaced,
+                bytes,
+            } => f
+                .debug_struct("HttpProviderSaved")
+                .field("name", name)
+                .field("replaced", replaced)
+                .field("bytes", bytes)
                 .finish(),
         }
     }

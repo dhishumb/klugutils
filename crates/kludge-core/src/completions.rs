@@ -951,8 +951,9 @@ fn http_words(n: &Names, rest: &[String], cur: &str) -> Vec<String> {
             }
             ("ls" | "run", 0) => n.folders(),
             ("history", 0) => vec!["show".into(), crate::stdin_query::STDIN.into()],
-            ("providers", 0) => vec!["show".into()],
-            ("providers", 1) if pos[0] == "show" => n.providers(),
+            ("providers", 0) => vec!["show".into(), "save".into()],
+            ("providers", 1) if pos[0] == "show" || pos[0] == "save" => n.providers(),
+            ("providers", 2) if pos[0] == "save" => vec![crate::stdin_query::STDIN.into()],
             ("export", 0) => n.collections(),
             ("entries", 0) => {
                 let mut v = vec!["delete".to_string()];
@@ -1250,6 +1251,9 @@ mod tests {
             candidates(&n, false, &w("http ls ")),
             ["api", "api/users", "api/admin", "providers"]
         );
+        // 8.4: `providers save <name> -`.
+        assert_eq!(candidates(&n, false, &w("http providers s")), ["show", "save"]);
+        assert_eq!(candidates(&n, false, &w("http providers save p ")), ["-"]);
         // A flag's value: the profiles, not the requests.
         let p = candidates(&n, false, &w("http send api/ping --profile d"));
         assert_eq!(p, ["dev"]);

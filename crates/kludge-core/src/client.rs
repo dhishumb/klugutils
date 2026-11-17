@@ -276,6 +276,19 @@ pub fn http_entry_delete(collection: &str, name: &str) -> color_eyre::Result<(St
     }
 }
 
+/// Save provider `name`'s entry through the running server (8.4):
+/// `(replaced, bytes)`. `Err` carries the server's reason.
+#[cfg(feature = "tab-http")]
+pub fn http_provider_save(name: &str, body: &str) -> color_eyre::Result<(bool, u64)> {
+    match control(ClientMsg::HttpProviderSave {
+        name: name.to_string(),
+        body: body.to_string(),
+    })? {
+        ServerMsg::HttpProviderSaved { replaced, bytes, .. } => Ok((replaced, bytes)),
+        other => Err(color_eyre::eyre::eyre!("unexpected reply: {other:?}")),
+    }
+}
+
 /// Store a definition `kludge http import <url>` fetched through the
 /// running server (saved before it replies). `Err` carries the server's
 /// reason.
@@ -728,6 +741,7 @@ fn paint_loop(
                 | ServerMsg::HttpCurlImported(_)
                 | ServerMsg::HttpUrlImported(_)
                 | ServerMsg::HttpEntryDeleted { .. }
+                | ServerMsg::HttpProviderSaved { .. }
                 | ServerMsg::NoteAdded { .. } => {}
             }
             if !more_waiting(reader) {

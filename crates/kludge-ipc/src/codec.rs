@@ -253,6 +253,11 @@ mod tests {
                 collection: "flows".into(),
                 entry: "nightly".into(),
             },
+            ServerMsg::HttpProviderSaved {
+                name: "getMarketMovers".into(),
+                replaced: true,
+                bytes: 42,
+            },
             ServerMsg::HttpUrlImported(crate::proto::UrlImported {
                 collection: "Shop API".into(),
                 source: "http://127.0.0.1:8000/docs".into(),
@@ -380,6 +385,10 @@ mod tests {
             ClientMsg::HttpEntryDelete {
                 collection: "flows".into(),
                 name: "nightly".into(),
+            },
+            ClientMsg::HttpProviderSave {
+                name: "getMarketMovers".into(),
+                body: "{\"input\":{}}".into(),
             },
         ] {
             let mut buf = Vec::new();
@@ -733,10 +742,27 @@ mod tests {
     /// older server does not drop the set silently; `CurlImport.entry` /
     /// `profile`, `CurlImported`'s entry result and `HttpEntryDelete` /
     /// `HttpEntryDeleted` (8.1, HTTP entries) are 23; `KgIndexStats`'s
-    /// per-reason counts and `files_same_content` (8.3) are 24.
+    /// per-reason counts and `files_same_content` (8.3) are 24;
+    /// `HttpProviderSave` / `HttpProviderSaved` (8.4, `kludge http
+    /// providers save`) are 25.
     #[test]
-    fn the_protocol_is_24() {
-        assert_eq!(crate::proto::PROTOCOL_VERSION, 24);
+    fn the_protocol_is_25() {
+        assert_eq!(crate::proto::PROTOCOL_VERSION, 25);
+    }
+
+    /// A provider body can hold a credential: the save's `Debug` names
+    /// the provider and the body's length, never the body.
+    #[test]
+    fn a_provider_save_debug_never_shows_the_body() {
+        let shown = format!(
+            "{:?}",
+            ClientMsg::HttpProviderSave {
+                name: "getMarketMovers".into(),
+                body: "{\"token\": \"hunter2-token\"}".into(),
+            }
+        );
+        assert!(shown.contains("getMarketMovers"), "{shown}");
+        assert!(!shown.contains("hunter2"), "{shown}");
     }
 
     /// `kludge --tab http --request <path> --profile <p>`: the tab and its

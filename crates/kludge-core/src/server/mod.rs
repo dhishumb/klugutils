@@ -223,6 +223,7 @@ fn handle_control(msg: ClientMsg, services: &Services, registry: &Registry) -> S
         ClientMsg::HttpEntryDelete { collection, name } => {
             http_entry_delete(services, &collection, &name)
         }
+        ClientMsg::HttpProviderSave { name, body } => http_provider_save(services, &name, &body),
         ClientMsg::BundleImport { text, mode, only } => bundle_import(services, &text, &mode, only),
         ClientMsg::DbOp(op) => match crate::db_cmd::perform(&*services.kv, &op) {
             Ok(lines) => {
@@ -237,7 +238,7 @@ fn handle_control(msg: ClientMsg, services: &Services, registry: &Registry) -> S
         ClientMsg::NotesAdd { note } => notes_add(services, note),
         _ => ServerMsg::Refused {
             reason:
-                "expected a control request (EndSession / EndDetached / Status / ConfigPut / EnvPut / EnvEdit / BundleImport / DbOp / KgIndex / HttpImport / HttpCurlImport / HttpUrlImport / HttpEntryDelete / NotesAdd)"
+                "expected a control request (EndSession / EndDetached / Status / ConfigPut / EnvPut / EnvEdit / BundleImport / DbOp / KgIndex / HttpImport / HttpCurlImport / HttpUrlImport / HttpEntryDelete / HttpProviderSave / NotesAdd)"
                     .into(),
         },
     }
@@ -543,6 +544,42 @@ fn http_entry_delete(services: &Services, collection: &str, name: &str) -> Serve
             }
         }
         Err(reason) => ServerMsg::Refused { reason },
+    }
+}
+
+/// `ClientMsg::HttpProviderSave`: `kludge http providers save` against a
+/// running server (the CLI checked the name); every session's HTTP tab
+/// re-reads its entries on its next poll (`providers_generation`). The
+/// log names the provider and the size, never the body.
+#[cfg(feature = "tab-http")]
+fn http_provider_save(services: &Services, name: &str, body: &str) -> ServerMsg {
+    if name.trim().is_empty() || body.trim().is_empty() {
+        return ServerMsg::Refused {
+            reason: "a provider save needs a name and a body".into(),
+        };
+    }
+    match kludge_tab_http::store_provider_entry(&*services.kv, name, body) {
+        Ok(done) => {
+            eprintln!(
+                "kludge server: provider `{}` entry {} ({} bytes, `kludge http providers save`)",
+                done.name,
+                if done.replaced { "replaced" } else { "saved" },
+                done.bytes
+            );
+            ServerMsg::HttpProviderSaved {
+                name: done.name,
+                replaced: done.replaced,
+                bytes: done.bytes as u64,
+            }
+        }
+        Err(reason) => ServerMsg::Refused { reason },
+    }
+}
+
+#[cfg(not(feature = "tab-http"))]
+fn http_provider_save(_: &Services, _: &str, _: &str) -> ServerMsg {
+    ServerMsg::Refused {
+        reason: "this kludge was built without the HTTP tab (feature tab-http)".into(),
     }
 }
 
@@ -2327,6 +2364,70 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 8.4: `kludge http providers save` against a running server: saved
+    /// before the reply (a read-only open of the file sees it), the
+    /// providers generation moved (every open tab marks it on its next
+    /// poll), a replace keeps the header and says so; an empty body is
+    /// refused, nothing saved.
+    #[cfg(feature = "tab-http")]
+    #[test]
+    fn http_provider_save_is_saved_before_the_reply() {
+        let dir = crate::search::test_dir("provider-save-server");
+        let services = crate::app::test_support::test_services_in(&dir);
+        let registry = Arc::new(Registry::new());
+        let g = kludge_tab_http::providers_generation();
+        let save = |body: &str| {
+            handle_control(
+                ClientMsg::HttpProviderSave {
+                    name: "getMarketMovers".into(),
+                    body: body.into(),
+                },
+                &services,
+                &registry,
+            )
+        };
+        match save("{\"input\":{\"k\":\"{{API_KEY}}\"}}") {
+            ServerMsg::HttpProviderSaved {
+                name,
+                replaced,
+                bytes,
+            } => assert_eq!((name.as_str(), replaced, bytes), ("getMarketMovers", false, 29)),
+            other => panic!("{other:?}"),
+        }
+        assert!(kludge_tab_http::providers_generation() > g);
+        let ro = kludge_storage::SqliteStore::open_read_only(dir.join("kludge.db")).unwrap();
+        assert_eq!(
+            kludge_tab_http::saved_provider_names(&ro),
+            ["getMarketMovers"]
+        );
+        let row = |kv: &dyn kludge_storage::KvStore| -> serde_json::Value {
+            serde_json::from_slice(&kv.get("http/providers", b"getMarketMovers").unwrap().unwrap())
+                .unwrap()
+        };
+        assert_eq!(row(&ro)["body"], "{\"input\":{\"k\":\"{{API_KEY}}\"}}");
+        let mut r = row(&*services.kv);
+        r["header"] = serde_json::json!("ctx");
+        services
+            .kv
+            .put("http/providers", b"getMarketMovers", r.to_string().as_bytes())
+            .unwrap();
+        match save("{}") {
+            ServerMsg::HttpProviderSaved { replaced, bytes, .. } => {
+                assert_eq!((replaced, bytes), (true, 2))
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(row(&*services.kv)["header"], "ctx");
+        match save("  ") {
+            ServerMsg::Refused { reason } => {
+                assert_eq!(reason, "a provider save needs a name and a body")
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(row(&*services.kv)["body"], "{}");
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -93,6 +93,11 @@ pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()
             if let Err(out) = resolve_edit(&mut cmd, &mut crate::stdin_query::RealStdin) {
                 return crate::cli_out::exit(out.emit());
             }
+            // `providers save <name> -`: the body is read before the store
+            // opens.
+            if let Err(out) = resolve_provider_body(&mut cmd, &mut crate::stdin_query::RealStdin) {
+                return crate::cli_out::exit(out.emit());
+            }
             let env = CliEnv::open(rt, cmd.needs_valkey())?;
             crate::cli_out::exit(exec(&env, cmd).emit())
         }
@@ -218,8 +223,14 @@ pub(crate) const VERBS: &[(&str, &str)] = &[
         "providers",
         "kludge http providers [filter] [--profile p] [--json]\n\
          kludge http providers show <name> [--profile p] [--json]\n\
+         kludge http providers save <name> - [--profile p] [--json]\n\
          The provider names from Valkey ([http.providers]), a saved entry marked\n\
-         `saved`; `show` prints the body the tab would fill for one.",
+         `saved`; `show` prints the body the tab would fill for one. `save` reads\n\
+         a body on stdin (one trailing newline dropped; {{KEY}} kept as typed) and\n\
+         saves it as the provider's entry, as the tab's s does - the entry's header\n\
+         kept; the name must be a listed provider or have an entry (else exit 1),\n\
+         an empty body is exit 2. Through the server when one runs; the body is\n\
+         never printed. --json: {name, saved, replaced, bytes}.",
     ),
     (
         "export",
@@ -373,6 +384,11 @@ enum Verb {
     ProviderShow {
         name: String,
     },
+    /// `providers save <name> -` (8.4): `None` until stdin is read.
+    ProviderSave {
+        name: String,
+        body: Option<ProviderBodyIn>,
+    },
     /// `export <collection> [--format] [--out] [--force]` (8.1).
     Export {
         collection: String,
@@ -459,6 +475,135 @@ fn resolve_edit(cmd: &mut Cmd, input: &mut dyn crate::stdin_query::QueryInput) -
     Ok(())
 }
 
+/// The start of every `providers save` failure line.
+pub(crate) const SAVE_PREFIX: &str = "kludge: http providers save: ";
+
+/// `providers save <name>` without `-`, or with something else.
+const SAVE_TAKES_DASH: &str =
+    "providers save <name> - reads the body on stdin (never the body in argv)";
+
+/// Stdin is a terminal: the body is never prompted for.
+pub(crate) const SAVE_STDIN_IS_TERMINAL: &str =
+    "stdin is a terminal - pipe the body (printf %s '{...}' | kludge http providers save <name> -)";
+
+/// A provider body read from stdin. Its `Debug` shows the length only: a
+/// body can hold a credential.
+#[derive(Clone, PartialEq)]
+struct ProviderBodyIn(String);
+
+impl std::fmt::Debug for ProviderBodyIn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "<{} bytes, not shown>", self.0.len())
+    }
+}
+
+/// A `providers save` problem with stdin: exit 2, its one line.
+fn save_usage_line(problem: &str) -> Out {
+    Out {
+        notes: vec![format!("{SAVE_PREFIX}{problem}")],
+        usage: true,
+        ..Out::default()
+    }
+}
+
+/// Read `providers save <name> -`'s body from `input` into `cmd` (no-op
+/// for any other verb): a terminal stdin is refused, never waited on;
+/// one trailing newline is dropped; an empty body is exit 2.
+fn resolve_provider_body(
+    cmd: &mut Cmd,
+    input: &mut dyn crate::stdin_query::QueryInput,
+) -> Result<(), Out> {
+    let Verb::ProviderSave { name, body } = &mut cmd.verb else {
+        return Ok(());
+    };
+    if body.is_some() {
+        return Ok(());
+    }
+    if input.is_tty() {
+        return Err(save_usage_line(SAVE_STDIN_IS_TERMINAL));
+    }
+    let mut text = input
+        .read_all()
+        .map_err(|e| Out::failure(format!("{SAVE_PREFIX}stdin: {e}")))?;
+    if text.ends_with('\n') {
+        text.pop();
+        if text.ends_with('\r') {
+            text.pop();
+        }
+    }
+    if text.trim().is_empty() {
+        return Err(save_usage_line(&format!("provider {name}: the body is empty")));
+    }
+    *body = Some(ProviderBodyIn(text));
+    Ok(())
+}
+
+/// Where `providers save` writes: the running server's store (so every
+/// open HTTP tab marks it), else the store opened here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProviderSaver {
+    Server,
+    Store,
+}
+
+impl ProviderSaver {
+    fn of(env: &CliEnv) -> Self {
+        if env.server {
+            Self::Server
+        } else {
+            Self::Store
+        }
+    }
+}
+
+/// `providers save`: the name checked (a saved entry, else a provider the
+/// providers verb lists), then `save(name, body) -> (replaced, bytes)`.
+fn provider_save_out(
+    env: &CliEnv,
+    req: &kludge_tab_http::HeadlessReq,
+    json: bool,
+    name: &str,
+    body: Option<ProviderBodyIn>,
+    via: ProviderSaver,
+    save: impl FnOnce(&str, &str) -> Result<(bool, usize), String>,
+) -> Out {
+    let Some(ProviderBodyIn(body)) = body else {
+        return Out::failure(format!("{SAVE_PREFIX}the body on stdin was not read"));
+    };
+    let has_entry = kludge_tab_http::saved_provider_names(&*env.kv)
+        .iter()
+        .any(|n| n == name);
+    if !has_entry {
+        match kludge_tab_http::providers_headless(env.kv.clone(), env.rt.clone(), req, "") {
+            Err(e) => {
+                return Out::failure(format!(
+                    "{SAVE_PREFIX}provider {name}: no saved entry, and the providers could not be listed: {e}"
+                ));
+            }
+            Ok(rows) if !rows.iter().any(|r| r.name == name) => {
+                return Out::failure(format!("{SAVE_PREFIX}provider {name}: not a provider"));
+            }
+            Ok(_) => {}
+        }
+    }
+    match save(name, &body) {
+        Err(e) => Out::failure(format!("{SAVE_PREFIX}{e}")),
+        Ok((replaced, bytes)) => {
+            let word = if replaced { "replaced" } else { "saved" };
+            let out = Out::data(
+                json,
+                json!({ "name": name, "saved": true, "replaced": replaced, "bytes": bytes }),
+                format!("provider {name}: entry {word} ({bytes} bytes)\n"),
+            );
+            if via == ProviderSaver::Server {
+                out.note("http providers save: through the running server")
+            } else {
+                out
+            }
+        }
+    }
+}
+
 /// A verb with the options every verb reads.
 #[derive(Debug, Clone, PartialEq)]
 struct Cmd {
@@ -477,6 +622,7 @@ impl Cmd {
             self.verb,
             Verb::Providers { .. }
                 | Verb::ProviderShow { .. }
+                | Verb::ProviderSave { .. }
                 | Verb::Send {
                     provider: Some(_),
                     ..
@@ -658,8 +804,18 @@ fn parse_verb(verb: &str, args: &[String]) -> Result<Cmd, Usage> {
             }
         }
         "providers" => {
-            let pos = a.positionals(0, 2)?;
+            let pos = a.positionals(0, 3)?;
             match pos.as_slice() {
+                [s, name, dash] if s == "save" && dash == "-" => Verb::ProviderSave {
+                    name: name.clone(),
+                    body: None,
+                },
+                [s, _, _] if s == "save" => return Err(Usage(SAVE_TAKES_DASH.into())),
+                [s, _] if s == "save" => return Err(Usage(SAVE_TAKES_DASH.into())),
+                [s] if s == "save" => {
+                    return Err(Usage("providers save needs a name and - (the body on stdin)".into()));
+                }
+                [_, _, extra] => return Err(Usage(format!("unexpected `{extra}`"))),
                 [s, name] if s == "show" => Verb::ProviderShow { name: name.clone() },
                 [s] if s == "show" => return Err(Usage("providers show needs a name".into())),
                 [filter] => Verb::Providers {
@@ -669,7 +825,7 @@ fn parse_verb(verb: &str, args: &[String]) -> Result<Cmd, Usage> {
                     filter: String::new(),
                 },
                 [_, extra] => return Err(Usage(format!("unexpected `{extra}`"))),
-                _ => unreachable!("at most two"),
+                _ => unreachable!("at most three"),
             }
         }
         other => return Err(Usage(format!("unknown verb `{other}`"))),
@@ -820,7 +976,9 @@ pub(crate) fn run_verb_in(
         });
     }
     match parse_verb(verb, args.get(1..).unwrap_or(&[])) {
-        Ok(mut cmd) => match resolve_edit(&mut cmd, stdin) {
+        Ok(mut cmd) => match resolve_edit(&mut cmd, stdin)
+            .and_then(|()| resolve_provider_body(&mut cmd, stdin))
+        {
             Ok(()) => exec(env, cmd),
             Err(out) => out,
         },
@@ -1069,6 +1227,18 @@ fn exec(env: &CliEnv, cmd: Cmd) -> Out {
                     Out::data(json, json!(b), with_newline(b.body.clone())).note(note)
                 }
             }
+        }
+        Verb::ProviderSave { name, body } => {
+            let via = ProviderSaver::of(env);
+            provider_save_out(env, &req, json, &name, body, via, |name, body| match via {
+                ProviderSaver::Server => crate::client::http_provider_save(name, body)
+                    .map(|(replaced, bytes)| (replaced, bytes as usize))
+                    .map_err(|e| e.to_string()),
+                ProviderSaver::Store => {
+                    kludge_tab_http::store_provider_entry(&*env.kv, name, body)
+                        .map(|d| (d.replaced, d.bytes))
+                }
+            })
         }
         Verb::Export {
             collection,
@@ -4044,6 +4214,133 @@ pub(crate) mod tests {
         assert_eq!(out.code(), 0, "{:?}", out.notes);
         let body = fx.seen.requests.lock().unwrap().last().unwrap().1.clone();
         assert_eq!(body, "{\"input\":{\"saved\":true}}");
+    }
+
+    /// 8.4, `providers save <name> -` (Pluck's contract): the body from
+    /// stdin is the entry `providers show` then reads as `saved`, `{{KEY}}`
+    /// kept, one trailing newline dropped; the output never holds the
+    /// body; a replace keeps the old header and says so; a name that is
+    /// neither listed nor saved is exit 1, an empty body / a terminal /
+    /// no `-` exit 2; a saved entry needs no Valkey; a running server is
+    /// the route.
+    #[cfg(feature = "tab-cloud")]
+    #[test]
+    fn providers_save_reads_stdin_and_keeps_the_header() {
+        use crate::stdin_query::tests::Piped;
+        let fx = Fixture::new();
+        let env = fx.env();
+        let save = |env: &CliEnv, args: &[&str], stdin: &str| {
+            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            run_verb_in(env, &args, &mut Piped::new(stdin))
+        };
+        let body = r#"{"input":{"token":"{{API_KEY}}","secret":"hunter2-body"}}"#;
+        let out = save(
+            &env,
+            &["providers", "save", "provider-001", "-", "--json"],
+            &format!("{body}\n"),
+        );
+        assert_eq!(out.code(), 0, "{:?}", out.notes);
+        assert_eq!(
+            out.value,
+            json!({"name": "provider-001", "saved": true, "replaced": false, "bytes": body.len()})
+        );
+        assert!(!out.stdout.contains("hunter2"), "{}", out.stdout);
+        assert!(out.notes.iter().all(|n| !n.contains("hunter2")), "{:?}", out.notes);
+        let shown = verb(&env, &["providers", "show", "provider-001", "--json"]);
+        assert_eq!(shown.value["source"], "saved");
+        assert_eq!(shown.value["body"], body);
+        let listed = verb(&env, &["providers"]);
+        assert!(
+            listed.stdout.lines().any(|l| l == "provider-001    saved"),
+            "{}",
+            listed.stdout
+        );
+
+        // A replace keeps the header the entry had (the tab's `s` wrote it).
+        let mut row: serde_json::Value = serde_json::from_slice(
+            &fx.kv.get("http/providers", b"provider-001").unwrap().unwrap(),
+        )
+        .unwrap();
+        row["header"] = json!("{\"user\":\"me\"}");
+        fx.kv
+            .put("http/providers", b"provider-001", row.to_string().as_bytes())
+            .unwrap();
+        let out = save(&env, &["providers", "save", "provider-001", "-"], "{}");
+        assert_eq!(out.code(), 0, "{:?}", out.notes);
+        assert_eq!(out.stdout, "provider provider-001: entry replaced (2 bytes)\n");
+        let row: serde_json::Value = serde_json::from_slice(
+            &fx.kv.get("http/providers", b"provider-001").unwrap().unwrap(),
+        )
+        .unwrap();
+        assert_eq!((row["body"].as_str(), row["header"].as_str()), (Some("{}"), Some("{\"user\":\"me\"}")));
+        assert_eq!((row["v"].as_u64(), row["name"].as_str()), (Some(1), Some("provider-001")));
+
+        // Not a provider: exit 1, nothing written.
+        let out = save(&env, &["providers", "save", "nope", "-"], "{}");
+        assert_eq!(out.code(), 1);
+        assert_eq!(out.notes, ["kludge: http providers save: provider nope: not a provider"]);
+        assert!(fx.kv.get("http/providers", b"nope").unwrap().is_none());
+
+        // Exit 2: an empty body, a terminal, no `-`, something else.
+        let out = save(&env, &["providers", "save", "provider-003", "-"], " \n");
+        assert_eq!(out.code(), 2);
+        assert_eq!(
+            out.notes,
+            ["kludge: http providers save: provider provider-003: the body is empty"]
+        );
+        let mut tty = Piped::new("{}");
+        tty.tty = true;
+        let args: Vec<String> = ["providers", "save", "provider-003", "-"]
+            .iter()
+            .map(|a| a.to_string())
+            .collect();
+        let out = run_verb_in(&env, &args, &mut tty);
+        assert_eq!((out.code(), tty.reads), (2, 0));
+        assert_eq!(out.notes, [format!("{SAVE_PREFIX}{SAVE_STDIN_IS_TERMINAL}")]);
+        for bad in [
+            &["providers", "save", "provider-003"][..],
+            &["providers", "save", "provider-003", "body"],
+            &["providers", "save"],
+        ] {
+            assert_eq!(save(&env, bad, "{}").code(), 2, "{bad:?}");
+        }
+        assert!(fx.kv.get("http/providers", b"provider-003").unwrap().is_none());
+
+        // A saved entry needs no Valkey.
+        let offline = CliEnv {
+            valkey: None,
+            ..fx.env()
+        };
+        let out = save(&offline, &["providers", "save", "provider-001", "-"], "{\"a\":1}");
+        assert_eq!(out.code(), 0, "{:?}", out.notes);
+        let out = save(&offline, &["providers", "save", "provider-002", "-"], "{}");
+        assert_eq!(out.code(), 1);
+        assert!(out.notes[0].contains("could not be listed"), "{:?}", out.notes);
+
+        // With a server running the save goes through it.
+        let served = CliEnv {
+            server: true,
+            ..fx.env()
+        };
+        assert_eq!(ProviderSaver::of(&served), ProviderSaver::Server);
+        assert_eq!(ProviderSaver::of(&env), ProviderSaver::Store);
+    }
+
+    /// The parsed save never shows the body (its `Debug` is the length).
+    #[test]
+    fn a_parsed_provider_save_never_shows_the_body() {
+        let mut cmd = parse_verb(
+            "providers",
+            &["save".to_string(), "p".to_string(), "-".to_string()],
+        )
+        .unwrap();
+        resolve_provider_body(
+            &mut cmd,
+            &mut crate::stdin_query::tests::Piped::new("{\"t\":\"hunter2\"}"),
+        )
+        .unwrap();
+        let shown = format!("{cmd:?}");
+        assert!(shown.contains("ProviderSave") && !shown.contains("hunter2"), "{shown}");
     }
 
     /// Without the Cloud addon (no reader) the providers verbs say so.

@@ -2277,6 +2277,13 @@ the server got the real values),
 `tab-cloud` `the_provider_fills_then_the_edit_applies` and
 `the_providers_json_shapes_are_pinned` - `providers --json` rows `{name,
 saved}`, `providers show --json` `{name, source, body}`),
+`http_cmd::tests::providers_save_reads_stdin_and_keeps_the_header` (8.4:
+`providers save <name> -` - `resolve_provider_body` reads stdin before
+the store opens like `resolve_edit`; `provider_save_out` checks the name
+- an entry, else `providers_headless`'s rows - then saves through
+`ProviderSaver::of(env)`: `client::http_provider_save` with a server,
+`kludge_tab_http::store_provider_entry` without),
+`server::tests::http_provider_save_is_saved_before_the_reply`,
 `server::tests::http_curl_import_is_saved_before_the_reply` (a
 read-only open of the server's store file lists the request the reply
 names - what a separate `kludge http ls` sees),
