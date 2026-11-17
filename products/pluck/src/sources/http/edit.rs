@@ -38,6 +38,19 @@
 //! do); left alone, Ctrl+Enter sends `{}`, as Enter then Ctrl+Enter did.
 //! The request as sent (`http show`, resolved, masked) is `Ctrl+d` away,
 //! and Esc there comes back to the form as it was typed.
+//!
+//! 3.31.0 (plan `docs/plans/pluck-provider-edit-save.md`): "if i load a
+//! provider and edit it. it can be saved if i choose to" (the user). A
+//! provider opens this form over the runprovider request (`http show
+//! <runprovider> --json`), its body the provider's (`providers show <name>
+//! --json`: the saved entry's, else the schema's), titled `provider-001 ·
+//! body from the schema`. Ctrl+Enter sends `--provider <name> --edit -`:
+//! Kludge fills the provider's body first, then applies the edit, so a
+//! changed body wins; left alone, `{}`. Ctrl+s saves the body, and only
+//! it, as the provider's entry (`http providers save <name> - --json`,
+//! Kludge 8.4.0, the body on stdin): over an entry that is there, the
+//! first Ctrl+s asks under the form and the second writes; Esc keeps it.
+//! Sending never saves; saving never sends.
 
 use serde::Deserialize;
 use zeroize::Zeroizing;
@@ -46,11 +59,14 @@ use super::json;
 use super::link::{self, ClipToken, PresetChoice};
 use crate::sources::Waker;
 use crate::sources::kludge::{
-    Item, KLUDGE_MASK, KludgeSource, LIST_TIMEOUT, Payload, RUN_ID, Target, call, lock, read,
+    Item, KLUDGE_MASK, Kids, KludgeSource, LIST_TIMEOUT, Load, Payload, RUN_ID, Target, call,
+    call_in, lock, read,
 };
 
 /// What a changed field that still holds a mask is told.
 pub const SECRET_FIELD: &str = "this field holds a secret; edit it in Kludge";
+/// Ctrl+s with an empty body (Kludge would refuse it, exit 2).
+pub const EMPTY_BODY: &str = "an empty body is not saved; type one first";
 /// The methods Kludge's `--edit` takes (any case).
 pub const METHODS: [&str; 7] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
 /// Kludge's refusal of an edit (exit 2): its one stderr line starts so.
@@ -187,6 +203,122 @@ pub enum EditState {
     Sending(u64),
 }
 
+/// A provider's form (3.31.0): the runprovider request with provider
+/// `name`'s body; Ctrl+s saves the body as its entry.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProviderForm {
+    pub name: String,
+    /// Where the body came from (`providers show`'s `source`: `saved`,
+    /// `schema`, `sample`, `text`, `empty`); None while it loads.
+    pub source: Option<String>,
+    /// Why Ctrl+s saves nothing with this Kludge (before 8.4.0); None:
+    /// it saves.
+    pub save_refused: Option<String>,
+    /// The first Ctrl+s over a saved entry asked; the next one replaces
+    /// it, Esc keeps it.
+    pub asking: bool,
+    /// A save on its way: the body saved, and the form's text it was.
+    pub saving: Option<(String, String)>,
+    /// The line under the form: the question, or how a save went.
+    pub line: Option<String>,
+}
+
+impl ProviderForm {
+    /// An entry is saved for it (Ctrl+s asks before replacing it).
+    pub fn has_entry(&self) -> bool {
+        self.source.as_deref() == Some("saved")
+    }
+}
+
+/// `the saved entry`, `the schema` (Kludge's `source`: `saved`, `schema`,
+/// `sample`, `text`, `empty`).
+pub fn source_words(source: &str) -> String {
+    match source {
+        "saved" => "the saved entry".into(),
+        "" => "Kludge".into(),
+        s => format!("the {s}"),
+    }
+}
+
+/// A provider form's title: `provider-001 · body from the schema`.
+pub fn provider_title(name: &str, source: Option<&str>) -> String {
+    match source {
+        Some(s) => format!("{name} · body from {}", source_words(s)),
+        None => name.to_string(),
+    }
+}
+
+/// What the first Ctrl+s over a saved entry says.
+pub fn replace_question(name: &str) -> String {
+    format!("Ctrl+s again replaces the saved entry for {name} · Esc keeps it")
+}
+
+/// What Ctrl+s says with a Kludge before 8.4.0.
+pub fn save_older(version: Option<(u32, u32, u32)>) -> String {
+    let (a, b, c) = super::PROVIDER_SAVE;
+    match version {
+        Some((x, y, z)) => {
+            format!("saving a provider needs Kludge {a}.{b}.{c} (this is {x}.{y}.{z})")
+        }
+        None => format!("saving a provider needs Kludge {a}.{b}.{c}"),
+    }
+}
+
+/// `http providers show <name> --json`: the body Kludge fills, and where
+/// it comes from.
+pub fn provider_shown(text: &str) -> Result<(String, String), String> {
+    #[derive(Deserialize)]
+    struct Shown {
+        #[serde(default)]
+        source: String,
+        #[serde(default)]
+        body: String,
+    }
+    let s: Shown = serde_json::from_str(text).map_err(|e| format!("http providers show: {e}"))?;
+    Ok((s.body, s.source))
+}
+
+/// `http providers save <name> - --json` (Kludge 8.4.0): `{name, saved,
+/// replaced, bytes}`; the body is never in it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct ProviderSaved {
+    pub name: String,
+    #[serde(default)]
+    pub replaced: bool,
+    #[serde(default)]
+    pub bytes: u64,
+}
+
+pub fn provider_saved(text: &str) -> Result<ProviderSaved, String> {
+    serde_json::from_str(text).map_err(|e| format!("http providers save: {e}"))
+}
+
+/// `a`, `a and b`, `a, b and c`.
+fn and_list(v: &[&str]) -> String {
+    match v {
+        [] => String::new(),
+        [one] => (*one).to_string(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// The line after a save: what Kludge did, or (something else changed in
+/// the form) that only the body was saved.
+pub fn saved_line(s: &ProviderSaved, unsaved: &[&str]) -> String {
+    if !unsaved.is_empty() {
+        return format!(
+            "saved the body; {} changes are not saved",
+            and_list(unsaved)
+        );
+    }
+    let what = if s.replaced {
+        "replaced the saved entry for"
+    } else {
+        "saved the body as the entry for"
+    };
+    format!("{what} {} ({} bytes)", s.name, s.bytes)
+}
+
 /// The form while it is open.
 #[derive(Clone, Debug)]
 pub struct EditSend {
@@ -213,6 +345,8 @@ pub struct EditSend {
     pub presets: Option<Result<Vec<PresetChoice>, String>>,
     /// The token-like clip copied last (what Paste a token starts with).
     pub clip: Option<ClipToken>,
+    /// 3.31.0: a provider's form (the runprovider request, its body).
+    pub provider: Option<ProviderForm>,
 }
 
 impl EditSend {
@@ -234,7 +368,67 @@ impl EditSend {
             token: TokenField::default(),
             presets: None,
             clip: None,
+            provider: None,
         }
+    }
+
+    /// A provider's form (3.31.0).
+    pub fn is_provider(&self) -> bool {
+        self.provider.is_some()
+    }
+
+    /// Fill a provider's form: the runprovider request, its body the
+    /// provider's (`source`: where it came from). Kludge's fill makes the
+    /// body JSON, so a changed one never says its kind.
+    pub fn fill_provider(&mut self, mut o: Original, body: String, source: String) {
+        o.body = Some(body);
+        o.body_kind = "json".into();
+        self.fill(o);
+        if let Some(p) = self.provider.as_mut() {
+            self.title = provider_title(&p.name, Some(&source));
+            p.source = Some(source);
+        }
+    }
+
+    /// What changed besides the body (Ctrl+s saves only the body): `auth`,
+    /// `method`, `header`, `URL`.
+    pub fn unsaved_changes(&self) -> Vec<&'static str> {
+        let mut v = Vec::new();
+        if self.auth_overrides() {
+            v.push("auth");
+        }
+        if self.method.trim() != self.orig.method {
+            v.push("method");
+        }
+        let headers = self.headers.len() != self.orig.headers.len()
+            || self.headers.iter().enumerate().any(|(i, h)| {
+                let (k, val, _) = &self.orig.headers[i];
+                h.orig != Some(i) || h.name.trim() != k || h.value != *val
+            });
+        if headers {
+            v.push("header");
+        }
+        if self.url.trim() != self.orig.url {
+            v.push("URL");
+        }
+        v
+    }
+
+    /// The body Ctrl+s saves: Kludge's own when left as shown (pretty is
+    /// only how the form shows it), else as typed. Err: why not.
+    pub fn body_to_save(&self) -> Result<String, (Option<EditField>, String)> {
+        let body = if self.body == self.body_start {
+            self.orig.body.clone().unwrap_or_default()
+        } else {
+            self.body.clone()
+        };
+        if body.trim().is_empty() {
+            return Err((Some(EditField::Body), EMPTY_BODY.into()));
+        }
+        if body.contains(KLUDGE_MASK) {
+            return Err((Some(EditField::Body), SECRET_FIELD.into()));
+        }
+        Ok(body)
     }
 
     /// The Auth row's choices: As saved, each usable preset (not the one
@@ -604,18 +798,36 @@ impl KludgeSource {
         }
         // 3.26.0: a flow's form starts from the request as the flow makes
         // it (`http show <path> --entry <name>`), and sends with it.
-        let (path, entry) = match self.nodes.get(n).map(|x| x.item.clone()) {
-            Some(Item::Request { path }) => (path, None),
-            Some(Item::Entry { path, name, .. }) => (path, Some(name)),
+        // 3.31.0: a provider's, from the runprovider request, its body the
+        // provider's.
+        let (path, entry, provider) = match self.nodes.get(n).map(|x| x.item.clone()) {
+            Some(Item::Request { path }) => (path, None, None),
+            Some(Item::Entry { path, name, .. }) => (path, Some(name), None),
+            Some(Item::Provider { name, .. }) => match self.runprovider_path() {
+                Some(path) => (path, None, Some(name)),
+                None => return Err(self.runprovider_why()),
+            },
             _ => return Err("only a saved request can be edited before it is sent".into()),
         };
         self.edit_send_seq += 1;
         let seq = self.edit_send_seq;
-        let title = match &entry {
-            Some(name) => format!("{path} · flow {name}"),
-            None => self.nodes[n].text.clone(),
+        let title = match (&entry, &provider) {
+            (Some(name), _) => format!("{path} · flow {name}"),
+            (_, Some(name)) => provider_title(name, None),
+            _ => self.nodes[n].text.clone(),
         };
         let mut form = EditSend::new(n, title, seq);
+        if let Some(name) = &provider {
+            let save_refused = match self.version {
+                Some(v) if v >= super::PROVIDER_SAVE => None,
+                v => Some(save_older(v)),
+            };
+            form.provider = Some(ProviderForm {
+                name: name.clone(),
+                save_refused,
+                ..ProviderForm::default()
+            });
+        }
         // Kludge 7.7.0: the Auth row, its presets listed now.
         if self.link_ok() == Some(true) {
             form.auth_shown = true;
@@ -635,12 +847,166 @@ impl KludgeSource {
         }
         args.push("--json".into());
         args.extend(self.pflag());
+        let Some(name) = provider else {
+            self.spawn(Target::EditShown(seq), wake, move |r| {
+                Payload::EditShown(
+                    call(r, &args, LIST_TIMEOUT, None).and_then(|o| read(&args, shown(&o.text))),
+                )
+            });
+            return Ok(());
+        };
+        // A provider: the request, then the body Kludge fills (one after
+        // the other: the form is ready once both are here).
+        let mut body_args: Vec<String> = ["http", "providers", "show", &name, "--json"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        body_args.extend(self.pflag());
         self.spawn(Target::EditShown(seq), wake, move |r| {
-            Payload::EditShown(
-                call(r, &args, LIST_TIMEOUT, None).and_then(|o| read(&args, shown(&o.text))),
-            )
+            let got = call(r, &args, LIST_TIMEOUT, None)
+                .and_then(|o| read(&args, shown(&o.text)))
+                .and_then(|o| {
+                    call(r, &body_args, LIST_TIMEOUT, None)
+                        .and_then(|b| read(&body_args, provider_shown(&b.text)))
+                        .map(|(body, source)| (o, body, source))
+                });
+            Payload::EditProvider(got)
         });
         Ok(())
+    }
+
+    /// Ctrl+s in a provider's form (3.31.0): save its body as the
+    /// provider's entry (`http providers save <name> - --json`, the body
+    /// on stdin, never in argv). Over a saved entry the first press asks
+    /// and the second writes. Ok: the line under the form; Err: why
+    /// nothing ran (also under the form).
+    pub fn save_provider(&mut self, wake: &Waker) -> Result<String, String> {
+        self.receive();
+        let profile = self.pflag();
+        let Some(f) = self.edit_send.as_mut() else {
+            return Err("nothing to save".into());
+        };
+        let refused = match (&f.state, &f.provider) {
+            (_, None) => Some("only a provider's body is saved here".to_string()),
+            (EditState::Loading, _) => Some("loading the provider; a moment".into()),
+            (EditState::Failed(e), _) => Some(e.clone()),
+            (_, Some(p)) if p.saving.is_some() => Some("saving…".into()),
+            (_, Some(p)) => p.save_refused.clone(),
+        };
+        if let Some(why) = refused {
+            f.error = Some((None, why.clone()));
+            return Err(why);
+        }
+        let body = match f.body_to_save() {
+            Ok(b) => b,
+            Err((at, why)) => {
+                f.error = Some((at, why.clone()));
+                return Err(why);
+            }
+        };
+        f.error = None;
+        let shown = f.body.clone();
+        let Some(p) = f.provider.as_mut() else {
+            return Err("only a provider's body is saved here".into());
+        };
+        if p.has_entry() && !p.asking {
+            p.asking = true;
+            let q = replace_question(&p.name);
+            p.line = Some(q.clone());
+            return Ok(q);
+        }
+        p.asking = false;
+        p.line = Some("saving…".into());
+        p.saving = Some((body.clone(), shown));
+        let name = p.name.clone();
+        let seq = f.seq;
+        let mut args: Vec<String> = ["http", "providers", "save", &name, "-", "--json"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        args.extend(profile);
+        self.spawn(Target::ProviderSave(seq), wake, move |r| {
+            let got = call_in(r, &args, Some(body.as_bytes()), LIST_TIMEOUT)
+                .and_then(|o| read(&args, provider_saved(&o.text)));
+            Payload::ProviderSaved { name, got }
+        });
+        Ok("saving…".into())
+    }
+
+    /// Esc in a provider's form while Ctrl+s asks: the saved entry is
+    /// kept (nothing ran). False: nothing was asked (Esc closes the form).
+    pub fn keep_provider_entry(&mut self) -> bool {
+        let Some(p) = self
+            .edit_send
+            .as_mut()
+            .and_then(|f| f.provider.as_mut())
+            .filter(|p| p.asking)
+        else {
+            return false;
+        };
+        p.asking = false;
+        p.line = Some(format!("kept the saved entry for {}", p.name));
+        true
+    }
+
+    /// How a save of provider `name`'s body went: the form (if it is the
+    /// one that saved) says so; saved, it now reads from the saved entry,
+    /// and Providers lists again (the saved marker).
+    pub(in crate::sources) fn provider_saved(
+        &mut self,
+        seq: u64,
+        name: String,
+        got: Result<ProviderSaved, String>,
+    ) {
+        if got.is_ok() {
+            self.reload_providers();
+        }
+        let Some(f) = self.edit_send.as_mut().filter(|f| f.seq == seq) else {
+            if let Err(e) = got {
+                self.status
+                    .push(format!("{name}: {}", e.lines().next().unwrap_or("")));
+            }
+            return;
+        };
+        let unsaved = f.unsaved_changes();
+        let Some(p) = f.provider.as_mut() else {
+            return;
+        };
+        let saving = p.saving.take();
+        match got {
+            Ok(s) => {
+                p.line = Some(saved_line(&s, &unsaved));
+                p.source = Some("saved".into());
+                f.title = provider_title(&p.name, p.source.as_deref());
+                // Kludge now fills what was saved: left as it is, the
+                // form sends `{}`.
+                if let Some((body, shown)) = saving {
+                    f.orig.body = Some(body);
+                    f.body_start = shown;
+                }
+            }
+            Err(e) => {
+                p.line = None;
+                f.error = Some((None, e.lines().next().unwrap_or("").to_string()));
+            }
+        }
+    }
+
+    /// Providers lists again (a save changed the saved marker), also when
+    /// a listing is on its way (its answer is dropped).
+    fn reload_providers(&mut self) {
+        let Some(at) = self.find(&Item::Providers) else {
+            return;
+        };
+        match self.nodes[at].kids {
+            Kids::Lazy(Load::Ready { .. } | Load::Failed(_)) => {
+                self.nodes[at].kids = Kids::Lazy(Load::Idle);
+            }
+            Kids::Lazy(Load::Loading) => {
+                self.stale.insert(at);
+            }
+            _ => {}
+        }
     }
 
     pub fn edit_form(&self) -> Option<&EditSend> {
@@ -714,6 +1080,11 @@ impl KludgeSource {
             }
         };
         f.error = None;
+        // A question about replacing a saved entry is moot once it sends.
+        if let Some(p) = f.provider.as_mut().filter(|p| p.asking) {
+            p.asking = false;
+            p.line = None;
+        }
         let n = f.node;
         let id = self
             .launch_edit(n, patch, wake)
@@ -729,6 +1100,22 @@ impl KludgeSource {
     pub(in crate::sources) fn edit_presets(&mut self, seq: u64, got: link::Choices) {
         if let Some(f) = self.edit_send.as_mut().filter(|f| f.seq == seq) {
             f.presets = Some(got.map(|(list, _)| list));
+        }
+    }
+
+    /// A provider's form `seq`: the runprovider request, and the body
+    /// Kludge fills (where it comes from).
+    pub(in crate::sources) fn edit_provider_shown(
+        &mut self,
+        seq: u64,
+        r: Result<(Original, String, String), String>,
+    ) {
+        let Some(f) = self.edit_send.as_mut().filter(|f| f.seq == seq) else {
+            return;
+        };
+        match r {
+            Ok((o, body, source)) => f.fill_provider(o, body, source),
+            Err(e) => f.state = EditState::Failed(e.lines().next().unwrap_or("").to_string()),
         }
     }
 

@@ -63,3 +63,11 @@ Match the existing style. Header docs quote the user.
 - Run all gates.
 - Don't commit.
 - Report the key you chose for "as sent", and every departure from this plan.
+
+## As built (v3.30.0)
+- **Gates:** all pass. 721 tests; audit clean; the Windows check passes.
+- **As sent:** the key is Ctrl+d. In that view:
+  - Esc, Left, Ctrl+d or Ctrl+Shift+Enter return to the form, with the edits kept;
+  - Ctrl+Enter sends the edited form.
+- **Flows:** a flow's read view uses `http show --entry` (and `--reveal` on Ctrl+e). Its text format is unchecked against a real entry, since the home Mac has none.
+- **Hints:** the footers list `Ctrl+Enter send   Ctrl+d as sent   Esc back` first, so a compact view keeps them.

@@ -1029,6 +1029,8 @@ pub(in crate::sources) enum Target {
     LinkPresets(u64),
     /// `http presets --json` for the Edit and send form `seq`'s Auth row.
     EditPresets(u64),
+    /// 3.31.0: `http providers save` from the provider form `seq`.
+    ProviderSave(u64),
     /// 3.26.0: `http entries <collection> --json` (which requests have
     /// flows), an export, a flow deleted.
     Flows(String),
@@ -1109,6 +1111,14 @@ pub(in crate::sources) enum Payload {
     Formatted(Result<super::http::Formatted, String>),
     /// What the Edit and send form starts from.
     EditShown(Result<super::http::edit::Original, String>),
+    /// What a provider's form starts from (3.31.0): the runprovider
+    /// request, the provider's body, and where that came from.
+    EditProvider(Result<(super::http::edit::Original, String, String), String>),
+    /// How saving provider `name`'s body went (3.31.0).
+    ProviderSaved {
+        name: String,
+        got: Result<super::http::edit::ProviderSaved, String>,
+    },
     /// How an import from a link ended (3.24.0).
     LinkDone(super::http::link::Outcome),
     /// `http presets --json` as choices (a 401's, the Auth row's).
@@ -2192,6 +2202,24 @@ impl KludgeSource {
                 let seq = *seq;
                 if let Payload::EditShown(r) = d.payload {
                     self.edit_shown(seq, r);
+                }
+                continue;
+            }
+            if let (Target::EditShown(seq), Payload::EditProvider(_)) = (&d.target, &d.payload) {
+                let seq = *seq;
+                if let Payload::EditProvider(r) = d.payload {
+                    self.edit_provider_shown(seq, r);
+                }
+                continue;
+            }
+            // 3.31.0: a provider's entry saved (or refused), whatever
+            // happened since.
+            if let (Target::ProviderSave(seq), Payload::ProviderSaved { .. }) =
+                (&d.target, &d.payload)
+            {
+                let seq = *seq;
+                if let Payload::ProviderSaved { name, got } = d.payload {
+                    self.provider_saved(seq, name, got);
                 }
                 continue;
             }
@@ -3727,6 +3755,11 @@ impl KludgeSource {
                 ]);
                 v
             }
+            // 3.31.0: Enter opens it editable; before 7.3.0, its body.
+            Item::Provider { .. } if self.opens_editable() => vec![
+                super::http::ENTER_OPEN.to_string(),
+                format!("{m}Enter send"),
+            ],
             Item::Provider { .. } => vec!["Enter body".into(), format!("{m}Enter send")],
             Item::Runprovider { .. } => vec!["Enter use it".into()],
             Item::Preset { .. } => vec!["Enter fetch and show".into(), format!("{m}c copy token")],
@@ -3980,6 +4013,8 @@ impl KludgeSource {
                 self.act(Op::EditSend(n))
             }
             Item::AsSaved { of } if self.opens_editable() => self.act(Op::EditSend(*of)),
+            // 3.31.0: a provider too (the runprovider request, its body).
+            Item::Provider { .. } if self.opens_editable() => self.act(Op::EditSend(n)),
             // Before Kludge 7.3.0 (never with flows, 8.1.0): a flow sends
             // with it, `As saved` without; an export.
             Item::Entry { .. } => self.act(Op::Run(n)),
@@ -4207,12 +4242,22 @@ impl KludgeSource {
                     SEND_TIMEOUT,
                 )
             }
+            // 3.31.0: with the provider form's edit (after the fill).
             Item::Provider { name, .. } => {
                 let path = runprovider.clone().unwrap_or_default();
+                let mut a = s(&["http", "send", &path, "-i", "--json", "--provider", name]);
+                if edit.is_some() {
+                    a.extend(s(&["--edit", "-"]));
+                }
+                let edited = match edit.as_deref() {
+                    Some("{}") => " (as filled: nothing changed)",
+                    Some(_) => " (edited)",
+                    None => "",
+                };
                 (
                     RunKind::Send,
-                    format!("provider {name}: kludge http send {path}"),
-                    s(&["http", "send", &path, "-i", "--json", "--provider", name]),
+                    format!("provider {name}: kludge http send {path}{edited}"),
+                    a,
                     SEND_TIMEOUT,
                 )
             }
@@ -4306,7 +4351,9 @@ impl KludgeSource {
         let input = match (&item, edit) {
             (Item::Answer { q }, _) => Some(q.clone().into_bytes()),
             // The patch on stdin, never in argv (`ps`) or the log.
-            (Item::Request { .. } | Item::Entry { .. }, Some(p)) => Some(p.into_bytes()),
+            (Item::Request { .. } | Item::Entry { .. } | Item::Provider { .. }, Some(p)) => {
+                Some(p.into_bytes())
+            }
             _ => None,
         };
         if matches!(kind, RunKind::Send | RunKind::Token | RunKind::Ask) {
