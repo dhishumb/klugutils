@@ -1711,6 +1711,36 @@ pub fn s3_page(json: &str, bucket: &str, prefix: &str) -> Result<Vec<Built>, Str
     Ok(out)
 }
 
+/// Whether typed text at an S3 folder is a wildcard (3.31.1): it holds
+/// `*` or `?`.
+pub fn is_glob(q: &str) -> bool {
+    q.contains(['*', '?'])
+}
+
+/// A wildcard over a name in an S3 folder (3.31.1: "can it have wildcard
+/// search within a folder?", the user): `*` any run of characters, `?`
+/// one, neither across a `/`; case-insensitive and anchored at both ends
+/// (`*.json` is the names ending in `.json`).
+pub fn glob(pattern: &str, name: &str) -> bool {
+    let p: Vec<char> = pattern.to_lowercase().chars().collect();
+    let s: Vec<char> = name.to_lowercase().chars().collect();
+    // ok[j]: the pattern so far matches the first j characters.
+    let mut ok = vec![false; s.len() + 1];
+    ok[0] = true;
+    for c in p {
+        let mut next = vec![false; s.len() + 1];
+        for j in 0..=s.len() {
+            next[j] = match c {
+                '*' => ok[j] || (j > 0 && next[j - 1] && s[j - 1] != '/'),
+                '?' => j > 0 && ok[j - 1] && s[j - 1] != '/',
+                _ => j > 0 && ok[j - 1] && s[j - 1] == c,
+            };
+        }
+        ok = next;
+    }
+    ok[s.len()]
+}
+
 /// `cloud s3 get <bucket/key> --json`: the body when it is text.
 pub fn s3_body(json: &str) -> Result<String, String> {
     let v: Value = serde_json::from_str(json).map_err(|e| format!("s3 get: {e}"))?;
@@ -2579,6 +2609,25 @@ mod tests {
             ddb_items(r#"[{"pk":"user#1","sk":"profile","name":"A"},{"a":1,"b":true,"c":3}]"#)
                 .unwrap();
         assert_eq!(texts(&items), ["pk=user#1  sk=profile", "a=1  b=true"]);
+    }
+
+    /// 3.31.1: an S3 folder's wildcard.
+    #[test]
+    fn a_wildcard_is_anchored_case_insensitive_and_stays_in_its_folder() {
+        assert!(is_glob("*.json") && is_glob("a?c") && !is_glob("report"));
+        // `*.json`: names ending in `.json`, any case.
+        assert!(glob("*.json", "app.json") && glob("*.json", "Report-2026.JSON"));
+        assert!(!glob("*.json", "app.json.bak") && !glob("*.json", "notes.txt"));
+        // Anchored at the start too.
+        assert!(glob("report-2026*", "report-2026-01.csv"));
+        assert!(!glob("report-2026*", "old-report-2026.csv"));
+        // `?`: one character.
+        assert!(glob("a?c", "abc") && glob("a?c", "ABC"));
+        assert!(!glob("a?c", "abbc") && !glob("a?c", "ac"));
+        // Neither crosses a `/`.
+        assert!(!glob("a*c", "a/c") && !glob("a?c", "a/c") && !glob("*", "x/y"));
+        assert!(glob("*/", "2026/") && glob("*", ""));
+        assert!(glob("a**c", "abxc") && glob("*", "anything"));
     }
 
     #[test]

@@ -130,6 +130,17 @@
 //! The 3.18.0 "HTTP moved" row is gone. Labels are generic (`Open
 //! editor`, `Check tools`, `Ask`); hints and errors keep the product.
 //!
+//! 3.31.1 (plan `docs/plans/pluck-s3-glob-preview-scroll.md`): "the s3
+//! bucket view is good. can it have wildcard search within a folder?"
+//! (the user). At an S3 folder (a bucket or a prefix) typed text with a
+//! `*` or a `?` is a wildcard over that folder's names (`parse::glob`:
+//! anchored, any case, never across a `/`); other text filters as
+//! before. A plain listing is one page, so the first wildcard at a folder
+//! lists it whole (`cloud s3 ls <bucket/prefix> --all --json`, once, on a
+//! thread; `searching all keys…` meanwhile), and that listing becomes
+//! the folder's rows: later wildcards there reuse it (`S3All`). The
+//! search field's hint there says so (`S3_TIP`).
+//!
 //! The tree is an arena of nodes; a row's `id` is its node's index, so a
 //! detail view, a copy or a key can find what the row stands for.
 
@@ -195,6 +206,10 @@ pub const KG_DEBOUNCE: Duration = Duration::from_millis(400);
 pub(in crate::sources) const ERROR_ID: u64 = 1 << 63;
 /// A dim note (loading…, what to type): nothing to open.
 pub const INFO_ID: u64 = u64::MAX;
+/// The search field's hint at an S3 folder (3.31.1), after the crumbs.
+pub const S3_TIP: &str = "* and ? match names in this folder";
+/// An S3 folder's rows while its whole listing is on its way.
+pub const S3_SEARCHING: &str = "searching all keys…";
 /// A run view's detail id: this bit plus the row's node.
 pub const RUN_ID: u64 = 1 << 62;
 /// Where a revealed `http show` is kept (`details`): this bit plus the node.
@@ -252,7 +267,8 @@ The code index in Pluck (3.20.0): Kludge's kg verbs, the same kludge CLI.
   A hit's lines    a line number each, coloured by the file's language
                    (Rust, Python, JS and TS, Go, Java, Kotlin, C#, shell,
                    TOML, YAML, JSON); the hit's line lit and gone to
-                   Up Down PageUp PageDown Home End: the cursor line
+                   Up Down PageUp PageDown Home End: the cursor line,
+                     kept on screen (3.31.1); the mouse scrolls freely
                    Shift with them: select lines
                    Left: fold the block, or up to the one it is in
                      (nothing to do: back)
@@ -267,6 +283,21 @@ The code index in Pluck (3.20.0): Kludge's kg verbs, the same kludge CLI.
                    Ctrl+Enter: open Kludge at the hit's line
                    Alt+Down, Alt+Up: the next or the previous hit
   Hub, Deps        a root's hub, the dependencies between roots
+";
+/// What Cloud's Help row says before `kludge cloud --help` (3.31.1, the
+/// S3 wildcard): Pluck's keys for it, spelled out.
+pub const CLOUD_HELP: &str = "\
+Cloud in Pluck: Kludge's cloud verbs, the same kludge CLI, read-only.
+
+  S3               the buckets, then a level per /
+                   Enter on a key: its text (under 1 MiB; JSON formatted)
+                   type to filter what is listed
+                   * and ? (3.31.1): a wildcard over this folder's names,
+                     its keys and its subfolders: *.json, report-2026*,
+                     a?c; any case, the whole name, never across a /
+                   the first wildcard in a folder lists all of it
+                     (cloud s3 ls --all; a plain listing is one page),
+                     and later ones there reuse that; Ctrl+r: one page
 ";
 /// What a secret value of a profile is until revealed (Kludge's own mask).
 pub(in crate::sources) const KLUDGE_MASK: &str = "********";
@@ -938,6 +969,20 @@ pub(in crate::sources) struct DbRows {
     error: Option<String>,
 }
 
+/// An S3 folder's whole listing (3.31.1, `cloud s3 ls … --all`), asked
+/// for by the first wildcard typed there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::sources) enum S3All {
+    /// On its way; `seq` names the call (an older one is dropped).
+    Loading(u64),
+    /// The folder's rows since; `at` is their level's load time, so a
+    /// reload (`Ctrl+r`, a profile change, a fresh open) makes it stale.
+    Ready(Instant),
+    /// Why it failed: shown, and not asked again, until `Ctrl+r` there,
+    /// a login or logout, or a profile change.
+    Failed(String),
+}
+
 /// Something the panel does for a Kludge row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Op {
@@ -1010,6 +1055,11 @@ pub(in crate::sources) enum Target {
     EnvValues,
     /// The value an edit starts from (`EnvEdit::seq`).
     Edit(u64),
+    /// An S3 folder's whole listing (3.31.1, `S3All::Loading`).
+    S3All {
+        node: usize,
+        seq: u64,
+    },
     /// A page of a DB table's rows (`DbRows::seq`).
     DbPage {
         node: usize,
@@ -1185,6 +1235,9 @@ pub struct KludgeSource {
     /// DB tables' levels, by node.
     pub(in crate::sources) db: HashMap<usize, DbRows>,
     pub(in crate::sources) db_seq: u64,
+    /// S3 folders' whole listings (3.31.1), by node.
+    pub(in crate::sources) s3_all: HashMap<usize, S3All>,
+    pub(in crate::sources) s3_seq: u64,
     /// Fetched in this open, by preset prefix (never the token).
     pub(in crate::sources) tokens: HashMap<String, TokenInfo>,
     /// `http presets`, by prefix (the rows' hints).
@@ -1821,6 +1874,8 @@ impl KludgeSource {
             queries: HashMap::new(),
             db: HashMap::new(),
             db_seq: 0,
+            s3_all: HashMap::new(),
+            s3_seq: 0,
             tokens: HashMap::new(),
             presets: HashMap::new(),
             runs: HashMap::new(),
@@ -2105,6 +2160,8 @@ impl KludgeSource {
             self.answers.clear();
             // Another profile may pick another agent.
             self.ask_asked = None;
+            // And other keys: S3 folders are listed whole again.
+            self.s3_all.clear();
         }
         self.details.clear();
         for q in self.queries.values() {
@@ -2137,6 +2194,7 @@ impl KludgeSource {
         };
         self.idle_below(cloud);
         self.details.clear();
+        self.s3_all.clear();
     }
 
     pub(in crate::sources) fn idle_below(&mut self, n: usize) {
@@ -2261,6 +2319,7 @@ impl KludgeSource {
             }
             match (d.target, d.payload) {
                 (Target::Kids(n), Payload::Kids(r)) => self.loaded(n, r),
+                (Target::S3All { node, seq }, Payload::Kids(r)) => self.s3_listed(node, seq, r),
                 (Target::Kids(n), Payload::Places(r)) => {
                     let kids = r.map(|sessions| self.picker_rows(n, sessions));
                     self.loaded(n, kids);
@@ -3262,6 +3321,106 @@ impl KludgeSource {
         out
     }
 
+    /// Node `n`'s bucket and prefix (empty for a bucket) when it is an S3
+    /// folder; None for anything else.
+    pub(in crate::sources) fn s3_folder(&self, n: usize) -> Option<(String, String)> {
+        match &self.nodes.get(n)?.item {
+            Item::Bucket { name } => Some((name.clone(), String::new())),
+            Item::S3Prefix { bucket, prefix } => Some((bucket.clone(), prefix.clone())),
+            _ => None,
+        }
+    }
+
+    /// Whether the S3 folder at `n` shows its whole listing (`S3All`):
+    /// not when its level was loaded again since.
+    fn s3_whole(&self, n: usize) -> bool {
+        match (self.s3_all.get(&n), &self.nodes[n].kids) {
+            (Some(S3All::Ready(at)), Kids::Lazy(Load::Ready { at: now, .. })) => at == now,
+            _ => false,
+        }
+    }
+
+    /// A wildcard typed at the S3 folder `n` (3.31.1): list it whole,
+    /// once, unless that is on its way, done or failed.
+    pub(in crate::sources) fn drive_s3_all(&mut self, n: usize, wake: &Waker) {
+        let Some((bucket, prefix)) = self.s3_folder(n) else {
+            return;
+        };
+        match self.s3_all.get(&n) {
+            Some(S3All::Loading(_) | S3All::Failed(_)) => return,
+            Some(S3All::Ready(_)) if self.s3_whole(n) => return,
+            _ => {}
+        }
+        let at = if prefix.is_empty() {
+            bucket.clone()
+        } else {
+            format!("{bucket}/{prefix}")
+        };
+        self.s3_seq += 1;
+        let seq = self.s3_seq;
+        self.s3_all.insert(n, S3All::Loading(seq));
+        let mut args: Vec<String> = ["cloud", "s3", "ls", &at, "--all", "--json"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        args.extend(self.pflag());
+        self.spawn(Target::S3All { node: n, seq }, wake, move |r| {
+            Payload::Kids(
+                call(r, &args, LIST_TIMEOUT, None)
+                    .and_then(|o| read(&args, parse::s3_page(&o.text, &bucket, &prefix))),
+            )
+        });
+    }
+
+    /// The whole listing of the S3 folder `n` came back: it becomes the
+    /// folder's rows (a plain load on its way is then dropped).
+    pub(in crate::sources) fn s3_listed(
+        &mut self,
+        n: usize,
+        seq: u64,
+        r: Result<Vec<Built>, String>,
+    ) {
+        if self.s3_all.get(&n) != Some(&S3All::Loading(seq)) {
+            return;
+        }
+        match r {
+            Ok(v) => {
+                let at = Instant::now();
+                let kids = self.insert_all(v);
+                self.nodes[n].kids = Kids::Lazy(Load::Ready { kids, at });
+                self.s3_all.insert(n, S3All::Ready(at));
+            }
+            Err(e) => {
+                self.s3_all.insert(n, S3All::Failed(e));
+            }
+        }
+    }
+
+    /// The S3 folder `n`'s names matching the wildcard `q` (3.31.1), from
+    /// its whole listing; `searching all keys…` until that is in.
+    pub(in crate::sources) fn s3_glob_rows(&self, n: usize, q: &str) -> Vec<Row> {
+        if let Some(S3All::Failed(e)) = self.s3_all.get(&n) {
+            return vec![self.info(e.lines().next().unwrap_or("failed"), INFO_ID)];
+        }
+        let Some(kids) = self.kids_of(n).filter(|_| self.s3_whole(n)) else {
+            return vec![self.info(S3_SEARCHING, INFO_ID)];
+        };
+        let rows: Vec<Row> = kids
+            .iter()
+            .enumerate()
+            .filter(|&(_, &c)| {
+                // A subfolder's name is matched with its `/` and without.
+                let t = &self.nodes[c].text;
+                parse::glob(q, t) || t.strip_suffix('/').is_some_and(|b| parse::glob(q, b))
+            })
+            .map(|(i, &c)| self.kid_row(i, c))
+            .collect();
+        if rows.is_empty() {
+            return vec![self.info(&format!("no name in this folder matches {q}"), INFO_ID)];
+        }
+        rows
+    }
+
     /// The dim count of what is listed under `n`, when it is loaded.
     pub(in crate::sources) fn count(&self, n: usize) -> Option<usize> {
         match &self.nodes[n].kids {
@@ -3366,6 +3525,22 @@ impl KludgeSource {
         }
     }
 
+    /// Child `i` (node `c`) as its level lists it: a group with its count.
+    fn kid_row(&self, i: usize, c: usize) -> Row {
+        let group = !matches!(self.nodes[c].kids, Kids::Leaf);
+        let tag = if group && !self.nodes[c].item.aside() {
+            match self.count(c) {
+                Some(n) => n.to_string(),
+                // A request with flows, before they are listed.
+                None if self.has_flows(c) => "flows".into(),
+                None => String::new(),
+            }
+        } else {
+            String::new()
+        };
+        self.row(c, group.then_some(i), tag)
+    }
+
     /// A level's own rows (no search).
     pub(in crate::sources) fn level_rows(&self, n: usize) -> Vec<Row> {
         let kids = match &self.nodes[n].kids {
@@ -3387,20 +3562,7 @@ impl KludgeSource {
         let mut rows: Vec<Row> = kids
             .iter()
             .enumerate()
-            .map(|(i, &c)| {
-                let group = !matches!(self.nodes[c].kids, Kids::Leaf);
-                let tag = if group && !self.nodes[c].item.aside() {
-                    match self.count(c) {
-                        Some(n) => n.to_string(),
-                        // A request with flows, before they are listed.
-                        None if self.has_flows(c) => "flows".into(),
-                        None => String::new(),
-                    }
-                } else {
-                    String::new()
-                };
-                self.row(c, group.then_some(i), tag)
-            })
+            .map(|(i, &c)| self.kid_row(i, c))
             .collect();
         // The sessions a Ply before 2.7.0 lists: typed into, as before.
         if kids
@@ -5355,6 +5517,10 @@ impl Source for KludgeSource {
         if let Some(rows) = self.export_rows(n) {
             return rows;
         }
+        // 3.31.1: a wildcard at an S3 folder, over its whole listing.
+        if parse::is_glob(q) && self.s3_folder(n).is_some() {
+            return self.s3_glob_rows(n, q);
+        }
         if q.is_empty() {
             return self.level_rows(n);
         }
@@ -5387,6 +5553,12 @@ impl Source for KludgeSource {
 
     fn enter_at(&mut self, start: Start) -> bool {
         self.start_at(start)
+    }
+
+    /// 3.31.1: at an S3 folder, what a wildcard does.
+    fn search_tip(&self, path: &[usize]) -> Option<&'static str> {
+        let n = self.resolve(path)?;
+        self.s3_folder(n).map(|_| S3_TIP)
     }
 
     fn crumbs(&self, path: &[usize]) -> Vec<String> {
@@ -5596,6 +5768,10 @@ impl Source for KludgeSource {
             self.drive_db(n, query.trim(), wake);
         } else {
             self.ensure(n, wake);
+            // 3.31.1: a wildcard at an S3 folder lists it whole, once.
+            if parse::is_glob(query.trim()) {
+                self.drive_s3_all(n, wake);
+            }
         }
         // The top's search asks Kludge too (`rows_at`).
         if n == 0
@@ -5631,7 +5807,11 @@ impl Source for KludgeSource {
                     s.parts.clear();
                 }
             }
-            _ => self.idle_below(n),
+            _ => {
+                self.idle_below(n);
+                // An S3 folder's whole listing is asked for again.
+                self.s3_all.remove(&n);
+            }
         }
         self.details.clear();
         self.status.push("reloading…".into());
@@ -5717,6 +5897,13 @@ impl Source for KludgeSource {
             ) => Some(super::http::HELP),
             // The code index's Help (3.20.0): Pluck's keys for it first.
             (Menu::Kludge, Item::Help { group: Some("kg") }) => Some(KG_HELP),
+            // Cloud's (3.31.1): the S3 wildcard.
+            (
+                Menu::Kludge,
+                Item::Help {
+                    group: Some("cloud"),
+                },
+            ) => Some(CLOUD_HELP),
             _ => None,
         };
         let args = match &node.item {

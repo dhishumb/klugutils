@@ -1808,6 +1808,27 @@ each:
     is a spec fixture (`kludge-8.4-http-providers-save.json`); the fake
     keeps saved entries (`provider_entries`) so `providers show` and the
     list read them back.
+48. **S3 wildcard in a folder; the code view follows its cursor (3.31.1,
+    plan `docs/plans/pluck-s3-glob-preview-scroll.md`).** `rows_at` at a
+    node `s3_folder` knows (a bucket, a prefix) with a `*` or `?` typed
+    (`parse::is_glob`) gives `s3_glob_rows`: the folder's own kids
+    matched by `parse::glob` (anchored, lowercased, `*` and `?` never
+    over a `/`; a subfolder by its name with and without its `/`), not
+    the recursive `search`. `visit` calls `drive_s3_all`, which runs
+    `cloud s3 ls <bucket/prefix> --all --json` once (`Target::S3All {
+    node, seq }`, `S3All::Loading(seq)`); `s3_listed` makes the answer
+    the folder's kids (`Load::Ready`, so a plain load still on its way is
+    dropped by `loaded`'s Loading check, and a page-2 subfolder row
+    descends by its child index) and records `S3All::Ready(at)` with the
+    level's `at`: `s3_whole` holds only while the kids are that load, so
+    any reload (`Ctrl+r`, `reset` on open or a profile change,
+    `reset_cloud`) makes the next wildcard list it whole again without
+    hunting every reset. A failure stays (`S3All::Failed`) until
+    `reload` or a reset removes it. The search field's hint comes from
+    the new `Source::search_tip` (`S3_TIP`), put after the crumbs by
+    `fit_hint` (crumbs drop from the left first; without room, the
+    crumbs alone). Cloud's Help row gets a Pluck preface (`CLOUD_HELP`)
+    as Search code's has. The preview fix is Gotcha 20.
 40. **The expanded viewer (3.22.0).** "cant we increase the size of the
     viewing area. sort of like a floating pane." One window, resized: a
     reading view (`reading_kind`: `edit`, `code`, `ask`, `run`, `json`,
@@ -1830,7 +1851,8 @@ each:
     reading view's keys in order while they fit, then `Ctrl+Shift+m more
     room`. Measured headless 2026-11-11 (`room_to_read_compact_vs_expanded`,
     1512 × 945 visible frame): 14 lines compact, 35 expanded, in the JSON
-    viewer and the code view. 3.25.3: a kind with no `viewer_expand`
+    viewer and the code view (3.31.1 counts the spacing between rows,
+    Gotcha 20: the same frames measure 11 and 30). 3.25.3: a kind with no `viewer_expand`
     entry opens expanded only if it is in `config::EXPANDED_KINDS`
     (`code`, `preview`: code search); `Config::expands` is the one rule
     `PluckApp::expanded` asks.
@@ -2018,6 +2040,20 @@ each:
     (Method went to the first header, skipping URL; 3.18.0–3.23.0). The
     form now calls `move_focus(FocusDirection::None)` when it took the
     `Tab` (3.24.0).
+20. **`ScrollArea::show_rows` puts the item spacing between rows.**
+    egui 0.36's `show_rows(ui, row_height_sans_spacing, …)` lays row `n`
+    at `n × (row_height + item_spacing.y)`. `draw_json` drew rows of
+    `row_h` but placed the cursor's line at `n × row_h` when it scrolled
+    to it, so with the panel's 4 pt spacing it reckoned the line higher
+    than it was drawn: in a Repos preview the cursor went below the
+    bottom while the view stayed put (3.29.0–3.31.0; the JSON viewer and
+    the code view since 3.19.0 and 3.20.0). The scroll now uses the
+    pitch, `row_h + ui.spacing().item_spacing.y`, and the room the area
+    is about to take before a first frame has measured it.
+    `JsonView::drawn` (tests only) records the rows' area and the
+    cursor's line as drawn, so `cursor_on_screen` checks egui's own
+    geometry rather than the same arithmetic; with the old pitch the
+    Repos test fails at Down #30 with the view not moved.
 
 ## Adding a feature
 
