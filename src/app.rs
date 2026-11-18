@@ -1811,6 +1811,9 @@ impl PluckApp {
             .map(|t| t.path.clone())
             .unwrap_or_default();
         let at_root = self.view == View::Root;
+        // 3.33.0: your Jira issues joining Stories keep the highlight on
+        // its row.
+        let keep = self.mine_keep();
         for id in ids {
             let Some(s) = self.registry.get_mut(id) else {
                 continue;
@@ -1846,6 +1849,21 @@ impl PluckApp {
                 }
                 sources::issei::Nav::Choose => self.descend(sources::issei::CHOOSE),
             }
+        }
+        if self
+            .registry
+            .issei
+            .as_mut()
+            .is_some_and(|i| i.take_mine_joined())
+            && let Some((path, id)) = keep
+            && self.view.trail().map(|t| &t.path) == Some(&path)
+            && let Some(at) = self
+                .rows()
+                .iter()
+                .position(|r| matches!(r, Row::Node { id: x, .. } if *x == id))
+        {
+            self.selected = at;
+            self.scroll_to_selected = true;
         }
         // An import just went through: open the levels down to it.
         if self.open_source() == Some(SourceId::Http)
@@ -1906,6 +1924,22 @@ impl PluckApp {
                 }
                 Err(e) => self.status = Some((e, Instant::now())),
             }
+        }
+    }
+
+    /// While Issei's `story find @me` is out (3.33.0) and Issei is open:
+    /// the level and the id of the highlighted row, to keep it highlighted
+    /// when the issues join Stories.
+    fn mine_keep(&self) -> Option<(Vec<usize>, u64)> {
+        if self.open_source() != Some(SourceId::Issei)
+            || !self.registry.issei.as_ref()?.mine_waiting()
+        {
+            return None;
+        }
+        let path = self.view.trail()?.path.clone();
+        match self.rows().get(self.selected)? {
+            Row::Node { id, .. } if *id != sources::issei::INFO_ID => Some((path, *id)),
+            _ => None,
         }
     }
 
@@ -2218,6 +2252,25 @@ impl PluckApp {
                 if let Some(msg) = i.add_story(n, &wake) {
                     self.status = Some((msg, Instant::now()));
                 }
+            }
+            // 3.33.0: Stories' `Jira: …` row (exit 3): Token › Settings.
+            Op::JiraSettings => {
+                let Some(path) = i.settings_path() else {
+                    return;
+                };
+                self.drop_detail();
+                if let View::In { trail, .. } = &mut self.view {
+                    *trail = Trail {
+                        above: path.iter().map(|&i| (i, String::new())).collect(),
+                        path,
+                    };
+                }
+                self.query.clear();
+                self.search_from = None;
+                self.selected = 0;
+                self.scroll_to_selected = true;
+                self.focus_search = true;
+                self.status = None;
             }
             // 3.24.0: Enter or Ctrl+t on a Run row.
             Op::Launch { row, test } => match i.launch_row(row, test, &wake) {
@@ -10075,6 +10128,157 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 3.33.0: Issei 3.1.0 at Run › Stories, its `story find @me` held
+    /// (a slow Jira): the stored rows show, and the highlight stays on
+    /// Help when your Jira issues join above it.
+    fn stories_app(
+        mine: Option<(i32, &'static str)>,
+        hold: bool,
+    ) -> (PluckApp, Arc<crate::sources::issei::tests::Fake>) {
+        let mut reg = registry();
+        let (i, f) = crate::sources::issei::tests::fake_with(false, "issei 3.1.0\n");
+        *f.mine.lock().unwrap() = mine;
+        f.hold.store(hold, Ordering::Relaxed);
+        reg.issei = Some(i);
+        let mut app = PluckApp::for_test(reg);
+        app.enter_view(View::open(SourceId::Issei, 0, true));
+        if let View::In { trail, .. } = &mut app.view {
+            trail.path = vec![3];
+        }
+        (app, f)
+    }
+
+    #[test]
+    fn stories_keeps_the_highlighted_row_when_your_jira_issues_join() {
+        let ctx = egui::Context::default();
+        let (mut app, f) = stories_app(None, true);
+        settle_app(&mut app, &ctx, |a| texts(a).len() == 2);
+        assert_eq!(texts(&app), ["DEMO-1  Add a fake refund endpoint", "Help"]);
+        app.selected = 1;
+        // Frames while Jira is slow change nothing.
+        for _ in 0..5 {
+            app.drive_trees(&ctx);
+        }
+        assert_eq!(app.selected, 1);
+        f.hold.store(false, Ordering::Relaxed);
+        settle_app(&mut app, &ctx, |a| texts(a).len() == 4);
+        assert_eq!(
+            texts(&app),
+            [
+                "DEMO-1  Add a fake refund endpoint",
+                "PROJ-2134  Retry the nightly flow sync",
+                "PROJ-77  No status yet",
+                "Help",
+            ]
+        );
+        assert_eq!(app.selected, 3, "still on Help");
+        // Entered again (from Issei's top), the issues are fetched again;
+        // one more above PROJ-77 keeps the highlight on PROJ-77.
+        if let View::In { trail, .. } = &mut app.view {
+            trail.path = Vec::new();
+        }
+        app.drive_trees(&ctx);
+        f.hold.store(true, Ordering::Relaxed);
+        *f.mine.lock().unwrap() = Some((0, MINE_MORE));
+        if let View::In { trail, .. } = &mut app.view {
+            trail.path = vec![3];
+        }
+        settle_app(&mut app, &ctx, |a| {
+            a.registry.issei.as_ref().is_some_and(|i| i.mine_waiting())
+        });
+        app.selected = 2;
+        assert_eq!(texts(&app)[2], "PROJ-77  No status yet");
+        f.hold.store(false, Ordering::Relaxed);
+        settle_app(&mut app, &ctx, |a| texts(a).len() == 5);
+        assert_eq!(texts(&app)[1], "NEW-1  Just assigned");
+        assert_eq!(app.selected, 3);
+        assert_eq!(texts(&app)[3], "PROJ-77  No status yet");
+    }
+
+    /// A second `story find @me`: an issue more, first.
+    const MINE_MORE: &str = r#"[
+      {"key": "NEW-1", "summary": "Just assigned", "status": "To Do", "url": "", "stored": false},
+      {"key": "PROJ-2134", "summary": "Retry the nightly flow sync", "status": "In Progress", "url": "", "stored": false},
+      {"key": "PROJ-77", "summary": "No status yet", "status": null, "url": "", "stored": false}
+    ]"#;
+
+    /// 3.33.0: Enter on a Jira row adds it; Stories lists again with the
+    /// highlight on it, a stored story now, and Enter shows it.
+    #[test]
+    fn enter_on_a_jira_row_at_stories_adds_it_and_highlights_it_stored() {
+        let ctx = egui::Context::default();
+        let (mut app, f) = stories_app(None, false);
+        settle_app(&mut app, &ctx, |a| texts(a).len() == 4);
+        app.selected = 2;
+        assert_eq!(texts(&app)[2], "PROJ-77  No status yet");
+        assert!(
+            app.footer_text()
+                .starts_with("Enter add (issei story add)   Left back")
+        );
+        key(&mut app, &ctx, Key::Enter);
+        settle_app(&mut app, &ctx, |a| {
+            texts(a).contains(&"PROJ-77  added PROJ-77".to_string())
+                && texts(a).len() == 4
+                && !a.registry.issei.as_ref().is_some_and(|i| i.mine_waiting())
+        });
+        app.drive_trees(&ctx);
+        assert_eq!(
+            texts(&app),
+            [
+                "DEMO-1  Add a fake refund endpoint",
+                "PROJ-77  added PROJ-77",
+                "PROJ-2134  Retry the nightly flow sync",
+                "Help",
+            ]
+        );
+        assert_eq!(app.selected, 1, "on the story just added");
+        let adds = f
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.starts_with(&["story".to_string(), "add".to_string()]))
+            .count();
+        assert_eq!(adds, 1);
+        key(&mut app, &ctx, Key::Enter);
+        assert!(app.detail.is_some(), "Enter shows it");
+    }
+
+    /// 3.33.0: exit 3 is one dim `Jira: …` row; Enter on it opens Token ›
+    /// Settings, where the Jira address and token are set.
+    #[test]
+    fn the_jira_row_of_exit_3_opens_token_settings() {
+        let ctx = egui::Context::default();
+        let (mut app, _) = stories_app(
+            Some((3, "issei: story find: Jira refused the credentials (401)\n")),
+            false,
+        );
+        settle_app(&mut app, &ctx, |a| texts(a).len() == 3);
+        assert_eq!(
+            texts(&app),
+            [
+                "DEMO-1  Add a fake refund endpoint",
+                "(Jira: issei: story find: Jira refused the credentials (401))",
+                "Help",
+            ]
+        );
+        app.selected = 1;
+        assert!(
+            app.footer_text()
+                .starts_with("Enter set the Jira address and token (Token › Settings)   Left")
+        );
+        key(&mut app, &ctx, Key::Enter);
+        assert_eq!(path(&app), [6, 6]);
+        settle_app(&mut app, &ctx, |a| {
+            texts(a).contains(&"Jira URL".to_string())
+        });
+        assert!(texts(&app).contains(&"Jira token".to_string()));
+        // Back: Token, with Settings highlighted.
+        key(&mut app, &ctx, Key::Escape);
+        assert_eq!(path(&app), [6]);
+        assert_eq!(app.selected, 6);
     }
 
     /// Issei on a fake CLI: a key edited through the panel's key modes

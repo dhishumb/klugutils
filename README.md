@@ -269,7 +269,11 @@ short-lived clients that talk to it over a private Unix socket
   left open, alive or dead, then restores them on a second `Enter`),
   **Stories**
   (`Enter` shows one, `Ctrl+Enter` puts its repos on their feature
-  branches, `Ctrl+c` copies its URL), **Lint** (errors first),
+  branches, `Ctrl+c` copies its URL; with Issei 3.1.0 your open Jira
+  issues that are not stored yet follow your stories, fetched on a
+  thread each time you enter, hint `Jira · In Progress · not added`,
+  and `Enter` adds one; with no Jira token a grey `Jira: …` row whose
+  `Enter` opens Token › Settings), **Lint** (errors first),
   **Doctor**, **Token** (Issei 2.2.0: the work token's status, Refresh,
   Test, its secrets set on stdin only, Clear…, and the work Settings),
   **Help**, and **Open Issei** (Issei's TUI in a new tab of

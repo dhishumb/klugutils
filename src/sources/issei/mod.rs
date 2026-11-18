@@ -9,7 +9,8 @@
 //!   Run            a row per saved profile and per project (3.24.0),
 //!                  Restore after a crash (1.6.0: the open runs first)
 //!   Stories        `story show` (Enter), branch (Ctrl+Enter); a typed key
-//!                  adds one, `@userid` finds theirs in Jira (3.26.0)
+//!                  adds one, `@userid` finds theirs in Jira (3.26.0);
+//!                  your open Jira issues follow yours (3.33.0)
 //!   Lint           the findings, errors first
 //!   Doctor
 //!   Help
@@ -94,6 +95,25 @@
 //! 3 (no Jira URL or token, a 401 or 403) says where Pluck sets them
 //! (Token › Settings, Set Jira token), exit 1 Issei's line, `[]` `no open
 //! issues for @userid`.
+//!
+//! 3.33.0 (plan `docs/plans/pluck-issei-my-jira-stories.md`): "this can
+//! be more feature rich where when i land on story i see open and in
+//! progress stories and have the option of moving on from here", that is
+//! "those stories show in the list. then the flow continues as we have
+//! designed". Opening Stories runs `story list --json` as before and
+//! `story find @me --json` on a thread of its own (`ask_mine`, Issei
+//! 3.1.0; before it, never). Your stored stories show at once; the Jira
+//! issues that are not stored join below them when `find` answers, in its
+//! order, `KEY  summary`, hint `Jira · <status> · not added`, then Help.
+//! Each keeps its node across fetches (`Mine::nodes`), so the panel keeps
+//! the highlight on its row when they join (`mine_waiting`,
+//! `take_mine_joined`). Enter adds one (`story add KEY`, the 3.26.0
+//! `Item::StoryAdd`); Stories lists again with the cursor on it, a stored
+//! story now. Exit 3 is one dim `Jira: <Issei's line>` row whose Enter
+//! opens Token › Settings (`Item::JiraUnset`, `Op::JiraSettings`); any
+//! other failure one dim `Jira: <the error>` row; `[]` nothing. Typing
+//! filters both groups; the typed-key and `@who` rows still lead. They
+//! are fetched again each time Stories is entered or lists again.
 
 pub mod debug;
 pub mod inply;
@@ -313,6 +333,10 @@ pub enum Item {
         who: String,
         all: bool,
     },
+    /// 3.33.0: the dim `Jira: …` row at Stories when `story find @me`
+    /// exits 3 (no Jira address or token, or Jira refused them): Enter
+    /// opens Token › Settings.
+    JiraUnset,
     Lint,
     /// A lint finding: its detail's text.
     Finding {
@@ -585,6 +609,9 @@ pub enum Op {
     Find(usize),
     /// Enter on `Add story KEY` or an issue not stored yet: `story add`.
     AddStory(usize),
+    /// Enter on the dim `Jira: …` row at Stories (3.33.0, exit 3): the
+    /// panel opens Token › Settings (`IsseiSource::settings_path`).
+    JiraSettings,
 }
 
 /// What Shift+Enter (or Enter in the chooser) did (3.25.0).
@@ -639,6 +666,8 @@ enum Target {
     Edit(u64),
     Status,
     Run,
+    /// 3.33.0: `story find @me --json` for Stories.
+    Mine,
 }
 
 enum Payload {
@@ -842,10 +871,36 @@ pub struct IsseiSource {
     story_nodes: HashMap<Item, usize>,
     found_stored: std::collections::HashSet<usize>,
     added: std::collections::HashSet<String>,
+    /// 3.33.0: your open Jira issues at Stories (`story find @me`).
+    mine: Mine,
     /// Bumped when the tree resets: work started before is dropped.
     epoch: u64,
     tx: Sender<Done>,
     rx: Receiver<Done>,
+}
+
+/// Your open Jira issues at Stories (3.33.0): `story find @me --json`,
+/// fetched on a thread each time Stories is entered or lists again.
+#[derive(Default)]
+struct Mine {
+    /// Fetch at the next visit of Stories (once the version is known).
+    want: bool,
+    /// The call is out.
+    asking: bool,
+    /// The answer joined since the panel last asked (`take_mine_joined`).
+    joined: bool,
+    /// The row node of each key, kept across fetches (a row's id stays).
+    nodes: HashMap<String, usize>,
+    /// The issues not stored, in `find`'s order (their nodes).
+    rows: Vec<usize>,
+    /// The dim row when `find` failed: its text, and whether it is exit
+    /// 3's (Enter: Token › Settings, `unset`).
+    note: Option<(String, bool)>,
+    /// The `Item::JiraUnset` node (exit 3's row id).
+    unset: Option<usize>,
+    /// The key just added from Stories: its row is highlighted once
+    /// Stories lists again.
+    select: Option<String>,
 }
 
 fn top(bin: &str) -> Built {
@@ -1577,6 +1632,7 @@ impl IsseiSource {
             story_nodes: HashMap::new(),
             found_stored: std::collections::HashSet::new(),
             added: std::collections::HashSet::new(),
+            mine: Mine::default(),
             epoch: 0,
             tx,
             rx,
@@ -1850,6 +1906,7 @@ impl IsseiSource {
                         self.lint_tally = tally;
                     }
                     self.loaded(n, kids);
+                    self.select_added(n);
                 }
                 (
                     Target::Kids(n),
@@ -1992,11 +2049,15 @@ impl IsseiSource {
                         .collect();
                     self.found_stored.extend(stored);
                 }
+                (Target::Mine, Payload::Found(got)) => self.mine_in(got),
                 (_, Payload::StoryAdded { key, node, got }) => match got {
                     Ok(()) => {
                         say!("issei: added story {key}");
                         self.status.push(format!("added {key} to your stories"));
                         self.added.insert(key.clone());
+                        // 3.33.0: its row is highlighted once Stories lists
+                        // again.
+                        self.mine.select = Some(key.clone());
                         // An issue `story find` listed is stored now.
                         if let Some(nd) = self.nodes.get_mut(node)
                             && matches!(nd.item, Item::StoryAdd { .. })
@@ -2490,6 +2551,11 @@ impl IsseiSource {
             };
             self.row(c, group.then_some(i), tag)
         }));
+        // 3.33.0: your Jira issues not stored, before Help.
+        if self.nodes[n].item == Item::Stories {
+            let mine = self.mine_rows(n, None);
+            self.before_help(&mut rows, mine);
+        }
         // The sessions a Ply before 2.7.0 lists: typed into, as before.
         if matches!(self.nodes[n].item, Item::Sessions { .. })
             && kids
@@ -2559,6 +2625,10 @@ impl IsseiSource {
         }
         if *id != INFO_ID && id & TYPED_ID != 0 {
             return vec!["Enter run it there".into()];
+        }
+        // 3.33.0: exit 3's `Jira: …` row at Stories.
+        if *dim && self.mine.unset.is_some_and(|n| n as u64 == *id) {
+            return vec!["Enter set the Jira address and token (Token › Settings)".into()];
         }
         if *dim {
             return if id & ERROR_ID != 0 && *id != INFO_ID {
@@ -2656,6 +2726,10 @@ impl IsseiSource {
                 format!("{m}c copy URL"),
             ],
             Item::Session { .. } => vec!["Enter type it there".into()],
+            // 3.33.0: one of your Jira issues at Stories.
+            Item::StoryAdd { key } if self.mine.nodes.get(key) == Some(&(*id as usize)) => {
+                vec!["Enter add (issei story add)".into()]
+            }
             Item::StoryAdd { .. } => vec!["Enter add it to your stories".into()],
             Item::StoryFind { .. } => vec!["Enter find them (issei story find)".into()],
             Item::TokenStatus => vec!["Enter details".into(), format!("{m}r check again")],
@@ -2733,6 +2807,7 @@ impl IsseiSource {
             Item::Branch { .. } => Action::Issei(Op::Pick(n)),
             Item::StoryAdd { .. } => Action::Issei(Op::AddStory(n)),
             Item::StoryFind { .. } => Action::Issei(Op::Find(n)),
+            Item::JiraUnset => Action::Issei(Op::JiraSettings),
             Item::PolicyPick { .. } => Action::Issei(Op::SetPolicy(n)),
             Item::EnvKey { .. } | Item::TokenSet { .. } | Item::Setting { .. } => {
                 Action::Issei(Op::EditKey(n))
@@ -3192,6 +3267,183 @@ impl IsseiSource {
             node: n,
         });
         Some(format!("adding {key}…"))
+    }
+}
+
+// ───────── 3.33.0: your open Jira issues at Stories ─────────
+
+impl IsseiSource {
+    /// `story find @me --json` on its own thread when asked for and not
+    /// out already. Before Issei 3.1.0 (or with a version that failed),
+    /// never; until the version is known, later.
+    fn ask_mine(&mut self, wake: &Waker) {
+        if !self.mine.want || self.mine.asking {
+            return;
+        }
+        match &self.version {
+            Version::Known(Ok(Some(v)), _) if *v < parse::STORY_FIND => {}
+            Version::Known(Ok(_), _) => {
+                self.mine.asking = true;
+                self.spawn(Target::Mine, wake, |r| {
+                    Payload::Found(find_call(r, &s(&["story", "find", "@me", "--json"])))
+                });
+            }
+            Version::Known(Err(_), _) => {}
+            Version::Unknown | Version::Asking => return,
+        }
+        self.mine.want = false;
+    }
+
+    /// `story find @me` answered: the issues not stored (each row's node
+    /// kept by key), or the dim row saying why there are none. An Issei
+    /// without the verb adds nothing.
+    fn mine_in(&mut self, got: Result<Vec<parse::Issue>, String>) {
+        self.mine.asking = false;
+        self.mine.joined = true;
+        self.mine.rows.clear();
+        self.mine.note = None;
+        let list = match got {
+            Ok(list) => list,
+            Err(e) if e == NEEDS_NEWER || cli::needs_newer(&e) => return,
+            Err(e) => {
+                // Exit 3: `JIRA_UNSET`, then Issei's line (`find_call`).
+                let unset = e.starts_with(parse::JIRA_UNSET);
+                let line = if unset {
+                    e.lines().nth(1)
+                } else {
+                    e.lines().next()
+                }
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .unwrap_or(if unset {
+                    parse::JIRA_UNSET
+                } else {
+                    "story find failed"
+                })
+                .to_string();
+                say!("issei: Stories: your Jira issues: {line}");
+                if unset && self.mine.unset.is_none() {
+                    self.mine.unset = Some(self.insert(Built::leaf("", "", Item::JiraUnset)));
+                }
+                self.mine.note = Some((format!("Jira: {line}"), unset));
+                return;
+            }
+        };
+        for i in list.iter().filter(|i| !i.stored) {
+            let (text, hint) = (i.mine_line(), i.mine_hint());
+            let item = Item::StoryAdd { key: i.key.clone() };
+            let n = match self.mine.nodes.get(&i.key) {
+                Some(&n) => {
+                    let node = &mut self.nodes[n];
+                    node.text = text;
+                    node.hint = hint;
+                    node.item = item;
+                    n
+                }
+                None => {
+                    let n = self.insert(Built::leaf(&text, &hint, item));
+                    self.mine.nodes.insert(i.key.clone(), n);
+                    n
+                }
+            };
+            self.found_stored.remove(&n);
+            if !self.mine.rows.contains(&n) {
+                self.mine.rows.push(n);
+            }
+        }
+    }
+
+    /// Whether your Jira issues are on their way (the panel notes the
+    /// highlighted row, to keep it when they join).
+    pub fn mine_waiting(&self) -> bool {
+        self.mine.asking
+    }
+
+    /// Whether they joined since the last call.
+    pub fn take_mine_joined(&mut self) -> bool {
+        std::mem::take(&mut self.mine.joined)
+    }
+
+    /// Stories' rows of your Jira issues that are not stored (`q`: what
+    /// is typed, lower case; they match on the text or the hint), then,
+    /// with nothing typed, the dim row of a failed `find`.
+    fn mine_rows(&self, stories: usize, q: Option<&str>) -> Vec<Row> {
+        let stored: std::collections::HashSet<String> = self
+            .kids_of(stories)
+            .into_iter()
+            .flatten()
+            .filter_map(|&c| match &self.nodes[c].item {
+                Item::Story { key, .. } => Some(key.to_uppercase()),
+                _ => None,
+            })
+            .collect();
+        let mut v: Vec<Row> = self
+            .mine
+            .rows
+            .iter()
+            .copied()
+            .filter(|&c| {
+                matches!(&self.nodes[c].item, Item::StoryAdd { key } if !stored.contains(&key.to_uppercase()))
+            })
+            .filter(|&c| {
+                q.is_none_or(|q| {
+                    super::matches(&self.nodes[c].text, q) || super::matches(&self.nodes[c].hint, q)
+                })
+            })
+            .map(|c| self.row(c, None, String::new()))
+            .collect();
+        if q.is_none()
+            && let Some((text, unset)) = &self.mine.note
+        {
+            let id = match self.mine.unset {
+                Some(n) if *unset => n as u64,
+                _ => INFO_ID,
+            };
+            v.push(Self::info(text, id));
+        }
+        v
+    }
+
+    /// `extra` before the Help row of `rows` (at the end without one).
+    fn before_help(&self, rows: &mut Vec<Row>, extra: Vec<Row>) {
+        let at = rows
+            .iter()
+            .position(|r| {
+                matches!(r, Row::Node { id, dim: false, .. }
+                    if self.node_of(*id).is_some_and(|n| matches!(n.item, Item::Help { .. })))
+            })
+            .unwrap_or(rows.len());
+        rows.splice(at..at, extra);
+    }
+
+    /// Stories listed again after an add: the added key's row is
+    /// highlighted (`take_preselect`).
+    fn select_added(&mut self, n: usize) {
+        if self.nodes[n].item != Item::Stories {
+            return;
+        }
+        let Some(key) = self.mine.select.take() else {
+            return;
+        };
+        let at = self.level_rows(n).iter().position(|r| {
+            matches!(r, Row::Node { id, .. }
+                if self.node_of(*id).is_some_and(|nd| matches!(&nd.item, Item::Story { key: k, .. } if k.eq_ignore_ascii_case(&key))))
+        });
+        if let Some(row) = at {
+            self.preselect = Some((n, row));
+        }
+    }
+
+    /// Token › Settings as a path from the top (Enter on exit 3's row).
+    pub fn settings_path(&self) -> Option<Vec<usize>> {
+        let token = self
+            .kids_of(0)?
+            .iter()
+            .position(|&c| self.nodes[c].item == Item::Token)?;
+        let settings = token_level("")
+            .iter()
+            .position(|b| b.item == Item::WorkSettings)?;
+        Some(vec![token, settings])
     }
 }
 
@@ -4416,7 +4668,13 @@ impl Source for IsseiSource {
             }
             out.push(row);
         }
-        self.search(n, &q.to_lowercase(), &mut Vec::new(), &mut out);
+        let lower = q.to_lowercase();
+        self.search(n, &lower, &mut Vec::new(), &mut out);
+        // 3.33.0: your Jira issues that match, after the stored ones.
+        if self.nodes[n].item == Item::Stories {
+            let mine = self.mine_rows(n, Some(&lower));
+            self.before_help(&mut out, mine);
+        }
         // A picker: the session named as typed (a new one when no session
         // has that name).
         if let Some((at, c)) = &self.typed
@@ -4523,6 +4781,8 @@ impl Source for IsseiSource {
         self.receive();
         self.reset(FRESH);
         self.ply_probe.age(FRESH);
+        // Shown again at Stories: your Jira issues are fetched again.
+        self.mine.want = true;
     }
 
     fn visit(&mut self, path: &[usize], query: &str, wake: &Waker) {
@@ -4546,6 +4806,7 @@ impl Source for IsseiSource {
         {
             self.unreveal();
         }
+        let entered = self.last_level != Some(n);
         // The Ply sessions are listed afresh each time the level is entered.
         if self.last_level != Some(n) {
             self.last_level = Some(n);
@@ -4571,7 +4832,17 @@ impl Source for IsseiSource {
             }
             _ => None,
         };
+        let idle = matches!(self.nodes[n].kids, Kids::Lazy(Load::Idle));
         self.ensure(n, wake);
+        // 3.33.0: your Jira issues, each time Stories is entered or lists
+        // again (never per keypress).
+        if self.nodes[n].item == Item::Stories {
+            let started = idle && matches!(self.nodes[n].kids, Kids::Lazy(Load::Loading));
+            if entered || started {
+                self.mine.want = true;
+            }
+            self.ask_mine(wake);
+        }
     }
 
     fn visit_root(&mut self, _query: &str, wake: &Waker) {

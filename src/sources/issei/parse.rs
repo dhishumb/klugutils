@@ -1338,6 +1338,29 @@ impl Issue {
         .collect::<Vec<_>>()
         .join("  ")
     }
+
+    /// 3.33.0, a row of yours at Stories that is not stored: `KEY
+    /// summary`.
+    pub fn mine_line(&self) -> String {
+        match self.summary.trim() {
+            "" => self.key.clone(),
+            sum => format!("{}  {sum}", self.key),
+        }
+    }
+
+    /// Its hint: `Jira · <status> · not added` (`Jira · not added`
+    /// without a status).
+    pub fn mine_hint(&self) -> String {
+        match self
+            .status
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(st) => format!("Jira · {st} · not added"),
+            None => "Jira · not added".into(),
+        }
+    }
 }
 
 pub fn issues(json: &str) -> Result<Vec<Issue>, String> {
