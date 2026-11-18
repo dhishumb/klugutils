@@ -114,6 +114,10 @@ struct State {
     marks: Vec<(u64, u8)>,
     /// Exit status carried by the last `OSC 133 ; D`.
     last_exit: Option<i32>,
+    /// Whether the last `C` arrived at column 0. zsh's preexec runs after
+    /// zle's newline, so its `C` opens the first output row; a shell that
+    /// emits it on the command's line leaves output starting a row lower.
+    c_at_line_start: bool,
     /// True between prompt start (A) and command start (C): the shell is
     /// waiting for input, so typing a command into it is safe.
     at_prompt: bool,
@@ -902,6 +906,7 @@ impl Term {
                 abs_base: 0,
                 marks: Vec::new(),
                 last_exit: None,
+                c_at_line_start: false,
                 at_prompt: false,
                 bell_pending: 0,
                 revision: 0,
@@ -1596,9 +1601,10 @@ impl Term {
             .map(|(r, _)| *r)
             .unwrap_or(st.abs_base + st.cursor.row as u64);
         let mut out = String::new();
-        // Output starts on the row after C (C is emitted on the command's
-        // line) and ends before the D row (the next prompt's line).
-        let mut r = c_row + 1;
+        // Output starts on the C row when C opened it (zsh: after zle's
+        // newline), else on the row after (C on the command's line), and
+        // ends before the D row (the next prompt's line).
+        let mut r = if st.c_at_line_start { c_row } else { c_row + 1 };
         while r < end_row {
             let Some(cells) = self.abs_row_cells(r) else {
                 break;
@@ -2991,6 +2997,7 @@ impl Perform for State {
                 b'C' => {
                     self.at_prompt = false;
                     self.marks.push((abs, b'C'));
+                    self.c_at_line_start = self.cursor.col == 0;
                 }
                 b'D' => {
                     self.marks.push((abs, b'D'));
@@ -3294,6 +3301,21 @@ mod tests {
         assert_eq!(t.last_command_output().as_deref(), Some("one\ntwo\n"));
         t.feed(b"\x1b]133;C\x1b\\");
         assert!(!t.at_prompt());
+    }
+
+    /// zsh's real order: zle's newline, then preexec's `C` at column 0 of
+    /// the first output row. Starting a row lower lost that row — a
+    /// one-line error came back empty.
+    #[test]
+    fn last_output_keeps_the_first_row_when_c_opens_it() {
+        let mut t = Term::new(6, 30);
+        t.feed(b"\x1b]133;A\x1b\\% \x1b]133;B\x1b\\git psuh\r\r\n");
+        t.feed(b"\x1b]133;C;cmdline_url=git%20psuh\x1b\\git: 'psuh' is not a command\r\n");
+        t.feed(b"\x1b]133;D;1\x1b\\\x1b]133;A\x1b\\% ");
+        assert_eq!(
+            t.last_command_output().as_deref(),
+            Some("git: 'psuh' is not a command\n")
+        );
     }
 
     #[test]

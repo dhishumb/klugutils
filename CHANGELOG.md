@@ -6,6 +6,14 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Fixed
+
+- **`copy output` keeps the first line.** zsh runs its `preexec` hook
+  after the line editor's newline, so the output mark lands at the
+  start of the first output row, and the copy started a row below it:
+  a one-line error came back empty. The output now starts on the
+  mark's row when the mark opened it.
+
 ## [3.5.1] — 2026-11-11
 
 ### Fixed
