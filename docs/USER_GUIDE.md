@@ -519,8 +519,11 @@ terminal context the AI sidecar receives.
 
 Turn it off with `[shell] integration = false`. For other shells,
 source `~/.ply/shell/ply.zsh` from an equivalent hook or emit the
-same OSCs yourself. A change here needs the daemon restarted
-(`pkill plyd`, then relaunch; sessions persist).
+same OSCs yourself. A change to `[shell]` applies to the next pane
+you open; shells already running keep the hooks they started with.
+A new ply release brings new hooks the same way: the install's
+in-place daemon swap rewrites them, and new panes load them. Nothing
+needs the daemon restarted.
 
 ## The command palette
 

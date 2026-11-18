@@ -722,7 +722,7 @@ assistant with a shell can run it.
 | Prompt jumps do nothing; new panes open in `$HOME`   | Shell integration not loaded: `echo $PLY_SHELL_INTEGRATION` in a pane, then [docs/UPGRADING.md §3.3](docs/UPGRADING.md). |
 | Resizing a split leaves pieces of the old prompt     | Same cause as above — the reflow needs the prompt marks to leave the shell's rows alone.                            |
 | Empty window for several seconds on launch          | macOS maximize animation. Plyterm starts with `with_visible(false)` and shows after 3 stable frames; expected.        |
-| `[keys]` or `[shell]` change not picking up          | Theme, font and cursor reload live; `[keys]` needs a relaunch of plyterm, `[shell]` needs the daemon bounced (`pkill plyd`, relaunch — sessions persist). |
+| `[keys]` or `[shell]` change not picking up          | Theme, font and cursor reload live; `[keys]` needs a relaunch of plyterm; `[shell]` applies to the next pane you open (running shells keep what they started with). |
 | Release download returns 404                         | The repo is private: log in (`gh auth login`) and use `gh release download`, or open the release page in a browser while signed in. |
 | AI sidecar says "no models installed"               | `ollama pull llama3.2` (or any model), then `/models` in the AI pane.                                              |
 | Image preview says "no inline graphics"             | Open a *new* pane (env applies to fresh spawns only). If still failing, run `RUST_LOG=ply_term=debug` and check which query the tool sent. |
