@@ -6,6 +6,16 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Security
+
+- **SQLCipher 4.20, for a SQLite CVE.** The encrypted state is a
+  SQLCipher database, and the bundled SQLCipher 4.19 carried SQLite
+  3.53.4, which has CVE-2026-119375 (RUSTSEC-2026-0502, medium).
+  rusqlite 0.43 brings SQLCipher 4.20 with SQLite 3.54.1. The file
+  format is unchanged, and the installer's key check opens your
+  existing state with the new build before anything is swapped, so a
+  build that couldn't read it would never be installed.
+
 ### Added
 
 - **`⌘g x` fixes the last command.** Correcting a typo'd or failed
