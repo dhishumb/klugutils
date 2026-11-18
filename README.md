@@ -340,10 +340,10 @@ size), `sync` (type into every pane of the tab at once), `break pane`
 (move the focused pane into a new tab). With `preset = "zellij"` these live under
 `Ctrl+t` (tab mode: `n` new, `x` close, `1-9` jump, `h/l` prev/next,
 `r` rename, `s` sync, `b` break) and `Ctrl+p f` (zoom). The tab bar
-is hidden by default: switching tabs or sessions, or opening `⌘t` /
-`⌘s`, brings up a popup naming the session and its tabs. `[window]
-tab_bar = "bottom"` or `"top"` puts a strip on screen instead; click a
-tab in it to switch.
+sits on the bottom edge by default; click a tab to switch. `[window]
+tab_bar = "top"` moves it up; `"hidden"` drops it, and switching tabs
+or sessions, or opening `⌘t` / `⌘s`, brings up a popup naming the
+session and its tabs instead.
 
 **Floating panes**: `float` moves the focused pane into a layer drawn
 above the tiles (centred, 60% of the window), `embed` puts it back,
@@ -686,8 +686,8 @@ bg_opacity  = 0.92
 decorations = true
 titlebar    = "transparent"    # traffic lights float over plyterm's canvas (Ghostty
                                # style); "native" for the plain system bar
-tab_bar     = "hidden"         # hidden: tabs pop up when you switch or press ⌘t / ⌘s;
-                               # "bottom" or "top" draw the strip of tabs
+tab_bar     = "bottom"         # or "top"; "hidden": tabs pop up when you switch
+                               # or press ⌘t / ⌘s
 maximized   = false
 blur        = 20               # macOS background blur radius (needs bg_opacity < 1)
 padding     = 4                # logical px between window edge and grid

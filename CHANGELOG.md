@@ -6,6 +6,16 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [3.9.0] — 2026-11-18
+
+### Changed
+
+- **The tab bar sits on the bottom edge by default.** 3.8.0 hid it,
+  which left the tabs out of sight between switches. The bottom edge keeps
+  them visible, away from the prompt at the top, and clickable.
+  `[window] tab_bar = "hidden"` still gives the whole window to the
+  terminal with the popup, and `"top"` is the old place.
+
 ## [3.8.0] — 2026-11-18
 
 ### Changed

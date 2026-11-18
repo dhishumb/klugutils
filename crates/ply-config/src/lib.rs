@@ -316,13 +316,14 @@ pub enum Titlebar {
 }
 
 /// Where the tab bar (session, tabs, mode and status chips) goes.
-/// `Hidden` gives the grid the whole window and shows the tabs in a
-/// popup when they change or a ⌘t / ⌘s group is open; `Top` is the
-/// strip as it always was; `Bottom` is that strip on the bottom edge.
+/// `Bottom` (the default) is the strip on the bottom edge, out of the
+/// way of the prompt; `Top` is the strip as it was before 3.8; `Hidden`
+/// gives the grid the whole window and shows the tabs in a popup when
+/// they change or a ⌘t / ⌘s group is open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TabBar {
-    #[default]
     Hidden,
+    #[default]
     Bottom,
     Top,
 }
@@ -346,7 +347,7 @@ pub struct Window {
     pub decorations: bool,
     /// How the title bar looks when it is shown (macOS).
     pub titlebar: Titlebar,
-    /// `[window] tab_bar`: hidden (default), bottom or top.
+    /// `[window] tab_bar`: bottom (default), top or hidden.
     pub tab_bar: TabBar,
     /// Open the window maximized (fills the available screen rect).
     pub maximized: bool,
@@ -428,7 +429,7 @@ impl Default for Config {
             window: Window {
                 decorations: true,
                 titlebar: Titlebar::Transparent,
-                tab_bar: TabBar::Hidden,
+                tab_bar: TabBar::Bottom,
                 maximized: false,
                 blur: 0,
                 padding: 4.0,
@@ -884,7 +885,7 @@ fn try_load(path: &std::path::Path) -> Result<Config, ConfigError> {
     if let Some(t) = raw.window.tab_bar.as_deref() {
         match TabBar::parse(t) {
             Some(b) => cfg.window.tab_bar = b,
-            None => tracing::warn!(tab_bar = t, "unknown window.tab_bar; keeping hidden"),
+            None => tracing::warn!(tab_bar = t, "unknown window.tab_bar; keeping bottom"),
         }
     }
     if let Some(m) = raw.window.maximized {
@@ -1561,13 +1562,13 @@ preset = "zellij"
     }
 
     #[test]
-    fn tab_bar_option_parses_and_defaults_to_hidden() {
+    fn tab_bar_option_parses_and_defaults_to_bottom() {
         let dir = std::env::temp_dir().join(format!("ply-tabbar-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.toml");
-        assert_eq!(Config::default().window.tab_bar, TabBar::Hidden);
+        assert_eq!(Config::default().window.tab_bar, TabBar::Bottom);
         std::fs::write(&path, "[window]\ndecorations = true\n").unwrap();
-        assert_eq!(load(&path).window.tab_bar, TabBar::Hidden);
+        assert_eq!(load(&path).window.tab_bar, TabBar::Bottom);
         for (v, want) in [
             ("hidden", TabBar::Hidden),
             ("bottom", TabBar::Bottom),
@@ -1582,7 +1583,7 @@ preset = "zellij"
         assert_eq!(TabBar::parse("side"), None);
         std::fs::write(&path, "[window]\ntab_bar = \"side\"\npadding = 9.0\n").unwrap();
         let cfg = load(&path);
-        assert_eq!(cfg.window.tab_bar, TabBar::Hidden);
+        assert_eq!(cfg.window.tab_bar, TabBar::Bottom);
         assert_eq!(cfg.window.padding, 9.0, "the rest of the file still loads");
         let _ = std::fs::remove_dir_all(&dir);
     }

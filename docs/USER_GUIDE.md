@@ -281,15 +281,15 @@ divider resizes it.
 ## Tabs
 
 A session holds one or more tabs, each with its own pane tree. The
-tab bar is hidden by default, so the window is all terminal. When you
+tab bar runs along the bottom edge by default; click a tab to switch.
+With `[window] tab_bar = "hidden"` the window is all terminal: when you
 move — `⌘]` / `⌘[`, `⌘1`-`⌘9`, a new or closed tab, another session —
 a popup at the bottom names the session and its tabs, the active one
 highlighted, for a second and a half; it also sits on top of the
 which-key sheet while `⌘t` or `⌘s` waits for its letter. Daemon
 refusals show in the same popup, and a mode that keeps the keys until
-Esc (resize, move) gets a badge in the bottom-right corner. Set
-`[window] tab_bar = "bottom"` or `"top"` (see [Tab bar](#tab-bar)) to
-keep a strip of tabs on screen instead; click one to switch.
+Esc (resize, move) gets a badge in the bottom-right corner. `"top"`
+puts the strip back where it was before 3.8 (see [Tab bar](#tab-bar)).
 
 Palette: `new tab`, `close tab`, `next tab`, `prev tab`, `tab <n>`,
 `rename tab <name>`, `move tab left|right`, `sync` (type into every
@@ -852,7 +852,7 @@ bg_opacity = 1.0
 
 ```toml
 [window]
-tab_bar = "hidden"   # the default; or "bottom", or "top"
+tab_bar = "bottom"   # the default; or "top", or "hidden"
 ```
 
 `"hidden"` gives the grid the whole window. The session and its tabs
