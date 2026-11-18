@@ -1,5 +1,40 @@
 # Changelog
 
+## v3.33.0 — 2026-11-17
+
+- **Run › Stories opens with your open Jira stories** (Issei 3.1.0).
+  "this can be more feature rich where when i land on story i see open
+  and in progress stories and have the option of moving on from here",
+  that is "those stories show in the list. then the flow continues as we
+  have designed".
+  - **One list.** Your stored stories first, as before (`KEY  summary`,
+    `state · status` in grey). Then the issues assigned to you that are
+    not done and not stored yet, in the order Issei lists them: `KEY
+    summary`, hint `Jira · In Progress · not added`. Then Help. An
+    issue you have already is listed once, as your story.
+  - **Your stories never wait for Jira.** Opening Stories runs `issei
+    story list --json` as before and `issei story find @me --json` on a
+    thread of its own; the Jira rows join when it answers, and the
+    highlight stays on the row it was on. They are fetched again each
+    time you enter Stories, and when it lists again.
+  - **`Enter` on a Jira row adds it** (`issei story add KEY`, as a found
+    issue does). Stories lists again with the highlight on it, now one
+    of your stories, so the flow continues as designed: `Enter` shows
+    it, `Ctrl+Enter` branches in Kludge's Git tab.
+  - **When Jira can't be asked**, one grey row at the end says why.
+    With no Jira address or token, or the credentials refused (Issei's
+    exit 3), it is `Jira: <Issei's line>`, and `Enter` on it opens Token
+    › Settings, where the Jira URL is set (Set Jira token is one level
+    up). Any other failure is `Jira: <the error>`. No open issues adds
+    nothing. Before Issei 3.1.0 Pluck never asks, and Stories is as it
+    was.
+  - **Typing filters both groups** (the hint counts too: `review` finds
+    the issues In Review); a typed Jira key (`Add story PROJ-2134`) and
+    `@userid` still come first.
+  - Pluck needs no new Issei for it: Issei 3.1.0's `story find @me
+    --json` is that list already. Issei 3.2.0 shows the same group in
+    its own story tab.
+
 ## v3.32.0 — 2026-11-17
 
 - **Big lists stay smooth.** "can you try it with s3 and other github

@@ -116,6 +116,42 @@ pub struct Fake {
     pub profiles: Mutex<Option<&'static str>>,
     /// `list --json`'s answer in place of `LIST`.
     pub list: Mutex<Option<&'static str>>,
+    /// 3.33.0: `story list --json`'s answer in place of `STORIES` (the
+    /// keys `story add` added follow either way, as Issei lists them).
+    pub stories: Mutex<Option<&'static str>>,
+    /// The keys `story add` added (`story find` says they are stored).
+    pub added: Mutex<Vec<String>>,
+    /// `story find @me --json`: (0, stdout) or (exit, stderr) in place of
+    /// `STORY_FIND`.
+    pub mine: Mutex<Option<(i32, &'static str)>>,
+    /// `story find @me` waits while this is set (5 s at most): a slow Jira.
+    pub hold: AtomicBool,
+}
+
+/// `story list --json`: `base`, then a story per key added.
+fn stories_with(base: &str, added: &[String]) -> String {
+    let mut v: Vec<serde_json::Value> = serde_json::from_str(base).unwrap();
+    for k in added {
+        v.push(serde_json::json!({
+            "key": k, "summary": format!("added {k}"), "state": "new",
+            "status": null, "source": "jira", "url": null, "repos": [],
+        }));
+    }
+    serde_json::Value::Array(v).to_string()
+}
+
+/// `story find --json`'s `json`, the keys added `stored`.
+fn found_with(json: &str, added: &[String]) -> String {
+    let mut v: Vec<serde_json::Value> = serde_json::from_str(json).unwrap();
+    for i in &mut v {
+        if i["key"]
+            .as_str()
+            .is_some_and(|k| added.iter().any(|a| a == k))
+        {
+            i["stored"] = true.into();
+        }
+    }
+    serde_json::Value::Array(v).to_string()
 }
 
 /// 1.8.0's `list --json` with `demo-api`'s policy `own` (None: inherit).
@@ -231,7 +267,13 @@ impl Runner for Fake {
             ["profile", "list", "--json"] => {
                 out(0, self.profiles.lock().unwrap().unwrap_or(PROFILES))
             }
-            ["story", "list", "--json"] => out(0, STORIES),
+            ["story", "list", "--json"] => out(
+                0,
+                &stories_with(
+                    self.stories.lock().unwrap().unwrap_or(STORIES),
+                    &self.added.lock().unwrap(),
+                ),
+            ),
             ["story", "show", "DEMO-1", "--json"] => out(0, STORY),
             ["story", "show", k, ..] => fail(1, &format!("issei: no story `{k}`\n")),
             ["story", "prep", k] => out(0, &format!("{k}: demo-shop on feature/fake-branch\n")),
@@ -241,8 +283,26 @@ impl Runner for Fake {
             ["story", "find", "@nobody", ..] => fail(1, FIND_UNKNOWN),
             ["story", "find", "@quiet", ..] => out(0, "[]"),
             ["story", "find", _, "--all", "--json"] => out(0, STORY_FIND_ALL),
-            ["story", "find", _, "--json"] => out(0, STORY_FIND),
-            ["story", "add", _] => out(0, ""),
+            // 3.33.0: Stories' own `find @me`, slow or failing as set.
+            ["story", "find", "@me", "--json"] => {
+                let t = Instant::now();
+                while self.hold.load(Ordering::Relaxed) && t.elapsed() < Duration::from_secs(5) {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                let added = self.added.lock().unwrap().clone();
+                match *self.mine.lock().unwrap() {
+                    Some((0, json)) => out(0, &found_with(json, &added)),
+                    Some((code, err)) => fail(code, err),
+                    None => out(0, &found_with(STORY_FIND, &added)),
+                }
+            }
+            ["story", "find", _, "--json"] => {
+                out(0, &found_with(STORY_FIND, &self.added.lock().unwrap()))
+            }
+            ["story", "add", k] => {
+                self.added.lock().unwrap().push(k.to_string());
+                out(0, "")
+            }
             ["lint", "--json"] if self.clean.load(Ordering::Relaxed) => {
                 out(0, r#"{"findings": [], "errors": 0}"#)
             }
@@ -430,6 +490,10 @@ pub fn fake_with(old: bool, version: &'static str) -> (IsseiSource, Arc<Fake>) {
         token_fail: Mutex::new(None),
         profiles: Mutex::new(None),
         list: Mutex::new(None),
+        stories: Mutex::new(None),
+        added: Mutex::new(Vec::new()),
+        mine: Mutex::new(None),
+        hold: AtomicBool::new(false),
     });
     let mut k = IsseiSource::with_runner(f.clone(), PathBuf::from("/x/issei"));
     k.home = Some(PathBuf::from("/Users/me"));
@@ -4967,11 +5031,17 @@ fn issei_3_branches_a_story_in_kludges_git_tab_where_you_pick() {
 /// Stories' place in the top level.
 const STORIES_AT: usize = 3;
 
-/// Issei 3.1.0, Stories loaded.
+/// Issei 3.1.0, Stories loaded (3.33.0: and your Jira issues in).
 fn stories_31(version: &'static str) -> (IsseiSource, Arc<Fake>) {
     let (mut k, f) = fake_with(false, version);
     level(&mut k, &[STORIES_AT]);
+    mine_in(&mut k);
     (k, f)
+}
+
+/// Until Stories' `story find @me` is in (3.33.0).
+fn mine_in(k: &mut IsseiSource) {
+    settle(k, &[STORIES_AT], |k| !k.mine_waiting());
 }
 
 /// What typing `q` at Stories lists, a keypress at a time.
@@ -4984,11 +5054,21 @@ fn typed(k: &mut IsseiSource, q: &str) -> Vec<Row> {
     k.rows_at(&[STORIES_AT], 0, q)
 }
 
+/// `story find` calls but Stories' own `story find @me --json`.
 fn finds(f: &Fake) -> usize {
     calls(f)
         .iter()
-        .filter(|c| c.starts_with(&s(&["story", "find"])))
+        .filter(|c| c.starts_with(&s(&["story", "find"])) && !is_mine(c))
         .count()
+}
+
+fn is_mine(c: &[String]) -> bool {
+    c == s(&["story", "find", "@me", "--json"])
+}
+
+/// `story find @me --json` calls (3.33.0: Stories' own, and `@me` typed).
+fn mine_finds(f: &Fake) -> usize {
+    calls(f).iter().filter(|c| is_mine(c)).count()
 }
 
 /// The person's issues once loaded (Enter on the find row, `Op::Find`).
@@ -5004,7 +5084,14 @@ fn find_level(k: &mut IsseiSource, row: &Row) -> Vec<Row> {
 fn a_typed_key_offers_add_story_upper_case_and_a_stored_one_is_its_own_row() {
     let (mut k, f) = stories_31("issei 3.1.0\n");
     let rows = typed(&mut k, "proj-2134");
-    assert_eq!(texts(&rows), ["Add story PROJ-2134"]);
+    // 3.33.0: the typed key leads; your Jira issue of that key follows.
+    assert_eq!(
+        texts(&rows),
+        [
+            "Add story PROJ-2134",
+            "PROJ-2134  Retry the nightly flow sync"
+        ]
+    );
     assert_eq!(hint_of(&rows[0]), "issei story add PROJ-2134");
     assert_eq!(k.keys(&rows[0]), ["Enter add it to your stories"]);
     let n = id_of(&rows[0]) as usize;
@@ -5027,6 +5114,7 @@ fn a_typed_key_offers_add_story_upper_case_and_a_stored_one_is_its_own_row() {
     assert!(called(&f, &["story", "add", "PROJ-2134"]));
     // Stories lists again; the key is stored now: no Add row.
     level(&mut k, &[STORIES_AT]);
+    mine_in(&mut k);
     assert_eq!(lists(&f), 2);
     assert!(!texts(&typed(&mut k, "proj-2134")).contains(&"Add story PROJ-2134".into()));
     // A key already stored is just its row, as typing filters.
@@ -5044,6 +5132,8 @@ fn a_typed_key_offers_add_story_upper_case_and_a_stored_one_is_its_own_row() {
         );
     }
     assert_eq!(finds(&f), 0);
+    // 3.33.0: Stories' own, on opening and on listing again.
+    assert_eq!(mine_finds(&f), 2);
 }
 
 #[test]
@@ -5099,11 +5189,14 @@ fn at_person_finds_their_open_issues_on_enter_only_and_enter_adds_or_opens() {
             "PROJ-12  Done  Shipped last week  Fake User",
         ]
     );
-    // @me is the signed-in user: `@me` as typed.
+    // @me is the signed-in user: `@me` as typed (back at Stories, its
+    // own `find @me` runs first, 3.33.0).
     let rows = typed(&mut k, "@me");
+    mine_in(&mut k);
     assert_eq!(texts(&rows)[0], "Find @me's open Jira issues");
+    let before = mine_finds(&f);
     find_level(&mut k, &rows[0]);
-    assert!(called(&f, &["story", "find", "@me", "--json"]));
+    assert_eq!(mine_finds(&f), before + 1);
 }
 
 #[test]
@@ -5138,5 +5231,259 @@ fn before_issei_3_1_the_at_row_says_it_needs_3_1_and_runs_nothing() {
     // A key still adds (Pluck writes it upper case itself).
     assert_eq!(texts(&typed(&mut k, "proj-9")), ["Add story PROJ-9"]);
     std::thread::sleep(Duration::from_millis(20));
+    k.receive();
     assert_eq!(finds(&f), 0);
+    // 3.33.0: nor does Stories ask for your Jira issues.
+    assert_eq!(mine_finds(&f), 0);
+    assert!(!k.mine_waiting());
+    assert_eq!(
+        texts(&k.rows_at(&[STORIES_AT], 0, "")),
+        ["DEMO-1  Add a fake refund endpoint", "Help"]
+    );
+}
+
+// ───────── 3.33.0: your open Jira issues at Stories ─────────
+
+/// A stored story and two of your Jira issues starting `PAY`, and others.
+const PAY_STORIES: &str = r#"[
+  {"key": "PAY-1", "summary": "Refund webhook retries", "state": "started", "status": "In Progress", "source": "jira", "repos": []},
+  {"key": "DEMO-1", "summary": "Add a fake refund endpoint", "state": "new", "source": "manual", "repos": []}
+]"#;
+const PAY_MINE: &str = r#"[
+  {"key": "PAY-7", "summary": "Payout report totals", "status": "To Do", "type": "Story", "assignee": "Fake User", "updated": "2026-11-17T10:00:00Z", "url": "https://jira.work.example/browse/PAY-7", "stored": false},
+  {"key": "PAY-1", "summary": "Refund webhook retries", "status": "In Progress", "type": "Story", "assignee": "Fake User", "updated": "2026-11-16T10:00:00Z", "url": "https://jira.work.example/browse/PAY-1", "stored": true},
+  {"key": "OPS-3", "summary": "Rotate the queue keys", "status": "In Review", "type": "Task", "assignee": "Fake User", "updated": "2026-11-15T10:00:00Z", "url": "https://jira.work.example/browse/OPS-3", "stored": false}
+]"#;
+
+/// Issei 3.1.0 whose `story find @me` answers `mine`, Stories loaded and
+/// it in.
+fn stories_mine(mine: Option<(i32, &'static str)>) -> (IsseiSource, Arc<Fake>) {
+    let (mut k, f) = fake_with(false, "issei 3.1.0\n");
+    *f.mine.lock().unwrap() = mine;
+    level(&mut k, &[STORIES_AT]);
+    mine_in(&mut k);
+    (k, f)
+}
+
+fn lists(f: &Fake) -> usize {
+    calls(f)
+        .iter()
+        .filter(|c| *c == &s(&["story", "list", "--json"]))
+        .count()
+}
+
+#[test]
+fn opening_stories_lists_yours_then_your_open_jira_issues_then_help() {
+    let (mut k, f) = stories_mine(None);
+    assert_eq!(lists(&f), 1);
+    assert_eq!(mine_finds(&f), 1, "once, on its own thread");
+    let rows = k.rows_at(&[STORIES_AT], 0, "");
+    // DEMO-1 is stored: its own row stands, not twice.
+    assert_eq!(
+        texts(&rows),
+        [
+            "DEMO-1  Add a fake refund endpoint",
+            "PROJ-2134  Retry the nightly flow sync",
+            "PROJ-77  No status yet",
+            "Help",
+        ]
+    );
+    assert_eq!(hint_of(&rows[1]), "Jira · In Progress · not added");
+    assert_eq!(hint_of(&rows[2]), "Jira · not added");
+    assert_eq!(k.keys(&rows[1]), ["Enter add (issei story add)"]);
+    let n = id_of(&rows[1]) as usize;
+    assert_eq!(k.activate(&rows[1]), Action::Issei(Op::AddStory(n)));
+    // The stored row is a story as before; the count is the stored ones.
+    assert_eq!(k.activate(&rows[0]), Action::Detail(id_of(&rows[0])));
+    let top = k.rows_at(&[], 0, "");
+    assert_eq!(tag_of(&top[STORIES_AT]), "1");
+    // Drawing and typing ask nothing more; entering Stories again does.
+    for _ in 0..5 {
+        k.visit(&[STORIES_AT], "", &waker());
+    }
+    typed(&mut k, "proj");
+    std::thread::sleep(Duration::from_millis(20));
+    k.receive();
+    assert_eq!(mine_finds(&f), 1);
+    assert_eq!(lists(&f), 1);
+    k.visit(&[], "", &waker());
+    k.visit(&[STORIES_AT], "", &waker());
+    mine_in(&mut k);
+    assert_eq!(mine_finds(&f), 2, "fetched again on entering");
+    // The same issue keeps its row (its id) across fetches.
+    let again = k.rows_at(&[STORIES_AT], 0, "");
+    assert_eq!(id_of(&again[1]), n as u64);
+}
+
+#[test]
+fn the_stored_rows_never_wait_for_jira_and_keep_their_rows_when_it_joins() {
+    let (mut k, f) = fake_with(false, "issei 3.1.0\n");
+    f.hold.store(true, Ordering::Relaxed);
+    let t = Instant::now();
+    let before = level(&mut k, &[STORIES_AT]);
+    assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+    assert_eq!(
+        texts(&before),
+        ["DEMO-1  Add a fake refund endpoint", "Help"]
+    );
+    assert!(k.mine_waiting());
+    assert!(!k.take_mine_joined());
+    f.hold.store(false, Ordering::Relaxed);
+    mine_in(&mut k);
+    assert!(k.take_mine_joined());
+    assert!(!k.take_mine_joined(), "taken once");
+    let after = k.rows_at(&[STORIES_AT], 0, "");
+    assert_eq!(after.len(), 4);
+    assert_eq!(id_of(&after[0]), id_of(&before[0]));
+    assert_eq!(id_of(&after[3]), id_of(&before[1]), "Help moved down");
+}
+
+#[test]
+fn enter_on_a_jira_row_adds_it_once_and_stories_lists_it_stored_highlighted() {
+    let (mut k, f) = stories_mine(None);
+    let rows = k.rows_at(&[STORIES_AT], 0, "");
+    let Action::Issei(Op::AddStory(n)) = k.activate(&rows[2]) else {
+        panic!("a Jira row adds: {:?}", rows[2])
+    };
+    assert_eq!(k.add_story(n, &waker()).as_deref(), Some("adding PROJ-77…"));
+    assert_eq!(
+        status_soon(&mut k).as_deref(),
+        Some("added PROJ-77 to your stories")
+    );
+    let again = level(&mut k, &[STORIES_AT]);
+    let adds = calls(&f)
+        .iter()
+        .filter(|c| c.starts_with(&s(&["story", "add"])))
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(adds, [s(&["story", "add", "PROJ-77"])]);
+    assert_eq!(lists(&f), 2, "Stories lists again");
+    // Stored now: its row is the stored one, highlighted; the Jira row
+    // is gone.
+    assert_eq!(k.take_preselect(&[STORIES_AT]), Some(1));
+    mine_in(&mut k);
+    let rows = k.rows_at(&[STORIES_AT], 0, "");
+    assert_eq!(texts(&again)[..2], texts(&rows)[..2]);
+    assert_eq!(
+        texts(&rows),
+        [
+            "DEMO-1  Add a fake refund endpoint",
+            "PROJ-77  added PROJ-77",
+            "PROJ-2134  Retry the nightly flow sync",
+            "Help",
+        ]
+    );
+    assert_eq!(hint_of(&rows[1]), "new");
+    // The flow continues as designed: Enter shows it, Ctrl+Enter branches.
+    assert_eq!(k.activate(&rows[1]), Action::Detail(id_of(&rows[1])));
+    assert_eq!(k.keys(&rows[1])[0], "Enter details");
+}
+
+#[test]
+fn jira_exit_3_is_one_dim_row_to_token_settings_exit_1_says_issei_and_none_is_nothing() {
+    let (mut k, _) = stories_mine(Some((3, FIND_NO_JIRA)));
+    let rows = k.rows_at(&[STORIES_AT], 0, "");
+    assert_eq!(
+        texts(&rows),
+        [
+            "DEMO-1  Add a fake refund endpoint",
+            "(Jira: issei: story find: no Jira token (issei token set --jira -))",
+            "Help",
+        ]
+    );
+    assert_eq!(k.activate(&rows[1]), Action::Issei(Op::JiraSettings));
+    assert_eq!(
+        k.keys(&rows[1]),
+        ["Enter set the Jira address and token (Token › Settings)"]
+    );
+    // Token › Settings, the place `JIRA_UNSET` names.
+    let path = k.settings_path().unwrap();
+    assert_eq!(path, [6, 6]);
+    level(&mut k, &path[..1]);
+    let settings = level(&mut k, &path);
+    assert_eq!(k.crumbs(&path), ["Projects", "Token", "Settings"]);
+    assert!(texts(&settings).contains(&"Jira URL".to_string()));
+    // Typed text filters the issues; the dim row is for the list.
+    assert!(
+        texts(&typed(&mut k, "demo"))
+            .iter()
+            .all(|t| !t.starts_with("(Jira"))
+    );
+
+    let (k, _) = stories_mine(Some((1, "issei: story find: Jira answered 500\n")));
+    let rows = k.rows_at(&[STORIES_AT], 0, "");
+    assert_eq!(
+        texts(&rows),
+        [
+            "DEMO-1  Add a fake refund endpoint",
+            "(Jira: issei: story find: Jira answered 500)",
+            "Help",
+        ]
+    );
+    assert_eq!(k.activate(&rows[1]), Action::Nothing);
+
+    let (k, _) = stories_mine(Some((0, "[]")));
+    assert_eq!(
+        texts(&k.rows_at(&[STORIES_AT], 0, "")),
+        ["DEMO-1  Add a fake refund endpoint", "Help"]
+    );
+
+    // An Issei that turns the verb down (clap's usage error): nothing.
+    let (k, _) = stories_mine(Some((2, UNKNOWN_FLAG)));
+    assert_eq!(
+        texts(&k.rows_at(&[STORIES_AT], 0, "")),
+        ["DEMO-1  Add a fake refund endpoint", "Help"]
+    );
+}
+
+#[test]
+fn typing_filters_the_stored_and_jira_rows_together_and_a_key_or_at_who_leads() {
+    let (mut k, f) = fake_with(false, "issei 3.1.0\n");
+    *f.stories.lock().unwrap() = Some(PAY_STORIES);
+    *f.mine.lock().unwrap() = Some((0, PAY_MINE));
+    level(&mut k, &[STORIES_AT]);
+    mine_in(&mut k);
+    assert_eq!(
+        texts(&k.rows_at(&[STORIES_AT], 0, "")),
+        [
+            "PAY-1  Refund webhook retries",
+            "DEMO-1  Add a fake refund endpoint",
+            "PAY-7  Payout report totals",
+            "OPS-3  Rotate the queue keys",
+            "Help",
+        ]
+    );
+    assert_eq!(
+        texts(&typed(&mut k, "PAY")),
+        [
+            "PAY-1  Refund webhook retries",
+            "PAY-7  Payout report totals"
+        ]
+    );
+    // The hint counts: `review` is OPS-3's status.
+    assert_eq!(
+        texts(&typed(&mut k, "review")),
+        ["OPS-3  Rotate the queue keys"]
+    );
+    // A typed key and @who still come first.
+    assert_eq!(
+        texts(&typed(&mut k, "pay-7")),
+        ["Add story PAY-7", "PAY-7  Payout report totals"]
+    );
+    assert_eq!(
+        texts(&typed(&mut k, "@me"))[0],
+        "Find @me's open Jira issues"
+    );
+    assert_eq!(mine_finds(&f), 1, "typing asked nothing");
+}
+
+#[test]
+fn issei_1_5_stories_is_as_before() {
+    let (mut k, f) = fake();
+    let rows = level(&mut k, &[STORIES_AT]);
+    std::thread::sleep(Duration::from_millis(20));
+    k.visit(&[STORIES_AT], "", &waker());
+    assert_eq!(texts(&rows), ["DEMO-1  Add a fake refund endpoint", "Help"]);
+    assert_eq!(mine_finds(&f) + finds(&f), 0);
+    assert!(!k.mine_waiting());
 }
