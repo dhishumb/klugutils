@@ -299,14 +299,18 @@ pub fn reap(ply: &Path) -> Vec<String> {
 /// isolated daemon (`PLUCK_ISOLATED`, 3.17.4): its `ply` would list (and
 /// delete leftover `pluck-*` sessions of) whatever Ply its environment
 /// reaches, the user's own, or start a daemon of its own and leave it.
+/// The lookup (10 to 30 file checks) is on the thread too (3.31.3: it ran
+/// on the drawing thread each time Containers opened).
 pub fn reap_in_background() {
     if crate::store::isolated() {
         say!("terminal: isolated: no reap of Ply sessions");
         return;
     }
-    if let Some(ply) = Installed::detect().ply {
-        std::thread::spawn(move || reap(&ply));
-    }
+    std::thread::spawn(|| {
+        if let Some(ply) = Installed::detect().ply {
+            reap(&ply);
+        }
+    });
 }
 
 /// Type `argv` (as a shell line) into Ply session `session`'s focused

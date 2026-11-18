@@ -170,6 +170,7 @@ at most 103 bytes, gotcha 13), and usually `PLUCK_ISOLATED=1`:
 | `ipc.rs`         | `Request`/`Response`/`WireItem`/`WireKind` (serde, base64 image bytes), the daemon's socket server thread and `request()` / `request_timeout(req, Option<Duration>)` for clients; `Menu` waits for the pick with no timeout; `request_cap` (the request-size limit, also checked by `pluck menu`); Windows stubs return "unsupported" |
 | `app.rs`         | `PluckApp`: the centred panel (38 pt header, 30 pt rows, 20 pt footer), show/hide, resize-to-content, keyboard handling, paste flow; `View` (`Root`, `In { source, section, from_root, trail }` or `Note { id, from }`, the note editor, or `ImportCurl`, the Import curl form of 3.11.0 with `FormUi` its focus and `form_back` where Esc goes, `FORM_ROWS` high), `Trail` (a tree source's path and each level's selection), `OpenDetail` (the detail view), `NoteEdit` (the editor's buffers, focus, autosave clock), `Row` (`Item`, `Secret`, `Line`, `Source`, `Node`), tree navigation (`descend`, `ascend`, `track_query`, `drive_trees`), the breadcrumb (`fit_crumbs`), the root's rows and search (`root_rows`, `root_action`, `root_prefix`), the search hint (`hint_text`), `Action` execution; `rows_on_show(panel_rows, event)` for the native show path |
 | `app/editor.rs` | (3.19.0) The note editor's editing keys over `editing.rs`: `Editing` (find bar, selection, `goto`, the held events, the keys sheet, `mono`), `ed_key` (one editing key per frame, at the front of the input; the rest held for the next frame), `lead_key` (an exact Ctrl/Cmd chord), find and replace, `draw_note_body` (a layouter that lights matches; wrap on or off), the footer's `note_place`, `note_open_outside` / `open_outside` (a Ply pane where Open Kludge went last, else TextEdit; `outside::watch`) |
+| `app/frames.rs` | (3.31.3) Smooth frames: `OneRun` (a blocking job on a worker thread, one at a time; `start` with a wake, `take` the result once; what `drive_lists` runs `ps` and Tatami's listing through), `FrameClock` (`frame_ui`'s phases), `SlowFrames` (the `slow frame N ms: …` line for a frame of 50 ms or more, at most one a second) |
 | `app/jsonui.rs` | (3.19.0) A Kludge or HTTP detail's JSON, browsed, over `sources/http/jsonview.rs` (the pure part: `Doc::from_spans` finds `json::pretty`-format blocks in any detail's spans, `Folds`, `find`, `path`, `value` and `block_text` always masked, `folded_tail`): `sync_json` (rebuilt only when the body's fingerprint changes; a non-JSON body cached as such), `json_keys` (cursor, folds, find, `Ctrl+y` value, `Ctrl+p` path, `Ctrl+Shift+e`), `draw_json` (`show_rows`, a painted marker per object and array, `line_job`). 3.20.0: code too, over `Doc::code` (blocks folded by indentation, `lines_of`, `Folds::go`): `code_doc` (coloured once per body by `sources/kludge/code.rs`), a line-number gutter, the hit's line lit and centred, Shift with a move selects lines (`anchor`), `Ctrl+y` the lines, `Ctrl+p` `repo/path:line`, `Ctrl+c` the code, `code_to_kludge` (`Ctrl+Shift+e` at the cursor's line, the place picker), `step_hit` (`Alt+Down`/`Alt+Up`: the list's next or previous code hit). 3.21.0: any source's detail (`print`: the fingerprint, with `revealed`; no document for a hidden secret span that runs over lines), a text body that is JSON as a whole formatted once its fingerprint changes (`spans_of`, `http::json_text`), `json_to_kludge` from another source through Kludge's top (`View::open`, then the picker) |
 | `app/preview.rs` | (3.21.0) A code hit's preview beside the list: `PreviewState` (the hit under the cursor, its `Arc<code::Preview>`, rebuilt only when the hit or `has_lines` changes; `since`/`asked`: one `kg show` through `open_detail` after `REST` on a hit that `wants_lines`), `sync_preview`, `preview_rows` (narrow: the list's rows plus `PREVIEW_ROWS`; from `WIDE` points: at least `PREVIEW_ROWS`), `preview_split`, `draw_preview` (header, numbered coloured lines, the symbol's lines lit, `… N more lines`), `char_width` (a row's room in characters), `code_title` (the code view's header) |
 | `app/repos.rs` | (3.29.0) Repos in the panel: `repos_op` (Browser's `Browse … in Repos` row: the field's link), `open_repos_at` (enter Repos, descend to a target), `repos_chords` (`Ctrl+s` save, `Ctrl+c` copy, `Ctrl+p` link, `Ctrl+Backspace` forget a recent row; `Ctrl+g` on a Browser pull request row), `drive_repos` (a link's levels via `take_jump`, the save form via `take_form`), `handle_repo_save_keys` and `close_repo_save` (`Mode::RepoSave`: the search field is the destination; `repo_typed` holds what it held) |
@@ -604,10 +605,22 @@ each:
 9. **Processes** run `ps -x -U <uid> -o pid=,pcpu=,pmem=,comm=` on entry,
    every 2 s while open, and at the root while a search is typed (an
    empty root runs none, so the launcher opens without a `ps`). `ps`
-   runs on the UI thread (about 40 ms for ~650 processes on this
-   machine). The highlight follows the pid across refreshes; a signal's
-   result shows in the footer for 2 s; our own pid is refused
-   (`processes::refusal`).
+   (about 30 to 40 ms for ~650 processes on this machine) runs on a
+   worker thread since 3.31.3 ("plucks interface is feeling a little
+   choppy": on the UI thread it froze 2 to 6 frames every 2 s while a
+   root search was typed). `drive_lists` (before and after the keys
+   each frame) takes a result that landed and starts a due one through
+   `app::frames::OneRun`: one at a time, a due tick while one runs does
+   nothing, the old list stays until the new one lands and the thread
+   asks for a frame. `refresh_processes` only marks it due. The
+   highlight follows the pid when the result lands (not the first one
+   after opening: that starts at the top); a signal's result shows in
+   the footer for 2 s; our own pid is refused (`processes::refusal`).
+   A refresh is split in two: `ProcessSource::lister` (the command, for
+   the thread; tests swap in a fake) and `apply` (on the UI thread).
+   A frame of 50 ms or more logs `slow frame N ms: <phase> N ms, …; N
+   rows` (phases of 1 ms or more, at most one line a second,
+   `app::frames::SlowFrames`).
 10. **Notes (3.5.0, plan `docs/plans/pluck-notes-tatami.md`) are their
     own store**, not clipboard items: written on purpose, they must never
     be evicted. `notes.rs` mirrors `store.rs` (mutex, generation,
@@ -629,15 +642,18 @@ each:
     (measured 2026-10-28 with System Events keystrokes).
 12. **Tatami** is found once (`sources::tatami::detect`: `$PATH`,
     `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, since
-    launchd's PATH is minimal). Listing runs on the UI thread like `ps`
-    (about 5 ms per command here) but with an 800 ms timeout, so a wedged
-    tatamid cannot freeze the panel. Tatami takes a window id only on
+    launchd's PATH is minimal). Listing (`list-windows --all --json`
+    and `list-monitors --json`, 0 to 70 ms together) runs on a worker
+    thread like `ps` since 3.31.3 (`tatami::list`, `TatamiSource::lister`
+    and `apply`), with an 800 ms timeout per command, so a wedged
+    tatamid cannot hold the list stale for long. Tatami takes a window id only on
     `focus`, so an action hides the panel (no focus hand-back) and a
     worker thread runs `focus --window-id H` then the follow-up.
     `tatami_hotkey` is off by default (Tatami's overview owns `Alt+o`)
     and `bindings` skips it, with a log line, when no CLI was found.
 13. **Containers (3.6.0, plan `docs/plans/pluck-containers.md`)** list
-    on a worker thread, unlike Processes and Tatami: `podman ps` goes
+    on a long-lived worker thread (Processes and Tatami use a one-shot
+    thread per refresh since 3.31.3): `podman ps` goes
     over ssh to the Podman VM and takes 0.2–0.7 s (1.5–3 s with the
     machine under load), `podman machine list` 0.5 s, `docker ps` 0.3 s.
     `drive_containers` (called before and after the keys each frame)
