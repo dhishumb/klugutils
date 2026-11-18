@@ -513,9 +513,10 @@ in `~/.ply/shell/`: your own `.zshenv` / `.zshrc` / `.zprofile` /
 changes. Frameworks like powerlevel10k keep working.
 
 The hooks emit the working directory (OSC 7) and prompt marks
-(OSC 133), which power prompt jumps, `copy output`, pickers opening
-in the right directory, the "only type at a prompt" guard, and the
-terminal context the AI sidecar receives.
+(OSC 133, with each command line on its output mark, percent-encoded
+the way kitty does it), which power prompt jumps, `copy output`,
+`fix last`, pickers opening in the right directory, the "only type at
+a prompt" guard, and the terminal context the AI sidecar receives.
 
 Turn it off with `[shell] integration = false`. For other shells,
 source `~/.ply/shell/ply.zsh` from an equivalent hook or emit the
@@ -561,6 +562,7 @@ search | find         incremental scrollback search
 scroll up|down|page up|page down|half up|half down|bottom
 prompt prev | prompt next
 copy output           copy the last command's output
+fix last              ask the AI pane for a corrected version of the last failed command
 files | open          file picker
 rg | grep             ripgrep picker
 ai | ai down          open the AI sidecar right / below
@@ -588,6 +590,15 @@ The same words are what `[keys]` bindings map to.
 If you have text selected in copy mode when you press `⌘i`, that
 selection is sent into the sidecar as context: it prints under a
 `selection captured` heading and is combined with your first prompt.
+
+**`⌘g x`** (`fix last`) is for the command that just failed. It opens
+a new sidecar below (an open one closes; the new one resumes its
+history) with the command line, its exit status, the cwd
+and the last 200 lines of its output (under `context captured`), and
+asks for the corrected command in one code block without waiting for
+you to type. `/paste` types the answer into the pane, `/run` runs it.
+It does nothing but say why when the pane has no shell integration,
+a command is still running, or the last command succeeded.
 
 Every sidecar opened from a pane also gets **terminal context**: that
 pane's directory, the last command's exit status and output, and the

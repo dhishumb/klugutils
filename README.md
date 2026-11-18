@@ -311,6 +311,7 @@ chords still work.
 | `k` `j`        | Previous / next prompt                         |
 | `t`            | Theme picker                                   |
 | `a` `i`        | AI sidecar right / below                       |
+| `x`            | Ask the AI to fix the last failed command      |
 
 Standalone: `⌘:` palette, `⌘?` (or `⌘/`) help, `⌘.` key sheet, `⌘u`
 maximise, `⌘b` borders, `⌘i` AI, `⌘r` rename pane.
@@ -425,9 +426,12 @@ one, `Esc` closes and leaves the viewport where it is.
 | ------ | ----------------------------------------------------------------------------------- |
 | `⌘i`   | Toggle AI sidecar (right split); closes on second press                             |
 | `⌘g i`  | Toggle AI sidecar (split below)                                                     |
+| `⌘g x`  | Fix the last failed command: a sidecar below gets it, its exit status and output    |
 
 With a copy-mode selection active, the selected text rides into the
-new sidecar as context — your first prompt asks *about* it.
+new sidecar as context — your first prompt asks *about* it. `⌘g x`
+asks for you: the answer is one code block, and `/paste` types it into
+the pane (`/run` runs it).
 
 ### Misc
 
@@ -546,6 +550,10 @@ give you:
   zellij preset's scroll mode).
 - `copy output` in the palette — the last command's output to the
   clipboard.
+- `⌘g x` (`fix last` in the palette) — when the last command failed,
+  an AI sidecar opens below with the command line, its exit status and
+  the last 200 lines of its output, and answers with the corrected
+  command; `/paste` types it in. A replacement for `thefuck`.
 - `⌘e` / `⌘f` open in the pane's directory, not plyterm's.
 - Copy-mode `d` (delta) and `t` (gtrash) only type into a pane that is
   sitting at a prompt, and only if the program is installed.

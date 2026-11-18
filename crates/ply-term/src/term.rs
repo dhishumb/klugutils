@@ -114,6 +114,9 @@ struct State {
     marks: Vec<(u64, u8)>,
     /// Exit status carried by the last `OSC 133 ; D`.
     last_exit: Option<i32>,
+    /// Command line from the last `OSC 133 ; C ; cmdline_url=…`, decoded.
+    /// `None` after a bare `C`, so it never names a command it didn't run.
+    last_command: Option<String>,
     /// Whether the last `C` arrived at column 0. zsh's preexec runs after
     /// zle's newline, so its `C` opens the first output row; a shell that
     /// emits it on the command's line leaves output starting a row lower.
@@ -257,7 +260,8 @@ impl SgrState {
     }
 }
 
-/// `%20` → ` ` etc. for OSC 7 paths.
+/// `%20` → ` ` etc. for OSC 7 paths and OSC 133 command lines. A
+/// malformed escape (`%G1`, a trailing `%`) stays literal text.
 fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
@@ -906,6 +910,7 @@ impl Term {
                 abs_base: 0,
                 marks: Vec::new(),
                 last_exit: None,
+                last_command: None,
                 c_at_line_start: false,
                 at_prompt: false,
                 bell_pending: 0,
@@ -1436,6 +1441,12 @@ impl Term {
     /// Exit status of the last completed command (OSC 133 D).
     pub fn last_exit_status(&self) -> Option<i32> {
         self.state.last_exit
+    }
+
+    /// The command line the shell reported with its last `OSC 133 C`
+    /// (`cmdline_url=`), if it reported one.
+    pub fn last_command(&self) -> Option<&str> {
+        self.state.last_command.as_deref()
     }
 
     /// Hyperlink under a viewport cell (OSC 8).
@@ -2998,6 +3009,13 @@ impl Perform for State {
                     self.at_prompt = false;
                     self.marks.push((abs, b'C'));
                     self.c_at_line_start = self.cursor.col == 0;
+                    // `C;cmdline_url=<percent-encoded>` (kitty's spelling):
+                    // the shell knows the exact line, which the grid can't
+                    // give back for multi-line commands or right prompts.
+                    self.last_command = params[2..]
+                        .iter()
+                        .find_map(|p| p.strip_prefix(b"cmdline_url="))
+                        .map(|v| percent_decode(&String::from_utf8_lossy(v)));
                 }
                 b'D' => {
                     self.marks.push((abs, b'D'));
@@ -3316,6 +3334,31 @@ mod tests {
             t.last_command_output().as_deref(),
             Some("git: 'psuh' is not a command\n")
         );
+    }
+
+    #[test]
+    fn osc133_c_carries_the_command_line() {
+        let mut t = Term::new(6, 40);
+        t.feed(b"\x1b]133;A\x1b\\$ \x1b]133;B\x1b\\git psuh origin\r\n");
+        t.feed(b"\x1b]133;C;cmdline_url=git%20psuh%20origin\x1b\\oops\r\n");
+        t.feed(b"\x1b]133;D;1\x1b\\\x1b]133;A\x1b\\$ ");
+        assert_eq!(t.last_command(), Some("git psuh origin"));
+        assert_eq!(t.last_exit_status(), Some(1));
+        // `;`, `%`, ESC and UTF-8 arrive encoded and come back whole.
+        t.feed(b"\x1b]133;C;cmdline_url=a%3Bb%25%1B%C3%A9\x1b\\");
+        assert_eq!(t.last_command(), Some("a;b%\u{1b}\u{e9}"));
+        // A bare C (an older ply.zsh, another shell) clears it rather than
+        // leaving the previous command paired with this one's output.
+        t.feed(b"\x1b]133;D;0\x1b\\\x1b]133;A\x1b\\$ \x1b]133;C\x1b\\");
+        assert_eq!(t.last_command(), None);
+        assert!(!t.at_prompt(), "a bare C still starts the command");
+        // Malformed escapes don't panic; they stay literal.
+        t.feed(b"\x1b]133;C;cmdline_url=50%%20off%G1%\x1b\\");
+        assert_eq!(t.last_command(), Some("50% off%G1%"));
+        let mut fresh = Term::new(3, 10);
+        fresh.feed(b"\x1b]133;A\x1b\\$ \x1b]133;C\x1b\\x\r\n\x1b]133;D;1\x1b\\");
+        assert_eq!(fresh.last_command(), None);
+        assert_eq!(fresh.last_exit_status(), Some(1));
     }
 
     #[test]

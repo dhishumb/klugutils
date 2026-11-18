@@ -8,7 +8,7 @@
 //   ply-ai --once "prompt here"    # non-interactive: stream answer then exit
 //
 // The ply GUI invokes this with no flags by default; advanced flows go
-// through env vars (`PLY_AI_PROVIDER`, `PLY_AI_SEED`).
+// through env vars (`PLY_AI_PROVIDER`, `PLY_AI_SEED`, `PLY_AI_ASK`).
 
 use anyhow::{Context, Result};
 use tracing_subscriber::EnvFilter;
@@ -20,6 +20,7 @@ struct Args {
     provider: Option<String>,
     profile: Option<String>,
     seed: Option<String>,
+    ask: Option<String>,
     once: Option<String>,
     system: Option<String>,
     config_path: Option<std::path::PathBuf>,
@@ -41,6 +42,9 @@ fn parse_args() -> Result<Args> {
             }
             "--seed" => {
                 a.seed = Some(it.next().context("--seed needs a value")?);
+            }
+            "--ask" => {
+                a.ask = Some(it.next().context("--ask needs a value")?);
             }
             "--system" => {
                 a.system = Some(it.next().context("--system needs a value")?);
@@ -79,6 +83,12 @@ fn parse_args() -> Result<Args> {
     {
         a.seed = Some(v);
     }
+    if a.ask.is_none()
+        && let Ok(v) = std::env::var("PLY_AI_ASK")
+        && !v.is_empty()
+    {
+        a.ask = Some(v);
+    }
     Ok(a)
 }
 
@@ -87,7 +97,9 @@ fn print_help() {
     println!();
     println!("USAGE:");
     println!("  ply-ai [--provider <name>] [--profile <name>] [--model <name>]");
-    println!("           [--seed <text>] [--system <text>]");
+    println!("           [--seed <text>] [--ask <text>] [--system <text>]");
+    println!("  --seed is context for your first question; --ask sends that question");
+    println!("  right away (the GUI's `fix last` uses both)");
     println!("  ply-ai --once \"<prompt>\"           one-shot, prints answer + exits");
     println!("  ply-ai --list-models               list models the provider has installed");
     println!();
@@ -185,7 +197,7 @@ fn main() -> Result<()> {
         Some(p) => format!("{name} · profile {p}"),
         None => name,
     };
-    rt.block_on(repl::run(provider, label, system, args.seed))
+    rt.block_on(repl::run(provider, label, system, args.seed, args.ask))
 }
 
 /// `--list-models` — print whatever models the provider exposes via

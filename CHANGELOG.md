@@ -6,6 +6,25 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Added
+
+- **`⌘g x` fixes the last command.** Correcting a typo'd or failed
+  command meant `thefuck`, which costs every zsh ~180 ms at startup
+  and guesses from rules, or copying the error into the AI sidecar by
+  hand. ply already knows the command's exit status and output from
+  the prompt marks, so `⌘g x` (`fix last` in the palette) opens a
+  sidecar below with the command line, its exit status, cwd and the
+  last 200 lines of its output, and asks for the corrected command in
+  one code block; `/paste` types it into the pane, `/run` runs it. It
+  refuses with a toast when the pane has no shell integration, a
+  command is still running, or the last command succeeded. For this
+  the zsh integration now reports the command line on its output mark
+  (`OSC 133;C;cmdline_url=…`, kitty's spelling, percent-encoded with
+  no subprocess); terminals that don't know the parameter ignore it.
+  New shells pick it up; open ones keep the old hooks until restarted.
+  `ply-ai` gained `--ask` / `PLY_AI_ASK`, a first question sent
+  without waiting for you to type one.
+
 ### Fixed
 
 - **`copy output` keeps the first line.** zsh runs its `preexec` hook

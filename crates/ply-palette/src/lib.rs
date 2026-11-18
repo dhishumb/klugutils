@@ -181,6 +181,9 @@ pub enum Action {
     PromptNext,
     /// Copy the last command's output to the clipboard (OSC 133).
     CopyLastOutput,
+    /// Open the AI pane below, asked to correct the last failed command
+    /// (its line, exit status and output, from OSC 133).
+    FixLast,
     /// Incremental search through scrollback.
     Search,
     /// Switch the colour theme live (`theme dracula`, a Ghostty theme
@@ -299,6 +302,7 @@ impl Action {
             PromptPrev => "previous prompt".into(),
             PromptNext => "next prompt".into(),
             CopyLastOutput => "copy last output".into(),
+            FixLast => "fix last command".into(),
             Search => "search scrollback".into(),
             Theme(_) => "theme".into(),
             Layout(n) => format!("layout {n}"),
@@ -552,6 +556,7 @@ pub fn parse(input: &str) -> Result<Action, ParseError> {
         ["prompt", "prev"] | ["prompt", "previous"] | ["prev", "prompt"] => PromptPrev,
         ["prompt", "next"] | ["next", "prompt"] => PromptNext,
         ["copy", "output"] | ["copy", "last", "output"] => CopyLastOutput,
+        ["fix"] | ["fix", "last"] | ["fix", "last", "command"] => FixLast,
         ["search"] | ["find"] => Search,
         ["themes"] | ["theme", "picker"] | ["theme", "list"] | ["pick", "theme"] => Themes,
         // A theme can be a file path, so it keeps its case and hyphens.
@@ -630,6 +635,7 @@ search | find         incremental scrollback search
 scroll up|down|page up|page down|half up|half down|bottom
 prompt prev | prompt next   jump between shell prompts
 copy output           copy the last command's output
+fix last              ask the AI pane for a corrected version of the last failed command
 diff [staged|<rev>|<a> <b>|<file.patch>]   open a diff viewer pane (delta / bat / less)
 files | open          file picker (opens in $EDITOR)
 rg | grep             ripgrep picker

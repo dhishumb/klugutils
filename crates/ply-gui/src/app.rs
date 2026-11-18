@@ -3372,7 +3372,7 @@ impl State {
                         SplitDir::Vertical
                     };
                     let seed = self.copy_mode_selection_text();
-                    self.send_ai_split(from, dir, seed);
+                    self.send_ai_split(from, dir, seed, None);
                 }
             }
             Action::Help => {
@@ -3642,6 +3642,32 @@ impl State {
                     _ => return Some("no command output to copy".into()),
                 }
             }
+            Action::FixLast => {
+                let from = match need_pane(pane) {
+                    Ok(p) => p,
+                    Err(e) => return Some(e),
+                };
+                match self.panes.get(&from).map(fix_last_seed) {
+                    Some(Ok(seed)) => {
+                        // A fresh sidecar, since the ask goes out as its
+                        // first turn. One at a time, as ⌘i keeps it: two
+                        // would append to the same session history, and
+                        // closing one loses nothing — the new one resumes
+                        // that history.
+                        for victim in std::mem::take(&mut self.ai_panes) {
+                            let _ = self.commands.send(ClientMsg::ClosePane { pane: victim });
+                        }
+                        self.send_ai_split(
+                            from,
+                            SplitDir::Horizontal,
+                            Some(seed),
+                            Some(FIX_LAST_ASK.into()),
+                        );
+                    }
+                    Some(Err(e)) => return Some(e),
+                    None => return Some("no pane to fix".into()),
+                }
+            }
             Action::Nop => {}
         }
         None
@@ -3735,6 +3761,9 @@ impl State {
         let mut out = String::new();
         if let Some(cwd) = t.cwd() {
             out.push_str(&format!("cwd: {cwd}\n"));
+        }
+        if let Some(cmd) = t.last_command() {
+            out.push_str(&format!("last command: {cmd}\n"));
         }
         if let Some(code) = t.last_exit_status() {
             out.push_str(&format!("last command exit status: {code}\n"));
@@ -5492,11 +5521,22 @@ impl State {
     /// the binary lives in `target/...` next to the running GUI.
     /// Tags the spawn with the attached session name so ply-ai can
     /// persist chat history per session.
-    fn send_ai_split(&mut self, from: PaneId, dir: SplitDir, seed: Option<String>) {
+    /// `ask`, when set, is sent as the first turn without waiting for the
+    /// user to type one (`fix last`); the seed rides along as its context.
+    fn send_ai_split(
+        &mut self,
+        from: PaneId,
+        dir: SplitDir,
+        seed: Option<String>,
+        ask: Option<String>,
+    ) {
         let bin = ai_binary_path();
         let mut env: Vec<(String, String)> = Vec::new();
         if let Some(s) = seed {
             env.push(("PLY_AI_SEED".into(), s));
+        }
+        if let Some(a) = ask {
+            env.push(("PLY_AI_ASK".into(), a));
         }
         // ply-ai reads `PLY_AI_SESSION` to scope its on-disk history
         // file. Match the attached session so reopening the sidecar
@@ -6523,6 +6563,60 @@ fn builtin_mode_keys(mode: &Mode) -> Vec<crate::keymap::WhichKeyEntry> {
 /// X" — first the answer in plain English, then the chord. Cmd is the
 /// The ⌘ chord you already press is the group prefix, so nothing is ever
 /// more than two keys; Ctrl+Shift works everywhere as a fallback.
+/// How much of a failed command's output `fix last` sends: the tail is
+/// where the error is, and the seed travels in an environment variable.
+const FIX_LAST_MAX_LINES: usize = 200;
+
+/// The first turn `fix last` sends; the seed is its context.
+const FIX_LAST_ASK: &str =
+    "This command failed. Reply with only the corrected command in one shell code block.";
+
+/// The context `fix last` hands the AI pane for the focused pane's last
+/// command, or the toast that says why there's nothing to send. It
+/// refuses without OSC 133 marks (no way to know what ran), while a
+/// command is still running (the marks describe that one), and when the
+/// last command succeeded.
+fn fix_last_seed(t: &Term) -> Result<String, String> {
+    if !t.has_prompt_marks() {
+        return Err("no prompt marks (shell integration not active)".into());
+    }
+    if !t.at_prompt() {
+        return Err("a command is still running — fix it once it ends".into());
+    }
+    let code = match t.last_exit_status() {
+        Some(0) => return Err("nothing to fix — the last command succeeded".into()),
+        Some(c) => c,
+        None => return Err("nothing to fix — no command has finished yet".into()),
+    };
+    let mut out = String::new();
+    match t.last_command() {
+        Some(cmd) => out.push_str(&format!("command: {cmd}\n")),
+        // A shell without cmdline_url: the output alone still helps.
+        None => out.push_str("command: (not reported by the shell)\n"),
+    }
+    out.push_str(&format!("exit status: {code}\n"));
+    if let Some(cwd) = t.cwd() {
+        out.push_str(&format!("cwd: {cwd}\n"));
+    }
+    let output = t.last_command_output().unwrap_or_default();
+    let lines: Vec<&str> = output.trim_end().lines().collect();
+    let tail = &lines[lines.len().saturating_sub(FIX_LAST_MAX_LINES)..];
+    if lines.len() > tail.len() {
+        out.push_str(&format!(
+            "output (last {} of {} lines):\n",
+            tail.len(),
+            lines.len()
+        ));
+    } else {
+        out.push_str("output:\n");
+    }
+    for l in tail {
+        out.push_str(l);
+        out.push('\n');
+    }
+    Ok(out)
+}
+
 fn help_overlay_sections() -> Vec<HelpSection<'static>> {
     static LEADER: &[HintChip] = &[
         HintChip {
@@ -6796,6 +6890,10 @@ fn help_overlay_sections() -> Vec<HelpSection<'static>> {
             desc: "⌘g i",
         },
         HintChip {
+            key: "Fix the last failed command",
+            desc: "⌘g x  — the AI pane opens below with the command, its exit status and output; `/paste` types the fix in, `/run` runs it",
+        },
+        HintChip {
             key: "Read a diff in a pane",
             desc: "`diff` (working tree), `diff staged`, `diff HEAD~1`, `diff a b` in the palette",
         },
@@ -6960,6 +7058,59 @@ mod tests {
             .collect::<String>()
             .trim_end()
             .to_string()
+    }
+
+    /// A pane whose shell ran `cmd` (reported via cmdline_url), printed
+    /// `n` numbered lines and exited with `code`, then drew a new prompt.
+    fn ran(cmd: &str, n: usize, code: i32) -> Term {
+        let mut t = Term::new(10, 40);
+        t.feed(b"\x1b]133;A\x1b\\$ \x1b]133;B\x1b\\x\r\n");
+        t.feed(format!("\x1b]133;C;cmdline_url={cmd}\x1b\\").as_bytes());
+        for i in 0..n {
+            t.feed(format!("out {i}\r\n").as_bytes());
+        }
+        t.feed(format!("\x1b]133;D;{code}\x1b\\\x1b]133;A\x1b\\$ ").as_bytes());
+        t
+    }
+
+    #[test]
+    fn fix_last_seeds_the_command_status_and_output_tail() {
+        let seed = fix_last_seed(&ran("git%20psuh%20origin", 500, 1)).unwrap();
+        assert!(seed.contains("command: git psuh origin\n"), "{seed}");
+        assert!(seed.contains("exit status: 1\n"), "{seed}");
+        assert!(seed.contains("output (last 200 of 500 lines):\n"), "{seed}");
+        let outs: Vec<&str> = seed.lines().filter(|l| l.starts_with("out ")).collect();
+        assert_eq!(outs.len(), FIX_LAST_MAX_LINES);
+        assert_eq!(outs.first(), Some(&"out 300"));
+        assert_eq!(outs.last(), Some(&"out 499"));
+        // A short output goes whole, without the "last N of M" note.
+        let seed = fix_last_seed(&ran("make", 3, 2)).unwrap();
+        assert!(seed.contains("output:\nout 0\nout 1\nout 2\n"), "{seed}");
+    }
+
+    #[test]
+    fn fix_last_refuses_when_there_is_nothing_to_fix() {
+        // Success: the action returns this toast before any AI pane spawns.
+        let e = fix_last_seed(&ran("ls", 2, 0)).unwrap_err();
+        assert!(e.contains("nothing to fix"), "{e}");
+        // No shell integration: no way to know what ran.
+        let mut t = Term::new(4, 20);
+        t.feed(b"$ false\r\n$ ");
+        assert!(fix_last_seed(&t).unwrap_err().contains("no prompt marks"));
+        // Still running: the marks describe the running command.
+        let mut t = ran("false", 1, 1);
+        t.feed(b"\x1b]133;B\x1b\\sleep 9\x1b]133;C;cmdline_url=sleep%209\x1b\\");
+        assert!(fix_last_seed(&t).unwrap_err().contains("still running"));
+    }
+
+    /// The hand-written AI chips name the chord the keymap test resolves.
+    #[test]
+    fn help_overlay_has_the_fix_last_chip() {
+        assert!(help_overlay_sections().iter().any(|s| {
+            s.chips
+                .iter()
+                .any(|c| c.key.contains("Fix the last") && c.desc.starts_with("⌘g x"))
+        }));
     }
 
     #[test]

@@ -92,14 +92,16 @@ mod ansi {
 }
 
 /// Run the REPL loop until stdin closes. `system` is an optional
-/// system prompt that primes the first turn; `seed` is an optional
-/// first user message (e.g. the selection that was passed in via the
-/// ply keybind).
+/// system prompt that primes the first turn; `seed` is optional context
+/// (e.g. the selection that was passed in via the ply keybind) sent with
+/// the first turn; `ask`, when set, IS that first turn, sent without
+/// waiting for the user (ply's `fix last`).
 pub async fn run(
     provider: Provider,
     provider_name: String,
     system: Option<String>,
     seed: Option<String>,
+    ask: Option<String>,
 ) -> Result<()> {
     let client = reqwest::Client::builder()
         .user_agent(concat!("ply-ai/", env!("CARGO_PKG_VERSION")))
@@ -200,14 +202,21 @@ pub async fn run(
     // A seed (selection passed in by the GUI's ⌘i chord) is NOT a
     // question — it's context the user wants to ask ABOUT. Stash it
     // and echo a visible "selection captured" block; we'll prepend
-    // it to whatever the user actually types as their first prompt.
+    // it to whatever the user actually types as their first prompt
+    // (or to `ask`, when the GUI sent the question too).
+    let mut ask = ask.filter(|a| !a.trim().is_empty());
+    let context_label = if ask.is_some() {
+        "Context"
+    } else {
+        "Selected text"
+    };
     let mut pending_context: Option<String> = match seed {
         Some(s) => {
             let cleaned = strip_ansi(s.trim());
             if cleaned.is_empty() {
                 None
             } else {
-                print_captured_selection(&cleaned)?;
+                print_captured_selection(&cleaned, ask.is_some())?;
                 Some(cleaned)
             }
         }
@@ -216,18 +225,27 @@ pub async fn run(
 
     loop {
         print_prompt(&provider_name)?;
-        let line = match stdin.next_line().await? {
-            Some(l) => l,
-            None => {
-                // Ctrl-D — print a friendly goodbye so the pane doesn't
-                // just blank out.
-                writeln!(
-                    std::io::stdout(),
-                    "\n{dim}bye{reset}",
-                    dim = ansi::DIM,
-                    reset = ansi::RESET
-                )?;
-                break;
+        // A queued ask is typed for the user: echo it after the prompt so
+        // the pane reads as if they had, then take the normal path.
+        let line = if let Some(q) = ask.take() {
+            let mut out = std::io::stdout().lock();
+            writeln!(out, "{q}")?;
+            out.flush()?;
+            q
+        } else {
+            match stdin.next_line().await? {
+                Some(l) => l,
+                None => {
+                    // Ctrl-D — print a friendly goodbye so the pane doesn't
+                    // just blank out.
+                    writeln!(
+                        std::io::stdout(),
+                        "\n{dim}bye{reset}",
+                        dim = ansi::DIM,
+                        reset = ansi::RESET
+                    )?;
+                    break;
+                }
             }
         };
         let line = strip_ansi(&line);
@@ -436,7 +454,7 @@ pub async fn run(
         // refers to. Subsequent turns see no extra wrapping.
         let content = match pending_context.take() {
             Some(ctx) => format!(
-                "Selected text:\n```\n{ctx}\n```\n\nQuestion: {q}",
+                "{context_label}:\n```\n{ctx}\n```\n\nQuestion: {q}",
                 ctx = ctx,
                 q = trimmed,
             ),
@@ -701,13 +719,18 @@ fn print_prompt(_provider_name: &str) -> Result<()> {
 
 /// Echo a captured selection at the top of the pane so the user sees
 /// exactly what's been packaged up as context. The selection IS NOT
-/// submitted as a turn — the next prompt the user types will be sent
-/// alongside it.
-fn print_captured_selection(s: &str) -> Result<()> {
+/// submitted as a turn — the next prompt the user types (or the queued
+/// ask, when `asking`) will be sent alongside it.
+fn print_captured_selection(s: &str, asking: bool) -> Result<()> {
     let mut out = std::io::stdout().lock();
+    let (what, then) = if asking {
+        ("context captured", "sent with the request below")
+    } else {
+        ("selection captured", "ask a question about it below")
+    };
     writeln!(
         out,
-        "{bold}{orange}selection captured{reset} {dim}— ask a question about it below{reset}",
+        "{bold}{orange}{what}{reset} {dim}— {then}{reset}",
         bold = ansi::BOLD,
         orange = ansi::ORANGE,
         reset = ansi::RESET,

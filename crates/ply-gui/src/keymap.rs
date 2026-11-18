@@ -836,6 +836,46 @@ extends = "ply"
         }
     }
 
+    /// ⌘g x asks the AI to fix the last failed command. zellij extends
+    /// ply and has no `go` of its own, so it inherits the chord while its
+    /// own modes keep their `x`.
+    #[test]
+    fn cmd_g_x_fixes_the_last_command() {
+        let fix = [Action::FixLast, Action::Mode("normal".into())];
+        for preset in ["ply", "zellij"] {
+            let km = Keymap::preset(preset);
+            assert_eq!(km.lookup(Some("go"), &c("x")), Some(&fix[..]), "{preset}");
+        }
+        let km = Keymap::preset("zellij");
+        let close = |a: Action| Some(vec![a, Action::Mode("normal".into())]);
+        assert_eq!(
+            km.lookup(Some("pane"), &c("x")).map(<[_]>::to_vec),
+            close(Action::ClosePane)
+        );
+        assert_eq!(
+            km.lookup(Some("tab"), &c("x")).map(<[_]>::to_vec),
+            close(Action::CloseTab)
+        );
+        // The generated help lists it under go, and so does the sheet.
+        let km = Keymap::preset("ply");
+        let go = km
+            .help_sections()
+            .into_iter()
+            .find(|(t, _)| t.starts_with("go mode"))
+            .expect("go mode section");
+        assert!(
+            go.1.iter()
+                .any(|(k, l)| k.eq_ignore_ascii_case("x") && l == "fix last command"),
+            "{:?}",
+            go.1
+        );
+        assert!(
+            km.which_key(Some("go"))
+                .iter()
+                .any(|e| e.key == "X" && e.desc == "fix last command")
+        );
+    }
+
     #[test]
     fn hints_collapse_aliases_and_hide_back() {
         let km = Keymap::preset("ply");
