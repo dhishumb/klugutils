@@ -6,6 +6,8 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [3.7.0] — 2026-11-17
+
 ### Added
 
 - **`⌘g r` finds a command you ran; `⌘g d` jumps to a directory.**
