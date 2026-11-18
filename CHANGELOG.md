@@ -6,6 +6,8 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [3.6.0] — 2026-11-17
+
 ### Security
 
 - **SQLCipher 4.20, for a SQLite CVE.** The encrypted state is a
