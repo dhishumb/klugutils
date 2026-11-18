@@ -48,6 +48,16 @@
 //! which request was closest and why; the preview's first line is then
 //! `Not a flow: nearest <path>: <why>` (`not_a_flow`).
 //!
+//! 3.33.1: "the import still did not work" (the user, choosing `cfaas`).
+//! Opened straight from the panel, the form never asked `kludge
+//! --version`, so it took Kludge for one without flows: the dry run went
+//! without `--collection` and `Ctrl+Enter` imported a request (`--name`,
+//! which skips Kludge's match). Seen with the real Kludge 8.5.0 on a
+//! scratch store, never with the fake (its tests asked the version
+//! first). The form now asks the version when it opens and waits for it
+//! as it waits for `--help`, and `Ctrl+Enter` waits for the dry run of
+//! what the form now holds before it imports a request.
+//!
 //! The text fields live here, with the preview and Kludge's refusals;
 //! which field has the keyboard is the panel's.
 
@@ -282,6 +292,19 @@ impl ImportForm {
         matches!(&self.preview, Preview::Ready(p) if p.is_flow())
     }
 
+    /// The preview shown is Kludge's answer for the command and the
+    /// collection the form holds now (3.33.1): not on its way, and not
+    /// one for what was there before an edit.
+    pub fn preview_current(&self) -> bool {
+        let c = self.collection.trim();
+        let key = if c.is_empty() || collection_problem(c).is_some() {
+            self.curl.trim().to_string()
+        } else {
+            format!("{c}\n{}", self.curl.trim())
+        };
+        !matches!(self.preview, Preview::Waiting) && self.previewed.as_deref() == Some(key.as_str())
+    }
+
     /// The fields shown: a flow's, or a request's.
     pub fn fields(&self) -> Vec<Field> {
         if self.is_flow() {
@@ -482,6 +505,8 @@ impl KludgeSource {
                 })
             });
         }
+        // 3.33.1: whether a curl can be a flow is the version's to say.
+        self.ask_version(wake);
         self.drive_form(wake);
     }
 
@@ -518,6 +543,7 @@ impl KludgeSource {
         let support = self.support;
         // Kludge 8.1.0: the dry run names the collection typed.
         let flows = self.export_ok() == Some(true);
+        let version_wait = self.version_wait;
         let Some(f) = self.form.as_mut() else {
             return;
         };
@@ -557,6 +583,12 @@ impl KludgeSource {
                     Some(c) => Preview::Local(parse::curl_target(c)),
                     None => Preview::Failed("the command starts with `curl`".into()),
                 };
+                return;
+            }
+            // 3.33.1: no dry run until the version says whether it may
+            // name the collection.
+            Some(Support::Newer { .. }) if version_wait => {
+                f.preview = Preview::Waiting;
                 return;
             }
             Some(Support::Newer { .. }) => {}
@@ -687,6 +719,7 @@ impl KludgeSource {
         let support = self.support;
         // 3.26.0: Kludge 8.1.0 makes a curl that matches a request a flow.
         let flows = self.export_ok() == Some(true);
+        let version_wait = self.version_wait;
         let Some(f) = self.form.as_mut() else {
             return Ok(());
         };
@@ -702,6 +735,23 @@ impl KludgeSource {
             return missing(f, Field::Curl, "paste a curl command first");
         }
         let (args, newer) = match support {
+            // 3.33.1: never a request while it is not known whether the
+            // curl is a flow: the version, then the dry run of what the
+            // form holds now.
+            Some(Support::Newer { .. }) if version_wait => {
+                return missing(
+                    f,
+                    Field::Curl,
+                    "asking Kludge what it takes; Ctrl+Enter again",
+                );
+            }
+            Some(Support::Newer { .. }) if flows && !f.preview_current() => {
+                return missing(
+                    f,
+                    Field::Curl,
+                    "checking whether it is a flow; Ctrl+Enter again",
+                );
+            }
             Some(Support::Newer { .. }) if flows && f.is_flow() => {
                 if !f.flow_typed
                     && f.flow.trim().is_empty()

@@ -1,5 +1,32 @@
 # Changelog
 
+## v3.33.1 — 2026-11-18
+
+- **Import curl makes a flow again** (Kludge 8.1.0 or later). "the import
+  still did not work and i feel we are running in circles" (the user, with
+  `cfaas` chosen and the curls from their screenshot). Opened straight
+  from the panel, the form never asked `kludge --version`, so it took
+  Kludge for one without flows: the preview asked Kludge without the
+  collection, and `Ctrl+Enter` imported a plain request (`cfaas/POST
+  /api/v1/executeFlow/…`) with `--name`, which skips Kludge's match. The
+  form now asks the version when it opens and waits for it, then previews
+  with the collection: the curl shows as a flow of `cfaas/executeflow` or
+  `cfaas/previewWorkflow`, its name filled with the FLOWID, and
+  `Ctrl+Enter` adds the flow (FLOWID, body and headers; never the
+  Authorization header). `Ctrl+Enter` before Kludge has answered for what
+  the form holds says `asking Kludge what it takes` or `checking whether
+  it is a flow`; press it again. Nothing is imported meanwhile.
+- **Found on the real Kludge, not a fake.** The fake's tests always asked
+  the version first, so they never saw it. `scripts/live-kludge-flows.sh`
+  builds Kludge from its repo (a debug build: the test key, never the
+  Keychain), gives it a scratch store and a `cfaas` collection shaped like
+  the user's, and runs `live_flows_on_a_scratch_kludge`: the form opened
+  at once, both curls imported as flows, each request lists both flows,
+  and each flow as sent carries its FLOWID, headers and body. It fails
+  without this fix.
+- Flows still list under every request whose URL reads their vars (the
+  user, asked: "Under both requests").
+
 ## v3.33.0 — 2026-11-17
 
 - **Run › Stories opens with your open Jira stories** (Issei 3.1.0).

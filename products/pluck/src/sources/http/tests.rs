@@ -3199,3 +3199,281 @@ fn the_save_answer_and_the_words_follow_kludges_contract() {
     );
     assert_eq!(provider_title("p", None), "p");
 }
+
+// ───────── 3.33.1: the import the user saw ─────────
+
+/// "the import still did not work" (the user, `cfaas` chosen): the form
+/// opened before `kludge --version` answered took Kludge for one without
+/// flows and imported a request. It now waits for the version, and only
+/// then previews with the collection and adds a flow.
+#[test]
+fn the_form_waits_for_kludges_version_before_it_decides_a_curl_is_not_a_flow() {
+    let (mut k, f) = fake_http();
+    *f.version.lock().unwrap() = "kludge 8.1.0";
+    flows_collection(&f);
+    // The version asked and not answered yet, as when Import curl is
+    // opened straight from the panel.
+    k.version_asked = true;
+    k.version_wait = true;
+    let w = waker();
+    k.open_form(Some(EXEC_CURL.to_string()), "flows", &w);
+    for _ in 0..20 {
+        k.drive_form(&w);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(k.form().unwrap().preview, form::Preview::Waiting);
+    assert!(dry_runs(&f).is_empty(), "no dry run before the version");
+    assert_eq!(k.submit_form(&w), Err(form::Field::Curl));
+    assert_eq!(
+        k.form().unwrap().refusal(About::Curl),
+        Some("asking Kludge what it takes; Ctrl+Enter again")
+    );
+    assert!(form_imports(&f).is_empty(), "nothing imported meanwhile");
+    // The version comes: the dry run names the collection, the curl is a
+    // flow, and Ctrl+Enter adds it.
+    k.set_version((8, 1, 0));
+    k.version_wait = false;
+    open_form(&mut k, Some(EXEC_CURL), "flows");
+    assert_eq!(
+        dry_runs(&f).last().unwrap(),
+        &args(&[
+            "http",
+            "import",
+            "--curl",
+            "-",
+            "--collection",
+            "flows",
+            "--dry-run",
+            "--json"
+        ])
+    );
+    assert!(k.form().unwrap().is_flow());
+}
+
+/// Ctrl+Enter while `kludge --version` has not answered imports nothing,
+/// even once `--help` has: the curl may be a flow.
+#[test]
+fn ctrl_enter_before_the_version_answers_imports_nothing() {
+    let (mut k, f) = fake_http();
+    *f.version.lock().unwrap() = "kludge 8.1.0";
+    flows_collection(&f);
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    *f.version_hold.lock().unwrap() = Some(wait);
+    let w = waker();
+    k.open_form(Some(EXEC_CURL.to_string()), "flows", &w);
+    let t = Instant::now();
+    while k.import_support() == Some(form::Support::Asking) && t.elapsed() < Duration::from_secs(2)
+    {
+        k.drive_form(&w);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(matches!(
+        k.import_support(),
+        Some(form::Support::Newer { .. })
+    ));
+    assert_eq!(k.version_known(), None, "still held");
+    assert_eq!(k.submit_form(&w), Err(form::Field::Curl));
+    assert_eq!(
+        k.form().unwrap().refusal(About::Curl),
+        Some("asking Kludge what it takes; Ctrl+Enter again")
+    );
+    assert!(form_imports(&f).is_empty(), "no request made meanwhile");
+    assert!(dry_runs(&f).is_empty(), "no dry run without the collection");
+    go.send(()).unwrap();
+    let t = Instant::now();
+    while !k.form().unwrap().is_flow() && t.elapsed() < Duration::from_secs(2) {
+        k.drive_form(&w);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(k.form().unwrap().is_flow());
+}
+
+/// Opening the form asks the version itself: no visit to HTTP first.
+#[test]
+fn opening_the_form_asks_kludges_version_and_a_matching_curl_becomes_a_flow() {
+    let (mut k, f) = fake_http();
+    *f.version.lock().unwrap() = "kludge 8.1.0";
+    flows_collection(&f);
+    assert_eq!(k.version_known(), None);
+    let t = Instant::now();
+    open_form(&mut k, Some(EXEC_CURL), "flows");
+    while !k.form().unwrap().is_flow() && t.elapsed() < Duration::from_secs(2) {
+        k.drive_form(&waker());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(k.version_known(), Some((8, 1, 0)));
+    assert!(
+        k.form().unwrap().is_flow(),
+        "{:?}",
+        k.form().unwrap().preview
+    );
+    k.submit_form(&waker()).unwrap();
+    imported_soon(&mut k);
+    let runs = form_imports(&f);
+    assert!(
+        runs.iter().all(|(a, _)| a.contains(&"--entry".to_string())),
+        "a flow, never a request: {runs:?}"
+    );
+}
+
+/// Ctrl+Enter right after the collection changed waits for that
+/// collection's dry run: neither the old answer nor a request.
+#[test]
+fn ctrl_enter_waits_for_the_dry_run_of_the_collection_typed() {
+    let (mut k, f) = fake_http();
+    on_version(&mut k, &f, "kludge 8.1.0");
+    open_form(&mut k, Some(EXEC_CURL), "flows");
+    assert!(k.form().unwrap().is_flow());
+    let fm = k.form_mut().unwrap();
+    fm.collection = "shop".into();
+    fm.edited(form::Field::Collection);
+    assert_eq!(k.submit_form(&waker()), Err(form::Field::Curl));
+    assert_eq!(
+        k.form().unwrap().refusal(About::Curl),
+        Some("checking whether it is a flow; Ctrl+Enter again")
+    );
+    assert!(form_imports(&f).is_empty());
+}
+
+/// The user's curls in the shape they were pasted (`--request`, `--url`,
+/// a line per header, a multi-line body); every value made up.
+const LIVE_EXEC_CURL: &str = "curl --request POST \\
+  --url http://localhost:8002/api/v1/executeFlow/aaaa1111bbbb2222cccc3333_dddd4444eeee5555ffff6666 \\
+  --header 'Authorization: Bearer fake-live-1' \\
+  --header 'Content-Type: application/json' \\
+  --data '{
+  \"__cfaas__\": {\"id\": \"\", \"forceNewCfaasId\": true, \"persistState\": false}
+}'";
+const LIVE_PREVIEW_CURL: &str = "curl --request POST \\
+  --url https://cfaas-dev.example.test/api/v1/previewWorkflow/1111aaaa2222bbbb3333cccc_4444dddd5555eeee6666ffff \\
+  --header 'Authorization: Bearer fake-live-2' \\
+  --header 'Content-Type: application/json' \\
+  --header 'appid: AP000000' \\
+  --header 'workplaceAccountId: {\"employer\":\"000000001\"}' \\
+  --data '{
+  \"employerId\": \"000000001\",
+  \"benefit\": [\"MP\", \"SL\"]
+}'";
+
+/// 3.33.1, the real Kludge (`scripts/live-kludge-flows.sh` builds one on a
+/// scratch store and sets PLUCK_LIVE_KLUDGE): the user's steps. Import
+/// curl opened straight away, `cfaas` named, each curl Ctrl+Entered;
+/// then Collections › cfaas › each request lists both flows (the user,
+/// asked: "Under both requests"), and each flow as sent has its FLOWID,
+/// headers and body.
+#[test]
+#[ignore]
+fn live_flows_on_a_scratch_kludge() {
+    let Some(bin) = std::env::var_os("PLUCK_LIVE_KLUDGE") else {
+        eprintln!("skipped: run scripts/live-kludge-flows.sh");
+        return;
+    };
+    let bin = std::path::PathBuf::from(bin);
+    let runner = std::sync::Arc::new(crate::sources::cli::Bin(bin.clone()));
+    let mut k = crate::sources::http::with_runner(runner, bin);
+    let w = waker();
+    let soon = |k: &mut KludgeSource, done: &dyn Fn(&KludgeSource) -> bool| {
+        let t = Instant::now();
+        while !done(k) && t.elapsed() < Duration::from_secs(20) {
+            k.drive_form(&waker());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    for (curl, request, flow) in [
+        (
+            LIVE_EXEC_CURL,
+            "cfaas/executeflow",
+            "aaaa1111bbbb2222cccc3333_dddd4444eeee5555ffff6666",
+        ),
+        (
+            LIVE_PREVIEW_CURL,
+            "cfaas/previewWorkflow",
+            "1111aaaa2222bbbb3333cccc_4444dddd5555eeee6666ffff",
+        ),
+    ] {
+        k.open_form(Some(curl.to_string()), "cfaas", &w);
+        soon(&mut k, &|k| k.form().is_some_and(|f| f.is_flow()));
+        let f = k.form().unwrap();
+        assert!(f.is_flow(), "{request}: {:?}", f.preview);
+        assert_eq!(f.flow, flow, "Kludge's name: the FLOWID");
+        k.submit_form(&w).unwrap();
+        let t = Instant::now();
+        let imp = loop {
+            k.drive_form(&w);
+            if let Some(i) = k.take_imported() {
+                break i;
+            }
+            assert!(t.elapsed() < Duration::from_secs(20), "no answer");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(imp.is_flow(), "{imp:?}");
+        assert_eq!(imp.matched.as_deref(), Some(request));
+        k.close_form();
+    }
+    // Collections › cfaas: each request lists both flows.
+    let wait = |k: &mut KludgeSource, at: &[usize]| {
+        let t = Instant::now();
+        loop {
+            k.visit(at, "", &waker());
+            std::thread::sleep(Duration::from_millis(50));
+            let rows = k.rows_at(at, 0, "");
+            if (!loading(k, at) && !rows.is_empty() && t.elapsed() > Duration::from_millis(500))
+                || t.elapsed() > Duration::from_secs(20)
+            {
+                return rows;
+            }
+        }
+    };
+    k.reload_http();
+    let rows = wait(&mut k, &[COLLECTIONS]);
+    let i = texts(&rows).iter().position(|t| t == "cfaas").unwrap();
+    let Action::Descend(c) = k.activate(&rows[i]) else {
+        panic!("{:?}", rows[i])
+    };
+    let at = [COLLECTIONS, c];
+    let rows = wait(&mut k, &at);
+    for (name, flow, has) in [
+        (
+            "POST executeflow",
+            "aaaa1111bbbb2222cccc3333_dddd4444eeee5555ffff6666",
+            "forceNewCfaasId",
+        ),
+        (
+            "POST previewWorkflow",
+            "1111aaaa2222bbbb3333cccc_4444dddd5555eeee6666ffff",
+            "appid: AP000000",
+        ),
+    ] {
+        let i = texts(&rows).iter().position(|t| t == name).unwrap();
+        let Action::Descend(c) = k.activate(&rows[i]) else {
+            panic!("{name} opens its flows: {:?}", rows[i])
+        };
+        let flows = wait(&mut k, &[at[0], at[1], c]);
+        let mut got = texts(&flows);
+        got.sort();
+        assert_eq!(
+            got,
+            [
+                "1111aaaa2222bbbb3333cccc_4444dddd5555eeee6666ffff",
+                "As saved",
+                "aaaa1111bbbb2222cccc3333_dddd4444eeee5555ffff6666"
+            ],
+            "{name}"
+        );
+        let at_flow = texts(&flows).iter().position(|t| t == flow).unwrap();
+        let n = id_of(&flows[at_flow]);
+        k.open_detail(n, &w);
+        let Body::Text { text, .. } = loaded(&mut k, n).body else {
+            panic!("{name}: the flow as sent")
+        };
+        assert!(
+            text.contains(&format!("/{flow}")),
+            "{name}: FLOWID in the URL: {text}"
+        );
+        assert!(text.contains(has), "{name}: {has}: {text}");
+        assert!(
+            !text.contains("fake-live"),
+            "{name}: never the curl's token: {text}"
+        );
+    }
+}

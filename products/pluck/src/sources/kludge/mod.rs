@@ -1423,6 +1423,9 @@ pub struct KludgeSource {
     /// edit before a send needs); None until it answered.
     pub(in crate::sources) version: Option<(u32, u32, u32)>,
     pub(in crate::sources) version_asked: bool,
+    /// Asked and not answered yet (3.33.1): the Import curl form waits
+    /// for it, since flows need Kludge 8.1.0.
+    pub(in crate::sources) version_wait: bool,
     /// Config `http_runprovider`: the runprovider request picked, by
     /// profile (3.18.0, Providers).
     pub(in crate::sources) runprovider: std::collections::BTreeMap<String, String>,
@@ -2032,6 +2035,7 @@ impl KludgeSource {
             last_answer: None,
             version: None,
             version_asked: false,
+            version_wait: false,
             runprovider: std::collections::BTreeMap::new(),
             edit_send: None,
             edit_send_seq: 0,
@@ -2378,6 +2382,7 @@ impl KludgeSource {
             // And what this Kludge is, and the Edit and send form's start.
             if let (Target::Version, Payload::Version(v)) = (&d.target, &d.payload) {
                 self.version = *v;
+                self.version_wait = false;
                 continue;
             }
             if let (Target::EditShown(seq), Payload::EditShown(_)) = (&d.target, &d.payload) {

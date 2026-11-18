@@ -809,6 +809,7 @@ impl KludgeSource {
             return;
         }
         self.version_asked = true;
+        self.version_wait = true;
         self.spawn(Target::Version, wake, |r| {
             let args = vec!["--version".to_string()];
             let v = call(r, &args, LIST_TIMEOUT, None)
