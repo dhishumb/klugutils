@@ -312,6 +312,7 @@ chords still work.
 | `t`            | Theme picker                                   |
 | `a` `i`        | AI sidecar right / below                       |
 | `x`            | Ask the AI to fix the last failed command      |
+| `r` `d`        | Command history / recent directories pickers   |
 
 Standalone: `⌘:` palette, `⌘?` (or `⌘/`) help, `⌘.` key sheet, `⌘u`
 maximise, `⌘b` borders, `⌘i` AI, `⌘r` rename pane.
@@ -554,6 +555,14 @@ give you:
   an AI sidecar opens below with the command line, its exit status and
   the last 200 lines of its output, and answers with the corrected
   command; `/paste` types it in. A replacement for `thefuck`.
+- `⌘g r` (`history`) — every command any pane in any session ran,
+  newest first, with its directory and a red badge when it failed.
+  Enter types it at the focused pane's prompt, `⇧Enter` runs it. Kept
+  in the encrypted state (50 000 commands), not a plaintext
+  `~/.zhistory`; a command typed with a leading space is never kept.
+- `⌘g d` (`dirs`) — the directories those commands ran in (or `cd`'d
+  to), ranked by frecency the way zoxide does it; Enter `cd`s the
+  focused pane there.
 - `⌘e` / `⌘f` open in the pane's directory, not plyterm's.
 - Copy-mode `d` (delta) and `t` (gtrash) only type into a pane that is
   sitting at a prompt, and only if the program is installed.
@@ -561,7 +570,10 @@ give you:
   it (files open in `$EDITOR` at that line).
 
 Turn it off with `[shell] integration = false`, or source
-`~/.ply/shell/ply.zsh` yourself from another shell setup.
+`~/.ply/shell/ply.zsh` yourself from another shell setup. `[shell]
+history = false` keeps the hooks but records no commands (the two
+pickers then say so); `clear history` in the palette forgets what is
+recorded.
 
 ## Image previews
 
@@ -699,6 +711,7 @@ osc52_read = "ask"             # OSC 52 clipboard queries (nvim paste over ssh):
 [shell]
 # program = "/opt/homebrew/bin/fish"   # default: $SHELL
 login = true                   # `-l`; default true on macOS, false elsewhere
+history = true                 # record commands for ⌘g r / ⌘g d (encrypted)
 
 [layout]                       # dwm tiling (⌘p t toggles it per tab)
 tiling = "master"              # "manual": new tabs split freely, as before 2.4.0

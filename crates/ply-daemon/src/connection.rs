@@ -599,6 +599,18 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
                 }
             }
 
+            ClientMsg::QueryHistory { kind, query, limit } => {
+                let items = query_history(&mux, kind, query, limit).await;
+                send(&writer, &ServerMsg::History { kind, items }).await?;
+            }
+
+            ClientMsg::ClearHistory => match crate::mux::clear_history(&mux).await {
+                Ok(()) => send(&writer, &ServerMsg::Ack).await?,
+                Err(e) => {
+                    send(&writer, &ServerMsg::Error(format!("clear history: {e}"))).await?;
+                }
+            },
+
             ClientMsg::ListSessions => {
                 // Snapshot live sessions (we'll pull pane lists below) and
                 // the on-disk set in parallel so we don't hold the mux lock
@@ -1156,6 +1168,54 @@ fn live_session_info(name: &str, s: &Session) -> SessionInfo {
         windows,
         clients: s.client_sizes.len() as u32,
         last_used: s.last_used,
+    }
+}
+
+/// `ClientMsg::QueryHistory`. What the panes finished since the last tick
+/// is flushed first, so the command just run is already in the answer
+/// (or, with `[shell] history = false`, dropped).
+/// The query itself runs off the runtime: the directory kind stats every
+/// candidate it returns.
+async fn query_history(
+    mux: &Arc<Mutex<Mux>>,
+    kind: ply_protocol::HistoryKind,
+    query: String,
+    limit: u32,
+) -> Vec<ply_protocol::HistoryItem> {
+    // Off drains too: what ran while it was off must not be written once
+    // it's back on.
+    crate::mux::flush_history(mux).await;
+    if !ply_config::load(&ply_config::default_path()).shell.history {
+        return Vec::new();
+    }
+    let storage = mux.lock().await.storage();
+    let limit = limit as usize;
+    let started = std::time::Instant::now();
+    let items = tokio::task::spawn_blocking(move || match kind {
+        ply_protocol::HistoryKind::Commands => storage.query_history(&query, limit),
+        ply_protocol::HistoryKind::Dirs => {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            storage.query_dirs(&query, limit, now, |d| std::path::Path::new(d).is_dir())
+        }
+    })
+    .await
+    .unwrap_or_else(|e| Err(anyhow::anyhow!("history query: {e}")));
+    match items {
+        Ok(items) => {
+            tracing::debug!(
+                ?kind,
+                rows = items.len(),
+                us = started.elapsed().as_micros() as u64,
+                "history query"
+            );
+            items
+        }
+        Err(e) => {
+            tracing::warn!(error = ?e, "history query failed");
+            Vec::new()
+        }
     }
 }
 

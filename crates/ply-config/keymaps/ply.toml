@@ -185,6 +185,8 @@ ctrl_shift_alias = true
 "a" = ["ai", "normal"]
 "i" = ["ai down", "normal"]
 "x" = ["fix last", "normal"]
+"r" = ["history", "normal"]
+"d" = ["dirs", "normal"]
 
 # ---- Resize: hjkl / arrows push the divider; stays until Esc / Enter.
 

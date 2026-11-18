@@ -117,6 +117,15 @@ struct State {
     /// Command line from the last `OSC 133 ; C ; cmdline_url=…`, decoded.
     /// `None` after a bare `C`, so it never names a command it didn't run.
     last_command: Option<String>,
+    /// Opt-in log of commands that ran to their `D` (see
+    /// `record_commands`). Off in the GUI's replicas; the daemon's own
+    /// terms turn it on and drain it on their persist tick.
+    finished: Option<VecDeque<FinishedCommand>>,
+    /// The OSC 7 directory when the last `C` arrived (where the command
+    /// ran), and whether a `D` has closed that `C` yet: a second `D` must
+    /// not log the same command twice.
+    command_cwd: Option<String>,
+    command_open: bool,
     /// Whether the last `C` arrived at column 0. zsh's preexec runs after
     /// zle's newline, so its `C` opens the first output row; a shell that
     /// emits it on the command's line leaves output starting a row lower.
@@ -258,6 +267,24 @@ impl SgrState {
         out.extend_from_slice(params.join(";").as_bytes());
         out.push(b'm');
     }
+}
+
+/// Most commands a term holds for `take_finished_commands` between drains.
+const FINISHED_CAP: usize = 4096;
+
+/// A command the shell ran to completion, from its `OSC 133 C` (with
+/// `cmdline_url=`) and `D` marks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FinishedCommand {
+    /// Unix seconds at its `D`.
+    pub ts: u64,
+    /// The OSC 7 directory it ran in; empty when the shell never said.
+    pub cwd: String,
+    /// The directory the shell was in when it finished, when that is not
+    /// `cwd`: it was a `cd`.
+    pub dest: Option<String>,
+    pub cmd: String,
+    pub exit: Option<i32>,
 }
 
 /// `%20` → ` ` etc. for OSC 7 paths and OSC 133 command lines. A
@@ -911,6 +938,9 @@ impl Term {
                 marks: Vec::new(),
                 last_exit: None,
                 last_command: None,
+                finished: None,
+                command_cwd: None,
+                command_open: false,
                 c_at_line_start: false,
                 at_prompt: false,
                 bell_pending: 0,
@@ -1447,6 +1477,22 @@ impl Term {
     /// (`cmdline_url=`), if it reported one.
     pub fn last_command(&self) -> Option<&str> {
         self.state.last_command.as_deref()
+    }
+
+    /// Start (or stop) logging every command that runs to its `D` with a
+    /// command line, for `take_finished_commands`. Off by default: the
+    /// GUI's replicas never drain it.
+    pub fn record_commands(&mut self, on: bool) {
+        self.state.finished = on.then(VecDeque::new);
+    }
+
+    /// The commands finished since the last call, oldest first.
+    pub fn take_finished_commands(&mut self) -> Vec<FinishedCommand> {
+        self.state
+            .finished
+            .as_mut()
+            .map(|log| std::mem::take(log).into())
+            .unwrap_or_default()
     }
 
     /// Hyperlink under a viewport cell (OSC 8).
@@ -3016,6 +3062,10 @@ impl Perform for State {
                         .iter()
                         .find_map(|p| p.strip_prefix(b"cmdline_url="))
                         .map(|v| percent_decode(&String::from_utf8_lossy(v)));
+                    self.command_open = true;
+                    if self.finished.is_some() {
+                        self.command_cwd = self.cwd.clone();
+                    }
                 }
                 b'D' => {
                     self.marks.push((abs, b'D'));
@@ -3023,6 +3073,28 @@ impl Perform for State {
                         .get(2)
                         .and_then(|e| std::str::from_utf8(e).ok())
                         .and_then(|e| e.trim().parse::<i32>().ok());
+                    let open = std::mem::take(&mut self.command_open);
+                    if open
+                        && let Some(log) = self.finished.as_mut()
+                        && let Some(cmd) = self.last_command.clone()
+                    {
+                        // Bounded: a pane nobody drains (persistence
+                        // locked, say) keeps the newest, not everything.
+                        if log.len() >= FINISHED_CAP {
+                            log.pop_front();
+                        }
+                        let cwd = self.command_cwd.take().unwrap_or_default();
+                        let dest = self.cwd.clone().filter(|now| *now != cwd);
+                        log.push_back(FinishedCommand {
+                            ts: std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map_or(0, |d| d.as_secs()),
+                            cwd,
+                            dest,
+                            cmd,
+                            exit: self.last_exit,
+                        });
+                    }
                 }
                 _ => {}
             }
@@ -3359,6 +3431,48 @@ mod tests {
         fresh.feed(b"\x1b]133;A\x1b\\$ \x1b]133;C\x1b\\x\r\n\x1b]133;D;1\x1b\\");
         assert_eq!(fresh.last_command(), None);
         assert_eq!(fresh.last_exit_status(), Some(1));
+    }
+
+    /// The daemon's log of finished commands: each `C;cmdline_url` closed
+    /// by a `D` once, with where it ran, where it left the shell (a `cd`)
+    /// and its status. Off unless asked for, so the GUI's replicas never
+    /// grow one.
+    #[test]
+    fn finished_commands_are_logged_once_with_cwd_and_status() {
+        let run = |t: &mut Term, cwd: &str, cmd: &str, to: Option<&str>, code: i32| {
+            t.feed(format!("\x1b]7;file://h{cwd}\x1b\\\x1b]133;A\x1b\\$ ").as_bytes());
+            t.feed(format!("\x1b]133;C;cmdline_url={cmd}\x1b\\").as_bytes());
+            if let Some(to) = to {
+                t.feed(format!("\x1b]7;file://h{to}\x1b\\").as_bytes());
+            }
+            t.feed(format!("\x1b]133;D;{code}\x1b\\").as_bytes());
+        };
+        let mut off = Term::new(4, 20);
+        run(&mut off, "/a", "ls", None, 0);
+        assert!(off.take_finished_commands().is_empty());
+
+        let mut t = Term::new(4, 20);
+        t.record_commands(true);
+        run(&mut t, "/a", "false", None, 1);
+        run(&mut t, "/a%20b", "cd%20/c", Some("/c"), 0);
+        // A stray second D (nested shell integration) logs nothing more.
+        t.feed(b"\x1b]133;D;0\x1b\\");
+        // A bare C (no command line) is not logged either.
+        t.feed(b"\x1b]133;A\x1b\\$ \x1b]133;C\x1b\\\x1b]133;D;0\x1b\\");
+        let got = t.take_finished_commands();
+        let brief: Vec<_> = got
+            .iter()
+            .map(|c| (c.cwd.as_str(), c.dest.as_deref(), c.cmd.as_str(), c.exit))
+            .collect();
+        assert_eq!(
+            brief,
+            [
+                ("/a", None, "false", Some(1)),
+                ("/a b", Some("/c"), "cd /c", Some(0)),
+            ]
+        );
+        assert!(got.iter().all(|c| c.ts > 0));
+        assert!(t.take_finished_commands().is_empty(), "drained");
     }
 
     #[test]

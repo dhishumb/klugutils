@@ -855,6 +855,10 @@ pub enum FinderKindHint {
     Sessions,
     Themes,
     Fonts,
+    /// Shell history: the command, then a red exit badge and the directory.
+    History,
+    /// Directories, styled like file paths.
+    Dirs,
     /// The inline pane / tab rename editor: an input, no list.
     Rename,
 }
@@ -2234,7 +2238,12 @@ impl Renderer {
                         &mut ranges,
                     );
                     match fv.kind {
-                        FinderKindHint::Files => style_file_line(line, &mut content, &mut ranges),
+                        FinderKindHint::Files | FinderKindHint::Dirs => {
+                            style_file_line(line, &mut content, &mut ranges)
+                        }
+                        FinderKindHint::History => {
+                            style_history_line(line, &mut content, &mut ranges)
+                        }
                         FinderKindHint::Ripgrep => style_rg_line(line, &mut content, &mut ranges),
                         FinderKindHint::Sessions => {
                             style_session_line(line, &mut content, &mut ranges)
@@ -4246,6 +4255,32 @@ fn style_file_line(
         push_span(file, 0, content, ranges);
     } else {
         push_span(line, 0, content, ranges);
+    }
+}
+
+/// History picker line: "command\u{2003}[✗ N  ]dir" (see `history_row_text`
+/// in app.rs). The command in default fg, a failure's badge red, the
+/// directory dim. The em space is drawn as two plain spaces.
+fn style_history_line(
+    line: &str,
+    content: &mut String,
+    ranges: &mut Vec<(std::ops::Range<usize>, u8)>,
+) {
+    let Some(at) = line.rfind('\u{2003}') else {
+        push_span(line, 0, content, ranges);
+        return;
+    };
+    let (cmd, meta) = line.split_at(at);
+    push_span(cmd, 0, content, ranges);
+    if let Some(rest) = meta.strip_prefix("\u{2003}✗") {
+        // "✗ 1  ~/dir": the badge runs to the two spaces before the dir.
+        let end = rest.find("  ").map_or(rest.len(), |i| i + 2);
+        push_span("  ✗", 4, content, ranges);
+        push_span(&rest[..end], 4, content, ranges);
+        push_span(&rest[end..], 1, content, ranges);
+    } else {
+        push_span("  ", 1, content, ranges);
+        push_span(&meta['\u{2003}'.len_utf8()..], 1, content, ranges);
     }
 }
 

@@ -6,6 +6,33 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Added
+
+- **`⌘g r` finds a command you ran; `⌘g d` jumps to a directory.**
+  Searching history meant fzf's `Ctrl-R` over one shell's plaintext
+  `~/.zhistory`, which knows nothing of the other panes, and jumping
+  to a directory meant zoxide's picker, broot or yazi, each with its
+  own view. The daemon already parses every pane's output, prompt
+  marks included, so it now keeps the history itself: each command a
+  pane runs to completion, with where it ran, its exit status, when
+  and in which session, for panes no window is showing too. It goes
+  into the encrypted state with the layouts on the 5-second save
+  (never per command, never with the scrollback), 50 000 commands
+  kept. A command typed with a leading space is never recorded.
+  `⌘g r` (`history`) lists commands newest first, one row per distinct
+  line, a failure's status in red; Enter types the command at the
+  focused pane's prompt and `⇧Enter` runs it. `⌘g d` (`dirs`) ranks
+  the directories those commands ran in or `cd`'d to by zoxide's
+  frecency, skipping ones that are gone; Enter `cd`s the pane there.
+  Both type only into a shell sitting at its prompt by its own marks,
+  so a pick can't land in vim or a running command; otherwise they say
+  why and type nothing. `[shell] history = false` records nothing.
+  `clear history` in the palette forgets it; `clear all sessions`
+  doesn't, since the commands aren't the panes. `ply store export`
+  carries it; an import with `--replace` takes the export's history,
+  one into a state with no sessions merges it. Protocol 24: the
+  installer's in-place daemon swap brings it, shells keep running.
+
 ## [3.6.0] — 2026-11-17
 
 ### Security

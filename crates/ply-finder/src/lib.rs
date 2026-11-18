@@ -53,6 +53,16 @@ impl Finder {
         scored
     }
 
+    /// Like [`rank`](Self::rank), but matches that score the same keep the
+    /// order `items` came in. For lists whose order means something — the
+    /// history picker's newest-first, the directories' frecency — so a
+    /// query narrows the list instead of shuffling it.
+    pub fn rank_in_order(&mut self, items: &[String], pattern: &str) -> Vec<RankedMatch> {
+        let mut ranked = self.rank(items, pattern);
+        ranked.sort_unstable_by_key(|m| (std::cmp::Reverse(m.score), m.index));
+        ranked
+    }
+
     /// Like [`rank`](Self::rank) but also returns, per match, the sorted
     /// char indices in the item that the pattern matched — for highlighting.
     /// An empty pattern matches everything with no highlights.
@@ -281,6 +291,18 @@ mod tests {
         assert_eq!(r.len(), 3);
         assert_eq!(r[0].index, 0);
         assert_eq!(r[2].index, 2);
+    }
+
+    #[test]
+    fn rank_in_order_breaks_ties_by_position() {
+        let items: Vec<String> = (0..50).map(|i| format!("make test {i}")).collect();
+        let mut f = Finder::new();
+        let r = f.rank_in_order(&items, "make");
+        assert_eq!(r.len(), 50);
+        assert!(r.windows(2).all(|w| w[0].index < w[1].index), "{r:?}");
+        // A better match still wins over an earlier one.
+        let items: Vec<String> = vec!["xmxaxkxe".into(), "make".into()];
+        assert_eq!(f.rank_in_order(&items, "make")[0].index, 1);
     }
 
     #[test]

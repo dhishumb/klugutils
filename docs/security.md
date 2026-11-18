@@ -44,7 +44,7 @@ readable are fixed too.
 
 | Path | Holds |
 | --- | --- |
-| `state.db` (`-wal`, `-shm`) | every session's layout, cwds, pane names, and each pane's screen and scrollback; **encrypted** |
+| `state.db` (`-wal`, `-shm`) | every session's layout, cwds, pane names, and each pane's screen and scrollback; the shell command history (`[shell] history`, 50 000 commands with their directory and exit status); **encrypted** |
 | `state.db.bak-*` | what `ply store import --replace` replaced; encrypted the same way |
 | `db-key.age`, `db-key.age.recipient` | the state key sealed to your age recovery recipient, and which one |
 | `checkpoints/<name>/` | an encrypted copy of `state.db`, `config.toml`, `last_session`, `db-key.age` |

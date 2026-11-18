@@ -17,6 +17,6 @@ pub use color::{Color, NamedColor};
 pub use cursor::{CursorShape, CursorStyle};
 pub use grid::Grid;
 pub use mode::TermMode;
-pub use term::{KittyFormat, KittyImage, Term};
+pub use term::{FinishedCommand, KittyFormat, KittyImage, Term};
 
 pub use term::MouseMode;

@@ -271,6 +271,10 @@ pub struct Shell {
     /// Load ply's shell hooks (OSC 7 cwd, OSC 133 prompt marks) through a
     /// ZDOTDIR shim. zsh only for now.
     pub integration: bool,
+    /// Keep a log of the commands every pane runs (from those prompt
+    /// marks) in the encrypted state, for the history and directory
+    /// pickers. `false` records nothing and the pickers stay empty.
+    pub history: bool,
 }
 
 impl Default for Shell {
@@ -279,6 +283,7 @@ impl Default for Shell {
             program: None,
             login: cfg!(target_os = "macos"),
             integration: true,
+            history: true,
         }
     }
 }
@@ -537,6 +542,7 @@ struct RawShell {
     program: Option<String>,
     login: Option<bool>,
     integration: Option<bool>,
+    history: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -700,6 +706,9 @@ fn try_load(path: &std::path::Path) -> Result<Config, ConfigError> {
     }
     if let Some(i) = raw.shell.integration {
         cfg.shell.integration = i;
+    }
+    if let Some(h) = raw.shell.history {
+        cfg.shell.history = h;
     }
     if let Some(b) = raw.window.blur {
         cfg.window.blur = b.min(64);
@@ -1422,6 +1431,23 @@ preset = "zellij"
         assert_eq!(cfg.layout.masters, 1);
         std::fs::write(&path, "[font]\nsize = 15\n").unwrap();
         assert_eq!(load(&path).layout, Layout::default());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shell_history_defaults_on_and_can_be_turned_off() {
+        let dir = std::env::temp_dir().join(format!("ply-cfg-hist-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "[shell]\nlogin = false\n").unwrap();
+        assert!(load(&path).shell.history);
+        std::fs::write(&path, "[shell]\nhistory = false\n").unwrap();
+        let cfg = load(&path);
+        assert!(!cfg.shell.history);
+        assert!(
+            cfg.shell.integration,
+            "the rest of [shell] keeps its default"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

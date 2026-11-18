@@ -432,7 +432,9 @@ ply store seal               # seal the key to your recovery recipient now
   (12 characters or more) twice; copy the file over and run `ply store
   import move.plystate` there. Import refuses a state that already has
   sessions unless `--replace`, which keeps it aside as
-  `state.db.bak-<time>`. From a script, pipe the passphrase in as one
+  `state.db.bak-<time>`. The command history comes along: with
+  `--replace` it takes the place of this Mac's, into a state with no
+  sessions it is merged with the commands already there. From a script, pipe the passphrase in as one
   line: neither verb takes it from the command line or the environment.
 - **Recovery.** If `~/.config/dhishumb/recovery.pub` (or
   `DHISHUMB_RECOVERY_PUB`) names an age recipient, plyd keeps the key
@@ -515,8 +517,9 @@ changes. Frameworks like powerlevel10k keep working.
 The hooks emit the working directory (OSC 7) and prompt marks
 (OSC 133, with each command line on its output mark, percent-encoded
 the way kitty does it), which power prompt jumps, `copy output`,
-`fix last`, pickers opening in the right directory, the "only type at
-a prompt" guard, and the terminal context the AI sidecar receives.
+`fix last`, the history pickers, pickers opening in the right
+directory, the "only type at a prompt" guard, and the terminal
+context the AI sidecar receives.
 
 Turn it off with `[shell] integration = false`. For other shells,
 source `~/.ply/shell/ply.zsh` from an equivalent hook or emit the
@@ -525,6 +528,38 @@ you open; shells already running keep the hooks they started with.
 A new ply release brings new hooks the same way: the install's
 in-place daemon swap rewrites them, and new panes load them. Nothing
 needs the daemon restarted.
+
+### Command history and directories
+
+From those marks the daemon keeps a log of every command a pane runs
+to completion — the line, where it ran, its exit status, when, and in
+which session — for every pane, whether or not a window shows it. It
+is written to the encrypted state with the layouts, at most every
+5 seconds, and keeps the newest 50 000 commands. A command typed with
+a leading space is never recorded (zsh's `hist_ignore_space`).
+
+- **`⌘g r`** (`history`) lists commands newest first, one row per
+  distinct command line, with its directory and a red `✗ <status>`
+  when it failed; the side column shows the whole command. Typing
+  filters. Enter types it at the focused pane's prompt, ready to edit;
+  `⇧Enter` runs it.
+- **`⌘g d`** (`dirs`) lists the directories those commands ran in or
+  `cd`'d to, best first by zoxide's frecency (visits × 4 within the
+  hour, × 2 the day, × ½ the week, × ¼ after), leaving out ones that
+  no longer exist. Enter types `cd -- '<dir>'` and runs it.
+
+Either one types only into a shell sitting at its prompt by its own
+marks; on a pane running something, or one without shell integration,
+it types nothing and says why. What it types replaces whatever was
+half-typed on the line (`^Y` brings that back).
+
+`[shell] history = false` records nothing (applies at the next save,
+no restart) and the pickers say history is off. `clear history` in the
+palette forgets everything recorded; `clear all sessions` leaves the
+history alone, since the commands aren't the panes they ran in. The
+history is part of the state, so `ply store export` carries it (see
+[the encrypted state](#the-encrypted-state-ply-store) for how an
+import treats it).
 
 ## The command palette
 
@@ -563,6 +598,9 @@ scroll up|down|page up|page down|half up|half down|bottom
 prompt prev | prompt next
 copy output           copy the last command's output
 fix last              ask the AI pane for a corrected version of the last failed command
+history               every pane's commands, newest first (Enter types one, ⇧Enter runs it)
+dirs                  directories by frecency (Enter cds the pane there)
+clear history         forget the command history (sessions are untouched)
 files | open          file picker
 rg | grep             ripgrep picker
 ai | ai down          open the AI sidecar right / below

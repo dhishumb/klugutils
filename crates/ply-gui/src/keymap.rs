@@ -876,6 +876,39 @@ extends = "ply"
         );
     }
 
+    /// ⌘g r and ⌘g d open the history and directory pickers, in ply and
+    /// in zellij (which inherits `go`), and the generated help lists both.
+    #[test]
+    fn cmd_g_r_and_d_open_the_history_pickers() {
+        let normal = Action::Mode("normal".into());
+        for preset in ["ply", "zellij"] {
+            let km = Keymap::preset(preset);
+            assert_eq!(
+                km.lookup(Some("go"), &c("r")),
+                Some(&[Action::History, normal.clone()][..]),
+                "{preset}"
+            );
+            assert_eq!(
+                km.lookup(Some("go"), &c("d")),
+                Some(&[Action::Dirs, normal.clone()][..]),
+                "{preset}"
+            );
+        }
+        let go = Keymap::preset("ply")
+            .help_sections()
+            .into_iter()
+            .find(|(t, _)| t.starts_with("go mode"))
+            .expect("go mode section");
+        for (key, label) in [("r", "command history"), ("d", "recent directories")] {
+            assert!(
+                go.1.iter()
+                    .any(|(k, l)| k.eq_ignore_ascii_case(key) && l == label),
+                "{key}: {:?}",
+                go.1
+            );
+        }
+    }
+
     #[test]
     fn hints_collapse_aliases_and_hide_back() {
         let km = Keymap::preset("ply");
