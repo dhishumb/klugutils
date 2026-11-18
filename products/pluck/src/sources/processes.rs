@@ -2,6 +2,13 @@
 //! CPU so the hogs sit on top. Enter sends SIGTERM, ⌘⌫ SIGKILL; the panel
 //! stays open and refreshes. Pluck's own daemon is listed but never
 //! signalled from here.
+//!
+//! 3.31.3 ("plucks interface is feeling a little choppy"): `ps` runs on a
+//! worker thread, never on the drawing thread. A refresh is split in two:
+//! `lister` hands the thread the command (no `&mut self`), and `apply`
+//! takes its result back on the UI thread.
+
+use std::sync::Arc;
 
 use super::{Action, Source, SourceId};
 use crate::app::Row;
@@ -14,10 +21,15 @@ pub struct Proc {
     pub mem: f32,
 }
 
+/// What lists the processes, sorted by CPU: `ps` (`list_ps`), or a
+/// test's fake. Blocking; run on a worker thread.
+pub type Lister = Arc<dyn Fn() -> Result<Vec<Proc>, String> + Send + Sync>;
+
 pub struct ProcessSource {
     procs: Vec<Proc>,
     /// This process: refused as a target (`pluck daemon stop` is the way).
     own_pid: u32,
+    lister: Lister,
 }
 
 impl ProcessSource {
@@ -25,23 +37,38 @@ impl ProcessSource {
         ProcessSource {
             procs: Vec::new(),
             own_pid: std::process::id(),
+            lister: Arc::new(list_ps),
         }
     }
 
+    /// The given processes, which every refresh lists again (no `ps`).
     #[cfg(test)]
     pub fn with_procs(mut procs: Vec<Proc>, own_pid: u32) -> ProcessSource {
         sort_by_cpu(&mut procs);
-        ProcessSource { procs, own_pid }
+        let again = procs.clone();
+        ProcessSource {
+            procs,
+            own_pid,
+            lister: Arc::new(move || Ok(again.clone())),
+        }
     }
 
-    /// Re-run `ps`. On failure the list is emptied and the reason logged.
-    pub fn refresh(&mut self) {
-        match run_ps() {
-            Ok(text) => {
-                let mut procs = parse_ps(&text);
-                sort_by_cpu(&mut procs);
-                self.procs = procs;
-            }
+    /// A refresh's lister in place of `ps` (a test's fake).
+    #[cfg(test)]
+    pub fn set_lister(&mut self, lister: Lister) {
+        self.lister = lister;
+    }
+
+    /// The command half of a refresh, for a worker thread.
+    pub fn lister(&self) -> Lister {
+        self.lister.clone()
+    }
+
+    /// Take a refresh's result. On failure the list is emptied and the
+    /// reason logged.
+    pub fn apply(&mut self, listed: Result<Vec<Proc>, String>) {
+        match listed {
+            Ok(procs) => self.procs = procs,
             Err(e) => {
                 say!("processes: {e}");
                 self.procs.clear();
@@ -102,6 +129,13 @@ pub fn refusal(pid: u32, own_pid: u32) -> Option<String> {
 
 fn sort_by_cpu(procs: &mut [Proc]) {
     procs.sort_by(|a, b| b.cpu.total_cmp(&a.cpu));
+}
+
+/// This user's processes from `ps`, sorted by CPU. Blocking (about 30 ms).
+fn list_ps() -> Result<Vec<Proc>, String> {
+    let mut procs = parse_ps(&run_ps()?);
+    sort_by_cpu(&mut procs);
+    Ok(procs)
 }
 
 /// `ps` for this user's processes: pid, %cpu, %mem, executable path.

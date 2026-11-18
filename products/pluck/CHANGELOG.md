@@ -1,5 +1,32 @@
 # Changelog
 
+## v3.31.3 — 2026-11-17
+
+- **No command runs on the drawing thread while you browse.** "plucks
+  interface is feeling a little choppy. i dont think we have overloaded
+  it. but can you take a gander please". The cause: every 2 s while a
+  root search was typed, or while Processes or Windows was open, the
+  panel ran `ps` (about 30 ms) and Tatami's `list-windows --all --json`
+  and `list-monitors --json` (0 to 70 ms) on the thread that draws it,
+  so typing at the root froze the panel for 2 to 6 frames every 2 s.
+  - **Both now run on a worker thread.** The frame never waits: the old
+    list stays on screen until the new one arrives, then the panel
+    redraws. One of each runs at a time; a refresh due while one runs
+    waits for it.
+  - **The highlight stays on the same process or window** when the new
+    list arrives and it is still listed, as before. Opening Processes or
+    Windows shows the last list at once, if there is one, and starts at
+    the top.
+  - A failure is as before: the list is emptied, and Windows says why in
+    the footer (`tatami is not running`).
+  - **Also off the drawing thread:** opening Containers looked for Ply
+    (10 to 30 file checks) before it tidied old Ply sessions on a
+    thread; the lookup is on that thread now.
+- **A slow-frame line in `~/.pluck/pluck.log`.** Any frame of 50 ms or
+  more logs `slow frame 63 ms: rows 41 ms, draw 12 ms; 120 rows`: the
+  phases that took 1 ms or more, and the rows listed. At most one line a
+  second. The next "choppy" can be read from the log.
+
 ## v3.31.2 — 2026-11-17
 
 - **HTTP › Import curl: why a curl is not a flow.** "flow imports did not

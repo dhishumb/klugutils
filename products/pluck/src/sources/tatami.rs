@@ -4,8 +4,10 @@
 //!
 //! `tatami list-windows --all --json` gives the windows, `tatami
 //! list-monitors --json` the monitor names and order; both run on entry
-//! and every 2 s while the source is open (like Processes), with a short
-//! timeout so a wedged daemon cannot freeze the panel. Tatami takes a
+//! and every 2 s while the source is open (like Processes), on a worker
+//! thread (3.31.3, "plucks interface is feeling a little choppy": they
+//! took up to 70 ms on the drawing thread), with a short timeout so a
+//! wedged daemon cannot leave the list stale for long. Tatami takes a
 //! window id only on `focus`, so every action is `focus --window-id H`
 //! and then the follow-up (`close`, `move-node-to-workspace N`), run off
 //! the UI thread after the panel has hidden.
@@ -16,6 +18,7 @@ use std::ffi::OsStr;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -270,29 +273,57 @@ pub fn act(bin: &Path, handle: u64, then: TatamiThen) -> String {
     msg
 }
 
+/// The windows from `list-windows` and `list-monitors`, sorted (`parse`).
+/// Blocking (up to 70 ms; `LIST_TIMEOUT` each); run on a worker thread.
+pub fn list(bin: &Path) -> Result<Vec<Win>, String> {
+    let w = run(bin, &["list-windows", "--all", "--json"], LIST_TIMEOUT)?;
+    let m = run(bin, &["list-monitors", "--json"], LIST_TIMEOUT).ok();
+    parse(&w, m.as_deref())
+}
+
+/// What lists the windows: `list` on the CLI, or a test's fake.
+pub type Lister = Arc<dyn Fn() -> Result<Vec<Win>, String> + Send + Sync>;
+
 pub struct TatamiSource {
     bin: PathBuf,
     wins: Vec<Win>,
     /// Why the last listing failed (`tatami is not running`), for the footer.
     error: Option<String>,
+    lister: Lister,
 }
 
 impl TatamiSource {
     pub fn new(bin: PathBuf) -> TatamiSource {
+        let b = bin.clone();
         TatamiSource {
             bin,
             wins: Vec::new(),
             error: None,
+            lister: Arc::new(move || list(&b)),
         }
     }
 
+    /// The given windows, which every refresh lists again (no CLI).
     #[cfg(test)]
     pub fn with_windows(wins: Vec<Win>) -> TatamiSource {
+        let again = wins.clone();
         TatamiSource {
             bin: PathBuf::from("/nonexistent/tatami"),
             wins,
             error: None,
+            lister: Arc::new(move || Ok(again.clone())),
         }
+    }
+
+    /// A refresh's lister in place of the CLI (a test's fake).
+    #[cfg(test)]
+    pub fn set_lister(&mut self, lister: Lister) {
+        self.lister = lister;
+    }
+
+    /// The command half of a refresh, for a worker thread.
+    pub fn lister(&self) -> Lister {
+        self.lister.clone()
     }
 
     pub fn bin(&self) -> &Path {
@@ -303,18 +334,9 @@ impl TatamiSource {
         self.error.as_deref()
     }
 
-    /// Re-list the windows. On failure the list is emptied and the reason
-    /// kept for the footer (logged once per change of reason).
-    pub fn refresh(&mut self) {
-        let listed = run(
-            &self.bin,
-            &["list-windows", "--all", "--json"],
-            LIST_TIMEOUT,
-        )
-        .and_then(|w| {
-            let m = run(&self.bin, &["list-monitors", "--json"], LIST_TIMEOUT).ok();
-            parse(&w, m.as_deref())
-        });
+    /// Take a refresh's result. On failure the list is emptied and the
+    /// reason kept for the footer (logged once per change of reason).
+    pub fn apply(&mut self, listed: Result<Vec<Win>, String>) {
         match listed {
             Ok(wins) => {
                 self.wins = wins;

@@ -36,12 +36,15 @@ use crate::sources::env::KeyEditor;
 use crate::sources::http::edit::{AuthPick, EditField, EditState};
 use crate::sources::http::form::{self, Field};
 use crate::sources::http::{AS_SENT_KEY, SAVE_KEY};
+use crate::sources::processes::Proc;
 use crate::sources::root::{self, GroupId, Node};
+use crate::sources::tatami::Win;
 use crate::sources::{self, Action, ContainerOp, Registry, Source, SourceId, TatamiThen, menu};
 use crate::store::{self, Item, Kind, SlotItem};
 use crate::{Event, focus, notes, paste, terminal};
 
 mod editor;
+mod frames;
 mod jsonui;
 mod preview;
 mod repos;
@@ -701,7 +704,8 @@ const FOCUS_GRACE: Duration = Duration::from_millis(1000);
 /// is the click that brought it back (AppKit can report the focus a frame
 /// before the press).
 const FOCUS_CLICK: Duration = Duration::from_millis(300);
-/// How often the Processes source re-runs `ps` while it is open.
+/// How often the Processes source re-runs `ps` while it is open (and
+/// Tatami re-lists its windows), on a worker thread (3.31.3).
 const PROCESS_REFRESH: Duration = Duration::from_secs(2);
 /// How long a signal's result stays in the footer.
 const STATUS_FOR: Duration = Duration::from_secs(2);
@@ -820,10 +824,21 @@ pub struct PluckApp {
     selected: usize,
     scroll_to_selected: bool,
     focus_search: bool,
-    /// When the Processes source last ran `ps`.
+    /// When the Processes source last started `ps` (None: due now).
     processes_at: Option<Instant>,
-    /// When the Tatami source last listed the windows.
+    /// When the Tatami source last started listing the windows.
     tatami_at: Option<Instant>,
+    /// `ps` on its worker thread (3.31.3), one at a time.
+    ps_run: frames::OneRun<Result<Vec<Proc>, String>>,
+    /// Tatami's listing on its worker thread, one at a time.
+    tatami_run: frames::OneRun<Result<Vec<Win>, String>>,
+    /// The next `ps` result to land keeps the highlight on its process
+    /// (off for the first after Processes opens: it starts at the top).
+    ps_keep: bool,
+    /// As `ps_keep`, for Tatami's windows.
+    tatami_keep: bool,
+    /// Which slow frames are logged (3.31.3).
+    slow: frames::SlowFrames,
     /// The last signal's result, shown in the footer for `STATUS_FOR`.
     status: Option<(String, Instant)>,
     /// A detail view over the rows band (a tree source's leaf).
@@ -984,6 +999,11 @@ impl PluckApp {
             focus_search: false,
             processes_at: None,
             tatami_at: None,
+            ps_run: frames::OneRun::new(),
+            tatami_run: frames::OneRun::new(),
+            ps_keep: true,
+            tatami_keep: true,
+            slow: frames::SlowFrames::default(),
             status: None,
             detail: None,
             revealed: false,
@@ -1050,6 +1070,11 @@ impl PluckApp {
             focus_search: false,
             processes_at: None,
             tatami_at: None,
+            ps_run: frames::OneRun::new(),
+            tatami_run: frames::OneRun::new(),
+            ps_keep: true,
+            tatami_keep: true,
+            slow: frames::SlowFrames::default(),
             status: None,
             detail: None,
             revealed: false,
@@ -2187,26 +2212,70 @@ impl PluckApp {
         self.focus_search = true;
     }
 
-    /// Re-run `ps`. With `keep`, the highlight stays on the same process
-    /// when it is still there.
+    /// Re-run `ps` now (on its thread: `drive_lists` starts it, after
+    /// the one running, if any). With `keep`, the highlight stays on the
+    /// same process when the result lands and it is still there.
     fn refresh_processes(&mut self, keep: bool) {
-        let pid = if keep {
-            self.rows().get(self.selected).and_then(Row::pid)
-        } else {
-            None
-        };
-        self.registry.processes.refresh();
-        self.processes_at = Some(Instant::now());
-        if let Some(pid) = pid
-            && let Some(i) = self.rows().iter().position(|r| r.pid() == Some(pid))
+        self.processes_at = None;
+        self.ps_keep = keep;
+    }
+
+    /// Take the `ps` and Tatami results that landed, and start the ones
+    /// due (3.31.3: the commands run on worker threads, never here).
+    fn drive_lists(&mut self, ctx: &egui::Context) {
+        if let Some(listed) = self.ps_run.take() {
+            let pid = if self.ps_keep {
+                self.rows().get(self.selected).and_then(Row::pid)
+            } else {
+                None
+            };
+            self.ps_keep = true;
+            self.registry.processes.apply(listed);
+            if let Some(pid) = pid
+                && let Some(i) = self.rows().iter().position(|r| r.pid() == Some(pid))
+            {
+                self.selected = i;
+            }
+        }
+        if let Some(listed) = self.tatami_run.take() {
+            let handle = if self.tatami_keep {
+                self.rows().get(self.selected).and_then(Row::tatami_handle)
+            } else {
+                None
+            };
+            self.tatami_keep = true;
+            if let Some(t) = self.registry.tatami.as_mut() {
+                t.apply(listed);
+            }
+            if let Some(h) = handle
+                && let Some(i) = self
+                    .rows()
+                    .iter()
+                    .position(|r| r.tatami_handle() == Some(h))
+            {
+                self.selected = i;
+            }
+        }
+        if self.processes_due() {
+            let list = self.registry.processes.lister();
+            let wake = self.waker(ctx);
+            self.ps_run.start("ps", move || list(), move || wake());
+            self.processes_at = Some(Instant::now());
+        }
+        if self.tatami_due()
+            && let Some(list) = self.registry.tatami.as_ref().map(|t| t.lister())
         {
-            self.selected = i;
+            let wake = self.waker(ctx);
+            self.tatami_run
+                .start("tatami-list", move || list(), move || wake());
+            self.tatami_at = Some(Instant::now());
         }
     }
 
     /// `ps` is due: every `PROCESS_REFRESH` while Processes is open, and
     /// at the root while a search is typed (its hits include processes;
-    /// an empty root lists only the sources, so showing it runs no `ps`).
+    /// an empty root lists only the sources, so showing it runs no `ps`);
+    /// never while one still runs.
     fn processes_due(&self) -> bool {
         let wanted = match self.view {
             View::Root => !self.query.trim().is_empty(),
@@ -2215,32 +2284,18 @@ impl PluckApp {
         };
         self.visible
             && wanted
+            && !self.ps_run.busy()
             && self
                 .processes_at
                 .is_none_or(|t| t.elapsed() >= PROCESS_REFRESH)
     }
 
-    /// Re-list Tatami's windows, keeping the highlight on the same window
-    /// (with `keep`) when it is still there.
+    /// Re-list Tatami's windows now (on its thread, as `refresh_processes`),
+    /// keeping the highlight on the same window (with `keep`) when the
+    /// result lands and it is still there.
     fn refresh_tatami(&mut self, keep: bool) {
-        let handle = if keep {
-            self.rows().get(self.selected).and_then(Row::tatami_handle)
-        } else {
-            None
-        };
-        let Some(t) = self.registry.tatami.as_mut() else {
-            return;
-        };
-        t.refresh();
-        self.tatami_at = Some(Instant::now());
-        if let Some(h) = handle
-            && let Some(i) = self
-                .rows()
-                .iter()
-                .position(|r| r.tatami_handle() == Some(h))
-        {
-            self.selected = i;
-        }
+        self.tatami_at = None;
+        self.tatami_keep = keep;
     }
 
     /// The windows are due for a re-list: as for `ps` (`processes_due`).
@@ -2253,6 +2308,7 @@ impl PluckApp {
         self.visible
             && wanted
             && self.registry.tatami.is_some()
+            && !self.tatami_run.busy()
             && self
                 .tatami_at
                 .is_none_or(|t| t.elapsed() >= PROCESS_REFRESH)
@@ -7025,11 +7081,14 @@ impl PluckApp {
     /// `eframe::App::ui` (which configures the window first), the tests
     /// drive it with `Context::run_ui`, typed text and all.
     fn frame_ui(&mut self, root: &mut Ui) {
+        // 3.31.3: a frame of `frames::SLOW` or more says where it went.
+        let mut clock = frames::FrameClock::start();
         let ctx = root.ctx().clone();
         self.sync_config(&ctx);
         self.sync_snapshot();
         self.sync_notes();
         self.receive_thumbs(&ctx);
+        clock.mark("sync");
 
         while let Ok(ev) = self.rx.try_recv() {
             self.handle_event(&ctx, ev);
@@ -7039,37 +7098,41 @@ impl PluckApp {
         // app is handled as such (the hotkey for the editor brings it
         // back rather than closing it).
         self.track_focus(&ctx);
+        clock.mark("events");
 
-        if self.processes_due() {
-            self.refresh_processes(true);
-        }
-        if self.tatami_due() {
-            self.refresh_tatami(true);
-        }
+        self.drive_lists(&ctx);
         self.drive_containers(&ctx);
         self.track_query();
         self.drive_trees(&ctx);
         self.drive_form(&ctx);
         self.drive_edit(&ctx);
+        clock.mark("drive");
 
         let items = self.rows();
         self.selected = self.selected.min(items.len().saturating_sub(1));
+        clock.mark("rows");
         self.sync_json();
         self.handle_keys(&ctx, &items);
         self.sync_json();
-        // Keys can hide the panel or leave the source: stop listing now.
+        clock.mark("keys");
+        // Keys can hide the panel or leave the source: stop listing now;
+        // or open Processes or Windows: list them now.
+        self.drive_lists(&ctx);
         self.drive_containers(&ctx);
         self.drive_trees(&ctx);
         self.drive_form(&ctx);
         self.drive_edit(&ctx);
+        clock.mark("drive again");
         // Keys can change what the list shows (view, section, mode, Settings).
         let items = if self.visible { self.rows() } else { items };
         self.selected = self.selected.min(items.len().saturating_sub(1));
+        clock.mark("rows again");
         if self.visible && self.in_note() {
             self.note_autosave(&ctx);
             self.note_reload();
         }
         self.sync_preview(&ctx, &items);
+        clock.mark("preview");
         if let Some((msg, went)) = self.outside_said.lock().ok().and_then(|mut s| s.take()) {
             self.status = Some((msg, Instant::now()));
             // The editor opened (a Ply pane, TextEdit): it has the user now.
@@ -7079,6 +7142,7 @@ impl PluckApp {
             }
         }
         self.fit_to_content(&ctx, self.list_len(items.len()));
+        clock.mark("fit");
 
         let pal = self.palette(&ctx);
         let frame_style = egui::Frame::new()
@@ -7189,6 +7253,11 @@ impl PluckApp {
             });
             let every = if running { 100 } else { 250 };
             ctx.request_repaint_after(Duration::from_millis(every));
+        }
+        clock.mark("draw");
+        let (took, phases) = clock.done();
+        if let Some(line) = self.slow.line(Instant::now(), took, &phases, items.len()) {
+            say!("{line}");
         }
     }
 }
@@ -11164,10 +11233,8 @@ mod tests {
         // Typing: the search rows, still no call until Enter.
         frame(&mut app, &ctx, vec![egui::Event::Text("ab".into())]);
         assert_eq!(ermine_calls(&cli), marks);
-        // The root's hits include real processes (`ps`): one named like
-        // this test binary (`pluck-<hash>`) can hold "ab". List them now
-        // (not again for 2 s) and take the search row by its text.
-        app.refresh_processes(false);
+        // The root's hits include processes (3.31.3: the test registry's
+        // fakes, no `ps`); take the search row by its text.
         app.selected = texts(&app)
             .iter()
             .position(|t| t == "Search Google: ab")
@@ -12661,5 +12728,181 @@ mod tests {
         assert!(!t.contains("Not a flow"), "{t}");
         let old = include_str!("sources/testdata/kludge-8.3.1-spec-import-dropped.json");
         assert_eq!(curl_preview(old).unwrap().near, None);
+    }
+
+    // ───────── 3.31.3: `ps` and Tatami off the drawing thread ─────────
+
+    /// A lister that counts its calls and blocks each one until the test
+    /// sends on the gate, then lists what `next` holds (a fake `ps` or
+    /// Tatami: nothing real is listed, signalled or moved).
+    #[allow(clippy::type_complexity)]
+    fn gated<T: Clone + Send + 'static>(
+        first: Result<Vec<T>, String>,
+    ) -> (
+        Arc<dyn Fn() -> Result<Vec<T>, String> + Send + Sync>,
+        Sender<()>,
+        Arc<AtomicUsize>,
+        Arc<std::sync::Mutex<Result<Vec<T>, String>>>,
+    ) {
+        let (gate, wait) = mpsc::channel::<()>();
+        let wait = std::sync::Mutex::new(wait);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let next = Arc::new(std::sync::Mutex::new(first));
+        let (c, n) = (calls.clone(), next.clone());
+        let list = Arc::new(move || {
+            c.fetch_add(1, Ordering::SeqCst);
+            let _ = wait.lock().unwrap().recv();
+            n.lock().unwrap().clone()
+        });
+        (list, gate, calls, next)
+    }
+
+    fn proc(pid: u32, name: &str, cpu: f32) -> Proc {
+        Proc {
+            pid,
+            name: name.into(),
+            cpu,
+            mem: 0.1,
+        }
+    }
+
+    fn win(handle: u64, app: &str) -> Win {
+        Win {
+            handle,
+            app: app.into(),
+            title: String::new(),
+            workspace: "1".into(),
+            monitor: "Built-in".into(),
+            monitor_index: 1,
+            focused: false,
+            minimized: false,
+        }
+    }
+
+    #[test]
+    fn ps_runs_on_a_thread_one_at_a_time_and_keeps_the_highlight() {
+        let ctx = egui::Context::default();
+        let mut app = PluckApp::for_test(registry());
+        let (list, gate, calls, next) = gated(Ok(vec![
+            proc(77, "vim", 9.0),
+            proc(42, "zsh", 5.0),
+            proc(731, "Safari", 0.5),
+        ]));
+        app.registry.processes.set_lister(list);
+        app.enter_view(View::open(SourceId::Processes, 0, false));
+        // The frame starts `ps` and returns while the fake is blocked.
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(app.ps_run.busy());
+        assert_eq!(texts(&app), ["Safari", "zsh"], "the old list stays");
+        // A due tick while it runs starts nothing.
+        app.processes_at = Some(Instant::now() - PROCESS_REFRESH * 2);
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "one at a time");
+        // It lands: the new list; the first after opening starts at the
+        // top. The tick that was due starts the next `ps` then.
+        gate.send(()).unwrap();
+        frames_until(&mut app, &ctx, |a| texts(a)[0] == "vim");
+        assert_eq!(texts(&app), ["vim", "zsh", "Safari"]);
+        assert_eq!(app.selected, 0);
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "the due tick, now");
+        assert!(app.ps_run.busy());
+        // The highlight goes to zsh while that one runs; it is kept on
+        // zsh when the result lands, though zsh moves down.
+        key(&mut app, &ctx, Key::ArrowDown);
+        assert_eq!(texts(&app)[app.selected], "zsh");
+        *next.lock().unwrap() = Ok(vec![
+            proc(77, "vim", 9.0),
+            proc(88, "top", 4.0),
+            proc(731, "Safari", 0.5),
+            proc(42, "zsh", 0.1),
+        ]);
+        gate.send(()).unwrap();
+        frames_until(&mut app, &ctx, |a| texts(a).len() == 4);
+        assert_eq!(texts(&app), ["vim", "top", "Safari", "zsh"]);
+        assert_eq!(texts(&app)[app.selected], "zsh", "the same pid");
+        assert_eq!(app.rows()[app.selected].pid(), Some(42));
+    }
+
+    #[test]
+    fn a_ps_failure_empties_the_list() {
+        let ctx = egui::Context::default();
+        let mut app = PluckApp::for_test(registry());
+        let (list, gate, _, _) = gated::<Proc>(Err("ps failed: no".into()));
+        app.registry.processes.set_lister(list);
+        app.enter_view(View::open(SourceId::Processes, 0, false));
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(texts(&app).len(), 2, "still the old list");
+        gate.send(()).unwrap();
+        frames_until(&mut app, &ctx, |a| texts(a).is_empty());
+        assert_eq!(app.empty_message(), "No processes.");
+    }
+
+    #[test]
+    fn tatami_lists_on_a_thread_and_keeps_the_window() {
+        let ctx = egui::Context::default();
+        let mut reg = registry();
+        reg.tatami = Some(crate::sources::TatamiSource::with_windows(vec![
+            win(1, "Code"),
+            win(2, "Ermine"),
+        ]));
+        let mut app = PluckApp::for_test(reg);
+        let (list, gate, calls, next) = gated(Ok(vec![win(1, "Code"), win(2, "Ermine")]));
+        app.registry.tatami.as_mut().unwrap().set_lister(list);
+        app.enter_view(View::open(SourceId::Tatami, 0, false));
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        app.tatami_at = Some(Instant::now() - PROCESS_REFRESH * 2);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "one at a time");
+        gate.send(()).unwrap();
+        frames_until(&mut app, &ctx, |a| !a.tatami_run.busy());
+        key(&mut app, &ctx, Key::ArrowDown);
+        assert_eq!(app.rows()[app.selected].tatami_handle(), Some(2));
+        // A window opens above it: the highlight stays on Ermine.
+        *next.lock().unwrap() = Ok(vec![win(3, "Plyterm"), win(1, "Code"), win(2, "Ermine")]);
+        app.tatami_at = Some(Instant::now() - PROCESS_REFRESH * 2);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        gate.send(()).unwrap();
+        frames_until(&mut app, &ctx, |a| texts(a).len() == 3);
+        assert_eq!(texts(&app), ["Plyterm", "Code", "Ermine"]);
+        assert_eq!(app.rows()[app.selected].tatami_handle(), Some(2));
+        // A failure: the list emptied, the reason in the footer as before.
+        *next.lock().unwrap() = Err("tatami is not running".into());
+        app.tatami_at = Some(Instant::now() - PROCESS_REFRESH * 2);
+        frame(&mut app, &ctx, vec![]);
+        gate.send(()).unwrap();
+        frames_until(&mut app, &ctx, |a| texts(a).is_empty());
+        assert_eq!(app.footer_text(), "tatami is not running");
+        assert_eq!(app.empty_message(), "tatami is not running");
+    }
+
+    #[test]
+    fn typing_at_the_root_still_lists_processes_and_windows() {
+        let ctx = egui::Context::default();
+        let mut reg = registry();
+        reg.tatami = Some(crate::sources::TatamiSource::with_windows(vec![win(
+            9, "Safari",
+        )]));
+        let mut app = PluckApp::for_test(reg);
+        app.enter_view(View::Root);
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![egui::Event::Text("safari".into())]);
+        assert_eq!(app.query, "safari");
+        // The listings went to their threads (the fakes list the same).
+        frames_until(&mut app, &ctx, |a| {
+            a.processes_at.is_some()
+                && a.tatami_at.is_some()
+                && !a.ps_run.busy()
+                && !a.tatami_run.busy()
+        });
+        let rows = app.rows();
+        assert!(rows.iter().any(|r| r.pid() == Some(731)), "{rows:?}");
+        assert!(
+            rows.iter().any(|r| r.tatami_handle() == Some(9)),
+            "{rows:?}"
+        );
     }
 }
