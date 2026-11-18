@@ -120,6 +120,12 @@ pub async fn find(
     }
 }
 
+/// Whether Jira itself is set (a *jira url* and a *jira token*): what a
+/// search needs. The story API alone is not enough.
+pub fn jira_ready(cfg: &WorkConfig) -> bool {
+    !cfg.jira_url.trim().is_empty() && !cfg.jira_token.trim().is_empty()
+}
+
 /// The Jira site and a token, or the exit-3 error naming what is missing.
 fn jira_site(cfg: &WorkConfig, r: Option<&JiraRef>) -> Result<String, FindError> {
     let none = JiraRef {

@@ -37,8 +37,12 @@ pub struct Workspace {
     /// The work half: stories and the running agent session.
     pub stories: Vec<Story>,
     pub sel_story: usize,
-    /// The stories sidebar's focus / cursor.
+    /// The stories sidebar's focus / cursor. `sel_story` runs over the
+    /// stored stories and then [`Workspace::mine_rows`]: past the stored
+    /// ones the cursor is on a Jira row and [`Workspace::story`] is `None`.
     pub wside: SideState,
+    /// Your open Jira issues (`story find @me`) for the stories sidebar.
+    pub mine: Mine,
     /// The agent session (one at a time), for whichever story started it.
     pub agent: Option<AgentState>,
     /// What [`Workspace::poll_store`] last saw of the store.
@@ -79,6 +83,30 @@ impl Default for SideState {
 
 pub type Shared = Rc<RefCell<Workspace>>;
 
+/// Your open Jira issues as the stories sidebar lists them: asked once
+/// when a stories tab first shows (`Unasked` → `Loading`), again on `f`.
+#[derive(Clone, Debug, Default)]
+pub struct Mine {
+    pub state: MineState,
+    /// The last answer, newest updated first; kept while a refresh is
+    /// out, dropped on a failure.
+    pub rows: Vec<crate::work::find::Found>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum MineState {
+    /// Not asked yet: the first render of a stories tab asks.
+    #[default]
+    Unasked,
+    /// Jira is not set (no *jira url* or no *jira token*): no group,
+    /// no call.
+    Off,
+    Loading,
+    Ready,
+    /// Why the last ask failed, one line (shown dim in the group).
+    Failed(String),
+}
+
 impl Workspace {
     /// Open the default store, take the instance lock, load everything.
     pub fn open() -> anyhow::Result<Self> {
@@ -105,6 +133,7 @@ impl Workspace {
             stories: Vec::new(),
             sel_story: 0,
             wside: SideState::default(),
+            mine: Mine::default(),
             agent: None,
             watch: StoreWatch::default(),
         };
@@ -190,8 +219,12 @@ impl Workspace {
         let n_apps = self.project().map(|p| p.apps.len()).unwrap_or(0);
         self.sel_app = self.sel_app.min(n_apps.saturating_sub(1));
         let story = self.story().map(|s| (s.id, s.key.clone()));
+        let jira_row = self.mine_selected().map(|f| f.key.clone());
         self.stories = self.db.list_stories()?;
-        if let Some((id, key)) = story
+        if let Some(key) = jira_row {
+            // Still a Jira row, or stored now (added): the cursor follows it.
+            self.select_key(&key);
+        } else if let Some((id, key)) = story
             && let Some(i) = self
                 .stories
                 .iter()
@@ -200,7 +233,7 @@ impl Workspace {
         {
             self.sel_story = i;
         }
-        self.sel_story = self.sel_story.min(self.stories.len().saturating_sub(1));
+        self.sel_story = self.sel_story.min(self.story_rows().saturating_sub(1));
         Ok(())
     }
 
@@ -208,10 +241,94 @@ impl Workspace {
         self.stories.get(self.sel_story)
     }
 
+    /// The rows of the stories sidebar's cursor: the stored stories,
+    /// then the Jira rows.
+    pub fn story_rows(&self) -> usize {
+        self.stories.len() + self.mine_rows().len()
+    }
+
+    /// Your open Jira issues not stored yet, in Jira's order.
+    pub fn mine_rows(&self) -> Vec<&crate::work::find::Found> {
+        self.mine
+            .rows
+            .iter()
+            .filter(|f| {
+                !self
+                    .stories
+                    .iter()
+                    .any(|s| s.key.eq_ignore_ascii_case(&f.key))
+            })
+            .collect()
+    }
+
+    /// The Jira row under the cursor, if it is on one.
+    pub fn mine_selected(&self) -> Option<&crate::work::find::Found> {
+        let i = self.sel_story.checked_sub(self.stories.len())?;
+        self.mine_rows().get(i).copied()
+    }
+
     pub fn select_story(&mut self, i: usize) {
-        if i < self.stories.len() {
+        if i < self.story_rows() {
             self.sel_story = i;
         }
+    }
+
+    /// Put the cursor on `key`, stored or a Jira row; `false` when
+    /// neither lists it.
+    pub fn select_key(&mut self, key: &str) -> bool {
+        let at = self
+            .stories
+            .iter()
+            .position(|s| s.key.eq_ignore_ascii_case(key))
+            .or_else(|| {
+                self.mine_rows()
+                    .iter()
+                    .position(|f| f.key.eq_ignore_ascii_case(key))
+                    .map(|i| i + self.stories.len())
+            });
+        if let Some(i) = at {
+            self.sel_story = i;
+        }
+        at.is_some()
+    }
+
+    /// Ask Jira for your open issues on the engine (no engine: tests,
+    /// headless, nothing is asked). Jira not set: `Off`, no call.
+    pub fn ask_mine(&mut self) {
+        if !crate::work::find::jira_ready(&self.cfg.work) {
+            self.mine = Mine {
+                state: MineState::Off,
+                rows: Vec::new(),
+            };
+            return;
+        }
+        self.mine.state = MineState::Loading;
+        if let Some(e) = &self.engine {
+            e.find_mine(self.cfg.work.clone());
+        }
+    }
+
+    /// Jira's answer: the rows (the cursor stays on the row it was on)
+    /// or why not.
+    pub fn got_mine(&mut self, result: &Result<Vec<crate::work::find::Found>, String>) {
+        let on = self.mine_selected().map(|f| f.key.clone());
+        match result {
+            Ok(rows) => {
+                self.mine.rows = rows.clone();
+                self.mine.state = MineState::Ready;
+            }
+            Err(why) => {
+                tracing::info!("your Jira stories: {why}");
+                self.mine.rows.clear();
+                self.mine.state = MineState::Failed(why.clone());
+            }
+        }
+        if let Some(k) = on
+            && !self.select_key(&k)
+        {
+            self.sel_story = self.stories.len().saturating_sub(1);
+        }
+        self.sel_story = self.sel_story.min(self.story_rows().saturating_sub(1));
     }
 
     /// The agent session, if it belongs to the selected story.

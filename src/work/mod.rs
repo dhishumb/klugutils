@@ -113,6 +113,11 @@ pub enum WorkEvent {
         key: String,
         result: Result<jira::Fetched, String>,
     },
+    /// Your open Jira issues for the stories sidebar (`find` with
+    /// `@me`), or why there are none to show.
+    Mine {
+        result: Result<Vec<find::Found>, String>,
+    },
     /// `git clone` for a story finished; `Ok` is the new path.
     Cloned {
         story_id: i64,

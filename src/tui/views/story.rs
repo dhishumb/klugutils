@@ -321,6 +321,31 @@ impl View<Msg> for StoryView {
         let ws = self.ws.borrow();
         let area = with_notice(f, area, &ws, theme);
         let Some(story) = ws.story() else {
+            if let Some(j) = ws.mine_selected() {
+                // A Jira row: what Jira said, and how to go on.
+                let block = Block::bordered()
+                    .title(crate::tui::text::truncate(
+                        &format!(" {} · {} ", j.key, j.status.as_deref().unwrap_or("-")),
+                        area.width.saturating_sub(2) as usize,
+                    ))
+                    .border_style(Style::default().fg(theme.muted));
+                let muted = Style::default().fg(theme.muted);
+                f.render_widget(
+                    ratatui::widgets::Paragraph::new(vec![
+                        Line::from(j.summary.clone()),
+                        Line::from(""),
+                        Line::from(Span::styled("in your Jira, not added yet", muted)),
+                        Line::from(Span::styled(
+                            "Enter or a in the list adds it; then s picks it up",
+                            muted,
+                        )),
+                    ])
+                    .wrap(ratatui::widgets::Wrap { trim: false })
+                    .block(block),
+                    area,
+                );
+                return;
+            }
             empty_hint(
                 f,
                 area,
