@@ -120,6 +120,12 @@ pub async fn find(
     }
 }
 
+/// Whether Jira itself is set (a *jira url* and a *jira token*): what a
+/// search needs. The story API alone is not enough.
+pub fn jira_ready(cfg: &WorkConfig) -> bool {
+    !cfg.jira_url.trim().is_empty() && !cfg.jira_token.trim().is_empty()
+}
+
 /// The Jira site and a token, or the exit-3 error naming what is missing.
 fn jira_site(cfg: &WorkConfig, r: Option<&JiraRef>) -> Result<String, FindError> {
     let none = JiraRef {
@@ -382,12 +388,10 @@ fn row(site: &str, v: &serde_json::Value) -> Found {
 
 /// Jira's `2026-11-10T12:34:56.000+0000` → `2026-11-10T12:34:56Z`.
 fn rfc3339(s: &str) -> String {
-    chrono::DateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f%z")
-        .or_else(|_| chrono::DateTime::parse_from_rfc3339(s))
-        .map(|d| {
-            d.with_timezone(&chrono::Utc)
-                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-        })
+    jiff::fmt::strtime::parse("%Y-%m-%dT%H:%M:%S%.f%z", s)
+        .and_then(|t| t.to_timestamp())
+        .or_else(|_| s.parse::<jiff::Timestamp>())
+        .map(|t| t.strftime("%Y-%m-%dT%H:%M:%SZ").to_string())
         .unwrap_or_else(|_| s.to_string())
 }
 

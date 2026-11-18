@@ -168,7 +168,7 @@ impl DashboardView {
             return;
         };
         let dir = self.ws.borrow().db.root().join("logs").join("saved");
-        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+        let stamp = jiff::ZonedDateTime::now().strftime("%Y%m%d-%H%M%S");
         let path = dir.join(format!("{stem}-{stamp}.log"));
         let tx = self.tx.clone();
         std::thread::spawn(move || {

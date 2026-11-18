@@ -664,7 +664,9 @@ impl Db {
 
 /// RFC 3339 UTC now, the timestamp format used throughout the store.
 pub fn now() -> String {
-    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    jiff::Timestamp::now()
+        .strftime("%Y-%m-%dT%H:%M:%SZ")
+        .to_string()
 }
 
 fn hostname() -> String {
@@ -689,6 +691,14 @@ pub fn pid_alive(pid: i64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn now_is_rfc3339_utc_to_the_second() {
+        let n = now();
+        assert_eq!(n.len(), 20, "{n}");
+        assert!(n.ends_with('Z') && n.as_bytes()[10] == b'T', "{n}");
+        assert!(n.parse::<jiff::Timestamp>().is_ok(), "{n}");
+    }
 
     #[test]
     fn open_tightens_a_world_readable_root() {

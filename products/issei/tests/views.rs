@@ -1647,3 +1647,178 @@ fn run_picker_saves_loads_and_deletes_profiles() {
     let text = frame(&mut v, 120, 30);
     assert!(!text.contains("dev             "), "{text}");
 }
+
+/// `issei fake story` (its Jira half): the child, killed on drop, and
+/// its base URL.
+struct FakeJira(std::process::Child, String);
+
+impl Drop for FakeJira {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn fake_jira() -> FakeJira {
+    use std::io::{BufRead, BufReader};
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_issei"))
+        .args(["fake", "story", "--port", "0"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("fake server");
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let port = line.trim().rsplit(' ').next().unwrap().to_string();
+    FakeJira(child, format!("http://127.0.0.1:{port}"))
+}
+
+fn is_mine(m: &Msg) -> bool {
+    matches!(m, Msg::Work(issei::work::WorkEvent::Mine { .. }))
+}
+
+/// The stories sidebar lists your open Jira issues (`find @me`) under
+/// the stored ones, asked on the engine when the tab first shows; Enter
+/// on one adds it as `a` with its key does and selects it; `f` asks
+/// again; a refused token is one dim line, never a dialog.
+#[test]
+fn story_tab_lists_your_open_jira_stories_and_enter_adds_one() {
+    use issei::{
+        model::Story,
+        tui::{engine::Engine, workspace::MineState},
+        work::WorkEvent,
+    };
+    let fake = fake_jira();
+    let (_d, ws) = workspace();
+    let bus: EventBus<Msg> = EventBus::new();
+    {
+        let mut w = ws.borrow_mut();
+        let root = w.db.root().to_path_buf();
+        w.engine = Some(Engine::start(bus.sender(), root).unwrap());
+        w.cfg.work.jira_url = fake.1.clone();
+        w.cfg.work.jira_user = "fake-user".into();
+        w.cfg.work.jira_token = "fake-jira-token".into();
+        let mut s = Story::new("LOCAL-1");
+        s.summary = "Stored first".into();
+        w.db.insert_story(&mut s).unwrap();
+        w.reload().unwrap();
+    }
+    let mut tab = StoryTab::new(
+        ws.clone(),
+        bus.sender(),
+        Box::new(StoryView::new(ws.clone(), bus.sender())),
+        true,
+    );
+    // The first render asks; the stored story shows at once.
+    let text = frame(&mut tab, 100, 24);
+    assert_eq!(ws.borrow().mine.state, MineState::Loading);
+    assert!(
+        text.contains("LOCAL-1") && text.contains("asking Jira"),
+        "{text}"
+    );
+    pump_until(&bus, &mut tab, is_mine);
+    let text = frame(&mut tab, 100, 24);
+    // Open ones only (PAY-2 is done), newest updated first.
+    assert!(text.contains("your Jira"), "{text}");
+    let (p4, p1) = (text.find("PAY-4").unwrap(), text.find("PAY-1").unwrap());
+    assert!(p4 < p1 && !text.contains("PAY-2"), "{text}");
+    assert!(text.contains("+ PAY-1        In Progr"), "{text}");
+    assert_eq!(ws.borrow().story_rows(), 3);
+    assert_eq!(ws.borrow().sel_story, 0, "the cursor stayed on LOCAL-1");
+
+    // j onto PAY-4: no stored story; the pane says how to go on.
+    tab.on_key(key('j'));
+    assert!(ws.borrow().story().is_none());
+    assert_eq!(ws.borrow().mine_selected().unwrap().key, "PAY-4");
+    let text = frame(&mut tab, 100, 24);
+    assert!(
+        text.contains("Issue PAY-4 from the fake Jira") && text.contains("not added yet"),
+        "{text}"
+    );
+    // Enter adds it (fetched like `a PAY-4`) and selects it; it leaves
+    // the Jira group.
+    tab.on_key(code(KeyCode::Enter));
+    assert_eq!(
+        ws.borrow().story().map(|s| s.key.clone()).as_deref(),
+        Some("PAY-4")
+    );
+    pump_until(
+        &bus,
+        &mut tab,
+        |m| matches!(m, Msg::Work(WorkEvent::Fetched { key, .. }) if key == "PAY-4"),
+    );
+    let s = ws.borrow().db.get_story("PAY-4").unwrap().unwrap();
+    assert_eq!(s.summary, "Story PAY-4 from the fake Jira");
+    let rows: Vec<String> = ws
+        .borrow()
+        .mine_rows()
+        .iter()
+        .map(|f| f.key.clone())
+        .collect();
+    assert_eq!(rows, ["PAY-1"]);
+    assert_eq!(ws.borrow().story_rows(), 3);
+
+    // A refused token: `f` asks again, one dim line, no dialog.
+    ws.borrow_mut().cfg.work.jira_token = "wrong".into();
+    ws.borrow_mut().wside.focus = true;
+    tab.on_key(key('f'));
+    pump_until(&bus, &mut tab, is_mine);
+    assert!(matches!(ws.borrow().mine.state, MineState::Failed(_)));
+    assert!(tab.take_overlay().is_none(), "never a dialog");
+    let text = frame(&mut tab, 100, 24);
+    assert!(
+        text.contains("Jira: Jira refused") && !text.contains("PAY-1 "),
+        "{text}"
+    );
+    // Fixed: `f` brings the rows back.
+    ws.borrow_mut().cfg.work.jira_token = "fake-jira-token".into();
+    tab.on_key(key('f'));
+    pump_until(&bus, &mut tab, is_mine);
+    assert_eq!(ws.borrow().mine.state, MineState::Ready);
+    assert!(frame(&mut tab, 100, 24).contains("PAY-1"));
+}
+
+/// With only the story API set (no Jira token) the group never shows
+/// and Jira is never asked; turning Jira on in Settings asks.
+#[test]
+fn story_tab_with_only_the_story_api_makes_no_jira_call() {
+    use issei::tui::workspace::MineState;
+    let (_d, ws) = workspace();
+    let bus: EventBus<Msg> = EventBus::new();
+    {
+        let mut w = ws.borrow_mut();
+        w.cfg.work.story_api_url = "http://127.0.0.1:9/story".into();
+        w.cfg.work.jira_url = "http://127.0.0.1:9".into();
+    }
+    let mut tab = StoryTab::new(
+        ws.clone(),
+        bus.sender(),
+        Box::new(StoryView::new(ws.clone(), bus.sender())),
+        true,
+    );
+    let text = frame(&mut tab, 100, 24);
+    assert_eq!(ws.borrow().mine.state, MineState::Off);
+    assert!(
+        text.contains("no stories") && !text.contains("your Jira"),
+        "{text}"
+    );
+    assert!(bus.try_recv().is_none(), "nothing was asked");
+    tab.on_key(key('f'));
+    assert_eq!(ws.borrow().mine.state, MineState::Off);
+    assert!(
+        ws.borrow()
+            .notice
+            .as_deref()
+            .unwrap()
+            .contains("work: jira token"),
+        "{:?}",
+        ws.borrow().notice
+    );
+    // A token set since (Settings): the next render asks (no engine
+    // here, so it stays Loading).
+    ws.borrow_mut().cfg.work.jira_token = "t".into();
+    frame(&mut tab, 100, 24);
+    assert_eq!(ws.borrow().mine.state, MineState::Loading);
+}

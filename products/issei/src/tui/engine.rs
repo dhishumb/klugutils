@@ -62,6 +62,20 @@ impl Engine {
         });
     }
 
+    /// Your open Jira issues (`story find @me`, the same search) in the
+    /// background, for the stories sidebar.
+    pub fn find_mine(&self, cfg: WorkConfig) {
+        use crate::work::find;
+        let tx = self.tx.clone();
+        let store = self.store_root.clone();
+        self.rt.spawn(async move {
+            let result = find::find(&cfg, &find::Query::Me, false, Some(&store))
+                .await
+                .map_err(|e| e.to_string());
+            tx.app(Msg::Work(WorkEvent::Mine { result }));
+        });
+    }
+
     /// `git clone url` under `into`, for a story.
     pub fn clone_repo(&self, story_id: i64, url: String, into: PathBuf) {
         let tx = self.tx.clone();
