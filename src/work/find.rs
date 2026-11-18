@@ -388,12 +388,10 @@ fn row(site: &str, v: &serde_json::Value) -> Found {
 
 /// Jira's `2026-11-10T12:34:56.000+0000` → `2026-11-10T12:34:56Z`.
 fn rfc3339(s: &str) -> String {
-    chrono::DateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f%z")
-        .or_else(|_| chrono::DateTime::parse_from_rfc3339(s))
-        .map(|d| {
-            d.with_timezone(&chrono::Utc)
-                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-        })
+    jiff::fmt::strtime::parse("%Y-%m-%dT%H:%M:%S%.f%z", s)
+        .and_then(|t| t.to_timestamp())
+        .or_else(|_| s.parse::<jiff::Timestamp>())
+        .map(|t| t.strftime("%Y-%m-%dT%H:%M:%SZ").to_string())
         .unwrap_or_else(|_| s.to_string())
 }
 

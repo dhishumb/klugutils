@@ -56,7 +56,7 @@ impl CachedToken {
 
 /// Unix seconds now.
 pub fn now_secs() -> i64 {
-    chrono::Utc::now().timestamp()
+    jiff::Timestamp::now().as_second()
 }
 
 impl Db {

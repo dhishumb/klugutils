@@ -167,7 +167,7 @@ pub fn import(
         if let Ok(old) = super::open_encrypted(&path, &k) {
             let _ = old.pragma_update(None, "wal_checkpoint", "TRUNCATE");
         }
-        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+        let stamp = jiff::ZonedDateTime::now().strftime("%Y%m%d-%H%M%S");
         let aside = path.with_extension(format!("db.replaced-{stamp}"));
         std::fs::rename(&path, &aside)?;
         for side in ["-wal", "-shm"] {

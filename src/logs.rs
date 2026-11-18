@@ -14,7 +14,7 @@ use std::{
     time::Duration,
 };
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 pub const KEEP: Duration = Duration::from_secs(60 * 60);
 pub const KEEP_ERRORS: Duration = Duration::from_secs(24 * 60 * 60);
@@ -29,11 +29,8 @@ pub struct Trimmed {
 
 /// The timestamp a `tracing` line starts with (RFC 3339), if any. A
 /// line without one continues the line before it.
-fn stamp(line: &str) -> Option<DateTime<Utc>> {
-    let first = line.split_whitespace().next()?;
-    DateTime::parse_from_rfc3339(first)
-        .ok()
-        .map(|t| t.with_timezone(&Utc))
+fn stamp(line: &str) -> Option<Timestamp> {
+    line.split_whitespace().next()?.parse().ok()
 }
 
 /// The level token of a stamped `tracing` line: `<stamp>  <LEVEL> …`.
@@ -50,37 +47,36 @@ fn long_lived(record: &str) -> bool {
 
 /// Which records of `text` stay at `now`: each stamped line with the
 /// unstamped lines after it, by its own age and kind.
-pub fn keep(text: &str, now: DateTime<Utc>) -> (String, Trimmed) {
+pub fn keep(text: &str, now: Timestamp) -> (String, Trimmed) {
     let mut out = String::with_capacity(text.len());
     let mut t = Trimmed::default();
     let mut record = String::new();
-    let mut at: Option<DateTime<Utc>> = None;
-    let flush =
-        |record: &mut String, at: Option<DateTime<Utc>>, out: &mut String, t: &mut Trimmed| {
-            if record.is_empty() {
-                return;
-            }
-            let lines = record.matches('\n').count().max(1);
-            let keep = match at {
-                Some(at) => {
-                    let age = (now - at).to_std().unwrap_or_default();
-                    age <= if long_lived(record) {
-                        KEEP_ERRORS
-                    } else {
-                        KEEP
-                    }
+    let mut at: Option<Timestamp> = None;
+    let flush = |record: &mut String, at: Option<Timestamp>, out: &mut String, t: &mut Trimmed| {
+        if record.is_empty() {
+            return;
+        }
+        let lines = record.matches('\n').count().max(1);
+        let keep = match at {
+            Some(at) => {
+                let age = Duration::try_from(now.duration_since(at)).unwrap_or_default();
+                age <= if long_lived(record) {
+                    KEEP_ERRORS
+                } else {
+                    KEEP
                 }
-                // Lines before the first stamp: nothing to date them by.
-                None => false,
-            };
-            if keep {
-                out.push_str(record);
-                t.kept += lines;
-            } else {
-                t.dropped += lines;
             }
-            record.clear();
+            // Lines before the first stamp: nothing to date them by.
+            None => false,
         };
+        if keep {
+            out.push_str(record);
+            t.kept += lines;
+        } else {
+            t.dropped += lines;
+        }
+        record.clear();
+    };
     for line in text.split_inclusive('\n') {
         if let Some(s) = stamp(line) {
             flush(&mut record, at, &mut out, &mut t);
@@ -115,7 +111,7 @@ pub fn install_panic_hook() {
 
 /// Trim `path` in place (the file stays the same inode, so a writer
 /// that has it open in append mode keeps writing to it).
-pub fn trim(path: &Path, now: DateTime<Utc>) -> std::io::Result<Trimmed> {
+pub fn trim(path: &Path, now: Timestamp) -> std::io::Result<Trimmed> {
     let mut f = match std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -140,7 +136,7 @@ pub fn trim(path: &Path, now: DateTime<Utc>) -> std::io::Result<Trimmed> {
 /// a day (a rotated or stray log). Errors are swallowed: retention
 /// never stops issei.
 pub fn sweep(dir: &Path) {
-    let now = Utc::now();
+    let now = Timestamp::now();
     let _ = trim(&dir.join(FILE), now);
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
@@ -179,17 +175,14 @@ pub fn start_sweeper(dir: std::path::PathBuf) {
 mod tests {
     use super::*;
 
-    fn at(now: DateTime<Utc>, ago_secs: i64, level: &str, msg: &str) -> String {
-        let t = now - chrono::Duration::seconds(ago_secs);
-        format!(
-            "{}  {level} issei::x: {msg}\n",
-            t.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
-        )
+    fn at(now: Timestamp, ago_secs: i64, level: &str, msg: &str) -> String {
+        let t = now - jiff::SignedDuration::from_secs(ago_secs);
+        format!("{t:.6}  {level} issei::x: {msg}\n")
     }
 
     #[test]
     fn an_hour_of_lines_a_day_of_errors_and_continuations_follow_their_line() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let text = [
             "undated line before any stamp\n".to_string(),
             at(now, 2 * 3600, "WARN", "old warn"),

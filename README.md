@@ -78,7 +78,9 @@ Lint, settings, store and logs are global.
   (`--debug-apps`), and `--debug-wait` holds a debugged app before its
   first line until a debugger attaches.
 - **Work a story** (tabs 4 and 5), in four steps you move through
-  yourself. *Get the story*: `a` adds one by Jira key or issue URL and
+  yourself. *Get the story*: with Jira set, the stories list shows
+  your open Jira issues under the stored ones (Enter adds one, `f`
+  asks Jira again); `a` adds one by Jira key or issue URL and
   fetches it (the story API or Jira, set in Settings), `n` writes one
   from scratch; `e` edits its text right there in the tab (Esc saves),
   and `r` fetches again, asking first when that would replace text you
@@ -111,11 +113,11 @@ Lint, settings, store and logs are global.
 
 ```sh
 git clone https://github.com/dhishumb/issei.git && cd issei
-git checkout v3.1.0             # optional: pin to the latest tagged release
+git checkout v3.2.0             # optional: pin to the latest tagged release
 ./scripts/install.sh            # cargo build --release → ~/.local/bin/issei
 ```
 
-To upgrade: `git fetch --tags && git checkout v3.1.0 && ./scripts/install.sh
+To upgrade: `git fetch --tags && git checkout v3.2.0 && ./scripts/install.sh
 --upgrade` (the binary only). `issei --version` says what is installed;
 [CHANGELOG.md](CHANGELOG.md) says what each version changed and whether
 anything has to be run after it (so far, nothing). See
@@ -156,7 +158,7 @@ fields.
 | **1 apps** | the selected app's fields, one list, the debugger ones (debug command, pre-command, kind, program) as the last group: `Enter` edits a field or flips role / enabled, `Space` enables or disables the app, `r` re-syncs its sample. The tree on the left picks the app |
 | **2 env** | the selected app's keys × local / dev / qa / prod: `Enter` edits a cell, `a` adds a key, `d` deletes one, `c` copies a column, `E` / `A` open one env or all four in your editor, `I` imports a file, `S` sets a key across apps, `#` marks a secret, `*` reveals |
 | **3 run** | env and mode on top (`Space` cycles them: mode run / debug / test), the run profiles (one per app made for you, and yours: `Space` or Enter loads one, `p` saves the checked set as one, `d` deletes the one under the cursor), then every project's apps (`Space` checks one or a whole project; the number beside a check is its place in the start order); Enter pre-flights then starts; in debug mode `w` writes the `launch.json` attach entries now (a debug run rewrites them with pids); then the running set (`l` into its log, `y` copy the log, `w` save it, `x` stops all, `r` relaunches, `n` a new launch) |
-| **4 story** | the selected story's text, your notes, state and repos; `s` picks it up (the Agent tab asks for repos and the four questions, writes the plan, waits for `s`), `p` pick repos from a list, `e` edit the text in place (Esc saves), `w` write the plan and show it in the Agent tab, `b` open kludge's Git tab on a repo, `r` fetch again, `x` done |
+| **4 story** | the stories list on the left: the stored ones, then *your Jira* (your open issues not added yet, dim, when *jira url* and *jira token* are set; Enter or `a` adds one, `f` asks Jira again); the selected story's text, your notes, state and repos; `s` picks it up (the Agent tab asks for repos and the four questions, writes the plan, waits for `s`), `p` pick repos from a list, `e` edit the text in place (Esc saves), `w` write the plan and show it in the Agent tab, `b` open kludge's Git tab on a repo, `r` fetch again, `x` done |
 | **5 agent** | the chat (issei asking for repos and the planning questions, then the agent, with its changes as lines), the plan pane and the activity feed; `l` / `h` move between chat and plan, `e` edits the plan (Esc saves), `i` type, an empty line moves on (or accepts the suggested repos), `s` starts the agent, `y`/`n` answer a permission request, `c` cancel the turn, `x` stop |
 | **6 lint** | hygiene findings across every project; Enter jumps to the cell |
 | **7 settings** | everything else: timeouts, sample names, masking, and the story API / token / Jira / agent / git rules of the story tabs |
@@ -419,6 +421,17 @@ Center; on Cloud the email, a name or the account id, looked up for
 you), `@me` yours; `--all` adds done ones, at most 50, newest updated
 first. It needs Jira itself (a key alone also goes through the story
 API); exit 3 means no Jira URL / token or Jira refused it.
+
+**Your Jira in the stories list.** With *jira url* and *jira token*
+set, the stories list (tabs 4 and 5) shows, under the stored stories,
+*your Jira*: the issues assigned to you that are not done
+(`story find @me`), newest updated first, minus the ones already
+stored, each with its status. It is asked in the background the first
+time a stories tab shows, so the stored stories never wait, and again
+on `f`. Enter or `a` on one adds it as `a` with its key would (fetched,
+selected), and the flow goes on from there: `s` picks it up. With only
+the story API set nothing is asked and the group does not show; a
+refused token or any other failure is one dim line in the group.
 
 **Picking a story up.** `s` on the story (or the moment a fetched
 story lands) opens the Agent tab with the chat ready, and the steps

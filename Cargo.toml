@@ -1,6 +1,6 @@
 [package]
 name = "issei"
-version = "3.1.0"
+version = "3.2.0"
 edition = "2024"
 rust-version = "1.91"
 description = "issei (一斉) — one place for every project's local/dev/qa/prod env, and a launcher that brings a set of apps up together or not at all."
@@ -65,7 +65,7 @@ which = "8"
 directories = "6"
 regex = "1"
 glob = "0.3"
-chrono = { version = "0.4", features = ["serde"] }
+jiff = "1"
 
 # The store key: a generic password in the login keychain (the same two
 # crates as pluck's secrets; the legacy keychain, which never syncs).

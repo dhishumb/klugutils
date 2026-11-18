@@ -7,6 +7,35 @@ ships as one (see CLAUDE.md).
 
 ## [Unreleased]
 
+## [3.2.0] — 2026-11-17
+
+**3.2.0** (minor: the stories list gains your Jira). Land on the story
+tab and see your open Jira stories. *Upgrading:* nothing to run.
+
+### Added
+- The stories list (tabs 4 and 5) shows *your Jira* under the stored
+  stories: the issues assigned to you that are not done, the same
+  search as `story find @me`, newest updated first, minus the stored
+  ones, dim, each with its status. It is asked in the background the
+  first time a stories tab shows (the stored stories never wait) and
+  again on `f`. Enter or `a` on one adds it as `a` with its key does
+  (fetched by the story API or Jira, selected); `s` then picks it up.
+  The story pane shows a Jira row's summary and status. Only with
+  *jira url* and *jira token* set: with the story API alone nothing is
+  asked. A refused token or another failure is one dim line in the
+  group, never a dialog. Setting or clearing the token in Settings is
+  followed on the next render.
+- New key `f` on the stories list: ask Jira again.
+
+### Security
+- chrono replaced by jiff: RUSTSEC-2026-0543 marks chrono unmaintained
+  (no fix will come). Every stamp issei writes keeps its form (RFC 3339
+  UTC to the second in the store, microseconds in the log, local
+  `YYYYmmdd-HHMMSS` in saved logs and exports).
+
+### Unchanged
+- The CLI: `story find @me --json` is as in 3.1.0.
+
 ## [3.1.0] — 2026-11-12
 
 **3.1.0** (minor: a new verb). Look Jira issues up by key or by
