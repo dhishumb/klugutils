@@ -6,6 +6,28 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Fixed
+
+- **`⌘g r` and `⌘g d` were empty for every shell that was already
+  running.** History is recorded from the command line the shell
+  reports when a command starts (`OSC 133 C;cmdline_url=`), which only
+  the 3.7.0 `ply.zsh` sends. An upgrade hot-swaps the daemon and keeps
+  your shells, and a shell reads `ply.zsh` once at startup, so the
+  long-lived shells — the ones you run most in — went on sending a
+  bare `C` and recorded nothing until restarted. For a bare `C` the
+  daemon now reads the command off the screen: the line just above
+  the output, from where the prompt's input began. Three things made
+  that less simple than it sounds, each from a real zsh with
+  powerlevel10k: its transient prompt redraws the accepted line onto
+  the prompt's first row, above the input mark; it rebuilds `PROMPT`
+  after `ply.zsh` adds the input mark, so only a shell's first prompt
+  has one (later prompts go by its position); and a right prompt left
+  on the line is cut off. A multi-line command is skipped rather than
+  recorded as its last line. Shells started under 3.7.0 still report
+  the exact line and don't need any of this. `⌘g x` benefits too: it
+  now names the failed command for those shells instead of "not
+  reported by the shell".
+
 ## [3.7.0] — 2026-11-17
 
 ### Added

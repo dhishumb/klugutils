@@ -126,6 +126,11 @@ struct State {
     /// not log the same command twice.
     command_cwd: Option<String>,
     command_open: bool,
+    /// Where the last `B` put the input: rows below its `A`, and column.
+    /// Kept across prompts, because powerlevel10k rebuilds PROMPT after
+    /// ply.zsh's precmd has added `B` to it, so only a shell's first
+    /// prompt carries one. What `command_from_screen` reads from.
+    input_at: Option<(u64, u16)>,
     /// Whether the last `C` arrived at column 0. zsh's preexec runs after
     /// zle's newline, so its `C` opens the first output row; a shell that
     /// emits it on the command's line leaves output starting a row lower.
@@ -941,6 +946,7 @@ impl Term {
                 finished: None,
                 command_cwd: None,
                 command_open: false,
+                input_at: None,
                 c_at_line_start: false,
                 at_prompt: false,
                 bell_pending: 0,
@@ -1780,6 +1786,76 @@ impl Term {
 }
 
 impl State {
+    /// Cells of an absolute row and whether it soft-wraps onto the next,
+    /// from history or the screen.
+    fn abs_row(&self, abs: u64) -> Option<(&[Cell], bool)> {
+        if abs >= self.abs_base {
+            let r = u16::try_from(abs - self.abs_base).ok()?;
+            (r < self.rows).then(|| (self.grid.row_cells(r), self.grid.wrapped(r)))
+        } else {
+            let oldest = self.abs_base.saturating_sub(self.history.len() as u64);
+            let h = self.history.get(abs.checked_sub(oldest)? as usize)?;
+            Some((h.cells.as_slice(), h.wrapped))
+        }
+    }
+
+    /// The command line read off the screen, for a `C` without
+    /// `cmdline_url`: a ply.zsh older than 3.7.0, which is every shell
+    /// that was already running when the daemon hot-swapped to one that
+    /// keeps history. Without this those shells — often the long-lived
+    /// ones — would never record a command until they were restarted.
+    ///
+    /// The command is the line that ends just before `C` (zsh: zle's
+    /// newline, then preexec's `C` at column 0), read from the `B`
+    /// column. Not from the `B` row: a transient prompt (powerlevel10k's)
+    /// redraws the accepted line onto the prompt's *first* row, so the
+    /// line may start above `B`, though never above `A`. A line starting
+    /// below `B` is a multi-line command's last line, which alone would
+    /// name the wrong command: nothing is better. A prompt without its
+    /// own `B` (see `input_at`) is taken to be shaped like the last one
+    /// that had one.
+    fn command_from_screen(&self) -> Option<String> {
+        let (below, b_col) = self.input_at?;
+        let a_abs = self.marks.iter().rev().find(|(_, k)| *k == b'A')?.0;
+        let b_abs = a_abs + below;
+        let c_abs = self.abs_base + self.cursor.row as u64;
+        let last = if self.cursor.col == 0 {
+            c_abs.checked_sub(1)?
+        } else {
+            c_abs
+        };
+        let mut first = last;
+        while first > a_abs && self.abs_row(first - 1)?.1 {
+            first -= 1;
+        }
+        if first > b_abs || first < a_abs {
+            return None;
+        }
+        let mut line = String::new();
+        for abs in first..=last {
+            let (cells, _) = self.abs_row(abs)?;
+            let skip = if abs == first { b_col as usize } else { 0 };
+            for c in cells.iter().skip(skip) {
+                if c.is_wide_continuation() {
+                    continue;
+                }
+                line.push_str(if c.ch.is_empty() { " " } else { &c.ch });
+            }
+        }
+        let mut line = line.trim_end();
+        // A right prompt zsh left on the line (no TRANSIENT_RPROMPT):
+        // right-aligned at the edge after a gap. Only on a one-row line —
+        // zsh drops the right prompt once input reaches it.
+        let at_edge = line.chars().count() + b_col as usize + 3 >= self.cols as usize;
+        if first == last
+            && at_edge
+            && let Some(gap) = line.rfind("   ")
+        {
+            line = line[..gap].trim_end();
+        }
+        (!line.trim().is_empty()).then(|| line.to_string())
+    }
+
     /// Handle one Kitty graphics protocol APC. `keys` is the comma-
     /// separated `key=value` header; `chunk` is the raw payload bytes
     /// (base64-encoded in real-world emitters). Accumulates payloads
@@ -3050,7 +3126,12 @@ impl Perform for State {
                     self.at_prompt = true;
                     self.marks.push((abs, b'A'));
                 }
-                b'B' => self.marks.push((abs, b'B')),
+                b'B' => {
+                    if let Some(&(a, _)) = self.marks.iter().rev().find(|(_, k)| *k == b'A') {
+                        self.input_at = Some((abs.saturating_sub(a), self.cursor.col));
+                    }
+                    self.marks.push((abs, b'B'));
+                }
                 b'C' => {
                     self.at_prompt = false;
                     self.marks.push((abs, b'C'));
@@ -3061,7 +3142,8 @@ impl Perform for State {
                     self.last_command = params[2..]
                         .iter()
                         .find_map(|p| p.strip_prefix(b"cmdline_url="))
-                        .map(|v| percent_decode(&String::from_utf8_lossy(v)));
+                        .map(|v| percent_decode(&String::from_utf8_lossy(v)))
+                        .or_else(|| self.command_from_screen());
                     self.command_open = true;
                     if self.finished.is_some() {
                         self.command_cwd = self.cwd.clone();
@@ -3419,9 +3501,10 @@ mod tests {
         // `;`, `%`, ESC and UTF-8 arrive encoded and come back whole.
         t.feed(b"\x1b]133;C;cmdline_url=a%3Bb%25%1B%C3%A9\x1b\\");
         assert_eq!(t.last_command(), Some("a;b%\u{1b}\u{e9}"));
-        // A bare C (an older ply.zsh, another shell) clears it rather than
-        // leaving the previous command paired with this one's output.
-        t.feed(b"\x1b]133;D;0\x1b\\\x1b]133;A\x1b\\$ \x1b]133;C\x1b\\");
+        // A bare C (an older ply.zsh, another shell) with nothing on the
+        // screen to read clears it rather than leaving the previous
+        // command paired with this one's output.
+        t.feed(b"\x1b]133;D;0\x1b\\\r\n\x1b]133;A\x1b\\$ \x1b]133;C\x1b\\");
         assert_eq!(t.last_command(), None);
         assert!(!t.at_prompt(), "a bare C still starts the command");
         // Malformed escapes don't panic; they stay literal.
@@ -3473,6 +3556,64 @@ mod tests {
         );
         assert!(got.iter().all(|c| c.ts > 0));
         assert!(t.take_finished_commands().is_empty(), "drained");
+    }
+
+    /// A shell from before `cmdline_url` (every shell that outlived the
+    /// hot-swap to 3.7.0): the command comes off the screen instead, so
+    /// its history isn't empty until the shell is restarted.
+    #[test]
+    fn bare_c_reads_the_command_off_the_screen() {
+        let ran = |t: &mut Term| {
+            t.feed(b"\x1b]133;C\x1b\\out\r\n\x1b]133;D;0\x1b\\");
+            t.last_command().map(str::to_string)
+        };
+        // Plain prompt; leading spaces kept (the daemon drops those).
+        let mut t = Term::new(8, 40);
+        t.record_commands(true);
+        t.feed(b"\x1b]133;A\x1b\\$ \x1b]133;B\x1b\\ls -la\r\r\n");
+        assert_eq!(ran(&mut t).as_deref(), Some("ls -la"));
+        t.feed(b"\x1b]133;A\x1b\\$ \x1b]133;B\x1b\\ secret\r\r\n");
+        assert_eq!(ran(&mut t).as_deref(), Some(" secret"));
+        let logged: Vec<_> = t
+            .take_finished_commands()
+            .into_iter()
+            .map(|c| c.cmd)
+            .collect();
+        assert_eq!(logged, ["ls -la", " secret"]);
+
+        // powerlevel10k's transient prompt, bytes as zsh sent them: a
+        // two-row prompt, then on Enter the line is redrawn on the
+        // prompt's first row and the second is cleared.
+        let mut t = Term::new(8, 40);
+        t.feed(b"\x1b]133;A\x1b\\~/src            15:44:16\r\n> \x1b]133;B\x1b\\\x1b[K");
+        t.feed(b"echo   hi there\r\r\x1b[A\x1b[J> echo   hi there\x1b[K\r\r\n");
+        assert_eq!(ran(&mut t).as_deref(), Some("echo   hi there"));
+
+        // A right prompt left on the line is not part of the command.
+        let mut t = Term::new(8, 40);
+        t.feed(b"\x1b]133;A\x1b\\$ \x1b]133;B\x1b\\\x1b[32G10:41:03\x1b[3Ggit st\r\r\n");
+        assert_eq!(ran(&mut t).as_deref(), Some("git st"));
+
+        // Soft-wrapped across rows: one line again.
+        let mut t = Term::new(8, 12);
+        t.feed(b"\x1b]133;A\x1b\\$ \x1b]133;B\x1b\\echo abcdefghijklmnop\r\r\n");
+        assert_eq!(ran(&mut t).as_deref(), Some("echo abcdefghijklmnop"));
+
+        // A multi-line command would come back as its last line: nothing.
+        let mut t = Term::new(8, 40);
+        t.feed(b"\x1b]133;A\x1b\\$ \x1b]133;B\x1b\\for x in a\r\n> do echo; done\r\r\n");
+        assert_eq!(ran(&mut t), None);
+        // powerlevel10k again: only the first prompt has a B (it rebuilds
+        // PROMPT after ply.zsh adds one); later ones go by its shape.
+        let mut t = Term::new(8, 40);
+        t.feed(b"\x1b]133;A\x1b\\~/a\r\n> \x1b]133;B\x1b\\x\r\x1b[A\x1b[J> x\r\r\n");
+        assert_eq!(ran(&mut t).as_deref(), Some("x"));
+        t.feed(b"\x1b]133;A\x1b\\~/a\r\n> ls /\r\x1b[A\x1b[J> ls /\r\r\n");
+        assert_eq!(ran(&mut t).as_deref(), Some("ls /"));
+        // A shell that never sent a B: nothing to go by.
+        let mut t = Term::new(8, 40);
+        t.feed(b"\x1b]133;A\x1b\\$ ls\r\r\n");
+        assert_eq!(ran(&mut t), None);
     }
 
     #[test]
