@@ -105,10 +105,14 @@ Per frame, in order:
    bound at draw time. Drawn between bg quads and text glyphs.
 6. **Text**: `glyphon::TextRenderer` renders the per-row buffers
    into the atlas; one draw call.
-7. **Overlays**: title strip, palette, finder card, which-key sheet,
-   help overlay — each contributes more rects + text areas. The sheet
-   lays over the grid rather than reserving rows (the PTY must not
-   resize because ⌘ paused), so pane text is clipped out from under it.
+7. **Overlays**: tab strip (top, bottom or hidden — `Chrome` holds the
+   geometry every offset and hit-test reads), palette, finder card,
+   which-key sheet, the hidden bar's tab popup and mode badge, help
+   overlay — each contributes more rects + text areas. The sheet and
+   the popup lay over the grid rather than reserving rows (the PTY must
+   not resize because ⌘ paused), so pane text is clipped out from under
+   them: the sheet by the rows' bottom bound, the popup by splitting
+   each row it crosses into the stretches either side.
 
 ### Why per-row buffers?
 

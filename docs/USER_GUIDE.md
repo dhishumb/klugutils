@@ -281,11 +281,20 @@ divider resizes it.
 ## Tabs
 
 A session holds one or more tabs, each with its own pane tree. The
-strip at the top shows them; click one to switch.
+tab bar is hidden by default, so the window is all terminal. When you
+move — `⌘]` / `⌘[`, `⌘1`-`⌘9`, a new or closed tab, another session —
+a popup at the bottom names the session and its tabs, the active one
+highlighted, for a second and a half; it also sits on top of the
+which-key sheet while `⌘t` or `⌘s` waits for its letter. Daemon
+refusals show in the same popup, and a mode that keeps the keys until
+Esc (resize, move) gets a badge in the bottom-right corner. Set
+`[window] tab_bar = "bottom"` or `"top"` (see [Tab bar](#tab-bar)) to
+keep a strip of tabs on screen instead; click one to switch.
 
 Palette: `new tab`, `close tab`, `next tab`, `prev tab`, `tab <n>`,
 `rename tab <name>`, `move tab left|right`, `sync` (type into every
-pane of the tab at once; a `SYNC` chip shows in the title strip),
+pane of the tab at once; a `SYNC` chip shows on the tab bar, or in the
+bottom-right corner when it is hidden),
 `break pane` (move the focused pane into a new tab). zellij preset:
 `Ctrl+t` then `n x 1-9 h l r s b`.
 
@@ -352,7 +361,7 @@ pane closes the gap; closing the master hands the spot to the first
 pane of the stack. `promote` from the master itself promotes the next
 pane instead (dwm's zoom); outside the master layout it swaps the pane
 with the first one in the tree. Stacked panes (`stack`) move as one
-unit. The flag is per tab, shows as a MASTER chip in the title strip,
+unit. The flag is per tab, shows as a MASTER chip on the tab bar,
 survives a daemon restart, and any one-shot `layout …` turns it off.
 Tabs from before 2.4.0 are converted once, the first time the daemon
 comes up on it; a tab you turn it off in stays off.
@@ -386,7 +395,7 @@ picker.
   finds tab `logs` in session `work`; `*` works as a wildcard too.
 - **↑ ↓** moves through the rows; **Tab** expands a session to show
   its tabs, and each tab's panes under it — the same session → tab →
-  pane shape as the top strip.
+  pane shape as the tab bar.
 - **Enter** on a session attaches to it; on a tab row switches to that
   tab; on a pane row focuses that pane.
 - **`⌘r`** renames the highlighted row (session, tab of the attached
@@ -839,14 +848,32 @@ rows = 40
 bg_opacity = 1.0
 ```
 
+### Tab bar
+
+```toml
+[window]
+tab_bar = "hidden"   # the default; or "bottom", or "top"
+```
+
+`"hidden"` gives the grid the whole window. The session and its tabs
+come up in a popup, in the which-key sheet's style, for a moment after
+you switch tab or session and while the `⌘t` / `⌘s` sheet is open;
+daemon refusals and a staged diff file show there too, and a sticky
+mode (resize, move) or SYNC gets a badge in the bottom-right corner.
+`"bottom"` draws the strip along the bottom edge, with the which-key
+sheet and the `:` palette opening above it; `"top"` is the strip where
+it used to be, always on. A change applies when you save the file.
+
 ### Title bar
 
-With `decorations = true` (or after `⌘b`) the traffic lights sit in
-plyterm's own tab strip, over the terminal's colours, with no title
-text: the Ghostty look. The strip grows to the title bar's height and
-its chips start right of the lights. Drag the strip to move the
-window; that works on a borderless window too. For the plain system
-bar above the window instead:
+With `decorations = true` (or after `⌘b`) the traffic lights float
+over plyterm's own canvas, over the terminal's colours, with no title
+text: the Ghostty look. With `tab_bar = "top"` they sit in the tab
+strip, which grows to the title bar's height with its chips starting
+right of the lights; otherwise the grid starts below their band. Drag
+the strip or that band to move the window; the strip works on a
+borderless window too. For the plain system bar above the window
+instead:
 
 ```toml
 [window]

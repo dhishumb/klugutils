@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::tabflash::{TabFlash, Whereabouts};
 use crate::whichkey::WhichKey;
 
 use notify_debouncer_mini::{DebounceEventResult, Debouncer, new_debouncer, notify::RecursiveMode};
@@ -201,7 +202,7 @@ pub enum UserEvent {
     ConfigReload,
 }
 
-/// How long a daemon refusal stays on the title strip.
+/// How long a daemon refusal stays on the tab bar (or its popup).
 const NOTICE_TTL: Duration = Duration::from_secs(6);
 
 /// The which-key sheet's notion of where it is; a change between two
@@ -1134,6 +1135,12 @@ struct State {
     /// level of the sheet is pending. Cleared by the first key, so the
     /// release of ⌘ after `⌘p` does not close the panes level.
     super_solo: bool,
+    /// With the tab bar hidden: the popup that names the session and
+    /// its tabs for a moment after you move between them.
+    tab_flash: TabFlash,
+    /// The last key press, so a layout change can tell whether you
+    /// caused it (and gets the popup) or something else did.
+    last_key_at: Option<Instant>,
     /// Resolved theme fg/bg/cursor; replayed into every newly-spawned Term so
     /// it can answer OSC 10/11/12 color queries from `bat`/`less`/`nvim`.
     fg_rgb: [u8; 3],
@@ -1320,6 +1327,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
         };
         renderer.set_padding(self.config.window.padding);
+        renderer.set_tab_bar(self.config.window.tab_bar);
         if lights_in_strip && let Some((left, top)) = crate::macos::titlebar_inset(&window) {
             renderer.set_chrome_inset(left, top);
         }
@@ -1437,6 +1445,8 @@ impl ApplicationHandler<UserEvent> for App {
             last_input_at: None,
             which_key: WhichKey::new(Duration::from_millis(self.config.keys.which_key_delay_ms)),
             super_solo: false,
+            tab_flash: TabFlash::new(crate::tabflash::FLASH_TTL),
+            last_key_at: None,
             fg_rgb: self.config.theme.fg,
             bg_rgb: self.config.theme.bg,
             cursor_rgb: self.config.theme.cursor,
@@ -2137,8 +2147,10 @@ impl ApplicationHandler<UserEvent> for App {
 
                     // The rest of the strip drags the window: it is the
                     // title bar when the lights share it, and the only
-                    // handle a borderless window has.
-                    if py < state.renderer.strip_height() {
+                    // handle a borderless window has. With the bar
+                    // hidden or at the bottom, the band the lights sit
+                    // in still does.
+                    if state.renderer.drags_window(py) {
                         let _ = state.window.drag_window();
                         state.left_pressed = false;
                         return;
@@ -2304,11 +2316,18 @@ impl ApplicationHandler<UserEvent> for App {
         }
 
         // The which-key sheet opens when its idle clock runs out, and a
-        // daemon notice on the title strip leaves after a few seconds.
+        // daemon notice on the title strip leaves after a few seconds,
+        // and so does the hidden bar's tab popup.
         if state.which_key.tick(now) {
             state.window.request_redraw();
         }
         if let Some(due) = state.which_key.due() {
+            want(due, &mut wake);
+        }
+        if state.tab_flash.tick(now) {
+            state.window.request_redraw();
+        }
+        if let Some(due) = state.tab_flash.due() {
             want(due, &mut wake);
         }
         if let Some((_, Some(gone))) = state.notice {
@@ -2472,6 +2491,21 @@ impl State {
         self.floating_visible = active.map(|w| w.floating_visible).unwrap_or(false);
         self.windows = snapshot.windows.clone();
         self.active_window = snapshot.active;
+        // A hidden bar names where you landed for a moment, if a key of
+        // yours took you there. A drawn bar says it already, and its
+        // flash would only cost a wake-up to clear.
+        if self.renderer.tab_bar() == ply_config::TabBar::Hidden {
+            let now = Instant::now();
+            let by_user = self
+                .last_key_at
+                .is_some_and(|t| now.duration_since(t) < crate::tabflash::CAUSE_WINDOW);
+            let at = Whereabouts {
+                session: self.current_session.clone(),
+                active: self.active_window,
+                tabs: self.windows.len(),
+            };
+            self.tab_flash.observe(now, at, by_user);
+        }
         let leaves = ply_mux::leaves(&tree);
 
         // Identify pane ids new to us in this layout BEFORE we update
@@ -2988,6 +3022,16 @@ impl State {
             key_mode: self.key_mode.as_deref(),
             stack_bars: &stack_bars,
             notice: notice_label,
+            tab_popup: crate::tabflash::shows_tabs(
+                self.tab_flash.visible(now),
+                self.key_mode
+                    .as_deref()
+                    .filter(|_| which_key_overlay.is_some() && matches!(self.mode, Mode::Terminal)),
+            ),
+            sticky_mode: self
+                .key_mode
+                .as_deref()
+                .is_some_and(|m| self.keymap.is_sticky(m)),
         };
         if let Err(e) = self.renderer.render(
             &panes,
@@ -4351,6 +4395,7 @@ impl State {
         // A key with ⌘ down is a chord, not a held ⌘: whatever it does,
         // releasing ⌘ afterwards should not close the sheet.
         self.super_solo = false;
+        self.last_key_at = Some(Instant::now());
         if self.which_key.pinned()
             && matches!(self.mode, Mode::Terminal)
             && self.key_mode.is_none()
@@ -5940,6 +5985,7 @@ impl State {
     /// - mouse.enabled → state toggle (also clears any in-progress
     ///   click/drag so disabling mid-interaction doesn't strand state).
     /// - window.decorations → live via winit's `set_decorations`.
+    /// - window.tab_bar → live; the grid gains or loses the strip's rows.
     /// - bg_opacity crossing 1.0 ↔ <1.0 → can't toggle live (winit
     ///   can't flip the transparent flag after window creation); we
     ///   log a warn so the user knows a restart is needed for that
@@ -6006,6 +6052,11 @@ impl State {
         self.titlebar = cfg.window.titlebar;
         if chrome_changed {
             self.apply_titlebar();
+        }
+        // Moving or hiding the tab bar gives the grid a strip's worth of
+        // rows, or takes them.
+        let bar_changed = self.renderer.set_tab_bar(cfg.window.tab_bar);
+        if chrome_changed || bar_changed {
             let (cols, rows) = self.renderer.grid_size();
             let _ = self.commands.send(ClientMsg::ResizeWindow { cols, rows });
         }
@@ -6978,7 +7029,7 @@ fn help_overlay_sections() -> Vec<HelpSection<'static>> {
         },
         HintChip {
             key: "Type into every pane of the tab at once",
-            desc: "⌘t y  toggles sync — a SYNC chip shows in the title strip",
+            desc: "⌘t y  toggles sync — a SYNC chip shows on the tab bar (bottom-right when it is hidden)",
         },
         HintChip {
             key: "Move the tab left / right",

@@ -322,6 +322,19 @@ impl Keymap {
         self.modes.get(mode).map(|m| m.passthrough).unwrap_or(false)
     }
 
+    /// A mode you stay in until Esc: some key in it acts and leaves you
+    /// there (resize, move, zellij's pane), or it passes keys through
+    /// (locked). A ⌘ group isn't one — every key ends in `normal` or
+    /// another mode.
+    pub fn is_sticky(&self, mode: &str) -> bool {
+        self.modes.get(mode).is_some_and(|m| {
+            m.passthrough
+                || m.binds
+                    .values()
+                    .any(|acts| !matches!(acts.last(), Some(Action::Mode(_))))
+        })
+    }
+
     /// Actions for a chord in the given key mode (`None` = normal).
     pub fn lookup(&self, mode: Option<&str>, chord: &KeyChord) -> Option<&[Action]> {
         let map = match mode {
@@ -1007,6 +1020,25 @@ extends = "ply"
                 .iter()
                 .any(|(k, l)| k == "⌘P" && l == "panes mode")
         );
+    }
+
+    #[test]
+    fn sticky_modes_are_the_ones_that_stay_until_esc() {
+        // The hidden tab bar badges these: their keys repeat, so you
+        // must be able to see you are still in one.
+        let km = Keymap::preset("ply");
+        for m in ["panes", "tabs", "sessions", "go"] {
+            assert!(!km.is_sticky(m), "{m} takes one letter and leaves");
+        }
+        assert!(km.is_sticky("resize"));
+        assert!(km.is_sticky("move"));
+        assert!(!km.is_sticky("nonesuch"));
+        let km = Keymap::preset("zellij");
+        assert!(km.is_sticky("pane"), "hjkl move focus and stay");
+        assert!(km.is_sticky("tab"));
+        assert!(km.is_sticky("locked"), "passthrough");
+        assert!(km.is_sticky("resize"));
+        assert!(!km.is_sticky("tabs"), "ply's groups are still groups");
     }
 
     #[test]

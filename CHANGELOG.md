@@ -6,6 +6,30 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Changed
+
+- **The tab bar is hidden by default; the screen is just the
+  terminal.** The strip across the top — session, tabs, mode and
+  status chips, the focused pane's title — was always on, a row of
+  chrome you look past all day for something you check a few times an
+  hour. `[window] tab_bar` now says where it goes: `"hidden"` (the new
+  default), `"bottom"`, or `"top"`, which is the old look exactly. It
+  applies on save, the grid gaining or giving back the strip's rows.
+  With the bar hidden, what only it said comes up when it matters, in
+  the which-key sheet's dress: a card bottom-centre names the session
+  and its tabs, the active one on the accent, for a second and a half
+  after you move — `⌘]`, `⌘1`, a new or closed tab, another session,
+  the palette's `tab 3` — and for as long as the `⌘t` or `⌘s` sheet
+  is up, sitting on top of it. A change nobody typed for (attaching,
+  a daemon hot-swap reconnecting) leaves the screen alone. Daemon
+  refusals and the staged diff file show in the same card, and a mode
+  that holds the keys until Esc (resize, move, zellij's locked) gets a
+  badge in the bottom-right corner, as does SYNC, since every key then
+  goes to every pane. With `"bottom"` the strip sits on the bottom
+  edge, the which-key sheet and the `:` palette open above it so its
+  tabs stay clickable. Either way the grid stays clear of the traffic
+  lights, and their band still drags the window.
+
 ### Fixed
 
 - **`⌘g r` and `⌘g d` were empty for every shell that was already

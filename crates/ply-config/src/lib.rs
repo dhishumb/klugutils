@@ -315,12 +315,39 @@ pub enum Titlebar {
     Native,
 }
 
+/// Where the tab bar (session, tabs, mode and status chips) goes.
+/// `Hidden` gives the grid the whole window and shows the tabs in a
+/// popup when they change or a ⌘t / ⌘s group is open; `Top` is the
+/// strip as it always was; `Bottom` is that strip on the bottom edge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TabBar {
+    #[default]
+    Hidden,
+    Bottom,
+    Top,
+}
+
+impl TabBar {
+    /// The config spelling, case-insensitively. `None` for anything else,
+    /// which the loader warns about and treats as the default.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "hidden" => Some(TabBar::Hidden),
+            "bottom" => Some(TabBar::Bottom),
+            "top" => Some(TabBar::Top),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Window {
     /// Show the OS-level window decorations (title bar, traffic lights).
     pub decorations: bool,
     /// How the title bar looks when it is shown (macOS).
     pub titlebar: Titlebar,
+    /// `[window] tab_bar`: hidden (default), bottom or top.
+    pub tab_bar: TabBar,
     /// Open the window maximized (fills the available screen rect).
     pub maximized: bool,
     /// macOS background blur radius behind a translucent window
@@ -401,6 +428,7 @@ impl Default for Config {
             window: Window {
                 decorations: true,
                 titlebar: Titlebar::Transparent,
+                tab_bar: TabBar::Hidden,
                 maximized: false,
                 blur: 0,
                 padding: 4.0,
@@ -554,6 +582,7 @@ struct RawMouse {
 struct RawWindow {
     decorations: Option<bool>,
     titlebar: Option<String>,
+    tab_bar: Option<String>,
     maximized: Option<bool>,
     blur: Option<u32>,
     padding: Option<f32>,
@@ -850,6 +879,12 @@ fn try_load(path: &std::path::Path) -> Result<Config, ConfigError> {
                 titlebar = other,
                 "unknown window.titlebar; keeping transparent"
             ),
+        }
+    }
+    if let Some(t) = raw.window.tab_bar.as_deref() {
+        match TabBar::parse(t) {
+            Some(b) => cfg.window.tab_bar = b,
+            None => tracing::warn!(tab_bar = t, "unknown window.tab_bar; keeping hidden"),
         }
     }
     if let Some(m) = raw.window.maximized {
@@ -1522,6 +1557,33 @@ preset = "zellij"
         assert_eq!(load(&path).window.titlebar, Titlebar::Native);
         std::fs::write(&path, "[window]\ntitlebar = \"glass\"\n").unwrap();
         assert_eq!(load(&path).window.titlebar, Titlebar::Transparent);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tab_bar_option_parses_and_defaults_to_hidden() {
+        let dir = std::env::temp_dir().join(format!("ply-tabbar-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        assert_eq!(Config::default().window.tab_bar, TabBar::Hidden);
+        std::fs::write(&path, "[window]\ndecorations = true\n").unwrap();
+        assert_eq!(load(&path).window.tab_bar, TabBar::Hidden);
+        for (v, want) in [
+            ("hidden", TabBar::Hidden),
+            ("bottom", TabBar::Bottom),
+            ("top", TabBar::Top),
+            ("Top", TabBar::Top),
+        ] {
+            std::fs::write(&path, format!("[window]\ntab_bar = \"{v}\"\n")).unwrap();
+            assert_eq!(load(&path).window.tab_bar, want, "{v}");
+        }
+        // A typo warns (the parser refuses it) and keeps the default
+        // rather than failing the whole file.
+        assert_eq!(TabBar::parse("side"), None);
+        std::fs::write(&path, "[window]\ntab_bar = \"side\"\npadding = 9.0\n").unwrap();
+        let cfg = load(&path);
+        assert_eq!(cfg.window.tab_bar, TabBar::Hidden);
+        assert_eq!(cfg.window.padding, 9.0, "the rest of the file still loads");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

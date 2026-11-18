@@ -339,8 +339,11 @@ jump; `⌘t r` rename, `⌘p b` break pane out, `⌘t y` sync. From the palette:
 size), `sync` (type into every pane of the tab at once), `break pane`
 (move the focused pane into a new tab). With `preset = "zellij"` these live under
 `Ctrl+t` (tab mode: `n` new, `x` close, `1-9` jump, `h/l` prev/next,
-`r` rename, `s` sync, `b` break) and `Ctrl+p f` (zoom). Click a tab
-in the top strip to switch.
+`r` rename, `s` sync, `b` break) and `Ctrl+p f` (zoom). The tab bar
+is hidden by default: switching tabs or sessions, or opening `⌘t` /
+`⌘s`, brings up a popup naming the session and its tabs. `[window]
+tab_bar = "bottom"` or `"top"` puts a strip on screen instead; click a
+tab in it to switch.
 
 **Floating panes**: `float` moves the focused pane into a layer drawn
 above the tiles (centred, 60% of the window), `embed` puts it back,
@@ -379,8 +382,9 @@ pane to master (from the master, the next pane takes over). `⌘←` `⌘→`
 set the master's share, `⌘p w` with `hjkl` reorders, `float` takes a
 pane out of the tiling and `embed` brings it back as master. `masters
 +` / `masters -` (`⌘p =` / `⌘p -`) are dwm's nmaster: the first *n*
-panes share the master column. A MASTER chip shows in the title strip
-(`MASTER×2` with two masters); any one-shot `layout` turns it off.
+panes share the master column. A MASTER chip shows in the tab bar
+when it is drawn (`MASTER×2` with two masters); any one-shot `layout`
+turns it off.
 A new pane joins the bottom of the stack, so the pane you are in keeps
 its spot; `[layout] new_pane = "master"` in config.toml makes it take
 the master instead, dwm's way. `masters = 2` is the count a tab starts
@@ -680,8 +684,10 @@ bg_opacity  = 0.92
 
 [window]
 decorations = true
-titlebar    = "transparent"    # traffic lights float over the tab strip (Ghostty
+titlebar    = "transparent"    # traffic lights float over plyterm's canvas (Ghostty
                                # style); "native" for the plain system bar
+tab_bar     = "hidden"         # hidden: tabs pop up when you switch or press ⌘t / ⌘s;
+                               # "bottom" or "top" draw the strip of tabs
 maximized   = false
 blur        = 20               # macOS background blur radius (needs bg_opacity < 1)
 padding     = 4                # logical px between window edge and grid
