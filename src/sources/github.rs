@@ -180,6 +180,16 @@ pub fn search_args(qualifiers: &[String]) -> Vec<String> {
     a
 }
 
+/// `gh search prs` with `qualifiers` and typed `words` (3.32.0: a full
+/// list's `Search GitHub` row): the words after `--`, each its own
+/// argument, so a typed `-x` is a word, never a flag.
+pub fn search_text_args(qualifiers: &[String], words: &str) -> Vec<String> {
+    let mut a = search_args(qualifiers);
+    a.push("--".into());
+    a.extend(words.split_whitespace().map(str::to_string));
+    a
+}
+
 /// The fixed qualifiers of Mine and Review.
 pub fn fixed_qualifiers(list: List) -> Vec<String> {
     match list {
@@ -836,7 +846,12 @@ impl Gh {
     /// One `gh search prs` with `qualifiers`, logged as its verb, `what`
     /// (the list), the exit code and the time.
     pub fn search(&self, what: &str, qualifiers: &[String]) -> Result<Vec<Pr>, GhError> {
-        let args = search_args(qualifiers);
+        self.search_with(what, &search_args(qualifiers))
+    }
+
+    /// `gh search prs` with these arguments (`search_args`,
+    /// `search_text_args`); the log never has the typed words.
+    fn search_with(&self, what: &str, args: &[String]) -> Result<Vec<Pr>, GhError> {
         let a: Vec<&str> = args.iter().map(String::as_str).collect();
         let env = [
             ("GH_HOST".to_string(), self.host.clone()),
@@ -862,6 +877,34 @@ pub struct Ask {
     pub gh: Option<Gh>,
     pub roots: Vec<PathBuf>,
     pub orgs: Vec<String>,
+}
+
+/// `list`'s search on GitHub with typed `words` (3.32.0, on a worker): a
+/// list holds 100 at most, so a full one offers this to reach the rest.
+/// The list's qualifiers as `fetch` sends them (My repos: each batch of
+/// `clones`, merged), and the words.
+pub fn search_list(
+    ask: &Ask,
+    list: List,
+    words: &str,
+    clones: &[String],
+) -> Result<Vec<Pr>, GhError> {
+    let Some(gh) = &ask.gh else {
+        return Err(GhError::Missing);
+    };
+    let what = format!("{} search", list.log_name());
+    let one = |q: &[String]| gh.search_with(&what, &search_text_args(q, words));
+    match list {
+        List::Mine | List::Review => one(&fixed_qualifiers(list)),
+        List::Orgs => one(&org_qualifiers(&ask.orgs)),
+        List::Repos => {
+            let mut got: Vec<Vec<Pr>> = Vec::new();
+            for b in batches(clones, MAX_QUERY) {
+                got.push(one(&repo_qualifiers(&b))?);
+            }
+            Ok(merge(got.iter().map(Vec::as_slice)))
+        }
+    }
 }
 
 /// List `list` now (on a worker thread). My repos takes `clones`, the
@@ -1147,6 +1190,21 @@ pub fn tree_path(owner: &str, repo: &str, r#ref: &str) -> String {
     )
 }
 
+/// `repos/o/r/git/trees/<tree>` without `recursive` (3.32.0): one
+/// folder's entries, the top at a ref or a folder by its tree's sha.
+pub fn folder_path(owner: &str, repo: &str, tree: &str) -> String {
+    format!(
+        "{}/git/trees/{}",
+        repo_path(owner, repo),
+        encode_segment(tree)
+    )
+}
+
+/// A git object's sha as GitHub writes it: 40 (or 64) hex digits.
+pub fn valid_sha(s: &str) -> bool {
+    matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// `repos/o/r/contents/<path>?ref=<ref>`: a folder's entries, or (raw) a
 /// file's bytes.
 pub fn contents_path(owner: &str, repo: &str, path: &str, r#ref: &str) -> String {
@@ -1385,6 +1443,22 @@ pub fn parse_tree(json: &str) -> Result<(Vec<Entry>, bool), String> {
         })
         .collect();
     Ok((entries, t.truncated))
+}
+
+/// `git/trees/<sha>` of `folder` (3.32.0, not recursive): its entries,
+/// whose paths GitHub gives below the folder, as paths from the top.
+pub fn parse_folder_tree(json: &str, folder: &str) -> Result<Vec<Entry>, String> {
+    let (entries, _) = parse_tree(json)?;
+    Ok(entries
+        .into_iter()
+        .filter(|e| !e.path.contains('/'))
+        .map(|mut e| {
+            if !folder.is_empty() {
+                e.path = format!("{folder}/{}", e.path);
+            }
+            e
+        })
+        .collect())
 }
 
 #[derive(Deserialize)]

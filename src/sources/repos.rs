@@ -35,15 +35,29 @@
 //!
 //! A repository (a level per target, `targets`, interned so a row's child
 //! index stays put): one `gh api repos/o/r` when no ref is given, one
-//! `git/trees/<ref>?recursive=1`, both kept by the daemon for
-//! `github::REPO_FRESH` per `repo@ref`. A pull request (Ctrl+g on its row
+//! `git/trees/<ref>` (3.32.0: its top folder only), both kept by the
+//! daemon for `github::REPO_FRESH` per `repo@ref`. A pull request (Ctrl+g on its row
 //! in Browser) opens at its head (`head.repo.full_name`, `head.ref`), so
 //! a fork's branch opens in the fork. A link's ref that may hold a `/`
 //! is the longest branch or tag its segments start with
 //! (`github::pick_ref`). A ref GitHub does not have says so and offers
-//! the default branch. GitHub cuts a very large tree short (`truncated`):
-//! then each folder is one `contents` call as it is opened, and the
-//! whole-repo search says it covers only those.
+//! the default branch.
+//!
+//! 3.32.0 (plan `docs/plans/pluck-big-lists.md`): "i think we should so
+//! lazy laods if possible and use search to effectively show data" (the
+//! user). rust-lang/rust's whole tree is 16.6 MB and 2.7 s, torvalds/
+//! linux's 17.6 MB and 3.8 s, and nothing showed until it was in. Now a
+//! repository opens on its top folder (`git/trees/<ref>`, not
+//! recursive), and each folder is one call as it is first opened
+//! (`git/trees/<its sha>`; `contents/<folder>` for a folder a link made,
+//! whose sha is not known), kept with the tree. Every path
+//! (`git/trees/<ref>?recursive=1`) is asked for on a thread the first
+//! time text is typed in the repository (`Index`): until it is in, the
+//! search covers the folders opened so far and the footer says `indexing
+//! paths…`. GitHub cuts a very large tree short (`truncated`): then the
+//! folders keep opening one at a time, and the search says it covers
+//! only those. A search over more than the panel's big level runs on a
+//! worker (`filter_job`).
 //!
 //! The listing is folders first. Enter on a folder goes in; Left (or
 //! Backspace with nothing typed) goes back. Typing searches every path of
@@ -205,9 +219,13 @@ pub struct Tree {
     index: HashMap<String, usize>,
     /// A folder's children (`""`: the top), folders first, by name.
     kids: HashMap<String, Vec<usize>>,
-    /// GitHub cut the tree short: folders are listed one at a time.
+    /// GitHub cut the path list short: the search covers only the
+    /// folders opened.
     pub truncated: bool,
-    /// Cut short: the folders listed.
+    /// Folders are listed one at a time (3.32.0: until every path is in;
+    /// for good when GitHub cut that short).
+    partial: bool,
+    /// Listed one at a time: the folders listed.
     listed: HashSet<String>,
 }
 
@@ -225,6 +243,7 @@ impl Tree {
             index: HashMap::new(),
             kids: HashMap::new(),
             truncated,
+            partial: truncated,
             listed: HashSet::new(),
         };
         if !truncated {
@@ -245,6 +264,45 @@ impl Tree {
             t.rebuild_kids();
         }
         t
+    }
+
+    /// A tree with nothing listed yet (3.32.0): each folder is listed as
+    /// it is opened (`add_folder`), every path once asked (`add_paths`).
+    pub fn lazy(owner: &str, repo: &str, r#ref: &str) -> Tree {
+        let mut t = Tree::new(owner, repo, r#ref, Vec::new(), false);
+        t.partial = true;
+        t
+    }
+
+    /// Every path of the repository (`recursive=1`, 3.32.0): kept, so the
+    /// search covers them all and every folder is listed; cut short, only
+    /// that is noted (the folders go on opening one at a time). The
+    /// entries already here keep their indices (a row's child, a mark).
+    pub fn add_paths(&mut self, entries: Vec<Entry>, truncated: bool) {
+        if truncated {
+            self.truncated = true;
+            return;
+        }
+        for e in entries {
+            self.push(e);
+        }
+        let parents: Vec<String> = self
+            .entries
+            .iter()
+            .map(|e| e.parent().to_string())
+            .filter(|p| !p.is_empty())
+            .collect();
+        for p in parents {
+            self.ensure_dirs(&p);
+        }
+        self.rebuild_kids();
+        self.partial = false;
+        self.listed.clear();
+    }
+
+    /// Whether every path is here (the search covers the repository).
+    pub fn whole(&self) -> bool {
+        !self.partial
     }
 
     pub fn slug(&self) -> String {
@@ -318,7 +376,7 @@ impl Tree {
 
     /// Whether `folder`'s entries are here.
     pub fn is_listed(&self, folder: &str) -> bool {
-        !self.truncated || self.listed.contains(folder)
+        !self.partial || self.listed.contains(folder)
     }
 
     pub fn children(&self, folder: &str) -> &[usize] {
@@ -332,11 +390,25 @@ impl Tree {
     /// The paths `t` matches (each word in order, ignoring case), those
     /// whose name starts with the text first, at most `max`; and how many
     /// matched in all.
+    #[cfg(test)]
     pub fn search(&self, t: &Typed, max: usize) -> (Vec<usize>, usize) {
+        self.search_until(t, max, None)
+    }
+
+    /// `search`, ending early (3.32.0: a worker's) once `stop` is set.
+    pub fn search_until(
+        &self,
+        t: &Typed,
+        max: usize,
+        stop: Option<&AtomicBool>,
+    ) -> (Vec<usize>, usize) {
         let mut first = Vec::new();
         let mut rest = Vec::new();
         let mut n = 0;
         for (i, p) in self.lower.iter().enumerate() {
+            if i.is_multiple_of(4096) && stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+                break;
+            }
             if !t.hits(p) {
                 continue;
             }
@@ -367,9 +439,10 @@ impl Tree {
             .collect()
     }
 
-    /// Cut short: the folders at or below `path` not listed yet.
+    /// Listed one at a time: the folders at or below `path` not listed
+    /// yet.
     pub fn unlisted_under(&self, path: &str) -> Vec<String> {
-        if !self.truncated {
+        if !self.partial {
             return Vec::new();
         }
         let pre = format!("{path}/");
@@ -417,10 +490,11 @@ pub struct Mark {
 struct Opened {
     stage: Stage,
     marks: Vec<Mark>,
-    /// Cut short: folders whose `contents` call is on its way, and why
-    /// one failed.
+    /// Folders whose call is on its way, and why one failed.
     asking: HashSet<String>,
     folder_errors: HashMap<String, String>,
+    /// Every path (3.32.0), asked for by the first text typed.
+    index: Index,
 }
 
 impl Opened {
@@ -430,8 +504,18 @@ impl Opened {
             marks: Vec::new(),
             asking: HashSet::new(),
             folder_errors: HashMap::new(),
+            index: Index::Idle,
         }
     }
+}
+
+/// A repository's whole path list (3.32.0, `recursive=1`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Index {
+    Idle,
+    Loading,
+    /// Why (the search says it covers the folders opened).
+    Failed(String),
 }
 
 /// What a load found: the repository's answer when it was asked, the
@@ -476,7 +560,7 @@ fn split_slug(s: &str) -> Option<(String, String)> {
 
 /// Load `target` (on a worker): its default branch (`default`, when the
 /// daemon knows it, else asked), a link's ref, or a pull request's head;
-/// then its tree. A tree cut short lists its top at once.
+/// then its top folder (3.32.0: not every path), and a link's folder.
 fn load(gh: &Gh, target: &Target, default: Option<String>) -> Result<Loaded, Fail> {
     let host = gh.host.clone();
     let fail = |e: GhError| Fail::of(e, &host);
@@ -540,7 +624,7 @@ fn load(gh: &Gh, target: &Target, default: Option<String>) -> Result<Loaded, Fai
     if !github::valid_ref(&r#ref) {
         return Err(Fail::said("that ref is not one GitHub would take"));
     }
-    let json = match gh.api_json("tree", &github::tree_path(&owner, &repo, &r#ref), None) {
+    let json = match gh.api_json("tree", &github::folder_path(&owner, &repo, &r#ref), None) {
         Ok(j) => j,
         Err(GhError::NotFound) if asked_ref => {
             // The ref, or the repository: the repository says which.
@@ -554,8 +638,9 @@ fn load(gh: &Gh, target: &Target, default: Option<String>) -> Result<Loaded, Fai
         Err(e) => return Err(fail(e)),
     };
     let (entries, truncated) = github::parse_tree(&json).map_err(Fail::said)?;
-    let mut tree = Tree::new(&owner, &repo, &r#ref, entries, truncated);
+    let mut tree = Tree::lazy(&owner, &repo, &r#ref);
     if truncated {
+        // A top folder too big for one answer (rare): its `contents`.
         let j = gh
             .api_json(
                 "contents",
@@ -564,6 +649,35 @@ fn load(gh: &Gh, target: &Target, default: Option<String>) -> Result<Loaded, Fai
             )
             .map_err(fail)?;
         tree.add_folder("", github::parse_contents_dir(&j).map_err(Fail::said)?);
+    } else {
+        tree.add_folder("", entries);
+    }
+    // A link into a folder: each folder down to it too (one call each, by
+    // its sha), so it shows with its file highlighted and going up is
+    // instant. One that is not there is left to the level to say.
+    let mut at = String::new();
+    for seg in folder.split('/').filter(|s| !s.is_empty()) {
+        let next = if at.is_empty() {
+            seg.to_string()
+        } else {
+            format!("{at}/{seg}")
+        };
+        let Some(sha) = tree
+            .find(&next)
+            .map(|i| tree.entries[i].sha.clone())
+            .filter(|s| github::valid_sha(s))
+        else {
+            break;
+        };
+        let Ok(es) = gh
+            .api_json("tree", &github::folder_path(&owner, &repo, &sha), None)
+            .map_err(|e| e.row(&host))
+            .and_then(|j| github::parse_folder_tree(&j, &next))
+        else {
+            break;
+        };
+        tree.add_folder(&next, es);
+        at = next;
     }
     Ok(Loaded {
         info,
@@ -1064,6 +1178,8 @@ enum Done {
     Clones(Vec<String>),
     Loaded(usize, Box<Result<Loaded, Fail>>),
     Folder(usize, String, Result<Vec<Entry>, String>),
+    /// Every path of target `t` (3.32.0), and whether GitHub cut it short.
+    Index(usize, Result<(Vec<Entry>, bool), String>),
     Found(String, Result<Vec<Found>, GhError>),
     Preview(u64, Result<Content, String>),
     Status(String),
@@ -1441,7 +1557,7 @@ impl ReposSource {
 
     // ── a repository ──
 
-    fn entry_row(&self, t: usize, tree: &Tree, i: usize, marks: &[Mark], full: bool) -> Row {
+    fn entry_row(t: usize, tree: &Tree, i: usize, marks: &[Mark], full: bool) -> Row {
         let e = &tree.entries[i];
         let id = ENTRY_ID | ((t as u64) << 32) | i as u64;
         let name = if full {
@@ -1498,26 +1614,7 @@ impl ReposSource {
             {
                 return rows.clone();
             }
-            let typed = Typed::new(q);
-            let (hits, n) = tree.search(&typed, HITS_MAX);
-            let mut rows: Vec<Row> = hits
-                .iter()
-                .map(|&i| self.entry_row(t, tree, i, &o.marks, true))
-                .collect();
-            if rows.is_empty() {
-                rows.push(Self::info("No paths match."));
-            }
-            if n > hits.len() {
-                rows.push(Self::info(&format!(
-                    "{} of {n} shown · type more to narrow it",
-                    hits.len()
-                )));
-            }
-            if tree.truncated {
-                rows.push(Self::info(
-                    "searched only the folders opened so far: the repo is too big to list at once",
-                ));
-            }
+            let rows = search_rows(t, tree, &o.marks, q, index_note(tree, &o.index), None);
             *self.memo.borrow_mut() = Some((key, rows.clone()));
             return rows;
         }
@@ -1532,7 +1629,7 @@ impl ReposSource {
             return vec![Self::info("Empty folder.")];
         }
         kids.iter()
-            .map(|&i| self.entry_row(t, tree, i, &o.marks, false))
+            .map(|&i| Self::entry_row(t, tree, i, &o.marks, false))
             .collect()
     }
 
@@ -1560,6 +1657,8 @@ impl ReposSource {
 
     fn receive(&mut self) {
         while let Ok(d) = self.rx.try_recv() {
+            // 3.32.0: whatever came in, kept rows are built again.
+            self.version += 1;
             match d {
                 Done::Clones(c) => self.clones = Load::Ready(c),
                 Done::Loaded(t, r) => self.loaded(t, *r),
@@ -1585,6 +1684,7 @@ impl ReposSource {
                         }
                     }
                 }
+                Done::Index(t, r) => self.indexed(t, r),
                 Done::Found(q, r) => {
                     self.searching = None;
                     let cancelled = matches!(&r, Err(GhError::Failed(e)) if e == "cancelled");
@@ -1642,6 +1742,7 @@ impl ReposSource {
                 );
                 o.stage = Stage::Ready { tree, at: now };
                 o.marks.clear();
+                o.index = Index::Idle;
                 self.version += 1;
                 if !l.folder.is_empty() || l.file.is_some() {
                     self.jump = Some((t, l.folder, l.file));
@@ -1725,6 +1826,7 @@ impl ReposSource {
             let o = self.opened.entry(t).or_insert_with(Opened::new);
             o.stage = Stage::Ready { tree, at: now };
             o.marks.clear();
+            o.index = Index::Idle;
             self.version += 1;
             if !folder.is_empty() || file.is_some() {
                 self.jump = Some((t, folder, file));
@@ -1732,6 +1834,7 @@ impl ReposSource {
             self.remember(&slug);
             return;
         }
+        self.version += 1;
         let o = self.opened.entry(t).or_insert_with(Opened::new);
         let Some(gh) = self.gh_bin.clone().map(|bin| Gh {
             bin,
@@ -1777,16 +1880,91 @@ impl ReposSource {
             return;
         }
         o.asking.insert(folder.to_string());
-        let p = github::contents_path(&tree.owner, &tree.repo, folder, &tree.r#ref);
+        self.version += 1;
+        // 3.32.0: a folder by its tree's sha (`git/trees/<sha>`, no cap on
+        // its entries); one a link made, whose sha is not known, by its
+        // `contents`.
+        let sha = tree
+            .find(folder)
+            .map(|i| tree.entries[i].sha.clone())
+            .filter(|s| github::valid_sha(s));
+        let (verb, p) = match &sha {
+            Some(sha) => ("tree", github::folder_path(&tree.owner, &tree.repo, sha)),
+            None => (
+                "contents",
+                github::contents_path(&tree.owner, &tree.repo, folder, &tree.r#ref),
+            ),
+        };
         let (tx, wake, folder) = (self.tx.clone(), wake.clone(), folder.to_string());
         std::thread::spawn(move || {
             let r = gh
-                .api_json("contents", &p, None)
+                .api_json(verb, &p, None)
                 .map_err(|e| e.row(&gh.host))
-                .and_then(|j| github::parse_contents_dir(&j));
+                .and_then(|j| match sha {
+                    Some(_) => github::parse_folder_tree(&j, &folder),
+                    None => github::parse_contents_dir(&j),
+                });
             let _ = tx.send(Done::Folder(t, folder, r));
             wake();
         });
+    }
+
+    /// 3.32.0: the first text typed in target `t` asks for every path
+    /// (`git/trees/<ref>?recursive=1`), once, on a thread.
+    fn ask_index(&mut self, t: usize, wake: &Waker) {
+        let Some(gh) = self.gh() else {
+            return;
+        };
+        let Some(o) = self.opened.get_mut(&t) else {
+            return;
+        };
+        let Stage::Ready { tree, .. } = &o.stage else {
+            return;
+        };
+        if tree.whole() || tree.truncated || o.index != Index::Idle {
+            return;
+        }
+        o.index = Index::Loading;
+        self.version += 1;
+        let p = github::tree_path(&tree.owner, &tree.repo, &tree.r#ref);
+        let (tx, wake) = (self.tx.clone(), wake.clone());
+        std::thread::spawn(move || {
+            let r = gh
+                .api_json("tree", &p, None)
+                .map_err(|e| e.row(&gh.host))
+                .and_then(|j| github::parse_tree(&j));
+            let _ = tx.send(Done::Index(t, r));
+            wake();
+        });
+    }
+
+    /// Every path of target `t` came back: kept with its tree (and the
+    /// daemon's copy), or why not.
+    fn indexed(&mut self, t: usize, r: Result<(Vec<Entry>, bool), String>) {
+        let Some(o) = self.opened.get_mut(&t) else {
+            return;
+        };
+        let Stage::Ready { tree, .. } = &mut o.stage else {
+            return;
+        };
+        match r {
+            Ok((entries, truncated)) => {
+                o.index = Index::Idle;
+                let n = entries.len();
+                Arc::make_mut(tree).add_paths(entries, truncated);
+                say!(
+                    "repos: {n} paths{}",
+                    if truncated {
+                        ", cut short by GitHub"
+                    } else {
+                        ""
+                    }
+                );
+                let key = Cache::<()>::key(&self.place.host, &tree.slug(), Some(&tree.r#ref));
+                self.trees.put(key, tree.clone(), Instant::now());
+            }
+            Err(e) => o.index = Index::Failed(e),
+        }
     }
 
     fn ask_clones(&mut self, wake: &Waker) {
@@ -2442,6 +2620,51 @@ impl ReposSource {
     }
 }
 
+/// The whole-repo search's rows for `q` in target `t` (3.32.0: on the
+/// frame or a worker): the paths it matches, names first, `HITS_MAX` at
+/// most, and `note` last (what the search did not cover). With `stop`
+/// set it ends early (its rows are then not used).
+fn search_rows(
+    t: usize,
+    tree: &Tree,
+    marks: &[Mark],
+    q: &str,
+    note: Option<&'static str>,
+    stop: Option<&AtomicBool>,
+) -> Vec<Row> {
+    let typed = Typed::new(q);
+    let (hits, n) = tree.search_until(&typed, HITS_MAX, stop);
+    let mut rows: Vec<Row> = hits
+        .iter()
+        .map(|&i| ReposSource::entry_row(t, tree, i, marks, true))
+        .collect();
+    if rows.is_empty() {
+        rows.push(ReposSource::info("No paths match."));
+    }
+    if n > hits.len() {
+        rows.push(ReposSource::info(&format!(
+            "{} of {n} shown · type more to narrow it",
+            hits.len()
+        )));
+    }
+    if let Some(note) = note {
+        rows.push(ReposSource::info(note));
+    }
+    rows
+}
+
+/// What the search of a tree did not cover, said last (3.32.0): GitHub
+/// cut the path list short, or it could not be had.
+fn index_note(tree: &Tree, index: &Index) -> Option<&'static str> {
+    if tree.truncated {
+        Some("searched only the folders opened so far: the repo is too big to list at once")
+    } else if matches!(index, Index::Failed(_)) && !tree.whole() {
+        Some("searched only the folders opened so far: every path could not be listed")
+    } else {
+        None
+    }
+}
+
 impl Default for ReposSource {
     fn default() -> Self {
         ReposSource::new()
@@ -2595,6 +2818,7 @@ impl Source for ReposSource {
             if stale {
                 o.stage = Stage::Idle;
                 o.marks.clear();
+                o.index = Index::Idle;
             }
         }
         self.version += 1;
@@ -2624,6 +2848,49 @@ impl Source for ReposSource {
         {
             self.ask_folder(t, &folder, wake);
         }
+        // 3.32.0: typing asks for every path.
+        if !query.trim().is_empty() {
+            self.ask_index(t, wake);
+        }
+    }
+
+    /// 3.32.0: a repository's rows are kept until something changes
+    /// (`version`); the top's are built on each call.
+    fn rows_gen(&self, path: &[usize], _section: usize) -> Option<u64> {
+        (!path.is_empty()).then_some(self.version)
+    }
+
+    /// 3.32.0: the paths the search goes over.
+    fn search_size(&self, path: &[usize], _section: usize) -> usize {
+        path.first()
+            .and_then(|&t| self.tree_of(t))
+            .map_or(0, |tr| tr.entries.len())
+    }
+
+    /// 3.32.0: the search of a big repository, on a worker.
+    fn filter_job(&self, path: &[usize], _section: usize, query: &str) -> Option<super::FilterJob> {
+        let q = query.trim().to_string();
+        let &t = path.first()?;
+        let o = self.opened.get(&t)?;
+        let Stage::Ready { tree, .. } = &o.stage else {
+            return None;
+        };
+        if q.is_empty() {
+            return None;
+        }
+        let (tree, marks) = (tree.clone(), o.marks.clone());
+        let note = index_note(&tree, &o.index);
+        Some(Box::new(move |stop: &AtomicBool| {
+            search_rows(t, &tree, &marks, &q, note, Some(stop))
+        }))
+    }
+
+    /// 3.32.0: while every path is on its way, what was typed searches
+    /// the folders opened so far.
+    fn busy_note(&self, path: &[usize], query: &str) -> Option<String> {
+        let o = self.opened.get(path.first()?)?;
+        (!query.trim().is_empty() && o.index == Index::Loading)
+            .then(|| "indexing paths…".to_string())
     }
 
     fn reload(&mut self, path: &[usize]) {
@@ -2651,6 +2918,7 @@ impl Source for ReposSource {
                 if let Some(o) = self.opened.get_mut(&t) {
                     o.stage = Stage::Idle;
                     o.folder_errors.clear();
+                    o.index = Index::Idle;
                 }
                 self.version += 1;
             }

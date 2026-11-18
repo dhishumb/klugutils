@@ -280,6 +280,21 @@ pub struct Fake {
     pub refuse_save: AtomicBool,
     /// 3.31.1: S3 has a bucket (`S3_*`) instead of no credentials.
     pub s3: AtomicBool,
+    /// 3.32.0: `logs/` holds this many keys instead (0: the two pages
+    /// above), `logs/key-00000.json` on, one page without `--all`.
+    pub big: std::sync::atomic::AtomicUsize,
+}
+
+/// 3.32.0: `n` keys under `logs/` (`logs/key-00000.json` on), as
+/// `cloud s3 ls --json` prints them.
+pub(crate) fn s3_big(n: usize) -> String {
+    let v: Vec<serde_json::Value> = (0..n)
+        .map(|i| {
+            serde_json::json!({"type": "object", "key": format!("logs/key-{i:05}.json"),
+                "size": 100 + i % 900, "modified": "2026-11-01T00:00:00Z", "etag": format!("e{i}")})
+        })
+        .collect();
+    serde_json::to_string(&v).unwrap()
 }
 
 /// 3.31.1: `cloud s3 ls --json` with `s3` set (the shapes of Kludge's
@@ -299,6 +314,16 @@ pub(crate) const S3_LOGS_PAGE2: &str = r#"[{"type":"prefix","key":"logs/archive.
 pub(crate) const S3_LOGS_2026: &str = r#"[{"type":"object","key":"logs/2026/jan.json","size":7,"modified":"2026-01-31T00:00:00Z","etag":"e7"}]"#;
 pub(crate) const S3_ONE_PAGE: &str =
     "cloud s3 ls: one page of s3://fake-bucket/logs/ (--all lists every page)";
+
+/// The entries of a listing whose key starts with `prefix` (3.32.0).
+pub(crate) fn s3_starting(all: &str, prefix: &str) -> String {
+    let v: Vec<serde_json::Value> = serde_json::from_str(all).unwrap();
+    let v: Vec<serde_json::Value> = v
+        .into_iter()
+        .filter(|e| e["key"].as_str().is_some_and(|k| k.starts_with(prefix)))
+        .collect();
+    serde_json::to_string(&v).unwrap()
+}
 
 /// Both pages of `logs/` as one array (`--all`).
 pub(crate) fn s3_logs_all() -> String {
@@ -717,8 +742,20 @@ impl Runner for Fake {
             }
             false
         };
+        let big = self.big.load(Ordering::Relaxed);
         match a.as_slice() {
             ["--version"] => ok(&self.version.lock().unwrap()),
+            ["cloud", "s3", "ls", "fake-bucket/logs/", ..] if s3 && big > 0 => ok(&s3_big(big)),
+            // 3.32.0: a prefix that does not end in `/` (a wildcard's
+            // text), as Kludge passes it to S3 (`ListObjectsV2` with
+            // `prefix` as given and `delimiter=/`): the keys of `logs/`
+            // that start with it, case and all, named in full.
+            ["cloud", "s3", "ls", at, "--all", "--json", ..]
+                if s3 && at.starts_with("fake-bucket/logs/") && !at.ends_with('/') =>
+            {
+                let all = if big > 0 { s3_big(big) } else { s3_logs_all() };
+                ok(&s3_starting(&all, &at["fake-bucket/".len()..]))
+            }
             ["db", "rows", ..] if self.old => usage(1, OLD_DB_ROWS),
             ["db", "get", ..] if self.old => usage(1, OLD_DB_GET),
             ["db", "list"] => ok(DB_LIST),
@@ -1155,6 +1192,7 @@ pub fn fake_runner(old: bool) -> Arc<Fake> {
         provider_entries: Mutex::new(Vec::new()),
         refuse_save: AtomicBool::new(false),
         s3: AtomicBool::new(false),
+        big: std::sync::atomic::AtomicUsize::new(0),
     })
 }
 
@@ -5184,10 +5222,11 @@ fn a_wildcard_at_an_s3_folder_lists_it_whole_once_and_matches_its_names() {
     let (s3, bucket, logs, y2026) = ([4, 0], [4, 0, 0], [4, 0, 0, 0], [4, 0, 0, 0, 0]);
     assert_eq!(texts(&rows_of(&mut k, &s3, "")), ["fake-bucket"]);
     assert_eq!(texts(&rows_of(&mut k, &bucket, "")), ["logs/", "README.md"]);
-    // One page, as Kludge lists it without --all.
+    // One page, as Kludge lists it without --all (3.32.0: its note says
+    // more follow, so the last row says so).
     assert_eq!(
         texts(&rows_of(&mut k, &logs, "")),
-        ["2026/", "app.json", "abc", "abbc", "notes.txt"]
+        ["2026/", "app.json", "abc", "abbc", "notes.txt", S3_MORE]
     );
     assert_eq!(texts(&rows_of(&mut k, &y2026, "")), ["jan.json"]);
     // The hint at a folder (a bucket, a prefix), not at S3's buckets.
@@ -5275,11 +5314,16 @@ fn a_wildcard_at_an_s3_folder_lists_it_whole_once_and_matches_its_names() {
     assert_eq!(texts(&rows_of(&mut k, &logs, "bak")), ["app.json.bak"]);
 
     // Ctrl+r: the folder is one page again, and the next wildcard lists
-    // it whole again.
+    // it again (3.32.0: `a?c` starts with text, so only the keys that
+    // start with `a`).
     k.reload(&logs);
-    assert_eq!(texts(&rows_of(&mut k, &logs, "")).len(), 5);
+    assert_eq!(texts(&rows_of(&mut k, &logs, "")).len(), 6);
     assert_eq!(texts(&s3_rows(&mut k, &logs, "a?c")), ["abc"]);
     assert_eq!(s3_all_calls(&f).len(), 2);
+    assert_eq!(
+        s3_all_calls(&f)[1],
+        args(&["cloud", "s3", "ls", "fake-bucket/logs/a", "--all", "--json"])
+    );
 }
 
 /// 3.31.1: a failed whole listing says why, once; a wildcard elsewhere
@@ -5307,4 +5351,186 @@ fn a_failed_s3_listing_says_why_and_a_wildcard_elsewhere_is_text() {
         Vec::<String>::new()
     );
     assert_eq!(s3_all_calls(&f).len(), 1);
+}
+
+// ───────── 3.32.0: big S3 folders ─────────
+
+/// Cloud › S3 › fake-bucket › logs/ on the fake, `logs/` holding `big`
+/// keys (0: the two pages), each level loaded.
+fn s3_logs(big: usize) -> (KludgeSource, Arc<Fake>, [usize; 4]) {
+    let (mut k, f) = fake();
+    f.s3.store(true, Ordering::Relaxed);
+    f.big.store(big, Ordering::Relaxed);
+    let logs = [4, 0, 0, 0];
+    for n in 2..=4 {
+        rows_of(&mut k, &logs[..n], "");
+    }
+    (k, f, logs)
+}
+
+/// 3.32.0: "can you try it with s3 and other github loading a lot of
+/// data?" (the user). A page of S3's 1,000 ends in `More keys may
+/// follow` (from a Kludge that says nothing; one that says so is in the
+/// 3.31.1 test), a page of 999 does not; Enter on it lists the folder
+/// whole, once, and says so while it does.
+#[test]
+fn a_full_s3_page_offers_the_whole_folder_and_enter_lists_it_once() {
+    for (n, more) in [(1000, true), (999, false)] {
+        let (mut k, f, logs) = s3_logs(n);
+        let rows = k.rows_at(&logs, 0, "");
+        let t = texts(&rows);
+        assert_eq!(t.len(), n + usize::from(more), "{n}");
+        assert_eq!(t.last().map(String::as_str) == Some(S3_MORE), more, "{n}");
+        if !more {
+            continue;
+        }
+        let last = rows.last().unwrap();
+        assert!(
+            k.keys(last)
+                .contains(&"Enter list the whole folder".to_string())
+        );
+        let Action::Kludge(Op::S3Whole(folder)) = k.activate(last) else {
+            panic!("Enter on it lists the folder whole")
+        };
+        k.list_s3_whole(folder, &waker());
+        assert_eq!(texts(&k.rows_at(&logs, 0, "")).last().unwrap(), S3_LISTING);
+        // Typing the row's words finds no keys in it.
+        assert_eq!(
+            texts(&k.rows_at(&logs, 0, "more keys")),
+            Vec::<String>::new()
+        );
+        k.list_s3_whole(folder, &waker());
+        settle(&mut k, &logs, "", |k| {
+            texts(&k.rows_at(&logs, 0, "")).last().map(String::as_str) != Some(S3_LISTING)
+        });
+        let t = texts(&k.rows_at(&logs, 0, ""));
+        assert_eq!(t.len(), 1000, "the whole folder, no row about more");
+        assert_eq!(
+            s3_all_calls(&f),
+            [args(&[
+                "cloud",
+                "s3",
+                "ls",
+                "fake-bucket/logs/",
+                "--all",
+                "--json"
+            ])],
+            "--all once"
+        );
+    }
+}
+
+/// 3.32.0: a wildcard that starts with text lists only the keys that
+/// start with it (Kludge hands the prefix to S3 as given, `/` or not, and
+/// names each key in full, so they are named below the folder as its own
+/// rows are); the folder's rows stay its page. S3 compares that start as
+/// typed: when nothing starts with it, the whole folder is listed once
+/// and matched in any case. One that starts with `*` lists the whole
+/// folder, as in 3.31.1.
+#[test]
+fn a_wildcard_that_starts_with_text_lists_only_those_keys() {
+    let (mut k, f, logs) = s3_logs(0);
+    let ls = |at: &str| args(&["cloud", "s3", "ls", at, "--all", "--json"]);
+    assert_eq!(
+        texts(&s3_rows(&mut k, &logs, "Report-2026*")),
+        ["Report-2026-11.JSON"]
+    );
+    assert_eq!(s3_all_calls(&f), [ls("fake-bucket/logs/Report-2026")]);
+    assert_eq!(
+        texts(&rows_of(&mut k, &logs, "")).len(),
+        6,
+        "still the page"
+    );
+    // A longer start reads the same listing: a start with hits runs
+    // nothing more, and the footer has nothing to say.
+    assert_eq!(
+        texts(&s3_rows(&mut k, &logs, "Report-2026-1*.json")),
+        ["Report-2026-11.JSON"]
+    );
+    assert_eq!(s3_all_calls(&f).len(), 1);
+    assert_eq!(k.busy_note(&logs, "Report-2026*"), None);
+    // A subfolder found so opens (child `NARROW | node`).
+    let rows = s3_rows(&mut k, &logs, "archive*");
+    assert_eq!(texts(&rows), ["archive.json/"]);
+    assert_eq!(s3_all_calls(&f)[1], ls("fake-bucket/logs/archive"));
+    let Action::Descend(i) = k.activate(&rows[0]) else {
+        panic!("Enter on a subfolder descends")
+    };
+    assert_ne!(i & NARROW, 0);
+    let sub = k.resolve(&[4, 0, 0, 0, i]).unwrap();
+    assert_eq!(
+        k.nodes[sub].item,
+        Item::S3Prefix {
+            bucket: "fake-bucket".into(),
+            prefix: "logs/archive.json/".into()
+        }
+    );
+    assert!(k.resolve(&[4, 0, 0, i]).is_none(), "only below its folder");
+    // S3 compares the start as typed: `report-2026` starts nothing, so
+    // the whole folder is listed, once, and matched in any case; the
+    // footer says why it took longer.
+    assert_eq!(
+        texts(&s3_rows(&mut k, &logs, "report-2026*")),
+        ["Report-2026-11.JSON"]
+    );
+    assert_eq!(
+        s3_all_calls(&f)[2..],
+        [ls("fake-bucket/logs/report-2026"), ls("fake-bucket/logs/")],
+        "the start, then the whole folder once"
+    );
+    assert_eq!(
+        k.busy_note(&logs, "report-2026*").as_deref(),
+        Some("no keys start with \"report-2026\"; searched the whole folder")
+    );
+    assert_eq!(
+        texts(&s3_rows(&mut k, &logs, "report-2026*")),
+        ["Report-2026-11.JSON"]
+    );
+    assert_eq!(s3_all_calls(&f).len(), 4, "once");
+    // The whole folder is in: every wildcard reads it.
+    assert_eq!(
+        texts(&s3_rows(&mut k, &logs, "*.json")),
+        ["app.json", "archive.json/", "Report-2026-11.JSON"]
+    );
+    assert_eq!(texts(&s3_rows(&mut k, &logs, "abb*")), ["abbc"]);
+    assert_eq!(s3_all_calls(&f).len(), 4, "*.json and abb* asked nothing");
+    assert_eq!(k.busy_note(&logs, "abb*"), None);
+    // Text with a `/` before its wildcard is no name's start.
+    assert_eq!(parse::glob_literal("2026/j*"), None);
+    assert_eq!(parse::glob_literal("*.json"), None);
+    assert_eq!(parse::glob_literal("report-2026*"), Some("report-2026"));
+}
+
+/// 3.32.0: a big folder's typed text goes to a worker: the job gives the
+/// rows `rows_at` gives (plain text, a wildcard, a subfolder's hits), and
+/// stops early once told to.
+#[test]
+fn an_s3_folders_worker_filter_gives_what_rows_at_gives() {
+    let (mut k, _f, logs) = s3_logs(6000);
+    assert_eq!(k.search_size(&logs, 0), 6000);
+    assert!(k.rows_gen(&logs, 0).is_some(), "S3's rows are kept");
+    assert!(k.rows_gen(&[4], 0).is_none(), "Cloud's are not");
+    for q in ["key-0059", "KEY-00", "zzz", "*9.json", "key-005*"] {
+        if parse::is_glob(q) {
+            s3_rows(&mut k, &logs, q);
+        }
+        let want = texts(&k.rows_at(&logs, 0, q));
+        let job = k.filter_job(&logs, 0, q).expect("a job");
+        assert_eq!(texts(&job(&AtomicBool::new(false))), want, "{q}");
+    }
+    let job = k.filter_job(&logs, 0, "json").unwrap();
+    assert!(job(&AtomicBool::new(true)).is_empty(), "stopped");
+    // A subfolder opened already: its hits in its place.
+    let (mut k, _f, logs) = s3_logs(0);
+    rows_of(&mut k, &[4, 0, 0, 0, 0], "");
+    let want = texts(&k.rows_at(&logs, 0, "json"));
+    assert_eq!(want, ["jan.json", "app.json"]);
+    let job = k.filter_job(&logs, 0, "json").unwrap();
+    assert_eq!(texts(&job(&AtomicBool::new(false))), want);
+    // The rows stay kept until something changes.
+    let g = k.rows_gen(&logs, 0);
+    k.visit(&logs, "", &waker());
+    assert_eq!(k.rows_gen(&logs, 0), g, "a visit with nothing new");
+    k.reload(&logs);
+    assert_ne!(k.rows_gen(&logs, 0), g, "Ctrl+r");
 }

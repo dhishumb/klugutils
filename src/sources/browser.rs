@@ -141,6 +141,13 @@
 //! opens as any page (Enter a tab, Shift+Enter a pane, Ctrl+Enter
 //! private), and starts Ermine when it is not running.
 //!
+//! 3.32.0 (plan `docs/plans/pluck-big-lists.md`): "use search to
+//! effectively show data" (the user). A list holds GitHub's 100 at most;
+//! a full one (100 or more) with text typed ends in `Search GitHub for
+//! "<text>"`: Enter runs that list's `gh search prs` with the words added
+//! (after `--`), on a thread, and its pull requests the list did not
+//! hold follow the ones it did (`GhSearch`).
+//!
 //! Ermine is found like Tatami, the bundle first
 //! (`/Applications/Ermine.app/Contents/MacOS`: `~/.local/bin`'s `ermine`
 //! and `ermine-cli` are `/bin/sh` wrappers that exec it, and no shell runs
@@ -232,6 +239,9 @@ const MORE_PRS_ID: u64 = 1 << 53;
 const LIST_ID: u64 = 1 << 52;
 /// 3.29.0: `Browse owner/repo/path in Repos` (a GitHub link typed).
 const REPO_ID: u64 = 1 << 51;
+/// `Search GitHub for "<text>"` in a full list (3.32.0): this bit plus the
+/// list's index.
+const GH_SEARCH_ID: u64 = 1 << 50;
 /// The top's own rows (3.28.0).
 const NEW_TAB_ID: u64 = TOP_ID | 1;
 const MARKS_ROW_ID: u64 = TOP_ID | 2;
@@ -268,7 +278,8 @@ const KINDS: u64 = TOP_ID
     | MORE_ID
     | MORE_PRS_ID
     | LIST_ID
-    | REPO_ID;
+    | REPO_ID
+    | GH_SEARCH_ID;
 /// `issei settings get jira-url --json`: the store opens without the
 /// Keychain asking.
 const JIRA_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1167,6 +1178,12 @@ pub enum Op {
         url: String,
         to: Where,
     },
+    /// A full list's search on GitHub for typed `words` (3.32.0): the
+    /// panel hands it to the source (`search_github`).
+    SearchGithub {
+        list: List,
+        words: String,
+    },
     /// A GitHub page Repos built (3.29.0: Shift+Enter on a file or
     /// folder).
     Page {
@@ -1366,7 +1383,7 @@ impl Driver {
             Op::FocusTab(id) => self.live(&["focus", &format!("id:{id}")], false),
             Op::FocusPane(id) => self.live(&["pane-focus", &id.to_string()], false),
             Op::Start => self.start_ermine(None),
-            Op::Say(_) => Ok(String::new()),
+            Op::Say(_) | Op::SearchGithub { .. } => Ok(String::new()),
         }
     }
 }
@@ -1390,7 +1407,21 @@ enum Done {
     JiraDefault(Option<String>),
     /// A pull request list (3.28.0), and the clones My repos scanned.
     Prs(List, Result<Vec<Pr>, GhError>, Option<Vec<String>>),
+    /// A list's search on GitHub for typed words (3.32.0).
+    Searched(List, String, Result<Vec<Pr>, GhError>),
 }
+
+/// A full list's search on GitHub (3.32.0): the list, the words, and its
+/// answer (None while it runs).
+#[derive(Clone, Debug)]
+struct GhSearch {
+    list: List,
+    words: String,
+    got: Option<Result<Vec<Pr>, GhError>>,
+}
+
+/// The words a full list's `Search GitHub` row searches for.
+const GH_SEARCH_PRE: &str = "Search GitHub for \"";
 
 /// One of Pull requests' lists, cached by the daemon (3.28.0).
 #[derive(Clone, Debug, Default)]
@@ -1480,6 +1511,8 @@ pub struct BrowserSource {
     slots: [Slot; 4],
     /// The clones My repos scanned (None: scan on its next call).
     clones: Option<Vec<String>>,
+    /// The last full list's search on GitHub (3.32.0).
+    gh_search: Option<GhSearch>,
     status: Vec<String>,
     tx: Sender<Done>,
     rx: Receiver<Done>,
@@ -1546,6 +1579,7 @@ impl BrowserSource {
             roots_cfg: Vec::new(),
             orgs: Vec::new(),
             slots: Default::default(),
+            gh_search: None,
             clones: None,
             status: Vec::new(),
             tx,
@@ -2165,6 +2199,41 @@ impl BrowserSource {
             };
             out.push(self.info(&none));
         }
+        // 3.32.0: a full list's search on GitHub, its pull requests the
+        // list did not hold after the ones it did.
+        let words = pr_word(q).unwrap_or(q).trim().to_string();
+        let full = !words.is_empty() && s.prs.len() >= github::LIMIT.parse().unwrap_or(100);
+        let searched = self
+            .gh_search
+            .as_ref()
+            .filter(|g| full && g.list == l && g.words == words);
+        if let Some(GhSearch {
+            got: Some(Ok(found)),
+            ..
+        }) = searched
+        {
+            let held: std::collections::HashSet<&str> = s
+                .prs
+                .iter()
+                .filter(|p| t.hits_pr(p))
+                .map(|p| p.url.as_str())
+                .collect();
+            let more: Vec<&Pr> = found
+                .iter()
+                .filter(|p| !held.contains(p.url.as_str()))
+                .collect();
+            // What the list held matched nothing: GitHub's take its place.
+            let none =
+                |r: &Row| matches!(r, Row::Node { dim: true, hint, .. } if hint == "No matches.");
+            if !more.is_empty() && out.iter().all(none) {
+                out.clear();
+            }
+            out.extend(more.iter().map(|p| self.pr_row(p, now, false)));
+            out.push(self.info(&match more.len() {
+                0 => format!("GitHub found no more for \"{words}\""),
+                n => format!("GitHub found {n} more for \"{words}\""),
+            }));
+        }
         let mut said = github::updated_ago(at, Instant::now());
         if s.busy {
             said.push_str(" · refreshing…");
@@ -2175,7 +2244,57 @@ impl BrowserSource {
         if let Some(e) = &s.error {
             out.push(self.info(&format!("couldn't refresh: {}", e.row(host))));
         }
+        match searched {
+            Some(GhSearch { got: None, .. }) => {
+                out.push(self.info(&format!("searching GitHub for \"{words}\"…")));
+            }
+            Some(GhSearch {
+                got: Some(Err(e)), ..
+            }) => out.push(self.info(&format!("couldn't search GitHub: {}", e.row(host)))),
+            Some(_) => {}
+            None if full => out.push(self.node(
+                &format!("{GH_SEARCH_PRE}{words}\""),
+                "",
+                GH_SEARCH_ID | l.index() as u64,
+                None,
+            )),
+            None => {}
+        }
         out
+    }
+
+    /// Enter on `Search GitHub for "<words>"` in list `l` (3.32.0): that
+    /// list's search on GitHub with the words, on a thread. Some(footer
+    /// line) when nothing runs.
+    pub fn search_github(&mut self, l: List, words: &str, wake: &Waker) -> Option<String> {
+        let words = words.trim().to_string();
+        if words.is_empty() {
+            return None;
+        }
+        let Some(bin) = self.gh_bin.clone() else {
+            return Some(GhError::Missing.row(&self.place.host));
+        };
+        let ask = github::Ask {
+            gh: Some(github::Gh {
+                bin,
+                host: self.place.host.clone(),
+            }),
+            roots: self.place.roots.clone(),
+            orgs: self.orgs.clone(),
+        };
+        let clones = self.clones.clone().unwrap_or_default();
+        self.gh_search = Some(GhSearch {
+            list: l,
+            words: words.clone(),
+            got: None,
+        });
+        let (tx, wake) = (self.tx.clone(), wake.clone());
+        std::thread::spawn(move || {
+            let r = github::search_list(&ask, l, &words, &clones);
+            let _ = tx.send(Done::Searched(l, words, r));
+            wake();
+        });
+        None
     }
 
     /// The folders right under `folder` (`""`: the top level), sorted.
@@ -2340,6 +2459,14 @@ impl BrowserSource {
                         self.clones = clones;
                     }
                 }
+                Done::Searched(l, words, r) => {
+                    if let Some(g) = &mut self.gh_search
+                        && g.list == l
+                        && g.words == words
+                    {
+                        g.got = Some(r);
+                    }
+                }
             }
         }
     }
@@ -2481,6 +2608,13 @@ impl BrowserSource {
             let url = self.pr_url(id, text)?;
             return Some(self.page(to, Op::Pr { url, to }));
         }
+        if id & GH_SEARCH_ID != 0 {
+            let words = text.strip_prefix(GH_SEARCH_PRE)?.strip_suffix('"')?;
+            return Some(Op::SearchGithub {
+                list: List::at(low as usize)?,
+                words: words.to_string(),
+            });
+        }
         if id == OPEN_ID {
             let t = text.strip_prefix("Open: ")?;
             return Some(self.page(
@@ -2535,6 +2669,9 @@ impl BrowserSource {
     fn row_keys(&self, row: Option<&Row>) -> Vec<String> {
         match row {
             Some(Row::Node { id: REPO_ID, .. }) => vec!["Enter browse in Repos".into()],
+            Some(Row::Node { id, .. }) if *id != INFO_ID && *id & GH_SEARCH_ID != 0 => {
+                vec!["Enter search GitHub".into()]
+            }
             Some(Row::Node {
                 id, child: None, ..
             }) if self.opens(*id) => {
@@ -4537,7 +4674,8 @@ pub(crate) mod tests {
                     "number": 900 + i,
                     "repository": {"name": "site", "nameWithOwner": "acme/site"},
                     "title": format!("docs page {i}"),
-                    "updatedAt": format!("2026-11-{:02}T10:00:00Z", 30 - i),
+                    // (3.32.0: a list of 100 shares the 1st past the 29th.)
+                    "updatedAt": format!("2026-11-{:02}T10:00:00Z", 30u64.saturating_sub(i).max(1)),
                     "url": format!("https://github.com/acme/site/pull/{}", 900 + i),
                 })
             })
@@ -5171,6 +5309,96 @@ pub(crate) mod tests {
         assert_eq!(
             b.pr_url(PR_ID | 7, "corp/api#7  x").as_deref(),
             Some("https://github.work.example/corp/api/pull/7")
+        );
+    }
+
+    /// 3.32.0: "use search to effectively show data" (the user). A full
+    /// list (100) with text typed ends in `Search GitHub for "<text>"`;
+    /// Enter runs that list's `gh search prs` once, the list's qualifiers
+    /// and the words after `--`, and the pull requests the list did not
+    /// hold follow its own. A list of 99 has no such row.
+    #[cfg(unix)]
+    #[test]
+    fn a_full_list_with_text_typed_offers_a_search_on_github() {
+        let gh = FakeGh::new("browser-gh-search", &many_prs(100));
+        let (mut b, _, _) = fake(false);
+        b.set_gh(Some(gh.bin()));
+        let mine = [TOP_PRS, List::Mine.index()];
+        settle_prs(&mut b, &mine);
+        assert_eq!(b.slots[List::Mine.index()].prs.len(), 100);
+        let rows = b.rows_at(&mine, 0, "page 7");
+        let last = rows.last().unwrap();
+        assert_eq!(texts(&rows)[0], "acme/site#907  docs page 7");
+        assert_eq!(texts(&rows).last().unwrap(), "Search GitHub for \"page 7\"");
+        assert_eq!(b.keys(Some(last)), ["Enter search GitHub"]);
+        assert!(
+            !texts(&b.rows_at(&mine, 0, ""))
+                .iter()
+                .any(|t| t.starts_with("Search GitHub")),
+            "nothing typed: no such row"
+        );
+        let Action::Browser(Op::SearchGithub { list, words }) = b.activate(last) else {
+            panic!("Enter searches GitHub")
+        };
+        assert_eq!((list, words.as_str()), (List::Mine, "page 7"));
+        // GitHub has one the list held and one it did not.
+        let found = serde_json::to_string(&serde_json::json!([
+            serde_json::from_str::<serde_json::Value>(&many_prs(7)).unwrap()[6],
+            {
+                "author": {"login": "dana"}, "isDraft": false, "number": 1207,
+                "repository": {"name": "site", "nameWithOwner": "acme/site"},
+                "title": "page 7 again", "updatedAt": "2026-01-02T10:00:00Z",
+                "url": "https://github.com/acme/site/pull/1207"
+            }
+        ]))
+        .unwrap();
+        std::fs::write(gh.dir.join("prs.json"), found).unwrap();
+        let n = gh.calls().len();
+        let wake: Waker = Arc::new(|| {});
+        assert_eq!(b.search_github(list, &words, &wake), None);
+        assert_eq!(
+            texts(&b.rows_at(&mine, 0, "page 7")).last().unwrap(),
+            "(searching GitHub for \"page 7\"…)"
+        );
+        let t = Instant::now();
+        while b.gh_search.as_ref().is_some_and(|g| g.got.is_none())
+            && t.elapsed() < Duration::from_secs(5)
+        {
+            std::thread::sleep(Duration::from_millis(5));
+            b.visit(&mine, "page 7", &wake);
+        }
+        let calls = gh.calls();
+        assert_eq!(calls.len(), n + 1, "one search");
+        assert_eq!(
+            calls[n],
+            "github.com|search prs --state=open --json \
+             number,title,repository,url,author,updatedAt,isDraft --limit 100 \
+             --author=@me -- page 7"
+        );
+        let t = texts(&b.rows_at(&mine, 0, "page 7"));
+        assert_eq!(t[0], "acme/site#907  docs page 7");
+        let i = t
+            .iter()
+            .position(|x| x == "acme/site#1207  page 7 again")
+            .expect("GitHub's own");
+        assert!(
+            t[..i].iter().all(|x| x.starts_with("acme/site#9")),
+            "the list's first"
+        );
+        assert_eq!(t[i + 1], "(GitHub found 1 more for \"page 7\")");
+        assert!(!t.iter().any(|x| x.starts_with("Search GitHub")));
+        // Other text: the row again.
+        assert_eq!(
+            texts(&b.rows_at(&mine, 0, "page 8")).last().unwrap(),
+            "Search GitHub for \"page 8\""
+        );
+        // A list of 99 is all there is: no row.
+        let s = &mut b.slots[List::Mine.index()];
+        s.prs = github::parse_prs(&many_prs(99)).unwrap();
+        assert!(
+            !texts(&b.rows_at(&mine, 0, "page 7"))
+                .iter()
+                .any(|t| t.starts_with("Search GitHub"))
         );
     }
 }

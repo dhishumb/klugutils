@@ -141,6 +141,24 @@
 //! the folder's rows: later wildcards there reuse it (`S3All`). The
 //! search field's hint there says so (`S3_TIP`).
 //!
+//! 3.32.0 (plan `docs/plans/pluck-big-lists.md`): "can you try it with s3
+//! and other github loading a lot of data? i think we should so lazy
+//! laods if possible and use search to effectively show data" (the
+//! user). A folder still shows one page; when Kludge says more pages
+//! follow (its stderr note `one page of …`), or the page is S3's whole
+//! page (`S3_PAGE`, for a Kludge that says nothing), its last row is
+//! `S3_MORE`: Enter lists the whole folder (the 3.31.1 listing). A
+//! wildcard that starts with text (`report-2026*`) lists only the keys
+//! that start with it (`cloud s3 ls <bucket>/<prefix>report-2026 --all
+//! --json`: S3 compares that start as typed, case and all; when nothing
+//! starts with it, the whole folder is listed once and matched in any
+//! case, and the footer says so), and the folder's rows stay as they were (`S3Some`; its subfolders are reached
+//! as child `NARROW | node`); one that starts with `*` or `?`, or has a
+//! `/` before its first wildcard, lists the whole folder as before. An S3
+//! level's rows are kept between frames (`rows_gen`, from `stamp`), and
+//! typed text over a folder of more than the panel's big level is
+//! filtered on a worker (`filter_job`).
+//!
 //! The tree is an arena of nodes; a row's `id` is its node's index, so a
 //! detail view, a copy or a key can find what the row stands for.
 
@@ -210,6 +228,16 @@ pub const INFO_ID: u64 = u64::MAX;
 pub const S3_TIP: &str = "* and ? match names in this folder";
 /// An S3 folder's rows while its whole listing is on its way.
 pub const S3_SEARCHING: &str = "searching all keys…";
+/// S3's page: `cloud s3 ls` without `--all` lists at most this many
+/// keys and prefixes (`max-keys`).
+pub const S3_PAGE: usize = 1000;
+/// An S3 folder's last row when more pages may follow (3.32.0).
+pub const S3_MORE: &str = "More keys may follow: Enter lists the whole folder";
+/// That row while the whole folder is being listed.
+pub const S3_LISTING: &str = "listing the whole folder…";
+/// A subfolder of an S3 folder's narrowed listing (3.32.0) is child
+/// `NARROW | node` of the folder (not one of its rows).
+pub const NARROW: usize = 1 << 40;
 /// A run view's detail id: this bit plus the row's node.
 pub const RUN_ID: u64 = 1 << 62;
 /// Where a revealed `http show` is kept (`details`): this bit plus the node.
@@ -292,12 +320,21 @@ Cloud in Pluck: Kludge's cloud verbs, the same kludge CLI, read-only.
   S3               the buckets, then a level per /
                    Enter on a key: its text (under 1 MiB; JSON formatted)
                    type to filter what is listed
+                   a folder lists one page; when more keys may follow
+                     its last row says so (3.32.0): Enter there lists
+                     the whole folder (cloud s3 ls --all)
                    * and ? (3.31.1): a wildcard over this folder's names,
                      its keys and its subfolders: *.json, report-2026*,
                      a?c; any case, the whole name, never across a /
-                   the first wildcard in a folder lists all of it
-                     (cloud s3 ls --all; a plain listing is one page),
-                     and later ones there reuse that; Ctrl+r: one page
+                   a wildcard that starts with text (3.32.0) lists only
+                     the keys that start with it (report-2026*: cloud s3
+                     ls <folder>report-2026 --all); S3 compares that
+                     start as typed, so when nothing starts with it the
+                     whole folder is listed once and matched in any case
+                     (the footer says so)
+                   one that starts with * or ? lists all of the folder
+                     (cloud s3 ls --all), and later ones there reuse
+                     that; Ctrl+r: one page
 ";
 /// What a secret value of a profile is until revealed (Kludge's own mask).
 pub(in crate::sources) const KLUDGE_MASK: &str = "********";
@@ -674,6 +711,11 @@ pub enum Item {
     DbMore {
         table: usize,
     },
+    /// An S3 folder's last row when more pages may follow (3.32.0):
+    /// Enter lists the folder at node `folder` whole.
+    S3More {
+        folder: usize,
+    },
     Help {
         group: Option<&'static str>,
     },
@@ -983,6 +1025,26 @@ pub(in crate::sources) enum S3All {
     Failed(String),
 }
 
+/// An S3 folder's keys that start with a wildcard's text (3.32.0, `cloud
+/// s3 ls <bucket>/<prefix><text> --all`), kept beside its rows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::sources) enum S3Some {
+    Loading(u64),
+    /// Their nodes (not the folder's rows).
+    Ready(Vec<usize>),
+    Failed(String),
+}
+
+/// An S3 folder's rows as a worker filters them (3.32.0, `filter_job`):
+/// each row as the level shows it, whether it is a key, its text and
+/// hint in lower case, and its name for a wildcard.
+pub(in crate::sources) struct S3Snap {
+    rows: Vec<Row>,
+    leaf: Vec<bool>,
+    lower: Vec<(String, String)>,
+    names: Vec<String>,
+}
+
 /// Something the panel does for a Kludge row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Op {
@@ -1003,6 +1065,8 @@ pub enum Op {
     LastRun(usize),
     /// Load the next page of the DB table at node `n` (`more…`).
     More(usize),
+    /// List the S3 folder at node `n` whole (3.32.0, `S3_MORE`).
+    S3Whole(usize),
     /// Open the Import curl form (3.11.0).
     ImportForm,
     /// Open Ask Kludge… on the panel's typed text (the root's row).
@@ -1059,6 +1123,12 @@ pub(in crate::sources) enum Target {
     S3All {
         node: usize,
         seq: u64,
+    },
+    /// The keys of an S3 folder that start with `lit` (3.32.0).
+    S3Some {
+        node: usize,
+        seq: u64,
+        lit: String,
     },
     /// A page of a DB table's rows (`DbRows::seq`).
     DbPage {
@@ -1238,6 +1308,16 @@ pub struct KludgeSource {
     /// S3 folders' whole listings (3.31.1), by node.
     pub(in crate::sources) s3_all: HashMap<usize, S3All>,
     pub(in crate::sources) s3_seq: u64,
+    /// S3 folders' narrowed listings (3.32.0), by node and the text they
+    /// start with; each of their nodes' folder.
+    pub(in crate::sources) s3_some: HashMap<(usize, String), S3Some>,
+    pub(in crate::sources) s3_narrowed: HashMap<usize, usize>,
+    /// Bumped by whatever changes an S3 folder's rows (3.32.0,
+    /// `rows_gen`): any work taken in, a node made, a level dropped or
+    /// asked again, a listing started.
+    pub(in crate::sources) stamp: u64,
+    /// The S3 folder a worker filters last (3.32.0): its `rows_gen`.
+    pub(in crate::sources) s3_snap: std::cell::RefCell<Option<(u64, Arc<S3Snap>)>>,
     /// Fetched in this open, by preset prefix (never the token).
     pub(in crate::sources) tokens: HashMap<String, TokenInfo>,
     /// `http presets`, by prefix (the rows' hints).
@@ -1627,6 +1707,28 @@ fn closed_hint(
 
 /// A parser's answer for the call `args`: its error says Kludge's answer
 /// could not be read (another Kludge's shape).
+/// A name of an S3 folder matches the wildcard `q` (3.31.1): a
+/// subfolder's with its `/` and without.
+fn s3_name_hits(q: &str, t: &str) -> bool {
+    parse::glob(q, t) || t.strip_suffix('/').is_some_and(|b| parse::glob(q, b))
+}
+
+/// A plain S3 listing (one page) of the folder at node `folder`, and,
+/// when more may follow (3.32.0: Kludge's note says so, or the page is
+/// S3's whole page), `S3_MORE` last.
+fn s3_one_page(
+    o: &Output,
+    bucket: &str,
+    prefix: &str,
+    folder: usize,
+) -> Result<Vec<Built>, String> {
+    let mut v = parse::s3_page(&o.text, bucket, prefix)?;
+    if parse::s3_more(&o.stderr, v.len()) {
+        v.push(Built::leaf(S3_MORE, "", Item::S3More { folder }));
+    }
+    Ok(v)
+}
+
 pub(in crate::sources) fn read<T>(args: &[String], r: Result<T, String>) -> Result<T, String> {
     cli::read(&TOOL, args, r)
 }
@@ -1876,6 +1978,10 @@ impl KludgeSource {
             db_seq: 0,
             s3_all: HashMap::new(),
             s3_seq: 0,
+            s3_some: HashMap::new(),
+            s3_narrowed: HashMap::new(),
+            stamp: 0,
+            s3_snap: std::cell::RefCell::new(None),
             tokens: HashMap::new(),
             presets: HashMap::new(),
             runs: HashMap::new(),
@@ -1947,6 +2053,7 @@ impl KludgeSource {
     }
 
     pub(in crate::sources) fn insert(&mut self, b: Built) -> usize {
+        self.stamp += 1;
         let id = self.nodes.len();
         self.nodes.push(Node {
             text: b.text,
@@ -2023,6 +2130,10 @@ impl KludgeSource {
     pub(in crate::sources) fn child(&self, at: usize, i: usize) -> Option<usize> {
         if i == PICK {
             self.picker
+        } else if i & NARROW != 0 {
+            // 3.32.0: a subfolder of `at`'s narrowed S3 listing.
+            let c = i & !NARROW;
+            (self.s3_narrowed.get(&c) == Some(&at)).then_some(c)
         } else {
             self.kids_of(at)?.get(i).copied()
         }
@@ -2132,6 +2243,7 @@ impl KludgeSource {
     /// ago than `older` (an open of the source). Details and query
     /// answers go too.
     pub(in crate::sources) fn reset(&mut self, older: Option<Duration>) {
+        self.stamp += 1;
         for n in &mut self.nodes {
             if let Kids::Lazy(load) = &mut n.kids {
                 let stale = match (&*load, older) {
@@ -2161,7 +2273,7 @@ impl KludgeSource {
             // Another profile may pick another agent.
             self.ask_asked = None;
             // And other keys: S3 folders are listed whole again.
-            self.s3_all.clear();
+            self.drop_s3();
         }
         self.details.clear();
         for q in self.queries.values() {
@@ -2194,10 +2306,20 @@ impl KludgeSource {
         };
         self.idle_below(cloud);
         self.details.clear();
+        self.drop_s3();
+    }
+
+    /// Every S3 folder's whole and narrowed listings go (another profile,
+    /// a login or logout).
+    pub(in crate::sources) fn drop_s3(&mut self) {
+        self.stamp += 1;
         self.s3_all.clear();
+        self.s3_some.clear();
+        self.s3_narrowed.clear();
     }
 
     pub(in crate::sources) fn idle_below(&mut self, n: usize) {
+        self.stamp += 1;
         let kids: Vec<usize> = self.kids_of(n).cloned().unwrap_or_default();
         if let Kids::Lazy(load) = &mut self.nodes[n].kids {
             *load = Load::Idle;
@@ -2240,6 +2362,8 @@ impl KludgeSource {
     /// Take in what the worker threads finished.
     pub(in crate::sources) fn receive(&mut self) {
         while let Ok(d) = self.rx.try_recv() {
+            // 3.32.0: whatever came in, kept S3 rows are built again.
+            self.stamp += 1;
             // A run's end is reported whatever happened since it started.
             if let (Target::Run(item), Payload::Ran { ok, status, token }) = (&d.target, &d.payload)
             {
@@ -2320,6 +2444,9 @@ impl KludgeSource {
             match (d.target, d.payload) {
                 (Target::Kids(n), Payload::Kids(r)) => self.loaded(n, r),
                 (Target::S3All { node, seq }, Payload::Kids(r)) => self.s3_listed(node, seq, r),
+                (Target::S3Some { node, seq, lit }, Payload::Kids(r)) => {
+                    self.s3_some_listed(node, seq, lit, r)
+                }
                 (Target::Kids(n), Payload::Places(r)) => {
                     let kids = r.map(|sessions| self.picker_rows(n, sessions));
                     self.loaded(n, kids);
@@ -2869,7 +2996,7 @@ impl KludgeSource {
                 self.spawn(target, wake, move |r| {
                     Payload::Kids(
                         call(r, &args, LIST_TIMEOUT, None)
-                            .and_then(|o| read(&args, parse::s3_page(&o.text, &name, ""))),
+                            .and_then(|o| read(&args, s3_one_page(&o, &name, "", n))),
                     )
                 });
             }
@@ -2884,7 +3011,7 @@ impl KludgeSource {
                 self.spawn(target, wake, move |r| {
                     Payload::Kids(
                         call(r, &args, LIST_TIMEOUT, None)
-                            .and_then(|o| read(&args, parse::s3_page(&o.text, &bucket, &prefix))),
+                            .and_then(|o| read(&args, s3_one_page(&o, &bucket, &prefix, n))),
                     )
                 });
             }
@@ -3341,8 +3468,28 @@ impl KludgeSource {
     }
 
     /// A wildcard typed at the S3 folder `n` (3.31.1): list it whole,
-    /// once, unless that is on its way, done or failed.
-    pub(in crate::sources) fn drive_s3_all(&mut self, n: usize, wake: &Waker) {
+    /// once, unless that is on its way, done or failed. 3.32.0: one that
+    /// starts with text lists only the keys starting with it
+    /// (`drive_s3_some`), unless the whole folder is listed, on its way
+    /// or failed.
+    pub(in crate::sources) fn drive_s3_all(&mut self, n: usize, q: &str, wake: &Waker) {
+        match self.s3_all.get(&n) {
+            Some(S3All::Loading(_) | S3All::Failed(_)) => return,
+            Some(S3All::Ready(_)) if self.s3_whole(n) => return,
+            _ => {}
+        }
+        match parse::glob_literal(q) {
+            // S3 compares the start as typed: a start that lists nothing
+            // (other case, say) searches the whole folder, any case, once.
+            Some(lit) if self.s3_none_start(n, lit) => self.list_s3_whole(n, wake),
+            Some(lit) => self.drive_s3_some(n, lit, wake),
+            None => self.list_s3_whole(n, wake),
+        }
+    }
+
+    /// List the S3 folder `n` whole (3.31.1's listing; 3.32.0: Enter on
+    /// `S3_MORE` too), unless that is on its way, done or failed.
+    pub fn list_s3_whole(&mut self, n: usize, wake: &Waker) {
         let Some((bucket, prefix)) = self.s3_folder(n) else {
             return;
         };
@@ -3356,6 +3503,7 @@ impl KludgeSource {
         } else {
             format!("{bucket}/{prefix}")
         };
+        self.stamp += 1;
         self.s3_seq += 1;
         let seq = self.s3_seq;
         self.s3_all.insert(n, S3All::Loading(seq));
@@ -3370,6 +3518,80 @@ impl KludgeSource {
                     .and_then(|o| read(&args, parse::s3_page(&o.text, &bucket, &prefix))),
             )
         });
+    }
+
+    /// The narrowed listing of the S3 folder `n` that a wildcard starting
+    /// with `lit` reads (3.32.0): the one of the longest text `lit` starts
+    /// with.
+    fn s3_some_for(&self, n: usize, lit: &str) -> Option<&S3Some> {
+        self.s3_some
+            .iter()
+            .filter(|((f, l), _)| *f == n && lit.starts_with(l.as_str()))
+            .max_by_key(|((_, l), _)| l.len())
+            .map(|(_, s)| s)
+    }
+
+    /// Whether the narrowed listing a wildcard starting with `lit` reads
+    /// came back empty: no key or subfolder starts with it as typed.
+    pub(in crate::sources) fn s3_none_start(&self, n: usize, lit: &str) -> bool {
+        matches!(self.s3_some_for(n, lit), Some(S3Some::Ready(v)) if v.is_empty())
+    }
+
+    /// List the keys of the S3 folder `n` that start with `lit` (3.32.0:
+    /// `cloud s3 ls <bucket>/<prefix><lit> --all --json`), once, unless
+    /// one that covers them is on its way, done or failed.
+    fn drive_s3_some(&mut self, n: usize, lit: &str, wake: &Waker) {
+        let Some((bucket, prefix)) = self.s3_folder(n) else {
+            return;
+        };
+        if self.s3_some_for(n, lit).is_some() {
+            return;
+        }
+        self.stamp += 1;
+        self.s3_seq += 1;
+        let seq = self.s3_seq;
+        self.s3_some
+            .insert((n, lit.to_string()), S3Some::Loading(seq));
+        let at = format!("{bucket}/{prefix}{lit}");
+        let mut args: Vec<String> = ["cloud", "s3", "ls", &at, "--all", "--json"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        args.extend(self.pflag());
+        let lit = lit.to_string();
+        self.spawn(Target::S3Some { node: n, seq, lit }, wake, move |r| {
+            // Named below the folder, as its own rows are.
+            Payload::Kids(
+                call(r, &args, LIST_TIMEOUT, None)
+                    .and_then(|o| read(&args, parse::s3_page(&o.text, &bucket, &prefix))),
+            )
+        });
+    }
+
+    /// A narrowed listing came back: its nodes, kept beside the folder's
+    /// rows (a subfolder is reached as child `NARROW | node`).
+    pub(in crate::sources) fn s3_some_listed(
+        &mut self,
+        n: usize,
+        seq: u64,
+        lit: String,
+        r: Result<Vec<Built>, String>,
+    ) {
+        let key = (n, lit);
+        if self.s3_some.get(&key) != Some(&S3Some::Loading(seq)) {
+            return;
+        }
+        let got = match r {
+            Ok(v) => {
+                let ids = self.insert_all(v);
+                for &c in &ids {
+                    self.s3_narrowed.insert(c, n);
+                }
+                S3Some::Ready(ids)
+            }
+            Err(e) => S3Some::Failed(e),
+        };
+        self.s3_some.insert(key, got);
     }
 
     /// The whole listing of the S3 folder `n` came back: it becomes the
@@ -3396,29 +3618,161 @@ impl KludgeSource {
         }
     }
 
-    /// The S3 folder `n`'s names matching the wildcard `q` (3.31.1), from
-    /// its whole listing; `searching all keys…` until that is in.
-    pub(in crate::sources) fn s3_glob_rows(&self, n: usize, q: &str) -> Vec<Row> {
-        if let Some(S3All::Failed(e)) = self.s3_all.get(&n) {
-            return vec![self.info(e.lines().next().unwrap_or("failed"), INFO_ID)];
+    /// What a wildcard `q` at the S3 folder `n` is matched over (3.32.0):
+    /// the folder's whole listing when it is in, else the keys starting
+    /// with its text; each with its child index. Err: the row to show
+    /// instead (still listing, or why it failed).
+    fn s3_glob_over(&self, n: usize, q: &str) -> Result<Vec<(usize, usize)>, Row> {
+        if self.s3_whole(n)
+            && let Some(kids) = self.kids_of(n)
+        {
+            return Ok(kids.iter().copied().enumerate().collect());
         }
-        let Some(kids) = self.kids_of(n).filter(|_| self.s3_whole(n)) else {
-            return vec![self.info(S3_SEARCHING, INFO_ID)];
+        let failed = |e: &str| self.info(e.lines().next().unwrap_or("failed"), INFO_ID);
+        match (self.s3_all.get(&n), parse::glob_literal(q)) {
+            (Some(S3All::Failed(e)), _) => Err(failed(e)),
+            (Some(S3All::Loading(_)), _) | (_, None) => Err(self.info(S3_SEARCHING, INFO_ID)),
+            (_, Some(lit)) => match self.s3_some_for(n, lit) {
+                // Nothing starts with it: the whole folder is listed next.
+                Some(S3Some::Ready(ids)) if ids.is_empty() => Err(self.info(S3_SEARCHING, INFO_ID)),
+                Some(S3Some::Ready(ids)) => Ok(ids.iter().map(|&c| (NARROW | c, c)).collect()),
+                Some(S3Some::Failed(e)) => Err(failed(e)),
+                _ => Err(self.info(S3_SEARCHING, INFO_ID)),
+            },
+        }
+    }
+
+    /// The S3 folder `n`'s names matching the wildcard `q` (3.31.1), from
+    /// its whole listing (3.32.0: or the keys starting with its text);
+    /// `searching all keys…` until that is in.
+    pub(in crate::sources) fn s3_glob_rows(&self, n: usize, q: &str) -> Vec<Row> {
+        let over = match self.s3_glob_over(n, q) {
+            Ok(v) => v,
+            Err(row) => return vec![row],
         };
-        let rows: Vec<Row> = kids
-            .iter()
-            .enumerate()
-            .filter(|&(_, &c)| {
-                // A subfolder's name is matched with its `/` and without.
-                let t = &self.nodes[c].text;
-                parse::glob(q, t) || t.strip_suffix('/').is_some_and(|b| parse::glob(q, b))
-            })
-            .map(|(i, &c)| self.kid_row(i, c))
+        let rows: Vec<Row> = over
+            .into_iter()
+            .filter(|&(_, c)| s3_name_hits(q, &self.nodes[c].text))
+            .map(|(i, c)| self.kid_row(i, c))
             .collect();
         if rows.is_empty() {
             return vec![self.info(&format!("no name in this folder matches {q}"), INFO_ID)];
         }
         rows
+    }
+
+    /// 3.32.0: how many entries typed text at the S3 folder `n` is matched
+    /// against (its rows, or a narrowed listing's keys).
+    fn s3_size(&self, n: usize) -> usize {
+        let own = self.kids_of(n).map_or(0, Vec::len);
+        let some = self
+            .s3_some
+            .iter()
+            .filter(|((f, _), _)| *f == n)
+            .map(|(_, s)| match s {
+                S3Some::Ready(v) => v.len(),
+                _ => 0,
+            })
+            .max()
+            .unwrap_or(0);
+        own.max(some)
+    }
+
+    /// 3.32.0: `rows_at` for typed text `q` at the S3 folder `n`, as a
+    /// worker's job: over a copy of the folder's rows made once per change
+    /// (`s3_snap`), the hits of subfolders already opened found now.
+    fn s3_filter_job(&self, n: usize, q: &str) -> Option<super::FilterJob> {
+        let glob = parse::is_glob(q);
+        let (over, subs) = if glob {
+            (self.s3_glob_over(n, q).ok()?, Vec::new())
+        } else {
+            let kids = self.kids_of(n)?;
+            let lower = q.to_lowercase();
+            // A subfolder opened already: its hits, in its place.
+            let mut subs = Vec::new();
+            for (i, &c) in kids.iter().enumerate() {
+                if !matches!(self.nodes[c].kids, Kids::Leaf) && self.kids_of(c).is_some() {
+                    let mut hits = Vec::new();
+                    self.search(c, &lower, &mut vec![self.nodes[c].text.clone()], &mut hits);
+                    subs.push((i, hits));
+                }
+            }
+            (kids.iter().copied().enumerate().collect(), subs)
+        };
+        let path_stamp = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (self.stamp, n, glob, over.len(), over.first(), over.last()).hash(&mut h);
+            h.finish()
+        };
+        let snap = {
+            let mut memo = self.s3_snap.borrow_mut();
+            match &*memo {
+                Some((k, s)) if *k == path_stamp => s.clone(),
+                _ => {
+                    let s = Arc::new(S3Snap {
+                        rows: over.iter().map(|&(i, c)| self.kid_row(i, c)).collect(),
+                        // A key (`S3_MORE` is no hit).
+                        leaf: over
+                            .iter()
+                            .map(|&(_, c)| {
+                                matches!(self.nodes[c].kids, Kids::Leaf)
+                                    && !matches!(self.nodes[c].item, Item::S3More { .. })
+                            })
+                            .collect(),
+                        lower: over
+                            .iter()
+                            .map(|&(_, c)| {
+                                (
+                                    self.nodes[c].text.to_lowercase(),
+                                    self.nodes[c].hint.to_lowercase(),
+                                )
+                            })
+                            .collect(),
+                        names: over
+                            .iter()
+                            .map(|&(_, c)| self.nodes[c].text.clone())
+                            .collect(),
+                    });
+                    *memo = Some((path_stamp, s.clone()));
+                    s
+                }
+            }
+        };
+        let q = q.to_string();
+        let none = glob.then(|| self.info(&format!("no name in this folder matches {q}"), INFO_ID));
+        Some(Box::new(move |stop: &AtomicBool| {
+            let mut out = Vec::new();
+            let lower = q.to_lowercase();
+            let mut subs = subs.into_iter().peekable();
+            for i in 0..snap.rows.len() {
+                if i.is_multiple_of(4096) && stop.load(Ordering::Relaxed) {
+                    return Vec::new();
+                }
+                if glob {
+                    if s3_name_hits(&q, &snap.names[i]) {
+                        out.push(snap.rows[i].clone());
+                    }
+                    continue;
+                }
+                if subs.peek().is_some_and(|(at, _)| *at == i) {
+                    if let Some((_, hits)) = subs.next() {
+                        out.extend(hits);
+                    }
+                    continue;
+                }
+                let (t, h) = &snap.lower[i];
+                if snap.leaf[i] && (t.contains(&lower) || h.contains(&lower)) {
+                    out.push(snap.rows[i].clone());
+                }
+            }
+            if out.is_empty()
+                && let Some(r) = none
+            {
+                out.push(r);
+            }
+            out
+        }))
     }
 
     /// The dim count of what is listed under `n`, when it is loaded.
@@ -3456,9 +3810,19 @@ impl KludgeSource {
                 None => "Profile".into(),
             },
             Item::RunproviderMenu => self.runprovider_row().0,
+            // 3.32.0: while the whole folder is listed.
+            Item::S3More { folder }
+                if matches!(self.s3_all.get(folder), Some(S3All::Loading(_))) =>
+            {
+                S3_LISTING.into()
+            }
             _ => node.text.clone(),
         };
         let hint = match &node.item {
+            Item::S3More { folder } => match self.s3_all.get(folder) {
+                Some(S3All::Failed(e)) => e.lines().next().unwrap_or("failed").to_string(),
+                _ => node.hint.clone(),
+            },
             Item::ProfileMenu if self.profile.is_empty() => "Kludge's active profile".into(),
             Item::ProfileMenu => format!("chosen here (config {})", self.profile_key()),
             Item::Runprovider { path } if self.runprovider_path().as_deref() == Some(path) => {
@@ -3590,6 +3954,8 @@ impl KludgeSource {
             let node = &self.nodes[c];
             let hit = super::matches(&node.text, q) || super::matches(&node.hint, q);
             match node.kids {
+                // 3.32.0: S3's `More keys…` row is no hit.
+                Kids::Leaf if matches!(node.item, Item::S3More { .. }) => {}
                 Kids::Leaf => {
                     if hit {
                         out.push(self.row(c, None, path.join(" › ")));
@@ -3965,6 +4331,7 @@ impl KludgeSource {
             Item::LinkDone { .. } => vec!["Enter open the collection".into()],
             Item::DbRow { .. } => vec!["Enter value".into(), format!("{m}c copy key")],
             Item::DbMore { .. } => vec!["Enter load more".into()],
+            Item::S3More { .. } => vec!["Enter list the whole folder".into()],
             Item::EnvKey { profile, .. } => vec![
                 "Enter edit".into(),
                 format!("{m}c copy value"),
@@ -4185,6 +4552,7 @@ impl KludgeSource {
             Item::EnvKey { .. } => self.act(Op::EditKey(n)),
             Item::FetchAll => self.act(Op::FetchAll),
             Item::DbMore { table } => self.act(Op::More(*table)),
+            Item::S3More { folder } => self.act(Op::S3Whole(*folder)),
             Item::IndexAll | Item::IndexRoot { .. } | Item::Answer { .. }
                 if self.runs.contains_key(item) =>
             {
@@ -5555,6 +5923,53 @@ impl Source for KludgeSource {
         self.start_at(start)
     }
 
+    /// 3.32.0: an S3 level's rows are kept until `stamp` or the level's
+    /// own load changes; other levels are built on each call.
+    fn rows_gen(&self, path: &[usize], _section: usize) -> Option<u64> {
+        use std::hash::{Hash, Hasher};
+        let n = self.resolve(path)?;
+        if !matches!(
+            self.nodes[n].item,
+            Item::S3 | Item::Bucket { .. } | Item::S3Prefix { .. }
+        ) {
+            return None;
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (self.stamp, n, self.base).hash(&mut h);
+        match &self.nodes[n].kids {
+            Kids::Lazy(Load::Ready { kids, at }) => (1u8, kids.len(), at).hash(&mut h),
+            Kids::Lazy(Load::Failed(e)) => (2u8, e).hash(&mut h),
+            Kids::Lazy(Load::Loading) => 3u8.hash(&mut h),
+            _ => 4u8.hash(&mut h),
+        }
+        Some(h.finish())
+    }
+
+    /// 3.32.0: an S3 folder's rows (or a narrowed listing's keys).
+    fn search_size(&self, path: &[usize], _section: usize) -> usize {
+        self.resolve(path)
+            .filter(|&n| self.s3_folder(n).is_some())
+            .map_or(0, |n| self.s3_size(n))
+    }
+
+    /// 3.32.0: a wildcard whose start listed nothing searched the whole
+    /// folder instead: the footer says why it took longer.
+    fn busy_note(&self, path: &[usize], query: &str) -> Option<String> {
+        let n = self.resolve(path)?;
+        self.s3_folder(n)?;
+        let lit = parse::glob_literal(query.trim())?;
+        self.s3_none_start(n, lit)
+            .then(|| format!("no keys start with \"{lit}\"; searched the whole folder"))
+    }
+
+    /// 3.32.0: typed text at a big S3 folder, on a worker.
+    fn filter_job(&self, path: &[usize], _section: usize, query: &str) -> Option<super::FilterJob> {
+        let n = self.resolve(path)?;
+        self.s3_folder(n)?;
+        let q = query.trim();
+        (!q.is_empty()).then(|| self.s3_filter_job(n, q)).flatten()
+    }
+
     /// 3.31.1: at an S3 folder, what a wildcard does.
     fn search_tip(&self, path: &[usize]) -> Option<&'static str> {
         let n = self.resolve(path)?;
@@ -5768,9 +6183,10 @@ impl Source for KludgeSource {
             self.drive_db(n, query.trim(), wake);
         } else {
             self.ensure(n, wake);
-            // 3.31.1: a wildcard at an S3 folder lists it whole, once.
+            // 3.31.1: a wildcard at an S3 folder lists it whole, once
+            // (3.32.0: or the keys starting with its text).
             if parse::is_glob(query.trim()) {
-                self.drive_s3_all(n, wake);
+                self.drive_s3_all(n, query.trim(), wake);
             }
         }
         // The top's search asks Kludge too (`rows_at`).
@@ -5809,8 +6225,11 @@ impl Source for KludgeSource {
             }
             _ => {
                 self.idle_below(n);
-                // An S3 folder's whole listing is asked for again.
+                // An S3 folder's whole listing is asked for again, and
+                // its narrowed ones (3.32.0).
                 self.s3_all.remove(&n);
+                self.s3_some.retain(|(f, _), _| *f != n);
+                self.s3_narrowed.retain(|_, f| *f != n);
             }
         }
         self.details.clear();

@@ -29,6 +29,14 @@
 //! for a path of child indices from its top; the panel keeps the path, the
 //! selection of each level and the breadcrumb. Flat sources are trees of
 //! depth one: the default `rows_at` is `rows` at the top and nothing below.
+//!
+//! 3.32.0 (plan `docs/plans/pluck-big-lists.md`): "i think we should so
+//! lazy laods if possible and use search to effectively show data" (the
+//! user). A level whose rows can be kept says so (`rows_gen`: a number
+//! that changes whenever its rows would), and the panel builds them once
+//! per change rather than on every call; a level with more than the
+//! panel's `BIG_LEVEL` entries to search (`search_size`) hands typed text
+//! to a worker thread (`filter_job`).
 
 pub mod artifactory;
 pub mod browser;
@@ -47,7 +55,14 @@ pub mod repos;
 pub mod root;
 pub mod tatami;
 
+use std::sync::atomic::AtomicBool;
+
 use crate::app::Row;
+
+/// A big level's filter on a worker thread (3.32.0, `Source::filter_job`):
+/// the rows `rows_at` gives for the typed text. Once `stop` is set (a
+/// newer text) it may end early: its rows are then not used.
+pub type FilterJob = Box<dyn FnOnce(&AtomicBool) -> Vec<Row> + Send>;
 
 pub use artifactory::ArtifactorySource;
 pub use browser::BrowserSource;
@@ -410,6 +425,28 @@ pub trait Source {
     /// The breadcrumb: this source's label, then the groups along `path`.
     fn crumbs(&self, _path: &[usize]) -> Vec<String> {
         vec![self.name().to_string()]
+    }
+    /// 3.32.0: a number that changes whenever `rows_at(path, section, q)`
+    /// would give other rows for the same `q` (data loaded, a mark, a
+    /// reload). None: not kept, so the panel builds the rows on each call.
+    fn rows_gen(&self, _path: &[usize], _section: usize) -> Option<u64> {
+        None
+    }
+    /// 3.32.0: how many entries typed text at `path` is matched against
+    /// (0: few, or not counted). Over the panel's `BIG_LEVEL`, the filter
+    /// runs on a worker (`filter_job`).
+    fn search_size(&self, _path: &[usize], _section: usize) -> usize {
+        0
+    }
+    /// 3.32.0: `rows_at(path, section, query)` as a job for a worker
+    /// thread (a big level). None: the panel builds them on the frame.
+    fn filter_job(&self, _path: &[usize], _section: usize, _query: &str) -> Option<FilterJob> {
+        None
+    }
+    /// 3.32.0: a word for the footer while the level is still being
+    /// filled in (Repos' `indexing paths…`).
+    fn busy_note(&self, _path: &[usize], _query: &str) -> Option<String> {
+        None
     }
     /// What typing does at `path` when it is more than a filter, said in
     /// the search field's hint after the breadcrumb (3.31.1: an S3

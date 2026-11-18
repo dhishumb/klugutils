@@ -48,7 +48,7 @@ impl PluckApp {
     /// Keep the preview in step with the list: none unless the open
     /// Kludge level lists a code hit; rebuilt only when the hit under the
     /// cursor changes (or its lines arrive).
-    pub(super) fn sync_preview(&mut self, ctx: &egui::Context, items: &[Row]) {
+    pub(super) fn sync_preview(&mut self, ctx: &egui::Context, items: &Rows) {
         let sid = match self.open_tree() {
             Some(s @ (SourceId::Kludge | SourceId::Http))
                 if self.detail.is_none() && self.mode == Mode::Search =>
@@ -74,7 +74,16 @@ impl PluckApp {
             } if *source == sid && k.is_hit(*id) => Some(*id),
             _ => None,
         };
-        if !items.iter().any(|r| hit(r).is_some()) {
+        // 3.32.0: asked once per list (a big level is not walked a frame).
+        let any = match self.preview_hits {
+            Some((serial, any)) if serial == items.serial() => any,
+            _ => {
+                let any = items.iter().any(|r| hit(r).is_some());
+                self.preview_hits = Some((items.serial(), any));
+                any
+            }
+        };
+        if !any {
             self.preview = None;
             return;
         }

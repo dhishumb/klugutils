@@ -1,5 +1,81 @@
 # Changelog
 
+## v3.32.0 — 2026-11-17
+
+- **Big lists stay smooth.** "can you try it with s3 and other github
+  loading a lot of data? i think we should so lazy laods if possible and
+  use search to effectively show data". Tried with a fake S3 folder of
+  70,000 keys: a frame took 116 ms with nothing typed (every row was laid
+  out, every frame) and 13 ms with a word typed (the whole folder was
+  filtered again on every call, several times a frame). Now (release
+  test runs): 0.25 to 0.35 ms with nothing typed (0.02 ms on a 15-row
+  panel), 0.12 to 0.26 ms for the frame a key is typed in, and 0.03 ms
+  with a word typed.
+  - **Rows are built once per change.** An S3 level's rows and a Repos
+    repository's are kept between frames and built again only when the
+    level, the section, the typed text or the data changes (a load, a
+    mark, `Ctrl+r`). The level's rows with nothing typed are kept too, so
+    clearing the search is instant. Other lists are built as before.
+  - **Only the rows on screen are drawn.** The list lays out the 15 or so
+    rows in view, whatever the list holds; the highlighted row is still
+    scrolled to, and a click picks the row under it. The key column
+    (where leaf hints line up) is measured once per list, over its 64
+    longest keys.
+  - **Search over a big level runs on a worker.** Typed text over more
+    than 5,000 entries (an S3 folder listed whole, a big repository's
+    paths) is filtered on a thread 60 ms after the last key; what showed
+    stays meanwhile, and the footer starts `searching 70,000…`. A newer
+    text stops the one running. `Enter` acts on what is typed: a filter
+    still waiting is done there and then. Up to 5,000 entries filter on
+    the frame, once per typed change: about 0.3 to 0.5 ms for S3 text or
+    Repos paths, 1.5 to 2.5 ms for an S3 wildcard (release build).
+  - **An S3 wildcard matches faster**: two cursors and the last `*`
+    instead of a table per pattern character.
+- **Repos opens lazily.** rust-lang/rust's whole tree is 16.6 MB and took
+  2.7 s (torvalds/linux 17.6 MB, 3.8 s) before anything showed.
+  - **A repository opens on its top folder** (`gh api
+    repos/o/r/git/trees/<ref>`, not recursive), and each folder is one
+    call the first time it opens (`git/trees/<its sha>`), kept with the
+    tree for 10 minutes as before: going back down asks nothing. A link
+    into a folder lists each folder down to it.
+  - **Every path is asked for the first time you type** in that
+    repository (`git/trees/<ref>?recursive=1`, on a thread). Until it is
+    in, the search covers the folders opened so far and the footer says
+    `indexing paths…`; then it covers the whole repository, as before. A
+    path list GitHub cuts short keeps today's rule: folders open one at
+    a time and the search says it covers only those.
+- **Cloud › S3 loads lazily.**
+  - **A folder still shows one page; its last row says when more keys
+    may follow**: `More keys may follow: Enter lists the whole folder`.
+    Kludge says so on stderr when S3 has another page (`one page of …`);
+    a Kludge that says nothing gets the row when the page is S3's whole
+    page of 1,000. `Enter` on it lists the folder whole (`cloud s3 ls
+    <bucket/prefix> --all --json`, once, on a thread; the row reads
+    `listing the whole folder…` meanwhile), and that listing becomes the
+    folder's rows, as a wildcard's does.
+  - **A wildcard that starts with text lists only the keys that start
+    with it.** `report-2026*` runs `cloud s3 ls
+    <bucket>/<prefix>report-2026 --all --json`, not the whole folder, and
+    the folder keeps its page. Kludge hands that prefix to S3 as given (a
+    prefix need not end in `/`) and names each key in full, so the names
+    read as the folder's own. S3 compares that start as typed, case and
+    all, so when no key or subfolder starts with it (`report-2026*` where
+    the keys are `Report-2026…`), the whole folder is listed instead,
+    once, and matched in any case as in 3.31.1: `report-2026*` still
+    finds `Report-2026-11.JSON`. The footer then says `no keys start with
+    "report-2026"; searched the whole folder`, so the wait is explained.
+    A start with hits runs nothing more, and a longer start reads the
+    same listing. A wildcard that starts with `*` or `?`, or
+    has a `/` before its first `*` or `?`, lists the whole folder as in
+    3.31.1; once a folder is listed whole, every wildcard reads that.
+- **Pull requests: `Search GitHub for "<text>"`.** A list holds GitHub's
+  100 at most. In a full list (100 or more) with text typed, the last row
+  is `Search GitHub for "<text>"`: `Enter` runs that list's `gh search
+  prs` with the list's qualifiers and the words (after `--`, so a typed
+  `-x` is a word), on a thread, and the pull requests the list did not
+  hold follow its own, then `GitHub found 3 more for "<text>"`. A list of
+  99 or fewer is all there is: no row.
+
 ## v3.31.3 — 2026-11-17
 
 - **No command runs on the drawing thread while you browse.** "plucks

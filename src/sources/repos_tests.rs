@@ -101,12 +101,52 @@ fn out(s: &str) -> Answer {
     Answer::Out(s.as_bytes().to_vec())
 }
 
+/// 3.32.0: `tree`'s folders one at a time, as GitHub answers
+/// `git/trees/<at>` (the top, `at` its ref as sent) and `git/trees/<sha>`
+/// (a folder, by its sha): each entry named below its folder.
+pub(crate) fn folder_routes(slug: &str, at: &str, tree: &str) -> Vec<(String, Answer)> {
+    let v: serde_json::Value = serde_json::from_str(tree).unwrap();
+    let all = v["tree"].as_array().unwrap();
+    let below = |folder: &str| -> String {
+        let kids: Vec<serde_json::Value> = all
+            .iter()
+            .filter(|e| {
+                let p = e["path"].as_str().unwrap();
+                p.rsplit_once('/').map_or("", |(a, _)| a) == folder
+            })
+            .map(|e| {
+                let mut e = e.clone();
+                let name = e["path"].as_str().unwrap().rsplit('/').next().unwrap();
+                e["path"] = name.into();
+                e
+            })
+            .collect();
+        serde_json::json!({ "sha": "0", "tree": kids, "truncated": false }).to_string()
+    };
+    let mut v = vec![(format!("api repos/{slug}/git/trees/{at}"), out(&below("")))];
+    for e in all.iter().filter(|e| e["type"] == "tree") {
+        v.push((
+            format!("api repos/{slug}/git/trees/{}", e["sha"].as_str().unwrap()),
+            out(&below(e["path"].as_str().unwrap())),
+        ));
+    }
+    v
+}
+
+/// The `gh` calls that list a tree: (the top and folders, every path).
+pub(crate) fn tree_calls(calls: &[String]) -> (usize, usize) {
+    let trees = calls.iter().filter(|c| c.contains("/git/trees/"));
+    let (all, one): (Vec<&String>, Vec<&String>) = trees.partition(|c| c.ends_with("?recursive=1"));
+    (one.len(), all.len())
+}
+
 /// The routes of tokio-rs/axum at main.
 pub(crate) fn axum_routes() -> Vec<(String, Answer)> {
     let raw = |p: &str| format!("api repos/tokio-rs/axum/contents/{p}?ref=main{RAW}");
     let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
     png.extend(vec![0u8; 64]);
-    vec![
+    let mut v = folder_routes("tokio-rs/axum", "main", TREE);
+    v.extend(vec![
         ("api repos/tokio-rs/axum".into(), out(REPO)),
         (
             "api repos/tokio-rs/axum/git/trees/main?recursive=1".into(),
@@ -131,7 +171,8 @@ pub(crate) fn axum_routes() -> Vec<(String, Answer)> {
         (raw("assets/logo.png"), Answer::Out(png)),
         (raw("assets/model.onnx"), Answer::Out(LFS.to_vec())),
         (raw("bin/run.sh"), out("#!/bin/sh\necho hi\n")),
-    ]
+    ]);
+    v
 }
 
 /// What the copier was handed.
@@ -226,6 +267,28 @@ fn axum(name: &str) -> (ReposSource, usize, FakeGh, Copies) {
     (r, t, gh, copies)
 }
 
+/// Text typed at target `t` until every path is in (3.32.0: the first
+/// text typed asks for them; 5 s at most).
+fn index(r: &mut ReposSource, t: usize) {
+    let start = Instant::now();
+    loop {
+        r.visit(&[t], "x", &wake());
+        let done = r.tree_of(t).is_some_and(|tr| tr.whole() || tr.truncated);
+        if done || start.elapsed() > Duration::from_secs(5) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// tokio-rs/axum opened, and every path in.
+#[cfg(unix)]
+fn axum_whole(name: &str) -> (ReposSource, usize, FakeGh, Copies) {
+    let (mut r, t, gh, copies) = axum(name);
+    index(&mut r, t);
+    (r, t, gh, copies)
+}
+
 /// Wait until the preview of `id` is in (5 s at most).
 fn preview(r: &mut ReposSource, id: u64) -> Detail {
     r.open_detail(id, &wake());
@@ -244,13 +307,14 @@ fn preview(r: &mut ReposSource, id: u64) -> Detail {
 #[test]
 fn the_listing_is_folders_first_and_goes_in_and_back_up() {
     let (mut r, t, gh, _) = axum("repos-listing");
+    // 3.32.0: the top folder only, not every path.
     assert_eq!(
         gh.calls(),
         [
             "api repos/tokio-rs/axum",
-            "api repos/tokio-rs/axum/git/trees/main?recursive=1"
+            "api repos/tokio-rs/axum/git/trees/main"
         ],
-        "one repo call (the default branch), one tree call"
+        "one repo call (the default branch), one call for the top folder"
     );
     let top = r.rows_at(&[t], 0, "");
     assert_eq!(
@@ -269,11 +333,16 @@ fn the_listing_is_folders_first_and_goes_in_and_back_up() {
     );
     assert_eq!(tags(&top)[0], "folder");
     assert_eq!(r.crumbs(&[t]), ["Repos", "tokio-rs/axum @ main /"]);
-    // In: axum › src › routing; the crumb follows.
+    // In: axum › src › routing, each folder one call as it opens (by its
+    // sha); the crumb follows.
     let axum = child(&row(&top, "axum/"));
+    assert_eq!(texts(&r.rows_at(&[t, axum], 0, "")), ["(loading…)"]);
+    settle(&mut r, &[t, axum]);
     let src = child(&row(&r.rows_at(&[t, axum], 0, ""), "src/"));
+    settle(&mut r, &[t, axum, src]);
     let routing = child(&row(&r.rows_at(&[t, axum, src], 0, ""), "routing/"));
     let at = [t, axum, src, routing];
+    settle(&mut r, &at);
     assert_eq!(
         texts(&r.rows_at(&at, 0, "")),
         ["tests/", "future.rs", "method_routing.rs", "mod.rs"]
@@ -286,6 +355,7 @@ fn the_listing_is_folders_first_and_goes_in_and_back_up() {
     assert_eq!(texts(&r.rows_at(&at[..3], 0, ""))[0], "routing/");
     // A submodule is dim, can't be marked or opened.
     let vendor = child(&row(&top, "vendor/"));
+    settle(&mut r, &[t, vendor]);
     let rows = r.rows_at(&[t, vendor], 0, "");
     assert_eq!(texts(&rows), ["(fixtures  submodule (can't be grabbed))"]);
     assert!(!r.is_entry(&rows[0]));
@@ -300,13 +370,64 @@ fn the_listing_is_folders_first_and_goes_in_and_back_up() {
         Some("a symlink can't be marked")
     );
     assert_eq!(r.marked(&[t]), 0);
-    assert_eq!(gh.calls().len(), 2, "browsing runs nothing");
+    let folders = gh.calls()[2..].to_vec();
+    assert_eq!(folders.len(), 4, "axum, src, routing, vendor: {folders:?}");
+    assert!(folders.iter().all(|c| {
+        c.strip_prefix("api repos/tokio-rs/axum/git/trees/")
+            .is_some_and(github::valid_sha)
+    }));
+    // Opened again (as going back down does): no call.
+    for p in [&at[..2], &at[..3], &at[..], &[t, vendor][..]] {
+        settle(&mut r, p);
+    }
+    assert_eq!(gh.calls().len(), 6, "a folder opened is kept");
+    // Entered again within REPO_FRESH: the tree, its folders too.
+    r.on_open();
+    for p in [&[t][..], &at[..2], &at[..3], &at[..]] {
+        settle(&mut r, p);
+    }
+    assert_eq!(gh.calls().len(), 6, "reopened: no call");
+    assert_eq!(
+        tree_calls(&gh.calls()),
+        (5, 0),
+        "no path list: nothing typed"
+    );
 }
 
 #[cfg(unix)]
 #[test]
 fn typing_searches_every_path_names_first_at_most_two_hundred() {
-    let (r, t, gh, _) = axum("repos-search");
+    // 3.32.0: every path is asked for by the first text typed (held here
+    // a second, as a big repository's takes a few).
+    let mut routes = axum_routes();
+    routes.insert(
+        0,
+        (
+            "api repos/tokio-rs/axum/git/trees/main?recursive=1".into(),
+            Answer::Slow(1, TREE.as_bytes().to_vec()),
+        ),
+    );
+    let gh = FakeGh::new("repos-search", routes);
+    let (mut r, _) = source(Some(&gh), None);
+    let t = r.intern(Target::top("tokio-rs", "axum"));
+    settle(&mut r, &[t]);
+    assert_eq!(
+        tree_calls(&gh.calls()),
+        (1, 0),
+        "nothing typed: no path list"
+    );
+    assert_eq!(r.busy_note(&[t], "cargo"), None);
+    r.visit(&[t], "cargo", &wake());
+    // Meanwhile: the folders opened so far, and the footer says so.
+    assert_eq!(texts(&r.rows_at(&[t], 0, "cargo")), ["Cargo.toml"]);
+    assert_eq!(
+        r.busy_note(&[t], "cargo").as_deref(),
+        Some("indexing paths…")
+    );
+    assert_eq!(r.busy_note(&[t], ""), None);
+    index(&mut r, t);
+    assert_eq!(r.busy_note(&[t], "cargo"), None);
+    assert_eq!(tree_calls(&gh.calls()), (1, 1), "one path list");
     let hits = texts(&r.rows_at(&[t], 0, "rout mod"));
     assert_eq!(hits[0], "axum/src/routing/mod.rs");
     assert!(hits.contains(&"axum/src/routing/tests/mod.rs".to_string()));
@@ -348,7 +469,12 @@ fn typing_searches_every_path_names_first_at_most_two_hundred() {
         texts(&r.rows_at(&[t, vendor], 0, "lib.rs")),
         ["axum-core/src/lib.rs", "axum/src/lib.rs"]
     );
-    assert_eq!(gh.calls().len(), 2, "typing runs nothing");
+    r.visit(&[t, vendor], "lib.rs", &wake());
+    assert_eq!(gh.calls().len(), 3, "typing runs nothing more");
+    // The listing is as it was, every folder now listed.
+    assert_eq!(texts(&r.rows_at(&[t], 0, ""))[0], "assets/");
+    let axum = child(&row(&r.rows_at(&[t], 0, ""), "axum/"));
+    assert_eq!(texts(&r.rows_at(&[t, axum], 0, ""))[0], "src/");
     // At most 200 rows, and how many more.
     let many: Vec<Entry> = (0..500)
         .map(|i| Entry {
@@ -373,6 +499,12 @@ fn a_tree_cut_short_lists_each_folder_as_it_opens() {
         "repos-truncated",
         vec![
             ("api repos/tokio-rs/axum".into(), out(REPO)),
+            // 3.32.0: the top folder too big for one answer (its
+            // `contents` then), and every path cut short.
+            (
+                "api repos/tokio-rs/axum/git/trees/main".into(),
+                out(TRUNCATED),
+            ),
             (
                 "api repos/tokio-rs/axum/git/trees/main?recursive=1".into(),
                 out(TRUNCATED),
@@ -422,6 +554,7 @@ fn a_tree_cut_short_lists_each_folder_as_it_opens() {
     let rows = texts(&r.rows_at(&[t, axum, src, routing], 0, ""));
     assert!(rows.contains(&"mod.rs".to_string()), "{rows:?}");
     // The search covers what was opened, and says so.
+    index(&mut r, t);
     let hits = texts(&r.rows_at(&[t], 0, "mod.rs"));
     assert_eq!(hits[0], "axum/src/routing/mod.rs");
     assert!(
@@ -431,16 +564,20 @@ fn a_tree_cut_short_lists_each_folder_as_it_opens() {
     );
     assert_eq!(
         gh.calls().len(),
-        6,
-        "repo, tree, then one contents call per folder: {:?}",
+        7,
+        "repo, top, then one contents call per folder (no sha), then every \
+         path: {:?}",
         gh.calls()
     );
+    // Cut short: not asked again.
+    r.visit(&[t], "more", &wake());
+    assert_eq!(gh.calls().len(), 7);
 }
 
 #[cfg(unix)]
 #[test]
 fn a_preview_is_code_and_binary_lfs_and_big_files_say_what_they_are() {
-    let (mut r, t, gh, _) = axum("repos-preview");
+    let (mut r, t, gh, _) = axum_whole("repos-preview");
     let find = |r: &ReposSource, p: &str| -> u64 { id(&r.rows_at(&[t], 0, p)[0]) };
     let m = find(&r, "routing/mod.rs");
     assert_eq!(
@@ -480,7 +617,7 @@ fn a_preview_is_code_and_binary_lfs_and_big_files_say_what_they_are() {
 #[cfg(unix)]
 #[test]
 fn copy_takes_text_up_to_a_megabyte_and_the_raw_link() {
-    let (mut r, t, _gh, copies) = axum("repos-copy");
+    let (mut r, t, _gh, copies) = axum_whole("repos-copy");
     let rows = r.rows_at(&[t], 0, "routing/mod.rs");
     let m = id(&rows[0]);
     // In the listing: fetched, then copied (a clip like any other).
@@ -562,24 +699,26 @@ fn a_link_with_a_slash_in_its_ref_opens_its_folder_after_the_branch_lookup() {
         "api repos/tokio-rs/axum/git/matching-refs/heads/dm".into(),
         out(REFS),
     ));
-    routes.push((
-        "api repos/tokio-rs/axum/git/trees/dm%2Fci-docs?recursive=1".into(),
-        out(TREE),
-    ));
+    routes.extend(folder_routes("tokio-rs/axum", "dm%2Fci-docs", TREE));
     let gh = FakeGh::new("repos-slash-ref", routes);
     let (mut r, _) = source(Some(&gh), None);
     let l = r
         .open_typed("https://github.com/tokio-rs/axum/tree/dm/ci-docs/axum/src")
         .unwrap();
     settle(&mut r, &[l]);
+    // 3.32.0: the top folder, then each folder down to the link's (by
+    // its sha), not every path.
+    let calls = gh.calls();
     assert_eq!(
-        gh.calls(),
+        calls[..3],
         [
             "api repos/tokio-rs/axum/git/matching-refs/heads/dm",
             "api repos/tokio-rs/axum/git/matching-refs/tags/dm",
-            "api repos/tokio-rs/axum/git/trees/dm%2Fci-docs?recursive=1",
+            "api repos/tokio-rs/axum/git/trees/dm%2Fci-docs",
         ]
     );
+    assert_eq!(calls.len(), 5, "axum, axum/src: {calls:?}");
+    assert_eq!(tree_calls(&calls), (3, 0));
     let (levels, picks, row) = r.take_jump(&[l]).expect("the link's folder");
     assert_eq!(levels.len(), 3, "the repo, axum, src");
     assert_eq!(picks, [1, 0], "axum is the second folder; src axum's first");
@@ -627,13 +766,10 @@ fn a_ref_github_lacks_says_so_and_offers_the_default_branch() {
 fn ctrl_g_on_a_pull_request_opens_its_head_so_a_fork_opens_the_fork() {
     let gh = FakeGh::new(
         "repos-pr",
-        vec![
-            ("api repos/tokio-rs/axum/pulls/3993".into(), out(PULL)),
-            (
-                "api repos/dana/axum/git/trees/skip-empty-url-params?recursive=1".into(),
-                out(TREE),
-            ),
-        ],
+        vec![("api repos/tokio-rs/axum/pulls/3993".into(), out(PULL))]
+            .into_iter()
+            .chain(folder_routes("dana/axum", "skip-empty-url-params", TREE))
+            .collect(),
     );
     let (mut r, _) = source(Some(&gh), None);
     let t = r.open_pr("tokio-rs/axum", 3993).unwrap();
@@ -643,7 +779,7 @@ fn ctrl_g_on_a_pull_request_opens_its_head_so_a_fork_opens_the_fork() {
         gh.calls(),
         [
             "api repos/tokio-rs/axum/pulls/3993",
-            "api repos/dana/axum/git/trees/skip-empty-url-params?recursive=1"
+            "api repos/dana/axum/git/trees/skip-empty-url-params"
         ]
     );
     assert_eq!(
@@ -795,7 +931,7 @@ fn marked(r: &mut ReposSource, t: usize, marks: &[(&str, &str)]) -> Plan {
 #[cfg(unix)]
 #[test]
 fn a_save_keeps_paths_below_the_folder_marked_in_and_a_lone_file_goes_straight_in() {
-    let (mut r, t, _gh, _) = axum("repos-plan");
+    let (mut r, t, _gh, _) = axum_whole("repos-plan");
     let p = marked(&mut r, t, &[("axum/src/routing", "axum/src")]);
     let rels: Vec<&str> = p.files.iter().map(|f| f.rel.as_str()).collect();
     assert_eq!(
@@ -893,7 +1029,7 @@ fn the_destination_starts_at_the_focused_pane_and_left_right_cycle_three_choices
 #[cfg(unix)]
 #[test]
 fn saving_skips_what_exists_ctrl_enter_overwrites_and_files_are_not_executable() {
-    let (mut r, t, gh, _) = axum("repos-save");
+    let (mut r, t, gh, _) = axum_whole("repos-save");
     let dest = crate::paths::test_dir("repos-save-dest");
     let p = marked(
         &mut r,

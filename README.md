@@ -57,7 +57,9 @@ short-lived clients that talk to it over a private Unix socket
   finds `Work/Jira/Board`), a leading `pr` lists only pull requests
   (`pr retry`, `#812`). On every row that opens a page `Enter` is a new
   tab, `Shift+Enter` a pane, `Ctrl+Enter` private. Pull requests are
-  cached for 5 minutes; `Ctrl+r` refreshes. Two characters typed at the
+  cached for 5 minutes; `Ctrl+r` refreshes (3.32.0: a full list of 100
+  with text typed ends in `Search GitHub for "<text>"`, which `Enter`
+  runs). Two characters typed at the
   main menu add the Search rows and three tabs, bookmarks and pull
   requests at most. Without Ermine, searches and pull requests open in
   the default browser.
@@ -67,12 +69,17 @@ short-lived clients that talk to it over a private Unix socket
   words to search GitHub. Inside, folders first; typing finds any file
   in the repository (`rout mod`); `Enter` previews a file in the code
   view (3.31.1: the view follows the cursor; the mouse scrolls it
-  freely), `Ctrl+c` copies its text, `Ctrl+p` its raw link, `Shift+Enter`
+  freely; 3.32.0: a repository opens on its top folder and loads each
+  folder as you open it, every path being fetched the first time you
+  type, the footer saying `indexing paths…`), `Ctrl+c` copies its text, `Ctrl+p` its raw link, `Shift+Enter`
   opens it on GitHub. `Space` marks, `Ctrl+s` saves into your terminal's
   folder, `~/Downloads/<repo>` or the last place (`Left`/`Right`), never
   overwriting unless `Ctrl+Enter`. `Ctrl+g` on a pull request opens its
   branch there; a GitHub link typed in Browser offers `Browse … in
   Repos`.
+- **Big lists** (3.32.0) — a list draws only the rows on screen, so 70,000
+  keys cost what 20 do, and a search over more than 5,000 entries runs on
+  a worker thread, the footer saying `searching 70,000…`.
 - **Notes** — `Ctrl+Shift+n` (or `pluck note`) opens the panel as a
   small editor: a label, `Enter`, the body; `Esc` or `Ctrl+Enter` saves,
   and it autosaves a second after you stop typing. The **Notes** source
@@ -147,7 +154,10 @@ short-lived clients that talk to it over a private Unix socket
   3.31.1: at an S3 bucket or prefix, `*` and `?` typed are a wildcard
   over that folder's names, `*.json`, `report-2026*`, case ignored,
   never across a `/`, the first one listing the whole folder with `cloud
-  s3 ls --all`),
+  s3 ls --all`; 3.32.0: a folder shows one page, its last row `More keys
+  may follow: Enter lists the whole folder`, and a wildcard starting
+  with text, `report-2026*`, lists only the keys that start with it, the
+  whole folder in any case when none start so as typed),
   **DB** (each table's rows, filtered by key prefix, and a row's value,
   pretty JSON when it is JSON, Kludge's masked secrets hidden until
   `Ctrl+e`; read-only), a

@@ -1717,28 +1717,64 @@ pub fn is_glob(q: &str) -> bool {
     q.contains(['*', '?'])
 }
 
+/// Whether more keys may follow a plain S3 listing (3.32.0): Kludge's
+/// stderr note says it listed one page (`cloud s3 ls: one page of
+/// s3://… (--all lists every page)`, printed exactly when S3 has a next
+/// page), or, from a Kludge that says nothing, the page is S3's whole
+/// page (`S3_PAGE` entries).
+pub fn s3_more(stderr: &str, entries: usize) -> bool {
+    stderr
+        .lines()
+        .any(|l| l.contains("one page of s3://") && l.contains("--all"))
+        || entries == super::S3_PAGE
+}
+
+/// The text a wildcard starts with (3.32.0: `report-2026*` gives
+/// `report-2026`), which S3 can list by: None when it starts with `*` or
+/// `?`, or holds a `/` before its first wildcard (a name never does).
+pub fn glob_literal(q: &str) -> Option<&str> {
+    let at = q.find(['*', '?'])?;
+    let lit = &q[..at];
+    (!lit.is_empty() && !lit.contains('/')).then_some(lit)
+}
+
 /// A wildcard over a name in an S3 folder (3.31.1: "can it have wildcard
 /// search within a folder?", the user): `*` any run of characters, `?`
 /// one, neither across a `/`; case-insensitive and anchored at both ends
 /// (`*.json` is the names ending in `.json`).
 pub fn glob(pattern: &str, name: &str) -> bool {
-    let p: Vec<char> = pattern.to_lowercase().chars().collect();
-    let s: Vec<char> = name.to_lowercase().chars().collect();
-    // ok[j]: the pattern so far matches the first j characters.
-    let mut ok = vec![false; s.len() + 1];
-    ok[0] = true;
-    for c in p {
-        let mut next = vec![false; s.len() + 1];
-        for j in 0..=s.len() {
-            next[j] = match c {
-                '*' => ok[j] || (j > 0 && next[j - 1] && s[j - 1] != '/'),
-                '?' => j > 0 && ok[j - 1] && s[j - 1] != '/',
-                _ => j > 0 && ok[j - 1] && s[j - 1] == c,
-            };
+    // 3.32.0: two cursors and the last `*` to go back to (no table per
+    // pattern character): a folder of 70,000 names is matched in a few
+    // ms. A `*` never takes a `/`, so once it would, nothing matches.
+    let p: Vec<char> = pattern.chars().flat_map(char::to_lowercase).collect();
+    let s: Vec<char> = name.chars().flat_map(char::to_lowercase).collect();
+    let (mut i, mut j) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while j < s.len() {
+        match p.get(i) {
+            Some('*') => {
+                star = Some((i, j));
+                i += 1;
+            }
+            Some('?') if s[j] != '/' => {
+                i += 1;
+                j += 1;
+            }
+            Some(&c) if c != '?' && c == s[j] => {
+                i += 1;
+                j += 1;
+            }
+            _ => match star {
+                Some((si, sj)) if s[sj] != '/' => {
+                    star = Some((si, sj + 1));
+                    i = si + 1;
+                    j = sj + 1;
+                }
+                _ => return false,
+            },
         }
-        ok = next;
     }
-    ok[s.len()]
+    p[i..].iter().all(|&c| c == '*')
 }
 
 /// `cloud s3 get <bucket/key> --json`: the body when it is text.
@@ -2640,6 +2676,12 @@ mod tests {
         // `?`: one character.
         assert!(glob("a?c", "abc") && glob("a?c", "ABC"));
         assert!(!glob("a?c", "abbc") && !glob("a?c", "ac"));
+        // 3.32.0 (backtracking, no table): `*` never takes a `/`, `?`
+        // neither; several stars; a star at the end takes the rest.
+        assert!(!glob("a*c", "ab/c") && !glob("a?c", "a/c") && glob("a/c", "a/c"));
+        assert!(glob("*a*b*", "xxaxxbxx") && !glob("*a*b*", "xxbxxaxx"));
+        assert!(glob("a*", "a") && glob("*", "") && !glob("?", ""));
+        assert!(glob("*.json", "a.json.json") && glob("*aab", "aaaab"));
         // Neither crosses a `/`.
         assert!(!glob("a*c", "a/c") && !glob("a?c", "a/c") && !glob("*", "x/y"));
         assert!(glob("*/", "2026/") && glob("*", ""));

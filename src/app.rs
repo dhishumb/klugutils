@@ -13,6 +13,7 @@
 //! keeps its selection (`Trail`). A leaf can open a detail view (`Detail`)
 //! in the rows band.
 
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
@@ -48,6 +49,9 @@ mod frames;
 mod jsonui;
 mod preview;
 mod repos;
+mod rows;
+
+pub(crate) use rows::Rows;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
@@ -839,6 +843,29 @@ pub struct PluckApp {
     tatami_keep: bool,
     /// Which slow frames are logged (3.31.3).
     slow: frames::SlowFrames,
+    /// The level's rows, built once per change (3.32.0, `rows`).
+    rows_cache: RefCell<rows::RowsCache>,
+    /// A big level's filter on its worker (3.32.0), the text it is for,
+    /// and how a newer text stops it.
+    filter_run: frames::OneRun<(rows::RowsKey, Vec<Row>)>,
+    filter_for: Option<rows::RowsKey>,
+    filter_stop: Arc<AtomicBool>,
+    /// A big level's text waiting for its worker (or on it).
+    filter_want: Option<rows::Want>,
+    /// A big level's text its source would not hand over: built on the
+    /// frame.
+    filter_refused: Option<rows::RowsKey>,
+    /// The test's hold on the next filter job: it waits for a send.
+    #[cfg(test)]
+    filter_gate: Option<Receiver<()>>,
+    /// The key column, measured once per list and width: (the list's
+    /// serial, the width's bits, the column).
+    key_col: Option<(u64, u32, Option<f32>)>,
+    /// Whether the list has a code hit (a preview beside it), once per
+    /// list: (its serial, the answer).
+    preview_hits: Option<(u64, bool)>,
+    /// The rows `draw_list` laid out last frame: the first, and how many.
+    drawn_rows: Cell<(usize, usize)>,
     /// The last signal's result, shown in the footer for `STATUS_FOR`.
     status: Option<(String, Instant)>,
     /// A detail view over the rows band (a tree source's leaf).
@@ -1004,6 +1031,17 @@ impl PluckApp {
             ps_keep: true,
             tatami_keep: true,
             slow: frames::SlowFrames::default(),
+            rows_cache: RefCell::default(),
+            filter_run: frames::OneRun::new(),
+            filter_for: None,
+            filter_stop: Arc::default(),
+            filter_want: None,
+            filter_refused: None,
+            #[cfg(test)]
+            filter_gate: None,
+            key_col: None,
+            drawn_rows: Cell::new((0, 0)),
+            preview_hits: None,
             status: None,
             detail: None,
             revealed: false,
@@ -1075,6 +1113,17 @@ impl PluckApp {
             ps_keep: true,
             tatami_keep: true,
             slow: frames::SlowFrames::default(),
+            rows_cache: RefCell::default(),
+            filter_run: frames::OneRun::new(),
+            filter_for: None,
+            filter_stop: Arc::default(),
+            filter_want: None,
+            filter_refused: None,
+            #[cfg(test)]
+            filter_gate: None,
+            key_col: None,
+            drawn_rows: Cell::new((0, 0)),
+            preview_hits: None,
             status: None,
             detail: None,
             revealed: false,
@@ -1348,7 +1397,82 @@ impl PluckApp {
 
     /// The rows the list shows now: the root's, or the open source's for
     /// the current section and search (none while naming something).
-    fn rows(&self) -> Vec<Row> {
+    /// 3.32.0: a level whose source says when its rows change
+    /// (`rows_gen`) is built once per change; while a big level's text is
+    /// on its worker, what showed stays.
+    fn rows(&self) -> Rows {
+        let Some(key) = self.rows_key() else {
+            return Rows::new(self.build_rows());
+        };
+        {
+            let c = self.rows_cache.borrow();
+            if let Some(r) = c.get(&key) {
+                return r;
+            }
+            // Typed text over a big level goes to a worker
+            // (`drive_filter`): what showed stays meanwhile, even for the
+            // footer of the frame the key was typed in.
+            if !key.query.is_empty()
+                && self.filter_refused.as_ref() != Some(&key)
+                && self.level_size() > rows::BIG_LEVEL
+                && let Some(r) = c.shown(&key)
+            {
+                return r;
+            }
+        }
+        let rows = Rows::new(self.build_rows());
+        self.rows_cache.borrow_mut().put(key, rows.clone());
+        rows
+    }
+
+    /// What the open level's rows depend on, when its source keeps them
+    /// (3.32.0): None for the root, a group, a form, a field that names
+    /// something, and a level whose source does not say.
+    fn rows_key(&self) -> Option<rows::RowsKey> {
+        let View::In {
+            source,
+            section,
+            trail,
+            ..
+        } = &self.view
+        else {
+            return None;
+        };
+        if self.mode != Mode::Search {
+            return None;
+        }
+        let stamp = self
+            .registry
+            .get(*source)?
+            .rows_gen(&trail.path, *section)?;
+        Some(rows::RowsKey {
+            view: self.view.clone(),
+            mode: self.mode,
+            query: self.query.trim().to_string(),
+            stamp,
+        })
+    }
+
+    /// How many entries typed text at the open level is matched against
+    /// (`Source::search_size`).
+    fn level_size(&self) -> usize {
+        match &self.view {
+            View::In {
+                source,
+                section,
+                trail,
+                ..
+            } => self
+                .registry
+                .get(*source)
+                .map_or(0, |s| s.search_size(&trail.path, *section)),
+            _ => 0,
+        }
+    }
+
+    /// The rows, built now (`rows` keeps them when it can).
+    fn build_rows(&self) -> Vec<Row> {
+        self.rows_cache.borrow_mut().built += 1;
         let q = match self.mode {
             Mode::Search => self.query.trim(),
             // 3.29.0: Repos' save form shows its own rows.
@@ -1376,6 +1500,121 @@ impl PluckApp {
                 .map(|s| s.rows_at(&trail.path, *section, q))
                 .unwrap_or_default(),
             View::Note { .. } | View::ImportCurl | View::EditSend => Vec::new(),
+        }
+    }
+
+    /// 3.32.0: a big level's typed text (more than `rows::BIG_LEVEL`
+    /// entries to search) is filtered on a worker, `rows::FILTER_PAUSE`
+    /// after the last key; a newer text stops the one running. Its rows
+    /// are kept when they land and are still what is typed.
+    fn drive_filter(&mut self, ctx: &egui::Context) {
+        if let Some((key, rows)) = self.filter_run.take() {
+            self.filter_for = None;
+            if self.rows_key().as_ref() == Some(&key) {
+                self.rows_cache.borrow_mut().put(key, Rows::new(rows));
+            }
+        }
+        let want = self
+            .rows_key()
+            .filter(|k| !k.query.is_empty() && self.rows_cache.borrow().get(k).is_none());
+        let Some(key) = want else {
+            self.filter_want = None;
+            return;
+        };
+        let View::In {
+            source,
+            section,
+            trail,
+            ..
+        } = &self.view
+        else {
+            return;
+        };
+        let (source, section, path) = (*source, *section, trail.path.clone());
+        let size = self
+            .registry
+            .get(source)
+            .map_or(0, |s| s.search_size(&path, section));
+        if size <= rows::BIG_LEVEL {
+            self.filter_want = None;
+            return;
+        }
+        // Enter acts on what is typed: a pending filter is done now, on
+        // the frame (one slow frame rather than the wrong row).
+        if ctx.input(|i| i.key_pressed(Key::Enter)) {
+            self.filter_want = None;
+            self.filter_refused = Some(key.clone());
+            if self.filter_run.busy() {
+                self.filter_stop.store(true, Ordering::Relaxed);
+            }
+            let rows = Rows::new(self.build_rows());
+            self.rows_cache.borrow_mut().put(key, rows);
+            return;
+        }
+        let now = Instant::now();
+        if self.filter_want.as_ref().is_none_or(|w| w.key != key) {
+            self.filter_want = Some(rows::Want {
+                key: key.clone(),
+                since: now,
+                size,
+            });
+        }
+        let since = self.filter_want.as_ref().map_or(now, |w| w.since);
+        let left = rows::FILTER_PAUSE.saturating_sub(now.saturating_duration_since(since));
+        if !left.is_zero() {
+            ctx.request_repaint_after(left);
+            return;
+        }
+        if self.filter_run.busy() {
+            // A newer text: the one running stops (its rows are dropped),
+            // and this one starts when it has.
+            if self.filter_for.as_ref() != Some(&key) {
+                self.filter_stop.store(true, Ordering::Relaxed);
+            }
+            return;
+        }
+        let Some(job) = self
+            .registry
+            .get(source)
+            .and_then(|s| s.filter_job(&path, section, &key.query))
+        else {
+            // The source cannot hand it over: built on the frame.
+            self.filter_want = None;
+            self.filter_refused = Some(key);
+            return;
+        };
+        self.filter_stop = Arc::new(AtomicBool::new(false));
+        let stop = self.filter_stop.clone();
+        #[cfg(test)]
+        let gate = self.filter_gate.take();
+        let for_key = key.clone();
+        let repaint = ctx.clone();
+        let started = self.filter_run.start(
+            "pluck-filter",
+            move || {
+                #[cfg(test)]
+                if let Some(g) = gate {
+                    let _ = g.recv();
+                }
+                let t = Instant::now();
+                let rows = job(&stop);
+                let took = t.elapsed();
+                if took >= frames::SLOW && !stop.load(Ordering::Relaxed) {
+                    say!(
+                        "panel: filtered {size} entries on a worker in {} ms",
+                        took.as_millis()
+                    );
+                }
+                (for_key, rows)
+            },
+            move || repaint.request_repaint(),
+        );
+        if started {
+            self.filter_for = Some(key);
+            self.rows_cache.borrow_mut().built += 1;
+        } else {
+            self.filter_want = None;
+            self.filter_refused = Some(key);
         }
     }
 
@@ -1811,6 +2050,8 @@ impl PluckApp {
                 self.selected = 0;
             }
             Op::More(n) => k.more_rows(n, &wake),
+            // 3.32.0: S3's `More keys may follow` row.
+            Op::S3Whole(n) => k.list_s3_whole(n, &wake),
             // 3.26.0: Export a collection…
             Op::Export(n) => {
                 if let Some(msg) = k.export(n, &wake) {
@@ -2052,6 +2293,18 @@ impl PluckApp {
         };
         match op {
             Op::Say(msg) => self.status = Some((msg, Instant::now())),
+            // 3.32.0: a full pull request list's search on GitHub.
+            Op::SearchGithub { list, words } => {
+                let wake = self.waker(ctx);
+                if let Some(msg) = self
+                    .registry
+                    .browser
+                    .as_mut()
+                    .and_then(|b| b.search_github(list, &words, &wake))
+                {
+                    self.status = Some((msg, Instant::now()));
+                }
+            }
             op => {
                 let d = b.driver();
                 self.hide(ctx);
@@ -6331,6 +6584,18 @@ impl PluckApp {
             hints.push("Left back".into());
         }
         hints.push("Esc".into());
+        // 3.32.0: a big level's text on its worker; a level still filling
+        // in (Repos' paths).
+        if let Some(w) = &self.filter_want {
+            hints.insert(0, format!("searching {}…", rows::grouped(w.size)));
+        }
+        if let (Some(s), Some(t)) = (
+            self.open_source().and_then(|id| self.registry.get(id)),
+            self.view.trail(),
+        ) && let Some(note) = s.busy_note(&t.path, self.query.trim())
+        {
+            hints.insert(0, note);
+        }
         hints.join("   ")
     }
 
@@ -6398,7 +6663,11 @@ impl PluckApp {
         }
     }
 
-    fn draw_list(&mut self, ui: &mut Ui, pal: &Palette, items: &[Row]) -> Option<usize> {
+    /// The list: 3.32.0, only the rows on screen are laid out
+    /// (`show_rows`; every row is `ROW_HEIGHT`), so a frame costs the same
+    /// for 20 rows and for 70,000.
+    fn draw_list(&mut self, ui: &mut Ui, pal: &Palette, items: &Rows) -> Option<usize> {
+        self.drawn_rows.set((0, 0));
         if items.is_empty() {
             let msg = self.empty_message();
             ui.allocate_ui_with_layout(
@@ -6427,13 +6696,38 @@ impl PluckApp {
         {
             area = area.id_salt(("pluck-level", self.open_source(), t.path.clone()));
         }
-        // Node rows of one list share a key column.
-        let key_col = node_key_column(ui, items, &font, ui.available_width());
+        // Node rows of one list share a key column (3.32.0: measured once
+        // per list and width).
+        let width = ui.available_width();
+        let key_col = match self.key_col {
+            Some((serial, w, col)) if serial == items.serial() && w == width.to_bits() => col,
+            _ => {
+                let col = node_key_column(ui, &rows::key_sample(items), &font, width);
+                self.key_col = Some((items.serial(), width.to_bits(), col));
+                col
+            }
+        };
         // A hit's path fits its row (3.21.0): the room in characters.
         let char_w = preview::char_width(ui, &font, pal);
-        area.show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            for (i, item) in items.iter().enumerate() {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        area.show_rows(ui, ROW_HEIGHT, items.len(), |ui, shown| {
+            // The highlighted row is brought into view even when it is not
+            // drawn (it is off screen).
+            if self.scroll_to_selected && self.selected < items.len() {
+                let top = ui.max_rect().top() - shown.start as f32 * ROW_HEIGHT;
+                let at = Rect::from_min_size(
+                    egui::pos2(
+                        ui.max_rect().left(),
+                        top + self.selected as f32 * ROW_HEIGHT,
+                    ),
+                    egui::vec2(ui.max_rect().width(), ROW_HEIGHT),
+                );
+                ui.scroll_to_rect(at, None);
+            }
+            let first = shown.start;
+            for i in shown {
+                let item = &items[i];
+                self.drawn_rows.set((first, self.drawn_rows.get().1 + 1));
                 let selected = i == self.selected;
                 let image = match item {
                     Row::Item(it) if matches!(it.kind, Kind::Image { .. }) => Some(it),
@@ -6636,9 +6930,6 @@ impl PluckApp {
                         pal.dim,
                     );
                 }
-                if selected && self.scroll_to_selected {
-                    resp.scroll_to_me(None);
-                }
                 if resp.clicked() {
                     clicked = Some(i);
                 }
@@ -6722,22 +7013,15 @@ fn rich_job(spans: &[sources::Span], revealed: bool, pal: &Palette, size: f32) -
     job
 }
 
-fn node_key_column(ui: &Ui, items: &[Row], font: &FontId, width: f32) -> Option<f32> {
-    let widths: Vec<f32> = items
+/// 3.32.0: over the keys `rows::key_sample` picks (the longest, for a
+/// big list), once per list.
+fn node_key_column(ui: &Ui, keys: &[&str], font: &FontId, width: f32) -> Option<f32> {
+    let widths: Vec<f32> = keys
         .iter()
-        .filter_map(|r| match r {
-            Row::Node {
-                text,
-                hint,
-                child: None,
-                dim: false,
-                ..
-            } if !hint.is_empty() => Some(
-                ui.fonts_mut(|f| f.layout_no_wrap(one_line(text), font.clone(), Color32::WHITE))
-                    .size()
-                    .x,
-            ),
-            _ => None,
+        .map(|text| {
+            ui.fonts_mut(|f| f.layout_no_wrap(one_line(text), font.clone(), Color32::WHITE))
+                .size()
+                .x
         })
         .collect();
     let widest = widths
@@ -7106,6 +7390,7 @@ impl PluckApp {
         self.drive_trees(&ctx);
         self.drive_form(&ctx);
         self.drive_edit(&ctx);
+        self.drive_filter(&ctx);
         clock.mark("drive");
 
         let items = self.rows();
@@ -7122,6 +7407,7 @@ impl PluckApp {
         self.drive_trees(&ctx);
         self.drive_form(&ctx);
         self.drive_edit(&ctx);
+        self.drive_filter(&ctx);
         clock.mark("drive again");
         // Keys can change what the list shows (view, section, mode, Settings).
         let items = if self.visible { self.rows() } else { items };
@@ -7889,8 +8175,8 @@ mod tests {
             if let View::In { trail, .. } = &mut app.view {
                 trail.path = p.clone();
             }
-            for r in app.rows() {
-                seen.extend(app.registry.kludge.as_ref().unwrap().keys(&r));
+            for r in app.rows().iter() {
+                seen.extend(app.registry.kludge.as_ref().unwrap().keys(r));
             }
         }
         app.detail = Some(OpenDetail {
@@ -12904,5 +13190,344 @@ mod tests {
             rows.iter().any(|r| r.tatami_handle() == Some(9)),
             "{rows:?}"
         );
+    }
+
+    // ───────── 3.32.0: big lists ─────────
+
+    /// The panel at Cloud › S3 › fake-bucket › logs/ of the fake Kludge,
+    /// `logs/` holding `n` keys, loaded.
+    fn big_s3_app(n: usize) -> (PluckApp, Arc<crate::sources::kludge::tests::Fake>) {
+        use crate::sources::kludge::tests::{fake, rows_of};
+        let (mut k, f) = fake();
+        f.s3.store(true, Ordering::Relaxed);
+        f.big.store(n, Ordering::Relaxed);
+        k.start_at(root::Start::Cloud);
+        for p in [&[0][..], &[0, 0], &[0, 0, 0]] {
+            rows_of(&mut k, p, "");
+        }
+        let mut reg = registry();
+        reg.kludge = Some(k);
+        let mut app = PluckApp::for_test(reg);
+        app.view = View::In {
+            source: SourceId::Kludge,
+            section: 0,
+            from_root: false,
+            trail: Trail {
+                path: vec![0, 0, 0],
+                above: vec![(0, String::new()); 3],
+            },
+            group: None,
+        };
+        (app, f)
+    }
+
+    /// The median of `n` whole frames' times (no input), on egui's default
+    /// screen (10,000 points tall: about 330 rows in view), or on a panel
+    /// of `size`.
+    fn median_frame(
+        app: &mut PluckApp,
+        ctx: &egui::Context,
+        n: usize,
+        size: Option<(f32, f32)>,
+    ) -> Duration {
+        let mut v: Vec<Duration> = (0..n)
+            .map(|_| {
+                let t = Instant::now();
+                match size {
+                    Some((w, h)) => frame_sized(app, ctx, vec![], w, h),
+                    None => frame(app, ctx, vec![]),
+                }
+                t.elapsed()
+            })
+            .collect();
+        v.sort();
+        v[n / 2]
+    }
+
+    /// 3.32.0: "can you try it with s3 and other github loading a lot of
+    /// data?" (the user). A level of 70,000 rows: a frame with nothing
+    /// typed, and one with a word typed, each under 8 ms in a release
+    /// run (a debug run only says what it took). Before 3.32.0 (release,
+    /// egui's default screen): 116 ms, 114 ms for the frame a key was
+    /// typed in, and 13 ms with a word typed.
+    #[test]
+    fn a_level_of_70000_rows_draws_a_frame_in_a_few_ms() {
+        let ctx = egui::Context::default();
+        let (mut app, _f) = big_s3_app(70_000);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.rows().len(), 70_000);
+        let panel = Some((700.0, HEADER_HEIGHT + FOOTER_HEIGHT + 15.0 * ROW_HEIGHT));
+        let idle = median_frame(&mut app, &ctx, 15, None);
+        let idle_panel = median_frame(&mut app, &ctx, 15, panel);
+        let t = Instant::now();
+        frame(&mut app, &ctx, vec![egui::Event::Text("key-6999".into())]);
+        let typed_frame = t.elapsed();
+        frames_until(&mut app, &ctx, |a| a.rows().len() == 10);
+        assert_eq!(app.rows().len(), 10, "key-69990 to key-69999");
+        let typed = median_frame(&mut app, &ctx, 15, None);
+        let typed_panel = median_frame(&mut app, &ctx, 15, panel);
+        eprintln!(
+            "70,000 rows: nothing typed {} µs a frame ({} µs on a 15-row panel); \
+             the typing frame {} µs; a word typed {} µs a frame ({} µs on the panel)",
+            idle.as_micros(),
+            idle_panel.as_micros(),
+            typed_frame.as_micros(),
+            typed.as_micros(),
+            typed_panel.as_micros()
+        );
+        if !cfg!(debug_assertions) {
+            for (what, d) in [
+                ("nothing typed", idle),
+                ("nothing typed, panel", idle_panel),
+                ("the typing frame", typed_frame),
+                ("a word typed", typed),
+                ("a word typed, panel", typed_panel),
+            ] {
+                assert!(d < Duration::from_millis(8), "{what}: {d:?}");
+            }
+        }
+    }
+
+    /// One whole frame on a screen of `w` × `h` points.
+    fn frame_sized(
+        app: &mut PluckApp,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+        w: f32,
+        h: f32,
+    ) {
+        app.cfg_gen = config::generation();
+        app.snap_gen = store::generation();
+        app.notes_gen = notes::generation();
+        ctx.run_ui(
+            egui::RawInput {
+                events,
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h))),
+                ..Default::default()
+            },
+            |ui| app.frame_ui(ui),
+        )
+        .textures_delta
+        .clear();
+    }
+
+    fn footer(app: &PluckApp) -> String {
+        app.view_footer_text()
+    }
+
+    /// 3.32.0: typed text over a big level goes to a worker after a
+    /// pause: the frames go on while a held filter waits, what showed
+    /// stays, the footer says `searching 70,000…`; the level is filtered
+    /// once per typed change; clearing the text is instant.
+    #[test]
+    fn a_big_levels_text_is_filtered_on_a_worker_and_what_showed_stays() {
+        let ctx = egui::Context::default();
+        let (mut app, _f) = big_s3_app(70_000);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.rows().len(), 70_000);
+        let before = app.rows_cache.borrow().built;
+        let (go, wait) = mpsc::channel::<()>();
+        app.filter_gate = Some(wait);
+        frame(&mut app, &ctx, vec![egui::Event::Text("key-6999".into())]);
+        assert_eq!(app.query, "key-6999");
+        assert_eq!(app.rows().len(), 70_000, "what showed stays");
+        // Past the pause the filter starts, held: the frames go on.
+        let t = Instant::now();
+        while !app.filter_run.busy() && t.elapsed() < Duration::from_secs(2) {
+            frame(&mut app, &ctx, vec![]);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(app.filter_run.busy(), "on its worker");
+        assert!(t.elapsed() >= rows::FILTER_PAUSE.saturating_sub(Duration::from_millis(20)));
+        for _ in 0..5 {
+            let t = Instant::now();
+            frame(&mut app, &ctx, vec![]);
+            assert!(
+                t.elapsed() < Duration::from_secs(1),
+                "the frame did not wait"
+            );
+        }
+        assert_eq!(app.rows().len(), 70_000, "still what showed");
+        assert!(
+            footer(&app).starts_with("searching 70,000…"),
+            "{}",
+            footer(&app)
+        );
+        go.send(()).unwrap();
+        frames_until(&mut app, &ctx, |a| a.rows().len() == 10);
+        assert_eq!(app.rows().len(), 10, "key-69990 to key-69999");
+        assert!(!footer(&app).contains("searching"), "{}", footer(&app));
+        for _ in 0..5 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert_eq!(
+            app.rows_cache.borrow().built - before,
+            1,
+            "filtered once for the typed change"
+        );
+        // One more character: once more.
+        frame(&mut app, &ctx, vec![egui::Event::Text("5".into())]);
+        frames_until(&mut app, &ctx, |a| a.rows().len() == 1);
+        assert_eq!(app.rows_cache.borrow().built - before, 2);
+        // Cleared: the level's rows at once, nothing built.
+        app.query.clear();
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.rows().len(), 70_000);
+        assert_eq!(app.rows_cache.borrow().built - before, 2);
+    }
+
+    /// 3.32.0: a level under the big level filters on the frame, once per
+    /// typed change, and its rows are kept between frames.
+    #[test]
+    fn a_small_levels_rows_are_built_once_per_change() {
+        let ctx = egui::Context::default();
+        let (mut app, _f) = big_s3_app(2_000);
+        frame(&mut app, &ctx, vec![]);
+        let before = app.rows_cache.borrow().built;
+        for _ in 0..5 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert_eq!(app.rows_cache.borrow().built, before, "kept between frames");
+        frame(&mut app, &ctx, vec![egui::Event::Text("key-0001".into())]);
+        for _ in 0..5 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert_eq!(app.rows().len(), 10);
+        assert_eq!(app.rows_cache.borrow().built - before, 1, "filtered once");
+        assert!(
+            !app.filter_run.busy() && app.filter_want.is_none(),
+            "on the frame"
+        );
+    }
+
+    /// 3.32.0: with 10,000 rows only the rows on screen are laid out; the
+    /// highlighted row is scrolled to though it was not drawn, and a click
+    /// picks the row under it.
+    #[test]
+    fn only_the_rows_on_screen_are_laid_out() {
+        let ctx = egui::Context::default();
+        let (mut app, _f) = big_s3_app(10_000);
+        let (w, h) = (700.0, 400.0);
+        frame_sized(&mut app, &ctx, vec![], w, h);
+        frame_sized(&mut app, &ctx, vec![], w, h);
+        let shown = ((h - HEADER_HEIGHT - FOOTER_HEIGHT) / ROW_HEIGHT).ceil() as usize;
+        let (first, n) = app.drawn_rows.get();
+        assert_eq!(first, 0);
+        assert!(
+            n >= shown && n <= shown + 2,
+            "{n} rows drawn, {shown} on screen"
+        );
+        // Row 5,000 highlighted: scrolled to.
+        app.selected = 5_000;
+        app.scroll_to_selected = true;
+        // (egui animates the scroll, 1/60 s a frame: past its end.)
+        for _ in 0..90 {
+            frame_sized(&mut app, &ctx, vec![], w, h);
+        }
+        let (first, n) = app.drawn_rows.get();
+        assert!(
+            (first..first + n).contains(&5_000),
+            "drawn {first}..{}",
+            first + n
+        );
+        assert!(n <= shown + 2);
+        // A click on the row above it picks that row.
+        let y = h - FOOTER_HEIGHT - ROW_HEIGHT * 1.5;
+        let click = |pressed| egui::Event::PointerButton {
+            pos: egui::pos2(100.0, y),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame_sized(
+            &mut app,
+            &ctx,
+            vec![egui::Event::PointerMoved(egui::pos2(100.0, y))],
+            w,
+            h,
+        );
+        frame_sized(&mut app, &ctx, vec![click(true)], w, h);
+        frame_sized(&mut app, &ctx, vec![click(false)], w, h);
+        assert_eq!(app.selected, 4_999);
+    }
+
+    /// 3.32.0: `rows::BIG_LEVEL` is where a filter on the frame starts to
+    /// cost a frame: the time to filter that many S3 keys (text and a
+    /// wildcard, Kludge) and paths (Repos), and 70,000, said; in a release
+    /// run, `BIG_LEVEL` of each under 4 ms.
+    #[test]
+    fn the_big_level_filters_on_the_frame_in_a_few_ms() {
+        use crate::sources::Source;
+        use crate::sources::github::{Entry, Kind};
+        use crate::sources::kludge::tests::settle;
+        use crate::sources::repos::Tree;
+        let best = |f: &dyn Fn() -> usize| {
+            (0..5)
+                .map(|_| {
+                    let t = Instant::now();
+                    std::hint::black_box(f());
+                    t.elapsed()
+                })
+                .min()
+                .unwrap()
+        };
+        let mut said = Vec::new();
+        for n in [rows::BIG_LEVEL, 70_000] {
+            let (mut app, _f) = big_s3_app(n);
+            let k = app.registry.kludge.as_mut().unwrap();
+            let path = [0, 0, 0];
+            // The whole folder listed, as a wildcard does.
+            settle(k, &path, "*9.json", |k| {
+                k.rows_at(&path, 0, "*9.json").len() > 1
+            });
+            assert_eq!(k.rows_at(&path, 0, "").len(), n);
+            let s3 = best(&|| k.rows_at(&path, 0, "key-0049").len());
+            let s3_glob = best(&|| k.rows_at(&path, 0, "*9.json").len());
+            assert_eq!(k.rows_at(&path, 0, "*9.json").len(), n / 10);
+            let entries: Vec<Entry> = (0..n)
+                .map(|i| Entry {
+                    path: format!("src/module{}/file{i:05}.rs", i % 40),
+                    kind: Kind::Blob,
+                    mode: "100644".into(),
+                    size: 10,
+                    sha: String::new(),
+                })
+                .collect();
+            let tree = Tree::new("o", "r", "main", entries, false);
+            let typed = crate::sources::browser::Typed::new("mod fil 49");
+            let repos = best(&|| tree.search(&typed, crate::sources::repos::HITS_MAX).1);
+            eprintln!(
+                "{} entries filtered on the frame: S3 text {} µs, S3 wildcard {} µs, \
+                 Repos paths {} µs",
+                rows::grouped(n),
+                s3.as_micros(),
+                s3_glob.as_micros(),
+                repos.as_micros()
+            );
+            said.push((n, s3, s3_glob, repos));
+        }
+        if !cfg!(debug_assertions) {
+            let (_, s3, s3_glob, repos) = said[0];
+            for (what, d) in [("S3 text", s3), ("S3 wildcard", s3_glob), ("Repos", repos)] {
+                assert!(d < Duration::from_millis(4), "{what}: {d:?}");
+            }
+        }
+    }
+
+    /// 3.32.0: Enter while a big level's filter waits acts on what is
+    /// typed: the filter is done on that frame.
+    #[test]
+    fn enter_while_a_big_filter_waits_acts_on_what_is_typed() {
+        let ctx = egui::Context::default();
+        let (mut app, _f) = big_s3_app(70_000);
+        frame(&mut app, &ctx, vec![]);
+        let (_go, wait) = mpsc::channel::<()>();
+        app.filter_gate = Some(wait);
+        frame(&mut app, &ctx, vec![egui::Event::Text("key-69995".into())]);
+        assert_eq!(app.rows().len(), 70_000, "waiting");
+        frame(&mut app, &ctx, vec![key_event(Key::Enter, Modifiers::NONE)]);
+        assert_eq!(app.rows().len(), 1);
+        let title = app.detail_content().map(|d| d.title).unwrap_or_default();
+        assert!(title.contains("key-69995"), "{title:?}");
     }
 }
