@@ -112,3 +112,19 @@ Match the existing style; header docs quote the user.
   - the frame times before and after;
   - the Repos option chosen in step 4;
   - what Kludge did with a prefix that doesn't end in `/`.
+
+## As built (Pluck v3.32.0, 2026-11-17)
+- **Frame times** on a 70,000-row S3 level (release test):
+  - nothing typed: 115.8 ms before, about 0.3 ms after;
+  - the frame a key is typed in: 114.4 ms before, about 0.2 ms after.
+- **BIG_LEVEL is 5,000.** A wildcard over 5,000 keys filters in about 1.5 ms on the frame.
+- **The rows cache** is used only where a source can vouch for its change counter: S3 levels (Kludge's `stamp`) and Repos repositories (`version`). The root and other levels are built per call, as before.
+- **Repos** fetches the full path list the first time something is typed, not in the background. Folders load by sha, one call each.
+- **S3:**
+  - The more-keys row follows Kludge's stderr note `one page of … (--all lists every page)`, falling back to a page of exactly 1,000.
+  - A literal-prefix wildcard is case-sensitive on S3's side. When it finds nothing, Pluck lists the whole folder once and matches in any case, and the footer says so.
+- **GitHub:** the "Search GitHub" row appears at 100 PRs or more. For My repos, which merges batches, it can appear when nothing was cut off.
+- **Gates:** 757 tests pass, the audit is clean, and the Windows and Linux checks pass.
+- **Not yet seen on screen:**
+  - rust-lang/rust in Repos on the home Mac;
+  - S3 on the work Mac.
