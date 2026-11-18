@@ -1,4 +1,4 @@
-# Pluck 3.32.0 and Issei 3.2.0: Stories opens with your open Jira stories
+# Pluck 3.33.0 and Issei 3.2.0: Stories opens with your open Jira stories
 
 ## Goal
 The user (2026-11-17), once Issei's Jira token worked: "this can be more feature rich where when i land on story i see open and in progress stories and have the option of moving on from here". When asked, they explained: "it means those stories show in the list. then the flow continues as we have designed". This applies to both Pluck's Run › Stories and Issei's own story tab.
@@ -8,7 +8,7 @@ Asked about Issei: "this would require issei change as well".
 The user also said: "its a or right. we can have it use this token or the api i have". Issei fetches a story with the story API or with the Jira token, as it does today. Listing your stories needs the Jira token, since the story API fetches one story by key.
 
 ## Design
-### Pluck 3.32.0 (works with Issei 3.1.0; no new Issei verb)
+### Pluck 3.33.0 (works with Issei 3.1.0; no new Issei verb)
 1. **Landing on Stories lists your Jira stories.**
    - Opening Stories runs `story list --json`, as today.
    - It also runs `issei story find @me --json` on its own thread. That is every issue assigned to you that isn't done: To Do, In Progress, In Review, and so on. Jira's `statusCategory != Done` is the filter.
@@ -79,7 +79,7 @@ The user also said: "its a or right. we can have it use this token or the api i 
   - The home Mac has no work Jira, so there the Jira row is the dim one (or nothing).
 
 ## Builder brief
-Build Pluck 3.32.0 in `~/source/rust/clippro/pluck` from this plan's Pluck part.
+Build Pluck 3.33.0 in `~/source/rust/clippro/pluck` from this plan's Pluck part.
 
 **Read first:**
 - `src/sources/issei/mod.rs`: the module doc (3.26.0), `stories_level`, `found_level`, the `Item::Stories` and `Item::StoryFind` loads, `story_rows`, `find_call`, and how a found issue is added on Enter;
@@ -91,7 +91,7 @@ Reuse the 3.26.0 find code; don't write a second one. Match the existing style. 
 **Constraints:**
 - Fakes only. Never call a real Issei that reaches Jira.
 - Spell out key names in user text.
-- Bump the version to 3.32.0, and update the CHANGELOG, README, USER_GUIDE and HELP.
+- Bump the version to 3.33.0, and update the CHANGELOG, README, USER_GUIDE and HELP.
 - Run all gates.
 - Don't commit.
 - Leave the untracked `1000017168.jpg` alone.
