@@ -283,6 +283,8 @@ pub struct Fake {
     /// 3.32.0: `logs/` holds this many keys instead (0: the two pages
     /// above), `logs/key-00000.json` on, one page without `--all`.
     pub big: std::sync::atomic::AtomicUsize,
+    /// 3.33.1: `--version` waits for this to be sent to (or dropped).
+    pub version_hold: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
 }
 
 /// 3.32.0: `n` keys under `logs/` (`logs/key-00000.json` on), as
@@ -744,7 +746,13 @@ impl Runner for Fake {
         };
         let big = self.big.load(Ordering::Relaxed);
         match a.as_slice() {
-            ["--version"] => ok(&self.version.lock().unwrap()),
+            ["--version"] => {
+                let hold = self.version_hold.lock().unwrap().take();
+                if let Some(rx) = hold {
+                    let _ = rx.recv();
+                }
+                ok(&self.version.lock().unwrap())
+            }
             ["cloud", "s3", "ls", "fake-bucket/logs/", ..] if s3 && big > 0 => ok(&s3_big(big)),
             // 3.32.0: a prefix that does not end in `/` (a wildcard's
             // text), as Kludge passes it to S3 (`ListObjectsV2` with
@@ -1193,6 +1201,7 @@ pub fn fake_runner(old: bool) -> Arc<Fake> {
         refuse_save: AtomicBool::new(false),
         s3: AtomicBool::new(false),
         big: std::sync::atomic::AtomicUsize::new(0),
+        version_hold: Mutex::new(None),
     })
 }
 
