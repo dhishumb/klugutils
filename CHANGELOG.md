@@ -6,6 +6,8 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [3.10.0] — 2026-11-18
+
 ### Changed
 
 - **The tab bar is hidden by default again.** 3.9.0 made the bottom
