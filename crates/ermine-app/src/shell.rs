@@ -3829,8 +3829,10 @@ impl Shell {
             }
             "config-clear" => self.cmd_config_clear(args.flag("save")),
             "pane-new" | "pane-close" | "pane-focus" | "pane-zoom" | "pane-fullscreen"
-            | "pane-layout" | "pane-promote" | "pane-ratio" | "pane-masters" | "pane-break"
-            | "pane-move" | "tab-merge" | "pane-rename" | "tab-rename" => self.cmd_pane(&inv),
+            | "pane-reset" | "pane-layout" | "pane-promote" | "pane-ratio" | "pane-masters"
+            | "pane-break" | "pane-move" | "tab-merge" | "pane-rename" | "tab-rename" => {
+                self.cmd_pane(&inv)
+            }
             "tab-discard" => self.cmd_tab_discard(&inv),
             "retention-forget" => self.cmd_retention_forget(args.pos(0)),
             "password-fill" => self.cmd_password_fill(args.flag("username-only")),

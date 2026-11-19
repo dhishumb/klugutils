@@ -140,7 +140,8 @@ page act on the focused pane of the current tab, `tab-*` commands on whole tabs:
 - `pane-new [URL]`, `pane-close [-f]`, `pane-focus [left|right|up|down|next|prev|master]`
   (count repeats), `pane-zoom`, `pane-fullscreen` (since 3.3; `<Meta-p>f`, `<Space>f`),
   `pane-layout tile|monocle|toggle`, `pane-promote`,
-  `pane-ratio [N|+|-]`, `pane-masters [N|+|-]`, `pane-break`, `pane-move [INDEX|new]`
+  `pane-ratio [N|+|-]`, `pane-masters [N|+|-]` (since 3.4 `+` stops while one pane is
+  left for the stack), `pane-reset` (since 3.4; `<Meta-p>0`, `<Space>0`), `pane-break`, `pane-move [INDEX|new]`
   (asks without an index), `pane-rename [NAME]`;
 - `tab-merge [INDEX]` (asks without an index), `tab-rename [NAME]`;
 - `tab-discard [INDEX] [-a/--all]`: unload a background tab's pages (they load again when

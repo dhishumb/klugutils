@@ -358,11 +358,31 @@ impl<P> Tab<P> {
         self.masters = masters.max(1);
     }
 
-    /// `pane-masters +/-`: clamped to 1..=pane count, so a step always has a visible effect
-    /// (dwm lets nmaster grow past the client count, and then `-` seems to do nothing).
-    pub fn masters_step(&mut self, delta: i32) {
-        let n = self.panes.len().max(1) as i64;
-        self.masters = (self.masters as i64 + delta as i64).clamp(1, n) as usize;
+    /// `pane-masters +/-`. A step up stops while one pane is left for the stack: with every
+    /// pane a master the tab is one column of stacked panes, which reads as "the split
+    /// turned horizontal" and is how two side-by-side panes got lost to one stray key. (dwm
+    /// lets nmaster grow past the client count; an explicit [`Tab::set_masters`] still can.)
+    /// A step down goes to 1. Returns whether the count changed.
+    pub fn masters_step(&mut self, delta: i32) -> bool {
+        let n = self.panes.len() as i64;
+        let before = self.masters;
+        let top = if delta > 0 {
+            // Never lower a count that an explicit set put above the limit.
+            (n - 1)
+                .max(1)
+                .max(before.min(self.panes.len().max(1)) as i64)
+        } else {
+            n.max(1)
+        };
+        self.masters = (before as i64 + delta as i64).clamp(1, top) as usize;
+        self.masters != before
+    }
+
+    /// `pane-reset`: the layout a new tab would get.
+    pub fn reset(&mut self, layout: Layout, ratio: f32, masters: usize) {
+        self.layout = layout;
+        self.ratio = clamp_ratio(ratio);
+        self.masters = masters.max(1);
     }
 
     /// How many panes are masters right now: `masters` capped by the pane count.
@@ -1124,15 +1144,33 @@ mod tests {
         );
         assert_eq!(Tab::new(0, Layout::Tile, 2.0, 0).masters(), 1);
 
-        t.masters_step(1);
+        // Three panes: a second master, but never a third (one pane stays in the stack).
+        assert!(t.masters_step(1));
         assert_eq!(t.masters(), 2);
-        t.masters_step(5);
-        assert_eq!(t.masters(), 3);
-        t.masters_step(-10);
+        assert!(!t.masters_step(5));
+        assert_eq!(t.masters(), 2);
+        assert!(t.masters_step(-10));
         assert_eq!(t.masters(), 1);
         let mut one = tab(1, 1, 0.55);
-        one.masters_step(1);
+        assert!(!one.masters_step(1));
         assert_eq!(one.masters(), 1);
+        // Two panes side by side stay side by side.
+        let mut two = tab(2, 1, 0.55);
+        assert!(!two.masters_step(1));
+        assert_eq!(two.masters(), 1);
+        // An explicit count above the limit is kept by a step up and leaves by a step down.
+        two.set_masters(2);
+        assert!(!two.masters_step(1));
+        assert_eq!(two.masters(), 2);
+        assert!(two.masters_step(-1));
+        assert_eq!(two.masters(), 1);
+        t.set_masters(3);
+        t.set_layout(Layout::Monocle);
+        t.reset(Layout::Tile, 0.55, 1);
+        assert_eq!(
+            (t.layout(), t.ratio(), t.masters()),
+            (Layout::Tile, 0.55, 1)
+        );
     }
 
     #[test]

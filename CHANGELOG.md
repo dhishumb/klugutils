@@ -9,6 +9,33 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+## [3.4.0] — 2026-11-18
+
+Two panes side by side turned into a top and bottom pair after one stray key, and nothing
+found the way back: `<Space>i` had made the second pane a master too, the statusbar said
+"Master panes 2", and the help lists keys by command name, not by what just happened.
+
+### Upgrading
+
+- `:pane-masters +` (`<Space>i`, `⌘p =`) no longer makes the last stack pane a master: it
+  stops while one pane is left for the stack and says so ("Still 1 master pane: one more
+  needs 3 panes, this tab has 2"). `:pane-masters N` with a number still sets any count.
+  A tab saved with every pane a master keeps that layout until `-` or the reset below.
+
+### Added
+
+- `:pane-reset` (`⌘p 0`, `<Space>0`; Linux `Alt-p 0`): the tab's layout back to what a new
+  tab gets (`panes.layout`, `panes.ratio`, `panes.masters`: tiled, one master, share 0.55
+  unless configured). One key out of any layout, without knowing what changed it.
+
+### Changed
+
+- Layout messages name the way back, with the keys as they are bound now:
+  `:pane-masters` says "2 master panes. <Space>d for fewer. <Space>0 resets the layout"
+  (and "every pane, stacked in one column" when that is the case), `:pane-zoom` and
+  `:pane-layout` say "Pane 1 of 2 alone (monocle). <Space>t shows all panes" or "All panes
+  (tile)". "Master panes 2" said neither what it looked like nor how to undo it.
+
 ## [3.3.0] — 2026-11-14
 
 ### Added

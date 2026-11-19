@@ -198,6 +198,12 @@ impl Shell {
     /// A tab around `pane` with the `panes.*` settings (only brand-new tabs take them; a
     /// pane broken out keeps its tab's layout).
     pub(super) fn new_tab(&self, pane: Pane) -> Tab {
+        let (layout, ratio, masters) = self.new_tab_layout();
+        Tab::new(pane, layout, ratio, masters)
+    }
+
+    /// The `panes.*` settings: what a new tab starts with and `pane-reset` goes back to.
+    fn new_tab_layout(&self) -> (Layout, f32, usize) {
         let cfg = &self.core.config;
         let layout = Layout::parse(&cfg.get_string("panes.layout")).unwrap_or_default();
         let ratio = match cfg.get("panes.ratio") {
@@ -206,7 +212,60 @@ impl Shell {
             _ => model::DEFAULT_RATIO,
         };
         let masters = cfg.get_int("panes.masters").max(1) as usize;
-        Tab::new(pane, layout, ratio, masters)
+        (layout, ratio, masters)
+    }
+
+    /// The key that runs `command` in normal mode as the user would press it, or the
+    /// command itself: layout messages name the way back.
+    fn way_back(&self, command: &str) -> String {
+        // The `<Space>` leader first (the same on every platform), then the shortest.
+        self.core
+            .modeman
+            .config()
+            .bindings_for("normal")
+            .filter(|(_, c)| c.trim() == command)
+            .map(|(k, _)| k.to_string())
+            .min_by_key(|k| (!k.starts_with("<Space>"), k.chars().count(), k.clone()))
+            .unwrap_or_else(|| format!(":{command}"))
+    }
+
+    /// After `pane-masters`: how many masters, what that looks like when no pane is left
+    /// for the stack, and the keys that undo it.
+    fn masters_message(&mut self) {
+        let Some(tab) = self.tabs.get(self.current) else {
+            return;
+        };
+        let (m, n) = (tab.effective_masters(), tab.len());
+        let mut msg = format!("{m} master pane{}", if m == 1 { "" } else { "s" });
+        if n > 1 && m >= n {
+            msg.push_str(" (every pane, stacked in one column)");
+        }
+        if m > 1 {
+            msg.push_str(&format!(". {} for fewer", self.way_back("pane-masters -")));
+        }
+        msg.push_str(&format!(
+            ". {} resets the layout",
+            self.way_back("pane-reset")
+        ));
+        self.info(msg);
+    }
+
+    /// After `pane-zoom` / `pane-layout` in a tab with several panes: which layout it is
+    /// now and the key back.
+    fn layout_message(&mut self) {
+        let Some(tab) = self.tabs.get(self.current).filter(|t| t.len() > 1) else {
+            return;
+        };
+        let msg = match tab.layout() {
+            Layout::Monocle => format!(
+                "Pane {} of {} alone (monocle). {} shows all panes",
+                tab.focused() + 1,
+                tab.len(),
+                self.way_back("pane-zoom")
+            ),
+            Layout::Tile => "All panes (tile)".to_string(),
+        };
+        self.info(msg);
     }
 
     // --- layout ------------------------------------------------------------------------------
@@ -705,8 +764,20 @@ impl Shell {
             "pane-zoom" => {
                 self.tabs[cur].toggle_zoom();
                 self.panes_changed();
+                self.layout_message();
             }
             "pane-fullscreen" => self.pane_fullscreen_toggle(),
+            "pane-reset" => {
+                let fresh = self.new_tab_layout();
+                self.tabs[cur].reset(fresh.0, fresh.1, fresh.2);
+                self.panes_changed();
+                let (layout, ratio, masters) = fresh;
+                self.info(format!(
+                    "Layout reset: {}, {masters} master pane{}, master share {ratio:.2}",
+                    layout.name(),
+                    if masters == 1 { "" } else { "s" },
+                ));
+            }
             "pane-layout" => {
                 let tab = &mut self.tabs[cur];
                 match args.pos(0).unwrap_or("toggle") {
@@ -717,6 +788,7 @@ impl Shell {
                     },
                 }
                 self.panes_changed();
+                self.layout_message();
             }
             "pane-promote" => {
                 if self.tabs[cur].promote() {
@@ -741,8 +813,20 @@ impl Shell {
             "pane-masters" => {
                 let tab = &mut self.tabs[cur];
                 match args.pos(0) {
-                    Some("+") => tab.masters_step(step as i32),
-                    Some("-") => tab.masters_step(-(step as i32)),
+                    Some("+") => {
+                        if !tab.masters_step(step as i32) {
+                            // Every pane a master would stack them all in one column.
+                            let (m, n) = (tab.effective_masters(), tab.len());
+                            return self.info(format!(
+                                "Still {m} master pane{}: one more needs {} panes, this tab has {n}",
+                                if m == 1 { "" } else { "s" },
+                                m + 2,
+                            ));
+                        }
+                    }
+                    Some("-") => {
+                        tab.masters_step(-(step as i32));
+                    }
                     Some(s) => match s.parse::<usize>() {
                         Ok(v) => tab.set_masters(v),
                         Err(_) => return self.error(format!("pane-masters: invalid value {s}")),
@@ -753,9 +837,8 @@ impl Shell {
                         }
                     }
                 }
-                let masters = self.tabs[cur].masters();
                 self.panes_changed();
-                self.info(format!("Master panes {masters}"));
+                self.masters_message();
             }
             "pane-break" => {
                 if let Err(e) = self.break_pane() {
