@@ -186,7 +186,7 @@ pub fn detect(path: &Path) -> Result<Format, String> {
     })
 }
 
-fn detect_text(text: &str) -> Option<Format> {
+pub(crate) fn detect_text(text: &str) -> Option<Format> {
     let t = text.trim_start();
     let t1 = t.trim_start_matches("$ ");
     if t1.starts_with("curl ") || t1.starts_with("curl\t") || t1.starts_with("curl\\") {
@@ -308,7 +308,7 @@ pub fn import_into_store(
         ));
     }
     if format == Format::Curl {
-        return add_curl_request(kv, imp);
+        return add_curl_request(kv, imp, path);
     }
     let existing = crate::load_collections(&**kv);
     let mut lines = std::mem::take(&mut imp.notes);
@@ -377,10 +377,13 @@ pub const CURL_COLLECTION: &str = "curl";
 
 /// A curl import from a file: its one request into the `curl` collection
 /// (made when missing), named `METHOD /path` (made unique there) -
-/// [`curl_import::place_request`] with the default options.
+/// [`curl_import::place_request`] with the default options. The report
+/// ends with how to save it as a flow instead (the CLI; the tab's path
+/// form opens its curl form for such a file).
 fn add_curl_request(
     kv: &std::sync::Arc<dyn KvStore>,
     imp: Imported,
+    path: &Path,
 ) -> Result<ImportReport, String> {
     let mut r = imp
         .collection
@@ -400,6 +403,10 @@ fn add_curl_request(
             dropped.join(", ")
         ));
     }
+    lines.push(format!(
+        "to save it as a flow of a collection: kludge http import --curl - --collection <name> < {}",
+        path.display()
+    ));
     Ok(ImportReport {
         collection: done.collection.clone(),
         format: Format::Curl.label(),

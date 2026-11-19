@@ -1,0 +1,5 @@
+{"info":{"name":"cfaas","schema":"https://schema.getpostman.com/json/collection/v2.1.0/collection.json","_fixture":"the shape of the user's work collection (`kl http ls cfaas`, 2026-11-18): two requests, {{CFAAS_HOST}} and {{FLOWID}}; values are made up"},
+ "item":[
+  {"name":"executeflow","request":{"method":"POST","header":[{"key":"Content-Type","value":"application/json"}],"url":{"raw":"{{CFAAS_HOST}}/api/v1/executeFlow/{{FLOWID}}"},"body":{"mode":"raw","raw":"{}"}}},
+  {"name":"previewWorkflow","request":{"method":"POST","header":[{"key":"Content-Type","value":"application/json"}],"url":{"raw":"{{CFAAS_HOST}}/api/v1/previewWorkflow/{{FLOWID}}"},"body":{"mode":"raw","raw":"{}"}}}
+ ]}

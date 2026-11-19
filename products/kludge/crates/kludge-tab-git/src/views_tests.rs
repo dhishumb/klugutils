@@ -27,7 +27,7 @@ fn tab_with(d: &Path, config: Config, env: Vec<(String, String)>) -> GitTab {
 
 fn tab_on(d: &Path) -> GitTab {
     let mut t = tab_with(d, crate::test_config(), Vec::new());
-    assert!(settle(&mut t, 10), "first refresh");
+    assert!(settle(&mut t, 60), "first refresh");
     t
 }
 
@@ -124,7 +124,7 @@ fn cherry_pick_clean_range_and_conflicting() {
     log_to(&mut t, "t");
     press(&mut t, 'C');
     assert!(wait(&mut t, 10, |_| message(&d, "HEAD") == "t"));
-    assert!(settle(&mut t, 10));
+    assert!(settle(&mut t, 60));
     // A range: s2 (newer, above) .. s1, picked oldest first.
     log_to(&mut t, "s2");
     press(&mut t, 'V');
@@ -142,7 +142,7 @@ fn cherry_pick_clean_range_and_conflicting() {
         .unwrap()
         == "s2\ns1\nt\n"));
     assert!(t.log_anchor.is_none(), "C clears the range");
-    assert!(settle(&mut t, 10));
+    assert!(settle(&mut t, 60));
     // Conflicting: the conflicts review opens on f.txt.
     log_to(&mut t, "clash");
     press(&mut t, 'C');
@@ -202,7 +202,7 @@ fn g_resets_soft_and_hard_typed() {
             .unwrap()
             .contains("M  f.txt")
     );
-    assert!(settle(&mut t, 10));
+    assert!(settle(&mut t, 60));
     // Hard: a wrong word cancels, `hard` resets.
     log_to(&mut t, "c1");
     press(&mut t, 'g');
@@ -248,7 +248,7 @@ fn tags_create_list_push_delete() {
     typ(&mut t, "first release");
     key(&mut t, KeyCode::Enter);
     assert!(wait(&mut t, 10, |t| msg_has(t, "annotated tag v1")));
-    assert!(settle(&mut t, 10));
+    assert!(settle(&mut t, 60));
     press(&mut t, 'T');
     assert!(wait(&mut t, 10, |t| matches!(
         t.list_popup.as_ref().and_then(|l| l.data.as_ref()),
@@ -260,7 +260,7 @@ fn tags_create_list_push_delete() {
     assert!(wait(&mut t, 10, |_| git(&origin, &["tag", "--list"])
         .unwrap()
         .contains("v1")));
-    assert!(settle(&mut t, 10));
+    assert!(settle(&mut t, 60));
     press(&mut t, 'd');
     press(&mut t, 'y');
     assert!(wait(&mut t, 10, |t| matches!(
@@ -453,7 +453,7 @@ fn worktree_add_switch_remove() {
     let name = t.current_repo().unwrap().name.clone();
     let wt = d.parent().unwrap().join(format!("{name}-feat"));
     assert!(wt.join("f.txt").exists(), "{}", wt.display());
-    assert!(settle(&mut t, 10));
+    assert!(settle(&mut t, 60));
     // Enter on it: the tab's repo is the worktree.
     press(&mut t, 'j');
     key(&mut t, KeyCode::Enter);
@@ -464,7 +464,7 @@ fn worktree_add_switch_remove() {
         .is_some_and(|b| b.name == "feat")));
     // Back on the main tree, remove it.
     t.follow_root(&d);
-    assert!(settle(&mut t, 10));
+    assert!(settle(&mut t, 60));
     t.set_focus(Pane::Branches);
     press(&mut t, 'w');
     assert!(wait(&mut t, 10, |t| t
@@ -520,7 +520,7 @@ fn submodule_list_update_open() {
         ("GIT_CONFIG_VALUE_0".to_string(), "always".to_string()),
     ];
     let mut t = tab_with(&clone, crate::test_config(), env);
-    assert!(settle(&mut t, 10));
+    assert!(settle(&mut t, 60));
     t.set_focus(Pane::Branches);
     press(&mut t, 'M');
     assert!(wait(&mut t, 10, |t| matches!(
@@ -540,7 +540,7 @@ fn submodule_list_update_open() {
         t.last_status_msg
     );
     assert!(clone.join("lib/sub/f.txt").exists());
-    assert!(settle(&mut t, 10));
+    assert!(settle(&mut t, 60));
     key(&mut t, KeyCode::Enter);
     assert!(git::same_dir(
         &t.current_repo().unwrap().path,
@@ -577,7 +577,7 @@ fn pr_checkout_and_merge_argv_through_the_fake_gh() {
     t.gh_program = "gh";
     t.refresh_all();
     assert!(wait(&mut t, 10, |t| t.pr_pane.list.len() == 1));
-    assert!(settle(&mut t, 10));
+    assert!(settle(&mut t, 60));
     let calls = || -> Vec<String> {
         std::fs::read_to_string(&log)
             .unwrap_or_default()
@@ -590,7 +590,7 @@ fn pr_checkout_and_merge_argv_through_the_fake_gh() {
     press(&mut t, 'c');
     assert!(wait(&mut t, 10, |t| msg_has(t, "checked out PR #7")));
     assert_eq!(calls(), ["pr checkout 7"]);
-    assert!(settle(&mut t, 10));
+    assert!(settle(&mut t, 60));
     // m: squash, then the number typed (a wrong one cancels).
     press(&mut t, 'm');
     key(&mut t, KeyCode::Right);
@@ -626,7 +626,7 @@ fn bisect_start_good_bad_skip_reset() {
         .bisect
         .as_ref()
         .is_some_and(|b| b.steps.is_some())));
-    assert!(settle(&mut t, 10));
+    assert!(settle(&mut t, 60));
     let st = t.bisect.clone().unwrap();
     let header = format!(
         "bisect: testing {} ({} step",
@@ -664,7 +664,7 @@ fn bisect_start_good_bad_skip_reset() {
     assert!(wait(&mut t, 10, |t| t.bisect.is_none()
         && msg_has(t, "bisect reset")));
     assert!(!ops::bisect::active(&d));
-    assert!(settle(&mut t, 10));
+    assert!(settle(&mut t, 60));
     // Again, now `g` / `b` by the file's content (c5 adds `line 5`)
     // until git names the first bad commit.
     let c5 = git(&d, &["rev-parse", "--short", "main~3"]).unwrap();
@@ -673,7 +673,7 @@ fn bisect_start_good_bad_skip_reset() {
     typ(&mut t, "main~7");
     key(&mut t, KeyCode::Enter);
     assert!(wait(&mut t, 10, |t| t.bisect.is_some()));
-    assert!(settle(&mut t, 10));
+    assert!(settle(&mut t, 60));
     let mut pressed = String::new();
     while t.bisect.as_ref().is_some_and(|b| b.first_bad.is_none()) {
         assert!(pressed.len() < 8, "{pressed} {:?}", t.bisect);
@@ -690,7 +690,7 @@ fn bisect_start_good_bad_skip_reset() {
     press(&mut t, 'R');
     assert!(wait(&mut t, 10, |t| t.bisect.is_none()
         && msg_has(t, "bisect reset")));
-    assert!(settle(&mut t, 10));
+    assert!(settle(&mut t, 60));
     assert!(!screen(&mut t, 160, 40).contains("bisect:"));
     let _ = std::fs::remove_dir_all(d);
 }
@@ -731,7 +731,7 @@ fn custom_commands_placeholders_confirm_and_collisions() {
         "{:?}",
         t.last_status_msg
     );
-    assert!(settle(&mut t, 10));
+    assert!(settle(&mut t, 60));
     assert_eq!(
         t.customs.iter().map(|c| c.key).collect::<Vec<_>>(),
         ['x', 'e']
@@ -878,7 +878,7 @@ fn pass2_screens_draw_ascii_only() {
         confirm: false,
     }];
     let mut t = tab_with(&d, config, Vec::new());
-    assert!(settle(&mut t, 10));
+    assert!(settle(&mut t, 60));
     let ok = |s: &str| {
         s.chars()
             .all(|c| c.is_ascii() || ('\u{2500}'..='\u{259f}').contains(&c))

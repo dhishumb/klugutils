@@ -6,6 +6,19 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [8.6.0] — 2026-11-18
+
+Upgrading: no protocol or data change; `git checkout v8.6.0 && ./scripts/install.sh --upgrade && kludge server restart`.
+
+### Added
+
+- **The HTTP tab imports a curl as a flow, as Pluck does.** `I` (URL bar, request pane, response pane) opens a curl import form over the clipboard's curl; in the Collections sidebar `I` is now a picker of `1 curl from the clipboard` (preselected when the clipboard holds one) and `2 file or folder`, so the curl import is visible there again, and a file holding a curl given to the path form opens the same form. The form shows the curl's short form in its title (`import curl: POST localhost:8002/api/v1/executeFlow/...`), a collection (the first, in tree order, the curl is a flow of under the tab's HTTP profile; else the open request's or the cursor's; else `curl`; `t` / Left / Right picks another), a name and a replace toggle, and under it the verdict: `flow of cfaas/executeflow - FLOWID=...; 2 headers, body`, `new request in cfaas`, or `new request in cfaas - nearest cfaas/executeflow: segment 3: executeFlow is not executeFlo`. The name starts as the FLOWID (the first captured value) for a flow and `METHOD /path` for a request, and follows the verdict until you type. Enter saves the flow (its vars, its body, its headers - never `Authorization`, which the request's auth sends) and selects the request: `flow <name> saved to cfaas/executeflow - n on the request runs it (body; left out Authorization: the request's auth sends the token)`; or adds the new request and opens it. A taken name keeps the form open (`entry <name> exists in cfaas - another name, or turn on replace`). Run a flow with `n` on the request: Enter sends once with it, `o` fills the tab so a header or the body can be edited before `s`.
+- `kludge http import <file>` of a curl file still adds a request to `curl`, and now says how to save it as a flow instead: `to save it as a flow of a collection: kludge http import --curl - --collection <name> < <file>`.
+
+### Changed
+
+- Pasting a curl into the URL field is now the only way to overwrite the open request with a curl (`I` imports instead; nothing is saved by the paste).
+
 ## [8.5.0] — 2026-11-17
 
 Upgrading: `git fetch --tags && git checkout v8.5.0 && ./scripts/install.sh --upgrade && kludge server restart` - nothing else (no protocol or data change).

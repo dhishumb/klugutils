@@ -132,7 +132,7 @@ kept in the `http/ui` table).
 | `d`             | Delete the collection, folder (with its requests) or request, after `y/n` |
 | `J` / `K`       | Move the request (or folder) down / up among its siblings |
 | `y` / `p`       | Yank the request / paste it at the cursor - into any collection (an in-tab slot, not the clipboard) |
-| `I`             | Import a collection (below)                   |
+| `I`             | Import: a picker of `1 curl from the clipboard` (a flow when it matches a saved request - [Curl import](#curl-import)) and `2 file or folder` (a collection, [below](#import)) |
 | `X`             | Export the collection: a picker of Bruno folder / Postman v2.1 / OpenAPI 3, then the path ([Export](#export)) |
 | `C`             | The HTTP profile's cookie jar ([Cookies](#cookies)) |
 | `H` / `L`       | Previous / next sidebar view: Collections, Profiles, Cookies |
@@ -144,8 +144,9 @@ kept in the `http/ui` table).
 Names are asked for in a small form (`Enter` confirms, `Esc` cancels);
 a name already used in that folder is refused and the form stays open.
 In the Collections view `y`, `I` and `v` are the tree's (elsewhere they
-are the URL yank chord, curl import and new profile); `Y` still copies
-the URL, and `E` still jumps to Profiles, which is why export is `X`.
+are the URL yank chord, the curl import form and new profile; the tree's
+`I` offers the clipboard's curl too); `Y` still copies the URL, and `E`
+still jumps to Profiles, which is why export is `X`.
 
 ### Collection vars
 
@@ -296,13 +297,14 @@ valkey`. An unknown name lists the connections there are (the stored
 
 ### Import
 
-`I` in the Collections view (or `kludge http import <path> [--link]`
-from a shell) imports a collection; the format is detected:
+`I` in the Collections view, then `2` (file or folder), or `kludge http
+import <path> [--link]` from a shell, imports a collection; the format
+is detected:
 
 | Source | Detected by | Becomes |
 | --- | --- | --- |
 | Bruno collection folder | a directory with `bruno.json` | folders, `.bru` requests (query and path params, headers, JSON / text / XML / form / multipart / GraphQL bodies, bearer / basic / API-key / `inherit` auth, pre / post scripts, `tests`, `assert`, `vars:pre-request` / `vars:post-response`, `docs`), `collection.bru`'s and each `folder.bru`'s auth, headers, vars, pre / post scripts and tests (what the requests inherit); `environments/<name>.bru` into profile `<name>`'s `[http]` part; a template `environments/<name>.example.bru` (or `-example` / `_example`) fills profile `<name>` instead (see below) |
-| A curl command | a file whose text starts with `curl` | one request in the `curl` collection (made when missing), named `METHOD /path` (made unique) |
+| A curl command | a file whose text starts with `curl` | in the tab: the [curl import form](#curl-import) (a flow of the request it matches, or a new request); `kludge http import <path>`: one request in the `curl` collection (made when missing), named `METHOD /path` (made unique), and a line saying how to save it as a flow instead (`kludge http import --curl - --collection <name> < <path>`) |
 | Postman v2.1 export | a `.json` with `info.schema` | folders, requests (query in params, disabled rows kept), raw / urlencoded / formdata / GraphQL bodies, bearer / basic / API-key auth (inherited from a folder), pre-request / test scripts, the collection's `variable` list |
 | OpenAPI 3 (YAML or JSON) | `openapi:` | one request per operation, the first tag as folder, `{{baseUrl}}` (the first server, a collection var) + the path with `{id}` as `{{id}}`, query / header parameters with their example, the JSON example as body, bearer / basic / API-key security as `{{token}}` / `{{username}}` / `{{apiKey}}` |
 | Insomnia v4 export | a `.json` with `"_type": "export"` and `resources` | the workspace as the collection, request groups as folders (nested), requests with params (disabled kept), headers, JSON / text / form / multipart (file parts) / GraphQL bodies, bearer / basic / API key / Digest / NTLM / AWS IAM (as SigV4) / OAuth 2.0 auth, the description as docs, `preRequestScript` / `afterResponseScript`; the base environment as the collection's vars, each sub-environment into the same-named profile's `[http]` part. `{{ _.name }}` becomes `{{name}}`; a template tag (`{% ... %}`) is kept as written and noted |
@@ -1682,11 +1684,64 @@ cURL works both ways:
   line; the body and script editors take it whole. The Profiles view's
   grid takes `KEY=value` lines like `p` (see
   [profiles.md](profiles.md#pasting-from-the-terminal)).
-- **`I`** from any pane but the Collections sidebar (where `I` imports
-  a collection) imports one from the system clipboard.
+- **`I`** imports the curl on the system clipboard through the curl
+  import form (below): in the URL bar, the request pane or the response
+  pane at once; in the Collections sidebar as row 1 of its picker. A curl
+  that matches a saved request becomes a **flow** of it.
 - **`kludge http import --curl '<command>'`** adds it to the `curl`
   collection, or to `--collection` / `--folder` as `--name`
   ([Import](#import)); `--dry-run` shows what it would add.
+
+### Importing a curl as a flow
+
+A **flow** is an entry of a saved request (8.1): a named set of the vars,
+body and headers one run of a saved request needs. Say collection
+`cfaas` holds `executeflow` with the URL
+`{{CFAAS_HOST}}/api/v1/executeFlow/{{FLOWID}}`, and you copied a curl of
+one run from your browser or Bruno:
+
+1. Copy the curl, then press `I` in the URL bar or the request pane
+   (in the Collections sidebar: `I`, then Enter on `curl from the
+   clipboard`). A curl in a file: in the sidebar `I`, `2`, type the
+   file's path, Enter.
+2. The form opens, titled with the curl's short form (`import curl:
+   POST localhost:8002/api/v1/executeFlow/...`). The collection starts
+   on the first one the curl is a flow of; the box under the form says
+   what it is:
+   - `flow of cfaas/executeflow - FLOWID=aaaa...; body` - the curl
+     matches that request (the host is whatever your profile's
+     `CFAAS_HOST` is; the curl's own host does not matter);
+   - `new request in cfaas` - it matches nothing there;
+   - `new request in cfaas - nearest cfaas/executeflow: segment 3:
+     executeFlow is not executeFlo` - it nearly matches one.
+   With the cursor on the collection row, `t` (or Left / Right) picks
+   another collection and the box follows.
+3. The name is filled in: the first captured value (the FLOWID) for a
+   flow, `METHOD /path` for a new request. Type another if you like;
+   once typed it stays when the collection changes.
+4. Enter saves. The status line says `flow <name> saved to
+   cfaas/executeflow - n on the request runs it (body; left out
+   Authorization: the request's auth sends the token)`. The curl's
+   `Authorization` is never saved (the request's own auth sends the
+   token), nor a header the request sends already. A new request
+   is added and opened in its tab instead. A name that is taken keeps
+   the form open and says so under the box; Tab to `replace`, `y`, Enter
+   overwrites. Esc closes the form with nothing saved.
+
+**Running a flow.** Open the request and press `n` in the URL bar or the
+request pane: the picker lists `As saved` and every flow that applies
+(one whose vars the URL uses - so a FLOWID flow lists under every
+request with `{{FLOWID}}` in its URL). Enter sends once with the flow:
+`{{FLOWID}}` replaced, its headers and body applied, the token from the
+request's (or its folder's, or collection's) auth - a flow never holds
+one. Nothing in the tab changes. `o` instead fills the tab with the flow
+(its vars, body and headers), so you can edit a header or the body
+before `s` sends it; `S` would save those edits into the request.
+From a shell: `kl http send cfaas/executeflow --entry <name>`, and
+`kludge http entries cfaas` lists them.
+
+Pasting a curl into the URL field is different: it fills the open
+request (method, URL, headers, body) and saves nothing.
 
 kludge tokenises with shell-words rules, then maps the flags it
 recognises onto the request:
