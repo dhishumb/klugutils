@@ -581,9 +581,17 @@ impl Shared {
         Ok(())
     }
 
-    /// Give `w` the keyboard. Emits `WindowFocused` only when the focus
-    /// changed, like the other platforms.
+    /// Give `w` the keyboard because the user or an app chose it (a
+    /// click, an activation request): the core hears `WindowFocused`
+    /// when that changed the focus.
     pub fn focus(&self, w: Window) -> XResult<()> {
+        self.set_focus(w, true)
+    }
+
+    /// Give `w` the keyboard. A focus the core asked for (`tell` false)
+    /// is no news to it, and telling it would have it answer events
+    /// older than its own last word.
+    fn set_focus(&self, w: Window, tell: bool) -> XResult<()> {
         let (prev, take_focus) = {
             let mut st = self.st.borrow_mut();
             let Some(win) = st.wins.get(&w) else {
@@ -591,7 +599,7 @@ impl Shared {
             };
             let take_focus = win.take_focus;
             let prev = st.focused.replace(w);
-            if prev != Some(w) {
+            if tell && prev != Some(w) {
                 st.out
                     .push(PlatformEvent::WindowFocused(WindowHandle(u64::from(w))));
             }
@@ -708,13 +716,19 @@ impl Shared {
     }
 
     pub fn raise(&self, w: Window) -> Result<(), PlatformError> {
+        self.lift(w)?;
+        self.set_focus(w, false).map_err(other)
+    }
+
+    /// Above its siblings, the keyboard left where it is.
+    pub fn lift(&self, w: Window) -> Result<(), PlatformError> {
         if !self.st.borrow().wins.contains_key(&w) {
             return Err(PlatformError::NoWindow);
         }
         self.conn
             .configure_window(w, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE))
             .map_err(other)?;
-        self.focus(w).map_err(other)
+        Ok(())
     }
 
     pub fn close(&self, w: Window) -> Result<(), PlatformError> {

@@ -152,6 +152,15 @@ impl Platform for X11Platform {
         self.sh.raise(xid(w))
     }
 
+    fn raise_echoes(&self) -> bool {
+        false
+    }
+
+    /// Stacking and focus are separate things in X.
+    fn lift(&self, w: WindowHandle) -> Result<(), PlatformError> {
+        self.sh.lift(xid(w))
+    }
+
     fn set_minimized(&self, _w: WindowHandle, _on: bool) -> Result<(), PlatformError> {
         Ok(())
     }

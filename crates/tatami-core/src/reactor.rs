@@ -1677,7 +1677,7 @@ impl<P: Platform> Reactor<P> {
             self.apply_switch(sw, false);
         }
         if self.focused != Some(w) && !minimized && self.raise_h(h) {
-            self.raise_echo.push(h);
+            self.expect_echo(h);
             self.last_raise = Some((pid, w, self.now));
             self.overview_peek_raised = true;
         }
@@ -1712,7 +1712,7 @@ impl<P: Platform> Reactor<P> {
         {
             let h = m.w.handle;
             if self.raise_h(h) {
-                self.raise_echo.push(h);
+                self.expect_echo(h);
             }
         }
     }
@@ -3660,7 +3660,7 @@ impl<P: Platform> Reactor<P> {
                 tracing::debug!(app = %w.w.app_label(), "ignoring a parked window's focus echo after our raise");
                 let h = w.w.handle;
                 if self.raise_h(h) {
-                    self.raise_echo.push(h);
+                    self.expect_echo(h);
                 }
                 return;
             }
@@ -3823,8 +3823,9 @@ impl<P: Platform> Reactor<P> {
                 out.sort_by_key(|p| std::cmp::Reverse(p.z));
                 for p in out.iter().filter(|p| p.z > 0 && p.window != f) {
                     let h = self.wins[p.window].w.handle;
-                    if self.raise_h(h) {
-                        self.raise_echo.push(h);
+                    match self.p.lift(h) {
+                        Ok(()) => self.expect_echo(h),
+                        Err(e) => tracing::debug!(window = ?h, "lift failed: {e}"),
                     }
                 }
             }
@@ -3903,6 +3904,14 @@ impl<P: Platform> Reactor<P> {
     /// no windows opens a new one), and the window is kept: the element
     /// of a live window is invalid around a lock too, and only a destroy
     /// event, a dead process or a close the user asked for says gone.
+    /// A raise of ours will come back as a `WindowFocused`, where the
+    /// platform reports those: that one is not the user's doing.
+    fn expect_echo(&mut self, h: WindowHandle) {
+        if self.p.raise_echoes() {
+            self.raise_echo.push(h);
+        }
+    }
+
     fn raise_h(&mut self, h: WindowHandle) -> bool {
         match self.p.raise(h) {
             Ok(()) => true,

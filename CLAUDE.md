@@ -42,6 +42,8 @@ scripts/install.sh --upgrade                                                    
 ```sh
 scripts/smoke-x11.sh          # headless: Xvfb + tatamid + st, driven by the CLI, xdotool and the probe
 scripts/smoke-x11.sh --keep   # same, then left running to poke at
+scripts/soak-x11.py 120       # random commands, keys and window deaths for 2 min; a failure prints its seed
+scripts/nested-x11.sh         # a session in a Xephyr window, to try by hand
 ```
 
 - `tatami-platform` is empty off macOS and `tatami-x11` is empty off

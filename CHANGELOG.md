@@ -60,6 +60,15 @@ All notable changes to tatami will be documented here. Format adapted from
 - **`quit` is answered before the daemon goes.** The reply was written
   by a connection thread the exiting process could overtake, and the
   CLI then reported a closed connection for a quit that had worked.
+- **X11: an accordion no longer trades the focus back and forth for
+  ever.** Every raise the core asked for came back as a focus event, and
+  two of those in one batch had each answer the other without end: the
+  daemon and the X server spun, and nothing else got a turn. A focus the
+  core asked for is no longer reported back to it, and an accordion's
+  stacking order is set without moving the focus at all.
+- **Linux: reloading the config no longer sets off another reload.**
+  inotify reports a file being read, so one reload caused the next every
+  150 ms. The watcher now reloads only when the files changed.
 - **A binding's `exec-and-forget` keeps its quotes.** The shell text of a
   config binding lost its quotes on the way to the shell, so
   `open -a "Google Chrome"` asked for an app named `Google`, and a quoted

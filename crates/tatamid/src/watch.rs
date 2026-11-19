@@ -3,9 +3,9 @@
 //! the first save) posts `ReloadConfig`; the main thread re-reads and swaps
 //! the keymap. The watcher handle must be kept alive by the caller.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use notify_debouncer_mini::{
     DebounceEventResult, Debouncer, new_debouncer, notify::RecommendedWatcher,
@@ -29,6 +29,8 @@ pub fn start(config_path: &Path, tx: Sender<MainMsg>, wake: Waker) -> Option<Con
     }
     let file_name = config_path.file_name()?.to_os_string();
     let keymaps_dir = dir.join("keymaps");
+    let (config, keymaps) = (config_path.to_path_buf(), keymaps_dir.clone());
+    let mut seen = stamp(&config, &keymaps);
     let mut debouncer = new_debouncer(
         Duration::from_millis(150),
         move |res: DebounceEventResult| {
@@ -37,7 +39,16 @@ pub fn start(config_path: &Path, tx: Sender<MainMsg>, wake: Waker) -> Option<Con
                 e.path.file_name() == Some(file_name.as_os_str())
                     || e.path.starts_with(&keymaps_dir)
             });
-            if relevant && tx.send(MainMsg::ReloadConfig).is_ok() {
+            if !relevant {
+                return;
+            }
+            // inotify also reports a file being opened and read, which is
+            // what a reload does: without this check one reload on Linux
+            // set off the next, for ever.
+            let now = stamp(&config, &keymaps);
+            if now != std::mem::replace(&mut seen, now.clone())
+                && tx.send(MainMsg::ReloadConfig).is_ok()
+            {
                 wake();
             }
         },
@@ -50,4 +61,23 @@ pub fn start(config_path: &Path, tx: Sender<MainMsg>, wake: Waker) -> Option<Con
     Some(ConfigWatcher {
         _debouncer: debouncer,
     })
+}
+
+/// What the config file and the keymaps beside it look like from the
+/// outside: enough to tell a write from a read.
+type Stamp = Vec<(PathBuf, Option<SystemTime>, u64)>;
+
+fn stamp(config: &Path, keymaps: &Path) -> Stamp {
+    let mut paths = vec![config.to_path_buf()];
+    if let Ok(dir) = std::fs::read_dir(keymaps) {
+        paths.extend(dir.flatten().map(|e| e.path()));
+    }
+    paths.sort();
+    paths
+        .into_iter()
+        .filter_map(|p| {
+            let m = std::fs::metadata(&p).ok()?;
+            Some((p, m.modified().ok(), m.len()))
+        })
+        .collect()
 }

@@ -80,6 +80,8 @@ check "alt+i takes the keyboard for the info sheet" "$(xdotool key x; pause; foc
 OLD=$(pgrep -x tatamid | head -1)
 "$T" hot-swap >/dev/null; sleep 1.2
 check "hot swap keeps the pid (exec) and says ok" "$(pgrep -x tatamid | head -1) $(cut -d' ' -f1 "$TMP/swap-status")" "$OLD ok"
+N0=$(grep -c "config reloaded" "$TMP/log"); "$T" reload-config >/dev/null; sleep 1
+check "a reload does not set off another" "$(($(grep -c "config reloaded" "$TMP/log") - N0))" 1
 check "and the layout, hidden windows included" "$(ws_of term3) $(mapped term3)" "ws=3 IsUnMapped"
 xdotool key alt+h; pause
 check "keys still work after it" "$(focused)" term1

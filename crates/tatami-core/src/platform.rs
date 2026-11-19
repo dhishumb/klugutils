@@ -353,6 +353,17 @@ pub trait Platform {
     ) -> Result<(), PlatformError>;
     /// Activate the owning app, raise the window, make it main.
     fn raise(&self, w: WindowHandle) -> Result<(), PlatformError>;
+    /// Whether a `raise` is answered by a `WindowFocused` for the
+    /// window. macOS reports the focus it was asked for; an X window
+    /// manager moves the focus itself and has nothing to hear back.
+    fn raise_echoes(&self) -> bool {
+        true
+    }
+    /// Bring the window above the others without meaning to focus it
+    /// (an accordion's z-order). The default can only `raise`.
+    fn lift(&self, w: WindowHandle) -> Result<(), PlatformError> {
+        self.raise(w)
+    }
     fn set_minimized(&self, w: WindowHandle, on: bool) -> Result<(), PlatformError>;
     /// Enter or leave macOS native fullscreen (`AXFullScreen`). The app
     /// animates to or from its Space; the frame events follow.
