@@ -26,13 +26,16 @@ The first cut, built and tuned on a four-monitor desk over 2026-10-10 and
   honoured (a launcher can raise a window on a hidden workspace), an
   app's own fullscreen fills the monitor without gaps or border, dialogs
   and fixed-size windows float, and monitors are known by their EDID.
+  With the leader held, the left button drags a window and the right
+  button resizes it; a float stays where it is put and a tile swaps or
+  snaps back, as on macOS (`set_key_scope` passes the leader along).
   The sheet is drawn with fontdue into an ARGB window. With no menu bar,
   the status text goes to the root window's name and to a pill at the
   bottom of the monitor that is up only during a sticky mode (or a
   failure message) and for a moment after a workspace switch. A hot swap
   is an `exec` there, since two window managers cannot hold one display.
   `scripts/smoke-x11.sh` checks all of it in a headless server. Not
-  there yet: moving and resizing with the mouse, `[border]` and font
+  there yet: `[border]` and font
   options, `tatami service` and `scripts/install.sh` for Linux.
 - **`info` (`alt+i`): something to read, then gone.** A desk with no
   bar and no panel has nowhere to show the time, the load or the

@@ -1116,7 +1116,7 @@ impl<P: Platform> Reactor<P> {
             )
         };
         self.key_scope = Some((all, mode.map(str::to_string)));
-        self.p.set_key_scope(&scope);
+        self.p.set_key_scope(&scope, leader);
     }
 
     /// The status item's menu: every monitor's workspaces (the visible one

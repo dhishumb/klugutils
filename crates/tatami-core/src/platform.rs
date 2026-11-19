@@ -289,8 +289,10 @@ pub trait Platform {
     /// monitor brings the pointer along, so "act where the pointer is" and
     /// the keys agree.
     fn warp_mouse(&self, p: tatami_protocol::Point);
-    /// The keys the reactor wants from now on; see `KeyScope`.
-    fn set_key_scope(&mut self, _scope: &KeyScope) {}
+    /// The keys the reactor wants from now on; see `KeyScope`. `leader`
+    /// comes along for a backend that also owns the mouse: leader+drag
+    /// moves and resizes a window there.
+    fn set_key_scope(&mut self, _scope: &KeyScope, _leader: tatami_keymap::Mods) {}
     /// The key a hardware keycode names. Keycodes are the platform's own
     /// (`kVK_*` on macOS, X keycodes on X11); the default is the macOS
     /// table, which is also what the fake speaks.

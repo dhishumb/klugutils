@@ -31,6 +31,17 @@ pub(crate) struct Keys {
     /// The key whose press we saw last and that is still down: a second
     /// press without a release is auto-repeat (detectable repeat is on).
     down: Option<u8>,
+    /// Held while dragging, it moves (left button) or resizes (right
+    /// button) the window under the pointer.
+    pub(crate) leader: tatami_keymap::Mods,
+}
+
+impl Keys {
+    /// The leader, and nothing else that counts, is held in `state`.
+    pub(crate) fn leader_held(&self, state: u16) -> bool {
+        let leader = mask_from_mods(self.leader);
+        leader != 0 && state & (SHIFT | CONTROL | MOD1 | MOD4) == leader
+    }
 }
 
 const DEVICE: xkb::DeviceSpec = 0x100; // XkbUseCoreKbd

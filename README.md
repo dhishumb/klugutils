@@ -50,8 +50,10 @@ while ! tatamid; do sleep 0.5; done
 ```
 
 There is no bar: hold Alt for the keys, `alt+o` for the desk, `alt+i`
-for the clock and the system. `scripts/smoke-x11.sh` runs the whole
-thing in a headless server without touching your session.
+for the clock and the system. With Alt held, the left mouse button
+moves a window and the right one resizes it. `scripts/smoke-x11.sh`
+runs the whole thing in a headless server without touching your
+session.
 
 ## Install
 

@@ -19,10 +19,10 @@ use x11rb::properties::{WmClass, WmSizeHints};
 use x11rb::protocol::Event;
 use x11rb::protocol::randr::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{
-    Allow, Atom, AtomEnum, ButtonIndex, ChangeWindowAttributesAux, ClientMessageEvent,
-    ConfigWindow, ConfigureNotifyEvent, ConfigureRequestEvent, ConfigureWindowAux,
-    ConnectionExt as _, CreateWindowAux, EventMask, GrabMode, InputFocus, MapState, ModMask,
-    PropMode, StackMode, Window, WindowClass,
+    Allow, Atom, AtomEnum, ButtonIndex, ButtonPressEvent, ChangeWindowAttributesAux,
+    ClientMessageEvent, ConfigWindow, ConfigureNotifyEvent, ConfigureRequestEvent,
+    ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, EventMask, GrabMode, InputFocus,
+    MapState, ModMask, PropMode, StackMode, Window, WindowClass,
 };
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
@@ -114,6 +114,19 @@ pub(crate) struct State {
     /// Monitor frames as last queried, to tell a parking spot from a
     /// place on screen.
     pub mons: Vec<Rect>,
+    pub drag: Option<Drag>,
+}
+
+/// A window following the pointer: the leader with the left button moves
+/// it, with the right button resizes it from its bottom-right corner. The reactor
+/// hears every step as a frame change and decides what it meant once the
+/// window comes to rest (a float stays, a tile swaps or snaps back).
+pub(crate) struct Drag {
+    win: Window,
+    resize: bool,
+    /// Pointer and frame when the button went down.
+    from: (i16, i16),
+    frame: Rect,
 }
 
 pub(crate) struct Shared {
@@ -749,6 +762,31 @@ impl Shared {
                 }
                 Ok(())
             }
+            Event::ButtonPress(e) if (e.detail == 1 || e.detail == 3) && self.starts_drag(&e) => {
+                self.conn.allow_events(Allow::ASYNC_POINTER, e.time)?;
+                self.conn.grab_pointer(
+                    false,
+                    self.root,
+                    EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION,
+                    GrabMode::ASYNC,
+                    GrabMode::ASYNC,
+                    NONE,
+                    NONE,
+                    e.time,
+                )?;
+                self.conn.configure_window(
+                    e.event,
+                    &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+                )?;
+                self.focus(e.event)
+            }
+            Event::MotionNotify(e) => self.on_drag(e.root_x, e.root_y),
+            Event::ButtonRelease(e) => {
+                if self.st.borrow_mut().drag.take().is_some() {
+                    self.conn.ungrab_pointer(e.time)?;
+                }
+                Ok(())
+            }
             Event::ButtonPress(e) => {
                 let w = e.event;
                 let float = self.st.borrow().wins.get(&w).map(|win| win.float_hint);
@@ -825,6 +863,62 @@ impl Shared {
             }
             _ => Ok(()),
         }
+    }
+
+    /// Whether this press begins a drag: the leader, and only the leader,
+    /// is held over a window that is not fullscreen.
+    fn starts_drag(&self, e: &ButtonPressEvent) -> bool {
+        if !self.keys.borrow().leader_held(u16::from(e.state)) {
+            return false;
+        }
+        let mut st = self.st.borrow_mut();
+        let Some(win) = st.wins.get(&e.event).filter(|w| !w.fullscreen) else {
+            return false;
+        };
+        st.drag = Some(Drag {
+            win: e.event,
+            resize: e.detail == 3,
+            from: (e.root_x, e.root_y),
+            frame: win.frame,
+        });
+        true
+    }
+
+    fn on_drag(&self, x: i16, y: i16) -> XResult<()> {
+        let mut st = self.st.borrow_mut();
+        let Some(d) = &st.drag else {
+            return Ok(());
+        };
+        let (w, resize, f) = (d.win, d.resize, d.frame);
+        let (dx, dy) = (f64::from(x - d.from.0), f64::from(y - d.from.1));
+        let Some(win) = st.wins.get_mut(&w) else {
+            st.drag = None;
+            return Ok(());
+        };
+        let want = if resize {
+            Rect::new(f.x, f.y, f.w + dx, f.h + dy)
+        } else {
+            Rect::new(f.x + dx, f.y + dy, f.w, f.h)
+        };
+        let (gx, gy, iw, ih) = geometry(&want, win.min);
+        win.frame = Rect::new(
+            f64::from(gx),
+            f64::from(gy),
+            f64::from(iw + 2 * BORDER),
+            f64::from(ih + 2 * BORDER),
+        );
+        let frame = win.frame;
+        self.conn.configure_window(
+            w,
+            &ConfigureWindowAux::new().x(gx).y(gy).width(iw).height(ih),
+        )?;
+        let h = WindowHandle(u64::from(w));
+        st.out.push(if resize {
+            PlatformEvent::WindowResized(h, frame)
+        } else {
+            PlatformEvent::WindowMoved(h, frame)
+        });
+        Ok(())
     }
 
     fn on_map_request(&self, w: Window) -> XResult<()> {

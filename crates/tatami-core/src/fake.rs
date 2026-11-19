@@ -383,7 +383,7 @@ impl Platform for FakePlatform {
         self.st.borrow_mut().mouse = Some(p);
     }
 
-    fn set_key_scope(&mut self, scope: &crate::KeyScope) {
+    fn set_key_scope(&mut self, scope: &crate::KeyScope, _leader: tatami_keymap::Mods) {
         self.st.get_mut().key_scope = Some(scope.clone());
     }
 }

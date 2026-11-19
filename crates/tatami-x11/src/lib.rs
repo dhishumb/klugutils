@@ -198,7 +198,8 @@ impl Platform for X11Platform {
         );
     }
 
-    fn set_key_scope(&mut self, scope: &KeyScope) {
+    fn set_key_scope(&mut self, scope: &KeyScope, leader: tatami_keymap::Mods) {
+        self.sh.keys.borrow_mut().leader = leader;
         if let Err(e) = self.sh.set_key_scope(scope) {
             tracing::warn!("keys: {e}");
         }

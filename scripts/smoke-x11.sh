@@ -7,6 +7,7 @@
 #   scripts/smoke-x11.sh            run the checks
 #   scripts/smoke-x11.sh --keep     then leave it running (see the printed DISPLAY)
 set -u
+KEEP=${1:-}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT" || exit 1
 cargo build -q -p tatamid -p tatami || exit 1
@@ -81,7 +82,23 @@ check "keys still work after it" "$(focused)" term1
 "$T" exec-and-forget "sleep 0.1"; sleep 0.4
 check "a launched program leaves no zombie" "$(ps -o stat= --ppid "$(pgrep -x tatamid | head -1)" | grep -c Z)" 0
 
-if [ "${1:-}" = "--keep" ]; then
+"$T" layout floating; pause
+set -- $(geo term1); X0=$1; Y0=$2; W0=$3; H0=$4
+drag() { # drag <button> <dx> <dy>: with the leader held, from inside term1
+  xdotool mousemove $((X0 + 50)) $((Y0 + 50)); xdotool keydown alt mousedown "$1"
+  xdotool mousemove_relative -- "$2" "$3"; pause; xdotool mouseup "$1" keyup alt; sleep 0.4
+}
+drag 1 60 40
+check "leader + left drag moves a floating window" "$(geo term1 | cut -d' ' -f1-4)" "$((X0 + 60)) $((Y0 + 40)) $W0 $H0"
+X0=$((X0 + 60)); Y0=$((Y0 + 40))
+drag 3 -80 -30
+check "leader + right drag resizes it" "$(geo term1 | cut -d' ' -f1-4)" "$X0 $Y0 $((W0 - 80)) $((H0 - 30))"
+"$T" layout tiling; pause
+set -- $(geo term1); XT=$1; X0=$1; Y0=$2
+drag 1 60 40
+check "a dragged tile snaps back" "$(geo term1 | cut -d' ' -f1)" "$XT"
+
+if [ "$KEEP" = "--keep" ]; then
   echo "running on DISPLAY=$DISPLAY, socket $TATAMI_SOCK, log $TMP/log; Ctrl-C to stop"
   wait $TD
 fi
