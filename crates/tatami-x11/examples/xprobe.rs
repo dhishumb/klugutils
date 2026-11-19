@@ -1,8 +1,8 @@
 //! Manual probe for the X11 backend: plays the part of an application, so
 //! the window manager's answers can be checked from a script.
 //!
-//!   cargo run -p tatami-x11 --example probe -- fullscreen <window-id> on|off|toggle
-//!   cargo run -p tatami-x11 --example probe -- activate <window-id>
+//!   cargo run -p tatami-x11 --example xprobe -- fullscreen <window-id> on|off|toggle
+//!   cargo run -p tatami-x11 --example xprobe -- activate <window-id>
 //!
 //! Both send the EWMH client message a real app (or pager) would.
 
@@ -40,7 +40,7 @@ fn main() -> std::process::ExitCode {
             ),
             _ => {
                 return Err(
-                    "usage: probe fullscreen <window-id> on|off|toggle | activate <window-id>"
+                    "usage: xprobe fullscreen <window-id> on|off|toggle | activate <window-id>"
                         .into(),
                 );
             }
@@ -56,7 +56,7 @@ fn main() -> std::process::ExitCode {
     match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("probe: {e}");
+            eprintln!("xprobe: {e}");
             std::process::ExitCode::FAILURE
         }
     }
@@ -64,5 +64,5 @@ fn main() -> std::process::ExitCode {
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
-    eprintln!("probe: the tatami-x11 probe is Linux only");
+    eprintln!("xprobe: the tatami-x11 probe is Linux only");
 }

@@ -2,7 +2,7 @@
 # End-to-end smoke test of the X11 backend in a headless server: Xvfb,
 # a debug tatamid with its own socket, state and config, three `st`
 # terminals, then the CLI, synthetic keys (xdotool) and app-style
-# requests (the tatami-x11 probe). Touches nothing of the real session.
+# requests (the tatami-x11 xprobe example). Touches nothing of the real session.
 # Needs: Xvfb, xdotool, xwininfo, xprop, st.
 #   scripts/smoke-x11.sh            run the checks
 #   scripts/smoke-x11.sh --keep     then leave it running (see the printed DISPLAY)
@@ -10,8 +10,8 @@ set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT" || exit 1
 cargo build -q -p tatamid -p tatami || exit 1
-cargo build -q -p tatami-x11 --example probe || exit 1
-B=$ROOT/target/debug; T=$B/tatami; P=$B/examples/probe
+cargo build -q -p tatami-x11 --example xprobe || exit 1
+B=$ROOT/target/debug; T=$B/tatami; P=$B/examples/xprobe
 TMP=$(mktemp -d /tmp/tt-x11.XXXX)
 mkdir "$TMP/cfg"
 export DISPLAY=:97 TATAMI_SOCK=$TMP/sock TATAMI_STATE_DIR=$TMP/state TATAMI_CONFIG=$TMP/cfg/config.toml
