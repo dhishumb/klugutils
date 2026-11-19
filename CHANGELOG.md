@@ -6,6 +6,14 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Changed
+
+- **The tab bar is hidden by default again.** 3.9.0 made the bottom
+  strip the default, which read "at the bottom" as the strip when what
+  was wanted was the popup: an empty terminal, with the session and its
+  tabs coming up bottom-centre when you switch or press `⌘t` / `⌘s`.
+  `[window] tab_bar = "bottom"` or `"top"` keeps an always-on strip.
+
 ## [3.9.0] — 2026-11-18
 
 ### Changed
