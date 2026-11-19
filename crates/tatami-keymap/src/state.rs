@@ -137,6 +137,11 @@ impl KeyState {
         self.which_key.visible()
     }
 
+    /// The sheet was pinned open (`help`) and outlives the leader.
+    pub fn pinned(&self) -> bool {
+        self.which_key.pinned()
+    }
+
     /// When the event loop must wake to call `tick`.
     pub fn due(&self) -> Option<Instant> {
         self.which_key.due()

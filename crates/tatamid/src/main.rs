@@ -8,12 +8,9 @@
 
 mod handoff;
 mod ipc;
+mod os;
 mod signals;
 mod watch;
-
-// Gives the bare binary a bundle identity so the Accessibility permission
-// is granted to "tatami" and survives rebuilds of a signed binary.
-embed_plist::embed_info_plist!("../Info.plist");
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -28,12 +25,11 @@ use std::time::{Duration, Instant};
 use tatami_core::platform::Platform;
 use tatami_core::reactor::{Outcome, Reactor};
 use tatami_core::{KeyDisposition, PlatformEvent};
-use tatami_platform::MacPlatform;
-use tatami_platform::runloop::MainLoop;
 use tatami_protocol::{Action, DeskCmd, IpcEvent, ProfileCmd, Response, socket_path};
 use tatami_state::SavedState;
 
 use ipc::IpcMsg;
+use os::{Backend, MainLoop};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Layout changes are saved this long after the last one settles.
@@ -51,6 +47,8 @@ pub enum MainMsg {
     /// The handover's watcher thread: the new daemon's version, or why
     /// it never came up (this one then resumes).
     SwapResult(Result<String, String>),
+    /// What the `[info] command` printed, for the sheet.
+    InfoText(String),
 }
 
 impl From<IpcMsg> for MainMsg {
@@ -60,7 +58,7 @@ impl From<IpcMsg> for MainMsg {
 }
 
 struct Daemon {
-    reactor: Reactor<MacPlatform>,
+    reactor: Reactor<Backend>,
     main_loop: MainLoop,
     ipc: ipc::IpcServer,
     rx: Receiver<MainMsg>,
@@ -87,6 +85,7 @@ struct Daemon {
 }
 
 /// How long the old daemon waits for the new one's `ok`.
+#[cfg(not(target_os = "linux"))]
 const HANDOVER_TIMEOUT: Duration = Duration::from_secs(15);
 
 fn main() {
@@ -113,8 +112,7 @@ fn main() {
             }
         });
 
-    let mtm = objc2::MainThreadMarker::new().expect("tatamid must start on the main thread");
-    let main_loop = MainLoop::new(mtm);
+    let main_loop = os::main_loop();
     let wake = main_loop.waker();
     let (tx, rx) = channel::<MainMsg>();
 
@@ -165,7 +163,7 @@ fn main() {
         },
     };
 
-    let mut platform = MacPlatform::new();
+    let mut platform = os::platform(&main_loop);
     // The desk present now may not be the one state.json was saved on
     // (undocked, rebooted elsewhere): its own file, if any, is the layout
     // to restore. A hot-swap manifest is the live layout and wins.
@@ -217,15 +215,7 @@ fn main() {
     }
     platform.start_observing();
 
-    // Without Accessibility nothing works; ask once, loudly, and let the
-    // platform's trust poll tell the reactor when the user grants it.
-    let trusted = tatami_platform::ax::is_trusted();
-    if !trusted {
-        tracing::warn!(
-            "Accessibility not granted: System Settings → Privacy & Security → Accessibility → enable tatamid (or the terminal it runs from)"
-        );
-        tatami_platform::ax::prompt_trust();
-    }
+    let trusted = os::trusted();
     let now = Instant::now();
     let mut reactor = Reactor::new(platform, config, saved, now);
     if !trusted {
@@ -234,7 +224,7 @@ fn main() {
     if !enabled {
         reactor.set_enabled(false);
     }
-    reactor.set_start_at_login(agent_installed());
+    reactor.set_start_at_login(os::start_at_login());
     refresh_desks(&mut reactor);
     // Profiles were "checkpoints" once; carry the directory over.
     let (profiles, legacy) = (
@@ -298,6 +288,9 @@ fn main() {
         handoff::write_status(&format!("ok {VERSION}"));
     }
     main_loop.run();
+    // `quit` stopped the loop while its own reply was still in a
+    // connection thread's hands.
+    ipc::settle(Duration::from_millis(250));
 }
 
 /// The socket: bound fresh, or adopted from the previous image after a hot
@@ -340,16 +333,6 @@ fn init_logging() {
         .init();
 }
 
-/// The launchd agent `tatami service install|enable` writes; its presence
-/// is what "start at login" means.
-fn agent_installed() -> bool {
-    std::env::var_os("HOME").is_some_and(|h| {
-        PathBuf::from(h)
-            .join("Library/LaunchAgents/com.vgupta.tatami.plist")
-            .exists()
-    })
-}
-
 /// The `tatami` CLI installed next to this binary.
 fn sibling_cli() -> Option<PathBuf> {
     let cli = std::env::current_exe().ok()?.with_file_name("tatami");
@@ -375,7 +358,7 @@ fn load_config(path: &std::path::Path) -> tatami_config::Config {
 /// came out of it. Every path into the reactor goes through here.
 fn step<F>(daemon: &Rc<RefCell<Daemon>>, f: F)
 where
-    F: FnOnce(&mut Reactor<MacPlatform>, Instant) -> Vec<Outcome>,
+    F: FnOnce(&mut Reactor<Backend>, Instant) -> Vec<Outcome>,
 {
     let Ok(mut d) = daemon.try_borrow_mut() else {
         tracing::warn!("reactor re-entered; step skipped");
@@ -472,6 +455,7 @@ fn drain_channel(daemon: &Rc<RefCell<Daemon>>) {
             }
             MainMsg::ReloadConfig => reload(daemon),
             MainMsg::SwapResult(res) => swap_result(daemon, res),
+            MainMsg::InfoText(text) => step(daemon, |r, now| r.set_info_text(&text, now)),
             MainMsg::HotSwap(why) => {
                 tracing::info!("hot swap requested: {why}");
                 hot_swap(daemon);
@@ -487,7 +471,7 @@ fn drain_channel(daemon: &Rc<RefCell<Daemon>>) {
 
 /// Requests the daemon answers itself, before the reactor sees them.
 fn handle_request(
-    r: &mut Reactor<MacPlatform>,
+    r: &mut Reactor<Backend>,
     args: &[String],
     now: Instant,
 ) -> (Response, Vec<Outcome>) {
@@ -509,7 +493,7 @@ fn handle_request(
 }
 
 /// The saved desks, as the reactor's menu shows them.
-fn refresh_desks(r: &mut Reactor<MacPlatform>) {
+fn refresh_desks(r: &mut Reactor<Backend>) {
     r.set_desks(tatami_state::list_desks(&tatami_state::desks_dir()));
 }
 
@@ -524,7 +508,7 @@ fn file_desk(id: &str, mut state: SavedState) -> Result<String, String> {
 /// `desk list|save|restore|delete`: one layout per set of monitors, keyed
 /// by the uuids' fingerprint. `restore` applies a desk's layout to the
 /// monitors present, launching nothing.
-fn desk(r: &mut Reactor<MacPlatform>, cmd: DeskCmd, now: Instant) -> (Response, Vec<Outcome>) {
+fn desk(r: &mut Reactor<Backend>, cmd: DeskCmd, now: Instant) -> (Response, Vec<Outcome>) {
     let here = r.desk_id();
     match cmd {
         DeskCmd::List => {
@@ -602,7 +586,7 @@ fn desk(r: &mut Reactor<MacPlatform>, cmd: DeskCmd, now: Instant) -> (Response, 
 }
 
 /// The named profiles, as the reactor's menu shows them.
-fn refresh_profiles(r: &mut Reactor<MacPlatform>) {
+fn refresh_profiles(r: &mut Reactor<Backend>) {
     let names = tatami_state::list_profiles(&tatami_state::profiles_dir())
         .into_iter()
         .map(|(n, _)| n)
@@ -612,11 +596,7 @@ fn refresh_profiles(r: &mut Reactor<MacPlatform>) {
 
 /// `profile save|restore|list|delete`: named layouts, the files the
 /// daemon owns. `save-as` never gets here (it asks first).
-fn profile(
-    r: &mut Reactor<MacPlatform>,
-    cmd: ProfileCmd,
-    now: Instant,
-) -> (Response, Vec<Outcome>) {
+fn profile(r: &mut Reactor<Backend>, cmd: ProfileCmd, now: Instant) -> (Response, Vec<Outcome>) {
     let dir = tatami_state::profiles_dir();
     match cmd {
         ProfileCmd::SaveAsk => (
@@ -860,14 +840,11 @@ impl Daemon {
                 }
 
                 Outcome::Exec(cmd) => {
-                    if let Err(e) = std::process::Command::new("/bin/sh")
-                        .arg("-c")
-                        .arg(&cmd)
-                        .spawn()
-                    {
+                    if let Err(e) = spawn_detached(&cmd) {
                         tracing::warn!("exec `{cmd}`: {e}");
                     }
                 }
+                Outcome::Info(cmd) => self.run_info(cmd),
                 // These need the Rc, so `step` acts on them after the borrow ends.
                 Outcome::ReloadConfig => self.want_reload = true,
                 Outcome::Exit => self.want_exit = true,
@@ -929,7 +906,7 @@ impl Daemon {
                         }
                         None => tracing::warn!("start-at-login: no `tatami` next to tatamid"),
                     }
-                    self.reactor.set_start_at_login(agent_installed());
+                    self.reactor.set_start_at_login(os::start_at_login());
                 }
             }
         }
@@ -937,7 +914,7 @@ impl Daemon {
 
     /// `edit-config`: make sure there is a file to edit (the commented
     /// template, every option at its default), then open it. `editor` is
-    /// `general.editor`; empty means TextEdit, which every Mac has.
+    /// `general.editor`; empty means the OS's own opener.
     fn edit_config(&self, editor: &str) {
         let path = &self.config_path;
         if !path.exists() {
@@ -953,12 +930,29 @@ impl Daemon {
             }
         }
         let cmd = if editor.trim().is_empty() {
-            format!("open -t '{}'", path.display())
+            format!("{} '{}'", os::DEFAULT_EDITOR, path.display())
         } else {
             format!("{editor} '{}'", path.display())
         };
-        if let Err(e) = Command::new("/bin/sh").arg("-c").arg(&cmd).spawn() {
+        if let Err(e) = spawn_detached(&cmd) {
             tracing::warn!("edit-config: `{cmd}`: {e}");
+        }
+    }
+
+    /// Run the info command on a thread of its own (the main thread
+    /// never waits for a child) and send what it printed back. A command
+    /// that hangs is killed, and says so on the sheet.
+    fn run_info(&self, cmd: String) {
+        let (tx, wake) = (self.tx.clone(), self.main_loop.waker());
+        let spawned = std::thread::Builder::new()
+            .name("tatami-info".into())
+            .spawn(move || {
+                let text = info_output(&cmd).unwrap_or_else(|e| format!("info\t{e}"));
+                let _ = tx.send(MainMsg::InfoText(text));
+                wake();
+            });
+        if let Err(e) = spawned {
+            tracing::warn!("info: {e}");
         }
     }
 
@@ -1022,6 +1016,35 @@ impl Daemon {
             exe.display(),
             manifest.state.window_count()
         );
+        // X11: only one client can be the window manager, so the new
+        // image cannot start beside this one; it replaces it. The X
+        // connection is close-on-exec, which hands the display back (and
+        // with it every grab) the instant the new image starts; windows
+        // we hid stay hidden and are adopted by their `WM_STATE`.
+        #[cfg(target_os = "linux")]
+        {
+            let err = Command::new(&exe)
+                .arg("--adopt")
+                .arg(&path)
+                .stdin(Stdio::from(OwnedFd::from(listener)))
+                .exec();
+            let _ = std::fs::remove_file(&path);
+            Err(format!("exec {}: {err}", exe.display()))
+        }
+        #[cfg(not(target_os = "linux"))]
+        self.spawn_handover(exe, path, listener, status)
+    }
+
+    /// macOS: a new process beside this one (see `hot_swap` for why not
+    /// an exec), watched until it says `ok` or fails.
+    #[cfg(not(target_os = "linux"))]
+    fn spawn_handover(
+        &mut self,
+        exe: PathBuf,
+        path: PathBuf,
+        listener: std::os::unix::net::UnixListener,
+        status: PathBuf,
+    ) -> Result<(), String> {
         // The listener lands on the child's fd 0 through `Stdio`; stdout
         // and stderr (the log) are inherited. Its own process group, so a
         // launchd-run parent's exit does not take it along.
@@ -1103,6 +1126,63 @@ impl Daemon {
             tracing::warn!("desk not saved: {e}");
         }
     }
+}
+
+/// Run `cmd` through `/bin/sh` and forget it. The shell backgrounds the
+/// command and exits at once, so the command belongs to init and the
+/// only child we wait for is a shell that is already done: a daemon that
+/// lives as long as the session (X11) would otherwise collect a zombie
+/// for every program it ever started.
+fn spawn_detached(cmd: &str) -> std::io::Result<()> {
+    Command::new("/bin/sh")
+        .arg("-c")
+        .arg(format!("( {cmd}\n) &"))
+        .stdin(Stdio::null())
+        .status()
+        .map(drop)
+}
+
+/// How long the info command may take before it is killed.
+const INFO_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Standard output of `/bin/sh -c cmd`, or why there is none.
+fn info_output(cmd: &str) -> Result<String, String> {
+    use std::io::Read;
+    let mut child = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(cmd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("`{cmd}`: {e}"))?;
+    // Read on a second thread, so a chatty command cannot fill the pipe
+    // and block while we wait for it to exit.
+    let mut out = child.stdout.take().ok_or("no stdout")?;
+    let reader = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = out.read_to_string(&mut s);
+        s
+    });
+    let deadline = Instant::now() + INFO_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() > deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "`{cmd}` did not finish in {} s",
+                    INFO_TIMEOUT.as_secs()
+                ));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(e) => return Err(format!("`{cmd}`: {e}")),
+        }
+    }
+    reader
+        .join()
+        .map_err(|_| "reader thread panicked".to_string())
 }
 
 fn timestamp_name() -> String {

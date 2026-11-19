@@ -327,6 +327,10 @@ pub enum Action {
     /// Show the desk: every monitor's workspaces and their windows, on the
     /// sheet, until a key resolves it.
     Overview(Option<usize>),
+    /// Show the output of `[info] command` on the sheet (system stats on
+    /// demand, instead of a panel that is always there) until a key
+    /// closes it.
+    Info,
     Quit,
     /// Replace the running daemon with the `tatamid` on disk, in place.
     HotSwap,
@@ -629,6 +633,7 @@ impl Action {
                 }
             }),
             "help" | "keys" => Action::Help,
+            "info" => Action::Info,
             "overview" => Action::Overview(match pos.as_slice() {
                 [] => None,
                 [n] => Some(
@@ -885,6 +890,7 @@ mod tests {
         assert_eq!(p("split opposite"), Action::Split(SplitArg::Opposite));
         assert_eq!(p("flip"), Action::Flip);
         assert_eq!(p("overview"), Action::Overview(None));
+        assert_eq!(p("info"), Action::Info);
         assert_eq!(p("overview 2"), Action::Overview(Some(2)));
         assert_eq!(p("mode resize"), Action::Mode("resize".into()));
         assert_eq!(p("mode normal"), Action::Normal);

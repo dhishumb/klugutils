@@ -16,6 +16,7 @@ tatami-core = { path = "crates/tatami-core" }
 tatami-config = { path = "crates/tatami-config" }
 tatami-state = { path = "crates/tatami-state" }
 tatami-platform = { path = "crates/tatami-platform" }
+tatami-x11 = { path = "crates/tatami-x11" }
 
 # Errors
 anyhow = "1"
@@ -48,6 +49,12 @@ objc2-core-graphics = { version = "0.3", default-features = false }
 block2 = { version = "0.6", default-features = false, features = ["alloc"] }
 dispatch2 = { version = "0.3", default-features = false, features = ["std"] }
 embed_plist = "1.2"
+
+# X11 bindings (pure Rust, no Xlib) and the poll loop under them
+x11rb = { version = "0.14", default-features = false, features = ["randr", "xkb"] }
+rustix = { version = "1", default-features = false, features = ["std", "event", "net"] }
+# Glyph rasteriser for the sheet (pure Rust; no fontconfig/freetype linkage)
+fontdue = { version = "0.9", default-features = false, features = ["std"] }
 
 [profile.release]
 codegen-units = 1

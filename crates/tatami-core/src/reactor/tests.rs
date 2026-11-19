@@ -2935,3 +2935,82 @@ fn the_overview_is_a_list_and_shows_its_keys_only_on_request() {
     assert!(d.iter().any(|x| x.contains("workspace 1 *")), "{d:?}");
     assert!(d.iter().any(|x| x.contains("workspace 2")), "{d:?}");
 }
+
+#[test]
+fn the_platform_is_told_which_keys_to_grab() {
+    // Normal mode: the bound leader chords and nothing else. A mode, the
+    // overview or a pinned sheet takes the whole keyboard, and gives it
+    // back when it ends.
+    use crate::KeyScope;
+    use tatami_keymap::KeyChord;
+    let (mut t, _h) = setup(vec![mon("m1", 0.0)], &[win("com.a", "a", 0.0)]);
+    let chords = |t: &mut T| match t.fake().key_scope() {
+        Some(KeyScope::Chords(c)) => c,
+        other => panic!("expected chords, got {other:?}"),
+    };
+    let c = chords(&mut t);
+    assert!(c.contains(&KeyChord::parse("alt+h").unwrap()));
+    assert!(c.contains(&KeyChord::parse("alt+shift+1").unwrap()));
+    assert!(c.iter().all(|c| c.mods.alt), "only leader chords: {c:?}");
+    t.ok("mode resize");
+    assert_eq!(t.fake().key_scope(), Some(KeyScope::All));
+    t.ok("normal");
+    assert_eq!(chords(&mut t), c);
+    t.ok("overview");
+    assert_eq!(t.fake().key_scope(), Some(KeyScope::All));
+    t.key(RawKeyEvent::Down {
+        keycode: 53,
+        mods: Mods::default(),
+        repeat: false,
+    });
+    t.drain();
+    assert_eq!(chords(&mut t), c);
+    t.ok("help");
+    assert_eq!(t.fake().key_scope(), Some(KeyScope::All), "a pinned sheet");
+}
+
+#[test]
+fn info_shows_a_commands_output_until_a_key_closes_it() {
+    // `info` asks the daemon to run the configured command and shows the
+    // sheet at once; the output arrives later, row by row; any key
+    // closes the sheet and is swallowed. Without a command it is an
+    // error, not an empty sheet.
+    let (mut t, _h) = setup(vec![mon("m1", 0.0)], &[win("com.a", "a", 0.0)]);
+    let err = t.r.handle_request(&["info".to_string()], Instant::now()).0;
+    assert!(!err.ok && err.error.contains("[info]"), "{err:?}");
+    assert!(t.r.info.is_none());
+
+    t.r.cfg.info.command = "stats".into();
+    let (resp, out) = t.r.handle_request(&["info".to_string()], Instant::now());
+    assert!(resp.ok, "{resp:?}");
+    assert!(out.contains(&Outcome::Info("stats".into())), "{out:?}");
+    assert_eq!(t.fake().key_scope(), Some(crate::KeyScope::All));
+    let now = Instant::now();
+    t.r.set_info_text("cpu\t12%\nplain line\n\n", now);
+    let info = t.r.info.as_ref().expect("the sheet is open");
+    assert_eq!(
+        info.rows,
+        vec![
+            ("cpu".to_string(), "12%".to_string()),
+            (String::new(), "plain line".to_string())
+        ]
+    );
+    // It refreshes: the next run is due, and the timer asks for it once.
+    let due = info.next.expect("a refresh is scheduled");
+    assert!(t.r.next_due().is_some_and(|d| d <= due));
+    let out = t.r.on_timer(due);
+    assert!(out.contains(&Outcome::Info("stats".into())), "{out:?}");
+    assert!(!t.r.on_timer(due).contains(&Outcome::Info("stats".into())));
+
+    let d = t.key(RawKeyEvent::Down {
+        keycode: 0,
+        mods: Mods::default(),
+        repeat: false,
+    });
+    assert_eq!(d, KeyDisposition::Swallow);
+    t.drain();
+    assert!(t.r.info.is_none());
+    // Output that arrives after the sheet closed is dropped.
+    t.r.set_info_text("late\t1", Instant::now());
+    assert!(t.r.info.is_none());
+}

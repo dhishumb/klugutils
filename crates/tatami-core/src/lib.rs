@@ -10,14 +10,15 @@ pub mod layout;
 pub mod parking;
 pub mod platform;
 pub mod reactor;
+pub mod sheet;
 pub mod tree;
 pub mod window;
 pub mod workspace;
 
 pub use ids::{MonitorId, NodeId, WindowId, WorkspaceId};
 pub use platform::{
-    AppInfo, EventSink, KeyDisposition, KeySink, MenuItem, Mods, MonitorInfo, OverlayContent,
-    OverlayRow, Platform, PlatformError, PlatformEvent, RawKeyEvent, SetOrder, WindowInfo,
-    distinct_screens,
+    AppInfo, EventSink, KeyDisposition, KeyScope, KeySink, MenuItem, Mods, MonitorInfo,
+    OverlayContent, OverlayRow, Platform, PlatformError, PlatformEvent, RawKeyEvent, SetOrder,
+    WindowInfo, distinct_screens,
 };
 pub use reactor::{Outcome, Reactor};

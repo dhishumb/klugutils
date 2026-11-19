@@ -146,6 +146,7 @@ until `Esc` or `Enter`; the others leave after one.
 | `alt+shift+1` … `9` | move the tile to workspace N and follow it |
 | `alt+tab` | the previous workspace |
 | `alt+/` | pin the key sheet |
+| `alt+i` | the output of the command under `[info]` in the config, on the sheet: a clock, the load, the network, whatever it prints as `label<TAB>value` lines; refreshed while open, closed by any key |
 | `alt+o` | the desk on the main monitor as an outline: `↑`/`↓` move (resting on a window shows it), `→` expands a monitor, `←` collapses it, `Enter` or a letter focuses a window, `/` searches; `q` closes the highlighted window, `⇧←`/`⇧→` send it to the monitor beside, `⇧1`…`⇧9` to that workspace of its monitor; `Esc` or `alt+o` closes |
 | `alt+w` + | **workspaces**: `h`/`l` previous/next, `n`/`p` next/previous monitor, `m` move this workspace to the next monitor, `1-9` |
 | `alt+m` + (sticky) | **move**: `hjkl` move, `HJKL` move onto the monitor in that direction, `n` swap with the next tile, `1-9` move to workspace N |

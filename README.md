@@ -25,6 +25,34 @@ What it does differently from AeroSpace:
   home, and each arrangement comes back. Named profiles too, from the
   menu.
 
+## Linux (X11)
+
+The same daemon runs as an X11 window manager (work in progress; macOS
+is the finished one). Build with `cargo build --release -p tatamid -p
+tatami`, put both binaries on your `PATH`, bind a terminal and a
+launcher in `~/.config/tatami/config.toml` (the preset binds neither):
+
+```toml
+[keys]
+"alt+enter" = "exec-and-forget st"
+"alt+d" = "exec-and-forget dmenu_run"
+
+[info]
+command = "~/.local/share/tatami/sysinfo.sh"   # scripts/sysinfo.sh; alt+i shows it
+```
+
+and end `~/.xinitrc` with a loop instead of `exec dwm`, so a crash
+restarts the window manager under the same session and `tatami quit`
+ends it:
+
+```sh
+while ! tatamid; do sleep 0.5; done
+```
+
+There is no bar: hold Alt for the keys, `alt+o` for the desk, `alt+i`
+for the clock and the system. `scripts/smoke-x11.sh` runs the whole
+thing in a headless server without touching your session.
+
 ## Install
 
 ```sh
@@ -66,6 +94,7 @@ Quit Rectangle, yabai or AeroSpace first; two managers fight.
 | `alt+shift+e` | the whole container: horizontal ↔ vertical |
 | `alt+a` | accordion: horizontal ↔ vertical |
 | `alt+/` | pin the which-key sheet |
+| `alt+i` | info: the output of `[info] command` on the sheet (clock, load, network…), until any key |
 | `alt+o` | overview on the main monitor, an outline of monitors: `↑↓` move (resting on a window shows it), `→` expands a monitor, `←` collapses; `Enter` or a letter focuses a window; `q` closes the highlighted window, `⇧←→` sends it to the monitor beside, `⇧1-9` to that workspace; `/` searches windows and keys (`Enter` on a key runs it), `?` lists the keys |
 | `alt+w` | **workspaces**: `h`/`l` prev/next, `n`/`p` next/prev monitor, `m` move workspace to next monitor, `1-9` |
 | `alt+m` | **move** (sticky): `hjkl` move, `HJKL` move to monitor, `n` swap next, `1-9` move to workspace |

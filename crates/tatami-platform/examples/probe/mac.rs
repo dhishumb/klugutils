@@ -28,7 +28,7 @@ use tatami_protocol::{Rect, WindowHandle};
 
 const USAGE: &str = "usage: probe trust [--prompt] | monitors | windows [pid] | move <handle> <x> <y> <w> <h> [psp] | focus <handle>\n       | loop | events [secs] | keys [secs] | overlay [secs] | status <text> [secs] | menu [secs]";
 
-fn main() -> ExitCode {
+pub fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
     let res = match a.as_slice() {

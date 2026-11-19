@@ -13,6 +13,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, sync_channel};
 use std::thread;
 
@@ -134,6 +135,34 @@ impl Drop for IpcServer {
     }
 }
 
+/// Requests handed to the main thread whose answer is not on the wire
+/// yet. `quit` ends the main loop from inside its own request, and the
+/// process must not go before the client has heard "ok".
+static ANSWERING: AtomicUsize = AtomicUsize::new(0);
+
+struct Answering;
+
+impl Answering {
+    fn new() -> Self {
+        ANSWERING.fetch_add(1, Ordering::SeqCst);
+        Answering
+    }
+}
+
+impl Drop for Answering {
+    fn drop(&mut self) {
+        ANSWERING.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Wait (briefly) for the answers in flight to be written.
+pub fn settle(limit: std::time::Duration) {
+    let until = std::time::Instant::now() + limit;
+    while ANSWERING.load(Ordering::SeqCst) > 0 && std::time::Instant::now() < until {
+        thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
 fn serve(mut stream: UnixStream, tx: Sender<crate::MainMsg>, wake: Waker) {
     loop {
         let req: Request = match read_frame(&mut stream) {
@@ -187,6 +216,7 @@ fn serve(mut stream: UnixStream, tx: Sender<crate::MainMsg>, wake: Waker) {
         }
         let (reply_tx, reply_rx) = sync_channel(1);
         let id = req.id;
+        let _answering = Answering::new();
         if tx
             .send(
                 IpcMsg::Request {
@@ -229,10 +259,20 @@ fn unsafe_geteuid() -> u32 {
 unsafe extern "C" {
     #[link_name = "geteuid"]
     fn libc_geteuid() -> u32;
+    #[cfg(not(target_os = "linux"))]
     #[link_name = "getpeereid"]
     fn libc_getpeereid(fd: i32, euid: *mut u32, egid: *mut u32) -> i32;
 }
 
+/// glibc has no `getpeereid`; `SO_PEERCRED` is the same answer.
+#[cfg(target_os = "linux")]
+fn peer_uid(stream: &UnixStream) -> Option<u32> {
+    rustix::net::sockopt::socket_peercred(stream)
+        .ok()
+        .map(|c| c.uid.as_raw())
+}
+
+#[cfg(not(target_os = "linux"))]
 fn peer_uid(stream: &UnixStream) -> Option<u32> {
     use std::os::fd::AsRawFd;
     let mut uid: u32 = 0;

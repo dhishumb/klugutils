@@ -31,6 +31,7 @@ pub struct Config {
     pub layout: LayoutConfig,
     pub workspaces: Workspaces,
     pub restore: Restore,
+    pub info: Info,
     pub rules: Vec<Rule>,
     #[serde(deserialize_with = "keys::de_keys")]
     pub keys: Keys,
@@ -306,6 +307,27 @@ impl Default for Restore {
             launch_apps: true,
             timeout_s: 60,
             ignore: Vec::new(),
+        }
+    }
+}
+
+/// `[info]`: the on-demand sheet `info` opens.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Info {
+    /// Run through `/bin/sh -c`; each line of its output is one row of
+    /// the sheet, `label<TAB>value`. Empty: `info` says so and does
+    /// nothing.
+    pub command: String,
+    /// Run it again this often while the sheet is open (0: only once).
+    pub refresh_ms: u64,
+}
+
+impl Default for Info {
+    fn default() -> Self {
+        Info {
+            command: String::new(),
+            refresh_ms: 2000,
         }
     }
 }

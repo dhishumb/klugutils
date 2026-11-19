@@ -239,6 +239,10 @@ impl<P: Platform> Reactor<P> {
                 self.set_overlay(ch);
                 ok()
             }
+            Action::Info => {
+                self.info_toggle()?;
+                ok()
+            }
             Action::Overview(tab) => {
                 // `overview` toggles, opening with the focused monitor
                 // expanded; `overview N` opens (or keeps) the sheet with

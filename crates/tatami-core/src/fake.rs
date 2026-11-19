@@ -61,6 +61,7 @@ struct State {
     windows: Vec<FakeWindow>,
     /// What `mouse_location` answers; `None` until `set_mouse`.
     mouse: Option<tatami_protocol::Point>,
+    key_scope: Option<crate::KeyScope>,
     observed: Vec<i32>,
     focused: Option<WindowHandle>,
     calls: Vec<FakeCall>,
@@ -227,6 +228,11 @@ impl FakePlatform {
             .map(|x| x.info.frame)
     }
 
+    /// The keys the reactor last asked for.
+    pub fn key_scope(&self) -> Option<crate::KeyScope> {
+        self.st.borrow().key_scope.clone()
+    }
+
     pub fn calls(&self) -> Vec<FakeCall> {
         self.st.borrow().calls.clone()
     }
@@ -375,6 +381,10 @@ impl Platform for FakePlatform {
 
     fn warp_mouse(&self, p: tatami_protocol::Point) {
         self.st.borrow_mut().mouse = Some(p);
+    }
+
+    fn set_key_scope(&mut self, scope: &crate::KeyScope) {
+        self.st.get_mut().key_scope = Some(scope.clone());
     }
 }
 
