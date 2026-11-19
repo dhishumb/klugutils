@@ -1041,7 +1041,8 @@ fn a_stored_entry_keeps_the_header_and_an_open_tab_marks_it_on_poll() {
         row_of(&sc, "getMarketMovers").contains("[x] getMarketMovers"),
         "{sc}"
     );
-    assert!(!t.poll_providers(), "nothing new: no re-read");
+    // No "nothing new" check: the generation is one counter per process,
+    // and a parallel test's save bumps it (the CLAUDE.md rule).
 
     // A replace keeps the header the entry had.
     let mut with_header = read(&*kv);

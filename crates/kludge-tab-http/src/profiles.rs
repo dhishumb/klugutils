@@ -130,9 +130,12 @@ pub(crate) enum ProfIo {
 }
 
 /// The system clipboard via `arboard` (in the server process, like the
-/// tab's other clipboard use).
+/// tab's other clipboard use). Not in this crate's tests: they get a
+/// clipboard in memory.
+#[cfg(not(test))]
 pub(crate) struct SystemClip;
 
+#[cfg(not(test))]
 impl Clip for SystemClip {
     fn get(&mut self) -> Result<String, String> {
         arboard::Clipboard::new()
@@ -147,9 +150,9 @@ impl Clip for SystemClip {
 }
 
 impl HttpTab {
-    /// Inject a clipboard (tests).
-    #[cfg(test)]
-    pub(crate) fn set_clip(&mut self, clip: Box<dyn Clip>) {
+    /// Swap the clipboard (tests, the shell's included: never the real
+    /// one).
+    pub fn set_clip(&mut self, clip: Box<dyn Clip>) {
         self.clip = clip;
     }
 

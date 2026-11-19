@@ -248,10 +248,13 @@ fn i_imports_in_the_background_and_other_sessions_see_it() {
     let mut b = HttpTab::new(kv.clone(), rt.handle().clone(), &SessionCtx::default());
     let dir = import::scratch_dir("tab-import").join("users-api");
     copy_dir(&fixture("bruno-users-api"), &dir);
+    // `I` is a picker (8.6): the clipboard's curl or a file or folder.
     keys(&mut a, "I");
+    assert!(screen(&mut a, 120, 30).contains("curl from the clipboard"));
+    keys(&mut a, "2");
     let s = screen(&mut a, 120, 30);
     assert!(
-        s.contains("import: Bruno folder, Postman v2.1 or OpenAPI 3"),
+        s.contains("import: Bruno folder, Postman, OpenAPI, Insomnia, HAR or curl"),
         "{s}"
     );
     keys(&mut a, &format!("{}\t\x08y\n", dir.display()));

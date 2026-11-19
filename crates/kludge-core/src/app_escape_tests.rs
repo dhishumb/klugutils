@@ -295,6 +295,12 @@ impl Rig {
             #[cfg(feature = "tab-settings")]
             if let Some(t) = any.downcast_mut::<kludge_tab_settings::SettingsTab>() {
                 t.set_clip(Box::new(MemClip::default()));
+                continue;
+            }
+            // The HTTP tab's `I` reads its clipboard (8.6).
+            #[cfg(feature = "tab-http")]
+            if let Some(t) = any.downcast_mut::<kludge_tab_http::HttpTab>() {
+                t.set_clip(Box::new(MemClip::default()));
             }
         }
     }
@@ -528,14 +534,14 @@ impl Rig {
     }
 }
 
-/// `MemClip` for the Settings tab: a clipboard in memory, never the
-/// user's.
-#[cfg(feature = "tab-settings")]
+/// `MemClip` for the Settings and HTTP tabs: a clipboard in memory,
+/// never the user's.
+#[cfg(any(feature = "tab-settings", feature = "tab-http"))]
 #[derive(Default)]
 struct MemClip(String);
 
-#[cfg(feature = "tab-settings")]
-impl kludge_tab_settings::Clip for MemClip {
+#[cfg(any(feature = "tab-settings", feature = "tab-http"))]
+impl kludge_tab_api::Clip for MemClip {
     fn get(&mut self) -> Result<String, String> {
         Ok(self.0.clone())
     }

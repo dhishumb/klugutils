@@ -36,7 +36,8 @@ one consistent interface:
   response bodies included), and environments persisted in the embedded
   [SQLite] store. **Entries** (8.1): named sets of vars / body / headers
   per collection, picked at send time (`n` in a request tab, `--entry`),
-  made by `kludge http import --curl` when the curl matches a request;
+  made by `kludge http import --curl` or the tab's `I` (the curl
+  import form, 8.6) when the curl matches a request;
   `kludge http export` writes Postman / curl / hurl with no secret value.
 - **Tab 4 — Cloud (addon).** Valkey / S3 / DynamoDB / Vault browser
   (`1 Valkey  2 S3  3 DynamoDB  4 Vault`; Adapt opens with `A` in

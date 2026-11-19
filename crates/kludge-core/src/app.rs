@@ -6276,8 +6276,22 @@ mod glyph_guard_tests {
                 "{t}"
             );
             out.push(("http:sidebar-collections-ops".into(), buf));
-            // The import form.
-            press(&mut app, KeyCode::Char('I'), NONE);
+            // `I`'s picker (a sample curl on the clipboard: the real one
+            // is never read here), `2` the path form; then the curl
+            // import form with a flow verdict (8.6), its secret masked.
+            {
+                let tab = app.tab_mut(http).as_any_mut().unwrap();
+                let h = tab.downcast_mut::<HttpTab>().unwrap();
+                h.show_curl_import_sample("picker");
+            }
+            let buf = snapshot(&mut app, W, H);
+            let t = screen_text(&buf);
+            assert!(
+                t.contains("curl from the clipboard") && t.contains("file or folder (Bruno"),
+                "{t}"
+            );
+            out.push(("http:import-picker".into(), buf));
+            press(&mut app, KeyCode::Char('2'), NONE);
             let buf = snapshot(&mut app, W, H);
             assert!(
                 screen_text(&buf).contains("import: Bruno folder"),
@@ -6285,6 +6299,22 @@ mod glyph_guard_tests {
                 screen_text(&buf)
             );
             out.push(("http:import-form".into(), buf));
+            press(&mut app, KeyCode::Esc, NONE);
+            {
+                let tab = app.tab_mut(http).as_any_mut().unwrap();
+                let h = tab.downcast_mut::<HttpTab>().unwrap();
+                h.show_curl_import_sample("form");
+            }
+            let buf = snapshot(&mut app, W, H);
+            let t = screen_text(&buf);
+            assert!(
+                t.contains("import curl: POST api.example.invalid")
+                    && t.contains("flow of guard/executeFlow")
+                    && t.contains("FLOW_ID=1234")
+                    && !t.contains("sample-secret"),
+                "{t}"
+            );
+            out.push(("http:curl-import-form".into(), buf));
             press(&mut app, KeyCode::Esc, NONE);
             // The move picker.
             press(&mut app, KeyCode::Char('j'), NONE);
@@ -8026,6 +8056,7 @@ mod glyph_guard_tests {
             "http:diff-picker",
             "http:codegen-picker",
             "http:export-picker",
+            "http:import-picker",
             "http:send-auth-picker",
             "http:entries-picker",
             "help",

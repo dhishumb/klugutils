@@ -952,7 +952,20 @@ impl HttpTab {
         }
     }
 
+    /// `I`: the picker - the clipboard's curl (read here, on the key) or
+    /// a file or folder.
     fn start_import(&mut self) {
+        let curl = self
+            .clip
+            .get()
+            .ok()
+            .map(|t| t.trim().to_string())
+            .filter(|t| import::is_curl_command(t));
+        self.open_import_picker(curl);
+    }
+
+    /// The path form (the `I` picker's file row).
+    pub(crate) fn start_path_import(&mut self) {
         if self.tree.jobs > 0 {
             self.set_status(
                 "an import / export is still running".into(),
@@ -960,9 +973,12 @@ impl HttpTab {
             );
             return;
         }
-        let form = Form::new("import: Bruno folder, Postman v2.1 or OpenAPI 3", "import")
-            .field("path", "")
-            .field("link (y/n)", "n");
+        let form = Form::new(
+            "import: Bruno folder, Postman, OpenAPI, Insomnia, HAR or curl",
+            "import",
+        )
+        .field("path", "")
+        .field("link (y/n)", "n");
         self.open_form(FormKind::Import, form);
     }
 
@@ -985,6 +1001,17 @@ impl HttpTab {
                     tf.form.value(1).trim().to_ascii_lowercase().as_str(),
                     "y" | "yes" | "link" | "true" | "1"
                 );
+                // A file holding a curl: the curl form (a flow when it
+                // matches a saved request), not a request in `curl`.
+                if !link
+                    && path.is_file()
+                    && let Ok(text) = import::read_text(&path)
+                    && import::is_curl_command(&text)
+                {
+                    let fallback = self.cursor_collection_name();
+                    self.open_curl_import(&text, fallback);
+                    return Ok(());
+                }
                 self.spawn_import(path, link);
                 Ok(())
             }

@@ -642,12 +642,12 @@ You are an assistant embedded in `kludge`, a Ratatui-based terminal app with mul
 - `A` - New collection
 - `v` - New profile, made this session's app profile (in the Collections sidebar: the collection's vars)
 - `E` - Focus the sidebar's Profiles view
-- `I` - Import curl from clipboard (in the Collections sidebar: import a collection)
+- `I` - Import curl from the clipboard - a flow when it matches a saved request (a form: collection, name; in the Collections sidebar: a picker of the clipboard's curl or a file or folder)
 - `Y` - Yank full URL to clipboard
 - `yh / yp / yq / yy` - Yank host / path / query / full URL
 - `yc` - Copy the request as a curl command (vars and secrets resolved, inherited headers and auth, profile connection keys)
 - `yC` - Copy the request as code: a picker of fetch (JS), Python requests, HTTPie, Go net/http, Rust reqwest, hurl ({{KEY}} kept)
-- `paste curl` - A `curl ...` pasted into the URL field fills the whole request
+- `paste curl` - A `curl ...` pasted into the URL field fills the open request (nothing saved; I imports it instead)
 - `gr` - The runner's results (the latest run; H / L older / newer)
 - `'` - Request history: / search, f collection, Enter loads request + response, d / X delete / clear
 - `Esc` - Stop editing / cancel prompt
@@ -674,7 +674,7 @@ You are an assistant embedded in `kludge`, a Ratatui-based terminal app with mul
 - `d` - Delete the collection / folder / request (y to confirm)
 - `J / K` - Move the request or folder down / up among its siblings
 - `y / p` - Yank the request / paste it at the cursor (any collection)
-- `I` - Import a Bruno folder, Postman v2.1, OpenAPI 3, Insomnia v4 or HAR 1.2 file (path; link y/n)
+- `I` - Import: a picker of the clipboard's curl (a flow when it matches a saved request) or a file or folder - Bruno, Postman v2.1, OpenAPI 3, Insomnia v4, HAR 1.2, curl (path; link y/n)
 - `X` - Export the collection: a picker of Bruno folder / Postman v2.1 / OpenAPI 3 / hurl, then the path
 - `C` - The HTTP profile's cookie jar (the Cookies view)
 - `R` - Re-read a linked collection's folder (refreshed: +added ~updated -removed)

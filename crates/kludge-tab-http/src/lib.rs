@@ -101,6 +101,9 @@ mod coll_vars;
 mod conn;
 mod cookies;
 mod curl;
+mod curl_import_form;
+#[cfg(test)]
+mod curl_import_tests;
 mod dynvars;
 pub mod entries;
 mod entries_picker;
@@ -1700,7 +1703,11 @@ impl HttpTab {
             prof_grid: None,
             prof_raw: None,
             prof_io: None,
+            // This crate's tests never reach the real clipboard.
+            #[cfg(not(test))]
             clip: Box::new(profiles::SystemClip),
+            #[cfg(test)]
+            clip: Box::new(test_support::MemClip::default()),
             tree: TreeState::new(),
             coll_vars: None,
             providers: providers::ProvidersState::default(),
@@ -2326,6 +2333,12 @@ impl HttpTab {
                     HttpHere::Table(entries_picker::HTTP_ENTRIES_HERE),
                 );
             }
+            if matches!(p, popup::Popup::CurlImport(_)) {
+                return (
+                    p.here_title(),
+                    HttpHere::Table(curl_import_form::CURL_IMPORT_HERE),
+                );
+            }
             return (p.here_title(), HttpHere::State);
         }
         if self.history_open {
@@ -2637,8 +2650,11 @@ impl HttpTab {
         }
     }
 
+    /// `I` outside the Collections tree: the curl import form over the
+    /// clipboard's curl (a flow when it matches a saved request). Pasting
+    /// a curl into the URL field still fills the open request.
     fn import_curl_from_clipboard(&mut self) {
-        let clip = match arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
+        let clip = match self.clip.get() {
             Ok(s) => s,
             Err(e) => {
                 self.set_status(format!("clipboard read failed: {e}"), StatusKind::Error);
@@ -2650,18 +2666,28 @@ impl HttpTab {
             self.set_status("clipboard is empty".into(), StatusKind::Error);
             return;
         }
-        let parsed = match parse_curl(trimmed) {
-            Some(p) => p,
-            None => {
-                self.set_status(
-                    "couldn't parse a curl command from the clipboard".into(),
-                    StatusKind::Error,
-                );
-                return;
+        if !import::is_curl_command(trimmed) {
+            self.set_status(
+                "the clipboard holds no curl command (a curl pasted into the URL field fills this request)"
+                    .into(),
+                StatusKind::Error,
+            );
+            return;
+        }
+        let fallback = match self.current {
+            Some(SidebarRef::Request { col, .. }) => {
+                self.collections.get(col).map(|c| c.name.clone())
             }
+            _ => None,
         };
+        self.open_curl_import(trimmed, fallback);
+    }
 
-        self.apply_curl(parsed);
+    /// The name of the collection under the sidebar's cursor.
+    fn cursor_collection_name(&self) -> Option<String> {
+        self.cursor_collection()
+            .and_then(|i| self.collections.get(i))
+            .map(|c| c.name.clone())
     }
 
     fn submit_prompt(&mut self) {
@@ -5962,7 +5988,7 @@ impl Tab for HttpTab {
                 v.push(("c/r/m/d", "clone/rename/move/del"));
                 v.push(("J/K", "reorder"));
                 v.push(("y/p", "yank/paste req"));
-                v.push(("I/X", "import/export (format picker)"));
+                v.push(("I/X", "import (curl or file) / export (format picker)"));
                 v.push(("R", "refresh linked"));
                 v.push(("v", "collection vars"));
                 v.push(("Enter", "run folder/collection"));
@@ -5975,12 +6001,14 @@ impl Tab for HttpTab {
                 v.push(("e/Enter", "edit (method: next)"));
                 v.push(("w", "send with auth... (this send only)"));
                 v.push(entries_picker::ENTRIES_KEY_HERE);
+                v.push(IMPORT_CURL_KEY_HERE);
             }
             Pane::Request => {
                 v.push(("h/l Tab/H/L", "section"));
                 v.push(("k (top)", "URL bar"));
                 v.push(("w", "send with auth... (this send only)"));
                 v.push(entries_picker::ENTRIES_KEY_HERE);
+                v.push(IMPORT_CURL_KEY_HERE);
                 match REQUEST_TABS[self.request_tab] {
                     "Headers" | "Params" => {
                         if REQUEST_TABS[self.request_tab] == "Headers" && self.preset_row_focus {
@@ -6224,7 +6252,7 @@ impl Tab for HttpTab {
                     ("E", "Focus the sidebar's Profiles view"),
                     (
                         "I",
-                        "Import curl from clipboard (in the Collections sidebar: import a collection)",
+                        "Import curl from the clipboard - a flow when it matches a saved request (a form: collection, name; in the Collections sidebar: a picker of the clipboard's curl or a file or folder)",
                     ),
                     ("Y", "Yank full URL to clipboard"),
                     ("yh / yp / yq / yy", "Yank host / path / query / full URL"),
@@ -6238,7 +6266,7 @@ impl Tab for HttpTab {
                     ),
                     (
                         "paste curl",
-                        "A `curl ...` pasted into the URL field fills the whole request",
+                        "A `curl ...` pasted into the URL field fills the open request (nothing saved; I imports it instead)",
                     ),
                     (
                         "gr",
@@ -6293,7 +6321,7 @@ impl Tab for HttpTab {
                     ),
                     (
                         "I",
-                        "Import a Bruno folder, Postman v2.1, OpenAPI 3, Insomnia v4 or HAR 1.2 file (path; link y/n)",
+                        "Import: a picker of the clipboard's curl (a flow when it matches a saved request) or a file or folder - Bruno, Postman v2.1, OpenAPI 3, Insomnia v4, HAR 1.2, curl (path; link y/n)",
                     ),
                     (
                         "X",
@@ -9713,6 +9741,10 @@ const HTTP_GLOBAL_HINTS: &[(&str, &str)] = &[
     ("gr", "runner results"),
 ];
 
+/// The URL bar's / request pane's row for `I`.
+const IMPORT_CURL_KEY_HERE: (&str, &str) =
+    ("I", "import curl (a flow when it matches a saved request)");
+
 /// Where a "Here" section's rows come from.
 enum HttpHere {
     /// A fixed table with full descriptions.
@@ -9801,7 +9833,7 @@ const HTTP_TREE_HERE: &[kludge_tab_api::HereKey] = &[
     (
         "I / X",
         "import / export",
-        "Import Bruno / Postman / OpenAPI / Insomnia / HAR / curl; export as a Bruno folder, Postman v2.1, OpenAPI 3 or hurl (a picker, then the path)",
+        "Import: a picker of the clipboard's curl (a flow when it matches a saved request) or a file or folder (Bruno / Postman / OpenAPI / Insomnia / HAR / curl); export as a Bruno folder, Postman v2.1, OpenAPI 3 or hurl (a picker, then the path)",
     ),
     ("R", "re-read", "Re-read a linked collection"),
     (

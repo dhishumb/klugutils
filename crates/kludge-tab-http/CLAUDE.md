@@ -76,7 +76,7 @@ Collections view:
 | `d` | delete collection / folder / request (footer `y/n`) |
 | `J` / `K` | swap the request (or folder) with its next / previous sibling |
 | `y` / `p` | yank the request into an in-tab slot / paste it at the cursor |
-| `I` | import (form: path, link y/n) - Bruno, Postman, OpenAPI, Insomnia v4, HAR 1.2, curl |
+| `I` | import: a picker (`PickKind::Import`, `popup::IMPORT_ROWS`) - `1 curl from the clipboard` (the [curl import form](#the-curl-import-form-86), preselected when the clipboard holds a curl) / `2 file or folder` (the path form: path, link y/n - Bruno, Postman, OpenAPI, Insomnia v4, HAR 1.2; a file holding a curl opens the curl form) |
 | `X` | export: a picker (`export::Format`: Bruno folder / Postman v2.1 / OpenAPI 3 / hurl), then the path; Postman is the safe copy since 8.1 (no secret value, the entries as `_kludge` examples); the hurl row is `kl http hurl`'s file (send jobs, `{{kludge_token}}`), not `kludge http export --format hurl`'s safe one |
 | `C` | the Cookies view (`cookies.rs`) |
 | `R` | re-read a linked collection |
@@ -98,7 +98,8 @@ the_tree_starts_collapsed_and_zr_zm_open_and_close_all`,
 `remember_round_trips_the_folds_through_http_ui`.
 
 Shadowed in the Collections view only: global `y` (URL yank chord and
-`yc`; `Y` still works), `I` (curl from clipboard) and `v` (new profile). `E` stays
+`yc`; `Y` still works), `I` (the curl import form; the tree's picker
+offers it as row 1) and `v` (new profile). `E` stays
 "focus Profiles" everywhere, which is why export is `X`. Names are asked
 in `kludge_tab_api::Form`; a refused name keeps the form open with the
 reason. Open requests are `SidebarRef` indexes, so every op captures
@@ -618,11 +619,15 @@ request + response panes; `captures_input` while open), `gr` reopens.
 
 **cURL** (`curl.rs`): `to_curl(state, vars, cookies, conn)` renders a
 `SendJob`; `yc` in the global `y` chord and in the response view's.
-`parse_curl` (lib.rs) gained `-F`; `apply_curl` is shared by `I` and a
-URL-field paste (`paste_curl_into_url`, in `insert_pasted_text`).
-`import::Format::Curl` (a file starting `curl`) adds a request to the
-`curl` collection (`add_curl_request` -> `curl_import::place_request`
-with the default options).
+`parse_curl` (lib.rs) gained `-F`; `apply_curl` is the URL-field paste's
+(`paste_curl_into_url`, in `insert_pasted_text`: it fills the open
+request, nothing saved) - `I` opens the curl import form since 8.6.
+`import::Format::Curl` (a file starting `curl`) through `kludge http
+import <path>` adds a request to the `curl` collection (`add_curl_request`
+-> `curl_import::place_request` with the default options; its report
+ends `to save it as a flow of a collection: kludge http import --curl -
+--collection <name> < <path>`); the tab's path form opens the curl form
+for such a file instead.
 
 **`kludge http import --curl`** (`import/curl_import.rs`, re-exported
 from `import`): `import_curl(kv, text, &CurlImportOpts { collection,
@@ -1704,6 +1709,74 @@ and request pane's Here rows and the help section. Tests:
 `import::url::tests`; kludge-core `http_cmd::url_tests`,
 `server::tests::http_url_import_is_saved_before_the_reply`, the glyph
 guard's `http:send-auth-picker` / `http:send-auth-token-form`.
+
+## The curl import form (8.6)
+
+`curl_import_form.rs`: `Popup::CurlImport(Box<CurlImport>)`, opened by
+`HttpTab::open_curl_import(text, fallback)` - from `I` outside the tree
+(`import_curl_from_clipboard`: `self.clip` read in the key handler, an
+empty clipboard / no `is_curl_command` text is a status line, the open
+request's collection the fallback), the tree's `I` picker row 1
+(`start_import` reads the clipboard to preselect the row;
+`import_chosen`; no curl: ``the clipboard holds no curl command - copy
+one, or pick 2 (a file or folder)``, nothing opened) and the path form
+given a file holding a curl (`submit_tree_form`, the cursor's collection
+the fallback). The form never reads the clipboard; tests hand it text.
+`self.clip` is a `MemClip` in this crate's tests (`SystemClip` is
+`cfg(not(test))`), and `set_clip` is pub so kludge-core's sweep swaps it.
+
+Fields: `collection` (a choice over the tab's collections in tree order,
+`curl` added when missing; drawn as a window around the chosen one,
+labelled `collection (i/n)` when cut; `t` / Left / Right cycle it -
+`curl_import_key` handles them itself), `name`, `replace` (toggle).
+Focus starts on the name. The **verdict** (`Verdict::{Flow(EntryImported),
+Request { collection, created, name, near }, Refused}`) is
+`import_curl_matched(.., dry_run = true)` with `profile` = `env_active`
+(the tab's HTTP profile: the pin, else the session's), recomputed on
+every collection change and drawn in a box under the form
+(`Verdict::line`): `flow of cfaas/executeflow - FLOWID=...; 2 headers,
+body` (an `is_secret_key` var `********`), `new request in cfaas[ (a
+new collection)][ - nearest <path>: <why>]`, or the refusal (the CLI's
+flag words said the tab's way, `tab_words`). The start collection: the
+first in tree order (only those with a request of the curl's method are
+asked) where the dry run is a `Flow`, else the fallback, else `curl`.
+The name starts as `Verdict::default_name` (the dry run's entry name -
+the first capture - or `METHOD /path`) and follows a new verdict until
+typed into (`prefilled` vs the field).
+
+`Enter` (`submit_curl_import`): a flow - `check_name`, a taken entry
+name without replace is ``entry <name> exists in <c> - another name, or
+turn on replace``, then `import_curl_matched(.., entry: Some(name))`; a
+new request - `name: Some(..)` only when typed (else the default, made
+unique), a typed taken name without replace ``request <name> exists in
+<c> - another name, or turn on replace``. An error stays in the form:
+the hint line says `not saved - why is under the verdict`, the reason in
+red in the box (`CurlImport::error`, cleared by the next key). Saved:
+`tree.writes` bumped, `refresh_collections`, the generation adopted;
+status ``flow <name> saved to <c>/<rel> - n on the request runs it
+(body; left out Authorization: the request's auth sends the token)``
+(`flow_detail`: the vars only when they are not just the name, the
+credentials only - it must fit a 48-character FLOWID at 140 columns),
+the matched request selected; a request: `new request <path>` (+ ` (a
+new collection)`, `; left out Authorization (your presets and profiles
+supply credentials)`), selected and opened in its request tab. Store
+calls are the store's sync row reads / writes on the key path. Here:
+`CURL_IMPORT_HERE` (`Here: import curl`); the picker's `Here: import`;
+the URL bar's / request pane's row `IMPORT_CURL_KEY_HERE`. Glyph guard:
+`show_curl_import_sample("picker" | "form" | "close")` -
+`http:import-picker`, `http:import-form` (`2` from it),
+`http:curl-import-form` (a flow verdict, a secret var masked).
+
+Tests (`curl_import_tests.rs`, the Postman fixture
+`tests/fixtures/live-cfaas.postman.json` and the user's two curls, values
+made up): `both_live_curls_become_flows_of_their_requests`,
+`n_runs_a_flow_with_the_requests_token_and_o_lets_you_edit` (a local
+server: the path ends `/executeFlow/<FLOWID>`, the flow's body, the
+request's `Bearer {{TOKEN}}`; `o` + an edited header + `s`),
+`a_curl_that_matches_nothing_is_a_new_request_and_a_near_miss_says_so`,
+`a_taken_flow_name_stays_in_the_form_until_replace`,
+`every_way_into_the_form`, `the_verdict_and_the_name_follow_the_collection`;
+`curl_import_form::unit_tests`.
 
 ## Entries and the safe export (8.1)
 

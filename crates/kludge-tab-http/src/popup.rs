@@ -34,6 +34,12 @@ pub(crate) enum FormKind {
     SendToken,
 }
 
+/// The rows of the tree's `I` picker.
+pub(crate) const IMPORT_ROWS: [&str; 2] = [
+    "curl from the clipboard",
+    "file or folder (Bruno, Postman, OpenAPI, Insomnia, HAR, curl)",
+];
+
 /// What a picker's Enter does.
 pub(crate) enum PickKind {
     /// `D` on the response: diff against this source.
@@ -45,6 +51,9 @@ pub(crate) enum PickKind {
     /// `w` (URL bar / request pane): send once with this auth - row 0 as
     /// saved, then these token presets (prefixes), then `paste a token...`.
     SendAuth(Vec<String>),
+    /// `I` in the tree: row 0 the curl on the clipboard (`None`: it held
+    /// none), row 1 the path form.
+    Import(Option<String>),
 }
 
 pub(crate) enum Popup {
@@ -61,6 +70,8 @@ pub(crate) enum Popup {
     /// `n` (URL bar / request pane): the request's entries (8.1,
     /// `entries_picker.rs`).
     Entries(Box<crate::entries_picker::EntriesPicker>),
+    /// The curl import form (8.6, `curl_import_form.rs`).
+    CurlImport(Box<crate::curl_import_form::CurlImport>),
 }
 
 impl Popup {
@@ -89,8 +100,10 @@ impl Popup {
                 PickKind::Codegen => "Here: copy as code",
                 PickKind::Export(_) => "Here: export format",
                 PickKind::SendAuth(_) => "Here: send with auth",
+                PickKind::Import(_) => "Here: import",
             },
             Popup::Entries(_) => "Here: entries",
+            Popup::CurlImport(_) => "Here: import curl",
         }
     }
 }
@@ -102,11 +115,15 @@ impl HttpTab {
             self.entries_key(key);
             return;
         }
+        if matches!(self.popup, Some(Popup::CurlImport(_))) {
+            self.curl_import_key(key);
+            return;
+        }
         let Some(popup) = self.popup.as_mut() else {
             return;
         };
         match popup {
-            Popup::Entries(_) => {}
+            Popup::Entries(_) | Popup::CurlImport(_) => {}
             Popup::Form { form, .. } => match form.handle_key(&key) {
                 FormOutcome::Continue => {}
                 FormOutcome::Cancel => self.popup = None,
@@ -164,6 +181,38 @@ impl HttpTab {
             PickKind::Codegen => self.copy_as_code(cursor),
             PickKind::Export(col) => self.ask_export_path(col, cursor),
             PickKind::SendAuth(presets) => self.send_auth_chosen(&presets, cursor),
+            PickKind::Import(curl) => self.import_chosen(curl, cursor),
+        }
+    }
+
+    /// `I` in the tree: the picker - the clipboard's curl (preselected
+    /// when it holds one) or a file or folder.
+    pub(crate) fn open_import_picker(&mut self, curl: Option<String>) {
+        let cursor = if curl.is_some() { 0 } else { 1 };
+        self.popup = Some(Popup::Pick {
+            title: "import".into(),
+            items: IMPORT_ROWS.iter().map(|s| s.to_string()).collect(),
+            cursor,
+            kind: PickKind::Import(curl),
+        });
+    }
+
+    /// Row `i` of the `I` picker chosen.
+    fn import_chosen(&mut self, curl: Option<String>, i: usize) {
+        if i == 0 {
+            match curl {
+                Some(text) => {
+                    let fallback = self.cursor_collection_name();
+                    self.open_curl_import(&text, fallback);
+                }
+                None => self.set_status(
+                    "the clipboard holds no curl command - copy one, or pick 2 (a file or folder)"
+                        .into(),
+                    StatusKind::Error,
+                ),
+            }
+        } else {
+            self.start_path_import();
         }
     }
 
@@ -253,6 +302,10 @@ impl HttpTab {
                 true
             }
             Some(Popup::Pick { .. }) => true,
+            Some(Popup::CurlImport(_)) => {
+                self.curl_import_paste(text);
+                true
+            }
             Some(Popup::Entries(p)) => {
                 if let Some(form) = p.naming_mut() {
                     form.paste(text);
@@ -288,6 +341,9 @@ impl HttpTab {
             Some(Popup::Entries(_)) => {
                 kludge_tab_api::here_hints(crate::entries_picker::HTTP_ENTRIES_HERE)
             }
+            Some(Popup::CurlImport(_)) => {
+                kludge_tab_api::here_hints(crate::curl_import_form::CURL_IMPORT_HERE)
+            }
             None => Vec::new(),
         }
     }
@@ -296,6 +352,7 @@ impl HttpTab {
     pub(crate) fn render_popup_pass2(&self, frame: &mut Frame, area: Rect) {
         match &self.popup {
             Some(Popup::Entries(p)) => self.render_entries_picker(frame, area, p),
+            Some(Popup::CurlImport(ci)) => self.render_curl_import(frame, area, ci),
             Some(Popup::Form { form, .. }) => form.render(frame, area),
             Some(Popup::Pick {
                 title,
