@@ -124,12 +124,49 @@ scripts/smoke-x11.sh --keep   # same, then left running to poke at
   pid -1 record for an app that re-exec'd itself (plyterm) and never
   lists the live pid; the system-wide `AXFocusedApplication` fails; the
   window server's front window can be a floating utility window (Google
-  Drive). Apps are therefore enumerated from `CGWindowListCopyWindowInfo`
-  owners too, per-app `AXApplicationActivated` is observed, and before
+  Drive), or for ~350 ms after an activation the window a fullscreen
+  Space is sliding over (so an activation asks the app first). Apps are
+  therefore enumerated from `CGWindowListCopyWindowInfo` owners too,
+  per-app `AXApplicationActivated` is observed, and before
   any chord or command runs `follow_mouse()` makes the pointer's monitor
   the focused one. Don't "fix" focus by trusting one source again.
-- A window whose app returns an AX *error* on a frame write (not merely
-  ignores it) is floated automatically; it cannot be tiled.
+- The terminate notification is not delivered for every quit either (a
+  quit and relaunch of the same bundle, a re-exec). `sweep_dead_apps`
+  asks the kernel (`app_alive`, `kill(pid, 0)`) on every rescan and app
+  launch. A ghost tile is worse than a missed window, but a `NoWindow`
+  answer (AX -25212) to a frame write or a raise of ours is not proof:
+  around a screen lock every live window's element is invalid, and
+  forgetting on that left real windows unmanaged behind a workspace.
+  Only a destroy event, a dead pid, a close the user asked for, or the
+  window server no longer listing the window (`live_windows`, checked
+  on every rescan; Chromium and Electron skip the destroy notification)
+  forgets a window. A list with none of our windows in it is ignored.
+  The reverse also happens: a window shown without a create event, or
+  missed by a scan from a fullscreen Space (`AXWindows` is per Space),
+  is found only by `pick_up_missed` reading that same list. Lock and
+  unlock also report screen changes with no screens, then the same
+  screens; `on_screens_changed` does nothing for either.
+- An app's word on where a window is (the write's success, the frame
+  read back, move events) is not the last word: `sweep_misplaced`
+  checks the window server's frame on every rescan and lays out again
+  a workspace whose window is in view while hidden or parked while
+  shown. Don't drop it for "the verify already read the frame back".
+- A window in native fullscreen is saved as a tile, and a restore that
+  moves things (profile, desk; `restore_inner(.., out = true)`) or a
+  change of desk asks it out of fullscreen and holds its slot
+  (`Spec::held`, `Managed::unfull`). A start or hot swap must never
+  take a window out of fullscreen (`out = false`).
+- A new standard window is always a tile; a rule floats one, or the
+  window's own word that it is a dialog (`Shape::dialog_like`: `AXModal`,
+  or size not settable *and* the zoom button disabled or absent while
+  the close button answers). An app still launching says its size is
+  not settable and errors on frame writes, and taking either alone as
+  "cannot be tiled" left windows floating for good with the keys dead
+  to them; silence from AX is therefore never evidence, and a window
+  floated on its word is asked again for `SHAPE_RECHECK_FOR` and tiled
+  the moment it says otherwise. Errors are retried on a slow clock
+  (`ERROR_RETRY`) with the window a tile throughout; a refused size is
+  a minimum for `STUBBORN_FOR`, not for life.
 - Hidden workspaces park windows with exactly 1pt still on their own
   monitor (`parking.rs`); the corner is chosen so nothing peeks onto a
   neighbour. On quit/SIGTERM everything is un-parked. After a `kill -9`
@@ -199,4 +236,12 @@ scripts/smoke-x11.sh --keep   # same, then left running to poke at
 - One focused commit per change after the loop passes. Subject:
   `scope: lowercase summary` (`core:`, `platform:`, `keys:`, `daemon:`,
   `cli:`, `docs:`). Body says why.
+- Releases are semver from 1.0.0: patch for fixes, minor for features,
+  major when a config or a saved layout changes meaning. A release is
+  one commit `release: X.Y.Z` that bumps `[workspace.package] version`
+  in `Cargo.toml` and turns the `[Unreleased]` changelog section into
+  `## [X.Y.Z] - date` (leaving an empty `[Unreleased]` above it), tagged
+  `vX.Y.Z` and pushed with `git push --follow-tags`. The commit hash is
+  stamped into the binaries by `tatami-protocol/build.rs`; nothing to
+  edit for a build.
 - Comments explain why, at the density of the surrounding code.

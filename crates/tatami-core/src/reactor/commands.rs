@@ -11,6 +11,7 @@ use tatami_protocol::{
 use super::{CmdResult, Outcome, OverviewItem, Reactor, Reply, creator, fit_into};
 use crate::ids::{MonitorId, NodeId, WindowId, WorkspaceId};
 use crate::layout;
+use crate::platform::PlatformError;
 use crate::platform::{Platform, SetOrder};
 use crate::window::WindowKind;
 use crate::workspace::{ModelKind, match_monitor_pattern, monitor_in_dir, monitor_next_prev};
@@ -46,7 +47,7 @@ impl<P: Platform> Reactor<P> {
                     .get(&WindowHandle(*h))
                     .copied()
                     .ok_or_else(|| format!("no window {h}"))?;
-                self.focus_window(id);
+                self.focus_by_key(id);
                 ok()
             }
             Action::FocusDfs { next } => {
@@ -55,7 +56,7 @@ impl<P: Platform> Reactor<P> {
                 let t = self
                     .dfs_window(leaf, *next, true)
                     .ok_or("no other window")?;
-                self.focus_window(t);
+                self.focus_by_key(t);
                 ok()
             }
             Action::FocusBackAndForth => {
@@ -63,7 +64,7 @@ impl<P: Platform> Reactor<P> {
                     .prev_focused
                     .filter(|&p| self.wins.contains_key(p))
                     .ok_or("no previous window")?;
-                self.focus_window(p);
+                self.focus_by_key(p);
                 ok()
             }
             Action::Move { dir } => self.cmd_move(*dir),
@@ -96,6 +97,13 @@ impl<P: Platform> Reactor<P> {
             Action::Workspace { target, wrap } => {
                 let ws = self.resolve_ws(target, *wrap)?;
                 let sw = self.model.switch(self.focused_monitor, ws);
+                // The workspace is already shown, but behind the native
+                // fullscreen window in front: raising its window brings
+                // the desktop back.
+                if sw.noop && self.in_native_fullscreen() {
+                    self.workspaces[ws].native = None;
+                    self.focus_ws(ws);
+                }
                 self.apply_switch(sw, true);
                 ok()
             }
@@ -214,8 +222,10 @@ impl<P: Platform> Reactor<P> {
                 let ws = self.current_ws()?;
                 let keep = self.focused;
                 for id in self.ws_windows(ws) {
-                    if Some(id) != keep {
-                        let _ = self.p.close(self.wins[id].w.handle);
+                    if Some(id) != keep
+                        && let Err(PlatformError::NoWindow) = self.p.close(self.wins[id].w.handle)
+                    {
+                        self.gone.push(id);
                     }
                 }
                 ok()
@@ -366,7 +376,7 @@ impl<P: Platform> Reactor<P> {
             Action::Ping => Ok(Reply {
                 text: format!(
                     "pong: tatamid {}, Accessibility {}, {} windows on {} workspaces",
-                    env!("CARGO_PKG_VERSION"),
+                    tatami_protocol::VERSION,
                     if self.trusted {
                         "granted"
                     } else {
@@ -377,12 +387,12 @@ impl<P: Platform> Reactor<P> {
                 ),
                 data: Some(json!({
                     "trusted": self.trusted,
-                    "version": env!("CARGO_PKG_VERSION"),
+                    "version": tatami_protocol::VERSION,
                     "windows": self.wins.len(),
                     "workspaces": self.workspaces.len(),
                 })),
             }),
-            Action::Version => Ok(Reply::text(env!("CARGO_PKG_VERSION"))),
+            Action::Version => Ok(Reply::text(tatami_protocol::VERSION)),
             Action::DebugSetFrame { handle, rect } => {
                 let h = WindowHandle(*handle);
                 self.p
@@ -400,6 +410,13 @@ impl<P: Platform> Reactor<P> {
         self.focused
             .filter(|&f| self.wins.contains_key(f))
             .ok_or_else(|| "no focused window".to_string())
+    }
+
+    /// The focused window is in native fullscreen, on its own Space.
+    fn in_native_fullscreen(&self) -> bool {
+        self.focused
+            .and_then(|f| self.wins.get(f))
+            .is_some_and(|m| m.w.kind == WindowKind::NativeFullscreen)
     }
 
     fn focused_tiled(&self) -> Result<(WindowId, NodeId), String> {
@@ -541,13 +558,19 @@ impl<P: Platform> Reactor<P> {
                     .or_else(|| wrap.then(|| self.extreme(leaf, dir)).flatten())
                     .and_then(|l| self.tree.window_of(l))
             }
+            // In native fullscreen the window is alone on its Space, and
+            // any direction leads back to its workspace's tiles (raising
+            // one brings that Space back).
+            Some((id, None)) if self.wins[id].w.kind == WindowKind::NativeFullscreen => {
+                self.ws_target(self.wins[id].ws)
+            }
             Some((id, None)) => self.geometric_neighbor(id, dir),
             // Nothing focused yet (fresh start, or focus left to an app we
             // don't manage): the first key just picks a window.
             None => self.default_focus(),
         };
         if let Some(t) = target {
-            self.focus_window(t);
+            self.focus_by_key(t);
             return ok();
         }
         match self.monitor_in(dir) {
@@ -600,6 +623,9 @@ impl<P: Platform> Reactor<P> {
         if from == to {
             return ok();
         }
+        if self.wins[id].w.kind == WindowKind::NativeFullscreen {
+            return self.move_native(id, to, follow);
+        }
         let was_focused = self.focused == Some(id);
         let next = self.detach(id);
         let (fm, tm) = (self.ws_monitor(from), self.ws_monitor(to));
@@ -627,12 +653,42 @@ impl<P: Platform> Reactor<P> {
         self.relayout(from);
         self.relayout(to);
         if follow {
-            self.focus_window(id);
+            self.focus_by_key(id);
         } else if was_focused {
             match next {
                 Some(n) => self.focus_window(n),
                 None => self.focus_ws(from),
             }
+        }
+        self.dirty = true;
+        self.gc();
+        ok()
+    }
+
+    /// A window on a fullscreen Space of its own cannot be on a workspace,
+    /// and changing only its workspace's name moved nothing anyone could
+    /// see. It leaves fullscreen and, back on the desktop, joins `to` as
+    /// a tile (`check_native_fullscreen`); until then it is `to`'s front,
+    /// so following it, or switching to `to`, keeps it focused.
+    fn move_native(&mut self, id: WindowId, to: WorkspaceId, follow: bool) -> CmdResult {
+        let from = self.wins[id].ws;
+        self.p
+            .set_fullscreen(self.wins[id].w.handle, false)
+            .map_err(|e| format!("cannot leave fullscreen: {e}"))?;
+        let was_focused = self.focused == Some(id);
+        self.wins[id].ws = to;
+        if let Some(w) = self.workspaces.get_mut(from)
+            && w.native == Some(id)
+        {
+            w.native = None;
+        }
+        if was_focused && let Some(w) = self.workspaces.get_mut(to) {
+            w.native = Some(id);
+        }
+        if follow {
+            self.focus_by_key(id);
+        } else if was_focused {
+            self.focus_ws(from);
         }
         self.dirty = true;
         self.gc();
@@ -652,7 +708,7 @@ impl<P: Platform> Reactor<P> {
         ok()
     }
 
-    fn apply_layout_arg(&mut self, id: WindowId, arg: LayoutArg) -> bool {
+    pub(super) fn apply_layout_arg(&mut self, id: WindowId, arg: LayoutArg) -> bool {
         let m = &self.wins[id];
         let (kind, leaf, ws) = (m.w.kind, m.leaf, m.ws);
         match arg {
@@ -661,9 +717,11 @@ impl<P: Platform> Reactor<P> {
                     return false;
                 }
                 self.detach(id);
+                // The user's call; the window's own word no longer counts.
+                self.wins[id].shape_until = None;
                 self.wins[id].w.kind = WindowKind::Floating;
                 self.attach(id, ws, false);
-                let _ = self.p.raise(self.wins[id].w.handle);
+                self.raise_h(self.wins[id].w.handle);
                 true
             }
             LayoutArg::Tiling => {
@@ -671,6 +729,7 @@ impl<P: Platform> Reactor<P> {
                     return false;
                 }
                 self.detach(id);
+                self.wins[id].shape_until = None;
                 self.wins[id].w.kind = WindowKind::Tiled;
                 self.attach(id, ws, true);
                 true
@@ -681,11 +740,14 @@ impl<P: Platform> Reactor<P> {
                 };
                 let cur = self.tree.layout_of(self.tree.container_of(leaf));
                 let new = match arg {
-                    LayoutArg::Tiles => cur
-                        .is_accordion()
-                        .then(|| Layout::HTiles.with_axis(cur.axis())),
+                    LayoutArg::Tiles => {
+                        (!cur.is_tiles()).then(|| Layout::HTiles.with_axis(cur.axis()))
+                    }
                     LayoutArg::Accordion => {
                         (!cur.is_accordion()).then(|| Layout::HAccordion.with_axis(cur.axis()))
+                    }
+                    LayoutArg::Master => {
+                        (!cur.is_master()).then(|| Layout::HMaster.with_axis(cur.axis()))
                     }
                     LayoutArg::Horizontal => {
                         (cur.axis() != Axis::H).then(|| cur.with_axis(Axis::H))
@@ -806,12 +868,18 @@ impl<P: Platform> Reactor<P> {
         let mut sizes: Vec<(NodeId, f64)> = Vec::new();
         let mut cur = Some(leaf);
         let wins = &self.wins;
-        let min = |w: WindowId| wins.get(w).and_then(|m| m.w.stubborn);
+        let now = self.now;
+        let min = |w: WindowId| {
+            wins.get(w)
+                .filter(|m| m.stubborn_until.is_some_and(|t| t > now))
+                .and_then(|m| m.w.stubborn)
+        };
         let params = layout::Params {
             area,
             gaps: &self.gaps,
             focused: focus,
             accordion_padding: self.pad,
+            master_ratio: self.master_ratio,
             min: &min,
         };
         while let Some(n) = cur {
@@ -826,7 +894,7 @@ impl<P: Platform> Reactor<P> {
             ResizeDelta::Set(x) => x - sizes.first().map(|s| s.1).unwrap_or(x),
         };
         let lookup = |n: NodeId| sizes.iter().find(|s| s.0 == n).map(|s| s.1);
-        if !self.tree.resize(leaf, axis, d, &lookup) {
+        if !self.tree.resize(leaf, axis, d, &lookup, self.master_ratio) {
             return Err("cannot resize further".to_string());
         }
         self.relayout_of(id);
@@ -922,14 +990,16 @@ impl<P: Platform> Reactor<P> {
                         "monitor": self.mon_uuid(self.ws_monitor(ws)),
                         "frame": w.frame, "kind": kind_str(w.kind),
                         "focused": self.focused == Some(id), "minimized": w.minimized,
+                        "hidden": w.hidden,
                     }));
                 } else {
                     text.push_str(&format!(
-                        "{} {} {} ws={name} {}\n",
+                        "{} {} {} ws={name} {}{}\n",
                         w.handle.0,
                         w.app_name,
                         w.title,
-                        frame_str(&w.frame)
+                        frame_str(&w.frame),
+                        if w.hidden { " hidden" } else { "" }
                     ));
                 }
             }

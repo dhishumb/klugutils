@@ -14,7 +14,7 @@ use tatami_protocol::{
     IpcEvent, PROTOCOL_VERSION, Request, Response, read_frame, socket_path, write_frame,
 };
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+const VERSION: &str = tatami_protocol::VERSION;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -174,7 +174,7 @@ usage: tatami <command> [args...]      send a command to the running daemon
 Commands are the same words you bind in config.toml: focus left, move right,
 workspace 3, move-node-to-workspace 3, layout tiles horizontal vertical,
 fullscreen, resize width +50, list-windows --json, reload-config,
-profile save <name>, profile restore <name>, desk list|save|restore <id>,
+profile save <name>, profile restore <name>, desk list|save|restore|delete <id>,
 ping, quit,
 hot-swap (replace the running daemon with the installed build, in place),
 edit-config (open config.toml, writing the template first if needed) ...

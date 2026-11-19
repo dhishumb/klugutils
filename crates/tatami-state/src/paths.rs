@@ -37,6 +37,11 @@ pub fn desks_dir() -> PathBuf {
     state_dir().join("desks")
 }
 
+/// Where the launchd agent sends the daemon's output (`tatami service`).
+pub fn log_path() -> PathBuf {
+    state_dir().join("log").join("tatamid.log")
+}
+
 /// `None` for anything but a desk id (16 hex digits), so a request can
 /// never name a file outside the directory.
 pub fn desk_path(id: &str) -> Option<PathBuf> {

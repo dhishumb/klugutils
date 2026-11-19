@@ -10,8 +10,8 @@ use std::cell::RefCell;
 use tatami_protocol::{Rect, Size, WindowHandle};
 
 use crate::platform::{
-    AppInfo, MenuItem, MonitorInfo, OverlayContent, Platform, PlatformError, PlatformEvent,
-    SetOrder, WindowInfo,
+    AppInfo, LiveWindow, MenuItem, MonitorInfo, OverlayContent, Platform, PlatformError,
+    PlatformEvent, SetOrder, Shape, WindowInfo,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -22,6 +22,20 @@ pub struct Behaviour {
     pub min_size: Option<Size>,
     /// Sizes are floored to multiples of this (terminal cells).
     pub grid: Option<f64>,
+    /// Sizes above this are cut to it, as macOS cuts a window to its
+    /// screen.
+    pub max_size: Option<Size>,
+    /// This many frame writes fail with an AX error first, as an app still
+    /// launching answers.
+    pub error_writes: u8,
+    /// This many frame reads answer nothing first.
+    pub unreadable_frames: u8,
+    /// This many frame writes and raises answer `NoWindow` first, as a
+    /// live window's element does around a screen lock.
+    pub invalid: u8,
+    /// This many frame writes answer success and change nothing, as an
+    /// app busy with something else does now and then.
+    pub drop_writes: u8,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -33,6 +47,7 @@ pub enum FakeCall {
     },
     Raise(WindowHandle),
     SetMinimized(WindowHandle, bool),
+    SetFullscreen(WindowHandle, bool),
     Close(WindowHandle),
     Observe(i32),
     Unobserve(i32),
@@ -52,6 +67,8 @@ pub enum FakeCall {
 struct FakeWindow {
     info: WindowInfo,
     behaviour: Behaviour,
+    /// Its app hid it, or put it away without closing it.
+    hidden: bool,
 }
 
 #[derive(Debug, Default)]
@@ -64,10 +81,15 @@ struct State {
     key_scope: Option<crate::KeyScope>,
     observed: Vec<i32>,
     focused: Option<WindowHandle>,
+    /// What an app says its focused window is, where it differs from
+    /// `focused` (a fullscreen Space still sliding in).
+    app_focused: Vec<(i32, WindowHandle)>,
     calls: Vec<FakeCall>,
     events: Vec<PlatformEvent>,
     next_pid: i32,
     next_handle: u64,
+    /// How many times an app was asked for its windows.
+    window_scans: usize,
 }
 
 impl State {
@@ -105,6 +127,10 @@ fn accept(b: &Behaviour, cur: Rect, req: Rect) -> Rect {
     if let Some(m) = b.min_size {
         r.w = r.w.max(m.w);
         r.h = r.h.max(m.h);
+    }
+    if let Some(m) = b.max_size {
+        r.w = r.w.min(m.w);
+        r.h = r.h.min(m.h);
     }
     r
 }
@@ -155,6 +181,18 @@ impl FakePlatform {
     /// A standard window. `WindowCreated` is queued only once the app is
     /// observed, as with real AX notifications.
     pub fn add_window(&self, pid: i32, title: &str, frame: Rect) -> WindowHandle {
+        self.add_window_with(pid, title, frame, Shape::document())
+    }
+
+    /// A window with the shape it reports: a dialog, or an app still
+    /// launching that says its size is not settable.
+    pub fn add_window_with(
+        &self,
+        pid: i32,
+        title: &str,
+        frame: Rect,
+        shape: Shape,
+    ) -> WindowHandle {
         let mut st = self.st.borrow_mut();
         st.next_handle = st.next_handle.max(1) + 1;
         let handle = WindowHandle(st.next_handle);
@@ -167,7 +205,7 @@ impl FakePlatform {
             frame,
             minimized: false,
             fullscreen: false,
-            resizable: true,
+            shape,
         };
         if st.observed.contains(&pid) {
             st.events.push(PlatformEvent::WindowCreated(info.clone()));
@@ -175,8 +213,24 @@ impl FakePlatform {
         st.windows.push(FakeWindow {
             info,
             behaviour: Behaviour::default(),
+            hidden: false,
         });
         handle
+    }
+
+    /// The process dies without a terminate notification (a re-exec, a
+    /// quit the workspace never reported): its windows go with it and
+    /// every call about them fails.
+    pub fn kill_app(&self, pid: i32) {
+        let mut st = self.st.borrow_mut();
+        st.apps.retain(|a| a.pid != pid);
+        st.windows.retain(|w| w.info.pid != pid);
+        st.observed.retain(|&p| p != pid);
+    }
+
+    /// The window is gone and nobody said so: every call about it fails.
+    pub fn vanish_window(&self, w: WindowHandle) {
+        self.st.borrow_mut().windows.retain(|x| x.info.handle != w);
     }
 
     /// The window closes on its own (user or app).
@@ -198,9 +252,27 @@ impl FakePlatform {
     /// The user drags or resizes a window.
     /// Mark a window fixed-size (its app refuses `AXSize` writes). Set it
     /// before the reactor adopts the window.
-    pub fn set_resizable(&self, w: WindowHandle, on: bool) {
+    /// The app changes its mind about a window's shape (it finished
+    /// launching).
+    pub fn set_shape(&self, w: WindowHandle, shape: Shape) {
         if let Ok(win) = self.st.borrow_mut().window(w) {
-            win.info.resizable = on;
+            win.info.shape = shape;
+        }
+    }
+
+    /// The app hides the window (Cmd-H, a close button that only puts
+    /// it away) or shows it again. No AX event says so.
+    pub fn set_hidden(&self, w: WindowHandle, on: bool) {
+        if let Ok(win) = self.st.borrow_mut().window(w) {
+            win.hidden = on;
+        }
+    }
+
+    /// The window is somewhere else and its app never says so: no event,
+    /// and (`lie`) the app goes on answering with the frame it had.
+    pub fn move_silently(&self, w: WindowHandle, r: Rect) {
+        if let Ok(win) = self.st.borrow_mut().window(w) {
+            win.info.frame = r;
         }
     }
 
@@ -216,6 +288,42 @@ impl FakePlatform {
             win.info.fullscreen = on;
         }
         st.apply_frame(w, frame);
+    }
+
+    /// The user brings an app forward to its window `w` on a native
+    /// fullscreen Space (Cmd-Tab, the Dock): the app says `w` is its
+    /// focused window, but while the Space slides in the window server's
+    /// front window is still the old one.
+    pub fn activate_mid_space_switch(&self, w: WindowHandle) {
+        let mut st = self.st.borrow_mut();
+        let Ok(win) = st.window(w) else { return };
+        let pid = win.info.pid;
+        st.app_focused.retain(|&(p, _)| p != pid);
+        st.app_focused.push((pid, w));
+        st.events.push(PlatformEvent::AppActivated(pid));
+    }
+
+    /// How many times an app was asked for its windows (`app_windows`).
+    pub fn window_scans(&self) -> usize {
+        self.st.borrow().window_scans
+    }
+
+    /// A window that is not a document (a floating panel, a popover):
+    /// on screen, listed by its app, not one to tile.
+    pub fn add_panel(&self, pid: i32, frame: Rect) -> WindowHandle {
+        let h = self.add_window(pid, "panel", frame);
+        let mut st = self.st.borrow_mut();
+        if let Ok(w) = st.window(h) {
+            w.info.subrole = "AXFloatingWindow".into();
+        }
+        for e in &mut st.events {
+            if let PlatformEvent::WindowCreated(i) = e
+                && i.handle == h
+            {
+                i.subrole = "AXFloatingWindow".into();
+            }
+        }
+        h
     }
 
     /// The frame the app accepted.
@@ -255,17 +363,77 @@ impl Platform for FakePlatform {
         self.st.borrow().apps.clone()
     }
 
-    fn app_windows(&mut self, pid: i32) -> Vec<WindowInfo> {
-        self.st
-            .borrow()
+    fn app_alive(&self, pid: i32) -> bool {
+        self.st.borrow().apps.iter().any(|a| a.pid == pid)
+    }
+
+    /// A native fullscreen window has its monitor's Space to itself:
+    /// every other window touching that monitor, parked ones included,
+    /// is off screen while it is shown.
+    fn live_windows(&self) -> Vec<LiveWindow> {
+        let st = self.st.borrow();
+        let covered: Vec<Rect> = st
             .windows
             .iter()
-            .filter(|w| w.info.pid == pid)
+            .filter(|w| w.info.fullscreen)
+            .filter_map(|w| {
+                let c = w.info.frame.center();
+                st.screens.iter().find(|s| s.frame.contains(c))
+            })
+            .map(|s| s.frame)
+            .collect();
+        st.windows
+            .iter()
+            .map(|w| {
+                let f = w.info.frame;
+                let behind = !w.info.fullscreen
+                    && covered.iter().any(|m| {
+                        f.x < m.right() && m.x < f.right() && f.y < m.bottom() && m.y < f.bottom()
+                    });
+                LiveWindow {
+                    handle: w.info.handle,
+                    pid: w.info.pid,
+                    frame: Some(f),
+                    on_screen: !w.hidden && !w.info.minimized && !behind,
+                    normal: true,
+                }
+            })
+            .collect()
+    }
+
+    fn window_fullscreen(&self, w: WindowHandle) -> Option<bool> {
+        self.st
+            .borrow_mut()
+            .window(w)
+            .ok()
+            .map(|x| x.info.fullscreen)
+    }
+
+    fn window_shape(&self, w: WindowHandle) -> Option<Shape> {
+        self.st.borrow_mut().window(w).ok().map(|x| x.info.shape)
+    }
+
+    /// Like `AXWindows`, only the windows on the Space being shown: a
+    /// native fullscreen window, on a Space of its own, is not listed.
+    fn app_windows(&mut self, pid: i32) -> Vec<WindowInfo> {
+        let st = self.st.get_mut();
+        st.window_scans += 1;
+        st.windows
+            .iter()
+            .filter(|w| w.info.pid == pid && !w.info.fullscreen)
             .map(|w| w.info.clone())
             .collect()
     }
 
     fn window_frame(&self, w: WindowHandle) -> Option<Rect> {
+        let mut st = self.st.borrow_mut();
+        if let Ok(win) = st.window(w)
+            && win.behaviour.unreadable_frames > 0
+        {
+            win.behaviour.unreadable_frames -= 1;
+            return None;
+        }
+        drop(st);
         self.frame(w)
     }
 
@@ -282,6 +450,19 @@ impl Platform for FakePlatform {
             order,
         });
         let win = st.window(w)?;
+        if win.behaviour.invalid > 0 {
+            win.behaviour.invalid -= 1;
+            return Err(PlatformError::NoWindow);
+        }
+        // A window in native fullscreen refuses every frame write.
+        if win.behaviour.error_writes > 0 || win.info.fullscreen {
+            win.behaviour.error_writes = win.behaviour.error_writes.saturating_sub(1);
+            return Err(PlatformError::Ax(-25204));
+        }
+        if win.behaviour.drop_writes > 0 {
+            win.behaviour.drop_writes -= 1;
+            return Ok(());
+        }
         let got = accept(&win.behaviour, win.info.frame, r);
         st.apply_frame(w, got);
         Ok(())
@@ -290,7 +471,13 @@ impl Platform for FakePlatform {
     fn raise(&self, w: WindowHandle) -> Result<(), PlatformError> {
         let mut st = self.st.borrow_mut();
         st.calls.push(FakeCall::Raise(w));
-        st.window(w)?;
+        let win = st.window(w)?;
+        if win.behaviour.invalid > 0 {
+            win.behaviour.invalid -= 1;
+            return Err(PlatformError::NoWindow);
+        }
+        let pid = win.info.pid;
+        st.app_focused.retain(|&(p, _)| p != pid);
         if st.focused != Some(w) {
             st.focused = Some(w);
             st.events.push(PlatformEvent::WindowFocused(w));
@@ -305,6 +492,26 @@ impl Platform for FakePlatform {
         if win.info.minimized != on {
             win.info.minimized = on;
             st.events.push(PlatformEvent::WindowMinimized(w, on));
+        }
+        Ok(())
+    }
+
+    /// Leaving fullscreen the window lands back on the desktop, where
+    /// it came from in a real app; here, a fixed frame inside it.
+    fn set_fullscreen(&self, w: WindowHandle, on: bool) -> Result<(), PlatformError> {
+        let mut st = self.st.borrow_mut();
+        st.calls.push(FakeCall::SetFullscreen(w, on));
+        let win = st.window(w)?;
+        if win.behaviour.invalid > 0 {
+            win.behaviour.invalid -= 1;
+            return Err(PlatformError::NoWindow);
+        }
+        if win.info.fullscreen != on {
+            win.info.fullscreen = on;
+            let f = win.info.frame;
+            if !on {
+                st.apply_frame(w, Rect::new(f.x + 100.0, f.y + 100.0, 300.0, 300.0));
+            }
         }
         Ok(())
     }
@@ -324,6 +531,21 @@ impl Platform for FakePlatform {
 
     fn focused_window(&self) -> Option<WindowHandle> {
         self.st.borrow().focused
+    }
+
+    fn app_focused_window(&self, pid: i32) -> Option<WindowHandle> {
+        let st = self.st.borrow();
+        st.app_focused
+            .iter()
+            .find(|&&(p, _)| p == pid)
+            .map(|&(_, h)| h)
+            .or_else(|| {
+                st.focused.filter(|&h| {
+                    st.windows
+                        .iter()
+                        .any(|x| x.info.handle == h && x.info.pid == pid)
+                })
+            })
     }
 
     fn observe_app(&mut self, pid: i32) -> Result<(), PlatformError> {

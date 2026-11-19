@@ -95,6 +95,7 @@ Quit Rectangle, yabai or AeroSpace first; two managers fight.
 | `alt+e` | flip: this window and its neighbour, side by side ↔ stacked (press again to undo) |
 | `alt+shift+e` | the whole container: horizontal ↔ vertical |
 | `alt+a` | accordion: horizontal ↔ vertical |
+| `alt+d` / `alt+shift+d` | master and stack, as in dwm: tall master on the left / wide master on top |
 | `alt+/` | pin the which-key sheet |
 | `alt+i` | info: the output of `[info] command` on the sheet (clock, load, network…), until any key |
 | `alt+o` | overview on the main monitor, an outline of monitors: `↑↓` move (resting on a window shows it), `→` expands a monitor, `←` collapses; `Enter` or a letter focuses a window; `q` closes the highlighted window, `⇧←→` sends it to the monitor beside, `⇧1-9` to that workspace; `/` searches windows and keys (`Enter` on a key runs it), `?` lists the keys |
@@ -128,7 +129,9 @@ inner = 8
 outer = 8                      # or { top = 8, bottom = 8, left = 8, right = 8 }
 
 [layout]
-default = "h_tiles"            # h_tiles | v_tiles | h_accordion | v_accordion
+default = "h_master"           # dwm's master and stack; "h_tiles" for i3's equal columns
+attach = "stack"               # a new window tops the stack, the master stays; "master" makes it the master
+master_ratio = 0.55            # the master window's share, until you resize it
 accordion_padding = 30
 
 [workspaces]
@@ -143,7 +146,7 @@ timeout_s = 60
 ignore = []                    # bundle ids never relaunched
 
 [[rules]]                      # yours are checked first; built-in rules float System Settings,
-app_id = "com.apple.calculator" # Calculator, Archive Utility, Installer, Digital Color Meter
+app_id = "com.apple.calculator" # Calculator, Archive Utility, Installer, Digital Color Meter, Picture in Picture
 float = true                   # or workspace = "3", or ignore = true
 
 [keys]
@@ -166,9 +169,9 @@ Any command you can bind, you can run: `tatami focus left`,
 Names follow AeroSpace. Plus:
 
 - `tatami profile save [name]` / `restore <name>` / `list` / `delete <name>`
-  (the menu's Profiles section: the Default ones are the desks)
-- `tatami desk list` / `restore <id>`: one layout per set of monitors,
-  switched automatically on a dock or undock, also from the menu
+  (the menu's Profiles section)
+- `tatami desk list` / `restore <id>` / `delete <id>`: one layout per set
+  of monitors, switched automatically on a dock or undock
 - `tatami subscribe workspace focus mode` streams JSON lines (for
   sketchybar and friends; `--all` for every topic)
 - `tatami ping` reports version, Accessibility, window and workspace counts

@@ -23,7 +23,10 @@ Cost: free. Time: one password prompt, once.
   (non-critical `keyUsage = digitalSignature`, `extendedKeyUsage =
   codeSigning`, `basicConstraints = CA:FALSE`);
 - bundled as PKCS#12 and imported into the login keychain with
-  `security import -A -T /usr/bin/codesign`;
+  `security import -T /usr/bin/codesign`: codesign is the only program
+  that may use the key, and it asks once, on the first signing (answer
+  "Always Allow"). Before 1.3.3 the import added `-A`, which lets every
+  app use the key without asking; see "Narrowing an older key" below;
 - trusted for code signing with `security add-trusted-cert -r trustRoot
   -p codeSign` in the user domain. This is the step that prompts for your
   password (or Touch ID). Accept it.
@@ -74,6 +77,14 @@ tatami ping                       # "trusted": true
 - **The daemon started from a terminal is trusted, the launchd one is
   not.** From a terminal the grant is attributed to the terminal app.
   The launchd agent runs the binary directly and needs its own entry.
+- **Narrowing an older key:** an identity made before 1.3.3 lets any
+  app sign with it, and whatever it signs gets tatami's Accessibility
+  grant. Keep the certificate (the grant is tied to it) and narrow the
+  key once: Keychain Access → login → Keys → the `tatami-codesign`
+  private key → Get Info → Access Control → "Confirm before allowing
+  access", with only `codesign` in the list → Save Changes. The installer
+  cannot tell an old key from a narrowed one without dumping the whole
+  keychain, so it does not try.
 - **Starting over:** `security delete-identity -c tatami-codesign`, then
   `./scripts/install.sh` creates it again (and macOS prompts for
   Accessibility again, once).

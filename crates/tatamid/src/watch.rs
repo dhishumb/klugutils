@@ -23,7 +23,7 @@ pub fn start(config_path: &Path, tx: Sender<MainMsg>, wake: Waker) -> Option<Con
     let dir = config_path.parent()?.to_path_buf();
     // Watch the directory even before a config exists, so the first file
     // the user writes is picked up without `tatami reload-config`.
-    if let Err(e) = std::fs::create_dir_all(&dir) {
+    if let Err(e) = tatami_protocol::private::create_dir(&dir) {
         tracing::warn!("config dir {}: {e}; hot reload off", dir.display());
         return None;
     }

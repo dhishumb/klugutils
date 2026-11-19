@@ -60,8 +60,13 @@ against `tatami keymap`. `CLAUDE.md` lists the other places that do.
 ```sh
 cargo fmt --all --check && cargo clippy --workspace --all-targets --features tatami-core/fake
 cargo test --workspace --features tatami-core/fake
+./scripts/audit.sh                    # RustSec: 0 vulnerabilities, 0 warnings
 ./scripts/install.sh --upgrade        # restarts your own daemon on the build
 ```
+
+`audit.sh` is a gate: a release waits until it passes, or until the
+advisory is ignored in `.cargo/audit.toml` with a reason there and in
+`docs/security.md`.
 
 Use it for a while: switch workspaces on every monitor, flip, drag a
 tile to another monitor, quit and restart (`tatami quit`, `tatami service

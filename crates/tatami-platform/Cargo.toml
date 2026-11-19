@@ -7,6 +7,7 @@ authors.workspace = true
 
 # macOS only: elsewhere the crate is empty (see `tatami-x11`).
 [target.'cfg(target_os = "macos")'.dependencies]
+nix = { workspace = true }
 tatami-core = { workspace = true }
 tatami-protocol = { workspace = true }
 tracing = { workspace = true }
@@ -69,6 +70,6 @@ objc2-core-foundation = { workspace = true, features = [
     "CFMachPort",
     "block2",
 ] }
-objc2-core-graphics = { workspace = true, features = ["CGDirectDisplay", "CGEvent", "CGEventTypes", "CGEventSource", "CGRemoteOperation", "CGWindow", "CGError"] }
+objc2-core-graphics = { workspace = true, features = ["CGDirectDisplay", "CGGeometry", "CGEvent", "CGEventTypes", "CGEventSource", "CGRemoteOperation", "CGWindow", "CGError"] }
 block2 = { workspace = true }
 dispatch2 = { workspace = true }

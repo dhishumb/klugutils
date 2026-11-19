@@ -79,6 +79,37 @@ pub fn desk_name(names: &[&str]) -> String {
     )
 }
 
+/// Delete the desks in `dir` whose file is older than `keep_for`, except
+/// `present` (its file is rewritten with every save, but an idle machine
+/// may not save for weeks). Returns the ids forgotten.
+pub fn prune_desks(dir: &Path, keep_for: std::time::Duration, present: &str) -> Vec<String> {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let now = std::time::SystemTime::now();
+    let mut out = Vec::new();
+    for e in rd.flatten() {
+        let p = e.path();
+        let Some(id) = p.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if p.extension().and_then(|x| x.to_str()) != Some("json") || id == present {
+            continue;
+        }
+        let old = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| now.duration_since(t).ok())
+            .is_some_and(|age| age > keep_for);
+        if old && std::fs::remove_file(&p).is_ok() {
+            out.push(id.to_string());
+        }
+    }
+    out.sort();
+    out
+}
+
 /// Every saved desk in `dir`, most monitors first then by name; a file
 /// that does not parse is skipped (and logged by the daemon's load path
 /// when it is actually used).
@@ -112,6 +143,35 @@ pub fn list_desks(dir: &Path) -> Vec<DeskInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prune_forgets_old_desks_but_never_the_present_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(40 * 24 * 3600);
+        for (id, age) in [("aaaa", Some(old)), ("bbbb", None), ("cccc", Some(old))] {
+            let p = dir.path().join(format!("{id}.json"));
+            std::fs::write(&p, "{}").unwrap();
+            if let Some(t) = age {
+                std::fs::File::options()
+                    .write(true)
+                    .open(&p)
+                    .unwrap()
+                    .set_modified(t)
+                    .unwrap();
+            }
+        }
+        let gone = prune_desks(
+            dir.path(),
+            std::time::Duration::from_secs(30 * 24 * 3600),
+            "cccc",
+        );
+        assert_eq!(gone, ["aaaa"]);
+        assert!(dir.path().join("bbbb.json").exists());
+        assert!(
+            dir.path().join("cccc.json").exists(),
+            "the present desk stays"
+        );
+    }
     use crate::schema::SavedMonitor;
     use tatami_protocol::Rect;
 

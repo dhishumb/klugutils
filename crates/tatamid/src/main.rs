@@ -8,6 +8,7 @@
 
 mod handoff;
 mod ipc;
+mod logtrim;
 mod os;
 mod signals;
 mod watch;
@@ -31,11 +32,13 @@ use tatami_state::SavedState;
 use ipc::IpcMsg;
 use os::{Backend, MainLoop};
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+const VERSION: &str = tatami_protocol::VERSION;
 /// Layout changes are saved this long after the last one settles.
 const AUTOSAVE_DEBOUNCE: Duration = Duration::from_secs(1);
 /// And in any case this often, when the bytes changed.
 const AUTOSAVE_PERIOD: Duration = Duration::from_secs(5);
+/// A desk not seen for this long is forgotten when another is filed.
+const DESK_KEEP_FOR: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 /// Everything the main thread can be asked to do from another thread.
 pub enum MainMsg {
@@ -71,6 +74,7 @@ struct Daemon {
     state_path: PathBuf,
     dirty_since: Option<Instant>,
     last_periodic: Instant,
+    last_log_trim: Instant,
     last_saved: Vec<u8>,
     tap_installed: bool,
     /// Set by outcomes; acted on by `step` after the borrow is released.
@@ -116,6 +120,8 @@ fn main() {
     let wake = main_loop.waker();
     let (tx, rx) = channel::<MainMsg>();
 
+    tighten_modes();
+    trim_log();
     let sock = socket_path();
     let ipc = listen(sock.clone(), tx.clone(), wake.clone(), adopt.is_some());
     if let Err(e) = signals::start(tx.clone(), wake.clone()) {
@@ -217,7 +223,14 @@ fn main() {
 
     let trusted = os::trusted();
     let now = Instant::now();
-    let mut reactor = Reactor::new(platform, config, saved, now);
+    // Adopting a manifest: the layout is milliseconds old, so a window
+    // not found is gone and an app not running was just quit. No
+    // placeholders held open for the restore timeout (half a screen for
+    // a minute), nothing relaunched.
+    let mut reactor = Reactor::new_with(platform, config, saved, now, !manifest_adopted);
+    if manifest_adopted {
+        reactor.forget_pending();
+    }
     if !trusted {
         let _ = reactor.on_platform_event(PlatformEvent::TrustChanged(false), now);
     }
@@ -250,6 +263,7 @@ fn main() {
         state_path,
         dirty_since: Some(now),
         last_periodic: now,
+        last_log_trim: now,
         last_saved: Vec::new(),
         tap_installed: false,
         want_reload: false,
@@ -323,14 +337,44 @@ fn listen(sock: PathBuf, tx: Sender<MainMsg>, wake: ipc::Waker, adopting: bool) 
     }
 }
 
+/// Our directories to 0700 and files to 0600, for installs from before
+/// tatami made them so and for the log launchd creates 0644. A path named
+/// by `TATAMI_CONFIG` or `TATAMI_SOCK` can sit in a directory of the
+/// user's, so only the file itself is touched then.
+fn tighten_modes() {
+    use tatami_protocol::private::tighten;
+    tighten(&tatami_state::paths::state_dir());
+    let config = tatami_config::config_path();
+    match config.parent() {
+        Some(dir) if std::env::var_os("TATAMI_CONFIG").is_none() => tighten(dir),
+        _ => tighten(&config),
+    }
+    if std::env::var_os("TATAMI_SOCK").is_none() {
+        tighten(&tatami_protocol::socket_dir());
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        tighten(&PathBuf::from(home).join(".tatami"));
+    }
+}
+
 fn init_logging() {
     use tracing_subscriber::EnvFilter;
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    // Colour only for a terminal: in the log file the codes are noise
+    // that breaks every grep.
     tracing_subscriber::fmt()
         .with_env_filter(filter)
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
         .with_target(false)
         .compact()
         .init();
+    // A panic as a stamped error line first, so the log keeps it a day
+    // (`logtrim`); the default message and backtrace follow it.
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        tracing::error!("panic: {info}");
+        default(info);
+    }));
 }
 
 /// The `tatami` CLI installed next to this binary.
@@ -841,7 +885,7 @@ impl Daemon {
 
                 Outcome::Exec(cmd) => {
                     if let Err(e) = spawn_detached(&cmd) {
-                        tracing::warn!("exec `{cmd}`: {e}");
+                        tracing::warn!("exec: cannot start /bin/sh: {e}");
                     }
                 }
                 Outcome::Info(cmd) => self.run_info(cmd),
@@ -862,9 +906,15 @@ impl Daemon {
                 // A dock or undock: file the desk we left, bring back the
                 // one we are on if it was ever saved.
                 Outcome::DeskChanged { from, saved, to } => {
-                    match file_desk(&from, *saved) {
-                        Ok(name) => tracing::info!("desk {from} ({name}) filed"),
-                        Err(e) => tracing::warn!("desk {from} not filed: {e}"),
+                    match saved.map(|s| file_desk(&from, *s)) {
+                        Some(Ok(name)) => tracing::info!("desk {from} ({name}) filed"),
+                        Some(Err(e)) => tracing::warn!("desk {from} not filed: {e}"),
+                        None => tracing::info!("desk {from} stood briefly; not filed"),
+                    }
+                    for id in
+                        tatami_state::prune_desks(&tatami_state::desks_dir(), DESK_KEEP_FOR, &to)
+                    {
+                        tracing::info!("desk {id} not seen for 30 days; forgotten");
                     }
                     let back = tatami_state::desk_path(&to).filter(|p| p.exists());
                     match back.map(|p| tatami_state::load(&p)) {
@@ -919,9 +969,9 @@ impl Daemon {
         let path = &self.config_path;
         if !path.exists() {
             if let Some(dir) = path.parent() {
-                let _ = std::fs::create_dir_all(dir);
+                let _ = tatami_protocol::private::create_dir(dir);
             }
-            match std::fs::write(path, tatami_config::CONFIG_TEMPLATE) {
+            match tatami_protocol::private::write(path, tatami_config::CONFIG_TEMPLATE.as_bytes()) {
                 Ok(()) => tracing::info!("wrote the config template to {}", path.display()),
                 Err(e) => {
                     tracing::warn!("edit-config: cannot write {}: {e}", path.display());
@@ -935,7 +985,7 @@ impl Daemon {
             format!("{editor} '{}'", path.display())
         };
         if let Err(e) = spawn_detached(&cmd) {
-            tracing::warn!("edit-config: `{cmd}`: {e}");
+            tracing::warn!("edit-config: cannot start /bin/sh: {e}");
         }
     }
 
@@ -986,6 +1036,13 @@ impl Daemon {
             self.save_now(false);
         } else {
             due = Some(due.map_or(periodic, |d| d.min(periodic)));
+        }
+        let trim = self.last_log_trim + logtrim::EVERY;
+        if trim <= now {
+            self.last_log_trim = now;
+            trim_log();
+        } else {
+            due = Some(due.map_or(trim, |d| d.min(trim)));
         }
         self.main_loop.set_timer(due);
     }
@@ -1193,9 +1250,25 @@ fn timestamp_name() -> String {
     format!("auto-{secs}")
 }
 
-/// RFC 3339 in UTC without pulling in a time crate.
+/// Cut the log to its last hour, and its errors to the last day (`logtrim`).
+fn trim_log() {
+    let now = std::time::SystemTime::now();
+    let cutoff = rfc3339_at(now - logtrim::KEEP);
+    let error_cutoff = rfc3339_at(now - logtrim::KEEP_ERRORS);
+    match logtrim::trim(&tatami_state::log_path(), &cutoff, &error_cutoff) {
+        Ok(0) => {}
+        Ok(n) => tracing::debug!(bytes = n, "log: dropped old lines"),
+        Err(e) => tracing::warn!("log not trimmed: {e}"),
+    }
+}
+
 fn rfc3339_now() -> String {
-    let secs = std::time::SystemTime::now()
+    rfc3339_at(std::time::SystemTime::now())
+}
+
+/// RFC 3339 in UTC without pulling in a time crate.
+fn rfc3339_at(t: std::time::SystemTime) -> String {
+    let secs = t
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0) as i64;

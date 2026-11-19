@@ -10,7 +10,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use tatami_core::{
-    AppInfo, EventSink, KeySink, MonitorInfo, PlatformError, PlatformEvent, WindowInfo,
+    AppInfo, EventSink, KeySink, MonitorInfo, PlatformError, PlatformEvent, Shape, WindowInfo,
 };
 use tatami_protocol::{Rect, WindowHandle};
 use x11rb::connection::Connection;
@@ -1142,7 +1142,21 @@ pub(crate) fn window_info(w: Window, win: &Win) -> WindowInfo {
         frame: win.frame,
         minimized: false,
         fullscreen: false,
-        resizable: !win.float_hint,
+        shape: shape(win),
+    }
+}
+
+/// A window whose type or size hints make it a dialog says so in the
+/// core's terms: fixed-size, with no zoom button.
+pub(crate) fn shape(win: &Win) -> Shape {
+    if win.float_hint {
+        Shape {
+            resizable: false,
+            modal: false,
+            zoomable: Some(false),
+        }
+    } else {
+        Shape::document()
     }
 }
 

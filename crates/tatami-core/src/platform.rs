@@ -41,9 +41,59 @@ pub struct WindowInfo {
     pub minimized: bool,
     /// macOS native fullscreen (`AXFullScreen`).
     pub fullscreen: bool,
-    /// Whether the app lets its size be set (`AXSize` settable). Fixed-size
-    /// windows (System Settings, Calculator, most dialogs) float.
+    pub shape: Shape,
+}
+
+/// A window the window server has, and whether it is on screen: ordered
+/// in on a Space being shown. A parked window is on screen; one whose app
+/// is hidden, one put away without being closed (Teams' close button),
+/// and every window behind a fullscreen Space are not.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LiveWindow {
+    pub handle: WindowHandle,
+    /// The owner; -1 when the window server does not say.
+    pub pid: i32,
+    /// Where the window server has the window, in AX coordinates; `None`
+    /// when it does not say. Not the app's word: an app can answer a
+    /// frame write, and the read after it, for a window it never moved.
+    pub frame: Option<Rect>,
+    pub on_screen: bool,
+    /// On the normal window layer: not a menu, panel or overlay.
+    pub normal: bool,
+}
+
+/// What a window says about its own shape: the evidence that it is a
+/// dialog (a reminder, a permissions prompt, a settings sheet that calls
+/// itself a standard window) rather than a document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Shape {
+    /// `AXSize` is settable.
     pub resizable: bool,
+    /// `AXModal`.
+    pub modal: bool,
+    /// The zoom button as the title bar shows it: `Some(true)` present and
+    /// enabled, `Some(false)` disabled, or absent while the close button
+    /// answers; `None` when Accessibility did not answer at all, as an app
+    /// still launching does not.
+    pub zoomable: Option<bool>,
+}
+
+impl Shape {
+    /// An ordinary document window.
+    pub fn document() -> Self {
+        Self {
+            resizable: true,
+            modal: false,
+            zoomable: Some(true),
+        }
+    }
+
+    /// Modal, or fixed-size with no working zoom button. Either is the
+    /// window's own word, backed by an answering Accessibility tree; a
+    /// silent one proves nothing and the window tiles.
+    pub fn dialog_like(&self) -> bool {
+        self.modal || (!self.resizable && self.zoomable == Some(false))
+    }
 }
 
 /// Order of AX attribute writes. Some apps clamp a size set before the
@@ -126,6 +176,27 @@ pub enum PlatformEvent {
     /// The user picked a menu item (or another platform UI) that maps to a
     /// command line, e.g. `["workspace", "3"]`. Routed like a CLI request.
     Command(Vec<String>),
+}
+
+impl PlatformEvent {
+    /// The variant alone, for a log line: the payload can carry a title.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            PlatformEvent::AppLaunched(_) => "app-launched",
+            PlatformEvent::AppTerminated(_) => "app-terminated",
+            PlatformEvent::AppActivated(_) => "app-activated",
+            PlatformEvent::WindowCreated(_) => "window-created",
+            PlatformEvent::WindowDestroyed(_) => "window-destroyed",
+            PlatformEvent::WindowFocused(_) => "window-focused",
+            PlatformEvent::WindowMoved(..) => "window-moved",
+            PlatformEvent::WindowResized(..) => "window-resized",
+            PlatformEvent::WindowMinimized(..) => "window-minimized",
+            PlatformEvent::TitleChanged(..) => "title-changed",
+            PlatformEvent::ScreensChanged => "screens-changed",
+            PlatformEvent::TrustChanged(_) => "trust-changed",
+            PlatformEvent::Command(_) => "command",
+        }
+    }
 }
 
 /// One row of the status item's menu. `command` is empty for a disabled
@@ -251,6 +322,25 @@ pub trait Platform {
     /// callers go through `distinct_screens`.
     fn screens(&self) -> Vec<MonitorInfo>;
     fn running_apps(&self) -> Vec<AppInfo>;
+    /// Whether the process still exists. The terminate notification is
+    /// not delivered for every quit (an app that re-execs itself, a quit
+    /// and relaunch of the same bundle), and a window of a dead pid kept
+    /// as a tile is a ghost that takes half the screen.
+    fn app_alive(&self, pid: i32) -> bool;
+    /// Every window the window server has, on any Space, minimized or
+    /// not; empty when it cannot say. Chromium (Chrome, every Electron
+    /// app) does not always send the destroy notification for a closed
+    /// window, so the window server, which needs no Accessibility, is
+    /// what says whether a window still exists.
+    fn live_windows(&self) -> Vec<LiveWindow>;
+    /// Whether the window is in macOS native fullscreen, asked of the
+    /// window itself; `None` when it does not answer. Such a window is on
+    /// a Space of its own, and its app's window list (current Space only)
+    /// does not have it.
+    fn window_fullscreen(&self, w: WindowHandle) -> Option<bool>;
+    /// The window's shape as it reports it now; `None` for a window that
+    /// is gone or an app that does not answer.
+    fn window_shape(&self, w: WindowHandle) -> Option<Shape>;
     /// Windows of one app, in no particular order. Only windows worth
     /// managing are returned (role `AXWindow`); the reactor filters by subrole.
     fn app_windows(&mut self, pid: i32) -> Vec<WindowInfo>;
@@ -264,8 +354,16 @@ pub trait Platform {
     /// Activate the owning app, raise the window, make it main.
     fn raise(&self, w: WindowHandle) -> Result<(), PlatformError>;
     fn set_minimized(&self, w: WindowHandle, on: bool) -> Result<(), PlatformError>;
+    /// Enter or leave macOS native fullscreen (`AXFullScreen`). The app
+    /// animates to or from its Space; the frame events follow.
+    fn set_fullscreen(&self, w: WindowHandle, on: bool) -> Result<(), PlatformError>;
     fn close(&self, w: WindowHandle) -> Result<(), PlatformError>;
     fn focused_window(&self) -> Option<WindowHandle>;
+    /// The app's own focused window, asked of the app. For an app just
+    /// activated it beats `focused_window`: while macOS slides a
+    /// fullscreen Space in, the window server's front window is still
+    /// the one the user left.
+    fn app_focused_window(&self, pid: i32) -> Option<WindowHandle>;
     /// Start delivering `PlatformEvent`s for this app's windows.
     fn observe_app(&mut self, pid: i32) -> Result<(), PlatformError>;
     fn unobserve_app(&mut self, pid: i32);

@@ -19,8 +19,8 @@ use std::os::fd::AsFd;
 use std::rc::Rc;
 
 use tatami_core::{
-    AppInfo, EventSink, KeyScope, KeySink, MenuItem, MonitorInfo, OverlayContent, Platform,
-    PlatformError, WindowInfo,
+    AppInfo, EventSink, KeyScope, KeySink, LiveWindow, MenuItem, MonitorInfo, OverlayContent,
+    Platform, PlatformError, Shape, WindowInfo,
 };
 use tatami_keymap::KeyName;
 use tatami_protocol::{Point, Rect, WindowHandle};
@@ -28,7 +28,7 @@ use x11rb::NONE;
 use x11rb::protocol::xproto::{ConnectionExt as _, Window};
 
 use crate::mainloop::MainLoop;
-use crate::wm::{Shared, app_info, window_info};
+use crate::wm::{Shared, app_info, shape, window_info};
 
 pub struct X11Platform {
     sh: Rc<Shared>,
@@ -95,6 +95,34 @@ impl Platform for X11Platform {
         apps.into_values().collect()
     }
 
+    /// An app here is the windows of one pid, and the X server reports
+    /// every window that goes: it is alive while it has one.
+    fn app_alive(&self, pid: i32) -> bool {
+        self.sh.st.borrow().wins.values().any(|w| w.pid == pid)
+    }
+
+    /// Nothing to cross-check: this is the window server's own client.
+    /// Every window that goes is a `DestroyNotify`, and no app moves or
+    /// hides a window without asking us. Empty means "cannot say", and
+    /// the reactor's sweeps for ghosts stay out of it.
+    fn live_windows(&self) -> Vec<LiveWindow> {
+        Vec::new()
+    }
+
+    /// X has no fullscreen Space; an app's fullscreen is a frame here.
+    fn window_fullscreen(&self, w: WindowHandle) -> Option<bool> {
+        self.sh
+            .st
+            .borrow()
+            .wins
+            .contains_key(&xid(w))
+            .then_some(false)
+    }
+
+    fn window_shape(&self, w: WindowHandle) -> Option<Shape> {
+        self.sh.st.borrow().wins.get(&xid(w)).map(shape)
+    }
+
     fn app_windows(&mut self, pid: i32) -> Vec<WindowInfo> {
         let st = self.sh.st.borrow();
         st.order
@@ -125,6 +153,10 @@ impl Platform for X11Platform {
         Ok(())
     }
 
+    fn set_fullscreen(&self, _w: WindowHandle, _on: bool) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
     fn close(&self, w: WindowHandle) -> Result<(), PlatformError> {
         self.sh.close(xid(w))
     }
@@ -134,6 +166,13 @@ impl Platform for X11Platform {
             .st
             .borrow()
             .focused
+            .map(|w| WindowHandle(u64::from(w)))
+    }
+
+    fn app_focused_window(&self, pid: i32) -> Option<WindowHandle> {
+        let st = self.sh.st.borrow();
+        st.focused
+            .filter(|w| st.wins.get(w).is_some_and(|win| win.pid == pid))
             .map(|w| WindowHandle(u64::from(w)))
     }
 

@@ -10,7 +10,7 @@ use super::{Outcome, OverviewItem, Reactor};
 use crate::fake::{Behaviour, FakeCall, FakePlatform};
 use crate::parking::is_parked;
 use crate::platform::{
-    KeyDisposition, Mods, MonitorInfo, Platform, PlatformEvent, RawKeyEvent, SetOrder,
+    KeyDisposition, Mods, MonitorInfo, Platform, PlatformEvent, RawKeyEvent, SetOrder, Shape,
 };
 use crate::tree::{Leaf, NodeKind};
 use crate::window::WindowKind;
@@ -32,7 +32,9 @@ fn cfg() -> Config {
     let mut c = Config::default();
     c.gaps.inner = 0;
     c.gaps.outer = Outer::all(0);
-    // Most tests exercise tiling within one workspace.
+    // Most tests exercise i3-style tiling within one workspace; the
+    // shipped defaults (dwm's master and stack) have tests of their own.
+    c.layout.default = Layout::HTiles;
     c.workspaces.new_window = tatami_config::NewWindow::Tile;
     c
 }
@@ -146,6 +148,22 @@ impl T {
             }
         }
         panic!("timers never settle");
+    }
+
+    /// Let `d` pass and run what came due.
+    fn elapse(&mut self, d: Duration) {
+        self.now += d;
+        let o = self.r.on_timer(self.now);
+        self.out.extend(o);
+        self.pump();
+    }
+
+    /// Change the screens and wait out the settle, as a dock would.
+    fn replug(&mut self, screens: Vec<MonitorInfo>) {
+        self.fake().set_screens(screens);
+        self.pump();
+        self.elapse(super::SCREENS_SETTLE);
+        self.settle();
     }
 
     fn event(&mut self, e: PlatformEvent) {
@@ -317,6 +335,116 @@ fn new_window_goes_after_the_focused_one_and_takes_focus() {
     assert_eq!(t.frame(n), r(250.0, 0.0, 250.0, H));
     assert_eq!(t.frame(h[2]), r(750.0, 0.0, 250.0, H));
     assert_eq!(t.focused(), Some(n));
+}
+
+#[test]
+fn in_a_master_layout_a_new_window_becomes_the_master() {
+    // dwm's attach, the shipped default: the newcomer takes the master
+    // area and the old master heads the stack. `attach = "stack"` keeps
+    // the master and puts the newcomer atop the stack.
+    let run = |attach: tatami_config::Attach| {
+        let (f, h) = fake_with(
+            vec![mon("m1", 0.0)],
+            &[win("com.a", "a", 0.0), win("com.a", "b", 300.0)],
+        );
+        let mut c = Config::default();
+        c.gaps.inner = 0;
+        c.gaps.outer = Outer::all(0);
+        c.layout.attach = attach;
+        let mut t = start(f, c, None);
+        assert_eq!(t.frame(h[0]), r(0.0, 0.0, 550.0, H), "a is the master");
+        t.focus(h[0]);
+        let pid = t.r.wins[t.r.by_handle[&h[0]]].w.pid;
+        let n = t.fake().add_window(pid, "new", r(10.0, 10.0, 100.0, 100.0));
+        t.settle();
+        assert_eq!(t.focused(), Some(n));
+        (t.order(), t.frame(n), t.frame(h[0]))
+    };
+    let (order, new, a) = run(tatami_config::Attach::Master);
+    assert_eq!(order, ["new", "a", "b"]);
+    assert_eq!(new, r(0.0, 0.0, 550.0, H));
+    assert_eq!(a, r(550.0, 0.0, 450.0, 400.0));
+    let (order, new, a) = run(tatami_config::Attach::Stack);
+    assert_eq!(order, ["a", "new", "b"]);
+    assert_eq!(a, r(0.0, 0.0, 550.0, H));
+    assert_eq!(new, r(550.0, 0.0, 450.0, 400.0));
+}
+
+#[test]
+fn a_new_window_is_tiled_whatever_its_app_says_about_its_size() {
+    // A relaunched app answers Accessibility with errors for a moment, so
+    // its new window said it was not resizable. Taken at its word it
+    // floated for good and no key would tile or move it. What an app
+    // says about its size is not a reason to float: a minimum is learned
+    // from the writes instead.
+    let (mut t, h) = setup(vec![mon("m1", 0.0)], &[win("com.a", "a", 0.0)]);
+    let pid = t.r.wins[t.r.by_handle[&h[0]]].w.pid;
+    let n = t.fake().add_window_with(
+        pid,
+        "new",
+        r(10.0, 10.0, 100.0, 100.0),
+        Shape {
+            resizable: false,
+            ..Shape::document()
+        },
+    );
+    t.settle();
+    let id = t.r.by_handle[&n];
+    assert_eq!(t.r.wins[id].w.kind, WindowKind::Tiled);
+    assert_eq!(t.frame(n).w, 500.0);
+    assert_eq!(t.frame(h[0]).w, 500.0);
+    t.ok("move left");
+    assert_eq!(t.frame(n).x, 0.0, "and the keys move it");
+}
+
+#[test]
+fn a_window_whose_app_errors_on_frame_writes_stays_a_tile_and_lands_later() {
+    // The first write and the retry half a second later both fail;
+    // `settle` runs that retry. The window is a tile all along, its slot
+    // reserved; the third write, two seconds on, puts it there.
+    let (mut t, h) = setup(vec![mon("m1", 0.0)], &[win("com.a", "a", 0.0)]);
+    let pid = t.r.wins[t.r.by_handle[&h[0]]].w.pid;
+    let n = t.fake().add_window(pid, "new", r(10.0, 10.0, 100.0, 100.0));
+    t.fake().set_behaviour(
+        n,
+        Behaviour {
+            error_writes: 2,
+            ..Behaviour::default()
+        },
+    );
+    t.settle();
+    let id = t.r.by_handle[&n];
+    assert_eq!(t.r.wins[id].w.kind, WindowKind::Tiled);
+    assert_eq!(t.frame(h[0]).w, 500.0, "a's slot already makes room");
+    assert_eq!(t.frame(n).w, 100.0, "the app has not taken the frame yet");
+    t.elapse(Duration::from_secs(2));
+    t.settle();
+    assert_eq!(t.frame(n), r(500.0, 0.0, 500.0, H));
+    assert_eq!(t.r.wins[id].w.stubborn, None, "an error teaches no minimum");
+}
+
+#[test]
+fn a_refused_size_is_a_minimum_for_half_a_minute_then_asked_again() {
+    // An app that ignored writes while launching kept its launch size as
+    // a minimum for the daemon's life; now it is asked again later.
+    let (f, h) = fake_with(
+        vec![mon("m1", 0.0)],
+        &[win("com.a", "a", 0.0), win("com.b", "b", 400.0)],
+    );
+    f.set_behaviour(
+        h[1],
+        Behaviour {
+            min_size: Some(Size { w: 700.0, h: 0.0 }),
+            ..Behaviour::default()
+        },
+    );
+    let mut t = start_logged(f, cfg(), None);
+    assert_eq!(t.frame(h[1]).w, 700.0);
+    t.fake().set_behaviour(h[1], Behaviour::default());
+    t.elapse(Duration::from_secs(31));
+    t.settle();
+    assert_eq!(t.frame(h[1]), r(500.0, 0.0, 500.0, H));
+    assert_eq!(t.frame(h[0]), r(0.0, 0.0, 500.0, H));
 }
 
 #[test]
@@ -795,6 +923,39 @@ fn layout_cycles_to_the_first_argument_that_changes_something() {
 }
 
 #[test]
+fn layout_master_puts_the_first_window_beside_a_stack_of_the_rest() {
+    let (mut t, h) = setup(
+        vec![mon("m1", 0.0)],
+        &[
+            win("com.a", "a", 0.0),
+            win("com.a", "b", 300.0),
+            win("com.a", "c", 600.0),
+        ],
+    );
+    t.focus(h[0]);
+    t.ok("layout master");
+    assert_eq!(t.frame(h[0]), r(0.0, 0.0, 550.0, H));
+    assert_eq!(t.frame(h[1]), r(550.0, 0.0, 450.0, 400.0));
+    assert_eq!(t.frame(h[2]), r(550.0, 400.0, 450.0, 400.0));
+    // The split is the configured default until resized, and a resize
+    // from the stack side moves it the other way.
+    t.focus(h[2]);
+    t.ok("resize width +100");
+    assert_eq!(t.frame(h[0]).w, 450.0);
+    assert_eq!(t.frame(h[2]), r(450.0, 400.0, 550.0, 400.0));
+    // `move left` from the stack makes the window the master.
+    t.ok("move left");
+    assert_eq!(t.frame(h[2]), r(0.0, 0.0, 450.0, H));
+    assert_eq!(t.frame(h[0]), r(450.0, 400.0, 550.0, 400.0));
+    // `layout master` again changes nothing; `tiles` goes back.
+    assert!(t.run("layout master").ok);
+    assert_eq!(t.frame(h[2]), r(0.0, 0.0, 450.0, H));
+    t.ok("layout tiles");
+    assert_eq!(t.frame(h[2]).h, H);
+    assert_eq!(t.frame(h[0]).h, H);
+}
+
+#[test]
 fn accordion_raises_back_to_front_with_the_focused_window_last() {
     let (mut t, h) = setup(
         vec![mon("m1", 0.0)],
@@ -1018,6 +1179,7 @@ fn saved_two(first: SavedWindow, second: SavedWindow) -> SavedState {
             workspaces: vec![SavedWorkspace {
                 name: "1".into(),
                 root: SavedNode::Container {
+                    ratio: None,
                     layout: Layout::HTiles,
                     weight: 1.0,
                     children: vec![
@@ -1134,6 +1296,7 @@ fn shape(n: &SavedNode) -> String {
             layout,
             weight,
             children,
+            ..
         } => {
             let inner: Vec<String> = children.iter().map(shape).collect();
             format!("{layout}:{weight:.2}[{}]", inner.join(", "))
@@ -1364,19 +1527,110 @@ fn enable_off_releases_windows_and_on_takes_them_back() {
 }
 
 #[test]
+fn a_laptop_carried_to_another_desk_spreads_its_monitors_across_the_new_ones() {
+    // The work laptop on the home dock for the first time: the two work
+    // monitors vanish and three home monitors arrive in one change. The
+    // work layouts used to fold onto the leftmost remaining screen, the
+    // laptop's own, piling every window there while the big monitors sat
+    // empty. They pair up left to right instead.
+    let (mut t, h) = setup(
+        vec![mon("lap", 0.0), mon("w1", W), mon("w2", 2.0 * W)],
+        &[
+            win("com.a", "a", 1200.0),
+            win("com.b", "b", 1300.0),
+            win("com.c", "c", 2200.0),
+        ],
+    );
+    assert_eq!(t.frame(h[2]), r(2.0 * W, 0.0, W, H));
+    t.replug(vec![
+        mon("lap", 0.0),
+        mon("h1", W),
+        mon("h2", 2.0 * W),
+        mon("h3", 3.0 * W),
+    ]);
+    assert_eq!(t.r.order.len(), 4);
+    assert_eq!(t.frame(h[0]), r(W, 0.0, 500.0, H), "w1's pair lands on h1");
+    assert_eq!(t.frame(h[1]), r(W + 500.0, 0.0, 500.0, H));
+    assert_eq!(
+        t.frame(h[2]),
+        r(2.0 * W, 0.0, W, H),
+        "w2's window lands on h2"
+    );
+}
+
+#[test]
 fn removed_monitor_merges_its_workspace_into_the_remaining_one() {
     let (mut t, h) = setup(
         vec![mon("m1", 0.0), mon("m2", W)],
         &[win("com.a", "a", 0.0), win("com.c", "c", 1200.0)],
     );
-    t.fake().set_screens(vec![mon("m1", 0.0)]);
-    t.settle();
+    t.replug(vec![mon("m1", 0.0)]);
     assert_eq!(t.r.order.len(), 1);
     assert_eq!(t.frame(h[0]), r(0.0, 0.0, 500.0, H));
     assert_eq!(t.frame(h[1]), r(500.0, 0.0, 500.0, H));
     assert!(t.broadcasts().contains(&IpcEvent::MonitorsChanged {
         monitors: vec!["m1".into()]
     }));
+}
+
+#[test]
+fn monitors_arriving_one_at_a_time_are_one_desk_change() {
+    // A dock lit its monitors a second apart, and each half-connected
+    // set became a desk: filed, restored, and left behind as a file.
+    let (mut t, h) = setup(
+        vec![mon("m1", 0.0)],
+        &[win("com.a", "a", 0.0), win("com.c", "c", 300.0)],
+    );
+    let all = tatami_state::desk_id_of(&["m1", "m2", "m3"]);
+    t.fake().set_screens(vec![mon("m1", 0.0), mon("m2", W)]);
+    t.pump();
+    t.elapse(Duration::from_millis(1200));
+    assert_eq!(t.r.order.len(), 1, "nothing happens while screens change");
+    t.fake()
+        .set_screens(vec![mon("m1", 0.0), mon("m2", W), mon("m3", 2.0 * W)]);
+    t.pump();
+    t.elapse(Duration::from_millis(1200));
+    assert_eq!(t.r.order.len(), 1, "the second change restarts the clock");
+    t.elapse(Duration::from_millis(900));
+    t.settle();
+    assert_eq!(t.r.order.len(), 3);
+    let changes: Vec<&Outcome> = t
+        .out
+        .iter()
+        .filter(|o| matches!(o, Outcome::DeskChanged { .. }))
+        .collect();
+    assert_eq!(changes.len(), 1, "{changes:?}");
+    assert!(matches!(changes[0], Outcome::DeskChanged { to, .. } if *to == all));
+    assert_eq!(
+        t.frame(h[0]).w,
+        500.0,
+        "the laptop's pair is still tiled there"
+    );
+}
+
+#[test]
+fn a_parked_window_cut_down_by_a_small_screen_is_not_stubborn() {
+    // Undocked, a 1064pt-tall window parked on the laptop came back 950
+    // tall: macOS fits a window to its screen. That was taken as the app
+    // refusing, 950 became its minimum height, and nothing on the laptop
+    // would split or resize again.
+    let (mut t, h) = setup(
+        vec![mon("m1", 0.0)],
+        &[win("com.a", "a", 0.0), win("com.b", "b", 400.0)],
+    );
+    t.fake().set_behaviour(
+        h[0],
+        Behaviour {
+            max_size: Some(Size { w: W, h: H - 100.0 }),
+            ..Behaviour::default()
+        },
+    );
+    t.focus(h[0]);
+    t.ok("workspace 2");
+    t.settle();
+    let id = t.r.by_handle[&h[0]];
+    assert!(is_parked(&t.frame(h[0]), &[r(0.0, 0.0, W, H)]));
+    assert_eq!(t.r.wins[id].w.stubborn, None);
 }
 
 #[test]
@@ -1390,15 +1644,16 @@ fn unplugging_a_monitor_files_the_desk_and_plugging_it_back_restores_it() {
     assert_eq!(t.r.desk_id(), home);
     assert_eq!(t.r.desk_name(), "2 monitors: Display m1, Display m2");
 
-    // Undock: the layout as it was, m2 included, goes to the daemon.
-    t.fake().set_screens(vec![mon("m1", 0.0)]);
-    t.settle();
+    // Undock after a morning's work: the layout as it was, m2 included,
+    // goes to the daemon.
+    t.elapse(super::DESK_FILE_AFTER);
+    t.replug(vec![mon("m1", 0.0)]);
     let filed = t
         .out
         .iter()
         .find_map(|o| match o {
             Outcome::DeskChanged { from, saved, to } if from == &home && to == &work => {
-                Some(saved.clone())
+                saved.clone()
             }
             _ => None,
         })
@@ -1409,8 +1664,7 @@ fn unplugging_a_monitor_files_the_desk_and_plugging_it_back_restores_it() {
     t.out.clear();
 
     // Dock again: the daemon is told, and hands the filed layout back.
-    t.fake().set_screens(vec![mon("m1", 0.0), mon("m2", W)]);
-    t.settle();
+    t.replug(vec![mon("m1", 0.0), mon("m2", W)]);
     assert!(t.out.iter().any(|o| matches!(
         o,
         Outcome::DeskChanged { from, to, .. } if from == &work && to == &home
@@ -1425,6 +1679,37 @@ fn unplugging_a_monitor_files_the_desk_and_plugging_it_back_restores_it() {
         !t.calls().iter().any(|c| matches!(c, FakeCall::Launch(_))),
         "a desk switch launches nothing"
     );
+}
+
+#[test]
+fn a_desk_left_within_a_minute_is_not_filed_unless_it_has_a_file() {
+    // The HDMI lead goes in a moment after the dock: the dock-only set
+    // is a desk for a few seconds and used to be filed every time.
+    let (mut t, _) = setup(
+        vec![mon("m1", 0.0), mon("m2", W)],
+        &[win("com.a", "a", 0.0), win("com.c", "c", 1200.0)],
+    );
+    let brief = tatami_state::desk_id_of(&["m1", "m2"]);
+    t.replug(vec![mon("m1", 0.0), mon("m2", W), mon("m3", 2.0 * W)]);
+    let saved = |t: &T| {
+        t.out.iter().find_map(|o| match o {
+            Outcome::DeskChanged { from, saved, .. } if from == &brief => Some(saved.is_some()),
+            _ => None,
+        })
+    };
+    assert_eq!(saved(&t), Some(false), "a brief desk is not filed");
+    t.out.clear();
+    // Back to it and away again at once: a desk the daemon has on file
+    // is brought up to date regardless.
+    t.r.set_desks(vec![tatami_state::DeskInfo {
+        id: brief.clone(),
+        name: String::new(),
+        monitors: 2,
+        saved_at: String::new(),
+    }]);
+    t.replug(vec![mon("m1", 0.0), mon("m2", W)]);
+    t.replug(vec![mon("m1", 0.0)]);
+    assert_eq!(saved(&t), Some(true), "a filed desk is refiled");
 }
 
 #[test]
@@ -1446,8 +1731,7 @@ fn a_desk_never_saved_gives_every_app_its_own_workspace() {
     let mut t = start(f, cfg_own(), None);
     let m1 = t.mon_id("m1");
     t.focus(h[0]);
-    t.fake().set_screens(vec![mon("m1", 0.0)]);
-    t.settle();
+    t.replug(vec![mon("m1", 0.0)]);
     let ws = |t: &T, i: usize| t.r.wins[t.r.by_handle[&h[i]]].ws;
     assert_eq!(ws(&t, 1), ws(&t, 2), "both b windows share a workspace");
     assert!(
@@ -1477,8 +1761,7 @@ fn a_desk_never_saved_gives_every_app_its_own_workspace() {
         monitors: 1,
         saved_at: String::new(),
     }]);
-    t.fake().set_screens(vec![mon("m1", 0.0)]);
-    t.settle();
+    t.replug(vec![mon("m1", 0.0)]);
     assert_eq!(
         t.frame(h[0]),
         r(0.0, 0.0, 500.0, H),
@@ -1574,17 +1857,14 @@ fn the_menu_lists_profiles_desks_first_with_the_present_one_checked() {
             saved_at: String::new(),
         },
     ]);
+    // Desks switch by themselves; the menu lists only named profiles.
     let menu = t.r.menu_items();
-    let mine = menu
-        .iter()
-        .find(|m| m.command == ["desk", "restore", &here])
-        .expect("present desk listed");
-    assert!(mine.checked);
-    let other = menu
-        .iter()
-        .find(|m| m.command == ["desk", "restore", "0123456789abcdef"])
-        .unwrap();
-    assert!(!other.checked && other.title == "Default · 3 monitors: A, B, C");
+    assert!(
+        !menu
+            .iter()
+            .any(|m| m.command.first().map(String::as_str) == Some("desk")),
+        "no desk rows in the menu"
+    );
     let args: Vec<String> = vec!["desk".into(), "list".into()];
     let (resp, out) = t.r.handle_request(&args, t.now);
     assert!(resp.ok && out.contains(&Outcome::Desk(tatami_protocol::DeskCmd::List)));
@@ -1669,7 +1949,7 @@ fn requests_ping_quit_exec_and_daemon_words() {
     assert!(
         res.as_ref()
             .unwrap()
-            .starts_with(&format!("{}\npong", env!("CARGO_PKG_VERSION"))),
+            .starts_with(&format!("{}\npong", tatami_protocol::VERSION)),
         "{res:?}"
     );
 }
@@ -1855,7 +2135,7 @@ fn flip_twice_is_a_round_trip_for_the_weights() {
 }
 
 #[test]
-fn a_fixed_size_window_floats_instead_of_being_tiled() {
+fn a_rule_floated_window_floats_instead_of_being_tiled() {
     let (f, h) = fake_with(
         vec![mon("m1", 0.0)],
         &[
@@ -1863,7 +2143,6 @@ fn a_fixed_size_window_floats_instead_of_being_tiled() {
             win("com.apple.systempreferences", "Settings", 300.0),
         ],
     );
-    f.set_resizable(h[1], false);
     let mut t = start(f, cfg(), None);
     t.ok("list-windows");
     assert_eq!(t.r.wins[t.r.by_handle[&h[1]]].w.kind, WindowKind::Floating);
@@ -1937,6 +2216,420 @@ fn restore_keeps_a_rule_floated_window_floating_even_from_a_tiled_slot() {
 }
 
 #[test]
+fn a_window_saved_floating_comes_back_tiled_unless_it_floats_now() {
+    // A desk filed before 1.0 had every window floating on a launch-time
+    // answer; restoring it re-floated the whole desk at work.
+    let (f, h) = fake_with(
+        vec![mon("m1", 0.0)],
+        &[win("com.term", "shell", 0.0), win("com.b", "b", 500.0)],
+    );
+    let mut saved = saved_two(saved_win("com.term", "shell"), saved_win("com.x", "x"));
+    let ws = &mut saved.monitors[0].workspaces[0];
+    if let SavedNode::Container { children, .. } = &mut ws.root {
+        children.pop();
+    }
+    ws.floating.push(tatami_state::SavedFloating {
+        window: saved_win("com.b", "b"),
+        frame: r(100.0, 100.0, 300.0, 300.0),
+    });
+    let mut t = start(f, cfg(), Some(saved));
+    t.settle();
+    let b = t.r.by_handle[&h[1]];
+    assert_eq!(t.r.wins[b].w.kind, WindowKind::Tiled);
+    assert_eq!(t.frame(h[0]).w, 500.0);
+    assert_eq!(t.frame(h[1]).w, 500.0);
+}
+
+#[test]
+fn a_frame_that_cannot_be_read_during_verify_is_asked_for_again() {
+    // Bruno at work: its unpark write was ignored and the read that
+    // should have caught it answered nothing. The expectation stayed,
+    // every later layout thought the unpark had been asked for, and the
+    // window stayed parked until the daemon restarted.
+    let (mut t, h) = setup(
+        vec![mon("m1", 0.0)],
+        &[win("com.a", "a", 0.0), win("com.b", "b", 400.0)],
+    );
+    t.focus(h[0]);
+    t.ok("workspace 2");
+    assert!(is_parked(&t.frame(h[1]), &[r(0.0, 0.0, W, H)]));
+    t.fake().set_behaviour(
+        h[1],
+        Behaviour {
+            ignore_frames: true,
+            unreadable_frames: 1,
+            ..Behaviour::default()
+        },
+    );
+    t.ok("workspace 1");
+    assert!(
+        is_parked(&t.frame(h[1]), &[r(0.0, 0.0, W, H)]),
+        "the unpark was lost"
+    );
+    t.fake().set_behaviour(h[1], Behaviour::default());
+    t.ok("balance-sizes");
+    assert_eq!(
+        t.frame(h[1]),
+        r(500.0, 0.0, 500.0, H),
+        "the next layout writes again"
+    );
+}
+
+#[test]
+fn a_relaunched_app_leaves_no_ghost_behind() {
+    // plyterm at work: quit and relaunched before the workspace reported
+    // the quit. The dead pid stayed in the app list and its window as a
+    // tile, so the new window tiled beside a ghost at half width.
+    let (mut t, h) = setup(
+        vec![mon("m1", 0.0)],
+        &[win("com.a", "a", 0.0), win("com.b", "b", 500.0)],
+    );
+    let old_pid = t.r.wins[t.r.by_handle[&h[1]]].w.pid;
+    t.fake().kill_app(old_pid);
+    let pid = t.fake().add_app("com.b", "B");
+    let n = t
+        .fake()
+        .add_window(pid, "b again", r(10.0, 10.0, 100.0, 100.0));
+    t.settle();
+    assert!(!t.r.by_handle.contains_key(&h[1]), "the ghost is gone");
+    assert!(!t.r.apps.contains_key(&old_pid), "and so is its pid");
+    assert_eq!(t.frame(h[0]).w, 500.0);
+    assert_eq!(
+        t.frame(n).w,
+        500.0,
+        "the new window has b's half, not a third"
+    );
+}
+
+#[test]
+fn a_dead_app_is_swept_on_the_periodic_rescan() {
+    let (mut t, h) = setup(
+        vec![mon("m1", 0.0)],
+        &[win("com.a", "a", 0.0), win("com.b", "b", 500.0)],
+    );
+    let pid = t.r.wins[t.r.by_handle[&h[1]]].w.pid;
+    t.fake().kill_app(pid);
+    t.elapse(super::APP_SCAN_EVERY);
+    t.settle();
+    assert!(!t.r.by_handle.contains_key(&h[1]));
+    assert_eq!(t.frame(h[0]), r(0.0, 0.0, W, H), "a has the monitor again");
+}
+
+#[test]
+fn a_window_the_window_server_no_longer_has_is_forgotten_on_the_rescan() {
+    // Chromium (Chrome, Bruno, every Electron app) closes a window
+    // without the destroy notification often enough that a tile stayed
+    // for a window that was not there. The window server knows.
+    let (mut t, h) = setup(
+        vec![mon("m1", 0.0)],
+        &[win("com.a", "a", 0.0), win("com.b", "b", 500.0)],
+    );
+    t.fake().vanish_window(h[1]);
+    t.elapse(super::APP_SCAN_EVERY);
+    t.settle();
+    assert!(!t.r.by_handle.contains_key(&h[1]), "b is gone");
+    assert_eq!(t.frame(h[0]), r(0.0, 0.0, W, H), "a has the monitor");
+}
+
+#[test]
+fn a_window_list_with_none_of_ours_is_not_believed() {
+    // Should the window server ever answer without our windows in it,
+    // forgetting them all is the one thing worse than a ghost.
+    let mut c = cfg();
+    c.rules.push(Rule {
+        app_id: Some("com.x".into()),
+        ignore: true,
+        ..Rule::default()
+    });
+    let (f, h) = fake_with(
+        vec![mon("m1", 0.0)],
+        &[win("com.a", "a", 0.0), win("com.b", "b", 500.0)],
+    );
+    let x = f.add_app("com.x", "X");
+    f.add_window(x, "not ours", r(0.0, 0.0, 100.0, 100.0));
+    let mut t = start(f, c, None);
+    t.fake().vanish_window(h[0]);
+    t.fake().vanish_window(h[1]);
+    t.elapse(super::APP_SCAN_EVERY);
+    t.settle();
+    assert!(t.r.by_handle.contains_key(&h[0]) && t.r.by_handle.contains_key(&h[1]));
+}
+
+#[test]
+fn a_window_that_calls_itself_a_dialog_floats() {
+    // An Outlook reminder and a permissions prompt at work: standard
+    // windows by subrole, fixed-size with the zoom button disabled, or
+    // modal. Tiled, each took a pane and pushed the layout around.
+    let (mut t, h) = setup(vec![mon("m1", 0.0)], &[win("com.a", "a", 0.0)]);
+    let pid = t.fake().add_app("com.outlook", "Outlook");
+    let fixed = Shape {
+        resizable: false,
+        modal: false,
+        zoomable: Some(false),
+    };
+    let reminder =
+        t.fake()
+            .add_window_with(pid, "1 Reminder", r(300.0, 300.0, 400.0, 200.0), fixed);
+    let modal = Shape {
+        modal: true,
+        ..Shape::document()
+    };
+    let prompt =
+        t.fake()
+            .add_window_with(pid, "Allow access?", r(350.0, 350.0, 300.0, 150.0), modal);
+    t.settle();
+    for w in [reminder, prompt] {
+        assert_eq!(t.r.wins[t.r.by_handle[&w]].w.kind, WindowKind::Floating);
+    }
+    assert_eq!(t.frame(h[0]), r(0.0, 0.0, W, H), "a keeps the monitor");
+    // Silence is not a word: an app still launching answers nothing
+    // about its buttons and its window is a tile.
+    let mute = Shape {
+        resizable: false,
+        modal: false,
+        zoomable: None,
+    };
+    let main = t
+        .fake()
+        .add_window_with(pid, "Inbox", r(10.0, 10.0, 100.0, 100.0), mute);
+    t.settle();
+    assert_eq!(t.r.wins[t.r.by_handle[&main]].w.kind, WindowKind::Tiled);
+    assert_eq!(t.frame(h[0]).w, 500.0, "and shares the monitor");
+}
+
+#[test]
+fn a_window_floated_on_its_word_tiles_once_it_says_otherwise() {
+    // The main window of an app still launching can describe itself as
+    // a dialog; it is asked again and tiled when the description changes,
+    // but only for SHAPE_RECHECK_FOR, so a real dialog is not pestered.
+    let (mut t, h) = setup(vec![mon("m1", 0.0)], &[win("com.a", "a", 0.0)]);
+    let pid = t.fake().add_app("com.b", "B");
+    let fixed = Shape {
+        resizable: false,
+        modal: false,
+        zoomable: Some(false),
+    };
+    let b = t
+        .fake()
+        .add_window_with(pid, "b", r(300.0, 300.0, 400.0, 200.0), fixed);
+    t.settle();
+    assert_eq!(t.r.wins[t.r.by_handle[&b]].w.kind, WindowKind::Floating);
+    t.fake().set_shape(b, Shape::document());
+    t.elapse(super::APP_SCAN_EVERY);
+    t.settle();
+    assert_eq!(t.r.wins[t.r.by_handle[&b]].w.kind, WindowKind::Tiled);
+    assert_eq!(t.frame(h[0]).w, 500.0, "a and b share the monitor");
+    // Past the window, a change of word changes nothing.
+    let c = t
+        .fake()
+        .add_window_with(pid, "c", r(300.0, 300.0, 400.0, 200.0), fixed);
+    t.settle();
+    t.elapse(super::SHAPE_RECHECK_FOR);
+    t.fake().set_shape(c, Shape::document());
+    t.elapse(super::APP_SCAN_EVERY);
+    t.settle();
+    assert_eq!(t.r.wins[t.r.by_handle[&c]].w.kind, WindowKind::Floating);
+}
+
+#[test]
+fn picture_in_picture_floats_whatever_the_browser() {
+    let (mut t, h) = setup(vec![mon("m1", 0.0)], &[win("com.a", "a", 0.0)]);
+    let pid = t.fake().add_app("com.brave.Browser", "Brave");
+    let pip = t
+        .fake()
+        .add_window(pid, "Picture in Picture", r(600.0, 500.0, 320.0, 180.0));
+    t.settle();
+    let id = t.r.by_handle[&pip];
+    assert_eq!(t.r.wins[id].w.kind, WindowKind::Floating);
+    assert_eq!(t.frame(h[0]), r(0.0, 0.0, W, H), "a keeps the monitor");
+}
+
+#[test]
+fn a_write_answered_no_window_keeps_the_window_and_tries_again() {
+    // Around a lock every live window's element is invalid for a moment,
+    // and a layout that ran then took each failed write as the window
+    // gone: it came back unmanaged behind another workspace, the keys
+    // dead to it. An error from a write of ours is not proof of anything.
+    let (mut t, h) = setup(
+        vec![mon("m1", 0.0)],
+        &[win("com.a", "a", 0.0), win("com.b", "b", 500.0)],
+    );
+    t.fake().set_behaviour(
+        h[1],
+        Behaviour {
+            invalid: 2,
+            ..Behaviour::default()
+        },
+    );
+    t.focus(h[0]);
+    t.ok("resize width +100");
+    assert!(t.r.by_handle.contains_key(&h[1]), "b is still managed");
+    assert_eq!(t.frame(h[0]).w, 600.0);
+    assert_eq!(t.frame(h[1]).w, 500.0, "b has not moved yet");
+    t.elapse(super::ERROR_RETRY[1]);
+    t.settle();
+    assert_eq!(
+        t.frame(h[1]),
+        r(600.0, 0.0, 400.0, H),
+        "and lands once its element answers again"
+    );
+}
+
+#[test]
+fn a_lock_and_unlock_is_not_a_screen_change() {
+    // macOS reports screen changes around a lock: no screens, then the
+    // same ones as before. Each ran a full layout while every element
+    // was still invalid, and filed the desk again. Nothing changed, so
+    // nothing is done.
+    let (f, h) = fake_with(
+        vec![mon("m1", 0.0), mon("m2", W)],
+        &[win("com.a", "a", 0.0), win("com.b", "b", 500.0)],
+    );
+    f.set_behaviour(
+        h[1],
+        Behaviour {
+            ignore_frames: true,
+            ..Behaviour::default()
+        },
+    );
+    let mut t = start(f, cfg(), None);
+    t.out.clear();
+    t.replug(vec![]);
+    t.replug(vec![mon("m1", 0.0), mon("m2", W)]);
+    assert!(
+        !t.calls()
+            .iter()
+            .any(|c| matches!(c, FakeCall::SetFrame { .. })),
+        "no layout ran"
+    );
+    assert!(
+        !t.out.iter().any(|o| matches!(
+            o,
+            Outcome::Broadcast(IpcEvent::MonitorsChanged { .. }) | Outcome::Dirty
+        )),
+        "nothing announced or saved: {:?}",
+        t.out
+    );
+    // A monitor that really left is still acted on.
+    t.replug(vec![mon("m1", 0.0)]);
+    assert_eq!(t.r.order.len(), 1);
+}
+
+#[test]
+fn an_adopting_daemon_keeps_no_placeholder_and_launches_nothing() {
+    // The hot-swap manifest named a window that closed in the same
+    // moment; the new daemon kept its slot beside plyterm for the
+    // restore timeout: half a screen for a minute.
+    let (f, h) = fake_with(vec![mon("m1", 0.0)], &[win("com.a", "a", 0.0)]);
+    let saved = saved_two(saved_win("com.a", "a"), saved_win("com.gone", "gone"));
+    let now = Instant::now();
+    let mut t = T {
+        r: Reactor::new_with(f, cfg(), Some(saved), now, false),
+        now,
+        out: Vec::new(),
+    };
+    t.r.forget_pending();
+    t.settle();
+    assert!(t.r.restore.is_none(), "nothing waited for");
+    assert_eq!(
+        t.frame(h[0]),
+        r(0.0, 0.0, W, H),
+        "a has the whole monitor at once"
+    );
+    assert!(
+        !t.calls().iter().any(|c| matches!(c, FakeCall::Launch(_))),
+        "a quit app is not relaunched by a hot swap"
+    );
+}
+
+#[test]
+fn a_saved_row_comes_back_as_master_and_stack_under_the_master_default() {
+    // Every desk and profile filed before the dwm default is a flat row
+    // of tiles; restored as saved it stayed three vertical panes.
+    let (f, h) = fake_with(
+        vec![mon("m1", 0.0)],
+        &[win("com.a", "a", 0.0), win("com.b", "b", 500.0)],
+    );
+    let saved = saved_two(saved_win("com.a", "a"), saved_win("com.b", "b"));
+    let mut c = cfg();
+    c.layout.default = Layout::HMaster;
+    let mut t = start(f, c, Some(saved));
+    assert_eq!(t.frame(h[0]), r(0.0, 0.0, 550.0, H), "a is the master");
+    assert_eq!(t.frame(h[1]), r(550.0, 0.0, 450.0, H));
+    // With a tiles default the saved orientation is kept.
+    let (f, h) = fake_with(
+        vec![mon("m1", 0.0)],
+        &[win("com.a", "a", 0.0), win("com.b", "b", 500.0)],
+    );
+    let mut saved = saved_two(saved_win("com.a", "a"), saved_win("com.b", "b"));
+    if let SavedNode::Container { layout, .. } = &mut saved.monitors[0].workspaces[0].root {
+        *layout = Layout::VTiles;
+    }
+    let mut t = start(f, cfg(), Some(saved));
+    assert_eq!(
+        t.frame(h[0]),
+        r(0.0, 0.0, W, 400.0),
+        "a column stays a column"
+    );
+}
+
+#[test]
+fn raising_a_window_whose_element_is_invalid_keeps_it() {
+    // The platform refuses to activate an app for a window whose element
+    // is invalid (TextEdit woken with no windows opened a new one), and
+    // the reactor used to forget the window on that answer. A live
+    // window's element is invalid around a lock too; only the destroy
+    // event says gone.
+    let (mut t, h) = setup(
+        vec![mon("m1", 0.0)],
+        &[win("com.a", "a", 0.0), win("com.b", "b", 500.0)],
+    );
+    t.focus(h[0]);
+    t.fake().set_behaviour(
+        h[1],
+        Behaviour {
+            invalid: 1,
+            ..Behaviour::default()
+        },
+    );
+    let _ = t.run("focus right");
+    assert!(
+        t.r.by_handle.contains_key(&h[1]),
+        "a failed raise is not a close"
+    );
+    assert_eq!(t.frame(h[0]).w, 500.0);
+    t.event(PlatformEvent::WindowDestroyed(h[1]));
+    assert!(!t.r.by_handle.contains_key(&h[1]));
+    assert_eq!(t.frame(h[0]), r(0.0, 0.0, W, H));
+}
+
+#[test]
+fn only_a_key_brings_the_pointer_along() {
+    // A test suite opening files in TextEdit on the big monitor dragged
+    // the pointer there on every window; a focus macOS reports on its
+    // own is not a reason to move the user's hand.
+    let (mut t, h) = setup(
+        vec![mon("m1", 0.0), mon("m2", W)],
+        &[win("com.a", "a", 0.0), win("com.b", "b", W + 100.0)],
+    );
+    let on_m1 = tatami_protocol::Point { x: 100.0, y: 100.0 };
+    t.fake().set_mouse(on_m1);
+    t.focus(h[1]);
+    assert_eq!(
+        crate::platform::Platform::mouse_location(t.fake()),
+        Some(on_m1),
+        "focus reported by macOS leaves the pointer alone"
+    );
+    t.focus(h[0]);
+    t.ok("focus right");
+    let p = crate::platform::Platform::mouse_location(t.fake()).unwrap();
+    assert!(
+        p.x >= W,
+        "a focus key brings the pointer to the window's monitor"
+    );
+}
+
+#[test]
 fn a_profile_save_from_a_key_is_handed_to_the_daemon() {
     let (mut t, _h) = setup(vec![mon("m1", 0.0)], &[win("com.a", "a", 0.0)]);
     let (res, out) = t.r.run_actions(
@@ -1955,7 +2648,7 @@ fn a_profile_save_from_a_key_is_handed_to_the_daemon() {
 #[test]
 fn a_floating_window_parked_by_a_dead_daemon_is_pulled_back() {
     // Parked one point inside the bottom-right corner, where a killed
-    // daemon left it; fixed size, so it floats on adoption.
+    // daemon left it; a built-in rule floats it on adoption.
     let (f, h) = fake_with(
         vec![mon("m1", 0.0)],
         &[
@@ -1963,7 +2656,6 @@ fn a_floating_window_parked_by_a_dead_daemon_is_pulled_back() {
             win("com.apple.calculator", "Calculator", 0.0),
         ],
     );
-    f.set_resizable(h[1], false);
     f.user_set_frame(h[1], Rect::new(W - 1.0, H - 1.0, 300.0, 200.0));
     f.take_events();
     let mut t = start(f, cfg(), None);
@@ -2690,8 +3382,7 @@ fn two_displays_sharing_a_uuid_are_two_monitors() {
     assert_eq!(t.frame(h[1]), r(W, 0.0, W, H), "b fills the right twin");
     // The same pair again is the same desk: nothing folds or moves.
     let desk = t.r.desk_id();
-    t.fake().set_screens(vec![twin(0.0), twin(W)]);
-    t.settle();
+    t.replug(vec![twin(0.0), twin(W)]);
     assert_eq!(t.r.desk_id(), desk, "the desk id is stable");
     assert_eq!(t.r.order.len(), 2);
     assert_eq!(t.frame(h[1]), r(W, 0.0, W, H), "b stays on the right twin");
@@ -3013,4 +3704,642 @@ fn info_shows_a_commands_output_until_a_key_closes_it() {
     // Output that arrives after the sheet closed is dropped.
     t.r.set_info_text("late\t1", Instant::now());
     assert!(t.r.info.is_none());
+}
+
+/// Two tiles on workspace 1 and a third alone on workspace 2, shown.
+fn two_and_one() -> (T, Vec<WindowHandle>) {
+    let (mut t, h) = setup(
+        vec![mon("m1", 0.0), mon("m2", W)],
+        &[
+            win("com.outlook", "outlook", 0.0),
+            win("com.teams", "teams", 300.0),
+            win("com.bruno", "bruno", 600.0),
+        ],
+    );
+    t.focus(h[2]);
+    t.ok("move-node-to-workspace 2");
+    t.ok("workspace 2");
+    assert_eq!(t.frame(h[2]), r(0.0, 0.0, W, H), "bruno has workspace 2");
+    (t, h)
+}
+
+#[test]
+fn a_hide_that_does_not_land_is_asked_again() {
+    // Back on workspace 1, Bruno stayed in front of it: its parking write
+    // answered success and changed nothing, and any frame read back after
+    // a parking write was taken for done.
+    let (mut t, h) = two_and_one();
+    t.fake().set_behaviour(
+        h[2],
+        Behaviour {
+            drop_writes: 1,
+            ..Default::default()
+        },
+    );
+    t.ok("workspace 1");
+    let mons = [r(0.0, 0.0, W, H), r(W, 0.0, W, H)];
+    assert!(
+        is_parked(&t.frame(h[2]), &mons),
+        "bruno is hidden: {:?}",
+        t.frame(h[2])
+    );
+    assert_eq!(t.frame(h[0]), r(0.0, 0.0, 500.0, H));
+    assert_eq!(t.frame(h[1]), r(500.0, 0.0, 500.0, H));
+}
+
+#[test]
+fn a_hide_that_errors_is_tried_again() {
+    let (mut t, h) = two_and_one();
+    t.fake().set_behaviour(
+        h[2],
+        Behaviour {
+            error_writes: 1,
+            ..Default::default()
+        },
+    );
+    t.ok("workspace 1");
+    let mons = [r(0.0, 0.0, W, H), r(W, 0.0, W, H)];
+    assert!(
+        is_parked(&t.frame(h[2]), &mons),
+        "bruno is hidden: {:?}",
+        t.frame(h[2])
+    );
+}
+
+#[test]
+fn a_window_with_a_known_minimum_is_still_checked_when_hidden() {
+    // A refused size skips the read-back of later writes, which is right
+    // for a size and wrong for a hide.
+    let (mut t, h) = two_and_one();
+    let id = t.r.by_handle[&h[2]];
+    t.r.wins[id].stubborn_until = Some(t.now + super::STUBBORN_FOR);
+    t.r.wins[id].w.stubborn = Some(Size { w: W, h: 0.0 });
+    t.fake().set_behaviour(
+        h[2],
+        Behaviour {
+            drop_writes: 1,
+            ..Default::default()
+        },
+    );
+    t.ok("workspace 1");
+    let mons = [r(0.0, 0.0, W, H), r(W, 0.0, W, H)];
+    assert!(
+        is_parked(&t.frame(h[2]), &mons),
+        "bruno is hidden: {:?}",
+        t.frame(h[2])
+    );
+}
+
+/// A monitor with a menu bar: its visible area is not its whole frame,
+/// so only native fullscreen covers the whole frame.
+fn mon_bar(uuid: &str, x: f64) -> MonitorInfo {
+    MonitorInfo {
+        visible: Rect::new(x, 25.0, W, H - 25.0),
+        ..mon(uuid, x)
+    }
+}
+
+#[test]
+fn native_fullscreen_is_seen_although_the_app_no_longer_lists_the_window() {
+    // From the desktop, an app's window list leaves out a window on its
+    // own fullscreen Space. Looked up there, the window was never found:
+    // it stayed a tile the size of the monitor, a hole in the desktop,
+    // and the keys acted on a layout nobody could see.
+    let (f, h) = fake_with(
+        vec![mon_bar("m1", 0.0)],
+        &[win("com.a", "a", 0.0), win("com.b", "b", 400.0)],
+    );
+    let mut t = start(f, cfg(), None);
+    // The frame event comes while a write of ours is still being checked
+    // (the app has not answered it yet).
+    t.focus(h[0]);
+    t.fake().set_behaviour(
+        h[0],
+        Behaviour {
+            drop_writes: 1,
+            ..Default::default()
+        },
+    );
+    let (_, o) =
+        t.r.handle_request(&["resize".into(), "width".into(), "+50".into()], t.now);
+    t.out.extend(o);
+    t.fake()
+        .set_native_fullscreen(h[0], true, r(0.0, 0.0, W, H));
+    t.pump();
+    let id = t.r.by_handle[&h[0]];
+    assert_eq!(
+        t.r.wins[id].w.kind,
+        WindowKind::NativeFullscreen,
+        "seen on the event, not seconds later on a rescan"
+    );
+    t.settle();
+    assert_eq!(
+        t.frame(h[1]),
+        r(0.0, 25.0, W, H - 25.0),
+        "b has the desktop"
+    );
+    // Behind the fullscreen Space, b is off screen; that is not hidden.
+    t.elapse(super::APP_SCAN_EVERY);
+    t.elapse(super::APP_SCAN_EVERY);
+    t.elapse(super::APP_SCAN_EVERY);
+    assert!(!t.r.wins[t.r.by_handle[&h[1]]].w.hidden, "b is not hidden");
+    t.fake()
+        .set_native_fullscreen(h[0], false, r(100.0, 100.0, 300.0, 300.0));
+    t.settle();
+    assert_eq!(t.r.wins[id].w.kind, WindowKind::Tiled);
+    assert_eq!(t.order().len(), 2);
+}
+
+#[test]
+fn a_missed_fullscreen_event_is_caught_on_the_rescan() {
+    let (f, h) = fake_with(
+        vec![mon_bar("m1", 0.0)],
+        &[win("com.a", "a", 0.0), win("com.b", "b", 400.0)],
+    );
+    let mut t = start(f, cfg(), None);
+    t.fake()
+        .set_native_fullscreen(h[0], true, r(0.0, 0.0, W, H));
+    // The move and resize events never arrive.
+    t.fake().take_events();
+    let id = t.r.by_handle[&h[0]];
+    t.r.wins[id].w.frame = r(0.0, 0.0, W, H);
+    t.elapse(super::APP_SCAN_EVERY);
+    t.settle();
+    assert_eq!(t.r.wins[id].w.kind, WindowKind::NativeFullscreen);
+    assert_eq!(t.frame(h[1]), r(0.0, 25.0, W, H - 25.0));
+}
+
+#[test]
+fn keys_act_from_a_native_fullscreen_window() {
+    // Focus on a window in native fullscreen: a direction found no
+    // neighbour on its own Space and every key looked dead.
+    let (f, h) = fake_with(
+        vec![mon_bar("m1", 0.0)],
+        &[win("com.a", "a", 0.0), win("com.b", "b", 400.0)],
+    );
+    let mut t = start(f, cfg(), None);
+    t.fake()
+        .set_native_fullscreen(h[0], true, r(0.0, 0.0, W, H));
+    t.settle();
+    t.focus(h[0]);
+    assert_eq!(t.focused(), Some(h[0]));
+    t.calls();
+    t.ok("focus left");
+    assert_eq!(t.focused(), Some(h[1]), "back to the workspace's tile");
+    assert!(t.calls().contains(&FakeCall::Raise(h[1])));
+    // `workspace 1` is a no-op on the desktop; from fullscreen it brings
+    // the desktop back.
+    t.focus(h[0]);
+    t.calls();
+    t.ok("workspace 1");
+    assert!(t.calls().contains(&FakeCall::Raise(h[1])));
+}
+
+#[test]
+fn a_hidden_window_leaves_the_layout_and_rejoins_when_shown() {
+    // Cmd-H, or Teams' close button that only puts the window away: no
+    // AX event says so, the window server still lists it, and as a tile
+    // it was a hole half the monitor wide.
+    let (mut t, h) = setup(
+        vec![mon_bar("m1", 0.0)],
+        &[
+            win("com.outlook", "outlook", 0.0),
+            win("com.teams", "teams", 400.0),
+        ],
+    );
+    t.fake().set_hidden(h[1], true);
+    t.elapse(super::APP_SCAN_EVERY);
+    assert_eq!(t.frame(h[0]).w, 500.0, "one look is not enough");
+    t.elapse(super::APP_SCAN_EVERY);
+    t.settle();
+    assert_eq!(
+        t.frame(h[0]),
+        r(0.0, 25.0, W, H - 25.0),
+        "outlook has the monitor"
+    );
+    assert_eq!(t.order(), vec!["outlook"]);
+    let listed = t.run("list-windows --all").stdout;
+    assert!(
+        listed
+            .lines()
+            .any(|l| l.contains("teams") && l.ends_with(" hidden")),
+        "{listed}"
+    );
+    t.fake().set_hidden(h[1], false);
+    t.elapse(super::APP_SCAN_EVERY);
+    t.settle();
+    assert_eq!(t.order().len(), 2);
+    assert_eq!(t.frame(h[0]).w, 500.0);
+    // Cmd-Tab to it brings it back at once.
+    t.fake().set_hidden(h[1], true);
+    t.elapse(super::APP_SCAN_EVERY);
+    t.elapse(super::APP_SCAN_EVERY);
+    t.settle();
+    assert_eq!(t.order(), vec!["outlook"]);
+    t.fake().set_hidden(h[1], false);
+    t.focus(h[1]);
+    assert_eq!(t.order().len(), 2);
+    assert_eq!(t.frame(h[1]).w, 500.0);
+}
+
+#[test]
+fn the_log_names_apps_by_bundle_and_never_carries_titles_or_typing() {
+    // A title is a document name, a URL, a mail subject; a key passed
+    // through is the user's typing. Neither belongs in a log file.
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+    #[derive(Clone, Default)]
+    struct Buf(Arc<Mutex<Vec<u8>>>);
+    impl Write for Buf {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let buf = Buf::default();
+    let sink = buf.clone();
+    let sub = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_ansi(false)
+        .with_writer(move || sink.clone())
+        .finish();
+    tracing::subscriber::with_default(sub, || {
+        let (mut t, h) = setup(
+            vec![mon_bar("m1", 0.0)],
+            &[
+                win("com.outlook", "Re: offer letter", 0.0),
+                win("com.teams", "Standup with the board", 400.0),
+            ],
+        );
+        t.fake().set_hidden(h[1], true);
+        t.elapse(super::APP_SCAN_EVERY);
+        t.elapse(super::APP_SCAN_EVERY);
+        t.fake().set_hidden(h[1], false);
+        t.elapse(super::APP_SCAN_EVERY);
+        t.key(down(K_X, Mods::default()));
+        t.key(down(K_H, alt()));
+        t.drain();
+    });
+    let log = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+    assert!(log.contains("com.teams"), "{log}");
+    for secret in ["offer letter", "Standup", "keycode: 7"] {
+        assert!(!log.contains(secret), "{secret} in:\n{log}");
+    }
+    assert!(
+        log.contains("keycode: 4"),
+        "our own chord is still traced:\n{log}"
+    );
+}
+
+#[test]
+fn live_restore_finds_a_missed_window_of_a_running_app() {
+    // Outlook shows its Inbox again without a create event. Matched only
+    // against the windows already managed, the Inbox's slot waited out
+    // the timeout and the neighbour then took the whole monitor.
+    let (mut t, h) = setup(
+        vec![mon("m1", 0.0)],
+        &[
+            win("com.outlook", "Inbox", 0.0),
+            win("com.shell", "shell", 400.0),
+        ],
+    );
+    let snap = t.r.snapshot();
+    let pid = t.r.wins[t.r.by_handle[&h[0]]].w.pid;
+    t.fake().remove_window(h[0]);
+    t.settle();
+    assert_eq!(t.order(), ["shell"]);
+    t.fake()
+        .add_window(pid, "Inbox", r(0.0, 100.0, 300.0, 300.0));
+    t.fake().take_events();
+    let o = t.r.restore(snap, t.now);
+    t.out.extend(o);
+    t.settle();
+    assert_eq!(t.order(), ["Inbox", "shell"]);
+    t.elapse(Duration::from_secs(61));
+    assert_eq!(t.order(), ["Inbox", "shell"], "nothing left to give up on");
+}
+
+#[test]
+fn a_hidden_window_shown_during_a_restore_takes_its_slot() {
+    // Teams' close button only puts the window away. Out of the layout
+    // when the profile was restored, it came back after the focused
+    // window, its saved slot expired, and the split was lost.
+    let (mut t, h) = setup(
+        vec![mon_bar("m1", 0.0)],
+        &[
+            win("com.teams", "teams", 0.0),
+            win("com.outlook", "outlook", 400.0),
+        ],
+    );
+    let snap = t.r.snapshot();
+    t.fake().set_hidden(h[0], true);
+    t.elapse(super::APP_SCAN_EVERY);
+    t.elapse(super::APP_SCAN_EVERY);
+    t.settle();
+    assert_eq!(t.order(), ["outlook"]);
+    let o = t.r.restore(snap, t.now);
+    t.out.extend(o);
+    t.settle();
+    assert_eq!(t.order(), ["?", "outlook"], "teams' slot waits for it");
+    t.fake().set_hidden(h[0], false);
+    t.elapse(super::APP_SCAN_EVERY);
+    t.settle();
+    assert_eq!(t.order(), ["teams", "outlook"]);
+    assert!(t.r.restore.is_none(), "the session is done");
+}
+
+/// a and b tile workspace 1; c is alone on workspace 2; a goes native
+/// fullscreen while focused.
+fn native_fullscreen_on_ws1() -> (T, Vec<WindowHandle>) {
+    let (f, h) = fake_with(
+        vec![mon_bar("m1", 0.0)],
+        &[
+            win("com.a", "a", 0.0),
+            win("com.b", "b", 400.0),
+            win("com.c", "c", 600.0),
+        ],
+    );
+    let mut t = start(f, cfg(), None);
+    t.focus(h[2]);
+    t.ok("move-node-to-workspace 2");
+    t.ok("workspace 1");
+    t.focus(h[0]);
+    t.fake()
+        .set_native_fullscreen(h[0], true, r(0.0, 0.0, W, H));
+    t.settle();
+    assert_eq!(
+        t.r.wins[t.r.by_handle[&h[0]]].w.kind,
+        WindowKind::NativeFullscreen
+    );
+    (t, h)
+}
+
+#[test]
+fn coming_back_to_a_workspace_brings_its_fullscreen_window_back() {
+    // From a's fullscreen Space to workspace 2 and back: b was raised
+    // instead, the desktop came forward, and only the mouse found a.
+    let (mut t, h) = native_fullscreen_on_ws1();
+    t.ok("workspace 2");
+    assert_eq!(t.focused(), Some(h[2]));
+    t.calls();
+    t.ok("workspace 1");
+    assert_eq!(t.focused(), Some(h[0]));
+    let calls = t.calls();
+    assert!(calls.contains(&FakeCall::Raise(h[0])), "{calls:?}");
+    assert!(!calls.contains(&FakeCall::Raise(h[1])), "{calls:?}");
+    // Going to the desktop from fullscreen still works, and once a tile
+    // was focused, the workspace's front is that tile.
+    t.ok("workspace 1");
+    assert_eq!(t.focused(), Some(h[1]));
+    t.ok("workspace 2");
+    t.calls();
+    t.ok("workspace 1");
+    assert_eq!(t.focused(), Some(h[1]));
+    assert!(!t.calls().contains(&FakeCall::Raise(h[0])));
+}
+
+#[test]
+fn a_fullscreen_space_sliding_in_does_not_hand_focus_to_the_window_left() {
+    // Cmd-Tab to an app on its fullscreen Space: for the moment the Space
+    // takes to slide in, the window server's front window is still the
+    // tile left behind. Taken for focus, the next chord moved that tile.
+    let (mut t, h) = native_fullscreen_on_ws1();
+    t.ok("workspace 2");
+    assert_eq!(t.focused(), Some(h[2]));
+    t.fake().activate_mid_space_switch(h[0]);
+    t.settle();
+    assert_eq!(t.focused(), Some(h[0]));
+}
+
+#[test]
+fn moving_a_fullscreen_window_brings_it_out_onto_the_workspace() {
+    // Its workspace's name changed and nothing on screen did: the window
+    // stayed on its fullscreen Space.
+    let (mut t, h) = native_fullscreen_on_ws1();
+    t.calls();
+    t.ok("move-node-to-workspace 2");
+    assert!(t.calls().contains(&FakeCall::SetFullscreen(h[0], false)));
+    let id = t.r.by_handle[&h[0]];
+    assert_eq!(t.r.wins[id].w.kind, WindowKind::Tiled);
+    assert_eq!(t.r.ws_name(t.r.wins[id].ws), "2");
+    assert!(
+        is_parked(&t.frame(h[0]), &[r(0.0, 0.0, W, H)]),
+        "on a hidden workspace"
+    );
+    assert_eq!(t.order(), ["b"]);
+    t.ok("workspace 2");
+    assert_eq!(t.order(), ["c", "a"]);
+    assert_eq!(t.frame(h[0]).w, 500.0);
+}
+
+#[test]
+fn moving_a_fullscreen_window_and_following_it_keeps_it_focused() {
+    let (mut t, h) = native_fullscreen_on_ws1();
+    t.ok("move-node-to-workspace --focus-follows-window 2");
+    assert_eq!(t.focused(), Some(h[0]));
+    assert_eq!(t.order(), ["c", "a"]);
+}
+
+#[test]
+fn a_window_shown_without_a_create_event_is_picked_up() {
+    // Outlook brings its Inbox back without a create event; a window
+    // on the desktop is missed by a scan made from a fullscreen Space.
+    // Nothing looked for either again: the window stayed unmanaged, and
+    // no key reached it.
+    let (mut t, h) = setup(vec![mon("m1", 0.0)], &[win("com.outlook", "mail", 0.0)]);
+    let pid = t.r.wins[t.r.by_handle[&h[0]]].w.pid;
+    let inbox = t
+        .fake()
+        .add_window(pid, "Inbox", r(400.0, 100.0, 300.0, 300.0));
+    t.fake().take_events();
+    t.elapse(super::APP_SCAN_EVERY);
+    assert!(
+        !t.r.by_handle.contains_key(&inbox),
+        "one sighting: its create event may still be on its way"
+    );
+    t.elapse(super::APP_SCAN_EVERY);
+    t.settle();
+    assert_eq!(t.order(), ["mail", "Inbox"]);
+    assert_eq!(t.frame(inbox).w, 500.0);
+}
+
+#[test]
+fn an_app_is_asked_once_about_a_window_that_is_not_ours() {
+    let (mut t, h) = setup(vec![mon("m1", 0.0)], &[win("com.a", "a", 0.0)]);
+    let pid = t.r.wins[t.r.by_handle[&h[0]]].w.pid;
+    let panel = t.fake().add_panel(pid, r(400.0, 100.0, 200.0, 100.0));
+    t.settle();
+    assert!(!t.r.by_handle.contains_key(&panel));
+    let before = t.fake().window_scans();
+    for _ in 0..5 {
+        t.elapse(super::APP_SCAN_EVERY);
+    }
+    assert_eq!(t.fake().window_scans() - before, 1);
+}
+
+// ---- the window server's word on where a window is ---------------------------
+
+#[test]
+fn a_window_back_on_screen_without_a_word_is_hidden_again() {
+    // Chrome in front of one of workspace 1's two tiles after a switch:
+    // its hide was answered and read back as done, and it was on screen
+    // all the same. Nothing looked again until the next switch.
+    let (mut t, h) = two_and_one();
+    t.ok("workspace 1");
+    let mons = [r(0.0, 0.0, W, H), r(W, 0.0, W, H)];
+    assert!(is_parked(&t.frame(h[2]), &mons));
+    t.fake().move_silently(h[2], r(0.0, 0.0, W, H));
+    t.elapse(super::APP_SCAN_EVERY);
+    t.settle();
+    assert!(
+        is_parked(&t.frame(h[2]), &mons),
+        "bruno is hidden again: {:?}",
+        t.frame(h[2])
+    );
+    // And the other way: a tile of the workspace showing that is parked.
+    let parked = t.frame(h[2]);
+    t.fake().move_silently(h[0], parked);
+    t.elapse(super::APP_SCAN_EVERY);
+    t.settle();
+    assert_eq!(t.frame(h[0]), r(0.0, 0.0, 500.0, H), "outlook is back");
+}
+
+// ---- native fullscreen across a save, a restore and a change of desk ---------
+
+fn saved_titles(s: &SavedState, ws: &str) -> Vec<String> {
+    fn walk(n: &SavedNode, out: &mut Vec<String>) {
+        match n {
+            SavedNode::Window { window, .. } => out.push(window.title.clone()),
+            SavedNode::Container { children, .. } => children.iter().for_each(|c| walk(c, out)),
+        }
+    }
+    let mut out = Vec::new();
+    for m in &s.monitors {
+        for w in m.workspaces.iter().filter(|w| w.name == ws) {
+            walk(&w.root, &mut out);
+        }
+    }
+    out
+}
+
+#[test]
+fn a_fullscreen_window_is_saved_and_a_restore_brings_it_out_into_its_slot() {
+    // Saved while a was in fullscreen, the profile had never heard of
+    // it; restored, a stayed on a Space of its own, wherever macOS had
+    // put that.
+    let (mut t, h) = native_fullscreen_on_ws1();
+    let snap = t.r.snapshot();
+    assert_eq!(saved_titles(&snap, "1"), ["b", "a"]);
+    t.ok("workspace 2");
+    t.calls();
+    let out = t.r.restore(snap, t.now);
+    t.out.extend(out);
+    t.settle();
+    assert!(t.calls().contains(&FakeCall::SetFullscreen(h[0], false)));
+    let id = t.r.by_handle[&h[0]];
+    assert_eq!(t.r.wins[id].w.kind, WindowKind::Tiled);
+    assert_eq!(t.visible_name("m1"), "1");
+    assert_eq!(t.frame(h[1]), r(0.0, 25.0, 500.0, H - 25.0));
+    assert_eq!(t.frame(h[0]), r(500.0, 25.0, 500.0, H - 25.0));
+    assert!(t.r.restore.is_none(), "nothing is still waited for");
+}
+
+#[test]
+fn a_change_of_desk_brings_fullscreen_windows_onto_the_desktop() {
+    // Undocked with c in fullscreen on the monitor that left: its Space
+    // went somewhere only Mission Control finds, and the desk's layout
+    // had no slot for it when the dock came back.
+    let (mut t, h) = setup(
+        vec![mon("m1", 0.0), mon("m2", W)],
+        &[win("com.a", "a", 0.0), win("com.c", "c", 1200.0)],
+    );
+    let home = tatami_state::desk_id_of(&["m1", "m2"]);
+    t.focus(h[1]);
+    // (Alone on a monitor with no menu bar its frame does not change;
+    // the rescan sees it.)
+    t.fake().set_native_fullscreen(h[1], true, r(W, 0.0, W, H));
+    t.elapse(super::APP_SCAN_EVERY);
+    t.settle();
+    let c = t.r.by_handle[&h[1]];
+    assert_eq!(t.r.wins[c].w.kind, WindowKind::NativeFullscreen);
+    t.calls();
+
+    t.elapse(super::DESK_FILE_AFTER);
+    t.replug(vec![mon("m1", 0.0)]);
+    assert!(t.calls().contains(&FakeCall::SetFullscreen(h[1], false)));
+    assert_eq!(t.r.wins[c].w.kind, WindowKind::Tiled);
+    assert_eq!(t.frame(h[0]), r(0.0, 0.0, 500.0, H));
+    assert_eq!(t.frame(h[1]), r(500.0, 0.0, 500.0, H), "c is a tile on m1");
+    let filed = t
+        .out
+        .iter()
+        .find_map(|o| match o {
+            Outcome::DeskChanged { from, saved, .. } if from == &home => saved.clone(),
+            _ => None,
+        })
+        .expect("desk change filed");
+    assert_eq!(filed.monitors[1].workspaces.len(), 1);
+    assert_eq!(
+        filed.monitors[1].workspaces[0].root.window_count(),
+        1,
+        "c is filed where it was"
+    );
+
+    // Docked again, in fullscreen again (on m1 this time), behind a lock:
+    // the first ask is not answered. The slot waits.
+    t.fake()
+        .set_native_fullscreen(h[1], true, r(0.0, 0.0, W, H));
+    t.settle();
+    assert_eq!(t.r.wins[c].w.kind, WindowKind::NativeFullscreen);
+    t.fake().set_behaviour(
+        h[1],
+        Behaviour {
+            invalid: 4,
+            ..Default::default()
+        },
+    );
+    t.replug(vec![mon("m1", 0.0), mon("m2", W)]);
+    let out = t.r.restore_desk(*filed, t.now);
+    t.out.extend(out);
+    t.settle();
+    assert_eq!(t.r.wins[c].w.kind, WindowKind::NativeFullscreen);
+    assert_eq!(t.frame(h[0]), r(0.0, 0.0, W, H), "a has m1");
+    assert!(t.r.restore.is_some(), "c's slot is kept");
+    for _ in 0..3 {
+        t.elapse(super::APP_SCAN_EVERY);
+        t.settle();
+    }
+    assert_eq!(t.r.wins[c].w.kind, WindowKind::Tiled);
+    assert_eq!(t.frame(h[1]), r(W, 0.0, W, H), "c is back on m2");
+    assert!(t.r.restore.is_none());
+}
+
+#[test]
+fn a_window_that_will_not_leave_fullscreen_gives_its_slot_up() {
+    let (mut t, h) = native_fullscreen_on_ws1();
+    let snap = t.r.snapshot();
+    t.fake().set_behaviour(
+        h[0],
+        Behaviour {
+            invalid: u8::MAX,
+            ..Default::default()
+        },
+    );
+    let out = t.r.restore(snap, t.now);
+    t.out.extend(out);
+    t.settle();
+    assert!(t.r.restore.is_some());
+    for _ in 0..=super::LEAVE_FULLSCREEN_TRIES {
+        t.elapse(super::APP_SCAN_EVERY);
+        t.settle();
+    }
+    assert!(t.r.restore.is_none(), "the slot is not kept for ever");
+    assert_eq!(
+        t.frame(h[1]),
+        r(0.0, 25.0, W, H - 25.0),
+        "b has the desktop"
+    );
 }

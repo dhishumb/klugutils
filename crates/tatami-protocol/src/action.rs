@@ -73,25 +73,40 @@ pub enum Layout {
     VTiles,
     HAccordion,
     VAccordion,
+    /// dwm's master and stack: the first child takes `ratio` of the width,
+    /// the rest share a column beside it.
+    HMaster,
+    /// Master on top, the rest in a row beneath it.
+    VMaster,
 }
 
 impl Layout {
+    /// The axis the children are split along: for a master layout, the
+    /// one between the master and the stack.
     pub fn axis(self) -> crate::geom::Axis {
         match self {
-            Layout::HTiles | Layout::HAccordion => crate::geom::Axis::H,
-            Layout::VTiles | Layout::VAccordion => crate::geom::Axis::V,
+            Layout::HTiles | Layout::HAccordion | Layout::HMaster => crate::geom::Axis::H,
+            Layout::VTiles | Layout::VAccordion | Layout::VMaster => crate::geom::Axis::V,
         }
+    }
+    pub fn is_tiles(self) -> bool {
+        matches!(self, Layout::HTiles | Layout::VTiles)
     }
     pub fn is_accordion(self) -> bool {
         matches!(self, Layout::HAccordion | Layout::VAccordion)
     }
+    pub fn is_master(self) -> bool {
+        matches!(self, Layout::HMaster | Layout::VMaster)
+    }
     pub fn with_axis(self, axis: crate::geom::Axis) -> Layout {
         use crate::geom::Axis::*;
-        match (self.is_accordion(), axis) {
-            (false, H) => Layout::HTiles,
-            (false, V) => Layout::VTiles,
-            (true, H) => Layout::HAccordion,
-            (true, V) => Layout::VAccordion,
+        match (self, axis) {
+            (Layout::HTiles | Layout::VTiles, H) => Layout::HTiles,
+            (Layout::HTiles | Layout::VTiles, V) => Layout::VTiles,
+            (Layout::HAccordion | Layout::VAccordion, H) => Layout::HAccordion,
+            (Layout::HAccordion | Layout::VAccordion, V) => Layout::VAccordion,
+            (Layout::HMaster | Layout::VMaster, H) => Layout::HMaster,
+            (Layout::HMaster | Layout::VMaster, V) => Layout::VMaster,
         }
     }
     pub fn name(self) -> &'static str {
@@ -100,6 +115,8 @@ impl Layout {
             Layout::VTiles => "v_tiles",
             Layout::HAccordion => "h_accordion",
             Layout::VAccordion => "v_accordion",
+            Layout::HMaster => "h_master",
+            Layout::VMaster => "v_master",
         }
     }
 }
@@ -119,6 +136,7 @@ pub enum LayoutArg {
     Tiling,
     Tiles,
     Accordion,
+    Master,
     Horizontal,
     Vertical,
     Exact(Layout),
@@ -131,12 +149,15 @@ impl LayoutArg {
             "tiling" => LayoutArg::Tiling,
             "tiles" => LayoutArg::Tiles,
             "accordion" => LayoutArg::Accordion,
+            "master" => LayoutArg::Master,
             "horizontal" => LayoutArg::Horizontal,
             "vertical" => LayoutArg::Vertical,
             "h_tiles" => LayoutArg::Exact(Layout::HTiles),
             "v_tiles" => LayoutArg::Exact(Layout::VTiles),
             "h_accordion" => LayoutArg::Exact(Layout::HAccordion),
             "v_accordion" => LayoutArg::Exact(Layout::VAccordion),
+            "h_master" => LayoutArg::Exact(Layout::HMaster),
+            "v_master" => LayoutArg::Exact(Layout::VMaster),
             _ => return None,
         })
     }
@@ -848,6 +869,10 @@ mod tests {
         assert_eq!(
             p("layout h_accordion"),
             Action::Layout(vec![LayoutArg::Exact(Layout::HAccordion)])
+        );
+        assert_eq!(
+            p("layout master v_master"),
+            Action::Layout(vec![LayoutArg::Master, LayoutArg::Exact(Layout::VMaster)])
         );
         assert_eq!(p("fullscreen"), Action::Fullscreen(Toggle::Toggle));
         assert_eq!(p("fullscreen on"), Action::Fullscreen(Toggle::On));

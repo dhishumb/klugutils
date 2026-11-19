@@ -11,6 +11,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
+use tatami_protocol::Layout;
+
 use tatami_protocol::{IpcEvent, Rect};
 use tatami_state::{
     MatchInput, STATE_VERSION, SavedFloating, SavedMonitor, SavedNode, SavedState, SavedWindow,
@@ -34,6 +36,9 @@ pub(super) struct Spec {
     focus: bool,
     /// Bundle id, or app name for apps without one.
     key: String,
+    /// Kept for this window, which is leaving native fullscreen: no
+    /// other window takes the slot and no deadline prunes it.
+    held: Option<WindowId>,
 }
 
 #[derive(Debug, Default)]
@@ -73,7 +78,7 @@ impl RestoreSession {
     /// Best-scoring spec for a live window; ties go to the earliest spec.
     fn best(&self, input: &MatchInput<'_>) -> Option<u32> {
         let mut best: Option<(u32, u32)> = None;
-        for (&id, s) in &self.specs {
+        for (&id, s) in self.specs.iter().filter(|(_, s)| s.held.is_none()) {
             if let Some(sc) = score(&s.saved, input)
                 && best.is_none_or(|(b, _)| sc > b)
             {
@@ -107,7 +112,13 @@ impl<P: Platform> Reactor<P> {
     /// match nothing on their monitor's visible workspace.
     pub fn restore(&mut self, saved: SavedState, now: Instant) -> Vec<Outcome> {
         self.now = now;
-        self.restore_inner(saved, true);
+        // Every running app is asked for its windows first: one shown
+        // without a create event (Outlook bringing its Inbox back) was
+        // never managed, its slot waited out the timeout, and the
+        // neighbour then took the whole monitor. (A start has just
+        // scanned.)
+        self.rescan();
+        self.restore_inner(saved, true, true);
         self.finish()
     }
 
@@ -117,7 +128,7 @@ impl<P: Platform> Reactor<P> {
     /// back by coming home.
     pub fn restore_desk(&mut self, saved: SavedState, now: Instant) -> Vec<Outcome> {
         self.now = now;
-        self.restore_inner(saved, false);
+        self.restore_inner(saved, false, true);
         self.finish()
     }
 
@@ -181,9 +192,32 @@ impl<P: Platform> Reactor<P> {
                 })
             }));
         }
+        // A window in native fullscreen is on no tree, and left out it
+        // was a window the layout had never heard of when it came back:
+        // it is saved as a tile of its workspace, which is what a
+        // restore makes of it.
+        let mut root = self.save_node(w.root);
+        let held = |id: WindowId| {
+            self.restore
+                .as_ref()
+                .is_some_and(|s| s.specs.values().any(|sp| sp.held == Some(id)))
+        };
+        if let SavedNode::Container { children, .. } = &mut root {
+            children.extend(
+                self.wins
+                    .iter()
+                    .filter(|(id, m)| {
+                        m.ws == ws && m.w.kind == WindowKind::NativeFullscreen && !held(*id)
+                    })
+                    .map(|(id, _)| SavedNode::Window {
+                        weight: 1.0,
+                        window: self.saved_window(id),
+                    }),
+            );
+        }
         SavedWorkspace {
             name: self.ws_name(ws).to_string(),
-            root: self.save_node(w.root),
+            root,
             floating,
             focused,
         }
@@ -198,6 +232,7 @@ impl<P: Platform> Reactor<P> {
             } => SavedNode::Container {
                 layout: *layout,
                 weight,
+                ratio: node.ratio,
                 children: children.iter().map(|&c| self.save_node(c)).collect(),
             },
             NodeKind::Leaf(Leaf::Window(id)) => SavedNode::Window {
@@ -286,9 +321,11 @@ impl<P: Platform> Reactor<P> {
             SavedNode::Container {
                 layout,
                 weight,
+                ratio,
                 children,
             } => {
                 let c = self.tree.push_container(parent, *layout, *weight);
+                self.tree.set_ratio(c, *ratio);
                 for ch in children {
                     self.build(c, ch, ws, focus, idx, session);
                 }
@@ -306,6 +343,7 @@ impl<P: Platform> Reactor<P> {
                         float: None,
                         focus: focus == Some(*idx),
                         key: spec_key(window),
+                        held: None,
                     },
                 );
                 *idx += 1;
@@ -317,7 +355,43 @@ impl<P: Platform> Reactor<P> {
     /// `launch`, missing apps are launched (per `restore.launch_apps`) and
     /// their windows waited for; without, unmatched slots are dropped at
     /// the next tick.
-    pub(super) fn restore_inner(&mut self, saved: SavedState, launch: bool) -> bool {
+    /// The layout a restored workspace root takes. A plain row of
+    /// windows saved as tiles is what every layout looked like before the
+    /// master default; with a master layout as the default, such a row
+    /// comes back as master and stack, so a desk or profile filed under
+    /// the old default converts on its own. Anything nested, or a tiles
+    /// default, is restored as saved.
+    fn restored_root_layout(&self, saved: Layout, children: &[SavedNode]) -> Layout {
+        let default = self.cfg.layout.default;
+        let flat = children
+            .iter()
+            .all(|c| matches!(c, SavedNode::Window { .. }));
+        if default.is_master() && saved.is_tiles() && flat {
+            default
+        } else {
+            saved
+        }
+    }
+
+    /// Drop every placeholder now and end the session: a daemon adopting
+    /// a hot-swap manifest knows the layout is milliseconds old, so a
+    /// window it does not find is gone, not on its way.
+    pub fn forget_pending(&mut self) {
+        let now = self.now;
+        if let Some(s) = self.restore.as_mut() {
+            for d in s.deadlines.values_mut() {
+                *d = now;
+            }
+        }
+        self.expire_restore();
+    }
+
+    ///
+    /// With `out`, windows in native fullscreen are asked onto the
+    /// desktop and their slots kept for them (a profile, a desk); without
+    /// (a start, where nothing moved) they stay in fullscreen and only
+    /// take their saved workspace.
+    pub(super) fn restore_inner(&mut self, saved: SavedState, launch: bool, out: bool) -> bool {
         if saved.model != self.model_name() {
             tracing::warn!(
                 saved = %saved.model,
@@ -354,9 +428,14 @@ impl<P: Platform> Reactor<P> {
                 let mut idx = 0;
                 match &sw.root {
                     SavedNode::Container {
-                        layout, children, ..
+                        layout,
+                        ratio,
+                        children,
+                        ..
                     } if self.tree.children(root).is_empty() => {
-                        self.tree.set_layout(root, *layout);
+                        self.tree
+                            .set_layout(root, self.restored_root_layout(*layout, children));
+                        self.tree.set_ratio(root, *ratio);
                         for c in children {
                             self.build(root, c, ws, sw.focused, &mut idx, &mut session);
                         }
@@ -376,6 +455,7 @@ impl<P: Platform> Reactor<P> {
                             float: Some(f.frame),
                             focus: false,
                             key: spec_key(&f.window),
+                            held: None,
                         },
                     );
                 }
@@ -388,9 +468,16 @@ impl<P: Platform> Reactor<P> {
         cands.extend(
             self.wins
                 .iter()
-                .filter(|(_, m)| m.w.kind == WindowKind::Floating && !m.w.minimized)
+                .filter(|(_, m)| m.w.kind == WindowKind::Floating && !m.w.away())
                 .map(|(id, _)| id),
         );
+        let natives: Vec<WindowId> = self
+            .wins
+            .iter()
+            .filter(|(_, m)| m.w.kind == WindowKind::NativeFullscreen && !m.w.minimized)
+            .map(|(id, _)| id)
+            .collect();
+        cands.extend(&natives);
         let mut pairs: Vec<(u32, u32, usize)> = Vec::new();
         for (ci, &id) in cands.iter().enumerate() {
             let input = match_input(&self.wins[id].w);
@@ -413,7 +500,16 @@ impl<P: Platform> Reactor<P> {
                 continue;
             }
             used[ci] = true;
-            self.fill_spec(cands[ci], sid);
+            if self.wins[cands[ci]].w.kind == WindowKind::NativeFullscreen {
+                self.hold_spec(cands[ci], sid, out);
+            } else {
+                self.fill_spec(cands[ci], sid);
+            }
+        }
+        if out {
+            for id in natives {
+                self.leave_fullscreen(id);
+            }
         }
         for (ci, &(id, mon)) in loose.iter().enumerate() {
             if used[ci] {
@@ -452,7 +548,7 @@ impl<P: Platform> Reactor<P> {
             } else {
                 self.now
             };
-            for sp in s.specs.values() {
+            for sp in s.specs.values().filter(|sp| sp.held.is_none()) {
                 s.deadlines.insert(sp.key.clone(), deadline);
             }
         }
@@ -491,11 +587,83 @@ impl<P: Platform> Reactor<P> {
             }
         }
         for b in want {
+            // Always on the record: an app the user did not start must
+            // be traceable to the restore that started it.
+            tracing::info!(bundle = %b, "restore: launching");
             if let Err(e) = self.p.launch(&b) {
                 tracing::warn!(bundle = %b, "restore: launch failed: {e}");
             }
             s.launched.insert(b);
         }
+    }
+
+    /// A window in native fullscreen matched a spec: it takes the spec's
+    /// workspace now. With `keep` the slot waits for it to reach the
+    /// desktop; without, the window is staying where it is and the slot
+    /// goes.
+    fn hold_spec(&mut self, id: WindowId, sid: u32, keep: bool) {
+        let Some(s) = self.restore.as_mut() else {
+            return;
+        };
+        let Some(spec) = s.specs.get_mut(&sid) else {
+            return;
+        };
+        let (ws, leaf) = (spec.ws, spec.leaf);
+        if keep {
+            spec.held = Some(id);
+        } else {
+            s.specs.remove(&sid);
+            if let Some(l) = leaf
+                && self.tree.contains(l)
+            {
+                let root = self.tree.root_of(l);
+                self.tree.remove_leaf(l);
+                self.tree.normalize(root);
+            }
+        }
+        let from = std::mem::replace(&mut self.wins[id].ws, ws);
+        if from != ws
+            && let Some(w) = self.workspaces.get_mut(from)
+            && w.native == Some(id)
+        {
+            w.native = None;
+        }
+    }
+
+    /// The slot kept for `id` is given up: the window is gone, or will
+    /// not leave fullscreen.
+    pub(super) fn drop_held(&mut self, id: WindowId) {
+        let Some(s) = self.restore.as_mut() else {
+            return;
+        };
+        let ids: Vec<u32> = s
+            .specs
+            .iter()
+            .filter(|(_, sp)| sp.held == Some(id))
+            .map(|(&i, _)| i)
+            .collect();
+        let mut touched: Vec<WorkspaceId> = Vec::new();
+        for i in ids {
+            let Some(sp) = s.specs.remove(&i) else {
+                continue;
+            };
+            if let Some(l) = sp.leaf
+                && self.tree.contains(l)
+            {
+                let root = self.tree.root_of(l);
+                self.tree.remove_leaf(l);
+                self.tree.normalize(root);
+            }
+            touched.push(sp.ws);
+        }
+        if touched.is_empty() {
+            return;
+        }
+        for ws in touched {
+            self.relayout(ws);
+        }
+        self.emit_restore();
+        self.dirty = true;
     }
 
     /// Put a window into a spec's slot (tiled placeholder or floating frame).
@@ -544,6 +712,14 @@ impl<P: Platform> Reactor<P> {
                 self.wins[id].w.kind = WindowKind::Tiled;
                 self.attach(id, ws, false);
             }
+            // Saved floating, but a tile now (a rule or the user's own
+            // `alt+t` would have it floating already): tiled. Layouts
+            // saved before 1.0 recorded windows floated on a launch-time
+            // answer, and honouring them re-floated a whole desk.
+            None if self.wins[id].w.kind != WindowKind::Floating => {
+                self.wins[id].w.kind = WindowKind::Tiled;
+                self.attach(id, ws, false);
+            }
             None => {
                 let area = self
                     .monitors
@@ -551,7 +727,6 @@ impl<P: Platform> Reactor<P> {
                     .map(|m| m.info.visible)
                     .unwrap_or_default();
                 let r = fit_into(spec.float.unwrap_or(self.wins[id].w.frame), &area);
-                self.wins[id].w.kind = WindowKind::Floating;
                 if self.model.is_visible(ws) {
                     self.request_frame(id, r);
                 } else {
@@ -579,7 +754,12 @@ impl<P: Platform> Reactor<P> {
         let Some(s) = &self.restore else {
             return false;
         };
-        let Some(sid) = s.best(&match_input(&self.wins[id].w)) else {
+        let held = s
+            .specs
+            .iter()
+            .find(|(_, sp)| sp.held == Some(id))
+            .map(|(&i, _)| i);
+        let Some(sid) = held.or_else(|| s.best(&match_input(&self.wins[id].w))) else {
             return false;
         };
         self.fill_spec(id, sid);
@@ -620,7 +800,7 @@ impl<P: Platform> Reactor<P> {
             let ids: Vec<u32> = s
                 .specs
                 .iter()
-                .filter(|(_, sp)| sp.key == k)
+                .filter(|(_, sp)| sp.key == k && sp.held.is_none())
                 .map(|(&i, _)| i)
                 .collect();
             for i in ids {

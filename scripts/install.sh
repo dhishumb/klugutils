@@ -12,8 +12,9 @@
 #             (or restart) the daemon, print the next steps. Safe to re-run.
 #
 #   --upgrade Binary-only — install and sign the binaries, move a running
-#             daemon onto the new build, and stop. No config or launchd
-#             changes.
+#             daemon onto the new build, and stop. No launchd changes; the
+#             config is touched only to move a template-default line along
+#             with a changed built-in default (migrate_config).
 #
 # A running tatamid is touched only when its binary changed, and then it
 # is hot-swapped: `tatami hot-swap` makes the daemon start the new binary
@@ -187,8 +188,11 @@ EOF
         warn "openssl pkcs12 failed — cert NOT created"; rm -rf "$tmpdir"; return 1
     fi
     local login_kc="$HOME/Library/Keychains/login.keychain-db"
-    if ! security import "$tmpdir/bundle.p12" -k "$login_kc" -P "$p12_pass" -A \
-            -T /usr/bin/codesign -T /usr/bin/security >/dev/null 2>&1; then
+    # codesign alone may use the key; it asks once ("Always Allow") on the
+    # first signing. Never -A: whatever this identity signs gets the
+    # Accessibility grant, so an app that can sign with it can take it.
+    if ! security import "$tmpdir/bundle.p12" -k "$login_kc" -P "$p12_pass" \
+            -T /usr/bin/codesign >/dev/null 2>&1; then
         warn "security import failed — cert NOT created"; rm -rf "$tmpdir"; return 1
     fi
     security add-trusted-cert -r trustRoot -p codeSign -k "$login_kc" "$tmpdir/cert.pem" >/dev/null 2>&1 \
@@ -341,7 +345,33 @@ start_daemon_by_hand() {
     ok "started tatamid (log: $STATE_DIR/log/tatamid.log)"
 }
 
+# A config seeded from an older template carries the old defaults as plain
+# lines, comment and all. When a built-in default moves (1.0 → dwm's
+# master and stack), those lines would pin the old behaviour for good, so
+# a line still wearing the template's own comment is moved along with the
+# default; a line the user rewrote is a choice and stays.
+migrate_config() {
+    local f="$1" changed=0
+    [[ -f "$f" ]] || return 0
+    if grep -qE '^default = "h_tiles" +# .*h_accordion' "$f"; then
+        sed -i '' -E 's|^default = "h_tiles" +# .*|default = "h_master"         # dwm: one master window, the rest stacked beside it; "h_tiles" for i3 columns|' "$f"
+        changed=1
+    fi
+    if grep -qE '^attach = "master" +# .*"stack" puts it atop the stack' "$f"; then
+        sed -i '' -E 's|^attach = "master" +# .*|attach = "stack"             # a new window goes to the top of the stack, the master stays; "master" makes it the master (dwm)|' "$f"
+        changed=1
+    fi
+    if grep -qE '^new_window = "own-workspace" +# .*"tile" opens it beside' "$f"; then
+        sed -i '' -E 's|^new_window = "own-workspace" +# .*|new_window = "tile"          # a new window joins the visible workspace; "own-workspace" gives it one of its own|' "$f"
+        changed=1
+    fi
+    if (( changed )); then
+        ok "moved $f to the current defaults (h_master, attach = \"stack\", new_window = \"tile\"); edit it back for i3"
+    fi
+}
+
 if [[ "$MODE" == "upgrade" ]]; then
+    migrate_config "$CONFIG_DIR/config.toml"
     restart_daemon
     case ":${PATH}:" in
         *":${BIN_DIR}:"*) ;;
@@ -358,6 +388,7 @@ fi
 mkdir -p "$CONFIG_DIR/keymaps" "$STATE_DIR/log"
 CONFIG_FILE="$CONFIG_DIR/config.toml"
 if [[ -f "$CONFIG_FILE" ]]; then
+    migrate_config "$CONFIG_FILE"
     info "$CONFIG_FILE already exists — leaving it alone"
 else
     "$BIN_DIR/tatami" config-template > "$CONFIG_FILE"

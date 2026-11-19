@@ -17,7 +17,7 @@ TMP=$(mktemp -d /tmp/tt-x11.XXXX)
 mkdir "$TMP/cfg"
 export DISPLAY=:97 TATAMI_SOCK=$TMP/sock TATAMI_STATE_DIR=$TMP/state TATAMI_CONFIG=$TMP/cfg/config.toml
 export RUST_LOG=${RUST_LOG:-debug}
-printf '[workspaces]\nnew_window = "tile"\n[info]\ncommand = "%s/scripts/sysinfo.sh"\n' "$ROOT" > "$TATAMI_CONFIG"
+printf '[layout]\ndefault = "h_tiles"\n[workspaces]\nnew_window = "tile"\n[info]\ncommand = "%s/scripts/sysinfo.sh"\n' "$ROOT" > "$TATAMI_CONFIG"
 
 Xvfb $DISPLAY -screen 0 2560x720x24 > "$TMP/xvfb.log" 2>&1 & XV=$!
 sleep 0.7

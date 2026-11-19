@@ -184,15 +184,36 @@ pub struct LayoutConfig {
     pub default: Layout,
     /// How much of each hidden accordion window peeks out, in points.
     pub accordion_padding: u32,
+    /// The master window's share of a master layout until it is resized.
+    pub master_ratio: f32,
+    /// Where a new window goes in a master layout.
+    pub attach: Attach,
 }
 
 impl Default for LayoutConfig {
     fn default() -> Self {
         LayoutConfig {
-            default: Layout::HTiles,
+            default: Layout::HMaster,
             accordion_padding: 30,
+            master_ratio: 0.55,
+            attach: Attach::default(),
         }
     }
+}
+
+/// Where a new window goes in a master layout. Elsewhere it opens after
+/// the focused tile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Attach {
+    /// It becomes the master; the old master goes to the top of the
+    /// stack (dwm's attach).
+    Master,
+    /// The top of the stack; the master stays (dwm's attachaside). The
+    /// default: a window that appears on its own, a test opening a file,
+    /// a link opening in the browser, must not take the master away.
+    #[default]
+    Stack,
 }
 
 /// Where a new window goes.
@@ -201,9 +222,9 @@ impl Default for LayoutConfig {
 pub enum NewWindow {
     /// Its own (lowest empty) workspace on its monitor, alone, so it fills
     /// the screen; tiling is a deliberate move into another workspace.
-    #[default]
     OwnWorkspace,
-    /// Beside the focused tile in the visible workspace, i3-style.
+    /// Into the visible workspace, as dwm and i3 do.
+    #[default]
     Tile,
 }
 
@@ -224,7 +245,7 @@ pub struct Workspaces {
     pub names: Vec<String>,
     /// Never garbage-collected when empty.
     pub persistent: Vec<String>,
-    /// `own-workspace` (default) or `tile`.
+    /// `tile` (default) or `own-workspace`.
     pub new_window: NewWindow,
     /// Shared model only, AeroSpace's syntax: `name = pattern` or
     /// `name = [patterns]`, a pattern being `main`, `secondary`, a 1-based
@@ -426,7 +447,15 @@ pub fn load(path: &Path) -> Result<Config, ConfigError> {
 pub static BUILTIN_RULES: std::sync::LazyLock<Vec<Rule>> = std::sync::LazyLock::new(builtin_rules);
 
 fn builtin_rules() -> Vec<Rule> {
-    [
+    let float = Rule {
+        app_id: None,
+        app_name_regex: None,
+        title_regex: None,
+        float: true,
+        workspace: None,
+        ignore: false,
+    };
+    let mut rules: Vec<Rule> = [
         "com.apple.systempreferences",
         "com.apple.calculator",
         "com.apple.archiveutility",
@@ -436,13 +465,16 @@ fn builtin_rules() -> Vec<Rule> {
     .into_iter()
     .map(|id| Rule {
         app_id: Some(id.to_string()),
-        app_name_regex: None,
-        title_regex: None,
-        float: true,
-        workspace: None,
-        ignore: false,
+        ..float.clone()
     })
-    .collect()
+    .collect();
+    // Every Chromium browser's picture-in-picture window is a standard
+    // window with this title; tiled, it took half a screen for a video.
+    rules.push(Rule {
+        title_regex: Some("^Picture in Picture$".to_string()),
+        ..float
+    });
+    rules
 }
 
 /// `$TATAMI_CONFIG`, else `$XDG_CONFIG_HOME/tatami/config.toml`, else
@@ -525,7 +557,9 @@ mod tests {
                 outer: Outer::all(8)
             }
         );
-        assert_eq!(cfg.layout.default, Layout::HTiles);
+        assert_eq!(cfg.layout.default, Layout::HMaster);
+        assert_eq!(cfg.layout.attach, Attach::Stack);
+        assert_eq!(cfg.workspaces.new_window, NewWindow::Tile);
         assert_eq!(cfg.workspaces.model, WorkspaceModel::PerMonitor);
         assert_eq!(cfg.workspaces.names.len(), 9);
         assert!(cfg.restore.enabled && cfg.restore.launch_apps);
@@ -555,6 +589,8 @@ outer = { top = 10, bottom = 8, left = 8, right = 8 }
 [layout]
 default = "v_accordion"
 accordion_padding = 20
+master_ratio = 0.6
+attach = "master"
 [workspaces]
 model = "shared"
 names = ["1","2","3","web"]
@@ -589,6 +625,8 @@ preset = "tatami"
         assert_eq!(cfg.gaps.outer.top, 10);
         assert_eq!(cfg.layout.default, Layout::VAccordion);
         assert_eq!(cfg.layout.accordion_padding, 20);
+        assert_eq!(cfg.layout.master_ratio, 0.6);
+        assert_eq!(cfg.layout.attach, Attach::Master);
         assert_eq!(cfg.workspaces.model, WorkspaceModel::Shared);
         assert_eq!(cfg.workspaces.persistent, ["web"]);
         let fa = &cfg.workspaces.monitor_force_assignment;

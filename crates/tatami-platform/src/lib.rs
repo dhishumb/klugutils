@@ -22,8 +22,8 @@ use objc2::MainThreadMarker;
 use objc2_application_services::AXError;
 use objc2_core_foundation::{CFArray, CFRetained, CFString, CGPoint, CGSize};
 use tatami_core::{
-    AppInfo, EventSink, KeySink, MenuItem, MonitorInfo, OverlayContent, Platform, PlatformError,
-    PlatformEvent, SetOrder, WindowInfo,
+    AppInfo, EventSink, KeySink, LiveWindow, MenuItem, MonitorInfo, OverlayContent, Platform,
+    PlatformError, PlatformEvent, SetOrder, Shape, WindowInfo,
 };
 use tatami_protocol::{Rect, WindowHandle};
 
@@ -155,7 +155,7 @@ impl Shared {
                     f(ev);
                 }
             }
-            Err(_) => tracing::warn!(?ev, "event sink busy; dropped"),
+            Err(_) => tracing::warn!(event = ev.kind(), "event sink busy; dropped"),
         }
     }
 
@@ -232,7 +232,7 @@ impl Shared {
             frame: Rect::new(p.x, p.y, sz.width, sz.height),
             minimized: b(5),
             fullscreen: b(6),
-            resizable: el.is_settable("AXSize"),
+            shape: shape_of(el),
         })
     }
 
@@ -256,6 +256,21 @@ impl Shared {
     }
 }
 
+/// Three reads: settable size, `AXModal`, and the zoom button with its
+/// `AXEnabled`. A missing zoom button counts only when the close button
+/// answers, so an app that is not answering at all stays `None`.
+fn shape_of(el: &AxElement) -> Shape {
+    let zoomable = match el.attr_element("AXZoomButton") {
+        Ok(b) => Some(b.attr_bool("AXEnabled").unwrap_or(true)),
+        Err(_) => el.attr_element("AXCloseButton").ok().map(|_| false),
+    };
+    Shape {
+        resizable: el.is_settable("AXSize"),
+        modal: el.attr_bool("AXModal").unwrap_or(false),
+        zoomable,
+    }
+}
+
 impl Platform for MacPlatform {
     fn screens(&self) -> Vec<MonitorInfo> {
         screens::screens(self.mtm)
@@ -263,6 +278,43 @@ impl Platform for MacPlatform {
 
     fn running_apps(&self) -> Vec<AppInfo> {
         apps::running_apps()
+    }
+
+    /// `kill(pid, 0)`: sends nothing, only asks whether the pid exists.
+    /// AppKit is not asked: it keeps a stale record for a re-exec'd app
+    /// and has none for its live pid.
+    fn app_alive(&self, pid: i32) -> bool {
+        use nix::errno::Errno;
+        use nix::sys::signal::kill;
+        use nix::unistd::Pid;
+        pid > 0 && matches!(kill(Pid::from_raw(pid), None), Ok(()) | Err(Errno::EPERM))
+    }
+
+    fn live_windows(&self) -> Vec<LiveWindow> {
+        apps::all_windows()
+            .into_iter()
+            .map(|w| LiveWindow {
+                handle: WindowHandle(u64::from(w.id)),
+                pid: w.pid,
+                frame: w.frame,
+                on_screen: w.on_screen,
+                normal: w.normal,
+            })
+            .collect()
+    }
+
+    /// Asked of the element: the window is on a Space of its own, which
+    /// the app's `AXWindows` does not list from any other.
+    fn window_fullscreen(&self, w: WindowHandle) -> Option<bool> {
+        let (_, el) = self.shared.win(w).ok()?;
+        el.attr_bool("AXFullScreen").ok()
+    }
+
+    fn window_shape(&self, w: WindowHandle) -> Option<Shape> {
+        let (_, el) = self.shared.win(w).ok()?;
+        // A window that cannot say what role it has is not answering.
+        el.attr_string("AXRole").ok()?;
+        Some(shape_of(&el))
     }
 
     /// Only windows on the current Space are visible to `AXWindows`.
@@ -313,6 +365,13 @@ impl Platform for MacPlatform {
     fn raise(&self, w: WindowHandle) -> Result<(), PlatformError> {
         let sh = &self.shared;
         let (pid, el) = sh.win(w)?;
+        // A window closed a moment ago still has an entry; activating its
+        // app for it would wake a document app with no windows left, and
+        // that opens a new one (TextEdit's "Untitled 4"). Ask the element
+        // first: an invalid one is evicted and reported as gone.
+        if let Err(e) = sh.read_frame(&el) {
+            return Err(sh.win_err(w, e));
+        }
         // Since macOS 14 `activateWithOptions` from a background process may be
         // declined; AXFrontmost is the public fallback that still works.
         apps::activate(pid);
@@ -324,6 +383,12 @@ impl Platform for MacPlatform {
     fn set_minimized(&self, w: WindowHandle, on: bool) -> Result<(), PlatformError> {
         let (_, el) = self.shared.win(w)?;
         el.set_bool("AXMinimized", on)
+            .map_err(|e| self.shared.win_err(w, e))
+    }
+
+    fn set_fullscreen(&self, w: WindowHandle, on: bool) -> Result<(), PlatformError> {
+        let (_, el) = self.shared.win(w)?;
+        el.set_bool("AXFullScreen", on)
             .map_err(|e| self.shared.win_err(w, e))
     }
 
@@ -363,6 +428,18 @@ impl Platform for MacPlatform {
             }
         }
         let pid = apps::frontmost_pid().or_else(apps::menu_bar_owner_pid)?;
+        let el = self
+            .shared
+            .app_el(pid)
+            .attr_element("AXFocusedWindow")
+            .ok()?;
+        self.shared.track(pid, &el)
+    }
+
+    fn app_focused_window(&self, pid: i32) -> Option<WindowHandle> {
+        if pid <= 0 {
+            return None;
+        }
         let el = self
             .shared
             .app_el(pid)

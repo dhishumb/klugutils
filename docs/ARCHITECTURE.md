@@ -71,8 +71,10 @@ installer, which uses the command and falls back to a cold restart.
    from standard input after checking it is bound to the socket path,
    runs the ordinary start-up with the manifest's layout in place of
    `state.json` (the restore matcher finds every window by pid and
-   window id), creates its own AX observers, event tap and menu bar
-   item, and writes `ok <version>` to `swap-status`.
+   window id; `new_with(.., launch = false)` relaunches nothing and
+   `forget_pending` drops any placeholder at once, the manifest being
+   milliseconds old), creates its own AX observers, event tap and menu
+   bar item, and writes `ok <version>` to `swap-status`.
 5. On `ok` the old daemon exits with `process::exit(0)`: no save, no
    un-park, no socket removal, since all of it is the new daemon's now
    (and exit 0 keeps launchd from restarting the job). On `failed`, a
@@ -101,7 +103,9 @@ tatamid (all of the above)    tatami (protocol, config)
 
 - **protocol**: geometry, `Action` (the one command vocabulary, in
   AeroSpace's names), `Request`/`Response`/`IpcEvent`, the frame codec,
-  the socket path. Add a command here first. Never touches macOS.
+  the socket path, and `private` (dirs 0700, files 0600, `tighten` on
+  daemon start; `docs/security.md`). Add a command here first. Never
+  touches macOS.
 - **keymap**: chords, the keycode table, `Keymap<A>`, `KeyState`, the
   `WhichKey` clock. Generic over the action type and dependency-free,
   so every rule is tested with string actions and a fake clock.
@@ -118,7 +122,8 @@ tatamid (all of the above)    tatami (protocol, config)
   libc: `geteuid`/`getpeereid` in `tatamid/src/ipc.rs`, `getuid` in
   `tatami/src/service.rs`.
 - **tatamid**: wiring: run loop, `step()`, autosave, IPC, signals,
-  config watcher, profiles and desks. **tatami**: the CLI, `service`,
+  config watcher, profiles and desks, the log's trim
+  (`logtrim`: an hour, errors a day). **tatami**: the CLI, `service`,
   `doctor`.
 
 ## The reactor
@@ -140,8 +145,7 @@ to decide, so tests are deterministic. Entry points:
 Each returns `Outcome`s: `Dirty` (persist, debounced), `Broadcast`
 (an `IpcEvent` for subscribers), `Exec` (`exec-and-forget`, run via
 `/bin/sh -c`), `Exit`, `ReloadConfig`. Overlay, status text, menu and
-the `ModeChanged` event are applied once per call in `finish()`, which
-also floats any window whose app errored on a frame write.
+the `ModeChanged` event are applied once per call in `finish()`.
 
 The daemon's `step()` is the door: one `try_borrow_mut` of the
 `RefCell<Daemon>` (a re-entry is skipped with a warning), the closure,
@@ -171,15 +175,54 @@ passes to the app rather than vanish. `KeyState` applies `mode`,
 Color Meter); the first match wins, so a user rule replaces the
 built-in. `ignore` drops the window. Subrole must be `AXStandardWindow`
 (or `AXDialog` if a rule matched). Native fullscreen is left alone
-until it exits; a float rule or a non-settable `AXSize` floats; the
-rest tile, after the focused leaf (at start-up, left to right). A
-rule's `workspace` creates and targets that workspace.
+until it exits (`check_native_fullscreen` reads `AXFullScreen` from the
+window's own element: on its own Space it is missing from the app's
+`AXWindows`; asked on any frame event that covers a whole monitor,
+before the in-flight check, and on every rescan for such tiles; focus
+on it is recorded, a direction leads back to its workspace's
+`ws_target`, and `workspace` naming the visible workspace raises that
+target, which brings the desktop Space back. Focused last on its
+workspace, it is that workspace's `native`, and `focus_ws` raises it
+in place of the tiles, so switching back brings its Space back;
+focusing anything else of the workspace clears it.
+`move-node-to-workspace` takes it out of fullscreen
+(`Platform::set_fullscreen`) with its workspace already the target, and
+`check_native_fullscreen` tiles it there once it is back. A snapshot
+saves it as a tile appended to its workspace's root. A restore that
+moves things (`restore_inner` with `out`: a profile, a desk) matches it
+like any window, marks the spec `held` for it (no other window takes
+the slot, no deadline prunes it), gives it the spec's workspace and
+asks it out with `leave_fullscreen`; so does a change of desk for
+every fullscreen window, before the monitors are synced. The ask is
+repeated by `sweep_native_fullscreen` while `Managed::unfull` has tries
+left (`LEAVE_FULLSCREEN_TRIES`; an unanswered try, behind a lock, is
+not counted), and back on the desktop the window takes the held slot
+through `try_restore_slot`. Past the last try, or when the window
+goes, `drop_held` prunes the slot. A start matches it too but only
+takes the workspace: nothing leaves fullscreen for a restart); a float
+rule floats, and so does a window no rule
+names whose `Shape` says dialog (`AXModal`, or size not settable with
+the zoom button disabled or absent while the close button answers; an
+unanswering app proves nothing); the rest tile, after the focused leaf
+(at start-up, left to right). A window floated on its own word carries
+`shape_until` and `recheck_shapes` (every rescan, for
+`SHAPE_RECHECK_FOR`) tiles it as soon as `Platform::window_shape` says
+otherwise. A rule's `workspace` creates and targets that workspace.
 
 **Tree** (`core/src/tree.rs`). One `SlotMap` arena for all workspace
 roots, so moving a window between workspaces is a re-link. Containers
-carry a `Layout` (tiles or accordion, H or V), children with `f32`
-weights, and an `mru` child (which accordion child is raised, where
-`move` descends). Leaves are `Window(id)` or `Pending(spec)`, a restore
+carry a `Layout` (tiles, accordion or master, H or V), children with
+`f32` weights, an `mru` child (which accordion child is raised, where
+`move` descends) and, for a master container, an optional `ratio`
+(the master's share once resized; `None` is the configured default).
+In a master container the first child is the master and the rest are
+the stack, a row across the layout's axis: `step` says which siblings
+lie in a direction (the master faces the whole stack, a stack child
+faces the master, and the stack is ordered the other way), and
+`neighbor`, `move_leaf`, `join_with` and `resize` go through it, so
+moving a stack window toward the master swaps the two (dwm's zoom) and
+a resize across the split moves the split instead of trading weights.
+Leaves are `Window(id)` or `Pending(spec)`, a restore
 placeholder that takes space but emits no placement. `normalize`
 drops empty containers (never the root), flattens single-child ones,
 splices a child with its parent's layout into the parent while keeping
@@ -189,8 +232,11 @@ child arrives.
 
 **Layout** (`layout::compute(tree, root, &Params, &mut out)`). One
 pass into the caller's reused vector. `Params` holds the visible area,
-gaps, focused leaf, accordion padding and `min: MinOf` (each window's
-known minimum size). Tiles share their length by weight, water-filling:
+gaps, focused leaf, accordion padding, the default master ratio and
+`min: MinOf` (each window's known minimum size). A master container
+splits its length by the ratio (the master never below its minimum, the
+stack keeping its own when both fit) and tiles the stack across the
+split like any row. Tiles share their length by weight, water-filling:
 a child that would fall below its minimum is clamped there and the rest
 share what is left, until stable; whole points, the last unclamped
 child absorbing the rounding. If the minimums alone exceed the space,
@@ -198,15 +244,64 @@ each child keeps its minimum and they overlap evenly, first at the left
 edge, last at the right, so nothing leaves the monitor. Minimums never
 touch weights. Accordions offset by `accordion_padding`, stack by `z`.
 
+**Liveness.** The workspace's terminate notification misses a quit and
+relaunch of the same bundle and a re-exec, and the rescans only add,
+so `sweep_dead_apps` (every `APP_SCAN_EVERY`, and first thing in
+`on_app_launched`) asks the kernel about every tracked pid
+(`Platform::app_alive`, `kill(pid, 0)`; AppKit is not asked, it keeps a
+stale record for a re-exec'd app) and runs the terminate path for the
+dead. A `PlatformError::NoWindow` (AX -25212, the element is invalid)
+from a close the user asked for queues the window in `gone`, forgotten
+in `finish` after the pass that found it. The same answer to a frame
+write or a raise of ours is an error like any other, retried on
+`ERROR_RETRY` with the window kept: around a screen lock every live
+window's element is invalid for a moment, and a window forgotten then
+stayed on screen unmanaged. `sweep_vanished_windows` (same cadence)
+asks the window server for every window id it has, on any Space
+(`Platform::live_windows`, `CGWindowListCopyWindowInfo` with
+`kCGWindowListOptionAll`) and forgets a managed window that is not
+there: Chromium, and so every Electron app, closes windows without the
+destroy notification. A list with none of our windows is not believed.
+The same list says whether each window is on screen
+(`kCGWindowIsOnscreen`; a parked window is). `sweep_hidden_windows`
+takes a window off screen on `HIDDEN_AFTER` (2) rescans in a row for
+hidden (its app hid it, or put it away without closing it) and treats
+it as minimized (`Window::away`, `set_away`: out of the tree, back after
+the focused leaf when it is on screen again or gets focus). It is
+believed only on a monitor where another of our windows, not one
+covering the whole monitor, is on screen: behind a fullscreen Space or
+a lock every window is off screen. `pick_up_missed` reads the same
+list the other way: a normal-layer window on screen that we do not
+manage, owned by an observed app and seen on two sweeps in a row, has
+its app asked for its windows (`app_windows`), since nothing else
+would look again for a window whose create event never came or that a
+scan from a fullscreen Space could not see. What the app does not turn
+into a window of ours (`passed_over`) is not asked about again while
+it exists. `sweep_misplaced` reads the list a third way, for its
+frames (`kCGWindowBounds`, the one account of a window's place that is
+not its app's): a window on screen that is in view with its workspace
+hidden, or parked with its workspace showing, and has no frame
+transaction or drag pending, gets that frame as its `frame` and its
+workspace laid out again. A profile restore rescans every app before it matches.
+A window coming back from hidden or minimized during a restore takes
+its slot (`try_restore_slot` in `set_away`).
+
 **Frame transactions** (`request_frame`, `verify_frames`). A request
 within 1 pt of the current or pending frame is skipped. Every write is
 `SetOrder::PosSizePos`, read back at 40, 90 and 250 ms and rewritten on
 a mismatch; a second answer with an unchanged size at the right
 position stops early. On giving up, `stubborn` records only the refused
 dimension (the other stays free to shrink) and the workspace is laid
-out again with that minimum. Stubborn is for life and skips verifies.
-A frame event matching `expected` is our own echo. A write that returns
-an AX *error* puts the window in `unmanageable`; `finish()` floats it.
+out again with that minimum. Stubborn holds for `STUBBORN_FOR` (30 s)
+and skips verifies, except for a write into or out of parking; `expire_stubborn` then forgets it and lays the
+workspace out again, so a size ignored while the app was launching is
+asked for once more. A frame event matching `expected` is our own
+echo. A write that returns an AX *error* means the app is busy: the
+transaction retries on `ERROR_RETRY` (0.5, 2, 5 s) and past the last
+try leaves the window where it is until the next layout, learning
+nothing about its size. The window is a tile throughout: `classify`
+floats by rule or by the window's own word, never on a write that
+failed.
 
 **Commands** (`reactor/commands.rs`):
 
@@ -244,9 +339,12 @@ the window server's front window can be a floating utility window
 
 - `running_apps` adds every owner of a layer-0 on-screen window from
   `CGWindowListCopyWindowInfo`, with the window server's pid.
-- Each app's `AXApplicationActivated` is observed. An activation the
-  reactor cannot pin to a known window rescans for new apps and makes
-  the pointer's monitor the focused one.
+- Each app's `AXApplicationActivated` is observed. An activation asks
+  the activated app for its focused window first
+  (`app_focused_window`): while a fullscreen Space slides in (about a
+  third of a second) the window server's front window is still the one
+  left behind. An activation the reactor cannot pin to a known window
+  rescans for new apps and makes the pointer's monitor the focused one.
 - `focused_window()` falls back: AX focused app, the app whose own
   `AXFrontmost` is set, the window server's front window, then
   `frontmostApplication` / `menuBarOwningApplication`.
@@ -287,7 +385,10 @@ their own monitor by 1×1 pt in a corner. `parking_corner` probes BR,
 BL, TR, TL with a square as large as the monitor (at least 2000 pt) and
 takes the first that touches no other display, else the least
 overlapping. A floating window's frame is kept in `float_frame` and
-restored, refitted, when shown. `shutdown` and `enable off` un-park
+restored, refitted, when shown. A parking write is done when the window
+reads back parked anywhere (macOS clamps a window taller than its
+screen); one still on screen is rewritten like any other, and after
+three tries left with a warning, learning no minimum. `shutdown` and `enable off` un-park
 everything. After a `kill -9`, the next start adopts each sliver
 (`monitor_for_rect` falls back to the display it touches) and the first
 layout pulls tiled strays back; a floating stray is not moved.
@@ -296,11 +397,16 @@ layout pulls tiled strays back; a floating stray is not moved.
 (`CGDisplayCreateUUIDFromDisplayID`), made unique by `distinct_screens`
 when identical panels share one (`#2`, `#3`… left to right, so the
 suffix repeats on every connection); `MonitorId`s live only while it
-is connected; order is left to right by `frame.x`. `on_screens_changed`
-ignores an empty screen list (display sleep), refreshes matched
-monitors, gives new ones a workspace, moves a removed monitor's
-workspaces hidden to the leftmost remaining one (per-monitor name
-clashes merge their windows), recomputes parking corners and forced
+is connected; order is left to right by `frame.x`. A screen change
+is acted on `SCREENS_SETTLE` (2 s) after the last one, since a dock
+reports its monitors one at a time. `on_screens_changed` reads one
+snapshot and does nothing for an empty list (display sleep, a lock) or
+one identical to the monitors it has (an unlock), then refreshes
+matched monitors, gives new ones a workspace, moves a removed monitor's
+workspaces to the monitor that arrived in the same change at the same
+rank from the left (a dock swap), else hidden to the leftmost remaining
+one (per-monitor name clashes merge their windows), recomputes parking
+corners and forced
 assignments, relays out everything, broadcasts `monitors` and marks
 the state dirty. Re-attaching a display does not bring its old
 workspaces back; a profile restore does.
@@ -367,7 +473,7 @@ different monitor sets. The menu lists the files (`set_desks`), the
 present one checked; `desk restore <id>` applies any desk to the
 monitors present through the same monitor mapping. A desk with no file
 (not in `desks`) is spread instead (`spread_unsaved_desk`): with
-`new_window = "own"`, on a monitor whose workspaces do not already hold
+`new_window = "own-workspace"`, on a monitor whose workspaces do not already hold
 one app each, every tiled window is detached and the apps (by bundle
 id, in order of first appearance) are re-attached one per lowest empty
 workspace, the focused window's workspace shown; `"tile"` keeps the
@@ -390,8 +496,14 @@ A restore (start-up, or `profile restore`) is a session:
    expire `restore.timeout_s` (60 s) after its last sign of life and
    their placeholders are pruned. The session ends at zero pending.
 
-A window that floats by rule or size stays floating even when saved in
-a tiled slot. A snapshot taken mid-session keeps the pending specs.
+A restored root that is a flat row of tiles takes the config default
+when that is a master layout (`restored_root_layout`): layouts saved
+before the master default convert on restore. A window that floats by
+rule stays floating even when saved in a tiled
+slot, and a window saved floating comes back as a tile unless it floats
+now (by rule, or the user's `alt+t` within the session): layouts saved
+before 1.0 recorded launch-time floats. A snapshot taken mid-session
+keeps the pending specs.
 Profiles are the same schema in `profiles/<name>.json` (`auto-<secs>`
 when unnamed), handled by the daemon: the CLI path is answered there
 directly, and a key or menu `profile` reaches it as `Outcome::Profile`.
@@ -504,7 +616,7 @@ tests with no permissions. The pure crates test logic directly (tree,
 layout, workspaces, parking, keymap, which-key clock, config, matcher,
 codec). `FakePlatform` misbehaves like real apps: `Behaviour {
 ignore_frames, min_size, grid }`, `set_resizable`, `user_set_frame` (a
-hand drag), `set_native_fullscreen`, `set_screens`, `set_mouse`. It
+hand drag), `set_native_fullscreen`, `move_silently`, `set_screens`, `set_mouse`. It
 logs every call (`FakeCall`) and queues the events macOS would send
 back. In `reactor/tests.rs`, `settle()` pumps events and runs every
 timer due within a second until quiet; `calls()` takes the log, so a
@@ -529,6 +641,9 @@ the fix: sabotage once and watch it go red.
   twitch for half a second; now 40/90/250 ms with an early stop.
 - **Fixed-size windows cannot tile.** System Settings even claims a
   settable size but pins its width at 736, hence the built-in rules.
+  The reverse is worse: an app still launching claims its size is not
+  settable, and floating on that left relaunched windows dead to the
+  keys. Only rules float.
 - **Restore must not overrule a float rule**: a saved tiled slot put
   System Settings back beside the terminal and squeezed it.
 - **AX sends `WindowFocused` before `WindowCreated`**: `pending_focus`.

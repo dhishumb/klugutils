@@ -98,15 +98,27 @@ launchd agent for daily use.
 
 The log is `~/.local/state/tatami/log/tatamid.log` under launchd
 (`RUST_LOG=debug` in the agent's environment for more; the plist is
-`~/Library/LaunchAgents/com.vgupta.tatami.plist`).
+`~/Library/LaunchAgents/com.vgupta.tatami.plist`). It keeps the last
+hour only, and errors and panics the last day: copy what you need soon
+after something goes wrong. It names
+apps by bundle id and never holds a window title.
 
 ## How tatami sees your desk
 
 Each monitor shows one **workspace**; each workspace is a **tree** of
 tiles. A container in the tree lays its children out as side-by-side
-tiles (`h_tiles`), stacked tiles (`v_tiles`) or an accordion (all
-children on top of each other, with a sliver of each neighbour showing).
+tiles (`h_tiles`), stacked tiles (`v_tiles`), an accordion (all
+children on top of each other, with a sliver of each neighbour showing)
+or dwm's master and stack (`h_master`: the first window takes the left
+`master_ratio` of the space, the rest share a column beside it;
+`v_master` puts the master on top and the rest in a row below).
 Windows share a container's space by weight, equal unless you resize.
+
+In a master layout the keys keep their meaning: `alt+shift+h` from the
+stack makes that window the master (dwm's zoom), `alt+shift+j`/`k`
+reorder the stack, `alt+←`/`→` move the split, and `alt+↑`/`↓` trade
+height within the stack. `[layout] default = "h_master"` makes every new
+workspace start that way.
 
 Every tatami action applies to the **monitor under the mouse pointer**.
 macOS's own idea of which app is focused is unreliable on a multi-monitor
@@ -116,7 +128,8 @@ monitor's focused tile is the one that moves, resizes or flips, and the
 key sheet opens on that monitor.
 
 Floating windows sit outside the tree, above it, where their app put
-them. Fixed-size apps float automatically.
+them. A window floats only by a rule (System Settings, Calculator and a
+few more are built in) or by `alt+t`; every other window is a tile.
 
 ## Keys
 
@@ -142,6 +155,7 @@ until `Esc` or `Enter`; the others leave after one.
 | `alt+f` | fullscreen toggle (fills the monitor; the others stay laid out behind) |
 | `alt+t` | floating ↔ tiling |
 | `alt+a` | accordion: horizontal ↔ vertical; `alt+shift+e` goes back to tiles |
+| `alt+d` / `alt+shift+d` | master and stack, as in dwm: a tall master on the left with the rest stacked beside it / a wide master on top with the rest in a row; `alt+shift+e` goes back to tiles |
 | `alt+1` … `alt+9` | workspace N on the monitor under the pointer |
 | `alt+shift+1` … `9` | move the tile to workspace N and follow it |
 | `alt+tab` | the previous workspace |
@@ -162,20 +176,39 @@ mode means shift and `=`.
 
 ## Working with tiles
 
-**A new window gets its own workspace** on the monitor it opens on: the
-lowest of `1`…`9` with nothing in it, which tatami switches to, so the
-window fills the screen. Ten VS Code windows land on `1`…`9` and the
-tenth tiles into the visible one. Tiling is then a deliberate act: move a
-window into another's workspace (`alt+shift+8` moves the focused one to
-8 and follows it; `alt+m` `8` moves it without following) and the two
-share that screen. An empty workspace is forgotten when you leave it, so
-its number is free again. `alt+o` is the map of it all.
+**Out of the box tatami tiles like dwm.** A workspace is a master
+window with the rest stacked beside it. A new window goes to the top of
+the stack and the master stays yours: `alt+shift+h` on a stack window
+makes it the master, `alt+←`/`→` move the split.
 
-`new_window = "tile"` under `[workspaces]` restores i3's habit: a new
-window opens beside the focused tile in the visible workspace. In that
-mode `alt+v` first makes it open below instead (`alt+b`: beside, when
-the container is a column); the split takes effect for the next window.
-On an existing neighbour use `alt+e`.
+Two other shapes are a config edit away, under `[layout]` and
+`[workspaces]`:
+
+```toml
+[layout]
+default = "h_tiles"          # i3: equal columns, a new window beside the focused one
+```
+
+```toml
+[workspaces]
+new_window = "own-workspace" # a new window gets a workspace of its own
+```
+
+With `own-workspace` a new window takes the lowest of `1`…`9` with
+nothing in it, which tatami switches to, so it fills the screen. Ten VS
+Code windows land on `1`…`9` and the tenth tiles into the visible one.
+Tiling is then a deliberate act: move a window into another's workspace
+(`alt+shift+8` moves the focused one to 8 and follows it; `alt+m` `8`
+moves it without following) and the two share that screen. An empty
+workspace is forgotten when you leave it, so its number is free again.
+`alt+o` is the map of it all.
+
+In the i3 shape, `alt+v` first makes the next window open below instead
+(`alt+b`: beside, when the container is a column); the split takes
+effect for the next window. On an existing neighbour use `alt+e`. In a
+master layout `attach = "master"` under `[layout]` gives dwm's own
+habit instead: a new window becomes the master and the old master goes
+to the top of the stack.
 
 **Flip** (`alt+e`) is the one-key split. In a row of four, it takes the
 focused tile and its right-hand neighbour (left, if none) and stacks the
@@ -198,7 +231,17 @@ monitor's visible area, the rest of the workspace stays laid out behind
 it, and `alt+f` again puts it back. Focus keys still work while a window
 is fullscreen; the newly focused tile is raised over it. macOS's own
 green-button fullscreen takes the window out of tatami's hands until it
-leaves that mode.
+leaves that mode; its pane closes behind it. From such a window a
+direction key goes back to its workspace's tiles, and `alt+<n>` for
+that same workspace brings the desktop back. Switching to another
+workspace and back brings the fullscreen window back, and
+`alt+shift+<n>` takes it out of fullscreen and onto workspace `<n>` as
+a tile. Restoring a profile, docking and undocking do the same for
+every fullscreen window: each comes back to the desktop as a tile in
+the pane it was saved with (a fullscreen window is saved as a tile of
+its workspace), and the app's own fullscreen key puts it back. A window that is hidden
+(Cmd-H, or put away by its app without closing, as Teams does) gives
+up its pane within a few seconds and gets it back when shown again.
 
 **Float** (`alt+t`) takes a window out of the tree where it is; `alt+t`
 again tiles it back beside the focused tile.
@@ -227,13 +270,18 @@ next monitor, merging it with a same-named workspace there. `alt+m`
 `H`…`L` move one tile onto the monitor in that direction.
 
 Unplug a monitor and the layout you had is filed under that set of
-monitors (a **desk**, see "Layouts that survive a restart"); its
-workspaces move onto the main monitor meanwhile, unless the smaller desk
-has a saved layout of its own, which is then applied. On a desk never
+monitors (a **desk**, see "Layouts that survive a restart"); a dock
+that lights its monitors one by one counts once, after they have been
+still for two seconds. Its
+workspaces move onto the leftmost remaining monitor meanwhile, unless
+the smaller desk has a saved layout of its own, which is then applied.
+Swap one dock for another and the monitors pair up left to right: the
+layout from work's left monitor lands on home's left one. On a desk never
 saved, every app gets a workspace to itself with its windows tiled
 together, the way macOS groups windows by app: the laptop alone shows
 one app at a time, `alt+1`…`alt+9` between them, and nine is plenty.
-With `new_window = "tile"` the workspaces merge by name instead. Plug
+That is with `new_window = "own-workspace"`; by default the workspaces
+merge by name instead. Plug
 the monitor back in and the filed layout returns. Monitors
 are identified by their hardware UUID, so this survives a reboot.
 
@@ -351,11 +399,15 @@ tatami list-windows --all --json  # the same with monitor, kind, focus
 
 Some windows cannot fill a tile and tatami floats them:
 
-- apps whose window refuses to be resized at all (utility panels);
-- System Settings, Calculator, Archive Utility, Installer and Digital
-  Color Meter, by built-in rules (your own `[[rules]]` are checked
-  first and win);
-- dialogs and sheets, which are never adopted unless a rule names them.
+- windows that say they are dialogs: modal, or fixed-size with the
+  zoom button greyed out (a reminder, a permissions prompt, a settings
+  window that calls itself a standard window). A rule that names the
+  window overrides this: `float = false` in it keeps the window a tile;
+- System Settings, Calculator, Archive Utility, Installer, Digital
+  Color Meter and any browser's Picture in Picture window, by built-in
+  rules (your own `[[rules]]` are checked first and win);
+- dialogs and sheets by subrole, which are never adopted unless a rule
+  names them.
 
 Apps with a **minimum width** (many Electron apps, Finder, browsers at
 narrow widths) do tile, but never below that width. Your resizes always
@@ -410,9 +462,11 @@ A **desk** is the set of monitors connected right now, and each desk
 keeps its own layout in `~/.local/state/tatami/desks/<id>.json`. The
 file is written along with every save, so it is always the latest
 arrangement for that set. Unplug a monitor (or dock elsewhere) and two
-things happen: the layout you just left is filed under its desk, and if
+things happen: the layout you just left is filed under its desk (if it
+has a file already, or you were on it for at least a minute: a lead
+plugged in a moment after the dock leaves nothing behind), and if
 the desk you are now on was ever saved, its layout is applied to the
-windows that exist. Coming home puts the home arrangement back; going to
+windows that exist. A desk not seen for thirty days is forgotten. Coming home puts the home arrangement back; going to
 work puts the work one back. Nothing is launched by a desk switch, so an
 app you quit at work is not brought back by plugging in at home; the
 daemon's start-up restore still relaunches as before. On a desk never
@@ -424,10 +478,14 @@ from then on. At start-up, if the monitors present are not the
 ones `state.json` was saved on but their desk has a file, that file is
 restored instead.
 
-The menu bar item lists every saved desk under **Profiles** as
-`Default · <monitors>`, the present one checked; picking one applies
-its layout to the monitors present (a desk saved on three monitors maps
-onto two by uuid, then name, then size). From a shell:
+A desk or profile saved as plain rows of tiles, as everything was
+before the dwm default, comes back as master and stack when your
+default is a master layout; nested arrangements are restored as saved.
+
+Desks switch by themselves and are not listed in the menu bar item,
+whose **Profiles** section holds only the layouts you saved by name.
+From a shell (a desk restored onto fewer monitors maps by uuid, then
+name, then size):
 
 ```sh
 tatami desk list                  # id, name (monitors left to right), when saved; * = present
@@ -508,7 +566,7 @@ Workspace names of your own and ones that are never forgotten:
 [workspaces]
 names = ["web", "code", "chat", "4", "5"]
 persistent = ["chat"]
-new_window = "tile"          # default "own-workspace": each new window on its own
+new_window = "own-workspace" # default "tile": a new window joins the visible workspace
 ```
 
 ## The CLI and scripting
