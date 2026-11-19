@@ -60,6 +60,10 @@ All notable changes to tatami will be documented here. Format adapted from
 - **`quit` is answered before the daemon goes.** The reply was written
   by a connection thread the exiting process could overtake, and the
   CLI then reported a closed connection for a quit that had worked.
+- **A binding's `exec-and-forget` keeps its quotes.** The shell text of a
+  config binding lost its quotes on the way to the shell, so
+  `open -a "Google Chrome"` asked for an app named `Google`, and a quoted
+  `'#222222'` became a comment. It now reaches the shell as written.
 
 ## [1.3.6] - 2026-11-12
 

@@ -715,11 +715,22 @@ impl Action {
     }
 
     /// Parse a line, splitting `;`-chained commands: `"move-node-to-workspace 3; workspace 3"`.
-    /// Words are whitespace-separated; single or double quotes group words
-    /// (so `exec-and-forget open -a "Google Chrome"` survives).
+    /// Words are whitespace-separated; single or double quotes group words.
+    /// An `exec` keeps its text as written, quotes included, for the shell.
     pub fn parse_chain(line: &str) -> Result<Vec<Action>, ActionError> {
         let mut out = Vec::new();
         for part in split_semicolons(line) {
+            // exec's shell text goes to the shell as written: splitting it
+            // into words and joining them again would lose its quotes.
+            let text = part.trim_start();
+            if let Some(sh) = ["exec-and-forget", "exec"].iter().find_map(|c| {
+                text.strip_prefix(c)
+                    .filter(|r| r.starts_with(char::is_whitespace))
+            }) && !sh.trim().is_empty()
+            {
+                out.push(Action::Exec(sh.trim().into()));
+                continue;
+            }
             let words = shell_words(&part);
             if words.is_empty() {
                 continue;
@@ -973,7 +984,11 @@ mod tests {
         );
         assert_eq!(
             Action::parse_chain("exec-and-forget open -a \"Google Chrome\"").unwrap(),
-            vec![Action::Exec("open -a Google Chrome".into())]
+            vec![Action::Exec("open -a \"Google Chrome\"".into())]
+        );
+        assert_eq!(
+            Action::parse_chain("exec  dmenu_run -nb '#222' ; normal").unwrap(),
+            vec![Action::Exec("dmenu_run -nb '#222'".into()), Action::Normal]
         );
     }
 
@@ -989,7 +1004,7 @@ mod tests {
             }
         );
         let v = Action::parse_chain("exec-and-forget sh -c 'a; b'; workspace 1").unwrap();
-        assert_eq!(v[0], Action::Exec("sh -c a; b".into()));
+        assert_eq!(v[0], Action::Exec("sh -c 'a; b'".into()));
         assert_eq!(v.len(), 2);
     }
 
