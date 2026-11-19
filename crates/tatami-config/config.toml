@@ -39,7 +39,7 @@ new_window = "tile"          # a new window joins the visible workspace; "own-wo
 enabled = true               # put windows back after a restart (state.json is saved a second after every change)
 launch_apps = true           # relaunch apps that were running but are not now
 timeout_s = 60               # stop waiting for a relaunched app's windows after this long
-ignore = []                  # bundle ids never relaunched
+ignore = []                  # bundle ids (X11: window classes) never relaunched
 
 [info]
 command = ""                 # `info` (alt+i) shows this command's output on the sheet, one "label<TAB>value" row per line

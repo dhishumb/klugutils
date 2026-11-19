@@ -29,6 +29,7 @@ use x11rb::wrapper::ConnectionExt as _;
 use x11rb::{CURRENT_TIME, NONE};
 
 use crate::keys::Keys;
+use crate::launch::Commands;
 use crate::monitors;
 use crate::overlay::Overlay;
 
@@ -146,6 +147,8 @@ pub(crate) struct Shared {
     pub(crate) overlay: RefCell<Overlay>,
     /// Asks the main loop to run `pump` again by a given time.
     pub(crate) wake_at: RefCell<Option<WakeAt>>,
+    /// How to start each app again; see `launch`.
+    pub(crate) commands: RefCell<Commands>,
 }
 
 fn rect(x: i16, y: i16, w: u16, h: u16, border: u32) -> Rect {
@@ -173,7 +176,8 @@ fn geometry(r: &Rect, min: (u32, u32)) -> (i32, i32, u32, u32) {
 impl Shared {
     /// Connect and become the window manager. Fails when another one
     /// already holds the root window's substructure redirect.
-    pub fn connect() -> Result<Self, String> {
+    /// `commands`: the file that remembers how each app was started.
+    pub fn connect(commands: std::path::PathBuf) -> Result<Self, String> {
         let (conn, screen) = RustConnection::connect(None).map_err(|e| format!("X11: {e}"))?;
         let setup = conn.setup();
         let root = setup.roots[screen].root;
@@ -256,6 +260,7 @@ impl Shared {
             screen,
             overlay: RefCell::default(),
             wake_at: RefCell::default(),
+            commands: RefCell::new(Commands::load(commands, std::time::Instant::now())),
         };
         sh.init_keys().map_err(|e| format!("X11: {e}"))?;
         sh.scan().map_err(|e| format!("X11: {e}"))?;
@@ -463,8 +468,10 @@ impl Shared {
             .map(|c| String::from_utf8_lossy(c.class()).into_owned())
             .unwrap_or_default();
         let protocols = self.prop32(w, a.WM_PROTOCOLS);
+        let pid = self.pid(w);
+        self.commands.borrow_mut().note(&class, pid);
         let win = Win {
-            pid: self.pid(w),
+            pid,
             class,
             title: self.title(w),
             frame: rect(geo.x, geo.y, geo.width, geo.height, BORDER),
@@ -527,6 +534,7 @@ impl Shared {
                 .push(PlatformEvent::WindowDestroyed(WindowHandle(u64::from(w))));
             if !st.wins.values().any(|o| o.pid == win.pid) {
                 st.out.push(PlatformEvent::AppTerminated(win.pid));
+                self.commands.borrow_mut().gone(win.pid);
             }
             if st.focused == Some(w) {
                 st.focused = None;

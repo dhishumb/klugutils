@@ -68,6 +68,11 @@ scripts/smoke-x11.sh --keep   # same, then left running to poke at
   branch to core for it.
 - A hot swap is an `exec` on X11 (one display, one window manager); the
   macOS rule below is about macOS.
+- A lost X connection is `exit(1)` at once, with nothing saved on the
+  way out: the last `state.json` and `x11-commands` are what the next
+  session restores from. Only `shutdown` (quit, a signal) leaves the
+  `clean-quit` mark that turns the relaunch off. `launch` gets a window
+  class; `launch.rs` maps it to last session's command lines.
 - A test client must make a round trip before it exits (the probe
   does): a server may drop what was written just before a hang-up.
 

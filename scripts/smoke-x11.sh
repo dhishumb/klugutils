@@ -19,15 +19,19 @@ export DISPLAY=:97 TATAMI_SOCK=$TMP/sock TATAMI_STATE_DIR=$TMP/state TATAMI_CONF
 export RUST_LOG=${RUST_LOG:-debug}
 printf '[layout]\ndefault = "h_tiles"\n[workspaces]\nnew_window = "tile"\n[info]\ncommand = "%s/scripts/sysinfo.sh"\n' "$ROOT" > "$TATAMI_CONFIG"
 
-Xvfb $DISPLAY -screen 0 2560x720x24 > "$TMP/xvfb.log" 2>&1 & XV=$!
-sleep 0.7
-"$B/tatamid" > "$TMP/log" 2>&1 & TD=$!
+start() { # the X server and the daemon; a session, as far as tatamid can tell
+  Xvfb $DISPLAY -screen 0 2560x720x24 >> "$TMP/xvfb.log" 2>&1 & XV=$!
+  sleep 0.7
+  "$B/tatamid" >> "$TMP/log" 2>&1 & TD=$!
+  for _ in $(seq 1 50); do "$T" ping >/dev/null 2>&1 && break; sleep 0.1; done
+}
+start
 PIDS=""
 cleanup() { kill $PIDS 2>/dev/null; "$T" quit >/dev/null 2>&1; sleep 0.2; kill $TD $XV 2>/dev/null; }
 trap cleanup EXIT
 for _ in $(seq 1 50); do [ -S "$TATAMI_SOCK" ] && break; sleep 0.1; done
 [ -S "$TATAMI_SOCK" ] || { echo "daemon did not start"; cat "$TMP/log"; exit 1; }
-for i in 1 2 3; do st -t "term$i" -e sleep 600 & PIDS="$PIDS $!"; sleep 0.4; done
+for i in 1 2 3; do st -t "term$i" -e sleep 600 2>/dev/null & PIDS="$PIDS $!"; sleep 0.4; done
 
 FAIL=0
 check() { # check <what> <got> <want>
@@ -98,10 +102,24 @@ set -- $(geo term1); XT=$1; X0=$1; Y0=$2
 drag 1 60 40
 check "a dragged tile snaps back" "$(geo term1 | cut -d' ' -f1)" "$XT"
 
+# The X server crashes and takes every window with it. The next session
+# starts the same programs and puts each where it was.
+sleep 1.3
+{ kill -9 $XV; wait $XV; } 2>/dev/null; wait $TD 2>/dev/null
+check "the daemon goes down with the X server, as a failure" "$?" 1
+start; sleep 2.5
+check "a crash is restored: the programs are started again" "$("$T" list-windows --all | wc -l)" 3
+check "and their windows are back on their workspaces" "$(ws_of term1) $(ws_of term2) $(ws_of term3)" "ws=1 ws=2 ws=3"
+# A quit that was asked for ends the session and brings nothing back.
+sleep 1.3
+"$T" quit >/dev/null; wait $TD 2>/dev/null; kill $XV; wait $XV 2>/dev/null
+start; sleep 1.5
+check "a quit is not a crash: nothing is started again" "$("$T" list-windows --all | wc -l)" 0
+
 if [ "$KEEP" = "--keep" ]; then
   echo "running on DISPLAY=$DISPLAY, socket $TATAMI_SOCK, log $TMP/log; Ctrl-C to stop"
   wait $TD
 fi
-grep -iE " (WARN|ERROR) " "$TMP/log" | head -20
+grep -iE " (WARN|ERROR) " "$TMP/log" | grep -v "X connection lost" | head -20
 echo "log: $TMP/log"
 exit $FAIL

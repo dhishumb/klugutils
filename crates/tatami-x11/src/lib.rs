@@ -9,6 +9,7 @@
 
 mod font;
 mod keys;
+mod launch;
 pub mod mainloop;
 mod monitors;
 mod overlay;
@@ -42,8 +43,10 @@ impl X11Platform {
     /// Connect to `$DISPLAY`, become its window manager and hook the
     /// connection into `main_loop`. The windows already on the display
     /// are adopted before this returns.
-    pub fn new(main_loop: &MainLoop) -> Result<Self, String> {
-        let sh = Rc::new(Shared::connect()?);
+    /// `commands` is the file where the command line of every app is
+    /// kept, so a restore can start again what the session lost.
+    pub fn new(main_loop: &MainLoop, commands: std::path::PathBuf) -> Result<Self, String> {
+        let sh = Rc::new(Shared::connect(commands)?);
         let fd = sh
             .conn
             .stream()
@@ -182,10 +185,14 @@ impl Platform for X11Platform {
 
     fn unobserve_app(&mut self, _pid: i32) {}
 
+    /// The "bundle id" is a window class: run what last session's
+    /// processes of that class were started with.
     fn launch(&self, bundle_id: &str) -> Result<(), PlatformError> {
-        Err(PlatformError::Other(format!(
-            "cannot launch `{bundle_id}`: a window class is not a command"
-        )))
+        self.sh
+            .commands
+            .borrow_mut()
+            .launch(bundle_id)
+            .map_err(PlatformError::Other)
     }
 
     fn show_overlay(&mut self, content: Option<&OverlayContent>, monitor: &MonitorInfo) {

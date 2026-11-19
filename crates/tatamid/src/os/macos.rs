@@ -44,3 +44,12 @@ pub fn start_at_login() -> bool {
             .exists()
     })
 }
+
+/// Quitting the daemon leaves every app running, so a quit and a crash
+/// restore alike; only X11, where the daemon is the session, tells them
+/// apart.
+pub fn note_clean_quit() {}
+
+pub fn quit_was_clean() -> bool {
+    false
+}

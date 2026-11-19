@@ -33,6 +33,15 @@ All notable changes to tatami will be documented here. Format adapted from
   `scripts/smoke-x11.sh` checks all of it in a headless server. Not
   there yet: `[border]` and font
   options, `tatami service` and `scripts/install.sh` for Linux.
+- **An X server crash costs one login.** When the server dies it takes
+  every window with it, and the saved layout used to be all that was
+  left. The X11 backend now keeps the command line of every process
+  that has a window (`x11-commands` in the state directory), so the
+  restore tatami already does after a restart can start them again: by
+  window class, one command per process, each window back on its
+  workspace as it appears. `tatami quit` ends the session on purpose
+  and leaves a mark, so the next start brings nothing back.
+  `restore.ignore` and `restore.launch_apps` apply as on macOS.
 - **`info` (`alt+i`): something to read, then gone.** A desk with no
   bar and no panel has nowhere to show the time, the load or the
   network, and a panel that is always there is exactly what was not

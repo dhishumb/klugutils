@@ -27,6 +27,18 @@ row cpu "$pct${temp:+  ·  $temp}  ·  load $(cut -d' ' -f1-3 /proc/loadavg)"
 row ram "$(awk '/^MemTotal/{t=$2} /^MemAvailable/{a=$2} END{printf "%.1f / %.1f GiB", (t-a)/1048576, t/1048576}' /proc/meminfo)"
 row disk "$(df -h / | awk 'NR==2{print $3 " / " $2 "  (" $5 ")"}')"
 
+# GPU memory, where the driver publishes it (amdgpu does): the first
+# card that has the counters. A full VRAM pool takes the X server down.
+for d in /sys/class/drm/card*/device; do
+  [ -r "$d/mem_info_vram_total" ] || continue
+  gpu="$(cat "$d/mem_info_vram_used" "$d/mem_info_vram_total" 2>/dev/null |
+    awk 'NR==1{u=$1} NR==2{printf "vram %d / %d MiB", u/1048576, $1/1048576}')"
+  gtt="$(cat "$d/mem_info_gtt_used" "$d/mem_info_gtt_total" 2>/dev/null |
+    awk 'NR==1{u=$1} NR==2{printf "gtt %.1f / %.0f GiB", u/1073741824, $1/1073741824}')"
+  row gpu "$gpu${gtt:+  ·  $gtt}"
+  break
+done
+
 # Network: every interface that is up and has an address.
 ip -o -4 addr show scope global 2>/dev/null | while read -r _ dev _ addr _; do
   ssid=""

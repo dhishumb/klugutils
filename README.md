@@ -49,6 +49,10 @@ ends it:
 while ! tatamid; do sleep 0.5; done
 ```
 
+If the X server crashes, logging in again starts the programs that
+were open and puts their windows back on their workspaces; after
+`tatami quit` the next session starts empty.
+
 There is no bar: hold Alt for the keys, `alt+o` for the desk, `alt+i`
 for the clock and the system. With Alt held, the left mouse button
 moves a window and the right one resizes it. `scripts/smoke-x11.sh`

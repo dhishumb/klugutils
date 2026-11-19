@@ -608,6 +608,15 @@ window's substructure redirect and manages each client's own top-level.
   product and serial, else the output's name.
 - **Hot swap.** An `exec` over the running process: the close-on-exec
   X connection hands the display back at that instant.
+- **Crash restore.** The core's restore asks the platform to launch a
+  bundle id; here that is a window class, which is not a command. So
+  `launch.rs` keeps the command line (`/proc/<pid>/cmdline`) of every
+  process with a managed window in `x11-commands`, rewritten as windows
+  come and go, and a launch runs last session's commands for the class,
+  one per process. A lost connection exits at once without saving, so
+  the files describe the session as it was. A requested quit ends the
+  session too, and leaves a `clean-quit` mark: the next start keeps the
+  layout for whatever is running and starts nothing.
 
 ## Testing
 

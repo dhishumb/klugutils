@@ -227,8 +227,12 @@ fn main() {
     // not found is gone and an app not running was just quit. No
     // placeholders held open for the restore timeout (half a screen for
     // a minute), nothing relaunched.
-    let mut reactor = Reactor::new_with(platform, config, saved, now, !manifest_adopted);
-    if manifest_adopted {
+    // After a quit that was asked for (X11: it ended the session and
+    // every app with it), likewise: the layout is kept for what is
+    // running, and nothing is brought back.
+    let settled = manifest_adopted || os::quit_was_clean();
+    let mut reactor = Reactor::new_with(platform, config, saved, now, !settled);
+    if settled {
         reactor.forget_pending();
     }
     if !trusted {
@@ -765,6 +769,7 @@ fn shutdown(daemon: &Rc<RefCell<Daemon>>) {
     let now = Instant::now();
     d.handle_outcomes(out, now);
     d.save_now(true);
+    os::note_clean_quit();
     d.main_loop_stopped = true;
     d.main_loop.stop();
 }
