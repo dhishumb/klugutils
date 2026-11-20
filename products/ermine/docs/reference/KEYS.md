@@ -160,6 +160,7 @@ Commands marked **Ermine** are Ermine's own; everything else is qutebrowser's de
 | `<F1>` | `keys` **Ermine** |
 | `<Space>t` | `pane-zoom` **Ermine** |
 | `<Space>f` | `pane-fullscreen` **Ermine** |
+| `<Space>0` | `pane-reset` **Ermine** |
 | `<Space>h` | `pane-focus left` **Ermine** |
 | `<Space>l` | `pane-focus right` **Ermine** |
 | `<Space>j` | `pane-focus down` **Ermine** |
@@ -423,6 +424,7 @@ Ermine's chords for panes and tabs (the same keys as the plyterm terminal), with
 | `<Meta-z>` | `<Alt-z>` | `pane-zoom` | no (text field) |
 | `<Meta-p>z` | `<Alt-p>z` | `pane-zoom` | yes |
 | `<Meta-p>f` | `<Alt-p>f` | `pane-fullscreen` | yes |
+| `<Meta-p>0` | `<Alt-p>0` | `pane-reset` | yes |
 | `<Meta-Return>` | `<Alt-Return>` | `pane-promote` | no (text field) |
 | `<Meta-p>p` | `<Alt-p>p` | `pane-promote` | yes |
 | `<Meta-p>=` | `<Alt-p>=` | `pane-masters +` | yes |

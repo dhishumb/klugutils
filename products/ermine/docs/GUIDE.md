@@ -227,7 +227,8 @@ means the focused pane of the current tab; `tab-*` commands act on whole tabs.
 | `<Meta-p>t` | `:pane-layout toggle` | switch the tab between tile and monocle |
 | `<Meta-Return>`, `<Meta-p>p` | `:pane-promote` | swap the pane with the master |
 | `<Meta-Left>`, `<Meta-Right>` | `:pane-ratio -`, `+` | resize the master column |
-| `<Meta-p>=`, `<Meta-p>-` | `:pane-masters +`, `-` | more, fewer panes in the master column |
+| `<Meta-p>=`, `<Meta-p>-` | `:pane-masters +`, `-` | more, fewer panes in the master column (`+` keeps one pane for the stack) |
+| `<Meta-p>0`, `<Space>0` | `:pane-reset` | the layout back to the default: one master, default split, tiled (`panes.*`) |
 | `<Meta-p>b` | `:pane-break` | move the pane into a new tab |
 | `<Meta-p>m` then a digit | `:pane-move [N\|new]` | move the pane to tab N |
 | `<Meta-p>M` then a digit | `:tab-merge [N]` | pull every pane of tab N into this tab |

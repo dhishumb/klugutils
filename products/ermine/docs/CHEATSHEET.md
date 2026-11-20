@@ -73,6 +73,7 @@ with Alt on Linux (`<Alt-d>` for `<Meta-d>`). Every binding is in
 | `<Meta-Left>` `<Meta-Right>` | narrower, wider master column |
 | `<Meta-p>` then `n` `x` `z` `p` `t` | pane group: new, close, zoom, promote, tile or monocle |
 | `<Meta-p>` then `=` `-` | one more, one fewer master pane |
+| `<Meta-p>0`, `<Space>0` | lost in a layout? put it back to the default |
 | `<Meta-p>` then `b` `m` `M` `c` | break the pane out to a tab, move it to another tab, pull another tab's panes in, rename it |
 | `<Space>` then `h` `j` `k` `l` `m` `t` | the same pane moves without ⌘: focus, master, zoom |
 | `<Meta-p>M` then a digit, `:tab-merge 2` | pull tab 2's panes into this tab |

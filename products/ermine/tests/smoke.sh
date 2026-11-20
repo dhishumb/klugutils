@@ -339,6 +339,26 @@ if cli :pane-zoom && retry 5 width_is "$master"; then
 else
     fail ":pane-zoom again: expected $master px, got $(width)"
 fi
+# A stray `pane-masters +` cannot stack two side-by-side panes; an explicit 2 can, the message
+# names the way back, and pane-reset is that way.
+out=$(cli ':pane-masters +' 2>&1)
+if [[ $out == *"Still 1 master pane: one more needs 3 panes, this tab has 2"* ]] && width_is "$master"; then
+    pass ":pane-masters + with two panes: refused, still side by side"
+else
+    fail ":pane-masters + with two panes: '$out', width $(width) (expected $master)"
+fi
+out=$(cli ':pane-masters 2' 2>&1)
+if retry 5 width_is "$full" && [[ $out == *"2 master panes (every pane, stacked in one column). <Space>d for fewer. <Space>0 resets the layout"* ]]; then
+    pass ":pane-masters 2: both panes in one column, the message names the way back"
+else
+    fail ":pane-masters 2: '$out', width $(width) (expected $full)"
+fi
+out=$(cli :pane-reset 2>&1)
+if retry 5 width_is "$master" && [[ $out == *"Layout reset: tile, 1 master pane, master share 0.55"* ]]; then
+    pass ":pane-reset: side by side again ($master px)"
+else
+    fail ":pane-reset: '$out', width $(width) (expected $master)"
+fi
 # pane-fullscreen: the pane alone, the bars gone (the page grows taller), and all of it back.
 height() { cli eval 'innerHeight' 2>/dev/null; }
 height_is() { [[ $(height) == "$1" ]]; }
