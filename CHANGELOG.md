@@ -6,6 +6,8 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [3.10.1] — 2026-11-19
+
 ### Fixed
 
 - **Command history records again after a daemon upgrade.** A shell
