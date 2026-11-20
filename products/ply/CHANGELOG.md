@@ -6,6 +6,18 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [3.11.1] — 2026-11-20
+
+### Changed
+
+- **Builds no longer print Cargo's future-incompatibility notice.** It
+  named two dependencies that can't move yet: `proc-macro-error2`
+  (age 0.12 drops it but brings crypto-bigint 0.5.5, a timing advisory
+  the audit gate refuses, so age stays on 0.11) and `block` (gone only
+  from wgpu 29, a renderer upgrade planned for after the feature
+  freeze). `.cargo/config.toml` turns the notice off and says to turn
+  it back on once both have moved.
+
 ## [3.11.0] — 2026-11-19
 
 ### Added
