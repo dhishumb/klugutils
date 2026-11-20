@@ -359,14 +359,18 @@ mod tests {
     /// The GUI's own reconnect, against a real plyd hot-swapping itself:
     /// it re-attaches to the same session and pane, and the shell on the
     /// other end is the one that was there before. Needs `plyd` built
-    /// beside the test binary, as `cargo test --workspace` does.
+    /// in the target directory above the test, as `cargo test --workspace` does.
     #[tokio::test]
     async fn reconnects_across_a_daemon_hot_swap() {
-        let mut plyd = std::env::current_exe().unwrap();
-        plyd.pop();
-        plyd.pop();
-        plyd.push("plyd");
-        assert!(plyd.exists(), "build plyd first: cargo build -p ply-daemon");
+        // Another package's binary, so no CARGO_BIN_EXE: the nearest
+        // directory above this test that holds one (target/debug, however
+        // deep cargo files the test itself — it moved in cargo 1.100).
+        let exe = std::env::current_exe().unwrap();
+        let plyd = exe
+            .ancestors()
+            .map(|d| d.join("plyd"))
+            .find(|p| p.is_file())
+            .expect("build plyd first: cargo build -p ply-daemon");
         let dir = PathBuf::from(format!("/tmp/p{:x}hgu", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
