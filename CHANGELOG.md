@@ -1,5 +1,19 @@
 # Changelog
 
+## v3.33.2 — 2026-11-19
+
+- **Installs again on Rust 1.100.** After a Rust update at work,
+  `./scripts/install.sh --upgrade` stopped at `icon PNGs not found at
+  …/target/icons` and `Pluck.app build failed`. Cargo 1.100 puts a build
+  script's output one folder deeper (`build/pluck/<hash>/out`, was
+  `build/pluck-<hash>/out`), and `build.rs` found the target folder by
+  counting four folders up from it, so the icons went to
+  `target/release/icons`. It now goes two above the `build` folder, which
+  is right for both layouts.
+- **No `homepage` warning.** Cargo 1.100 warns that `package.homepage` is
+  redundant when it is the same as `package.repository`; the `homepage`
+  line is gone.
+
 ## v3.33.1 — 2026-11-18
 
 - **Import curl makes a flow again** (Kludge 8.1.0 or later). "the import

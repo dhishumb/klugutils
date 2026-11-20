@@ -23,11 +23,13 @@ fn main() {
     // App icon PNGs at multiple sizes for the .app bundle. Put them in a stable
     // location so scripts/bundle-app.sh can find them without poking around
     // inside OUT_DIR's hash-suffixed path.
-    //  OUT_DIR = <target>/<profile>/build/pluck-<hash>/out
-    //  ancestors: out (0), pluck-hash (1), build (2), <profile> (3), <target> (4)
+    //  OUT_DIR = <target>/<profile>/build/pluck-<hash>/out   (Cargo before 1.100)
+    //  OUT_DIR = <target>/<profile>/build/pluck/<hash>/out   (Cargo 1.100's layout)
+    // so the target dir is two above the `build` folder, at whichever depth.
     let target_dir = out_dir
         .ancestors()
-        .nth(4)
+        .find(|p| p.file_name().is_some_and(|n| n == "build"))
+        .and_then(|build| build.parent()?.parent())
         .expect("OUT_DIR shape")
         .to_path_buf();
     let icon_dir = target_dir.join("icons");
