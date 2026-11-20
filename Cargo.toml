@@ -49,7 +49,6 @@ sqlite-vec = { path = "vendor/sqlite-vec" }
 clap = { version = "4", features = ["derive"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-tracing-appender = "0.2"
 
 # HTTP (Jira REST). rustls with the OS trust store so corporate CAs work.
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "json"] }
@@ -64,7 +63,6 @@ age = { version = "0.12", default-features = false }
 which = "8"
 directories = "6"
 regex = "1"
-glob = "0.3"
 jiff = "1"
 
 # The store key: a generic password in the login keychain (the same two
