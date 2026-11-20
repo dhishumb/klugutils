@@ -115,7 +115,7 @@ platforms = ["macos", "linux"]                   # linux: works on X11; needs a 
 
 [tenant.yoink]
 upstream = "https://github.com/dhishumb/yoink.git"
-tag = "v1.0.2"
+tag = "v1.1.0"
 binaries = ["~/.cargo/bin/yoink"]
 version = ["~/.cargo/bin/yoink", "--version"]
 # No install script yet. The root is a virtual workspace; the yoink binary is
