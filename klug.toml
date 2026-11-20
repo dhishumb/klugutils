@@ -79,7 +79,7 @@ platforms = ["macos"]                            # linux: builds, but no store k
 
 [tenant.tatami]
 upstream = "https://github.com/dhishumb/tatami.git"
-tag = "v1.3.6"
+tag = "v1.3.7"
 # scripts/install.sh: BINS=(tatamid tatami), LABEL=com.vgupta.tatami.
 binaries = ["~/.local/bin/tatami", "~/.local/bin/tatamid"]
 version = ["~/.local/bin/tatami", "--version"]
