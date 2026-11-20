@@ -615,6 +615,13 @@ impl Pane {
     }
 
     pub async fn write_input(&self, bytes: &[u8]) -> std::io::Result<()> {
+        // Before the shell sees it: the first key at a prompt marks where
+        // its input starts, for history (`Term::note_typed`). `try_lock`,
+        // because a key must never wait behind a reader feeding output;
+        // a miss only costs that one prompt.
+        if let Ok(mut t) = self.term.try_lock() {
+            t.note_typed(bytes);
+        }
         let mut w = self.writer.lock().await;
         // The PTY writer is a plain blocking fd. If the child has stopped
         // draining its input the write blocks; keep that off the async

@@ -131,6 +131,12 @@ struct State {
     /// ply.zsh's precmd has added `B` to it, so only a shell's first
     /// prompt carries one. What `command_from_screen` reads from.
     input_at: Option<(u64, u16)>,
+    /// A prompt is up that has no `B` of its own yet: the first key typed
+    /// into it says where its input starts (`note_typed`). Without this a
+    /// shell that lost its one `B` — the daemon hot-swapped under it, and
+    /// a swap rebuilds the term from the screen alone — would never be
+    /// able to name a command again.
+    input_unseen: bool,
     /// Whether the last `C` arrived at column 0. zsh's preexec runs after
     /// zle's newline, so its `C` opens the first output row; a shell that
     /// emits it on the command's line leaves output starting a row lower.
@@ -290,6 +296,25 @@ pub struct FinishedCommand {
     pub dest: Option<String>,
     pub cmd: String,
     pub exit: Option<i32>,
+}
+
+/// Whether input is the terminal answering a query rather than a key:
+/// OSC / DCS / APC replies (colours, XTGETTCAP, kitty), cursor-position
+/// and device-attribute reports (`CSI … R`, `CSI ? … c`, `CSI > … c`),
+/// and focus in / out. Keys never look like these: arrows end in a
+/// letter A-D, and no key sends `R` or `c` after a CSI with parameters.
+fn is_terminal_reply(bytes: &[u8]) -> bool {
+    match bytes {
+        [0x1b, b']' | b'P' | b'_', ..] => true,
+        [0x1b, b'[', b'I' | b'O'] => true,
+        [0x1b, b'[', body @ .., b'R' | b'c'] => {
+            !body.is_empty()
+                && body
+                    .iter()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b';' | b'?' | b'>'))
+        }
+        _ => false,
+    }
 }
 
 /// `%20` → ` ` etc. for OSC 7 paths and OSC 133 command lines. A
@@ -947,6 +972,7 @@ impl Term {
                 command_cwd: None,
                 command_open: false,
                 input_at: None,
+                input_unseen: false,
                 c_at_line_start: false,
                 at_prompt: false,
                 bell_pending: 0,
@@ -1490,6 +1516,26 @@ impl Term {
     /// GUI's replicas never drain it.
     pub fn record_commands(&mut self, on: bool) {
         self.state.finished = on.then(VecDeque::new);
+    }
+
+    /// `bytes` are about to reach the shell. The first key typed at a
+    /// prompt that sent no `B` finds the cursor where the input starts
+    /// (nothing has been echoed yet), which stands in for the `B`: see
+    /// `input_at`. The window's answers to the shell's queries travel the
+    /// same way and may come before the prompt is drawn, so they don't
+    /// count. Cheap when there is nothing to learn.
+    pub fn note_typed(&mut self, bytes: &[u8]) {
+        let st = &mut self.state;
+        if !st.input_unseen || is_terminal_reply(bytes) {
+            return;
+        }
+        st.input_unseen = false;
+        let abs = st.abs_base + st.cursor.row as u64;
+        if let Some(&(a, _)) = st.marks.iter().rev().find(|(_, k)| *k == b'A')
+            && abs >= a
+        {
+            st.input_at = Some((abs - a, st.cursor.col));
+        }
     }
 
     /// The commands finished since the last call, oldest first.
@@ -3124,9 +3170,11 @@ impl Perform for State {
             match kind {
                 b'A' => {
                     self.at_prompt = true;
+                    self.input_unseen = true;
                     self.marks.push((abs, b'A'));
                 }
                 b'B' => {
+                    self.input_unseen = false;
                     if let Some(&(a, _)) = self.marks.iter().rev().find(|(_, k)| *k == b'A') {
                         self.input_at = Some((abs.saturating_sub(a), self.cursor.col));
                     }
@@ -3134,6 +3182,7 @@ impl Perform for State {
                 }
                 b'C' => {
                     self.at_prompt = false;
+                    self.input_unseen = false;
                     self.marks.push((abs, b'C'));
                     self.c_at_line_start = self.cursor.col == 0;
                     // `C;cmdline_url=<percent-encoded>` (kitty's spelling):
@@ -3614,6 +3663,60 @@ mod tests {
         let mut t = Term::new(8, 40);
         t.feed(b"\x1b]133;A\x1b\\$ ls\r\r\n");
         assert_eq!(ran(&mut t), None);
+    }
+
+    /// A powerlevel10k shell whose one `B` is gone — the daemon was
+    /// hot-swapped under it, which rebuilds the term from its screen —
+    /// learns where input starts from the first key typed at a prompt.
+    #[test]
+    fn first_key_typed_stands_in_for_a_lost_b() {
+        let ran = |t: &mut Term| {
+            t.feed(b"\x1b]133;C\x1b\\out\r\n\x1b]133;D;0\x1b\\");
+            t.last_command().map(str::to_string)
+        };
+        let prompt = b"\x1b]133;A\x1b\\~/a            22:31:03\r\n> ";
+        let mut t = Term::new(8, 40);
+        t.record_commands(true);
+        t.feed(b"old screen\r\n");
+        // The window answering the shell's queries between `A` and the
+        // prompt being drawn: not keys, or input would start at column 0.
+        let (a, rest) = prompt.split_at(9);
+        t.feed(a);
+        t.note_typed(b"\x1b[12;1R");
+        t.note_typed(b"\x1b]11;rgb:2828/2a2a/3636\x1b\\");
+        t.feed(rest);
+        t.note_typed(b"l");
+        t.feed(b"ls /\r\x1b[A\x1b[J> ls /\x1b[K\r\r\n");
+        assert_eq!(ran(&mut t).as_deref(), Some("ls /"));
+        // Only the first key counts: later ones find the cursor past the
+        // echo, and must not move where input starts.
+        t.feed(prompt);
+        t.note_typed(b"g");
+        t.feed(b"g");
+        t.note_typed(b"i");
+        t.feed(b"it st\r\x1b[A\x1b[J> git st\x1b[K\r\r\n");
+        assert_eq!(ran(&mut t).as_deref(), Some("git st"));
+        let logged: Vec<_> = t
+            .take_finished_commands()
+            .into_iter()
+            .map(|c| c.cmd)
+            .collect();
+        assert_eq!(logged, ["ls /", "git st"]);
+
+        // A prompt with its own B is not second-guessed by a key.
+        let mut t = Term::new(8, 40);
+        t.feed(b"\x1b]133;A\x1b\\$ \x1b]133;B\x1b\\");
+        t.feed(b"x");
+        t.note_typed(b"y");
+        t.feed(b"y\r\r\n");
+        assert_eq!(ran(&mut t).as_deref(), Some("xy"));
+        // Keys typed while a command runs (no prompt up) learn nothing.
+        let mut t = Term::new(8, 40);
+        t.feed(b"\x1b]133;A\x1b\\$ \x1b]133;B\x1b\\sleep 1\r\r\n\x1b]133;C\x1b\\");
+        t.feed(b"   ");
+        t.note_typed(b"q");
+        t.feed(b"\r\n\x1b]133;D;0\x1b\\\x1b]133;A\x1b\\$ \x1b]133;B\x1b\\ok\r\r\n");
+        assert_eq!(ran(&mut t).as_deref(), Some("ok"));
     }
 
     #[test]

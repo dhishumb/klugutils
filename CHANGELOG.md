@@ -6,6 +6,22 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Fixed
+
+- **Command history records again after a daemon upgrade.** A shell
+  started before 3.7.0 doesn't send its command line, so plyd reads the
+  command off the screen, from where the prompt's input begins. With
+  powerlevel10k, only a shell's first prompt marks that spot, and an
+  in-place daemon upgrade rebuilds each terminal from its screen alone,
+  so the mark was lost. Every long-lived shell then recorded nothing:
+  `⌘g r` and `⌘g d` stayed empty. Now the first key you type at a
+  prompt marks where its input starts (the window's automatic replies
+  to the shell don't count), so these shells start recording again from
+  their next command.
+- **Building is quiet again.** Removed the unused dependencies that the
+  new Cargo reports, so the only warning left comes from third-party
+  libraries (`block` via wgpu, `proc-macro-error2` via age).
+
 ## [3.10.0] — 2026-11-18
 
 ### Changed
