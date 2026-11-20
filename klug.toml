@@ -67,7 +67,7 @@ platforms = ["macos"]                            # linux: builds, but no store k
 
 [tenant.issei]
 upstream = "https://github.com/dhishumb/issei.git"
-tag = "v3.2.0"
+tag = "v3.2.1"
 binaries = ["~/.local/bin/issei"]
 version = ["~/.local/bin/issei", "--version"]
 install = ["scripts/install.sh"]
