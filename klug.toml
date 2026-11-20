@@ -52,7 +52,7 @@ platforms = ["macos", "linux"]                   # linux: works (Secret Service,
 
 [tenant.kludge]
 upstream = "https://github.com/dhishumb/kludge.git"
-tag = "v8.6.0"
+tag = "v8.6.1"
 # scripts/install.sh installs kludge and links kl -> kludge. It stops and
 # starts the server itself, so nothing runs after it.
 binaries = ["~/.local/bin/kludge", "~/.local/bin/kl"]
