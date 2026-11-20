@@ -1,5 +1,12 @@
 # klugutils: one repo, one installer, one certificate
 
+> **Direction changed 2026-11-20:** see docs/plans/klug-migrate.md. klugutils
+> becomes the only home now: development moves in first, then one certificate,
+> each product's folder under `~/.klugutils/data/<t>`, and `klug migrate`
+> (once per machine), `klug update` and `klug install`. That plan replaces "The
+> rule" below (nothing visible changes) and phases 3–6. Phases 0–2 stand as
+> history.
+
 ## Goal
 
 The user's words (2026-11-14):
