@@ -6,6 +6,19 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [8.6.1] — 2026-11-20
+
+Upgrading: no protocol or data change; `git checkout v8.6.1 && ./scripts/install.sh --upgrade && kludge server restart`.
+
+### Fixed
+
+- No Cargo warnings on Rust 1.100, which adds manifest lints that are on by default:
+  - The workspace's unused `repository` field is removed.
+  - Unused dependencies are removed: `dirs` (kludge-config), `serde` (kludge-oauth), `shell-words` (kludge-tab-explorer), `thiserror` (aalpaca-sample).
+  - sqlite-vec keeps `libsqlite3-sys`, because its build script reads `DEP_SQLITE3_INCLUDE` from it, and now names it in `lib.rs` so the lint sees it used.
+  - No behaviour change.
+- The guard that keeps every cargo test binary off the real Keychain (and off `~/.config/dhishumb/recovery.pub`) recognises Rust 1.100's new test-binary place, `target/<profile>/build/<pkg>/<hash>/out/`, as well as `target/<profile>/deps/`. On 1.100 it had stopped recognising test binaries: `a_test_binary_never_reaches_the_keychain` caught it. No test reached the Keychain, because test binaries install no Keychain provider. The new test `both_cargo_layouts_are_test_binaries_and_a_final_binary_is_not` checks both places.
+
 ## [8.6.0] — 2026-11-18
 
 Upgrading: no protocol or data change; `git checkout v8.6.0 && ./scripts/install.sh --upgrade && kludge server restart`.

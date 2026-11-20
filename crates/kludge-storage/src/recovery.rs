@@ -101,14 +101,13 @@ pub fn recipient_path() -> Option<PathBuf> {
         .map(|h| PathBuf::from(h).join(RECOVERY_PUB_HOME))
 }
 
-/// A cargo test binary (`target/<profile>/deps/<name>-<hash>`), in any
-/// build profile.
+/// A cargo test binary (`key::is_cargo_test_exe`: both of cargo's
+/// layouts), in any build profile.
 fn in_test_process() -> bool {
     cfg!(test)
         || std::env::current_exe()
             .ok()
-            .and_then(|p| p.parent().and_then(|d| d.file_name()).map(|n| n == "deps"))
-            .unwrap_or(false)
+            .is_some_and(|p| crate::key::is_cargo_test_exe(&p))
 }
 
 /// The recipient in the file at `path`: its first line that is neither
