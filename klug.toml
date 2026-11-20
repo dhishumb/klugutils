@@ -27,7 +27,7 @@
 
 [klug]
 identity = "klugutils-codesign"
-moved = []                      # tenants developed here (phase 6); the rest are mirrors
+moved = ["ply", "kludge", "issei", "tatami", "ermine", "yoink", "pluck"]   # developed here since 2026-11-20 (docs/plans/klug-migrate.md); old repos frozen
 order = ["ply", "kludge", "issei", "tatami", "ermine", "yoink", "pluck"]
 # Shared by every tenant with a store: the recovery recipient (a public key).
 config = ["~/.config/dhishumb/recovery.pub"]
