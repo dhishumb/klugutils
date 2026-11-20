@@ -6,6 +6,31 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Added
+
+- **`⌘t` and `⌘s` open a searchable tab sidebar.** With the bar
+  hidden, pausing on either group put a card at the bottom listing the
+  session's tabs on one line, on top of the which-key sheet: fine for
+  seeing where you are, no help for finding a tab among many, and
+  silent about every other session. Now a sidebar opens down the left
+  edge instead, with the ⌘o picker's tree — every session and its
+  tabs, this window's in the accent. The group's letters act exactly
+  as before (`⌘t n`, `⌘t 3`, `⌘s o`), and its which-key keys are
+  listed at the sidebar's foot; on top of them `j` / `k` or the arrows
+  move a highlight (starting on the current tab for `⌘t`, the current
+  session for `⌘s`), Enter jumps there, and `/` searches with the ⌘o
+  matcher — Enter takes the highlighted match, `Esc` stops searching
+  and a second `Esc` closes. It lays over the terminal, so nothing
+  resizes, and the popup after a tab switch is unchanged. In the
+  zellij preset's tab mode, where `j` / `k` and the arrows already
+  switch tabs, they keep doing that and the highlight follows.
+
+### Changed
+
+- **`[window] tab_bar` defaults to `"sidebar"`**, the new setting
+  above. `"hidden"` is the bottom card over the which-key sheet exactly
+  as it was, for comparing the two; the change applies on save.
+
 ## [3.10.1] — 2026-11-19
 
 ### Fixed

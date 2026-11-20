@@ -212,8 +212,9 @@ already press *is* the prefix — `⌘p` panes, `⌘t` tabs, `⌘s` sessions,
 close, `⌘p z` zoom, `⌘t n` new tab, `⌘g [` copy mode, `⌘g /` search,
 …). There is no separate leader key. Pause after a group chord and a
 which-key sheet (the doom-emacs popup) lists the letters over the
-bottom of the grid, prefixes spelled `+resize`; hold ⌘ by itself and
-it lists the direct chords. A chord typed at speed never sees it.
+bottom of the grid, prefixes spelled `+resize` (`⌘t` and `⌘s` list
+theirs at the foot of the tab sidebar instead; see [Tabs](#tabs));
+hold ⌘ by itself and it lists the direct chords. A chord typed at speed never sees it.
 `Esc` backs out; `⌘p r` / `⌘p w` enter sticky resize / move modes. Alt
 is untouched. `⌘.` (`keys` in the palette) opens the sheet for the
 current level and holds it until `Esc`; `which_key_delay_ms` under
@@ -280,16 +281,29 @@ divider resizes it.
 
 ## Tabs
 
-A session holds one or more tabs, each with its own pane tree. The
-tab bar is hidden by default, so the window is all terminal: when you
+A session holds one or more tabs, each with its own pane tree. There
+is no tab bar by default, so the window is all terminal: when you
 move — `⌘]` / `⌘[`, `⌘1`-`⌘9`, a new or closed tab, another session —
 a popup at the bottom names the session and its tabs, the active one
-highlighted, for a second and a half; it also sits on top of the
-which-key sheet while `⌘t` or `⌘s` waits for its letter. Daemon
-refusals show in the same popup, and a mode that keeps the keys until
-Esc (resize, move) gets a badge in the bottom-right corner. `[window]
-tab_bar = "bottom"` keeps a clickable strip on the bottom edge, and
-`"top"` puts it back where it was before 3.8 (see [Tab bar](#tab-bar)).
+highlighted, for a second and a half. Daemon refusals show in the same
+popup, and a mode that keeps the keys until Esc (resize, move) gets a
+badge in the bottom-right corner.
+
+Pause after `⌘t` or `⌘s` and a sidebar opens down the left edge in
+place of the which-key sheet: every session and its tabs, the ⌘o
+picker's tree, with this window's session and tab in the accent. The
+letters act as they always did (`⌘t n`, `⌘t 3`, `⌘s o`); on top of
+them `j` / `k` or `↓` / `↑` move a highlight (it starts on the current
+tab for `⌘t`, the current session for `⌘s`) and Enter jumps there.
+`/` searches: type to filter the tree with the ⌘o matcher, Backspace
+to edit, Enter to jump to the highlighted match, `Esc` to stop
+searching, and a second `Esc` to close the sidebar. The sidebar lays
+over the terminal; nothing resizes. In the zellij preset's tab mode
+`j` / `k` and the arrows already switch tabs, and the highlight
+follows the tab you land on. `[window] tab_bar = "hidden"` keeps the
+popup over the which-key sheet instead, `"bottom"` keeps a clickable
+strip on the bottom edge, and `"top"` puts it back where it was before
+3.8 (see [Tab bar](#tab-bar)).
 
 Palette: `new tab`, `close tab`, `next tab`, `prev tab`, `tab <n>`,
 `rename tab <name>`, `move tab left|right`, `sync` (type into every
@@ -852,14 +866,17 @@ bg_opacity = 1.0
 
 ```toml
 [window]
-tab_bar = "hidden"   # the default; or "bottom", or "top"
+tab_bar = "sidebar"   # the default; or "hidden", "bottom", or "top"
 ```
 
-`"hidden"` gives the grid the whole window. The session and its tabs
-come up in a popup, in the which-key sheet's style, for a moment after
-you switch tab or session and while the `⌘t` / `⌘s` sheet is open;
-daemon refusals and a staged diff file show there too, and a sticky
-mode (resize, move) or SYNC gets a badge in the bottom-right corner.
+`"sidebar"` and `"hidden"` give the grid the whole window. The
+session and its tabs come up in a popup, in the which-key sheet's
+style, for a moment after you switch tab or session; daemon refusals
+and a staged diff file show there too, and a sticky mode (resize,
+move) or SYNC gets a badge in the bottom-right corner. They differ in
+what `⌘t` / `⌘s` show: `"sidebar"` opens the searchable sessions ▸
+tabs list down the left edge (see [Tabs](#tabs)), `"hidden"` the
+popup on top of the group's which-key sheet.
 `"bottom"` draws the strip along the bottom edge, with the which-key
 sheet and the `:` palette opening above it; `"top"` is the strip where
 it used to be, always on. A change applies when you save the file.

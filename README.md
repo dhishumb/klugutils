@@ -339,12 +339,15 @@ jump; `⌘t r` rename, `⌘p b` break pane out, `⌘t y` sync. From the palette:
 size), `sync` (type into every pane of the tab at once), `break pane`
 (move the focused pane into a new tab). With `preset = "zellij"` these live under
 `Ctrl+t` (tab mode: `n` new, `x` close, `1-9` jump, `h/l` prev/next,
-`r` rename, `s` sync, `b` break) and `Ctrl+p f` (zoom). The tab bar
-is hidden by default, so the window is all terminal: switching tabs or
-sessions, or opening `⌘t` / `⌘s`, brings up a popup at the bottom
-naming the session and its tabs. `[window] tab_bar = "bottom"` keeps a
-clickable strip on the bottom edge; `"top"` puts it where it was before
-3.8.
+`r` rename, `s` sync, `b` break) and `Ctrl+p f` (zoom). There is no
+tab bar by default, so the window is all terminal: switching tabs or
+sessions brings up a popup at the bottom naming the session and its
+tabs, and pausing on `⌘t` / `⌘s` opens a sidebar down the left edge
+with every session and its tabs — `j` / `k` (or the arrows) and Enter
+jump to one, `/` searches, and the group's letters still act.
+`[window] tab_bar = "hidden"` puts the popup there instead of the
+sidebar, `"bottom"` keeps a clickable strip on the bottom edge, and
+`"top"` puts it where it was before 3.8.
 
 **Floating panes**: `float` moves the focused pane into a layer drawn
 above the tiles (centred, 60% of the window), `embed` puts it back,
@@ -687,7 +690,8 @@ bg_opacity  = 0.92
 decorations = true
 titlebar    = "transparent"    # traffic lights float over plyterm's canvas (Ghostty
                                # style); "native" for the plain system bar
-tab_bar     = "hidden"         # tabs pop up when you switch or press ⌘t / ⌘s;
+tab_bar     = "sidebar"        # ⌘t / ⌘s open a searchable list on the left;
+                               # "hidden" for the bottom popup instead,
                                # "bottom" or "top" for an always-on strip
 maximized   = false
 blur        = 20               # macOS background blur radius (needs bg_opacity < 1)

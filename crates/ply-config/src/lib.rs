@@ -316,13 +316,17 @@ pub enum Titlebar {
 }
 
 /// Where the tab bar (session, tabs, mode and status chips) goes.
-/// `Hidden` (the default) gives the grid the whole window and shows
-/// the tabs in a popup when they change or a ⌘t / ⌘s group is open;
-/// `Bottom` is the strip on the bottom edge, out of the way of the
-/// prompt; `Top` is the strip as it was before 3.8.
+/// `Sidebar` (the default) gives the grid the whole window, opens a
+/// searchable sessions ▸ tabs list down the left edge while a ⌘t / ⌘s
+/// group is open, and names the tabs in a popup when they change;
+/// `Hidden` is the same without the sidebar (the ⌘t / ⌘s groups show
+/// the popup over the which-key sheet); `Bottom` is the strip on the
+/// bottom edge, out of the way of the prompt; `Top` is the strip as it
+/// was before 3.8.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TabBar {
     #[default]
+    Sidebar,
     Hidden,
     Bottom,
     Top,
@@ -333,11 +337,19 @@ impl TabBar {
     /// which the loader warns about and treats as the default.
     pub fn parse(s: &str) -> Option<Self> {
         match s.to_ascii_lowercase().as_str() {
+            "sidebar" => Some(TabBar::Sidebar),
             "hidden" => Some(TabBar::Hidden),
             "bottom" => Some(TabBar::Bottom),
             "top" => Some(TabBar::Top),
             _ => None,
         }
+    }
+
+    /// A strip is drawn and takes grid rows. `Sidebar` and `Hidden`
+    /// give the grid the whole window and stand in for the strip with
+    /// overlays.
+    pub fn strip(self) -> bool {
+        matches!(self, TabBar::Top | TabBar::Bottom)
     }
 }
 
@@ -347,7 +359,7 @@ pub struct Window {
     pub decorations: bool,
     /// How the title bar looks when it is shown (macOS).
     pub titlebar: Titlebar,
-    /// `[window] tab_bar`: hidden (default), bottom or top.
+    /// `[window] tab_bar`: sidebar (default), hidden, bottom or top.
     pub tab_bar: TabBar,
     /// Open the window maximized (fills the available screen rect).
     pub maximized: bool,
@@ -429,7 +441,7 @@ impl Default for Config {
             window: Window {
                 decorations: true,
                 titlebar: Titlebar::Transparent,
-                tab_bar: TabBar::Hidden,
+                tab_bar: TabBar::Sidebar,
                 maximized: false,
                 blur: 0,
                 padding: 4.0,
@@ -885,7 +897,7 @@ fn try_load(path: &std::path::Path) -> Result<Config, ConfigError> {
     if let Some(t) = raw.window.tab_bar.as_deref() {
         match TabBar::parse(t) {
             Some(b) => cfg.window.tab_bar = b,
-            None => tracing::warn!(tab_bar = t, "unknown window.tab_bar; keeping hidden"),
+            None => tracing::warn!(tab_bar = t, "unknown window.tab_bar; keeping sidebar"),
         }
     }
     if let Some(m) = raw.window.maximized {
@@ -1562,14 +1574,16 @@ preset = "zellij"
     }
 
     #[test]
-    fn tab_bar_option_parses_and_defaults_to_hidden() {
+    fn tab_bar_option_parses_and_defaults_to_sidebar() {
         let dir = std::env::temp_dir().join(format!("ply-tabbar-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.toml");
-        assert_eq!(Config::default().window.tab_bar, TabBar::Hidden);
+        assert_eq!(Config::default().window.tab_bar, TabBar::Sidebar);
         std::fs::write(&path, "[window]\ndecorations = true\n").unwrap();
-        assert_eq!(load(&path).window.tab_bar, TabBar::Hidden);
+        assert_eq!(load(&path).window.tab_bar, TabBar::Sidebar);
         for (v, want) in [
+            ("sidebar", TabBar::Sidebar),
+            ("Sidebar", TabBar::Sidebar),
             ("hidden", TabBar::Hidden),
             ("bottom", TabBar::Bottom),
             ("top", TabBar::Top),
@@ -1583,7 +1597,7 @@ preset = "zellij"
         assert_eq!(TabBar::parse("side"), None);
         std::fs::write(&path, "[window]\ntab_bar = \"side\"\npadding = 9.0\n").unwrap();
         let cfg = load(&path);
-        assert_eq!(cfg.window.tab_bar, TabBar::Hidden);
+        assert_eq!(cfg.window.tab_bar, TabBar::Sidebar);
         assert_eq!(cfg.window.padding, 9.0, "the rest of the file still loads");
         let _ = std::fs::remove_dir_all(&dir);
     }
