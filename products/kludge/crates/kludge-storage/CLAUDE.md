@@ -96,7 +96,9 @@ which needs the `keychain-access-groups` entitlement a self-signed
 binary cannot carry, so on `errSecMissingEntitlement` (-34018) the login
 keychain, never iCloud-synced, its ACL trusting the creating binary's
 `kludge-codesign` signature; reads look in the same two places; inside
-a cargo test binary - an exe under `target/*/deps/` - every call is
+a cargo test binary - `is_cargo_test_exe`: an exe under
+`target/*/deps/`, or since Rust 1.100's build-dir layout under
+`target/*/build/<pkg>/<hash>/out/` - every call is
 refused before any Security call), `FixedKey` (the test key,
 `TEST_DB_KEY_HEX`, or `KLUDGE_TEST_DB_KEY`'s), `Unavailable(why)`. The
 process's provider (`key::provider()`): what `install_provider`
@@ -220,7 +222,7 @@ store's 32 raw key bytes, `age::encrypt`ed to an X25519 recipient
 (`age` 0.11.5, no default features): `recipient_path()` =
 `$DHISHUMB_RECOVERY_PUB` when set (empty: none), else
 `$HOME/.config/dhishumb/recovery.pub` - never the `$HOME` path in a test
-process (`cfg!(test)` or an exe under `deps/`); `read_recipient` takes
+process (`cfg!(test)` or `is_cargo_test_exe`); `read_recipient` takes
 the first line that is not blank or `#`, checked as a recipient. Files
 beside the store (`blob_path` / `sidecar_path`): `db-key.age` and
 `db-key.age.recipient` (`<recipient>\n`), `0600`, each a temp file

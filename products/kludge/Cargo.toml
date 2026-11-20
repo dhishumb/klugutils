@@ -4,14 +4,13 @@ members = ["crates/*", "vendor/edtui", "vendor/sqlite-vec", "vendor/aalpaca-lite
 
 # All workspace crates share the kludge release version. Bump here
 # at every tag — individual crates inherit via `version.workspace =
-# true` in their Cargo.toml. Other shared metadata (edition, license,
-# repository link) is co-located so adding a new tab crate doesn't
+# true` in their Cargo.toml. Other shared metadata (edition, license)
+# is co-located so adding a new tab crate doesn't
 # require remembering them.
 [workspace.package]
-version = "8.6.0"
+version = "8.6.1"
 edition = "2024"
 license = "MIT"
-repository = "https://github.com/dhishumb/kludge"
 
 # Centralise the release profile here so every member crate shares it.
 # (Cargo only honours profile sections in the workspace root.) Same

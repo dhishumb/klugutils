@@ -554,15 +554,25 @@ pub fn platform_provider() -> Arc<dyn KeyProvider> {
     }
 }
 
-/// True in a cargo test binary (`target/<profile>/deps/<name>-<hash>`):
-/// the debug-build guard that keeps every test off the Keychain even if
-/// one installs the platform provider.
+/// True in a cargo test binary ([`is_cargo_test_exe`]): the debug-build
+/// guard that keeps every test off the Keychain even if one installs the
+/// platform provider.
 #[cfg(debug_assertions)]
 pub(crate) fn in_test_binary() -> bool {
     std::env::current_exe()
         .ok()
-        .and_then(|p| p.parent().and_then(|d| d.file_name()).map(|n| n == "deps"))
-        .unwrap_or(false)
+        .is_some_and(|p| is_cargo_test_exe(&p))
+}
+
+/// Whether `exe` is where cargo puts a test binary, in any profile: in
+/// `target/<profile>/deps/<name>-<hash>` before Rust 1.100, and in
+/// `target/<profile>/build/<package>/<hash>/out/<name>-<hash>` since its
+/// new build-dir layout. A final binary (`target/<profile>/kludge`, an
+/// installed `~/.local/bin/kludge`) is neither.
+pub(crate) fn is_cargo_test_exe(exe: &std::path::Path) -> bool {
+    let up = |n: usize| exe.ancestors().nth(n).and_then(|d| d.file_name());
+    up(1).is_some_and(|n| n == "deps")
+        || (up(1).is_some_and(|n| n == "out") && up(4).is_some_and(|n| n == "build"))
 }
 
 #[cfg(target_os = "macos")]
@@ -972,6 +982,25 @@ pub(crate) mod tests {
         assert_eq!(keychain::why(-25293), "access denied");
         assert_eq!(keychain::why(-128), "access denied");
         assert_eq!(keychain::why(-99), "OSStatus -99");
+    }
+
+    #[test]
+    fn both_cargo_layouts_are_test_binaries_and_a_final_binary_is_not() {
+        use std::path::Path;
+        for (p, test) in [
+            ("/r/target/debug/deps/kludge_storage-f9fda131679a51c0", true),
+            ("/r/target/release/deps/kludge-0123456789abcdef", true),
+            (
+                "/r/target/debug/build/kludge-storage/f9fda131679a51c0/out/kludge_storage-f9fda131679a51c0",
+                true,
+            ),
+            ("/r/target/debug/kludge", false),
+            ("/r/target/release/kludge", false),
+            ("/Users/x/.local/bin/kludge", false),
+            ("/r/target/debug/build/kludge-storage/out", false),
+        ] {
+            assert_eq!(is_cargo_test_exe(Path::new(p)), test, "{p}");
+        }
     }
 
     #[cfg(all(target_os = "macos", debug_assertions))]

@@ -22,7 +22,6 @@ resvg = { version = "0.47.0", default-features = false, features = ["text", "ras
 edtui = "0.11.3"
 ignore = "0.4"
 arboard = "3"
-shell-words = "1"
 
 [dev-dependencies]
 # Already in the tree via kludge-lsp — only to build an `LspManager` in tests.
