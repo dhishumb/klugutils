@@ -7,6 +7,16 @@ ships as one (see CLAUDE.md).
 
 ## [Unreleased]
 
+## [3.2.1] — 2026-11-19
+
+**3.2.1** (patch: hygiene, no behaviour change). Builds without a
+warning on Rust 1.100. *Upgrading:* nothing to run.
+
+### Removed
+- The `tracing-appender` and `glob` dependencies: nothing used them
+  (on any platform, or in a build script), and Cargo 1.100's
+  `unused_dependencies` lint, on by default, warned about both.
+
 ## [3.2.0] — 2026-11-17
 
 **3.2.0** (minor: the stories list gains your Jira). Land on the story
