@@ -45,6 +45,7 @@ This replaces the rule in docs/PLAN.md that nothing visible changes. What change
 - **One shared crate, `shared/klug-paths`,** answers "where is product X's data, socket, log" for every product. Every product uses it for its own paths and for the others' (Pluck reads Ply's, Kludge's, Tatami's and Issei's sockets and files today).
   - It returns the new path when `~/.klugutils/data/<t>` exists, else the old path. A machine that hasn't migrated yet (the work Mac until its turn) keeps working.
   - The `*_HOME` / `*_DB_PATH` environment overrides the products have today still win, so the scratch tests don't change.
+- **A product whose Keychain account depends on its store's path** must accept the new path as its real one. Issei is one: its account is `db-key` only for `~/.config/issei`; see docs/BACKLOG.md. Every product is checked for this before migrate is built.
 - **Databases are not converted or merged.** Each product keeps its own file, format and Keychain item.
 - **The model moves with Kludge.** The user: "move of model meant the onyx model at work", "its the embedding model". That is Kludge's bundled ONNX embedder, `~/.kludge/models/bge-small-en-v1.5/` (`model.onnx`, the tokenizer files). It moves inside `data/kludge/models/`. Kludge's config holds the folder as a path (`router.embeddings.bundled.model_dir`), so Kludge's `--migrate` rewrites any path under the old folder to the new one, and checks that the embedder loads afterwards.
 

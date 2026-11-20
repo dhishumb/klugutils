@@ -1,0 +1,80 @@
+# Backlog: open items carried into klugutils (2026-11-20)
+
+Collected from each product's session when its own repo froze. Each repo is clean at its last release, and that release is synced here.
+
+| Product | Repo, frozen at |
+|---|---|
+| Ply | v3.11.1 |
+| Kludge | v8.6.0, its Rust 1.100 cleanup still to land |
+| Issei | v3.2.1 |
+| Tatami | v1.3.7 |
+| Ermine | v3.4.2 |
+| Yoink | v1.1.0 |
+| Pluck | v3.33.3 |
+
+## Blocks `klug migrate` (docs/plans/klug-migrate.md)
+- **Issei's Keychain account depends on the store's path.** `db::key::account_for` (products/issei/src/db/key.rs:148) returns `db-key` only when the store dir is `<home>/.config/issei` (`real_root()`, line 142). Any other dir gets `db-key-<sha256 prefix>`, so after the rename to `data/issei` the store won't open, and migrate rolls back.
+  - Fix: `real_root()` accepts the new dir too, through klug-paths.
+  - Also: `data_dir` honours `$XDG_CONFIG_HOME` but `real_root()` doesn't. Fix both in one change.
+  - Test: the real account for both dirs, a hashed one for a scratch dir.
+  - **Check every product for the same pattern** before migrate is built.
+- **Tatami:** the daemon's signature must stay the same identity, or macOS drops Accessibility. That re-grant is the expected one-time cost of the shared certificate. `state.json` and the saved profiles and desks must move with it, or your layouts are lost (products/tatami/CLAUDE.md).
+- **The recovery recipient** (`~/.config/dhishumb/recovery.pub`) is read by Issei (src/db/recovery.rs:26, plus messages at src/cli.rs:1038 and :1174), Kludge and Pluck. It moves to `~/.klugutils/recovery.pub`, read new-then-old.
+- **Issei's install** must keep running `doctor --apply` in the foreground after re-signing. That run takes the Keychain prompt; until it does, Pluck's `--json` calls get "store unlock" refused.
+
+## Development in klugutils (step 1)
+- **The tag scheme.** Per-product tags (`ply-v3.11.2`) or one klugutils tag (`klug-YYYY.MM.DD`), or both. It decides:
+  - Issei's `scripts/check.sh`: its fresh-clone step clones its own repo and fails from products/issei; its version-pin checks, README/INSTALL pins and pre-push hook assume Issei's own repo;
+  - each product's release rules in its CLAUDE.md.
+- **Annotated tags only.** `git push --follow-tags` skips lightweight tags (Tatami's v1.3.7 was missing on the remote at first).
+- **sqlite-vec name clash.** Issei and Kludge both vendor a path crate `sqlite-vec 0.1.10-alpha.4` with different build.rs files. In a shared target dir the wrong one runs. Rename one, or make it one crate in `shared/`.
+- **Rules to carry into the products' CLAUDE.md files:**
+  - Cargo 1.100 moved test binaries and OUT_DIR: use `CARGO_BIN_EXE_*`, never count folders up from `current_exe` or OUT_DIR;
+  - never probe the user's plyd with a mismatched version;
+  - installs need the user present for the Keychain prompt.
+- **Installs:** each installer accepts `SIGN_IDENTITY` (Ermine's defaults to ermine-codesign; Issei's is in scripts/codesign-lib.sh:25 and install.sh:120).
+
+## Waiting on upstream
+- **age 0.12** would drop the proc-macro-error2 notice (Pluck, Ermine, Ply). It's blocked by RUSTSEC-2026-0387 (crypto-bigint 0.5.5 through p256). Ermine and Ply hold fixtures sealed by 0.11 for that move. When it's done, remove `[future-incompat-report]` from each `.cargo/config.toml` and drop the audit ignores (RUSTSEC-2026-0387; Issei also ignores RUSTSEC-2026-0374).
+- **Ply wgpu 22 → 29** (glyphon 0.11, cosmic-text 0.18) drops `block`. The first try hit 42 compile errors. It needs a builder pass, a check on screen (text, colours, cursor, popups, sidebar, resize, kitty images) and a PLY_LATENCY measurement. Several audit ignores (paste, rustybuzz, lru) may drop out with it.
+- **Yoink dioxus 0.6 → 0.7** drops `block` from the mobile app's desktop preview.
+
+## Never seen live
+- **Ply:**
+  - the ⌘t/⌘s sidebar (3.11.0): mouse clicks go to the pane below. The default (`sidebar` vs `hidden`) follows your verdict;
+  - the history fix (3.10.1): after installing, type one command in an old shell, then ⌘g r / ⌘g d.
+- **Ermine** (checked only on megabox):
+  - pane-fullscreen (Cmd-p f);
+  - the 3.4.0 layout keys (Space i, Space 0, Cmd-p 0).
+- **Tatami:**
+  - fullscreen windows across dock/undock (1.3.6): the desk-change path;
+  - the window left on screen after a workspace switch (work Mac). The root cause isn't found. If it recurs, grab the daemon log line "window is not where its app said" within the hour.
+- **Issei:** `story find` and the Jira group against a real Jira (Cloud vs Server, `@me`, a 401).
+- **Pluck:** S3 more-keys and Repos on rust-lang/rust (3.32.0).
+
+## Known bugs
+- **Ply:**
+  - typing glitch on the home Mac only (the first two cells show typed `sc` instead of the prompt). Ask: does Ctrl+L fix it, and on which screen?
+  - `diff <rev>` palette argument mangle;
+  - daemon tests that time out leak their plyd;
+  - `persist_all` lock order;
+  - macOS listen backlog 128.
+- **Tatami:** after a hot swap with a fullscreen Space in front, Plyterm is unmanaged until the next rescan.
+- **Ermine:**
+  - Chromium's "Teardown watchdog expired" on quit (cause unknown);
+  - CLAUDE.md still says `:prs` (it's `:pr` since 3.2.0). Waiting on your OK.
+- **Pluck:** the 3.32.0 big-level test flakes under heavy load.
+- **Yoink:** 15 clippy suggestions (collapsible ifs and the like).
+
+## Plans not started
+- Ply: remote attach (docs/plans/remote-attach.md).
+- Ply: shell absorb step 8 (trimming .zshrc). Ask first; never edit ~/.zshrc unasked.
+- Issei: cloning in the story flow (yours, later). The DEMO-1 story is still in your store.
+- Yoink 2.0.0 (docs/yoink-2.0.md).
+- Ply's docs/RELEASING.md release-notes command is broken, and no GitHub releases are made (tags only).
+
+## Housekeeping (needs your OK)
+- Ermine's release worktree keeps dist/ tarballs from 1.18.2 to 3.4.2 (about 160 MB each) and target/.
+- Ply's repo: two stale agent worktrees (`git worktree remove`), an old `.claude/settings.local.json`, and a photo (`1000016777.jpg`).
+- megabox: `~/ermine` is a tar copy, on Rust 1.99.1. klugutils needs its own megabox smoke path. Linux work is paused until the move is done.
+- Installs pending on the home Mac: Ply 3.11.x, Ermine 3.4.x, Issei 3.2.x, Kludge 8.6.x, Pluck 3.33.x, Tatami 1.3.7, Yoink 1.1.0. These will go through klug.
