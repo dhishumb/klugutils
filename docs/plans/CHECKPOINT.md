@@ -4,6 +4,10 @@ Plan: `docs/plans/road-to-1.0.md` (done). Now: 1.1.0, driven by the user's feedb
 
 ## State (2026-11-05)
 
+- **3.4.1** (2026-11-19): manifest hygiene for Cargo 1.100's default lints (unused
+  `authors`/`repository` in `[workspace.package]`, unused `tokio` workspace dependency).
+  No behaviour change. The `proc-macro-error2` future-incompat notice (via `age` 0.11)
+  stays until `age` is bumped.
 - **3.4.0** (2026-11-18): the user lost two side-by-side panes to a top/bottom pair and
   could not get back (inferred: `<Space>i`, masters 2 of 2). They said yes to all three:
   layout messages name the way back (`way_back` = `first_key` or the command),
