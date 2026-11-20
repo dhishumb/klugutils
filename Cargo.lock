@@ -2913,10 +2913,6 @@ dependencies = [
 [[package]]
 name = "ply-core"
 version = "3.10.0"
-dependencies = [
- "thiserror 2.0.21",
- "tracing",
-]
 
 [[package]]
 name = "ply-daemon"
