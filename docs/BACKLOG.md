@@ -66,6 +66,19 @@ Collected from each product's session when its own repo froze. Each repo is clea
 - **Pluck:** the 3.32.0 big-level test flakes under heavy load.
 - **Yoink:** 15 clippy suggestions (collapsible ifs and the like).
 
+## Kludge (from its session)
+- **In progress:** the help fix (products/kludge/docs/plans/help-one-source.md). An audit found about 91 wrong, 53 stale, 106 missing and 33 conflicting help entries. The key tables in code become the only source, and `docs/guides/keys.md` is generated from them. Done by Kludge's session in products/kludge.
+- **Code bugs found by that audit:**
+  - the Git rebase planner's `Y`/`N` are documented but not handled;
+  - the Notes filter: Enter is documented as keeping it, but it drops it.
+- **Load-sensitive test:** `slm_cmd::tests_v4::the_pr_set_holds_out_its_eval_and_eval_runs_headless`.
+- **Older follow-ups:**
+  - the embedding cache across branch switches;
+  - a path-level index run;
+  - the help sidebar truncating titles;
+  - the cold first `G` taking 316 ms;
+  - the `kludge-llm-N` rayon thread priority.
+
 ## Plans not started
 - Ply: remote attach (docs/plans/remote-attach.md).
 - Ply: shell absorb step 8 (trimming .zshrc). Ask first; never edit ~/.zshrc unasked.
