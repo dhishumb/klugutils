@@ -25,12 +25,13 @@ with no subcommand launches the TUI; everything else is a CLI command.
    - [Settings screen](#settings-screen)
 4. [Mobile (preview)](#mobile-preview)
 5. [CLI reference](#cli-reference)
-6. [Categories](#categories)
-7. [Generator formats](#generator-formats)
-8. [Backups, atomic writes, and the .bak file](#backups-atomic-writes-and-the-bak-file)
-9. [Migrating from older yoink builds](#migrating-from-older-yoink-builds)
-10. [Troubleshooting](#troubleshooting)
-11. [Keymap cheat sheet](#keymap-cheat-sheet)
+6. [Importing from Google Password Manager / Chrome](#importing-from-google-password-manager--chrome)
+7. [Categories](#categories)
+8. [Generator formats](#generator-formats)
+9. [Backups, atomic writes, and the .bak file](#backups-atomic-writes-and-the-bak-file)
+10. [Migrating from older yoink builds](#migrating-from-older-yoink-builds)
+11. [Troubleshooting](#troubleshooting)
+12. [Keymap cheat sheet](#keymap-cheat-sheet)
 
 ---
 
@@ -556,6 +557,89 @@ yoink gen --no-symbols                    # for systems that hate punctuation
 ```
 
 Entropy is printed on stderr so it doesn't leak into shell substitutions.
+
+### `yoink import <file> [--dry-run] [--tag <t>] [--allow-duplicates] [--delete]`
+
+Import logins from a CSV exported by Google Password Manager, Chrome,
+Edge or Brave. Every row becomes a **Login** entry. See
+[Importing from Google Password Manager / Chrome](#importing-from-google-password-manager--chrome)
+for the walkthrough.
+
+| Flag | Effect |
+|---|---|
+| `--dry-run` | Parse, show what would be added, don't touch the vault. |
+| `--tag <t>` | Attach a tag to every imported entry (e.g. `--tag google`). |
+| `--allow-duplicates` | Import rows even when the same credential is already in the vault. |
+| `--delete` | Overwrite and remove the CSV after a successful import. |
+
+```bash
+yoink import ~/Downloads/"Google Passwords.csv" --dry-run
+yoink import ~/Downloads/"Google Passwords.csv" --tag google --delete
+```
+
+---
+
+## Importing from Google Password Manager / Chrome
+
+Google and the Chromium browsers all export the same CSV layout:
+
+```text
+name,url,username,password,note
+github.com,https://github.com/login,vikram,hunter2,
+```
+
+(Older Chrome builds omit the `note` column. Column order doesn't
+matter; yoink matches headers by name.)
+
+### 1. Export
+
+- **Google Password Manager**: open <https://passwords.google.com>,
+  click the gear icon → **Export passwords**. Google re-prompts for your
+  account password and saves `Google Passwords.csv` to Downloads.
+- **Chrome**: `chrome://password-manager/settings` → **Export
+  passwords**. Chrome asks for your OS login password first.
+- **Edge / Brave**: same path under `edge://` / `brave://`.
+
+### 2. Preview
+
+```bash
+yoink import ~/Downloads/"Google Passwords.csv" --dry-run
+```
+
+Prints one line per row it would add (`+`) or skip as a duplicate
+(`=`), followed by a count. Passwords are never printed.
+
+### 3. Import
+
+```bash
+yoink import ~/Downloads/"Google Passwords.csv" --tag google --delete
+```
+
+What happens:
+
+- Each row becomes a **Login** entry with title, URL, username,
+  password and note copied across. The title falls back to the URL's
+  host if Google left it blank.
+- A row is a **duplicate** when its username and password match an
+  existing entry *and* it points at the same URL (or, when either side
+  has no URL, the same title). Duplicates are skipped, so running the
+  import twice adds nothing. Pass `--allow-duplicates` to override.
+- Rows with neither username nor password (Chrome writes these for
+  passkeys) are skipped and counted.
+- The vault is saved once, atomically, at the end.
+- `--delete` overwrites the CSV with zeros and unlinks it. Without it,
+  yoink prints a reminder: **that file is every password you own, in
+  plaintext**. Delete it and empty the Trash.
+
+### 4. Afterwards
+
+- In the TUI, `/` then `google` finds everything you tagged.
+- Google often stores one row per subdomain (`accounts.google.com`,
+  `mail.google.com`, …) with the same credential. Those have different
+  URLs so they are *not* treated as duplicates; prune by hand with `d`
+  in the list view.
+- Consider turning off "Offer to save passwords" in Chrome so the two
+  stores don't drift.
 
 ---
 

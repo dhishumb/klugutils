@@ -33,6 +33,8 @@ pub enum Cmd {
     Rm(RmArgs),
     /// Generate a password to stdout.
     Gen(GenArgs),
+    /// Import logins from a Google Password Manager / Chrome CSV export.
+    Import(ImportArgs),
 }
 
 #[derive(Debug, Args)]
@@ -87,6 +89,25 @@ pub struct GenArgs {
     pub no_upper: bool,
 }
 
+#[derive(Debug, Args)]
+pub struct ImportArgs {
+    /// Path to the CSV exported from passwords.google.com or
+    /// chrome://password-manager/settings (Edge and Brave use the same layout). Supports `~/`.
+    pub file: String,
+    /// Parse and report what would be imported, but don't touch the vault.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Tag every imported entry so you can find them later (e.g. --tag google).
+    #[arg(long)]
+    pub tag: Option<String>,
+    /// Import rows even when an identical credential already exists in the vault.
+    #[arg(long)]
+    pub allow_duplicates: bool,
+    /// Delete the CSV after a successful import. It holds your passwords in plaintext.
+    #[arg(long)]
+    pub delete: bool,
+}
+
 pub fn run(cmd: Cmd) -> Result<()> {
     match cmd {
         Cmd::Init => init(),
@@ -96,6 +117,7 @@ pub fn run(cmd: Cmd) -> Result<()> {
         Cmd::Add(a) => add(a),
         Cmd::Rm(a) => rm(a),
         Cmd::Gen(a) => generate(a),
+        Cmd::Import(a) => import(a),
     }
 }
 
@@ -241,8 +263,9 @@ fn get(args: GetArgs) -> Result<()> {
     }
     let e = matches[0];
     if args.copy {
-        clipboard::copy_with_autoclear(&e.password, Duration::from_secs(15))?;
-        println!("Copied password for {} (clears in 15s)", e.title);
+        let secs = v.settings.clipboard_clear_secs.max(1);
+        clipboard::copy_with_autoclear(&e.password, Duration::from_secs(secs))?;
+        println!("Copied password for {} (clears in {secs}s)", e.title);
     } else if args.show {
         println!("{}", e.password);
     } else {
@@ -330,5 +353,93 @@ fn generate(args: GenArgs) -> Result<()> {
     let bits = generator::entropy_bits(spec);
     println!("{pw}");
     eprintln!("~{bits:.0} bits of entropy ({})", format.label());
+    Ok(())
+}
+
+fn import(args: ImportArgs) -> Result<()> {
+    use std::fs;
+    use yoink_core::import::{self, ImportOptions};
+
+    let path = expand_tilde(&args.file);
+    if !path.is_file() {
+        return Err(Error::Msg(format!("no file at {}", path.display())));
+    }
+    // Parse before asking for the master password so a bad file fails fast.
+    let mut bytes = fs::read(&path)?;
+    let (rows, skipped_empty) = import::parse_google_csv(&bytes)?;
+    yoink_core::crypto::scrub(&mut bytes);
+    if rows.is_empty() {
+        println!("Nothing to import: {} rows, all empty.", skipped_empty);
+        return Ok(());
+    }
+
+    let s = storage()?;
+    require_vault(&s)?;
+    let pw = read_password("Master password: ")?;
+    let mut v = vault::load(&s, pw.as_bytes())?;
+
+    let opts = ImportOptions {
+        tag: args.tag.clone(),
+        allow_duplicates: args.allow_duplicates,
+    };
+    let report = import::plan(&v, rows, skipped_empty, &opts);
+
+    println!();
+    for e in &report.new_entries {
+        let user = e.username.as_deref().unwrap_or("-");
+        println!("  + {:<32}  {}", e.title, user);
+    }
+    for d in &report.duplicates {
+        println!("  = {d}  (already in vault, skipped)");
+    }
+    println!();
+    println!(
+        "{} new, {} duplicate{}, {} empty row{} skipped",
+        report.new_entries.len(),
+        report.duplicates.len(),
+        if report.duplicates.len() == 1 {
+            ""
+        } else {
+            "s"
+        },
+        report.skipped_empty,
+        if report.skipped_empty == 1 { "" } else { "s" },
+    );
+
+    if args.dry_run {
+        println!("Dry run — vault not modified.");
+        return Ok(());
+    }
+    if report.new_entries.is_empty() {
+        println!("Vault not modified.");
+    } else {
+        let n = report.new_entries.len();
+        for e in report.new_entries {
+            v.add(e);
+        }
+        vault::save(&s, &v, pw.as_bytes())?;
+        println!(
+            "Imported {n} entr{} into {}",
+            if n == 1 { "y" } else { "ies" },
+            s.vault.display()
+        );
+    }
+
+    if args.delete {
+        // Best effort: overwrite then unlink. On SSDs / APFS the old
+        // blocks may survive regardless, but this beats leaving the
+        // plaintext sitting in ~/Downloads.
+        let len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0) as usize;
+        let _ = fs::write(&path, vec![0u8; len]);
+        fs::remove_file(&path)?;
+        println!("Deleted {}", path.display());
+    } else {
+        println!();
+        println!(
+            "Reminder: {} contains your passwords in plaintext.",
+            path.display()
+        );
+        println!("Delete it (or re-run with --delete) and empty the Trash.");
+    }
     Ok(())
 }

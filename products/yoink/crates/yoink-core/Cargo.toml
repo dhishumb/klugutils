@@ -19,6 +19,7 @@ base64.workspace = true
 uuid.workspace = true
 chrono.workspace = true
 thiserror.workspace = true
+csv.workspace = true
 
 [dev-dependencies]
 rmpv = "1"

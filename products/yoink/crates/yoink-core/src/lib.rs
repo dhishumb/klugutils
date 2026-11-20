@@ -9,6 +9,7 @@
 pub mod crypto;
 pub mod error;
 pub mod generator;
+pub mod import;
 pub mod model;
 pub mod storage;
 pub mod vault;

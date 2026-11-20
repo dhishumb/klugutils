@@ -1,5 +1,17 @@
 # Changelog
 
+## v1.1.0 (2026-11-20)
+
+- **Import from Google Password Manager, Chrome, Edge or Brave:**
+  `yoink import <csv> [--tag t] [--dry-run] [--delete]`. Rows that exactly
+  match an entry already in the vault are skipped, so running it again is
+  safe; `--dry-run` previews without touching the vault; `--delete`
+  overwrites and removes the CSV afterwards (it holds every password in
+  plaintext). README and USERGUIDE cover the export steps.
+- **Safer save:** the new vault is written and synced to a temp file
+  before the old one is rotated to `.bak`, and the folder entry is synced
+  after the rename, so a failed write never leaves the vault missing.
+
 ## v1.0.2 (2026-11-20)
 
 - **No notice after a build.** Cargo 1.100 ended every build with a

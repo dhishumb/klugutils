@@ -41,6 +41,7 @@ yoink/
     │   │   ├── crypto.rs       # KDF + AEAD + header
     │   │   ├── error.rs
     │   │   ├── generator.rs    # password / hex / base64 / alnum
+    │   │   ├── import.rs       # Google / Chrome CSV → Entry, dedup
     │   │   ├── model.rs        # Entry, Category, Settings, Vault
     │   │   ├── storage.rs      # VaultReader, VaultWriter, MemoryStorage
     │   │   └── vault.rs        # load / save / init + legacy decoders
@@ -498,6 +499,7 @@ Quick map of "where does X live":
 | Vault, Entry, Category, Settings | `yoink-core/src/model.rs` |
 | Schema-evolution decoders | `yoink-core/src/vault.rs` |
 | Password / hex / base64 generation | `yoink-core/src/generator.rs` |
+| CSV import (Google / Chrome / Edge / Brave) | `yoink-core/src/import.rs` |
 | Trait: VaultReader / VaultWriter | `yoink-core/src/storage.rs` |
 | In-memory test storage | `yoink-core/src/storage.rs` (MemoryStorage) |
 | Filesystem storage (atomic write, .bak) | `yoink-desktop/src/storage.rs` |

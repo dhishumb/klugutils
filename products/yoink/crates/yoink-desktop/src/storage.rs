@@ -78,10 +78,8 @@ impl VaultReader for FilesystemStorage {
 impl VaultWriter for FilesystemStorage {
     fn save_bytes(&self, bytes: &[u8]) -> Result<()> {
         self.ensure_data_dir()?;
-        if self.vault.exists() {
-            // Rotate previous vault to .bak (best effort).
-            let _ = fs::rename(&self.vault, &self.backup);
-        }
+        // 1. Write the new blob to a temp file and fsync it. If this
+        //    fails, the live vault hasn't been touched.
         let tmp = with_suffix(&self.vault, ".tmp");
         {
             let mut f = fs::OpenOptions::new()
@@ -92,7 +90,16 @@ impl VaultWriter for FilesystemStorage {
             f.write_all(bytes)?;
             f.sync_all()?;
         }
+        // 2. Only now rotate the previous vault to .bak (best effort).
+        if self.vault.exists() {
+            let _ = fs::rename(&self.vault, &self.backup);
+        }
+        // 3. Rename the fully-written temp file into place.
         fs::rename(&tmp, &self.vault)?;
+        // 4. Persist the directory entries themselves.
+        if let Ok(dir) = fs::File::open(&self.data_dir) {
+            let _ = dir.sync_all();
+        }
         Ok(())
     }
 }
