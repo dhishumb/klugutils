@@ -87,7 +87,24 @@ yoink add                # add an entry from the CLI
 yoink ls                 # list everything
 yoink get github -c      # find "github" and copy password (15s auto-clear)
 yoink gen --length 24    # generate a 24-char password
+yoink import ~/Downloads/"Google Passwords.csv" --tag google   # bring in Chrome / Google logins
 ```
+
+## Importing from Google Password Manager
+
+Export from [passwords.google.com](https://passwords.google.com) (⚙ →
+**Export passwords**) or from Chrome at `chrome://password-manager/settings`
+→ **Export passwords**. Edge and Brave write the same CSV. Then:
+
+```bash
+yoink import ~/Downloads/"Google Passwords.csv" --dry-run   # preview, vault untouched
+yoink import ~/Downloads/"Google Passwords.csv" --tag google --delete
+```
+
+Rows that exactly match an entry already in the vault are skipped, so
+re-running the import is safe. `--delete` overwrites and removes the
+CSV afterwards, because it holds every password in plaintext. See
+[USERGUIDE → Importing](USERGUIDE.md#importing-from-google-password-manager--chrome).
 
 ## Onboarding a new machine
 
@@ -135,7 +152,8 @@ cargo test
 The suite covers crypto round-trips (including byte-flip corruption),
 vault I/O, atomic write + rotation, generator formats, settings
 persistence, master-password rotation, vault relocation, custom
-categories, and legacy-format migration. 31 tests at last count.
+categories, legacy-format migration, and Google/Chrome CSV import. 44
+tests at last count.
 
 ## User guide
 

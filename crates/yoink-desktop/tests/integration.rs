@@ -275,3 +275,77 @@ fn wrong_password_after_rotation_does_not_leak_state() {
     }
     assert!(vault::load(&s, b"third").is_ok());
 }
+
+/// Google / Chrome CSV import end-to-end against a real on-disk vault:
+/// parse → plan → add → save → reload, with duplicate detection on a
+/// second run.
+#[test]
+fn import_google_csv_into_vault_is_idempotent() {
+    use yoink_core::import::{self, ImportOptions};
+
+    let dir = TempDir::new().unwrap();
+    let s = storage_in(&dir);
+    vault::init(&s, b"pw").unwrap();
+
+    let csv = "name,url,username,password,note\n\
+github.com,https://github.com/login,vikram,hunter2,\n\
+\"Bank, The\",https://bank.example/,v@example.com,\"p,w\"\"x\",\"two\nlines\"\n\
+passkey.example,https://passkey.example/,,,\n";
+
+    let opts = ImportOptions {
+        tag: Some("google".into()),
+        allow_duplicates: false,
+    };
+
+    let mut v = vault::load(&s, b"pw").unwrap();
+    let report = import::plan_google_csv(&v, csv.as_bytes(), &opts).unwrap();
+    assert_eq!(report.new_entries.len(), 2);
+    assert_eq!(report.duplicates.len(), 0);
+    assert_eq!(report.skipped_empty, 1);
+    for e in report.new_entries {
+        v.add(e);
+    }
+    vault::save(&s, &v, b"pw").unwrap();
+
+    let v = vault::load(&s, b"pw").unwrap();
+    assert_eq!(v.entries.len(), 2);
+    let bank = v.entries.iter().find(|e| e.title == "Bank, The").unwrap();
+    assert_eq!(bank.password, "p,w\"x");
+    assert_eq!(bank.notes.as_deref(), Some("two\nlines"));
+    assert_eq!(bank.tags, vec!["google"]);
+    assert_eq!(bank.category, Category::Login);
+    assert!(v.find("github").len() == 1);
+
+    // Re-importing the same file adds nothing.
+    let report = import::plan_google_csv(&v, csv.as_bytes(), &opts).unwrap();
+    assert_eq!(report.new_entries.len(), 0);
+    assert_eq!(report.duplicates.len(), 2);
+}
+
+/// A failed write must never leave the live vault missing: the temp
+/// file is written first, and only then is the old vault rotated.
+#[test]
+fn save_failure_leaves_live_vault_intact() {
+    let dir = TempDir::new().unwrap();
+    let s = storage_in(&dir);
+    let mut v = Vault::new();
+    v.add(fixture_login("github", "vikram", "swordfish"));
+    vault::save(&s, &v, b"pw").unwrap();
+    let before = fs::read(&s.vault).unwrap();
+
+    // Make the temp path un-writable by planting a directory there.
+    let tmp = {
+        let mut p = s.vault.as_os_str().to_owned();
+        p.push(".tmp");
+        std::path::PathBuf::from(p)
+    };
+    fs::create_dir(&tmp).unwrap();
+
+    assert!(vault::save(&s, &v, b"pw").is_err());
+    assert!(s.vault.exists(), "live vault must survive a failed save");
+    assert_eq!(fs::read(&s.vault).unwrap(), before);
+    assert!(
+        !s.backup.exists(),
+        "no rotation should happen before the write succeeds"
+    );
+}
