@@ -6,6 +6,8 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [3.11.0] — 2026-11-19
+
 ### Added
 
 - **`⌘t` and `⌘s` open a searchable tab sidebar.** With the bar
