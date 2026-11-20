@@ -6,6 +6,14 @@ All notable changes to tatami will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Changed
+
+- **The build is quiet on Rust 1.100.** Cargo 1.100 warns about
+  dependencies a crate declares and never uses; `anyhow` (CLI and
+  daemon) and `dispatch2` (daemon and platform) were declared and used
+  nowhere. They are gone from the manifests. Nothing tatami does
+  changes.
+
 ## [1.3.6] - 2026-11-12
 
 ### Fixed
