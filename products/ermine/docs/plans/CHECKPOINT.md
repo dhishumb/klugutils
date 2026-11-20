@@ -4,6 +4,12 @@ Plan: `docs/plans/road-to-1.0.md` (done). Now: 1.1.0, driven by the user's feedb
 
 ## State (2026-11-05)
 
+- **3.4.2** (2026-11-20): the `proc-macro-error2` future-incompat notice is hidden
+  (`.cargo/config.toml`), by the user's choice. `age` stays on 0.11: 0.12.1 requires
+  `p256` -> `crypto-bigint` 0.5.5 (RUSTSEC-2026-0387), tried and reverted. When that is
+  fixed: bump `age`, remove the config section, and the fixture test
+  `a_seal_made_with_age_0_11_still_opens` must stay green; also re-open a store and
+  `db-key.age` made by an older build with the real binary (scratch dir, `ERMINE_TEST_KEY`).
 - **3.4.1** (2026-11-19): manifest hygiene for Cargo 1.100's default lints (unused
   `authors`/`repository` in `[workspace.package]`, unused `tokio` workspace dependency).
   No behaviour change. The `proc-macro-error2` future-incompat notice (via `age` 0.11)

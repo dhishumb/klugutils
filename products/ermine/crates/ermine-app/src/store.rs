@@ -3661,6 +3661,36 @@ mod tests {
 
     static RECOVERY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    /// `testdata/age-0.11` was sealed by Ermine 3.4.1 (age 0.11.5) to a made-up identity:
+    /// whatever age version builds this must still open it, and must refuse another secret.
+    #[test]
+    fn a_seal_made_with_age_0_11_still_opens() {
+        let secret = include_str!("../testdata/age-0.11/identity.txt");
+        let dir = Scratch::new("age-0.11");
+        std::fs::write(
+            recovery::blob_path(&dir.0),
+            include_bytes!("../testdata/age-0.11/db-key.age"),
+        )
+        .unwrap();
+        let bytes: Vec<u8> = (0u8..32)
+            .map(|b| b.wrapping_mul(7).wrapping_add(3))
+            .collect();
+        let k = Key::from_slice(&bytes).unwrap();
+        assert_eq!(recovery::unseal(&dir.0, secret).unwrap(), k);
+        // The public half in the fixture is that identity's.
+        let id: age::x25519::Identity = secret.trim().parse().unwrap();
+        assert_eq!(
+            id.to_public().to_string(),
+            include_str!("../testdata/age-0.11/recovery.pub").trim()
+        );
+        use age::secrecy::ExposeSecret;
+        let other = age::x25519::Identity::generate().to_string();
+        assert_eq!(
+            recovery::unseal(&dir.0, other.expose_secret()).unwrap_err(),
+            fail("store recover: that secret does not open db-key.age")
+        );
+    }
+
     #[test]
     fn seal_status_and_recover_into_another_dir() {
         let _lock = RECOVERY_LOCK.lock().unwrap();

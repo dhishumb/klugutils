@@ -6,7 +6,7 @@ members = ["crates/*", "examples/rust", "extras"]
 # Single source of truth for the release version: every crate inherits it
 # (`version.workspace = true`) and `ermine --version` prints it. Bump at every tag;
 # see docs/RELEASING.md.
-version = "3.4.1"
+version = "3.4.2"
 edition = "2024"
 license = "GPL-3.0-or-later"
 
