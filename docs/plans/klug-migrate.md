@@ -26,8 +26,7 @@ This replaces the rule in docs/PLAN.md that nothing visible changes. What change
   registry.db              klug's registry (as today)
   data/<t>/                each product's own folder: its own database, config and logs
   run/<t>/                 sockets (short paths: macOS caps a socket path at 104 bytes)
-  models/                  local models (see Open questions)
-  backups/migrate-<date>/  what migrate moved, until cleanup
+  backups/migrate-<date>/  what migrate moved, until `klug backups delete`
   logs/                    klug's run logs (as today)
 ```
 - **Where each product's files come from:**
@@ -47,6 +46,7 @@ This replaces the rule in docs/PLAN.md that nothing visible changes. What change
   - It returns the new path when `~/.klugutils/data/<t>` exists, else the old path. A machine that hasn't migrated yet (the work Mac until its turn) keeps working.
   - The `*_HOME` / `*_DB_PATH` environment overrides the products have today still win, so the scratch tests don't change.
 - **Databases are not converted or merged.** Each product keeps its own file, format and Keychain item.
+- **The model moves with Kludge.** The user: "move of model meant the onyx model at work", "its the embedding model". That is Kludge's bundled ONNX embedder, `~/.kludge/models/bge-small-en-v1.5/` (`model.onnx`, the tokenizer files). It moves inside `data/kludge/models/`. Kludge's config holds the folder as a path (`router.embeddings.bundled.model_dir`), so Kludge's `--migrate` rewrites any path under the old folder to the new one, and checks that the embedder loads afterwards.
 
 ### 3. One certificate
 - `klug identity create` makes `klugutils-codesign` in the login keychain. It takes the password once per Mac.
@@ -59,6 +59,8 @@ This replaces the rule in docs/PLAN.md that nothing visible changes. What change
 - **App folder:** `/Applications` when it's writable, else `~/Applications`. At work the user can only install into their own account. klug records which one it used.
 
 ### 4. `klug migrate`: once per machine that already has the products
+Everything runs from the klugutils checkout (`./klug …`). The move of each product's files belongs to that product: klug runs `products/<t>/scripts/install.sh --migrate` where an install runs `--upgrade` today (the user: "instead of --upgrade it will --migrate"). Each installer already knows its own daemon, key and rollback. `--migrate` adds the steps below, with the folder move and any path rewrite (Kludge's model folder). klug orders the products, takes the snapshot, and stops at the first failure.
+
 1. **Detect.** It finds which products are installed (binaries, `--version`, data folders) and selects exactly those.
 2. **Preflight. Nothing changes if any of these fail:**
    - klugutils is at a tested `klug-*` tag;
@@ -66,7 +68,7 @@ This replaces the rule in docs/PLAN.md that nothing visible changes. What change
    - there is free disk space for the backup;
    - the certificate is created or found;
    - `klug snapshot`.
-3. **Backup:** each data folder is archived to `backups/migrate-<date>/<t>.tar` (mode 600). The stores inside are already encrypted. Models are moved, not backed up: they are big and can be fetched again.
+3. **Backup:** each data folder is archived to `backups/migrate-<date>/<t>.tar` (mode 600). The stores inside are already encrypted. Kludge's model folder is moved, not backed up: it is big and can be fetched again (`kludge fetch-models`).
 4. **Per product,** in order (Issei, Kludge, Ermine, Yoink, Tatami, Ply, Pluck: simplest first, Pluck last because it talks to all the others):
    1. stop it (Ply: plyd's hot-swap, never a kill; your shells stay);
    2. `rename` the data folder into `data/<t>`. It's the same filesystem, so this is one atomic step with no copy;
@@ -77,12 +79,12 @@ This replaces the rule in docs/PLAN.md that nothing visible changes. What change
 5. **`klug verify`** against the snapshot. Expected differences: the moved paths, the signatures and the rebuilt binaries.
 6. **Cleanup,** only after verify passes:
    - remove the old folders: empty leftovers, stale `.prev` binaries, the old LaunchAgent files if any were renamed, the hoarder leftovers;
-   - the backups stay until `klug cleanup`, which removes them after asking, not before 7 days;
+   - the backups stay until you run `klug backups delete`. It lists them with their size and date, and asks. Nothing removes them on its own (the user: "we can create delete option");
    - `klug identity retire` removes the old certificates once both Macs are migrated.
 
 ### 5. `klug update` and `klug install`
-- **`klug update`:**
-  - pulls klugutils to its newest `klug-*` tag;
+- **`klug update`,** run in the klugutils checkout:
+  - it pulls nothing. Where the code is edited (the home Mac), it builds what's there. At work, `git pull` first, and `klug update` says so when the checkout is behind origin;
   - builds only the products whose tree changed (as `install` does today) and installs them with each installer's backup, key proof, check and rollback;
   - removes the build folders.
   - It is one command for "a simple fix".
@@ -95,7 +97,7 @@ This replaces the rule in docs/PLAN.md that nothing visible changes. What change
 ## Files
 - **klugutils:**
   - `klug.toml`: `moved` lists all seven, plus new `data`, `run` and `models` entries per tenant;
-  - `tools/klug/src/`: `migrate.rs`, `update.rs`, `identity.rs`, `cleanup.rs`, with changes to `install.rs`, `plan.rs` and `snapshot.rs`;
+  - `tools/klug/src/`: `migrate.rs`, `update.rs`, `identity.rs`, `backups.rs`, with changes to `install.rs`, `plan.rs` and `snapshot.rs`;
   - `scripts/hooks/pre-commit`: the guard lifted;
   - `docs/PLAN.md`.
 - **New:** `shared/klug-paths/` (a small Rust crate), used by every product.
@@ -111,7 +113,7 @@ This replaces the rule in docs/PLAN.md that nothing visible changes. What change
   | Ermine | its data dir |
   | Yoink | `crates/yoink-desktop/src/storage.rs` |
 
-- **Each product's `scripts/install.sh`:** `SIGN_IDENTITY` and the app folder.
+- **Each product's `scripts/install.sh`:** `SIGN_IDENTITY`, the app folder, and `--migrate` (move its folder, rewrite paths that point into it, check, roll back).
 
 ## Tests that must pass
 - **Per product:** its own gates (fmt, clippy `-D warnings`, tests, audit), with no warnings on Rust 1.100.
@@ -146,9 +148,11 @@ This replaces the rule in docs/PLAN.md that nothing visible changes. What change
   - nothing runs against the real stores in tests;
   - one machine at a time.
 
-## Open questions
-- **"move of model":** read here as the local models: `~/.aalpaca` (4.9 GB, the aalpaca model server) and `~/.kludge/slm`, moving to `~/.klugutils/models/`. If aalpaca itself should join klugutils as an eighth product, that's its own step.
-- **Backups after migrate:** 7 days, then `klug cleanup` asks. Or keep them until the user deletes them.
+## Settled (2026-11-20)
+- **Commands run from the klugutils checkout.** `klug update` doesn't pull.
+- **Each installer gets `--migrate`;** klug calls it in place of `--upgrade` for the first run.
+- **The model** is Kludge's ONNX embedder. It moves with Kludge's folder, and its path in Kludge's config is rewritten.
+- **Backups** stay until `klug backups delete`.
 
 ## Builder brief
-Not yet: step 1 (development moves in) runs first, then this plan is split into builder briefs per step (klug-paths and the products' path code; `SIGN_IDENTITY` and the app folder; klug migrate, update, install, identity, cleanup; the scratch-HOME migrate test), each verified on the real binaries before the next.
+Not yet: step 1 (development moves in) runs first, then this plan is split into builder briefs per step (klug-paths and the products' path code; `SIGN_IDENTITY` and the app folder; each installer's `--migrate`; klug migrate, update, install, identity, backups delete; the scratch-HOME migrate test), each verified on the real binaries before the next.
