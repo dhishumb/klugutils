@@ -1,0 +1,14 @@
+# Cargo's future-incompatibility notice names two dependencies we can't
+# move yet, so it is off rather than printed on every build:
+#
+# - proc-macro-error2, via age 0.11's i18n-embed-fl. age 0.12 drops it
+#   but pulls in crypto-bigint 0.5.5 (RUSTSEC-2026-0387, a timing
+#   vulnerability the audit gate refuses), so age stays on 0.11; see
+#   docs/security.md.
+# - block, via metal <- wgpu-hal 22. wgpu 29 is the first release without
+#   it, and moving there (glyphon 0.11, cosmic-text 0.18) is a renderer
+#   upgrade of its own, after the feature freeze.
+#
+# Turn the notice back on (delete this section) once both are done.
+[future-incompat-report]
+frequency = "never"
