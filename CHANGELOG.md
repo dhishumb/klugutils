@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.0.1 (2026-11-20)
+
+- **No Cargo warnings on Rust 1.100.** Cargo 1.100 warns about manifest
+  entries nothing uses: the unused `anyhow` and `tui-input` dependencies of
+  `yoink-desktop` and the workspace `description` (each crate has its own)
+  are gone. No behaviour change.
+
 ## v1.0.0 (2026-11-14)
 
 The first release under the version scheme the other tools use, made from
