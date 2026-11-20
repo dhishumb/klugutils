@@ -1,5 +1,15 @@
 # Changelog
 
+## v3.33.3 — 2026-11-20
+
+- **No notice after a build.** Cargo 1.100 ended every build with "the
+  following packages contain code that will be rejected by a future
+  version of Rust: proc-macro-error2", from age 0.11. age 0.12 drops it
+  but pulls crypto-bigint 0.5.5, a known vulnerability (RUSTSEC-2026-0387),
+  so age stays on 0.11 and `.cargo/config.toml` turns the notice off (the
+  user: "go with option 1, hide the notice"). A Rust that really rejects
+  it fails the build; move to age 0.12 once its crypto-bigint is fixed.
+
 ## v3.33.2 — 2026-11-19
 
 - **Installs again on Rust 1.100.** After a Rust update at work,
