@@ -17,6 +17,7 @@ mod quad;
 mod render;
 mod restart;
 mod selection;
+mod sidebar;
 mod tabflash;
 mod whichkey;
 

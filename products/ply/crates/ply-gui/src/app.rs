@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::sidebar::{Group, Sidebar};
 use crate::tabflash::{TabFlash, Whereabouts};
 use crate::whichkey::WhichKey;
 
@@ -556,7 +557,7 @@ enum FinderKind {
 /// its panes. The arrow keys step through both kinds, which lets `⌘r`
 /// rename the right thing and Enter jump straight to a specific pane.
 #[derive(Debug, Clone, Copy)]
-enum SessionRowKind {
+pub(crate) enum SessionRowKind {
     /// Index into `FinderState.sessions`.
     Session(usize),
     /// `(session_idx, tab_idx)` — a tab row under an expanded session.
@@ -1138,6 +1139,9 @@ struct State {
     /// With the tab bar hidden: the popup that names the session and
     /// its tabs for a moment after you move between them.
     tab_flash: TabFlash,
+    /// With `tab_bar = "sidebar"`: the ⌘t / ⌘s group's sessions ▸ tabs
+    /// list, open exactly while one of those groups is (`sync_sidebar`).
+    sidebar: Option<Sidebar>,
     /// The last key press, so a layout change can tell whether you
     /// caused it (and gets the popup) or something else did.
     last_key_at: Option<Instant>,
@@ -1446,6 +1450,7 @@ impl ApplicationHandler<UserEvent> for App {
             which_key: WhichKey::new(Duration::from_millis(self.config.keys.which_key_delay_ms)),
             super_solo: false,
             tab_flash: TabFlash::new(crate::tabflash::FLASH_TTL),
+            sidebar: None,
             last_key_at: None,
             fg_rgb: self.config.theme.fg,
             bg_rgb: self.config.theme.bg,
@@ -1534,6 +1539,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::Server(ServerMsg::Layout(layout)) => {
                 state.apply_layout(layout);
+                state.sync_sidebar();
                 // If the sessions picker is open, re-emit its rows so a
                 // pane/session rename that propagated via Layout shows up
                 // immediately. Without this, the daemon's `Sessions` reply
@@ -1789,6 +1795,7 @@ impl ApplicationHandler<UserEvent> for App {
                 // finder branch below still re-uses it for the picker.
                 let list = normalize_session_tabs(list);
                 state.sessions = list.clone();
+                state.sync_sidebar();
                 state.window.request_redraw();
                 if let Mode::Finder(fs) = &mut state.mode
                     && fs.kind == FinderKind::Sessions
@@ -1860,6 +1867,7 @@ impl ApplicationHandler<UserEvent> for App {
                         s.name = new.clone();
                     }
                 }
+                state.sync_sidebar();
                 state.window.request_redraw();
             }
             UserEvent::Server(ServerMsg::Error(e)) => {
@@ -2494,7 +2502,7 @@ impl State {
         // A hidden bar names where you landed for a moment, if a key of
         // yours took you there. A drawn bar says it already, and its
         // flash would only cost a wake-up to clear.
-        if self.renderer.tab_bar() == ply_config::TabBar::Hidden {
+        if !self.renderer.tab_bar().strip() {
             let now = Instant::now();
             let by_user = self
                 .last_key_at
@@ -2794,11 +2802,62 @@ impl State {
         // Key modes read the keymap; the built-in modes (copy, search,
         // confirm) carry their own key lists, and search/confirm use the
         // title row for the thing you must see — the query, the warning.
+        // The tab sidebar takes the ⌘t / ⌘s group's which-key sheet's
+        // place (and its clock): its foot lists the same letters.
+        let sidebar_up = self
+            .sidebar
+            .as_ref()
+            .filter(|_| self.which_key.visible() && matches!(self.mode, Mode::Terminal));
+        let sb_title: String;
+        let sb_items: Vec<crate::render::SidebarItem>;
+        let sb_keys: Vec<crate::keymap::WhichKeyEntry>;
+        let sb_key_items: Vec<WhichKeyItem>;
+        let sidebar_overlay = match (sidebar_up, self.key_mode.as_deref()) {
+            (Some(sb), Some(m)) => {
+                let path = self.keymap.mode_path(m).join(" ");
+                sb_title = if path.is_empty() {
+                    m.to_string()
+                } else {
+                    format!("{path}  {m}")
+                };
+                sb_items = sb
+                    .shown()
+                    .map(|r| crate::render::SidebarItem {
+                        tab: r.tab,
+                        name: &r.name,
+                        current: r.current,
+                    })
+                    .collect();
+                sb_keys = crate::sidebar::footer(
+                    sb.query().is_some(),
+                    self.keymap.which_key(Some(m)),
+                    !self.group_binds("j") && !self.group_binds("k"),
+                    !self.group_binds("up") && !self.group_binds("down"),
+                    !self.group_binds("/"),
+                );
+                sb_key_items = sb_keys
+                    .iter()
+                    .map(|e| WhichKeyItem {
+                        key: &e.key,
+                        desc: &e.desc,
+                        prefix: e.prefix,
+                    })
+                    .collect();
+                Some(crate::render::SidebarOverlay {
+                    title: &sb_title,
+                    query: sb.query(),
+                    items: &sb_items,
+                    selected: sb.selected(),
+                    keys: &sb_key_items,
+                })
+            }
+            _ => None,
+        };
         let wk_entries: Vec<crate::keymap::WhichKeyEntry>;
         let wk_title: String;
         let wk_footer: &str;
         let wk_items: Vec<WhichKeyItem>;
-        let which_key_overlay = if self.which_key.visible() {
+        let which_key_overlay = if self.which_key.visible() && sidebar_overlay.is_none() {
             match &self.mode {
                 Mode::Terminal => {
                     let level = self.key_mode.as_deref();
@@ -3022,16 +3081,20 @@ impl State {
             key_mode: self.key_mode.as_deref(),
             stack_bars: &stack_bars,
             notice: notice_label,
-            tab_popup: crate::tabflash::shows_tabs(
-                self.tab_flash.visible(now),
-                self.key_mode
-                    .as_deref()
-                    .filter(|_| which_key_overlay.is_some() && matches!(self.mode, Mode::Terminal)),
-            ),
+            // The sidebar lists the tabs itself; a flash under it would
+            // say it twice.
+            tab_popup: sidebar_overlay.is_none()
+                && crate::tabflash::shows_tabs(
+                    self.tab_flash.visible(now),
+                    self.key_mode.as_deref().filter(|_| {
+                        which_key_overlay.is_some() && matches!(self.mode, Mode::Terminal)
+                    }),
+                ),
             sticky_mode: self
                 .key_mode
                 .as_deref()
                 .is_some_and(|m| self.keymap.is_sticky(m)),
+            sidebar: sidebar_overlay,
         };
         if let Err(e) = self.renderer.render(
             &panes,
@@ -4407,7 +4470,10 @@ impl State {
             return;
         }
         let before = self.which_key_level();
-        self.handle_key_inner(event);
+        if !self.sidebar_key(&event) {
+            self.handle_key_inner(event);
+        }
+        self.sync_sidebar();
         let after = self.which_key_level();
         match after {
             WkLevel::Top | WkLevel::None => self.which_key.clear(),
@@ -4515,6 +4581,104 @@ impl State {
                 format!("{who} wants to read your clipboard. allow for this session?")
             }
         }
+    }
+
+    /// Open, refresh or close the tab sidebar to match where the keys
+    /// are: open while a ⌘t / ⌘s group is (with `tab_bar = "sidebar"`),
+    /// its rows following the session list and the layout. Opening asks
+    /// the daemon for a fresh session list; the cached one may predate
+    /// another window's new tab.
+    fn sync_sidebar(&mut self) {
+        let want = (self.renderer.tab_bar() == ply_config::TabBar::Sidebar
+            && matches!(self.mode, Mode::Terminal))
+        .then(|| self.key_mode.as_deref().and_then(Group::of))
+        .flatten();
+        let Some(group) = want else {
+            self.sidebar = None;
+            return;
+        };
+        let names: Vec<String> = self.windows.iter().map(|w| w.name.clone()).collect();
+        let rows = crate::sidebar::build_rows(
+            &self.sessions,
+            self.current_session.as_deref(),
+            &names,
+            self.active_window,
+        );
+        match self.sidebar.as_mut() {
+            Some(sb) if sb.group() == group => sb.set_rows(rows, &mut self.finder_matcher),
+            _ => {
+                self.sidebar = Some(Sidebar::new(group, rows, &mut self.finder_matcher));
+                let _ = self.commands.send(ClientMsg::ListSessions);
+            }
+        }
+    }
+
+    /// Give a key to the open sidebar first. Returns whether it took it;
+    /// a key it passes goes to the keymap as before. A key it takes puts
+    /// the sidebar on screen at once, without the which-key delay.
+    fn sidebar_key(&mut self, event: &winit::event::KeyEvent) -> bool {
+        use crate::sidebar::{Key, Outcome};
+        use winit::keyboard::{Key as WKey, NamedKey};
+        if self.sidebar.is_none() || !matches!(self.mode, Mode::Terminal) {
+            return false;
+        }
+        // A chord with ⌘ or Ctrl is never the sidebar's.
+        if self.mods.super_key() || self.mods.control_key() {
+            return false;
+        }
+        let key = match &event.logical_key {
+            WKey::Named(NamedKey::ArrowUp) => Key::Up,
+            WKey::Named(NamedKey::ArrowDown) => Key::Down,
+            WKey::Named(NamedKey::Enter) => Key::Enter,
+            WKey::Named(NamedKey::Escape) => Key::Esc,
+            WKey::Named(NamedKey::Backspace) => Key::Backspace,
+            WKey::Named(NamedKey::Space) => Key::Char(' '),
+            WKey::Character(s) => match s.chars().next() {
+                Some(c) if !c.is_control() && s.chars().count() == 1 => Key::Char(c),
+                _ => return false,
+            },
+            _ => return false,
+        };
+        let bound = KeyChord::from_event(event, self.mods)
+            .is_some_and(|c| self.keymap.lookup(self.key_mode.as_deref(), &c).is_some());
+        let Some(sb) = self.sidebar.as_mut() else {
+            return false;
+        };
+        match sb.key(key, bound, &mut self.finder_matcher) {
+            Outcome::Pass => false,
+            Outcome::Handled => {
+                self.which_key.pin();
+                self.window.request_redraw();
+                true
+            }
+            Outcome::Jump(t) => {
+                // The window's own session needs only the tab (and none
+                // when it is the one you are on: ⌘t Enter at speed);
+                // another is an attach first, as the ⌘o picker does it.
+                let mine = self.current_session.as_deref() == Some(t.session.as_str());
+                if !mine {
+                    let (cols, rows) = self.renderer.grid_size();
+                    let _ = self.commands.send(ClientMsg::Attach {
+                        session: t.session,
+                        cols,
+                        rows,
+                    });
+                }
+                if let Some(index) = t.tab.filter(|&i| !mine || i != self.active_window) {
+                    let _ = self.commands.send(ClientMsg::FocusWindow { index });
+                }
+                self.key_mode = None;
+                self.window.request_redraw();
+                true
+            }
+        }
+    }
+
+    /// Whether the group's keymap binds `chord` (`"j"`, `"down"`): the
+    /// sidebar leaves those keys to it, and its footer says so.
+    fn group_binds(&self, chord: &str) -> bool {
+        KeyChord::parse(chord)
+            .is_some_and(|c| self.keymap.lookup(self.key_mode.as_deref(), &c).is_some())
     }
 
     /// Where the which-key sheet would look for its content right now.
@@ -5985,7 +6149,8 @@ impl State {
     /// - mouse.enabled → state toggle (also clears any in-progress
     ///   click/drag so disabling mid-interaction doesn't strand state).
     /// - window.decorations → live via winit's `set_decorations`.
-    /// - window.tab_bar → live; the grid gains or loses the strip's rows.
+    /// - window.tab_bar → live; the grid gains or loses the strip's rows
+    ///   (none for hidden ↔ sidebar, both overlays).
     /// - bg_opacity crossing 1.0 ↔ <1.0 → can't toggle live (winit
     ///   can't flip the transparent flag after window creation); we
     ///   log a warn so the user knows a restart is needed for that
@@ -6054,9 +6219,12 @@ impl State {
             self.apply_titlebar();
         }
         // Moving or hiding the tab bar gives the grid a strip's worth of
-        // rows, or takes them.
-        let bar_changed = self.renderer.set_tab_bar(cfg.window.tab_bar);
-        if chrome_changed || bar_changed {
+        // rows, or takes them; hidden ↔ sidebar changes neither, the
+        // sidebar being an overlay.
+        let grid_before = self.renderer.grid_size();
+        self.renderer.set_tab_bar(cfg.window.tab_bar);
+        self.sync_sidebar();
+        if chrome_changed || self.renderer.grid_size() != grid_before {
             let (cols, rows) = self.renderer.grid_size();
             let _ = self.commands.send(ClientMsg::ResizeWindow { cols, rows });
         }
@@ -6445,7 +6613,7 @@ fn save_last_session(name: &str) {
 /// Fuzzy means the letters must come in order, so "klugde" finds nothing
 /// in "kludge". Two neighbouring letters swapped is the commonest slip, so
 /// when the query finds nothing, each such swap is tried instead.
-fn session_matches(
+pub(crate) fn session_matches(
     rows: &[SessionRowKind],
     keys: &[String],
     query: &str,
@@ -6683,7 +6851,7 @@ fn editable_tab_name(wi: usize, name: &str) -> String {
 
 /// A tab's name, or "Tab 3" for an unnamed one (the daemon names them by
 /// index).
-fn tab_label(wi: usize, name: &str) -> String {
+pub(crate) fn tab_label(wi: usize, name: &str) -> String {
     if name.is_empty() || name == (wi + 1).to_string() {
         format!("Tab {}", wi + 1)
     } else {
@@ -7006,6 +7174,10 @@ fn help_overlay_sections() -> Vec<HelpSection<'static>> {
         HintChip {
             key: "Next / previous tab",
             desc: "⌘]  ⌘[  · ⌘t l  ⌘t h",
+        },
+        HintChip {
+            key: "Find a tab or session",
+            desc: "⌘t or ⌘s, pause  — the sidebar lists every session ▸ tab; j k / ↑↓ then Enter to jump, / to search, the letters still act (tab_bar = \"sidebar\")",
         },
         HintChip {
             key: "Jump to tab 1-9",
