@@ -1,0 +1,7 @@
+# Cargo 1.100 ends every build with "the following packages contain code
+# that will be rejected by a future version of Rust: block v0.1.6". It comes
+# from dioxus 0.6's macOS desktop preview in yoink-mobile (cocoa -> block).
+# Off by the user's choice (2026-11-20, "hide the notice"); a Rust that
+# really rejects it fails the build. Turn it back on with the dioxus upgrade.
+[future-incompat-report]
+frequency = "never"

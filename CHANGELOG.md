@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.0.2 (2026-11-20)
+
+- **No notice after a build.** Cargo 1.100 ended every build with a
+  future-incompatibility notice for `block`, which comes from the mobile
+  app's desktop preview (dioxus 0.6). `.cargo/config.toml` turns it off
+  until the dioxus upgrade. No behaviour change.
+
 ## v1.0.1 (2026-11-20)
 
 - **No Cargo warnings on Rust 1.100.** Cargo 1.100 warns about manifest
