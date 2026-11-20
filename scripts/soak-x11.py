@@ -2,7 +2,9 @@
 """Soak test of the X11 backend: a headless server (one monitor: Xvfb
 cannot fake two), a
 debug tatamid on tatami's default config, and a seeded stream of random
-commands, key chords, windows opening, closing and dying. Every few
+commands, key chords, windows opening, closing and dying. The windows are
+ply terminals when ply is installed (its own daemon, in a scratch home, so
+no real session is touched), else st. Every few
 steps it checks that the daemon is the same live process, that it and
 the X server agree on which windows exist and which are on screen, and
 that the log holds no error. Touches nothing of the real session.
@@ -16,6 +18,8 @@ the same choices.
 import json
 import os
 import random
+import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -41,6 +45,16 @@ os.environ.update(
     TATAMI_CONFIG=CONFIG,
 )
 NULL = subprocess.DEVNULL
+# What the terminals run: nothing, so the random keys land nowhere.
+IDLE = os.path.join(TMP, "idle")
+open(IDLE, "w").write("#!/bin/sh\nexec sleep 3600\n")
+os.chmod(IDLE, 0o755)
+PLY = shutil.which("ply")
+PLY_HOME = os.path.join(TMP, "home")
+PLY_ENV = dict(os.environ, HOME=PLY_HOME, XDG_RUNTIME_DIR=os.path.join(TMP, "run"), SHELL=IDLE)
+os.mkdir(PLY_HOME)
+os.mkdir(PLY_ENV["XDG_RUNTIME_DIR"], 0o700)
+opened = 0
 rng = random.Random(SEED)
 history, terms = [], []
 
@@ -71,9 +85,19 @@ for _ in range(50):
 
 
 def spawn():
-    if len(terms) < MAX_WINDOWS:
-        terms.append(subprocess.Popen(["st", "-e", "sleep", "3600"], stdout=NULL, stderr=NULL))
-        time.sleep(0.3)
+    global opened
+    if len(terms) >= MAX_WINDOWS:
+        return
+    opened += 1
+    if PLY:
+        argv, env = [PLY, "-f", "attach", f"soak{opened}"], PLY_ENV
+    else:
+        argv, env = ["st", "-e", IDLE], None
+    terms.append(subprocess.Popen(argv, env=env, stdout=NULL, stderr=NULL))
+    for _ in range(40 if PLY else 3):  # ply takes a second or two to draw
+        time.sleep(0.1)
+        if len(json.loads(tatami("list-windows --all --json")[1] or "[]")) >= len(terms):
+            break
 
 
 def die():
@@ -225,6 +249,14 @@ finally:
     time.sleep(0.2)
     daemon.kill()
     xvfb.kill()
+    # ply's daemon and its shells outlive the windows: end what runs in the scratch home.
+    mark = f"HOME={PLY_HOME}".encode()
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            if mark in open(f"/proc/{pid}/environ", "rb").read().split(b"\0"):
+                os.kill(int(pid), signal.SIGKILL)
+        except OSError:
+            pass
 
 if failed:
     print(f"FAIL  seed {SEED}, after {steps} steps")
