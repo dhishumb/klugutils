@@ -8,6 +8,7 @@ use glyphon::{
     Attrs, Buffer, Cache, Color, Family, FontSystem, Metrics, Resolution, Shaping, Style,
     SwashCache, TextArea, TextAtlas, TextBounds, TextRenderer, Viewport, Weight, fontdb,
 };
+use ply_config::TabBar;
 use rayon::prelude::*;
 
 /// The font database every `FontSystem` in the process is cloned from:
@@ -543,6 +544,14 @@ pub struct Renderer {
     /// Last composed which-key sheet (+ width), so it is only reshaped
     /// when the level or the window width changes.
     which_key_last: String,
+    /// The hidden tab bar's stand-ins: the tabs / notice card and the
+    /// bottom-right mode badge, each reshaped only when its text changes.
+    popup_buffer: Buffer,
+    popup_last: String,
+    badge_buffer: Buffer,
+    badge_last: String,
+    /// `[window] tab_bar`.
+    tab_bar: TabBar,
 
     scale_factor: f32,
     logical_font_size: f32,
@@ -745,8 +754,15 @@ pub struct WindowRender<'a> {
     pub key_mode: Option<&'a str>,
     /// Title bars of collapsed stack members.
     pub stack_bars: &'a [StackBarRender],
-    /// A daemon refusal, shown on the strip's right for a few seconds.
+    /// A daemon refusal, shown on the strip's right for a few seconds
+    /// (in the popup when the bar is hidden).
     pub notice: Option<&'a str>,
+    /// With the bar hidden: show the session and its tabs in the popup
+    /// (the tab just changed, or a ⌘t / ⌘s sheet is up).
+    pub tab_popup: bool,
+    /// `key_mode` stays until Esc (resize, move, locked) rather than
+    /// taking one letter; a hidden bar badges it bottom-right.
+    pub sticky_mode: bool,
 }
 
 /// Optional palette overlay drawn at the bottom of the window.
@@ -855,6 +871,10 @@ pub enum FinderKindHint {
     Sessions,
     Themes,
     Fonts,
+    /// Shell history: the command, then a red exit badge and the directory.
+    History,
+    /// Directories, styled like file paths.
+    Dirs,
     /// The inline pane / tab rename editor: an input, no list.
     Rename,
 }
@@ -1033,6 +1053,8 @@ impl Renderer {
         let help_buffer = Buffer::new(&mut font_system, Metrics::new(font_size, line_height));
         let title_buffer = Buffer::new(&mut font_system, Metrics::new(font_size, line_height));
         let cursor_buffer = Buffer::new(&mut font_system, Metrics::new(font_size, line_height));
+        let popup_buffer = Buffer::new(&mut font_system, Metrics::new(font_size, line_height));
+        let badge_buffer = Buffer::new(&mut font_system, Metrics::new(font_size, line_height));
 
         Ok(Self {
             surface,
@@ -1064,6 +1086,11 @@ impl Renderer {
             title_buffer,
             title_last: String::new(),
             which_key_last: String::new(),
+            popup_buffer,
+            popup_last: String::new(),
+            badge_buffer,
+            badge_last: String::new(),
+            tab_bar: TabBar::default(),
             surface_dirty: false,
             help_scroll_max: 0,
             help_page_rows: 0,
@@ -1109,10 +1136,48 @@ impl Renderer {
         self.chrome_top = self.chrome_top_logical * self.scale_factor;
     }
 
-    /// Height of the title strip in physical pixels (0 when hidden), so
-    /// the mouse handler knows what is strip and what is grid.
-    pub fn strip_height(&self) -> f32 {
-        self.title_strip_height()
+    /// `[window] tab_bar`. Returns whether it changed: the grid gains or
+    /// loses a strip's worth of rows, so the caller resizes the window's
+    /// grid on the daemon.
+    pub fn set_tab_bar(&mut self, tab_bar: TabBar) -> bool {
+        let changed = self.tab_bar != tab_bar;
+        self.tab_bar = tab_bar;
+        if changed {
+            // The strip's buffer is sized to where it starts, which
+            // moves with it.
+            self.clear_chrome_text();
+        }
+        changed
+    }
+
+    pub fn tab_bar(&self) -> TabBar {
+        self.tab_bar
+    }
+
+    /// A press at this y lands on chrome that moves the window rather
+    /// than on the grid: the strip (where it isn't a tab), and the band
+    /// the traffic lights sit in.
+    pub fn drags_window(&self, py: f32) -> bool {
+        self.chrome().drags(py)
+    }
+
+    /// This frame's chrome geometry. `PLY_DIAL_BACK` draws no strip and
+    /// reserves nothing, as it always has.
+    fn chrome(&self) -> Chrome {
+        let off = dial_back();
+        Chrome {
+            width: self.config.width as f32,
+            height: self.config.height as f32,
+            padding: self.padding,
+            cell: (self.cell_width, self.line_height),
+            lights: if off { 0.0 } else { self.chrome_top },
+            tab_bar: if off { TabBar::Hidden } else { self.tab_bar },
+        }
+    }
+
+    /// Top of grid row 0, in physical px.
+    fn grid_top(&self) -> f32 {
+        self.chrome().grid_top()
     }
 
     pub fn set_scale_factor(&mut self, sf: f32) {
@@ -1145,6 +1210,14 @@ impl Renderer {
             &mut self.font_system,
             Metrics::new(self.font_size, self.line_height),
         );
+        self.popup_buffer = Buffer::new(
+            &mut self.font_system,
+            Metrics::new(self.font_size, self.line_height),
+        );
+        self.badge_buffer = Buffer::new(
+            &mut self.font_system,
+            Metrics::new(self.font_size, self.line_height),
+        );
         self.help_buffer = Buffer::new(
             &mut self.font_system,
             Metrics::new(self.font_size, self.line_height),
@@ -1161,8 +1234,7 @@ impl Renderer {
             &mut self.font_system,
             Metrics::new(self.font_size, self.line_height),
         );
-        self.title_last.clear();
-        self.which_key_last.clear();
+        self.clear_chrome_text();
     }
 
     /// Record a new surface size. The actual `surface.configure` happens
@@ -1200,8 +1272,7 @@ impl Renderer {
                 r.key = u64::MAX;
             }
         }
-        self.title_last.clear();
-        self.which_key_last.clear();
+        self.clear_chrome_text();
     }
 
     /// Swap in new font metrics (used by config hot-reload). Re-creates
@@ -1257,6 +1328,14 @@ impl Renderer {
             &mut self.font_system,
             Metrics::new(self.font_size, self.line_height),
         );
+        self.popup_buffer = Buffer::new(
+            &mut self.font_system,
+            Metrics::new(self.font_size, self.line_height),
+        );
+        self.badge_buffer = Buffer::new(
+            &mut self.font_system,
+            Metrics::new(self.font_size, self.line_height),
+        );
         self.help_buffer = Buffer::new(
             &mut self.font_system,
             Metrics::new(self.font_size, self.line_height),
@@ -1273,41 +1352,31 @@ impl Renderer {
             &mut self.font_system,
             Metrics::new(self.font_size, self.line_height),
         );
+        // The buffers above are new and empty: a cache that still holds
+        // the old text would skip shaping into them.
+        self.clear_chrome_text();
         (self.cell_width, self.line_height)
     }
 
-    /// Hit-test against the session tabs rendered in the top title
-    /// strip. Returns the session name whose tab rectangle contains
+    /// Forget the composed chrome text so the next frame reshapes it
+    /// (new buffers, or colours baked into the spans changed).
+    fn clear_chrome_text(&mut self) {
+        self.title_last.clear();
+        self.which_key_last.clear();
+        self.popup_last.clear();
+        self.badge_last.clear();
+    }
+
+    /// Hit-test against the tabs drawn in the strip, top or bottom.
+    /// Returns the tab's key (its index) whose rectangle contains
     /// `(px, py)`. The rectangles are populated each frame the strip
-    /// draws (see the title-strip block in `render`).
+    /// draws (see the tab-strip block in `render`); a hidden bar has none.
     pub fn tab_at(&self, px: f32, py: f32) -> Option<&str> {
-        for (name, [x, y, w, h]) in self.tab_bounds.iter() {
-            if px >= *x && px < *x + *w && py >= *y && py < *y + *h {
-                return Some(name.as_str());
-            }
-        }
-        None
+        hit_tab(&self.tab_bounds, px, py)
     }
 
     pub fn cell_at(&self, px: f32, py: f32) -> (u16, u16) {
-        let (cols, rows) = self.grid_size();
-        let top_chrome = self.padding + self.title_strip_height();
-        let col = (((px - self.padding) / self.cell_width).floor().max(0.0) as u16)
-            .min(cols.saturating_sub(1));
-        let row = (((py - top_chrome) / self.line_height).floor().max(0.0) as u16)
-            .min(rows.saturating_sub(1));
-        (col, row)
-    }
-
-    /// Reserved height at the top for the title strip ("session · pane N/M ·
-    /// split"). Always on so users can see what they're attached to.
-    fn title_strip_height(&self) -> f32 {
-        if dial_back() {
-            return 0.0;
-        }
-        // With the traffic lights in the strip it is as tall as the
-        // native bar they are centred in.
-        (self.line_height + self.padding).max(self.chrome_top)
+        self.chrome().cell_at(px, py)
     }
 
     /// Where the which-key sheet goes and how its columns pack. Keys are
@@ -1339,7 +1408,8 @@ impl Renderer {
         let nrows = n.div_ceil(ncols).clamp(1, max_rows);
         let panel_h = (1 + nrows) as f32 * self.line_height + self.padding * 2.0;
         WkLayout {
-            panel_y: self.config.height as f32 - panel_h,
+            // Above a bottom strip, so the tabs stay visible and clickable.
+            panel_y: self.config.height as f32 - self.chrome().bottom_reserve() - panel_h,
             panel_h,
             inner_cols,
             key_w,
@@ -1350,22 +1420,13 @@ impl Renderer {
     }
 
     pub fn grid_size(&self) -> (u16, u16) {
-        let (cols, rows) = self.cells_in(self.config.width, self.config.height);
-        (cols.max(1), rows.max(1))
+        self.chrome().grid_size()
     }
 
     /// The grid a window of `size` would hold, or `None` when it is too
     /// small to be a terminal at all (see `MIN_GRID`).
     pub fn usable_grid(&self, size: winit::dpi::PhysicalSize<u32>) -> Option<(u16, u16)> {
-        usable_grid(self.cells_in(size.width, size.height))
-    }
-
-    fn cells_in(&self, width: u32, height: u32) -> (u16, u16) {
-        let chrome = (
-            self.padding * 2.0,
-            self.padding * 2.0 + self.title_strip_height(),
-        );
-        cells_in(width, height, chrome, (self.cell_width, self.line_height))
+        usable_grid(self.chrome().cells_in(size.width, size.height))
     }
 
     /// Drop the buffer for a pane that no longer exists in the layout.
@@ -1511,6 +1572,71 @@ impl Renderer {
             .unwrap_or(bounds_h);
         let default_color = Color::rgb(self.theme.fg[0], self.theme.fg[1], self.theme.fg[2]);
         let mut text_areas: Vec<TextArea> = Vec::new();
+        let chrome = self.chrome();
+        let palette_h = self.line_height + self.padding * 2.0;
+
+        // ---- What a hidden bar shows instead: a popup card (tabs,
+        // staged diff, notice) bottom-centre and a sticky-mode badge
+        // bottom-right. Both float just above whatever owns the bottom
+        // edge — the which-key sheet, the palette, or nothing. Composed
+        // only when there is something to say, so an idle hidden bar
+        // costs nothing. Their rects are holes the grid's text is cut
+        // around below: glyphs render after every quad, so a card alone
+        // can't hide the rows under it.
+        let (popup, badge) = if modal_covers_screen || dial_back() {
+            (None, None)
+        } else {
+            (
+                compose_popup(&win, chrome.tab_bar),
+                compose_badge(&win, chrome.tab_bar),
+            )
+        };
+        let float_bottom = match (&wk_layout, overlay.is_some()) {
+            (Some(l), _) => Some(l.panel_y),
+            (None, true) => Some(self.config.height as f32 - chrome.bottom_reserve() - palette_h),
+            (None, false) => None,
+        };
+        let popup_rect = popup.as_ref().map(|p| {
+            let margin = self.cell_width + self.padding;
+            let w = (p.cols as f32 * self.cell_width + margin * 2.0)
+                .min(self.config.width as f32 - self.padding * 2.0);
+            let h = p.lines as f32 * self.line_height + self.padding * 2.0;
+            let bottom = float_bottom.unwrap_or(self.config.height as f32 - self.padding * 2.0);
+            [
+                ((self.config.width as f32 - w) / 2.0).round(),
+                bottom - h,
+                w,
+                h,
+            ]
+        });
+        let badge_rect = badge.as_ref().map(|(text, _)| {
+            // One cell of pill either side of the text.
+            let w = (text.chars().count() + 2) as f32 * self.cell_width;
+            let h = self.line_height + self.padding;
+            let bottom = float_bottom.unwrap_or(self.config.height as f32 - self.padding);
+            [
+                self.config.width as f32 - self.padding - w,
+                bottom - h,
+                w,
+                h,
+            ]
+        });
+        let mut hole_buf = [[0.0f32; 4]; 2];
+        let mut n_holes = 0;
+        for r in [popup_rect, badge_rect].into_iter().flatten() {
+            hole_buf[n_holes] = r;
+            n_holes += 1;
+        }
+        let holes = &hole_buf[..n_holes];
+        // A grid row's text bounds: the full width, or the stretches
+        // either side of the holes it crosses.
+        let row_bounds = |top: f32, bottom: f32| {
+            if holes.is_empty() {
+                ([(0, bounds_w); 3], 1)
+            } else {
+                row_gaps(holes, top, bottom, bounds_w)
+            }
+        };
 
         // ---- Stack title bars: a dim strip with the pane's name for each
         // collapsed member; clicking one (handled in app) brings it up.
@@ -1543,7 +1669,7 @@ impl Renderer {
             buf.shape_until_scroll(&mut self.font_system, false);
             self.bar_buffers.push(buf);
             let x = bar.rect.x as f32 * self.cell_width + self.padding;
-            let y = bar.rect.y as f32 * self.line_height + self.padding + self.title_strip_height();
+            let y = bar.rect.y as f32 * self.line_height + self.grid_top();
             self.rects.push(Rect {
                 x,
                 y,
@@ -1559,44 +1685,18 @@ impl Renderer {
             .zip(self.bar_buffers.iter())
             .filter(|_| !modal_covers_screen)
         {
-            text_areas.push(TextArea {
-                buffer: buf,
-                left: bar.rect.x as f32 * self.cell_width + self.padding,
-                top: bar.rect.y as f32 * self.line_height
-                    + self.padding
-                    + self.title_strip_height(),
-                scale: 1.0,
-                bounds: TextBounds {
-                    left: 0,
-                    top: 0,
-                    right: bounds_w,
-                    bottom: clip_bottom,
-                },
-                default_color,
-                custom_glyphs: &[],
-            });
-        }
-
-        for pr in panes.iter().filter(|_| !modal_covers_screen) {
-            let Some(state) = self.pane_state.get(&pr.id) else {
-                continue;
-            };
-            let pane_left = pr.cell_rect.x as f32 * self.cell_width + self.padding;
-            let pane_top =
-                pr.cell_rect.y as f32 * self.line_height + self.padding + self.title_strip_height();
-            for (row_idx, row) in state.rows.iter().enumerate() {
-                if !row.has_content {
-                    continue;
-                }
+            let top = bar.rect.y as f32 * self.line_height + chrome.grid_top();
+            let (gaps, n) = row_bounds(top, top + self.line_height);
+            for &(left, right) in &gaps[..n] {
                 text_areas.push(TextArea {
-                    buffer: &row.buffer,
-                    left: pane_left,
-                    top: pane_top + row_idx as f32 * self.line_height,
+                    buffer: buf,
+                    left: bar.rect.x as f32 * self.cell_width + self.padding,
+                    top,
                     scale: 1.0,
                     bounds: TextBounds {
-                        left: 0,
+                        left,
                         top: 0,
-                        right: bounds_w,
+                        right,
                         bottom: clip_bottom,
                     },
                     default_color,
@@ -1605,189 +1705,80 @@ impl Renderer {
             }
         }
 
-        // ---- Title strip (top): session tab bar on the left, pane info on
-        // the right. Each session in `win.sessions` gets a tab; the one
-        // matching `win.session` is highlighted with the orange accent
+        for pr in panes.iter().filter(|_| !modal_covers_screen) {
+            let Some(state) = self.pane_state.get(&pr.id) else {
+                continue;
+            };
+            let pane_left = pr.cell_rect.x as f32 * self.cell_width + self.padding;
+            let pane_top = pr.cell_rect.y as f32 * self.line_height + chrome.grid_top();
+            for (row_idx, row) in state.rows.iter().enumerate() {
+                if !row.has_content {
+                    continue;
+                }
+                let top = pane_top + row_idx as f32 * self.line_height;
+                let (gaps, n) = row_bounds(top, top + self.line_height);
+                for &(left, right) in &gaps[..n] {
+                    text_areas.push(TextArea {
+                        buffer: &row.buffer,
+                        left: pane_left,
+                        top,
+                        scale: 1.0,
+                        bounds: TextBounds {
+                            left,
+                            top: 0,
+                            right,
+                            bottom: clip_bottom,
+                        },
+                        default_color,
+                        custom_glyphs: &[],
+                    });
+                }
+            }
+        }
+
+        // ---- Tab strip, top or bottom: the session and its tabs on the
+        // left, mode / status chips and the focused pane's label after
+        // them. The active tab is highlighted with the accent
         // (theme.border_active) and dark fg (theme.bg) for contrast against
         // the fill. Tab rects are stashed in `self.tab_bounds` so the
-        // mouse handler can hit-test via `Renderer::tab_at`.
+        // mouse handler can hit-test via `Renderer::tab_at`. A hidden bar
+        // draws none of this; the popup below stands in for it.
         self.tab_bounds.clear();
-        if !dial_back() {
-            let strip_h = self.title_strip_height();
+        if let Some(strip_y) = chrome.strip_y() {
+            let strip_h = chrome.strip_h();
+            let at_top = chrome.tab_bar == TabBar::Top;
             let accent = self.scale_factor.max(1.0).round();
             self.rects.push(Rect {
                 x: 0.0,
-                y: 0.0,
+                y: strip_y,
                 w: self.config.width as f32,
                 h: strip_h,
                 color: self.theme.palette_bg,
                 ..Default::default()
             });
+            // The hairline goes on the edge that faces the grid.
             self.rects.push(Rect {
                 x: 0.0,
-                y: strip_h - accent,
+                y: if at_top {
+                    strip_y + strip_h - accent
+                } else {
+                    strip_y
+                },
                 w: self.config.width as f32,
                 h: accent,
                 color: self.theme.border_inactive,
                 ..Default::default()
             });
 
-            let focused = panes.iter().find(|p| p.is_focused);
             // Chips start right of the traffic lights when they share
             // the strip, and the one-row band is centred in it.
-            let x0 = self.padding + self.chrome_left;
+            let x0 = self.padding + if at_top { self.chrome_left } else { 0.0 };
             let (row_h, y_off) = strip_row(strip_h, self.line_height + self.padding);
 
-            // Compose the strip text. Layout: "  <tab1>    <tab2>    ...
-            // <tabN>     · <pane-info> · diff-info?". Single string +
-            // rich-text spans keep cosmic-text happy (one buffer per
-            // frame); per-tab background rects align with each label
-            // via the monospace cell_width.
-            // zellij-style: every label sits in a rounded pill — the
-            // session in green, the active tab on the accent with dark
-            // text, inactive tabs on a soft grey.
-            const TAB_PAD: usize = 1; // single-space padding inside each tab
-            const TAB_GAP: usize = 1; // spaces between tabs
-            const TAB_NAME_MAX: usize = 16;
-
-            // Build the tabs section + collect per-tab char ranges.
-            // `tab_char_ranges[i]` covers tab i's *label only* (no inner
-            // padding); the background rect extends one cell on each
-            // side via TAB_PAD.
-            let mut text = String::new();
-            // (range, kind) where kind: 0=label-inactive, 1=label-active,
-            // 2=separator/padding, 3=meta-right
-            let mut spans: Vec<(std::ops::Range<usize>, u8)> = Vec::new();
-            let mut tab_label_ranges: Vec<(std::ops::Range<usize>, bool, String)> = Vec::new();
-            let mut session_range: Option<std::ops::Range<usize>> = None;
-
-            // Session name leads the strip in its own pill, then the tabs.
-            if let Some(session) = win.session
-                && !win.tabs.is_empty()
-            {
-                let p_start = text.len();
-                text.push(' ');
-                spans.push((p_start..text.len(), 2));
-                let l_start = text.len();
-                text.push_str(session);
-                spans.push((l_start..text.len(), 1));
-                session_range = Some(l_start..text.len());
-                let p_start = text.len();
-                text.push_str("   ");
-                spans.push((p_start..text.len(), 2));
-            }
-            for (i, s) in win.tabs.iter().enumerate() {
-                if i > 0 {
-                    let g_start = text.len();
-                    for _ in 0..TAB_GAP {
-                        text.push(' ');
-                    }
-                    spans.push((g_start..text.len(), 2));
-                }
-                // Left pad
-                let p_start = text.len();
-                for _ in 0..TAB_PAD {
-                    text.push(' ');
-                }
-                spans.push((p_start..text.len(), 2));
-                // Label (truncated). Unnamed tabs carry their index as
-                // the name — show "Tab 1". A tab the user named shows
-                // just that name: the index is what the name replaced.
-                let label = if s.name.is_empty() || s.name == (i + 1).to_string() {
-                    format!("Tab {}", i + 1)
-                } else {
-                    s.name.clone()
-                };
-                let display: String = if label.chars().count() > TAB_NAME_MAX {
-                    let mut t: String = label.chars().take(TAB_NAME_MAX - 1).collect();
-                    t.push('…');
-                    t
-                } else {
-                    label
-                };
-                let is_active = s.active;
-                let l_start = text.len();
-                text.push_str(&display);
-                let l_end = text.len();
-                spans.push((l_start..l_end, if is_active { 1 } else { 0 }));
-                // Hit-box key is the tab index.
-                tab_label_ranges.push((l_start..l_end, is_active, i.to_string()));
-                // Right pad
-                let pr_start = text.len();
-                for _ in 0..TAB_PAD {
-                    text.push(' ');
-                }
-                spans.push((pr_start..text.len(), 2));
-            }
-
-            // Fallback when daemon hasn't replied yet: show the current
-            // session as a single label so the strip isn't empty.
-            if win.tabs.is_empty()
-                && let Some(s) = win.session
-            {
-                let p_start = text.len();
-                for _ in 0..TAB_PAD {
-                    text.push(' ');
-                }
-                spans.push((p_start..text.len(), 2));
-                let l_start = text.len();
-                text.push_str(s);
-                spans.push((l_start..text.len(), 1));
-                tab_label_ranges.push((l_start..text.len(), true, s.to_string()));
-                let pr_start = text.len();
-                for _ in 0..TAB_PAD {
-                    text.push(' ');
-                }
-                spans.push((pr_start..text.len(), 2));
-            }
-
-            // Pane meta on the right. We just append to the same text;
-            // it'll naturally land to the right of the tabs. If there's
-            // not enough width, cosmic-text clips on the right edge of
-            // the buffer (set_size below) and that's OK.
-            // Status chips after the tabs — key mode on the accent, ZOOM /
-            // SYNC on grey — then a dim readout of the focused pane:
-            // "<label> · pane 2 of 3", where the label is the user's name
-            // for the pane, else the shell's title (OSC 2), else nothing.
-            let mut chip_ranges: Vec<(std::ops::Range<usize>, bool)> = Vec::new();
-            let mut chips: Vec<(String, bool)> = Vec::new();
-            if let Some(m) = win.key_mode {
-                chips.push((m.to_uppercase(), true));
-            }
-            if win.zoomed {
-                chips.push(("ZOOM".into(), false));
-            }
-            if win.sync {
-                chips.push(("SYNC".into(), false));
-            }
-            if win.master {
-                let label = match win.masters {
-                    0 | 1 => "MASTER".to_string(),
-                    n => format!("MASTER×{n}"),
-                };
-                chips.push((label, false));
-            }
-            if !chips.is_empty() {
-                let g = text.len();
-                text.push_str("   ");
-                spans.push((g..text.len(), 2));
-            }
-            for (label, accent_chip) in &chips {
-                let g = text.len();
-                text.push(' ');
-                spans.push((g..text.len(), 2));
-                let l = text.len();
-                text.push_str(label);
-                spans.push((l..text.len(), 1));
-                chip_ranges.push((l..text.len(), *accent_chip));
-                let g = text.len();
-                text.push_str("  ");
-                spans.push((g..text.len(), 2));
-            }
             // Just the focused pane's label. The old "pane 1 of 2" counter
             // lived here too, but the pane you're typing in is already the
             // one with the active border — the count said nothing.
-            let meta_text = match focused {
+            let meta_text = match panes.iter().find(|p| p.is_focused) {
                 Some(p) => p
                     .name
                     .filter(|s| !s.is_empty())
@@ -1796,51 +1787,19 @@ impl Renderer {
                     .unwrap_or_default(),
                 None => "    detached".to_string(),
             };
-            let m_start = text.len();
-            text.push_str(&meta_text);
-            spans.push((m_start..text.len(), 3));
-            if let Some(staged) = win.diff_staged {
-                // Tail-truncate on char boundaries: the staged text is
-                // whatever the user selected, so a fixed byte offset
-                // could land inside a multi-byte char and panic.
-                let n_chars = staged.chars().count();
-                let shown = if n_chars > 40 {
-                    let tail: String = staged.chars().skip(n_chars - 39).collect();
-                    format!("…{tail}")
-                } else {
-                    staged.to_string()
-                };
-                let extra = format!("  ·  diff staged: {shown}  (c to cancel)");
-                let s_start = text.len();
-                text.push_str(&extra);
-                spans.push((s_start..text.len(), 3));
-            }
-            if let Some(n) = win.notice {
-                let s_start = text.len();
-                text.push_str("  ·  ");
-                spans.push((s_start..text.len(), 2));
-                let n_start = text.len();
-                text.push_str(n);
-                spans.push((n_start..text.len(), 4));
-            }
+            let st = compose_strip(&win, &meta_text);
 
             // Pills. Each label's rect extends one cell either side
             // (TAB_PAD) and is inset from the strip edges so it reads
             // as a chip rather than a column. Inactive tabs get a grey
             // mixed from fg/bg so they show on any theme; the hit-boxes
             // stay full-height so clicks near the edge still land.
-            let tab_top = 0.0;
-            let tab_h = strip_h - accent;
-            let pill_y = y_off + accent;
+            let pill_y = strip_y + y_off + if at_top { accent } else { accent * 2.0 };
             let pill_h = (row_h - accent * 3.0).max(self.line_height * 0.6);
             let pill_r = (accent * 3.0).min(pill_h * 0.5);
             let pad_px = TAB_PAD as f32 * self.cell_width;
-            let mix = |a: [u8; 3], b: [u8; 3], t: f32| -> [u8; 3] {
-                let m = |x: u8, y: u8| (x as f32 * t + y as f32 * (1.0 - t)).round() as u8;
-                [m(a[0], b[0]), m(a[1], b[1]), m(a[2], b[2])]
-            };
             let inactive_bg = mix(self.theme.palette_fg, self.theme.palette_bg, 0.18);
-            if let Some(range) = &session_range {
+            if let Some(range) = &st.session {
                 let x = x0 + (range.start as f32) * self.cell_width - pad_px;
                 let w = (range.len() as f32) * self.cell_width + pad_px * 2.0;
                 push_pill(
@@ -1853,11 +1812,10 @@ impl Renderer {
                     self.theme.ansi[2],
                 );
             }
-            for (range, is_active, name) in &tab_label_ranges {
-                let label_x = x0 + (range.start as f32) * self.cell_width;
-                let label_w = (range.len() as f32) * self.cell_width;
-                let rect_x = label_x - pad_px;
-                let rect_w = label_w + pad_px * 2.0;
+            self.tab_bounds = strip_tab_bounds(&st, &chrome, x0, accent);
+            for ((_, is_active, _), (_, [rect_x, _, rect_w, _])) in
+                st.tabs.iter().zip(self.tab_bounds.iter())
+            {
                 let color = if *is_active {
                     self.theme.border_active
                 } else {
@@ -1865,17 +1823,15 @@ impl Renderer {
                 };
                 push_pill(
                     &mut self.rects,
-                    rect_x,
+                    *rect_x,
                     pill_y,
-                    rect_w,
+                    *rect_w,
                     pill_h,
                     pill_r,
                     color,
                 );
-                self.tab_bounds
-                    .push((name.clone(), [rect_x, tab_top, rect_w, tab_h]));
             }
-            for (range, accent_chip) in &chip_ranges {
+            for (range, accent_chip) in &st.chips {
                 let x = x0 + (range.start as f32) * self.cell_width - pad_px;
                 let w = (range.len() as f32) * self.cell_width + pad_px * 2.0;
                 let color = if *accent_chip {
@@ -1889,7 +1845,7 @@ impl Renderer {
             // Build attrs and feed the buffer. We only rebuild the
             // buffer when the composed text changes (matches the old
             // `title_last` cache so we don't reshape every frame).
-            if self.title_last != text {
+            if self.title_last != st.text {
                 let base = Attrs::new().family(fam(&self.family));
                 let inactive_attrs = base.color(Color::rgb(
                     self.theme.palette_fg[0],
@@ -1923,7 +1879,7 @@ impl Renderer {
                     Some(self.config.width as f32 - x0 - self.padding),
                     Some(self.line_height),
                 );
-                let spans_iter = spans.iter().map(|(r, kind)| {
+                let spans_iter = st.spans.iter().map(|(r, kind)| {
                     let attrs = match kind {
                         0 => inactive_attrs,
                         1 => active_attrs,
@@ -1931,7 +1887,7 @@ impl Renderer {
                         4 => notice_attrs,
                         _ => meta_attrs,
                     };
-                    (&text[r.clone()], attrs)
+                    (&st.text[r.clone()], attrs)
                 });
                 self.title_buffer.set_rich_text(
                     &mut self.font_system,
@@ -1941,13 +1897,13 @@ impl Renderer {
                 );
                 self.title_buffer
                     .shape_until_scroll(&mut self.font_system, false);
-                self.title_last = text;
+                self.title_last = st.text;
             }
 
             text_areas.push(TextArea {
                 buffer: &self.title_buffer,
                 left: x0,
-                top: y_off + self.padding * 0.5,
+                top: strip_y + y_off + self.padding * 0.5,
                 scale: 1.0,
                 bounds: TextBounds {
                     left: 0,
@@ -1964,9 +1920,10 @@ impl Renderer {
             });
         }
 
-        // ---- Palette overlay (bottom strip).
-        let strip_h = self.line_height + self.padding * 2.0;
-        let strip_y = self.config.height as f32 - strip_h;
+        // ---- Palette overlay (bottom strip), above a bottom tab strip so
+        // its tabs stay where the mouse expects them.
+        let strip_h = palette_h;
+        let strip_y = self.config.height as f32 - chrome.bottom_reserve() - strip_h;
         if let Some(ov) = overlay.as_ref() {
             // Background strip + 1-pixel top accent line. Uses bg_opacity
             // so the palette bar shows the same wallpaper bleed as the
@@ -2234,7 +2191,12 @@ impl Renderer {
                         &mut ranges,
                     );
                     match fv.kind {
-                        FinderKindHint::Files => style_file_line(line, &mut content, &mut ranges),
+                        FinderKindHint::Files | FinderKindHint::Dirs => {
+                            style_file_line(line, &mut content, &mut ranges)
+                        }
+                        FinderKindHint::History => {
+                            style_history_line(line, &mut content, &mut ranges)
+                        }
                         FinderKindHint::Ripgrep => style_rg_line(line, &mut content, &mut ranges),
                         FinderKindHint::Sessions => {
                             style_session_line(line, &mut content, &mut ranges)
@@ -2568,6 +2530,203 @@ impl Renderer {
                     bottom: bounds_h,
                 },
                 default_color: desc_color,
+                custom_glyphs: &[],
+            });
+        }
+
+        // ---- The hidden bar's popup card, in the which-key sheet's
+        // dress: its fill and accent top edge, the same font and key
+        // colours. The session leads in green, tab numbers read like the
+        // sheet's keys, and the active tab sits on the accent pill the
+        // strip would give it. Sitting on the sheet or the palette it
+        // reads as their header; on its own it floats bottom-centre.
+        if let (Some(p), Some([x, y, w, h])) = (popup.as_ref(), popup_rect) {
+            let accent = self.scale_factor.max(1.0).round();
+            self.rects.push(Rect {
+                x,
+                y,
+                w,
+                h,
+                color: self.theme.palette_bg,
+                alpha: self.theme.bg_opacity,
+            });
+            // A hairline round the free edges; the bottom one only when
+            // the card floats rather than sitting on the sheet / palette.
+            let edge = self.theme.border_inactive;
+            let bottom_edge = float_bottom
+                .is_none()
+                .then_some((x, y + h - accent, w, accent));
+            for (ex, ey, ew, eh) in [
+                Some((x, y, accent, h)),
+                Some((x + w - accent, y, accent, h)),
+                bottom_edge,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                self.rects.push(Rect {
+                    x: ex,
+                    y: ey,
+                    w: ew,
+                    h: eh,
+                    color: edge,
+                    ..Default::default()
+                });
+            }
+            self.rects.push(Rect {
+                x,
+                y,
+                w,
+                h: accent,
+                color: self.theme.border_active,
+                ..Default::default()
+            });
+            let text_left = x + self.cell_width + self.padding;
+            let text_top = y + self.padding;
+            if let Some((line, col, len)) = p.active {
+                push_pill(
+                    &mut self.rects,
+                    text_left + (col as f32 - 1.0) * self.cell_width,
+                    text_top + line as f32 * self.line_height,
+                    (len + 2) as f32 * self.cell_width,
+                    self.line_height,
+                    (accent * 3.0).min(self.line_height * 0.5),
+                    self.theme.border_active,
+                );
+            }
+            // Reshape only when the text or the card's width changes.
+            let mut key = format!("{w}\u{0}{}\u{0}", p.text);
+            key.extend(p.spans.iter().map(|(_, k)| char::from(b'0' + k)));
+            if self.popup_last != key {
+                let rgb = |c: [u8; 3]| Color::rgb(c[0], c[1], c[2]);
+                let fg = self.theme.palette_fg;
+                let base = Attrs::new().family(fam(&self.family));
+                let attrs = [
+                    base.color(rgb(self.theme.ansi[2])).weight(Weight::BOLD),
+                    base.color(rgb(self.theme.border_active))
+                        .weight(Weight::BOLD),
+                    base.color(rgb(fg)),
+                    base.color(Color::rgba(fg[0], fg[1], fg[2], 0x80)),
+                    base.color(rgb(self.theme.bg)).weight(Weight::BOLD),
+                    base.color(rgb(self.theme.palette_error_fg)),
+                    base.color(Color::rgba(fg[0], fg[1], fg[2], 0xc0)),
+                ];
+                self.popup_buffer.set_size(
+                    &mut self.font_system,
+                    Some(w - (self.cell_width + self.padding) * 2.0),
+                    Some(h),
+                );
+                self.popup_buffer
+                    .set_wrap(&mut self.font_system, glyphon::cosmic_text::Wrap::None);
+                let spans_iter = p
+                    .spans
+                    .iter()
+                    .map(|(r, k)| (&p.text[r.clone()], attrs[(*k as usize).min(6)]));
+                self.popup_buffer.set_rich_text(
+                    &mut self.font_system,
+                    spans_iter,
+                    base,
+                    Shaping::Advanced,
+                );
+                self.popup_buffer
+                    .shape_until_scroll(&mut self.font_system, false);
+                self.popup_last = key;
+            }
+            text_areas.push(TextArea {
+                buffer: &self.popup_buffer,
+                left: text_left,
+                top: text_top,
+                scale: 1.0,
+                bounds: TextBounds {
+                    left: x as i32,
+                    top: y as i32,
+                    right: (x + w - self.padding) as i32,
+                    bottom: (y + h) as i32,
+                },
+                default_color: Color::rgb(
+                    self.theme.palette_fg[0],
+                    self.theme.palette_fg[1],
+                    self.theme.palette_fg[2],
+                ),
+                custom_glyphs: &[],
+            });
+        }
+
+        // ---- The hidden bar's badge: the sticky key mode on the accent
+        // and SYNC on grey, the strip's own chips, bottom-right.
+        if let (Some((text, chips)), Some([x, y, _, h])) = (badge.as_ref(), badge_rect) {
+            let accent = self.scale_factor.max(1.0).round();
+            let text_left = x + self.cell_width;
+            let pill_y = y + ((h - self.line_height) * 0.5).floor();
+            let inactive_bg = mix(self.theme.palette_fg, self.theme.palette_bg, 0.18);
+            let mut spans: Vec<(std::ops::Range<usize>, bool)> = Vec::with_capacity(4);
+            let mut at = 0;
+            for (range, on_accent) in chips {
+                let col = text[..range.start].chars().count();
+                let len = text[range.clone()].chars().count();
+                push_pill(
+                    &mut self.rects,
+                    text_left + (col as f32 - 1.0) * self.cell_width,
+                    pill_y,
+                    (len + 2) as f32 * self.cell_width,
+                    self.line_height,
+                    (accent * 3.0).min(self.line_height * 0.5),
+                    if *on_accent {
+                        self.theme.border_active
+                    } else {
+                        inactive_bg
+                    },
+                );
+                if range.start > at {
+                    spans.push((at..range.start, false));
+                }
+                spans.push((range.clone(), *on_accent));
+                at = range.end;
+            }
+            let mut key = text.clone();
+            key.extend(chips.iter().map(|(_, a)| if *a { '1' } else { '0' }));
+            if self.badge_last != key {
+                let base = Attrs::new().family(fam(&self.family)).weight(Weight::BOLD);
+                let on_accent = base.color(Color::rgb(
+                    self.theme.bg[0],
+                    self.theme.bg[1],
+                    self.theme.bg[2],
+                ));
+                let on_grey = base.color(Color::rgb(
+                    self.theme.palette_fg[0],
+                    self.theme.palette_fg[1],
+                    self.theme.palette_fg[2],
+                ));
+                self.badge_buffer.set_size(
+                    &mut self.font_system,
+                    Some((text.chars().count() + 1) as f32 * self.cell_width),
+                    Some(self.line_height),
+                );
+                let spans_iter = spans
+                    .iter()
+                    .map(|(r, a)| (&text[r.clone()], if *a { on_accent } else { on_grey }));
+                self.badge_buffer.set_rich_text(
+                    &mut self.font_system,
+                    spans_iter,
+                    base,
+                    Shaping::Advanced,
+                );
+                self.badge_buffer
+                    .shape_until_scroll(&mut self.font_system, false);
+                self.badge_last = key;
+            }
+            text_areas.push(TextArea {
+                buffer: &self.badge_buffer,
+                left: text_left,
+                top: pill_y,
+                scale: 1.0,
+                bounds: TextBounds {
+                    left: 0,
+                    top: 0,
+                    right: bounds_w,
+                    bottom: bounds_h,
+                },
+                default_color,
                 custom_glyphs: &[],
             });
         }
@@ -3109,6 +3268,15 @@ impl Renderer {
             let clip = clip_bottom as f32;
             self.overlay_rects.retain(|r| r.y + r.h <= clip);
         }
+        // Nor through the hidden bar's popup and badge.
+        if !holes.is_empty() {
+            self.overlay_rects
+                .retain(|r| !holes.iter().any(|h| overlaps(*h, r.x, r.y, r.w, r.h)));
+            let (cw, lh) = (self.cell_width, self.line_height);
+            self.cursor_glyph = self
+                .cursor_glyph
+                .filter(|&(x, y)| !holes.iter().any(|h| overlaps(*h, x, y, cw, lh)));
+        }
         let overlay_rects: &[Rect] = if modal_covers_screen {
             &[]
         } else {
@@ -3159,8 +3327,7 @@ impl Renderer {
         let mut image_draws: Vec<ImageDraw<'_>> = Vec::new();
         for pr in panes.iter().filter(|_| !modal_covers_screen) {
             let pane_left = pr.cell_rect.x as f32 * self.cell_width + self.padding;
-            let pane_top =
-                pr.cell_rect.y as f32 * self.line_height + self.padding + self.title_strip_height();
+            let pane_top = pr.cell_rect.y as f32 * self.line_height + self.grid_top();
             let Some(imgs) = per_pane_images.get(&pr.id) else {
                 continue;
             };
@@ -3356,8 +3523,7 @@ impl Renderer {
             return;
         }
         let pane_left = pr.cell_rect.x as f32 * self.cell_width + self.padding;
-        let pane_top =
-            pr.cell_rect.y as f32 * self.line_height + self.padding + self.title_strip_height();
+        let pane_top = pr.cell_rect.y as f32 * self.line_height + self.grid_top();
         let lh = self.line_height;
         let t1 = self.scale_factor.max(1.0).round();
         let t2 = (self.scale_factor * 2.0).max(2.0).round();
@@ -3481,8 +3647,7 @@ impl Renderer {
         let pane_w_px = pr.cell_rect.w as f32 * self.cell_width;
         let pane_h_px = pr.cell_rect.h as f32 * self.line_height;
         let pane_left = pr.cell_rect.x as f32 * self.cell_width + self.padding;
-        let pane_top =
-            pr.cell_rect.y as f32 * self.line_height + self.padding + self.title_strip_height();
+        let pane_top = pr.cell_rect.y as f32 * self.line_height + self.grid_top();
 
         let (rows, cols) = pr.term.size();
         let current_revision = pr.term.revision();
@@ -4037,6 +4202,465 @@ fn effective_image_cells(dec: &DecodedImage, cell_w: f32, line_h: f32) -> (u16, 
 /// The strip's one-row chip band and where it starts: the band is the
 /// natural row height, centred when the native title bar makes the strip
 /// taller than that.
+/// Cells of padding inside each strip pill, either side of its label.
+const TAB_PAD: usize = 1;
+/// Spaces between two tabs in the strip.
+const TAB_GAP: usize = 1;
+/// A tab name longer than this is cut with `…`.
+const TAB_NAME_MAX: usize = 16;
+
+/// Blend two colours, `t` of `a`.
+fn mix(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
+    let m = |x: u8, y: u8| (x as f32 * t + y as f32 * (1.0 - t)).round() as u8;
+    [m(a[0], b[0]), m(a[1], b[1]), m(a[2], b[2])]
+}
+
+/// `s` cut to `max` chars, the last one an ellipsis when it was longer.
+fn truncate_chars(s: &str, max: usize) -> std::borrow::Cow<'_, str> {
+    if s.chars().count() > max {
+        let mut t: String = s.chars().take(max.saturating_sub(1)).collect();
+        t.push('…');
+        t.into()
+    } else {
+        s.into()
+    }
+}
+
+/// The staged diff path as the strip and the popup show it: its tail,
+/// cut on char boundaries (a fixed byte offset could land inside a
+/// multi-byte char and panic).
+fn staged_tail(staged: &str) -> std::borrow::Cow<'_, str> {
+    let n_chars = staged.chars().count();
+    if n_chars > 40 {
+        let tail: String = staged.chars().skip(n_chars - 39).collect();
+        format!("…{tail}").into()
+    } else {
+        staged.into()
+    }
+}
+
+/// The strip's text and where its pills go. Byte ranges into `text`;
+/// the strip is monospace, so a range's start also places its pill.
+struct StripText {
+    text: String,
+    /// `(range, kind)`: 0 label-inactive, 1 label-active, 2 padding,
+    /// 3 meta, 4 notice.
+    spans: Vec<(std::ops::Range<usize>, u8)>,
+    /// Tab labels: `(range, active, hit-box key)`, the key being the
+    /// tab's index.
+    tabs: Vec<(std::ops::Range<usize>, bool, String)>,
+    session: Option<std::ops::Range<usize>>,
+    /// Status chips: `(range, on the accent)`.
+    chips: Vec<(std::ops::Range<usize>, bool)>,
+}
+
+impl StripText {
+    /// Append `s` as one span of `kind`; returns its range.
+    fn push(&mut self, s: &str, kind: u8) -> std::ops::Range<usize> {
+        let start = self.text.len();
+        self.text.push_str(s);
+        self.spans.push((start..self.text.len(), kind));
+        start..self.text.len()
+    }
+}
+
+/// Compose the strip: "<session> <tab1> <tab2> … <chips> <meta> · diff
+/// · notice". One string + rich-text spans keep cosmic-text happy (one
+/// buffer per frame); per-tab pills align with each label via the
+/// monospace cell width. zellij-style: every label sits in a rounded
+/// pill — the session in green, the active tab on the accent with dark
+/// text, inactive tabs on a soft grey. `meta` is the focused pane's
+/// label, already spaced.
+fn compose_strip(win: &WindowRender, meta: &str) -> StripText {
+    let mut st = StripText {
+        text: String::new(),
+        spans: Vec::new(),
+        tabs: Vec::new(),
+        session: None,
+        chips: Vec::new(),
+    };
+    let pad = " ".repeat(TAB_PAD);
+
+    // Session name leads the strip in its own pill, then the tabs.
+    if let Some(session) = win.session
+        && !win.tabs.is_empty()
+    {
+        st.push(" ", 2);
+        st.session = Some(st.push(session, 1));
+        st.push("   ", 2);
+    }
+    for (i, s) in win.tabs.iter().enumerate() {
+        if i > 0 {
+            st.push(&" ".repeat(TAB_GAP), 2);
+        }
+        st.push(&pad, 2);
+        // Unnamed tabs carry their index as the name — show "Tab 1". A
+        // tab the user named shows just that name: the index is what
+        // the name replaced.
+        let label = if s.name.is_empty() || s.name == (i + 1).to_string() {
+            format!("Tab {}", i + 1)
+        } else {
+            s.name.clone()
+        };
+        let r = st.push(
+            &truncate_chars(&label, TAB_NAME_MAX),
+            if s.active { 1 } else { 0 },
+        );
+        st.tabs.push((r, s.active, i.to_string()));
+        st.push(&pad, 2);
+    }
+    // Fallback when daemon hasn't replied yet: show the current
+    // session as a single label so the strip isn't empty.
+    if win.tabs.is_empty()
+        && let Some(s) = win.session
+    {
+        st.push(&pad, 2);
+        let r = st.push(s, 1);
+        st.tabs.push((r, true, s.to_string()));
+        st.push(&pad, 2);
+    }
+
+    // Status chips after the tabs — key mode on the accent, ZOOM / SYNC
+    // / MASTER on grey — then a dim readout of the focused pane. If
+    // there's not enough width, cosmic-text clips on the right edge of
+    // the buffer and that's OK.
+    let mut chips: Vec<(String, bool)> = Vec::new();
+    if let Some(m) = win.key_mode {
+        chips.push((m.to_uppercase(), true));
+    }
+    if win.zoomed {
+        chips.push(("ZOOM".into(), false));
+    }
+    if win.sync {
+        chips.push(("SYNC".into(), false));
+    }
+    if win.master {
+        let label = match win.masters {
+            0 | 1 => "MASTER".to_string(),
+            n => format!("MASTER×{n}"),
+        };
+        chips.push((label, false));
+    }
+    if !chips.is_empty() {
+        st.push("   ", 2);
+    }
+    for (label, accent_chip) in &chips {
+        st.push(" ", 2);
+        let r = st.push(label, 1);
+        st.chips.push((r, *accent_chip));
+        st.push("  ", 2);
+    }
+    st.push(meta, 3);
+    if let Some(staged) = win.diff_staged {
+        let extra = format!("  ·  diff staged: {}  (c to cancel)", staged_tail(staged));
+        st.push(&extra, 3);
+    }
+    if let Some(n) = win.notice {
+        st.push("  ·  ", 2);
+        st.push(n, 4);
+    }
+    st
+}
+
+/// Each tab pill's click target, `(key, [x, y, w, h])`: one cell of
+/// padding either side of the label, the strip's full height bar the
+/// hairline on its grid-facing edge.
+fn strip_tab_bounds(
+    st: &StripText,
+    chrome: &Chrome,
+    x0: f32,
+    hairline: f32,
+) -> Vec<(String, [f32; 4])> {
+    let Some(strip_y) = chrome.strip_y() else {
+        return Vec::new();
+    };
+    let h = chrome.strip_h() - hairline;
+    let y = if chrome.tab_bar == TabBar::Top {
+        strip_y
+    } else {
+        strip_y + hairline
+    };
+    let cw = chrome.cell.0;
+    let pad_px = TAB_PAD as f32 * cw;
+    st.tabs
+        .iter()
+        .map(|(range, _, key)| {
+            let x = x0 + range.start as f32 * cw - pad_px;
+            let w = range.len() as f32 * cw + pad_px * 2.0;
+            (key.clone(), [x, y, w, h])
+        })
+        .collect()
+}
+
+/// What the hidden bar's popup card says: the session and its tabs, the
+/// staged diff, a daemon notice — a line each, and only those with
+/// something to say. Monospace: `active` places the active tab's pill.
+#[derive(Debug)]
+struct PopupText {
+    text: String,
+    /// `(range, kind)`: 0 session, 1 tab number, 2 tab name, 3 dim,
+    /// 4 active tab, 5 notice, 6 meta.
+    spans: Vec<(std::ops::Range<usize>, u8)>,
+    /// The active tab's label as `(line, first column, columns)`.
+    active: Option<(usize, usize, usize)>,
+    /// The widest line, in columns.
+    cols: usize,
+    lines: usize,
+    /// Column the next push lands on, while composing.
+    col: usize,
+}
+
+impl PopupText {
+    /// Append `s` as one span of `kind` ("\n" ends a line); returns the
+    /// column after it.
+    fn push(&mut self, s: &str, kind: u8) -> usize {
+        if s == "\n" {
+            self.cols = self.cols.max(self.col);
+            self.lines += 1;
+            self.col = 0;
+        } else {
+            self.col += s.chars().count();
+        }
+        let start = self.text.len();
+        self.text.push_str(s);
+        self.spans.push((start..self.text.len(), kind));
+        self.col
+    }
+
+    /// Start a new line unless nothing has been written yet.
+    fn new_line(&mut self) {
+        if !self.text.is_empty() {
+            self.push("\n", 3);
+        }
+    }
+}
+
+/// The popup that stands in for a hidden tab bar, or `None` when the
+/// bar is drawn (it says all of this itself) or there is nothing to say.
+fn compose_popup(win: &WindowRender, tab_bar: TabBar) -> Option<PopupText> {
+    if tab_bar != TabBar::Hidden {
+        return None;
+    }
+    let tabs_line = win.tab_popup && (win.session.is_some() || !win.tabs.is_empty());
+    if !tabs_line && win.diff_staged.is_none() && win.notice.is_none() {
+        return None;
+    }
+    let mut p = PopupText {
+        text: String::new(),
+        spans: Vec::new(),
+        active: None,
+        cols: 0,
+        lines: 0,
+        col: 0,
+    };
+    if tabs_line {
+        if let Some(s) = win.session {
+            p.push(s, 0);
+        }
+        for (i, t) in win.tabs.iter().enumerate() {
+            // At least two spaces between labels: the active one's pill
+            // reaches a cell beyond its label on each side.
+            if i > 0 || win.session.is_some() {
+                p.push(if i == 0 { "   " } else { "  " }, 3);
+            }
+            let num = (i + 1).to_string();
+            // An unnamed tab carries its index as its name; the number
+            // already says that.
+            let name = (!t.name.is_empty() && t.name != num)
+                .then(|| truncate_chars(&t.name, TAB_NAME_MAX));
+            let (nk, sk, tk) = if t.active { (4, 4, 4) } else { (1, 3, 2) };
+            let line = p.lines;
+            let start = p.col;
+            let mut end = p.push(&num, nk);
+            if let Some(name) = name {
+                p.push(" ", sk);
+                end = p.push(&name, tk);
+            }
+            if t.active {
+                p.active = Some((line, start, end - start));
+            }
+        }
+    }
+    if let Some(staged) = win.diff_staged {
+        p.new_line();
+        let line = format!("diff staged: {}  (c to cancel)", staged_tail(staged));
+        p.push(&line, 6);
+    }
+    if let Some(n) = win.notice {
+        p.new_line();
+        p.push(n, 5);
+    }
+    p.cols = p.cols.max(p.col);
+    p.lines += 1;
+    Some(p)
+}
+
+/// The badge a hidden bar puts in the bottom-right corner: the sticky
+/// key mode you are in (keys repeat until Esc, so it matters that you
+/// know), and SYNC (every keystroke goes to every pane of the tab).
+/// `(text, chips)` with each chip's byte range and whether it takes the
+/// accent; `None` when there is neither, or the bar shows them itself.
+type Badge = (String, Vec<(std::ops::Range<usize>, bool)>);
+
+fn compose_badge(win: &WindowRender, tab_bar: TabBar) -> Option<Badge> {
+    if tab_bar != TabBar::Hidden {
+        return None;
+    }
+    let mode = win.key_mode.filter(|_| win.sticky_mode);
+    if mode.is_none() && !win.sync {
+        return None;
+    }
+    let mut text = String::new();
+    let mut chips = Vec::new();
+    for (label, accent) in [
+        (mode.map(str::to_uppercase), true),
+        (win.sync.then(|| "SYNC".to_string()), false),
+    ] {
+        let Some(label) = label else { continue };
+        if !text.is_empty() {
+            // Pills reach a cell past their label each side.
+            text.push_str("   ");
+        }
+        let start = text.len();
+        text.push_str(&label);
+        chips.push((start..text.len(), accent));
+    }
+    Some((text, chips))
+}
+
+/// The stretches of `[0, right)` a grid row spanning `top..bottom` may
+/// draw text in once the popup holes it crosses are cut out, left to
+/// right. Glyphs render after every quad, so a card can't simply cover
+/// the rows under it; cutting the row's bounds is what keeps them off.
+fn row_gaps(holes: &[[f32; 4]], top: f32, bottom: f32, right: i32) -> ([(i32, i32); 3], usize) {
+    let mut cuts = [(0i32, 0i32); 2];
+    let mut n = 0;
+    for h in holes.iter().take(2) {
+        if h[1] < bottom && h[1] + h[3] > top {
+            cuts[n] = (h[0].floor() as i32, (h[0] + h[2]).ceil() as i32);
+            n += 1;
+        }
+    }
+    if n == 2 && cuts[1].0 < cuts[0].0 {
+        cuts.swap(0, 1);
+    }
+    let mut out = [(0i32, 0i32); 3];
+    let mut m = 0;
+    let mut x = 0;
+    for c in &cuts[..n] {
+        if c.0 > x {
+            out[m] = (x, c.0);
+            m += 1;
+        }
+        x = x.max(c.1);
+    }
+    if x < right {
+        out[m] = (x, right);
+        m += 1;
+    }
+    (out, m)
+}
+
+fn overlaps(a: [f32; 4], x: f32, y: f32, w: f32, h: f32) -> bool {
+    x < a[0] + a[2] && x + w > a[0] && y < a[1] + a[3] && y + h > a[1]
+}
+
+/// Where the chrome sits in a window, in physical px: the tab strip
+/// (top, bottom or none), the band the traffic lights need, and the grid
+/// between them. Plain numbers, so the geometry every offset, hit-test
+/// and grid size reads from is testable without a GPU.
+#[derive(Debug, Clone, Copy)]
+struct Chrome {
+    width: f32,
+    height: f32,
+    padding: f32,
+    /// Cell width, line height.
+    cell: (f32, f32),
+    /// Height of the native title bar the traffic lights float in; 0
+    /// when they don't share our canvas.
+    lights: f32,
+    tab_bar: TabBar,
+}
+
+impl Chrome {
+    /// The strip's height. At the top it shares the title bar with the
+    /// traffic lights, so it is at least as tall as that bar.
+    fn strip_h(&self) -> f32 {
+        let row = self.cell.1 + self.padding;
+        match self.tab_bar {
+            TabBar::Hidden => 0.0,
+            TabBar::Top => row.max(self.lights),
+            TabBar::Bottom => row,
+        }
+    }
+
+    /// Top edge of the strip, `None` when there is none.
+    fn strip_y(&self) -> Option<f32> {
+        match self.tab_bar {
+            TabBar::Hidden => None,
+            TabBar::Top => Some(0.0),
+            TabBar::Bottom => Some(self.height - self.strip_h()),
+        }
+    }
+
+    /// Kept clear above the grid's padding: the top strip, or else the
+    /// traffic lights' band, so the grid never sits under the lights.
+    fn top_reserve(&self) -> f32 {
+        match self.tab_bar {
+            TabBar::Top => self.strip_h(),
+            _ => self.lights,
+        }
+    }
+
+    /// Kept clear below the grid's padding: the bottom strip.
+    fn bottom_reserve(&self) -> f32 {
+        match self.tab_bar {
+            TabBar::Bottom => self.strip_h(),
+            _ => 0.0,
+        }
+    }
+
+    fn grid_top(&self) -> f32 {
+        self.padding + self.top_reserve()
+    }
+
+    fn cells_in(&self, width: u32, height: u32) -> (u16, u16) {
+        let chrome = (
+            self.padding * 2.0,
+            self.padding * 2.0 + self.top_reserve() + self.bottom_reserve(),
+        );
+        cells_in(width, height, chrome, self.cell)
+    }
+
+    fn grid_size(&self) -> (u16, u16) {
+        let (cols, rows) = self.cells_in(self.width as u32, self.height as u32);
+        (cols.max(1), rows.max(1))
+    }
+
+    fn cell_at(&self, px: f32, py: f32) -> (u16, u16) {
+        let (cols, rows) = self.grid_size();
+        let col = (((px - self.padding) / self.cell.0).floor().max(0.0) as u16)
+            .min(cols.saturating_sub(1));
+        let row = (((py - self.grid_top()) / self.cell.1).floor().max(0.0) as u16)
+            .min(rows.saturating_sub(1));
+        (col, row)
+    }
+
+    /// Chrome a press drags the window by: the strip and the lights' band.
+    fn drags(&self, py: f32) -> bool {
+        py < self.top_reserve()
+            || (self.tab_bar == TabBar::Bottom && py >= self.height - self.strip_h())
+    }
+}
+
+/// The tab whose rectangle holds `(px, py)`.
+fn hit_tab(bounds: &[(String, [f32; 4])], px: f32, py: f32) -> Option<&str> {
+    bounds
+        .iter()
+        .find(|(_, [x, y, w, h])| px >= *x && px < *x + *w && py >= *y && py < *y + *h)
+        .map(|(name, _)| name.as_str())
+}
+
 fn strip_row(strip_h: f32, row_h: f32) -> (f32, f32) {
     let row_h = row_h.min(strip_h);
     (row_h, ((strip_h - row_h) * 0.5).floor())
@@ -4101,6 +4725,243 @@ mod strip_row_tests {
         assert_eq!(strip_row(53.0, 26.0), (26.0, 13.0));
         // Never taller than the strip itself.
         assert_eq!(strip_row(20.0, 26.0), (20.0, 0.0));
+    }
+}
+
+#[cfg(test)]
+mod tab_bar_tests {
+    use super::*;
+
+    const PAD: f32 = 8.0;
+    const CELL: (f32, f32) = (8.4, 18.0);
+    /// What a Retina window's transparent title bar reserves.
+    const LIGHTS: f32 = 56.0;
+
+    fn chrome(tab_bar: TabBar, lights: f32) -> Chrome {
+        Chrome {
+            width: 1000.0,
+            height: 700.0,
+            padding: PAD,
+            cell: CELL,
+            lights,
+            tab_bar,
+        }
+    }
+
+    fn tabs() -> Vec<TabLabel> {
+        ["1", "vim", "3"]
+            .iter()
+            .enumerate()
+            .map(|(i, n)| TabLabel {
+                name: n.to_string(),
+                active: i == 1,
+            })
+            .collect()
+    }
+
+    fn win<'a>(tabs: &'a [TabLabel]) -> WindowRender<'a> {
+        WindowRender {
+            session: Some("main"),
+            tabs,
+            sync: false,
+            master: false,
+            masters: 1,
+            zoomed: false,
+            diff_staged: None,
+            key_mode: None,
+            stack_bars: &[],
+            notice: None,
+            tab_popup: false,
+            sticky_mode: false,
+        }
+    }
+
+    #[test]
+    fn a_hidden_bar_gives_the_grid_the_strips_rows() {
+        let (top, hidden) = (chrome(TabBar::Top, 0.0), chrome(TabBar::Hidden, 0.0));
+        let strip = CELL.1 + PAD;
+        assert_eq!(top.strip_h(), strip);
+        assert_eq!(hidden.strip_h(), 0.0);
+        let rows = |h: f32| ((700.0 - PAD * 2.0 - h) / CELL.1).floor() as u16;
+        assert_eq!(top.grid_size().1, rows(strip));
+        assert_eq!(hidden.grid_size().1, rows(0.0));
+        assert!(hidden.grid_size().1 > top.grid_size().1);
+        assert_eq!(hidden.grid_size().0, top.grid_size().0, "columns unchanged");
+        assert_eq!(hidden.grid_top(), PAD);
+        assert_eq!(top.grid_top(), PAD + strip);
+        // A bottom strip costs the same rows as a top one.
+        assert_eq!(chrome(TabBar::Bottom, 0.0).grid_size(), top.grid_size());
+    }
+
+    #[test]
+    fn the_grid_never_sits_under_the_traffic_lights() {
+        // Top: the strip is the title bar, as tall as it.
+        assert_eq!(chrome(TabBar::Top, LIGHTS).grid_top(), PAD + LIGHTS);
+        // Hidden and bottom: the lights' band stays clear on its own.
+        for bar in [TabBar::Hidden, TabBar::Bottom] {
+            assert_eq!(chrome(bar, LIGHTS).grid_top(), PAD + LIGHTS, "{bar:?}");
+        }
+        // And the bottom strip is one row, not the title bar's height.
+        assert_eq!(chrome(TabBar::Bottom, LIGHTS).strip_h(), CELL.1 + PAD);
+    }
+
+    #[test]
+    fn a_bottom_bar_puts_the_grid_at_the_top_and_its_tabs_at_the_bottom() {
+        let c = chrome(TabBar::Bottom, 0.0);
+        assert_eq!(c.grid_top(), PAD, "row 0 starts at the top padding");
+        let strip_y = c.strip_y().unwrap();
+        assert_eq!(strip_y, 700.0 - c.strip_h());
+        let grid_bottom = c.grid_top() + c.grid_size().1 as f32 * CELL.1;
+        assert!(grid_bottom <= strip_y - PAD, "{grid_bottom} vs {strip_y}");
+
+        let t = tabs();
+        let st = compose_strip(&win(&t), "");
+        let bounds = strip_tab_bounds(&st, &c, PAD, 2.0);
+        assert_eq!(bounds.len(), 3);
+        let [x, _, w, _] = bounds[1].1;
+        let mid_x = x + w / 2.0;
+        assert_eq!(
+            hit_tab(&bounds, mid_x, strip_y + c.strip_h() / 2.0),
+            Some("1")
+        );
+        assert_eq!(
+            hit_tab(&bounds, mid_x, c.strip_h() / 2.0),
+            None,
+            "nothing up top"
+        );
+        assert_eq!(
+            hit_tab(&bounds, mid_x, strip_y),
+            None,
+            "the hairline isn't a tab"
+        );
+
+        // The top bar the other way round.
+        let c = chrome(TabBar::Top, 0.0);
+        let bounds = strip_tab_bounds(&st, &c, PAD, 2.0);
+        assert_eq!(hit_tab(&bounds, mid_x, c.strip_h() / 2.0), Some("1"));
+        assert_eq!(hit_tab(&bounds, mid_x, 700.0 - c.strip_h() / 2.0), None);
+        // A hidden bar has nothing to click.
+        assert!(strip_tab_bounds(&st, &chrome(TabBar::Hidden, 0.0), PAD, 2.0).is_empty());
+    }
+
+    #[test]
+    fn a_click_on_the_grids_first_row_is_row_zero_in_every_mode() {
+        for bar in [TabBar::Hidden, TabBar::Bottom, TabBar::Top] {
+            for lights in [0.0, LIGHTS] {
+                let c = chrome(bar, lights);
+                let (x, y) = (PAD + 1.0, c.grid_top() + 1.0);
+                assert_eq!(c.cell_at(x, y), (0, 0), "{bar:?} lights={lights}");
+                let (x, y) = (x + CELL.0 * 3.0, y + CELL.1 * 2.0);
+                assert_eq!(c.cell_at(x, y), (3, 2), "{bar:?} lights={lights}");
+                // Just above row 0 is not row 1.
+                assert_eq!(c.cell_at(PAD + 1.0, c.grid_top() - 1.0).1, 0);
+            }
+        }
+        // A bottom bar: the last row is right above the strip.
+        let c = chrome(TabBar::Bottom, 0.0);
+        let last = c.grid_size().1 - 1;
+        let y = c.grid_top() + last as f32 * CELL.1 + 1.0;
+        assert_eq!(c.cell_at(PAD + 1.0, y).1, last);
+    }
+
+    #[test]
+    fn the_strip_and_the_lights_band_drag_the_window() {
+        let top = chrome(TabBar::Top, 0.0);
+        assert!(top.drags(1.0) && !top.drags(top.grid_top()));
+        let bottom = chrome(TabBar::Bottom, 0.0);
+        assert!(!bottom.drags(1.0));
+        assert!(bottom.drags(699.0));
+        assert!(!bottom.drags(bottom.strip_y().unwrap() - 1.0));
+        assert!(!chrome(TabBar::Hidden, 0.0).drags(1.0));
+        let lit = chrome(TabBar::Hidden, LIGHTS);
+        assert!(lit.drags(10.0) && !lit.drags(lit.grid_top()));
+    }
+
+    #[test]
+    fn the_popup_is_only_for_a_hidden_bar() {
+        let t = tabs();
+        let mut w = win(&t);
+        w.tab_popup = true;
+        w.notice = Some("refused");
+        for bar in [TabBar::Top, TabBar::Bottom] {
+            assert!(
+                compose_popup(&w, bar).is_none(),
+                "{bar:?}: the strip says it"
+            );
+        }
+        assert!(compose_popup(&w, TabBar::Hidden).is_some());
+        // Nothing to say, nothing drawn.
+        let quiet = win(&t);
+        assert!(compose_popup(&quiet, TabBar::Hidden).is_none());
+    }
+
+    #[test]
+    fn the_popup_lists_the_session_and_its_tabs() {
+        let t = tabs();
+        let mut w = win(&t);
+        w.tab_popup = true;
+        let p = compose_popup(&w, TabBar::Hidden).unwrap();
+        // Unnamed tabs are their number; a named one adds its name.
+        assert_eq!(p.text, "main   1  2 vim  3");
+        assert_eq!((p.lines, p.cols), (1, p.text.chars().count()));
+        // The active tab's pill covers "2 vim".
+        assert_eq!(p.active, Some((0, 10, 5)));
+        assert_eq!(&p.text[10..15], "2 vim");
+        // Spans partition the text (glyphon drops bytes outside them).
+        let covered: usize = p.spans.iter().map(|(r, _)| r.len()).sum();
+        assert_eq!(covered, p.text.len());
+    }
+
+    #[test]
+    fn a_notice_rides_in_the_popup_under_the_tabs() {
+        let t = tabs();
+        let mut w = win(&t);
+        w.notice = Some("tab 2 would close");
+        let p = compose_popup(&w, TabBar::Hidden).unwrap();
+        assert_eq!(p.text, "tab 2 would close", "no tabs unless asked for");
+        assert!(p.spans.iter().all(|(_, k)| *k == 5));
+        w.tab_popup = true;
+        let p = compose_popup(&w, TabBar::Hidden).unwrap();
+        assert_eq!(p.text, "main   1  2 vim  3\ntab 2 would close");
+        assert_eq!(p.lines, 2);
+        assert_eq!(p.cols, 18);
+    }
+
+    #[test]
+    fn the_badge_shows_a_sticky_mode_and_sync_only_when_hidden() {
+        let t = tabs();
+        let mut w = win(&t);
+        w.key_mode = Some("tabs");
+        assert!(
+            compose_badge(&w, TabBar::Hidden).is_none(),
+            "a group, not sticky"
+        );
+        w.key_mode = Some("resize");
+        w.sticky_mode = true;
+        let (text, chips) = compose_badge(&w, TabBar::Hidden).unwrap();
+        assert_eq!(text, "RESIZE");
+        assert_eq!(chips, vec![(0..6, true)]);
+        w.sync = true;
+        let (text, chips) = compose_badge(&w, TabBar::Hidden).unwrap();
+        assert_eq!(text, "RESIZE   SYNC");
+        assert_eq!(chips[1], (9..13, false));
+        assert!(compose_badge(&w, TabBar::Top).is_none());
+        assert!(compose_badge(&w, TabBar::Bottom).is_none());
+    }
+
+    #[test]
+    fn grid_rows_are_cut_around_the_popup() {
+        let card = [400.0, 600.0, 200.0, 40.0];
+        let badge = [900.0, 610.0, 80.0, 30.0];
+        // A row clear of both draws full width.
+        let (g, n) = row_gaps(&[card, badge], 100.0, 118.0, 1000);
+        assert_eq!(&g[..n], &[(0, 1000)]);
+        // A row through both: three stretches, left to right.
+        let (g, n) = row_gaps(&[badge, card], 615.0, 633.0, 1000);
+        assert_eq!(&g[..n], &[(0, 400), (600, 900), (980, 1000)]);
+        // Through the card only.
+        let (g, n) = row_gaps(&[card, badge], 600.0, 608.0, 1000);
+        assert_eq!(&g[..n], &[(0, 400), (600, 1000)]);
     }
 }
 
@@ -4246,6 +5107,32 @@ fn style_file_line(
         push_span(file, 0, content, ranges);
     } else {
         push_span(line, 0, content, ranges);
+    }
+}
+
+/// History picker line: "command\u{2003}[✗ N  ]dir" (see `history_row_text`
+/// in app.rs). The command in default fg, a failure's badge red, the
+/// directory dim. The em space is drawn as two plain spaces.
+fn style_history_line(
+    line: &str,
+    content: &mut String,
+    ranges: &mut Vec<(std::ops::Range<usize>, u8)>,
+) {
+    let Some(at) = line.rfind('\u{2003}') else {
+        push_span(line, 0, content, ranges);
+        return;
+    };
+    let (cmd, meta) = line.split_at(at);
+    push_span(cmd, 0, content, ranges);
+    if let Some(rest) = meta.strip_prefix("\u{2003}✗") {
+        // "✗ 1  ~/dir": the badge runs to the two spaces before the dir.
+        let end = rest.find("  ").map_or(rest.len(), |i| i + 2);
+        push_span("  ✗", 4, content, ranges);
+        push_span(&rest[..end], 4, content, ranges);
+        push_span(&rest[end..], 1, content, ranges);
+    } else {
+        push_span("  ", 1, content, ranges);
+        push_span(&meta['\u{2003}'.len_utf8()..], 1, content, ranges);
     }
 }
 

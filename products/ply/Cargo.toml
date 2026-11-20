@@ -4,7 +4,7 @@ members = ["crates/*"]
 
 [workspace.package]
 edition = "2024"
-version = "3.5.1"
+version = "3.10.1"
 license = "MIT"
 authors = ["vikram <vikramgupta2@gmail.com>"]
 
@@ -12,13 +12,11 @@ authors = ["vikram <vikramgupta2@gmail.com>"]
 # Internal
 ply-core = { path = "crates/ply-core" }
 ply-protocol = { path = "crates/ply-protocol" }
-ply-daemon = { path = "crates/ply-daemon" }
 ply-mux = { path = "crates/ply-mux" }
 ply-palette = { path = "crates/ply-palette" }
 ply-finder = { path = "crates/ply-finder" }
 ply-config = { path = "crates/ply-config" }
 ply-term = { path = "crates/ply-term" }
-ply-ai = { path = "crates/ply-ai" }
 
 # Errors
 anyhow = "1"

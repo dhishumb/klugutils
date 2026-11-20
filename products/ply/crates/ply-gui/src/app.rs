@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::tabflash::{TabFlash, Whereabouts};
 use crate::whichkey::WhichKey;
 
 use notify_debouncer_mini::{DebounceEventResult, Debouncer, new_debouncer, notify::RecursiveMode};
@@ -13,7 +14,7 @@ use ply_core::input::{
     mouse_to_bytes_x10,
 };
 use ply_mux::PaneTree;
-use ply_protocol::{ClientMsg, LayoutSnapshot, PaneId, ServerMsg, SplitDir};
+use ply_protocol::{ClientMsg, HistoryKind, LayoutSnapshot, PaneId, ServerMsg, SplitDir};
 use ply_term::MouseMode;
 use ply_term::Term;
 use tokio::sync::mpsc::UnboundedSender;
@@ -201,7 +202,7 @@ pub enum UserEvent {
     ConfigReload,
 }
 
-/// How long a daemon refusal stays on the title strip.
+/// How long a daemon refusal stays on the tab bar (or its popup).
 const NOTICE_TTL: Duration = Duration::from_secs(6);
 
 /// The which-key sheet's notion of where it is; a change between two
@@ -544,6 +545,10 @@ enum FinderKind {
     Themes,
     /// Font picker: every installed monospace family, previewed live.
     Fonts,
+    /// The daemon's shell history, newest first; Enter types a command.
+    History,
+    /// Directories by frecency; Enter `cd`s the focused pane there.
+    Dirs,
 }
 
 /// One row in the sessions picker. Each visible line is either the session
@@ -579,6 +584,8 @@ impl FinderKind {
             FinderKind::Sessions => "sessions",
             FinderKind::Themes => "theme",
             FinderKind::Fonts => "font",
+            FinderKind::History => "history",
+            FinderKind::Dirs => "dirs",
         }
     }
 }
@@ -621,10 +628,18 @@ struct FinderState {
     /// pane rather than a session to attach to: Enter moves it there and
     /// leaves you where you are.
     move_pane: Option<PaneId>,
+    /// Parallel to `items` for the History and Dirs kinds: the rows the
+    /// daemon sent.
+    history: Vec<ply_protocol::HistoryItem>,
 }
 
 const FINDER_VISIBLE_ROWS: usize = 10;
 const RIPGREP_MAX_RESULTS: usize = 200;
+/// Distinct commands the history picker asks for. The daemon keeps 50 000
+/// runs; past the newest ten thousand different lines is past what a
+/// fuzzy list is for.
+const HISTORY_PICKER_ROWS: u32 = 10_000;
+const DIRS_PICKER_ROWS: u32 = 1_000;
 
 impl FinderState {
     fn new_files(cwd: std::path::PathBuf, items: Arc<Vec<String>>) -> Self {
@@ -648,6 +663,7 @@ impl FinderState {
             pending: false,
             preview: None,
             move_pane: None,
+            history: Vec::new(),
         }
     }
 
@@ -669,6 +685,7 @@ impl FinderState {
             pending: false,
             preview: None,
             move_pane: None,
+            history: Vec::new(),
         }
     }
 
@@ -691,6 +708,7 @@ impl FinderState {
             pending: false,
             preview: None,
             move_pane: None,
+            history: Vec::new(),
         }
     }
 
@@ -712,7 +730,42 @@ impl FinderState {
             pending: true,
             preview: None,
             move_pane: None,
+            history: Vec::new(),
         }
+    }
+
+    /// The history or directory picker, waiting for the daemon's rows.
+    fn new_history(kind: FinderKind) -> Self {
+        Self {
+            kind,
+            pending: true,
+            ..Self::new_list(kind, Vec::new())
+        }
+    }
+
+    /// Fill the History / Dirs picker from the daemon's reply: what each
+    /// row shows (`items`) and what a query matches (`keys`: the command,
+    /// or the directory as shown).
+    fn set_history(&mut self, rows: Vec<ply_protocol::HistoryItem>) {
+        let mut items = Vec::with_capacity(rows.len());
+        self.keys.clear();
+        for r in &rows {
+            match self.kind {
+                FinderKind::History => {
+                    items.push(history_row_text(r));
+                    self.keys.push(r.cmd.clone());
+                }
+                _ => {
+                    let dir = display_path(std::path::Path::new(&r.cwd));
+                    self.keys.push(dir.clone());
+                    items.push(dir);
+                }
+            }
+        }
+        self.items = Arc::new(items);
+        self.history = rows;
+        self.pending = false;
+        self.preview = None;
     }
 
     /// The sessions picker in "where should this pane go" mode.
@@ -728,6 +781,11 @@ impl FinderState {
         match self.kind {
             FinderKind::Files | FinderKind::Themes | FinderKind::Fonts => {
                 self.matches = finder.rank(&self.items, &self.input);
+            }
+            // The daemon's order (newest first, best frecency first) is the
+            // tie-break, so typing narrows the list without reshuffling it.
+            FinderKind::History | FinderKind::Dirs => {
+                self.matches = finder.rank_in_order(&self.keys, &self.input);
             }
             FinderKind::Sessions => {
                 // A rename in progress holds the new name in `input`; that
@@ -815,8 +873,11 @@ impl FinderState {
                         .join("\n"),
                 )
             }),
+            FinderKind::History => self.history.get(idx).map(history_preview),
             // The whole window previews the theme / font; no side column.
-            FinderKind::Sessions | FinderKind::Themes | FinderKind::Fonts => None,
+            FinderKind::Sessions | FinderKind::Themes | FinderKind::Fonts | FinderKind::Dirs => {
+                None
+            }
         };
         self.preview = text.map(|t| (idx, t));
     }
@@ -1074,6 +1135,12 @@ struct State {
     /// level of the sheet is pending. Cleared by the first key, so the
     /// release of ⌘ after `⌘p` does not close the panes level.
     super_solo: bool,
+    /// With the tab bar hidden: the popup that names the session and
+    /// its tabs for a moment after you move between them.
+    tab_flash: TabFlash,
+    /// The last key press, so a layout change can tell whether you
+    /// caused it (and gets the popup) or something else did.
+    last_key_at: Option<Instant>,
     /// Resolved theme fg/bg/cursor; replayed into every newly-spawned Term so
     /// it can answer OSC 10/11/12 color queries from `bat`/`less`/`nvim`.
     fg_rgb: [u8; 3],
@@ -1260,6 +1327,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
         };
         renderer.set_padding(self.config.window.padding);
+        renderer.set_tab_bar(self.config.window.tab_bar);
         if lights_in_strip && let Some((left, top)) = crate::macos::titlebar_inset(&window) {
             renderer.set_chrome_inset(left, top);
         }
@@ -1377,6 +1445,8 @@ impl ApplicationHandler<UserEvent> for App {
             last_input_at: None,
             which_key: WhichKey::new(Duration::from_millis(self.config.keys.which_key_delay_ms)),
             super_solo: false,
+            tab_flash: TabFlash::new(crate::tabflash::FLASH_TTL),
+            last_key_at: None,
             fg_rgb: self.config.theme.fg,
             bg_rgb: self.config.theme.bg,
             cursor_rgb: self.config.theme.cursor,
@@ -1735,6 +1805,22 @@ impl ApplicationHandler<UserEvent> for App {
                     state.window.request_redraw();
                 }
             }
+            UserEvent::Server(ServerMsg::History { kind, items }) => {
+                // Only into the picker that asked: a reply that arrives
+                // after it closed, or for the other kind, is dropped.
+                let want = match kind {
+                    HistoryKind::Commands => FinderKind::History,
+                    HistoryKind::Dirs => FinderKind::Dirs,
+                };
+                if let Mode::Finder(fs) = &mut state.mode
+                    && fs.kind == want
+                    && fs.pending
+                {
+                    fs.set_history(items);
+                    fs.rerank(&mut state.finder_matcher);
+                    state.window.request_redraw();
+                }
+            }
             UserEvent::Server(ServerMsg::SessionsCleared { kept }) => {
                 // Daemon wiped every session and made a fresh one for
                 // us under `kept` (same name we were on). Drop client
@@ -2061,8 +2147,10 @@ impl ApplicationHandler<UserEvent> for App {
 
                     // The rest of the strip drags the window: it is the
                     // title bar when the lights share it, and the only
-                    // handle a borderless window has.
-                    if py < state.renderer.strip_height() {
+                    // handle a borderless window has. With the bar
+                    // hidden or at the bottom, the band the lights sit
+                    // in still does.
+                    if state.renderer.drags_window(py) {
                         let _ = state.window.drag_window();
                         state.left_pressed = false;
                         return;
@@ -2228,11 +2316,18 @@ impl ApplicationHandler<UserEvent> for App {
         }
 
         // The which-key sheet opens when its idle clock runs out, and a
-        // daemon notice on the title strip leaves after a few seconds.
+        // daemon notice on the title strip leaves after a few seconds,
+        // and so does the hidden bar's tab popup.
         if state.which_key.tick(now) {
             state.window.request_redraw();
         }
         if let Some(due) = state.which_key.due() {
+            want(due, &mut wake);
+        }
+        if state.tab_flash.tick(now) {
+            state.window.request_redraw();
+        }
+        if let Some(due) = state.tab_flash.due() {
             want(due, &mut wake);
         }
         if let Some((_, Some(gone))) = state.notice {
@@ -2396,6 +2491,21 @@ impl State {
         self.floating_visible = active.map(|w| w.floating_visible).unwrap_or(false);
         self.windows = snapshot.windows.clone();
         self.active_window = snapshot.active;
+        // A hidden bar names where you landed for a moment, if a key of
+        // yours took you there. A drawn bar says it already, and its
+        // flash would only cost a wake-up to clear.
+        if self.renderer.tab_bar() == ply_config::TabBar::Hidden {
+            let now = Instant::now();
+            let by_user = self
+                .last_key_at
+                .is_some_and(|t| now.duration_since(t) < crate::tabflash::CAUSE_WINDOW);
+            let at = Whereabouts {
+                session: self.current_session.clone(),
+                active: self.active_window,
+                tabs: self.windows.len(),
+            };
+            self.tab_flash.observe(now, at, by_user);
+        }
         let leaves = ply_mux::leaves(&tree);
 
         // Identify pane ids new to us in this layout BEFORE we update
@@ -2622,6 +2732,10 @@ impl State {
                     (FinderKind::Themes, _) | (FinderKind::Fonts, _) => {
                         Some("↑↓ preview live · Enter keep (saved to config.toml) · Esc revert")
                     }
+                    (FinderKind::History, _) => {
+                        Some("Enter type it at the prompt · ⇧Enter run it · Esc close")
+                    }
+                    (FinderKind::Dirs, _) => Some("Enter cd the pane there · Esc close"),
                 };
                 // Same list, different question — say so, because "Enter
                 // attach" and "Enter move the pane here" are very
@@ -2637,6 +2751,8 @@ impl State {
                     FinderKind::Sessions => FinderKindHint::Sessions,
                     FinderKind::Themes => FinderKindHint::Themes,
                     FinderKind::Fonts => FinderKindHint::Fonts,
+                    FinderKind::History => FinderKindHint::History,
+                    FinderKind::Dirs => FinderKindHint::Dirs,
                 };
                 Some(FinderOverlay {
                     kind: kind_hint,
@@ -2906,6 +3022,16 @@ impl State {
             key_mode: self.key_mode.as_deref(),
             stack_bars: &stack_bars,
             notice: notice_label,
+            tab_popup: crate::tabflash::shows_tabs(
+                self.tab_flash.visible(now),
+                self.key_mode
+                    .as_deref()
+                    .filter(|_| which_key_overlay.is_some() && matches!(self.mode, Mode::Terminal)),
+            ),
+            sticky_mode: self
+                .key_mode
+                .as_deref()
+                .is_some_and(|m| self.keymap.is_sticky(m)),
         };
         if let Err(e) = self.renderer.render(
             &panes,
@@ -3372,7 +3498,7 @@ impl State {
                         SplitDir::Vertical
                     };
                     let seed = self.copy_mode_selection_text();
-                    self.send_ai_split(from, dir, seed);
+                    self.send_ai_split(from, dir, seed, None);
                 }
             }
             Action::Help => {
@@ -3642,9 +3768,88 @@ impl State {
                     _ => return Some("no command output to copy".into()),
                 }
             }
+            Action::History | Action::Dirs => {
+                if !ply_config::load(&self.config_path).shell.history {
+                    return Some(
+                        "shell history is off ([shell] history = false in config.toml)".into(),
+                    );
+                }
+                let (kind, finder, limit) = if action == Action::History {
+                    (
+                        HistoryKind::Commands,
+                        FinderKind::History,
+                        HISTORY_PICKER_ROWS,
+                    )
+                } else {
+                    (HistoryKind::Dirs, FinderKind::Dirs, DIRS_PICKER_ROWS)
+                };
+                let _ = self.commands.send(ClientMsg::QueryHistory {
+                    kind,
+                    query: String::new(),
+                    limit,
+                });
+                self.mode = Mode::Finder(FinderState::new_history(finder));
+                self.blink_anchor = Instant::now();
+            }
+            Action::ClearHistory => {
+                let _ = self.commands.send(ClientMsg::ClearHistory);
+                self.notice = Some((
+                    "shell history cleared".into(),
+                    Some(Instant::now() + NOTICE_TTL),
+                ));
+            }
+            Action::FixLast => {
+                let from = match need_pane(pane) {
+                    Ok(p) => p,
+                    Err(e) => return Some(e),
+                };
+                match self.panes.get(&from).map(fix_last_seed) {
+                    Some(Ok(seed)) => {
+                        // A fresh sidecar, since the ask goes out as its
+                        // first turn. One at a time, as ⌘i keeps it: two
+                        // would append to the same session history, and
+                        // closing one loses nothing — the new one resumes
+                        // that history.
+                        for victim in std::mem::take(&mut self.ai_panes) {
+                            let _ = self.commands.send(ClientMsg::ClosePane { pane: victim });
+                        }
+                        self.send_ai_split(
+                            from,
+                            SplitDir::Horizontal,
+                            Some(seed),
+                            Some(FIX_LAST_ASK.into()),
+                        );
+                    }
+                    Some(Err(e)) => return Some(e),
+                    None => return Some("no pane to fix".into()),
+                }
+            }
             Action::Nop => {}
         }
         None
+    }
+
+    /// Enter in the history / directory picker: type the highlighted
+    /// command (or a `cd` to the directory) at the focused pane's prompt.
+    /// `Some(why)` when it wouldn't — see `picker_input`.
+    fn type_history_pick(&self, fs: &FinderState, run: bool) -> Option<String> {
+        let idx = fs.matches.get(fs.selected)?.index;
+        let row = fs.history.get(idx)?;
+        let Some(pane) = self.focused_pane else {
+            return Some("no focused pane".into());
+        };
+        let t = self.panes.get(&pane)?;
+        let pick = match fs.kind {
+            FinderKind::Dirs => Pick::Cd(&row.cwd),
+            _ => Pick::Command { cmd: &row.cmd, run },
+        };
+        match picker_input(t, pick) {
+            Ok(bytes) => {
+                let _ = self.commands.send(ClientMsg::SendInput { pane, bytes });
+                None
+            }
+            Err(e) => Some(e),
+        }
     }
 
     /// Type a shell command into a pane — only if the pane's shell is at a
@@ -3735,6 +3940,9 @@ impl State {
         let mut out = String::new();
         if let Some(cwd) = t.cwd() {
             out.push_str(&format!("cwd: {cwd}\n"));
+        }
+        if let Some(cmd) = t.last_command() {
+            out.push_str(&format!("last command: {cmd}\n"));
         }
         if let Some(code) = t.last_exit_status() {
             out.push_str(&format!("last command exit status: {code}\n"));
@@ -4187,6 +4395,7 @@ impl State {
         // A key with ⌘ down is a chord, not a held ⌘: whatever it does,
         // releasing ⌘ afterwards should not close the sheet.
         self.super_solo = false;
+        self.last_key_at = Some(Instant::now());
         if self.which_key.pinned()
             && matches!(self.mode, Mode::Terminal)
             && self.key_mode.is_none()
@@ -4871,6 +5080,13 @@ impl State {
                             fs.cursor = 0;
                             fs.pending = true;
                             self.mode = Mode::Finder(fs);
+                        } else if matches!(fs.kind, FinderKind::History | FinderKind::Dirs) {
+                            // ⇧Enter runs the command rather than leaving
+                            // it on the line to edit.
+                            if let Some(e) = self.type_history_pick(&fs, self.mods.shift_key()) {
+                                self.notice = Some((e, Some(Instant::now() + NOTICE_TTL)));
+                            }
+                            self.mode = Mode::Terminal;
                         } else {
                             self.dispatch_finder_selection(&fs);
                             match fs.kind {
@@ -5095,7 +5311,8 @@ impl State {
         };
         match fs.kind {
             // Already applied live by the preview; Enter just keeps it.
-            FinderKind::Themes | FinderKind::Fonts => {}
+            // History and Dirs type into a pane (`type_history_pick`).
+            FinderKind::Themes | FinderKind::Fonts | FinderKind::History | FinderKind::Dirs => {}
             FinderKind::Files => {
                 if let Some(path) = fs.items.get(idx) {
                     self.open_via_editor(path);
@@ -5492,11 +5709,22 @@ impl State {
     /// the binary lives in `target/...` next to the running GUI.
     /// Tags the spawn with the attached session name so ply-ai can
     /// persist chat history per session.
-    fn send_ai_split(&mut self, from: PaneId, dir: SplitDir, seed: Option<String>) {
+    /// `ask`, when set, is sent as the first turn without waiting for the
+    /// user to type one (`fix last`); the seed rides along as its context.
+    fn send_ai_split(
+        &mut self,
+        from: PaneId,
+        dir: SplitDir,
+        seed: Option<String>,
+        ask: Option<String>,
+    ) {
         let bin = ai_binary_path();
         let mut env: Vec<(String, String)> = Vec::new();
         if let Some(s) = seed {
             env.push(("PLY_AI_SEED".into(), s));
+        }
+        if let Some(a) = ask {
+            env.push(("PLY_AI_ASK".into(), a));
         }
         // ply-ai reads `PLY_AI_SESSION` to scope its on-disk history
         // file. Match the attached session so reopening the sidecar
@@ -5757,6 +5985,7 @@ impl State {
     /// - mouse.enabled → state toggle (also clears any in-progress
     ///   click/drag so disabling mid-interaction doesn't strand state).
     /// - window.decorations → live via winit's `set_decorations`.
+    /// - window.tab_bar → live; the grid gains or loses the strip's rows.
     /// - bg_opacity crossing 1.0 ↔ <1.0 → can't toggle live (winit
     ///   can't flip the transparent flag after window creation); we
     ///   log a warn so the user knows a restart is needed for that
@@ -5823,6 +6052,11 @@ impl State {
         self.titlebar = cfg.window.titlebar;
         if chrome_changed {
             self.apply_titlebar();
+        }
+        // Moving or hiding the tab bar gives the grid a strip's worth of
+        // rows, or takes them.
+        let bar_changed = self.renderer.set_tab_bar(cfg.window.tab_bar);
+        if chrome_changed || bar_changed {
             let (cols, rows) = self.renderer.grid_size();
             let _ = self.commands.send(ClientMsg::ResizeWindow { cols, rows });
         }
@@ -6523,6 +6757,162 @@ fn builtin_mode_keys(mode: &Mode) -> Vec<crate::keymap::WhichKeyEntry> {
 /// X" — first the answer in plain English, then the chord. Cmd is the
 /// The ⌘ chord you already press is the group prefix, so nothing is ever
 /// more than two keys; Ctrl+Shift works everywhere as a fallback.
+/// How much of a failed command's output `fix last` sends: the tail is
+/// where the error is, and the seed travels in an environment variable.
+const FIX_LAST_MAX_LINES: usize = 200;
+
+/// The first turn `fix last` sends; the seed is its context.
+const FIX_LAST_ASK: &str =
+    "This command failed. Reply with only the corrected command in one shell code block.";
+
+/// The context `fix last` hands the AI pane for the focused pane's last
+/// command, or the toast that says why there's nothing to send. It
+/// refuses without OSC 133 marks (no way to know what ran), while a
+/// command is still running (the marks describe that one), and when the
+/// last command succeeded.
+/// What the history and directory pickers type.
+#[derive(Debug, Clone, Copy)]
+enum Pick<'a> {
+    /// A command from the history; `run` adds the Enter.
+    Command { cmd: &'a str, run: bool },
+    /// `cd` there, and Enter.
+    Cd(&'a str),
+}
+
+/// The bytes a history / directory pick sends to pane `t`, or why it sends
+/// none. Only into a shell sitting at its prompt by its own OSC 133 marks:
+/// a pane with no marks could be running anything (vim, ssh, a REPL), and
+/// one between `C` and `D` is running a command that would read the line.
+///
+/// It starts with ^U, so the pick replaces whatever was half-typed on the
+/// line (zsh keeps it on the kill ring: ^Y brings it back) instead of
+/// being appended to it and run as one garbled command. The text goes as a
+/// bracketed paste, so a multi-line command arrives as one edit and its
+/// newlines don't run it line by line.
+fn picker_input(t: &Term, pick: Pick<'_>) -> Result<Vec<u8>, String> {
+    if !t.has_prompt_marks() {
+        return Err("this pane has no shell integration; not typing into it".into());
+    }
+    if !t.at_prompt() {
+        return Err("a command is running in this pane; not typing into it".into());
+    }
+    let (text, enter) = match pick {
+        Pick::Command { cmd, run } => (cmd.to_string(), run),
+        Pick::Cd(dir) => (format!("cd -- {}", sh_single_quote(dir)), true),
+    };
+    let mut out = vec![0x15];
+    if t.bracketed_paste() {
+        out.extend_from_slice(b"\x1b[200~");
+        out.extend_from_slice(text.replace("\x1b[201~", "").as_bytes());
+        out.extend_from_slice(b"\x1b[201~");
+    } else if text.chars().any(char::is_control) {
+        return Err("the shell isn't taking pastes; not typing a multi-line command".into());
+    } else {
+        out.extend_from_slice(text.as_bytes());
+    }
+    if enter {
+        out.push(b'\r');
+    }
+    Ok(out)
+}
+
+/// `s` as one zsh (or any POSIX shell) word: single quotes, each `'` in it
+/// closed, escaped and reopened.
+fn sh_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// One history picker row: the command on one line, then (after an em
+/// space the row styler splits on) a `✗ <status>` badge for a failure and
+/// the directory it ran in.
+fn history_row_text(r: &ply_protocol::HistoryItem) -> String {
+    let mut cmd: String = r
+        .cmd
+        .chars()
+        .map(|c| match c {
+            '\n' => '↵',
+            '\u{2003}' => ' ',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .take(160)
+        .collect();
+    if r.cmd.chars().count() > 160 {
+        cmd.push('…');
+    }
+    let badge = match r.exit {
+        Some(code) if code != 0 => format!("✗ {code}  "),
+        _ => String::new(),
+    };
+    let dir = display_path(std::path::Path::new(&r.cwd));
+    format!("{cmd}\u{2003}{badge}{dir}")
+}
+
+/// The history picker's side column: the whole command, where and when.
+fn history_preview(r: &ply_protocol::HistoryItem) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let ago = match now.saturating_sub(r.ts) {
+        s if s < 60 => "just now".to_string(),
+        s if s < 3600 => format!("{} min ago", s / 60),
+        s if s < 86_400 => format!("{} h ago", s / 3600),
+        s => format!("{} d ago", s / 86_400),
+    };
+    let status = match r.exit {
+        Some(0) => "ok".to_string(),
+        Some(code) => format!("exit {code}"),
+        None => "no status".to_string(),
+    };
+    format!(
+        "{}\n\nin {}\n{status} · {ago} · session {}",
+        r.cmd,
+        display_path(std::path::Path::new(&r.cwd)),
+        r.session
+    )
+}
+
+fn fix_last_seed(t: &Term) -> Result<String, String> {
+    if !t.has_prompt_marks() {
+        return Err("no prompt marks (shell integration not active)".into());
+    }
+    if !t.at_prompt() {
+        return Err("a command is still running — fix it once it ends".into());
+    }
+    let code = match t.last_exit_status() {
+        Some(0) => return Err("nothing to fix — the last command succeeded".into()),
+        Some(c) => c,
+        None => return Err("nothing to fix — no command has finished yet".into()),
+    };
+    let mut out = String::new();
+    match t.last_command() {
+        Some(cmd) => out.push_str(&format!("command: {cmd}\n")),
+        // A shell without cmdline_url: the output alone still helps.
+        None => out.push_str("command: (not reported by the shell)\n"),
+    }
+    out.push_str(&format!("exit status: {code}\n"));
+    if let Some(cwd) = t.cwd() {
+        out.push_str(&format!("cwd: {cwd}\n"));
+    }
+    let output = t.last_command_output().unwrap_or_default();
+    let lines: Vec<&str> = output.trim_end().lines().collect();
+    let tail = &lines[lines.len().saturating_sub(FIX_LAST_MAX_LINES)..];
+    if lines.len() > tail.len() {
+        out.push_str(&format!(
+            "output (last {} of {} lines):\n",
+            tail.len(),
+            lines.len()
+        ));
+    } else {
+        out.push_str("output:\n");
+    }
+    for l in tail {
+        out.push_str(l);
+        out.push('\n');
+    }
+    Ok(out)
+}
+
 fn help_overlay_sections() -> Vec<HelpSection<'static>> {
     static LEADER: &[HintChip] = &[
         HintChip {
@@ -6639,7 +7029,7 @@ fn help_overlay_sections() -> Vec<HelpSection<'static>> {
         },
         HintChip {
             key: "Type into every pane of the tab at once",
-            desc: "⌘t y  toggles sync — a SYNC chip shows in the title strip",
+            desc: "⌘t y  toggles sync — a SYNC chip shows on the tab bar (bottom-right when it is hidden)",
         },
         HintChip {
             key: "Move the tab left / right",
@@ -6725,6 +7115,14 @@ fn help_overlay_sections() -> Vec<HelpSection<'static>> {
             key: "Jump between shell prompts",
             desc: "⌘g k  ⌘g j",
         },
+        HintChip {
+            key: "Find a command you ran (any pane, any session)",
+            desc: "⌘g r  — newest first, a failure's status in red; Enter types it at the prompt, ⇧Enter runs it",
+        },
+        HintChip {
+            key: "Jump to a directory you've worked in",
+            desc: "⌘g d  — ranked by frecency (zoxide's); Enter types `cd -- '<dir>'` and runs it",
+        },
     ];
     static CLIPBOARD: &[HintChip] = &[
         HintChip {
@@ -6794,6 +7192,10 @@ fn help_overlay_sections() -> Vec<HelpSection<'static>> {
         HintChip {
             key: "Toggle AI sidecar (split below)",
             desc: "⌘g i",
+        },
+        HintChip {
+            key: "Fix the last failed command",
+            desc: "⌘g x  — the AI pane opens below with the command, its exit status and output; `/paste` types the fix in, `/run` runs it",
         },
         HintChip {
             key: "Read a diff in a pane",
@@ -6960,6 +7362,202 @@ mod tests {
             .collect::<String>()
             .trim_end()
             .to_string()
+    }
+
+    /// A pane whose shell ran `cmd` (reported via cmdline_url), printed
+    /// `n` numbered lines and exited with `code`, then drew a new prompt.
+    fn ran(cmd: &str, n: usize, code: i32) -> Term {
+        let mut t = Term::new(10, 40);
+        t.feed(b"\x1b]133;A\x1b\\$ \x1b]133;B\x1b\\x\r\n");
+        t.feed(format!("\x1b]133;C;cmdline_url={cmd}\x1b\\").as_bytes());
+        for i in 0..n {
+            t.feed(format!("out {i}\r\n").as_bytes());
+        }
+        t.feed(format!("\x1b]133;D;{code}\x1b\\\x1b]133;A\x1b\\$ ").as_bytes());
+        t
+    }
+
+    #[test]
+    fn fix_last_seeds_the_command_status_and_output_tail() {
+        let seed = fix_last_seed(&ran("git%20psuh%20origin", 500, 1)).unwrap();
+        assert!(seed.contains("command: git psuh origin\n"), "{seed}");
+        assert!(seed.contains("exit status: 1\n"), "{seed}");
+        assert!(seed.contains("output (last 200 of 500 lines):\n"), "{seed}");
+        let outs: Vec<&str> = seed.lines().filter(|l| l.starts_with("out ")).collect();
+        assert_eq!(outs.len(), FIX_LAST_MAX_LINES);
+        assert_eq!(outs.first(), Some(&"out 300"));
+        assert_eq!(outs.last(), Some(&"out 499"));
+        // A short output goes whole, without the "last N of M" note.
+        let seed = fix_last_seed(&ran("make", 3, 2)).unwrap();
+        assert!(seed.contains("output:\nout 0\nout 1\nout 2\n"), "{seed}");
+    }
+
+    #[test]
+    fn fix_last_refuses_when_there_is_nothing_to_fix() {
+        // Success: the action returns this toast before any AI pane spawns.
+        let e = fix_last_seed(&ran("ls", 2, 0)).unwrap_err();
+        assert!(e.contains("nothing to fix"), "{e}");
+        // No shell integration: no way to know what ran.
+        let mut t = Term::new(4, 20);
+        t.feed(b"$ false\r\n$ ");
+        assert!(fix_last_seed(&t).unwrap_err().contains("no prompt marks"));
+        // Still running: the marks describe the running command.
+        let mut t = ran("false", 1, 1);
+        t.feed(b"\x1b]133;B\x1b\\sleep 9\x1b]133;C;cmdline_url=sleep%209\x1b\\");
+        assert!(fix_last_seed(&t).unwrap_err().contains("still running"));
+    }
+
+    /// A shell sitting at its prompt (`A`, input mark `B`), bracketed paste
+    /// on as zle turns it on, after one finished command.
+    fn at_prompt() -> Term {
+        let mut t = ran("true", 0, 0);
+        t.feed(b"\x1b]133;B\x1b\\\x1b[?2004h");
+        t
+    }
+
+    /// Plan test 9: a pick types only into a shell at its prompt. A pane
+    /// running `sleep 30` gets nothing and the reason comes back as the
+    /// toast; so does a pane without prompt marks, which could be running
+    /// anything.
+    #[test]
+    fn history_pick_types_only_at_a_prompt() {
+        let mut busy = at_prompt();
+        busy.feed(b"sleep 30\r\n\x1b]133;C;cmdline_url=sleep%2030\x1b\\");
+        for pick in [
+            Pick::Command {
+                cmd: "ls",
+                run: true,
+            },
+            Pick::Cd("/tmp"),
+        ] {
+            let e = picker_input(&busy, pick).unwrap_err();
+            assert!(e.contains("running"), "{e}");
+        }
+        let mut bare = Term::new(4, 20);
+        bare.feed(b"$ ");
+        let e = picker_input(
+            &bare,
+            Pick::Command {
+                cmd: "ls",
+                run: false,
+            },
+        )
+        .unwrap_err();
+        assert!(e.contains("no shell integration"), "{e}");
+
+        // At the prompt: ^U, the text as one paste, and Enter only when
+        // asked (⇧Enter) or for a cd.
+        let t = at_prompt();
+        assert_eq!(
+            picker_input(
+                &t,
+                Pick::Command {
+                    cmd: "make\ntest",
+                    run: false
+                }
+            )
+            .unwrap(),
+            b"\x15\x1b[200~make\ntest\x1b[201~"
+        );
+        assert_eq!(
+            picker_input(
+                &t,
+                Pick::Command {
+                    cmd: "ls",
+                    run: true
+                }
+            )
+            .unwrap(),
+            b"\x15\x1b[200~ls\x1b[201~\r"
+        );
+        assert_eq!(
+            picker_input(&t, Pick::Cd("/tmp/it's here")).unwrap(),
+            b"\x15\x1b[200~cd -- '/tmp/it'\\''s here'\x1b[201~\r"
+        );
+        // Without bracketed paste a one-line pick goes as plain keys; a
+        // multi-line one would run line by line, so it doesn't go at all.
+        let mut plain = ran("true", 0, 0);
+        assert_eq!(
+            picker_input(&plain, Pick::Cd("/a b")).unwrap(),
+            b"\x15cd -- '/a b'\r"
+        );
+        plain.feed(b"\x1b[?2004l");
+        assert!(
+            picker_input(
+                &plain,
+                Pick::Command {
+                    cmd: "a\nb",
+                    run: false
+                }
+            )
+            .is_err()
+        );
+    }
+
+    /// `'` closes the quote, an escaped `'`, reopens: what zsh reads back
+    /// is the directory exactly.
+    #[test]
+    fn sh_single_quote_survives_zsh() {
+        let dir = "/tmp/a 'b' $HOME `x` \\ \"q\"";
+        assert_eq!(sh_single_quote("plain"), "'plain'");
+        let zsh = ["/bin/zsh", "/usr/bin/zsh"]
+            .into_iter()
+            .find(|p| std::path::Path::new(p).exists());
+        let Some(zsh) = zsh else { return };
+        let out = std::process::Command::new(zsh)
+            .args(["-f", "-c"])
+            .arg(format!("print -rn -- {}", sh_single_quote(dir)))
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), dir);
+    }
+
+    #[test]
+    fn history_rows_show_command_badge_and_dir() {
+        let item = |cmd: &str, exit| ply_protocol::HistoryItem {
+            ts: 1,
+            session: "s".into(),
+            cwd: "/var/tmp".into(),
+            cmd: cmd.into(),
+            exit,
+        };
+        assert_eq!(
+            history_row_text(&item("make test", Some(2))),
+            "make test\u{2003}✗ 2  /var/tmp"
+        );
+        assert_eq!(
+            history_row_text(&item("for x in a b\ndo echo $x; done", Some(0))),
+            "for x in a b↵do echo $x; done\u{2003}/var/tmp"
+        );
+        // The picker keeps the daemon's newest-first order as it filters.
+        let mut fs = FinderState::new_history(FinderKind::History);
+        fs.set_history(vec![item("git push", Some(0)), item("git pull", Some(1))]);
+        fs.input = "git".into();
+        fs.rerank(&mut Finder::new());
+        let order: Vec<usize> = fs.matches.iter().map(|m| m.index).collect();
+        assert_eq!(order, [0, 1]);
+        assert!(!fs.pending);
+    }
+
+    #[test]
+    fn help_overlay_has_the_history_chips() {
+        let find = help_overlay_sections()
+            .into_iter()
+            .flat_map(|s| s.chips.iter())
+            .map(|c| c.desc)
+            .collect::<Vec<_>>();
+        assert!(find.iter().any(|d| d.starts_with("⌘g r")), "{find:?}");
+        assert!(find.iter().any(|d| d.starts_with("⌘g d")), "{find:?}");
+    }
+
+    /// The hand-written AI chips name the chord the keymap test resolves.
+    #[test]
+    fn help_overlay_has_the_fix_last_chip() {
+        assert!(help_overlay_sections().iter().any(|s| {
+            s.chips
+                .iter()
+                .any(|c| c.key.contains("Fix the last") && c.desc.starts_with("⌘g x"))
+        }));
     }
 
     #[test]

@@ -28,10 +28,11 @@ renderer rewrite of its own:
 age is pinned to 0.11: 0.12 adds p256 "tag" recipients, which pull in
 crypto-bigint 0.5 (RUSTSEC-2026-0387, timing); ply only uses X25519.
 
-The one bundled C library is SQLCipher 4.19.0 on SQLite 3.53.4
-(`sqlcipher-src` 419.0.6, via `libsqlite3-sys` 0.39 `bundled-sqlcipher`),
+The one bundled C library is SQLCipher 4.20.0 on SQLite 3.54.1
+(`sqlcipher-src` 420.0.0, via `libsqlite3-sys` 0.40 `bundled-sqlcipher`),
 built against CommonCrypto on macOS and the system libcrypto on Linux.
-Neither version has an open advisory.
+Neither version has an open advisory. (4.19.0 / SQLite 3.53.4 had
+RUSTSEC-2026-0502, fixed in 3.6.0.)
 
 ## Data at rest
 
@@ -43,7 +44,7 @@ readable are fixed too.
 
 | Path | Holds |
 | --- | --- |
-| `state.db` (`-wal`, `-shm`) | every session's layout, cwds, pane names, and each pane's screen and scrollback; **encrypted** |
+| `state.db` (`-wal`, `-shm`) | every session's layout, cwds, pane names, and each pane's screen and scrollback; the shell command history (`[shell] history`, 50 000 commands with their directory and exit status); **encrypted** |
 | `state.db.bak-*` | what `ply store import --replace` replaced; encrypted the same way |
 | `db-key.age`, `db-key.age.recipient` | the state key sealed to your age recovery recipient, and which one |
 | `checkpoints/<name>/` | an encrypted copy of `state.db`, `config.toml`, `last_session`, `db-key.age` |

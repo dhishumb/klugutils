@@ -33,9 +33,9 @@ with a logged-in account (`gh auth login` once).
 
 ```sh
 # fresh machine
-gh release download v3.5.1 --repo dhishumb/plyterm -p '*.tar.gz'
-tar xzf ply-3.5.1-aarch64-apple-darwin.tar.gz
-cd ply-3.5.1-aarch64-apple-darwin
+gh release download v3.10.1 --repo dhishumb/plyterm -p '*.tar.gz'
+tar xzf ply-3.10.1-aarch64-apple-darwin.tar.gz
+cd ply-3.10.1-aarch64-apple-darwin
 PLY_BIN=. ./scripts/install.sh            # binaries + ~/.ply/config.toml + Plyterm.app
 
 # upgrading an existing install (config untouched)
@@ -281,11 +281,20 @@ divider resizes it.
 ## Tabs
 
 A session holds one or more tabs, each with its own pane tree. The
-strip at the top shows them; click one to switch.
+tab bar is hidden by default, so the window is all terminal: when you
+move — `⌘]` / `⌘[`, `⌘1`-`⌘9`, a new or closed tab, another session —
+a popup at the bottom names the session and its tabs, the active one
+highlighted, for a second and a half; it also sits on top of the
+which-key sheet while `⌘t` or `⌘s` waits for its letter. Daemon
+refusals show in the same popup, and a mode that keeps the keys until
+Esc (resize, move) gets a badge in the bottom-right corner. `[window]
+tab_bar = "bottom"` keeps a clickable strip on the bottom edge, and
+`"top"` puts it back where it was before 3.8 (see [Tab bar](#tab-bar)).
 
 Palette: `new tab`, `close tab`, `next tab`, `prev tab`, `tab <n>`,
 `rename tab <name>`, `move tab left|right`, `sync` (type into every
-pane of the tab at once; a `SYNC` chip shows in the title strip),
+pane of the tab at once; a `SYNC` chip shows on the tab bar, or in the
+bottom-right corner when it is hidden),
 `break pane` (move the focused pane into a new tab). zellij preset:
 `Ctrl+t` then `n x 1-9 h l r s b`.
 
@@ -352,7 +361,7 @@ pane closes the gap; closing the master hands the spot to the first
 pane of the stack. `promote` from the master itself promotes the next
 pane instead (dwm's zoom); outside the master layout it swaps the pane
 with the first one in the tree. Stacked panes (`stack`) move as one
-unit. The flag is per tab, shows as a MASTER chip in the title strip,
+unit. The flag is per tab, shows as a MASTER chip on the tab bar,
 survives a daemon restart, and any one-shot `layout …` turns it off.
 Tabs from before 2.4.0 are converted once, the first time the daemon
 comes up on it; a tab you turn it off in stays off.
@@ -386,7 +395,7 @@ picker.
   finds tab `logs` in session `work`; `*` works as a wildcard too.
 - **↑ ↓** moves through the rows; **Tab** expands a session to show
   its tabs, and each tab's panes under it — the same session → tab →
-  pane shape as the top strip.
+  pane shape as the tab bar.
 - **Enter** on a session attaches to it; on a tab row switches to that
   tab; on a pane row focuses that pane.
 - **`⌘r`** renames the highlighted row (session, tab of the attached
@@ -432,7 +441,9 @@ ply store seal               # seal the key to your recovery recipient now
   (12 characters or more) twice; copy the file over and run `ply store
   import move.plystate` there. Import refuses a state that already has
   sessions unless `--replace`, which keeps it aside as
-  `state.db.bak-<time>`. From a script, pipe the passphrase in as one
+  `state.db.bak-<time>`. The command history comes along: with
+  `--replace` it takes the place of this Mac's, into a state with no
+  sessions it is merged with the commands already there. From a script, pipe the passphrase in as one
   line: neither verb takes it from the command line or the environment.
 - **Recovery.** If `~/.config/dhishumb/recovery.pub` (or
   `DHISHUMB_RECOVERY_PUB`) names an age recipient, plyd keeps the key
@@ -513,14 +524,51 @@ in `~/.ply/shell/`: your own `.zshenv` / `.zshrc` / `.zprofile` /
 changes. Frameworks like powerlevel10k keep working.
 
 The hooks emit the working directory (OSC 7) and prompt marks
-(OSC 133), which power prompt jumps, `copy output`, pickers opening
-in the right directory, the "only type at a prompt" guard, and the
-terminal context the AI sidecar receives.
+(OSC 133, with each command line on its output mark, percent-encoded
+the way kitty does it), which power prompt jumps, `copy output`,
+`fix last`, the history pickers, pickers opening in the right
+directory, the "only type at a prompt" guard, and the terminal
+context the AI sidecar receives.
 
 Turn it off with `[shell] integration = false`. For other shells,
 source `~/.ply/shell/ply.zsh` from an equivalent hook or emit the
-same OSCs yourself. A change here needs the daemon restarted
-(`pkill plyd`, then relaunch; sessions persist).
+same OSCs yourself. A change to `[shell]` applies to the next pane
+you open; shells already running keep the hooks they started with.
+A new ply release brings new hooks the same way: the install's
+in-place daemon swap rewrites them, and new panes load them. Nothing
+needs the daemon restarted.
+
+### Command history and directories
+
+From those marks the daemon keeps a log of every command a pane runs
+to completion — the line, where it ran, its exit status, when, and in
+which session — for every pane, whether or not a window shows it. It
+is written to the encrypted state with the layouts, at most every
+5 seconds, and keeps the newest 50 000 commands. A command typed with
+a leading space is never recorded (zsh's `hist_ignore_space`).
+
+- **`⌘g r`** (`history`) lists commands newest first, one row per
+  distinct command line, with its directory and a red `✗ <status>`
+  when it failed; the side column shows the whole command. Typing
+  filters. Enter types it at the focused pane's prompt, ready to edit;
+  `⇧Enter` runs it.
+- **`⌘g d`** (`dirs`) lists the directories those commands ran in or
+  `cd`'d to, best first by zoxide's frecency (visits × 4 within the
+  hour, × 2 the day, × ½ the week, × ¼ after), leaving out ones that
+  no longer exist. Enter types `cd -- '<dir>'` and runs it.
+
+Either one types only into a shell sitting at its prompt by its own
+marks; on a pane running something, or one without shell integration,
+it types nothing and says why. What it types replaces whatever was
+half-typed on the line (`^Y` brings that back).
+
+`[shell] history = false` records nothing (applies at the next save,
+no restart) and the pickers say history is off. `clear history` in the
+palette forgets everything recorded; `clear all sessions` leaves the
+history alone, since the commands aren't the panes they ran in. The
+history is part of the state, so `ply store export` carries it (see
+[the encrypted state](#the-encrypted-state-ply-store) for how an
+import treats it).
 
 ## The command palette
 
@@ -558,6 +606,10 @@ search | find         incremental scrollback search
 scroll up|down|page up|page down|half up|half down|bottom
 prompt prev | prompt next
 copy output           copy the last command's output
+fix last              ask the AI pane for a corrected version of the last failed command
+history               every pane's commands, newest first (Enter types one, ⇧Enter runs it)
+dirs                  directories by frecency (Enter cds the pane there)
+clear history         forget the command history (sessions are untouched)
 files | open          file picker
 rg | grep             ripgrep picker
 ai | ai down          open the AI sidecar right / below
@@ -585,6 +637,15 @@ The same words are what `[keys]` bindings map to.
 If you have text selected in copy mode when you press `⌘i`, that
 selection is sent into the sidecar as context: it prints under a
 `selection captured` heading and is combined with your first prompt.
+
+**`⌘g x`** (`fix last`) is for the command that just failed. It opens
+a new sidecar below (an open one closes; the new one resumes its
+history) with the command line, its exit status, the cwd
+and the last 200 lines of its output (under `context captured`), and
+asks for the corrected command in one code block without waiting for
+you to type. `/paste` types the answer into the pane, `/run` runs it.
+It does nothing but say why when the pane has no shell integration,
+a command is still running, or the last command succeeded.
 
 Every sidecar opened from a pane also gets **terminal context**: that
 pane's directory, the last command's exit status and output, and the
@@ -787,14 +848,32 @@ rows = 40
 bg_opacity = 1.0
 ```
 
+### Tab bar
+
+```toml
+[window]
+tab_bar = "hidden"   # the default; or "bottom", or "top"
+```
+
+`"hidden"` gives the grid the whole window. The session and its tabs
+come up in a popup, in the which-key sheet's style, for a moment after
+you switch tab or session and while the `⌘t` / `⌘s` sheet is open;
+daemon refusals and a staged diff file show there too, and a sticky
+mode (resize, move) or SYNC gets a badge in the bottom-right corner.
+`"bottom"` draws the strip along the bottom edge, with the which-key
+sheet and the `:` palette opening above it; `"top"` is the strip where
+it used to be, always on. A change applies when you save the file.
+
 ### Title bar
 
-With `decorations = true` (or after `⌘b`) the traffic lights sit in
-plyterm's own tab strip, over the terminal's colours, with no title
-text: the Ghostty look. The strip grows to the title bar's height and
-its chips start right of the lights. Drag the strip to move the
-window; that works on a borderless window too. For the plain system
-bar above the window instead:
+With `decorations = true` (or after `⌘b`) the traffic lights float
+over plyterm's own canvas, over the terminal's colours, with no title
+text: the Ghostty look. With `tab_bar = "top"` they sit in the tab
+strip, which grows to the title bar's height with its chips starting
+right of the lights; otherwise the grid starts below their band. Drag
+the strip or that band to move the window; the strip works on a
+borderless window too. For the plain system bar above the window
+instead:
 
 ```toml
 [window]
@@ -848,7 +927,7 @@ and the fix for each; the short version:
 ply --version
 ply ls                     # what sessions does the daemon know about?
 pgrep -laf plyd            # is the daemon running? from which binary?
-gh release view v3.5.1 --repo dhishumb/plyterm --json assets
+gh release view v3.10.1 --repo dhishumb/plyterm --json assets
 ```
 
 - A version or protocol mismatch between `plyterm` and a running `plyd`

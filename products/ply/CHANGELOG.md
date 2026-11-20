@@ -6,6 +6,160 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [3.10.1] — 2026-11-19
+
+### Fixed
+
+- **Command history records again after a daemon upgrade.** A shell
+  started before 3.7.0 doesn't send its command line, so plyd reads the
+  command off the screen, from where the prompt's input begins. With
+  powerlevel10k, only a shell's first prompt marks that spot, and an
+  in-place daemon upgrade rebuilds each terminal from its screen alone,
+  so the mark was lost. Every long-lived shell then recorded nothing:
+  `⌘g r` and `⌘g d` stayed empty. Now the first key you type at a
+  prompt marks where its input starts (the window's automatic replies
+  to the shell don't count), so these shells start recording again from
+  their next command.
+- **Building is quiet again.** Removed the unused dependencies that the
+  new Cargo reports, so the only warning left comes from third-party
+  libraries (`block` via wgpu, `proc-macro-error2` via age).
+
+## [3.10.0] — 2026-11-18
+
+### Changed
+
+- **The tab bar is hidden by default again.** 3.9.0 made the bottom
+  strip the default, which read "at the bottom" as the strip when what
+  was wanted was the popup: an empty terminal, with the session and its
+  tabs coming up bottom-centre when you switch or press `⌘t` / `⌘s`.
+  `[window] tab_bar = "bottom"` or `"top"` keeps an always-on strip.
+
+## [3.9.0] — 2026-11-18
+
+### Changed
+
+- **The tab bar sits on the bottom edge by default.** 3.8.0 hid it,
+  which left the tabs out of sight between switches. The bottom edge keeps
+  them visible, away from the prompt at the top, and clickable.
+  `[window] tab_bar = "hidden"` still gives the whole window to the
+  terminal with the popup, and `"top"` is the old place.
+
+## [3.8.0] — 2026-11-18
+
+### Changed
+
+- **The tab bar is hidden by default; the screen is just the
+  terminal.** The strip across the top — session, tabs, mode and
+  status chips, the focused pane's title — was always on, a row of
+  chrome you look past all day for something you check a few times an
+  hour. `[window] tab_bar` now says where it goes: `"hidden"` (the new
+  default), `"bottom"`, or `"top"`, which is the old look exactly. It
+  applies on save, the grid gaining or giving back the strip's rows.
+  With the bar hidden, what only it said comes up when it matters, in
+  the which-key sheet's dress: a card bottom-centre names the session
+  and its tabs, the active one on the accent, for a second and a half
+  after you move — `⌘]`, `⌘1`, a new or closed tab, another session,
+  the palette's `tab 3` — and for as long as the `⌘t` or `⌘s` sheet
+  is up, sitting on top of it. A change nobody typed for (attaching,
+  a daemon hot-swap reconnecting) leaves the screen alone. Daemon
+  refusals and the staged diff file show in the same card, and a mode
+  that holds the keys until Esc (resize, move, zellij's locked) gets a
+  badge in the bottom-right corner, as does SYNC, since every key then
+  goes to every pane. With `"bottom"` the strip sits on the bottom
+  edge, the which-key sheet and the `:` palette open above it so its
+  tabs stay clickable. Either way the grid stays clear of the traffic
+  lights, and their band still drags the window.
+
+### Fixed
+
+- **`⌘g r` and `⌘g d` were empty for every shell that was already
+  running.** History is recorded from the command line the shell
+  reports when a command starts (`OSC 133 C;cmdline_url=`), which only
+  the 3.7.0 `ply.zsh` sends. An upgrade hot-swaps the daemon and keeps
+  your shells, and a shell reads `ply.zsh` once at startup, so the
+  long-lived shells — the ones you run most in — went on sending a
+  bare `C` and recorded nothing until restarted. For a bare `C` the
+  daemon now reads the command off the screen: the line just above
+  the output, from where the prompt's input began. Three things made
+  that less simple than it sounds, each from a real zsh with
+  powerlevel10k: its transient prompt redraws the accepted line onto
+  the prompt's first row, above the input mark; it rebuilds `PROMPT`
+  after `ply.zsh` adds the input mark, so only a shell's first prompt
+  has one (later prompts go by its position); and a right prompt left
+  on the line is cut off. A multi-line command is skipped rather than
+  recorded as its last line. Shells started under 3.7.0 still report
+  the exact line and don't need any of this. `⌘g x` benefits too: it
+  now names the failed command for those shells instead of "not
+  reported by the shell".
+
+## [3.7.0] — 2026-11-17
+
+### Added
+
+- **`⌘g r` finds a command you ran; `⌘g d` jumps to a directory.**
+  Searching history meant fzf's `Ctrl-R` over one shell's plaintext
+  `~/.zhistory`, which knows nothing of the other panes, and jumping
+  to a directory meant zoxide's picker, broot or yazi, each with its
+  own view. The daemon already parses every pane's output, prompt
+  marks included, so it now keeps the history itself: each command a
+  pane runs to completion, with where it ran, its exit status, when
+  and in which session, for panes no window is showing too. It goes
+  into the encrypted state with the layouts on the 5-second save
+  (never per command, never with the scrollback), 50 000 commands
+  kept. A command typed with a leading space is never recorded.
+  `⌘g r` (`history`) lists commands newest first, one row per distinct
+  line, a failure's status in red; Enter types the command at the
+  focused pane's prompt and `⇧Enter` runs it. `⌘g d` (`dirs`) ranks
+  the directories those commands ran in or `cd`'d to by zoxide's
+  frecency, skipping ones that are gone; Enter `cd`s the pane there.
+  Both type only into a shell sitting at its prompt by its own marks,
+  so a pick can't land in vim or a running command; otherwise they say
+  why and type nothing. `[shell] history = false` records nothing.
+  `clear history` in the palette forgets it; `clear all sessions`
+  doesn't, since the commands aren't the panes. `ply store export`
+  carries it; an import with `--replace` takes the export's history,
+  one into a state with no sessions merges it. Protocol 24: the
+  installer's in-place daemon swap brings it, shells keep running.
+
+## [3.6.0] — 2026-11-17
+
+### Security
+
+- **SQLCipher 4.20, for a SQLite CVE.** The encrypted state is a
+  SQLCipher database, and the bundled SQLCipher 4.19 carried SQLite
+  3.53.4, which has CVE-2026-119375 (RUSTSEC-2026-0502, medium).
+  rusqlite 0.43 brings SQLCipher 4.20 with SQLite 3.54.1. The file
+  format is unchanged, and the installer's key check opens your
+  existing state with the new build before anything is swapped, so a
+  build that couldn't read it would never be installed.
+
+### Added
+
+- **`⌘g x` fixes the last command.** Correcting a typo'd or failed
+  command meant `thefuck`, which costs every zsh ~180 ms at startup
+  and guesses from rules, or copying the error into the AI sidecar by
+  hand. ply already knows the command's exit status and output from
+  the prompt marks, so `⌘g x` (`fix last` in the palette) opens a
+  sidecar below with the command line, its exit status, cwd and the
+  last 200 lines of its output, and asks for the corrected command in
+  one code block; `/paste` types it into the pane, `/run` runs it. It
+  refuses with a toast when the pane has no shell integration, a
+  command is still running, or the last command succeeded. For this
+  the zsh integration now reports the command line on its output mark
+  (`OSC 133;C;cmdline_url=…`, kitty's spelling, percent-encoded with
+  no subprocess); terminals that don't know the parameter ignore it.
+  New shells pick it up; open ones keep the old hooks until restarted.
+  `ply-ai` gained `--ask` / `PLY_AI_ASK`, a first question sent
+  without waiting for you to type one.
+
+### Fixed
+
+- **`copy output` keeps the first line.** zsh runs its `preexec` hook
+  after the line editor's newline, so the output mark lands at the
+  start of the first output row, and the copy started a row below it:
+  a one-line error came back empty. The output now starts on the
+  mark's row when the mark opened it.
+
 ## [3.5.1] — 2026-11-11
 
 ### Fixed

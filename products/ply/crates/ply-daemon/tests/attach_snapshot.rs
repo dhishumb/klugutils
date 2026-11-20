@@ -15,11 +15,9 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::time::timeout;
 
 fn bin_path() -> std::path::PathBuf {
-    let mut p = std::env::current_exe().unwrap();
-    p.pop();
-    p.pop();
-    p.push("plyd");
-    p
+    // Cargo's own path to the binary: test executables moved out of
+    // target/debug/deps in cargo 1.100, so "beside the test" broke.
+    env!("CARGO_BIN_EXE_plyd").into()
 }
 
 fn short_tempdir() -> std::path::PathBuf {

@@ -11,7 +11,7 @@ use tokio::sync::{Mutex, broadcast};
 
 use crate::handoff::{Framed, HandoffPane, HandoffSession, Manifest};
 use crate::pty_adopt::{AdoptedChild, AdoptedMaster};
-use crate::storage::{ReplaySnapshot, Storage};
+use crate::storage::{HistoryRow, ReplaySnapshot, Storage};
 
 const SESSION_EVENT_CAPACITY: usize = 1024;
 
@@ -463,6 +463,10 @@ impl Pane {
             let _ = t.take_responses();
             let _ = t.drain_kitty_images();
         }
+        // After the replay: only commands this shell runs are history.
+        if let Ok(mut t) = term.lock() {
+            t.record_commands(true);
+        }
         let child_slot: ChildSlot = Arc::new(std::sync::Mutex::new(Some(child)));
         let events = Arc::new(std::sync::Mutex::new(events_tx));
         let seq = Arc::new(AtomicU64::new(0));
@@ -510,6 +514,7 @@ impl Pane {
         term.feed(&entry.screen);
         let _ = term.take_responses();
         let _ = term.drain_kitty_images();
+        term.record_commands(true);
         let term = Arc::new(std::sync::Mutex::new(term));
 
         let events = Arc::new(std::sync::Mutex::new(events_tx));
@@ -610,6 +615,13 @@ impl Pane {
     }
 
     pub async fn write_input(&self, bytes: &[u8]) -> std::io::Result<()> {
+        // Before the shell sees it: the first key at a prompt marks where
+        // its input starts, for history (`Term::note_typed`). `try_lock`,
+        // because a key must never wait behind a reader feeding output;
+        // a miss only costs that one prompt.
+        if let Ok(mut t) = self.term.try_lock() {
+            t.note_typed(bytes);
+        }
         let mut w = self.writer.lock().await;
         // The PTY writer is a plain blocking fd. If the child has stopped
         // draining its input the write blocks; keep that off the async
@@ -1891,6 +1903,7 @@ impl Mux {
         for (_, s) in self.snapshot_handles() {
             let s = s.lock().await;
             persist_with_replay(&self.storage, &s);
+            record_history(&self.storage, take_history(&s));
         }
     }
 
@@ -1956,6 +1969,8 @@ impl Mux {
         if let Some(arc) = in_mem_arc.as_ref() {
             let mut sess = arc.lock().await;
             sess.deleted = true;
+            // The commands its shells ran are history, not the session's.
+            record_history(&self.storage, take_history(&sess));
             for pane in sess.panes.values() {
                 pane.kill();
             }
@@ -1977,6 +1992,7 @@ impl Mux {
         for arc in self.sessions.values() {
             let mut sess = arc.lock().await;
             sess.deleted = true;
+            record_history(&self.storage, take_history(&sess));
             for pane in sess.panes.values() {
                 pane.kill();
             }
@@ -2096,6 +2112,91 @@ fn persist_with_replay(storage: &Storage, session: &Session) {
     }
 }
 
+/// The commands every pane of `session` finished since the last drain,
+/// oldest first, as history rows. One `Term` lock per pane, held for a
+/// `mem::take`: the PTY readers never wait on more than that. Commands
+/// typed with a leading space are dropped here (zsh's
+/// `hist_ignore_space`), so they never reach the disk.
+fn take_history(session: &Session) -> Vec<HistoryRow> {
+    let mut rows: Vec<HistoryRow> = Vec::new();
+    for pane in session.panes.values() {
+        rows.extend(take_pane_history(&session.name, pane));
+    }
+    // Panes drain in map order; interleave them by when they finished.
+    rows.sort_by_key(|r| r.ts);
+    rows
+}
+
+fn take_pane_history(session: &str, pane: &Pane) -> Vec<HistoryRow> {
+    let done = match pane.term.lock() {
+        Ok(mut t) => t.take_finished_commands(),
+        Err(_) => return Vec::new(),
+    };
+    done.into_iter()
+        .filter(|c| !c.cmd.starts_with(' ') && !c.cmd.trim().is_empty())
+        .map(|c| HistoryRow {
+            ts: c.ts,
+            session: session.to_string(),
+            cwd: c.cwd,
+            dest: c.dest,
+            cmd: c.cmd,
+            exit: c.exit,
+        })
+        .collect()
+}
+
+/// Write drained history, unless `[shell] history = false` (re-read here,
+/// once per non-empty flush, like `[shell]` per spawn) says to drop it.
+/// The cheap tier: one small transaction per tick with new commands,
+/// never on the replay path and never per command.
+fn record_history(storage: &Storage, rows: Vec<HistoryRow>) {
+    if rows.is_empty() {
+        return;
+    }
+    if !ply_config::load(&ply_config::default_path()).shell.history {
+        return;
+    }
+    let started = std::time::Instant::now();
+    let n = rows.len();
+    match storage.append_history(&rows) {
+        Ok(()) => tracing::debug!(
+            rows = n,
+            us = started.elapsed().as_micros() as u64,
+            "history flush"
+        ),
+        Err(e) => tracing::warn!(error = ?e, rows = n, "history flush failed"),
+    }
+}
+
+/// Write every pane's not-yet-flushed commands now, a session at a time
+/// (the mux lock only to list them). A query runs this first, so the
+/// command you just ran is in the picker without waiting for the tick.
+pub async fn flush_history(mux: &Arc<Mutex<Mux>>) {
+    let (handles, storage) = {
+        let m = mux.lock().await;
+        (m.snapshot_handles(), m.storage())
+    };
+    if !storage.is_open() {
+        return;
+    }
+    for (_, sess) in handles {
+        let rows = take_history(&*sess.lock().await);
+        record_history(&storage, rows);
+    }
+}
+
+/// `ClearHistory`: what is on disk and what hasn't been flushed yet.
+pub async fn clear_history(mux: &Arc<Mutex<Mux>>) -> Result<()> {
+    let (handles, storage) = {
+        let m = mux.lock().await;
+        (m.snapshot_handles(), m.storage())
+    };
+    for (_, sess) in handles {
+        drop(take_history(&*sess.lock().await));
+    }
+    storage.clear_history()
+}
+
 /// Seconds between scrollback flushes, default 30. The layout is small and
 /// saved every 5s; the screens are not, so they go at a slower cadence — a
 /// crash costs you the last half-minute of output, never the layout. Turn
@@ -2135,16 +2236,26 @@ async fn periodic_flush(session: Arc<Mutex<Session>>, storage: Arc<Storage>) {
     loop {
         tokio::select! {
             _ = layout_tick.tick() => {
-                let (name, snap) = {
+                let (name, snap, history) = {
                     let s = session.lock().await;
                     if s.deleted {
                         return;
                     }
+                    // While the state is locked the commands wait in the
+                    // terms (bounded there) for it to open.
+                    let history = if storage.is_open() {
+                        take_history(&s)
+                    } else {
+                        Vec::new()
+                    };
                     if s.layout_pending {
+                        drop(s);
+                        record_history(&storage, history);
                         continue;
                     }
-                    (s.name.clone(), s.snapshot())
+                    (s.name.clone(), s.snapshot(), history)
                 };
+                record_history(&storage, history);
                 let Ok(bytes) = postcard::to_allocvec(&snap) else {
                     continue;
                 };
@@ -2190,6 +2301,10 @@ async fn supervisor(
         match rx.recv().await {
             Ok(SessionEvent::PaneExit(id, _)) => {
                 let mut s = session_arc.lock().await;
+                // Its last commands go before the pane does.
+                if let Some(p) = s.panes.get(&id) {
+                    record_history(&storage, take_pane_history(&s.name, p));
+                }
                 if !s.remove_pane(id) {
                     continue;
                 }
@@ -2214,6 +2329,9 @@ async fn supervisor(
                     .collect();
                 let mut changed = false;
                 for id in dead {
+                    if let Some(p) = s.panes.get(&id) {
+                        record_history(&storage, take_pane_history(&s.name, p));
+                    }
                     changed |= s.remove_pane(id);
                 }
                 if changed {
@@ -2281,6 +2399,9 @@ async fn hot_swap_inner(
         // Layout and replay first: if anything goes wrong past the exec, a
         // cold restart still has the screens.
         persist_with_replay(&storage, &s);
+        // The commands not flushed yet live in the terms, which the next
+        // image rebuilds from a screen dump: write them now.
+        record_history(&storage, take_history(&s));
         // And the layout itself goes in the manifest, so the new image
         // rebuilds every tab and split even when it can't open the state.
         // Not a stopgap one: that session's real layout is on disk.

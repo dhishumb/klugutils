@@ -24,8 +24,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// (the encrypted state: status, unlock, export, import, recover, seal).
 /// 20 = `FocusPaneById`. 21 = `RunPlace::SplitAt`. 22 =
 /// `PaneSummary::floating`. 23 = `RunSplit` (before / size) and
-/// `RunPlace::Tab`'s tiling.
-pub const PROTOCOL_VERSION: u32 = 23;
+/// `RunPlace::Tab`'s tiling. 24 = `QueryHistory` / `History` (shell
+/// history and directory frecency), `ClearHistory`.
+pub const PROTOCOL_VERSION: u32 = 24;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -557,6 +558,44 @@ pub enum ClientMsg {
         session: Option<String>,
         name: Option<String>,
     },
+    /// The shell history the daemon keeps from every pane's prompt marks:
+    /// commands newest first (one row per distinct command line, its
+    /// latest run), or directories by frecency. `query` keeps the rows
+    /// containing it, ignoring ASCII case; `limit` caps the reply. Empty
+    /// when `[shell] history = false`. Replies `History`.
+    QueryHistory {
+        kind: HistoryKind,
+        query: String,
+        limit: u32,
+    },
+    /// Forget the shell history, on disk and not yet flushed (`clear
+    /// history` in the palette). Sessions are untouched. Replies `Ack`.
+    ClearHistory,
+}
+
+/// What `ClientMsg::QueryHistory` asks for.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum HistoryKind {
+    /// Commands, newest first.
+    Commands,
+    /// Directories commands ran in (or `cd`'d to), best first by zoxide's
+    /// frecency: visits × a weight for how recent the last one was.
+    /// Directories that no longer exist are left out.
+    Dirs,
+}
+
+/// One row of `ServerMsg::History`. For `HistoryKind::Dirs`, `cwd` is the
+/// directory, `ts` its last visit, and `cmd` / `session` / `exit` are
+/// empty.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HistoryItem {
+    /// Unix seconds when the command finished.
+    pub ts: u64,
+    pub session: String,
+    /// Where it ran (the shell's OSC 7 directory).
+    pub cwd: String,
+    pub cmd: String,
+    pub exit: Option<i32>,
 }
 
 /// A passphrase or key on the wire. Its `Debug` never shows it, so a
@@ -699,6 +738,12 @@ pub enum ServerMsg {
     Raise,
     /// The answer to `ClientMsg::Store`.
     Store(StoreReply),
+    /// The answer to `ClientMsg::QueryHistory`, saying which kind it
+    /// answers so a reply can't land in the other picker.
+    History {
+        kind: HistoryKind,
+        items: Vec<HistoryItem>,
+    },
 }
 
 #[derive(Debug, thiserror::Error)]

@@ -114,6 +114,33 @@ struct State {
     marks: Vec<(u64, u8)>,
     /// Exit status carried by the last `OSC 133 ; D`.
     last_exit: Option<i32>,
+    /// Command line from the last `OSC 133 ; C ; cmdline_url=…`, decoded.
+    /// `None` after a bare `C`, so it never names a command it didn't run.
+    last_command: Option<String>,
+    /// Opt-in log of commands that ran to their `D` (see
+    /// `record_commands`). Off in the GUI's replicas; the daemon's own
+    /// terms turn it on and drain it on their persist tick.
+    finished: Option<VecDeque<FinishedCommand>>,
+    /// The OSC 7 directory when the last `C` arrived (where the command
+    /// ran), and whether a `D` has closed that `C` yet: a second `D` must
+    /// not log the same command twice.
+    command_cwd: Option<String>,
+    command_open: bool,
+    /// Where the last `B` put the input: rows below its `A`, and column.
+    /// Kept across prompts, because powerlevel10k rebuilds PROMPT after
+    /// ply.zsh's precmd has added `B` to it, so only a shell's first
+    /// prompt carries one. What `command_from_screen` reads from.
+    input_at: Option<(u64, u16)>,
+    /// A prompt is up that has no `B` of its own yet: the first key typed
+    /// into it says where its input starts (`note_typed`). Without this a
+    /// shell that lost its one `B` — the daemon hot-swapped under it, and
+    /// a swap rebuilds the term from the screen alone — would never be
+    /// able to name a command again.
+    input_unseen: bool,
+    /// Whether the last `C` arrived at column 0. zsh's preexec runs after
+    /// zle's newline, so its `C` opens the first output row; a shell that
+    /// emits it on the command's line leaves output starting a row lower.
+    c_at_line_start: bool,
     /// True between prompt start (A) and command start (C): the shell is
     /// waiting for input, so typing a command into it is safe.
     at_prompt: bool,
@@ -253,7 +280,45 @@ impl SgrState {
     }
 }
 
-/// `%20` → ` ` etc. for OSC 7 paths.
+/// Most commands a term holds for `take_finished_commands` between drains.
+const FINISHED_CAP: usize = 4096;
+
+/// A command the shell ran to completion, from its `OSC 133 C` (with
+/// `cmdline_url=`) and `D` marks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FinishedCommand {
+    /// Unix seconds at its `D`.
+    pub ts: u64,
+    /// The OSC 7 directory it ran in; empty when the shell never said.
+    pub cwd: String,
+    /// The directory the shell was in when it finished, when that is not
+    /// `cwd`: it was a `cd`.
+    pub dest: Option<String>,
+    pub cmd: String,
+    pub exit: Option<i32>,
+}
+
+/// Whether input is the terminal answering a query rather than a key:
+/// OSC / DCS / APC replies (colours, XTGETTCAP, kitty), cursor-position
+/// and device-attribute reports (`CSI … R`, `CSI ? … c`, `CSI > … c`),
+/// and focus in / out. Keys never look like these: arrows end in a
+/// letter A-D, and no key sends `R` or `c` after a CSI with parameters.
+fn is_terminal_reply(bytes: &[u8]) -> bool {
+    match bytes {
+        [0x1b, b']' | b'P' | b'_', ..] => true,
+        [0x1b, b'[', b'I' | b'O'] => true,
+        [0x1b, b'[', body @ .., b'R' | b'c'] => {
+            !body.is_empty()
+                && body
+                    .iter()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b';' | b'?' | b'>'))
+        }
+        _ => false,
+    }
+}
+
+/// `%20` → ` ` etc. for OSC 7 paths and OSC 133 command lines. A
+/// malformed escape (`%G1`, a trailing `%`) stays literal text.
 fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
@@ -902,6 +967,13 @@ impl Term {
                 abs_base: 0,
                 marks: Vec::new(),
                 last_exit: None,
+                last_command: None,
+                finished: None,
+                command_cwd: None,
+                command_open: false,
+                input_at: None,
+                input_unseen: false,
+                c_at_line_start: false,
                 at_prompt: false,
                 bell_pending: 0,
                 revision: 0,
@@ -1433,6 +1505,48 @@ impl Term {
         self.state.last_exit
     }
 
+    /// The command line the shell reported with its last `OSC 133 C`
+    /// (`cmdline_url=`), if it reported one.
+    pub fn last_command(&self) -> Option<&str> {
+        self.state.last_command.as_deref()
+    }
+
+    /// Start (or stop) logging every command that runs to its `D` with a
+    /// command line, for `take_finished_commands`. Off by default: the
+    /// GUI's replicas never drain it.
+    pub fn record_commands(&mut self, on: bool) {
+        self.state.finished = on.then(VecDeque::new);
+    }
+
+    /// `bytes` are about to reach the shell. The first key typed at a
+    /// prompt that sent no `B` finds the cursor where the input starts
+    /// (nothing has been echoed yet), which stands in for the `B`: see
+    /// `input_at`. The window's answers to the shell's queries travel the
+    /// same way and may come before the prompt is drawn, so they don't
+    /// count. Cheap when there is nothing to learn.
+    pub fn note_typed(&mut self, bytes: &[u8]) {
+        let st = &mut self.state;
+        if !st.input_unseen || is_terminal_reply(bytes) {
+            return;
+        }
+        st.input_unseen = false;
+        let abs = st.abs_base + st.cursor.row as u64;
+        if let Some(&(a, _)) = st.marks.iter().rev().find(|(_, k)| *k == b'A')
+            && abs >= a
+        {
+            st.input_at = Some((abs - a, st.cursor.col));
+        }
+    }
+
+    /// The commands finished since the last call, oldest first.
+    pub fn take_finished_commands(&mut self) -> Vec<FinishedCommand> {
+        self.state
+            .finished
+            .as_mut()
+            .map(|log| std::mem::take(log).into())
+            .unwrap_or_default()
+    }
+
     /// Hyperlink under a viewport cell (OSC 8).
     pub fn link_at(&self, row: u16, col: u16) -> Option<&str> {
         let idx = self.cell(row, col)?.link?;
@@ -1596,9 +1710,10 @@ impl Term {
             .map(|(r, _)| *r)
             .unwrap_or(st.abs_base + st.cursor.row as u64);
         let mut out = String::new();
-        // Output starts on the row after C (C is emitted on the command's
-        // line) and ends before the D row (the next prompt's line).
-        let mut r = c_row + 1;
+        // Output starts on the C row when C opened it (zsh: after zle's
+        // newline), else on the row after (C on the command's line), and
+        // ends before the D row (the next prompt's line).
+        let mut r = if st.c_at_line_start { c_row } else { c_row + 1 };
         while r < end_row {
             let Some(cells) = self.abs_row_cells(r) else {
                 break;
@@ -1717,6 +1832,76 @@ impl Term {
 }
 
 impl State {
+    /// Cells of an absolute row and whether it soft-wraps onto the next,
+    /// from history or the screen.
+    fn abs_row(&self, abs: u64) -> Option<(&[Cell], bool)> {
+        if abs >= self.abs_base {
+            let r = u16::try_from(abs - self.abs_base).ok()?;
+            (r < self.rows).then(|| (self.grid.row_cells(r), self.grid.wrapped(r)))
+        } else {
+            let oldest = self.abs_base.saturating_sub(self.history.len() as u64);
+            let h = self.history.get(abs.checked_sub(oldest)? as usize)?;
+            Some((h.cells.as_slice(), h.wrapped))
+        }
+    }
+
+    /// The command line read off the screen, for a `C` without
+    /// `cmdline_url`: a ply.zsh older than 3.7.0, which is every shell
+    /// that was already running when the daemon hot-swapped to one that
+    /// keeps history. Without this those shells — often the long-lived
+    /// ones — would never record a command until they were restarted.
+    ///
+    /// The command is the line that ends just before `C` (zsh: zle's
+    /// newline, then preexec's `C` at column 0), read from the `B`
+    /// column. Not from the `B` row: a transient prompt (powerlevel10k's)
+    /// redraws the accepted line onto the prompt's *first* row, so the
+    /// line may start above `B`, though never above `A`. A line starting
+    /// below `B` is a multi-line command's last line, which alone would
+    /// name the wrong command: nothing is better. A prompt without its
+    /// own `B` (see `input_at`) is taken to be shaped like the last one
+    /// that had one.
+    fn command_from_screen(&self) -> Option<String> {
+        let (below, b_col) = self.input_at?;
+        let a_abs = self.marks.iter().rev().find(|(_, k)| *k == b'A')?.0;
+        let b_abs = a_abs + below;
+        let c_abs = self.abs_base + self.cursor.row as u64;
+        let last = if self.cursor.col == 0 {
+            c_abs.checked_sub(1)?
+        } else {
+            c_abs
+        };
+        let mut first = last;
+        while first > a_abs && self.abs_row(first - 1)?.1 {
+            first -= 1;
+        }
+        if first > b_abs || first < a_abs {
+            return None;
+        }
+        let mut line = String::new();
+        for abs in first..=last {
+            let (cells, _) = self.abs_row(abs)?;
+            let skip = if abs == first { b_col as usize } else { 0 };
+            for c in cells.iter().skip(skip) {
+                if c.is_wide_continuation() {
+                    continue;
+                }
+                line.push_str(if c.ch.is_empty() { " " } else { &c.ch });
+            }
+        }
+        let mut line = line.trim_end();
+        // A right prompt zsh left on the line (no TRANSIENT_RPROMPT):
+        // right-aligned at the edge after a gap. Only on a one-row line —
+        // zsh drops the right prompt once input reaches it.
+        let at_edge = line.chars().count() + b_col as usize + 3 >= self.cols as usize;
+        if first == last
+            && at_edge
+            && let Some(gap) = line.rfind("   ")
+        {
+            line = line[..gap].trim_end();
+        }
+        (!line.trim().is_empty()).then(|| line.to_string())
+    }
+
     /// Handle one Kitty graphics protocol APC. `keys` is the comma-
     /// separated `key=value` header; `chunk` is the raw payload bytes
     /// (base64-encoded in real-world emitters). Accumulates payloads
@@ -2985,12 +3170,33 @@ impl Perform for State {
             match kind {
                 b'A' => {
                     self.at_prompt = true;
+                    self.input_unseen = true;
                     self.marks.push((abs, b'A'));
                 }
-                b'B' => self.marks.push((abs, b'B')),
+                b'B' => {
+                    self.input_unseen = false;
+                    if let Some(&(a, _)) = self.marks.iter().rev().find(|(_, k)| *k == b'A') {
+                        self.input_at = Some((abs.saturating_sub(a), self.cursor.col));
+                    }
+                    self.marks.push((abs, b'B'));
+                }
                 b'C' => {
                     self.at_prompt = false;
+                    self.input_unseen = false;
                     self.marks.push((abs, b'C'));
+                    self.c_at_line_start = self.cursor.col == 0;
+                    // `C;cmdline_url=<percent-encoded>` (kitty's spelling):
+                    // the shell knows the exact line, which the grid can't
+                    // give back for multi-line commands or right prompts.
+                    self.last_command = params[2..]
+                        .iter()
+                        .find_map(|p| p.strip_prefix(b"cmdline_url="))
+                        .map(|v| percent_decode(&String::from_utf8_lossy(v)))
+                        .or_else(|| self.command_from_screen());
+                    self.command_open = true;
+                    if self.finished.is_some() {
+                        self.command_cwd = self.cwd.clone();
+                    }
                 }
                 b'D' => {
                     self.marks.push((abs, b'D'));
@@ -2998,6 +3204,28 @@ impl Perform for State {
                         .get(2)
                         .and_then(|e| std::str::from_utf8(e).ok())
                         .and_then(|e| e.trim().parse::<i32>().ok());
+                    let open = std::mem::take(&mut self.command_open);
+                    if open
+                        && let Some(log) = self.finished.as_mut()
+                        && let Some(cmd) = self.last_command.clone()
+                    {
+                        // Bounded: a pane nobody drains (persistence
+                        // locked, say) keeps the newest, not everything.
+                        if log.len() >= FINISHED_CAP {
+                            log.pop_front();
+                        }
+                        let cwd = self.command_cwd.take().unwrap_or_default();
+                        let dest = self.cwd.clone().filter(|now| *now != cwd);
+                        log.push_back(FinishedCommand {
+                            ts: std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map_or(0, |d| d.as_secs()),
+                            cwd,
+                            dest,
+                            cmd,
+                            exit: self.last_exit,
+                        });
+                    }
                 }
                 _ => {}
             }
@@ -3294,6 +3522,201 @@ mod tests {
         assert_eq!(t.last_command_output().as_deref(), Some("one\ntwo\n"));
         t.feed(b"\x1b]133;C\x1b\\");
         assert!(!t.at_prompt());
+    }
+
+    /// zsh's real order: zle's newline, then preexec's `C` at column 0 of
+    /// the first output row. Starting a row lower lost that row — a
+    /// one-line error came back empty.
+    #[test]
+    fn last_output_keeps_the_first_row_when_c_opens_it() {
+        let mut t = Term::new(6, 30);
+        t.feed(b"\x1b]133;A\x1b\\% \x1b]133;B\x1b\\git psuh\r\r\n");
+        t.feed(b"\x1b]133;C;cmdline_url=git%20psuh\x1b\\git: 'psuh' is not a command\r\n");
+        t.feed(b"\x1b]133;D;1\x1b\\\x1b]133;A\x1b\\% ");
+        assert_eq!(
+            t.last_command_output().as_deref(),
+            Some("git: 'psuh' is not a command\n")
+        );
+    }
+
+    #[test]
+    fn osc133_c_carries_the_command_line() {
+        let mut t = Term::new(6, 40);
+        t.feed(b"\x1b]133;A\x1b\\$ \x1b]133;B\x1b\\git psuh origin\r\n");
+        t.feed(b"\x1b]133;C;cmdline_url=git%20psuh%20origin\x1b\\oops\r\n");
+        t.feed(b"\x1b]133;D;1\x1b\\\x1b]133;A\x1b\\$ ");
+        assert_eq!(t.last_command(), Some("git psuh origin"));
+        assert_eq!(t.last_exit_status(), Some(1));
+        // `;`, `%`, ESC and UTF-8 arrive encoded and come back whole.
+        t.feed(b"\x1b]133;C;cmdline_url=a%3Bb%25%1B%C3%A9\x1b\\");
+        assert_eq!(t.last_command(), Some("a;b%\u{1b}\u{e9}"));
+        // A bare C (an older ply.zsh, another shell) with nothing on the
+        // screen to read clears it rather than leaving the previous
+        // command paired with this one's output.
+        t.feed(b"\x1b]133;D;0\x1b\\\r\n\x1b]133;A\x1b\\$ \x1b]133;C\x1b\\");
+        assert_eq!(t.last_command(), None);
+        assert!(!t.at_prompt(), "a bare C still starts the command");
+        // Malformed escapes don't panic; they stay literal.
+        t.feed(b"\x1b]133;C;cmdline_url=50%%20off%G1%\x1b\\");
+        assert_eq!(t.last_command(), Some("50% off%G1%"));
+        let mut fresh = Term::new(3, 10);
+        fresh.feed(b"\x1b]133;A\x1b\\$ \x1b]133;C\x1b\\x\r\n\x1b]133;D;1\x1b\\");
+        assert_eq!(fresh.last_command(), None);
+        assert_eq!(fresh.last_exit_status(), Some(1));
+    }
+
+    /// The daemon's log of finished commands: each `C;cmdline_url` closed
+    /// by a `D` once, with where it ran, where it left the shell (a `cd`)
+    /// and its status. Off unless asked for, so the GUI's replicas never
+    /// grow one.
+    #[test]
+    fn finished_commands_are_logged_once_with_cwd_and_status() {
+        let run = |t: &mut Term, cwd: &str, cmd: &str, to: Option<&str>, code: i32| {
+            t.feed(format!("\x1b]7;file://h{cwd}\x1b\\\x1b]133;A\x1b\\$ ").as_bytes());
+            t.feed(format!("\x1b]133;C;cmdline_url={cmd}\x1b\\").as_bytes());
+            if let Some(to) = to {
+                t.feed(format!("\x1b]7;file://h{to}\x1b\\").as_bytes());
+            }
+            t.feed(format!("\x1b]133;D;{code}\x1b\\").as_bytes());
+        };
+        let mut off = Term::new(4, 20);
+        run(&mut off, "/a", "ls", None, 0);
+        assert!(off.take_finished_commands().is_empty());
+
+        let mut t = Term::new(4, 20);
+        t.record_commands(true);
+        run(&mut t, "/a", "false", None, 1);
+        run(&mut t, "/a%20b", "cd%20/c", Some("/c"), 0);
+        // A stray second D (nested shell integration) logs nothing more.
+        t.feed(b"\x1b]133;D;0\x1b\\");
+        // A bare C (no command line) is not logged either.
+        t.feed(b"\x1b]133;A\x1b\\$ \x1b]133;C\x1b\\\x1b]133;D;0\x1b\\");
+        let got = t.take_finished_commands();
+        let brief: Vec<_> = got
+            .iter()
+            .map(|c| (c.cwd.as_str(), c.dest.as_deref(), c.cmd.as_str(), c.exit))
+            .collect();
+        assert_eq!(
+            brief,
+            [
+                ("/a", None, "false", Some(1)),
+                ("/a b", Some("/c"), "cd /c", Some(0)),
+            ]
+        );
+        assert!(got.iter().all(|c| c.ts > 0));
+        assert!(t.take_finished_commands().is_empty(), "drained");
+    }
+
+    /// A shell from before `cmdline_url` (every shell that outlived the
+    /// hot-swap to 3.7.0): the command comes off the screen instead, so
+    /// its history isn't empty until the shell is restarted.
+    #[test]
+    fn bare_c_reads_the_command_off_the_screen() {
+        let ran = |t: &mut Term| {
+            t.feed(b"\x1b]133;C\x1b\\out\r\n\x1b]133;D;0\x1b\\");
+            t.last_command().map(str::to_string)
+        };
+        // Plain prompt; leading spaces kept (the daemon drops those).
+        let mut t = Term::new(8, 40);
+        t.record_commands(true);
+        t.feed(b"\x1b]133;A\x1b\\$ \x1b]133;B\x1b\\ls -la\r\r\n");
+        assert_eq!(ran(&mut t).as_deref(), Some("ls -la"));
+        t.feed(b"\x1b]133;A\x1b\\$ \x1b]133;B\x1b\\ secret\r\r\n");
+        assert_eq!(ran(&mut t).as_deref(), Some(" secret"));
+        let logged: Vec<_> = t
+            .take_finished_commands()
+            .into_iter()
+            .map(|c| c.cmd)
+            .collect();
+        assert_eq!(logged, ["ls -la", " secret"]);
+
+        // powerlevel10k's transient prompt, bytes as zsh sent them: a
+        // two-row prompt, then on Enter the line is redrawn on the
+        // prompt's first row and the second is cleared.
+        let mut t = Term::new(8, 40);
+        t.feed(b"\x1b]133;A\x1b\\~/src            15:44:16\r\n> \x1b]133;B\x1b\\\x1b[K");
+        t.feed(b"echo   hi there\r\r\x1b[A\x1b[J> echo   hi there\x1b[K\r\r\n");
+        assert_eq!(ran(&mut t).as_deref(), Some("echo   hi there"));
+
+        // A right prompt left on the line is not part of the command.
+        let mut t = Term::new(8, 40);
+        t.feed(b"\x1b]133;A\x1b\\$ \x1b]133;B\x1b\\\x1b[32G10:41:03\x1b[3Ggit st\r\r\n");
+        assert_eq!(ran(&mut t).as_deref(), Some("git st"));
+
+        // Soft-wrapped across rows: one line again.
+        let mut t = Term::new(8, 12);
+        t.feed(b"\x1b]133;A\x1b\\$ \x1b]133;B\x1b\\echo abcdefghijklmnop\r\r\n");
+        assert_eq!(ran(&mut t).as_deref(), Some("echo abcdefghijklmnop"));
+
+        // A multi-line command would come back as its last line: nothing.
+        let mut t = Term::new(8, 40);
+        t.feed(b"\x1b]133;A\x1b\\$ \x1b]133;B\x1b\\for x in a\r\n> do echo; done\r\r\n");
+        assert_eq!(ran(&mut t), None);
+        // powerlevel10k again: only the first prompt has a B (it rebuilds
+        // PROMPT after ply.zsh adds one); later ones go by its shape.
+        let mut t = Term::new(8, 40);
+        t.feed(b"\x1b]133;A\x1b\\~/a\r\n> \x1b]133;B\x1b\\x\r\x1b[A\x1b[J> x\r\r\n");
+        assert_eq!(ran(&mut t).as_deref(), Some("x"));
+        t.feed(b"\x1b]133;A\x1b\\~/a\r\n> ls /\r\x1b[A\x1b[J> ls /\r\r\n");
+        assert_eq!(ran(&mut t).as_deref(), Some("ls /"));
+        // A shell that never sent a B: nothing to go by.
+        let mut t = Term::new(8, 40);
+        t.feed(b"\x1b]133;A\x1b\\$ ls\r\r\n");
+        assert_eq!(ran(&mut t), None);
+    }
+
+    /// A powerlevel10k shell whose one `B` is gone — the daemon was
+    /// hot-swapped under it, which rebuilds the term from its screen —
+    /// learns where input starts from the first key typed at a prompt.
+    #[test]
+    fn first_key_typed_stands_in_for_a_lost_b() {
+        let ran = |t: &mut Term| {
+            t.feed(b"\x1b]133;C\x1b\\out\r\n\x1b]133;D;0\x1b\\");
+            t.last_command().map(str::to_string)
+        };
+        let prompt = b"\x1b]133;A\x1b\\~/a            22:31:03\r\n> ";
+        let mut t = Term::new(8, 40);
+        t.record_commands(true);
+        t.feed(b"old screen\r\n");
+        // The window answering the shell's queries between `A` and the
+        // prompt being drawn: not keys, or input would start at column 0.
+        let (a, rest) = prompt.split_at(9);
+        t.feed(a);
+        t.note_typed(b"\x1b[12;1R");
+        t.note_typed(b"\x1b]11;rgb:2828/2a2a/3636\x1b\\");
+        t.feed(rest);
+        t.note_typed(b"l");
+        t.feed(b"ls /\r\x1b[A\x1b[J> ls /\x1b[K\r\r\n");
+        assert_eq!(ran(&mut t).as_deref(), Some("ls /"));
+        // Only the first key counts: later ones find the cursor past the
+        // echo, and must not move where input starts.
+        t.feed(prompt);
+        t.note_typed(b"g");
+        t.feed(b"g");
+        t.note_typed(b"i");
+        t.feed(b"it st\r\x1b[A\x1b[J> git st\x1b[K\r\r\n");
+        assert_eq!(ran(&mut t).as_deref(), Some("git st"));
+        let logged: Vec<_> = t
+            .take_finished_commands()
+            .into_iter()
+            .map(|c| c.cmd)
+            .collect();
+        assert_eq!(logged, ["ls /", "git st"]);
+
+        // A prompt with its own B is not second-guessed by a key.
+        let mut t = Term::new(8, 40);
+        t.feed(b"\x1b]133;A\x1b\\$ \x1b]133;B\x1b\\");
+        t.feed(b"x");
+        t.note_typed(b"y");
+        t.feed(b"y\r\r\n");
+        assert_eq!(ran(&mut t).as_deref(), Some("xy"));
+        // Keys typed while a command runs (no prompt up) learn nothing.
+        let mut t = Term::new(8, 40);
+        t.feed(b"\x1b]133;A\x1b\\$ \x1b]133;B\x1b\\sleep 1\r\r\n\x1b]133;C\x1b\\");
+        t.feed(b"   ");
+        t.note_typed(b"q");
+        t.feed(b"\r\n\x1b]133;D;0\x1b\\\x1b]133;A\x1b\\$ \x1b]133;B\x1b\\ok\r\r\n");
+        assert_eq!(ran(&mut t).as_deref(), Some("ok"));
     }
 
     #[test]

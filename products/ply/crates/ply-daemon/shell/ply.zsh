@@ -7,10 +7,12 @@
 #   OSC 7    — the cwd after every directory change, so ply knows where a
 #              pane is even when the foreground process is not the shell.
 #   OSC 133  — semantic prompt marks: A (prompt start), B (prompt end /
-#              input start), C (command output start), D;<exit> (command
-#              end). ply uses them for jump-to-prompt, "copy last
-#              output", and to only type commands into a pane that is
-#              actually sitting at a prompt.
+#              input start), C;cmdline_url=<command> (command output
+#              start, carrying the command line, percent-encoded — kitty's
+#              spelling), D;<exit> (command end). ply uses them for
+#              jump-to-prompt, "copy last output", "fix last command",
+#              and to only type commands into a pane that is actually
+#              sitting at a prompt.
 
 [[ -n $PLY ]] || return 0
 [[ -o interactive ]] || return 0
@@ -44,8 +46,23 @@ _ply_precmd() {
   fi
 }
 
+# Percent-encode $1 into REPLY: everything but a URL-safe ASCII set, so
+# `;` (the OSC parameter separator), ESC and BEL (its terminators), other
+# control bytes and non-ASCII never reach the terminal raw. One parameter
+# expansion, no subshell — this runs before every command. nomultibyte
+# makes `#MATCH` a byte, so UTF-8 goes out as its bytes (%C3%A9).
+_ply_urlencode() {
+  setopt localoptions extendedglob nomultibyte
+  REPLY=${1//(#m)[^a-zA-Z0-9._~\/,:=@+-]/%${(l:2::0:)$(( [##16] #MATCH ))}}
+}
+
 _ply_preexec() {
-  _ply_osc "133;C"
+  # $1 is the line as typed (history-expanded); it is empty when history
+  # is off, and $3 is the full text then. Reading the command back off
+  # the grid would break on multi-line commands and right prompts.
+  local REPLY
+  _ply_urlencode "${1:-$3}"
+  _ply_osc "133;C;cmdline_url=${REPLY}"
   _ply_cmd_running=1
 }
 

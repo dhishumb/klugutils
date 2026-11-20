@@ -181,6 +181,17 @@ pub enum Action {
     PromptNext,
     /// Copy the last command's output to the clipboard (OSC 133).
     CopyLastOutput,
+    /// Open the AI pane below, asked to correct the last failed command
+    /// (its line, exit status and output, from OSC 133).
+    FixLast,
+    /// Picker over the shell history the daemon keeps from every pane:
+    /// Enter types the command at the focused pane's prompt.
+    History,
+    /// Picker over the directories commands ran in, by frecency: Enter
+    /// `cd`s the focused pane there.
+    Dirs,
+    /// Forget the shell history (on disk and not yet saved).
+    ClearHistory,
     /// Incremental search through scrollback.
     Search,
     /// Switch the colour theme live (`theme dracula`, a Ghostty theme
@@ -299,6 +310,10 @@ impl Action {
             PromptPrev => "previous prompt".into(),
             PromptNext => "next prompt".into(),
             CopyLastOutput => "copy last output".into(),
+            FixLast => "fix last command".into(),
+            History => "command history".into(),
+            Dirs => "recent directories".into(),
+            ClearHistory => "clear history".into(),
             Search => "search scrollback".into(),
             Theme(_) => "theme".into(),
             Layout(n) => format!("layout {n}"),
@@ -552,6 +567,10 @@ pub fn parse(input: &str) -> Result<Action, ParseError> {
         ["prompt", "prev"] | ["prompt", "previous"] | ["prev", "prompt"] => PromptPrev,
         ["prompt", "next"] | ["next", "prompt"] => PromptNext,
         ["copy", "output"] | ["copy", "last", "output"] => CopyLastOutput,
+        ["fix"] | ["fix", "last"] | ["fix", "last", "command"] => FixLast,
+        ["history"] | ["hist"] => History,
+        ["dirs"] | ["directories"] | ["recent", "dirs"] => Dirs,
+        ["clear", "history"] => ClearHistory,
         ["search"] | ["find"] => Search,
         ["themes"] | ["theme", "picker"] | ["theme", "list"] | ["pick", "theme"] => Themes,
         // A theme can be a file path, so it keeps its case and hyphens.
@@ -630,6 +649,10 @@ search | find         incremental scrollback search
 scroll up|down|page up|page down|half up|half down|bottom
 prompt prev | prompt next   jump between shell prompts
 copy output           copy the last command's output
+fix last              ask the AI pane for a corrected version of the last failed command
+history               every pane's commands, newest first (Enter types one, ⇧Enter runs it)
+dirs                  directories by frecency (Enter cds the pane there)
+clear history         forget the command history (sessions are untouched)
 diff [staged|<rev>|<a> <b>|<file.patch>]   open a diff viewer pane (delta / bat / less)
 files | open          file picker (opens in $EDITOR)
 rg | grep             ripgrep picker
@@ -661,6 +684,16 @@ mod tests {
         assert_eq!(parse("VSP").unwrap(), Action::SplitRight);
         assert_eq!(parse("close").unwrap(), Action::ClosePane);
         assert_eq!(parse("quit").unwrap(), Action::Quit);
+    }
+
+    #[test]
+    fn parses_the_history_pickers() {
+        assert_eq!(parse("history").unwrap(), Action::History);
+        assert_eq!(parse("dirs").unwrap(), Action::Dirs);
+        assert_eq!(parse("Clear History").unwrap(), Action::ClearHistory);
+        // Clearing history is its own words: not a way into "clear all
+        // sessions", and that one doesn't clear history.
+        assert_eq!(parse("clear sessions").unwrap(), Action::ClearAllSessions);
     }
 
     #[test]

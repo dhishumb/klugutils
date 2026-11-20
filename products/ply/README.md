@@ -113,7 +113,7 @@ Features at a glance:
 ### Install from a release
 
 ```sh
-VERSION=3.5.1
+VERSION=3.10.1
 gh release download v${VERSION} --repo dhishumb/plyterm -p '*.tar.gz'
 tar xzf ply-${VERSION}-aarch64-apple-darwin.tar.gz
 cd ply-${VERSION}-aarch64-apple-darwin
@@ -135,7 +135,7 @@ real plyterm flame. Drag it onto the Dock once to pin. Skip either with
 `PLY_SKIP_CODESIGN=1` / `PLY_SKIP_MACAPP=1`.
 
 ```sh
-ply --version   # → ply 3.5.1
+ply --version   # → ply 3.10.1
 ply             # or: open -a Plyterm
 ```
 
@@ -156,7 +156,7 @@ version handshake. `PLY_NO_RELAUNCH=1` leaves a running plyterm alone.
 ```sh
 git clone https://github.com/dhishumb/plyterm.git
 cd plyterm
-git checkout v3.5.1
+git checkout v3.10.1
 ./scripts/install.sh                          # builds, installs, seeds config
 SKIP_BUILD=1 ./scripts/install.sh --upgrade   # later: reuse target/release
 ```
@@ -311,6 +311,8 @@ chords still work.
 | `k` `j`        | Previous / next prompt                         |
 | `t`            | Theme picker                                   |
 | `a` `i`        | AI sidecar right / below                       |
+| `x`            | Ask the AI to fix the last failed command      |
+| `r` `d`        | Command history / recent directories pickers   |
 
 Standalone: `⌘:` palette, `⌘?` (or `⌘/`) help, `⌘.` key sheet, `⌘u`
 maximise, `⌘b` borders, `⌘i` AI, `⌘r` rename pane.
@@ -337,8 +339,12 @@ jump; `⌘t r` rename, `⌘p b` break pane out, `⌘t y` sync. From the palette:
 size), `sync` (type into every pane of the tab at once), `break pane`
 (move the focused pane into a new tab). With `preset = "zellij"` these live under
 `Ctrl+t` (tab mode: `n` new, `x` close, `1-9` jump, `h/l` prev/next,
-`r` rename, `s` sync, `b` break) and `Ctrl+p f` (zoom). Click a tab
-in the top strip to switch.
+`r` rename, `s` sync, `b` break) and `Ctrl+p f` (zoom). The tab bar
+is hidden by default, so the window is all terminal: switching tabs or
+sessions, or opening `⌘t` / `⌘s`, brings up a popup at the bottom
+naming the session and its tabs. `[window] tab_bar = "bottom"` keeps a
+clickable strip on the bottom edge; `"top"` puts it where it was before
+3.8.
 
 **Floating panes**: `float` moves the focused pane into a layer drawn
 above the tiles (centred, 60% of the window), `embed` puts it back,
@@ -377,8 +383,9 @@ pane to master (from the master, the next pane takes over). `⌘←` `⌘→`
 set the master's share, `⌘p w` with `hjkl` reorders, `float` takes a
 pane out of the tiling and `embed` brings it back as master. `masters
 +` / `masters -` (`⌘p =` / `⌘p -`) are dwm's nmaster: the first *n*
-panes share the master column. A MASTER chip shows in the title strip
-(`MASTER×2` with two masters); any one-shot `layout` turns it off.
+panes share the master column. A MASTER chip shows in the tab bar
+when it is drawn (`MASTER×2` with two masters); any one-shot `layout`
+turns it off.
 A new pane joins the bottom of the stack, so the pane you are in keeps
 its spot; `[layout] new_pane = "master"` in config.toml makes it take
 the master instead, dwm's way. `masters = 2` is the count a tab starts
@@ -425,9 +432,12 @@ one, `Esc` closes and leaves the viewport where it is.
 | ------ | ----------------------------------------------------------------------------------- |
 | `⌘i`   | Toggle AI sidecar (right split); closes on second press                             |
 | `⌘g i`  | Toggle AI sidecar (split below)                                                     |
+| `⌘g x`  | Fix the last failed command: a sidecar below gets it, its exit status and output    |
 
 With a copy-mode selection active, the selected text rides into the
-new sidecar as context — your first prompt asks *about* it.
+new sidecar as context — your first prompt asks *about* it. `⌘g x`
+asks for you: the answer is one code block, and `/paste` types it into
+the pane (`/run` runs it).
 
 ### Misc
 
@@ -546,6 +556,18 @@ give you:
   zellij preset's scroll mode).
 - `copy output` in the palette — the last command's output to the
   clipboard.
+- `⌘g x` (`fix last` in the palette) — when the last command failed,
+  an AI sidecar opens below with the command line, its exit status and
+  the last 200 lines of its output, and answers with the corrected
+  command; `/paste` types it in. A replacement for `thefuck`.
+- `⌘g r` (`history`) — every command any pane in any session ran,
+  newest first, with its directory and a red badge when it failed.
+  Enter types it at the focused pane's prompt, `⇧Enter` runs it. Kept
+  in the encrypted state (50 000 commands), not a plaintext
+  `~/.zhistory`; a command typed with a leading space is never kept.
+- `⌘g d` (`dirs`) — the directories those commands ran in (or `cd`'d
+  to), ranked by frecency the way zoxide does it; Enter `cd`s the
+  focused pane there.
 - `⌘e` / `⌘f` open in the pane's directory, not plyterm's.
 - Copy-mode `d` (delta) and `t` (gtrash) only type into a pane that is
   sitting at a prompt, and only if the program is installed.
@@ -553,7 +575,10 @@ give you:
   it (files open in `$EDITOR` at that line).
 
 Turn it off with `[shell] integration = false`, or source
-`~/.ply/shell/ply.zsh` yourself from another shell setup.
+`~/.ply/shell/ply.zsh` yourself from another shell setup. `[shell]
+history = false` keeps the hooks but records no commands (the two
+pickers then say so); `clear history` in the palette forgets what is
+recorded.
 
 ## Image previews
 
@@ -660,8 +685,10 @@ bg_opacity  = 0.92
 
 [window]
 decorations = true
-titlebar    = "transparent"    # traffic lights float over the tab strip (Ghostty
+titlebar    = "transparent"    # traffic lights float over plyterm's canvas (Ghostty
                                # style); "native" for the plain system bar
+tab_bar     = "hidden"         # tabs pop up when you switch or press ⌘t / ⌘s;
+                               # "bottom" or "top" for an always-on strip
 maximized   = false
 blur        = 20               # macOS background blur radius (needs bg_opacity < 1)
 padding     = 4                # logical px between window edge and grid
@@ -691,6 +718,7 @@ osc52_read = "ask"             # OSC 52 clipboard queries (nvim paste over ssh):
 [shell]
 # program = "/opt/homebrew/bin/fish"   # default: $SHELL
 login = true                   # `-l`; default true on macOS, false elsewhere
+history = true                 # record commands for ⌘g r / ⌘g d (encrypted)
 
 [layout]                       # dwm tiling (⌘p t toggles it per tab)
 tiling = "master"              # "manual": new tabs split freely, as before 2.4.0
@@ -722,7 +750,7 @@ assistant with a shell can run it.
 | Prompt jumps do nothing; new panes open in `$HOME`   | Shell integration not loaded: `echo $PLY_SHELL_INTEGRATION` in a pane, then [docs/UPGRADING.md §3.3](docs/UPGRADING.md). |
 | Resizing a split leaves pieces of the old prompt     | Same cause as above — the reflow needs the prompt marks to leave the shell's rows alone.                            |
 | Empty window for several seconds on launch          | macOS maximize animation. Plyterm starts with `with_visible(false)` and shows after 3 stable frames; expected.        |
-| `[keys]` or `[shell]` change not picking up          | Theme, font and cursor reload live; `[keys]` needs a relaunch of plyterm, `[shell]` needs the daemon bounced (`pkill plyd`, relaunch — sessions persist). |
+| `[keys]` or `[shell]` change not picking up          | Theme, font and cursor reload live; `[keys]` needs a relaunch of plyterm; `[shell]` applies to the next pane you open (running shells keep what they started with). |
 | Release download returns 404                         | The repo is private: log in (`gh auth login`) and use `gh release download`, or open the release page in a browser while signed in. |
 | AI sidecar says "no models installed"               | `ollama pull llama3.2` (or any model), then `/models` in the AI pane.                                              |
 | Image preview says "no inline graphics"             | Open a *new* pane (env applies to fresh spawns only). If still failing, run `RUST_LOG=ply_term=debug` and check which query the tool sent. |

@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use anyhow::{Context, Result, bail};
-use ply_protocol::{LayoutSnapshot, PaneId, StoreStatus};
+use ply_protocol::{HistoryItem, LayoutSnapshot, PaneId, StoreStatus};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::keystore::{Found, Key, Keystore};
@@ -34,6 +34,21 @@ pub const MIN_PASSPHRASE: usize = 12;
 /// Prefix on every `ReplaySnapshot` blob. The trailing byte is the format
 /// version — bump it and old blobs are ignored rather than misread.
 const REPLAY_MAGIC: &[u8] = b"PLYRPL\x01";
+
+/// Shell history rows kept; each flush trims the oldest past this.
+pub const HISTORY_KEEP: usize = 50_000;
+
+/// A finished command on its way into the `history` table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryRow {
+    pub ts: u64,
+    pub session: String,
+    pub cwd: String,
+    /// Where the shell was when it finished, if that isn't `cwd` (a `cd`).
+    pub dest: Option<String>,
+    pub cmd: String,
+    pub exit: Option<i32>,
+}
 
 pub struct Storage {
     dir: PathBuf,
@@ -733,6 +748,117 @@ impl Storage {
         })
     }
 
+    /// Append finished commands, oldest first, and trim the table to the
+    /// newest `HISTORY_KEEP`, in one transaction. Called from the cheap
+    /// persist tick with whatever finished since the last one.
+    pub fn append_history(&self, rows: &[HistoryRow]) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let mut inner = self.inner.lock().unwrap();
+        let Some(c) = inner.conn.as_mut() else {
+            return Ok(());
+        };
+        let tx = c.transaction()?;
+        insert_history(&tx, rows)?;
+        trim_history(&tx)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Commands newest first, one row per distinct command line (its latest
+    /// run), keeping those that contain `query` (ASCII case ignored).
+    pub fn query_history(&self, query: &str, limit: usize) -> Result<Vec<HistoryItem>> {
+        self.with_db(Vec::new(), |c| {
+            let mut st = c.prepare(
+                "SELECT ts, session, cwd, cmd, exit FROM history
+                 WHERE ?1 = '' OR instr(lower(cmd), lower(?1)) > 0
+                 ORDER BY id DESC",
+            )?;
+            let mut rows = st.query([query])?;
+            let mut seen = std::collections::HashSet::new();
+            let mut out = Vec::new();
+            while out.len() < limit
+                && let Some(r) = rows.next()?
+            {
+                let cmd: String = r.get(3)?;
+                if !seen.insert(cmd.clone()) {
+                    continue;
+                }
+                out.push(HistoryItem {
+                    ts: r.get::<_, i64>(0)? as u64,
+                    session: r.get(1)?,
+                    cwd: r.get(2)?,
+                    cmd,
+                    exit: r.get(4)?,
+                });
+            }
+            Ok(out)
+        })
+    }
+
+    /// Directories by frecency at `now` (unix seconds): every command that
+    /// ran in one, or `cd`'d to it, is a visit. Only those containing
+    /// `query` (ASCII case ignored) and that `exists` says are still there.
+    pub fn query_dirs(
+        &self,
+        query: &str,
+        limit: usize,
+        now: u64,
+        exists: impl Fn(&str) -> bool,
+    ) -> Result<Vec<HistoryItem>> {
+        // Grouped here rather than by SQL: a GROUP BY over the union of
+        // both columns sorts every visit, and costs several times this.
+        let needle = query.to_ascii_lowercase();
+        let visits: Vec<(String, u64, u64)> = self.with_db(Vec::new(), |c| {
+            let mut st = c.prepare("SELECT cwd, dest, ts FROM history")?;
+            let mut rows = st.query([])?;
+            let mut by_dir: std::collections::HashMap<String, (u64, u64)> = Default::default();
+            let mut visit = |dir: String, ts: u64| {
+                if dir.is_empty() {
+                    return;
+                }
+                let e = by_dir.entry(dir).or_insert((0, 0));
+                e.0 += 1;
+                e.1 = e.1.max(ts);
+            };
+            while let Some(r) = rows.next()? {
+                let ts = r.get::<_, i64>(2)? as u64;
+                visit(r.get(0)?, ts);
+                if let Some(dest) = r.get::<_, Option<String>>(1)? {
+                    visit(dest, ts);
+                }
+            }
+            Ok(by_dir
+                .into_iter()
+                .filter(|(d, _)| needle.is_empty() || d.to_ascii_lowercase().contains(&needle))
+                .map(|(d, (n, last))| (d, n, last))
+                .collect())
+        })?;
+        Ok(rank_dirs(visits, now)
+            .into_iter()
+            .filter(|(dir, _)| exists(dir))
+            .take(limit)
+            .map(|(cwd, ts)| HistoryItem {
+                ts,
+                session: String::new(),
+                cwd,
+                cmd: String::new(),
+                exit: None,
+            })
+            .collect())
+    }
+
+    /// `clear history` in the palette. Sessions are not touched, and
+    /// "clear all sessions" doesn't touch this: the history is the
+    /// commands, not the panes they ran in.
+    pub fn clear_history(&self) -> Result<()> {
+        self.with_db((), |c| {
+            c.execute_batch("DELETE FROM history;")?;
+            Ok(())
+        })
+    }
+
     pub fn delete_session(&self, name: &str) -> Result<()> {
         self.with_db((), |c| {
             c.execute("DELETE FROM layouts WHERE name = ?1", [name])?;
@@ -850,6 +976,8 @@ impl Storage {
         }
         let layouts = all_rows(&src, "layouts")?;
         let replays = all_rows(&src, "replays")?;
+        // Exports made before the history table have none.
+        let history = all_history(&src)?;
         drop(src);
 
         let mut inner = self.open_or_say()?;
@@ -880,6 +1008,26 @@ impl Storage {
             for (name, blob) in rows {
                 st.execute(params![name, blob])?;
             }
+        }
+        // The export's history replaces this state's along with the
+        // sessions (`--replace`, which kept both aside above). Into a state
+        // with no sessions it is merged with what's there: the few commands
+        // a fresh machine ran before the import shouldn't need `--replace`.
+        if !history.is_empty() {
+            let mut merged = history;
+            if have == 0 {
+                let mut st = tx
+                    .prepare("SELECT ts, session, cwd, dest, cmd, exit FROM history ORDER BY id")?;
+                let local = st
+                    .query_map([], history_row)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                merged.extend(local);
+                // Stable: equal stamps keep each side's own order.
+                merged.sort_by_key(|r| r.ts);
+            }
+            tx.execute_batch("DELETE FROM history;")?;
+            insert_history(&tx, &merged)?;
+            trim_history(&tx)?;
         }
         tx.commit()?;
         if count(c, "layouts")? != layouts.len() {
@@ -991,7 +1139,10 @@ fn open_db(path: &Path, key: &Key) -> Result<Connection> {
          PRAGMA synchronous = NORMAL;
          CREATE TABLE IF NOT EXISTS layouts (name TEXT PRIMARY KEY, blob BLOB NOT NULL);
          CREATE TABLE IF NOT EXISTS replays (name TEXT PRIMARY KEY, blob BLOB NOT NULL);
-         CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+         CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS history (
+             id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, session TEXT NOT NULL,
+             cwd TEXT NOT NULL, dest TEXT, cmd TEXT NOT NULL, exit INTEGER);",
     )?;
     // SQLite makes its files 0644; the -wal and -shm exist from here on.
     for suffix in ["", "-wal", "-shm"] {
@@ -1065,6 +1216,84 @@ fn get(c: &Connection, table: &str, name: &str) -> Result<Option<Vec<u8>>> {
 fn count(c: &Connection, table: &str) -> Result<usize> {
     let n: i64 = c.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))?;
     Ok(n as usize)
+}
+
+fn history_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryRow> {
+    Ok(HistoryRow {
+        ts: r.get::<_, i64>(0)? as u64,
+        session: r.get(1)?,
+        cwd: r.get(2)?,
+        dest: r.get(3)?,
+        cmd: r.get(4)?,
+        exit: r.get(5)?,
+    })
+}
+
+/// Every history row of an export, oldest first; none from an export made
+/// before there was a history table.
+fn all_history(c: &Connection) -> Result<Vec<HistoryRow>> {
+    let has: i64 = c.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'history'",
+        [],
+        |r| r.get(0),
+    )?;
+    if has == 0 {
+        return Ok(Vec::new());
+    }
+    let mut st = c.prepare("SELECT ts, session, cwd, dest, cmd, exit FROM history ORDER BY id")?;
+    let rows = st
+        .query_map([], history_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+fn insert_history(c: &Connection, rows: &[HistoryRow]) -> Result<()> {
+    let mut st = c.prepare_cached(
+        "INSERT INTO history (ts, session, cwd, dest, cmd, exit) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    )?;
+    for r in rows {
+        st.execute(params![
+            r.ts as i64,
+            r.session,
+            r.cwd,
+            r.dest,
+            r.cmd,
+            r.exit
+        ])?;
+    }
+    Ok(())
+}
+
+/// Keep the newest `HISTORY_KEEP` rows. Ids only grow, so "newest" is the
+/// highest ids, and the cut is one range delete on the primary key.
+fn trim_history(c: &Connection) -> Result<()> {
+    c.execute(
+        "DELETE FROM history WHERE id <= (SELECT id FROM history ORDER BY id DESC LIMIT 1 OFFSET ?1)",
+        [HISTORY_KEEP as i64],
+    )?;
+    Ok(())
+}
+
+/// zoxide's frecency: visits × a weight for how long ago the last one was
+/// (within the hour ×4, the day ×2, the week ×½, older ×¼). Best first;
+/// a tie goes to the more recent. `(dir, visits, last)` in, `(dir, last)`
+/// out.
+fn rank_dirs(visits: Vec<(String, u64, u64)>, now: u64) -> Vec<(String, u64)> {
+    let weight = |last: u64| -> f64 {
+        let age = now.saturating_sub(last);
+        match age {
+            a if a < 60 * 60 => 4.0,
+            a if a < 24 * 60 * 60 => 2.0,
+            a if a < 7 * 24 * 60 * 60 => 0.5,
+            _ => 0.25,
+        }
+    };
+    let mut scored: Vec<(f64, String, u64)> = visits
+        .into_iter()
+        .map(|(dir, n, last)| (n as f64 * weight(last), dir, last))
+        .collect();
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0).then(b.2.cmp(&a.2)));
+    scored.into_iter().map(|(_, d, last)| (d, last)).collect()
 }
 
 fn all_rows(c: &Connection, table: &str) -> Result<Vec<(String, Vec<u8>)>> {
@@ -1916,5 +2145,224 @@ mod tests {
             !keys.read_dir().unwrap().any(|_| true),
             "check_key made a key"
         );
+    }
+
+    fn hrow(ts: u64, cwd: &str, cmd: &str, exit: i32) -> HistoryRow {
+        HistoryRow {
+            ts,
+            session: "s".into(),
+            cwd: cwd.into(),
+            dest: None,
+            cmd: cmd.into(),
+            exit: Some(exit),
+        }
+    }
+
+    fn history_count(s: &Storage) -> usize {
+        s.with_db(0, |c| count(c, "history")).unwrap()
+    }
+
+    /// Retention: a flush that takes the table past `HISTORY_KEEP` drops
+    /// the oldest rows and nothing else.
+    #[test]
+    fn history_keeps_the_newest_50000() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = scratch(dir.path());
+        let rows: Vec<HistoryRow> = (0..HISTORY_KEEP + 10)
+            .map(|i| hrow(i as u64, "/w", &format!("<{i}>"), 0))
+            .collect();
+        s.append_history(&rows).unwrap();
+        assert_eq!(history_count(&s), HISTORY_KEEP);
+        let has = |cmd: &str| !s.query_history(cmd, 1).unwrap().is_empty();
+        assert!(!has("<0>") && !has("<9>"), "the oldest went");
+        assert!(has("<10>") && has(&format!("<{}>", HISTORY_KEEP + 9)));
+        // Every later flush trims again.
+        s.append_history(&[hrow(1 << 40, "/w", "newest", 0)])
+            .unwrap();
+        assert_eq!(history_count(&s), HISTORY_KEEP);
+        assert!(!has("<10>") && has("<11>") && has("newest"));
+    }
+
+    /// Commands come back newest first, one row per distinct line (its
+    /// latest run), filtered by a case-blind substring, capped.
+    #[test]
+    fn history_query_is_newest_first_and_distinct() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = scratch(dir.path());
+        assert!(s.query_history("", 10).unwrap().is_empty());
+        s.append_history(&[
+            hrow(1, "/a", "git status", 0),
+            hrow(2, "/b", "make", 2),
+            hrow(3, "/c", "git status", 1),
+            hrow(4, "/a", "ls", 0),
+        ])
+        .unwrap();
+        let got = s.query_history("", 10).unwrap();
+        let brief: Vec<_> = got
+            .iter()
+            .map(|i| (i.cmd.as_str(), i.cwd.as_str(), i.exit))
+            .collect();
+        assert_eq!(
+            brief,
+            [
+                ("ls", "/a", Some(0)),
+                ("git status", "/c", Some(1)),
+                ("make", "/b", Some(2)),
+            ]
+        );
+        let git: Vec<_> = s.query_history("GIT", 10).unwrap();
+        assert_eq!(git.len(), 1);
+        assert_eq!(git[0].ts, 3);
+        assert_eq!(s.query_history("", 2).unwrap().len(), 2);
+        // `%` and `_` are text, not LIKE wildcards.
+        assert!(s.query_history("%", 10).unwrap().is_empty());
+        s.clear_history().unwrap();
+        assert!(s.query_history("", 10).unwrap().is_empty());
+    }
+
+    /// zoxide's buckets: a dir used often but long ago loses to one used
+    /// a little this hour; a `cd` destination counts as a visit; a dir
+    /// that is gone is left out.
+    #[test]
+    fn dirs_rank_by_frecency_and_skip_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = scratch(dir.path());
+        let now = 10 * 7 * 24 * 3600;
+        let week = 7 * 24 * 3600;
+        let mut rows: Vec<HistoryRow> = (0..10)
+            .map(|i| hrow(now - 2 * week + i, "/old", "x", 0))
+            .collect();
+        rows.push(hrow(now - 60, "/hot", "x", 0));
+        rows.push(hrow(now - 50, "/hot", "y", 0));
+        rows.push(hrow(now - 3 * 3600, "/day", "x", 0));
+        rows.push(HistoryRow {
+            dest: Some("/went".into()),
+            ..hrow(now - 30, "/hot", "cd /went", 0)
+        });
+        rows.push(hrow(now - 20, "/gone", "x", 0));
+        rows.push(hrow(now - 10, "", "x", 0));
+        s.append_history(&rows).unwrap();
+        let dirs = |q: &str| -> Vec<String> {
+            s.query_dirs(q, 10, now, |d| d != "/gone")
+                .unwrap()
+                .into_iter()
+                .map(|i| i.cwd)
+                .collect()
+        };
+        // /hot: 3 × 4 = 12; /went: 1 × 4; /old: 10 × ¼ = 2.5; /day: 1 × 2.
+        assert_eq!(dirs(""), ["/hot", "/went", "/old", "/day"]);
+        assert_eq!(dirs("O"), ["/hot", "/old"]);
+        let top = s.query_dirs("", 1, now, |_| true).unwrap();
+        assert_eq!(top.len(), 1);
+        assert_eq!((top[0].cwd.as_str(), top[0].ts), ("/hot", now - 30));
+    }
+
+    /// History is state: an export carries it. `--replace` takes the
+    /// export's in place of this state's; into a state with no sessions it
+    /// is merged with the commands already there, in time order.
+    #[test]
+    fn history_travels_with_an_export() {
+        let (a, b, c) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        let src = scratch(a.path());
+        src.save_layout("alpha", &layout()).unwrap();
+        src.append_history(&[hrow(10, "/a", "from export", 0)])
+            .unwrap();
+        let file = a.path().join("move.plystate");
+        let pass = b"correct horse battery";
+        src.export(&file, pass).unwrap();
+
+        let fresh = scratch(b.path());
+        fresh
+            .append_history(&[
+                hrow(5, "/b", "older local", 0),
+                hrow(20, "/b", "newer local", 0),
+            ])
+            .unwrap();
+        fresh.import(&file, pass, false).unwrap();
+        let cmds: Vec<String> = fresh
+            .query_history("", 10)
+            .unwrap()
+            .into_iter()
+            .map(|i| i.cmd)
+            .collect();
+        assert_eq!(cmds, ["newer local", "from export", "older local"]);
+
+        let busy = scratch(c.path());
+        busy.save_layout("local", &layout()).unwrap();
+        busy.append_history(&[hrow(30, "/c", "mine", 0)]).unwrap();
+        busy.import(&file, pass, true).unwrap();
+        let cmds: Vec<String> = busy
+            .query_history("", 10)
+            .unwrap()
+            .into_iter()
+            .map(|i| i.cmd)
+            .collect();
+        assert_eq!(cmds, ["from export"]);
+    }
+
+    /// The measurement for the history plan: the persist tick's flush of a
+    /// 1 000-command burst into a full table (target < 20 ms), and a query
+    /// of each kind over 50 000 rows (target < 50 ms). Run with
+    /// `cargo test -p ply-daemon --release history_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "timing; run by hand"]
+    fn history_cost() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = scratch(dir.path());
+        let now = 100 * 24 * 3600;
+        // 50 000 distinct command lines over 400 directories: the worst
+        // case for the distinct-command walk, a realistic spread of dirs.
+        let row = |i: usize| HistoryRow {
+            ts: now - (HISTORY_KEEP - i) as u64,
+            session: "main".into(),
+            cwd: format!("/Users/someone/src/project-{}/sub", i % 400),
+            dest: i
+                .is_multiple_of(20)
+                .then(|| format!("/Users/someone/src/project-{}", i % 400)),
+            cmd: format!("cargo test -p crate-{i} --no-fail-fast -- some::path::{i}"),
+            exit: Some(i.is_multiple_of(7) as i32),
+        };
+        let base: Vec<HistoryRow> = (0..HISTORY_KEEP - 1000).map(row).collect();
+        s.append_history(&base).unwrap();
+        let burst: Vec<HistoryRow> = (HISTORY_KEEP - 1000..HISTORY_KEEP).map(row).collect();
+        let t = std::time::Instant::now();
+        s.append_history(&burst).unwrap();
+        let flush = t.elapsed();
+        assert_eq!(history_count(&s), HISTORY_KEEP);
+        // And once more past the cap, so the trim has work to do.
+        let over: Vec<HistoryRow> = (HISTORY_KEEP..HISTORY_KEEP + 1000).map(row).collect();
+        let t = std::time::Instant::now();
+        s.append_history(&over).unwrap();
+        let flush_trim = t.elapsed();
+
+        let time = |f: &dyn Fn() -> usize| {
+            let mut best = std::time::Duration::MAX;
+            let mut n = 0;
+            for _ in 0..5 {
+                let t = std::time::Instant::now();
+                n = f();
+                best = best.min(t.elapsed());
+            }
+            (best, n)
+        };
+        let (cmds, n_cmds) = time(&|| s.query_history("", 10_000).unwrap().len());
+        let (miss, n_miss) = time(&|| s.query_history("no-such-text", 10_000).unwrap().len());
+        let (dirs, n_dirs) = time(&|| {
+            s.query_dirs("", 500, now, |d| std::path::Path::new(d).is_dir() || true)
+                .unwrap()
+                .len()
+        });
+        println!(
+            "history_cost: flush 1000 = {flush:?}, flush 1000 + trim 1000 = {flush_trim:?}, \
+             commands (10 000 of 50 000) = {cmds:?} [{n_cmds}], commands full scan, no match \
+             = {miss:?} [{n_miss}], dirs (400 dirs, 52 500 visits) = {dirs:?} [{n_dirs}]"
+        );
+        let ms = std::time::Duration::from_millis;
+        assert!(flush < ms(20) && flush_trim < ms(20));
+        assert!(cmds < ms(50) && miss < ms(50) && dirs < ms(50));
     }
 }

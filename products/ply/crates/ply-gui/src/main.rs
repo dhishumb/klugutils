@@ -17,6 +17,7 @@ mod quad;
 mod render;
 mod restart;
 mod selection;
+mod tabflash;
 mod whichkey;
 
 use app::{App, INITIAL_COLS, INITIAL_ROWS, UserEvent};

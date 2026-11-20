@@ -59,9 +59,10 @@ multiplexer, written in Rust. What it has:
   the reference section below when available — quote those, never \
   guess chords.
 * Shell integration (zsh, automatic via a ZDOTDIR shim): prompt \
-  marks give jump-to-previous/next prompt, copy last output, and \
-  the terminal context you receive (cwd, last command exit status \
-  and output, screen).
+  marks give jump-to-previous/next prompt, copy last output, \
+  `fix last` (a sidecar asked to correct the last failed command), \
+  and the terminal context you receive (cwd, last command line, \
+  exit status and output, screen).
 * Config lives in `~/.ply/config.toml`: [font], [theme] (presets, \
   any Ghostty theme name or file, bg_opacity), [window] (blur, \
   padding, cols/rows, maximized), [cursor], [scrollback], [bell], \

@@ -2135,9 +2135,9 @@ dependencies = [
 
 [[package]]
 name = "libsqlite3-sys"
-version = "0.39.1"
+version = "0.40.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "14a5f01b87b92705d07b433c06f96cbc764637d81a0bffb5734ce17cf0f9a2b3"
+checksum = "b06e69070b7e12262b0cd90832f0a7396f142a2b330181255562decf9f0c6215"
 dependencies = [
  "cc",
  "pkg-config",
@@ -2882,7 +2882,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "ply-ai"
-version = "3.5.1"
+version = "3.10.1"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -2901,7 +2901,7 @@ dependencies = [
 
 [[package]]
 name = "ply-config"
-version = "3.5.1"
+version = "3.10.1"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -2912,15 +2912,11 @@ dependencies = [
 
 [[package]]
 name = "ply-core"
-version = "3.5.1"
-dependencies = [
- "thiserror 2.0.21",
- "tracing",
-]
+version = "3.10.1"
 
 [[package]]
 name = "ply-daemon"
-version = "3.5.1"
+version = "3.10.1"
 dependencies = [
  "age",
  "anyhow",
@@ -2947,7 +2943,7 @@ dependencies = [
 
 [[package]]
 name = "ply-finder"
-version = "3.5.1"
+version = "3.10.1"
 dependencies = [
  "grep",
  "ignore",
@@ -2956,7 +2952,7 @@ dependencies = [
 
 [[package]]
 name = "ply-gui"
-version = "3.5.1"
+version = "3.10.1"
 dependencies = [
  "age",
  "anyhow",
@@ -2990,7 +2986,7 @@ dependencies = [
 
 [[package]]
 name = "ply-mux"
-version = "3.5.1"
+version = "3.10.1"
 dependencies = [
  "ply-protocol",
  "serde",
@@ -2998,7 +2994,7 @@ dependencies = [
 
 [[package]]
 name = "ply-palette"
-version = "3.5.1"
+version = "3.10.1"
 dependencies = [
  "ply-protocol",
  "thiserror 2.0.21",
@@ -3006,7 +3002,7 @@ dependencies = [
 
 [[package]]
 name = "ply-protocol"
-version = "3.5.1"
+version = "3.10.1"
 dependencies = [
  "postcard",
  "serde",
@@ -3016,7 +3012,7 @@ dependencies = [
 
 [[package]]
 name = "ply-term"
-version = "3.5.1"
+version = "3.10.1"
 dependencies = [
  "bitflags 2.13.2",
  "tracing",
@@ -3516,9 +3512,9 @@ dependencies = [
 
 [[package]]
 name = "rusqlite"
-version = "0.41.1"
+version = "0.43.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "da9bba6f3506135e120a6586df05be18b48d18896600646a4bec8f993d91a594"
+checksum = "f172c4812a19b26d1c23cdb0070e69db335503dfa378b910eb857386e5b8beba"
 dependencies = [
  "bitflags 2.13.2",
  "fallible-iterator",
@@ -4028,18 +4024,19 @@ dependencies = [
 
 [[package]]
 name = "sqlcipher-src"
-version = "419.0.6+sqlcipher-4.19.0-sqlite-3.53.4-libtomcrypt-1.18.2"
+version = "420.0.0+sqlcipher-4.20.0-sqlite-3.54.1-libtomcrypt-1.18.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ab732d48ebf2a1449e94d071b26544f99845834c75c3c210e927ace097b49aa4"
+checksum = "fd6b5280ed2593d07b2816ec531821c15c306903bcca224716f1fbcc2bbfedfe"
 
 [[package]]
 name = "sqlite-wasm-rs"
-version = "0.6.2"
+version = "0.6.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "36bd8e29bf08189a005b2df1df99823aa0861cabe9044e5f31ed54ca292ee618"
+checksum = "a6cd504cecbfe7eef649988840f9a6cb768d11085efec138f8e99f160632d867"
 dependencies = [
  "cc",
  "rsqlite-vfs",
+ "sqlcipher-src",
 ]
 
 [[package]]
