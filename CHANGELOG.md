@@ -9,6 +9,24 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+## [3.4.2] — 2026-11-20
+
+Builds still ended with one notice that is not Ermine's: `proc-macro-error2` 2.0.1 "will
+be rejected by a future version of Rust". No behaviour changes; nothing to do on upgrade.
+
+### Changed
+
+- `.cargo/config.toml` turns that notice off (`[future-incompat-report]`, `frequency =
+  "never"`). The crate comes in through `age` 0.11, which seals the store key to the
+  recovery key. `age` 0.12 no longer uses it, but requires `p256` and with it
+  `crypto-bigint` 0.5.5, which has a known timing advisory (RUSTSEC-2026-0387) and no
+  fixed version within reach: the move would trade a build notice for a failing audit in
+  the crate that seals the key. So `age` stays on 0.11 and the notice is hidden until
+  that is fixed; `cargo report future-incompatibilities` shows the report on request.
+- A new test opens a recovery seal made with `age` 0.11.5 (`crates/ermine-app/testdata/
+  age-0.11`: a made-up identity and key, not anyone's), so the later move to a newer
+  `age` has to keep opening what today's Ermine sealed.
+
 ## [3.4.1] — 2026-11-19
 
 Cargo 1.100 checks the manifest by default and warned three times on every build. No

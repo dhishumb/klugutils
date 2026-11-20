@@ -1,2 +1,11 @@
 [alias]
 xtask = "run -p xtask --"
+
+# No "will be rejected by a future version of Rust" notice after each build. The one it
+# printed is proc-macro-error2 2.0.1, which comes in through age 0.11 (i18n-embed-fl) and
+# is not Ermine's to fix. age 0.12 drops it but requires p256, which pulls in
+# crypto-bigint 0.5.5 (RUSTSEC-2026-0387, timing; no fixed version reachable through
+# elliptic-curve 0.13). Remove this section once age can move without that advisory;
+# `cargo report future-incompatibilities` still shows the report on request.
+[future-incompat-report]
+frequency = "never"
