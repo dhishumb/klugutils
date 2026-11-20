@@ -1,0 +1,9 @@
+# Cargo 1.100 prints "the following packages contain code that will be
+# rejected by a future version of Rust: proc-macro-error2" after every
+# build. It comes from age 0.11 (through i18n-embed-fl); age 0.12 drops it
+# but pulls crypto-bigint 0.5.5 (RUSTSEC-2026-0387, a vulnerability), so
+# age stays on 0.11 and the notice is off (the user, 2026-11-20). A Rust
+# that really rejects it fails the build; move to age 0.12 once its
+# crypto-bigint is fixed, and turn this back on.
+[future-incompat-report]
+frequency = "never"

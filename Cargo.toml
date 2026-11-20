@@ -1,6 +1,6 @@
 [package]
 name = "pluck"
-version = "3.33.2"
+version = "3.33.3"
 edition = "2024"
 build = "build.rs"
 description = "Pluck: one key to reach everything: clipboard history, notes and secrets, Kludge, Issei, Ply, Tatami, containers and Artifactory (macOS; Windows compiles)"
