@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/yoink-core", "crates/yoink-desktop", "crates/yoink-mobile"]
 
 [workspace.package]
-version = "1.0.1"
+version = "1.0.2"
 edition = "2024"
 license = "MIT"
 
