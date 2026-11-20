@@ -34,7 +34,7 @@ config = ["~/.config/dhishumb/recovery.pub"]
 
 [tenant.ply]
 upstream = "https://github.com/dhishumb/plyterm.git"
-tag = "v3.10.1"
+tag = "v3.11.0"
 # scripts/install.sh: BIN_DIR=$PREFIX/bin (~/.local/bin); installs ply, plyd, ply-ai.
 binaries = ["~/.local/bin/ply", "~/.local/bin/plyd", "~/.local/bin/ply-ai"]
 version = ["~/.local/bin/ply", "--version"]
