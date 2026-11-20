@@ -9,6 +9,22 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+## [3.4.1] — 2026-11-19
+
+Cargo 1.100 checks the manifest by default and warned three times on every build. No
+behaviour changes; nothing to do on upgrade.
+
+### Changed
+
+- The workspace manifest no longer carries what nothing used: `authors` and `repository`
+  under `[workspace.package]` (no crate inherited them) and the `tokio` workspace
+  dependency (no crate depended on it; `Cargo.lock` is unchanged apart from the version).
+  Builds, clippy and tests are free of Ermine's own warnings on Rust 1.100.
+- Still printed, and not Ermine's: the future-incompatibility notice for
+  `proc-macro-error2` 2.0.1. It comes in through `age` 0.11 (`i18n-embed-fl`) and has no
+  newer release; losing it needs a minor bump of the encryption library, which is not a
+  hygiene change.
+
 ## [3.4.0] — 2026-11-18
 
 Two panes side by side turned into a top and bottom pair after one stray key, and nothing
