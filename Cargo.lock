@@ -635,7 +635,7 @@ dependencies = [
 
 [[package]]
 name = "tatami"
-version = "1.3.6"
+version = "1.3.7"
 dependencies = [
  "serde_json",
  "tatami-config",
@@ -644,7 +644,7 @@ dependencies = [
 
 [[package]]
 name = "tatami-config"
-version = "1.3.6"
+version = "1.3.7"
 dependencies = [
  "dirs",
  "serde",
@@ -657,7 +657,7 @@ dependencies = [
 
 [[package]]
 name = "tatami-core"
-version = "1.3.6"
+version = "1.3.7"
 dependencies = [
  "serde",
  "serde_json",
@@ -673,14 +673,14 @@ dependencies = [
 
 [[package]]
 name = "tatami-keymap"
-version = "1.3.6"
+version = "1.3.7"
 dependencies = [
  "tracing",
 ]
 
 [[package]]
 name = "tatami-platform"
-version = "1.3.6"
+version = "1.3.7"
 dependencies = [
  "block2",
  "nix",
@@ -697,7 +697,7 @@ dependencies = [
 
 [[package]]
 name = "tatami-protocol"
-version = "1.3.6"
+version = "1.3.7"
 dependencies = [
  "serde",
  "serde_json",
@@ -706,7 +706,7 @@ dependencies = [
 
 [[package]]
 name = "tatami-state"
-version = "1.3.6"
+version = "1.3.7"
 dependencies = [
  "serde",
  "serde_json",
@@ -718,7 +718,7 @@ dependencies = [
 
 [[package]]
 name = "tatamid"
-version = "1.3.6"
+version = "1.3.7"
 dependencies = [
  "embed_plist",
  "notify-debouncer-mini",

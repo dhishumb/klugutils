@@ -6,6 +6,8 @@ All notable changes to tatami will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [1.3.7] - 2026-11-19
+
 ### Changed
 
 - **The build is quiet on Rust 1.100.** Cargo 1.100 warns about
