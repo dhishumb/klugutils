@@ -6,6 +6,8 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [3.11.1] — 2026-11-20
+
 ### Changed
 
 - **Builds no longer print Cargo's future-incompatibility notice.** It
