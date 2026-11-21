@@ -29,6 +29,13 @@ pub struct Klug {
     /// Surface no single tenant owns (snapshot as tenant `shared`).
     #[serde(default)]
     pub config: Vec<String>,
+    /// Where `.app` bundles go: the first writable one (default
+    /// `/Applications`, then `~/Applications`). The choice is recorded.
+    pub app_dirs: Option<Vec<String>>,
+    /// Per-product signing identities from before the one certificate that
+    /// no tenant's `old_identity` names (`klug identity show | retire`).
+    #[serde(default)]
+    pub old_identities: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -42,6 +49,22 @@ pub struct Tenant {
     pub install: Vec<String>,
     pub upgrade: Option<Vec<String>>,
     pub build_dirs: Option<Vec<String>>,
+    /// The build `klug migrate` runs in products/<t> before anything moves,
+    /// so every selected product is known to build first. None: its
+    /// installer's own build (which runs before it touches anything) is it.
+    pub build: Option<Vec<String>>,
+    /// The first install on the new layout (default `scripts/install.sh
+    /// --migrate`, the installer contract).
+    pub migrate: Option<Vec<String>>,
+    /// Stale files an installer can leave besides `<bin>.prev`,
+    /// `.<bin>.prev`, `<app>.prev` and `.<app>.prev` (migrate's cleanup).
+    #[serde(default)]
+    pub leftovers: Vec<String>,
+    /// What `klug migrate`'s backup leaves out, relative to each old folder
+    /// (Kludge: `models`, which moves with the folder and can be fetched
+    /// again).
+    #[serde(default)]
+    pub backup_exclude: Vec<String>,
     pub old_identity: Option<String>,
     #[serde(default)]
     pub keychain: Vec<(String, String)>,
@@ -73,6 +96,13 @@ impl Tenant {
             (Some(up), true) => up,
             _ => &self.install,
         }
+    }
+
+    /// The `--migrate` command.
+    pub fn migrate_command(&self) -> Vec<String> {
+        self.migrate
+            .clone()
+            .unwrap_or_else(|| vec!["scripts/install.sh".to_string(), "--migrate".to_string()])
     }
 
     pub fn build_dirs(&self) -> Vec<String> {
@@ -109,8 +139,14 @@ impl Manifest {
                     "klug.toml: tenant {name} needs `version` and `install`"
                 ));
             }
-            if t.upgrade.as_ref().is_some_and(|u| u.is_empty()) {
-                return Err(format!("klug.toml: tenant {name} has an empty `upgrade`"));
+            for (field, cmd) in [
+                ("upgrade", &t.upgrade),
+                ("build", &t.build),
+                ("migrate", &t.migrate),
+            ] {
+                if cmd.as_ref().is_some_and(|c| c.is_empty()) {
+                    return Err(format!("klug.toml: tenant {name} has an empty `{field}`"));
+                }
             }
             for dep in t.requires.keys() {
                 if !self.tenant.contains_key(dep) {
@@ -138,6 +174,39 @@ impl Manifest {
             }
         }
         Ok(())
+    }
+
+    /// The one signing identity (`[klug] identity`, default
+    /// `klugutils-codesign`).
+    pub fn identity(&self) -> String {
+        self.klug
+            .identity
+            .clone()
+            .unwrap_or_else(|| "klugutils-codesign".to_string())
+    }
+
+    /// The candidate app folders, in order.
+    pub fn app_dirs(&self) -> Vec<String> {
+        self.klug
+            .app_dirs
+            .clone()
+            .unwrap_or_else(|| vec!["/Applications".to_string(), "~/Applications".to_string()])
+    }
+
+    /// Every old per-product identity klug.toml knows: each tenant's
+    /// `old_identity`, then `[klug] old_identities`, without repeats.
+    pub fn old_identities(&self) -> Vec<String> {
+        let mut v: Vec<String> = Vec::new();
+        let names = self.names();
+        let tenants = names
+            .iter()
+            .filter_map(|n| self.tenant[n].old_identity.clone());
+        for id in tenants.chain(self.klug.old_identities.iter().cloned()) {
+            if !v.contains(&id) {
+                v.push(id);
+            }
+        }
+        v
     }
 
     /// Every tenant, in `order` (then by name).
@@ -205,7 +274,21 @@ mod tests {
                 "ply", "kludge", "issei", "tatami", "ermine", "yoink", "pluck"
             ]
         );
-        assert_eq!(m.get("ply").unwrap().pin(), "3.5.1");
+        // The pins move with every release; each is a plain x.y.z.
+        for n in m.names() {
+            assert!(
+                crate::util::parse_version(m.get(&n).unwrap().pin()).is_some(),
+                "{n}"
+            );
+        }
+        // Both layouts are named, so snapshot and verify work before and
+        // after `klug migrate`.
+        let ply = m.get("ply").unwrap();
+        assert!(ply.config.iter().any(|c| c == "~/.ply"));
+        assert!(ply.config.iter().any(|c| c == "$KLUG_HOME/data/ply"));
+        assert_eq!(ply.apps, ["$APP_DIR/Plyterm.app"]);
+        assert_eq!(m.app_dirs(), ["/Applications", "~/Applications"]);
+        assert!(m.old_identities().contains(&"hoarder-codesign".to_string()));
         assert!(!m.get("tatami").unwrap().allowed_on("linux"));
         assert_eq!(m.get("ermine").unwrap().build_dirs(), ["target", "bundle"]);
         assert_eq!(m.get("issei").unwrap().build_dirs(), ["target"]);

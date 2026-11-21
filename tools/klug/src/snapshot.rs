@@ -8,7 +8,7 @@
 //! and sizes; nothing inside a store is read) and Keychain items (whether
 //! they exist; never a value).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
@@ -16,15 +16,21 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::Ctx;
+use crate::layout;
 use crate::live::version_of;
 use crate::manifest::Manifest;
 use crate::registry::Registry;
-use crate::util::{Result, expand, hostname, now_secs, private_dir, sha256_file, timestamp};
+use crate::util::{Result, hostname, now_secs, private_dir, sha256_file, tilde, timestamp};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Snapshot {
     pub name: String,
     pub created: String,
+    /// The first registry run whose installs came after this snapshot (the
+    /// migrate run that took it, else the next run); verify expects their
+    /// new versions. Older snapshots lack it.
+    #[serde(default)]
+    pub since_run: Option<i64>,
     pub host: String,
     pub os: String,
     pub entries: Vec<Entry>,
@@ -113,6 +119,56 @@ impl Entry {
             Entry::File { .. } => "file",
             Entry::Dir { .. } => "dir",
             Entry::Keychain { .. } => "keychain",
+        }
+    }
+
+    /// Whether the thing was there.
+    pub fn exists(&self) -> bool {
+        match self {
+            Entry::Binary { exists, .. }
+            | Entry::App { exists, .. }
+            | Entry::Agent { exists, .. }
+            | Entry::Systemd { exists, .. }
+            | Entry::Socket { exists, .. }
+            | Entry::File { exists, .. }
+            | Entry::Dir { exists, .. }
+            | Entry::Keychain { exists, .. } => *exists,
+        }
+    }
+
+    /// The klug.toml path of a socket, file or folder entry.
+    pub fn moveable_path(&self) -> Option<&str> {
+        match self {
+            Entry::Socket { path, .. } | Entry::File { path, .. } | Entry::Dir { path, .. } => {
+                Some(path)
+            }
+            _ => None,
+        }
+    }
+
+    fn tenant(&self) -> &str {
+        match self {
+            Entry::Binary { tenant, .. }
+            | Entry::App { tenant, .. }
+            | Entry::Agent { tenant, .. }
+            | Entry::Systemd { tenant, .. }
+            | Entry::Socket { tenant, .. }
+            | Entry::File { tenant, .. }
+            | Entry::Dir { tenant, .. }
+            | Entry::Keychain { tenant, .. } => tenant,
+        }
+    }
+
+    /// What verify matches entries by: [`key`](Self::key), except that a
+    /// config path is one entry whether it is a file, a folder or missing
+    /// (a missing path is recorded as a file; `data/<t>` appears as a
+    /// folder).
+    pub fn match_key(&self) -> String {
+        match self {
+            Entry::File { tenant, path, .. } | Entry::Dir { tenant, path, .. } => {
+                format!("{tenant} config {path}")
+            }
+            _ => self.key(),
         }
     }
 
@@ -217,6 +273,17 @@ fn dir_entry(tenant: &str, shown: &str, path: &Path) -> Entry {
     }
 }
 
+fn socket_entry(tenant: &str, shown: &str, path: &Path) -> Entry {
+    Entry::Socket {
+        tenant: tenant.to_string(),
+        path: shown.to_string(),
+        exists: path
+            .symlink_metadata()
+            .map(|m| m.file_type().is_socket())
+            .unwrap_or(false),
+    }
+}
+
 fn config_entry(tenant: &str, shown: &str, path: &Path) -> Entry {
     if path.is_dir() {
         return dir_entry(tenant, shown, path);
@@ -234,9 +301,11 @@ fn config_entry(tenant: &str, shown: &str, path: &Path) -> Entry {
 /// The surface as it is now, for the selected tenants (and `[klug] config`).
 pub fn take(ctx: &Ctx, m: &Manifest, reg: &Registry) -> Result<Vec<Entry>> {
     let mac = ctx.os == "macos";
+    let (app_dir, _) = layout::app_dir(ctx, m, reg);
+    let expand = |p: &str| layout::path(ctx, p, &app_dir);
     let mut entries = Vec::new();
     for p in &m.klug.config {
-        entries.push(config_entry("shared", p, &expand(p, &ctx.home)));
+        entries.push(config_entry("shared", p, &expand(p)));
     }
     for name in m.names() {
         let t = m.get(&name)?;
@@ -247,7 +316,7 @@ pub fn take(ctx: &Ctx, m: &Manifest, reg: &Registry) -> Result<Vec<Entry>> {
         }
         let tenant = name.as_str();
         for b in &t.binaries {
-            let path = expand(b, &ctx.home);
+            let path = expand(b);
             let lmd = path.symlink_metadata().ok();
             let link = lmd
                 .as_ref()
@@ -281,11 +350,13 @@ pub fn take(ctx: &Ctx, m: &Manifest, reg: &Registry) -> Result<Vec<Entry>> {
         }
         if mac {
             for a in &t.apps {
-                let path = expand(a, &ctx.home);
+                let path = expand(a);
                 let exists = path.is_dir();
                 entries.push(Entry::App {
                     tenant: tenant.to_string(),
-                    path: a.clone(),
+                    // Where it is, not `$APP_DIR/...`: the app folder is
+                    // part of the surface.
+                    path: tilde(&path, &ctx.home),
                     exists,
                     version: if exists { app_version(&path) } else { None },
                     signature: if exists {
@@ -297,7 +368,7 @@ pub fn take(ctx: &Ctx, m: &Manifest, reg: &Registry) -> Result<Vec<Entry>> {
             }
             for label in &t.agents {
                 let shown = format!("~/Library/LaunchAgents/{label}.plist");
-                let (exists, mode, sha256) = file_facts(&expand(&shown, &ctx.home));
+                let (exists, mode, sha256) = file_facts(&expand(&shown));
                 entries.push(Entry::Agent {
                     tenant: tenant.to_string(),
                     label: label.clone(),
@@ -318,7 +389,7 @@ pub fn take(ctx: &Ctx, m: &Manifest, reg: &Registry) -> Result<Vec<Entry>> {
         } else {
             for unit in &t.systemd {
                 let shown = format!("~/.config/systemd/user/{unit}");
-                let (exists, mode, sha256) = file_facts(&expand(&shown, &ctx.home));
+                let (exists, mode, sha256) = file_facts(&expand(&shown));
                 entries.push(Entry::Systemd {
                     tenant: tenant.to_string(),
                     unit: unit.clone(),
@@ -330,18 +401,10 @@ pub fn take(ctx: &Ctx, m: &Manifest, reg: &Registry) -> Result<Vec<Entry>> {
             }
         }
         for s in &t.sockets {
-            let exists = expand(s, &ctx.home)
-                .symlink_metadata()
-                .map(|m| m.file_type().is_socket())
-                .unwrap_or(false);
-            entries.push(Entry::Socket {
-                tenant: tenant.to_string(),
-                path: s.clone(),
-                exists,
-            });
+            entries.push(socket_entry(tenant, s, &expand(s)));
         }
         for c in &t.config {
-            entries.push(config_entry(tenant, c, &expand(c, &ctx.home)));
+            entries.push(config_entry(tenant, c, &expand(c)));
         }
     }
     Ok(entries)
@@ -379,18 +442,35 @@ pub fn counts(entries: &[Entry]) -> Vec<(&'static str, usize)> {
 }
 
 pub fn snapshot(ctx: &Ctx, out: &mut dyn Write, name: Option<&str>) -> Result<i32> {
-    let w = |e: std::io::Error| e.to_string();
-    let now = now_secs();
     let name = name
         .map(str::to_string)
         .unwrap_or_else(|| format!("before-{}", crate::util::local_date()));
-    check_name(&name)?;
+    write(ctx, out, &name, None)?;
+    Ok(0)
+}
+
+/// Whether a snapshot of that name is on file.
+pub fn exists(ctx: &Ctx, name: &str) -> bool {
+    snapshots_dir(ctx).join(format!("{name}.json")).is_file()
+}
+
+/// Takes the surface and saves it as `name`, printing a summary line.
+/// `during_run`: the run taking it (migrate), whose installs come after it.
+pub fn write(ctx: &Ctx, out: &mut dyn Write, name: &str, during_run: Option<i64>) -> Result<()> {
+    let w = |e: std::io::Error| e.to_string();
+    let now = now_secs();
+    check_name(name)?;
     let m = Manifest::load(&ctx.repo)?;
     let reg = Registry::open_read(&ctx.klug_home)?;
     let entries = take(ctx, &m, &reg)?;
+    let since_run = match during_run {
+        Some(r) => r,
+        None => reg.last_run()? + 1,
+    };
     let snap = Snapshot {
-        name: name.clone(),
+        name: name.to_string(),
         created: timestamp(now),
+        since_run: Some(since_run),
         host: hostname(),
         os: ctx.os.clone(),
         entries,
@@ -411,10 +491,10 @@ pub fn snapshot(ctx: &Ctx, out: &mut dyn Write, name: Option<&str>) -> Result<i3
         snap.entries.len(),
         summary.join(", "),
         json.len(),
-        crate::util::tilde(&file, &ctx.home)
+        tilde(&file, &ctx.home)
     )
     .map_err(w)?;
-    Ok(0)
+    Ok(())
 }
 
 /// The newest snapshot's name.
@@ -446,10 +526,12 @@ fn short(h: &Option<String>) -> String {
         .unwrap_or_else(|| "none".to_string())
 }
 
-/// Compares one entry. Gone is a failure; appeared is noted.
-fn compare(before: &Entry, now: &Entry, d: &mut Diff) {
+/// Compares one entry. Gone is a failure; appeared is noted. `relaxed`:
+/// klug itself installed this tenant since the snapshot, so a new version
+/// and a rewritten LaunchAgent are expected.
+fn compare(before: &Entry, now: &Entry, relaxed: bool, moved: bool, d: &mut Diff) {
     let key = before.key();
-    let (fails, expect) = changes(before, now);
+    let (fails, expect) = changes(before, now, relaxed, moved);
     d.failures
         .extend(fails.into_iter().map(|f| format!("{key}: {f}")));
     d.expected
@@ -470,9 +552,23 @@ fn existence(e0: bool, e1: bool, fails: &mut Vec<String>, expect: &mut Vec<Strin
 }
 
 /// (failures, expected differences) between two states of one entry.
-fn changes(before: &Entry, now: &Entry) -> (Vec<String>, Vec<String>) {
+/// Whether mode `new` grants nothing `old` didn't (`0644` -> `0600`).
+fn tighter(old: &Option<String>, new: &Option<String>) -> bool {
+    let bits = |m: &Option<String>| m.as_deref().and_then(|m| u32::from_str_radix(m, 8).ok());
+    matches!((bits(old), bits(new)), (Some(o), Some(n)) if n & !o == 0)
+}
+
+/// `moved`: `now` is the same thing at its new place; a tighter mode there
+/// is expected (klug copies recovery.pub with mode 600).
+fn changes(before: &Entry, now: &Entry, relaxed: bool, moved: bool) -> (Vec<String>, Vec<String>) {
     let mut fails: Vec<String> = Vec::new();
     let mut expect: Vec<String> = Vec::new();
+    if before.kind() != now.kind() && !(before.exists() && now.exists()) {
+        // A config path that was missing (recorded as a file) and is now a
+        // folder, or the other way round.
+        existence(before.exists(), now.exists(), &mut fails, &mut expect);
+        return (fails, expect);
+    }
     match (before, now) {
         (
             Entry::Binary {
@@ -501,7 +597,12 @@ fn changes(before: &Entry, now: &Entry) -> (Vec<String>, Vec<String>) {
                 fails.push(format!("link {} -> {}", opt(l0), opt(l1)));
             }
             if v0 != v1 {
-                fails.push(format!("version {} -> {}", opt(v0), opt(v1)));
+                let what = format!("version {} -> {}", opt(v0), opt(v1));
+                if relaxed {
+                    expect.push(format!("{what} (installed by klug)"));
+                } else {
+                    fails.push(what);
+                }
             }
             if h0 != h1 {
                 expect.push(format!("sha256 {} -> {}", short(h0), short(h1)));
@@ -531,10 +632,49 @@ fn changes(before: &Entry, now: &Entry) -> (Vec<String>, Vec<String>) {
                 return (fails, expect);
             }
             if v0 != v1 {
-                fails.push(format!("version {} -> {}", opt(v0), opt(v1)));
+                let what = format!("version {} -> {}", opt(v0), opt(v1));
+                if relaxed {
+                    expect.push(format!("{what} (installed by klug)"));
+                } else {
+                    fails.push(what);
+                }
             }
             if g0 != g1 {
                 expect.push(format!("signature {} -> {}", opt(g0), opt(g1)));
+            }
+        }
+        (
+            Entry::Agent {
+                exists: e0,
+                mode: m0,
+                sha256: h0,
+                ..
+            },
+            Entry::Agent {
+                exists: e1,
+                mode: m1,
+                sha256: h1,
+                ..
+            },
+        ) if relaxed => {
+            // The installer rewrites its own plist (the log path moves).
+            if existence(*e0, *e1, &mut fails, &mut expect) {
+                return (fails, expect);
+            }
+            if m0 != m1 {
+                let what = format!("mode {} -> {}", opt(m0), opt(m1));
+                if moved && tighter(m0, m1) {
+                    expect.push(what);
+                } else {
+                    fails.push(what);
+                }
+            }
+            if h0 != h1 {
+                expect.push(format!(
+                    "rewritten by its installer (sha256 {} -> {})",
+                    short(h0),
+                    short(h1)
+                ));
             }
         }
         (
@@ -583,7 +723,12 @@ fn changes(before: &Entry, now: &Entry) -> (Vec<String>, Vec<String>) {
                 return (fails, expect);
             }
             if m0 != m1 {
-                fails.push(format!("mode {} -> {}", opt(m0), opt(m1)));
+                let what = format!("mode {} -> {}", opt(m0), opt(m1));
+                if moved && tighter(m0, m1) {
+                    expect.push(what);
+                } else {
+                    fails.push(what);
+                }
             }
             if h0 != h1 {
                 fails.push(format!(
@@ -615,7 +760,12 @@ fn changes(before: &Entry, now: &Entry) -> (Vec<String>, Vec<String>) {
                 return (fails, expect);
             }
             if m0 != m1 {
-                fails.push(format!("mode {} -> {}", opt(m0), opt(m1)));
+                let what = format!("mode {} -> {}", opt(m0), opt(m1));
+                if moved && tighter(m0, m1) {
+                    expect.push(what);
+                } else {
+                    fails.push(what);
+                }
             }
             let now: BTreeMap<&str, &DirItem> = i1.iter().map(|i| (i.name.as_str(), i)).collect();
             let was: BTreeMap<&str, &DirItem> = i0.iter().map(|i| (i.name.as_str(), i)).collect();
@@ -648,22 +798,47 @@ fn changes(before: &Entry, now: &Entry) -> (Vec<String>, Vec<String>) {
     (fails, expect)
 }
 
+/// What verify accepts besides rebuilt binaries and new signatures.
+#[derive(Default)]
+pub struct Expect {
+    /// Before-entry key -> the same thing at its new place (`klug migrate`
+    /// moved it): gone from the old path and there at the new one is a move.
+    pub moved: BTreeMap<String, Entry>,
+    /// Tenants klug installed since the snapshot: version changes and
+    /// rewritten LaunchAgents are expected.
+    pub upgraded: BTreeSet<String>,
+}
+
 /// Diffs two surfaces: failures and expected differences.
-fn diff(before: &[Entry], now: &[Entry]) -> Diff {
+fn diff(before: &[Entry], now: &[Entry], x: &Expect) -> Diff {
     let mut d = Diff::default();
-    let now_by: BTreeMap<String, &Entry> = now.iter().map(|e| (e.key(), e)).collect();
-    let before_keys: std::collections::BTreeSet<String> = before.iter().map(|e| e.key()).collect();
+    let now_by: BTreeMap<String, &Entry> = now.iter().map(|e| (e.match_key(), e)).collect();
+    let before_keys: BTreeSet<String> = before.iter().map(|e| e.match_key()).collect();
     for b in before {
-        match now_by.get(&b.key()) {
-            Some(n) => compare(b, n, &mut d),
+        let key = b.key();
+        let relaxed = x.upgraded.contains(b.tenant());
+        let here = now_by.get(&b.match_key()).copied();
+        let moved = x
+            .moved
+            .get(&b.match_key())
+            .filter(|mv| b.exists() && mv.exists() && !here.is_some_and(Entry::exists));
+        if let Some(mv) = moved {
+            d.expected.push(format!(
+                "{key}: moved to {}",
+                mv.moveable_path().unwrap_or("?")
+            ));
+            compare(b, mv, relaxed, true, &mut d);
+            continue;
+        }
+        match here {
+            Some(n) => compare(b, n, relaxed, false, &mut d),
             None => d.failures.push(format!(
-                "{}: no longer checked (klug.toml or selection changed)",
-                b.key()
+                "{key}: no longer checked (klug.toml or selection changed)"
             )),
         }
     }
     for n in now {
-        if !before_keys.contains(&n.key()) {
+        if !before_keys.contains(&n.match_key()) {
             d.expected.push(format!(
                 "{}: not in the snapshot (new in klug.toml)",
                 n.key()
@@ -671,6 +846,43 @@ fn diff(before: &[Entry], now: &[Entry]) -> Diff {
         }
     }
     d
+}
+
+/// For each socket, file or folder in `before` that sits under an old
+/// product folder, the same thing at its new place now.
+fn moved_entries(
+    ctx: &Ctx,
+    m: &Manifest,
+    reg: &Registry,
+    before: &[Entry],
+) -> BTreeMap<String, Entry> {
+    let moves = layout::moves(ctx, m);
+    let (app_dir, _) = layout::app_dir(ctx, m, reg);
+    let mut v = BTreeMap::new();
+    for b in before {
+        let Some(shown) = b.moveable_path() else {
+            continue;
+        };
+        let real = layout::path(ctx, shown, &app_dir);
+        let Some(target) = moves.iter().find_map(|(old, new)| {
+            real.strip_prefix(old).ok().map(|rest| {
+                if rest.as_os_str().is_empty() {
+                    new.clone()
+                } else {
+                    new.join(rest)
+                }
+            })
+        }) else {
+            continue;
+        };
+        let shown_new = tilde(&target, &ctx.home);
+        let e = match b {
+            Entry::Socket { tenant, .. } => socket_entry(tenant, &shown_new, &target),
+            _ => config_entry(b.tenant(), &shown_new, &target),
+        };
+        v.insert(b.match_key(), e);
+    }
+    v
 }
 
 pub fn verify(ctx: &Ctx, out: &mut dyn Write, name: Option<&str>) -> Result<i32> {
@@ -687,7 +899,14 @@ pub fn verify(ctx: &Ctx, out: &mut dyn Write, name: Option<&str>) -> Result<i32>
     let m = Manifest::load(&ctx.repo)?;
     let reg = Registry::open_read(&ctx.klug_home)?;
     let now = take(ctx, &m, &reg)?;
-    let d = diff(&snap.entries, &now);
+    let x = Expect {
+        moved: moved_entries(ctx, &m, &reg, &snap.entries),
+        upgraded: match snap.since_run {
+            Some(r) => reg.installed_since(r)?,
+            None => BTreeSet::new(),
+        },
+    };
+    let d = diff(&snap.entries, &now, &x);
     for e in &d.expected {
         writeln!(out, "  expected  {e}").map_err(w)?;
     }

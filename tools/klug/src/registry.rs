@@ -4,7 +4,7 @@
 //! `user_version`. Before a migration the file is copied to
 //! `registry.db.pre-<old version>`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
@@ -87,6 +87,8 @@ pub struct Step {
     pub from_tree: Option<String>,
     pub to_tree: Option<String>,
     pub result: String,
+    /// Where `klug migrate` archived the tenant's old folders.
+    pub backup_path: Option<String>,
     pub log_path: Option<String>,
     pub seconds: i64,
 }
@@ -144,7 +146,19 @@ impl Registry {
         Ok(Registry { conn })
     }
 
-    fn set_machine(&self, key: &str, value: &str) -> Result<()> {
+    /// A fact about this machine (`app_dir`, `migrate_snapshot`, ...).
+    pub fn machine(&self, key: &str) -> Result<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT value FROM machine WHERE key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sql)
+    }
+
+    pub fn set_machine(&self, key: &str, value: &str) -> Result<()> {
         self.conn
             .execute(
                 "INSERT INTO machine(key, value) VALUES(?1, ?2)
@@ -269,7 +283,7 @@ impl Registry {
             .execute(
                 "INSERT INTO steps(run_id, tenant, from_version, to_version, from_tree,
                     to_tree, result, backup_path, log_path, seconds)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9)",
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     s.run_id,
                     s.tenant,
@@ -278,6 +292,7 @@ impl Registry {
                     s.from_tree,
                     s.to_tree,
                     s.result,
+                    s.backup_path,
                     s.log_path,
                     s.seconds
                 ],
@@ -314,7 +329,7 @@ impl Registry {
             .conn
             .prepare(
                 "SELECT run_id, tenant, from_version, to_version, from_tree, to_tree,
-                        result, log_path, seconds
+                        result, backup_path, log_path, seconds
                  FROM steps WHERE run_id = ?1 ORDER BY rowid",
             )
             .map_err(sql)?;
@@ -328,12 +343,31 @@ impl Registry {
                     from_tree: r.get(4)?,
                     to_tree: r.get(5)?,
                     result: r.get(6)?,
-                    log_path: r.get(7)?,
-                    seconds: r.get::<_, Option<i64>>(8)?.unwrap_or(0),
+                    backup_path: r.get(7)?,
+                    log_path: r.get(8)?,
+                    seconds: r.get::<_, Option<i64>>(9)?.unwrap_or(0),
                 })
             })
             .map_err(sql)?;
         rows.collect::<std::result::Result<_, _>>().map_err(sql)
+    }
+
+    /// The tenants klug installed (an `ok` step of an install, update or
+    /// migrate run; not an adoption) in run `first` and the runs after it.
+    pub fn installed_since(&self, first: i64) -> Result<BTreeSet<String>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT DISTINCT tenant FROM steps WHERE run_id >= ?1 AND result = 'ok'")
+            .map_err(sql)?;
+        let rows = st.query_map(params![first], |r| r.get(0)).map_err(sql)?;
+        rows.collect::<std::result::Result<_, _>>().map_err(sql)
+    }
+
+    /// The newest run's id (0 with none).
+    pub fn last_run(&self) -> Result<i64> {
+        self.conn
+            .query_row("SELECT COALESCE(MAX(id), 0) FROM runs", [], |r| r.get(0))
+            .map_err(sql)
     }
 }
 

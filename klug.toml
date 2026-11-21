@@ -3,14 +3,29 @@
 # A tenant's `tag` is the upstream release the mirror holds; `klug sync`
 # moves it. `requires` are hard minimums klug orders and checks installs by.
 #
-# Paths may start with `~/` (the user's home). Per tenant:
+# Paths may start with `~/` (the user's home), `$KLUG_HOME/` (klug's root:
+# $KLUG_HOME when set, else ~/.klugutils) or `$APP_DIR/` (the app folder:
+# APP_DIR when set, else the one this machine recorded, else the first
+# writable of `app_dirs`). Sockets and config name both layouts, the old
+# folder and `$KLUG_HOME/data/<t>` (docs/plans/klug-migrate.md), so snapshot
+# and verify work before and after `klug migrate`; verify treats a path that
+# moved from the old folder to the new one as expected. Per tenant:
 #   binaries   the commands it installs, where they live (snapshot, hashes)
 #   version    the command whose output names the installed version (the
 #              first x.y.z token is taken, so banners and build hashes are fine)
 #   install    run in products/<t> when the tenant is not installed
 #   upgrade    run in products/<t> when it is
+#   migrate    the first install on the new layout (default
+#              ["scripts/install.sh", "--migrate"])
+#   build      run in products/<t> by `klug migrate`'s preflight, so every
+#              product is known to build before anything moves (the
+#              installer's own build after it is then a no-op)
 #   build_dirs what a build leaves in products/<t>; removed after the install
 #              unless KEEP_BUILD=1 (default ["target"])
+#   leftovers  stale files its installer can leave besides <bin>.prev,
+#              .<bin>.prev, <app>.prev and .<app>.prev (migrate's cleanup)
+#   backup_exclude  what `klug migrate`'s backup leaves out, relative to each
+#              old folder (it still moves with the folder)
 #   keychain   [service, account] items it owns; only their existence is checked
 #   agents     LaunchAgent labels (~/Library/LaunchAgents/<label>.plist)
 #   systemd    systemd user units (~/.config/systemd/user/<unit>), Linux
@@ -32,7 +47,13 @@ identity = "klugutils-codesign"
 moved = ["ply", "kludge", "issei", "tatami", "ermine", "yoink", "pluck"]
 order = ["ply", "kludge", "issei", "tatami", "ermine", "yoink", "pluck"]
 # Shared by every tenant with a store: the recovery recipient (a public key).
-config = ["~/.config/dhishumb/recovery.pub"]
+# `klug migrate` copies it to the root; the old one goes at its cleanup.
+config = ["~/.config/dhishumb/recovery.pub", "$KLUG_HOME/recovery.pub"]
+# Where .app bundles go: the first writable folder. klug records its choice.
+app_dirs = ["/Applications", "~/Applications"]
+# Old signing identities no tenant's old_identity names, for `klug identity
+# show | retire`: Pluck's hoarder helper, and Ply's binaries on the home Mac.
+old_identities = ["hoarder-codesign", "pyre-codesign"]
 
 [tenant.ply]
 upstream = "https://github.com/dhishumb/plyterm.git"
@@ -43,13 +64,14 @@ version = ["~/.local/bin/ply", "--version"]
 install = ["scripts/install.sh"]
 upgrade = ["scripts/install.sh", "--upgrade"]
 build_dirs = ["target", "dist"]                  # dist/Plyterm.app (scripts/macapp.sh)
+build = ["cargo", "build", "--release", "--locked", "--workspace"]
 # Plyterm.app is signed ply-codesign; the binaries use pyre-codesign when that
 # older cert exists (scripts/install.sh step "Default identity"), as on the home Mac.
 old_identity = "ply-codesign"
 keychain = [["dev.dhishumb.ply", "db-key"]]      # crates/ply-daemon/src/keystore.rs
-sockets = ["~/.ply/run/sock"]                    # crates/ply-daemon/src/sock.rs
-config = ["~/.ply/config.toml", "~/.ply"]        # PLY_CONFIG_DIR's default
-apps = ["/Applications/Plyterm.app"]
+sockets = ["~/.ply/run/sock", "$KLUG_HOME/data/ply/run/sock"]   # crates/ply-daemon/src/sock.rs
+config = ["~/.ply/config.toml", "~/.ply", "$KLUG_HOME/data/ply/config.toml", "$KLUG_HOME/data/ply"]
+apps = ["$APP_DIR/Plyterm.app"]
 platforms = ["macos", "linux"]                   # linux: works (Secret Service, else a 0600 key file); docs/linux.md
 
 [tenant.kludge]
@@ -61,10 +83,16 @@ binaries = ["~/.local/bin/kludge", "~/.local/bin/kl"]
 version = ["~/.local/bin/kludge", "--version"]
 install = ["scripts/install.sh"]
 upgrade = ["scripts/install.sh", "--upgrade"]
+# The installer adds the features it recorded (install.json); this checks the
+# default build.
+build = ["cargo", "build", "--release", "--locked"]
+# Its embedding model moves with the folder and `kludge fetch-models` gets it
+# again, so the migrate backup leaves it out.
+backup_exclude = ["models", "slm/out", "slm/base", "slm/venv"]   # ~92 GB of model-building output; it moves with the folder, untouched
 old_identity = "kludge-codesign"
 keychain = [["dev.dhishumb.kludge", "db-key"]]   # crates/kludge-storage/src/key.rs
-sockets = ["~/.kludge/run/server.sock"]          # crates/kludge-core/src/paths.rs
-config = ["~/.kludge"]                           # its config lives in kludge.db
+sockets = ["~/.kludge/run/server.sock", "$KLUG_HOME/data/kludge/run/server.sock"]   # crates/kludge-core/src/paths.rs
+config = ["~/.kludge", "$KLUG_HOME/data/kludge"] # its config lives in kludge.db
 platforms = ["macos"]                            # linux: builds, but no store key off macOS yet; docs/linux.md
 
 [tenant.issei]
@@ -74,9 +102,10 @@ binaries = ["~/.local/bin/issei"]
 version = ["~/.local/bin/issei", "--version"]
 install = ["scripts/install.sh"]
 upgrade = ["scripts/install.sh", "--upgrade"]
+build = ["cargo", "build", "--release", "--locked"]
 old_identity = "issei-codesign"
 keychain = [["dev.dhishumb.issei", "db-key"]]    # src/db/key.rs
-config = ["~/.config/issei"]                     # its settings live in issei.db
+config = ["~/.config/issei", "$KLUG_HOME/data/issei"]   # its settings live in issei.db
 platforms = ["macos"]                            # linux: builds, but no store key off macOS yet; docs/linux.md
 
 [tenant.tatami]
@@ -87,10 +116,15 @@ binaries = ["~/.local/bin/tatami", "~/.local/bin/tatamid"]
 version = ["~/.local/bin/tatami", "--version"]
 install = ["scripts/install.sh"]
 upgrade = ["scripts/install.sh", "--upgrade"]
+build = ["cargo", "build", "--release", "--locked", "-p", "tatamid", "-p", "tatami"]
 old_identity = "tatami-codesign"
 agents = ["com.vgupta.tatami"]
-sockets = ["~/.tatami/run/sock"]                 # crates/tatami-protocol/src/sock.rs
-config = ["~/.config/tatami/config.toml", "~/.config/tatami/keymaps", "~/.local/state/tatami"]
+# Its three old folders become data/tatami/{config,state,run}.
+sockets = ["~/.tatami/run/sock", "$KLUG_HOME/data/tatami/run/sock"]   # crates/tatami-protocol/src/sock.rs
+config = [
+    "~/.config/tatami/config.toml", "~/.config/tatami/keymaps", "~/.local/state/tatami",
+    "$KLUG_HOME/data/tatami/config/config.toml", "$KLUG_HOME/data/tatami/config/keymaps", "$KLUG_HOME/data/tatami/state",
+]
 platforms = ["macos"]                            # macOS only by design
 
 [tenant.ermine]
@@ -106,13 +140,18 @@ version = ["~/.local/bin/ermine", "--version"]
 install = ["scripts/install.sh"]
 upgrade = ["scripts/install.sh", "--upgrade"]
 build_dirs = ["target", "bundle"]
+build = ["cargo", "xtask", "bundle", "--release"]
+leftovers = ["~/.local/lib/.ermine.prev"]        # scripts/install.sh: $LIB_DIR/.ermine.prev
 old_identity = "ermine-codesign"
 # crates/ermine-app/src/store.rs: the store key and the cookie key.
 keychain = [["dev.dhishumb.ermine", "db-key"], ["dev.dhishumb.ermine", "cookies"]]
 # The RPC socket is $TMPDIR/ermine-<uid>/<hash>.sock and exists only while
 # Ermine runs, so it is not part of the surface.
-config = ["~/.ermine/config.toml", "~/.ermine/extras.toml", "~/.ermine"]
-apps = ["/Applications/Ermine.app"]
+config = [
+    "~/.ermine/config.toml", "~/.ermine/extras.toml", "~/.ermine",
+    "$KLUG_HOME/data/ermine/config.toml", "$KLUG_HOME/data/ermine/extras.toml", "$KLUG_HOME/data/ermine",
+]
+apps = ["$APP_DIR/Ermine.app"]
 platforms = ["macos", "linux"]                   # linux: works on X11; needs a Secret Service for its store
 
 [tenant.yoink]
@@ -126,7 +165,8 @@ version = ["~/.cargo/bin/yoink", "--version"]
 # klug removes afterwards. --migrate moves ~/.yoink to data/yoink.
 install = ["scripts/install.sh"]
 upgrade = ["scripts/install.sh", "--upgrade"]
-config = ["~/.yoink"]                            # crates/yoink-desktop/src/storage.rs
+config = ["~/.yoink", "$KLUG_HOME/data/yoink"]  # crates/yoink-desktop/src/storage.rs
+build = ["cargo", "build", "--release", "--locked", "-p", "yoink-desktop"]
 platforms = ["macos", "linux"]                   # linux: works; clipboard copy needs a fix on bare X11
 
 [tenant.pluck]
@@ -138,13 +178,14 @@ version = ["~/.local/bin/pluck", "--version"]
 install = ["scripts/install.sh"]
 upgrade = ["scripts/install.sh", "--upgrade"]
 build_dirs = ["target", "dist"]
+build = ["cargo", "build", "--release", "--locked"]
 old_identity = "pluck-codesign"                  # and hoarder-codesign, which its installer removes
 # src/brand.rs: the data key. Secret values sit under service "Pluck", one
 # account per secret; their names are user data, so they are not listed.
 keychain = [["dev.dhishumb.pluck", "db-key"]]
 agents = ["com.dhishumb.pluck"]
-sockets = ["~/.pluck/pluck.sock"]
-config = ["~/.pluck/config.json", "~/.pluck"]
-apps = ["/Applications/Pluck.app"]
+sockets = ["~/.pluck/pluck.sock", "$KLUG_HOME/data/pluck/pluck.sock"]
+config = ["~/.pluck/config.json", "~/.pluck", "$KLUG_HOME/data/pluck/config.json", "$KLUG_HOME/data/pluck"]
+apps = ["$APP_DIR/Pluck.app"]
 platforms = ["macos"]                            # linux: compiles since e6c2273; no store key, integrations gated; docs/linux.md
 requires = { kludge = ">=8.3.1", issei = ">=3.1.0" }

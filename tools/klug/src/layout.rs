@@ -1,0 +1,238 @@
+//! Where each product's files are, before and after the move to
+//! `<root>/data/<t>` (docs/plans/klug-migrate.md). Every path comes from
+//! `shared/klug-paths`, read through [`PathEnv`] so klug's own HOME and
+//! KLUG_HOME (a scratch dir in tests) are the ones it sees.
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+
+use klug_paths::Product;
+
+use crate::Ctx;
+use crate::manifest::Manifest;
+use crate::registry::Registry;
+use crate::util::expand;
+
+/// The order `klug migrate` moves the products in: simplest first, Pluck
+/// last because it talks to all the others.
+pub const MIGRATE_ORDER: [&str; 7] = [
+    "issei", "kludge", "ermine", "yoink", "tatami", "ply", "pluck",
+];
+
+/// klug-paths' view of the environment: klug's HOME and root, and the
+/// other variables as klug sees them (`Ctx::var`). The password database's
+/// home is never consulted: klug decides no Keychain account.
+pub struct PathEnv<'a>(pub &'a Ctx);
+
+impl klug_paths::Env for PathEnv<'_> {
+    fn var_os(&self, key: &str) -> Option<OsString> {
+        match key {
+            "HOME" => Some(self.0.home.clone().into_os_string()),
+            klug_paths::ROOT_ENV => Some(self.0.klug_home.clone().into_os_string()),
+            _ => self.0.var(key).map(OsString::from),
+        }
+    }
+
+    fn passwd_home(&self) -> Option<PathBuf> {
+        None
+    }
+}
+
+/// The product a tenant name stands for, if it is one of the seven.
+pub fn product(name: &str) -> Option<Product> {
+    Product::ALL.into_iter().find(|p| p.name() == name)
+}
+
+/// One old folder and where it goes under `data/<t>`.
+#[derive(Debug, Clone)]
+pub struct Old {
+    pub path: PathBuf,
+    /// The sub-folder of `data/<t>` it becomes ("" for the folder itself).
+    pub sub: &'static str,
+    /// Data (backed up, and must be gone once migrated), or only a socket
+    /// folder (Tatami's `~/.tatami/run`).
+    pub data: bool,
+}
+
+/// A product's old and new places.
+#[derive(Debug, Clone)]
+pub struct Layout {
+    pub product: Product,
+    pub new: PathBuf,
+    pub old: Vec<Old>,
+}
+
+impl Layout {
+    /// The new path an old one moves to.
+    pub fn target(&self, o: &Old) -> PathBuf {
+        if o.sub.is_empty() {
+            self.new.clone()
+        } else {
+            self.new.join(o.sub)
+        }
+    }
+
+    /// The old data folders that are there now: real folders, not a
+    /// symlink (Ply's `~/.ply -> data/ply` bridge is not an old folder).
+    pub fn present(&self) -> Vec<PathBuf> {
+        self.old
+            .iter()
+            .filter(|o| o.data && is_real_dir(&o.path))
+            .map(|o| o.path.clone())
+            .collect()
+    }
+
+    /// Whether `data/<t>` is a folder.
+    pub fn new_exists(&self) -> bool {
+        is_real_dir(&self.new)
+    }
+
+    /// Moved: the new folder is there and no old data folder is.
+    pub fn migrated(&self) -> bool {
+        self.new_exists() && self.present().is_empty()
+    }
+
+    /// What the backup leaves out: each of klug.toml's `backup_exclude`
+    /// under each old folder.
+    pub fn excludes(&self, rel: &[String]) -> Vec<PathBuf> {
+        self.old
+            .iter()
+            .flat_map(|o| rel.iter().map(|r| o.path.join(r)))
+            .collect()
+    }
+
+    /// Ply's compatibility symlink: the old path when it is a symlink.
+    pub fn old_link(&self) -> Option<PathBuf> {
+        self.old
+            .iter()
+            .find(|o| {
+                o.path
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.file_type().is_symlink())
+            })
+            .map(|o| o.path.clone())
+    }
+}
+
+/// A real directory (not followed through a symlink).
+pub fn is_real_dir(p: &Path) -> bool {
+    p.symlink_metadata().is_ok_and(|m| m.is_dir())
+}
+
+/// The product's layout on this machine; None for a tenant that is not one
+/// of the seven, or when there is no home to put it under.
+pub fn layout(ctx: &Ctx, name: &str) -> Option<Layout> {
+    let p = product(name)?;
+    let env = PathEnv(ctx);
+    let new = klug_paths::new_dir_in(&env, p)?;
+    let old = match p {
+        Product::Tatami => vec![
+            Old {
+                path: klug_paths::tatami_legacy_config_dir_in(&env)?,
+                sub: "config",
+                data: true,
+            },
+            Old {
+                path: klug_paths::tatami_legacy_state_dir_in(&env)?,
+                sub: "state",
+                data: true,
+            },
+            Old {
+                path: klug_paths::tatami_legacy_run_dir_in(&env)?,
+                sub: "run",
+                data: false,
+            },
+        ],
+        _ => vec![Old {
+            path: klug_paths::legacy_dir_in(&env, p)?,
+            sub: "",
+            data: true,
+        }],
+    };
+    Some(Layout {
+        product: p,
+        new,
+        old,
+    })
+}
+
+/// The shared recovery recipient: (old, new).
+pub fn recovery_pub(ctx: &Ctx) -> (Option<PathBuf>, PathBuf) {
+    let env = PathEnv(ctx);
+    (
+        klug_paths::legacy_recovery_pub_in(&env),
+        ctx.klug_home.join(klug_paths::RECOVERY_PUB_FILE),
+    )
+}
+
+/// Every old path and the new one it moves to, for verify: each product's
+/// old folders, and the recovery recipient.
+pub fn moves(ctx: &Ctx, m: &Manifest) -> Vec<(PathBuf, PathBuf)> {
+    let mut v = Vec::new();
+    for n in m.names() {
+        if let Some(l) = layout(ctx, &n) {
+            for o in &l.old {
+                v.push((o.path.clone(), l.target(o)));
+            }
+        }
+    }
+    if let (Some(old), new) = recovery_pub(ctx) {
+        v.push((old, new));
+    }
+    v
+}
+
+/// A klug.toml path: `$KLUG_HOME/x` (the root), `$APP_DIR/x` (the app
+/// folder), `~/x` (the home), else as given.
+pub fn path(ctx: &Ctx, s: &str, app_dir: &Path) -> PathBuf {
+    if let Some(rest) = s.strip_prefix("$KLUG_HOME/") {
+        ctx.klug_home.join(rest)
+    } else if let Some(rest) = s.strip_prefix("$APP_DIR/") {
+        app_dir.join(rest)
+    } else {
+        expand(s, &ctx.home)
+    }
+}
+
+/// Whether this process may write in `dir` (access(2): nothing is written).
+fn writable(dir: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `c` is a valid NUL-terminated path for the call.
+    unsafe { libc::access(c.as_ptr(), libc::W_OK) == 0 }
+}
+
+/// The folder the `.app` bundles go in, and why:
+/// 1. `APP_DIR` when set;
+/// 2. the one this machine recorded (`klug migrate` / `install` record it);
+/// 3. under `KLUG_SCRATCH=1`, `~/Applications` (the scratch home's);
+/// 4. else the first of klug.toml's `app_dirs` that is writable, the last
+///    one (`~/Applications`) when none is.
+pub fn app_dir(ctx: &Ctx, m: &Manifest, reg: &Registry) -> (PathBuf, &'static str) {
+    if let Some(d) = ctx.var("APP_DIR").filter(|d| !d.is_empty()) {
+        return (expand(&d, &ctx.home), "APP_DIR");
+    }
+    if let Ok(Some(d)) = reg.machine("app_dir") {
+        return (PathBuf::from(d), "recorded");
+    }
+    if scratch(ctx) {
+        return (ctx.home.join("Applications"), "KLUG_SCRATCH=1");
+    }
+    let dirs = m.app_dirs();
+    for d in &dirs {
+        let p = expand(d, &ctx.home);
+        if p.is_dir() && writable(&p) {
+            return (p, "writable");
+        }
+    }
+    let last = dirs.last().map(String::as_str).unwrap_or("~/Applications");
+    (expand(last, &ctx.home), "fallback")
+}
+
+/// `KLUG_SCRATCH=1`: a scratch install (ad hoc signing, no launchctl, no
+/// certificate).
+pub fn scratch(ctx: &Ctx) -> bool {
+    ctx.var("KLUG_SCRATCH").as_deref() == Some("1")
+}

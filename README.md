@@ -5,6 +5,22 @@ installer (`klug`) that builds and installs only what changed, keeps track
 of what each machine has in a small SQLite registry, and signs everything
 with one certificate.
 
-Status: phase 0 (scaffold). The plan is [docs/PLAN.md](docs/PLAN.md); the
-manifest is [klug.toml](klug.toml). Until the cutover in phase 6, each tool
-is still developed in its own repo and mirrored here.
+Every product is developed here (since 2026-11-20). The plans are
+[docs/PLAN.md](docs/PLAN.md) and
+[docs/plans/klug-migrate.md](docs/plans/klug-migrate.md); the manifest is
+[klug.toml](klug.toml). Each product keeps its files in
+`~/.klugutils/data/<t>` once migrated, else in its old folder.
+
+Run from this checkout (`./klug help` lists everything):
+
+- `./klug plan migrate`: what `klug migrate` would do on this machine; changes nothing.
+- `./klug migrate`: once per machine. Builds, backs up, snapshots, then moves
+  each product's folder into `~/.klugutils/data/<t>` through its own
+  installer's `--migrate`, verifies, and cleans up. Run it again to carry on
+  after a failure.
+- `./klug update`: upgrades only the products whose code changed. It never
+  pulls; it says when the checkout is behind.
+- `./klug install [products]`: a new machine (it asks which), or one more product.
+- `./klug identity create | show | retire`: the one signing certificate.
+- `./klug backups [list | delete]`: what migrate backed up; delete asks.
+- `./klug status`, `plan`, `history`, `snapshot`, `verify`.

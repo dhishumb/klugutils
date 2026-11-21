@@ -8,11 +8,61 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use crate::Ctx;
+use crate::layout;
 use crate::live::{self, Info};
 use crate::manifest::{Manifest, Tenant};
 use crate::plan::{self, Plan};
 use crate::registry::{Registry, Step, TenantRow};
 use crate::util::{Result, expand, hostname, now_secs, private_dir, tilde};
+
+/// The environment every installer klug runs gets, besides `KLUG=1`:
+/// - `SIGN_IDENTITY`: the one certificate, when it exists (`always_sign`
+///   for migrate: its preflight made sure it does, or KLUG_SCRATCH=1 makes
+///   the installers sign ad hoc anyway);
+/// - `APP_DIR`: the app folder ([`layout::app_dir`]), recorded on the way.
+///
+/// `KLUG_HOME` is never added: a child inherits it when klug was given one
+/// (a scratch run). Setting it for a real run would make every product
+/// treat its real folder as a scratch one (klug_paths::is_real_dir is false
+/// whenever KLUG_HOME is set) and look for a hashed Keychain account
+/// instead of `db-key`.
+pub fn installer_env(
+    ctx: &Ctx,
+    m: &Manifest,
+    reg: &Registry,
+    always_sign: bool,
+) -> Result<Vec<(String, String)>> {
+    let mut env = Vec::new();
+    let identity = m.identity();
+    let sign = always_sign
+        || (ctx.os == "macos"
+            && !layout::scratch(ctx)
+            && ctx
+                .probe
+                .identities()
+                .is_ok_and(|ids| ids.iter().any(|(n, valid)| *n == identity && *valid)));
+    if sign {
+        env.push(("SIGN_IDENTITY".to_string(), identity));
+    }
+    let (app_dir, _) = layout::app_dir(ctx, m, reg);
+    reg.set_machine("app_dir", &app_dir.display().to_string())?;
+    env.push(("APP_DIR".to_string(), app_dir.display().to_string()));
+    Ok(env)
+}
+
+/// Creates `data/<t>` for a product about to be installed for the first
+/// time, so it starts in the new layout; nothing when it already has a
+/// folder, old or new. Returns the folder it made.
+pub fn prepare_new_layout(ctx: &Ctx, name: &str) -> Result<Option<PathBuf>> {
+    let Some(l) = layout::layout(ctx, name) else {
+        return Ok(None);
+    };
+    if l.new_exists() || !l.present().is_empty() || l.old_link().is_some() {
+        return Ok(None);
+    }
+    private_dir(&l.new)?;
+    Ok(Some(l.new))
+}
 
 /// The argv for a step, with a relative script resolved in the tenant's dir.
 fn argv(dir: &Path, cmd: &[String]) -> (PathBuf, Vec<String>) {
@@ -104,9 +154,16 @@ fn tee(
     })
 }
 
-/// Runs one tenant's installer, its output tee'd to `log`. Returns whether it
+/// Runs a tenant's installer (or build) in `dir`, its output tee'd to
+/// `log`, with `extra` set over klug's environment. Returns whether it
 /// exited 0.
-fn run_installer(ctx: &Ctx, dir: &Path, cmd: &[String], log: &Path) -> Result<bool> {
+pub fn run_installer(
+    ctx: &Ctx,
+    dir: &Path,
+    cmd: &[String],
+    log: &Path,
+    extra: &[(String, String)],
+) -> Result<bool> {
     let file = {
         use std::os::unix::fs::OpenOptionsExt;
         std::fs::OpenOptions::new()
@@ -130,6 +187,9 @@ fn run_installer(ctx: &Ctx, dir: &Path, cmd: &[String], log: &Path) -> Result<bo
         .env_remove("CARGO_TARGET_DIR")
         .env("KLUG", "1");
     ctx.child_env(&mut c);
+    for (k, v) in extra {
+        c.env(k, v);
+    }
     let mut child = c
         .spawn()
         .map_err(|e| format!("run {}: {e}", prog.display()))?;
@@ -150,7 +210,7 @@ fn run_installer(ctx: &Ctx, dir: &Path, cmd: &[String], log: &Path) -> Result<bo
 }
 
 /// Removes what the build left in the tenant's dir, unless KEEP_BUILD=1.
-fn clean(ctx: &Ctx, out: &mut dyn Write, name: &str, t: &Tenant, dir: &Path) {
+pub fn clean(ctx: &Ctx, out: &mut dyn Write, name: &str, t: &Tenant, dir: &Path) {
     if ctx.var("KEEP_BUILD").as_deref() == Some("1") {
         let _ = writeln!(out, "  KEEP_BUILD=1: keeping the build in products/{name}");
         return;
@@ -170,7 +230,7 @@ fn clean(ctx: &Ctx, out: &mut dyn Write, name: &str, t: &Tenant, dir: &Path) {
     }
 }
 
-fn record_ok(ctx: &Ctx, reg: &Registry, name: &str, t: &Tenant, version: &str) -> Result<()> {
+pub fn record_ok(ctx: &Ctx, reg: &Registry, name: &str, t: &Tenant, version: &str) -> Result<()> {
     let first = t.binaries.first().map(|b| expand(b, &ctx.home));
     reg.record(&TenantRow {
         name: name.to_string(),
@@ -186,6 +246,72 @@ fn record_ok(ctx: &Ctx, reg: &Registry, name: &str, t: &Tenant, version: &str) -
     })
 }
 
+/// Whether nothing klug knows of is installed here: no tenant answers its
+/// version command and the registry has no install.
+fn nothing_installed(ctx: &Ctx, m: &Manifest, reg: &Registry) -> Result<bool> {
+    for n in m.names() {
+        let t = m.get(&n)?;
+        if live::installed_version(ctx, t).is_some() {
+            return Ok(false);
+        }
+        if reg
+            .tenant(&n)?
+            .is_some_and(|r| r.installed_version.is_some())
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// On a machine with nothing installed: which products, defaulting to the
+/// ones for this platform. None when there is no answer.
+fn choose(ctx: &Ctx, out: &mut dyn Write, m: &Manifest) -> Result<Option<Vec<String>>> {
+    let w = |e: std::io::Error| e.to_string();
+    let defaults: Vec<String> = m
+        .names()
+        .into_iter()
+        .filter(|n| m.tenant[n].allowed_on(&ctx.os))
+        .collect();
+    writeln!(
+        out,
+        "Nothing from klugutils is installed here. For {}: {}",
+        ctx.os,
+        defaults.join(" ")
+    )
+    .map_err(w)?;
+    loop {
+        let Some(a) = ctx.ask(
+            out,
+            "Install which? Enter for all of these, or type names (e.g. `ply pluck`): ",
+        ) else {
+            return Ok(None);
+        };
+        if a.is_empty() {
+            return Ok(Some(defaults));
+        }
+        let picked: Vec<String> = a
+            .split([' ', ','])
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        let bad: Vec<&String> = picked
+            .iter()
+            .filter(|n| !m.tenant.get(*n).is_some_and(|t| t.allowed_on(&ctx.os)))
+            .collect();
+        if bad.is_empty() {
+            return Ok(Some(picked));
+        }
+        writeln!(
+            out,
+            "  not a product for {}: {}",
+            ctx.os,
+            bad.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(" ")
+        )
+        .map_err(w)?;
+    }
+}
+
 pub fn install(ctx: &Ctx, out: &mut dyn Write, only: &[String], dry_run: bool) -> Result<i32> {
     let w = |e: std::io::Error| e.to_string();
     let m = Manifest::load(&ctx.repo)?;
@@ -198,6 +324,18 @@ pub fn install(ctx: &Ctx, out: &mut dyn Write, only: &[String], dry_run: bool) -
         }
         for s in &plan.steps {
             let t = m.get(&s.tenant)?;
+            if !s.upgrade
+                && let Some(l) = layout::layout(ctx, &s.tenant)
+                && !l.new_exists()
+                && l.present().is_empty()
+            {
+                writeln!(
+                    out,
+                    "  first: create {} (a new install starts in the new layout)",
+                    tilde(&l.new, &ctx.home)
+                )
+                .map_err(w)?;
+            }
             let cmd = t.command(s.upgrade);
             writeln!(
                 out,
@@ -221,17 +359,50 @@ pub fn install(ctx: &Ctx, out: &mut dyn Write, only: &[String], dry_run: bool) -
     }
 
     let reg = Registry::open(&ctx.klug_home)?;
-    let plan = plan::make(ctx, &m, &reg, only)?;
+    let mut only = only.to_vec();
+    if only.is_empty() && nothing_installed(ctx, &m, &reg)? {
+        let Some(chosen) = choose(ctx, out, &m)? else {
+            writeln!(out, "klug install: no answer; nothing installed").map_err(w)?;
+            return Ok(1);
+        };
+        for n in m.names() {
+            reg.set_selected(&n, chosen.contains(&n))?;
+        }
+        writeln!(out, "selected: {}", chosen.join(" ")).map_err(w)?;
+        // A new machine starts on the one certificate.
+        if ctx.os == "macos" && !layout::scratch(ctx) {
+            crate::identity::ensure(ctx, out, &m)?;
+        }
+        only = chosen;
+    }
+    let plan = plan::make(ctx, &m, &reg, &only)?;
     show_plan(out, &plan)?;
     if plan.steps.is_empty() {
         return Ok(0);
     }
     let mut command = "install".to_string();
-    for n in only {
+    for n in &only {
         command.push(' ');
         command.push_str(n);
     }
-    let run = reg.start_run(&hostname(), &command)?;
+    let env = installer_env(ctx, &m, &reg, false)?;
+    execute(ctx, out, &m, &reg, &plan, &command, &env)
+}
+
+/// Runs `plan`'s steps through each tenant's installer (`install` or
+/// `upgrade`), recording a run called `command`. The first failure stops it.
+pub fn execute(
+    ctx: &Ctx,
+    out: &mut dyn Write,
+    m: &Manifest,
+    reg: &Registry,
+    plan: &Plan,
+    command: &str,
+    env: &[(String, String)],
+) -> Result<i32> {
+    let w = |e: std::io::Error| e.to_string();
+    let verb = command.split_whitespace().next().unwrap_or("install");
+    let run = reg.start_run(&hostname(), command)?;
     let logs = ctx.klug_home.join("logs").join(run.to_string());
     private_dir(&logs)?;
     writeln!(out, "run {run}: logs in {}", tilde(&logs, &ctx.home)).map_err(w)?;
@@ -252,9 +423,19 @@ pub fn install(ctx: &Ctx, out: &mut dyn Write, only: &[String], dry_run: bool) -
             s.reasons.join("; ")
         )
         .map_err(w)?;
+        if !s.upgrade
+            && let Some(made) = prepare_new_layout(ctx, &s.tenant)?
+        {
+            writeln!(
+                out,
+                "  created {} (the new layout)",
+                tilde(&made, &ctx.home)
+            )
+            .map_err(w)?;
+        }
         out.flush().map_err(w)?;
         let started = Instant::now();
-        let ran = run_installer(ctx, &dir, t.command(s.upgrade), &log);
+        let ran = run_installer(ctx, &dir, t.command(s.upgrade), &log, env);
         let seconds = started.elapsed().as_secs() as i64;
         let after = live::installed_version(ctx, t);
         let failure = match (&ran, &after) {
@@ -274,6 +455,7 @@ pub fn install(ctx: &Ctx, out: &mut dyn Write, only: &[String], dry_run: bool) -
             from_tree: info.row.as_ref().and_then(|r| r.installed_tree.clone()),
             to_tree: Some(info.tree.clone()),
             result: if failure.is_some() { "failed" } else { "ok" }.to_string(),
+            backup_path: None,
             log_path: Some(log.display().to_string()),
             seconds,
         })?;
@@ -295,14 +477,19 @@ pub fn install(ctx: &Ctx, out: &mut dyn Write, only: &[String], dry_run: bool) -
             if !rest.is_empty() {
                 writeln!(out, "  not run: {}", rest.join(" ")).map_err(w)?;
             }
-            writeln!(out, "  `klug install` again carries on from {}", s.tenant).map_err(w)?;
+            writeln!(out, "  `klug {verb}` again carries on from {}", s.tenant).map_err(w)?;
             return Ok(1);
         }
-        record_ok(ctx, &reg, &s.tenant, t, t.pin())?;
+        record_ok(ctx, reg, &s.tenant, t, t.pin())?;
         writeln!(out, "  ok: {} {} ({seconds}s)", s.tenant, t.pin()).map_err(w)?;
     }
     reg.finish_run(run, "ok")?;
-    writeln!(out, "klug: run {run} ok, {total} installed").map_err(w)?;
+    let done = if verb == "update" {
+        "updated"
+    } else {
+        "installed"
+    };
+    writeln!(out, "klug: run {run} ok, {total} {done}").map_err(w)?;
     Ok(0)
 }
 
@@ -360,6 +547,7 @@ pub fn adopt(ctx: &Ctx, out: &mut dyn Write, only: &[String]) -> Result<i32> {
                 from_tree: None,
                 to_tree: row.installed_tree,
                 result: "adopted".to_string(),
+                backup_path: None,
                 log_path: None,
                 seconds: 0,
             })?;

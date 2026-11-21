@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use klug::{Ctx, probe::System};
+use klug::{Ctx, Stdin, probe::System};
 
 /// The klugutils checkout: `KLUG_REPO` (the ./klug shim sets it), else the
 /// nearest directory up from here with klug.toml and products/.
@@ -40,6 +40,8 @@ fn main() {
         probe: Box::new(System),
         echo: true,
         os: std::env::consts::OS.to_string(),
+        isolated: false,
+        answers: Box::new(Stdin),
     };
     let mut out = std::io::stdout();
     let code = klug::run(&args, &ctx, &mut out);

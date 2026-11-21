@@ -2,14 +2,19 @@
 //! a registry of what this machine has, and proves with snapshot/verify that
 //! nothing visible changed. See docs/PLAN.md and docs/klug-phase2.md.
 
+pub mod backups;
+pub mod identity;
 pub mod install;
+pub mod layout;
 pub mod live;
 pub mod manifest;
+pub mod migrate;
 pub mod plan;
 pub mod probe;
 pub mod registry;
 pub mod snapshot;
 pub mod sync;
+pub mod update;
 pub mod util;
 
 use std::io::Write;
@@ -35,17 +40,69 @@ pub struct Ctx {
     pub echo: bool,
     /// `macos` or `linux`.
     pub os: String,
+    /// Only `env` is read, never klug's own environment (tests: the
+    /// developer's XDG_* must not point a path at their real folders).
+    pub isolated: bool,
+    /// Where answers to klug's questions come from (stdin; scripted in tests).
+    pub answers: Box<dyn Answers>,
+}
+
+/// A source of answers, one line each.
+pub trait Answers {
+    /// The next line without its newline; None at the end of input.
+    fn line(&self) -> Option<String>;
+}
+
+/// The terminal.
+pub struct Stdin;
+
+impl Answers for Stdin {
+    fn line(&self) -> Option<String> {
+        let mut s = String::new();
+        match std::io::stdin().read_line(&mut s) {
+            Ok(0) | Err(_) => None,
+            Ok(_) => Some(s.trim_end_matches(['\n', '\r']).to_string()),
+        }
+    }
 }
 
 impl Ctx {
-    /// A variable from `env`, else from klug's environment.
+    /// A variable from `env`, else (unless isolated) from klug's environment.
     pub fn var(&self, key: &str) -> Option<String> {
         self.env
             .iter()
             .rev()
             .find(|(k, _)| k == key)
             .map(|(_, v)| v.clone())
-            .or_else(|| std::env::var(key).ok())
+            .or_else(|| {
+                if self.isolated {
+                    None
+                } else {
+                    std::env::var(key).ok()
+                }
+            })
+    }
+
+    /// Asks `question` and returns the trimmed answer; None at the end of
+    /// input.
+    pub fn ask(&self, out: &mut dyn Write, question: &str) -> Option<String> {
+        let _ = write!(out, "{question}");
+        let _ = out.flush();
+        let a = self.answers.line();
+        if a.is_none() {
+            let _ = writeln!(out);
+        }
+        a.map(|s| s.trim().to_string())
+    }
+
+    /// A y/N question: only `y` or `yes` is a yes.
+    pub fn confirm(&self, out: &mut dyn Write, question: &str) -> bool {
+        matches!(
+            self.ask(out, &format!("{question} [y/N] "))
+                .map(|a| a.to_ascii_lowercase())
+                .as_deref(),
+            Some("y" | "yes")
+        )
     }
 
     pub fn child_env(&self, cmd: &mut Command) {
@@ -65,14 +122,31 @@ usage: klug <command> [args]
   deselect <t...>          leave these tenants alone on this machine
   adopt [t...]             record what is installed when it is the pinned version (runs nothing)
   plan [t...]              what install would do, in order, and why (touches nothing)
+  plan migrate [t...]      what migrate would do on this machine, step by step (touches nothing)
   install [t...] [--dry-run]
-                           run the plan through each tenant's scripts/install.sh
+                           run the plan through each tenant's scripts/install.sh; on a
+                           machine with nothing installed, asks which products first.
+                           A new product starts in <root>/data/<t>
+  migrate [t...] [--allow-untagged]
+                           once per machine: move each installed product's folder into
+                           <root>/data/<t> through its installer's --migrate, after a
+                           build, a backup and a snapshot; run again to carry on
+  update [--fetch] [--dry-run]
+                           upgrade the installed products whose products/<t> changed;
+                           never pulls (--fetch fetches, to say how far behind it is)
+  identity create|show|retire
+                           the one signing certificate, klugutils-codesign, and the
+                           old per-product ones (retire asks before removing any)
+  backups [list|delete [name...]]
+                           the backups migrate made; delete asks about each
   history                  the runs and their steps
   snapshot [name]          record the visible surface (default name before-<date>)
   verify [name]            compare the surface with a snapshot (default the newest)
   sync <t> <tag>           git subtree pull a tenant's tag into products/<t>
 
-environment: KLUG_HOME (default ~/.klugutils), KEEP_BUILD=1 keeps build dirs
+environment: KLUG_HOME (the root, default ~/.klugutils), KEEP_BUILD=1 keeps build
+dirs, APP_DIR (where .app bundles go), KLUG_SCRATCH=1 (scratch installs: ad hoc
+signing, no launchctl, no certificate)
 ";
 
 fn w(e: std::io::Error) -> String {
@@ -88,6 +162,21 @@ pub fn run(args: &[String], ctx: &Ctx, out: &mut dyn Write) -> i32 {
             2
         }
     }
+}
+
+/// Splits `args` into the flags in `known` and the names; any other flag is
+/// an error.
+pub fn flags(args: &[String], known: &[&str]) -> Result<(Vec<String>, Vec<String>)> {
+    let mut set = Vec::new();
+    let mut rest = Vec::new();
+    for a in args {
+        if known.contains(&a.as_str()) {
+            set.push(a.clone());
+        } else {
+            rest.push(a.clone());
+        }
+    }
+    Ok((set, names(&rest)?))
 }
 
 fn names(args: &[String]) -> Result<Vec<String>> {
@@ -132,6 +221,9 @@ fn dispatch(args: &[String], ctx: &Ctx, out: &mut dyn Write) -> Result<i32> {
             select(ctx, out, &ts, cmd == "select")
         }
         "adopt" => install::adopt(ctx, out, &names(rest)?),
+        "plan" if rest.first().map(String::as_str) == Some("migrate") => {
+            migrate::plan_command(ctx, out, &rest[1..])
+        }
         "plan" => {
             let m = Manifest::load(&ctx.repo)?;
             let reg = Registry::open_read(&ctx.klug_home)?;
@@ -144,6 +236,10 @@ fn dispatch(args: &[String], ctx: &Ctx, out: &mut dyn Write) -> Result<i32> {
             let ts: Vec<String> = rest.iter().filter(|a| *a != "--dry-run").cloned().collect();
             install::install(ctx, out, &names(&ts)?, dry)
         }
+        "migrate" => migrate::command(ctx, out, rest),
+        "update" => update::command(ctx, out, rest),
+        "identity" => identity::command(ctx, out, rest),
+        "backups" => backups::command(ctx, out, rest),
         "history" => history(ctx, out),
         "snapshot" | "verify" => {
             let ts = names(rest)?;

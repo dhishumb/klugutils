@@ -187,6 +187,13 @@ They come from the certificate move, which is part of installing. Phase 3 can ru
      5. Keep the old local clone read-only for 30 days, then delete it when you say so.
    - **Finally:** retire Pluck's `upgrade-all.sh`, update installers that refer to their own repo paths, and move duplicated scripts into `shared/`.
 
+### The new commands (klug 0.3.0, wave 3 of docs/plans/klug-migrate.md)
+- `klug plan migrate [t...]`: every step of the migrate on this machine, read-only.
+- `klug migrate [t...] [--allow-untagged]`: detect, preflight (a `klug-*` tag, each product's `build` from klug.toml, disk, the identity, a snapshot), copy recovery.pub, back up each old folder to `backups/migrate-<date>[-n]/<t>.tar`, run each `scripts/install.sh --migrate` (Issei, Kludge, Ermine, Yoink, Tatami, Ply, Pluck; stops at the first failure, a second run carries on), verify, clean up once every installed product is moved.
+- `klug update [--fetch] [--dry-run]`: `--upgrade` for the installed products whose tree changed; never pulls.
+- `klug install [t...]`: asks on an empty machine; a new product starts in `data/<t>`.
+- `klug identity create | show | retire`, `klug backups [list | delete [name...]]`.
+
 ## Risks
 - **Moving certificates resets macOS privacy grants** once per tenant, and asks once per Keychain item. Each installer proves the key before swapping, and the old binary and old certificate stay until the new ones are proven.
 - **The mirror could drift from the originals.** The pre-commit guard and `klug sync`'s check prevent it.

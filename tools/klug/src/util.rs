@@ -242,9 +242,99 @@ pub fn write_private(path: &Path, data: &[u8]) -> Result<()> {
     set_mode(path, 0o600)
 }
 
+/// Every path under `root` (itself first, parents before children) that a
+/// backup keeps: folders, regular files and symlinks (not followed).
+/// Sockets, pipes and devices are left out, and so is anything at or under
+/// a path in `exclude`. Only metadata is read.
+pub fn walk(root: &Path, exclude: &[PathBuf]) -> Result<Vec<(PathBuf, u64)>> {
+    let mut found = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(p) = stack.pop() {
+        if exclude.iter().any(|x| p.starts_with(x)) {
+            continue;
+        }
+        let md = p
+            .symlink_metadata()
+            .map_err(|e| format!("{}: {e}", p.display()))?;
+        let ft = md.file_type();
+        if ft.is_dir() {
+            found.push((p.clone(), 0));
+            let mut kids: Vec<PathBuf> = std::fs::read_dir(&p)
+                .map_err(|e| format!("{}: {e}", p.display()))?
+                .flatten()
+                .map(|e| e.path())
+                .collect();
+            kids.sort();
+            stack.extend(kids.into_iter().rev());
+        } else if ft.is_file() {
+            found.push((p, md.len()));
+        } else if ft.is_symlink() {
+            found.push((p, 0));
+        }
+    }
+    Ok(found)
+}
+
+/// The bytes in regular files under `root` (0 when it is missing).
+pub fn dir_size(root: &Path, exclude: &[PathBuf]) -> u64 {
+    walk(root, exclude)
+        .map(|v| v.iter().map(|(_, n)| n).sum())
+        .unwrap_or(0)
+}
+
+/// `1.2 GB`, `340 KB`, `12 B`.
+pub fn human(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut v = bytes as f64;
+    let mut u = 0;
+    while v >= 1000.0 && u < UNITS.len() - 1 {
+        v /= 1000.0;
+        u += 1;
+    }
+    if u == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{v:.1} {}", UNITS[u])
+    }
+}
+
+/// Free bytes on the file system holding `path` (its nearest existing
+/// ancestor), from `df -Pk`.
+pub fn free_bytes(path: &Path) -> Result<u64> {
+    let mut at = path.to_path_buf();
+    while !at.exists() {
+        if !at.pop() {
+            return Err(format!("no existing folder above {}", path.display()));
+        }
+    }
+    let out = Command::new("df")
+        .arg("-Pk")
+        .arg(&at)
+        .output()
+        .map_err(|e| format!("df: {e}"))?;
+    parse_df(&String::from_utf8_lossy(&out.stdout))
+        .ok_or_else(|| format!("df -Pk {}: no free space in its output", at.display()))
+}
+
+/// The available KB column of `df -Pk`'s second line, in bytes.
+pub fn parse_df(text: &str) -> Option<u64> {
+    let line = text.lines().nth(1)?;
+    let kb: u64 = line.split_whitespace().nth(3)?.parse().ok()?;
+    Some(kb * 1024)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sizes_and_df() {
+        assert_eq!(human(12), "12 B");
+        assert_eq!(human(1_234_567), "1.2 MB");
+        let df = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/disk3s5 971350180 512 400000 50% /System/Volumes/Data\n";
+        assert_eq!(parse_df(df), Some(400_000 * 1024));
+        assert_eq!(parse_df("junk"), None);
+    }
 
     #[test]
     fn versions_from_real_outputs() {
