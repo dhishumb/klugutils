@@ -236,7 +236,7 @@ In `tools/klug`:
 
 ### Wave 4: the scratch-HOME migrate, end to end
 A script `scripts/migrate-e2e.sh`:
-1. builds every product's current release (the tags in klug.toml before wave 2) as debug builds on test keys;
+1. builds every product's new code as debug builds on test keys. **Not the old releases:** they don't know `KLUG_SCRATCH`, so in a scratch HOME they reach the real launchd (Pluck ≤3.33.3 registers `com.dhishumb.pluck` at daemon start; Tatami ≤1.3.7's installer pkills tatamid). The new builds use the old folders while `data/<t>` is absent, which gives the same starting layout. Each product's wave 2 test already covered a store made by its old release where that was safe (Issei 3.2.1);
 2. sets up a scratch HOME the way the home Mac is laid out today, with real data in each store;
 3. runs `klug migrate` with KLUG_SCRATCH=1;
 4. checks every item under Tests that must pass: every store opens from `data/<t>`, Pluck reaches Ply, Kludge, Issei and Tatami, the old folders are gone, the backups exist, and a scratch plyd shell survives;

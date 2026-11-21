@@ -70,7 +70,10 @@ Collected from each product's session when its own repo froze. Each repo is clea
   - Chromium's "Teardown watchdog expired" on quit (cause unknown);
   - CLAUDE.md still says `:prs` (it's `:pr` since 3.2.0). Waiting on your OK.
 - **Pluck:** the 3.32.0 big-level test flakes under heavy load.
-- **Yoink:** 15 clippy suggestions (collapsible ifs and the like).
+- **Yoink:**
+  - 14 clippy suggestions (collapsible ifs and the like);
+  - `cargo audit` reports 3 vulnerabilities and 23 warnings in quick-xml 0.39.4 and webbrowser 0.8.15, both from yoink-mobile (before 1.2.0 too).
+- **Never seen live after the migrate build:** Tatami's real `--migrate` stop, plist reload, ping and rollback (a scratch tatamid would manage the real desktop); every product's real Keychain key proof under `klugutils-codesign`.
 
 ## Kludge (from its session)
 - **Done:** the help fix shipped as kludge-v8.7.0 (0a3b2cc0); see products/kludge/docs/plans/help-one-source.md.
