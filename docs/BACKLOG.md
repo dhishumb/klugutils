@@ -104,6 +104,7 @@ Collected from each product's session when its own repo froze. Each repo is clea
 - **Products' install docs point at their frozen repos** (Ply's README and USER_GUIDE: `gh release download v3.11.1 --repo dhishumb/plyterm`, `git checkout v3.11.1`). They should say `klug install <t>` from klugutils.
 - **Kludge's update check:** install.sh writes `install.json` only when `products/kludge/.git` exists, which never happens in the monorepo.
 - **Kludge's socket-in-folder migrate run** wasn't done in scratch (the path is over 104 bytes under $TMPDIR): `TMPDIR=/tmp ./scripts/test-migrate.sh --socket-in-data-dir`.
+- **Ermine 3.5.0, not verified:** Linux (smoke, install.sh, tests/migrate-scratch.sh on megabox); a release build and real signing; `--migrate` on the real account (`db-key` and the cookie key read before and after); tests/smoke.sh on this build. products/ermine/CLAUDE.md still describes ~/.ermine only.
 
 ## Plans not started
 - Ply: remote attach (docs/plans/remote-attach.md).

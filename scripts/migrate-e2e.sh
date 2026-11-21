@@ -25,7 +25,8 @@
 #      folder in it, KLUG_SCRATCH=1, the real CARGO_HOME and RUSTUP_HOME;
 #   3. the old layout, made by the new binaries while data/<t> is absent,
 #      with real data: an Issei story; a Kludge collection, models/ and slm/
-#      build output, and a server; a Yoink vault with an imported login;
+#      build output, and a server; an Ermine store holding a session (no
+#      Ermine running: it would open a browser window); a Yoink vault with an imported login;
 #      Tatami's state.json, a profile, a keymap and its plist; a Ply session
 #      with a live zsh in a scratch plyd; Pluck history (one item pinned);
 #      the recovery recipient (Issei's test fixture, a public key nobody
@@ -70,7 +71,7 @@ done
 case "$SCENARIO" in a|b|both) ;; *) echo "migrate-e2e: --scenario a|b|both" >&2; exit 2 ;; esac
 
 has_migrate() { grep -q -- '--migrate)' "$WT/products/$1/scripts/install.sh" 2>/dev/null; }
-SETUP_KNOWN=" issei kludge yoink tatami ply pluck "
+SETUP_KNOWN=" issei kludge ermine yoink tatami ply pluck "
 SEL=()
 if [[ -n "$PRODUCTS_ARG" ]]; then
     IFS=', ' read -r -a want <<<"$PRODUCTS_ARG"
@@ -137,6 +138,11 @@ LOGS="$(cd -P "$LOGS" && pwd)"
 for t in cargo rustc rustup rustdoc rustfmt cargo-clippy clippy-driver; do
     [[ -x "$REAL_CARGO_HOME/bin/$t" ]] && ln -s "$REAL_CARGO_HOME/bin/$t" "$T/tools/$t"
 done
+# Ermine's CEF build (cef-dll-sys) runs cmake and ninja.
+for t in cmake ninja; do
+    w="$(command -v "$t" || true)"
+    [[ -n "$w" ]] && ln -s "$w" "$T/tools/$t"
+done
 
 # Nothing of the caller's that could point a product at a real folder or
 # socket (this shell may well run inside the user's Ply).
@@ -163,6 +169,10 @@ export KLUDGE_BIN="$P/kludge/target/debug/kludge"
 export PLY_BIN="$P/ply/target/debug"
 export TATAMI_BIN="$P/tatami/target/debug"
 export PLUCK_BIN="$P/pluck/target/debug/pluck"
+# Ermine's installer takes a whole bundle: a debug one, kept out of bundle/
+# (klug's preflight builds its release bundle there).
+export ERMINE_BUNDLE="$T/ermine-bundle"
+export ERMINE_TEST_KEY=1f2e3d4c5b6a79881f2e3d4c5b6a79881f2e3d4c5b6a79881f2e3d4c5b6a7988
 export PATH="$T/tools:/usr/bin:/bin:/usr/sbin:/sbin"
 
 # --- teardown -------------------------------------------------------------------
@@ -218,6 +228,11 @@ teardown() {
                 security delete-generic-password -s "$svc" -a "$a" >/dev/null 2>&1
             fi
         done
+        # Ermine's cookie key: cookies-<the same hash>.
+        if security find-generic-password -s dev.dhishumb.ermine -a "cookies-${a#db-key-}" >/dev/null 2>&1; then
+            bad "a Keychain item dev.dhishumb.ermine / cookies-${a#db-key-} was made by a scratch run; deleting it"
+            security delete-generic-password -s dev.dhishumb.ermine -a "cookies-${a#db-key-}" >/dev/null 2>&1
+        fi
     done
     ok "Keychain: no item for any of $(sort -u "$ACCOUNTS_FILE" | wc -l | tr -d ' ') scratch accounts (db-key-<hash>; db-key never asked)"
     rm -rf "$T"
@@ -264,6 +279,17 @@ build() {   # build <product> <cargo build args...>
 mkdir -p "$T/bh"
 sel issei && build issei --locked
 sel kludge && build kludge --locked -p kludge-core --bin kludge
+if sel ermine; then
+    t0=$(date +%s)
+    if (cd "$P/ermine" && HOME="$T/bh" cargo xtask bundle) >"$LOGS/build-ermine.log" 2>&1 \
+        && mv "$P/ermine/bundle" "$ERMINE_BUNDLE" && [[ -x "$ERMINE_BUNDLE/Ermine.app/Contents/MacOS/ermine" ]]; then
+        ok "ermine: cargo xtask bundle (debug) ($(($(date +%s) - t0))s), moved to $ERMINE_BUNDLE"
+    else
+        tail -20 "$LOGS/build-ermine.log" | show
+        bad "ermine: cargo xtask bundle"
+        exit 1
+    fi
+fi
 sel yoink && build yoink --locked -p yoink-desktop
 sel tatami && build tatami --locked -p tatamid -p tatami
 sel ply && build ply --locked --workspace
@@ -295,6 +321,7 @@ bins_of() {
     case "$1" in
         issei) echo "$B/issei" ;;
         kludge) echo "$B/kludge" ;;
+        ermine) echo "$B/ermine $B/ermine-cli $APP_DIR/Ermine.app/Contents/MacOS/ermine" ;;
         yoink) echo "$CARGO_INSTALL_ROOT/bin/yoink" ;;
         tatami) echo "$B/tatami $B/tatamid" ;;
         ply) echo "$B/ply $B/plyd $B/ply-ai" ;;
@@ -389,6 +416,20 @@ old_layout() {
             fi
         else
             tail -20 "$SL/kludge-import.log" | show; bad "kludge: http import"
+        fi
+    fi
+
+    if sel ermine; then
+        local e="$HOME/.ermine"
+        mkdir -p "$e/sessions"
+        chmod 700 "$e"
+        printf '# migrate-e2e marker\n[tabs]\nshow = "always"\n' >"$e/config.toml"
+        printf 'current = 0\n\n[[tabs]]\nurl = "https://example.com/kept"\ntitle = "kept"\n' >"$e/sessions/keep.toml"
+        # --upgrade runs `ermine store unlock`, which makes the store and takes the session in.
+        if inst ermine "$SL/ermine-install0.log" --upgrade && [[ -s "$e/store.db" ]]; then
+            ok "ermine: Ermine.app in $APP_DIR, a store holding session keep in ~/.ermine (no Ermine running: a browser window)"
+        else
+            tail -20 "$SL/ermine-install0.log" | show; bad "ermine: old layout"
         fi
     fi
 
@@ -489,6 +530,7 @@ dir_of() {   # dir_of <product> old|new
     case "$1:$2" in
         issei:old) echo "$HOME/.config/issei" ;;
         kludge:old) echo "$HOME/.kludge" ;;
+        ermine:old) echo "$HOME/.ermine" ;;
         yoink:old) echo "$HOME/.yoink" ;;
         tatami:old) echo "$HOME/.local/state/tatami" ;;
         ply:old) echo "$HOME/.ply" ;;
@@ -522,6 +564,14 @@ reads_from() {   # reads_from <product> old|new: its data read back from there
                 grep -qxF "$KLUDGE_MODEL_OLD" <<<"$out" && ok "kludge: model_dir is ~/.kludge/models" || bad "kludge: model_dir: $(grep model_dir <<<"$out")"
             fi
             check "kludge: models/ in $(basename "$(dirname "$d")")/$(basename "$d")" test -f "$d/models/bge-small-en-v1.5/model.onnx"
+            ;;
+        ermine)
+            out="$("$B/ermine" store status --json 2>&1)"
+            note_account "$("$JQ" -r '.account // empty' <<<"$out" 2>/dev/null)"
+            eq "ermine: store status store" "$("$JQ" -r .store <<<"$out" 2>/dev/null)" "$d/store.db"
+            eq "ermine: store status key" "$("$JQ" -r .key <<<"$out" 2>/dev/null)" ok
+            eq "ermine: store status sessions" "$("$JQ" -r .sessions <<<"$out" 2>/dev/null)" 1
+            check "ermine: config.toml in $(basename "$(dirname "$d")")/$(basename "$d")" grep -q 'migrate-e2e marker' "$d/config.toml"
             ;;
         yoink)
             eq "yoink: yoink path" "$("$CARGO_INSTALL_ROOT/bin/yoink" path 2>&1)" "$d/vault.yoink"
