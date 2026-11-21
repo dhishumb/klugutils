@@ -43,6 +43,13 @@ impl Probe for System {
         if !cfg!(target_os = "macos") {
             return Err("no Keychain on this platform".to_string());
         }
+        // A scratch run (KLUG_SCRATCH=1) never asks the login keychain: the
+        // items klug.toml names are the real stores' (`db-key`), which a
+        // scratch HOME doesn't have (its stores' are `db-key-<hash>`), and
+        // a scratch run must not look them up at all.
+        if std::env::var("KLUG_SCRATCH").as_deref() == Ok("1") {
+            return Ok(false);
+        }
         // Attributes only: no -w, no -g, and the output is discarded.
         let status = Command::new("/usr/bin/security")
             .args(["find-generic-password", "-s", service, "-a", account])
