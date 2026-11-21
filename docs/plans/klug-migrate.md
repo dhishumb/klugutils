@@ -155,5 +155,91 @@ Everything runs from the klugutils checkout (`./klug …`). The move of each pro
 - **The model** is Kludge's ONNX embedder. It moves with Kludge's folder, and its path in Kludge's config is rewritten.
 - **Backups** stay until `klug backups delete`.
 
+## Settled while planning the build (2026-11-20)
+These replace the matching points above where they differ.
+- **Sockets stay inside each product's folder** (`data/<t>/run/…`), where they already are today (`~/.ply/run/sock`, `~/.kludge/run/server.sock`, `~/.tatami/run/sock`). They move with the folder, so there's no separate `run/<t>`. `/Users/<40 chars>/.klugutils/data/kludge/run/server.sock` stays under 104 bytes.
+- **Tatami's three folders become one:** `data/tatami/config/` (config.toml, keymaps), `data/tatami/state/` (was `~/.local/state/tatami`: state.json, profiles, desks, log), `data/tatami/run/sock` (was `~/.tatami/run/sock`).
+- **Five products file their Keychain key by folder** (Ply, Kludge, Issei, Pluck, Ermine; see docs/BACKLOG.md). The rule becomes: the account is `db-key` when the folder is the user's real default, **either** the old one **or** `<passwd home>/.klugutils/data/<t>`, and neither the product's own override variable nor `KLUG_HOME` is set. Any other folder gets the hashed account, as today. The real home always comes from the password database, never `$HOME`. `klug-paths` holds this rule once; each product calls it.
+- **The root** is `$KLUG_HOME` when set (klug already reads it), else `$HOME/.klugutils`.
+- **The recovery recipient** is copied, not moved, to `~/.klugutils/recovery.pub` before the first product migrates. The old file is removed only at cleanup, once every product is migrated, because products not yet migrated still read it.
+- **Live references to the old folders are rewritten or bridged:**
+  - LaunchAgent plists that name old paths: Pluck's `com.dhishumb.pluck` (`~/.pluck/launchd.log`) and Tatami's `com.vgupta.tatami` (`~/.local/state/tatami/log/tatamid.log`). Each installer rewrites its own plist.
+  - Kludge's embedding-model folder in its config (`router.embeddings.bundled.model_dir`, stored in kludge.db): the new Kludge binary rewrites any path under the old folder.
+  - **Ply's live shells** source `~/.ply/shell/` and may hold `~/.ply` paths in their environment. Ply's `--migrate` leaves a symlink `~/.ply → ~/.klugutils/data/ply` so they keep working. `klug migrate`'s cleanup removes it only when plyd reports no shell older than the migrate. Otherwise `klug update` retries later and says why it's waiting. A real `~/.ply` folder is never re-created.
+- **Signing:** each installer takes `SIGN_IDENTITY`. Its default is `klugutils-codesign` when that identity exists, else the product's old one, so a Mac that hasn't migrated (the work Mac) installs as before. The products' own knobs (`KLUDGE_CODESIGN_CERT` and the like) still win.
+- **App folder:** each installer that installs a `.app` (Ply, Ermine, Pluck) takes `APP_DIR`, defaulting to `/Applications` when it's writable, else `~/Applications`. Ermine's `ERMINE_APP_DIR` already does this.
+- **Scratch safety:** an install into a scratch HOME must never load or replace the user's real LaunchAgents, never touch `/Applications`, never create a certificate in the login keychain, and never use the real `db-key` accounts. Each installer gets one switch for this: `KLUG_SCRATCH=1` means no launchctl and ad-hoc signing (`-`), with the app folder, bin dir and HOME taken from the environment. The scratch-HOME test sets it.
+- **Versions:** each product gets a minor bump for "reads the new folder, and `--migrate`" (Ply 3.12.0, Kludge 8.8.0, Issei 3.3.0, Tatami 1.4.0, Ermine 3.5.0, Yoink 1.2.0, Pluck 3.34.0). They're tagged only after the scratch-HOME migrate passes.
+
 ## Builder brief
-Not yet: step 1 (development moves in) runs first, then this plan is split into builder briefs per step (klug-paths and the products' path code; `SIGN_IDENTITY` and the app folder; each installer's `--migrate`; klug migrate, update, install, identity, backups delete; the scratch-HOME migrate test), each verified on the real binaries before the next.
+Built in waves, each verified before the next. Builders work in their own git worktree of klugutils, never in `~/source/rust/klugutils` (shared). They leave their changes uncommitted; the session reviews and commits. The standing rules for every wave:
+- never run a bare `ply`, never kill a ply PID (the user's plyd), never talk to the user's Kludge server; scratch runs set HOME, XDG_RUNTIME_DIR, PLY_STATE_DIR, KLUG_HOME and KLUG_SCRATCH=1 to temp dirs;
+- never read or write a Keychain item whose account is exactly `db-key`; scratch Keychain items (`db-key-<hash>`) made by a test are deleted at its end;
+- never install anything into the real HOME, `/Applications` or launchd;
+- each product's gates pass in its own workspace (fmt, clippy `-D warnings`, tests, its audit), with no build warnings on Rust 1.100;
+- delete `target/` and other build folders in the worktree when done.
+
+### Wave 1: `shared/klug-paths`
+A small Rust library at `shared/klug-paths` with no dependencies beyond `libc` and `sha2`, usable by every product as `klug-paths = { path = "../../shared/klug-paths" }` (or the right relative path from a nested crate).
+- `enum Product { Ply, Kludge, Issei, Pluck, Ermine, Yoink, Tatami }`, with `name()`.
+- `root() -> Option<PathBuf>`: `$KLUG_HOME`, else `$HOME/.klugutils`.
+- `new_dir(p)`: `root()/data/<name>`. `legacy_dir(p)`: today's folder (`~/.ply`, `~/.kludge`, `~/.config/issei`, honouring `$XDG_CONFIG_HOME` as Issei does today, `~/.pluck`, `~/.ermine`, `~/.yoink`; for Tatami, the three old folders through separate functions).
+- `data_dir(p)`: `new_dir(p)` when it exists, else `legacy_dir(p)`. The products keep their own env overrides in front of it.
+- `is_real_dir(p, dir, override_set: bool) -> bool`: the Keychain rule above. The real home comes from `getpwuid_r`. It is true only when `override_set` is false, `KLUG_HOME` is unset, and `canonicalize(dir)` equals the canonical legacy default or `<passwd home>/.klugutils/data/<name>`.
+- `key_account(p, base, dir, override_set) -> String`: `base` when real, else `base-<12 hex of sha256(canonical dir)>`. The hash must give exactly what the products compute today (check against each product's existing tests).
+- `recovery_pub()`: `root()/recovery.pub` when it exists, else `~/.config/dhishumb/recovery.pub`.
+- Tests for each function, using an injected home (no reliance on the user's real home), plus the 104-byte socket check with a 40-character home.
+- A README of a few lines.
+
+### Wave 2: each product reads through `klug-paths`, and its installer gets `--migrate`
+One builder per product, in parallel. Pluck also changes how it finds the other products' sockets and files. Per product:
+1. **Paths:** its own data folder, and any other product's paths it reads, go through `klug-paths`. Existing env overrides still win.
+2. **Keychain:** where the product computes its account, it calls `klug_paths::key_account` (Ply, Kludge, Issei, Pluck, Ermine; for Ermine both the `db-key` and the `cookies` accounts). Tests cover:
+   - the real account for both the old and the new folder (injected home);
+   - a hashed account for a scratch folder;
+   - the hash is unchanged for an existing scratch folder.
+   Issei also fixes `real_root()`, which ignores `$XDG_CONFIG_HOME`.
+3. **Installer** (`scripts/install.sh`; Yoink gets one, as small as possible, building `crates/yoink-desktop`):
+   - `SIGN_IDENTITY`, `APP_DIR` and `KLUG_SCRATCH` as settled above;
+   - **`--migrate`:** build first, then:
+     1. stop the product (Ply: plyd's hot-swap, never a kill);
+     2. `rename` the old folder(s) into `data/<t>`;
+     3. rewrite its own references (its LaunchAgent plist; Kludge's model folder; Ply's compatibility symlink);
+     4. install, the same way `--upgrade` does;
+     5. start it;
+     6. check that the store opens with its key and the socket answers.
+   - **On any failure:** stop it, rename back, restore the previous binary or app, start the old one, and exit non-zero with the reason.
+   - **Idempotent:** run again after success, it does nothing to the data; with only the new folder present, it behaves like `--upgrade`.
+4. **Tests:** a scratch-HOME test of `--migrate` for that product (KLUG_SCRATCH=1, a debug build on its test key):
+   - old folder made by the current behaviour, then `--migrate`, then the data is readable from `data/<t>`;
+   - a failure injected after the rename (an env hook such as `KLUG_MIGRATE_FAIL_AFTER=rename`) leaves the old folder and binary in place.
+5. **Release prep:** bump the version and add the CHANGELOG entry. Don't tag.
+
+### Wave 3: klug's commands
+In `tools/klug`:
+- **`klug migrate [products…]`:**
+  - detect what's installed;
+  - preflight (all selected products build; disk space; certificate; `klug snapshot`);
+  - copy recovery.pub;
+  - back up each folder to `backups/migrate-<date>/<t>.tar` (mode 600; Kludge's `models/` excluded);
+  - run each installer's `--migrate` in the order Issei, Kludge, Ermine, Yoink, Tatami, Ply, Pluck, with `SIGN_IDENTITY=klugutils-codesign`, stopping at the first failure;
+  - `klug verify`;
+  - cleanup (empty old folders, `.prev` leftovers, the old recovery.pub once all are migrated, Ply's symlink when safe);
+  - record the run.
+
+  Running it again carries on from where it stopped.
+- **`klug update`:** builds and installs only the products whose `products/<t>` changed since their installed version, with `--upgrade`, then removes the build folders. It never pulls; it says when the checkout is behind origin.
+- **`klug install [products…]`:** with no names on an empty machine, it asks which products (defaulting to the platform's) and installs into the new layout.
+- **`klug identity create | show | retire`:** `klugutils-codesign`. It reuses the products' `codesign-lib.sh` logic, and `retire` removes the old per-product certificates only after asking.
+- **`klug backups [list | delete]`:** delete lists each backup with its size and date, and asks.
+- Unit tests with the existing fake probe, plus `klug plan migrate`, a read-only dry run that prints what would happen.
+
+### Wave 4: the scratch-HOME migrate, end to end
+A script `scripts/migrate-e2e.sh`:
+1. builds every product's current release (the tags in klug.toml before wave 2) as debug builds on test keys;
+2. sets up a scratch HOME the way the home Mac is laid out today, with real data in each store;
+3. runs `klug migrate` with KLUG_SCRATCH=1;
+4. checks every item under Tests that must pass: every store opens from `data/<t>`, Pluck reaches Ply, Kludge, Issei and Tatami, the old folders are gone, the backups exist, and a scratch plyd shell survives;
+5. then repeats with a failure injected at the 4th product, and checks the first three stay migrated, the 4th is back on its old folder and binary, and a second run finishes.
+
+It cleans up every scratch process, Keychain item and folder, and checks `ps` at the end.
