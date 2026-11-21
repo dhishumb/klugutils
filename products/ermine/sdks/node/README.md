@@ -5,7 +5,7 @@ No dependencies. `npm install /path/to/ermine/sdks/node`, or copy `index.js`.
 ```js
 const { connect } = require("ermine-sdk");
 
-const e = await connect();                  // $ERMINE_RPC_SOCKET or the socket for $ERMINE_DIR
+const e = await connect();                  // $ERMINE_RPC_SOCKET or the socket of Ermine's folder
 await e.run(":open -t https://example.com"); // any command line; resolves with its messages
 console.log(await e.eval("document.title"));
 await e.set("tabs.position", "bottom", { temp: true });

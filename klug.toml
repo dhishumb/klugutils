@@ -129,7 +129,7 @@ platforms = ["macos"]                            # macOS only by design
 
 [tenant.ermine]
 upstream = "https://github.com/dhishumb/ermine.git"
-tag = "v3.4.2"
+tag = "v3.5.0"
 # ~/.local/bin/ermine and ermine-cli are launchers into Ermine.app.
 binaries = ["~/.local/bin/ermine", "~/.local/bin/ermine-cli"]
 version = ["~/.local/bin/ermine", "--version"]

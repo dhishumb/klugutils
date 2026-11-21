@@ -154,78 +154,39 @@ fn passphrase_literal(pass: &str) -> Wiped {
 // ---------------------------------------------------------------------------------------
 // Accounts
 
-/// The real store's directory: `.ermine` under the home the password database gives this
-/// uid (not `$HOME`, which a scratch run overrides).
-fn real_dir() -> Option<PathBuf> {
-    let mut buf = vec![0 as libc::c_char; 16 * 1024];
-    let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
-    let mut out: *mut libc::passwd = std::ptr::null_mut();
-    // SAFETY: getpwuid_r writes into `pw` and `buf`, both live and sized as passed.
-    let rc = unsafe {
-        libc::getpwuid_r(
-            libc::getuid(),
-            &mut pw,
-            buf.as_mut_ptr(),
-            buf.len(),
-            &mut out,
-        )
-    };
-    if rc != 0 || out.is_null() || pw.pw_dir.is_null() {
-        return None;
-    }
-    // SAFETY: pw_dir points into `buf`, NUL-terminated by getpwuid_r.
-    let home = unsafe { std::ffi::CStr::from_ptr(pw.pw_dir) };
-    use std::os::unix::ffi::OsStrExt;
-    Some(PathBuf::from(std::ffi::OsStr::from_bytes(home.to_bytes())).join(".ermine"))
-}
-
 /// `dir` with every symlink resolved (`/tmp` is `/private/tmp` on macOS), also before it
 /// exists: its nearest existing ancestor resolved, the rest appended.
 fn canonical(dir: &Path) -> PathBuf {
-    let abs = if dir.is_absolute() {
-        dir.to_path_buf()
-    } else {
-        std::env::current_dir().unwrap_or_default().join(dir)
-    };
-    let mut rest = Vec::new();
-    let mut at = abs.as_path();
-    loop {
-        if let Ok(c) = std::fs::canonicalize(at) {
-            return rest.iter().rev().fold(c, |p, part| p.join(part));
-        }
-        match (at.parent(), at.file_name()) {
-            (Some(parent), Some(name)) => {
-                rest.push(name.to_os_string());
-                at = parent;
-            }
-            _ => return abs,
-        }
-    }
+    klug_paths::canonical(dir)
 }
 
 /// The Keychain account for the store in `dir`: `db-key` for the real one,
-/// `db-key-<12 hex of sha256(canonical dir)>` for any other. Unit tests have no real
-/// directory, so they never name the real account.
+/// `db-key-<12 hex of sha256(canonical dir)>` for any other. The real one is the user's
+/// own folder, old (`~/.ermine`) or new (`~/.klugutils/data/ermine`), under the home the
+/// password database gives this uid, found without `ERMINE_DIR` or `KLUG_HOME` set: the
+/// rule every klugutils product shares (`klug_paths::key_account`). Unit tests have no
+/// real directory, so they never name the real account.
 pub fn account_for(dir: &Path) -> String {
-    let real = if cfg!(test) { None } else { real_dir() };
-    account_rule(dir, real.as_deref())
-}
-
-/// [`account_for`] with the real directory given.
-fn account_rule(dir: &Path, real: Option<&Path>) -> String {
-    named_account(REAL_ACCOUNT, dir, real)
+    named_account(REAL_ACCOUNT, dir)
 }
 
 /// `base` for the real directory, `base-<12 hex of sha256(canonical dir)>` for any other.
-fn named_account(base: &str, dir: &Path, real: Option<&Path>) -> String {
-    use sha2::Digest;
-    let canon = canonical(dir);
-    if real.is_some_and(|r| canonical(r) == canon) {
-        return base.to_string();
+fn named_account(base: &str, dir: &Path) -> String {
+    if cfg!(test) {
+        return klug_paths::hashed_account(base, &canonical(dir));
     }
-    let digest = sha2::Sha256::digest(canon.as_os_str().as_encoded_bytes());
-    let hex: String = digest[..6].iter().map(|b| format!("{b:02x}")).collect();
-    format!("{base}-{hex}")
+    named_account_in(
+        &klug_paths::System,
+        base,
+        dir,
+        std::env::var_os("ERMINE_DIR").is_some(),
+    )
+}
+
+/// [`named_account`] with the environment given, and whether `ERMINE_DIR` is set: a folder
+/// named through it is never the real one, not even `~/.ermine` itself.
+fn named_account_in(env: &dyn klug_paths::Env, base: &str, dir: &Path, dir_set: bool) -> String {
+    klug_paths::key_account_in(env, klug_paths::Product::Ermine, base, dir, dir_set)
 }
 
 /// The account of the login keychain item Chromium keeps the cookie key in (OSCrypt,
@@ -233,11 +194,10 @@ fn named_account(base: &str, dir: &Path, real: Option<&Path>) -> String {
 /// `cookies` for the real directory, `cookies-<12 hex>` for any other, by the store
 /// key's rule.
 pub fn cookie_account(dir: &Path) -> String {
-    let real = if cfg!(test) { None } else { real_dir() };
-    named_account(COOKIE_ACCOUNT, dir, real.as_deref())
+    named_account(COOKIE_ACCOUNT, dir)
 }
 
-/// The cookie key's account for `~/.ermine`.
+/// The cookie key's account for the real directory.
 pub const COOKIE_ACCOUNT: &str = "cookies";
 
 // ---------------------------------------------------------------------------------------
@@ -2214,7 +2174,9 @@ pub mod recovery {
     //! any Mac without this one's Keychain. One shape for every dhishumb product:
     //!
     //! - the recipient (`age1…`) in `$DHISHUMB_RECOVERY_PUB`, else
-    //!   `$HOME/.config/dhishumb/recovery.pub` (unit tests read only the variable);
+    //!   `~/.klugutils/recovery.pub` when it exists, else
+    //!   `$HOME/.config/dhishumb/recovery.pub` (`klug_paths::recovery_pub`; unit tests read
+    //!   only the variable);
     //! - the sealed key at `<data dir>/db-key.age` (0600) with `db-key.age.recipient`
     //!   (0600) naming the recipient it was sealed to (an X25519 stanza does not);
     //! - a status: `sealed` (to the current recipient), `stale` (an old one) or `none`.
@@ -2231,12 +2193,7 @@ pub mod recovery {
         if cfg!(test) {
             return None;
         }
-        std::env::var_os("HOME").map(|h| {
-            PathBuf::from(h)
-                .join(".config")
-                .join("dhishumb")
-                .join("recovery.pub")
-        })
+        klug_paths::recovery_pub()
     }
 
     /// The current recipient, when the file is there and holds one.
@@ -2798,7 +2755,7 @@ pub mod cli {
         }
         if recovery::recipient().is_none() {
             return Err(fail(
-                "store seal: no recovery key (put its public half in ~/.config/dhishumb/recovery.pub)",
+                "store seal: no recovery key (put its public half in ~/.klugutils/recovery.pub)",
             ));
         }
         let path = store_path(dir);
@@ -2989,8 +2946,11 @@ mod tests {
         let dotted = a.0.join(".");
         assert_eq!(account_for(&dotted), acct);
         // Under cfg(test) not even the real directory names the real account.
-        if let Some(real) = real_dir() {
-            assert_ne!(account_for(&real), REAL_ACCOUNT);
+        if let Some(home) = klug_paths::passwd_home() {
+            for real in [home.join(".ermine"), home.join(".klugutils/data/ermine")] {
+                assert_ne!(account_for(&real), REAL_ACCOUNT);
+                assert_ne!(cookie_account(&real), COOKIE_ACCOUNT);
+            }
         }
         assert!(forget_key(&a.0).is_ok());
     }
@@ -3146,27 +3106,76 @@ mod tests {
 
     #[test]
     fn the_account_rule() {
-        let real = Scratch::new("real-home");
+        // The password database's home is injected: nothing here reads the real one.
+        let home = Scratch::new("pw-home");
+        let env = klug_paths::MapEnv::new().with_passwd_home(&home.0);
+        let old = home.0.join(".ermine");
+        let new = home.0.join(".klugutils/data/ermine");
+        // The real directory, old or new, by any path to it and before it exists, is
+        // `db-key` (and `cookies`).
+        for real in [&old, &new] {
+            for made in [false, true] {
+                if made {
+                    std::fs::create_dir_all(real).unwrap();
+                }
+                assert_eq!(named_account_in(&env, REAL_ACCOUNT, real, false), "db-key");
+                assert_eq!(
+                    named_account_in(&env, COOKIE_ACCOUNT, real, false),
+                    "cookies"
+                );
+            }
+            let dotted = real.join(".");
+            assert_eq!(
+                named_account_in(&env, REAL_ACCOUNT, &dotted, false),
+                "db-key"
+            );
+        }
+        // Named through ERMINE_DIR, or with KLUG_HOME set, not even those are real.
+        let scratch_root = klug_paths::MapEnv::new()
+            .with_passwd_home(&home.0)
+            .with_var("KLUG_HOME", home.0.join(".klugutils"));
+        for real in [&old, &new] {
+            let hashed = named_account_in(&env, REAL_ACCOUNT, real, true);
+            assert!(hashed.starts_with("db-key-"), "{hashed}");
+            assert_eq!(
+                named_account_in(&scratch_root, REAL_ACCOUNT, real, false),
+                hashed
+            );
+        }
+        // Everything else has its own account: the hash Ermine has filed scratch keys
+        // under since 2.0 (sha256 of the canonical path, six bytes in hex).
         let other = Scratch::new("other-home");
-        // The real directory (by any path to it) is `db-key`; everything else its own.
-        assert_eq!(account_rule(&real.0, Some(&real.0)), REAL_ACCOUNT);
-        assert_eq!(account_rule(&real.0.join("."), Some(&real.0)), REAL_ACCOUNT);
-        let acct = account_rule(&other.0, Some(&real.0));
+        let acct = named_account_in(&env, REAL_ACCOUNT, &other.0, false);
         use sha2::Digest;
-        let digest = sha2::Sha256::digest(canonical(&other.0).as_os_str().as_encoded_bytes());
+        let canon = std::fs::canonicalize(&other.0).unwrap();
+        let digest = sha2::Sha256::digest(canon.as_os_str().as_encoded_bytes());
         let hex: String = digest[..6].iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(acct, format!("db-key-{hex}"));
+        assert_eq!(acct, account_for(&other.0));
+        assert_eq!(
+            named_account_in(&env, COOKIE_ACCOUNT, &other.0, false),
+            format!("cookies-{hex}")
+        );
+        // A fixed path's hash, written down: it must never change.
+        assert_eq!(
+            named_account_in(
+                &env,
+                REAL_ACCOUNT,
+                Path::new("/nonexistent-ermine/a"),
+                false
+            ),
+            format!("db-key-{}", FIXED_HASH)
+        );
         // A directory that does not exist yet has the account it will have once made
         // (`/tmp` and `/private/tmp` agree).
         let later = other.0.join("not-yet");
-        let before = account_rule(&later, None);
+        let before = account_for(&later);
         std::fs::create_dir(&later).unwrap();
-        assert_eq!(account_rule(&later, None), before);
-        // Unit tests never name the real account, whatever the directory.
-        if let Some(home) = real_dir() {
-            assert_ne!(account_for(&home), REAL_ACCOUNT);
-        }
+        assert_eq!(account_for(&later), before);
     }
+
+    /// sha256("/nonexistent-ermine/a"), its first six bytes.
+    const FIXED_HASH: &str = "f8ca833876d2";
 
     #[test]
     fn the_real_account_refuses_every_test_override() {
@@ -3361,9 +3370,6 @@ mod tests {
             store.strip_prefix("db-key-"),
             "{cookies} / {store}"
         );
-        let real = s.0.join("home/.ermine");
-        assert_eq!(named_account(COOKIE_ACCOUNT, &real, Some(&real)), "cookies");
-        assert_eq!(named_account(REAL_ACCOUNT, &real, Some(&real)), "db-key");
     }
 
     #[test]

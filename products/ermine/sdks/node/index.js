@@ -11,6 +11,7 @@
 
 "use strict";
 
+const fs = require("fs");
 const net = require("net");
 const os = require("os");
 const path = require("path");
@@ -31,8 +32,24 @@ function fnv1a64(buf) {
   return h;
 }
 
+/**
+ * Ermine's home directory, by the browser's rule: $ERMINE_DIR, else
+ * <root>/data/ermine once that folder exists (<root> is $KLUG_HOME, else
+ * $HOME/.klugutils), else $HOME/.ermine.
+ */
 function ermineDir() {
-  return process.env.ERMINE_DIR || path.join(process.env.HOME || "", ".ermine");
+  if (process.env.ERMINE_DIR) return process.env.ERMINE_DIR;
+  const home = process.env.HOME || "";
+  const root = process.env.KLUG_HOME || (home ? path.join(home, ".klugutils") : "");
+  if (root) {
+    const dir = path.join(root, "data", "ermine");
+    try {
+      if (fs.statSync(dir).isDirectory()) return dir;
+    } catch (_) {
+      // not migrated
+    }
+  }
+  return path.join(home, ".ermine");
 }
 
 /** The socket for an Ermine home directory (default: this environment's). */

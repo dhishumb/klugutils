@@ -5,7 +5,7 @@ Pure standard library. `pip install .` here, or copy `ermine.py` next to your sc
 ```python
 import ermine
 
-e = ermine.connect()                       # $ERMINE_RPC_SOCKET or the socket for $ERMINE_DIR
+e = ermine.connect()                       # $ERMINE_RPC_SOCKET or the socket of Ermine's folder
 e.run(":open -t https://example.com")      # any command line; returns its messages
 print(e.eval("document.title"))            # JavaScript in the current tab
 e.set("tabs.position", "bottom", temp=True)

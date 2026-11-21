@@ -82,14 +82,11 @@ pub fn request_quit() {
     send(UserEvent::Quit);
 }
 
-/// Ermine's home directory: `$ERMINE_DIR`, else `~/.ermine`. Holds `config.toml`, the Chromium
-/// profile under `cache/`, logs and sessions (one directory, like `~/.ply` and `~/.kludge`).
+/// Ermine's home directory: `$ERMINE_DIR`, else `~/.klugutils/data/ermine` once that folder
+/// exists, else `~/.ermine` (`ermine_rpc::ermine_dir`, the one rule for the browser and its
+/// clients). Holds `config.toml`, the Chromium profile under `cache/`, logs and sessions.
 pub fn ermine_dir() -> PathBuf {
-    std::env::var_os("ERMINE_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").expect("HOME is set")).join(".ermine")
-        })
+    ermine_rpc::ermine_dir()
 }
 
 /// The home directory holds history, bookmarks, sessions, cookies and the log: it is this
@@ -255,7 +252,8 @@ fn handle_cli_flags() {
             println!(
                 "ermine {VERSION}\n\nusage: ermine [-f] [URL...] [:command ...]\n\n  -f, --foreground  stay attached to the terminal (default: run in the background,\n                    log to ~/.ermine/ermine.log)\n  -V, --version     print the version\n  --check-config    check config.toml and autoconfig.toml (deprecated and unknown\n                    names, bad values and bindings); exit 1 if anything is listed\n  -h, --help        print this help\n  store VERB        the encrypted store (history, sessions): status, export FILE,\n                    import FILE [--replace], seal [--check], recover, unlock\n                    (`ermine store` lists them)\n\n\
                  While Ermine runs, `ermine URL` opens the URL in it.\n\
-                 ERMINE_DIR overrides the home directory (default ~/.ermine).\n\
+                 ERMINE_DIR overrides the home directory (default ~/.klugutils/data/ermine\n\
+                 once it exists, else ~/.ermine).\n\
                  RUST_LOG=ermine=debug traces keys, modes and commands."
             );
             std::process::exit(0);

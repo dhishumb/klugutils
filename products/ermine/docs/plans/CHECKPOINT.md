@@ -4,6 +4,14 @@ Plan: `docs/plans/road-to-1.0.md` (done). Now: 1.1.0, driven by the user's feedb
 
 ## State (2026-11-05)
 
+- **3.5.0** (2026-11-21, built in klugutils, wave 2 of docs/plans/klug-migrate.md):
+  Ermine's folder is `ermine_rpc::ermine_dir` (`ERMINE_DIR`, else
+  `~/.klugutils/data/ermine` once it exists, else `~/.ermine`), the Keychain accounts are
+  `klug_paths::key_account` (a folder named through `ERMINE_DIR` is never the real one, so
+  `install.sh` no longer exports it), `install.sh` has `--migrate`, `SIGN_IDENTITY`,
+  `APP_DIR` and `KLUG_SCRATCH`; `tests/migrate-scratch.sh` needs a debug bundle.
+  Development is in `klugutils/products/ermine` from here; `dhishumb/ermine` is frozen
+  at v3.4.2.
 - **3.4.2** (2026-11-20): the `proc-macro-error2` future-incompat notice is hidden
   (`.cargo/config.toml`), by the user's choice. `age` stays on 0.11: 0.12.1 requires
   `p256` -> `crypto-bigint` 0.5.5 (RUSTSEC-2026-0387), tried and reverted. When that is

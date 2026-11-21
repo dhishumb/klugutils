@@ -9,6 +9,67 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+## [3.5.0] — 2026-11-21
+
+Ermine's files move to `~/.klugutils/data/ermine`, next to the other klugutils products,
+when you run `klug migrate` (or `scripts/install.sh --migrate`). Until then nothing moves:
+a machine that has not migrated keeps `~/.ermine` and works as before.
+
+### Added
+
+- **`scripts/install.sh --migrate`.** It builds, stages and signs the new bundle and has
+  it read the store key first; then it quits a running Ermine as an upgrade does (windows
+  saved), renames `~/.ermine` to `~/.klugutils/data/ermine` (one rename, same disk),
+  installs the bundle, checks from the new folder that the store opens with its key and
+  holds the same visits and sessions and that the cookie key reads as before, and
+  restarts Ermine on its windows. On any failure after the rename it quits the new
+  Ermine, puts the previous bundle back, renames the folder back, restarts the old Ermine
+  and exits 1; nothing is ever killed. It refuses, with nothing changed, when
+  `ERMINE_DIR` is set, when both folders exist, when they are on different disks, when an
+  Ermine still runs on the folder, or when the store's Keychain account is not the plain
+  `db-key`. Run again, or with only the new folder there, it is `--upgrade`. If
+  `config.toml`, `autoconfig.toml` or `extras.toml` name the old folder, it lists the
+  lines and changes none.
+- **The installer's klugutils knobs.** `SIGN_IDENTITY` names the signing identity; without
+  it (and without `ERMINE_CODESIGN_CERT`, which still wins) the default is
+  `klugutils-codesign` when this Mac has that identity, else `ermine-codesign` as before.
+  `APP_DIR` is where `Ermine.app` goes (`ERMINE_APP_DIR`, the old name, still works):
+  `/Applications` when writable, else `~/Applications`. `KLUG_SCRATCH=1` is a scratch-HOME
+  install for tests: ad-hoc signing, no certificate made, never `/Applications` or Launch
+  Services, and it refuses your real home.
+- `tests/migrate-scratch.sh`: `--migrate` in scratch HOMEs on a debug bundle and the test
+  key: a clean run and a second one, a failure injected after the rename and after the
+  install, the refusals, and both again with an Ermine running.
+
+### Changed
+
+- **The home directory rule** (`ermine_rpc::ermine_dir`, one function for the browser,
+  `ermine-cli`, `ermine-extras` and the Rust SDK; the Python and Node SDKs follow it):
+  `$ERMINE_DIR` when set, else `~/.klugutils/data/ermine` once that folder exists
+  (`$KLUG_HOME/data/ermine` with `KLUG_HOME` set), else `~/.ermine`. The RPC socket is
+  named after the directory, so its path changes with the move; every client finds it by
+  the same rule.
+- **The Keychain account rule** is the one all klugutils products share
+  (`shared/klug-paths`): `db-key` and `cookies` for your own directory, `~/.ermine` or
+  `~/.klugutils/data/ermine` under the home the password database gives, and the hashed
+  accounts for any other. The hash is unchanged.
+- The recovery recipient is read from `~/.klugutils/recovery.pub` when it exists, before
+  `~/.config/dhishumb/recovery.pub`; `DHISHUMB_RECOVERY_PUB` still wins.
+- A first install with neither folder there starts in `~/.klugutils/data/ermine`.
+
+### Upgrading
+
+- **`ERMINE_DIR` now always means a scratch directory.** A directory named through
+  `ERMINE_DIR` has the hashed Keychain account, also when it is `~/.ermine` itself. If
+  your shell profile or a launcher of yours sets `ERMINE_DIR=~/.ermine`, remove that line:
+  with it Ermine looks for `db-key-<hash>`, finds no key, and starts with its store
+  closed (no history, no sessions; the statusbar says so, and nothing is overwritten).
+  The installer exported `ERMINE_DIR` itself until 3.4.2 and no longer does.
+- Scripts that compute the RPC socket path themselves must apply the new directory rule
+  (docs/RPC.md); those that use an SDK, `ermine-cli` or `$ERMINE_RPC_SOCKET` need nothing.
+- Paths into `~/.ermine` in your own config (a `startup` script, a userscript path) are
+  not rewritten by `--migrate`; it prints the lines it found.
+
 ## [3.4.2] — 2026-11-20
 
 Builds still ended with one notice that is not Ermine's: `proc-macro-error2` 2.0.1 "will

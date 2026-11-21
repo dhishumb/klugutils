@@ -86,7 +86,8 @@ What that means in practice:
 
 ## Your data on disk
 
-Everything Ermine keeps is in its home directory (`~/.ermine`, or `ERMINE_DIR`): the
+Everything Ermine keeps is in its home directory (`~/.ermine`, or `~/.klugutils/data/ermine`
+once `klug migrate` has moved it there, or `ERMINE_DIR`): the
 config, history, bookmarks, sessions, the log, saved-password exceptions, and Chromium's
 profile under `cache/cef/` (cookies, site storage, the HTTP cache).
 
@@ -306,8 +307,9 @@ plain file and the next start finishes. The log says how many visits and session
 never which.
 
 **The key** is a generic password in your login keychain, service `dev.dhishumb.ermine`,
-account `db-key` (any other home directory, such as `ERMINE_DIR=...`, has its own account
-`db-key-` plus 12 hex digits of the directory's hash). On Linux it is an item of the Secret
+account `db-key` for your own directory (`~/.ermine` or `~/.klugutils/data/ermine`; any other
+home directory, and any named through `ERMINE_DIR=...`, has its own account `db-key-` plus
+12 hex digits of the directory's hash). On Linux it is an item of the Secret
 Service (`secret-tool`, attributes `service` and `account`). There is no key file. The login
 keychain is never synced to iCloud, and macOS asks before it gives the item to another
 program. Without a readable key (no keychain, a locked one, an item that does not open

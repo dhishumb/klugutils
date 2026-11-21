@@ -46,6 +46,7 @@ age = { version = "0.11", default-features = false }
 # The Keychain account of a scratch data directory (sha256 of its path); age needs it too.
 sha2 = "0.10"
 libc.workspace = true
+klug-paths.workspace = true
 adblock.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]

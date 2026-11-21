@@ -8,8 +8,10 @@
 //! 1. `$ERMINE_RPC_SOCKET` if set;
 //! 2. else `<runtime>/ermine-<uid>/<hash>.sock`, where `<runtime>` is `$XDG_RUNTIME_DIR`,
 //!    else `$TMPDIR`, else `/tmp`; `<hash>` is the FNV-1a 64-bit hash (16 lowercase hex
-//!    digits) of the UTF-8 bytes of the Ermine home directory (`$ERMINE_DIR`, else
-//!    `$HOME/.ermine`). One socket per home directory, so test profiles never collide.
+//!    digits) of the UTF-8 bytes of the Ermine home directory ([`ermine_dir`]:
+//!    `$ERMINE_DIR`, else `~/.klugutils/data/ermine` once that folder exists, else
+//!    `$HOME/.ermine`). One socket per home directory, so test profiles never collide;
+//!    the name changes when the folder moves, so every client must find the same folder.
 //!
 //! Error codes: the JSON-RPC standard ones plus `-32000` (a command reported an error;
 //! `data.messages` lists what it said), `-32001` (the browser is not ready yet), `-32002`
@@ -51,13 +53,23 @@ pub fn fnv1a64(bytes: &[u8]) -> u64 {
     h
 }
 
-/// Ermine's home directory as the browser resolves it (`$ERMINE_DIR`, else `~/.ermine`).
+/// Ermine's home directory, for the browser and every client alike:
+///
+/// 1. `$ERMINE_DIR` when set;
+/// 2. else `<root>/data/ermine` once that folder exists, `<root>` being `$KLUG_HOME`, else
+///    `$HOME/.klugutils` (3.5.0, `klug-paths`; `install.sh --migrate` moves the folder);
+/// 3. else `$HOME/.ermine`.
 pub fn ermine_dir() -> PathBuf {
-    std::env::var_os("ERMINE_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".ermine")
-        })
+    ermine_dir_in(&klug_paths::System)
+}
+
+/// [`ermine_dir`] with the environment given.
+pub fn ermine_dir_in(env: &dyn klug_paths::Env) -> PathBuf {
+    if let Some(dir) = env.var_os("ERMINE_DIR") {
+        return PathBuf::from(dir);
+    }
+    klug_paths::data_dir_in(env, klug_paths::Product::Ermine)
+        .unwrap_or_else(|| PathBuf::from(".ermine"))
 }
 
 /// The directory holding the socket (created on demand by the server, mode 0700).
@@ -458,6 +470,46 @@ pub fn messages_of(result: &Value) -> Vec<MessageLine> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_home_directory_rule() {
+        let tmp = std::env::temp_dir().join(format!("ermine-rpc-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let home = tmp.join("home");
+        let env = klug_paths::MapEnv::new().with_var("HOME", &home);
+        // Not migrated: the old folder, whether or not it exists.
+        assert_eq!(ermine_dir_in(&env), home.join(".ermine"));
+        // A `data` folder for another product changes nothing.
+        std::fs::create_dir_all(home.join(".klugutils/data/ply")).unwrap();
+        assert_eq!(ermine_dir_in(&env), home.join(".ermine"));
+        // Migrated: the new folder, even while an old one is still there.
+        std::fs::create_dir_all(home.join(".klugutils/data/ermine")).unwrap();
+        std::fs::create_dir_all(home.join(".ermine")).unwrap();
+        assert_eq!(ermine_dir_in(&env), home.join(".klugutils/data/ermine"));
+        // KLUG_HOME moves the root; an empty one does not.
+        let root = tmp.join("root");
+        let moved = env.clone().with_var("KLUG_HOME", &root);
+        assert_eq!(ermine_dir_in(&moved), home.join(".ermine"));
+        std::fs::create_dir_all(root.join("data/ermine")).unwrap();
+        assert_eq!(ermine_dir_in(&moved), root.join("data/ermine"));
+        let empty = env.clone().with_var("KLUG_HOME", "");
+        assert_eq!(ermine_dir_in(&empty), home.join(".klugutils/data/ermine"));
+        // ERMINE_DIR wins over all of it.
+        let set = moved.with_var("ERMINE_DIR", "/somewhere/else");
+        assert_eq!(ermine_dir_in(&set), PathBuf::from("/somewhere/else"));
+        // No home at all: a relative `.ermine`, as before.
+        assert_eq!(
+            ermine_dir_in(&klug_paths::MapEnv::new()),
+            PathBuf::from(".ermine")
+        );
+        // The socket's name follows the folder.
+        assert_ne!(
+            socket_path_for(&home.join(".ermine")),
+            socket_path_for(&home.join(".klugutils/data/ermine"))
+        );
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
 
     #[test]
     fn peers() {

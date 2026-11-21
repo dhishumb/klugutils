@@ -10,7 +10,11 @@ Every change to this list is called out in `CHANGELOG.md`. `tools/check-interfac
 
 ## Home directory
 
-`~/.ermine/`, or `$ERMINE_DIR`. Not XDG.
+`$ERMINE_DIR` when set, else `~/.klugutils/data/ermine/` once that folder exists
+(`$KLUG_HOME/data/ermine/` with `KLUG_HOME` set; since 3.5.0), else `~/.ermine/`. Not XDG.
+`install.sh --migrate` (`klug migrate`) moves `~/.ermine` there; nothing else does, and a
+machine that has not migrated keeps `~/.ermine`. Where this document and the others say
+`~/.ermine`, they mean this directory.
 
 | Path | What | Written by Ermine |
 |---|---|---|
@@ -309,18 +313,22 @@ promised; `status`'s text is for people.
   a new key or a plain-text store. On Linux the keyring is the Secret Service.
 
 The key is a Keychain generic password, service `dev.dhishumb.ermine`, account `db-key`
-for `~/.ermine` and `db-key-<12 hex of sha256 of the directory's canonical path>` for any
-other home directory. Chromium's cookie key (macOS) is the same service's account `cookies`,
+for the user's own directory and `db-key-<12 hex of sha256 of the directory's canonical
+path>` for any other home directory. The user's own is `~/.ermine` or
+`~/.klugutils/data/ermine` under the home the password database gives (not `$HOME`), found
+with neither `ERMINE_DIR` nor `KLUG_HOME` set: since 3.5.0 a directory named through
+`ERMINE_DIR` has the hashed account, `ERMINE_DIR=~/.ermine` included. `KLUG_HOME` (the klugutils root in
+place of `~/.klugutils`) is read by the shared `klug-paths` crate, for scratch runs. Chromium's cookie key (macOS) is the same service's account `cookies`,
 or `cookies-<the same 12 hex>`. The recovery recipient is read from `$DHISHUMB_RECOVERY_PUB`, else
-`~/.config/dhishumb/recovery.pub`.
+`~/.klugutils/recovery.pub` when it exists (3.5.0), else `~/.config/dhishumb/recovery.pub`.
 
 | Variable | Effect |
 |---|---|
-| `ERMINE_DIR` | the home directory |
+| `ERMINE_DIR` | the home directory (a scratch one: its store key is never the `db-key` account) |
 | `ERMINE_RPC_SOCKET` | the socket path (server and clients) |
 | `ERMINE_FOREGROUND` | stay attached to the terminal, like `-f` |
 | `ERMINE_NEW_INSTANCE` | start a new instance instead of handing the arguments over |
-| `DHISHUMB_RECOVERY_PUB` | the recovery key's public half (`age1...`), in place of `~/.config/dhishumb/recovery.pub` |
+| `DHISHUMB_RECOVERY_PUB` | the recovery key's public half (`age1...`), in place of `~/.klugutils/recovery.pub` and `~/.config/dhishumb/recovery.pub` |
 
 Not promised: `ERMINE_TEST_AUTH`, `ERMINE_TEST_CLIENT_CERT`,
 `ERMINE_TEST_IGNORE_CERT_ERRORS`, `ERMINE_TEST_ENTRA_AUTHORITY`, `ERMINE_AUTH_SERVER_ALLOWLIST`,

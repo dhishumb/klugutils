@@ -84,10 +84,11 @@ first. `./scripts/install.sh --help` prints the options:
 | `SKIP_BUILD=1` | install `bundle/` as it is, without building |
 | `ERMINE_BUNDLE=DIR` | install the bundle in `DIR` (an extracted release tarball: `.`) |
 | `PREFIX=/usr/local` | launchers in `$PREFIX/bin` (Linux: bundle in `$PREFIX/lib`); default `~/.local` |
-| `ERMINE_APP_DIR=~/Applications` | macOS: where `Ermine.app` goes |
+| `APP_DIR=~/Applications` | macOS: where `Ermine.app` goes (default `/Applications` when writable, else `~/Applications`; `ERMINE_APP_DIR` is the old name) |
+| `SIGN_IDENTITY=NAME` | macOS: the signing identity (default `klugutils-codesign` when this Mac has it, else `ermine-codesign`) |
 | `ERMINE_DIR=~/somewhere` | the home directory to create |
 | `ERMINE_SKIP_CODESIGN=1` | macOS: leave the bundle unsigned |
-| `ERMINE_CODESIGN_CERT=NAME` | macOS: sign with this identity instead of `ermine-codesign` |
+| `ERMINE_CODESIGN_CERT=NAME` | macOS: sign with this identity (wins over `SIGN_IDENTITY`) |
 | `ERMINE_FORCE=1` | replace the bundle even though that copy of Ermine is running and could not be restarted |
 | `ERMINE_NO_RESTART=1` | do not restart a running Ermine: stop instead, as before 1.4 |
 
@@ -179,7 +180,9 @@ ERMINE_BUNDLE=. ./scripts/install.sh            # or --upgrade
 
 ## Where your data lives
 
-Everything Ermine keeps is in `~/.ermine/`, or in `$ERMINE_DIR` if you set it: `config.toml`
+Everything Ermine keeps is in `~/.ermine/` (`~/.klugutils/data/ermine/` once
+`install.sh --migrate` or `klug migrate` has moved it, and on a first install since 3.5.0),
+or in `$ERMINE_DIR` if you set it: `config.toml`
 and `autoconfig.toml`, `bookmarks.toml`, `quickmarks`, `store.db` (history and sessions,
 encrypted; the key is in your keychain), `userscripts/`, `greasemonkey/`, `ermine.log`, and
 Chromium's profile (cookies, storage, cache) under `cache/`. It is not XDG. Upgrades never

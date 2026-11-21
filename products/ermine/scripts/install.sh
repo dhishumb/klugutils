@@ -13,7 +13,33 @@
 #   default   Full install: build (or reuse) the release bundle, install it, create
 #             ~/.ermine/ and print the next steps. Safe to re-run.
 #
-#   --upgrade Bundle only: install the bundle and stop. ~/.ermine/ is not touched.
+#   --upgrade Bundle only: install the bundle and stop. Ermine's folder is not touched.
+#
+#   --migrate (3.5.0, klugutils docs/plans/klug-migrate.md; `klug migrate` runs it)
+#             Moves Ermine's folder from ~/.ermine to ~/.klugutils/data/ermine
+#             ($KLUG_HOME/data/ermine) while upgrading:
+#               1. builds, stages and signs the new bundle and proves it reads the store
+#                  key (nothing touched yet);
+#               2. refuses when ERMINE_DIR is set, or when the store's Keychain account is
+#                  not the plain db-key (a hashed account is filed under the folder's
+#                  path, so a moved store would not open);
+#               3. quits a running Ermine as an upgrade does (windows saved to `_upgrade`);
+#               4. renames ~/.ermine to data/ermine (one rename, same disk);
+#               5. installs the bundle as --upgrade does;
+#               6. checks from the new folder: the store opens with its key and holds what
+#                  it held, the cookie key reads as before;
+#               7. restarts Ermine on its windows when it was running, and checks its store.
+#             On any failure after the rename it quits the new Ermine, puts the previous
+#             bundle back, renames the folder back, restarts the old Ermine when it was
+#             running, and exits 1. Run again after a success, or with only data/ermine
+#             there, it is --upgrade. Test hook: KLUG_MIGRATE_FAIL_AFTER=rename|install
+#             fails on purpose.
+#
+# Ermine's folder (config, Chromium profile, store, logs): $ERMINE_DIR when set, else
+# ~/.klugutils/data/ermine once it exists, else ~/.ermine; the rule the browser and its
+# clients apply themselves (crates/ermine-rpc `ermine_dir`). The script exports ERMINE_DIR
+# only when you set it: a folder named through ERMINE_DIR is a scratch one to the Keychain
+# rule (its key is filed under db-key-<hash>, never the real db-key).
 #
 # The new bundle is staged next to the installed one (`.Ermine.app.new`, Linux
 # `.ermine.new`) and signed there, and it must read the store's key before anything else
@@ -48,8 +74,20 @@
 #
 # Overrides:
 #   PREFIX=/usr/local            ./scripts/install.sh   # launcher in /usr/local/bin
-#   ERMINE_APP_DIR=~/Applications ./scripts/install.sh  # macOS: where Ermine.app goes
-#   ERMINE_DIR=~/somewhere       ./scripts/install.sh   # config/profile dir (default ~/.ermine)
+#   APP_DIR=~/Applications       ./scripts/install.sh   # macOS: where Ermine.app goes: default
+#                                                       # /Applications when writable, else
+#                                                       # ~/Applications (ERMINE_APP_DIR, the
+#                                                       # old name, still works)
+#   ERMINE_DIR=~/somewhere       ./scripts/install.sh   # a scratch config/profile dir
+#   SIGN_IDENTITY=name           ./scripts/install.sh   # macOS: the signing identity (default
+#                                                       # klugutils-codesign when it exists,
+#                                                       # else ermine-codesign;
+#                                                       # ERMINE_CODESIGN_CERT wins)
+#   KLUG_SCRATCH=1               ./scripts/install.sh   # a scratch-HOME install (tests): ad-hoc
+#                                                       # signing, no certificate made, never
+#                                                       # /Applications or Launch Services;
+#                                                       # HOME, PREFIX and APP_DIR from the
+#                                                       # environment
 #   ERMINE_SKIP_CODESIGN=1       ./scripts/install.sh   # macOS: leave the bundle unsigned
 #   ERMINE_CODESIGN_CERT=name    ./scripts/install.sh   # macOS: sign with this identity
 #   ERMINE_CODESIGN_KEYCHAIN=f   ./scripts/install.sh   # macOS, tests: keep the identity in this
@@ -60,8 +98,9 @@
 #   ERMINE_TEST_SWAP_ENV='N=V'   ./scripts/install.sh   # tests: environment of the swapped-in
 #                                                       # Ermine only (a store made to fail)
 #
-# macOS signs the bundle with a stable self-signed identity (`ermine-codesign`, created in
-# your login keychain on first run; one password prompt) so that macOS privacy grants such as
+# macOS signs the bundle with a stable self-signed identity (`klugutils-codesign` when
+# `klug identity create` has made it, else `ermine-codesign`, created in your login keychain
+# on first run; one password prompt) so that macOS privacy grants such as
 # Downloads, camera and microphone, and the Keychain item holding the store's key (2.0), keep
 # trusting Ermine across upgrades. Unsigned builds get a fresh identity on every install and
 # are asked again each time. The identity's private key is usable by codesign only (imported
@@ -83,6 +122,7 @@ MODE="full"
 for arg in "$@"; do
     case "$arg" in
         --upgrade) MODE="upgrade" ;;
+        --migrate) MODE="migrate" ;;
         --full)    MODE="full" ;;
         -h|--help)
             sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'
@@ -103,14 +143,44 @@ OS="$(uname -s)"
 PREFIX="${PREFIX:-$HOME/.local}"
 BIN_DIR="$PREFIX/bin"
 LIB_DIR="$PREFIX/lib"
-ERMINE_DIR="${ERMINE_DIR:-$HOME/.ermine}"
-# ermine-cli and the relaunched Ermine find the socket and profile from it.
-export ERMINE_DIR
 
 bold() { printf '\033[1m%s\033[0m\n' "$*"; }
 info() { printf '\033[36m▸\033[0m %s\n' "$*"; }
 ok()   { printf '\033[32m✓\033[0m %s\n' "$*"; }
 warn() { printf '\033[33m⚠\033[0m %s\n' "$*" >&2; }
+
+# KLUG_SCRATCH=1: a scratch-HOME install (klugutils docs/plans/klug-migrate.md). The HOME
+# must be a scratch one: never the home the password database gives this user.
+SCRATCH=0; [[ "${KLUG_SCRATCH:-}" == "1" ]] && SCRATCH=1
+if [[ "$SCRATCH" == "1" ]]; then
+    REAL_HOME="$(/usr/bin/perl -e 'print((getpwuid($<))[7])' 2>/dev/null || true)"
+    if [[ -z "${HOME:-}" || ! -d "$HOME" ]]; then
+        warn "KLUG_SCRATCH=1 needs HOME set to a scratch folder that exists"
+        exit 1
+    fi
+    if [[ -z "$REAL_HOME" || "$HOME" -ef "$REAL_HOME" ]]; then
+        warn "KLUG_SCRATCH=1 with HOME=$HOME: that is your real home (or it cannot be told apart); refused"
+        exit 1
+    fi
+    export KLUG_SCRATCH=1
+fi
+
+# Ermine's folder, by the rule the browser and ermine-cli apply themselves (see the header):
+# DATA_DIR is where it is now. ERMINE_DIR is passed on only when it was given: exported for
+# the default folder it would make that folder a scratch one to the Keychain rule, and the
+# real store would not open (3.5.0).
+OLD_DIR="$HOME/.ermine"
+if [[ -n "${KLUG_HOME:-}" ]]; then KLUG_ROOT="${KLUG_HOME%/}"; else KLUG_ROOT="$HOME/.klugutils"; fi
+NEW_DIR="$KLUG_ROOT/data/ermine"
+DIR_SET=0
+if [[ -n "${ERMINE_DIR:-}" ]]; then
+    DIR_SET=1
+    DATA_DIR="$ERMINE_DIR"
+    export ERMINE_DIR
+else
+    unset ERMINE_DIR
+    if [[ -d "$NEW_DIR" ]]; then DATA_DIR="$NEW_DIR"; else DATA_DIR="$OLD_DIR"; fi
+fi
 
 case "$OS" in
     Darwin|Linux) ;;
@@ -202,7 +272,8 @@ with_timeout() {
     wait "$pid"
 }
 
-# Ask the running Ermine through ermine-cli (ERMINE_DIR picks the socket).
+# Ask the running Ermine through ermine-cli (it finds the folder, and so the socket, by
+# the browser's rule).
 ask_ermine() { with_timeout "${ASK_SECS:-10}" "$SWAP_CLI" "$@"; }
 
 # Whether process $1 runs the executable $2.
@@ -226,11 +297,11 @@ main_pids() {
     done
 }
 
-# The browser process that holds ERMINE_DIR's Chromium profile: its SingletonLock is a
+# The browser process that holds the Chromium profile in DATA_DIR: its SingletonLock is a
 # symlink to "host-pid".
 profile_pid() {
     local lock target
-    for lock in "$ERMINE_DIR/cache/cef/default/SingletonLock" "$ERMINE_DIR/cache/cef/SingletonLock"; do
+    for lock in "$DATA_DIR/cache/cef/default/SingletonLock" "$DATA_DIR/cache/cef/SingletonLock"; do
         if target="$(readlink "$lock" 2>/dev/null)"; then
             echo "${target##*-}"
             return
@@ -375,7 +446,7 @@ swap_out() {
     # Before 2.0 the session is a file; since 2.0 it is in the encrypted store, and the
     # command's own answer (an error exits non-zero) is what tells.
     if ! ask_ermine ':session-save --force --quiet _upgrade' >/dev/null \
-        || [[ ! -f "$ERMINE_DIR/sessions/_upgrade.toml" && ! -f "$ERMINE_DIR/store.db" ]]; then
+        || [[ ! -f "$DATA_DIR/sessions/_upgrade.toml" && ! -f "$DATA_DIR/store.db" ]]; then
         warn "Ermine could not save its windows (session _upgrade); it is left running."
         refuse_if_running "$exe"
         return
@@ -411,10 +482,10 @@ swap_out() {
 
 # Start Ermine ($1) detached from this terminal, as `:restart` does: by path (Launch Services
 # might pick another copy), its own process group, no inherited bundle id, the log in
-# ERMINE_DIR. It loads `_upgrade` instead of the start page and deletes it. Further
+# DATA_DIR. It loads `_upgrade` instead of the start page and deletes it. Further
 # arguments are NAME=VALUE pairs for its environment.
 start_ermine() {
-    local exe="$1" log="$ERMINE_DIR/ermine.log"; shift
+    local exe="$1" log="$DATA_DIR/ermine.log"; shift
     (
         set -m
         # Appended to (Ermine keeps its last hour), and created 0600 if it is new.
@@ -462,7 +533,7 @@ wait_exit() {
 # NAME=VALUE words for the new Ermine's environment, to make its store fail on purpose.
 swap_in() {
     [[ "$SWAPPED" == 1 ]] || return 0
-    local exe="$1" cli="$2" log="$ERMINE_DIR/ermine.log" extra=()
+    local exe="$1" cli="$2" log="$DATA_DIR/ermine.log" extra=()
     if [[ -n "${ERMINE_TEST_SWAP_ENV:-}" ]]; then
         read -r -a extra <<<"$ERMINE_TEST_SWAP_ENV"
     fi
@@ -502,6 +573,14 @@ swap_in() {
     fi
 }
 
+# Register the bundle at $1 with Launch Services (macOS), so `open -a Ermine` and Spotlight
+# resolve to it rather than to a bundle/Ermine.app left in a source tree (same bundle id).
+# Never in a scratch install: Launch Services is the user's.
+register_app() {
+    [[ "$OS" == "Darwin" && "$SCRATCH" != "1" && -x "${LSREGISTER:-}" ]] || return 0
+    "$LSREGISTER" -f "$1" >/dev/null 2>&1 || true
+}
+
 # The new Ermine failed its check after the swap: stop it, put the old bundle ($PREV) back
 # where it was ($1), start the old Ermine on the saved windows, and stop with an error. The
 # new one never read the saved windows (its store did not open), so the old one finds them.
@@ -523,7 +602,7 @@ roll_back() {
     done
     rm -rf "$dest"
     mv "$PREV" "$dest"
-    [[ "$OS" == "Darwin" && -x "${LSREGISTER:-}" ]] && "$LSREGISTER" -f "$dest" >/dev/null 2>&1 || true
+    register_app "$dest"
     start_ermine "$dest/$exe_rel"
     SWAP_CLI="$dest/$cli_rel"
     if wait_answer 30; then
@@ -621,7 +700,26 @@ sign_bundle() {
         info "ERMINE_SKIP_CODESIGN=1: leaving the bundle unsigned"
         return 0
     fi
-    local cert="${ERMINE_CODESIGN_CERT:-ermine-codesign}" kc
+    if [[ "$SCRATCH" == "1" ]]; then
+        # No identity is used or made: the login keychain is the user's.
+        if codesign --force --deep --sign - "$app" 2>/dev/null; then
+            ok "signed ad hoc (KLUG_SCRATCH=1)"
+        else
+            warn "ad-hoc codesign failed; the scratch bundle is unsigned"
+        fi
+        return 0
+    fi
+    # ERMINE_CODESIGN_CERT, else SIGN_IDENTITY (klug passes it), else the one certificate
+    # of all the klugutils products when this Mac has it, else Ermine's own (a Mac that
+    # has not migrated installs as before).
+    local cert="${ERMINE_CODESIGN_CERT:-${SIGN_IDENTITY:-}}" kc
+    if [[ -z "$cert" ]]; then
+        if has_codesign_identity "klugutils-codesign"; then
+            cert="klugutils-codesign"
+        else
+            cert="ermine-codesign"
+        fi
+    fi
     kc="$(codesign_keychain)"
     if ! has_codesign_identity "$cert"; then
         if [[ "$cert" == "ermine-codesign" ]]; then
@@ -639,11 +737,11 @@ sign_bundle() {
         warn "codesign failed; the bundle is installed unsigned"
     fi
 }
-# Whether ERMINE_DIR holds something the store must not lose: a store, a 1.x history or
+# Whether DATA_DIR holds something the store must not lose: a store, a 1.x history or
 # session files.
 has_data() {
-    [[ -s "$ERMINE_DIR/store.db" || -e "$ERMINE_DIR/history.sqlite" ]] && return 0
-    compgen -G "$ERMINE_DIR/sessions/*.toml" >/dev/null 2>&1
+    [[ -s "$DATA_DIR/store.db" || -e "$DATA_DIR/history.sqlite" ]] && return 0
+    compgen -G "$DATA_DIR/sessions/*.toml" >/dev/null 2>&1
 }
 
 # The new build ($1) reads (or, on a first install, makes) the store key, in the
@@ -662,7 +760,7 @@ prove_key() {
     else
         info "the new build reads the store key now (the Secret Service may ask to unlock)…"
     fi
-    out="$(ERMINE_DIR="$ERMINE_DIR" "$exe" store unlock 2>&1)" || status=$?
+    out="$("$exe" store unlock 2>&1)" || status=$?
     [[ -n "$out" ]] && printf '%s\n' "$out" | sed 's/^/    /'
     if [[ "$status" == 0 ]]; then
         ok "the new build reads the store key"
@@ -678,13 +776,245 @@ prove_key() {
     warn "(no history, no sessions) until \`ermine store unlock\` succeeds."
 }
 
+# M. --migrate: ~/.ermine → data/ermine (see the header).
+MIGRATING=0   # 1 from the rename until the last check passed
+MOVED=0       # the folder was renamed into data/ermine
+REPLACED=0    # the new bundle is at DEST (the old one, if any, at PREV)
+BEFORE_STATUS=""
+BEFORE_COOKIES=""
+
+# The string or number field $2 of the flat JSON object $1 (`ermine store … --json`).
+json_field() {
+    printf '%s' "$1" | sed -nE 's/.*"'"$2"'":("(([^"\\]|\\.)*)"|([0-9a-z]+)).*/\2\4/p' | head -n 1
+}
+
+# The device a path is on (its nearest existing ancestor's).
+device_of() {
+    local p="$1"
+    while [[ ! -e "$p" && "$p" != "/" ]]; do p="$(dirname "$p")"; done
+    if [[ "$OS" == "Darwin" ]]; then stat -f %d "$p"; else stat -c %d "$p"; fi
+}
+
+migrate_hook() {
+    if [[ "${KLUG_MIGRATE_FAIL_AFTER:-}" == "$1" ]]; then
+        migrate_fail "KLUG_MIGRATE_FAIL_AFTER=$1 (a test's injected failure)"
+    fi
+}
+
+# Undo a failed --migrate: quit a new Ermine that runs on the moved folder, put the
+# previous bundle back, rename the folder back, restart the old Ermine when swap_out had
+# stopped one, exit 1. Nothing is ever killed: a new Ermine that will not quit keeps the
+# folder where it is, and the message says what to do by hand.
+migrate_fail() {
+    trap - EXIT
+    MIGRATING=0
+    set +e
+    rm -rf "$STAGE"
+    warn "migrate failed: $1"
+    warn "putting Ermine back as it was…"
+    local pid
+    pid="$(profile_pid)"
+    if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+        SWAP_CLI="$DEST/$CLI_REL"
+        ASK_SECS=5 ask_ermine call quit >/dev/null 2>&1
+        if ! wait_exit "$pid" 15; then
+            warn "the new Ermine (pid $pid) did not quit within 15 s and was not killed. Quit it, then:"
+            [[ "$REPLACED" == "1" && -d "$PREV" ]] && warn "    rm -rf '$DEST' && mv '$PREV' '$DEST'"
+            [[ "$MOVED" == "1" ]] && warn "    mv '$NEW_DIR' '$OLD_DIR'"
+            exit 1
+        fi
+        local ticks=0
+        while pgrep -f "^${DEST}/" >/dev/null 2>&1 && (( ticks < 50 )); do
+            sleep 0.1
+            ticks=$((ticks + 1))
+        done
+    fi
+    if [[ "$REPLACED" == "1" && -d "$PREV" ]]; then
+        rm -rf "$DEST"
+        if mv "$PREV" "$DEST"; then
+            ok "put the previous bundle back ($DEST)"
+            register_app "$DEST"
+        else
+            warn "could not put $PREV back at $DEST: do it by hand"
+        fi
+    fi
+    if [[ "$MOVED" == "1" ]]; then
+        if [[ -e "$OLD_DIR" ]]; then
+            warn "$OLD_DIR exists again, so $NEW_DIR was left where it is: move it back by hand"
+            warn "Ermine was not restarted"
+            exit 1
+        fi
+        if mv "$NEW_DIR" "$OLD_DIR"; then
+            ok "renamed $NEW_DIR back to $OLD_DIR"
+            DATA_DIR="$OLD_DIR"
+        else
+            warn "could not rename $NEW_DIR back to $OLD_DIR: do it by hand"
+            exit 1
+        fi
+    fi
+    if [[ "$SWAPPED" == "1" && -x "$DEST/$EXE_REL" ]]; then
+        start_ermine "$DEST/$EXE_REL"
+        SWAP_CLI="$DEST/$CLI_REL"
+        if wait_answer 30; then
+            sleep 2
+            count_windows "$(ask_ermine --json call window.list 2>/dev/null || true)"
+            ok "Ermine ${SWAP_FROM:-?} runs on $DATA_DIR again with $(plural "$SWAP_WINDOWS" window), $(plural "$SWAP_TABS" tab)"
+        else
+            warn "the previous Ermine did not answer within 30 s; start it, and restore its windows"
+            warn "with: ermine ':session-load --force --delete _upgrade'"
+        fi
+    fi
+    warn "nothing was migrated: $1"
+    exit 1
+}
+migrate_exit() {
+    local rc=$?
+    if [[ "$MIGRATING" == "1" ]]; then migrate_fail "the install stopped (exit $rc)"; fi
+    rm -rf "$STAGE"
+}
+
+# The checks that change nothing, before the build is staged; without an old folder
+# --migrate is --upgrade.
+if [[ "$MODE" == "migrate" ]]; then
+    if [[ "$DIR_SET" == "1" ]]; then
+        warn "--migrate moves $OLD_DIR, but ERMINE_DIR is set ($ERMINE_DIR): unset it"
+        exit 1
+    fi
+    if [[ -L "$OLD_DIR" ]]; then
+        warn "$OLD_DIR is a symlink; --migrate moves only a real folder"
+        exit 1
+    fi
+    if [[ -d "$OLD_DIR" && -e "$NEW_DIR" ]]; then
+        if rmdir "$OLD_DIR" 2>/dev/null; then
+            info "removed the empty $OLD_DIR ($NEW_DIR is in use)"
+        else
+            warn "both $OLD_DIR and $NEW_DIR exist; Ermine uses $NEW_DIR. Move or remove one by hand."
+            exit 1
+        fi
+    fi
+    if [[ ! -d "$OLD_DIR" ]]; then
+        if [[ -d "$NEW_DIR" ]]; then
+            ok "already in $NEW_DIR: nothing to move, upgrading"
+        else
+            info "no $OLD_DIR: nothing to move, upgrading"
+        fi
+        MODE="upgrade"
+    elif [[ "$(device_of "$OLD_DIR")" != "$(device_of "$NEW_DIR")" ]]; then
+        warn "$OLD_DIR and $NEW_DIR are on different disks; --migrate only renames. Nothing was changed."
+        exit 1
+    fi
+fi
+# A first install starts in the new layout: with neither folder there, data/ermine is made
+# now, so the store key's first use (`store unlock` below) already finds it.
+if [[ "$MODE" == "full" && "$DIR_SET" == "0" && ! -e "$OLD_DIR" && ! -e "$NEW_DIR" ]]; then
+    ( umask 077; mkdir -p "$NEW_DIR" )
+    DATA_DIR="$NEW_DIR"
+fi
+
+# The move itself, once the new bundle is staged and has read the store key, and a
+# running Ermine has saved its windows and quit (swap_out): $1 the staged executable.
+migrate_move() {
+    local exe="$1" seen account pid
+    BEFORE_STATUS="$("$exe" store status --json 2>/dev/null || true)"
+    seen="$(json_field "$BEFORE_STATUS" store)"
+    account="$(json_field "$BEFORE_STATUS" account)"
+    if [[ -z "$seen" || ! "$(dirname "$seen")" -ef "$OLD_DIR" ]]; then
+        warn "the new build finds its store at ${seen:-nothing}, not in $OLD_DIR. Nothing was changed."
+        exit 1
+    fi
+    if [[ "$account" != "db-key" ]]; then
+        if [[ "$SCRATCH" == "1" && -n "${ERMINE_TEST_KEY:-}" ]]; then
+            info "scratch: account $account, the key from ERMINE_TEST_KEY: the move keeps it"
+        else
+            warn "the store's Keychain account is ${account:-unknown}, not db-key: a hashed account is"
+            warn "filed under the folder's path, so the moved store would not open. Nothing was changed."
+            exit 1
+        fi
+    fi
+    case "$(json_field "$BEFORE_STATUS" key)" in
+        ok|none) ;;
+        *)
+            warn "the store in $OLD_DIR does not open now ($(json_field "$BEFORE_STATUS" key)): see \`ermine store status\`. Nothing was changed."
+            exit 1
+            ;;
+    esac
+    pid="$(profile_pid)"
+    if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+        warn "an Ermine (pid $pid) still runs on $OLD_DIR: quit it (:quit) and run --migrate again."
+        warn "Nothing was changed."
+        exit 1
+    fi
+    BEFORE_COOKIES="$(json_field "$("$exe" store unlock --json 2>/dev/null || true)" cookies)"
+    MIGRATING=1
+    trap migrate_exit EXIT
+    ( umask 077; mkdir -p "$(dirname "$NEW_DIR")" )
+    if ! mv "$OLD_DIR" "$NEW_DIR"; then
+        migrate_fail "could not rename $OLD_DIR to $NEW_DIR"
+    fi
+    MOVED=1
+    DATA_DIR="$NEW_DIR"
+    ok "moved $OLD_DIR → $NEW_DIR"
+    migrate_hook rename
+}
+
+# After the bundle is installed and before Ermine restarts: the installed build ($1) opens
+# the store from the new folder with its key, it holds what it held, and the cookie key
+# reads as it did.
+migrate_check() {
+    local exe="$1" now seen field unlock cookies
+    now="$("$exe" store status --json 2>/dev/null || true)"
+    seen="$(json_field "$now" store)"
+    if [[ -z "$seen" || ! "$(dirname "$seen")" -ef "$NEW_DIR" ]]; then
+        migrate_fail "the installed build finds its store at ${seen:-nothing}, not in $NEW_DIR"
+    fi
+    for field in key history_visits history_pages sessions; do
+        if [[ "$(json_field "$now" "$field")" != "$(json_field "$BEFORE_STATUS" "$field")" ]]; then
+            migrate_fail "the store in $NEW_DIR: $field is $(json_field "$now" "$field"), was $(json_field "$BEFORE_STATUS" "$field") ($(json_field "$now" error))"
+        fi
+    done
+    if ! unlock="$("$exe" store unlock --json 2>&1)"; then
+        migrate_fail "the installed build cannot read the store key from $NEW_DIR: $unlock"
+    fi
+    cookies="$(json_field "$unlock" cookies)"
+    if [[ "$cookies" == "error" || "$cookies" != "$BEFORE_COOKIES" ]]; then
+        migrate_fail "the cookie key: ${cookies:-no answer} (was ${BEFORE_COOKIES:-unknown}) $(json_field "$unlock" cookies_error)"
+    fi
+    ok "the store opens from $NEW_DIR (key $(json_field "$now" key), $(json_field "$now" sessions) sessions, $(json_field "$now" history_visits) visits; cookie key $cookies)"
+    # What the folder's own files say about the old path is the user's to change.
+    local f hits
+    for f in config.toml autoconfig.toml extras.toml; do
+        [[ -f "$NEW_DIR/$f" ]] || continue
+        hits="$(grep -n -F -e '.ermine/' -e "$OLD_DIR" "$NEW_DIR/$f" 2>/dev/null | grep -v '^[0-9]*:[[:space:]]*#' || true)"
+        if [[ -n "$hits" ]]; then
+            warn "$NEW_DIR/$f still names the old folder; change these lines if they are paths into it:"
+            printf '%s\n' "$hits" | sed 's/^/      /' >&2
+        fi
+    done
+}
+
 # 3. Stage the new bundle next to the installed one, sign it there and prove it reads the
 #    store key; only then swap a running Ermine, keep the old bundle aside, move the new one
 #    in, and check the restarted Ermine's store. The old bundle goes once that check passed;
 #    a failed check puts it back (`roll_back`).
 mkdir -p "$BIN_DIR"
 if [[ "$OS" == "Darwin" ]]; then
-    APP_DIR="${ERMINE_APP_DIR:-/Applications}"
+    # APP_DIR (ERMINE_APP_DIR is its old name), else /Applications; when that is not
+    # writable (an account that may only install into its own home), ~/Applications.
+    # A scratch install: $HOME/Applications, and never /Applications.
+    APP_DIR="${APP_DIR:-${ERMINE_APP_DIR:-}}"
+    if [[ -z "$APP_DIR" ]]; then
+        if [[ "$SCRATCH" == "1" ]]; then APP_DIR="$HOME/Applications"; else APP_DIR="/Applications"; fi
+    fi
+    APP_DIR="${APP_DIR%/}"
+    if [[ "$SCRATCH" == "1" ]]; then
+        case "$APP_DIR" in
+            /Applications|/Applications/*|"")
+                warn "KLUG_SCRATCH=1 with APP_DIR=${APP_DIR:-/}: a scratch install never uses /Applications"
+                exit 1
+                ;;
+        esac
+        mkdir -p "$APP_DIR"
+    fi
     if [[ ! -w "$APP_DIR" ]]; then
         info "$APP_DIR is not writable; installing to ~/Applications instead"
         APP_DIR="$HOME/Applications"
@@ -717,18 +1047,18 @@ sign_bundle "$STAGE"
 prove_key "$STAGE/$EXE_REL"
 
 swap_out "$DEST/$EXE_REL" "$DEST/$CLI_REL" "$STAGE/$CLI_REL"
+[[ "$MODE" == "migrate" ]] && migrate_move "$STAGE/$EXE_REL"
 rm -rf "$PREV"
 [[ -e "$DEST" ]] && mv "$DEST" "$PREV"
 mv "$STAGE" "$DEST"
+REPLACED=1
 ok "installed $DEST ($(du -sh "$DEST" | cut -f1))"
 # Nothing runs from the new bundle yet: what runs from either path is the old one's.
 sweep_orphans "$DEST" "$PREV"
 
 if [[ "$OS" == "Darwin" ]]; then
     APP="$DEST"
-    # Register this copy with Launch Services so `open -a Ermine` and Spotlight resolve to it
-    # rather than to a bundle/Ermine.app left in a source tree (same bundle id).
-    [[ -x "$LSREGISTER" ]] && "$LSREGISTER" -f "$APP" >/dev/null 2>&1 || true
+    register_app "$APP"
 
     # The launcher execs the bundled executable so `ermine URL` from a terminal and the Dock
     # icon run the same code; ~/.local/bin stays the canonical PATH entry.
@@ -794,15 +1124,25 @@ esac
 
 # 5. The Ermine that swap_out stopped comes back, new version, same windows, its store
 #    open; or the old one comes back. The old bundle goes once that is settled.
+if [[ "$MIGRATING" == "1" ]]; then
+    migrate_hook install
+    migrate_check "$DEST/$EXE_REL"
+fi
 if ! swap_in "$DEST/$EXE_REL" "$DEST/$CLI_REL"; then
+    [[ "$MIGRATING" == "1" ]] && migrate_fail "the new Ermine failed its check: $SWAP_FAIL"
     if [[ -d "$PREV" ]]; then
         roll_back "$DEST" "$EXE_REL" "$CLI_REL"
     fi
     warn "the new Ermine failed its check ($SWAP_FAIL) and there is no old bundle to put back"
     exit 1
 fi
+MIGRATING=0
 rm -rf "$PREV"
 
+if [[ "$MODE" == "migrate" ]]; then
+    ok "migrated: Ermine's folder is $NEW_DIR"
+    exit 0
+fi
 if [[ "$MODE" == "upgrade" ]]; then
     ok "upgrade done"
     exit 0
@@ -811,16 +1151,16 @@ fi
 # 6. Full install: the home directory. Config, the Chromium profile (cache/), sessions and
 #    logs all live here; nothing is seeded until config.toml lands. It is yours alone
 #    (0700; Ermine makes everything in it 0600/0700 at every start).
-mkdir -p "$ERMINE_DIR"
-chmod 700 "$ERMINE_DIR"
-ok "home directory $ERMINE_DIR (0700)"
+mkdir -p "$DATA_DIR"
+chmod 700 "$DATA_DIR"
+ok "home directory $DATA_DIR (0700)"
 
 echo
 bold "Ermine is installed."
 echo
 cat <<EOT
   Launch:      ermine [URL]$( [[ "$OS" == "Darwin" ]] && printf '   (or: open -a Ermine)' )
-  Home dir:    $ERMINE_DIR   (ERMINE_DIR=... to relocate)
+  Home dir:    $DATA_DIR
   Keys:        qutebrowser's: o / : open the command line, j k scroll, yy yank,
                / search, i insert mode, Esc back to normal, :quit
   Upgrade:     ERMINE_BUNDLE=. ./scripts/install.sh --upgrade   (from a release tarball;

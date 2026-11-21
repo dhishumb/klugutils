@@ -15,7 +15,13 @@ breaking change is made.
 1. `$ERMINE_RPC_SOCKET` if set, else
 2. `<runtime>/ermine-<uid>/<hash>.sock` with `<runtime>` = `$XDG_RUNTIME_DIR`, else
    `$TMPDIR`, else `/tmp`, and `<hash>` the FNV-1a 64-bit hash (16 lowercase hex digits)
-   of the UTF-8 bytes of the Ermine home directory (`$ERMINE_DIR`, else `~/.ermine`).
+   of the UTF-8 bytes of the Ermine home directory: `$ERMINE_DIR` when set, else
+   `<root>/data/ermine` once that folder exists (`<root>` is `$KLUG_HOME` when set and
+   not empty, else `$HOME/.klugutils`; since 3.5.0), else `$HOME/.ermine`.
+
+The socket's name changes when the home directory moves (`install.sh --migrate`), so a
+client must find the directory by this rule; the Rust, Python and Node SDKs and
+`ermine-cli` do (`ermine-cli socket` prints the path).
 
 One socket per home directory, so a test profile under another `ERMINE_DIR` gets its own.
 The directory is mode 0700 and the socket 0600; there is no token, file permissions are

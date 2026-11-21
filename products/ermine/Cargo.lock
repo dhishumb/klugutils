@@ -1097,7 +1097,7 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
 name = "ermine-app"
-version = "3.4.2"
+version = "3.5.0"
 dependencies = [
  "adblock",
  "age",
@@ -1110,6 +1110,7 @@ dependencies = [
  "ermine-core",
  "ermine-rpc",
  "glib-sys",
+ "klug-paths",
  "libc",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
@@ -1130,7 +1131,7 @@ dependencies = [
 
 [[package]]
 name = "ermine-cli"
-version = "3.4.2"
+version = "3.5.0"
 dependencies = [
  "ermine-rpc",
  "serde_json",
@@ -1138,7 +1139,7 @@ dependencies = [
 
 [[package]]
 name = "ermine-core"
-version = "3.4.2"
+version = "3.5.0"
 dependencies = [
  "serde_json",
  "toml 1.2.0+spec-1.1.0",
@@ -1148,7 +1149,7 @@ dependencies = [
 
 [[package]]
 name = "ermine-example-tabs"
-version = "3.4.2"
+version = "3.5.0"
 dependencies = [
  "ermine-rpc",
  "serde_json",
@@ -1156,7 +1157,7 @@ dependencies = [
 
 [[package]]
 name = "ermine-extras"
-version = "3.4.2"
+version = "3.5.0"
 dependencies = [
  "ermine-core",
  "ermine-rpc",
@@ -1167,8 +1168,9 @@ dependencies = [
 
 [[package]]
 name = "ermine-rpc"
-version = "3.4.2"
+version = "3.5.0"
 dependencies = [
+ "klug-paths",
  "libc",
  "serde",
  "serde_json",
@@ -2073,6 +2075,14 @@ name = "khronos_api"
 version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
+
+[[package]]
+name = "klug-paths"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "sha2 0.10.9",
+]
 
 [[package]]
 name = "kurbo"
@@ -4803,7 +4813,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "xtask"
-version = "3.4.2"
+version = "3.5.0"
 dependencies = [
  "anyhow",
  "cef",
