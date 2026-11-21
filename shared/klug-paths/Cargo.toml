@@ -1,0 +1,18 @@
+[package]
+name = "klug-paths"
+version = "0.1.0"
+description = "Where each klugutils product keeps its data, sockets and Keychain account: ~/.klugutils/data/<t>, else the old folder"
+license = "MIT"
+publish = false
+edition = "2024"
+
+[dependencies]
+# The versions every product already locks (libc 0.2.186 is Yoink's, 0.2.191
+# the rest; sha2 0.10.9 is in every lock but Tatami's), so depending on this
+# crate adds nothing new to a product's Cargo.lock.
+libc = "0.2.186"
+sha2 = "0.10.9"
+
+# Its own workspace: klugutils has no root Cargo workspace (each product keeps
+# its own), and this crate builds and tests standalone.
+[workspace]
