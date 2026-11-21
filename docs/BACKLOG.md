@@ -15,7 +15,7 @@ Collected from each product's session when its own repo froze. Each repo is clea
 ## Blocks `klug migrate` (docs/plans/klug-migrate.md)
 - **Issei's Keychain account depends on the store's path.** `db::key::account_for` (products/issei/src/db/key.rs:148) returns `db-key` only when the store dir is `<home>/.config/issei` (`real_root()`, line 142). Any other dir gets `db-key-<sha256 prefix>`, so after the rename to `data/issei` the store won't open, and migrate rolls back.
   - Fix: `real_root()` accepts the new dir too, through klug-paths.
-  - Also: `data_dir` honours `$XDG_CONFIG_HOME` but `real_root()` doesn't. Fix both in one change.
+  - `data_dir` honours `$XDG_CONFIG_HOME` but `real_root()` doesn't, and that stays: honouring it would move an XDG user's hashed key to `db-key` and hand a scratch run that sets `XDG_CONFIG_HOME` the real account (klug-paths review, 2026-11-20). `--migrate` refuses a store whose account is hashed.
   - Test: the real account for both dirs, a hashed one for a scratch dir.
   - **Checked (2026-11-20): five products have the same pattern.** Each gives `db-key` only for its old default folder and a hashed account for any other, so each needs the same fix (accept `~/.klugutils/data/<t>` as real, through klug-paths, with the same test):
     - Ply: `keystore::account_for` (products/ply/crates/ply-daemon/src/keystore.rs:81), default `~/.ply`, and never when `PLY_STATE_DIR` is set;
