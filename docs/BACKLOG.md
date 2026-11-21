@@ -96,6 +96,14 @@ Collected from each product's session when its own repo froze. Each repo is clea
   - the cold first `G` taking 316 ms;
   - the `kludge-llm-N` rayon thread priority.
 
+## Found during the migrate build (2026-11-20)
+- **Kludge's gates on Rust 1.100:**
+  - clippy `-D warnings` fails with 57 findings in code the build didn't touch (41 in vendor/aalpaca-lite, 13 in vendor/edtui, and kludge-log, kludge-config `expand_tilde`, kludge-storage transfer.rs and encrypt_migration_tests.rs);
+  - `scripts/audit.sh` reports RUSTSEC-2026-0502 (sqlcipher-src 419.0.6, fixed in 420+; needs a rusqlite/sqlcipher bump) and RUSTSEC-2026-0543 (chrono unmaintained);
+  - the tree isn't rustfmt-clean (1218 hunks, unchanged).
+- **Kludge's update check:** install.sh writes `install.json` only when `products/kludge/.git` exists, which never happens in the monorepo.
+- **Kludge's socket-in-folder migrate run** wasn't done in scratch (the path is over 104 bytes under $TMPDIR): `TMPDIR=/tmp ./scripts/test-migrate.sh --socket-in-data-dir`.
+
 ## Plans not started
 - Ply: remote attach (docs/plans/remote-attach.md).
 - Ply: shell absorb step 8 (trimming .zshrc). Ask first; never edit ~/.zshrc unasked.
