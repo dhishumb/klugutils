@@ -17,7 +17,13 @@ Collected from each product's session when its own repo froze. Each repo is clea
   - Fix: `real_root()` accepts the new dir too, through klug-paths.
   - Also: `data_dir` honours `$XDG_CONFIG_HOME` but `real_root()` doesn't. Fix both in one change.
   - Test: the real account for both dirs, a hashed one for a scratch dir.
-  - **Check every product for the same pattern** before migrate is built.
+  - **Checked (2026-11-20): five products have the same pattern.** Each gives `db-key` only for its old default folder and a hashed account for any other, so each needs the same fix (accept `~/.klugutils/data/<t>` as real, through klug-paths, with the same test):
+    - Ply: `keystore::account_for` (products/ply/crates/ply-daemon/src/keystore.rs:81), default `~/.ply`, and never when `PLY_STATE_DIR` is set;
+    - Kludge: `key::account_for` (products/kludge/crates/kludge-storage/src/key.rs:423), default `~/.kludge`;
+    - Issei: above;
+    - Pluck: `paths::key_account` / `dir_tag` (products/pluck/src/paths.rs:66), default `~/.pluck`;
+    - Ermine: `store::account_for` (products/ermine/crates/ermine-app/src/store.rs:209), its `real_dir()`.
+  - Yoink and Tatami use no Keychain item.
 - **Tatami:** the daemon's signature must stay the same identity, or macOS drops Accessibility. That re-grant is the expected one-time cost of the shared certificate. `state.json` and the saved profiles and desks must move with it, or your layouts are lost (products/tatami/CLAUDE.md).
 - **The recovery recipient** (`~/.config/dhishumb/recovery.pub`) is read by Issei (src/db/recovery.rs:26, plus messages at src/cli.rs:1038 and :1174), Kludge and Pluck. It moves to `~/.klugutils/recovery.pub`, read new-then-old.
 - **Issei's install** must keep running `doctor --apply` in the foreground after re-signing. That run takes the Keychain prompt; until it does, Pluck's `--json` calls get "store unlock" refused.
