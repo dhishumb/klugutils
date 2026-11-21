@@ -446,7 +446,8 @@ pub async fn search_rich(
 }
 
 /// Where kludge's store is: the setting, else `$KLUDGE_DB_PATH`, else
-/// `~/.kludge/kludge.db`.
+/// `kludge.db` in kludge's data folder (`~/.klugutils/data/kludge` once
+/// moved, else `~/.kludge`; klug-paths).
 pub fn kludge_db_path(setting: &str) -> PathBuf {
     if !setting.trim().is_empty() {
         return PathBuf::from(crate::tui::views::sidebar::shellexpand_home(setting.trim()));
@@ -454,10 +455,9 @@ pub fn kludge_db_path(setting: &str) -> PathBuf {
     if let Some(p) = std::env::var_os("KLUDGE_DB_PATH") {
         return PathBuf::from(p);
     }
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_default();
-    home.join(".kludge").join("kludge.db")
+    klug_paths::data_dir(klug_paths::Product::Kludge)
+        .unwrap_or_default()
+        .join("kludge.db")
 }
 
 /// One indexed window of a file.

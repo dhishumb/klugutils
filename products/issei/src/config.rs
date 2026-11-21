@@ -89,7 +89,7 @@ pub struct WorkConfig {
     /// Answer every permission request with "allow" without asking.
     pub auto_approve: bool,
     /// kludge's store, for the repo index and the one-time import.
-    /// Empty = `$KLUDGE_DB_PATH` or `~/.kludge/kludge.db`.
+    /// Empty = `$KLUDGE_DB_PATH`, else kludge.db in kludge's data folder.
     pub kludge_db: String,
     /// kludge's CLI, which reads that store for issei (kludge 7.x
     /// encrypts it under its own key): `kg roots`, `kg search`,

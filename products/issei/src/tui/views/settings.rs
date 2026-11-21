@@ -612,7 +612,7 @@ pub const FIELDS: &[Field] = &[
     Field {
         label: "work: kludge db",
         kind: Kind::Text,
-        help: "kludge's store, for its repo index; empty = $KLUDGE_DB_PATH or ~/.kludge/kludge.db",
+        help: "kludge's store, for its repo index; empty = $KLUDGE_DB_PATH or kludge's data folder",
         get: |c| c.work.kludge_db.clone(),
         set: |c, v| {
             c.work.kludge_db = v.trim().to_string();

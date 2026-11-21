@@ -16,6 +16,7 @@ folder exists, with the same Keychain item. *Upgrading:* nothing to run;
 when you choose to.
 
 ### Added
+- **Kludge's store follows Kludge.** The repo-knowledge lookup opens `kludge.db` in Kludge's data folder (`~/.klugutils/data/kludge` once moved, else `~/.kludge`), so it keeps working after `klug migrate`.
 - **The klugutils folder.** The store is `$ISSEI_HOME`, else
   `~/.klugutils/data/issei` (`$KLUG_HOME/data/issei`) once that folder
   exists, else `~/.config/issei` (`$XDG_CONFIG_HOME/issei`) as before.
