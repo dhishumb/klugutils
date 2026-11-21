@@ -1,489 +1,586 @@
-# Editor guide: the daily-driver keys
+# Editor tab
 
-The Editor tab (tab 1) is a vim-modal editor. The full key list is in
-[`keybindings.md`](keybindings.md#editor-tab-tab-1) and on `?` / `F1` /
-`<leader> ?` inside the editor; this page explains the editing aids,
-the LSP group and vim's navigation memory. There are no Ctrl or Alt
-keys anywhere (zellij owns Ctrl, AeroSpace owns Alt): where vim uses
-Ctrl, kludge has a leader chord.
+A vim-modal editor with splits, folding, language-server features, git
+signs and a step debugger. Bring it forward with `<leader> <leader> e`.
+Every key is in [keys.md](keys.md#editor); `?`, `F1` or `<leader> ?` in
+the tab opens on the keys of the state you are in. There are no Ctrl or
+Alt keys: where vim uses Ctrl, kludge has a leader chord or a bare key
+(`U` is redo).
 
-## Typing: auto-indent and auto-pairs
+## Open a file
 
-Both are on in every editable box - the Editor, the Files inline edit,
-the Git commit / PR editors, Notes, the HTTP body / script / settings
-editors, the Settings raw modes and the DB row editor. Pairs follow the
-box's syntax (JSON, JS, Python, Rust, TOML, YAML pair brackets and
-quotes; Rust leaves `'` alone; Markdown pairs only backticks). The
-Editor reads the switches below; the other boxes keep them on.
+Type `:e path` and `Enter`: the file opens in this pane, or is shown if
+it is already open. A name that does not exist is created when you
+write it with `:w`. `<leader> f` opens the search modal on Files (fuzzy
+path); `<leader> r m` lists this project's recent files. `:enew` gives
+an empty scratch buffer, and `:w path` saves it under that name.
 
-- **`Enter`** copies the line's indent; after a line ending in `{ ( [`
-  (or `:` in Python / YAML) it adds one level; between `{}` / `()` /
-  `[]` it makes three lines with the closer on its own. The level is the
-  file's own unit (a tab in a tab-indented file). `o` / `O` follow the
-  same rule. A line left holding only indentation is emptied.
-- **Pairs**: typing `( [ { " ' `` ` ``` inserts the closer when the next
-  character is a space, a closer or the end of the line. Typing the
-  closer over the one auto-pairs just inserted steps over it;
-  `Backspace` between an empty pair removes both. `'` is left alone
-  after a letter (`it's`) and in Rust (`'a`); Markdown pairs backticks
-  only.
+## Switch between buffers
 
-```toml
-[editor]
-auto_indent    = true
-auto_pairs     = true
-format_on_save = false   # or true, or ["rs", "py"]
-```
+`Tab` and `S-Tab` show the next and previous buffer in this pane.
+`<leader> ,` opens a picker of the open buffers, last used first: type
+to filter, `Enter` switches. `:b 2` shows buffer 2, counted from 0 as
+the buffer bar shows them; `:b name` takes the first path containing
+the name. `<leader> r m` lists this project's recent files. See [keys.md](keys.md#editor---buffers).
 
-## Editing
+## Save and close
 
-| Keys | What |
-| --- | --- |
-| `gcc`, `gc{motion}`, visual `gc` | Toggle line comments. If every non-blank line in the range is commented, uncomment; else comment at the range's smallest indent. The comment syntax comes from the file's grammar, then its extension, then its name (`Jenkinsfile` `//`; `Dockerfile`, `Makefile`, `.env*`, `.gitignore` `#`): `//`, `#`, `--`, `;`, `%`; HTML / XML / Markdown wrap each line in `<!-- -->`, CSS in `/* */`. A file with none says `no comment syntax for <file>` on the modeline. |
-| `ys{motion}{char}`, `yss{char}` | Surround. An opening bracket pads (`ysiw(` -> `( word )`), a closing one doesn't (`ysiw)` -> `(word)`); `t` or `<` takes a tag (`ysiwtem>` -> `<em>word</em>`). |
-| `cs{old}{new}`, `ds{char}`, visual `S{char}` | Change / delete the surrounding pair; `cst<p>` swaps the enclosing tag. |
-| `ip` `ap`, `it` `at`, `ia` `aa` | Paragraph, HTML / XML element (innermost first, `2it` goes out), function argument (around: with its comma). With `d c y v`, `gc` and surround. |
-| `:s/pat/rep/[gci]` | Substitute: `:%s` whole file, `:'<,'>s` the visual selection (`:` from visual mode fills it in), `:N,Ms`, `:.,$s`. Patterns are Rust regex (`\<` `\>` accepted); `&` and `\1` in the replacement, `\r` a line break. `c` asks per match: `y`es, `n`o, `a`ll the rest, `q`uit, `l`ast. One `u` undoes the lot. |
-| `<leader> v` | Visual block (Ctrl-V): `I` / `A` insert on every row when you press `Esc`, `d` / `c` / `y` act on the rectangle, `$` extends every row to its end, `o` swaps corners. |
-| `={motion}`, `==`, visual `=` | Reindent by the buffer's rules: each line gets the previous non-blank line's indent, one level more after `{ ( [` (`:` in Python / YAML), one less on a closer (`gg=G` the file). One undo step. |
-| `gq{motion}`, `gqq`, visual `gq` | Reflow to `[editor] textwidth` (80): paragraphs re-wrapped, the indent and a comment leader (`//`, `///`, `#`, `--`, `;`, `*`, `>`) kept on every line, list items hanging. |
-| `%` | The matching bracket; from before one, the first bracket on the line and its partner; on a quote, the string's other quote. `50%` goes half way down. |
-| `gv`, `gi`, `g;` / `g,` | Reselect the last selection; insert where you last left insert mode; walk the changelist (older / newer change, 100 entries). |
-| `<leader> =` / `<leader> -` | Increment / decrement the number at or after the cursor (vim's Ctrl-A / Ctrl-X): decimal with a `-` sign, `0x` hex (case and width kept), `0b` binary, leading zeros kept. A count typed first multiplies: `5 <leader> =`. |
-| `:g/pat/cmd`, `:v/pat/cmd` | On the lines that match (`:v`, `:g!`: that don't), run `d`, `s/a/b/[g]` or `norm keys`. Whole file unless a range comes first (`:'<,'>g/x/d`). One undo step. |
-| `:norm[al] keys` | Run normal-mode keys on each line of the range, from its start (`:%norm A;`, `:'<,'>norm I# `); an insert left open ends at the line's end. `<Esc>`, `<CR>`, `<Tab>`, `<BS>` are named keys. |
-| `:sort[!] [u] [n] [i]` | Sort the range (whole file by default): `!` reverse, `u` unique, `n` by the first number (lines without one first), `i` ignoring case. |
-| `/` `?` `n` `N` | Search, smart case: a pattern with no capital matches any case (`/port` finds `PORT=`), one with a capital is exact (`/Port`). Capitals type into the prompt like any letter. `*` / `#` (the word under the cursor) match exactly. |
-| `:e!` / `:edit!` | Reload the file from disk, dropping unsaved edits (vim's `:e!`). `:open` saves and hands the file to `$EDITOR`. |
-| `:e` / `:edit` | With no file name, vim's: reload the file when nothing is unsaved; with unsaved edits it refuses (`<name> has unsaved edits: :e! reloads, :w writes`). |
+`:w` writes, `:q` closes the buffer (refused while it has unsaved
+edits), `:wq` or `ZZ` does both, `ZQ` or `:q!` closes and drops the
+edits. `:wa` writes every changed file buffer, `:wqa` writes and closes
+them all, `:qa` closes everything. `:bd` closes the buffer and the pane
+shows the next one; `:bdo` closes every other buffer. `:e!` reloads the
+file from disk and drops your edits.
 
-**A file changed on disk.** Once a second the editor stats every open
-file (no read while its time and size are unchanged). A buffer with no
-unsaved edits reloads by itself - `reloaded <name> (changed on disk)`,
-the cursor where it was - and other sessions on the same file follow.
-A buffer with unsaved edits takes the file's changes that are clear of
-its own (at least one untouched line between) and keeps its edits
-unsaved: `merged N change(s) from disk into <name> (u undoes)` - one
-`u` gives the buffer from before the merge back, and other sessions
-on the file get the merged text. When a change of the file's touches
-an edit of yours nothing is merged, your edits stay, and the status
-line says `<name> changed on disk: :e! reloads (your edits go), :w
-overwrites`. A deleted file keeps its text (`:w` recreates it).
+## Split the window into panes
 
-## Every editable box is a full vim box
+`:vsp path` splits left and right, `:sp path` top and bottom; with no
+path the new pane shows the same buffer. Move with `<leader> h`, `j`,
+`k` and `l`, or cycle with `<leader> n` and `<leader> b`. `<leader> z`
+maximizes the pane and brings it back. `S-Left` and its siblings move
+the nearest divider. `:close` closes the pane (its buffer stays open),
+`:only` closes all the others.
 
-Everything in the table above (and the vim table in
-[`keybindings.md`](keybindings.md#vim-motions)) works the same in every
-editable text box, not only the Editor: `%`, auto-pairs, auto-indent,
-surround, the text objects (`iw aw i" a" i( a( i{ a{ i[ a[ it at ip
-ap`), `>` / `<` / `=` / `gq` / `J` / `gJ` with motions and counts, `.`
-and `u` / `U`. The buffer type every box is built on starts with all of
-it (`BufferOpts::vim_full`); a test runs each key against each kind of
-box, so a box can't quietly lose one.
+## Fold code
 
-## Snippets, inlay hints, diagnostics
+`za` toggles the fold under the cursor, `zc` closes it, `zo` opens it.
+`zM` closes every fold, which gives an outline of the file, and `zR`
+opens them all. `zj` and `zk` jump between fold headers. A closed fold
+counts as one line for `j` and `k`; a search hit, a go-to-definition or
+a debugger stop inside one opens it. `+` and `-` in the gutter mark the
+headers. See [keys.md](keys.md#editor---folding).
 
-- **Snippets.** A completion the server marks as a snippet (`for`,
-  `match`, a call with arguments) inserts its text and puts you on the
-  first placeholder, highlighted: type to replace it, `Tab` / `S-Tab`
-  to move between placeholders (mirrored ones update together), `$0`
-  (the last `Tab`) or `Esc` ends it. The modeline says `snippet: Tab
-  next` meanwhile.
-- **Inlay hints** (`: Type`, `name:`) come from the language server for
-  the lines on screen, after edits settle and when you scroll, and are
-  drawn dim *after* the line - never inside it, so columns, the cursor
-  and copy never shift. `<leader> r h` toggles; `[editor] inlay_hints`.
-  A server without them is never asked.
-- **Diagnostic text.** The line's first (worst) diagnostic is drawn dim
-  after the line; `<leader> r v` toggles (`[editor] diagnostic_text =
-  "eol" | "off"`). `gl` or `<leader> r e` shows every diagnostic of the
-  line in full in a popup - a read-only viewer, so `V j y` copies a
-  message. `]d` / `[d` and the `<leader> r l` list are unchanged.
+## Search in a file
 
-## Git in the editor
+`/` searches forward and `?` backward; `Enter` jumps to the first hit
+and `n` / `N` walk the hits. The search is smart case: `/port` finds
+`PORT`, `/Port` finds only `Port`. `*` and `#` search for the word
+under the cursor, exactly. `Esc` leaves the prompt. A bare `?` in a
+buffer is the backward search; `F1` or `<leader> ?` opens the help.
 
-The gutter's first column shows git signs: `+` added, `~` changed, `_`
-lines deleted below. They compare the buffer - unsaved edits included -
-with the index, update 300 ms after you stop typing, on save and when
-the index changes (a stage here or in another tool), and run on a
-worker (`git`, as the Git tab does). No `git`, no repository, an
-untracked file: no signs, no error.
+## Replace in a file
 
-| Keys | What |
-| --- | --- |
-| `]c` / `[c` | Next / previous hunk, wrapping (`hunk 2/5`). |
-| `<leader> g s` | Stage the hunk under the cursor (`git apply --cached`). |
-| `<leader> g r` | Reset the hunk to the index's lines - asks `y` / `n`; one undo step; `:w` writes it. |
-| `<leader> g p` | The hunk as unified diff text in a popup. |
-| `<leader> g b` | Blame the line: `author  date  summary  sha` on the status line. |
-| `<leader> g l` | Toggle the cursor line's blame as dim text after it. |
+`:%s/old/new/g` replaces in the whole file, `:s/old/new/` on this line,
+`:'<,'>s/old/new/` on the visual selection (`:` in visual mode fills
+the range in) and `:N,Ms/...` on lines N to M. Patterns are Rust
+regexes; `&` and `\1` work in the replacement and `\r` is a line break.
+Add `c` (`:%s/a/b/gc`) to be asked for each match: `y`, `n`, `a` for
+all the rest, `q` to quit, `l` for this one and quit. One `u` undoes it.
 
-## Buffers, recent files, the file tree
+## Search and replace across the project
 
-`<leader> ,` opens a picker over the open buffers, last used first
-(type to filter, `Enter` switches). `<leader> r m` lists this project's
-recent files (the last 50 opened, saved with the workspace).
+`:grep pattern` or `<leader> /` opens the workspace search modal in
+Text mode; `:grep --root dir pattern` searches another directory. In
+that modal press `F2` for a replace line after the query, type the
+replacement (`$1` for groups) and press `Enter`: each hit shows as
+`old -> new`. `t` excludes or includes the selected hit, and `Enter`
+applies. Open buffers update as one undo each, unsaved; other files are
+written. The status line says `N files, M replacements`.
 
-In the file tree (`<leader> e`): `a` creates a file in the selected
-directory (a trailing `/` makes a directory; a new file opens), `r`
-renames (a buffer of the file - or of anything under a renamed
-directory - follows, unsaved text and all), `d` deletes after a `y` /
-`n` (to the trash when `trash` is on `PATH`; its buffers close), `y`
-copies the path.
+## Comment lines
 
-With no buffer open, an open file tree has the keys: close the last
-buffer (`:q`, `:bd`) or the last pane (`:close`) and the tree takes
-them, so `j` / `k` move in it and `Enter` opens the next file. `Esc`
-and `<leader> l` leave it only when there is a pane to go back to;
-`<leader> e` still closes it.
+`gcc` toggles the current line's comment, `gc{motion}` a motion's
+lines (`gc3j`, `gcip` a paragraph, `gcG` to the end) and visual `gc` the
+selection. If every non-blank line in the range is commented they are
+uncommented; otherwise they are commented at the range's smallest
+indent. The syntax comes from the file's language or name; a file with
+none says `no comment syntax for file`.
 
-## The agent and your selection
+## Surround and text objects
 
-- `<leader> t c` asks the agent (the one the search modal's Ask uses:
-  `[search] ask_agent`, else the chat's default) to write doc comments
-  for the function or type at the cursor - or the visual selection - in
-  the language's convention (`///` Rust, docstrings Python, JSDoc, Go
-  comments), changing nothing else. The answer comes back as a diff in
-  a popup: `y` applies it as one undo step, `n` discards it. `<leader>
-  t f` does every undocumented public item of the file. It never goes
-  through the chat; no agent configured: the status line says so.
-- In visual mode, `<leader> t a` queues the selection as context for
-  your next chat turn, and `<leader> t t` pastes it into the inline
-  terminal (opening it). The leader works in visual mode for these.
+`ys{motion}{char}` surrounds: `ysiw)` gives `(word)`, `ysiw(` gives
+`( word )`. `yss{char}` surrounds the line, `cs{old}{new}` changes the
+pair (`cs"'`), `ds{char}` deletes it, and visual `S{char}` surrounds the
+selection. `ip` (paragraph), `it` (HTML element) and `ia` (function
+argument) are text objects with `d`, `c`, `y` and `v`. See
+[keys.md](keys.md#vim---comment-surround-substitute).
 
-## Notes about the code
+## Edit a rectangle
 
-- `<leader> t d` writes a **decision note** for the symbol under the
-  cursor - the innermost one (a method before its class; the file when
-  the cursor is in none). The Notes tab comes forward with the decision
-  template open (Context / Options considered / Decision /
-  Consequences / Links), titled `Decision: <symbol>`, its link
-  `[[repo:path#symbol]]` filled in, tagged `decision` and
-  `repo:<name>`, filed under `[notes] decisions_category`
-  (`decisions`), the cursor under `## Context`. `:wq` saves it. The
-  repo is the project root's name (else the nearest directory with a
-  `.git`).
-- `<leader> t n` lists the notes that link the symbol under the cursor,
-  then the ones that link its file, as `title  (line n)` in a picker
-  (type to filter); `Enter` opens the note in the Notes tab at the
-  linking line. None: `no notes link here (<leader> t d writes one)`.
-  A link written without its repo (`[[users.py#find]]`) counts too.
-- `<leader> t w` asks **why** the symbol under the cursor is so: the
-  chat runs `!why <repo>:<path>#<symbol>` (the file when the cursor is
-  in none) and prints its card - the notes linking it, the notes naming
-  it, its `uses` edges both ways, the last commits touching it. See
-  [chat.md](chat.md#why-symbol--path---explain).
-- `[editor] note_links = true` puts `2 notes`, dim, at the end of the
-  first linked definition line of a file (`(+N more linked here)` when
-  several are; `1 note on this file` on line 1 for a file link). It is
-  looked up when a file opens and when the notes change, never per
-  keystroke; line blame (`<leader> g l`) takes the end of the line while
-  it is on. Off by default.
+`<leader> v` starts visual block. Grow it with any motion, `$` extends
+every row to its end, `o` swaps the corners. `I` inserts before and `A`
+appends after the block on every row when you press `Esc`; `d`, `c` and
+`y` act on the rectangle. A column of semicolons or a prefix on many
+lines is `<leader> v`, `j` a few times, `A;`, `Esc`.
 
-## Large files, colours, `.editorconfig`, view options
+## Reindent, reflow, sort
 
-- A file over `[editor] large_file_kb` (2048) opens **plain**: no
-  syntax highlighting, LSP, inlay hints, git signs, folds or bracket
-  colours; the modeline says `large file (3.0 MB): plain mode`.
-  `:set lsp` turns them back on for that buffer.
-- `[editor] theme` colours the syntax: `dracula` (default),
-  `github-dark`, `github-light`, `solarized-dark`, `solarized-light`,
-  `gruvbox-dark`, any other bat theme by name (`nord`), or a path to a
-  `.tmTheme`. The UI keeps your terminal's palette. `:colorscheme
-  <name>` switches for this session.
-- `.editorconfig` files from the file's directory up (to `root = true`)
-  set `indent_style` / `indent_size` (auto-indent, `>>`, `=`),
-  `tab_width`, and the save rules `trim_trailing_whitespace`,
-  `insert_final_newline`, `end_of_line`. `[editor] editorconfig = false`
-  ignores them.
-- `:set so=N` (`[editor] scrolloff`, 4) keeps rows around the cursor;
-  `:set cuc` bands the cursor's column; `:set tt` trims trailing
-  whitespace on `:w` (`[editor] trim_trailing`); `:set nobri` stops
-  wrapped lines continuing at their indent (`[editor] breakindent`).
-- Language servers that sync incrementally get only the changed range
-  per keystroke; the rest get the whole text, as before.
-- Whitespace shows as `.` (spaces) and `>` (tabs) in VS Code's
-  `renderWhitespace` modes (`[editor] render_whitespace`, `boundary` by
-  default), with indent guides (`[editor] indent_guides`). A guide is a
-  shaded column under the dots - a light background down the indent
-  level, brighter on the cursor's own block - so the dots still count
-  the spaces as VS Code's do (two for a two-space indent). A guide `│`
-  shows only where no dot does: whitespace glyphs off, the `trailing` /
-  `selection` modes outside their run, a blank line inside a block.
+`==` reindents a line and `gg=G` the whole file, by the previous
+line's indent and the brackets. `gq` with a motion (`gqip`) reflows to
+`[editor] textwidth` (80), keeping indent and comment leaders. `:sort`
+sorts the range (`!` reverse, `u` unique, `n` numeric, `i` ignore
+case). `:g/pat/d` deletes matching lines and `:v/pat/d` the others;
+`:%norm A;` runs normal-mode keys on each line. Each is one undo step.
+
+## Bump a number
+
+`<leader> =` adds 1 to the number at or after the cursor and
+`<leader> -` subtracts 1. Decimal (with a `-` sign), `0x` hex and `0b`
+binary work, and leading zeros stay. A count first multiplies:
+`5 <leader> =` adds 5.
 
 ## Registers and macros
 
-The default register is still the system clipboard, so plain `y` / `p`
-are unchanged. `"a` uses a named register (`"A` appends), `"0` is the
-last yank (deletes don't touch it), `"_` deletes without touching the
-clipboard. `:reg` lists them. Registers are shared by every buffer in
-the tab.
-
-`qa` starts recording into `a` (the modeline says `recording @a`), `q`
-stops, `@a` replays (`3@a` three times), `@@` replays the last one.
+The default register is the system clipboard, so plain `y` and `p`
+copy and paste across programs. `"ayy` yanks into register `a` (`"Ayy`
+appends), `"0p` pastes the last yank even after a delete, `"_dd`
+deletes without touching the clipboard, and `:reg` lists them. `qa`
+records a macro into `a` (the modeline says `recording @a`), `q` stops,
+`@a` replays it, `3@a` three times, `@@` the last one.
 
 ## Marks and the jump list
 
-`ma` sets a buffer mark, `mA` a global one (file + position, saved with
-the workspace). `'a` jumps to the mark's line, `` `a `` to the exact
-spot; `''` returns to where the last jump started.
+`ma` sets a mark in this buffer and `'a` jumps back to its line; `mA`
+sets a global mark that remembers the file. A backtick instead of the
+apostrophe goes to the exact column. `''` returns to where the last
+jump started. Jumps (`G`, `/`, `%`, `]d`, go to definition, a
+references pick) are recorded: `<leader> [` walks back and `<leader> ]`
+forward.
 
-Jumps - `G`, `gg`, `{n}G`, `/` search, `n` `N` `*` `#` `%`, `]d`, `:N`,
-go-to-definition, a references pick, a global mark - are recorded per
-tab (100 entries). `<leader> [` walks back, `<leader> ]` forward (vim's
-Ctrl-O / Ctrl-I; `<leader> o` and `<leader> i` already toggle the debug
-panel and focus chat).
+## Typing: auto-indent and auto-pairs
 
-## LSP
+`Enter` copies the line's indent, adds a level after `{ ( [` (or `:` in
+Python and YAML), and between `{}` makes three lines. Typing `( [ { " '`
+or a backtick inserts the closer; typing the closer steps over it and
+`Backspace` in an empty pair removes both. `'` is left alone after a
+letter and in Rust; Markdown pairs only backticks. Every editable box
+has both; `[editor]` has `auto_indent = true` and `auto_pairs = true`.
 
-| Keys | What |
-| --- | --- |
-| `<leader> r n` | Rename: the prompt starts with the symbol; the edit lands in every file - open buffers as one undo step each, files nobody has open written to disk. |
-| `<leader> r r`, `gr` | References in a picker: type to filter, `Up` / `Down`, `Enter` jumps. |
-| `<leader> r f` | Format the buffer (one undo step). `format_on_save` formats after `:w` and writes again. |
-| `<leader> r d` | Go to definition (opens / focuses the target file). |
-| `<leader> r s`, `<leader> r w` | Document outline / workspace symbols (for the word under the cursor). |
-| `<leader> r l` | Every open buffer's diagnostics; `]d` / `[d` step through the current one, wrapping. |
+## Typing settings
 
-A server that doesn't offer a request says so on the status line
-(`LSP: this server has no rename`).
+The `[editor]` table switches them:
 
-## Markdown preview
+| Setting | Default | What |
+| --- | --- | --- |
+| `[editor] auto_indent` | `true` | Copy and extend the indent on `Enter`, `o`, `O` |
+| `[editor] auto_pairs` | `true` | Insert the closing bracket or quote |
+| `[editor] format_on_save` | `false` | `true`, or a list of extensions such as `["rs", "py"]` |
 
-`:preview` (or `<leader> m p`) on a markdown buffer opens its rendered
-form in a split at the right of the panes: headings, wrapped
-paragraphs, lists, quotes, highlighted code blocks, tables. It follows
-the buffer - every edit re-renders it, and it scrolls to the heading
-above your cursor - while the keys stay in the buffer. `<leader> l`
-from the rightmost pane (or `<leader> m p` again) gives the preview the
-keys: it is a read-only vim viewer (motions, `v` / `V` + `y`, `/` `?`),
-`:q` closes it, `Esc` / `h` at column 0 / `<leader> h` go back to the
-buffer. Closing the buffer closes the preview.
+## Completion and snippets
 
-`:preview!` (`<leader> m o`) opens the file in `[ui] markdown_viewer`
-(default `mdx`, or `glow -p`, ...) instead. The viewer runs in your
-terminal: kludge steps aside and comes back when you quit it (`mdx
-exited with an error` on the status line if it failed). Not installed or
-empty: the OS opener, detached (`open -a Typora` in the setting reaches a
-GUI app). It shows the file on disk, so save first.
+The language server's completion list pops up as you type. `Tab` or
+`Down` selects the next item, `S-Tab` or `Up` the previous, `Enter`
+inserts it and `Esc` closes the list. A snippet (`for`, `match`) puts
+you on its first placeholder: type to replace it, `Tab` and `S-Tab`
+move between placeholders, `$0` or `Esc` ends it. In a call, `(` and
+`,` show the function's signature above the cursor.
 
-## Project replace
+## A file changed on disk
 
-In the search modal's Text mode (`<leader> /`), `F2` opens a replace
-line after the query. Type the replacement (`$1` for groups), `Enter`
-shows each hit as `old -> new`, `t` excludes or includes the
-selected hit, `Enter` applies it through the Editor: open buffers
-update (one undo each, not saved), other files are written, and the
-status line says `N files, M replacements`.
+The editor checks every open file once a second. A buffer with no
+unsaved edits reloads by itself (`reloaded name (changed on disk)`). A
+buffer with edits takes the disk's changes that are clear of yours and
+says `merged N change(s) from disk`; `u` undoes the merge. When a disk
+change touches your edit nothing merges and the status line says
+`:e! reloads (your edits go), :w overwrites`. A deleted file keeps its
+text, and `:w` recreates it.
 
-## Debugging: `F5` and `.vscode/launch.json`
+## Every editable box is a full vim box
+
+Everything above works in every editable text box, not only the
+Editor: the Files inline edit, the Git commit and PR editors, Notes, the
+HTTP body and script editors, the Settings raw modes and the DB row
+editor. `%`, auto-pairs, surround, text objects, `.`, `u`, `U` and
+`gq` all behave the same there. Only single-line prompts and the `:`
+line opt out.
+
+## Go to definition
+
+`gd` or `<leader> r d` jumps to the definition, opening or focusing the
+file. `gD` goes to the declaration, `gy` or `<leader> r t` to the type
+definition, and `<leader> r i` to implementations (several open a
+picker). `<leader> [` comes back. With no language server for the file
+(Groovy, shell, a missing pyright), or none answering, `gd` falls back
+to this file's declarations and then the code index; the status line
+says which and why.
+
+## Find references and rename
+
+`gr` or `<leader> r r` lists references in a picker: type to filter,
+`Up` and `Down` move, `Enter` jumps. `<leader> r n` renames the symbol:
+the prompt starts with its name, `Enter` applies it in every file. Open
+buffers change as one undo step each and files nobody has open are
+written to disk. A server without rename says so on the status line.
+
+## Hover, code actions, format, symbols
+
+`K` shows the type and docs at the cursor in a popup; the next key
+closes it. `<leader> a` lists the server's code actions: `Down` or
+`Tab` selects, `Enter` applies, `Esc` closes. `<leader> r f` formats
+the buffer as one undo step. `<leader> r s` is an outline of this
+file's symbols and `<leader> r w` searches workspace symbols for the
+word under the cursor.
+
+## Diagnostics and inlay hints
+
+`]d` and `[d` step through the buffer's diagnostics. `gl` or
+`<leader> r e` shows every diagnostic of the line in full in a popup,
+a read-only viewer, so `V j y` copies a message. `<leader> r l` lists
+the diagnostics of every open buffer in a picker. `<leader> r v` hides
+or shows the line's first diagnostic after it (`[editor]
+diagnostic_text = "eol" | "off"`), and `<leader> r h` toggles inlay
+hints (`[editor] inlay_hints`).
+
+## Follow a path or a URL
+
+`gf` opens the file named under the cursor, looking beside this file and
+then in the project; `path:line:col` lands there. `gx` opens the URL
+under the cursor in the OS opener.
+
+## Git in the editor: hunks
+
+The gutter's first column marks changed lines against the index,
+unsaved edits included: `+` added, `~` changed, `_` lines deleted
+below. `]c` and `[c` jump between hunks. `<leader> g s` stages the hunk
+under the cursor, `<leader> g r` resets it to the index (asks: `y` does
+it, any other key cancels; one undo step) and `<leader> g p` shows it
+as a diff in a popup. No git or an untracked file means no signs.
+
+## Git in the editor: blame
+
+`<leader> g b` puts the line's blame on the status line: author, date,
+summary and sha. `<leader> g l` shows or hides the cursor line's blame
+as dim text after the line, updating as you move. See
+[keys.md](keys.md#editor---git-in-the-editor). For commits, staging and
+review use the Git tab.
+
+## Preview markdown
+
+`:preview` or `<leader> m p` on a markdown buffer opens its rendered
+form in a split at the right; it follows your edits and the heading
+above the cursor. `<leader> l` from the rightmost pane gives the
+preview the keys, as a read-only viewer; `Esc`, `h` at column 0 or
+`<leader> h` hands them back and `:q` closes it. `:preview!` or
+`<leader> m o` opens the file in `[ui] markdown_viewer` instead.
+
+## Doc comments from the agent
+
+`<leader> t c` asks the agent (`[search] ask_agent`, else the chat's
+default) to write doc comments for the function or type at the cursor,
+or the visual selection, changing nothing else. The answer is a diff in
+a popup: `y` applies it as one undo step, `n` discards it. `<leader> t f`
+does every undocumented public item in the file. With no agent
+configured the status line says so.
+
+## Send a selection to the chat or terminal
+
+In visual mode `<leader> t a` queues the selection as context for your
+next chat turn, and `<leader> t t` pastes it into the inline terminal,
+opening it. `<leader> i` focuses the chat input from any buffer.
+
+## Notes about the code
+
+`<leader> t d` writes a decision note for the symbol under the cursor:
+the Notes tab opens the decision template, titled `Decision: symbol`,
+with its `[[repo:path#symbol]]` link filled in; `:wq` saves it.
+`<leader> t n` lists the notes linking the symbol, then its file;
+`Enter` opens one at the linking line. `<leader> t w` asks the chat why
+the symbol is so (`!why`). `[editor] note_links = true` shows `2 notes`
+after a linked definition.
+
+## Test and ship
+
+`<leader> t s` sends `!ship path` for this buffer's file to the chat:
+the agent adds tests, formats and runs the pre-commit checks.
+`<leader> t p` opens the Git tab's ship pipeline over the modified
+files (tests, format, pre-commit, stage, commit, push, PR), stopping
+before every write.
+
+## Display options with :set
+
+`:set nu`, `rnu` and `nonu` pick absolute, relative or no line numbers;
+`:set wrap` and `nowrap` wrap or scroll sideways; `:set ts=4` sets the
+tab width; `:set cc=80,120` draws ruler columns and `cc=` clears them.
+`list` and `nolist`, `ws=<mode>` (none, boundary, trailing, selection,
+all), `ig`, `cul`, `cuc`, `tws` and `bp` (bracket colours) switch the
+decorations. Every option is in [keys.md](keys.md#editor---display-options-set).
+
+## Scrolloff, trailing whitespace, wrapped lines
+
+`:set so=N` keeps N rows around the cursor (`[editor] scrolloff`, 4).
+`:set tt` trims trailing whitespace on `:w` and `nott` stops it
+(`[editor] trim_trailing`). `:set nobri` makes wrapped lines continue at
+column 0 instead of their indent (`[editor] breakindent`).
+`:colorscheme name` switches the syntax theme for the session.
+
+## Colours and whitespace marks
+
+`[editor] theme` colours the syntax: `dracula` (default), `github-dark`,
+`github-light`, `solarized-dark`, `solarized-light`, `gruvbox-dark`,
+another bat theme by name, or a `.tmTheme` path. The UI keeps your
+terminal's palette; `:colorscheme <name>` switches it for the session. Whitespace shows as `.` and `>` per
+`[editor] render_whitespace` (`boundary` by default) with indent guides
+(`[editor] indent_guides`); `:set nolist` turns the marks off.
+
+## Large files and .editorconfig
+
+A file over `[editor] large_file_kb` (2048) opens plain: no syntax,
+language server, inlay hints, git signs, folds or bracket colours, and
+the modeline says `large file: plain mode`. `:set lsp` turns them back
+on for that buffer. `.editorconfig` files from the file's directory up
+set indent style and size, tab width and the save rules (trim trailing
+whitespace, final newline, line endings); `[editor] editorconfig =
+false` ignores them.
+
+## Save a workspace
+
+`:wsave name` saves the buffers, splits and explorer as a workspace.
+`:wload name` restores it; changed file buffers stay open, but it is
+refused while a scratch buffer has unsaved edits. `:wlist` (or `:ws`)
+lists them and `:wdel name` deletes one. `<leader> w n` and
+`<leader> w p` go to the next and previous workspace by name;
+`<leader> w 1` to `9` pick the Nth one.
+
+## Show the project root
+
+`:where` (or `:pwd`) shows the project root, the marker that chose it
+(`.git`, `.kludge`) and the workspace. Use it when a debug launch or a
+search covers the wrong directory.
+
+## The file explorer sidebar
+
+`<leader> e` shows or hides the tree and gives it the keys. `j` and `k`
+move, `l` or `Enter` opens a file or expands a directory, `h` collapses.
+`a` creates a file (a trailing `/` makes a directory), `r` renames
+(open buffers follow), `d` deletes (`y` confirms, any other key cancels;
+to the trash when `trash` is on `PATH`), `y` copies the path, `.` toggles
+hidden files. `Esc` goes back to the panes. See
+[keys.md](keys.md#editor---file-explorer-sidebar).
+
+## With no buffer open
+
+Close the last buffer (`:q`, `:bd`) or the last pane (`:close`) and an
+open explorer keeps the keys: `j` and `k` move and `Enter` opens the
+next file. `:e path`, `:enew` and `:wload name` also work, and so do the
+shell's own keys: a digit jumps to a tab and `q` quits.
+
+## Leave the editor and come back
+
+`<leader> 1` to `9` jump to kludge tab N, and `:tab N` does too;
+`:tn` and `:tp` go to the next and previous tab. The editor keeps its
+buffers and splits. A breakpoint hit brings the Editor forward from any
+tab. `:Lex path` shows the explorer rooted at a directory.
+
+## Use kludge as $EDITOR
+
+`kludge file.py:42` (or `+42 file.py`) starts an edit session: a new
+session with the Editor on exactly those files, no session restore and
+nothing indexed. Set `EDITOR=kludge` and `GIT_EDITOR=kludge` to use it
+for commit messages. `:wq`, `ZZ` or `:bd` on the last file ends the
+session and the command exits 0; `:cq` closes every buffer unsaved and
+exits 1, so `git commit` aborts. `<leader> <leader> q` is `:qa`.
+
+## Debug: your first session
+
+Open the file and press `F9` on a line to set a breakpoint. Press `F5`: the launch picker lists your `debug`
+entries and the project's `.vscode/launch.json`; `Enter` or a digit
+launches (`<leader> d c` opens the same picker). The debug panel opens
+under the buffers. At the breakpoint
+the program stops and the Variables pane fills. `F10` steps
+over, `F11` into, `S-F11` out, `F5` continues, `S-F5` stops.
+
+## Debug keys when a function key is taken
+
+Every F-key has a chord: `<leader> d c` continues or opens the picker,
+`<leader> d b` toggles the breakpoint, `<leader> d n`, `d i` and `d o`
+step over, into and out, `<leader> d s` stops. Or type `:dapc`, `:dapn`,
+`:dapi`, `:dapo`, `:daps` and `:dapb` (short: `:dcont`, `:dn`, `:di`,
+`:do`, `:ds`, `:db`). `F8` and `S-F8` replace `F11` and `S-F11` where
+macOS keeps them.
+
+## Breakpoint conditions, hit counts and logpoints
+
+Put the cursor on a breakpoint line (`F9` sets one first).
+`:bpcond x > 5` stops only when the expression is true. `:bphit >= 5`
+stops when the hit count matches. `:bplog got {x}` logs the message and
+keeps going. Each of the three alone clears it. `:bpinfo` shows the
+line's condition, hit count and log message. A running session gets
+changes at once.
+
+## Choose which exceptions stop
+
+`<leader> d x` opens the exception filters once a session has named
+them. `j` and `k` select, `t` or `Enter` turns a filter on or off (a
+running session gets it at once), `g` and `G` jump to the ends, and
+`Esc` or `q` closes. An exception stop names the exception in the panel
+title and the output, with the adapter's details when it has them.
+
+## While stopped
+
+`<leader> d e` evaluates the expression at the cursor (the visual
+selection, else the dotted name such as `self.user.name`) and shows
+`expr = value (type)` on the status line and in the output.
+`<leader> d a` adds it as a watch. `<leader> d u` runs to the cursor, a
+one-shot breakpoint on the line. `<leader> d h` pauses a running
+program and `<leader> d r` restarts with the same configuration.
+
+## Move around the debug panel
+
+`<leader> d t` focuses Output, `<leader> d v` Variables, `<leader> d f`
+the call stack and `<leader> d w` Watches; the same chord again goes
+back to the buffer. `Tab` walks the panes. `f`, `z` or `<leader> d z`
+fills the editor body with the pane; `=` and `-` make the panel taller
+or shorter (`[editor] debug_panel_height`, 14 rows). `Esc` or `q`
+returns to the buffer, `<leader> o` hides the panel.
+
+## The call stack pane
+
+`j` and `k` select a frame and `Enter` shows its source in the buffer
+and its variables in Variables. With several threads `t`, `]` and `[`
+change thread. `F5`, `F10`, `F11` and `S-F11` keep stepping from any
+pane. A narrow terminal shows fewer columns: under 140 the output and
+the focused side pane, under 80 only the focused one; `Tab` brings
+others in.
+
+## Read the debug output
+
+The Output pane shows the console: the program's stdout in its own
+colours, stderr in red, the adapter's messages in magenta, kludge's
+notes dimmed after `--`, and errors after `!!`. `t` switches to the
+protocol view, every debug-adapter message stamped; `t` again returns.
+Output follows new lines while the cursor is on the last one; `G`
+follows again. The console keeps 5000 lines, the protocol view 2000.
+
+## Search and copy debug output
+
+`<leader> d t` gives the Output pane the keys as a read-only vim view:
+`h j k l w b e`, `gg` and `G`, `/` and `?` with `n` and `N`, `v` or `V`
+then `y` to copy, `yy` for a line, `Y` for everything. Long lines wrap.
+See [keys.md](keys.md#editor---debug-output).
+
+## Evaluate in the REPL line
+
+In the focused Output pane `:` opens a one-line REPL at the bottom.
+Type an expression and `Enter` evaluates it in the stopped frame;
+`> expr` and the value append to the output. `Up` and `Down` walk the
+last 50 lines of this session, `Esc` closes the line. `F5`, `F10` and
+`F11` still step while it is open.
+
+## Inspect variables
+
+In Variables (`<leader> d v`) a structured value has a `+`; `l` or
+`Enter` opens it (200 children at most, then `... N more`), `Enter` or
+`h` closes it and `h` on a child goes to the parent. `s` shows the next
+scope. `c` sets the value: a prompt holds the current one, `Enter`
+sends it, `Esc` cancels. `a` adds the variable to Watches, `y` copies
+`name = value` and `Y` every shown row.
+
+## Watches
+
+`<leader> d w` focuses Watches. `n` adds an expression (a prompt;
+`Enter` saves, `Esc` cancels), `e` changes the selected one, `d`
+removes it and `y` copies `expr = value`. Watches are saved with the
+project and evaluated again at every stop. `<leader> d a` on the
+cursor expression, or `a` in Variables, adds one without typing.
+
+## Launch configurations
 
 `F5` lists the `debug` document's `[[launch]]` entries (`kludge config
-edit debug`) and then the project's `.vscode/launch.json`
-configurations, so a project you debugged in VS Code works without
-copying anything. The project is the editor's project root, else the
-nearest folder above the open file with a `.vscode` directory, else the
-directory you started kludge in. Imported rows are tagged `.vscode`; an
-entry with the same name as a document entry is left to the document;
-an attach configuration is tagged `attach`. Browser types (`chrome`,
-`msedge`), `compounds` and an attach that asks VS Code to pick the
-process (`${command:pickProcess}`) are skipped - the footer counts them
-and `?` in the picker lists each with the reason.
+edit debug`), then the project's `.vscode/launch.json`, so a project
+you debugged in VS Code works unchanged. The project is the editor's
+root, else the nearest folder above the file with a `.vscode`
+directory. Imported rows are tagged `.vscode` or `attach`. Browser
+types, `compounds` and `${command:pickProcess}` are skipped; `?` in the
+picker lists each with the reason. `kludge debug vscode [dir]` prints
+the conversion as `[[launch]]` TOML.
 
-**If `F5` only flashes and nothing opens**, the key never reached
-kludge: the terminal kept it. VS Code's integrated terminal binds F5 to
-Start Debugging (unset it in VS Code with
-`"terminal.integrated.commandsToSkipShell": ["-workbench.action.debug.start"]`,
-or turn on `terminal.integrated.sendKeybindingsToShell`); check your
-multiplexer's bindings too. `<leader> d c` (`Space d c` in normal mode,
-or with no buffer open) opens the same picker, and `kludge debug vscode
-[dir]` prints what it would list. While a launch is still initializing
-or a session runs, `F5` says so on the status line; `S-F5` (or `<leader>
-d s`) ends it.
+## Which adapter runs
 
-**Run without debugging: `r` in the picker.** `Enter` (or `F5`, or the
-row's digit) debugs the entry; `r` runs it as a plain process instead -
-no adapter, no breakpoints - with the same `${..}` substitution, the
-same `pre_launch`, `cwd` and env (your profile's `[env]`, then the
-entry's `env`). What runs: Python `<interpreter> <program> args` (`-m
-module` / `-c code`; the interpreter is the entry's `python`, else the
-one debugpy would use, else `python3`; `PYTHONUNBUFFERED=1` is set
-unless you set it, so the logs arrive as they are printed), Node `node`
-(or `runtimeExecutable` with its `runtimeArgs`; a `node-terminal`
-`command` under `sh -c`), Go `go run <program>` (`mode = "test"`: `go
-test`, `"exec"`: the binary), everything else the `program` itself. The
-command line, its stdout / stderr (stderr red) and `exited N in 1.2s`
-land in the debug panel's console, which opens; the panel title reads
-`run: <name>`, then `run: <name> exited N`. Nothing is connected to its
-stdin. `S-F5` / `<leader> d s` kills it (and what it started),
-`<leader> d r` runs it again (killing it first when it still runs). A
-run and a debug session never overlap: `F5` while a run is going says
-so; an attach entry has nothing to run.
+The VS Code type picks the adapter: `debugpy` or `python` runs
+debugpy, `node` or `pwa-node` js-debug, `go` delve, `lldb` CodeLLDB,
+`lldb-dap` or `cppdbg` lldb-dap. Keys kludge does not know
+(`justMyCode`, `skipFiles`, `outFiles`, `sourceMap`, `buildFlags`) reach
+the adapter unchanged. `console: integratedTerminal` runs in the debug
+output instead and `preLaunchTask` is not run. There is no php or ruby
+adapter.
 
-The VS Code type picks the adapter: `debugpy` / `python` -> debugpy,
-`node` / `pwa-node` -> js-debug, `go` -> delve, `lldb` (CodeLLDB) ->
-codelldb, `lldb-dap` / `cppdbg` -> lldb-dap. Keys kludge does not know
-(`justMyCode`, `skipFiles`, `outFiles`, `sourceMap`, `buildFlags`, ...)
-reach the adapter unchanged. `console: integratedTerminal` runs in the
-debug output instead (kludge has no debuggee terminal); `preLaunchTask`
-is not run.
+## Run without debugging
 
-**Python and your venv.** When the configuration names no `python`
-(or names `${command:python.interpreterPath}`), the program runs under,
-first found: `python.defaultInterpreterPath` from
-`.vscode/settings.json`, `$VIRTUAL_ENV/bin/python`, the project's
-`.venv/bin/python`, `venv/bin/python`, then the pyenv version in
-`.python-version`. With none, debugpy's own interpreter runs it.
-`envFile` is read too, under `env`.
+In the `F5` picker `r` runs the entry as a plain process instead of
+`Enter`'s debug: no adapter, no breakpoints, the same `pre_launch`,
+`cwd` and env (your profile's `[env]`, then the entry's). Its command
+line, stdout, stderr (red) and `exited N in 1.2s` land in the debug
+console. `S-F5` kills it and `<leader> d r` runs it again. A run and a
+debug session never overlap.
 
-**Python: where debugpy comes from.** The adapter is looked up the way
-VS Code has one, first found: `$KLUDGE_DEBUGPY_PYTHON`, kludge's venv
-`~/.kludge/dap/python`, a `pipx install debugpy`, a `uv tool install
-debugpy`, the launch's own interpreter (a project venv with debugpy as
-a dev dependency), then the copy VS Code's Python Debugger extension
-(`ms-python.debugpy`) ships under `~/.vscode/extensions` (also
-`.vscode-insiders`, `.vscode-server`, `.cursor`, `.vscode-oss`; the
-newest version), run with the launch's interpreter or `python3`. So a
-machine with that extension needs no install. With none of them, `F5`
-lists the ways in the debug output and installs it at once - `uv tool
-install debugpy` when `uv` is on `PATH`, else `pipx install debugpy`,
-else a venv at `~/.kludge/dap/python` - and launches again when that
-succeeds.
-`kludge debug vscode` prints which copy each Python configuration gets
-(`# debugpy: ...`). The project itself needs nothing extra.
+## If F5 only flashes
 
-**Node.** js-debug starts `node` / `npm` / `tsx` from the `PATH` the
-session gives what it spawns - your active profile's `[env]` part. For
-an `.nvmrc` project, put that Node's `bin` first on `PATH` in the
-profile.
+The terminal kept the key. VS Code's integrated terminal binds `F5` to
+Start Debugging: add `"terminal.integrated.commandsToSkipShell":
+["-workbench.action.debug.start"]` or turn on
+`terminal.integrated.sendKeybindingsToShell`. Check your multiplexer's
+bindings too. `<leader> d c` opens the same picker meanwhile. While a
+launch is initializing or a session runs, `F5` says so on the status
+line.
 
-`kludge debug vscode [dir]` prints the converted configurations as
-`[[launch]]` TOML, with the skipped ones as `#` comments, to paste into
-the `debug` document and edit there.
+## Python: venv and debugpy
 
-**Reading the output.** A launch opens the debug panel under the
-buffers, and the status line says how to use it. The Output pane shows
-the **console** first - what VS Code's Debug Console shows: the
-program's stdout as it printed it, in the program's own colours (a
-coloured banner or log level keeps its colour; a colour set on one line
-holds until the program resets it, across lines and prints), its stderr
-in red where it set no colour, the adapter's own messages in magenta,
-kludge's notes dimmed with a `--` lead (`-- launched api (app.py)`, `--
-stopped: breakpoint at app/main.py:42`, `-- exited with code 0`), the
-REPL's `> expr` and its value, errors led by `!!`. Search and copy see
-the plain text. kludge's housekeeping (session start, requests sent,
-breakpoints flushed) is not in the console; it is in the **protocol**
-view as `!! debug` lines. `t` in the focused pane switches to that view
-- every DAP message as one stamped line (`>>` sent, `<<` received),
-without colours - and back; the title says which view is up (`| console
-| t protocol |`). The trace file (`~/.kludge/dap.log` when `trace` is
-on) keeps the colour codes: `less -R` shows them.
-Long lines wrap, so a log line reads whole. `<leader> d t` gives the
-Output pane the keys: it is a read-only vim view - `h j k l w b e`,
-`0` / `$` and `Home` / `End`, `gg` / `G`, counts, `PgUp` / `PgDn`, `/`
-`?` `n` `N` to search, `v` / `V` then `y` to copy a selection, `yy` a
-line, `Y` everything. Each view follows new output while its cursor is
-on the last line; move up and it stays where you are, `G` follows
-again. The console keeps the last 5000 lines, the protocol view 2000.
-`f` zooms the pane to the whole editor body, `=` / `-`
-make the panel taller / shorter (`[editor] debug_panel_height` is where
-it starts, 14 rows), `Tab` walks Stack, Variables, Watches and Output,
-`Esc` / `q` give the keys back and `<leader> o` hides the panel (hiding
-it, by `<leader> o` or `<leader> d p`, always gives the keys back to the
-buffer). On a
-narrow terminal the panel shows fewer columns: under 140 the output
-and the focused side pane, under 80 only the focused pane - `Tab`
-brings the others in. `F1` or `<leader> ?` in the panel opens the key
-help on the pane's keys (`?` there is the backward search).
+With no `python` in the configuration the program runs under, first
+found: `python.defaultInterpreterPath` from `.vscode/settings.json`,
+`$VIRTUAL_ENV/bin/python`, the project's `.venv/bin/python`,
+`venv/bin/python`, then the pyenv version in `.python-version`;
+`envFile` is read too. debugpy is looked up in `$KLUDGE_DEBUGPY_PYTHON`,
+`~/.kludge/dap/python`, pipx, uv, the launch's own interpreter, then
+VS Code's Python Debugger extension. With none, `F5` installs it
+(`uv tool install debugpy`, else pipx, else a venv) and launches again.
 
-**While stopped.** `<leader> d e` evaluates the expression at the
-cursor in the stopped frame - the visual selection if there is one,
-else the name under the cursor with its `.` / `->` chain (`self.user.name`
-from anywhere on it; `a[0].b` stops at the `[`) - and puts `expr = value
-(type)` on the status line; the full value goes to the output too, to
-read or yank there. `<leader> d a` adds the same expression as a watch.
-`<leader> d u` runs to the cursor: a one-shot breakpoint on the line
-(never saved, gone at the next stop), then continue. `<leader> d h`
-pauses a running program, `<leader> d r` restarts the session with the
-same launch config (the panel stays open; the output marks it `---
-restart ---`). In the focused output `:` opens a one-line REPL at the
-bottom: `Enter` evaluates (`repl` context), `> expr` and the value
-append to the output, `Up` / `Down` walk this session's last 50 lines,
-`Esc` closes it; F5 / F10 / F11 still step while it is open. An
-exception stop names the exception in the panel title and the output,
-with the adapter's `exceptionInfo` (id, description, stack) when it
-has one.
+## Node
 
-**Variables.** The Variables pane (`<leader> d v`) is a tree: a
-structured value (a dict, a list, an object) has a `+` in front, `l` or
-`Enter` opens it - its children indented below, `-` in front, 200 at
-most and then a `... N more` row - `Enter` again or `h` closes it, and
-`h` on a child goes to its parent. `s` shows the next scope; a new stop,
-a step or another frame in the Stack pane starts the tree closed again.
-`c` sets the selected variable's value: a prompt on the pane's bottom
-row holds the current value, `Enter` sends it to the adapter (the row
-shows what the program now has, the watches are evaluated again), `Esc`
-cancels. Adapters that cannot set values (the pane title has no `c set`
-then) say so on the status line. `a` adds the variable to Watches -
-the expression the adapter gives for it (`d['k1']` for a dict entry),
-else its name. `y` copies `name = value`, `Y` every row shown.
+js-debug starts `node`, `npm` or `tsx` from the `PATH` the session gives
+what it spawns, your active profile's `[env]` part. For an `.nvmrc`
+project, put that Node's `bin` first on `PATH` in the profile.
 
-**Attaching to a running program.** A `[[launch]]` entry with `request
-= "attach"` connects to a program that is already running instead of
-starting one; it needs no `program`:
+## Attach to a running program
+
+An entry with `request = "attach"` connects to a program that is already
+running and needs no `program`.
 
 ```toml
 [[launch]]
 name    = "uvicorn (attach)"
 adapter = "debugpy"
-request = "attach"            # default "launch"
+request = "attach"
 [launch.extra]
 connect = { host = "localhost", port = 5678 }
 justMyCode = false
 ```
 
-debugpy attaches two ways. With `connect`, the program listens and
-kludge connects: start it with `python -m debugpy --listen 5678 app.py`
-(or call `debugpy.listen(5678)` in it), then pick the entry. With
-`listen = { host = "localhost", port = 5678 }`, kludge's debugpy waits
-and the program connects: start it with `python -m debugpy --connect
-localhost:5678 app.py` after picking the entry - the panel reads
-`attaching...` until it does. `processId`, `pathMappings` (a program in
-a container) and `justMyCode` go in `[launch.extra]` too, as in
-launch.json. `pre_launch` runs first, as for a launch (to start the
-server, say). Stopping an attach session (`S-F5`, `<leader> d s`)
-disconnects and leaves the program running; `<leader> d r` disconnects
-and attaches again. A launch.json `"request": "attach"` configuration
-is imported the same way.
+Start the program with `python -m debugpy --listen 5678 app.py`, then
+pick the entry.
 
-## Debug sets: several apps, one workspace each
+## Attach the other way round
 
-`kludge debug --set <name> --app <app>=<root>:<port>:<adapter> ...`
-opens a session on the Editor with one workspace per app (its own
-buffers and splits, the explorer at its root) and a debugger attached
-to each - apps that already listen: `python -m debugpy --listen <port>
-app.py` (`debugpy`) or `node --inspect=<port> app.js` (`node`). The
-root may be relative to where you run it. The top row lists the apps -
-`1 api [attached]  2 web [stopped]  3 worker [off]` (also `waiting`,
-`failed`) - with the one in front highlighted, then the buffers.
+With `listen = { host, port }` instead, kludge waits and
+the program connects (`python -m debugpy --connect localhost:5678
+app.py`) after you pick the entry; the panel reads `attaching...` until
+then. `S-F5` disconnects
+and leaves the program running; `<leader> d r` attaches again.
+`pathMappings` and `processId` go in `[launch.extra]` too.
 
-- **A stop switches.** When an app hits a breakpoint while another is in
-  front, its workspace comes forward at the line (the debug panel shows
-  the front app's debugger). If the app in front is stopped too, kludge
-  stays and the status line says `also stopped: <app> at <file>:<line>
-  - <leader> d g goes there`.
-- **`<leader> w 1`..`9`** switches to the set's Nth app (outside a set:
-  the Nth saved workspace by name). **`<leader> d d`** turns this app's
-  debugger off (it disconnects; the app keeps running, breakpoints are
-  kept) and on again. **`<leader> d g`** goes to the other stopped app.
-- **Breakpoints** go to the app whose root holds the file, whichever app
-  is in front; a file under no app's root keeps its breakpoint and the
-  status line says so.
-- **A restarted app** is attached again by itself: its debugger shows
-  `waiting` and retries every second, backing off to five, then sends
-  the breakpoints again.
-- **The set is remembered by name**: `kludge debug --set <name>` alone
-  opens it again with the same apps, on / off states and workspaces.
-  Given `--app` values replace the list for that run (an app left out
-  keeps its workspace for next time). Completions offer the sets and,
-  after `--app`, their apps.
+## Debug several apps: debug sets
+
+`kludge debug --set name --app api=./api:5678:debugpy --app
+web=./web:9229:node` opens a session on the Editor with one workspace
+per app (its own buffers and splits, the explorer at its root) and a
+debugger attached to each program already listening on its port: start
+Python with `python -m debugpy --listen 5678 app.py` and Node with
+`node --inspect=9229 app.js`. The top row lists the apps, such as
+`1 api [attached]  2 web [stopped]  3 worker [off]`.
+
+## Work in a debug set
+
+`<leader> w 1` to `9` switch to the Nth app. When an app stops, its
+workspace comes to the front at the line; if the front app is stopped
+too, the status line says `also stopped: app at file:line` and
+`<leader> d g` goes there. `<leader> d d` turns this app's debugger off
+(the app keeps running, breakpoints kept) and on again. Breakpoints go
+to the app whose root holds the file.
+
+## Debug sets are remembered
+
+`kludge debug --set name` alone opens the set again with the same apps,
+on or off states and workspaces. Given `--app` values replace the list
+for that run; an app left out keeps its workspace. A restarted app is
+attached again by itself: its debugger shows `waiting` and retries
+every second, backing off to five. Completions offer the sets and their
+apps.

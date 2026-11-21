@@ -413,37 +413,24 @@ fn five_selects_the_view_and_help_lists_every_new_key() {
         "A opens Adapt from Valkey keys only"
     );
 
+    // The modal's sections are the tables: every Lambda table is one.
     let mut all = String::new();
     for s in t.help_sections() {
         for (k, d) in s.bindings {
             all.push_str(&format!("{k} {d}\n"));
         }
     }
-    for rows in [
-        CLOUD_LAMBDA_LEFT_HERE,
-        CLOUD_LAMBDA_SECTIONS_HERE,
-        CLOUD_LAMBDA_ENV_HERE,
-        CLOUD_LAMBDA_LOGS_HERE,
-        CLOUD_LAMBDA_DETAIL_HERE,
-    ] {
-        for (k, _, d) in rows {
-            all.push_str(&format!("{k} {d}\n"));
-        }
-    }
     for want in [
-        "1 / 2 / 3 / 4 / 5",
-        "5 The Lambda view",
-        "Enter / l (functions)",
-        "/ (functions)",
-        "j / k (sections)",
-        "v / V (environment)",
-        "yy (environment)",
-        "/ ? n N (logs)",
+        "1 - 5 Valkey / S3 / DynamoDB / Vault / Lambda: keys",
+        "Enter / l Open the function",
+        "/ Filter by name / runtime live",
+        "j / k Config, Environment, Tags, Versions, Aliases, Policy, Logs",
         "LAMBDA_FUNCTIONS",
-        "1 - 5 Valkey / S3 / DynamoDB / Vault / Lambda",
         "v Reveal / mask the value under the cursor",
         "V Reveal / mask every value of the environment",
+        "yy Copy the real value of the revealed row",
         "Y Copy every key and value",
+        "/ ? n N Search forward / back",
         "R Read the last log lines again",
         "R Read every section of the function again",
         "R List the functions again",
@@ -487,7 +474,7 @@ fn every_lambda_state_is_ascii() {
         s.contains("Lambda: not configured") && s.contains("LAMBDA_FUNCTIONS"),
         "{s}"
     );
-    assert_eq!(t.help_here().title, "Here: Lambda not configured");
+    assert_eq!(t.help_here().title, "Here: not configured");
 }
 
 /// Measurement (plan): a 500-function list renders windowed under 1 ms a

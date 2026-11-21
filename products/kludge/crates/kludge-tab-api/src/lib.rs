@@ -243,6 +243,47 @@ pub fn here_section(title: &'static str, rows: &[HereKey]) -> HelpSection {
     }
 }
 
+/// One pane's or state's keys: the single source a tab's help is derived
+/// from - the `?` modal's Here section while that state is focused, a
+/// section of the tab's reference (the modal's categories, the chat's key
+/// reference, `docs/guides/keys.md`) and, for the first table, the
+/// "most used" category. See [`Tab::help_tables`].
+pub struct HelpTable {
+    /// The section title in the reference: `Files - browse`.
+    pub title: &'static str,
+    /// The Here title while this state is focused: `Here: browse`.
+    pub here: &'static str,
+    /// The keys, most useful first.
+    pub keys: &'static [HereKey],
+}
+
+impl HelpTable {
+    /// The reference section: [`HelpTable::title`], full descriptions.
+    pub fn section(&self) -> HelpSection {
+        here_section(self.title, self.keys)
+    }
+
+    /// The Here section: [`HelpTable::here`], full descriptions.
+    pub fn here_section(&self) -> HelpSection {
+        here_section(self.here, self.keys)
+    }
+
+    /// The `(key, short action)` pairs.
+    pub fn hints(&self) -> Vec<(&'static str, &'static str)> {
+        here_hints(self.keys)
+    }
+}
+
+/// How many keys of the first [`HelpTable`] the `?` modal's "most used"
+/// category shows (the default [`Tab::hints`]).
+pub const MOST_USED: usize = 16;
+
+/// The reference sections of `tables`, in order (the default
+/// [`Tab::help_sections`]).
+pub fn table_sections(tables: &[&HelpTable]) -> Vec<HelpSection> {
+    tables.iter().map(|t| t.section()).collect()
+}
+
 /// Which backend the workspace search modal opens in. `Tab` / `S-Tab`
 /// inside the modal cycle through them in declaration order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -318,7 +359,7 @@ pub enum TabAction {
     /// itself for tabs that don't capture input, and input-capturing
     /// tabs (the editor with buffers open) post this instead.
     CycleChat,
-    /// Cycle the inline terminal: hidden → normal → maximized.
+    /// Show the inline terminal and give it the keys (`Esc` hides it).
     /// Bound to `<leader> s`. Same routing as [`TabAction::CycleChat`].
     CycleTerminal,
     /// Focus the chat input. Lets input-capturing tabs (editor with
@@ -595,7 +636,7 @@ pub trait Tab {
     }
 
     /// When true, a plain `Tab` / `Shift+Tab` goes to the tab instead of
-    /// cycling the top-level tabs (`Alt+Tab` still cycles). The HTTP tab
+    /// cycling the top-level tabs (`<leader> N` still switches). The HTTP tab
     /// claims it while its request or response pane has focus, to switch
     /// that pane's sub-tabs. Cheap, no I/O. Default: `false`.
     fn claims_tab_key(&self) -> bool {
@@ -692,30 +733,56 @@ pub trait Tab {
     /// Called each time the tab is brought forward (after `follow_root`), and when a client reattaches with it in front; default no-op.
     fn activated(&mut self) {}
 
-    /// The tab's most-used keys, shown in the `?` modal as "<Tab> - most
-    /// used". Order matters — most useful first. Keep it tight.
-    fn hints(&self) -> Vec<(&'static str, &'static str)> {
+    /// Every key table of this tab, one per pane or state, in reference
+    /// order (the main pane first): the one source its help is derived
+    /// from. A tab that lists them and answers [`Tab::here_table`] gets
+    /// [`Tab::help_sections`], [`Tab::hints`], [`Tab::hint_row`] and
+    /// [`Tab::help_here`] derived and must not override them. Default:
+    /// none (a tab not converted yet keeps its own overrides).
+    fn help_tables(&self) -> Vec<&'static HelpTable> {
         Vec::new()
+    }
+
+    /// The table of the focused pane / state right now (one of
+    /// [`Tab::help_tables`]), for the `?` modal's Here section. Called on
+    /// the key path: no I/O. Default: none.
+    fn here_table(&self) -> Option<&'static HelpTable> {
+        None
+    }
+
+    /// The tab's most-used keys, shown in the `?` modal as "<Tab> - most
+    /// used". Order matters — most useful first. Keep it tight. Default:
+    /// the first [`MOST_USED`] keys of the first [`Tab::help_tables`].
+    fn hints(&self) -> Vec<(&'static str, &'static str)> {
+        self.help_tables()
+            .first()
+            .map(|t| t.hints().into_iter().take(MOST_USED).collect())
+            .unwrap_or_default()
     }
 
     /// The keys that mean something in the focused pane / state right now,
     /// as `(key, short action)` pairs, most useful first. The data source
     /// of the `?` modal's "Here" section (see [`Tab::help_here`]); there is
-    /// no hint bar. Called on the key path: no I/O. Default: the first
-    /// eight of [`Tab::hints`].
+    /// no hint bar. Called on the key path: no I/O. Default: the
+    /// [`Tab::here_table`]'s keys, else the first eight of [`Tab::hints`].
     fn hint_row(&self) -> Vec<(&'static str, &'static str)> {
-        self.hints().into_iter().take(8).collect()
+        match self.here_table() {
+            Some(t) => t.hints(),
+            None => self.hints().into_iter().take(8).collect(),
+        }
     }
 
     /// The `?` modal's first section, selected when it opens: the focused
     /// pane / state's keys with full descriptions (the same keys as
-    /// [`Tab::hint_row`]). Build both from one [`HereKey`] table with
-    /// [`here_hints`] / [`here_section`]. Default: titled `Here`, the
-    /// [`Tab::hint_row`] pairs.
+    /// [`Tab::hint_row`]). Default: the [`Tab::here_table`]'s Here
+    /// section, else titled `Here`, the [`Tab::hint_row`] pairs.
     fn help_here(&self) -> HelpSection {
-        HelpSection {
-            title: "Here",
-            bindings: self.hint_row(),
+        match self.here_table() {
+            Some(t) => t.here_section(),
+            None => HelpSection {
+                title: "Here",
+                bindings: self.hint_row(),
+            },
         }
     }
 
@@ -741,9 +808,11 @@ pub trait Tab {
     /// Only the Git tab implements it; the default ignores the request.
     fn ship_pipeline(&mut self, _files: &[PathBuf], _through: ShipThrough, _run: bool) {}
 
-    /// Full keybind reference shown in the `?` help overlay.
+    /// Full keybind reference shown in the `?` help overlay (and in the
+    /// chat's key reference, `docs/guides/keys.md`). Default: one section
+    /// per [`Tab::help_tables`] entry.
     fn help_sections(&self) -> Vec<HelpSection> {
-        Vec::new()
+        table_sections(&self.help_tables())
     }
 
     /// The chord level this tab currently has pending, if any.
@@ -793,6 +862,77 @@ pub trait Tab {
     /// `std::any`.
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
         None
+    }
+}
+
+#[cfg(test)]
+mod help_table_tests {
+    use super::*;
+
+    const MAIN: HelpTable = HelpTable {
+        title: "T - main",
+        here: "Here: main",
+        keys: &[("j / k", "move", "Cursor down / up"), ("x", "cut", "Cut the row")],
+    };
+    const PROMPT: HelpTable = HelpTable {
+        title: "T - prompt",
+        here: "Here: prompt",
+        keys: &[("Esc", "cancel", "Close the prompt")],
+    };
+
+    struct T {
+        prompt: bool,
+    }
+
+    impl Tab for T {
+        fn name(&self) -> &str {
+            "T"
+        }
+        fn render(&mut self, _: &mut Frame, _: Rect) {}
+        fn handle_event(&mut self, _: &Event) {}
+        fn help_tables(&self) -> Vec<&'static HelpTable> {
+            vec![&MAIN, &PROMPT]
+        }
+        fn here_table(&self) -> Option<&'static HelpTable> {
+            Some(if self.prompt { &PROMPT } else { &MAIN })
+        }
+    }
+
+    /// A converted tab writes its tables once; every help surface is
+    /// derived from them.
+    #[test]
+    fn the_help_surfaces_derive_from_the_tables() {
+        let mut t = T { prompt: false };
+        let secs = t.help_sections();
+        assert_eq!(secs.iter().map(|s| s.title).collect::<Vec<_>>(), ["T - main", "T - prompt"]);
+        assert_eq!(secs[0].bindings, [("j / k", "Cursor down / up"), ("x", "Cut the row")]);
+        assert_eq!(t.hints(), [("j / k", "move"), ("x", "cut")]);
+        assert_eq!(t.help_here().title, "Here: main");
+        assert_eq!(t.hint_row(), t.hints());
+        t.prompt = true;
+        assert_eq!(t.help_here().title, "Here: prompt");
+        assert_eq!(t.help_here().bindings, [("Esc", "Close the prompt")]);
+        assert_eq!(t.hint_row(), [("Esc", "cancel")]);
+    }
+
+    /// A tab not converted yet: no tables, the old defaults.
+    #[test]
+    fn a_tab_without_tables_keeps_the_old_defaults() {
+        struct Old;
+        impl Tab for Old {
+            fn name(&self) -> &str {
+                "Old"
+            }
+            fn render(&mut self, _: &mut Frame, _: Rect) {}
+            fn handle_event(&mut self, _: &Event) {}
+            fn hints(&self) -> Vec<(&'static str, &'static str)> {
+                vec![("q", "quit")]
+            }
+        }
+        let o = Old;
+        assert!(o.help_sections().is_empty());
+        assert_eq!(o.help_here().title, "Here");
+        assert_eq!(o.hint_row(), [("q", "quit")]);
     }
 }
 

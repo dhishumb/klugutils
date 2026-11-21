@@ -639,7 +639,7 @@ fn a_tools_set_resolves_against_the_configured_tools() {
         "\n",
         r#"{"id": "p2", "kind": "absent", "q": "Can ply print?", "a": "No.", "source": null}"#,
         "\n",
-        r#"{"id": "k1", "kind": "kludge", "q": "Fold all hunks?", "a": "`zM`.", "source": "ref:Git tab > Git tab - Preview pane"}"#,
+        r#"{"id": "k1", "kind": "kludge", "q": "Fold all hunks?", "a": "`zM`.", "source": "ref:Git tab > Git - Preview pane"}"#,
         "\n"
     );
     let tools = sets::tools_corpus(std::slice::from_ref(&ply));
@@ -694,7 +694,7 @@ fn a_tools_set_resolves_against_the_configured_tools() {
 #[test]
 fn a_bad_set_line_is_refused_with_its_line() {
     use super::sets;
-    let ok = r#"{"id": "c1", "kind": "kludge", "q": "q?", "a": "a.", "source": "ref:Git tab > Git tab - Preview pane"}"#;
+    let ok = r#"{"id": "c1", "kind": "kludge", "q": "q?", "a": "a.", "source": "ref:Git tab > Git - Preview pane"}"#;
     let cases = [
         (
             r#"{"id": "c2", "kind": "kludge", "q": "q?", "a": "a.", "source": "docs/guides/git.md#No such heading"}"#,
@@ -1631,7 +1631,7 @@ fn the_queries_set_parses_and_never_near_duplicates_the_eval() {
     let near = format!("{} please", e0.q);
     assert!(sets::jaccard(&near, &e0.q) >= super::dataset_chat::NEAR_DUP);
     let bad = format!(
-        "{first}\n{{\"source\": \"ref:Git tab > Git tab - Preview pane\", \"q\": [\"collapse the diff\", \"{near}\"]}}\n"
+        "{first}\n{{\"source\": \"ref:Git tab > Git - Preview pane\", \"q\": [\"collapse the diff\", \"{near}\"]}}\n"
     );
     let e = sets::parse_queries(&bad, "q.jsonl", &eval).unwrap_err();
     assert!(e.starts_with("q.jsonl:2: "), "{e}");
@@ -1648,4 +1648,41 @@ fn the_queries_set_parses_and_never_near_duplicates_the_eval() {
         let e = sets::parse_queries(line, "q.jsonl", &eval).unwrap_err();
         assert!(e.starts_with("q.jsonl:1: ") && e.contains(want), "{want}: {e}");
     }
+}
+
+/// MEASUREMENT (ignored): `kludge slm recall` (both sets, the default
+/// budget) over the shipped corpus with the real bundled BGE small model.
+/// `KLUDGE_KEYS_MODEL_DIR` = the models root holding `bge-small-en-v1.5/`;
+/// skipped when unset.
+/// `KLUDGE_KEYS_MODEL_DIR=$HOME/.kludge/slm/tools/bundled/models cargo test -p kludge-core --bin kludge measure_help_recall -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn measure_help_recall() {
+    let Some(models) = std::env::var_os("KLUDGE_KEYS_MODEL_DIR") else {
+        eprintln!("skipped: KLUDGE_KEYS_MODEL_DIR unset");
+        return;
+    };
+    let mut cfg = kludge_config::EmbeddingsConfig {
+        backend: kludge_config::EmbeddingBackend::Bundled,
+        model: "bge-small-en-v1.5".into(),
+        ..Default::default()
+    };
+    cfg.bundled.model_dir = models.to_string_lossy().into_owned();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let client = Arc::new(kludge_agents::embeddings::EmbeddingClient::new(cfg));
+    let dir = temp("measure-recall");
+    let mut env = env_over(&dir, rt.handle().clone(), "");
+    env.embedder = Some(kludge_agents::embeddings::KgEmbedder::shared(
+        client,
+        rt.handle().clone(),
+    ));
+    let mut inp = std::io::Cursor::new(Vec::<u8>::new());
+    let mut display = Vec::new();
+    let mut io = Io {
+        input: &mut inp,
+        display: &mut display,
+    };
+    let out = run_verb(&env, &s(&["recall"]), &mut io);
+    assert_eq!(out.code(), 0, "{:?}", out.notes);
+    eprintln!("{}", out.stdout);
 }

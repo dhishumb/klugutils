@@ -34,7 +34,9 @@ use crate::config_hub::ConfigHub;
 use crate::rules::{Rules, Severity, UserRules};
 use kludge_tab_api::{Attachment, ChatContext, SessionCtx};
 
+mod commands;
 mod kg;
+pub(crate) use commands::CHAT_COMMANDS;
 #[cfg(test)]
 pub(crate) use kg::sample_why_card;
 
@@ -2236,59 +2238,11 @@ impl ChatPane {
     }
 
 
-    /// Catalog of every chat slash-command surfaced in the command
-    /// palette. Mirrors the match arms in [`Self::run_command`]; keep
-    /// in sync when adding a new command.
-    pub(crate) fn commands() -> &'static [(&'static str, &'static str)] {
-        &[
-            ("help", "list chat commands"),
-            ("agents", "show configured agents + which is active"),
-            ("route", "switch the active agent (or `route default`)"),
-            ("broadcast", "send next prompt to every configured agent"),
-            ("attach", "queue a file / range / text as next-turn context"),
-            ("detach", "clear queued attachments"),
-            ("ctx", "dump the next-turn context preview"),
-            ("reload", "re-read the config documents live"),
-            ("reset", "reset the conversation buffer"),
-            ("apply", "apply the last fenced code block"),
-            ("strategy", "show / set the apply-block strategy"),
-            ("file", "attach a file (or range) as context"),
-            ("grep", "attach a chat-side grep hit as context"),
-            ("sh", "run a shell command and attach its output"),
-            ("save", "save the current transcript by name"),
-            ("load", "load a saved transcript"),
-            ("transcripts", "list saved transcripts"),
-            ("cancel", "cancel any in-flight LLM / coder run"),
-            ("clear", "clear visible transcript (history kept)"),
-            (
-                "index",
-                "build / refresh the code index (--all: every root)",
-            ),
-            ("search", "hybrid-search the code index (symbols first)"),
-            (
-                "design",
-                "ask a design question over the code graph (counts shown, y sends)",
-            ),
-            (
-                "why",
-                "why a symbol is so: decisions, notes, uses, commits (--explain asks the agent)",
-            ),
-            ("tree", "show the project tree the coder sees"),
-            ("rules", "show / reload [[lints]] rules"),
-            ("lint", "run the lint rules over a path"),
-            ("agent", "kick off the coder !agent loop"),
-            ("skip", "tag a phase / step to skip in the active run"),
-            ("unskip", "un-skip a previously skipped phase / step"),
-            ("usage", "show per-agent token + cost usage"),
-            ("runs", "list past coder runs"),
-            ("run", "show details for one coder run"),
-            ("resume", "resume an in-flight coder run"),
-            ("plan-deps", "dump step-DAG analysis for the active plan"),
-            (
-                "ship",
-                "run the test+format+pre-commit pass over a path (--commit / --pr: the Git tab pipeline)",
-            ),
-        ]
+    /// Every chat command for the command palette: `(command, what it
+    /// does)`, from [`CHAT_COMMANDS`] (the one table `!help` and the key
+    /// reference read too).
+    pub(crate) fn commands() -> Vec<(&'static str, &'static str)> {
+        commands::palette_commands()
     }
 
     fn run_command<F: FnOnce() -> Option<ChatContext>>(
@@ -4806,53 +4760,8 @@ impl ChatPane {
     }
 
     fn cmd_help(&mut self) {
-        let lines = [
-            "!help                show this list",
-            "!agents              list configured agents and session state",
-            "!route <name|auto>   pin (or unpin) routing",
-            "!broadcast           toggle one-shot fan-out for the next prompt",
-            "!attach <path>       queue a file attachment for the next turn",
-            "!detach              clear queued attachments",
-            "@                    open the @-picker (chat input must be empty)",
-            "  @p                 ┗━ attach a system / process snapshot",
-            "  @x                 ┗━ clear queued attachments",
-            "  @@                 ┗━ toggle sticky mode (attachments survive across turns)",
-            "  @?                 ┗━ show picker help",
-            "!ctx                 dump the active tab's ChatContext",
-            "!reload              re-read the config documents",
-            "!reset [all]         tear down current (or every) session",
-            "!apply [--yolo]      execute the most recent plan (y/n per step unless --yolo)",
-            "!strategy <name>     first-good | vote | none | auto (broadcast merge)",
-            "!file <path[:s[-e]]> read a file (or line range) into next-turn context",
-            "!grep <pattern>      run rg/grep across cwd; output queued as attachment",
-            "!sh <cmd>            run `sh -c <cmd>`; output queued as attachment",
-            "!save <name>         save current transcript to chat/transcripts in the store",
-            "!load <name>         append a saved transcript into the current pane",
-            "!transcripts         list saved transcripts",
-            "!cancel              send session/cancel to every live agent session",
-            "!clear               clear the chat transcript (sessions stay live)",
-            "!index [path|--all] [--reset]  index a root (--all: every indexed + [coder.index] roots)",
-            "!search <query>      hybrid search the index (vectors, full text, symbol names)",
-            "!design <question>   the code graph around it, cut cheapest-first to [chat] design_budget_tokens;",
-            "                     the counts first, y sends (design context), then y saves a decision note",
-            "!why <sym|path> [--explain]  decisions, notes, uses, commits (repo:path#qualname picks one)",
-            "!tree                show the directory map captured by the last !index",
-            "!rules [reload]      list (or reload) merged rules + lint count",
-            "!lint <path>         run native lints over a single file",
-            "!agent [--dry] <utt> coder loop: plan -> per-step generate -> !apply-style confirm + run",
-            "!skip [n...] / !unskip [n... | all]   mark / unmark steps from the pending plan",
-            "!usage / !cost       per-agent token totals (session)",
-            "!runs                list persisted coder runs (newest first)",
-            "!run <id>            dump one persisted run in full",
-            "!resume [id]         resume an in-flight coder run (default: newest)",
-            "!plan-deps           dump the current plan's step-dependency groups",
-            "!ship <path...>|--modified|--staged|--since <ref>|--last <N> [--commit|--pr]",
-            "                     test+format pass; explicit paths or git-range batch (cap 20)",
-            "!norag <prompt>      one-shot: skip RAG augmentation for this turn",
-            "scroll: Up/Down line | PgUp/PgDn page | Home top | End follow",
-        ];
-        for l in lines {
-            self.transcript.push(Entry::System(l.into()));
+        for l in commands::help_lines() {
+            self.transcript.push(Entry::System(l));
         }
     }
 
@@ -5388,9 +5297,13 @@ impl ChatPane {
             }
             'x' => self.cmd_detach(view),
             '?' => {
-                self.transcript.push(Entry::System(
-                    "@-picker - p: process snapshot | @: toggle sticky | x: clear queued | ?: this help | Esc: cancel".into(),
-                ));
+                let keys: Vec<String> = crate::global_help::CHAT_PICKER
+                    .keys
+                    .iter()
+                    .map(|(k, short, _)| format!("{k}: {short}"))
+                    .collect();
+                self.transcript
+                    .push(Entry::System(format!("@-picker - {}", keys.join(" | "))));
             }
             other => {
                 self.transcript

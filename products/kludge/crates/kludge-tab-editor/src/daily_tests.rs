@@ -678,16 +678,6 @@ fn help_lists_every_new_key() {
             all.push('\n');
         }
     }
-    for rows in [
-        EDITOR_NORMAL_HERE,
-        EDITOR_INSERT_HERE,
-        EDITOR_VISUAL_HERE,
-        EDITOR_BLOCK_HERE,
-    ] {
-        for (k, _, d) in rows {
-            all.push_str(&format!("{k} {d}\n"));
-        }
-    }
     for want in [
         "gcc",
         "gc{motion}",
@@ -971,3 +961,92 @@ fn gcc_on_an_unknown_file_says_why() {
 
 #[path = "goto_tests.rs"]
 mod goto_tests;
+
+// ---- the help comes from the tables ------------------------------------------
+
+/// One source: the reference sections are `help.rs`'s tables, in order;
+/// each Here section is one of them; the "most used" list is the
+/// normal-mode table's head; a key is written once per table and once
+/// across the normal-mode topic tables.
+#[test]
+fn the_help_is_derived_from_the_tables() {
+    let mut f = fixture("help-derived", None);
+    let sections = f.tab.help_sections();
+    let titles: Vec<&str> = sections.iter().map(|s| s.title).collect();
+    let want: Vec<&str> = crate::help::EDITOR_TABLES.iter().map(|t| t.title).collect();
+    assert_eq!(titles, want);
+    let mut seen_titles = want.clone();
+    seen_titles.sort();
+    seen_titles.dedup();
+    assert_eq!(seen_titles.len(), want.len(), "a title is used twice");
+    for t in crate::help::EDITOR_TABLES {
+        let sec = sections.iter().find(|s| s.title == t.title).unwrap();
+        assert_eq!(sec.bindings, t.here_section().bindings, "{}", t.title);
+        assert!(t.here.starts_with("Here: "), "{}", t.here);
+        assert!(!t.keys.is_empty(), "{}", t.title);
+        let mut keys: Vec<&str> = t.keys.iter().map(|(k, _, _)| *k).collect();
+        keys.sort();
+        let n = keys.len();
+        keys.dedup();
+        assert_eq!(keys.len(), n, "{} repeats a key", t.title);
+    }
+    // The normal-mode topics share no key.
+    let mut normal: Vec<(&str, &str)> = crate::help::EDITOR_TABLES
+        .iter()
+        .filter(|t| t.here.starts_with("Here: normal mode"))
+        .flat_map(|t| t.keys.iter().map(move |(k, _, _)| (*k, t.title)))
+        .collect();
+    normal.sort();
+    for w in normal.windows(2) {
+        assert_ne!(w[0].0, w[1].0, "{} and {} both write it", w[0].1, w[1].1);
+    }
+    // No version tags or old phase names in a row.
+    for t in crate::help::EDITOR_TABLES {
+        for (k, short, full) in t.keys {
+            for text in [k, short, full] {
+                assert!(
+                    !text.contains("Phase") && !text.contains("Ctrl") && !text.contains("(8."),
+                    "{}: {text}",
+                    t.title
+                );
+            }
+        }
+    }
+    let hints = f.tab.hints();
+    assert!(!hints.is_empty() && hints.len() <= kludge_tab_api::MOST_USED);
+    assert_eq!(hints, crate::help::NORMAL.hints()[..hints.len()].to_vec());
+    // With no buffer open, the empty state; with one, normal mode.
+    assert_eq!(f.tab.help_here().title, "Here: no buffer open");
+    let p = f.dir.join("a.txt");
+    fs::write(&p, "one\ntwo\n").unwrap();
+    f.tab.open_path(&p);
+    assert_eq!(f.tab.help_here().title, "Here: normal mode");
+    assert_eq!(f.tab.hint_row(), crate::help::NORMAL.hints());
+    keys(&mut f.tab, "i");
+    assert_eq!(f.tab.help_here().title, "Here: insert mode");
+    key(&mut f.tab, KeyCode::Esc);
+    keys(&mut f.tab, ":");
+    assert_eq!(f.tab.help_here().title, "Here: command line");
+    key(&mut f.tab, KeyCode::Esc);
+    // The exception filters and the tree's delete have their own tables.
+    f.tab.dap_exception_picker = Some(ExceptionPicker { cursor: 0 });
+    assert_eq!(f.tab.help_here().title, "Here: exception filters");
+    f.tab.dap_exception_picker = None;
+    f.tab.tree_prompt = Some((pass2::TreePrompt::Delete(p.clone()), String::new()));
+    assert_eq!(f.tab.help_here().title, "Here: file tree delete");
+    f.tab.tree_prompt = Some((pass2::TreePrompt::Rename(p.clone()), String::new()));
+    assert_eq!(f.tab.help_here().title, "Here: file tree prompt");
+    f.tab.tree_prompt = None;
+    assert_eq!(f.tab.help_here().title, "Here: normal mode");
+    let _ = fs::remove_dir_all(&f.dir);
+}
+
+/// The insert-mode table says what Tab and Enter do: Tab walks the
+/// completion list (its own table), Enter accepts there.
+#[test]
+fn the_completion_list_has_its_own_table() {
+    let rows = crate::help::COMPLETION.keys;
+    assert!(rows.iter().any(|(k, _, d)| *k == "Enter" && d.contains("Insert the selected")));
+    assert!(rows.iter().any(|(k, _, d)| k.starts_with("Tab") && d.contains("next item")));
+    assert!(!crate::help::INSERT.keys.iter().any(|(_, _, d)| d.contains("Accept")));
+}

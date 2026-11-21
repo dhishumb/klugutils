@@ -200,10 +200,11 @@ fn packing_respects_the_budget() {
         )
         .unwrap();
     assert!(with.chunks.contains(&far));
-    assert_eq!(
-        with.chunks[..with.chunks.len() - 1],
-        first[..with.chunks.len() - 1]
-    );
+    // The included chunk takes room from the lower hits: the best one
+    // stays first (a hit too big for what is left is skipped and a
+    // smaller one after it may still fit).
+    assert_eq!(with.chunks[0], first[0]);
+    assert_eq!(with.chunks.last(), Some(&far));
     assert!(with.tokens <= 700);
     let without = ix
         .pack(
@@ -293,7 +294,7 @@ fn slim_corpus_drops_tabs_not_built() {
         }
     }
     assert!(chunks.iter().any(|c| c.heading.starts_with("Git tab")));
-    assert!(chunks.iter().any(|c| c.heading.starts_with("Explorer tab")));
+    assert!(chunks.iter().any(|c| c.heading.starts_with("Files tab")));
     // The real build's corpus agrees with what it has.
     let real = corpus_chunks(&HashMap::new());
     for (title, key) in [
@@ -391,11 +392,11 @@ fn chunks_carry_their_sources_and_split_at_the_limits() {
     // The Git preview's bindings, in parts of `MAX_BINDINGS`.
     let lines = reference_sections(HELP_REFERENCE)
         .into_iter()
-        .find(|s| s.title == "Git tab - Preview pane")
+        .find(|s| s.title == "Git - Preview pane")
         .unwrap()
         .lines
         .len();
-    let preview = resolve_source(&chunks, "ref:Git tab > Git tab - Preview pane").unwrap();
+    let preview = resolve_source(&chunks, "ref:Git tab > Git - Preview pane").unwrap();
     assert_eq!(preview.len(), lines.div_ceil(MAX_BINDINGS));
     assert!(resolve_source(&chunks, "ref:Global keys > Global").is_ok());
     assert!(resolve_source(&chunks, "docs/guides/nope.md#X").is_err());
@@ -408,7 +409,7 @@ fn live_tab_help_wins_over_the_shipped_sections() {
     let mut live = HashMap::new();
     live.insert(
         "Git".to_string(),
-        "### Git tab - custom commands\n- `X` - run my deploy script\n".to_string(),
+        "### Git - custom commands\n- `X` - run my deploy script\n".to_string(),
     );
     let chunks = corpus_chunks(&live);
     let git: Vec<&Chunk> = chunks
@@ -416,7 +417,7 @@ fn live_tab_help_wins_over_the_shipped_sections() {
         .filter(|c| c.guide.is_none() && c.heading.starts_with("Git tab >"))
         .collect();
     assert_eq!(git.len(), 1, "only the live sections");
-    assert_eq!(git[0].heading, "Git tab > Git tab - custom commands");
+    assert_eq!(git[0].heading, "Git tab > Git - custom commands");
     assert_ne!(
         corpus_sha(&chunks),
         corpus_sha(&corpus_chunks(&HashMap::new()))
@@ -922,7 +923,7 @@ fn help_index_builds_lazily_and_caches_vectors() {
     let mut live = HashMap::new();
     live.insert(
         "Git".to_string(),
-        "### Git tab - custom commands\n- `X` - run my deploy script\n".to_string(),
+        "### Git - custom commands\n- `X` - run my deploy script\n".to_string(),
     );
     slot2.set_live(&live);
     let ix4 = slot2.index();
@@ -1194,11 +1195,11 @@ fn the_sources_line_names_sections_once() {
     let reference = ix
         .chunks
         .iter()
-        .position(|c| c.heading == "Git tab > Git tab - Preview pane")
+        .position(|c| c.heading == "Git tab > Git - Preview pane")
         .unwrap();
     assert_eq!(
         sources_line(&ix.chunks, &[reference]).unwrap(),
-        "sources: Git tab - Preview pane (key reference)"
+        "sources: Git - Preview pane (key reference)"
     );
 }
 

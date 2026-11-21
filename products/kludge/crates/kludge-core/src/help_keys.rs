@@ -449,7 +449,7 @@ fn guide_label(path: &str) -> String {
 
 /// The CLI areas whose `VERBS` the entries hold: `(area, what it is,
 /// verbs)`.
-fn cli_areas() -> Vec<(
+pub(crate) fn cli_areas() -> Vec<(
     &'static str,
     &'static str,
     &'static [(&'static str, &'static str)],

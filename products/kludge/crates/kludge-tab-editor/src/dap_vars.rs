@@ -86,53 +86,6 @@ pub(crate) struct VarEditPrompt {
     pub(crate) row: usize,
 }
 
-/// The debug panel's Variables pane (focused).
-pub(crate) const EDITOR_DAP_VARIABLES_HERE: &[kludge_tab_api::HereKey] = &[
-    ("j / k / g / G", "move", "Select a variable"),
-    (
-        "l / Enter",
-        "expand",
-        "Show a structured variable's children below it (Enter on an open one collapses it)",
-    ),
-    (
-        "h",
-        "collapse / parent",
-        "Collapse the open variable, else go to its parent",
-    ),
-    (
-        "c",
-        "set value",
-        "Set the variable's value: a prompt on the pane's bottom row, Enter sets, Esc cancels (adapters that support it)",
-    ),
-    (
-        "a",
-        "watch",
-        "Add the variable to Watches (its evaluateName, else its name)",
-    ),
-    (
-        "y / Y",
-        "copy",
-        "Copy `name = value` of the row / every shown row (indented)",
-    ),
-    ("s", "scope", "Next scope (Locals, Globals, ...)"),
-    (
-        "z / f",
-        "zoom",
-        "The pane fills the editor body (long values)",
-    ),
-    (
-        "= / -",
-        "height",
-        "Grow / shrink the debug panel by 2 rows (this session)",
-    ),
-    (
-        "Tab",
-        "next pane",
-        "Focus the next pane: Watches, Output, Stack, Variables",
-    ),
-    ("Esc / q", "leave", "Back to the buffer"),
-    ("<leader> o", "hide", "Hide the debug panel"),
-];
 
 /// `rows[at]`'s descendants: the rows after it with a greater depth.
 fn descendants(rows: &[VarRow], at: usize) -> usize {

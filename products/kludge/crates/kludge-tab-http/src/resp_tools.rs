@@ -40,7 +40,7 @@ const MAX_EXAMPLE_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) enum RespFormKind {
     /// `s`: save the body to a file.
     Save,
-    /// `e`: save the response as a named example.
+    /// `+`: save the response as a named example.
     Example,
     /// `x`: a value into a profile var.
     Extract,
@@ -346,7 +346,7 @@ impl HttpTab {
         Ok(())
     }
 
-    /// `e`: save the response as a named example on its request.
+    /// `+`: save the response as a named example on its request.
     pub(crate) fn start_save_example(&mut self) {
         let Some(SidebarRef::Request { col, req }) = self.current else {
             self.set_status(
@@ -595,7 +595,7 @@ impl HttpTab {
         true
     }
 
-    /// The `s` / `e` / `x` form's Enter.
+    /// The `s` / `+` / `x` form's Enter.
     pub(crate) fn submit_resp_form(&mut self, form: Form) {
         let r = match self.resp_form_kind {
             RespFormKind::Save => {

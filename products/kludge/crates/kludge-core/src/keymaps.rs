@@ -153,7 +153,7 @@ pub const DEFAULT_KEYMAPS_TOML: &str = r#"# kludge keymaps - additive overlay on
 #   quit              - quit kludge
 #   chat.focus        - focus the chat input
 #   chat.cycle        - cycle chat pane:  Collapsed -> Normal -> Maximized (focuses the input when shown)
-#   terminal.cycle    - cycle terminal:   Hidden    -> Normal -> Maximized
+#   terminal.cycle    - show the inline terminal and give it the keys (Esc hides it, its shell kept)
 #   shell.suspend     - suspend to $SHELL (exit shell to return)
 #   tab.next          - next kludge tab
 #   tab.prev          - previous kludge tab

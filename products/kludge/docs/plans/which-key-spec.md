@@ -197,7 +197,7 @@ reading the files.
   block, and `clip_bottom` threaded through pane rows, stack bars and
   the cursor.
 - `crates/ply-config/src/lib.rs` — `which_key_delay_ms` under `[keys]`.
-- Docs touched: README, `docs/USER_GUIDE.md`, `docs/UPGRADING.md`,
+- Docs touched: README, `docs/UPGRADING.md`,
   `docs/ARCHITECTURE.md`, `CHANGELOG.md`, the help modal's recipe chips.
 
 ## 4. Applying this to kludge

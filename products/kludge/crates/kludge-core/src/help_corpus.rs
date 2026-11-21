@@ -3,9 +3,9 @@
 //! reference (docs/plans/local-chat.md, decisions 1-5).
 //!
 //! - **The corpus** is shipped in the binary: the key reference
-//!   (`help_reference.md`, generated and checked by
-//!   `app::help_reference_tests::help_reference_is_current`) and the user
-//!   guides (`docs/guides/*.md`). Sections of tabs this build lacks are
+//!   (`docs/guides/keys.md`, generated and checked by
+//!   `app::help_reference_tests::keys_md_is_current`) and the user
+//!   guides (`docs/guides/*.md`, keys.md not among them). Sections of tabs this build lacks are
 //!   dropped (`app::tab_in_build`); a tab some session has built replaces
 //!   its shipped sections with the live ones (`Services::tab_help`), so a
 //!   user's `[git] commands` show up once the Git tab is built.
@@ -47,8 +47,9 @@ use kludge_storage::KvStore;
 use kludge_tab_api::Attachment;
 use sha2::{Digest, Sha256};
 
-/// The shipped key reference (every tab of the default build).
-pub(crate) const HELP_REFERENCE: &str = include_str!("help_reference.md");
+/// The shipped key reference (every tab of the default build):
+/// `docs/guides/keys.md`, generated from the code's key tables.
+pub(crate) const HELP_REFERENCE: &str = include_str!("../../../docs/guides/keys.md");
 
 /// The user guides, by repo path.
 pub(crate) const GUIDES: &[(&str, &str)] = &[
@@ -81,10 +82,6 @@ pub(crate) const GUIDES: &[(&str, &str)] = &[
         include_str!("../../../docs/guides/editor.md"),
     ),
     (
-        "docs/guides/env.md",
-        include_str!("../../../docs/guides/env.md"),
-    ),
-    (
         "docs/guides/files.md",
         include_str!("../../../docs/guides/files.md"),
     ),
@@ -93,16 +90,16 @@ pub(crate) const GUIDES: &[(&str, &str)] = &[
         include_str!("../../../docs/guides/git.md"),
     ),
     (
+        "docs/guides/help.md",
+        include_str!("../../../docs/guides/help.md"),
+    ),
+    (
         "docs/guides/http.md",
         include_str!("../../../docs/guides/http.md"),
     ),
     (
         "docs/guides/indexing.md",
         include_str!("../../../docs/guides/indexing.md"),
-    ),
-    (
-        "docs/guides/keybindings.md",
-        include_str!("../../../docs/guides/keybindings.md"),
     ),
     (
         "docs/guides/local-model.md",
@@ -119,6 +116,10 @@ pub(crate) const GUIDES: &[(&str, &str)] = &[
     (
         "docs/guides/rules.md",
         include_str!("../../../docs/guides/rules.md"),
+    ),
+    (
+        "docs/guides/search.md",
+        include_str!("../../../docs/guides/search.md"),
     ),
     (
         "docs/guides/settings.md",
@@ -282,7 +283,7 @@ pub(crate) const TAB_LINES: &[(&str, &str, char, &str)] = &[
         "cloud",
         "Cloud",
         'c',
-        "Valkey / S3 / DynamoDB / Vault browser over the active profile's credentials",
+        "Valkey / S3 / DynamoDB / Vault / Lambda browser over the active profile's credentials",
     ),
     (
         "notes",
@@ -394,7 +395,7 @@ pub(crate) fn reference_sections(text: &str) -> Vec<RefSection> {
     let mut top = String::new();
     for line in text.lines() {
         if let Some(h) = line.strip_prefix("## ") {
-            top = strip_tab_number(h).to_string();
+            top = ref_top(h);
             continue;
         }
         if let Some(h) = line.strip_prefix("### ") {
@@ -413,6 +414,20 @@ pub(crate) fn reference_sections(text: &str) -> Vec<RefSection> {
     }
     out.retain(|s| s.top != "Tabs");
     out
+}
+
+/// A reference `##` heading as chunk headings and sources name it:
+/// keys.md's `Global` -> `Global keys`, a tab's title (`Git`) -> `Git
+/// tab`; an older reference's `Git tab (#2)` -> `Git tab`.
+fn ref_top(h: &str) -> String {
+    let h = strip_tab_number(h);
+    if h == "Global" {
+        GLOBAL_TOP.to_string()
+    } else if tab_key_of_title(h).is_some() {
+        format!("{h} tab")
+    } else {
+        h.to_string()
+    }
 }
 
 /// `Git tab (#2)` -> `Git tab`.
@@ -811,7 +826,7 @@ fn guide_chunks(
 ) {
     let (mut title, sections) = markdown_sections(text);
     if title.is_empty() {
-        // No `# title` (env.md): the file's name.
+        // No `# title`: the file's name.
         let name = path.rsplit('/').next().unwrap_or(path);
         title = name.strip_suffix(".md").unwrap_or(name).to_string();
     }

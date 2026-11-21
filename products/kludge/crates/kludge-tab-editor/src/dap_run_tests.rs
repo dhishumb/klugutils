@@ -249,16 +249,19 @@ fn leader_d_r_kills_a_running_run_and_starts_it_again() {
 fn the_picker_says_r_runs() {
     let mut fx = fixture("help");
     press(&mut fx.tab, KeyCode::F(5));
-    let (title, rows) = fx.tab.here();
-    assert_eq!(title, "Here: debug picker");
+    let table = fx.tab.here();
+    assert_eq!(table.here, "Here: debug picker");
     assert!(
-        rows.iter()
+        table
+            .keys
+            .iter()
             .any(|(k, short, _)| *k == "r" && *short == "run")
     );
     let help = fx.tab.help_sections();
     assert!(
         help.iter()
+            .filter(|s| s.title == "Editor - debug launch picker (F5)")
             .flat_map(|s| s.bindings.iter())
-            .any(|(k, _)| *k == "F5 then r")
+            .any(|(k, _)| *k == "r")
     );
 }

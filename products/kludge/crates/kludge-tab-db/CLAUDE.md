@@ -5,7 +5,7 @@ builds a `DbTab` and hands it to `NotesTab::with_db_view` as a
 `Box<dyn Tab>`, and the Notes tab shows it as its second view (`1 Notes
 | 2 DB` across the top, `1` / `2` or `]` / `[` switch; Notes forwards
 `poll`, `config_changed`, `shed_caches`, `captures_input`,
-`help_sections`, `hints`, `hint_row`, `help_here`, `chat_context` and
+`help_tables`, `here_table`, `chat_context` and
 `take_pending_action`). Feature `tab-db`
 still gates it and implies `tab-notes`. It still implements `Tab`
 whole - keys, footer, help - so it doesn't know it is embedded.
@@ -96,26 +96,21 @@ comments, non-JSON, `span`), `write_tests::r_reveals_a_masked_row_while_its_deta
 
 ## Keybindings
 
-| Key            | Action                                  |
-| -------------- | --------------------------------------- |
-| `j` / `k` (or `↓` / `↑`) | Move cursor in the focused column |
-| `Enter` (browse) | Trees: focus Entries (open the table); Entries: focus Detail |
-| `?` / `F1`     | The help modal (the shell's): `?` in browse, `F1` while a prompt captures input |
-| `h` / `l` (or `←` / `→`) | Move focus left / right between Trees ↔ Entries ↔ Detail |
-| `Tab` / `S-Tab`| Cycle focus through the three panes     |
-| `g` / `G`      | Top / bottom of the focused column      |
-| `R`            | Re-discover trees and reload current tree |
-| `M`            | Browse mode: load next 100 keys. Vector mode: double top-K (capped at 200) and re-run. |
-| `/`            | Open inline filter prompt — live substring filter (case-insensitive) on keys; on `notes/items` (a store with a text index) full text over the notes instead, best first; `Esc` cancels, `Enter` confirms (filter persists) |
-| `v`            | Open vector-search prompt over the coder index |
-| `Enter` (vector mode) | Open the focused chunk's file in the Editor tab (via `TabAction::OpenInEditorTab`) |
-| `Esc` (vector mode)   | Close the vector overlay and return to browse |
-| `d` (Entries)  | Delete the selected row: `delete `k` from `t`? y/n` |
-| `D`            | Drop the focused table: a `Form` wanting its name typed (rows), a y/n (empty); `PROTECTED` (`config/docs`, `env/profiles`) refused with a pointer to `kludge db drop --force` |
-| `C`            | Compact the focused table (`KvStore::compact`) |
-| `e` (Entries) / `Enter` (Detail) | Edit the row's text in the vim buffer (below) |
-| `r` (Entries / Detail) | A masked table's row (`cloud/creds`, `cloud/valkey`, `http/oauth_tokens`): reveal / re-mask its values; from Entries the detail opens revealed. Inert elsewhere |
-| Detail pane    | A read-only vim viewer over the value (below): motions, counts, `v` / `V` + `y`, `yy`, `Y`, `/` `?` `n` `N`, `za` / `zM` / `zR`; `h` at column 0 / `Esc` back to Entries |
+The keys are written once, in the `HelpTable` consts at the end of
+`src/lib.rs` (`DB_TABLES`: tables, entries, detail, detail search, the
+row editor, the key filter, the vector prompt and hits, the confirm,
+the typed drop), titled `DB view - ...`; `DbTab::here` picks the
+focused one (`here_table`). The Notes tab lists them after its own, so
+they land in `docs/guides/keys.md#notes`. A key change edits the table,
+the handler and `footer()` together, and re-blesses keys.md. Tests:
+`write_tests::help_lists_every_key`,
+`write_tests::the_help_is_derived_from_the_tables`.
+
+`Tab` / `S-Tab` (`cycle_focus`) never reach the view: the Notes tab
+claims no `Tab`, so the shell cycles kludge's tabs. `d` / an empty
+`D` confirm only on a lowercase `y`. The `/` prompt's `Enter` only
+moves to the first match: the prompt stays open until `Esc`, which drops
+the filter.
 
 ## The Detail pane is a vim viewer
 
@@ -130,7 +125,7 @@ now) is swallowed. Yanks go to `regs` (the editor's `Registers`; tests
 `set_registers(Registers::in_memory())`), a search count / yank to the
 status line. While focused it claims digits (counts) and `?` (the Notes
 wrapper asks it first), and `captures_input` while its `/` query is
-typed (`DB_DETAIL_SEARCH_HERE`). The title reads ` key  L3/40
+typed (`DB_DETAIL_SEARCH`). The title reads ` key  L3/40
 read-only `. Test: `write_tests::the_detail_is_a_vim_viewer` (plan
 test 7); the glyph guard's `db:detail-visual`.
 
@@ -149,15 +144,15 @@ footer), per pane and prompt:
 | Detail `/` typing | `type to search the value  Enter search  Esc cancel  F1 help` |
 | `e` row editor | `:w save  :wq save + close  :q close  :q! discard  Esc close (clean)  F1 help` |
 | vector results | `j/k move  Enter open in Editor  M more  Esc close  ? help` |
-| `/` filter typing | `type to filter keys  Enter keep  Backspace erase  Esc cancel  F1 help` |
+| `/` filter typing | `type to filter keys  Enter first match  Backspace erase  Esc cancel  F1 help` |
 | vector query typing | `type a query  Enter search  Esc cancel  F1 help` |
 | `d` / empty `D` confirm | `y confirm  any other key cancels  F1 help` |
 | `D` name form | `type the table's name  Enter drop  Esc cancel  F1 help` |
 
 While a prompt captures input `?` is a character, so those rows name
 `F1` - the shell's global help key, which reaches the modal from an
-input-capturing tab (`is_global_help_key`). `help_sections` lists every
-key with a one-line description (`help_lists_every_key`). Tests:
+input-capturing tab (`is_global_help_key`). The footer is the one hand
+copy left: keep it in step with the state's table. Tests:
 `the_footer_names_the_keys_per_pane`, `help_lists_every_key`; in
 kludge-core `tab_order_tests::notes_2_shows_the_db_view_which_deletes_and_compacts`
 (`?` in browse and `F1` in the filter open the modal) and the glyph
@@ -213,7 +208,7 @@ as expected. Filter is per-tree and clears when you switch trees.
 
 ## Chat context
 
-The DB tab contributes a `ChatContext { kind: "db", … }` summary
+The DB view contributes a `ChatContext { kind: "db", … }` summary
 showing the tree count and the currently-viewed tree. When a Detail
 value is loaded, it's attached as `Attachment::Text` so chat queries
 about "this entry" have the decoded body in scope.
@@ -293,6 +288,13 @@ Out of scope: tree-level exports, schema-aware decoders per tree,
 multi-key selection, adding rows.
 
 ## The `?` Here section
+
+`DbTab::here` mirrors `footer()` state for state - tables, entries,
+detail, the key filter, the vector prompt / hits, a confirm, the typed
+drop, the row editor (`Here: editing a row`, `DB_EDIT`) - returning that
+state's `HelpTable`; the footer row stays. The view keys (`1 / 2  ] /
+[`) are a row of the tables / entries tables (`] / [` in the detail,
+where digits are counts).
 
 `DbTab::here` mirrors `footer()` state for state - tables, entries,
 detail, the key filter, the vector prompt / hits, a confirm, the typed

@@ -2320,11 +2320,19 @@ weight  = 0.1
 # command = ["opencode", "serve", "--acp"]
 # roles   = ["edit", "node", "ts"]
 
-# Routing rules - first match wins. The router silently drops agents you
-# haven't configured yet, so a rule like ["aider", "claude", "ollama"]
-# falls through to ollama until you add aider. Order is alphabetical
-# (BTreeMap), so prefix keys with `00-`/`10-`/etc. if you want a stricter
-# evaluation order; the names below sort sensibly as-is.
+# Routing rules - first match wins. A key is one or more `kind:value`
+# conditions joined by commas, and all must hold: `contains:<words>` (in
+# the prompt, any case), `tab:<tab>` (the tab in front), `ext:<ext>` (an
+# attached file's extension), `role:<name>` (always holds). Any other
+# kind never matches, so a key cannot carry a sort prefix like `00-`.
+# Rules are tried in the keys' alphabetical order (`contains:` before
+# `ext:` before `tab:`); to try a narrower rule first, start its key with
+# the condition that sorts first (`ext:rs,tab:files` comes before
+# `tab:files`; `tab:files,ext:rs` does not). The router silently drops
+# agents you haven't configured yet, so a rule like ["aider", "claude",
+# "ollama"] falls through to ollama until you add aider; a rule left with
+# none is skipped. When no rule matches, the prompt's words pick an agent
+# by role, else `[router] fallback` answers.
 [routes]
 # Code edit / refactor / fix -> aider (when configured) -> claude -> ollama.
 "contains:fix"      = ["aider", "claude", "ollama"]

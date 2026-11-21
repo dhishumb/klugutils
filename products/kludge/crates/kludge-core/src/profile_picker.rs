@@ -24,7 +24,7 @@ use ratatui::{
 /// What the pick is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PickFor {
-    /// This session's app profile (`profile:<name>` in the tab bar).
+    /// This session's app profile (`profile:<name>` on the status row).
     App,
     /// The active tab's own profile (`Tab::pin_profile`), named by its
     /// `Tab::profile_pin_label` (`"HTTP"`).

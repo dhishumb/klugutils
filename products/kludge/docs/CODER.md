@@ -244,9 +244,8 @@ behind the same `VectorStore` trait is one file.
 - [`docs/guides/indexing.md`](guides/indexing.md) —
   `!index` / `!search` reference, what's walked, tuning, on-disk
   paths, embedding-model setup, perf notes.
-- [`docs/USER_GUIDE.md`](USER_GUIDE.md) /
-  [`docs/AGENTS.md`](AGENTS.md) /
-  [`docs/guides/keybindings.md`](guides/keybindings.md) /
+- [`docs/AGENTS.md`](AGENTS.md) /
+  [`docs/guides/keys.md`](guides/keys.md) /
   [`docs/guides/chat.md`](guides/chat.md) all cross-link the coder
   layer and list its commands.
 - [`CLAUDE.md`](../CLAUDE.md) gets a pointer for future contributors.

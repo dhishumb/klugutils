@@ -1,5 +1,5 @@
-//! DB tab — a browser for the embedded store (SQLite), plus a vector-search
-//! front end for the coder index, plus the few writes that clean it up:
+//! DB view (inside the Notes tab) — a browser for the embedded store
+//! (SQLite), plus a vector-search front end for the coder index, plus the few writes that clean it up:
 //! `d` delete the selected row, `D` drop the focused table (its name
 //! typed), `C` compact it - and `e`, which edits a text row in the vim
 //! buffer and saves it through the table's owner (`edit`). Every write
@@ -36,7 +36,7 @@ use tokio::{runtime::Handle, sync::mpsc};
 use kludge_agents::index::{Hit, Index};
 use kludge_storage::{DOCS_TABLE, ENV_PROFILES_TABLE, KvStore, TableStats};
 use kludge_tab_api::{
-    Attachment, ChatContext, Form, FormOutcome, HelpSection, Tab, TabAction, profile_grid,
+    Attachment, ChatContext, Form, FormOutcome, HelpTable, Tab, TabAction, profile_grid,
 };
 
 use edit::RowEdit;
@@ -1432,7 +1432,7 @@ impl DbTab {
             };
         }
         if self.filter_input.is_some() {
-            return "type to filter keys  Enter keep  Backspace erase  Esc cancel  F1 help";
+            return "type to filter keys  Enter first match  Backspace erase  Esc cancel  F1 help";
         }
         if self.detail.as_ref().is_some_and(|d| d.pane.typing()) {
             return "type to search the value  Enter search  Esc cancel  F1 help";
@@ -1467,35 +1467,33 @@ impl DbTab {
         }
     }
 
-    /// The focused pane / prompt's "Here" table and its title (the same
+    /// The focused pane / prompt's table (its Here section; the same
     /// keys as [`DbTab::footer`], with full descriptions).
-    fn here(&self) -> (&'static str, &'static [kludge_tab_api::HereKey]) {
+    fn here(&self) -> &'static HelpTable {
         if self.edit.is_some() {
-            return ("Here: editing a row", DB_EDIT_HERE);
+            return &DB_EDIT;
         }
         if let Some(m) = &self.modal {
             return match m {
-                Modal::DropTyped { .. } => ("Here: drop a table", DB_DROP_HERE),
-                _ => ("Here: confirm", DB_CONFIRM_HERE),
+                Modal::DropTyped { .. } => &DB_DROP,
+                _ => &DB_CONFIRM,
             };
         }
         if self.filter_input.is_some() {
-            return ("Here: key filter", DB_FILTER_HERE);
+            return &DB_FILTER;
         }
         if self.detail.as_ref().is_some_and(|d| d.pane.typing()) {
-            return ("Here: detail search", DB_DETAIL_SEARCH_HERE);
+            return &DB_DETAIL_SEARCH;
         }
         match self.vector.as_ref().map(|v| v.mode) {
-            Some(VectorMode::Editing) => {
-                return ("Here: vector search prompt", DB_VEC_PROMPT_HERE);
-            }
-            Some(VectorMode::Browsing) => return ("Here: vector hits", DB_VEC_HITS_HERE),
+            Some(VectorMode::Editing) => return &DB_VEC_PROMPT,
+            Some(VectorMode::Browsing) => return &DB_VEC_HITS,
             None => {}
         }
         match self.focus {
-            Pane::Trees => ("Here: tables", DB_TABLES_HERE),
-            Pane::Entries => ("Here: entries", DB_ENTRIES_HERE),
-            Pane::Detail => ("Here: detail", DB_DETAIL_HERE),
+            Pane::Trees => &DB_TREES,
+            Pane::Entries => &DB_ENTRIES,
+            Pane::Detail => &DB_DETAIL,
         }
     }
 
@@ -1765,106 +1763,15 @@ impl Tab for DbTab {
         self.pending_action.take()
     }
 
-    fn hints(&self) -> Vec<(&'static str, &'static str)> {
-        vec![
-            ("j/k", "move"),
-            ("h/l/Tab", "focus column"),
-            ("Enter", "open table / entry"),
-            ("/", "filter keys"),
-            ("v", "vector search"),
-            ("M", "load more"),
-            ("Enter (vec)", "open in editor"),
-            ("R", "refresh"),
-            ("e", "edit row (:w saves)"),
-            ("r", "reveal a secret row"),
-            ("d", "delete row (confirm)"),
-            ("D", "drop table (type its name)"),
-            ("C", "compact table"),
-        ]
+    /// Every DB view table, the table list first: the one source of its
+    /// help (the Notes tab lists them after its own).
+    fn help_tables(&self) -> Vec<&'static HelpTable> {
+        DB_TABLES.to_vec()
     }
 
-    /// The focused pane's keys, short (the footer's).
-    fn hint_row(&self) -> Vec<(&'static str, &'static str)> {
-        kludge_tab_api::here_hints(self.here().1)
-    }
-
-    /// The `?` modal's Here section: the footer's keys, in full.
-    fn help_here(&self) -> HelpSection {
-        let (title, rows) = self.here();
-        kludge_tab_api::here_section(title, rows)
-    }
-
-    fn help_sections(&self) -> Vec<HelpSection> {
-        vec![
-            HelpSection {
-                title: "DB tab - navigation",
-                bindings: vec![
-                    ("j / k, Down / Up", "Move the cursor in the focused column"),
-                    (
-                        "h / l, Left / Right",
-                        "Move focus between Tables / Entries / Detail",
-                    ),
-                    (
-                        "Enter",
-                        "Tables: open the table's entries; Entries: the entry's detail",
-                    ),
-                    ("g / G", "Top / bottom of the focused column"),
-                    ("R", "Re-discover tables (rows, size on disk)"),
-                    ("? (F1 while a prompt types)", "This help"),
-                ],
-            },
-            HelpSection {
-                title: "DB tab - edit",
-                bindings: vec![
-                    (
-                        "e (Entries) / Enter (Detail)",
-                        "Edit the row's text in the vim buffer (JSON pretty-printed); :w checks and saves through the table's owner (config/docs: the config parsers + history; env/profiles: the profile store), :wq saves and closes",
-                    ),
-                    (
-                        "Detail: h j k l w b e 0 $ gg G { } % v V y yy Y / ? n N",
-                        "The Detail is a read-only vim viewer over the value (digits are counts there; h at column 0 / Esc back to Entries)",
-                    ),
-                    (
-                        "Esc / :q / :q!",
-                        "Close the editor (a clean one; :q! discards edits)",
-                    ),
-                    (
-                        "r (Entries / Detail)",
-                        "Reveal / re-mask a secret row's values (cloud/creds, cloud/valkey, http/oauth_tokens; a profile's secrets; a password / token field anywhere): masked, they show as ******** (a secret table keeps the shape and expiry); revealed, the real JSON to copy (v V y Y); leaving the detail re-masks",
-                    ),
-                ],
-            },
-            HelpSection {
-                title: "DB tab - clean up",
-                bindings: vec![
-                    ("d (Entries)", "Delete the selected row (y confirms)"),
-                    (
-                        "D",
-                        "Drop the focused table: type its name (y/n when empty); config/docs and env/profiles are refused",
-                    ),
-                    (
-                        "C",
-                        "Compact the focused table: merge files, prune old versions - where deleted rows' space comes back",
-                    ),
-                ],
-            },
-            HelpSection {
-                title: "DB tab - search",
-                bindings: vec![
-                    (
-                        "/",
-                        "Live filter on the focused tree's keys (Esc cancels); on notes/items, full text over the notes",
-                    ),
-                    ("v", "Vector search prompt; Enter runs it, Esc cancels"),
-                    ("M (browse)", "Load the next batch of keys (100 per fetch)"),
-                    ("M (vector)", "Double top-K and re-run"),
-                    (
-                        "Enter (vector)",
-                        "Open the selected chunk's file in the Editor tab",
-                    ),
-                ],
-            },
-        ]
+    /// The focused pane / prompt's table.
+    fn here_table(&self) -> Option<&'static HelpTable> {
+        Some(self.here())
     }
 
     fn chat_context(&self) -> Option<ChatContext> {
@@ -1962,7 +1869,7 @@ fn run_write_inner(kv: &dyn KvStore, w: &Write) -> Result<String, String> {
             let r = kv.compact(table)?;
             Ok(match (r.bytes_before, r.bytes_after) {
                 (Some(b), Some(a)) => format!(
-                    "compacted `{table}`: {} -> {} ({} old versions removed)",
+                    "compacted `{table}`: {} -> {} ({} free pages handed back)",
                     short_bytes(b),
                     short_bytes(a),
                     r.versions_removed
@@ -2942,7 +2849,7 @@ mod write_tests {
         assert_eq!(*kv.log.lock().unwrap(), ["compact t"]);
         assert_eq!(
             t.last_status.as_deref(),
-            Some("compacted `t`: 4.0K -> 1.0K (3 old versions removed)")
+            Some("compacted `t`: 4.0K -> 1.0K (3 free pages handed back)")
         );
     }
 
@@ -3263,27 +3170,62 @@ mod write_tests {
             .collect();
         for k in [
             "j / k",
-            "h / l",
+            "h / Left",
             "Enter",
             "g / G",
             "R",
-            "d (Entries)",
-            "e (Entries",
-            "Esc / :q",
+            "d",
+            "e",
+            ":q / Esc",
             "D",
             "C",
             "/",
             "v",
-            "M (browse)",
-            "r (Entries / Detail)",
-            "?",
+            "M",
+            "r",
+            "1 / 2  ] / [",
+            "] / [",
+            "za zM zR",
         ] {
             assert!(
-                rows.iter()
-                    .any(|(key, desc)| key.starts_with(k) && !desc.is_empty()),
+                rows.iter().any(|(key, desc)| *key == k && !desc.is_empty()),
                 "{k} missing from {rows:?}"
             );
         }
+        // No stale wording: the view is not a tab, `/` is not a prefix
+        // match, compact hands free pages back.
+        for (k, d) in &rows {
+            let line = format!("{k} {d}");
+            for bad in ["DB tab", "Prefix", "prune old versions", "merge files"] {
+                assert!(!line.contains(bad), "{line}");
+            }
+        }
+    }
+
+    /// One source: one section per table, the Here section is the focused
+    /// pane's table, no key twice in a table.
+    #[test]
+    fn the_help_is_derived_from_the_tables() {
+        let rt = rt();
+        let kv = Arc::new(RecKv::with(&[("t", &["k"])]));
+        let mut t = tab(&rt, kv);
+        let titles: Vec<&str> = t.help_sections().iter().map(|s| s.title).collect();
+        let want: Vec<&str> = DB_TABLES.iter().map(|t| t.title).collect();
+        assert_eq!(titles, want);
+        for table in DB_TABLES {
+            assert!(table.title.starts_with("DB view - "), "{}", table.title);
+            let mut keys: Vec<&str> = table.keys.iter().map(|(k, _, _)| *k).collect();
+            keys.sort();
+            let n = keys.len();
+            keys.dedup();
+            assert_eq!(keys.len(), n, "{} repeats a key", table.title);
+        }
+        assert_eq!(t.help_here().title, DB_TREES.here);
+        assert_eq!(t.hint_row(), DB_TREES.hints());
+        key(&mut t, '\n');
+        assert_eq!(t.help_here().title, DB_ENTRIES.here);
+        key(&mut t, '/');
+        assert_eq!(t.help_here().bindings, DB_FILTER.here_section().bindings);
     }
 
     // ------------------------------------------------------------ `e`
@@ -3614,145 +3556,267 @@ mod write_tests {
     }
 }
 
-/// The DB view's "Here" keys per pane / prompt: `(key, short, full)`.
-const DB_TABLES_HERE: &[kludge_tab_api::HereKey] = &[
-    ("j / k", "move", "Cursor in the table list"),
-    ("Enter / l", "open", "Open the table's entries"),
-    (
-        "D",
-        "drop",
-        "Drop the table (type its name; protected tables refused)",
-    ),
-    (
-        "C",
-        "compact",
-        "Compact the table: merge files, prune old versions",
-    ),
-    ("/", "filter", "Prefix filter on the keys"),
-    ("v", "search", "Vector search over the coder index"),
-    (
-        "R",
-        "refresh",
-        "Re-discover the tables (rows, size on disk)",
-    ),
+/// The DB view's key tables, one per pane / prompt, in reference order:
+/// the only place its keys are written (`Tab::help_tables`; the Notes
+/// tab lists them after its own).
+pub const DB_TABLES: &[&HelpTable] = &[
+    &DB_TREES,
+    &DB_ENTRIES,
+    &DB_DETAIL,
+    &DB_DETAIL_SEARCH,
+    &DB_EDIT,
+    &DB_FILTER,
+    &DB_VEC_PROMPT,
+    &DB_VEC_HITS,
+    &DB_CONFIRM,
+    &DB_DROP,
 ];
 
-const DB_ENTRIES_HERE: &[kludge_tab_api::HereKey] = &[
-    ("j / k", "move", "Cursor in the entries"),
-    ("Enter / l", "open", "The entry's detail"),
-    ("h", "tables", "Back to the table list"),
-    (
-        "e",
-        "edit",
-        "Edit the row's text (JSON pretty); :w saves through its owner",
-    ),
-    ("d", "delete", "Delete the row (y confirms)"),
-    ("D / C", "drop / compact", "Drop / compact the table"),
-    ("/", "filter", "Prefix filter on the keys"),
-    ("M", "more", "Load the next 100 keys"),
-    (
-        "r",
-        "reveal",
-        "Reveal / re-mask a secret row's values (cloud/creds, http/oauth_tokens)",
-    ),
-];
+/// The table list (left).
+const DB_TREES: HelpTable = HelpTable {
+    title: "DB view - tables",
+    here: "Here: tables",
+    keys: &[
+        (
+            "j / k",
+            "move",
+            "Cursor in the table list (rows and size on each; Down / Up too)",
+        ),
+        ("Enter / l", "open", "Open the table's rows in Entries"),
+        ("g / G", "top / bottom", "The first / the last table"),
+        (
+            "/",
+            "filter",
+            "Filter the open table's keys: any part of the key, any case (on notes/items full text over the notes)",
+        ),
+        ("v", "vector search", "Vector search over the code index"),
+        ("M", "more", "Load the next 100 keys of the open table"),
+        (
+            "D",
+            "drop",
+            "Drop the table: type its name (y / n when it is empty); config/docs and env/profiles are refused",
+        ),
+        (
+            "C",
+            "compact",
+            "Hand the store's free pages back to the disk, where deleted rows' space comes back (one file holds every table)",
+        ),
+        (
+            "R",
+            "refresh",
+            "Re-discover the tables (rows, size on disk)",
+        ),
+        (
+            "1 / 2  ] / [",
+            "views",
+            "The Notes view (1) / the DB view (2); ] / [ switch",
+        ),
+    ],
+};
 
-const DB_DETAIL_HERE: &[kludge_tab_api::HereKey] = &[
-    (
-        "h j k l w b e 0 $",
-        "move",
-        "vim motions over the value (read-only; W B E ^ too, counts: 3j)",
-    ),
-    (
-        "gg G { } % PgUp PgDn zz",
-        "jump",
-        "Top / bottom, paragraphs, the matching bracket, a page, centre",
-    ),
-    (
-        "v V y yy Y",
-        "copy",
-        "Select chars / lines and copy; the line; the whole value (\"a: a register)",
-    ),
-    (
-        "/ ? n N",
-        "search",
-        "Search the value forward / back; next / previous",
-    ),
-    ("za zM zR", "fold", "Fold the JSON block / all / none"),
-    ("h at col 0 / Esc", "back", "Back to the entries"),
-    (
-        "Enter",
-        "edit",
-        "Edit the row's text (JSON pretty); :w saves through its owner",
-    ),
-    ("D / C", "drop / compact", "Drop / compact the table"),
-    (
-        "r",
-        "reveal",
-        "Reveal / re-mask a secret row's values (cloud/creds, http/oauth_tokens)",
-    ),
-];
+/// The rows of the open table (middle).
+const DB_ENTRIES: HelpTable = HelpTable {
+    title: "DB view - entries",
+    here: "Here: entries",
+    keys: &[
+        ("j / k", "move", "Cursor in the rows (Down / Up too)"),
+        ("Enter / l", "open", "The row's detail"),
+        ("h / Left", "tables", "Back to the table list"),
+        (
+            "e",
+            "edit",
+            "Edit the row's text in a vim buffer (JSON pretty-printed); :w checks it and saves it through the table's owner",
+        ),
+        (
+            "r",
+            "reveal",
+            "On a masked row (cloud/creds, cloud/valkey, http/oauth_tokens, a profile's secrets, a password or token field): its detail, revealed; leaving the detail masks it again",
+        ),
+        ("d", "delete", "Delete the row (y confirms)"),
+        (
+            "/",
+            "filter",
+            "Filter the keys: any part of the key, any case",
+        ),
+        ("M", "more", "Load the next 100 keys"),
+        ("g / G", "top / bottom", "The first / the last row"),
+        (
+            "D / C",
+            "drop / compact",
+            "Drop the table / hand the store's free pages back",
+        ),
+        ("v", "vector search", "Vector search over the code index"),
+        ("R", "refresh", "Re-discover the tables"),
+        (
+            "1 / 2  ] / [",
+            "views",
+            "The Notes view (1) / the DB view (2); ] / [ switch",
+        ),
+    ],
+};
 
-const DB_DETAIL_SEARCH_HERE: &[kludge_tab_api::HereKey] = &[
-    (
-        "type",
-        "query",
-        "Search the value (a capital makes it exact)",
-    ),
-    (
-        "Enter",
-        "search",
-        "Jump to the nearest hit (/ forward, ? back)",
-    ),
-    ("Esc", "cancel", "Close the search line"),
-];
+/// The value (right): a read-only vim viewer.
+const DB_DETAIL: HelpTable = HelpTable {
+    title: "DB view - detail",
+    here: "Here: detail",
+    keys: &[
+        (
+            "h j k l w b e 0 $",
+            "move",
+            "vim motions over the value, read-only (W B E ^ too; counts: 3j)",
+        ),
+        (
+            "gg G { } % PgUp PgDn zz",
+            "jump",
+            "Top / bottom, paragraphs, the matching bracket, a page, centre",
+        ),
+        (
+            "v V y yy Y",
+            "copy",
+            "Select chars / lines and copy; the line; the whole value (\"a: a register)",
+        ),
+        (
+            "/ ? n N",
+            "search",
+            "Search the value forward / back (a capital makes it exact); next / previous",
+        ),
+        ("za zM zR", "fold", "Fold the JSON block / all / none"),
+        (
+            "Enter",
+            "edit",
+            "Edit the row's text in a vim buffer (JSON pretty-printed); :w saves through its owner",
+        ),
+        (
+            "r",
+            "reveal",
+            "On a masked row: reveal / mask its values again",
+        ),
+        (
+            "D / C",
+            "drop / compact",
+            "Drop the table / hand the store's free pages back",
+        ),
+        (
+            "h at col 0 / Esc",
+            "back",
+            "Back to the entries (Esc first closes a search)",
+        ),
+        (
+            "] / [",
+            "views",
+            "The Notes view and back (digits are counts here)",
+        ),
+    ],
+};
 
-const DB_EDIT_HERE: &[kludge_tab_api::HereKey] = &[
-    (
-        ":w",
-        "save",
-        "Check the text (JSON / the config parsers / the profile shape) and save it through the table's owner",
-    ),
-    (":wq / :x", "save + close", "Save, then back to the entries"),
-    (
-        ":q / Esc",
-        "close",
-        "Close a clean buffer (dirty: it stays open and says so)",
-    ),
-    (":q!", "discard", "Close and drop the edits"),
-    ("F1", "help", "This help (? is typed into the buffer)"),
-];
+/// `/` or `?` typing in the detail.
+const DB_DETAIL_SEARCH: HelpTable = HelpTable {
+    title: "DB view - detail search (/ ?)",
+    here: "Here: detail search",
+    keys: &[
+        (
+            "type",
+            "query",
+            "Search the value (a capital makes it exact)",
+        ),
+        (
+            "Enter",
+            "search",
+            "Jump to the nearest hit (/ forward, ? back)",
+        ),
+        ("Esc", "cancel", "Close the search line"),
+    ],
+};
 
-const DB_FILTER_HERE: &[kludge_tab_api::HereKey] = &[
-    ("type", "filter", "Keys that start with the text"),
-    ("Enter", "keep", "Keep the filter"),
-    ("Backspace", "erase", "Erase a character"),
-    ("Esc", "cancel", "Drop the filter"),
-];
+/// `e` (Entries) / `Enter` (Detail): the row editor.
+const DB_EDIT: HelpTable = HelpTable {
+    title: "DB view - row editor (e)",
+    here: "Here: editing a row",
+    keys: &[
+        (
+            ":w",
+            "save",
+            "Check the text (JSON / the config parsers / the profile shape) and save it through the table's owner",
+        ),
+        (":wq / :x", "save + close", "Save, then back to the entries"),
+        (
+            ":q / Esc",
+            "close",
+            "Close a clean buffer (edited: it stays open and says so)",
+        ),
+        (":q!", "discard", "Close and drop the edits"),
+        ("vim keys", "edit", "A full vim buffer over the row's text"),
+        ("F1", "help", "This help (? is typed into the buffer)"),
+    ],
+};
 
-const DB_VEC_PROMPT_HERE: &[kludge_tab_api::HereKey] = &[
-    ("type", "query", "What to search the coder index for"),
-    ("Enter", "search", "Run the vector search"),
-    ("Esc", "cancel", "Close the prompt"),
-];
+/// `/`: the key filter typing.
+const DB_FILTER: HelpTable = HelpTable {
+    title: "DB view - key filter (/)",
+    here: "Here: key filter",
+    keys: &[
+        (
+            "type",
+            "filter",
+            "Keys holding the text, any case (on notes/items: full text over the notes, best first)",
+        ),
+        ("Backspace", "erase", "Erase a character"),
+        (
+            "Enter",
+            "first match",
+            "The first match's detail; the prompt stays open (Esc leaves it)",
+        ),
+        ("Esc", "cancel", "Drop the filter and close the prompt"),
+    ],
+};
 
-const DB_VEC_HITS_HERE: &[kludge_tab_api::HereKey] = &[
-    ("j / k", "move", "Cursor in the hits"),
-    ("Enter", "open", "Open the chunk's file in the Editor"),
-    ("M", "more", "Double top-K and run again"),
-    ("Esc", "close", "Back to the tables"),
-];
+/// `v`: the vector query typing.
+const DB_VEC_PROMPT: HelpTable = HelpTable {
+    title: "DB view - vector search prompt (v)",
+    here: "Here: vector search prompt",
+    keys: &[
+        ("type", "query", "What to search the code index for"),
+        ("Enter", "search", "Run the vector search"),
+        ("Esc", "cancel", "Close the prompt"),
+    ],
+};
 
-const DB_CONFIRM_HERE: &[kludge_tab_api::HereKey] = &[
-    ("y", "confirm", "Delete / drop"),
-    ("any other key", "cancel", "Nothing changes"),
-];
+/// The vector hits.
+const DB_VEC_HITS: HelpTable = HelpTable {
+    title: "DB view - vector hits",
+    here: "Here: vector hits",
+    keys: &[
+        ("j / k", "move", "Cursor in the hits"),
+        ("Enter", "open", "Open the chunk's file in the Editor tab"),
+        ("M", "more", "Double top-K (at most 200) and run again"),
+        ("Esc", "close", "Close the hits: back to the table's rows"),
+    ],
+};
 
-const DB_DROP_HERE: &[kludge_tab_api::HereKey] = &[
-    ("type", "name", "The table's name, exactly"),
-    ("Enter", "drop", "Drop it once the name matches"),
-    ("Esc", "cancel", "Nothing changes"),
-];
+/// `d` / an empty table's `D`: y / n.
+const DB_CONFIRM: HelpTable = HelpTable {
+    title: "DB view - confirm (d D)",
+    here: "Here: confirm",
+    keys: &[
+        (
+            "y",
+            "confirm",
+            "Delete the row / drop the empty table (a lowercase y only)",
+        ),
+        ("any other key", "cancel", "Nothing changes"),
+    ],
+};
+
+/// `D` on a table with rows: its name typed.
+const DB_DROP: HelpTable = HelpTable {
+    title: "DB view - drop a table (D)",
+    here: "Here: drop a table",
+    keys: &[
+        ("type", "name", "The table's name, exactly"),
+        ("Enter", "drop", "Drop it when the name matches"),
+        ("Esc", "cancel", "Nothing changes"),
+    ],
+};
 
 #[cfg(test)]
 mod text_tests {

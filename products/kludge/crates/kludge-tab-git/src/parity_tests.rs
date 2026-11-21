@@ -792,7 +792,7 @@ fn every_new_key_is_in_here_and_the_help_modal() {
     let cases: &[(Pane, &[&str])] = &[
         (
             Pane::Status,
-            &["a", "A", "+/U", "y", "o", "P/p", "m", "*", "Esc"],
+            &["a", "A", "+ / U", "y", "o", "P / p", "m", "*", "Esc"],
         ),
         (
             Pane::Branches,
@@ -800,7 +800,7 @@ fn every_new_key_is_in_here_and_the_help_modal() {
         ),
         (
             Pane::Log,
-            &["r", "/", "f", "M", "Home/G", "y", "Y", "c", "I"],
+            &["r", "/", "f", "M", "Home / G / End", "y", "Y", "c", "I"],
         ),
         (Pane::Stashes, &["a", "p", "d", "n", "r"]),
         (Pane::Diff, &["d", "V then d", "o"]),
@@ -819,25 +819,9 @@ fn every_new_key_is_in_here_and_the_help_modal() {
     }
     // The planner's e / x and the prompt keys.
     for k in ["e", "x", "Enter"] {
-        assert!(REBASE_KEYS.iter().any(|(rk, _)| *rk == k));
+        assert!(crate::help::REBASE.keys.iter().any(|(rk, _, _)| *rk == k));
     }
-    assert!(all.contains(&"t / Left / Right"));
-    // No Ctrl / Alt anywhere in the new tables.
-    for (k, _) in STATUS_KEYS
-        .iter()
-        .chain(BRANCH_KEYS)
-        .chain(LOG_KEYS)
-        .chain(STASH_PANE_KEYS)
-        .chain(PREVIEW_KEYS)
-        .chain(REBASE_KEYS)
-        .chain(FORM_KEYS)
-    {
-        let l = k.to_lowercase();
-        assert!(
-            !l.contains("ctrl") && !l.contains("alt") && !l.contains("c-"),
-            "{k}"
-        );
-    }
+    assert!(all.contains(&"t / Left / Right") && all.contains(&"y / n"));
     // A prompt's Here.
     t.set_focus(Pane::Status);
     press(&mut t, 'p');

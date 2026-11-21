@@ -181,89 +181,64 @@ pub fn clip_to(s: &str, n: usize) -> String {
 /// another profile, copied here empty, meaning nothing until filled.
 pub const PLACEHOLDER_TEXT: &str = "(unset)";
 
-/// The bindings the grid owns, for the hosts' help sections.
-pub const HELP: &[(&str, &str)] = &[
-    ("j/k g/G", "Move (section headers included)"),
-    (
-        "Enter",
-        "Edit the value (a hidden secret starts empty: Esc keeps it); on a header, fold",
-    ),
-    ("zc / zo / za", "Close / open / toggle the section's fold"),
-    (
-        "a",
-        "Add a var under the cursor's section ([http] or [env]); in a profile, w then adds the new key, empty and (unset), to every other profile but shared",
-    ),
-    ("d", "Delete the var, or the V range (y to confirm)"),
-    ("y", "Yank the real value; on a V range, KEY=value lines"),
-    (
-        "p",
-        "Paste: one line -> the value; .env lines -> add every pair",
-    ),
-    ("V", "Start / extend a range (j/k); Esc clears it"),
-    ("S", "Toggle secret on the var or range"),
-    ("v", "Reveal / hide the var or range (this view only)"),
-    (
-        "I",
-        "Import a .env file (asks http or env; http in the name picks http)",
-    ),
-    ("E", "Export http, env or all to a .env file"),
-    ("C / n / D", "Clone / new / delete a profile"),
-];
-
-/// The grid's "Here" keys (`(key, short, full)`), for the hosts' `?`
-/// Here section: the Settings tab and the HTTP tab's Profiles grid.
-pub const HERE: &[crate::HereKey] = &[
-    (
-        "j / k",
-        "move",
-        "Move through the vars (section headers included)",
-    ),
-    (
-        "Enter",
-        "edit",
-        "Edit the value (a hidden secret starts empty: Esc keeps it); on a header, fold",
-    ),
-    (
-        "a",
-        "add",
-        "Add a var under the cursor's section ([http] or [env]); in a profile, w then adds the new key, empty and (unset), to every other profile but shared",
-    ),
-    (
-        "d",
-        "delete",
-        "Delete the var, or the V range (y to confirm)",
-    ),
-    (
-        "y / p",
-        "yank / paste",
-        "Yank the real value; paste a value, or .env lines as new pairs",
-    ),
-    (
-        "V",
-        "range",
-        "Start / extend a range (j / k); Esc clears it",
-    ),
-    (
-        "S / v",
-        "secret / reveal",
-        "Toggle secret; reveal / hide the value (this view only)",
-    ),
-    (
-        "I / E",
-        "import / export",
-        "Import a .env file / export http, env or all",
-    ),
-    (
-        "n / C / D",
-        "new / clone / delete",
-        "A new profile / a copy of this one / delete it",
-    ),
-    ("zc / zo", "fold", "Close / open the section"),
-];
-
-/// The status-line hint while the grid has focus.
-pub const HINT: &str =
-    "a add | Enter edit | d del | y/p | V range | S secret | v reveal | I/E .env | zc/zo fold";
+/// The grid's own keys as `HereKey` rows (`(key, short, full)`), then the
+/// host's rows: the one source of every host's profile-grid
+/// `HelpTable` (the Settings tab's profile grid, the HTTP tab's Profiles
+/// grid). `keys: profile_grid_keys![("w", "save", "...")]`.
+#[macro_export]
+macro_rules! profile_grid_keys {
+    ($($host:expr),* $(,)?) => {
+        &[
+            (
+                "j / k  g / G",
+                "move",
+                "The vars, [http] then [env] (section headers included); Home / End too, PgUp / PgDn a page",
+            ),
+            (
+                "Enter",
+                "edit",
+                "Edit the value (a hidden secret starts empty: Esc keeps it); on a header, fold",
+            ),
+            (
+                "a",
+                "add",
+                "Add a var under the cursor's section; in a profile, w then adds the new key, empty and (unset), to every other profile but shared",
+            ),
+            ("d", "delete", "Delete the var, or the V range (y confirms)"),
+            (
+                "y / p",
+                "yank / paste",
+                "Yank the real value (a V range: KEY=value lines); paste a value, or .env lines as new vars",
+            ),
+            (
+                "V",
+                "range",
+                "Start / end a range (j / k extend it); Esc clears it",
+            ),
+            (
+                "S / v",
+                "secret / reveal",
+                "Toggle secret on the var or range; reveal / hide the value (this view only)",
+            ),
+            (
+                "zc / zo / za",
+                "fold",
+                "Close / open / toggle the section's fold",
+            ),
+            (
+                "I / E",
+                "import / export",
+                "Import a .env file (asks http or env; http in the name picks http) / export http, env or all to a .env file",
+            ),
+            (
+                "n / C / D",
+                "new / clone / delete",
+                "A new profile / a copy of this one / delete it",
+            ),
+            $($host),*
+        ]
+    };
+}
 
 impl ProfileGrid {
     /// Open `p` (stored and working copy alike).
@@ -1188,6 +1163,20 @@ pub fn render_confirm(frame: &mut Frame, area: Rect, msg: &str) {
 
 #[cfg(test)]
 mod tests {
+    /// The shared rows come first, the host's after them, and the grid's
+    /// keys are each written once.
+    #[test]
+    fn the_grid_keys_macro_puts_the_host_rows_last() {
+        const T: &[crate::HereKey] = crate::profile_grid_keys![("w", "save", "Save")];
+        assert_eq!(T[0].0, "j / k  g / G");
+        assert_eq!(T.last(), Some(&("w", "save", "Save")));
+        let mut keys: Vec<&str> = T.iter().map(|(k, _, _)| *k).collect();
+        keys.sort();
+        let n = keys.len();
+        keys.dedup();
+        assert_eq!(keys.len(), n);
+    }
+
     use super::*;
     use crossterm::event::KeyModifiers;
     use ratatui::{Terminal, backend::TestBackend};

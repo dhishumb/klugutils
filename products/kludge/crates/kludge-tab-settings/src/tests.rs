@@ -1524,7 +1524,49 @@ fn a_secret_rows_value_stays_out_of_the_chat_context() {
         &key("note"),
         "\"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.c2ln\""
     ));
-    assert!(!row_is_secret(&key("api_key"), "\"\""), "empty hides nothing");
+    assert!(
+        !row_is_secret(&key("api_key"), "\"\""),
+        "empty hides nothing"
+    );
     assert!(!row_is_secret(&key("tab_width"), "4"));
     assert!(!row_is_secret(&key("token_url"), "\"https://auth/token\""));
+}
+
+/// One source: one section per table, each state's Here section is its
+/// table, the profile grid's table starts with the shared grid rows, no
+/// key twice in a table.
+#[test]
+fn the_help_is_derived_from_the_tables() {
+    let mut f = fx(Some(DOC));
+    let titles: Vec<&str> = f.tab.help_sections().iter().map(|s| s.title).collect();
+    let want: Vec<&str> = SETTINGS_TABLES.iter().map(|t| t.title).collect();
+    assert_eq!(titles, want);
+    for t in SETTINGS_TABLES {
+        let mut keys: Vec<&str> = t.keys.iter().map(|(k, _, _)| *k).collect();
+        keys.sort();
+        let n = keys.len();
+        keys.dedup();
+        assert_eq!(keys.len(), n, "{} repeats a key", t.title);
+        for (k, _, d) in t.keys {
+            assert!(!d.contains("tab bar"), "{k}: {d}");
+        }
+    }
+    assert_eq!(f.tab.hints(), SETTINGS_GRID.hints());
+    let here = |t: &SettingsTab| t.help_here().title;
+    assert_eq!(here(&f.tab), SETTINGS_GRID.here);
+    keys(&mut f.tab, "/");
+    assert_eq!(here(&f.tab), SETTINGS_FILTER.here);
+    press(&mut f.tab, KeyCode::Esc);
+    keys(&mut f.tab, "R");
+    assert_eq!(here(&f.tab), SETTINGS_RAW.here);
+    keys(&mut f.tab, "q");
+    keys(&mut f.tab, "h");
+    assert_eq!(here(&f.tab), SETTINGS_TREE.here);
+    let f = env_fx();
+    assert_eq!(f.tab.help_here().title, SETTINGS_PROFILE.here);
+    assert_eq!(
+        SETTINGS_PROFILE.keys[0].0, "j / k  g / G",
+        "the shared grid rows first"
+    );
+    assert!(SETTINGS_PROFILE.keys.iter().any(|(k, _, _)| *k == "s"));
 }

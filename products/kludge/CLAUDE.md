@@ -39,11 +39,11 @@ one consistent interface:
   made by `kludge http import --curl` or the tab's `I` (the curl
   import form, 8.6) when the curl matches a request;
   `kludge http export` writes Postman / curl / hurl with no secret value.
-- **Tab 4 — Cloud (addon).** Valkey / S3 / DynamoDB / Vault browser
-  (`1 Valkey  2 S3  3 DynamoDB  4 Vault`; Adapt opens with `A` in
-  Valkey) over the
-  active profile's credentials (static keys, or an account login -
-  stubbed until specified), cached in memory per session. Valkey
+- **Tab 4 — Cloud (addon).** Valkey / S3 / DynamoDB / Vault / Lambda
+  browser (`1 Valkey  2 S3  3 DynamoDB  4 Vault  5 Lambda`; Adapt, with
+  no digit, opens with `A` on a Valkey key in the keys pane) over the
+  active profile's credentials (static keys, or an account login: Ping
+  SSO or a `CLOUD_LOGIN_CMD`), cached in memory per session. Valkey
   connections are managed in the app (`cloud/valkey`: `n` / `e` / `d`,
   `Enter` connects; `kludge cloud valkey`). The Vault view reads
   HashiCorp Vault KV v2 through Vault's AWS IAM auth (`VAULT_ADDRESS`;
@@ -125,7 +125,7 @@ one consistent interface:
 | Recovery key         | `age` 0.11.5 (no default features) | 7.1: the store key sealed to the user's X25519 recovery recipient (`db-key.age`), opened by `kludge db recover`; kludge-storage `recovery.rs` |
 | Lint-rule engine     | `regex` 1 + `globset` 0.4   | `[[lints]]` deny / require regexes      |
 | Client/server IPC    | `bincode` 1 + `std::os::unix::net` | Length-prefixed frames over a Unix socket. |
-| Help retrieval       | in-crate BM25 + the shared embedder | `kludge-core` `help_corpus.rs` (6.3): the key reference (`help_reference.md`, generated and checked by a test) and `docs/guides/*.md` shipped with `include_str!`, chunked, ranked (BM25 fused with the vectors), packed for `help = "retrieved"` agents (the local model), each answer ending with a `sources:` line; a question index (`docs/slm/help-queries.jsonl`, users' words per section) is extra retrieval text; vectors cached in KV `chat/help_vectors`; `kludge slm recall` measures it. **The key search** (7.6, `help_keys.rs`): one entry per key line of the same corpus (`- `key` - what` lines, backticked table rows, commented `kludge ...` lines of fenced blocks) plus every CLI verb of the areas' `VERBS` tables, the question index on each entry of its section; BM25 fused with the cosine of the entry texts and of the questions (BGE query prefix for a BGE model), an exact key first; the vectors in the vector table `help/keys` (one row per distinct text, its model in `vec/meta`, the corpus hash in KV `help/meta`), built on first use - by the server on a `kludge-help-keys` thread (text only meanwhile), by `kludge keys` in its own process - and rebuilt by the re-embed pass for another model. It answers `kludge keys` and every help question to a `help = "search"` agent (the `kind = "local"` default), with no model; `measure_key_search` (`#[ignore]`) scores it on `chat-eval.jsonl`. No new crate |
+| Help retrieval       | in-crate BM25 + the shared embedder | `kludge-core` `help_corpus.rs` (6.3): the key reference (`docs/guides/keys.md`, generated from the tabs' `HelpTable`s and checked by a test) and the other `docs/guides/*.md` shipped with `include_str!`, chunked, ranked (BM25 fused with the vectors), packed for `help = "retrieved"` agents (the local model), each answer ending with a `sources:` line; a question index (`docs/slm/help-queries.jsonl`, users' words per section) is extra retrieval text; vectors cached in KV `chat/help_vectors`; `kludge slm recall` measures it. **The key search** (7.6, `help_keys.rs`): one entry per key line of the same corpus (`- `key` - what` lines, backticked table rows, commented `kludge ...` lines of fenced blocks) plus every CLI verb of the areas' `VERBS` tables, the question index on each entry of its section; BM25 fused with the cosine of the entry texts and of the questions (BGE query prefix for a BGE model), an exact key first; the vectors in the vector table `help/keys` (one row per distinct text, its model in `vec/meta`, the corpus hash in KV `help/meta`), built on first use - by the server on a `kludge-help-keys` thread (text only meanwhile), by `kludge keys` in its own process - and rebuilt by the re-embed pass for another model. It answers `kludge keys` and every help question to a `help = "search"` agent (the `kind = "local"` default), with no model; `measure_key_search` (`#[ignore]`) scores it on `chat-eval.jsonl`. No new crate |
 | Fuzzy matching       | `nucleo-matcher` 0.3        | `?` help modal only — returns match indices for highlighting. The palette keeps its hand-rolled scorer. |
 
 Add dependencies only when a tab actually needs them — keep the binary lean.
@@ -158,7 +158,7 @@ kludge-tab-http/         # addon, feature `tab-http` (default-on)
 kludge-tab-db/           # addon, feature `tab-db` (default-on; implies `tab-notes`) — the Notes tab's DB view
 kludge-tab-notes/        # addon, feature `tab-notes` (default-on)
 kludge-tab-settings/     # addon, feature `tab-settings` (default-on)
-kludge-tab-cloud/        # addon, feature `tab-cloud` (default-on) — Valkey / S3 / DynamoDB / Vault
+kludge-tab-cloud/        # addon, feature `tab-cloud` (default-on) — Valkey / S3 / DynamoDB / Vault / Lambda
 kludge-agent-azure-oauth/ # addon, feature `agent-azure` (default-OFF) — Azure OpenAI via APIM + OAuth
 vendor/edtui/            # edtui 0.11.3 (MIT) with KLUDGE-PATCH hunks — a workspace member, so its tests run too
 vendor/aalpaca-lite/     # the in-process LLM: aalpaca 6252f9b's engine + leaf crates (crates/*), a sync `Model` front; VENDORED.md lists every cut
@@ -234,8 +234,8 @@ are touched:
 - [`kludge-tab-settings`](crates/kludge-tab-settings/CLAUDE.md) —
   Settings tab: config property grid, raw mode, history, profiles
 - [`kludge-tab-cloud`](crates/kludge-tab-cloud/CLAUDE.md) — Cloud
-  tab: credentials + cache, SigV4, RESP / S3 / DynamoDB clients behind
-  traits with mocks
+  tab: credentials + cache, SigV4, RESP / S3 / DynamoDB / Lambda
+  clients behind traits with mocks, the Vault KV v2 reader
 - [`kludge-agent-azure-oauth`](crates/kludge-agent-azure-oauth/CLAUDE.md) —
   Azure OpenAI via APIM + OAuth (reference addon-agent shape)
 
@@ -294,7 +294,7 @@ to the server, spawning a detached one first if nothing is listening.
 | `kl cloud s3 ls [bucket[/prefix]] [--all]` / `s3 get <bucket/key> [-o file]` / `ddb ls` / `ddb scan <table> [-n 50] [--raw]` / `ddb get <table> '<key json>' [--raw]` / `valkey keys [pattern] [-n 200] [--conn <c>]` / `valkey get <key> [--conn <c>]` / `vault ls [path]` | Quick access to the Cloud tab's data (`kl cloud` alone is still the tab; `docs/plans/cli-quick-access.md` section 8): buckets or one page of keys (`size  modified  key`, `PRE` for a prefix; `--all` follows the continuation tokens); an object's bytes to stdout or a file (a binary one refused on a terminal; `--json` gives `body` or `body_base64`); tables; items as JSON lines (plain values, `--raw` DynamoDB JSON); one item by key; Valkey keys (`SCAN MATCH`, sorted, at most `-n`) and a value by type (type / TTL / size on stderr); Vault paths, **never a value** (`LIST` only). `--conn` is a stored `cloud/valkey` name, `aws:<cache>`, `profile` or a `redis[s]://` URL (password masked), default `[http.providers] valkey`, else `profile` - the providers reader's resolver (`valkey_reader::valkey_access`). Every verb: `--profile` / `--env` (default `[profiles] active`), `--json`, exit 0 / 1 / 2 (`cli_out`). Store read directly, credentials as `cloud check` resolves them (a fresh login's set stored, the only write); a profile that names its buckets / tables (those four keys) is never listed; no verb writes to a service, whatever `[cloud] allow_writes` says (feature `tab-cloud`) |
 | `kludge notes import <dir> [--category-from-path] [--dry-run]` | A folder of markdown into the Notes tab (front matter, folder categories, relative images, `[[links]]` kept); a re-import updates, never duplicates; per-file report. Writes the store directly (feature `tab-notes`) |
 | `kl notes ls [--category c] [-n 20]` / `show <title\|id> [--raw]` / `search <query\|-> [--related]` / `daily` / `links <title>` | Read-only peeks at the notes (`kl notes` alone is the tab): the list newest first, a note rendered (80 columns piped; `--raw` the markdown; title exact, id, any case, unique prefix - ambiguous exits 1 with the candidates), full text or vector search (embeds in the CLI; when the vector side fails - no model, another dimension, a table busy re-embedding - the full-text hits for any word of the query, `"vectors": false` on each JSON row and `kludge: vectors unavailable: <reason>; text matches only` on stderr, exit 0), today's daily note or its template, backlinks and code links. `--json`, exit 0 / 1 / 2 (`cli_out`); reads the store directly (feature `tab-notes`) |
-| `kludge kg search <query\|-> [--repo <root>] [--k n] [--json]` / `symbol <name\|path#name\|->` / `show <name\|repo:path#sym\|-> [--notes]` / `index [<path>\|--all] [--reset]` / `roots` / `hub [<root>\|--all]` / `deps` / `links <repo:path#sym>` | The code index from the shell: hybrid search, where a symbol is declared, its source (`show`: exactly the indexed lines, read from disk; `--notes` adds the linking notes' titles), index roots (through the server when one runs, `ClientMsg::KgIndex`), what `--all` covers, a repo's hub (languages, layout, entry points, deps, who depends on it), every `depends` edge, the notes linking to a symbol (`notes/code_links`). Everything but `index` reads the store directly; `search` embeds in the CLI process. The server upgrades an older build's index by itself (`index_upgrade.rs`) and re-indexes a root whose branch moved (`[coder.index] watch_git`) |
+| `kludge kg search <query\|-> [--repo <root>] [--k n] [--json]` / `symbol <name\|path#name\|->` / `show <name\|repo:path#sym\|-> [--notes]` / `neighbourhood` / `why` / `index [<path>\|--all] [--reset]` / `roots` / `hub [<root>\|--all]` / `deps` / `links <repo:path#sym>` | The code index from the shell: hybrid search, where a symbol is declared, its source (`show`: exactly the indexed lines, read from disk; `--notes` adds the linking notes' titles), index roots (through the server when one runs, `ClientMsg::KgIndex`), what `--all` covers, a repo's hub (languages, layout, entry points, deps, who depends on it), every `depends` edge, the notes linking to a symbol (`notes/code_links`). Everything but `index` reads the store directly; `search` embeds in the CLI process. The server upgrades an older build's index by itself (`index_upgrade.rs`) and re-indexes a root whose branch moved (`[coder.index] watch_git`) |
 | `kludge ask <question\|-> [--agent <name>] [--profile <p>] [--repo <root>] [--k n] [--budget <tokens>] [--dry-run] [--json]` | A one-shot answer from what the store holds - the search modal's Ask from the shell (Pluck calls it): the code and notes around the question (the kg neighbourhood, every root or `--repo`; text matches only when the embed fails, with the `vectors unavailable` line) plus the HTTP history's best rows, secret files dropped (`*password*` `*secret*` `*credential*` `.env*` `*.pem` `*.key`) and every text masked (`kludge_storage::mask_text` / `mask_value`) before packing to `--budget` (default `[search] rag_budget_tokens`); `--k` caps each source (code 8, notes 6, http 3). The modal's prompt to `--agent` (else `[search] ask_agent`, else the chat's default), spawned here with `--profile`'s `[env]` part; tokens stream to stdout, then `sources:` (`  note  <title>` / `  code  <repo>:<path>:<a>-<b>  <symbol>` / `  http  <METHOD> <url>  #<id>`); `--json` is JSONL (`text`* `source`* `done`, or `error` last; a code `source` adds `root`, the absolute root, after `ref`). `-` reads the question from stdin; nothing matched still asks (a stderr line says so). `--dry-run` (the question optional, stdin never read) prints the plan with no retrieval and no agent call: the agent (name, kind, chosen by `--agent` / `[search] ask_agent` / `chat default`), the embedder (`[router.embeddings]` backend and model), the budget and the k per source; `--json` one `{"type":"plan","agent":{name,kind,source},"embedder":{backend,model},"budget":N,"k":{code,notes,http}}`; no agent is exit 1 with the reason. Store opened read-only, nothing written; `cli_out` contract (exit 0 / 1 / 2) (`ask_cmd.rs`) |
 | `kludge keys <query\|-> [--tab <t>] [-n 8] [--json]` / `kl keys` | Find a keybinding or command by what it does (7.6, `keys_cmd.rs` over `help_keys.rs`): rows `key  what  (tab > section)` best first, from the key reference, the guides and the CLI's `VERBS` - no model. `--tab` a tab's name or letter, `global` or `cli`; `--json` `[{key, what, tab, section, source, score}]`; `-` the query on stdin (`stdin_query.rs`). The store opened directly (writable): a missing or stale `help/keys` vector table is embedded here once (a stderr line says so); no embedder: words only and `kludge: vectors unavailable: <reason>; text matches only`. `cli_out` contract (0 / 1 nothing matches / 2 usage); completions offer `--tab`'s tabs |
 | `kludge notes search -` / `kludge kg search -` / `kg symbol -` / `kg show -` / `kl http history -` | The query (or the target) on stdin instead of argv (7.1; argv is visible to every process through `ps`, and a query can be the secret looked for): all of stdin, one trailing newline dropped, trimmed; `-` must stand alone (`` `-` (the query on stdin) stands alone ``, exit 2); empty is `kludge: the query is empty` (exit 2); a terminal stdin is refused, never waited on: `kludge: - reads the query from stdin, which is a terminal` (exit 2). Output, `--json` and exit codes otherwise unchanged; completions offer `-`. One parser for all (`kludge-core` `stdin_query.rs`); `kludge ask -` keeps its own (the same rules, worded for a question) |
@@ -559,14 +559,14 @@ input or inline terminal, and a zellij user deletes them.
 | `<leader> <leader> e` / `g` / `h` / `c` / `n` / `s` / `f` | Bring Editor / Git / HTTP / Cloud / Notes / Settings / Files forward (built on first visit) — every tab, an editor buffer included; the second leader shows the letters (`TAB_LEADER_TREE`). Keymap actions `tab.<name>`; the default `keymaps` document binds `ctrl+e g h l n t y` to them as *user* bindings |
 | `<leader> <leader> q` | Quit from every tab, an editor buffer included (`GlobalChord::Quit` -> `TabAction::RequestQuit`): the `q` confirm; in an edit session (`kludge <file>`) the Editor's `:qa` - refused while a buffer is dirty, else the session ends with 0. On the tab group's sheet as `q  quit` (`TAB_GROUP_EXTRA`; `TAB_LEADER_TREE` stays the tab letters). Keymap action `quit` |
 | `<leader> <leader> <leader>` | Session switcher: the server's sessions; `Enter` moves this terminal to a detached one (`ClientMsg::Switch`; the one left keeps running detached), `n` a new session here, `d` ends a detached one. Also F4 > "Switch session...", keymap `session.switch`. Not inside an editor buffer yet (its leader keeps the tab group) |
-| `F4`           | Open the cross-app command palette (works from anywhere) |
-| `<leader> f` / `F3` | Workspace search modal, Files mode (`F3` works from anywhere); `Tab` cycles Files / Text / Vector / RAG / Ask - Vector is plain cosine over every indexed root's chunks and every note; RAG is the code graph's neighbourhood of the query as the chat would send it (`w` `!why`, `d` `!design`, `=` / `-` budget) |
+| `F4`           | Open the cross-app command palette (from every tab; not while the chat input or the terminal has the keys) |
+| `<leader> f` / `F3` | Workspace search modal, Files mode (`F3` from every tab; not while the chat input or the terminal has the keys); `Tab` cycles Files / Text / Vector / RAG / Ask - Vector is plain cosine over every indexed root's chunks and every note; RAG is the code graph's neighbourhood of the query as the chat would send it (`w` `!why`, `d` `!design`, `=` / `-` budget) |
 | `<leader> /`   | Workspace search modal, Text (grep) mode |
 | `i`            | Focus chat input                        |
 | `<leader> i`   | Focus chat input - every tab, an editor buffer included |
-| `Esc`          | Defocus chat input → return to tab      |
+| `Esc`          | Defocus chat input → return to tab; hides a focused inline terminal (its shell keeps running) |
 | `<leader> c`   | Cycle chat: collapsed → normal → maximized, and focus its input when shown (`Esc` gives the keys back; alias: `\` where the tab is not typing) |
-| `<leader> s`   | Cycle inline terminal: hidden → normal → maximized (alias: `` ` ``) |
+| `<leader> s`   | Show the inline terminal (started on first use) and give it the keys; `Esc` hides it, the shell kept (alias: `` ` `` where the tab is not typing; with the terminal focused a backtick goes to the shell) |
 | `<leader> p` | Profile picker: `@` on this session's app profile, `Enter` sets it, `Esc` cancels (the editor answers it too; its previous pane is `<leader> b`). Palette: "Set app profile..." everywhere, "Set HTTP profile..." (a pin) in the HTTP tab |
 | `!`            | Suspend to `$SHELL` (exit shell to return) |
 | `~`            | Toggle the system / process popup overlay |
@@ -635,11 +635,18 @@ There is no hint bar; `?` opens on the **Here** section for the current
 pane. Its first category, selected on open, is the focused pane /
 state's keys with full descriptions (`Tab::help_here`), titled `Here:
 <state>`; `Tab::hint_row` is the same table's short form, kept as
-the data source (nothing draws it). Each tab keeps one
-`kludge_tab_api::HereKey` table `(key, short, full)` per state and
-derives both with `here_hints` / `here_section`, so they can't drift. A
-state with no table falls back to the first eight of `Tab::hints()`,
-which still feeds the modal's "<Tab> - most used" category. Then the
+the data source (nothing draws it). **A tab's keys are written once**
+(docs/plans/help-one-source.md): one `kludge_tab_api::HelpTable {
+title, here, keys }` per pane / state (`keys` are `HereKey` rows `(key,
+short, full)`), listed by `Tab::help_tables` with the focused one from
+`Tab::here_table`; the trait derives `help_here`, `hint_row`,
+`help_sections` (the modal's categories, the chat's key reference and
+the generated `docs/guides/keys.md`) and `hints` (the "<Tab> - most
+used" category) from them - a converted tab overrides none of the four.
+The recipe for converting a tab is in `crates/kludge-tab-api/CLAUDE.md`;
+the Files tab is the worked example. A tab not converted yet keeps its
+`HereKey` slices and its own overrides (a state with no table falls
+back to the first eight of `Tab::hints()`). Then the
 global and tab categories; `j`/`k` and `h`/`l` browse, `/` fuzzy-searches
 every binding (Here included) with matched characters highlighted, and
 an embedding pass appends `~related` bindings the fuzzy match missed,
@@ -648,7 +655,18 @@ here?" is the which-key sheet: a pending chord prefix opens it over the
 bottom of the tab after a short pause, costing nothing the rest of the
 time. The tab-local footers that existed already (the DB view's, the
 HTTP Profiles view's, the Git review view's) stay; don't add new ones -
-add a Here table. When a tab gains a state, give it one.
+add a table. When a tab gains a state, give it one.
+
+**Guides are walkthroughs, keys.md is the key list.** `docs/guides/keys.md`
+is generated (`KLUDGE_BLESS=1 cargo test -p kludge-core --bin kludge
+keys_md_is_current`) and shipped in the help corpus with the guides; a
+guide links `keys.md#<tab>` and carries no table headed `Key` / `Keys`
+(`guide_scan::no_key_tables_in_guides`; `KEY_TABLE_ALLOW` lists the
+guides still owed and shrinks only), no version tags and no changelog
+prose. Changing a section a `docs/slm/*.jsonl` source names means
+remapping that source (the `slm_cmd` tests list what no longer
+resolves) and remeasuring recall (`measure_help_recall`,
+`measure_key_search`).
 
 ## Adding a new tab
 

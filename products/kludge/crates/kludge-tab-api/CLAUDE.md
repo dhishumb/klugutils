@@ -55,17 +55,53 @@ tab crates don't have to learn the whole app shell to compile.
 - **`HelpSection`** — `(title, Vec<(key, desc)>)` rows surfaced in
   the `?` overlay and stitched into the chat agent's help system
   prompt.
-- **`Tab::hint_row` / `Tab::help_here` + `HereKey`** — the `?` modal's
-  **Here** section (there is no hint bar). `HereKey = (key, short,
-  full)`; a tab keeps one `&'static [HereKey]` table per pane / state
-  and answers `hint_row()` with `here_hints(table)` (the short pairs:
-  the data source, nothing draws it) and `help_here()` with
-  `here_section("Here: <state>", table)` (full descriptions),
-  which the shell puts first in the modal and selects on open. Defaults:
-  `hint_row` = the first eight of `hints()`, `help_here` = those under
-  `Here`. Called on the key path: no I/O. Every built-in tab implements
-  both per state (the tables are in each tab crate; the shared profile
-  grid's is `profile_grid::HERE`).
+- **`HelpTable` + `Tab::help_tables` / `Tab::here_table`** - the one
+  source of a tab's help (docs/plans/help-one-source.md). A
+  `HelpTable { title, here, keys: &'static [HereKey] }` is one pane's or
+  state's keys (`HereKey = (key, short, full)`), most useful first;
+  `title` is its reference section (`Files - browse`), `here` its Here
+  title (`Here: browse`). A converted tab answers only
+  `help_tables()` (every table, the main pane first) and
+  `here_table()` (the focused state's); the trait derives the rest -
+  `help_sections()` (one section per table: the `?` modal's
+  categories, the chat's key reference, the generated
+  `docs/guides/keys.md`), `hints()` (the first `MOST_USED` short pairs
+  of the first table: the modal's "most used"), `hint_row()` and
+  `help_here()` (the `here_table`'s short / full rows; the modal opens
+  on it). It must not override those four, and no row repeats a table
+  row. Called on the key path: no I/O.
+
+  **Converting a tab** (phase 2 recipe; the Files tab is the worked
+  example, `kludge-tab-explorer` `FILES_TABLES`):
+  1. Turn each `HereKey` table into a `const X: HelpTable` and list them
+     in one `const TABS: &[&HelpTable]`, main pane first.
+  2. Fold every row of the old `help_sections()` / `hints()` literals
+     into the table of the state it belongs to (a row only
+     `help_sections` had - `R`, an alias, `Home` / `End` - joins the
+     table; one only `hints()` had too). Check each against the
+     handler: the code is the truth.
+  3. Delete the tab's `hints`, `hint_row`, `help_here` and
+     `help_sections` overrides; implement `help_tables` (`TABS.to_vec()`,
+     or concatenated with a child view's, as Notes will do with the DB
+     view's `help_tables()`) and `here_table` (the state's table).
+  4. Update the tab's tests that named old section titles / keys; add a
+     "derived" test like `pass_tests::the_help_is_derived_from_the_tables`.
+  5. Re-bless `docs/guides/keys.md` (`KLUDGE_BLESS=1 cargo test -p
+     kludge-core --bin kludge keys_md_is_current`), then fix every
+     `docs/slm/*.jsonl` source naming an old section (the `slm_cmd`
+     tests list the ones that no longer resolve) and remeasure
+     (`measure_help_recall`, `measure_key_search`).
+  6. Rewrite the tab's guide as walkthroughs (short paragraphs or
+     `###` subsections - a chunk is ~80 words, a list item cut mid-way
+     loses its key), linking `keys.md#<tab>`; take it off
+     `guide_scan::KEY_TABLE_ALLOW`.
+
+  A tab not converted yet keeps its overrides: with no `here_table`,
+  `hint_row` defaults to the first eight of `hints()` and `help_here`
+  to those under `Here`. The shared profile grid's keys are the
+  `profile_grid_keys![host rows...]` macro: the grid's own rows, then
+  the host's, as one `HelpTable`'s `keys` (the Settings tab's profile
+  grid and the HTTP tab's Profiles grid both use it).
 - **`TabAction::OpenTabAt { name, target }` + `Tab::open_target`** —
   bring the tab called `name` (any case) forward and hand it `target`;
   the Settings tab opens `profile:<name>`. Posted by the Cloud tab's
@@ -233,8 +269,8 @@ tab crates don't have to learn the whole app shell to compile.
   another session's dirty copy through the shared store, unopened files
   written) and returns `N files, M replacements`. Default: `None`.
 - **`Tab::claims_tab_key()`** — when true, a plain `Tab` / `Shift+Tab`
-  goes to the tab instead of cycling kludge's tabs (`Alt+Tab` still
-  cycles). The HTTP tab claims it while its request or response pane
+  goes to the tab instead of cycling kludge's tabs (`<leader> N`
+  still switches; there is no Alt binding). The HTTP tab claims it while its request or response pane
   has focus, for their sub-tabs. Called on the key path: no I/O.
   Default `false`, so every other tab keeps the old behaviour.
 - **`Tab::claims_digit_key(c)`** — when true, a plain digit goes to
@@ -315,7 +351,7 @@ tab crates don't have to learn the whole app shell to compile.
   Used by the Settings config grid (`a`, `A`, `Enter`) and the profile
   grid.
 - **`profile_grid`** — the shared profile editor (`ProfileGrid`,
-  `GridOutcome`, `GridView`, `Clip`, `HELP`, `HINT`,
+  `GridOutcome`, `GridView`, `Clip`, `profile_grid_keys!`,
   `render_confirm`): one `EnvProfile` as two foldable sections
   (`GridRow::Header(Section)` / `Var(Section, i)`), stored + working
   copy (`dirty()` = `!same_vars`), reveals keyed `(Section, key)`,

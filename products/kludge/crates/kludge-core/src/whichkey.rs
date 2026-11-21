@@ -11,7 +11,7 @@
 //!
 //! Ported verbatim from plyterm's `crates/ply-gui/src/whichkey.rs`
 //! (commit `d722af4`), tests included — it is already the exact state
-//! machine `docs/WHICH_KEY.md` §2.1 specifies.
+//! machine `docs/plans/which-key-spec.md` §2.1 specifies.
 
 use std::time::{Duration, Instant};
 

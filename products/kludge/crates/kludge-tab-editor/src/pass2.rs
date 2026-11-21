@@ -1302,39 +1302,7 @@ fn find_git_index(path: &Path) -> Option<PathBuf> {
     None
 }
 
-pub(crate) const EDITOR_POPUP_HERE: &[kludge_tab_api::HereKey] = &[
-    (
-        "j k w b / ?",
-        "move / search",
-        "The read-only viewer: every motion, / and ? search",
-    ),
-    (
-        "v / V then y",
-        "copy",
-        "Select and yank (Y: the whole text)",
-    ),
-    (
-        "y / n",
-        "apply / discard",
-        "The auto-comment diff: apply it (one undo step) or throw it away",
-    ),
-    ("q / Esc", "close", "Close the popup"),
-];
 
-pub(crate) const EDITOR_TREE_PROMPT_HERE: &[kludge_tab_api::HereKey] = &[
-    (
-        "type",
-        "name",
-        "The new name (a trailing / makes a directory)",
-    ),
-    ("Enter", "do it", "Create / rename"),
-    (
-        "y",
-        "confirm",
-        "Delete (moves to the trash when `trash` is on PATH)",
-    ),
-    ("Esc", "cancel", "Back without changing anything"),
-];
 
 #[cfg(test)]
 mod tests {

@@ -9,6 +9,29 @@ in two (Branches / Log, then Status / Stashes / PRs). `Enter` on a
 Status file, Log commit, PR or stash opens the full-tab **review view**
 (`src/review/`).
 
+## Keybindings
+
+The keys are written once, in the `HelpTable` consts of `src/help.rs`
+(`GIT_TABLES`: the Status, Branches, Log, bisect, reflog, Stashes, PRs
+and Preview panes; the review's file list, diff and conflicts; the
+message editor, prompts, confirm, error view, ship pipeline and its
+output, the PR popup's list / detail / threads, the stash, rebase,
+blame, tag, worktree and submodule popups, custom commands and their
+output, the repo dropdown, no repo). Everything else is derived from
+them: the `?` modal's Here section (`here_table` -> `GitTab::here`) and
+categories, the "most used" list (the Status table's head), the chat's
+key reference and the generated `docs/guides/keys.md#git`. Three
+overrides stay, because the user's `[git] commands` are config, not a
+static table: `help_sections` appends them to the custom-commands
+section, and `hint_row` / `help_here` append the ones live in the
+focused pane. A key change edits the table and the handler together and
+re-blesses keys.md (`KLUDGE_BLESS=1 cargo test -p kludge-core --bin
+kludge keys_md_is_current`). The user guide (`docs/guides/git.md`) is
+being rewritten as walkthroughs with no key tables. Tests:
+`views_tests::the_help_is_derived_from_the_tables`,
+`views_tests::help_lists_every_new_key`,
+`parity_tests::every_new_key_is_in_here_and_the_help_modal`.
+
 ## Default view
 
 Geometry is the pure `layout::layout_git(area, PaneCounts, focus) ->
@@ -316,34 +339,24 @@ write it just queued.
 
 ### Review keys
 
-| Key | Action |
-| --- | ------ |
-| `j` / `k` | Row (file list or diff) |
-| `h j k l w b e W B E 0 ^ $ { } %` | The diff is a read-only vim viewer (`ReviewUi` implements `ViewLines` over the global rows; `keys: ViewerKeys` for the column / counts / `g` `y` `z`): a column cursor in unified (a reversed cell; `v` shades), counts |
-| `J` / `K` | Next / previous hunk (crosses files; skips collapsed ones) |
-| `]f` / `[f` | Next / previous file, expanded; the list follows |
-| `gg` / `G`, `PgUp` / `PgDn`, `zz` | Top / bottom, page, centre |
-| `zc` / `zo` / `za` | Collapse / expand / toggle the current file |
-| `zM` / `zR` | Collapse / expand every file |
-| `x` / `X` | More context on a fold / no folds in this file |
-| `/` / `?`, `n` / `N` | Search the diff forward / back |
-| `m` | Mark viewed, jump to the next unviewed file and expand it (`v` / `m` toggle in the list; `v` is the viewer's select in the diff) |
-| `o` | Open in the Editor at the new-side line (`TabAction::OpenAt`) |
-| `v` / `V`, `y`, `yy`, `Y` | Select chars / rows and yank them (the cursor back at the start); the line; the whole review |
-| `s` / `u`, `V` (or `v`) | Stage / unstage the hunk or the selected lines |
-| `s` / `u` (list) | Stage / unstage the whole file under the list cursor (`Cmd::StageFile`: `git add` / `git restore --staged`, both paths of a rename) |
-| `+` / `U` (list or diff) | Stage all / unstage all (`Cmd::StageAll`, the Status pane's `git add -A` / `restore --staged .`) |
-| `d`, `V` then `d` | Discard the hunk / lines from the work tree (unstaged review, `y/N`) |
-| `h` (column 0) / `l`, `Enter` | File list / diff; `Enter` or `l` on a file jumps to it and expands it |
-| `t` | Unified / side by side (remembered for the session; unified under a 120-col diff pane) |
-| `h` / `l` (split) | Scroll both halves sideways; `h` at column 0 goes to the file list |
-| `c` (list) | Collapse / expand that file |
-| `R` | Re-list and re-diff, keeping each file's fold state by path (a PR review: request changes, below) |
-| `c` / `s` (PR review) | New inline comment / suggestion on the cursor row or the `V` selection |
-| `d` (PR review) | Drop the draft comment on this row |
-| `A` / `R` / `C` (PR review, list or diff) | Submit the review: approve / request changes / comment |
-| `p` (review of a PR-to-be, list or diff) | Write the PR (`Cmd::CreatePr`; inert in any other review) |
-| `q` / `Esc` | Close (`Esc` first clears a `V` selection) |
+The keys: `help::REVIEW_LIST`, `help::REVIEW_DIFF` (and
+`help::CONFLICTS` for the conflicts review) in `src/help.rs`, shown as
+`docs/guides/keys.md#git`. Implementation notes:
+
+- The diff is a read-only vim viewer: `ReviewUi` implements `ViewLines`
+  over the global rows; `keys: ViewerKeys` holds the column, counts and
+  the `g` / `y` / `z` chords. A column cursor in unified (a reversed
+  cell; `v` shades).
+- `J` / `K` cross files and skip collapsed ones. `y` with a selection
+  yanks it and puts the cursor back at its start; without one it waits
+  for `yy`.
+- `o` posts `TabAction::OpenAt` at the new-side line.
+- `s` / `u` in the list is `Cmd::StageFile` (`git add` / `git restore
+  --staged`, both paths of a rename); `+` / `U` from either column is
+  `Cmd::StageAll` (the Status pane's argv).
+- `R` keeps each file's fold state by path; in a PR review `submit_key`
+  runs first, so `R` requests changes. `p` (`Cmd::CreatePr`) is inert
+  in any review but a PR-to-be's. `Esc` first clears a `V` selection.
 
 No Ctrl / Alt (the handler ignores both); `z`, `]`, `[` report their
 pending level through `Tab::which_key`. The review captures every key
@@ -353,7 +366,7 @@ work there (`review_tab_tests::the_review_lets_the_global_leader_through`).
 `<leader> p` is the profile picker in the Git tab as everywhere; bare
 `p` still pulls (it used to be `<leader> p` that pulled: the replayed
 leader, then `p`). Form toggles / choices flip with `t` / `Left` /
-`Right` (`FORM_KEYS`).
+`Right`, and `y` / `n` set a toggle (`help::FORM`).
 
 The viewer rule's tests (plan test 7): `review::tests::the_review_diff_is_a_vim_viewer`
 (`/` and `?` search, `V j y` two rows, `i` inert, `w` / `v e y` a word,
@@ -701,15 +714,14 @@ model file, then `echo`), `a_large_distinct_change_skips_local_for_copilot`,
 
 ## Navigation
 
-| Key            | Action                                  |
-| -------------- | --------------------------------------- |
-| `r`            | Open the repo dropdown (Log: reword; Stashes: rename) |
-| `R`            | Refresh status / branches / log (Branches: rename) |
-| `B` / `S` / `L` / `D` | Focus Branches / Status / Log / Preview |
-| `O` / `Z`      | Focus PRs / Stashes                     |
-| `h` / `l` (`Left` / `Right`) | Two columns: Preview -> last left pane / left column -> Preview. Three (>= 180 cols): column 1 <-> column 2 <-> Preview, landing level with the cursor row |
-| `j` / `k` (`Down` / `Up`) | Move the cursor; past a pane's last / first row, into the pane below / above (within the column when there are three) |
-| `Enter` (Status / Log / PRs / Stashes) | Open the review view on that file / commit / PR / stash |
+The keys of each pane are one table in `src/help.rs` (`help::STATUS`,
+`BRANCHES`, `LOG`, `STASHES`, `PRS`, `PREVIEW`), shown as `docs/guides/keys.md#git`; a
+tab-wide key that works in a pane is repeated in that pane's table so
+its Here is complete. Geometry: two columns - Preview -> last left pane
+/ left column -> Preview; three (>= 180 cols) - column 1 <-> column 2
+<-> Preview, landing level with the cursor row. `j` / `k` past a pane's
+edge step into the pane below / above (within the column when there
+are three).
 
 ## Preview pane (the old Diff pane)
 
@@ -732,22 +744,14 @@ the cursor (`hscroll`) instead of cutting long lines. While the Preview
 has the focus the tab claims digits (counts) and `?`, and
 `captures_input` while a `/` query is typed.
 
-| Key                     | Action                                |
-| ----------------------- | ------------------------------------- |
-| `h j k l w b e W B E 0 ^ $` | vim motions (counts: `3j`); `j` / `k` skip folded bodies |
-| `gg` / `G`, `{ }`, `%`  | Top / bottom, paragraphs, the matching bracket |
-| `Home` / `End`, `PgDn` / `PgUp`, `zz` | Top / bottom, a page, centre (the old `Ctrl-d/u/f/b` are gone: no Ctrl) |
-| `/` / `?`, `n` / `N`    | Search the diff (smart case, wraps; a hit opens its hunk) |
-| `v` / `V`, `y`, `yy`, `Y` | Select chars / lines and copy; the line; the whole diff (`(self.clipboard)`, `last_copied`) |
-| `d`                     | Discard the hunk from the work tree (`y/N`) |
-| `V` (or `v`) then `d`, `Esc` | Discard just the selected lines; `Esc` drops the selection |
-| `o`                     | Open the file in the Editor at the cursor's line |
-| `za`                    | Toggle the hunk under the cursor      |
-| `zo` / `zc`             | Open / close the hunk under the cursor |
-| `zM` / `zR`             | Fold all / unfold all                 |
-| `gb`                    | Blame (the viewer's `Chord('g', 'b')`) |
-| `ge`                    | Reopen the last git error (the error view, below) |
-| `h` at column 0 / `S` / `L` / `O` / `Z` | Leave the diff pane (`B` is the WORD-back motion here now) |
+The keys: `help::PREVIEW` in `src/help.rs` (`docs/guides/keys.md#git`). Implementation
+notes: `j` / `k` skip folded bodies; `Home` / `End` / `PgUp` / `PgDn` /
+`zz` replace the old Ctrl scrolls; `/` is smart case, wraps, and a hit
+opens its hunk; a copy goes through `(self.clipboard)` and sets
+`last_copied`; `gb` / `ge` arrive as the viewer's `Chord('g', ..)`; `B`
+is the WORD-back motion here, so only `S` / `L` / `O` / `Z` (and `h` at
+column 0) leave the pane, and `D`, `P`, `p`, `c`, `W`, `H`, `T`, `M`,
+`+`, `U` do nothing here (`Y` yanks the diff, `N` searches back).
 
 ## Pane keys (lazygit parity, v3.23)
 
@@ -765,15 +769,12 @@ in progress (then it continues, as everywhere), `B` / `Z` are bisect /
 the reflog in Log (focus Branches / Stashes elsewhere), `M` lists
 submodules in Branches (resolve elsewhere), `c` / `m` check out / merge
 a PR in the PRs pane (commit / resolve elsewhere). Each pane's table is
-one `const` (`STATUS_KEYS`, `BRANCH_KEYS`, `LOG_KEYS`,
-`LOG_BISECT_KEYS`, `STASH_PANE_KEYS`, `PREVIEW_KEYS`, `REBASE_KEYS`,
-`STASH_POPUP_KEYS`, `FORM_KEYS`; `views::{REFLOG_KEYS, TAG_KEYS,
-WORKTREE_KEYS, SUBMODULE_KEYS, CUSTOM_OUT_KEYS, PR_PANE_KEYS}`) feeding
-both `hints()` (the `?` Here section) and `help_sections()`, so they
-can't drift; the tests
+one `HelpTable` in `src/help.rs` (see "Keybindings" at the top), which
+lists the tab-wide keys that reach that pane too; the tests
 `parity_tests::every_new_key_is_in_here_and_the_help_modal` and
-`views_tests::help_lists_every_new_key` hold every key to both and to
-no Ctrl / Alt.
+`views_tests::help_lists_every_new_key` hold every key to its pane's
+Here and the `?` modal, and `ship_tests` holds every table to no Ctrl /
+Alt / Space.
 
 **Operations live in `src/ops/`** - `branch.rs` (listing + writes,
 tags), `remote.rs` (push / pull / fetch), `log.rs` (the graph listing),
@@ -814,21 +815,22 @@ progress - Y continue / N abort`.
 
 ## Staging & commit (Status pane)
 
-| Key            | Action                                  |
-| -------------- | --------------------------------------- |
-| `s` / `u`      | Stage / unstage the file at the cursor; with marks, the marked files (below) |
-| `m`            | Mark / unmark the cursor file, then the next row |
-| `*`            | Mark every file; pressed with every file marked, clear the marks |
-| `Esc`          | Clear the marks (with none, nothing) |
-| `+`            | Stage all (`git add -A`) - was `A` before v3.23; the status line says `staged all (N files)`. A terminal that reports Shift+= as `=` with SHIFT gets `+` too (normalised at the top of `handle_event`) |
-| `U`            | Unstage all (`git restore --staged .`, falls back to `git reset HEAD`, then - no commit yet - `git rm -r --cached .`) |
-| `d`            | Discard (`y/N`). Tracked -> `git restore`; untracked -> delete (the prompt says `delete untracked`). With marks: the marked files, one `y/N` (below) |
-| `c`            | Commit - an **inline kludge-editor modal** on `.git/COMMIT_EDITMSG` with an LLM draft. `:wq` / `ZZ` runs `git commit -F`; `:q!` / `ZQ` aborts |
-| `W` (any pane but the Preview) | The ship pipeline (below) over the modified files |
-| `a`            | Amend HEAD: the editor opens on HEAD's message (a temp file); `:wq` runs `git commit --amend -F` (takes what is staged); `#` lines and an empty message abort |
-| `A`            | Amend HEAD keeping its message (`--amend --no-edit`) |
-| `y`            | Copy the file's path                    |
-| `o`            | Open the file in the Editor (`TabAction::OpenAt`) |
+The keys: `help::STATUS` in `src/help.rs` (`docs/guides/keys.md#git`). Implementation notes:
+
+- `+` is `git add -A` (the status line says `staged all (N files)`); a
+  terminal that reports Shift+= as `=` with SHIFT gets `+` too
+  (normalised at the top of `handle_event`). `U` is `git restore
+  --staged .`, falling back to `git reset HEAD`, then - no commit yet -
+  `git rm -r --cached .`.
+- `d`: tracked -> `git restore`; untracked -> delete (the prompt says
+  `delete untracked`).
+- `c` opens the inline message editor (`body_modal`) on an emptied
+  `.git/COMMIT_EDITMSG`, filled by the LLM draft; `:wq` / `ZZ` runs
+  `git commit -F`.
+- `a` opens the editor on HEAD's message (a temp file); `:wq` runs `git
+  commit --amend -F`; `#` lines and an empty message abort. `A` is
+  `--amend --no-edit`.
+- `W` works from every list pane (not the Preview).
 
 Status pane uses a two-glyph `XY` column (left = staged / index,
 right = unstaged / working tree) backed by `FileStatus.xy`. The
@@ -880,27 +882,24 @@ else the local `<base>`; `None` while HEAD is detached or on the base
 itself; `rev-list --left-right --count <base_ref>...HEAD` gives (behind,
 ahead).
 
-| Key | Action |
-| --- | ------ |
-| `Enter` | Check out (`y/N` when the tree is dirty). A remote branch checks out as a tracking branch (`checkout --track origin/x`), or its local namesake when one exists. On the fold header: open / close |
-| `n` | New branch from the cursor branch (form), checked out (`checkout -b <name> <from>`) |
-| `d` | Delete (`branch -d`, `y/N`); refused for the checked-out branch and remote branches |
-| `D` | Force delete (`branch -D`): type the branch name to confirm |
-| `R` | Rename (form prefilled with the name) |
-| `m` | Merge the cursor branch into HEAD (form with a `--no-ff` toggle; `--no-edit`) |
-| `b` | Rebase HEAD onto the cursor branch (`y/N`) |
-| `f` | `git fetch --all --prune` |
-| `u` | Set HEAD's upstream to the cursor branch (`branch --set-upstream-to`) |
-| `y` | Copy the branch name |
-| `w` | Worktree popup (below) |
-| `M` | Submodule popup (below) - not `m`, which merges |
+The keys: `help::BRANCHES` in `src/help.rs` (`docs/guides/keys.md#git`). Implementation notes:
+a remote branch checks out as `checkout --track origin/x`, or its local
+namesake when one exists; `Enter` asks `y/N` when the tree is dirty;
+`n` is `checkout -b <name> <from>`; `m` merges with `--no-edit` (form
+with a `--no-ff` toggle); `u` is `branch --set-upstream-to`; `M` is the
+submodule popup (`m` merges).
 
 ## Push / pull (anywhere but the Stashes pane's `p`)
 
-| Key | Action |
-| --- | ------ |
-| `P` | Push form, a choice: `push` / `--force-with-lease` (then type the branch name) / `-u <remote> <branch>` - preselected when HEAD has no upstream. The remote is `origin` when it exists, else the first one |
-| `p` | Pull form, a choice: `ff-only` (default) / `rebase` / `merge` (`--no-rebase --no-edit`), then - only while `base_sync` is `Some` (HEAD on a branch other than the base) - `merge origin/main` / `rebase onto origin/main` (`PullMode::MergeBase` / `RebaseBase`, labels from `PullMode::label(base_ref)`) |
+`P` / `p` are in every list pane's table (`help.rs`, `docs/guides/keys.md#git`). `P` is a
+push form with one choice: `push` / `--force-with-lease` (then type the
+branch name) / `-u <remote> <branch>`, preselected when HEAD has no
+upstream; the remote is `origin` when it exists, else the first one.
+`p` is a pull form: `ff-only` (default) / `rebase` / `merge`
+(`--no-rebase --no-edit`), then - only while `base_sync` is `Some`
+(HEAD on a branch other than the base) - `merge origin/main` / `rebase
+onto origin/main` (`PullMode::MergeBase` / `RebaseBase`, labels from
+`PullMode::label(base_ref)`).
 
 The base choices run as `GitOp::SyncBase { mode, base_ref }`
 (`ops::remote::sync_base`): for an `origin/` ref `git fetch origin
@@ -970,7 +969,7 @@ close  y yank  / search ` (the `/` prompt or a note in its place).
 confirms, the ship view and the review); `render` draws it last before
 the body modal in all three branches (ship, review, panes);
 `captures_input`, not `allows_leader`; Here `Here: git error`
-(`error_view::KEYS`, also a `?` section). `show_sample_error(text)` is
+(`help::ERROR`, also a `?` section). `show_sample_error(text)` is
 the glyph guard's way in (`git:error`). Tests:
 `git::cmd::failure_tests` (the shapes, `clean_output`, a failing hook
 through `commit_with_message`, `run_git`'s order), `ops::failure_tests`
@@ -998,24 +997,30 @@ re-runs with `-n<limit>`, so the graph's lanes stay continuous across
 pages. A refresh keeps the loaded limit. `LogPage` results for an old
 query / limit are dropped.
 
-| Key | Action |
-| --- | ------ |
-| `Home` / `G` | Top / bottom (`G` loads 200 more); `g` is reset (below) |
-| `C` | Cherry-pick the cursor commit, or the `V` range oldest first (`views::picked_commits`), as `GitOp::Integrate` (`ops::commit::cherry_pick_argv`): conflicts come back as `Conflict` and open the conflicts review |
-| `V` / `Esc` | Range anchor at the cursor (`log_anchor`; rows shaded, title `V:N picked`) / clear it |
-| `v` | Revert (`GitOp::Revert` -> `ops::commit::revert`: `revert --no-edit`, `-m 1` for a merge; y/N; conflicts as above, `REVERT_HEAD` in `in_progress`) |
-| `g` | Reset popup (`FormPurpose::Reset`): soft / mixed (preselected) / hard; hard opens a second form that needs `hard` typed (`ResetHard`) -> `ops::commit::reset_argv` as a `BranchWrite` |
-| `t` | Tag form (`FormPurpose::Tag`): name + optional message (annotated with one; `ops::branch::tag_create_argv`) |
-| `T` | Tag popup (below) |
-| `Z` | The reflog in this pane's place (below) |
-| `B` | Bisect (below); while bisecting `g` / `b` / `s` / `R` are good / bad / skip / reset (`LOG_BISECT_KEYS`) |
-| `r` | Reword: the editor opens on the commit's message; HEAD -> `commit --amend --only -F` (staged changes stay staged), older -> `rebase -i --autostash <sha>^` (`--root` for a root commit) with a `GIT_SEQUENCE_EDITOR` script that turns the todo's first `pick` into `reword` and a `GIT_EDITOR` script that writes the message - lazygit's way. Merge commits are refused |
-| `/` | Search form: `text` = `--grep` (any case), `s/text` = `-S`, `a/name` = `--author`; empty clears |
-| `f` | File history form (prefilled with the Status cursor's path): `--follow -- <path>`, no `--graph` / `--all`; empty clears |
-| `M` | Show / hide merges (`--no-merges`) |
-| `y` / `Y` | Copy the short / full SHA (`Y` continues instead while a rebase / merge is in progress) |
-| `c` | Check out the commit detached (`checkout --detach`, `y/N`) |
-| `Enter` / `I` | Review the commit / the rebase planner, as before |
+The keys: `help::LOG` (and `help::BISECT` while bisecting) in
+`src/help.rs` (`docs/guides/keys.md#git`). Implementation notes:
+
+- `G` / `End` load 200 more; top is `Home` only, `g` being reset.
+- `C` picks the cursor commit or the `V` range oldest first
+  (`views::picked_commits`) as `GitOp::Integrate`
+  (`ops::commit::cherry_pick_argv`); the range is `log_anchor` (rows
+  shaded, title `V:N picked`).
+- `v` is `GitOp::Revert` -> `revert --no-edit` (`-m 1` for a merge),
+  `REVERT_HEAD` in `in_progress`.
+- `g` is `FormPurpose::Reset` (mixed preselected); hard opens a second
+  form that needs `hard` typed (`ResetHard`) -> `ops::commit::reset_argv`.
+- `t` is `FormPurpose::Tag` (`ops::branch::tag_create_argv`, annotated
+  with a message).
+- `r`: HEAD -> `commit --amend --only -F` (staged changes stay staged),
+  older -> `rebase -i --autostash <sha>^` (`--root` for a root commit)
+  with a `GIT_SEQUENCE_EDITOR` script that turns the todo's first
+  `pick` into `reword` and a `GIT_EDITOR` script that writes the message
+  - lazygit's way. Merge commits are refused.
+- `/` maps `text` to `--grep` (any case), `s/text` to `-S`, `a/name` to
+  `--author`; `f` is `--follow -- <path>` without `--graph` / `--all`;
+  `M` toggles `--no-merges`. `c` is `checkout --detach`.
+- `Y` copies the full SHA unless something is in progress; then
+  `log_key` returns false and the tab-wide `Y` continues it.
 
 ## Second lazygit pass (`src/views.rs`, v3.34)
 
@@ -1094,12 +1099,11 @@ help tables, the ASCII screens, the windowed 10k reflog;
 
 ## Stashes (pane and the `T` popup)
 
-| Key | Action |
-| --- | ------ |
-| `a` / `p` | Apply / pop the **cursor** stash (`stash apply|pop stash@{n}`) |
-| `d` | Drop it (`y/N`) |
-| `n` | Stash push form: message, `--keep-index`, `--include-untracked`, `--staged` |
-| `r` | Rename: git has none, so `ops::stash::rename` drops the entry and `git stash store`s its commit again with `On <branch>: <message>` - it becomes `stash@{0}`, and the status line says so |
+The keys: `help::STASHES` and `help::STASH_POPUP` in `src/help.rs`
+(`docs/guides/keys.md#git`); both go through `stash_key`. `a` / `p` are `stash apply|pop
+stash@{n}`; `r` has no git verb, so `ops::stash::rename` drops the
+entry and `git stash store`s its commit again with `On <branch>:
+<message>` - it becomes `stash@{0}`, and the status line says so.
 
 ## Discard (Preview and review)
 
@@ -1149,18 +1153,11 @@ pick / squash / fixup / drop / edit each commit and add `exec` lines.
 combined squash messages. An `edit` stops the rebase (the header says
 so); amend (`a` / `A`) and `Y` continues.
 
-| Key                    | Action                                |
-| ---------------------- | ------------------------------------- |
-| `I` (Log)              | Open the planner for the cursor commit as base |
-| `j` / `k` (in popup)   | Move row cursor                       |
-| `J` / `K`              | Reorder: move current row down / up   |
-| `p` / `s` / `f` / `d`  | Set action (pick / squash / fixup / drop); `d` on an exec line removes it |
-| `e`                    | Edit: stop after this commit to amend it |
-| `x`                    | Add an `exec <command>` line after the row (form) - was "execute" before v3.23 |
-| `Enter`                | Execute the rebase                    |
-| `q` / `Esc`            | Cancel (no rebase started)            |
-| `Y` (any focus)        | Continue what is in progress: `rebase` / `merge` / `cherry-pick` / `revert --continue` (by `in_progress`; nothing: `nothing in progress`) |
-| `N` (any focus)        | Abort it (`--abort`)                  |
+The keys: `help::REBASE` in `src/help.rs` (`docs/guides/keys.md#git`). `handle_rebase_key`
+has no `Y` / `N`: the planner closes on `Enter`, and a stop (conflicts,
+an `e` row) is continued / aborted with the tab-wide `Y` / `N` from a
+pane (`in_progress`: `rebase` / `merge` / `cherry-pick` / `revert
+--continue` / `--abort`; nothing: `nothing in progress`).
 
 ## Pull requests (via `gh`)
 
@@ -1172,22 +1169,15 @@ live in `lib.rs::handle_pr_key`, the data fetches in
 `pr_review_approve_with_file`, `pr_comment_with_file`,
 `pr_review_reply_with_file`).
 
-| Key (in popup)        | Action                                            |
-| --------------------- | ------------------------------------------------- |
-| `j` / `k` (list)      | Select PR                                         |
-| `R` (list)            | Re-run `gh pr list`                               |
-| `n` (list)            | Create a PR — the review of the branch against its base opens first (popup closed); `p` there writes it (below) |
-| `Enter` / `l` (list)  | Detail (`gh pr view`)                             |
-| `a` (detail)          | Approve — body via the inline kludge-editor modal, then `gh pr review --approve --body-file` |
-| `c` (detail)          | Comment — body via the inline kludge-editor modal, then `gh pr comment --body-file` |
-| `t` (detail)          | Threads — open the review-comment sub-view (`gh api … /comments`, plus a GraphQL listing for resolve state) |
-| `x` (threads)         | Resolve / unresolve the selected thread (`gh api graphql`); resolved ones are dimmed, `[resolved]` |
-| `o` (list / threads)  | `gh pr view --web` (on the worker) |
-| `j` / `k` (threads)   | Select thread (left list shows path:position; right pane shows the chain) |
-| `r` / `Enter` (threads) | Reply — inline editor; posts via `gh api -X POST … /replies` |
-| `o` (detail)          | `gh pr view --web`                                |
-| `h` / `Backspace`     | Back (detail → list, threads → detail)            |
-| `q` / `Esc`           | Close                                             |
+The keys: `help::PR_LIST`, `PR_DETAIL`, `PR_THREADS` in `src/help.rs`
+(`docs/guides/keys.md#git`). Implementation notes: `n` (`pr_start_range`) opens the review of
+the PR-to-be and closes the popup; approve / comment / reply open the
+inline message editor, then `gh pr review --approve --body-file` / `gh
+pr comment --body-file` / `gh api -X POST ... /replies`; `t` loads `gh
+api ... /comments` plus a GraphQL listing for the resolve state; `x` is
+`gh api graphql` (resolved threads dimmed, `[resolved]`); `o` runs `gh
+pr view --web` on the worker. `Esc` steps back (Detail -> list,
+Threads -> Detail); only `q` (or `Esc` in the list) closes.
 
 **Creating a PR: the review first, `p` writes it.** `n` in the popup's
 list or in the PRs pane (`pr_start_range`) dispatches `GitOp::PrRange`
@@ -1300,14 +1290,17 @@ so a resolve or a hand edit shows at once. A note row under the header
 names the labels (`ours: HEAD | theirs: origin/main`); a file with no
 block left shows only `no conflicts left - s marks it resolved`.
 
-| Key (conflicts review) | Action |
-| --- | ------ |
-| `r o` / `r t` / `r b` (diff) | Resolve the block(s) of the hunk under the cursor as ours / theirs / both (ours then theirs): a changed row's run, a context row's whole hunk; a block matches when its ours range meets the run's old range (an empty ours side: its theirs range, else its position). On the header, a fold or a note: every block of the file |
-| `r o` / `r t` / `r b` (list) | The same for every block of the file |
-| `r u` | Undo: `git checkout -m -- <file>` puts the markers back |
-| `s` (list or diff) | Mark resolved: `git add -- <file>` when no block is left (checked again on the worker - disk wins), the file leaves the list; with blocks left, `N conflicts left in <file>` |
-| `o` | Open in the Editor at the work-tree line (`Info::worktree_line`), for hand edits; `R` reloads after |
-| `u` `+` `U` `d` | Refused with a message (no staging here) |
+The keys: `help::CONFLICTS` in `src/help.rs` (`docs/guides/keys.md#git`). Implementation
+notes: in the diff, `r o` / `r t` / `r b` resolve the blocks of the
+hunk under the cursor (both = ours then theirs): a changed row's run, a
+context row's whole hunk; a block matches when its ours range meets the
+run's old range (an empty ours side: its theirs range, else its
+position); on the header, a fold, a note or the list: every block of
+the file. `r u` is `git checkout -m -- <file>`. `s` runs `git add --
+<file>` when no block is left (checked again on the worker - disk
+wins), else says `N conflicts left in <file>`. `o` opens the
+work-tree line (`Info::worktree_line`) for hand edits; `R` reloads
+after. `u` `+` `U` `d` are refused with a message.
 
 A resolve rewrites the work-tree file (`conflict::resolve`: the
 rebuild from `conflict.rs`, nothing staged; a file whose block count
@@ -1397,9 +1390,11 @@ mapping); a diff3 base column in the conflicts review.
 
 ## The `?` Here section
 
-`hints` was already per state (each pane, the review view, the PR /
-stash / blame / rebase popups, the message editor, the repo
-dropdown, a confirm), so `hint_row` is `hints()` and `help_here` titles
-it `Here: <state>` (`Here: Status pane`, `Here: Preview pane`, `Here: PR
-detail`, ...); the review view's Here is the whole `review::KEYS` list.
-The review view's own footer stays.
+`GitTab::here` (`src/help.rs`) picks the table of whatever has the keys,
+in `handle_event`'s order: the message editor, the error view, a prompt,
+a confirm, the ship pipeline (steps / output), the review (conflicts /
+file list / diff), the PR popup (list / detail / threads), the stash,
+blame and rebase popups, the custom output, the tag / worktree /
+submodule popup, the repo dropdown, no repo, then the focused pane (the
+reflog and a bisect in the Log's place). The review view's own footer
+stays.

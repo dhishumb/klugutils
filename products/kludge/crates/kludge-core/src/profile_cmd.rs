@@ -882,9 +882,8 @@ pub(crate) fn help_text() -> String {
          A secret value is never taken from argv, never printed without\n\
          show --reveal, never logged.\n\
          \n\
-         Each session's active profile is its own (profile:<name> in the tab bar;\n\
-         `s` in the Settings tab, Enter in the HTTP sidebar's Profiles view);\n\
-         [profiles] active is where a session starts. With a server running,\n\
+         Each session's active profile is its own (profile:<name> on the status\n\
+         row; <leader> p picks it); [profiles] active is where a session starts. With a server running,\n\
          import / set / unset save through it and every session re-reads.",
     );
     out

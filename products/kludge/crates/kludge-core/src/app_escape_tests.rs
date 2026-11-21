@@ -738,9 +738,9 @@ fn editor_cmdline(r: &mut Rig) {
 
 fn editor_cmdline_reached(r: &mut Rig) -> bool {
     // A buffer's `:` line is its modeline's last span (the Here title
-    // stays "normal mode"): a row ending in `:` inside the pane.
+    // is the command line's): a row ending in `:` inside the pane.
     r.app.active == r.tab
-        && r.here().contains("normal")
+        && r.here().contains("command line")
         && r.screen().iter().any(|row| {
             row.trim_end()
                 .trim_end_matches('\u{2502}')

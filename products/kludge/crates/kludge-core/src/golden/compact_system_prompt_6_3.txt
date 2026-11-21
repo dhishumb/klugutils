@@ -11,7 +11,7 @@ Tabs (bring one forward with `<leader> <leader>` then its letter):
 - Editor (e): vim-modal text editor: buffers, splits, folding, LSP, the debugger (F5)
 - Git (g): lazygit-style status / branches / log / stashes / PRs, the review view, commits with a drafted message
 - HTTP (h): Bruno-style HTTP client: collections, environments, auth, scripts, history, the runner
-- Cloud (c): Valkey / S3 / DynamoDB / Vault browser over the active profile's credentials
+- Cloud (c): Valkey / S3 / DynamoDB / Vault / Lambda browser over the active profile's credentials
 - Notes (n): markdown notes with links, backlinks and search; its second view (2) is the DB browser
 - Settings (s): the config documents as a property grid or raw TOML, their history, the profiles
 - Files (f): yazi-style three-pane file explorer: preview, marks, bulk file operations
@@ -23,16 +23,16 @@ Global keys (every tab):
 - `q` - Quit: asks first - y / q ends this session (quits with --standalone), Esc or any other key stays; [ui] confirm_quit = false skips it
 - `i / <leader> i` - Focus chat input (the chord works in every tab, a buffer included)
 - `Space` - The leader, in every tab - no tab binds a bare Space; toggles are t / m / Enter
-- `Esc` - Defocus chat or terminal -> return to tab
+- `Esc` - Leave the chat input (the chat stays shown), or hide a focused terminal (its shell keeps running) - the keys go back to the tab
 - `<leader> c` - Cycle chat: collapsed -> normal -> maximized, focusing its input when shown (Esc gives the keys back); also `\` where the tab is not typing
-- `<leader> s` - Cycle terminal: hidden -> normal -> maximized, state preserved (also `` ` ``)
+- `<leader> s` - Show the inline terminal (started on first use) and give it the keys; Esc hides it again, its shell kept (also `` ` `` where the tab is not typing)
 - `!` - Suspend to $SHELL (exit shell to return)
 - `Tab / S-Tab` - Cycle tabs
 - `1..9 / <leader> 1..9` - Jump to tab N (leave an input-capturing tab with Esc first)
 - `<leader> <leader> e / g / h / c / n / s / f` - Bring a tab forward by letter: editor / git / http / cloud / notes / settings / files (built on first visit; the second leader shows the letters)
 - `<leader> <leader> q` - Quit, from every tab (an editor buffer too): the q confirm, naming unsaved buffers; in an edit session (kludge <file>) it is :qa - refused while a buffer is dirty
 - `<leader> <leader> <leader>` - Session switcher: the server's sessions; Enter moves this terminal to one (also F4 > Switch session..., keymap session.switch)
-- `F4` - Open the cross-app command palette (works from anywhere)
-- `<leader> f / F3` - Workspace search - Files mode (F3 works from anywhere)
+- `F4` - Open the cross-app command palette (from every tab, an input-capturing one included)
+- `<leader> f / F3` - Workspace search - Files mode (F3 from every tab, an input-capturing one included)
 - `<leader> /` - Workspace search - Text (grep) mode
 - `<leader> p` - Profile picker: @ marks this session's app profile; Enter sets it (also F4 > Set app profile...)

@@ -690,14 +690,10 @@ fn help_here_lists_expand_set_and_watch() {
     let help: Vec<&str> = tab
         .help_sections()
         .into_iter()
+        .filter(|s| s.title == "Editor - debug variables")
         .flat_map(|s| s.bindings.into_iter().map(|(k, _)| k))
         .collect();
-    for k in [
-        "l / Enter (variables)",
-        "h (variables)",
-        "c (variables)",
-        "a (variables)",
-    ] {
+    for k in ["l / Enter", "h", "c", "a"] {
         assert!(help.contains(&k), "{k} missing from ? help");
     }
     // No capital key but the list's `G` and the copy-all `Y`.

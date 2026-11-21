@@ -82,10 +82,12 @@ fn entries_take_both_line_shapes_the_verbs_and_the_questions() {
     assert_eq!(zm.tab, "Editor");
     assert_eq!(zm.tab_key, Some("editor"));
     assert!(zm.section.contains("folding"), "{zm:?}");
-    // A guide's table row: `| `zR` / `zM` | Open all / close all folds |`.
-    let row = entry(&es, "zR / zM", "docs/guides/keybindings.md#Folding").expect("a table row");
-    assert_eq!(row.what, "Open all / close all folds");
-    assert_eq!(row.tab, "Editor", "the `Editor tab` heading above it");
+    // A table row's shape (guides keep no key tables since the help
+    // comes from the code's tables, so a fixture line stands in).
+    let (key, what) = table_row("| `%` | The matching bracket; on a quote, its pair |")
+        .expect("a table row");
+    assert_eq!(key, "%");
+    assert!(what.starts_with("The matching bracket"), "{what}");
     // A guide's list line with `: `.
     let chat = es
         .iter()

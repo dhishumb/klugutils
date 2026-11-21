@@ -416,7 +416,7 @@ fn every_way_into_the_form() {
     assert_eq!(here.title, "Here: import curl");
     assert!(here.bindings.iter().any(|(k, _)| *k == "Enter"));
     keys(&mut t, "\x1b");
-    t.focused = Pane::Request;
+    t.focused = Pane::Url;
     assert!(
         t.help_here()
             .bindings

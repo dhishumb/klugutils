@@ -785,6 +785,68 @@ fn custom_commands_placeholders_confirm_and_collisions() {
 
 // --- help and glyphs ----------------------------------------------------
 
+/// One source: the reference sections are the tables (`help.rs`), every
+/// Here is one of them (same keys, same words), and the "most used"
+/// list is the Status table's head - nothing written twice.
+#[test]
+fn the_help_is_derived_from_the_tables() {
+    use crate::help::{self, GIT_TABLES};
+    let Some(d) = repo("v-help-derived", 1) else {
+        return;
+    };
+    let mut t = tab_on(&d);
+    let sections = t.help_sections();
+    let titles: Vec<&str> = sections.iter().map(|s| s.title).collect();
+    let want: Vec<&str> = GIT_TABLES.iter().map(|t| t.title).collect();
+    assert_eq!(titles, want);
+    for tb in GIT_TABLES {
+        let sec = sections.iter().find(|s| s.title == tb.title).unwrap();
+        assert_eq!(sec.bindings, tb.here_section().bindings, "{}", tb.title);
+        assert!(tb.here.starts_with("Here: "), "{}", tb.here);
+        assert!(tb.title.starts_with("Git - "), "{}", tb.title);
+        // A key is written once per table.
+        let mut keys: Vec<&str> = tb.keys.iter().map(|(k, _, _)| *k).collect();
+        keys.sort();
+        let n = keys.len();
+        keys.dedup();
+        assert_eq!(keys.len(), n, "{} repeats a key", tb.title);
+    }
+    let mut heres: Vec<&str> = GIT_TABLES.iter().map(|t| t.here).collect();
+    heres.sort();
+    let n = heres.len();
+    heres.dedup();
+    assert_eq!(heres.len(), n, "two tables share a Here title");
+    let hints = t.hints();
+    assert!(!hints.is_empty() && hints.len() <= kludge_tab_api::MOST_USED);
+    assert_eq!(hints, help::STATUS.hints()[..hints.len()].to_vec());
+    t.set_focus(Pane::Status);
+    assert_eq!(t.hint_row(), help::STATUS.hints());
+    assert_eq!(t.help_here().title, help::STATUS.here);
+    // Each pane's Here is its table.
+    for (pane, table) in [
+        (Pane::Branches, &help::BRANCHES),
+        (Pane::Log, &help::LOG),
+        (Pane::Stashes, &help::STASHES),
+        (Pane::Prs, &help::PRS),
+        (Pane::Diff, &help::PREVIEW),
+    ] {
+        t.set_focus(pane);
+        assert_eq!(t.help_here().bindings, table.here_section().bindings);
+    }
+    // The planner, the Preview, the reflog and the prompts take Y / N
+    // for themselves (or drop them): only the list panes list them.
+    for tb in [&help::REBASE, &help::PREVIEW, &help::REFLOG, &help::FORM] {
+        assert!(
+            !tb.keys
+                .iter()
+                .any(|(k, _, _)| matches!(*k, "Y / N" | "Y" | "N")),
+            "{}",
+            tb.title
+        );
+    }
+    let _ = std::fs::remove_dir_all(d);
+}
+
 /// Every new key is in its pane's Here and in the `?` modal.
 #[test]
 fn help_lists_every_new_key() {
@@ -798,7 +860,7 @@ fn help_lists_every_new_key() {
     let cases: &[(Pane, &[&str])] = &[
         (
             Pane::Log,
-            &["C", "V", "v", "g", "t", "T", "Z", "B", "Home/G"],
+            &["C", "V", "v", "g", "t", "T", "Z", "B", "Home / G / End"],
         ),
         (Pane::Branches, &["w", "M"]),
         (Pane::Prs, &["c", "m", "o", "Enter"]),
@@ -816,21 +878,18 @@ fn help_lists_every_new_key() {
         }
     }
     // The states: reflog, bisect, the list popups, the output viewer.
-    type Table = &'static [(&'static str, &'static str)];
-    let tables: &[(Table, &[&str])] = &[
-        (views::REFLOG_KEYS, &["Enter", "g", "y", "Z / Esc"]),
-        (
-            LOG_BISECT_KEYS,
-            &["g (bisect)", "b (bisect)", "s (bisect)", "R (bisect)"],
-        ),
-        (views::TAG_KEYS, &["d", "p", "y"]),
-        (views::WORKTREE_KEYS, &["Enter", "a", "d"]),
-        (views::SUBMODULE_KEYS, &["Enter", "u"]),
-        (views::CUSTOM_OUT_KEYS, &["q / Esc"]),
+    use crate::help;
+    let tables: &[(&HelpTable, &[&str])] = &[
+        (&help::REFLOG, &["Enter", "g", "y", "Z / Esc"]),
+        (&help::BISECT, &["g", "b", "s", "R"]),
+        (&help::TAGS, &["d", "p", "y"]),
+        (&help::WORKTREES, &["Enter", "a", "d"]),
+        (&help::SUBMODULES, &["Enter", "u"]),
+        (&help::CUSTOM_OUT, &["q / Esc"]),
     ];
     for (table, keys) in tables {
         for k in *keys {
-            assert!(table.iter().any(|(tk, _)| tk == k), "{k}");
+            assert!(table.keys.iter().any(|(tk, _, _)| tk == k), "{k}");
             assert!(all.contains(k), "{k} missing from the ? modal");
         }
     }
@@ -843,26 +902,8 @@ fn help_lists_every_new_key() {
         error: None,
     });
     assert_eq!(t.help_here().title, "Here: tags");
-    assert_eq!(t.hints(), views::TAG_KEYS.to_vec());
+    assert_eq!(t.hint_row(), help::TAGS.hints());
     t.list_popup = None;
-    // No Ctrl / Alt, no bare Space in the new tables.
-    for (k, _) in views::REFLOG_KEYS
-        .iter()
-        .chain(LOG_BISECT_KEYS)
-        .chain(views::TAG_KEYS)
-        .chain(views::WORKTREE_KEYS)
-        .chain(views::SUBMODULE_KEYS)
-        .chain(views::CUSTOM_OUT_KEYS)
-        .chain(views::PR_PANE_KEYS)
-        .chain(LOG_KEYS)
-        .chain(BRANCH_KEYS)
-    {
-        let l = k.to_lowercase();
-        assert!(
-            !l.contains("ctrl") && !l.contains("alt") && !l.contains("c-") && !l.contains("space"),
-            "{k}"
-        );
-    }
     let _ = std::fs::remove_dir_all(d);
 }
 

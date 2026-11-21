@@ -28,7 +28,7 @@ use kludge_buffer::registers::Registers;
 use kludge_buffer::{Buffer, EditOutcome, GotoResult, LspAnswer, StatusKind, editor_command};
 use kludge_lsp::LspManager;
 use kludge_buffer::shared::SharedDocs;
-use kludge_tab_api::{Attachment, ChatContext, HelpSection, SessionCtx, Tab, TabAction, TabRole};
+use kludge_tab_api::{Attachment, ChatContext, HelpTable, SessionCtx, Tab, TabAction, TabRole};
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
@@ -1942,56 +1942,16 @@ impl Tab for ExplorerTab {
         self.navigate_to(&path);
     }
 
-    fn hints(&self) -> Vec<(&'static str, &'static str)> {
-        if self.edit.is_some() {
-            vec![
-                (":w", "save"),
-                (":q / Esc", "quit editor"),
-                (":wq", "save+quit"),
-                (":open", "$EDITOR"),
-                ("ZZ", "save+quit"),
-            ]
-        } else if self.bulk.is_some() {
-            vec![(":wq", "rename"), (":q!", "cancel")]
-        } else if matches!(self.prompt, Some(Prompt::DeleteConfirm(_))) {
-            vec![("y/n", "confirm/cancel")]
-        } else if self.prompt.is_some() {
-            vec![("Enter", "submit"), ("Esc", "cancel")]
-        } else {
-            vec![
-                ("j/k", "nav"),
-                ("Enter/l", "open in Editor"),
-                ("f", "filter"),
-                ("s/S", "sort/reverse"),
-                (".", "hidden"),
-                ("m", "mark"),
-                ("dd/D", "trash"),
-                ("X", "delete for good"),
-                ("r", "rename (bulk with marks)"),
-                ("b/'", "bookmark/jump"),
-                ("I", "inline edit"),
-                ("e", "$EDITOR"),
-                ("o", "OS open"),
-                ("O", "md viewer"),
-                ("Y", "copy path"),
-                ("y/x/p", "yank/cut/paste"),
-                ("a", "new"),
-                ("z", "size"),
-                ("/", "grep"),
-            ]
-        }
+    /// Every Files table, the browse pane first: the one source of the
+    /// tab's help (the `?` modal, the key reference, `keys.md`).
+    fn help_tables(&self) -> Vec<&'static HelpTable> {
+        FILES_TABLES.to_vec()
     }
 
-    /// The state's keys (browse, the inline editor, a prompt, the delete
-    /// confirm), short.
-    fn hint_row(&self) -> Vec<(&'static str, &'static str)> {
-        kludge_tab_api::here_hints(self.here().1)
-    }
-
-    /// The `?` modal's Here section: the state's keys, in full.
-    fn help_here(&self) -> HelpSection {
-        let (title, rows) = self.here();
-        kludge_tab_api::here_section(title, rows)
+    /// The state's table (browse, the preview, the inline edit, a prompt,
+    /// a confirm, the filter, the bookmarks, the bulk rename).
+    fn here_table(&self) -> Option<&'static HelpTable> {
+        Some(self.here())
     }
 
     fn chat_context(&self) -> Option<ChatContext> {
@@ -2040,114 +2000,6 @@ impl Tab for ExplorerTab {
         })
     }
 
-    fn help_sections(&self) -> Vec<HelpSection> {
-        vec![
-            HelpSection {
-                title: "Files - browse",
-                bindings: vec![
-                    ("j / Down", "Cursor down"),
-                    ("k / Up", "Cursor up"),
-                    ("h / Left", "Up to parent directory"),
-                    (
-                        "]",
-                        "Focus the preview: a read-only vim viewer (motions, v / V, y / yy / Y, / ? n N; [ back)",
-                    ),
-                    (
-                        "l / Right / Enter",
-                        "Enter directory, or open file in the kludge Editor tab",
-                    ),
-                    ("gg / Home", "Top of listing"),
-                    ("G / End", "Bottom of listing"),
-                    ("g.", "Go to the root of the git repo this directory is in"),
-                    ("gh", "Go to your home directory"),
-                    ("-", "Back to the previous directory"),
-                    (
-                        "f",
-                        "Filter this listing live (type; Enter keeps it, Esc clears it)",
-                    ),
-                    (
-                        "s / S",
-                        "Cycle the sort name / modified / size / extension; reverse it (directories stay first)",
-                    ),
-                    (
-                        "b{a-z}",
-                        "Bookmark this directory under a letter (shared by every session)",
-                    ),
-                    ("'", "List the bookmarks; then a letter jumps there"),
-                    ("'{a-z}", "Jump to that bookmark"),
-                    (
-                        "z",
-                        "Count the size of the entry (or the marked ones) on a worker; Esc stops",
-                    ),
-                    ("L", "Follow the symlink under the cursor to its target"),
-                    (".", "Toggle hidden files"),
-                    ("R", "Refresh listing"),
-                    ("E", "Same as Enter - open in kludge Editor tab (alias)"),
-                    ("I", "Inline preview-edit (yazi-style three-pane edit, in this tab)"),
-                    ("e", "Open highlighted file in $EDITOR (your nvim / vim / etc.)"),
-                    ("o", "Open in OS default app (PDF, MS docs, anything)"),
-                    (
-                        "O",
-                        "Markdown: open in [ui] markdown_viewer (default mdx; missing or empty: the OS opener)",
-                    ),
-                    ("Y", "Copy path of highlighted entry to system clipboard"),
-                    ("/", "Fuzzy text grep via fzf (<leader> f / F3: the project-wide finder)"),
-                ],
-            },
-            HelpSection {
-                title: "Files - file ops",
-                bindings: vec![
-                    ("m", "Toggle mark on entry (advances cursor)"),
-                    ("M", "Mark every entry here (again: unmark them)"),
-                    ("u", "Clear all marks"),
-                    ("y", "Yank (copy) marked entries, or cursor entry"),
-                    ("x", "Cut marked entries, or cursor entry"),
-                    ("p", "Paste clipboard into cwd"),
-                    ("a", "Add new file/dir (trailing / for dir)"),
-                    (
-                        "r",
-                        "Rename the entry; with marks: bulk rename in a vim buffer (:wq applies)",
-                    ),
-                    (
-                        "dd / D",
-                        "Trash the marked entries, or the entry (asks y / n; [files] trash = false deletes)",
-                    ),
-                    (
-                        "X",
-                        "Delete the marked entries, or the entry, for good (type yes)",
-                    ),
-                ],
-            },
-            HelpSection {
-                title: "Files - bulk rename",
-                bindings: vec![
-                    ("r (with marks)", "Open the marked names in a scratch vim buffer, one per line"),
-                    (":wq", "Rename every changed line (collisions and deleted lines are refused)"),
-                    (":q! / Esc", "Cancel (Esc closes a clean buffer)"),
-                ],
-            },
-            HelpSection {
-                title: "Files - editor (vim-modal)",
-                bindings: vec![
-                    (
-                        "h j k l w b e 0 $ gg G",
-                        "vim motions; counts, `d`/`c`/`y` + motion, text objects, `.`, `U` redo too - the Editor help lists them",
-                    ),
-                    ("i / a / o", "Enter insert mode"),
-                    (
-                        "Esc",
-                        "Insert/visual -> normal; in normal mode, close if clean (as :q)",
-                    ),
-                    (":w", "Write file"),
-                    (":q / :q!", "Quit (refuses if dirty / force)"),
-                    (":wq / :x", "Write + quit"),
-                    (":open", "Save (if dirty), hand off to $EDITOR"),
-                    ("ZZ / ZQ", "Save+quit / quit no save"),
-                ],
-            },
-        ]
-    }
-
     fn handle_event(&mut self, event: &Event) {
         if let Some(edit) = self.edit.as_mut() {
             // Decide on current shared state: another session's unsaved
@@ -2180,7 +2032,7 @@ impl Tab for ExplorerTab {
                         self.pending_action = Some(TabAction::OpenInEditorTab(resolved));
                     } else if let Some(edit) = self.edit.as_mut() {
                         edit.status = Some((
-                            format!("`{cmd}` - use the Editor tab (3) for multi-buffer / splits"),
+                            format!("`{cmd}` - use the Editor tab for multi-buffer / splits"),
                             StatusKind::Error,
                         ));
                     }
@@ -3602,231 +3454,304 @@ mod md_preview_tests {
 }
 
 impl ExplorerTab {
-    /// This state's "Here" table and its title.
-    fn here(&self) -> (&'static str, &'static [kludge_tab_api::HereKey]) {
+    /// This state's table (its Here section).
+    fn here(&self) -> &'static HelpTable {
         if self.edit.is_some() {
-            ("Here: inline edit", FILES_EDIT_HERE)
+            &FILES_EDIT
         } else if self.bulk.is_some() {
-            ("Here: bulk rename", FILES_BULK_HERE)
+            &FILES_BULK
         } else if matches!(self.prompt, Some(Prompt::DeleteConfirm(_))) {
-            ("Here: delete?", FILES_CONFIRM_HERE)
+            &FILES_CONFIRM
         } else if matches!(self.prompt, Some(Prompt::PermanentConfirm { .. })) {
-            ("Here: delete for good?", FILES_PERMANENT_HERE)
+            &FILES_PERMANENT
         } else if self.filter_typing {
-            ("Here: filter", FILES_FILTER_HERE)
+            &FILES_FILTER
         } else if self.pending == Some(Pending::Jump) {
-            ("Here: bookmarks", FILES_BOOKMARKS_HERE)
+            &FILES_BOOKMARKS
         } else if self.prompt.is_some() {
-            ("Here: name prompt", FILES_PROMPT_HERE)
+            &FILES_PROMPT
         } else if self.preview_focused() {
-            ("Here: preview", FILES_PREVIEW_HERE)
+            &FILES_PREVIEW
         } else {
-            ("Here: browse", FILES_BROWSE_HERE)
+            &FILES_BROWSE
         }
     }
 }
 
-/// The Files tab's "Here" keys, per state: `(key, short, full)`.
-const FILES_BROWSE_HERE: &[kludge_tab_api::HereKey] = &[
-    ("j / k", "move", "Cursor down / up"),
-    (
-        "l / Enter",
-        "open",
-        "Enter the directory, or open the file in the Editor tab",
-    ),
-    ("h", "parent", "Up to the parent directory"),
-    (
-        "f",
-        "filter",
-        "Filter this listing live: type to narrow, Enter keeps it, Esc clears it",
-    ),
-    (
-        "s / S",
-        "sort / reverse",
-        "Cycle the sort name / modified / size / extension; reverse it (dirs stay first; the title shows it)",
-    ),
-    (
-        ".",
-        "hidden (.)",
-        "Show / hide dotfiles and dot-directories (hidden files)",
-    ),
-    ("gg / G", "top / bottom", "First / last entry"),
-    ("g.", "repo root", "Go to the root of the git repo this directory is in"),
-    ("gh", "home", "Go to your home directory"),
-    ("-", "previous dir", "Back to the directory you were in before"),
-    (
-        "b{a-z}",
-        "bookmark",
-        "Bookmark this directory under a letter (shared by every session)",
-    ),
-    (
-        "' / '{a-z}",
-        "bookmarks",
-        "List the bookmarks / jump to one",
-    ),
-    (
-        "z",
-        "size",
-        "Count the size of the entry (or the marked ones) on a worker, shown in the row; Esc stops",
-    ),
-    ("L", "follow link", "Follow the symlink under the cursor (a @ after the name) to its target"),
-    (
-        "]",
-        "preview",
-        "Focus the preview: a read-only vim viewer over the file",
-    ),
-    (
-        "m",
-        "mark",
-        "Toggle the mark on the entry (and step down)",
-    ),
-    ("M", "mark all", "Mark every entry here; again unmarks them"),
-    (
-        "y / x / p",
-        "yank / cut / paste",
-        "Yank or cut the marked entries (or the cursor's), paste into this directory",
-    ),
-    (
-        "a",
-        "new",
-        "Add a file or directory (a trailing / makes a directory)",
-    ),
-    (
-        "r",
-        "rename",
-        "Rename the entry; with marks, bulk rename them in a vim buffer (:wq applies)",
-    ),
-    (
-        "dd / D",
-        "trash",
-        "Move the marked entries (or the entry) to the trash, asking y / n first ([files] trash = false: delete)",
-    ),
-    (
-        "X",
-        "delete for good",
-        "Delete the marked entries (or the entry) permanently - type yes to confirm",
-    ),
-    (
-        "I",
-        "inline edit",
-        "Edit the file here, in the preview pane (vim keys)",
-    ),
-    ("e", "$EDITOR", "Open the file in $EDITOR"),
-    ("o", "OS open", "Open with the OS default app"),
-    (
-        "O",
-        "md viewer",
-        "A markdown file: open it in [ui] markdown_viewer (default mdx; missing or empty: the OS opener)",
-    ),
-    ("Y", "copy path", "Copy the entry's path to the clipboard"),
-    (
-        "/",
-        "grep",
-        "Fuzzy text grep through fzf (<leader> f / F3 is the project-wide file finder)",
-    ),
-    ("u", "clear marks", "Clear every mark"),
+/// The Files tab's key tables, one per state, in reference order: the
+/// only place its keys are written (`Tab::help_tables`).
+const FILES_TABLES: &[&HelpTable] = &[
+    &FILES_BROWSE,
+    &FILES_PREVIEW,
+    &FILES_FILTER,
+    &FILES_BOOKMARKS,
+    &FILES_PROMPT,
+    &FILES_CONFIRM,
+    &FILES_PERMANENT,
+    &FILES_BULK,
+    &FILES_EDIT,
 ];
+
+/// The listing (the middle pane).
+const FILES_BROWSE: HelpTable = HelpTable {
+    title: "Files - browse",
+    here: "Here: browse",
+    keys: &[
+        ("j / k / Down / Up", "move", "Cursor down / up"),
+        (
+            "l / Enter / Right",
+            "open",
+            "Enter the directory, or open the file in the Editor tab",
+        ),
+        ("h / Left", "parent", "Up to the parent directory"),
+        (
+            "f",
+            "filter",
+            "Filter this listing live: type to narrow, Enter keeps it, Esc clears it",
+        ),
+        (
+            "s / S",
+            "sort / reverse",
+            "Cycle the sort name / modified / size / extension; reverse it (dirs stay first; the title shows it)",
+        ),
+        (
+            ".",
+            "hidden (.)",
+            "Show / hide dotfiles and dot-directories (hidden files)",
+        ),
+        ("gg / G / Home / End", "top / bottom", "First / last entry"),
+        ("g.", "repo root", "Go to the root of the git repo this directory is in"),
+        ("gh", "home", "Go to your home directory (~ is the shell's process popup)"),
+        ("-", "previous dir", "Back to the directory you were in before"),
+        (
+            "b{a-z}",
+            "bookmark",
+            "Bookmark this directory under a letter (shared by every session)",
+        ),
+        (
+            "' / '{a-z}",
+            "bookmarks",
+            "List the bookmarks / jump to one",
+        ),
+        (
+            "m",
+            "mark",
+            "Toggle the mark on the entry (and step down); marks drive every bulk operation",
+        ),
+        ("M", "mark all", "Mark every entry here; again unmarks them"),
+        ("u", "clear marks", "Clear every mark"),
+        (
+            "y / x / p",
+            "yank / cut / paste",
+            "Yank or cut the marked entries (or the cursor's), paste into this directory (a taken name gets (1), (2), ...)",
+        ),
+        (
+            "a",
+            "new",
+            "Add a file or directory (a trailing / makes a directory)",
+        ),
+        (
+            "r",
+            "rename",
+            "Rename the entry; with marks, bulk rename them in a vim buffer (:wq applies)",
+        ),
+        (
+            "dd / D",
+            "trash",
+            "Move the marked entries (or the entry) to the trash, asking y / n first ([files] trash = false: delete)",
+        ),
+        (
+            "X",
+            "delete for good",
+            "Delete the marked entries (or the entry) permanently - type yes to confirm",
+        ),
+        (
+            "z",
+            "size",
+            "Count the size of the entry (or the marked ones) on a worker, shown in the row; Esc stops",
+        ),
+        ("L", "follow link", "Follow the symlink under the cursor (a @ after the name) to its target"),
+        (
+            "]",
+            "preview",
+            "Focus the preview: a read-only vim viewer over a text file (not an image, a directory or a binary)",
+        ),
+        (
+            "E",
+            "open in Editor",
+            "Open the file in the Editor tab (Enter on a file does the same; nothing on a directory)",
+        ),
+        (
+            "I",
+            "inline edit",
+            "Edit the file here, in the preview pane, with vim keys (nothing on a directory)",
+        ),
+        ("e", "$EDITOR", "Open the file in $EDITOR - kludge suspends to it (nothing on a directory)"),
+        (
+            "o",
+            "OS open",
+            "Open the entry with the OS default app (macOS open, Linux xdg-open): PDFs, Office files, images",
+        ),
+        (
+            "O",
+            "md viewer",
+            "A markdown file: open it in [ui] markdown_viewer (default mdx; missing or empty: the OS opener)",
+        ),
+        ("Y", "copy path", "Copy the entry's full path to the clipboard"),
+        (
+            "/",
+            "grep",
+            "Fuzzy text grep through fzf, rg when installed (<leader> f / F3 is the project-wide file finder)",
+        ),
+        ("R", "refresh", "Re-read the listing (it also follows the disk by itself, within a second)"),
+        ("Esc", "stop / unfilter", "Stop a size count; else drop a kept filter"),
+    ],
+};
 
 /// The focused preview (`]`): a read-only vim viewer over the file.
-const FILES_PREVIEW_HERE: &[kludge_tab_api::HereKey] = &[
-    (
-        "h j k l w b e 0 $",
-        "move",
-        "vim motions over the file (read-only; W B E ^ too, counts: 3j)",
-    ),
-    (
-        "gg G { } % PgUp PgDn zz",
-        "jump",
-        "Top / bottom, paragraphs, the matching bracket, a page, centre",
-    ),
-    (
-        "v V y yy Y",
-        "copy",
-        "Select chars / lines and copy; the line; the whole file (\"a: a register)",
-    ),
-    (
-        "/ ? n N",
-        "search",
-        "Search the file forward / back; next / previous",
-    ),
-    (
-        "r",
-        "raw / rendered",
-        "A markdown file: show the raw text / the rendered view",
-    ),
-    (
-        "O",
-        "md viewer",
-        "A markdown file: open it in [ui] markdown_viewer (default mdx; missing or empty: the OS opener)",
-    ),
-    ("[ / Esc / h at col 0", "back", "Back to the listing"),
-];
-
-const FILES_EDIT_HERE: &[kludge_tab_api::HereKey] = &[
-    (
-        "i / a / o",
-        "insert",
-        "Insert mode (vim motions in normal mode)",
-    ),
-    (
-        "Esc",
-        "normal / close",
-        "Insert -> normal; in normal mode close when clean (as :q)",
-    ),
-    (":w", "save", "Write the file"),
-    (":wq / ZZ", "save + close", "Write and close the editor"),
-    (":q!", "discard", "Close without saving"),
-    (
-        ":open",
-        "$EDITOR",
-        "Save if dirty and hand the file to $EDITOR",
-    ),
-];
-
-const FILES_CONFIRM_HERE: &[kludge_tab_api::HereKey] = &[
-    (
-        "y",
-        "trash",
-        "Move them to the trash ([files] trash = false: delete them)",
-    ),
-    ("n / Esc", "cancel", "Keep them"),
-];
-
-/// `X`: the permanent delete waits for `yes`.
-const FILES_PERMANENT_HERE: &[kludge_tab_api::HereKey] = &[
-    ("yes Enter", "delete", "Delete them for good (no trash)"),
-    ("Esc", "cancel", "Keep them"),
-];
+const FILES_PREVIEW: HelpTable = HelpTable {
+    title: "Files - preview (])",
+    here: "Here: preview",
+    keys: &[
+        (
+            "h j k l w b e 0 $",
+            "move",
+            "vim motions over the file (read-only; W B E ^ too, counts: 3j)",
+        ),
+        (
+            "gg G { } % PgUp PgDn zz",
+            "jump",
+            "Top / bottom, paragraphs, the matching bracket, a page, centre",
+        ),
+        (
+            "v V y yy Y",
+            "copy",
+            "Select chars / lines and copy; the line; the whole file (\"a: a register)",
+        ),
+        (
+            "/ ? n N",
+            "search",
+            "Search the file forward / back; next / previous",
+        ),
+        (
+            "r",
+            "raw / rendered",
+            "A markdown file: show the raw text / the rendered view",
+        ),
+        (
+            "O",
+            "md viewer",
+            "A markdown file: open it in [ui] markdown_viewer (default mdx; missing or empty: the OS opener)",
+        ),
+        ("[ / Esc / h at col 0", "back", "Back to the listing"),
+    ],
+};
 
 /// `f`: the filter prompt.
-const FILES_FILTER_HERE: &[kludge_tab_api::HereKey] = &[
-    ("type", "narrow", "Show only the entries whose name contains the text (any case)"),
-    ("Up / Down", "move", "Move the cursor through the matches"),
-    ("Enter", "keep", "Keep the filter and give the keys back to the listing"),
-    ("Esc", "clear", "Drop the filter (Esc in the listing clears a kept one too)"),
-];
+const FILES_FILTER: HelpTable = HelpTable {
+    title: "Files - filter (f)",
+    here: "Here: filter",
+    keys: &[
+        ("type", "narrow", "Show only the entries whose name contains the text (any case)"),
+        ("Up / Down", "move", "Move the cursor through the matches"),
+        ("Enter", "keep", "Keep the filter and give the keys back to the listing"),
+        ("Esc", "clear", "Drop the filter (Esc in the listing clears a kept one too)"),
+        ("Backspace", "erase", "Erase a character; on an empty filter, leave the prompt"),
+    ],
+};
 
 /// `'`: the bookmark list.
-const FILES_BOOKMARKS_HERE: &[kludge_tab_api::HereKey] = &[
-    ("a-z", "jump", "Go to the directory bookmarked under that letter"),
-    ("Esc", "close", "Close the list"),
-];
+const FILES_BOOKMARKS: HelpTable = HelpTable {
+    title: "Files - bookmarks (')",
+    here: "Here: bookmarks",
+    keys: &[
+        ("a-z", "jump", "Go to the directory bookmarked under that letter"),
+        ("Esc", "close", "Close the list"),
+    ],
+};
+
+/// `a` / `r`: the name prompt.
+const FILES_PROMPT: HelpTable = HelpTable {
+    title: "Files - name prompt (a / r)",
+    here: "Here: name prompt",
+    keys: &[
+        ("type", "name", "The name (paste works too); Backspace erases"),
+        ("Enter", "submit", "Create / rename with the typed name"),
+        ("Esc", "cancel", "Back to the listing, nothing changed"),
+    ],
+};
+
+/// `dd` / `D`: the trash confirm.
+const FILES_CONFIRM: HelpTable = HelpTable {
+    title: "Files - delete? (dd / D)",
+    here: "Here: delete?",
+    keys: &[
+        (
+            "y / Y",
+            "trash",
+            "Move them to the trash ([files] trash = false: delete them)",
+        ),
+        ("n / N / Esc", "cancel", "Keep them"),
+    ],
+};
+
+/// `X`: the permanent delete waits for `yes`.
+const FILES_PERMANENT: HelpTable = HelpTable {
+    title: "Files - delete for good? (X)",
+    here: "Here: delete for good?",
+    keys: &[
+        ("yes Enter", "delete", "Delete them for good (no trash); anything else keeps them"),
+        ("Esc", "cancel", "Keep them"),
+    ],
+};
 
 /// `r` with marks: the names in a scratch vim buffer.
-const FILES_BULK_HERE: &[kludge_tab_api::HereKey] = &[
-    ("vim keys", "edit", "Edit the names, one line per marked entry"),
-    (
-        ":wq",
-        "rename",
-        "Rename every changed line; collisions and deleted lines are refused before anything moves",
-    ),
-    (":q! / Esc", "cancel", "Close without renaming (Esc closes a clean buffer)"),
-];
+const FILES_BULK: HelpTable = HelpTable {
+    title: "Files - bulk rename (r with marks)",
+    here: "Here: bulk rename",
+    keys: &[
+        ("vim keys", "edit", "Edit the names, one line per marked entry"),
+        (
+            ":wq / :x / ZZ",
+            "rename",
+            "Rename every changed line; collisions, empty names, a / and deleted or added lines are refused before anything moves",
+        ),
+        (":q! / Esc", "cancel", "Close without renaming (Esc closes an unchanged buffer)"),
+    ],
+};
 
-const FILES_PROMPT_HERE: &[kludge_tab_api::HereKey] = &[
-    ("Enter", "submit", "Create / rename with the typed name"),
-    ("Esc", "cancel", "Back to the listing, nothing changed"),
-];
+/// `I`: the inline edit in the preview pane.
+const FILES_EDIT: HelpTable = HelpTable {
+    title: "Files - inline edit (I)",
+    here: "Here: inline edit",
+    keys: &[
+        (
+            "h j k l w b e 0 $ gg G",
+            "move",
+            "vim motions; counts, operators + motion, text objects, ., U redo - the Editor's vim keys",
+        ),
+        (
+            "i / a / o",
+            "insert",
+            "Insert mode",
+        ),
+        (
+            "Esc",
+            "normal / close",
+            "Insert -> normal; in normal mode close when clean (as :q)",
+        ),
+        (":w", "save", "Write the file"),
+        (":wq / :x / ZZ", "save + close", "Write and close the editor"),
+        (":q", "close", "Close (refused while the buffer is dirty)"),
+        (":q! / ZQ", "discard", "Close without saving"),
+        (
+            ":open",
+            "$EDITOR",
+            "Save if dirty and hand the file to $EDITOR",
+        ),
+        (":e <path>", "Editor tab", "Close this edit and open the path in the Editor tab"),
+    ],
+};
 
 #[cfg(test)]
 mod pass_tests {
@@ -4281,15 +4206,18 @@ mod pass_tests {
         let mut f = fx("help", &[("a", "")]);
         let here = f.tab.help_here();
         assert_eq!(here.title, "Here: browse");
-        let keys_of = |sec: &HelpSection| -> Vec<String> {
+        let keys_of = |sec: &kludge_tab_api::HelpSection| -> Vec<String> {
             sec.bindings.iter().map(|(k, _)| k.to_string()).collect()
         };
         let here_keys = keys_of(&here);
-        for k in ["f", "s / S", "gg / G", "g.", "gh", "-", "b{a-z}", "' / '{a-z}", "z", "L", "dd / D", "X", "r"] {
+        for k in [
+            "f", "s / S", "gg / G / Home / End", "g.", "gh", "-", "b{a-z}", "' / '{a-z}", "z", "L", "dd / D", "X",
+            "r", "R", "E", "I", "Esc",
+        ] {
             assert!(here_keys.iter().any(|h| h == k), "Here lacks {k}: {here_keys:?}");
         }
         let all: Vec<String> = f.tab.help_sections().iter().flat_map(keys_of).collect();
-        for k in ["f", "s / S", "gg / Home", "g.", "gh", "-", "b{a-z}", "'", "'{a-z}", "z", "L", "dd / D", "X", ":wq"] {
+        for k in [":wq / :x / ZZ", "r", "Backspace", "y / Y", "n / N / Esc", ":e <path>"] {
             assert!(all.iter().any(|h| h == k), "help sections lack {k}");
         }
         // Each new state has its own table.
@@ -4299,6 +4227,35 @@ mod pass_tests {
         assert_eq!(f.tab.help_here().title, "Here: delete?");
         keys(&mut f.tab, "n");
         assert!(!f.tab.help_here().bindings.is_empty());
+    }
+
+    /// One source: the reference sections are the tables, every Here
+    /// section is one of them (same keys, same words), and the "most
+    /// used" list is the browse table's head - nothing written twice.
+    #[test]
+    fn the_help_is_derived_from_the_tables() {
+        let f = fx("help-derived", &[("a", "")]);
+        let sections = f.tab.help_sections();
+        let titles: Vec<&str> = sections.iter().map(|s| s.title).collect();
+        let want: Vec<&str> = FILES_TABLES.iter().map(|t| t.title).collect();
+        assert_eq!(titles, want);
+        for t in FILES_TABLES {
+            let sec = sections.iter().find(|s| s.title == t.title).unwrap();
+            assert_eq!(sec.bindings, t.here_section().bindings, "{}", t.title);
+            assert!(t.here.starts_with("Here: "), "{}", t.here);
+        }
+        let hints = f.tab.hints();
+        assert!(!hints.is_empty() && hints.len() <= kludge_tab_api::MOST_USED);
+        assert_eq!(hints, FILES_BROWSE.hints()[..hints.len()].to_vec());
+        assert_eq!(f.tab.hint_row(), FILES_BROWSE.hints());
+        // A key is written once per table.
+        for t in FILES_TABLES {
+            let mut keys: Vec<&str> = t.keys.iter().map(|(k, _, _)| *k).collect();
+            keys.sort();
+            let n = keys.len();
+            keys.dedup();
+            assert_eq!(keys.len(), n, "{} repeats a key", t.title);
+        }
     }
 
     /// Measurement: one filter keystroke over a 10k-entry directory

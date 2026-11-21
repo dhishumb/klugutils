@@ -1066,20 +1066,19 @@ Lists every globally addressable thing:
   pick goes to `Tab::pin_profile` (the Profiles view's `s`).
 - **Tabs** — one row per registered tab; addons disabled via cargo
   features auto-drop.
-- **Chat slash-commands** — pulled from `ChatPane::commands()` so
-  `chat.rs` stays the single source of truth. Picking one
+- **Chat slash-commands** — pulled from `ChatPane::commands()`, i.e.
+  the one table `chat::CHAT_COMMANDS` (`chat/commands.rs`), which also
+  makes `!help` and the reference's "Chat commands (!)" section;
+  `commands::tests::the_table_is_the_parser` keeps it equal to
+  `run_command`'s arms. Picking one
   pre-fills `!<cmd> ` into the chat input and focuses chat; press
   Enter to run (or complete arguments first).
 
-| Key                  | Action                                  |
-| -------------------- | --------------------------------------- |
-| `F4`                 | Open the palette                         |
-| type                 | Filter (case-insensitive substring; label beats hint) |
-| `↑` / `↓`            | Navigate                                 |
-| `PgUp` / `PgDn`      | Jump 10 rows                             |
-| `Home` / `End`       | First / last match                       |
-| `Enter`              | Dispatch the selected entry              |
-| `Esc`                | Cancel                                   |
+The palette's keys are `global_help::PALETTE` (`F4` itself is in
+`global_help::GLOBAL`); the user reference is
+[`docs/guides/keys.md#global`](../../docs/guides/keys.md#global).
+The palette's `!` entries are `chat::commands::palette_commands()`, from
+the one chat-command table `chat::CHAT_COMMANDS`.
 
 Implementation: `crates/kludge-core/src/palette.rs` owns the entry
 list, fuzzy matcher (~30 lines, hand-rolled substring scoring), and
@@ -1087,6 +1086,28 @@ overlay state. The overlay is rendered next to the help / process
 popups in `app.rs::render_palette_overlay`. `nucleo-matcher` is now
 in the tree for the help modal below; the palette wasn't migrated to
 it — its list is short enough that the hand-rolled scorer is fine.
+
+## The shell's key tables and `kludge --help`
+
+`global_help.rs` holds every key the shell itself answers, one
+`HelpTable` per state: `GLOBAL`, `PENDING` (a chord pending), `SEARCH`
+(the modal's shared keys; the modes are `search::help_table`),
+`PALETTE`, `HELP_MODAL`, `SWITCHER`, `PROFILE_PICKER`, `PROCESS`,
+`CHAT_INPUT`, `CHAT_PICKER` (also the `@?` line), `CHAT_CONFIRMS`,
+`chat::CHAT_COMMANDS` and `TERMINAL`. `global_help::tables()` is the
+`?` modal's global categories and `keys.md`'s `## Global` (re-bless
+after a change); `App::here_help` picks the Here. A row says what the
+handler does - `app::global_help_tests` checks the reference is the
+tables. `CHAT_COMMANDS` (`chat/commands.rs`) is the only list of `!`
+commands: the palette, `!help` and the reference come from it.
+
+`cli_help.rs` is `kludge --help`: the session commands, then one
+block per area with each verb's synopsis - the `kludge ...` lines of
+the area's `VERBS` table where it has one, its usage constants
+(`ask_cmd::USAGE`, `debug_cmd::SET_USAGE`, `http_cmd::IMPORT_USAGE`,
+`tab_open::OPEN_USAGE`, `cloud_cmd::VALKEY_ADD_USAGE`) or a line there.
+`help_tests::every_verb_is_in_the_help` fails on a `VERBS` line missing
+from it and on a `VERBS` table `help_keys::cli_areas` does not read.
 
 ## Help modal (`?`)
 
@@ -1171,24 +1192,15 @@ non-blocking: results are polled on render and only shown when they
 correspond to the *current* query, and a failed embed (backend off,
 ollama down, model missing) silently leaves the modal fuzzy-only.
 
-| Key                  | Mode   | Action                               |
-| -------------------- | ------ | ------------------------------------ |
-| `?`                  | —      | Open (also `Action::Help`, `:help` in the editor) |
-| `F1`                 | —      | Open from **anywhere**, including tabs that capture input |
-| `<leader> ?`         | —      | Open — shell chord; the editor posts `TabAction::OpenHelp` for the same chord |
-| `j` / `k`, `↓` / `↑`   | browse | Move cursor                          |
-| `h` / `l`, `←` / `→`   | browse | Previous / next category             |
-| `Tab` / `S-Tab`      | browse | Same                                 |
-| `g` / `G`            | browse | First / last row                     |
-| `PgUp` / `PgDn`      | both   | Jump 10 rows                         |
-| `/`                  | browse | Open the search prompt (keeps any query, so `/` `Backspace` edits it) |
-| `q` / `?`            | browse | Close the modal                      |
-| `Esc`                | browse | Clear a kept query; close when there is none |
-| printable keys       | search | Extend the query                     |
-| `Backspace`          | search | Edit the query                       |
-| `↑` / `↓`            | search | Move cursor through the hits         |
-| `Enter`              | search | Back to browse, query kept           |
-| `Esc`                | search | Clear the query, back to browse      |
+The modal's own keys are `global_help::HELP_MODAL` (opening it:
+`global_help::GLOBAL`); the user reference is
+[`docs/guides/keys.md#global`](../../docs/guides/keys.md#global). Its
+Here section is `App::here_help`: the open overlay's table (the search
+modal's mode, the switcher, the profile picker, the palette, the `~`
+popup), the focused terminal's or chat input's, else the tab's
+`help_here`. `?` / `F1` can't be reached while the chat or the
+terminal has the keys today, so those two Here tables only show from
+a future key.
 
 ## Profile picker (`<leader> p`)
 
@@ -1695,21 +1707,25 @@ also narrows rg's search path); RAG / Ask filter the neighbourhood
 | Vector | `vector::run_query` on a std thread (`kludge-search-vector`): `Index::nearest(q, CODE_K 50, NOTE_K 25)` (kludge-kg `nearest.rs`) - one embed, then plain cosine KNN over **all** of `coder/index/chunks` (every indexed root, not the modal's root) and `notes/items`; `vector::merge` puts both in one list by similarity (highest first), the include filters narrowing the code rows by repo-relative path. `VectorOutcome::{Found(Vec<VecRow>), Empty, Error}` cached by `run_key()`; the fire calls `EmbeddingClient::begin_load` first when the model is not resident | debounced 400 ms, >= 3 chars |
 | Ask | the same `rag::run_query` (`ASK_HITS` 8 as `top_k`), packed to the modal's budget → `build_ask_prompt(question, &Packed)` (each section a source: `[n] <rag::title>` then its body, ≤ 60 lines) → a one-shot `Session` from the shared `Services::agents_registry` (`[search] ask_agent`, else the default agent). `[coder] multihop_retrieval` is no longer read here (it was ignored by the index since 5.0) | Enter only |
 
-| Key | Action |
-| --- | --- |
-| printable keys, `Backspace` | Edit the query (`j`/`k`/`q`/digits/Space included - in RAG until the rows have the keys) |
-| `Tab` / `S-Tab` | Cycle Files \| Text \| Vector \| RAG \| Ask, keeping the query (`cycle_mode`; the RAG slot is the old Semantic one) |
-| `Up` / `Down` \| `PgUp` / `PgDn` | Move the selection. In RAG the first one from the query only hands the rows the keys (`SearchModal::rag_rows`) |
-| `S-Up` / `S-Down` | Scroll the preview |
-| `Enter` | Open in the Editor at the line (`TabAction::OpenAt` semantics). In Ask: submit when the question changed (`should_submit`), else open the selected source. RAG / Ask (`open_section`): a chunk or the definitions at the anchor's line, a hub's manifest in its root (`rag::hub_manifest`: `Cargo.toml` / `pyproject.toml` / `package.json` / `go.mod` / `requirements.txt`, a few `stat`s on the key press) else the anchor (its first dep manifest / entry point), else nothing; a note is `Consumed` with the footer note `notes open in the Notes tab` (`SearchModal::hint`, cleared by the next key) |
-| `F2` (Ask) | Once the answer is `Done`: close, focus chat, and queue the question, answer and sources as context for this session's next turn |
-| `F2` (RAG) | With a pack on screen: `SendToChat(AskContext { label: "RAG (<Packed::summary>)", body: Packed::text() })` - the same queue as Ask's |
-| `F2` (Text) | Project replace (`SearchModal::replace: Option<ReplaceState>`): a `=> replacement` after the query; typing edits it (`$1` groups; regex-crate syntax), `Enter` reviews - the results become `+`/`-` `old -> new` rows, `t` excludes / includes the selected hit (was `Space`: no binding takes the leader key), `Enter` returns `SearchKeyOutcome::Replace(ReplaceSpec)` and the shell calls the Editor's `Tab::apply_replace` and brings it forward; `Esc` steps back (review -> typing -> closed). `R` was the plan's key, but every printable key is query text in this modal. Test: `text_mode_replace_previews_excludes_and_builds_the_spec`; glyph screen `search:replace` |
-| `F6` | Root form: search another folder (see **The root**) |
-| `F7` | Filter form: types / include globs / exclude globs / path prefix |
-| `i` (Vector / RAG / Ask) | Only while the results say `no index for <root> (press i to index it)` (Vector: `nothing indexed yet ...`): index the root on a worker (`search/index_job.rs`, `Index::index_repo_with_progress`), footer `indexing N/M files`, then re-run the query / re-ask. Anywhere else `i` is query text |
-| `F1` | Help: the `?` modal opens **over** the search modal on the current mode's section ("Workspace search - Files / Text / Vector / RAG / Ask", `search::help_title`), in every state (a form, the replace line, RAG's rows); `Esc` there gives the search back as it was. `SearchKeyOutcome::Help(title)` -> `App::open_help` + `HelpState::select_category`. The help takes keys first and draws after the search, so nothing closes. `?` stays query text |
-| `Esc` | Close (RAG rows: back to the query first) |
+The user-facing keys are the mode tables (`search::help_table`:
+`files::FILES_HERE`, `grep::TEXT_HERE`, `vector::VECTOR_HERE`,
+`rag::RAG_HERE`, `ask::ASK_HERE`) plus `global_help::SEARCH`; the
+reference is [`docs/guides/keys.md#global`](../../docs/guides/keys.md#global).
+What each key does underneath:
+
+- printable keys, `Backspace`: Edit the query (`j`/`k`/`q`/digits/Space included - in RAG until the rows have the keys)
+- `Tab` / `S-Tab`: Cycle Files | Text | Vector | RAG | Ask, keeping the query (`cycle_mode`; the RAG slot is the old Semantic one)
+- `Up` / `Down` | `PgUp` / `PgDn`: Move the selection. In RAG the first one from the query only hands the rows the keys (`SearchModal::rag_rows`)
+- `S-Up` / `S-Down`: Scroll the preview
+- `Enter`: Open in the Editor at the line (`TabAction::OpenAt` semantics). In Ask: submit when the question changed (`should_submit`), else open the selected source. RAG / Ask (`open_section`): a chunk or the definitions at the anchor's line, a hub's manifest in its root (`rag::hub_manifest`: `Cargo.toml` / `pyproject.toml` / `package.json` / `go.mod` / `requirements.txt`, a few `stat`s on the key press) else the anchor (its first dep manifest / entry point), else nothing; a note is `Consumed` with the footer note `notes open in the Notes tab` (`SearchModal::hint`, cleared by the next key)
+- `F2` (Ask): Once the answer is `Done`: close, focus chat, and queue the question, answer and sources as context for this session's next turn
+- `F2` (RAG): With a pack on screen: `SendToChat(AskContext { label: "RAG (<Packed::summary>)", body: Packed::text() })` - the same queue as Ask's
+- `F2` (Text): Project replace (`SearchModal::replace: Option<ReplaceState>`): a `=> replacement` after the query; typing edits it (`$1` groups; regex-crate syntax), `Enter` reviews - the results become `+`/`-` `old -> new` rows, `t` excludes / includes the selected hit (was `Space`: no binding takes the leader key), `Enter` returns `SearchKeyOutcome::Replace(ReplaceSpec)` and the shell calls the Editor's `Tab::apply_replace` and brings it forward; `Esc` steps back (review -> typing -> closed). `R` was the plan's key, but every printable key is query text in this modal. Test: `text_mode_replace_previews_excludes_and_builds_the_spec`; glyph screen `search:replace`
+- `F6`: Root form: search another folder (see **The root**)
+- `F7`: Filter form: types / include globs / exclude globs / path prefix
+- `i` (Vector / RAG / Ask): Only while the results say `no index for <root> (press i to index it)` (Vector: `nothing indexed yet ...`): index the root on a worker (`search/index_job.rs`, `Index::index_repo_with_progress`), footer `indexing N/M files`, then re-run the query / re-ask. Anywhere else `i` is query text
+- `F1`: Help: the `?` modal opens **over** the search modal on the current mode's section ("Workspace search - Files / Text / Vector / RAG / Ask", `search::help_title`), in every state (a form, the replace line, RAG's rows); `Esc` there gives the search back as it was. `SearchKeyOutcome::Help(title)` -> `App::open_help` + `HelpState::select_category`. The help takes keys first and draws after the search, so nothing closes. `?` stays query text
+- `Esc`: Close (RAG rows: back to the query first)
 
 The modal owns **every** key while open (checked in
 `handle_event_inner` right after the palette), so `q`, digits, the
@@ -1719,12 +1735,13 @@ There are no Ctrl or Alt bindings.
 
 **Key hints and help, one table per mode.** Each mode has a `HereKey`
 table - `files::FILES_HERE`, `grep::TEXT_HERE`, `vector::VECTOR_HERE`,
-`rag::RAG_HERE`, `ask::ASK_HERE` (`search::here_table`) - that feeds
-both the footer's right side (each module's `footer_keys`, picked
-through `search::footer_from`) and the `?` modal's "Workspace search -
-<mode>" section (`search::help_section`, listed in
-`global_help_sections` after the generic "Workspace search" one), so
-the two can't drift; `help_reference.md` holds them (re-bless it when a
+`rag::RAG_HERE`, `ask::ASK_HERE`), each wrapped in a `HelpTable`
+(`search::help_table`) - that feeds the footer's right side (each
+module's `footer_keys`, picked through `search::footer_from`), the `?`
+modal's Here while the modal is open and its "Workspace search -
+<mode>" section (`global_help::tables`, after `global_help::SEARCH`,
+the keys every mode shares), so
+the two can't drift; `docs/guides/keys.md` holds them (re-bless it when a
 table changes). `F1 help` is the **third hint of every footer**
 (`render::mode_footer_keys`, RAG's rows too): Files `F6 folder | F7
 filter | F1 help | Tab mode | Enter open | Esc close`; Text `F6 folder
@@ -1959,7 +1976,7 @@ rest; the `?` modal lists every moved key), `key_scan`.
 `crates/kludge-core/src/whichkey.rs` (the clock, a verbatim port of
 plyterm's), `kludge-tab-api`'s `whichkey` module (the rows, the level
 transition, the column packing), and `app.rs` (the wiring + the draw).
-Spec: `docs/WHICH_KEY.md`; design: `docs/plans/which-key-sheet.md`.
+Spec: `docs/plans/which-key-spec.md`; design: `docs/plans/which-key-sheet.md`.
 
 Three separate pieces, on purpose:
 
@@ -2013,15 +2030,8 @@ processes sorted by CPU. Designed as a quick-glance tool, not a
 full process explorer — no per-thread view, no environment, no
 tree.
 
-| Key            | Action                                  |
-| -------------- | --------------------------------------- |
-| `j` / `↓`      | Select next process                     |
-| `k` / `↑`      | Select previous                         |
-| `/`            | Enter filter mode; type to narrow by name/pid/cmd |
-| `Esc` / `Enter`| Exit filter mode (filter persists)      |
-| `K`            | Send SIGTERM to the selected process (`y/N` confirm) |
-| `g`            | Swap which sparkline gets the highlight color |
-| `~` / `Esc`    | Close popup                             |
+The popup's keys are `global_help::PROCESS`; the user reference is
+[`docs/guides/keys.md#global`](../../docs/guides/keys.md#global).
 
 The sampler runs on the existing tokio runtime via `SysMonitor::spawn`
 and samples **only while watched**. Each session's open popup holds a
@@ -2983,13 +2993,27 @@ prompt plus excerpts retrieved per turn, instead of the whole key
 reference (`full`, every other kind, byte-identical to 6.2 - golden
 `kludge-agents` `prompt_tests::copilot_prompt_is_unchanged`).
 
-- **The shipped reference** `src/help_reference.md` = `build_help_text`
-  over every tab of the default build in a test `App`
-  (`app::help_reference_tests::help_reference_is_current`, gated to the
+- **The shipped reference** `docs/guides/keys.md` = `keys_md` (a
+  generated head, then `keys_body`: `## Global` - the global sections,
+  the leader trees from `GLOBAL_LEADER_TREE` / `TAB_LEADER_TREE` /
+  `TAB_GROUP_EXTRA`, the search modal, the popups - and one `## <tab>`
+  per tab, named by `TabSlot::help_title` (`Files` for the explorer), in
+  the default order, holding the tab's `help_sections()`) over every tab
+  of the default build in a test `App`
+  (`app::help_reference_tests::keys_md_is_current`, gated to the
   default features; `KLUDGE_BLESS=1 cargo test -p kludge-core --bin kludge
-  help_reference_is_current` rewrites it, and a tab whose keys change
-  must bless it). `HELP_REFERENCE` / `GUIDES` (`docs/guides/*.md`) are
-  `include_str!`.
+  keys_md_is_current` rewrites it, and a tab whose keys change must
+  bless it). The `##` headings are stable anchors guides link to
+  (`keys.md#files`); `reference_sections` reads `## Global` as `Global
+  keys` and `## Git` as `Git tab`, so chunk headings and `ref:` sources
+  keep their 6.3 shape. The `help = "full"` agent's prompt is
+  `build_help_text` = `full_prompt_head` (what kludge is, naming the
+  slots' tabs - no tab list in the file) + `keys_body` over the live
+  help; `shipped_help_text` is the same from the shipped file (`slm
+  eval`). `HELP_REFERENCE` / `GUIDES` (`docs/guides/*.md` but keys.md)
+  are `include_str!`. `guide_scan` fails on a `Key` / `Keys` table in
+  any guide but keys.md (`KEY_TABLE_ALLOW` is empty and stays so; a
+  stale entry fails).
 - **Corpus** (`corpus_chunks(live)`): the reference's `### sections`
   (`MAX_BINDINGS` 6 bindings a chunk - 6.3: 25 -, headed `<tab> tab >
   <section>`, source `ref:...`;

@@ -2750,6 +2750,116 @@ fn measure_hash_view_and_filter_parse() {
     );
 }
 
+/// One source: the reference sections are the tables (titles in order,
+/// the same rows), every Here section is one of them, the "most used"
+/// list is the Valkey keys' head, and no table writes a key twice.
+#[test]
+fn the_help_is_derived_from_the_tables() {
+    let mocks = Mocks::sample();
+    let (t, _) = tab(&mocks, configured_env("dev"));
+    let sections = t.help_sections();
+    let titles: Vec<&str> = sections.iter().map(|s| s.title).collect();
+    let want: Vec<&str> = CLOUD_TABLES.iter().map(|t| t.title).collect();
+    assert_eq!(titles, want);
+    for tb in CLOUD_TABLES {
+        let sec = sections.iter().find(|s| s.title == tb.title).unwrap();
+        assert_eq!(sec.bindings, tb.here_section().bindings, "{}", tb.title);
+        assert!(tb.title.starts_with("Cloud - "), "{}", tb.title);
+        assert!(tb.here.starts_with("Here: "), "{}", tb.here);
+        let mut keys: Vec<&str> = tb.keys.iter().map(|(k, _, _)| *k).collect();
+        keys.sort();
+        let n = keys.len();
+        keys.dedup();
+        assert_eq!(keys.len(), n, "{} repeats a key", tb.title);
+    }
+    let hints = t.hints();
+    assert!(!hints.is_empty() && hints.len() <= kludge_tab_api::MOST_USED);
+    assert_eq!(hints, CLOUD_VALKEY_KEYS.hints()[..hints.len()].to_vec());
+    // A Here title names one table only (the modal's Here is unambiguous).
+    let mut heres: Vec<&str> = CLOUD_TABLES.iter().map(|t| t.here).collect();
+    heres.sort();
+    let n = heres.len();
+    heres.dedup();
+    assert_eq!(heres.len(), n, "two tables share a Here title");
+}
+
+/// The Here section follows the focus through every view, and the keys
+/// the old help lacked are in the tables of the panes they work in.
+#[test]
+fn here_follows_the_focused_pane() {
+    let here = |t: &CloudTab| t.help_here().title;
+    let rows = |tb: &HelpTable| -> String {
+        tb.keys
+            .iter()
+            .map(|(k, _, d)| format!("{k} {d}\n"))
+            .collect()
+    };
+    let mocks = Mocks::sample();
+    let (mut t, _) = tab(&mocks, configured_env("dev"));
+    settle(&mut t);
+    assert_eq!(here(&t), "Here: Valkey keys");
+    assert_eq!(t.hint_row(), CLOUD_VALKEY_KEYS.hints());
+    press(&mut t, KeyCode::Enter);
+    settle(&mut t);
+    assert_eq!(here(&t), "Here: detail");
+    press(&mut t, KeyCode::Char('['));
+    assert_eq!(here(&t), "Here: Valkey keys");
+    press(&mut t, KeyCode::Char('['));
+    assert_eq!(here(&t), "Here: Valkey connections");
+    press(&mut t, KeyCode::Char('/'));
+    assert_eq!(here(&t), "Here: prompt");
+    press(&mut t, KeyCode::Esc);
+    press(&mut t, KeyCode::Char('n'));
+    assert_eq!(here(&t), "Here: connection form");
+    press(&mut t, KeyCode::Esc);
+    switch(&mut t, '2');
+    settle(&mut t);
+    assert_eq!(here(&t), "Here: S3 buckets");
+    press(&mut t, KeyCode::Enter);
+    settle(&mut t);
+    assert_eq!(here(&t), "Here: S3 objects");
+    press(&mut t, KeyCode::Char('s'));
+    assert_eq!(here(&t), "Here: export");
+    press(&mut t, KeyCode::Esc);
+    switch(&mut t, '3');
+    settle(&mut t);
+    assert_eq!(here(&t), "Here: DynamoDB tables");
+    press(&mut t, KeyCode::Enter);
+    settle(&mut t);
+    assert_eq!(here(&t), "Here: DynamoDB items");
+
+    // The rows the audit found missing, each in its pane's table.
+    let left = rows(&CLOUD_VALKEY_LEFT);
+    assert!(left.contains("h / Left / Backspace Collapse the namespace node"));
+    assert!(left.contains("A collapsed namespace: expand it"));
+    assert!(left.contains("? To the keys"));
+    let keys = rows(&CLOUD_VALKEY_KEYS);
+    assert!(keys.contains("A The Adapt view") && keys.contains("w SCAN again"));
+    let items = rows(&CLOUD_DDB_ITEMS);
+    assert!(items.contains("Q Query the table") && items.contains("n The next page"));
+    assert!(rows(&CLOUD_DDB_TABLES).contains("Q Query the open table"));
+    for tb in [&CLOUD_S3_OBJECTS, &CLOUD_DDB_ITEMS] {
+        let r = rows(tb);
+        assert!(r.contains("R ") && r.contains("] / [ "), "{}", tb.title);
+    }
+    let detail = rows(&CLOUD_DETAIL);
+    for want in [
+        "Enter A Valkey table row",
+        ". JSON: the value at a path",
+        "A Valkey table: only the rows",
+        "m An S3 object: read the next 1 MB; a Valkey list / set / sorted set: the next 200",
+        "Home / End The first / last line",
+    ] {
+        assert!(detail.contains(want), "`{want}` missing from the detail");
+    }
+    // The connection form's real fields.
+    assert!(rows(&CLOUD_CONN_FORM).contains(
+        "alias, section, host, port, user, password, timeout ms, TLS, IAM auth, cache name, serverless"
+    ));
+    // Lambda is a view everywhere the views are listed.
+    assert!(rows(&CLOUD_S3_BUCKETS).contains("Valkey / S3 / DynamoDB / Vault / Lambda"));
+}
+
 /// The Adapt view (plan `cloud-adapt-view.md` tests 3 and 4, the probes).
 mod adapt;
 

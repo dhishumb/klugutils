@@ -56,12 +56,11 @@ ignores Shift anyway.
 
 The Notes view's own `Tab` surface is the inherent `notes_*` methods;
 `impl Tab` routes each call to them or to the DB view: `render`,
-`handle_event`, `captures_input`, `chat_context`, `hints` (+ `1/2`),
-`hint_row` / `help_here` (the front view's Here table - `notes_here()`
-per mode: browse, editing, a filter, vector search, the delete confirm,
-a path prompt, detach - plus `1 / 2` and `] / [` while nothing is typed)
-by the view in front; `help_sections` the front view's first, then a `Notes tab -
-views` section, then the other's (so the chat's help text knows both);
+`handle_event`, `captures_input`, `chat_context`, `here_table` (the
+front view's: `notes_here()` per mode, or the DB view's) by the view in
+front; `help_tables` the front view's tables first, then the other's
+(so the `?` modal and the chat's key reference know both; the view keys
+`1 / 2  ] / [` are a row of the main panes' tables);
 `take_pending_action` the notes' then the DB's (its vector hit's
 `OpenInEditorTab`); `config_changed` / `profile_changed` /
 `shed_caches` to the DB view always; `poll` to the DB view once it has
@@ -248,29 +247,26 @@ glyph guard's `notes:graph` / `notes:trash` / `notes:links`. Timing
 (`#[ignore]`): `import::tests::import_1000_notes_timing`,
 `related::tests::related_refresh_timing`.
 
-## Keybindings (browse mode)
+## Keybindings
 
-| Key | Action                                        |
-| --- | --------------------------------------------- |
-| `j`/`k` | Move cursor in the list                   |
-| `g` / `End` | Top / bottom of the list              |
-| `h` / `l`, `b` | Focus list / detail / the Links section |
-| `n` | New note: the template picker - `(blank)`, `decision` (built in unless you have your own), your templates |
-| `e` | Edit selected note (inline editor)            |
-| `d` | Move the note to the trash                    |
-| `T` | The trash (`r` / `Enter` restore, `x` purge, `y` confirms) |
-| `f` / `gf` | Follow a link (detail: under the cursor; `gf` in the detail) |
-| `G` | The link graph (`Enter` jumps, `/` filters)   |
-| `L` | Load the embedder for Related                 |
-| `I` | Import a folder (category from the folder path) |
-| `<leader> d` | Today's daily note in the editor     |
-| `/` | Full-text search: titles, bodies, tags, best match first, a `~ snippet` on each row (a title substring filter over a store without a text index) |
-| `t` | Filter by tag substring                       |
-| `C` | Filter by category substring                  |
-| `s` | Vector search prompt ("**s**earch"): type, `Enter` runs it; `Up` / `Down` move through the hits (`j` / `k` are query text) |
-| `R` | Reload from store (and sync the vault)        |
-| `1` / `2`, `]` / `[` | The Notes / DB view (with `tab-db`) |
-| `[[` (editor, insert) | Autocomplete titles / files: `Tab` / `Down`, `S-Tab` / `Up`, `Enter`, `Esc` |
+The keys are written once, in the `HelpTable` consts of `src/lib.rs`
+(`NOTES_TABLES`: browse, the note detail, links, the editor, the
+filter, vector search, the path prompt, detach, trash, purge, the graph,
+the template picker); the DB view's follow (`kludge-tab-db`
+`DB_TABLES`). Everything else is derived: the `?` modal's Here section
+(`here_table` = `notes_here()` or the DB view's), its categories, the
+"most used" list, the chat's key reference and the generated
+`docs/guides/keys.md#notes`. A key change edits the table and the
+handler together and re-blesses keys.md (`KLUDGE_BLESS=1 cargo test -p
+kludge-core --bin kludge keys_md_is_current`). Tests:
+`tab_tests::the_help_is_derived_from_the_tables`,
+`help_lists_every_new_key`, `help_lists_the_k2_keys`.
+
+Keys the shell takes first in browse mode (Notes doesn't capture input
+there and claims no `Tab`): `i` focuses the chat, so the attach prompt
+(`Mode::AttachPrompt`) has no key that reaches it; `Tab` cycles kludge
+tabs, so the `Tab` pane cycle in `handle_browse_key` never runs; `q`
+quits. The tables leave them out.
 
 ## K2: decisions, repo-qualified code links, repo hubs, the graph's code rows
 
@@ -418,7 +414,7 @@ read-only`. With the detail focused the tab claims digits (counts) and
 `?` - the `Notes | DB` wrapper asks the front view first
 (`front_viewer_claims`, delegated to the DB view's own claims), so `1` /
 `2` switch views from the list, `]` / `[` from anywhere. Here:
-`NOTES_DETAIL_HERE`. Test: `the_detail_is_a_vim_viewer` (plan test 7);
+`NOTES_DETAIL`. Test: `the_detail_is_a_vim_viewer` (plan test 7);
 the glyph guard's `notes:detail-visual`.
 
 ## The detail renders markdown

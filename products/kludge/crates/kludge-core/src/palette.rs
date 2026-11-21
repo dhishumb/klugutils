@@ -170,7 +170,7 @@ fn score(needle: &str, label: &str, hint: &str) -> Option<usize> {
 /// returns.
 pub fn build_entries(
     tab_names: &[&str],
-    chat_commands: &'static [(&'static str, &'static str)],
+    chat_commands: Vec<(&'static str, &'static str)>,
 ) -> Vec<PaletteEntry> {
     let mut out: Vec<PaletteEntry> = Vec::new();
 
@@ -178,7 +178,7 @@ pub fn build_entries(
     out.extend([
         PaletteEntry {
             label: "Help - show keybindings overlay".into(),
-            hint: "global ? | also F1 if you've remapped".into(),
+            hint: "? | F1 | <leader> ?".into(),
             kind: PaletteKind::App(Action::Help),
         },
         PaletteEntry {
@@ -198,7 +198,7 @@ pub fn build_entries(
         },
         PaletteEntry {
             label: "Cycle inline terminal".into(),
-            hint: "Hidden -> Normal -> Maximized".into(),
+            hint: "show it and give it the keys; Esc hides it, its shell kept | <leader> s".into(),
             kind: PaletteKind::App(Action::TerminalCycle),
         },
         PaletteEntry {
@@ -217,7 +217,7 @@ pub fn build_entries(
             kind: PaletteKind::App(Action::TabPrev),
         },
         PaletteEntry {
-            label: "Search workspace - files | text | semantic | ask".into(),
+            label: "Search workspace - files | text | vector | rag | ask".into(),
             hint: "<leader> f | <leader> / | F3".into(),
             kind: PaletteKind::App(Action::Search),
         },
@@ -248,7 +248,7 @@ pub fn build_entries(
         },
         PaletteEntry {
             label: "Quit kludge".into(),
-            hint: "q (also :q from editor empty state)".into(),
+            hint: "asks first | q".into(),
             kind: PaletteKind::App(Action::Quit),
         },
     ]);
@@ -269,8 +269,8 @@ pub fn build_entries(
     for (cmd, hint) in chat_commands {
         out.push(PaletteEntry {
             label: format!("!{cmd}"),
-            hint: (*hint).to_string(),
-            kind: PaletteKind::Chat(*cmd),
+            hint: hint.to_string(),
+            kind: PaletteKind::Chat(cmd),
         });
     }
 
@@ -350,7 +350,7 @@ mod tests {
 
     #[test]
     fn end_session_is_listed() {
-        let entries = build_entries(&[], &[]);
+        let entries = build_entries(&[], Vec::new());
         assert!(
             entries
                 .iter()

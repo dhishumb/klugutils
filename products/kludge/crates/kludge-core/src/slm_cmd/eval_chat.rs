@@ -2,8 +2,8 @@
 //!
 //! Every `--agent` answers every item through an `AgentManager` set up as
 //! the chat pane's is: a `full` agent gets the whole key reference (the
-//! shipped `help_reference.md` - the prompt of a session with every tab
-//! built), a `retrieved` one the fixed compact prompt plus the item's
+//! shipped `docs/guides/keys.md` under the prompt's head - the prompt of
+//! a session with every tab built), a `retrieved` one the fixed compact prompt plus the item's
 //! excerpts from `HelpIndex` over the shipped corpus (the bundled /
 //! configured embedder, built in this process) - the same functions a
 //! live turn calls. A `help`-less agent gets neither, as in the chat.
@@ -102,7 +102,7 @@ pub(super) fn exec(env: &SlmEnv, a: &EvalArgs, json: bool, io: &mut Io) -> Out {
     };
     // The help the chat pane hands its agents.
     let mut mgr = AgentManager::new(env.config.clone(), env.rt.clone(), env.ctx.clone());
-    mgr.set_help_text(Arc::new(crate::help_corpus::HELP_REFERENCE.to_string()));
+    mgr.set_help_text(Arc::new(crate::app::shipped_help_text()));
     mgr.set_help_compact(Arc::new(crate::help_corpus::compact_system_prompt_for(
         help_docs,
     )));

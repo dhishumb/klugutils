@@ -231,14 +231,11 @@ fn the_unsaved_title_and_status_lines() {
     // The Here section names what `S` shares.
     t.focused = Pane::Request;
     let here = t.help_here();
-    assert_eq!(here.title, "Here: request pane");
-    assert_eq!(
-        here.bindings[0],
-        (
-            "S",
-            "save the request (other windows follow a saved request; unsaved edits stay in this window)"
-        )
-    );
+    assert!(here.title.starts_with("Here: request "), "{}", here.title);
+    assert!(here.bindings.contains(&(
+        "S",
+        "Save the request (other windows follow a saved request; unsaved edits stay in this window)"
+    )));
     assert_eq!(here.bindings.iter().filter(|(k, _)| *k == "S").count(), 1);
 
     t.focused = Pane::Sidebar;

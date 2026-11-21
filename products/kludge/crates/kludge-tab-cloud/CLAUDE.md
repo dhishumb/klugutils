@@ -637,8 +637,8 @@ and the `valkey_*` CLI tests.
 
 Plan: `docs/plans/cloud-adapt-view.md` (revision 2). **One provider**,
 opened by `A` on its Valkey hash in the keys pane (no digit, no `]` /
-`[` cycling; the view row shows `1 Valkey  2 S3  3 DynamoDB` and appends
-` Adapt ` only while it is open). `Esc` on the sections with nothing to
+`[` cycling; the view row shows `1 Valkey  2 S3  3 DynamoDB  4 Vault
+5 Lambda` and appends ` Adapt ` after `5 Lambda` only while it is open). `Esc` on the sections with nothing to
 close and `[` from them go back to the view it was opened from
 (`adapt_from`, `enter_adapt` / `leave_adapt`). **Read-only always.** No
 company or real table names anywhere: the tables are discovered; the
@@ -1328,26 +1328,38 @@ forms, the open view, the login state machine (`login_rx`,
 (one accept for both key lists, one more for the detail slot, shared;
 b's filter / pattern / detail untouched by a).
 
-## The Here section
+## Keys: the help tables
 
-`CloudTab::here` per pane / popup (`CLOUD_*_HERE`): a form, a confirm,
-"not configured" (Valkey's with `n`), a prompt, the detail, the Valkey
-connections / keys, S3 buckets / objects, DynamoDB tables / items,
-Adapt sections / items / detail and Adapt "not configured" (its
-credentials; `Esc` / `[` back), the Vault applications / tree / secret
-/ `a` prompt, the Lambda functions / sections / environment / logs /
-detail - titled `Here: <pane>`. The Valkey
-keys' table lists `A` and `w` (watch). In the Valkey view a bare `?` is still
-the value search (from the lists; in the detail it searches the value
-backward); `F1` opens help there.
+The keys are written once, in the `HelpTable` consts at the end of
+`src/lib.rs` (`CLOUD_TABLES`, the Valkey keys first: one table per pane
+or popup - the Valkey keys / connections, the detail, S3 buckets /
+objects, DynamoDB tables / items / the `Q` form, the Vault applications
+/ tree / secret / `a` prompt, the Lambda functions / sections / detail /
+environment / logs, the Adapt sections / items / detail, the `/` `?`
+line, the connection / put / export forms, the confirm and the three
+"not configured" screens). Rows several tables share (`VIEWS`, `PANES`,
+`LOAD`, the `DV_*` viewer rows) are consts written once. Everything else
+is derived from them: the `?` modal's Here section (`CloudTab::here`
+picks the focused pane's table, `Tab::here_table`) and categories, the
+"most used" list (the Valkey keys' head), the chat's key reference and
+the generated `docs/guides/keys.md#cloud`. A key change edits the table
+and the handler together and re-blesses keys.md (`KLUDGE_BLESS=1 cargo
+test -p kludge-core --bin kludge keys_md_is_current`). In the Valkey view
+a bare `?` is the value search (from either list; in the detail it
+searches the value backward); `F1` opens help there. Tests:
+`tests::the_help_is_derived_from_the_tables`,
+`tests::lambda::five_selects_the_view_and_help_lists_every_new_key`.
 
 ## The tab
 
 - **Three panes per view** (`views/`, `Base`): left = Valkey connections
-  (above) then the namespace tree (below), S3 buckets, DynamoDB tables;
+  (above) then the namespace tree (below), S3 buckets, DynamoDB tables,
+  Vault applications, Lambda functions, Adapt sections;
   middle = keys (labels get `type  ttl` from the badge batches below),
-  a bucket's prefixes + objects under `prefix`, a table's scan items;
-  right = `Detail`. Valkey starts focused on the middle, S3 / DynamoDB
+  a bucket's prefixes + objects under `prefix`, a table's scan items,
+  an application's folders and secrets, a function's sections, a
+  section's items;
+  right = `Detail`. Valkey starts focused on the middle, the others
   on the left. `]` / `[` move focus (Left -> Middle -> Detail, the
   detail only once open; no wrap) - they do **not** switch views any
   more (`1`..`5`, claimed via `claims_digit_key`, do; Adapt has no

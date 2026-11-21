@@ -133,7 +133,7 @@ being drawn.
 - Docs: `crates/kludge-tab-editor/CLAUDE.md` (keys + `:set` table),
   `crates/kludge-buffer/CLAUDE.md` (the two-mechanism rule and the
   equivalence test), `crates/kludge-config/CLAUDE.md`,
-  `docs/USER_GUIDE.md`, `CHANGELOG.md`.
+  `CHANGELOG.md`.
 
 ## Tests that must pass
 

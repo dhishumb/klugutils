@@ -22,31 +22,6 @@ pub(crate) struct ReplPrompt {
     pub(crate) draft: String,
 }
 
-/// The REPL line open in the Output pane.
-pub(crate) const EDITOR_DAP_REPL_HERE: &[kludge_tab_api::HereKey] = &[
-    (
-        "type",
-        "expression",
-        "The expression (the leader, q and digits are text here)",
-    ),
-    (
-        "Enter",
-        "evaluate",
-        "Evaluate in the stopped frame (repl context); `> expr` and the value append to the output",
-    ),
-    (
-        "Up / Down",
-        "history",
-        "Older / newer lines (this session, 50)",
-    ),
-    ("Backspace", "delete", "Delete the last character"),
-    ("Esc", "close", "Close the line (the output keeps the keys)"),
-    (
-        "F5 F10 F11 S-F11",
-        "debug",
-        "Continue, step over / into / out - with the line open",
-    ),
-];
 
 /// The expression at `col` of `row`: the identifier there (or the next
 /// one, as `word_under_cursor`), extended left and right over `.` and

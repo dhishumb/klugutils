@@ -55,7 +55,7 @@ use kludge_buffer::markdown::{self, External, Launch, MarkdownView};
 use kludge_buffer::registers::Registers;
 use kludge_buffer::{Buffer, EditOutcome};
 use kludge_storage::{KvStore, VectorRow, VectorStore};
-use kludge_tab_api::{Attachment, ChatContext, HelpSection, SessionCtx, Tab, TabAction};
+use kludge_tab_api::{Attachment, ChatContext, HelpTable, SessionCtx, Tab, TabAction};
 
 const NOTES_TABLE: &str = kludge_storage::NOTES_TABLE;
 /// KV table holding raw image bytes for note attachments. The vector
@@ -2248,266 +2248,23 @@ impl NotesTab {
         self.pending_action.take()
     }
 
-    fn notes_hints(&self) -> Vec<(&'static str, &'static str)> {
+    /// The notes view's table for its mode (its Here section).
+    fn notes_here(&self) -> &'static HelpTable {
         match self.mode {
-            Mode::Editing(_) => vec![
-                (":wq", "save & close"),
-                ("Esc", "close if clean"),
-                (":q!", "discard"),
-                (":export", "write .md"),
-            ],
-            Mode::Filter(_) => vec![("Esc", "cancel"), ("Enter", "keep filter")],
-            Mode::TagFilter(_) => vec![("Esc", "cancel"), ("Enter", "keep filter")],
-            Mode::CategoryFilter(_) => vec![("Esc", "cancel"), ("Enter", "keep filter")],
-            Mode::ExportPrompt(_) => vec![("Esc", "cancel"), ("Enter", "export here")],
-            Mode::AttachPrompt(_) => vec![("Esc", "cancel"), ("Enter", "attach")],
-            Mode::DetachPending => vec![("0-9", "remove Nth"), ("Esc", "cancel")],
-            Mode::Search(_) => vec![("Enter", "run search"), ("Esc", "cancel")],
-            Mode::ImportPrompt(_) => vec![("Esc", "cancel"), ("Enter", "import")],
-            Mode::Trash(_) => vec![("r", "restore"), ("x", "purge"), ("Esc", "back")],
-            Mode::PurgeConfirm(_) => vec![("y", "purge"), ("other", "keep")],
-            Mode::Graph(_) => vec![("Enter", "jump"), ("/", "filter"), ("Esc", "back")],
-            Mode::TemplatePick(_) => vec![("Enter", "pick"), ("Esc", "cancel")],
-            _ => vec![
-                ("n", "new"),
-                ("e", "edit"),
-                ("d", "trash"),
-                ("f", "follow [[link]]"),
-                ("G", "graph"),
-                ("T", "trash list"),
-                ("b", "links"),
-                ("I", "import folder"),
-                ("L", "load embedder"),
-                ("<leader> d", "daily note"),
-                ("i", "attach image"),
-                ("a", "detach"),
-                ("P", "pin"),
-                ("t", "tag filter"),
-                ("C", "category filter"),
-                ("E", "export all"),
-                ("/", "filter"),
-                ("s", "vector search"),
-                ("r", "raw / rendered"),
-                ("O", "md viewer"),
-            ],
-        }
-    }
-
-    fn notes_help_sections(&self) -> Vec<HelpSection> {
-        vec![
-            HelpSection {
-                title: "Notes tab - browse",
-                bindings: vec![
-                    ("j/k", "Move cursor"),
-                    ("h/l", "Focus list / detail"),
-                    (
-                        "detail: h j k l w b e 0 $ gg G { } % v V y yy Y / ? n N",
-                        "The detail is a read-only vim viewer over the body (Enter edits; h at column 0 / Esc back; digits are counts there)",
-                    ),
-                    ("g / End", "Top / bottom of the list (G is the graph)"),
-                    (
-                        "n",
-                        "New note (from the list); with notes in the [notes] templates category, a template picker first",
-                    ),
-                    ("e", "Edit selected (from the list; Enter in the detail)"),
-                    ("d", "Move the note to the trash (T lists it)"),
-                    ("R", "Reload from store (and sync the vault)"),
-                    (
-                        "/",
-                        "Full-text search: titles, bodies, tags (ranked, with a snippet)",
-                    ),
-                    ("t", "Filter by tag substring"),
-                    (
-                        "C",
-                        "Filter by category substring (set `category:` in front-matter to assign)",
-                    ),
-                    ("s", "Vector search prompt"),
-                    ("r", "The detail: raw markdown / rendered (the default)"),
-                    (
-                        "O",
-                        "Open the note (exported to a temp .md) in [ui] markdown_viewer (default mdx; missing or empty: the OS opener)",
-                    ),
-                ],
-            },
-            HelpSection {
-                title: "Notes tab - links",
-                bindings: vec![
-                    (
-                        "f",
-                        "Follow a link: from the list the first that resolves, from the detail the one under the cursor",
-                    ),
-                    (
-                        "gf",
-                        "In the detail: follow the link under the cursor (as f)",
-                    ),
-                    (
-                        "[[Title]] [[Title#Heading]] [[Title|alias]]",
-                        "Note links: the note, at a heading; the alias is the text shown",
-                    ),
-                    (
-                        "[[path/to/file.rs]] [[file.rs#symbol]]",
-                        "Code links: the file (from the workspace root, or the one indexed file ending so), at the symbol's declaration - opens the Editor",
-                    ),
-                    (
-                        "b",
-                        "The Links section: backlinks (the linking note and line), Related notes and code; j / k, Enter opens, h / Esc back",
-                    ),
-                    (
-                        "L",
-                        "Load the embedder: Related (8 nearest notes, 8 nearest code chunks) runs only while it is resident",
-                    ),
-                    (
-                        "G",
-                        "The link graph: the note's neighbourhood two levels deep; Enter jumps, / filters",
-                    ),
-                    (
-                        "[[ (editing)",
-                        "Autocomplete note titles and workspace files: Tab / Down, S-Tab / Up, Enter completes, Esc closes",
-                    ),
-                ],
-            },
-            HelpSection {
-                title: "Notes tab - decisions, code, repo hubs",
-                bindings: vec![
-                    (
-                        "[[repo:path#symbol]]",
-                        "A repo-qualified code link (kludge:crates/x/src/lib.rs#run): resolved through the code index's symbols, the workspace file as the fallback; the repo prefix is optional",
-                    ),
-                    (
-                        "[[file# (editing)",
-                        "After # on a code link: the file's symbols from the code index",
-                    ),
-                    (
-                        "n -> decision",
-                        "The built-in decision template (Context / Options considered / Decision / Consequences / Links), tagged decision, filed under [notes] decisions_category; a template titled decision of your own wins",
-                    ),
-                    (
-                        "<leader> t d (Editor)",
-                        "A decision note for the symbol under the cursor: the code link filled in, tagged repo:<name>",
-                    ),
-                    (
-                        "<leader> t n (Editor)",
-                        "The notes linking the symbol or file under the cursor (notes/code_links); Enter opens one at its line",
-                    ),
-                    (
-                        "@ repo: <name>",
-                        "A repo hub note, generated from the code index after each index run (languages, layout, entry points, dependencies, decisions); everything from ## Notes on is yours and kept",
-                    ),
-                    (
-                        "G: * -> <- @ # ?",
-                        "Graph rows: the note, links out / in, a hub note, code (its uses / used by below it), a missing note; 1 / 2 / 3 the depth, Enter on # opens the Editor",
-                    ),
-                    (
-                        "kludge notes add --title <t> [--template decision] [--link <repo:path#sym>]...",
-                        "A note from the command line (--tag, --category, --body-file <f>|-); through the server when one runs",
-                    ),
-                ],
-            },
-            HelpSection {
-                title: "Notes tab - trash, templates, daily",
-                bindings: vec![
-                    ("d", "Move the note to the trash"),
-                    (
-                        "T",
-                        "The trash: r / Enter restore, x purge (y confirms), Esc back",
-                    ),
-                    (
-                        "[notes] trash_days",
-                        "Trashed notes older than this are purged when the tab starts (30; 0 = never)",
-                    ),
-                    (
-                        "n",
-                        "With templates ([notes] templates = category, default templates): pick one, (blank) first",
-                    ),
-                    (
-                        "{{date}} {{time}} {{title}}",
-                        "Expanded in a template (YYYY-MM-DD, HH:MM, the new title)",
-                    ),
-                    (
-                        "<leader> d",
-                        "Today's note Daily/YYYY-MM-DD in the editor (the template titled daily seeds a new one)",
-                    ),
-                ],
-            },
-            HelpSection {
-                title: "Notes tab - import and vault",
-                bindings: vec![
-                    (
-                        "I",
-                        "Import a folder (.md / .markdown / .txt; category from the folder path; images attached; a re-import updates, never duplicates)",
-                    ),
-                    (
-                        "kludge notes import <dir> [--category-from-path] [--dry-run]",
-                        "The same from the command line, with a per-file report",
-                    ),
-                    (
-                        "[notes] vault",
-                        "Every note also a file <vault>/<category>/<slug>.md, synced both ways on a worker; a conflict keeps both (<title> (disk), flagged !)",
-                    ),
-                ],
-            },
-            HelpSection {
-                title: "Notes tab - edit",
-                bindings: vec![
-                    (
-                        "vim motions",
-                        "edtui inside the popup - counts, operators, text objects, `.`, `U` redo (the Editor help lists them)",
-                    ),
-                    (":wq", "Save and close"),
-                    (
-                        "Esc",
-                        "Insert/visual -> normal; in normal mode, close if clean (as :q)",
-                    ),
-                    (":q!", "Discard"),
-                ],
-            },
-            HelpSection {
-                title: "Notes tab - image attachments",
-                bindings: vec![
-                    (
-                        "i",
-                        "Prompt for a file path; attach as image to the focused note",
-                    ),
-                    (
-                        "a",
-                        "Detach (from the list): opens a digit prompt (`0`-`9` removes the Nth)",
-                    ),
-                    (
-                        "(render)",
-                        "Decoded thumbnails stack at the bottom of the detail pane; each row shows alt | dimensions | size | mime.",
-                    ),
-                    (
-                        "(storage)",
-                        "Bytes live in `notes/images` KV table keyed by sha256; payload row carries metadata only - no blob column needed.",
-                    ),
-                    (
-                        "(cap)",
-                        "8MB per image; non-image files rejected at decode.",
-                    ),
-                ],
-            },
-        ]
-    }
-
-    /// The notes view's "Here" table for its mode, and its title.
-    fn notes_here(&self) -> (&'static str, &'static [kludge_tab_api::HereKey]) {
-        match self.mode {
-            Mode::Editing(_) => ("Here: editing a note", NOTES_EDIT_HERE),
-            Mode::Filter(_) | Mode::TagFilter(_) | Mode::CategoryFilter(_) => {
-                ("Here: filter", NOTES_FILTER_HERE)
-            }
-            Mode::Search(_) => ("Here: vector search", NOTES_SEARCH_HERE),
-            Mode::PurgeConfirm(_) => ("Here: purge?", NOTES_PURGE_HERE),
-            Mode::ExportPrompt(_) | Mode::AttachPrompt(_) | Mode::ImportPrompt(_) => {
-                ("Here: path prompt", NOTES_PROMPT_HERE)
-            }
-            Mode::DetachPending => ("Here: detach an image", NOTES_DETACH_HERE),
-            Mode::Trash(_) => ("Here: trash", NOTES_TRASH_HERE),
-            Mode::Graph(_) => ("Here: link graph", NOTES_GRAPH_HERE),
-            Mode::TemplatePick(_) => ("Here: pick a template", NOTES_TEMPLATE_HERE),
-            Mode::Browse if self.focus == Pane::Links => ("Here: links", NOTES_LINKS_HERE),
-            Mode::Browse if self.notes_viewer_focused() => ("Here: note detail", NOTES_DETAIL_HERE),
-            Mode::Browse => ("Here: browse", NOTES_BROWSE_HERE),
+            Mode::Editing(_) => &NOTES_EDIT,
+            Mode::Filter(_) | Mode::TagFilter(_) | Mode::CategoryFilter(_) => &NOTES_FILTER,
+            Mode::Search(_) => &NOTES_SEARCH,
+            Mode::PurgeConfirm(_) => &NOTES_PURGE,
+            // `AttachPrompt` has no key that reaches it (the shell's `i`
+            // focuses the chat); it shares the path prompt's keys.
+            Mode::ExportPrompt(_) | Mode::AttachPrompt(_) | Mode::ImportPrompt(_) => &NOTES_PROMPT,
+            Mode::DetachPending => &NOTES_DETACH,
+            Mode::Trash(_) => &NOTES_TRASH,
+            Mode::Graph(_) => &NOTES_GRAPH,
+            Mode::TemplatePick(_) => &NOTES_TEMPLATE,
+            Mode::Browse if self.focus == Pane::Links => &NOTES_LINKS,
+            Mode::Browse if self.notes_viewer_focused() => &NOTES_DETAIL,
+            Mode::Browse => &NOTES_BROWSE,
         }
     }
 
@@ -2535,287 +2292,422 @@ impl NotesTab {
     }
 }
 
-/// The Notes view's "Here" keys per mode: `(key, short, full)`.
-const NOTES_BROWSE_HERE: &[kludge_tab_api::HereKey] = &[
-    ("j / k", "move", "Cursor in the list"),
-    ("h / l", "list / detail", "Focus the list / the detail pane"),
-    (
-        "b",
-        "links",
-        "Focus the Links section (backlinks with their lines, Related notes and code)",
-    ),
-    (
-        "n",
-        "new",
-        "A new note (inline vim editor); with notes in the [notes] templates category, pick a template first",
-    ),
-    ("e", "edit", "Edit the selected note"),
-    (
-        "d",
-        "trash",
-        "Move the note to the trash (T lists it, r there restores)",
-    ),
-    (
-        "T",
-        "trash list",
-        "The trash: r / Enter restore, x purge for good; purged after [notes] trash_days",
-    ),
-    (
-        "/",
-        "full text",
-        "Full-text search over titles, bodies and tags, best match first, a snippet on each row",
-    ),
-    (
-        "t / C",
-        "tag / category",
-        "Filter by tag / by category path",
-    ),
-    ("s", "search", "Vector search over every note"),
-    (
-        "f",
-        "follow link",
-        "Follow the first [[link]] that resolves: [[Title]], [[Title#Heading]], [[Title|alias]], or code - [[path/file.rs]], [[file.rs#symbol]] open the Editor at the line",
-    ),
-    (
-        "G",
-        "graph",
-        "The note's link graph, two levels deep (links out -> and in <-): Enter jumps, / filters",
-    ),
-    (
-        "L",
-        "load embedder",
-        "Load the embedder so the Related section runs (it only runs while the embedder is resident)",
-    ),
-    (
-        "<leader> d",
-        "daily note",
-        "Today's note, Daily/YYYY-MM-DD, in the editor - from the template titled daily when there is one",
-    ),
-    (
-        "I",
-        "import folder",
-        "Import a folder of .md / .markdown / .txt: category from the folder path, front matter, images, links; a re-import updates",
-    ),
-    (
-        "i / a",
-        "attach / detach",
-        "Attach an image file; a then 0-9 removes the Nth (from the list)",
-    ),
-    ("P", "pin", "Pin the note to the top"),
-    (
-        "E",
-        "export",
-        "Write every note as <slug>.md into a directory",
-    ),
-    (
-        "R",
-        "reload",
-        "Re-read the notes from the store (and sync the vault)",
-    ),
-    (
-        "r",
-        "raw / rendered",
-        "The detail: the raw markdown / the rendered view",
-    ),
-    (
-        "O",
-        "md viewer",
-        "Open the note (a temp .md) in [ui] markdown_viewer (default mdx; missing or empty: the OS opener)",
-    ),
-    ("g / End", "top / bottom", "The first / the last note"),
+/// The Notes view's key tables, one per state, in reference order: the
+/// only place its keys are written (`Tab::help_tables`; the DB view's
+/// follow, `kludge-tab-db`'s `DB_TABLES`).
+pub(crate) const NOTES_TABLES: &[&HelpTable] = &[
+    &NOTES_BROWSE,
+    &NOTES_DETAIL,
+    &NOTES_LINKS,
+    &NOTES_EDIT,
+    &NOTES_FILTER,
+    &NOTES_SEARCH,
+    &NOTES_PROMPT,
+    &NOTES_DETACH,
+    &NOTES_TRASH,
+    &NOTES_PURGE,
+    &NOTES_GRAPH,
+    &NOTES_TEMPLATE,
 ];
+
+/// The list (browse mode, the list focused).
+pub(crate) const NOTES_BROWSE: HelpTable = HelpTable {
+    title: "Notes - browse",
+    here: "Here: browse",
+    keys: &[
+        ("j / k", "move", "Cursor in the list (Down / Up too)"),
+        (
+            "n",
+            "new",
+            "A new note in the inline vim editor; with notes in the [notes] templates category, pick a template first",
+        ),
+        ("e", "edit", "Edit the selected note"),
+        (
+            "l / Enter / Right",
+            "detail",
+            "Focus the detail: the note in a read-only vim viewer",
+        ),
+        ("h / Left", "list", "Focus the list"),
+        (
+            "b",
+            "links",
+            "Focus the Links section: backlinks with their lines, Related notes and code",
+        ),
+        (
+            "/",
+            "full text",
+            "Full-text search over titles, bodies, tags and categories (every word as a prefix), best match first with a snippet on each row; a title filter when the store has no text index",
+        ),
+        (
+            "t / C",
+            "tag / category",
+            "Filter by tag / by category: the notes whose tag or category path holds the text",
+        ),
+        ("s", "vector search", "Search every note by meaning"),
+        (
+            "d",
+            "trash",
+            "Move the note to the trash at once, no confirm (T lists the trash; r there restores)",
+        ),
+        (
+            "T",
+            "trash list",
+            "The trash: restore or purge for good; a trashed note is purged after [notes] trash_days (30 days; 0 never)",
+        ),
+        (
+            "f",
+            "follow link",
+            "Follow the note's first [[link]] that resolves: a note (at its #heading), or code - [[file.rs#symbol]] opens the Editor at the line",
+        ),
+        (
+            "G",
+            "graph",
+            "The note's link graph, two levels deep: links out ->, links in <-, code # rows",
+        ),
+        (
+            "<leader> d",
+            "daily note",
+            "Today's note (titled YYYY-MM-DD, in the Daily category) in the editor; a new one starts from the template titled daily",
+        ),
+        ("P", "pin", "Pin / unpin the note: pinned notes sort first"),
+        (
+            "L",
+            "load embedder",
+            "Load the embedder so the Related section runs (it runs only while the embedder is resident)",
+        ),
+        (
+            "I",
+            "import folder",
+            "Import a folder of .md / .markdown / .txt (asks for it): category from the folder path, front matter, images and links kept; a re-import updates, never duplicates",
+        ),
+        (
+            "E",
+            "export all",
+            "Write every note as <slug>.md into a directory (asks for it)",
+        ),
+        (
+            "a",
+            "detach image",
+            "Then a digit: remove that image attachment of the note (0 is the first)",
+        ),
+        (
+            "r",
+            "raw / rendered",
+            "The detail: the raw markdown / the rendered note",
+        ),
+        (
+            "O",
+            "md viewer",
+            "Open the note (a temp .md) in [ui] markdown_viewer (default mdx; missing or empty: the OS opener)",
+        ),
+        (
+            "R",
+            "reload",
+            "Re-read the notes from the store, regenerate the repo hub notes (@ repo: <name>, one per indexed repo; from ## Notes on the text is yours) and sync the [notes] vault folder",
+        ),
+        (
+            "g / End",
+            "top / bottom",
+            "The first / the last note (Home too; G is the graph)",
+        ),
+        (
+            "1 / 2  ] / [",
+            "views",
+            "The Notes view (1) / the DB view (2); ] / [ switch between them. 3..9 still jump tabs",
+        ),
+    ],
+};
 
 /// The detail pane: a read-only vim viewer over the body.
-const NOTES_DETAIL_HERE: &[kludge_tab_api::HereKey] = &[
-    (
-        "h j k l w b e 0 $",
-        "move",
-        "vim motions over the note (read-only; W B E ^ too, counts: 3j)",
-    ),
-    (
-        "gg G { } % PgUp PgDn zz",
-        "jump",
-        "Top / bottom, paragraphs, the matching bracket, a page, centre",
-    ),
-    (
-        "v V y yy Y",
-        "copy",
-        "Select chars / lines and copy; the line; the whole note (\"a: a register)",
-    ),
-    (
-        "/ ? n N",
-        "search",
-        "Search the note forward / back; next / previous",
-    ),
-    (
-        "f / gf",
-        "follow link",
-        "Follow the [[link]] under the cursor (else the nearest on its line): a note, #heading, |alias, file.rs, file.rs#symbol (the Editor at the line)",
-    ),
-    ("Enter", "edit", "Edit the note (inline vim editor)"),
-    (
-        "r",
-        "raw / rendered",
-        "The raw markdown / the rendered view",
-    ),
-    (
-        "O",
-        "md viewer",
-        "Open the note (a temp .md) in [ui] markdown_viewer (default mdx; missing or empty: the OS opener)",
-    ),
-    (
-        "P / t / C / s / T / L",
-        "note keys",
-        "Pin, tag / category filter, search, the trash, load the embedder",
-    ),
-    ("h at col 0 / Esc", "back", "Back to the list"),
-];
+pub(crate) const NOTES_DETAIL: HelpTable = HelpTable {
+    title: "Notes - note detail",
+    here: "Here: note detail",
+    keys: &[
+        (
+            "h j k l w b e 0 $",
+            "move",
+            "vim motions over the note, read-only (W B E ^ too; counts: 3j)",
+        ),
+        (
+            "gg G { } % PgUp PgDn zz",
+            "jump",
+            "Top / bottom, paragraphs, the matching bracket, a page, centre",
+        ),
+        (
+            "v V y yy Y",
+            "copy",
+            "Select chars / lines and copy; the line; the whole note (\"a: a register)",
+        ),
+        (
+            "/ ? n N",
+            "search",
+            "Search the note forward / back; next / previous",
+        ),
+        ("Enter", "edit", "Edit the note in the inline vim editor"),
+        (
+            "f / gf",
+            "follow link",
+            "Follow the [[link]] under the cursor (else the nearest on its line): a note, a #heading, code (the Editor at the line)",
+        ),
+        (
+            "r",
+            "raw / rendered",
+            "The raw markdown / the rendered note",
+        ),
+        (
+            "O",
+            "md viewer",
+            "Open the note (a temp .md) in [ui] markdown_viewer",
+        ),
+        (
+            "P t C s T L R",
+            "note keys",
+            "As from the list: pin, the tag / category filter, vector search, the trash, load the embedder, reload",
+        ),
+        (
+            "i a o d c x p u",
+            "nothing",
+            "The edit keys do nothing: the note is read-only here (Enter edits)",
+        ),
+        (
+            "h at col 0 / Esc",
+            "back",
+            "Back to the list (Esc first closes a search)",
+        ),
+        (
+            "] / [",
+            "views",
+            "The DB view and back (digits are counts here)",
+        ),
+    ],
+};
 
 /// The Links section under the detail.
-const NOTES_LINKS_HERE: &[kludge_tab_api::HereKey] = &[
-    (
-        "j / k",
-        "move",
-        "Through the backlinks (the linking note and line), the related notes, the related code",
-    ),
-    (
-        "Enter",
-        "open",
-        "A backlink: its note at the linking line; a related note: select it; related code: the Editor at the chunk",
-    ),
-    (
-        "L",
-        "load embedder",
-        "Load the embedder: Related (the 8 nearest notes and code chunks) runs only while it is resident",
-    ),
-    ("h / Esc / b", "back", "Back to the list"),
-];
+pub(crate) const NOTES_LINKS: HelpTable = HelpTable {
+    title: "Notes - links",
+    here: "Here: links",
+    keys: &[
+        (
+            "j / k",
+            "move",
+            "Through the backlinks (the linking note and line), the Related notes, the Related code",
+        ),
+        (
+            "Enter",
+            "open",
+            "A backlink: its note at the linking line; a Related note: select it; Related code: the Editor at the chunk",
+        ),
+        (
+            "L",
+            "load embedder",
+            "Load the embedder: Related (the 8 nearest notes and code chunks) runs only while it is resident",
+        ),
+        ("h / Esc / b", "back", "Back to the list"),
+        (
+            "1 / 2  ] / [",
+            "views",
+            "The Notes view (1) / the DB view (2); ] / [ switch",
+        ),
+    ],
+};
 
-const NOTES_EDIT_HERE: &[kludge_tab_api::HereKey] = &[
-    (
-        "i / a / o",
-        "insert",
-        "Insert mode (vim motions in normal mode)",
-    ),
-    (
-        "[[",
-        "link complete",
-        "Typing [[ lists note titles and workspace files: Tab / Down next, S-Tab / Up previous, Enter completes and closes the ]], Esc closes the list",
-    ),
-    (":wq", "save", "Save (re-embedded) and close"),
-    (
-        "Esc",
-        "normal / close",
-        "Insert -> normal; in normal mode close when clean",
-    ),
-    (":q!", "discard", "Close without saving"),
-    (":export", "write .md", "Write the note as a markdown file"),
-];
+/// The inline vim editor (`n`, `e`, `Enter` in the detail).
+pub(crate) const NOTES_EDIT: HelpTable = HelpTable {
+    title: "Notes - editor",
+    here: "Here: editing a note",
+    keys: &[
+        (
+            "vim keys",
+            "edit",
+            "A full vim buffer: i / a / o insert, motions, operators, text objects, ., u / U undo / redo",
+        ),
+        (
+            ":wq / :x / ZZ",
+            "save",
+            "Save the note (re-embedded) and close",
+        ),
+        (
+            "Esc",
+            "normal / close",
+            "Insert -> normal; in normal mode close when unchanged (edited: it stays open and says so)",
+        ),
+        (":q! / ZQ", "discard", "Close without saving"),
+        (
+            ":w",
+            "mark clean",
+            "Saves nothing yet: the note is saved when the editor closes (:wq, or Esc / :q after :w)",
+        ),
+        (
+            ":export <path>",
+            "write .md",
+            "Write the text to a file (.md added when the path has no extension; ~ works)",
+        ),
+        (
+            "[[",
+            "link complete",
+            "Typing [[ lists note titles and workspace files: Tab / Down next, S-Tab / Up previous, Enter completes and closes the ]], Esc closes the list",
+        ),
+        (
+            "[[file#",
+            "symbols",
+            "After # on a code link: the file's symbols from the code index",
+        ),
+        (
+            "[[Title]] [[Title#Heading]] [[Title|alias]]",
+            "note links",
+            "A link to a note, at a heading; the alias is the text shown",
+        ),
+        (
+            "[[file.rs]] [[file.rs#symbol]] [[repo:path#symbol]]",
+            "code links",
+            "A link to a workspace file, at a symbol's declaration; the optional repo: prefix resolves through the code index",
+        ),
+    ],
+};
 
-const NOTES_FILTER_HERE: &[kludge_tab_api::HereKey] = &[
-    (
-        "type",
-        "narrow",
-        "The list narrows as you type (`/`: full text over titles and bodies, every word as a prefix)",
-    ),
-    ("Enter", "keep", "Keep the filter and go back to the list"),
-    ("Esc", "clear", "Clear the filter"),
-];
+/// `/`, `t`, `C` typing.
+pub(crate) const NOTES_FILTER: HelpTable = HelpTable {
+    title: "Notes - filter (/ t C)",
+    here: "Here: filter",
+    keys: &[
+        (
+            "type",
+            "narrow",
+            "The list narrows as you type: / full text (every word as a prefix), t a tag, C a category path",
+        ),
+        ("Backspace", "erase", "Erase a character"),
+        (
+            "Enter / Esc",
+            "leave",
+            "Back to the browse keys with every note listed again: the filter is not kept",
+        ),
+    ],
+};
 
-const NOTES_SEARCH_HERE: &[kludge_tab_api::HereKey] = &[
-    (
-        "type",
-        "query",
-        "What to search for (by meaning, not substring)",
-    ),
-    (
-        "Enter",
-        "search",
-        "Run the vector search (the title says Enter searches until it has run; a failure shows its reason there)",
-    ),
-    ("Up / Down", "move", "Through the hits"),
-    ("Esc", "cancel", "Back to the list"),
-];
+/// `s`: the vector search prompt.
+pub(crate) const NOTES_SEARCH: HelpTable = HelpTable {
+    title: "Notes - vector search (s)",
+    here: "Here: vector search",
+    keys: &[
+        (
+            "type",
+            "query",
+            "What to search for, by meaning (j and k are text here)",
+        ),
+        (
+            "Enter",
+            "search",
+            "Run the search: the list shows the hits, nearest first (a failure shows its reason in the title)",
+        ),
+        ("Up / Down", "move", "Through the hits"),
+        ("Esc", "close", "Back to the list"),
+    ],
+};
 
-const NOTES_PURGE_HERE: &[kludge_tab_api::HereKey] = &[
-    ("y", "purge", "Delete the trashed note for good"),
-    ("any other key", "keep", "Keep it in the trash"),
-];
+/// `E` / `I`: a path typed.
+pub(crate) const NOTES_PROMPT: HelpTable = HelpTable {
+    title: "Notes - path prompt (E I)",
+    here: "Here: path prompt",
+    keys: &[
+        (
+            "type",
+            "path",
+            "A directory to export into (E) or a folder to import (I); ~ and relative paths work",
+        ),
+        ("Enter", "go", "Export / import"),
+        ("Backspace", "erase", "Erase a character"),
+        ("Esc", "cancel", "Back to the list"),
+    ],
+};
 
-const NOTES_PROMPT_HERE: &[kludge_tab_api::HereKey] = &[
-    (
-        "type",
-        "path",
-        "A directory (export), an image file (attach) or a folder to import (I; ~ and relative paths work)",
-    ),
-    ("Enter", "go", "Export / attach / import"),
-    ("Esc", "cancel", "Back to the list"),
-];
+/// `a`: which attachment to remove.
+pub(crate) const NOTES_DETACH: HelpTable = HelpTable {
+    title: "Notes - detach an image (a)",
+    here: "Here: detach an image",
+    keys: &[
+        ("0-9", "remove", "Remove that attachment (0 is the first)"),
+        ("any other key", "cancel", "Back, nothing removed"),
+    ],
+};
 
-const NOTES_DETACH_HERE: &[kludge_tab_api::HereKey] = &[
-    ("0-9", "remove Nth", "Remove the Nth attachment of the note"),
-    ("Esc", "cancel", "Back"),
-];
+/// `T`: the trash list.
+pub(crate) const NOTES_TRASH: HelpTable = HelpTable {
+    title: "Notes - trash (T)",
+    here: "Here: trash",
+    keys: &[
+        ("j / k", "move", "Through the trashed notes, newest first"),
+        (
+            "r / Enter",
+            "restore",
+            "Restore the note (re-embedded, back in the list)",
+        ),
+        ("x", "purge", "Delete it for good (y confirms)"),
+        ("Esc / T / q", "back", "Back to the list"),
+    ],
+};
 
-const NOTES_TRASH_HERE: &[kludge_tab_api::HereKey] = &[
-    ("j / k", "move", "Through the trashed notes, newest first"),
-    (
-        "r / Enter",
-        "restore",
-        "Restore the note (re-embedded, back in the list)",
-    ),
-    ("x", "purge", "Delete it for good (y confirms)"),
-    ("Esc / T", "back", "Back to the list"),
-];
+/// `x` in the trash: purge for good?
+pub(crate) const NOTES_PURGE: HelpTable = HelpTable {
+    title: "Notes - purge for good? (x)",
+    here: "Here: purge?",
+    keys: &[
+        ("y", "purge", "Delete the trashed note for good (Y too)"),
+        ("any other key", "keep", "Keep it in the trash"),
+    ],
+};
 
-const NOTES_GRAPH_HERE: &[kludge_tab_api::HereKey] = &[
-    (
-        "j / k",
-        "move",
-        "Through the tree: -> links out, <- links in, @ a repo hub note, # code (its uses / used by below it), ? a missing note",
-    ),
-    (
-        "Enter",
-        "jump",
-        "A note: select it in the list; a # code row: open it in the Editor at its line",
-    ),
-    (
-        "1 / 2 / 3",
-        "depth",
-        "How many levels the tree shows (2 when it opens)",
-    ),
-    (
-        "/",
-        "filter",
-        "Keep rows whose title holds the text (and their parents); Enter keeps, Esc clears",
-    ),
-    ("Esc / G", "back", "Back to the list"),
-];
+/// `G`: the link graph.
+pub(crate) const NOTES_GRAPH: HelpTable = HelpTable {
+    title: "Notes - link graph (G)",
+    here: "Here: link graph",
+    keys: &[
+        (
+            "j / k",
+            "move",
+            "Through the tree: -> links out, <- links in, @ a repo hub note, # code (its uses / used by below it), ? a missing note",
+        ),
+        (
+            "Enter",
+            "jump",
+            "A note: select it in the list; a # code row: open it in the Editor at its line",
+        ),
+        (
+            "1 / 2 / 3",
+            "depth",
+            "How many levels the tree shows (2 when it opens)",
+        ),
+        (
+            "/",
+            "filter",
+            "Keep rows whose title holds the text (and their parents): Enter keeps it, Esc clears it",
+        ),
+        ("Esc / G / q", "back", "Back to the list"),
+    ],
+};
 
-const NOTES_TEMPLATE_HERE: &[kludge_tab_api::HereKey] = &[
-    (
-        "j / k",
-        "move",
-        "(blank), then decision (built-in, unless you have your own), then each template",
-    ),
-    (
-        "Enter",
-        "pick",
-        "A new note from it ({{date}}, {{time}}, {{title}} expand); (blank) is an empty note",
-    ),
-    ("Esc", "cancel", "Back to the list"),
-];
-
-/// `1` / `2` (and `]` / `[`) between the views, the Notes | DB keys the
-/// Here section adds while nothing is typed.
-const VIEWS_HERE: &[(&str, &str)] = &[("1 / 2", "Notes / DB view"), ("] / [", "cycle the views")];
-
-/// `1` / `2` (and `]` / `[`) between the views, and the one-line
-/// `1 Notes | 2 DB` header - the Cloud tab's pattern.
-const VIEWS_HELP: (&str, &str) = (
-    "1 / 2  ] / [",
-    "Switch the view: 1 Notes | 2 DB (the DB browser); ] / [ cycle. 3..9 still jump kludge tabs",
-);
+/// `n` with templates: the picker.
+pub(crate) const NOTES_TEMPLATE: HelpTable = HelpTable {
+    title: "Notes - pick a template (n)",
+    here: "Here: pick a template",
+    keys: &[
+        (
+            "j / k",
+            "move",
+            "(blank), then decision, then each note in the [notes] templates category",
+        ),
+        (
+            "Enter",
+            "pick",
+            "A new note from it: {{date}}, {{time}}, {{title}} expand to YYYY-MM-DD, HH:MM and the new title; (blank) is an empty note",
+        ),
+        (
+            "decision",
+            "built in",
+            "Context / Options considered / Decision / Consequences / Links, tagged decision, filed under [notes] decisions_category; a template titled decision of your own wins",
+        ),
+        ("Esc", "cancel", "Back to the list"),
+    ],
+};
 
 impl NotesTab {
     /// Embed `db` (the DB browser) as the tab's second view.
@@ -3031,63 +2923,27 @@ impl Tab for NotesTab {
         }
     }
 
-    fn hints(&self) -> Vec<(&'static str, &'static str)> {
-        let mut v = match self.db_front() {
-            Some(db) => db.hints(),
-            None => self.notes_hints(),
-        };
-        if self.db.is_some() && !self.captures_input() {
-            v.push(("1/2", "notes / db"));
-        }
-        v
-    }
-
-    /// The view in front's keys, plus `1/2` (the views) while nothing is
-    /// typed.
-    fn hint_row(&self) -> Vec<(&'static str, &'static str)> {
-        let mut v = match self.db_front() {
-            Some(db) => db.hint_row(),
-            None => kludge_tab_api::here_hints(self.notes_here().1),
-        };
-        if self.db.is_some() && !self.captures_input() {
-            v.push(("1/2", "views"));
-        }
-        v
-    }
-
-    /// The `?` modal's Here section: the view in front's, plus the view
-    /// keys while nothing is typed.
-    fn help_here(&self) -> HelpSection {
-        let mut h = match self.db_front() {
-            Some(db) => db.help_here(),
-            None => {
-                let (title, rows) = self.notes_here();
-                kludge_tab_api::here_section(title, rows)
-            }
-        };
-        if self.db.is_some() && !self.captures_input() {
-            h.bindings.extend_from_slice(VIEWS_HERE);
-        }
-        h
-    }
-
-    /// The view in front's sections first, then the other's, so the
-    /// chat's help text knows both.
-    fn help_sections(&self) -> Vec<HelpSection> {
+    /// The view in front's tables first, then the other's, so the `?`
+    /// modal and the chat's key reference know both (the DB view's are
+    /// only there when the build has it).
+    fn help_tables(&self) -> Vec<&'static HelpTable> {
         let Some(db) = self.db.as_deref() else {
-            return self.notes_help_sections();
-        };
-        let views = HelpSection {
-            title: "Notes tab - views",
-            bindings: vec![VIEWS_HELP],
+            return NOTES_TABLES.to_vec();
         };
         let (mut a, b) = match self.view {
-            NotesView::Db => (db.help_sections(), self.notes_help_sections()),
-            NotesView::Notes => (self.notes_help_sections(), db.help_sections()),
+            NotesView::Db => (db.help_tables(), NOTES_TABLES.to_vec()),
+            NotesView::Notes => (NOTES_TABLES.to_vec(), db.help_tables()),
         };
-        a.push(views);
         a.extend(b);
         a
+    }
+
+    /// The view in front's table for its focused pane / state.
+    fn here_table(&self) -> Option<&'static HelpTable> {
+        match self.db_front() {
+            Some(db) => db.here_table(),
+            None => Some(self.notes_here()),
+        }
     }
 
     fn chat_context(&self) -> Option<ChatContext> {
@@ -4285,11 +4141,16 @@ mod editing_esc_tests {
         fn take_pending_action(&mut self) -> Option<TabAction> {
             Some(TabAction::FocusChat)
         }
-        fn help_sections(&self) -> Vec<HelpSection> {
-            vec![HelpSection {
-                title: "DB tab - stub",
-                bindings: vec![("d", "delete")],
-            }]
+        fn help_tables(&self) -> Vec<&'static kludge_tab_api::HelpTable> {
+            const STUB: kludge_tab_api::HelpTable = kludge_tab_api::HelpTable {
+                title: "DB view - stub",
+                here: "Here: stub",
+                keys: &[("d", "delete", "Delete")],
+            };
+            vec![&STUB]
+        }
+        fn here_table(&self) -> Option<&'static kludge_tab_api::HelpTable> {
+            self.help_tables().first().copied()
         }
     }
 
@@ -4517,7 +4378,7 @@ mod editing_esc_tests {
         press(&mut tab, KeyCode::Char('d'));
         assert_eq!(*keys.lock().unwrap(), [KeyCode::Char('d')]);
         assert!(
-            tab.help_sections()[0].title.starts_with("DB tab"),
+            tab.help_sections()[0].title.starts_with("DB view"),
             "the DB's first"
         );
         assert!(
@@ -4548,7 +4409,12 @@ mod editing_esc_tests {
         )));
         assert_eq!(tab.view(), NotesView::Notes);
         tab.poll();
-        assert!(tab.help_sections()[0].title.starts_with("Notes tab"));
+        assert!(tab.help_sections()[0].title.starts_with("Notes - "));
+        // The Here section is the front view's table.
+        press(&mut tab, KeyCode::Char('2'));
+        assert_eq!(tab.help_here().title, "Here: stub");
+        press(&mut tab, KeyCode::Char('1'));
+        assert_eq!(tab.help_here().title, "Here: browse");
     }
 
     /// A note being edited keeps every digit: `2` is text (a count), not

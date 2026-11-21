@@ -1,295 +1,213 @@
 # Notes tab
 
-Vector- and full-text-searchable markdown notebook backed by the
-embedded store (`~/.kludge/kludge.db`). Each note is one row in the
-`notes/items` vector table (and in the store's full-text index)
-with payload `{ title, body_md, tags, pinned, category,
-attachments, created_at, updated_at }`. Notes are addressable by
-title via wiki-style `[[Title]]` links, surfacing as inline jumps
-in the body and as a backlinks footer in the detail pane.
+A markdown notebook kept in kludge's database. Notes are searched by
+words or by meaning, link to each other and to your code, and can also
+live as files in a folder. Bring the tab forward with `<leader>
+<leader> n`. Every key is in [keys.md](keys.md#notes); `?` opens on the
+keys of the pane you are in.
 
-The Notes tab is an addon: compile gate `tab-notes` on
-`kludge-core` (default-on); drop with `--no-default-features`.
+## Switch between Notes and the DB view
 
-## Two views: Notes | DB
+The tab's top row reads `1 Notes | 2 DB`. Press `2` for the database
+browser (see [db.md](db.md)), `1` to come back; `]` and `[` cycle the
+two. They switch only while nothing is being typed: in a filter, a
+prompt or the editor a digit is text. `3` to `9` still jump to other
+kludge tabs.
 
-The tab's top row reads `1 Notes | 2 DB`. `2` shows the **DB browser**
-(the embedded store's tables, rows, sizes, deletes and compaction -
-see [db.md](db.md#the-db-view-inside-the-notes-tab)) and `1` comes back
-to the notes; `]` / `[` cycle the two - the Cloud tab's `1` `2` `3`
-pattern. They only switch when nothing is being typed: in a filter, a
-search prompt or the note editor a digit is text. `3`..`9` still jump
-kludge tabs. (Before v3.18 the keys were `H` / `L`, which never worked
-in a real terminal: it sends `L` with Shift held, and the check wanted
-no modifier.) `?` opens on **Here: <mode>** (or **Here:
-<pane>**), the keys of where you are, with `1 / 2` and `] / [` listed. The DB view keeps its own keys, footer and `?` help. A
-build with `tab-notes` but not `tab-db` has no header and no DB view.
+## Write a note
 
-## Browse / edit
+In the list press `n`. With no templates the inline vim editor opens at
+once; with templates a picker comes first (see
+[Start from a template](#start-from-a-template)). Type the note: the
+first `# Heading` line becomes its title. `:wq` (or `ZZ`) saves it and
+closes, `:q!` discards. A save embeds the text for search; if that
+fails the editor stays open with your text and says `not saved: embed
+failed`. `:w` alone saves nothing: the note is saved when the editor
+closes.
 
-| Key             | Action                                                  |
-| --------------- | ------------------------------------------------------- |
-| `j` / `k`       | Move cursor in the list                                 |
-| `n`             | New note (inline editor; first `# Heading` line becomes the title); with templates, a picker first |
-| `e`             | Edit selected note                                       |
-| `d`             | Move the note to the trash (`T` restores)               |
-| `T`             | The trash                                               |
-| `R`             | Reload from store (and sync the vault)                  |
-| `b`             | Focus the Links section (from the list)                 |
-| `G`             | The link graph (`End` is the list's bottom)             |
-| `L`             | Load the embedder for Related                           |
-| `I`             | Import a folder of markdown                             |
-| `<leader> d`    | Today's daily note                                      |
-| `1` / `2`, `]` / `[` | The Notes / DB view; cycle them                     |
-| `/`             | Substring filter on title                               |
-| `t`             | Tag-filter prompt (substring on any tag)                |
-| `C`             | Category-filter prompt (slash-delimited path)           |
-| `s`             | Vector search prompt                                     |
-| `P`             | Toggle pin (`*` marker) — pinned notes sort to top              |
-| `f`             | Follow a link: the first that resolves (list), the one under the cursor (detail; `gf` too) |
-| `r`             | The detail: raw markdown / rendered (the default)       |
-| `O`             | Open the note (written to a temp `.md`) in `[ui] markdown_viewer` (default `mdx`), which runs in your terminal - kludge comes back when it exits; missing or empty, the OS opener |
-| `E`             | Bulk-export every note as `<slug>.md` to a typed dir    |
-| `i`             | Attach image (≤ 8MB; decoded for format + dims)         |
-| `da`            | Detach chord — `0`-`9` removes the Nth attachment       |
+## Edit a note
 
-The detail pane renders the note's markdown (headings, lists, quotes,
-highlighted code blocks, tables; `[[links]]` cyan when the note exists,
-red when not) and is a read-only vim viewer once focused (`l`): `V j y`
-copies rendered rows. `r` shows the raw text and back.
+Select it and press `e`, or focus the detail with `l` or `Enter` and
+press `Enter` there. The editor is a full vim buffer. `Esc` in normal
+mode closes it when nothing changed; an edited buffer stays open and
+says so, so use `:wq` or `:q!`. `:export <path>` writes the text to a
+file, `.md` added when the path has no extension.
 
-Edit mode uses the standard `kludge_buffer::Buffer` (vim modes,
-`:wq` / `ZZ` to save, `:q!` / `ZQ` to discard).
+## Read a note
 
-## Links
+`l` or `Enter` focuses the detail: the note rendered (headings, lists,
+code blocks, tables) in a read-only vim viewer. Move with the usual
+motions, `/` searches inside it, `v` or `V` then `y` copies, `Y` copies
+the whole note. `r` flips between rendered and raw markdown; `h` at
+column 0 or `Esc` goes back to the list.
 
-`[[Title]]` in the body renders cyan + underlined in the detail pane
-when the title resolves to an existing note; red when not. Resolution
-is case-insensitive (`[[alpha]]` reaches `Alpha`). The forms:
+## Read a note in another program
 
-| Link | Goes to |
-| --- | --- |
-| `[[Title]]` | the note |
-| `[[Title#Heading]]` | the note, the detail's cursor on the heading |
-| `[[Title\|alias]]` | the note (the alias is the text you meant to show; `[[Title#Heading\|alias]]` works too) |
-| `[[path/to/file.rs]]` | the file in the Editor - from the workspace root (the session's directory), or the one workspace file ending in that path |
-| `[[file.rs#fn_name]]` | the file at the line declaring `fn_name` (`fn` / `struct` / `enum` / `trait` / `type` / `const` / `class` / `def` / `function` / `interface` ...), else the first line naming it |
+Press `O`: the note is written to a temporary `.md` and opened in
+`[ui] markdown_viewer` (default `mdx`) in your terminal, kludge coming
+back when it exits. With the viewer missing or the setting empty the OS
+opener runs instead.
 
-| `[[repo:path#symbol]]` | the same in the named repo (`kludge:crates/kludge-dap/src/manager.rs#run_actor`): through the code index's symbol table (`!index` / `kludge kg index`), the path matched by its end; the repo is the indexed root's last segment |
+## Link one note to another
 
-A note title always wins; a target that looks like a file name (an
-extension after the last dot, no spaces) and matches no note is a code
-link. The `repo:` prefix is optional (a prefix before the first `/`
-ending in `:`, with no `.` or space - a title like `Decision: x` is
-still a title). A code link resolves through the code index's symbols
-first, the workspace file scan when the file isn't indexed. After `#`
-on a code link the `[[` autocomplete lists the file's symbols from the
-index.
+Type `[[Title]]` in the body, `[[Title#Heading]]` to land on a heading,
+or `[[Title|alias]]` to show other text. Titles match in any case. In
+the detail a link is cyan when the note exists and red when it does
+not. Typing `[[` opens a list of note titles and workspace files:
+`Tab` or `Down` moves, `Enter` completes and closes the `]]`, `Esc`
+closes the list. In the detail, `f` or `gf` follows the link under the
+cursor.
 
-Every code link is also kept in the `notes/code_links` table (rebuilt
-whenever the notes change), which the Editor reads: `<leader> t n`
-there lists the notes linking the code under the cursor. `f` from the list follows the first link that resolves; `f` (or
-`gf`, vim's "go to file") in the detail follows the link under the
-cursor - or the nearest one on that line. A link that goes nowhere says
-why in the status (`no note titled X`, `no file x.rs`).
+## Link a note to code
 
-**Autocomplete.** Typing `[[` in the note editor (insert mode) lists
-note titles and workspace files, narrowing as you type: `Tab` / `Down`
-next, `S-Tab` / `Up` previous, `Enter` puts the pick in and closes the
-link with `]]` (stepping over a `]]` already there), `Esc` closes the
-list and stays in insert mode. The completion replaces the typed text
-as one edit (it is not undone separately by `u`).
+Write a file or a symbol between brackets: `[[src/main.rs]]`,
+`[[file.rs#symbol]]`, or `[[repo:path#symbol]]` with the indexed repo's
+name in front. After the `#` the list offers the file's symbols from the
+code index. A target that looks like a file name and matches no note is
+a code link; a note title always wins.
 
-## The Links section: backlinks and Related
+## Follow a link
 
-Under the detail, the **Links** section lists every line elsewhere that
-links to this note - `Alpha  L12: see [[Beta]] ...` - and then
-**Related**: the 8 notes and the 8 code chunks (from the coder index,
-`!index`) nearest this note by embedding, with their similarity. A
-code row names the symbol the chunk is (part of) - `method
-UserRepo.find  app/users.py:10-24` - and reads `path:start-end` for a
-chunk that is no symbol (a markdown or config window).
-`b` (from the list) focuses it; `j` / `k`
-move, `Enter` opens (a backlink: the source note with the cursor on the
-linking line; a related note: selected in the list; a code chunk: the
-Editor at its first line), `h` / `Esc` go back.
+From the list press `f` to follow the note's first link that resolves.
+In the detail put the cursor on a link and press `f` or `gf` (the
+nearest link on that line counts). A note opens at its heading; code
+opens in the Editor tab at the line declaring the symbol. A link that
+goes nowhere says why on the status line.
 
-Related refreshes a quarter-second after the cursor settles on a note,
-on a worker, and only while the embedder is resident - moving through
-the list never loads a model. Otherwise the section reads `related:
-embedder idle - press L to load`; `L` loads it (the bundled model) and
-Related appears once it is in memory. A disabled embedder says so.
+## See the notes that link here
 
-## The graph
+From the list press `b` to focus the Links section under the detail. It
+lists every line elsewhere that links to this note (`Alpha  L12: see
+[[Beta]]`), then Related notes and Related code. `j` and `k` move,
+`Enter` opens the linking note at that line, selects a related note, or
+opens a code chunk in the Editor. `h`, `b` or `Esc` goes back.
 
-`G` (from the list) shows the note's neighbourhood as an indented tree,
-two levels deep (`1` / `2` / `3` set the depth): the note in the centre
-(`* `), its links out (`-> `) and in (`<- `), and theirs, each with
-`(out N, in M)`. `@ ` is a repo hub note, `? ` a link to a note that
-doesn't exist (`(missing)`), and `# ` code - a `[[repo:path#symbol]]`
-target (`(line N)`, or `(not in the index)`), with its `uses`
-neighbours from the code index one level below it (`(uses)` / `(used
-by)`, ten each). `j` / `k` move, `Enter` selects a note in the list or
-opens a `#` row in the Editor at its line, `/` filters (rows whose
-title holds the text, and the rows leading to them; `Enter` keeps it,
-`Esc` clears), `Esc` / `G` go back. A terminal can't draw a force
-graph; this is the part of one you navigate by.
+## Load Related
 
-## Decision notes
+Related shows the 8 nearest notes and 8 nearest code chunks by meaning.
+It runs only while the embedder is in memory, so a fresh session reads
+`related: embedder idle - press L to load`. Press `L`, wait a moment,
+and Related fills in. Moving through the list never loads a model.
 
-`n` offers `decision` first (after `(blank)`): the built-in decision
-template -
+## See the link graph
 
-```
-# {{title}}
+Press `G` in the list: the note at the centre with its links out (`->`)
+and links in (`<-`), two levels deep. `@` marks a repo hub note, `?` a
+link to a note that does not exist, `#` code. `1`, `2` or `3` set the
+depth, `j` and `k` move, `Enter` selects a note or opens a code row in
+the Editor, `/` keeps the rows holding the text (`Enter` keeps it,
+`Esc` clears it). `Esc`, `G` or `q` goes back.
 
-## Context
+## Find a note by words
 
-## Options considered
+Press `/` and type. This is full text over titles, bodies, tags and
+categories, every word matched as a prefix, best match first with a
+snippet on each row. `Enter` or `Esc` leaves the prompt and lists every
+note again: the filter is not kept. On a store with no text index `/`
+filters on the title only.
 
-## Decision
+## Filter by tag or category
 
-## Consequences
+`t` filters by tag and `C` by category path (for example
+`work/projects`). The list narrows as you type; `Backspace` erases;
+`Enter` or `Esc` leaves the prompt and lists every note again.
 
-## Links
-{{links}}
-```
+## Search notes by meaning
 
-- tagged `decision`, filed under `[notes] decisions_category`
-(`decisions`). A template of yours titled `decision` (in the templates
-category) replaces the built-in. `{{links}}` expands to the code links
-the note is made for: the Editor's `<leader> t d` fills in the symbol
-under its cursor (and tags `repo:<name>`); from the command line:
+Press `s`, type the question, press `Enter`. The list shows the nearest
+notes first and the title says `(N hits)`; `Up` and `Down` walk the
+hits (`j` and `k` are text in the prompt), `Esc` goes back. It needs
+the embedder; a failure shows its reason in the title, never `0 hits`.
+For notes and code together use the workspace search modal
+(`<leader> f`, then `Tab` to Vector).
 
-```
-kludge notes add --title "Decision: one actor per adapter" \
-    --template decision --link kludge:crates/kludge-dap/src/manager.rs#run_actor
-```
+## Pin a note
 
-`kludge notes add --title <t> [--template <name>] [--link <l>]...
-[--tag <t>]... [--category <c>] [--body-file <f>|-]` makes one note
-and prints its id; `--body-file` replaces the template's text (`-`
-reads stdin; links the body lacks go under `## Links`). Through the
-server when one runs (its resident model embeds), else the store
-directly.
+`P` pins or unpins the selected note. Pinned notes sort first, then by
+category and update time.
 
-## Repo hub notes
+## Trash a note and restore it
 
-After an index run (`!index`, `kludge kg index`, the upgrade pass, a
-branch change) each indexed repo has a generated note, `repo: <name>`
-(category `repos`, tags `repo:<name>` and `generated`, `@ ` in the list
-and the graph): its languages, layout, entry points, dependencies
-(`depends on: [[repo: web]]` for another indexed repo the manifest
-names) and decisions (every note tagged `decision` and `repo:<name>`,
-newest first). Everything from its `## Notes` heading on is yours and
-kept across runs; **everything above it is rewritten** by the next run
-- an edit there, in the tab or in the vault file (whose front matter
-says `generated: true`), is overwritten. A repo that is no longer
-indexed leaves its note as it was.
+`d` moves the selected note to the trash at once, with no confirm. `T`
+opens the trash, newest first: `r` or `Enter` restores a note, `x`
+deletes it for good after a `y`. `Esc`, `T` or `q` goes back. Trashed
+notes are skipped by search and Related, and purged after 30 days:
+`[notes] trash_days = 30` (`0` never purges).
 
-## Trash
+## Start from a template
 
-`d` moves a note to the trash (the `notes/trash` table; its vector row
-is deleted, so search and Related skip it). `T` lists the trash, newest
-first: `r` / `Enter` restores (re-embedded), `x` purges for good (`y`
-confirms), `Esc` back. `[notes] trash_days = 30` purges notes trashed
-longer ago than that when the tab starts (`0` = never).
+Put notes in the category named by `[notes] templates` (default
+`templates`). With any present, `n` opens a picker: `(blank)`, the
+built-in `decision`, then your templates; `j` and `k` move, `Enter`
+creates the note, `Esc` cancels. In a template `{{date}}`, `{{time}}`
+and `{{title}}` expand to `YYYY-MM-DD`, `HH:MM` and the title. A
+template titled `Meeting {{date}}` names the new note; otherwise it
+starts as `Untitled`. Its tags carry over, its category does not.
 
-## Templates and the daily note
+## Write a decision note
 
-`[notes] templates = "templates"` names a category whose notes are
-templates (sub-categories count). `n` opens a picker: `(blank)` first,
-then `decision` (built in, unless you have your own - see Decision
-notes), then each template; `Enter` opens a new note made from
-it. `{{date}}` (`YYYY-MM-DD`), `{{time}}` (`HH:MM`) and `{{title}}`
-expand, in local time. A template whose title holds a placeholder
-(`Meeting {{date}}`) names the new note; otherwise it starts
-`Untitled`. Its tags carry over; its category does not.
+Choose `decision` in the template picker: sections Context, Options
+considered, Decision, Consequences and Links, tagged `decision` and
+filed under `[notes] decisions_category` (default `decisions`). A
+template of yours titled `decision` replaces it. From code, `<leader> t
+d` in the Editor opens one with the symbol under the cursor linked, and
+`<leader> t n` lists the notes linking that symbol.
 
-`<leader> d` opens today's note - title `YYYY-MM-DD`, category `Daily`
-- in the editor: the existing one, or a new one from the template
-titled `daily` (empty when there is none). A new one is saved with
-`:wq` like any note (closing it untouched saves nothing).
+## Open today's daily note
 
-## Import a folder
+Press `<leader> d` in the list. It opens the note titled `YYYY-MM-DD`
+in the `Daily` category, creating it from the template titled `daily`
+(empty when there is none). Save with `:wq`; closing it untouched saves
+nothing.
 
-`kludge notes import <dir> [--category-from-path] [--dry-run]`, or `I`
-in the list (a path prompt; `~` and paths relative to the session's
-directory work; always with the category from the folder path). Every
-`.md` / `.markdown` / `.txt` under the folder (hidden entries such as
-`.obsidian/` skipped) becomes a note:
+## Import a folder of markdown
 
-- the title from front matter, else the first `# ` heading (dropped
-  from the body), else the file name; a `.txt` is all body;
-- the category from front matter, else - with `--category-from-path` -
-  the folder path relative to the root (`a/b/c`);
-- tags and pinned from front matter;
-- images referenced by a relative path (`![alt](res/x.png)`, `%20`
-  escapes decoded) are stored as attachments and the reference becomes
-  `kludge://image/<id>`; a missing one stays as written, with a warning;
-- `[[links]]` are kept as written;
-- created / updated from the file's times.
+In the list press `I`, type the folder (`~` works), press `Enter`. Or
+from a shell
+`kludge notes import <dir> [--category-from-path] [--dry-run]`:
 
-The note remembers its file, so a re-import updates the notes from the
-same files instead of adding copies, and skips unchanged ones. The
-report, one line per file, then the summary:
-
-```
-  + Work/Projects/Plan.md -> The plan [Work/Projects]
-  ~ Ideas.md -> Ideas
-  - Work/empty.md: empty file
-  ! Work/Projects/Plan.md: image res/missing.png not found
-import /Users/me/export: 1 added, 1 updated, 1 skipped, 1 warning(s), 2 other file(s) ignored (54 ms; embedding 310 ms)
+```sh
+kludge notes import ~/vault --category-from-path
+kludge notes import ~/vault --dry-run    # plan and report, write nothing
 ```
 
-`--dry-run` plans and reports, writing nothing (no embedding either).
-The CLI writes the store directly whether a server runs or not; a running
-session shows the notes after `R`. Measured: 1,000 notes in 167 ms
-without embedding (debug build).
+The key always takes the category from the folder path. A re-import
+updates the same notes and skips unchanged ones, never duplicating. One
+line per file is reported, then a summary.
 
-## The vault folder
+## What an import reads
 
-`[notes] vault = "~/notes"` (empty = off) keeps every note as a file
-too, `<vault>/<category>/<slug>.md`:
+Every `.md`, `.markdown` and `.txt` under the folder becomes a note
+(hidden folders such as `.obsidian/` are skipped). The title comes from
+front matter, else the first `# ` heading, else the file name. Tags and
+`pinned` come from front matter, `[[links]]` are kept, and images with
+relative paths are stored as attachments.
 
-```markdown
----
-id: 3f2a9c1b0d4e5f60
-title: Groceries
-tags: [home]
-category: home/lists
-updated: 2026-10-09T12:00:00Z
----
+## Export notes
 
-milk
-```
+`E` asks for a directory and writes every note as `<slug>.md` there.
+`:export <path>` in the editor writes just that note.
 
-The sync goes both ways, on one worker thread per vault (shared by
-every session; none until a vault is set), after every save in kludge
-and on every change the file watcher sees (debounced). It compares each
-side with how it looked at the last sync:
+## Keep notes as files with the vault
 
-| note | file | the sync |
-| --- | --- | --- |
-| changed | unchanged | rewrites the file (moves it on a rename / category change) |
-| unchanged | changed | updates the note from the file |
-| changed | changed | a conflict: both kept - the file's text becomes a new note `<title> (disk)`, flagged `!` in the list and tagged `conflict`, and the note's text is written to the file |
-| unchanged | deleted | trashes the note |
-| edited since | deleted | writes the file again |
-| deleted / trashed | there | moves the file to `<vault>/.trash/` |
-| - | new file | a new note (category from its folder) |
+Set `[notes] vault = "~/notes"` and every note is also a file,
+`<vault>/<category>/<slug>.md`, its front matter holding an `id`. The
+sync runs both ways after each save and whenever a file changes. A
+changed note rewrites its file, a changed file updates its note, a
+file moved to another folder keeps its note and changes its category,
+a new file becomes a note. `R` in the list forces a sync.
 
-A file moved to another folder keeps its note (by the `id` in its front
-matter) and the note takes the folder as its category. A vault folder
-that has disappeared syncs nothing (it never trashes every note). The
-sync's status line (`vault: 2 written, 1 updated from disk`) shows in
-the tab.
+## When a note and its file both changed
 
-## Front-matter
+Both are kept: the file's text becomes a new note `<title> (disk)`,
+flagged `!` and tagged `conflict`, and the note's text is written back
+to the file. A deleted file trashes an unchanged note; a deleted note
+moves its file to `<vault>/.trash/`. A vault folder that has vanished
+syncs nothing.
 
-Optional YAML-lite block at the top of the body. Strict parser:
-`key: value`, no nesting. Round-trips through the inline editor;
-empty values clear the field.
+## Front matter
+
+A block at the top of the body, `key: value` lines, no nesting:
 
 ```markdown
 ---
@@ -298,80 +216,59 @@ category: work/projects/X
 tags: [urgent, side-project]
 pinned: true
 ---
-
-Body starts here…
 ```
 
-When front-matter is present it wins over the inferred `# Title`
-line.
+Front matter wins over the first `# Title` line; an empty value clears the
+field.
 
 ## Categories
 
-`category: work/projects/X` assigns a slash-delimited path. Notes
-sort in the list as `(pinned, category, updated_at)` so
-same-category entries cluster together. The category renders as
-a `[work/projects/X]` magenta prefix on each list row. `C` opens
-a substring filter against the path.
+`category: work/projects/X` files a note under a slash-delimited path.
+The list shows it as a `[work/projects/X]` prefix and sorts notes so a
+category clusters together. `C` filters on the path.
 
-## Image attachments
+## Images
 
-`i` prompts for a file path. The bytes (≤ 8MB) are stored under
-the sibling KV table `notes/images` keyed by a truncated sha256
-of the contents; metadata (id, kind, alt, width, height,
-bytes_len) goes onto the note's `attachments` field. A standard
-markdown reference `![alt](kludge://image/<id>)` is appended to
-the body — kludge parses these in `render_detail` and stacks each
-image in its own sub-rect (10 rows for the image + 1 row caption
-with alt · WxH · KB · mime).
+A note shows its images under the text. They arrive with a folder
+import (`I`), which stores each relative image as an attachment and
+rewrites the reference to `![alt](kludge://image/<id>)`. To move one,
+edit the note and move that line, which must stand alone. To remove one
+press `a` in the list, then the digit of the attachment (`0` is the
+first); any other key cancels. Images up to 8 MB are kept.
 
-To **reposition** an image, edit the note (`e`) and move the
-`![...](kludge://image/...)` line anywhere in the body. The line
-must stand alone (leading whitespace tolerated) — mid-paragraph
-refs fall through to plain text since `ratatui-image` can't share
-a Paragraph with text.
+## Repo hub notes
 
-`da` opens a digit prompt; pressing `0`-`9` removes the Nth
-attachment from the focused note (strips the matching body ref
-+ drops the cached protocol). Bytes stay in `notes/images` for
-now; a future GC sweep can clean orphans.
+Each indexed repo gets a generated note `repo: <name>` (category
+`repos`, shown with `@`): languages, layout, entry points, dependencies
+and its decision notes. Everything from its `## Notes` heading down is
+yours and kept; everything above is rewritten by the next index run or
+by `R` in the list. A repo no longer indexed keeps its note.
 
-## Search
+## Notes from the command line
 
-| Key   | Mode                                                  |
-| ----- | ----------------------------------------------------- |
-| `/`   | Substring on title (cheap, local)                     |
-| `t`   | Tag substring                                         |
-| `C`   | Category substring                                    |
-| `s`   | Vector search — type the query, `Enter` embeds it via the configured embedder and ranks by cosine similarity against `notes/items` (`Up` / `Down` move through the hits; `j` / `k` are query text) |
+```sh
+kludge notes ls [--category c] [-n 20]      # newest first
+kludge notes show <title|id> [--raw]        # a note rendered
+kludge notes search <query|-> [--related]   # words or meaning; - reads stdin
+kludge notes daily                          # today's note, or its template
+kludge notes links <title>                  # backlinks and code links
+kludge notes add --title <t> [--template <name>] [--link <l>]... \
+    [--tag <t>]... [--category <c>] [--body-file <f>|-]
+```
 
-Vector search needs the embedder (`[router.embeddings]`). Until `Enter`
-has run the query the title reads `search <q> (Enter searches)`; after
-it, `(N hits)` - or `(failed: <reason>)` with the same reason in the
-status line when the embed or the store failed (a disabled embedder, a
-timeout, notes embedded at another dimension: both dimensions named).
-A failure is never shown as `0 hits`.
+`ls`, `show`, `search`, `daily` and `links` only read. Every verb takes
+`--json` and exits 0, 1 or 2. `add` prints the new note's id; with
+`--template decision --link kludge:crates/x/src/lib.rs#run` it makes a
+decision note with that code link, and `--body-file` (`-` for stdin)
+replaces the template's text. If the vector side fails, `search`
+falls back to text matches and says so on stderr.
 
-A save whose embed fails keeps the editor open with your text, still
-unsaved: the status says `not saved: embed failed - <reason>; text
-kept`; fix the embedder and `:wq` again, or `:q!` to discard.
+## Notes settings
 
-For code and notes together, the workspace search modal's **Vector**
-mode (`<leader> f`, `Tab` twice) searches every indexed root's chunks
-and every note by meaning.
-
-## Persistence
-
-Everything (notes, attachments, vector embeddings) lives in
-`~/.kludge/kludge.db` via the shared `kludge-storage` SQLite
-backend (a pre-1.0 sled store is converted only by v6.0.1's
-`kludge migrate-sled`: this build refuses to start over one - see
-[db.md](db.md#upgrading-from-3x-the-migration-and-its-backup)). No notes-tab-specific schema versioning: the
-payload is serde-versioned with `#[serde(default)]` on each
-field so old rows load cleanly when the schema grows.
-
-Tables: `notes/items` (the notes: id + embedding + the note as JSON,
-including `source_path` for an imported note and `conflict` for a vault
-`(disk)` copy), `notes/images` (attachment bytes), `notes/trash`
-(trashed notes, with when) and `notes/vault` (the vault sync's record
-per note: path, file hash, `updated_at`, title, category - keyed by the
-vault folder, so pointing `[notes] vault` elsewhere starts fresh).
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `[notes] vault` | empty (off) | A folder kept in step with the notes, one `.md` per note |
+| `[notes] templates` | `templates` | The category whose notes are templates |
+| `[notes] decisions_category` | `decisions` | Where decision notes are filed |
+| `[notes] trash_days` | `30` | Trashed notes older than this are purged at start; `0` never |
+| `[ui] markdown_viewer` | `mdx` | What `O` opens a note in |

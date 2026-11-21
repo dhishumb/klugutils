@@ -92,7 +92,7 @@ pub(crate) fn check_text_with(
 }
 
 /// The `add` syntax, for errors.
-const VALKEY_ADD_USAGE: &str = "cloud valkey add <name> --aws|--manual --host <h> [--port <p>] [--user <u>] [--password-stdin] [--iam [--cache <name>] [--serverless]] [--tls|--no-tls] [--timeout <ms>] [--db <n>], or add <name> <url> [--aws|--manual] [--iam [--cache <name>] [--serverless]]";
+pub(crate) const VALKEY_ADD_USAGE: &str = "cloud valkey add <name> --aws|--manual --host <h> [--port <p>] [--user <u>] [--password-stdin] [--iam [--cache <name>] [--serverless]] [--tls|--no-tls] [--timeout <ms>] [--db <n>], or add <name> <url> [--aws|--manual] [--iam [--cache <name>] [--serverless]]";
 
 /// `kludge cloud valkey add <name> ...`: the connection the flags (or the
 /// URL) describe. `read_stdin` gives the password for `--password-stdin`.

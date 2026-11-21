@@ -403,11 +403,15 @@ fn the_picker_needs_a_saved_request_and_the_help_names_it() {
     keys(&mut t, "n");
     assert!(t.popup.is_none());
     use kludge_tab_api::Tab;
-    assert!(t.hints().iter().any(|(k, _)| *k == "n"));
+    assert!(
+        t.hint_row()
+            .iter()
+            .any(|(k, _)| k.split(" / ").any(|p| p == "n"))
+    );
     assert!(
         t.help_sections()
             .iter()
-            .any(|s| s.title == "HTTP - entries")
+            .any(|s| s.title == "HTTP - entries (n)")
     );
 }
 

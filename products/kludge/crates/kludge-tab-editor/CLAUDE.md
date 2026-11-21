@@ -6,46 +6,50 @@ line-number gutter. Inherits the host terminal's palette — no
 painted background — so it blends with whatever theme you're
 running.
 
+## Keys
+
+The user keys live in one place: `src/help.rs` - one
+`kludge_tab_api::HelpTable` per state (`EDITOR_TABLES`: normal mode
+first, then insert / completion / visual / block / search / the `:`
+line, the normal-mode topics - buffers, splits, folding, the vim
+groups, LSP, git, agent, notes, ship, search, `:set` options,
+workspaces, other tabs, debug, breakpoints, debug sets - then the
+empty state, the explorer, the tree prompts, the preview, the picker,
+the rename prompt, the popup, the confirm, code actions and the debug
+panel's pickers and panes). `help_sections`, `hints`, `hint_row` and
+`help_here` are derived from them; `EditorTab::here` returns the
+focused state's table. The generated reference is
+[`docs/guides/keys.md#editor`](../../docs/guides/keys.md#editor). Don't
+write key tables in this file: change a row in `help.rs`, then re-bless
+`keys.md`. The which-key sheets (`LEADER_TREE`, `EXPLORER_LEADER_TREE`,
+`LEADER_GROUPS`, `Z_TREE`, `goto::G_TREE`) stay exact chord lists with
+short labels.
+
 ## Buffers (top bar)
 
-The strip across the top lists every open buffer with its index,
-file name, and a `+` dirty marker. The active pane's buffer is
-highlighted.
+The strip across the top lists every open buffer with its index (from
+0, the number `:b N` takes), file name, and a `+` dirty marker. The
+active pane's buffer is highlighted.
 
-| Key                       | Action                                  |
-| ------------------------- | --------------------------------------- |
-| vim motions               | `h j k l w b e 0 $ gg G` via edtui, plus counts / operators / text objects / `.` — see "Vim motions" below |
-| `i` / `a` / `o`           | Enter insert mode                       |
-| `Esc`                     | Insert/visual → normal                  |
-| `:w` / `:q` / `:wq` / `:x`| Save / close / save+close               |
-| `:open`                   | Hand off to `$EDITOR` (saves first)     |
-| `:e!` / `:edit!`          | Reload the file from disk, dropping unsaved edits (`Buffer::reload_from_disk`) |
-| `:e` / `:edit` (no path)  | vim's: reload the file when the buffer is clean; dirty -> `<name> has unsaved edits: :e! reloads, :w writes` (`edit_reload`) |
-| `ZZ` / `ZQ`               | Save+close / discard+close              |
-| `:e <path>`               | Open a file (or focus if already open; creates if missing) |
-| `:enew` / `:new`          | Empty unnamed scratch buffer (`:w <path>` to save) |
-| `:w <path>`               | Save-as: rename buffer to `<path>` and write |
-| `:bn` / `:bp` / `Tab` / `S-Tab` | Cycle the active pane through the buffer list |
-| `:b <n>` / `:b <name>`    | Switch active pane to buffer N (or partial path) |
-| `:q` / `:bd`              | Close the active **buffer** (pane stays open showing the next buffer). Last buffer → editor goes empty. |
-| `:q!` / `:bd!`            | Force close — discard unsaved changes  |
-| `:wq` / `:x`              | Save then close active buffer           |
-| `:close` / `:close!`      | Close the active **pane** (buffer kept "hidden" — `:b N` brings it back) |
-| `:bdl` / `:bdr` / `:bdo`  | Close all buffers to the left / right / except active |
-| `:wa` / `:wall`           | Write every dirty file buffer the tab holds, in a pane or not, each through `Buffer::write_file` (the `:w` path: save rules, shared-store publish, format on save); scratch buffers are skipped. One status line: `wrote 3 files`, `nothing to write`, `wrote 2 files, skipped 1 scratch`; a failure doesn't stop the rest: `wrote 2, failed 1: <name>: <error>` (Error) (`all_buffers.rs`) |
-| `:wqa` / `:xa` (`:wqall` / `:xall`) | `:wa`, then - only when every write landed and no dirty scratch is left - close every buffer as `:q` closes one (an edit session ends with 0) |
-| `:qa` / `:qall`           | Close every buffer when none is dirty, else refuse: `2 buffers have unsaved edits: :wqa writes, :qa! discards` |
-| `:qa!` / `:qall!`         | Close every buffer, discarding (an edit session ends with 0, like `:q!`; outside one the text stays in the shared store, as with `:q!`) |
-| `:cq` / `:cquit`          | Edit session only (`kludge <file>`): close every buffer without saving and end the session with exit code 1, so the commit that started kludge as its editor aborts; elsewhere a status line says so and nothing closes |
-| Append `!`                | Force form for any of the above (`bdl!`, `bdr!`, `bdo!`) |
-| `K` (normal)              | LSP hover at the cursor                 |
-| `<leader> r d` (normal)   | LSP go-to-definition                    |
-| `<leader> a` (normal)     | LSP code-actions popup                  |
-| `<leader> i` (normal)     | Focus the chat input (since `i` is captured as insert mode) |
-| `Up` / `Down` (popup open)| Navigate completion / code-actions popup |
-| `Enter` (popup open)      | Accept selected item                    |
-| `Esc` (popup open)        | Dismiss popup                           |
-| `(` / `,` (insert)        | Auto-trigger LSP signature help         |
+- `:e` / `:edit` with no path is vim's reload: refused on a dirty buffer
+  (`<name> has unsaved edits: :e! reloads, :w writes`, `edit_reload`);
+  `:e!` / `:edit!` is `Buffer::reload_from_disk`. `:w <path>` /
+  `:saveas <path>` retarget the buffer and write.
+- `:q` / `:bd` close the active **buffer** (the pane stays, showing the
+  next); `:close` closes the **pane** (the buffer stays in the list).
+- Every-buffer commands (`all_buffers.rs`): `:wa` / `:wall` write every
+  dirty file buffer through `Buffer::write_file` (the `:w` path: save
+  rules, shared-store publish, format on save), scratch skipped; one
+  status line (`wrote 3 files`, `nothing to write`, `wrote 2 files,
+  skipped 1 scratch`; a failure doesn't stop the rest: `wrote 2, failed
+  1: <name>: <error>`). `:wqa` / `:xa` (`:wqall` / `:xall`): `:wa`, then
+  - only when every write landed and no dirty scratch is left - close
+  every buffer as `:q` does (an edit session ends with 0). `:qa`
+  refuses while any buffer is dirty (`2 buffers have unsaved edits: :wqa
+  writes, :qa! discards`); `:qa!` discards (outside an edit session the
+  text stays in the shared store, as with `:q!`). `:cq` / `:cquit`:
+  edit session only (`quit_with_error`, exit 1); elsewhere a status line
+  says so and nothing closes.
 
 ## Modeline
 
@@ -76,23 +80,32 @@ search-backward motion.
 
 ## Splits (recursive)
 
-| Key                       | Action                                  |
-| ------------------------- | --------------------------------------- |
-| `:sp [path]`              | Horizontal split (top / bottom)         |
-| `:vsp [path]`             | Vertical split (left / right)           |
-| `:only`                   | Close all panes except the active one   |
-| `<leader> h/j/k/l`        | Geometric pane focus (leader = `space` by default; configurable) |
-| `<leader> Tab` / `<leader> S-Tab` | Depth-first cycle through **panes** (works in maximized too) |
-| `<leader> n` / `<leader> b` | Same as above (next / previous pane; `<leader> p` is the profile picker, as in every tab) |
-| `Shift + ←/→/↑/↓`         | Resize the nearest matching ancestor divider by 5% |
-| `<leader> z`              | Toggle maximize the active pane         |
-| `<leader> 1..9`           | Jump to top-level kludge tab N. Editor state (open buffers, splits, explorer, workspace) is kept — switching back returns you exactly where you were. |
-| `<leader> <leader> e/g/h/c/n/s/f` | The global tab group: bring Editor / Git / HTTP / Cloud / Notes / Settings / Files forward (`leader_tab_pending`, then `GlobalChord::of_tab_code` -> `TabAction::ActivateTab`; the leader again keeps the group, anything else cancels). Also from the explorer sidebar. The top-level sheet shows it as a `+tab` row; the group's sheet is `kludge_tab_api::tab_sheet` |
-| `<leader> <leader> q`     | Quit: `of_tab_code('q')` -> `GlobalChord::Quit` -> `TabAction::RequestQuit`; the shell asks (naming `Tab::unsaved_buffers` = `unsaved_buffer_names`: the dirty buffers, a file's name or a scratch's `[label]`), or in an edit session calls `quit_all` (`:qa`). Test: `daily_tests::the_double_leader_is_the_tab_group`, `all_buffers_tests::unsaved_buffers_name_the_dirty_files_and_scratches` |
+Pane focus is geometric (`move_focus`); `<leader> Tab` / `n` and
+`<leader> S-Tab` / `b` cycle depth-first (`cycle_pane`, works while
+maximized); `Shift + arrows` move the nearest matching ancestor
+divider by 5% (`resize_active`). `<leader> 1..9` keeps the editor's
+state.
 
-`<leader>` only intercepts in NORMAL mode and only when followed by
-a leader-aware key (`h/j/k/l/z`, the leader itself for the tab group);
-single-pane usage of `<space>` motion is preserved. Configure via:
+- `<leader> <leader> e/g/h/c/n/s/f`: the global tab group
+  (`leader_tab_pending`, then `GlobalChord::of_tab_code` ->
+  `TabAction::ActivateTab`; the leader again keeps the group, anything
+  else cancels). Also from the explorer sidebar. The top-level sheet
+  shows it as a `+tab` row; the group's sheet is
+  `kludge_tab_api::tab_sheet`.
+- `<leader> <leader> q`: `of_tab_code('q')` -> `GlobalChord::Quit` ->
+  `TabAction::RequestQuit`; the shell asks (naming `Tab::unsaved_buffers`
+  = `unsaved_buffer_names`: the dirty buffers, a file's name or a
+  scratch's `[label]`), or in an edit session calls `quit_all` (`:qa`).
+  Tests: `daily_tests::the_double_leader_is_the_tab_group`,
+  `all_buffers_tests::unsaved_buffers_name_the_dirty_files_and_scratches`.
+
+The leader arms in normal mode, in a settled visual mode (the
+selection chords `t a` / `t t` / `t c`), after a bare count (`5
+<leader> =`: `Buffer::take_count` into `pending_count`), from the
+explorer, the preview and a focused debug pane; `handle_leader_key`
+acts on the whole `LEADER_TREE`. While a count / operator / find is
+pending (`Buffer::awaiting_key`) the leader is a plain key, so
+`f<Space>` finds a space. Configure via:
 
 ```toml
 [editor]
@@ -125,18 +138,7 @@ when `[editor] fold_gutter`), number.
 
 ## Folding
 
-| Key         | Action                                                       |
-| ----------- | ------------------------------------------------------------ |
-| `za`        | Toggle the innermost fold at the cursor                      |
-| `zo` / `zc` | Open / close it; `zc` on a line in no fold sets a status note |
-| `zR` / `zM` | Open all / close all                                         |
-| `zj` / `zk` | Next / previous fold header, open or closed — only headers on screen, so after `zM` one hop per top-level fold |
-| `zJ` / `zK` | Next / previous *closed* fold header                         |
-| `zv`        | Open every fold around the cursor (its own header's too)     |
-| `]z` / `[z` | Last line / header of the innermost open fold around the cursor (the old `zj`/`zk` edge moves) |
-| `zz` / `zt` / `zb` | Scroll the cursor line to centre / top / bottom (every buffer, not just this tab) |
-
-`z` then anything else cancels; `Esc` too. The chord lives in
+The keys are `help.rs` `FOLDING`. `z` then anything else cancels; `Esc` too. The chord lives in
 `kludge-buffer` (`vim.rs`), and the tab reports it to the which-key
 sheet from `Tab::which_key` (`z_sheet`, rows in `Z_TREE`, kept equal to
 `kludge_buffer::vim::Z_KEYS` by `z_level_lists_fold_and_scroll_keys`).
@@ -168,36 +170,24 @@ Implemented in `kludge-buffer` (`vim.rs` grammar) over edtui actions
 (`vendor/edtui/src/actions/kludge.rs`), so every vim-style box gets
 them, not just this tab.
 
-| Group        | Keys |
-| ------------ | ---- |
-| Counts       | `{n}` before any motion or operator (`5j` `3w` `2dd` `4x` `3>>`); `{n}G` / `{n}gg` go to line n. One undo step. |
-| Find in line | `f` `t` `F` `T` + char, `;` / `,`; as an operator target too (`dt)`, `cf,`) |
-| WORD motions | `W` `B` `E`, `ge` (and `gE`), `^` |
-| Screen       | `H` `M` `L`; `zz` `zt` `zb` |
-| Operators    | `d` / `c` / `y` / `>` / `<` + motion (`dw` `de` `db` `d$` `d0` `dG` `dgg` `dj` `dk` …); `dd` `cc` `yy` `>>` `<<`; `C` = `c$`, `s` = `cl`, `S` = `cc`, `Y` = `yy`, `D` = `d$` |
-| Text objects | `i` / `a` + `w` `W` `"` `'` `` ` `` `(` `)` `b` `{` `}` `B` `[` `]` `<` `>` after `d` / `c` / `y` and in visual mode |
-| Repeat       | `.` — the last change's keys, inserted text included; `3.` overrides the count |
-| Search word  | `*` / `#` (whole word); `n` / `N` continue, backward after `#` |
-| Indent       | `>>` / `<<` with a count, visual `>` / `<`; one `tab_width` of spaces, a tab in a tab-indented file |
-| Small edits  | `r{c}` (`3rx`), `~` (`3~`), `P`, `J` (vim join, one space) / `gJ` (no space) |
-| Case         | `gu` / `gU` / `g~` + motion / object (`gUiw` `gu3w` `g~ip`), `guu` `gUU` `g~~` (`3gUU`, `gugu`), visual `u` `U` `~`; one undo step, `.` repeats |
-| Go to        | `gd` definition, `gD` declaration, `gy` type definition, `gr` references (see "Go to" below); `gf` the file under the cursor, `gx` the URL under the cursor |
-| Redo         | `U` (Helix-style; vim's line-undo `U` is dropped). `Ctrl+R` still works if it gets through. |
-| Comments     | `gcc` (`3gcc`), `gc{motion}` (`gc3j` `gcip` `gcG`), visual `gc`; the syntax by grammar, extension, then file name (`Jenkinsfile` `//`, `Dockerfile` / `Makefile` / `.env` `#`); none -> `no comment syntax for <file>` in the modeline. List: `kludge-buffer` CLAUDE.md. Tests: `daily_tests::gcc_*`, kludge-core `app::editor_comment_tests` (through the shell: `3gcc` is a count, not a tab jump) |
-| Surround     | `ys{motion}{char}`, `yss{char}`, `cs{old}{new}`, `ds{char}`, visual `S{char}`; `t` / `<` take a tag |
-| More objects | `ip` / `ap`, `it` / `at`, `ia` / `aa` (kludge-buffer `textobj.rs`) |
-| Substitute   | `:s` `:%s` `:'<,'>s` `:N,Ms`, flags `g c i` (`c` asks `y/n/a/q/l`) |
-| Registers    | `"a` `"A` `"0` `"_` `"+` `"*`; `:reg`. One store for every buffer in the tab (`EditorTab::registers`, handed out by `prep`) |
-| Macros       | `q{a-z}` ... `q`, `@{a-z}` (`3@a`), `@@` |
-| Marks        | `m{a-z}` buffer-local; `m{A-Z}` global, kept in `global_marks` and the workspace blob (`WorkspaceData::marks`); `'x` / `` `x ``; `''` |
-| Diagnostics  | `]d` / `[d` (wrapping), `gl` the line's float |
-| Hunks        | `]c` / `[c` (wrapping; the host sets the rows) |
-| Reselect, last insert, changelist | `gv`, `gi`, `g;` / `g,` (`3g;`) |
-| Matching     | `%` bracket (from before one: the first on the line), quote, `{n}%` |
-| Reindent, reflow | `={motion}` `==` visual `=`; `gq{motion}` `gqq` `gqgq` visual `gq` (`textwidth`) |
-| Line ex      | `:g` / `:g!` / `:v` with `d` / `s` / `norm`, `:norm`, `:sort[!] [u] [n] [i]` |
-| Increment    | `<leader> =` / `<leader> -` (the tab's chord over `Buffer::increment`) |
-| Snippets     | insert: `Tab` / `S-Tab` between placeholders while a snippet session is live |
+The keys are `help.rs`' `VIM_*` tables, `NORMAL`, `VISUAL` and
+`BLOCK`. Notes for contributors:
+
+- Redo is `U` (Helix-style; vim's line-undo `U` is dropped). edtui
+  still binds `Ctrl+R` (redo in normal and insert mode, find-previous in
+  search); it is not a kludge key and the help leaves it out.
+- Comments (`gcc`, `gc{motion}`, visual `gc`): the syntax by grammar,
+  extension, then file name (`Jenkinsfile` `//`, `Dockerfile` /
+  `Makefile` / `.env` `#`); none -> `no comment syntax for <file>` in
+  the modeline. List: `kludge-buffer` CLAUDE.md. Tests:
+  `daily_tests::gcc_*`, kludge-core `app::editor_comment_tests`
+  (through the shell: `3gcc` is a count, not a tab jump).
+- More objects (`ip` / `ap`, `it` / `at`, `ia` / `aa`): kludge-buffer
+  `textobj.rs`. Registers are one store for every buffer in the tab
+  (`EditorTab::registers`, handed out by `prep`); global marks live in
+  `global_marks` and the workspace blob (`WorkspaceData::marks`).
+- `]c` / `[c`: the host sets the hunk rows (`Buffer::set_hunk_rows`).
+  `<leader> =` / `-` is the tab's chord over `Buffer::increment`.
 
 `K` (hover), `:`, `Z` (`ZZ` / `ZQ`) and the leader chords are
 unchanged. While a count / operator / find is pending the tab doesn't
@@ -207,19 +197,11 @@ leader.
 
 ## Daily-driver: LSP group, jump list, block mode (`src/daily.rs`)
 
-| Key | Action |
-| --- | --- |
-| `<leader> r n` | Rename: `rename_prompt` (status line, prefilled with `Buffer::word_under_cursor`), `Enter` -> `Buffer::request_rename` |
-| `<leader> r r` / `gr` | References -> the location picker (`lsp_ui::Picker`) |
-| `<leader> r f` | Format (`Buffer::request_format`; applied in the buffer, one undo) |
-| `<leader> r d` / `gd` | Go to definition (was `<leader> d`, which is the debug group now) |
-| `gD` | Go to declaration (the definition on a server without declarations) |
-| `<leader> r t` / `gy` | Go to the type definition |
-| `<leader> r i` | Implementations: one jumps, several open the picker |
-| `<leader> r s` / `<leader> r w` | Document / workspace symbols picker |
-| `<leader> r l` | Diagnostics of every open buffer in the picker |
-| `<leader> v` | Visual block (`Buffer::start_block`) |
-| `<leader> [` / `<leader> ]` | Jump list back / forward |
+The keys are `help.rs` `LSP`, `LSP_EXTRAS`, `PICKER`, `RENAME` and
+`BLOCK`. Rename: `rename_prompt` (status line, prefilled with
+`Buffer::word_under_cursor`), `Enter` -> `Buffer::request_rename`;
+references / symbols / diagnostics go to the location picker
+(`lsp_ui::Picker`); `<leader> v` is `Buffer::start_block`.
 
 - **Answers drain in `Tab::poll`** (`poll_lsp_answers` ->
   `Buffer::poll_lsp_requests`, and every buffer's `refresh_lsp`:
@@ -284,9 +266,8 @@ leader.
 - **Editing aids**: `prep(buf, ..)` gives every buffer the shared
   registers, `[editor] auto_indent` / `auto_pairs` and
   `format_on_save.applies_to(ext)`; `config_changed` re-applies it.
-- Here tables: `EDITOR_LSP_PICKER_HERE`, `EDITOR_RENAME_HERE`,
-  `EDITOR_BLOCK_HERE`; `LEADER_TREE` / `LEADER_GROUPS` have the `r`
-  group, `v`, `[`, `]` (the `r` level is `leader_r_pending`).
+- `LEADER_TREE` / `LEADER_GROUPS` have the `r` group, `v`, `[`, `]`
+  (the `r` level is `leader_r_pending`).
 - Tests: `daily_tests` - project replace on an open dirty buffer and an
   unopened file (undo per buffer), rename / references / formatting /
   symbols / `format_on_save` list / diagnostics + `]d` against a fake
@@ -312,20 +293,24 @@ leader.
 
 ## Editor pass 2 (`src/pass2.rs`, `src/gutter_git.rs`)
 
-| Key | Action |
-| --- | --- |
-| `]c` / `[c` | Next / previous git hunk, wrapping (`Buffer::set_hunk_rows`, the grammar's `Command::HunkJump`) |
-| `<leader> g s` / `g r` / `g p` | Stage the hunk under the cursor / reset it to the index (asks `y` / `n`: `Confirm::ResetHunk`, one undo step through `edit_path`) / preview it in the popup |
-| `<leader> g b` / `g l` | Blame the line on the status line (`author  date  summary  sha`) / toggle the cursor line's blame as end-of-line text (`Buffer::set_eol_note`) |
-| `<leader> r h` / `r v` / `r e` / `r m` | Toggle inlay hints / the diagnostic text, the line's diagnostics float, this project's recent files |
-| `gl` | The diagnostics float (`Buffer::take_diag_float_request` after the key) |
-| `<leader> ,` | Buffer picker, last used first (`mru`, kept by `track_mru` in `poll`) |
-| `<leader> =` / `<leader> -` | `Buffer::increment(+/-n)`; a count typed before the leader is stashed (`pending_count`, `Buffer::take_count`) |
-| `<leader> t c` / `t f` | Auto comments (the function / type at the cursor or the selection / the whole file) through the tab's `OneShotAgent`; the reply's diff in the popup, `y` applies (one undo, refused when the buffer moved since), `n` discards |
-| `<leader> t a` / `t t` (visual) | `TabAction::AttachToChat` / `TabAction::SendToTerminal` with `Buffer::selection_text`; the leader arms in visual mode (`is_visual_settled`) |
-| `a` / `r` / `d` / `y` (file tree) | New file or directory / rename (`Buffer::retarget` for open buffers, the shared doc moves, LSP close + open) / delete (`trash` on `PATH`, else remove; its buffers close: `close_buffer_at`) / copy the path (`tree_prompt`, drawn on the status line) |
-| `:colorscheme <name>` | `kludge_buffer::syntax::theme_named`, every buffer `set_theme` |
-| `:set tt` / `nott`, `:set lsp`, `:set so=N` / `cuc` / `bri` | Trim on save; leave plain mode (`leave_plain_active`); scrolloff / cursor column / breakindent (the last three in `apply_decoration_set`) |
+The keys are `help.rs` `GIT`, `LSP_EXTRAS`, `AGENT`, `EXPLORER`,
+`TREE_NAME` / `TREE_DELETE`, `OPTIONS`, `POPUP` and `CONFIRM`. Where
+they land: `]c` / `[c` the grammar's `Command::HunkJump`; `<leader> g
+r` asks through `Confirm::ResetHunk` (one undo step through
+`edit_path`); `<leader> g l` is `Buffer::set_eol_note`; `gl` is
+`Buffer::take_diag_float_request` after the key; `<leader> ,` reads
+`mru` (kept by `track_mru` in `poll`); `<leader> t c` / `t f` go
+through the tab's `OneShotAgent` (the diff in the popup, `y` refused
+when the buffer moved since); `<leader> t a` / `t t` post
+`TabAction::AttachToChat` / `SendToTerminal` with
+`Buffer::selection_text` (the leader arms in visual mode:
+`is_visual_settled`); the tree's `r` retargets open buffers
+(`Buffer::retarget`, the shared doc moves, LSP close + open), `d` uses
+`trash` on `PATH` else removes and closes its buffers
+(`close_buffer_at`); `:colorscheme` is
+`kludge_buffer::syntax::theme_named`; `:set lsp` is
+`leave_plain_active`; `so` / `cuc` / `bri` go through
+`apply_decoration_set`.
 
 - **Git** shells out like the Git tab (never libgit2), on one worker
   thread per tab, `kludge-editor-git` (`GitWorker`: started on the first
@@ -348,8 +333,8 @@ leader.
   (`PopupKind::CommentPreview`). It owns every key (checked first in
   `handle_event`): `q` / `Esc` close, in the comment preview `y` / `n`
   (only with nothing selected - visual `y` still yanks), everything else
-  is the viewer's. Drawn last, `overlay::clear`ed. Here:
-  `EDITOR_POPUP_HERE`; glyph screen `editor:popup`.
+  is the viewer's. Drawn last, `overlay::clear`ed. Here: `POPUP`;
+  glyph screen `editor:popup`.
 - **Per buffer** in `render_leaf`: plain mode drops bracket colours and
   hints; an `.editorconfig` `tab_width` / `indent_size` sets the render
   tab width (and so `>>`). `prep_buffer` hands every buffer the theme,
@@ -364,12 +349,9 @@ leader.
   The prompt names the language and its doc convention, the code and 10
   lines either side; `strip_fences` takes the code block out of the
   reply; the job drains in `poll_comment`.
-- Here tables: `EDITOR_POPUP_HERE`, `EDITOR_TREE_PROMPT_HERE`, new rows
-  in `EDITOR_NORMAL_HERE` / `EDITOR_VISUAL_HERE` / `EDITOR_INSERT_HERE`
-  (snippet `Tab`) / `EDITOR_EXPLORER_HERE`; `LEADER_TREE` has `,` `=`
-  `-` `g s/r/p/b/l` `r h/v/e/m` `t c/f/a/t/p`, `LEADER_GROUPS` `g` (the
-  level is `leader_g_pending`). `t p` is the ship pipeline through a PR
-  (`TabAction::ShipPipeline`, was `t S`).
+- `LEADER_TREE` has `,` `=` `-` `g s/r/p/b/l` `r h/v/e/m` `t
+  c/f/a/t/p`, `LEADER_GROUPS` `g` (the level is `leader_g_pending`).
+  `t p` is the ship pipeline through a PR (`TabAction::ShipPipeline`).
 - Tests: `pass2_tests` (git signs / `]c` / stage / reset / blame /
   `g l` against a fixture repo, the worker thread's name; no repo -> no
   signs; inlay hints + diagnostic text + the float against a fake
@@ -384,12 +366,14 @@ leader.
 
 ## Notes about the code (`src/note_links.rs`, K2)
 
-| Key | Action |
-| --- | --- |
-| `<leader> t d` | A decision note for the symbol under the cursor: `TabAction::OpenTabAt { "Notes", "new:decision:<repo>:<path>#<symbol>" }` (`code_links::decision_target`) |
-| `<leader> t n` | The notes linking the symbol (then its file) in the `lsp_ui::Picker` (`title  (line n)`); `Enter` -> `OpenTabAt { "Notes", "note:<id>:<line>" }` |
-| `<leader> t w` | `!why` on the symbol under the cursor (K3): `TabAction::RunChatCommand("!why <repo>:<path>#<qualname>")` (`why.rs`; the file when none) - the shell runs it on this session's chat view, which prints the card |
-| `[editor] note_links` | `N notes`, dim, at the end of every linked definition line (`Buffer::set_eol_notes`) |
+The keys are `help.rs` `NOTES`. `<leader> t d` posts
+`TabAction::OpenTabAt { "Notes", "new:decision:<repo>:<path>#<symbol>" }`
+(`code_links::decision_target`); `<leader> t n` fills the
+`lsp_ui::Picker` (`title  (line n)`), `Enter` -> `OpenTabAt { "Notes",
+"note:<id>:<line>" }`; `<leader> t w` posts
+`TabAction::RunChatCommand("!why <repo>:<path>#<qualname>")` (`why.rs`;
+the file when none), run on this session's chat view; `[editor]
+note_links` draws `N notes` through `Buffer::set_eol_notes`.
 
 - **The code here** (`code_here`, on the key press): the repo root is
   `current_project_root` when the file is under it, else the nearest
@@ -422,8 +406,7 @@ leader.
   `blame_seen` re-applies the notes. Not recomputed on edits: on open and after a rebuild only.
   `config_changed` -> `set_note_links`. Never in `render`.
 - Rows: `LEADER_TREE` `t d` / `t n` / `t w`, `LEADER_GROUPS` `t` =
-  `test / notes`, `EDITOR_NORMAL_HERE` `<leader> t d` / `<leader> t n` /
-  `<leader> t w`, the help section `Editor - notes about the code`.
+  `test / notes`, the table `NOTES` (`Editor - notes about the code`).
   `t w` lives in `why.rs` (`why_here`, over `note_links::code_here`);
   test `why::tests::t_w_runs_why_on_the_symbol`.
 - Tests (`note_links::tests`): `the_enclosing_symbol_prefers_the_method`,
@@ -468,17 +451,13 @@ editor and the Notes editor keep the plain look.
 
 ### `:set`
 
-| Argument                     | Effect                                            |
-| ---------------------------- | ------------------------------------------------- |
-| `list` / `nolist`            | Glyphs off, or back to what `[editor]` configured — **both** `render_whitespace` and `indent_guides`. With `indent_guides = false`, `list` leaves the guides off; `ig` is how you turn them on. |
-| `ws=<mode>` (`renderwhitespace=`) | `none`/`boundary`/`trailing`/`selection`/`all`, and this becomes what `list` restores |
-| `cul` / `nocul`              | Cursor-line band (`cursorline`)                   |
-| `ig` / `noig`                | Indent guides (`indentguides`)                    |
-| `tws` / `notws`              | Trailing-whitespace tint (`trailingwhitespace`)   |
-| `bp` / `nobp`                | Bracket-pair colours (`bracketpairs`)             |
-| `cc=80,120` / `cc=`          | Ruler columns / clear them (`colorcolumn=`)       |
-| `ts=N`                       | Tab width, 1..16 (`tabstop=`)                     |
-| `wrap` / `nowrap`            | Wrap long lines / scroll horizontally             |
+The options are `help.rs` `OPTIONS`. `list` restores **both**
+`render_whitespace` and `indent_guides` from `[editor]` (with
+`indent_guides = false` it leaves the guides off; `ig` turns them on);
+`ws=<mode>` also becomes what `list` restores. Long forms:
+`renderwhitespace=` `cursorline` `indentguides` `trailingwhitespace`
+`bracketpairs` `colorcolumn=` `tabstop=` `scrolloff=` `cursorcolumn`
+`breakindent`.
 
 Unknown arguments report `:set <arg> unknown`; a recognised option with
 a bad value reports its own error and leaves the options untouched.
@@ -491,23 +470,8 @@ what the tests drive.
 rooted at the current working directory. `:Lex <path>` roots the
 tree elsewhere.
 
-| Key                 | Action                                  |
-| ------------------- | --------------------------------------- |
-| `<leader> e`        | Toggle the explorer (focuses it on open) |
-| `<leader> h`        | Focus explorer from the leftmost pane   |
-| `<leader> l`        | Leave explorer → focus first pane       |
-| `Esc` (in explorer) | Same as `<leader> l` (with no buffer open the explorer keeps the keys) |
-| `j` / `k`           | Move cursor in the tree                 |
-| `l` / `o` / `Enter` | Open file (in active pane), or expand dir |
-| `h`                 | Collapse dir, or move to parent         |
-| `g` / `G`           | Top / bottom of tree                    |
-| `u`                 | Refresh tree from disk (was `R`; `r` is rename) |
-| `.`                 | Toggle hidden files                     |
-| `a`                 | New file in the selected directory (trailing `/`: a directory); a file opens |
-| `r`                 | Rename; open buffers of the file (or under a renamed directory) follow |
-| `d`                 | Delete after `y` (`trash` when on `PATH`, else removed); its buffers close |
-| `y`                 | Copy the path                            |
-| `Shift + ←/→`       | Resize sidebar (12..80 columns)         |
+The keys are `help.rs` `EXPLORER` (and `TREE_NAME` / `TREE_DELETE` for
+its prompts). Resizing is 12..80 columns.
 
 The tree expands inline (`+` closed, `-` open). Multiple directories
 can be open at once; collapse with `h` or `Enter` on an open dir.
@@ -527,8 +491,8 @@ or otherwise unfocused state). In the empty state `Esc` and `<leader> l`
 keep the focus (no pane to return to), `<leader> h` focuses it (and in
 the explorer is a no-op - it fell through to `h`, up a directory),
 `<leader> e` closes it, `l` / `Enter` on a file opens it and moves the
-keys to the pane as before. Here: `Here: explorer sidebar (no buffer
-open)` over `EDITOR_EXPLORER_HERE`. Tests (`explorer_focus_tests`, a
+keys to the pane as before. Here: `EXPLORER` (`Here: explorer
+sidebar`). Tests (`explorer_focus_tests`, a
 `#[path]` file): `each_close_path_focuses_the_explorer`,
 `enter_opens_a_file_and_esc_keeps_the_keys`,
 `leader_e_closes_the_explorer`, `no_explorer_no_focus`.
@@ -557,16 +521,15 @@ that only ever uses `:e` still forms an auto-workspace other terminals
 can find. When a root is already established `:e` keeps vim semantics
 and just opens the file into the current workspace.
 
-| Command              | Action                                   |
-| -------------------- | ---------------------------------------- |
-| `:wsave <name>`      | Save the current state under `<name>`. Scratch buffers are skipped (only on-disk paths persist). Each file buffer's cursor is saved too (`WorkspaceData::cursors`, 8.0; `#[serde(default)]`, an older row loads with cursors at the top). |
-| `:wload <name>`      | Restore. Unsaved buffers are kept in the shared document store rather than blocking the switch — re-open the path to get back to them. |
-| `:wlist`             | Show all saved workspace names           |
-| `:wdel <name>`       | Delete a workspace                       |
-| `<leader> w n`       | Cycle to next workspace (sorted by name). Starts from current if loaded, else first. |
-| `<leader> w p`       | Cycle to previous workspace              |
-| `<leader> w 1`..`9`  | The Nth workspace in that same name order (refused while a buffer is dirty, as `w n`); in a debug set, the set's Nth app instead (below) |
-| `<leader> w` then `Esc` | Cancel the chord                      |
+The keys are `help.rs` `WORKSPACES`. `:wsave` skips scratch buffers
+(only on-disk paths persist) and saves each file buffer's cursor
+(`WorkspaceData::cursors`, `#[serde(default)]`: an older row loads with
+cursors at the top). `:wload` keeps unsaved file buffers in the shared
+document store rather than blocking the switch, and refuses while a
+scratch buffer is dirty. `<leader> w n` / `p` cycle by name (from the
+current workspace, else the first); `<leader> w 1..9` is the Nth by
+name (refused while a buffer is dirty, as `w n`), in a debug set the
+set's Nth app.
 
 To open a file: press `E` (capital) on it in the Files tab, or
 `:e <path>` from any buffer, or use the explorer sidebar. Files-tab
@@ -647,14 +610,8 @@ Search lives in the shell's workspace search modal now — see
 "Workspace search" in [`kludge-core`](../kludge-core/CLAUDE.md). The
 editor only opens it:
 
-| Key                 | Action                                   |
-| ------------------- | ---------------------------------------- |
-| `<leader> f`        | Search modal, Files mode (fuzzy path)    |
-| `<leader> /`        | Search modal, Text mode (grep)           |
-| `:grep <pattern>`   | Search modal, Text mode, pre-filled (bare `:grep` opens it empty) |
-| `:grep --root <dir> <pattern>` | The same over `<dir>` (`--root=<dir>` too); `~`, `..` and paths relative to the project root work |
-
-All of them post `TabAction::OpenSearch` (`root: Option<String>` carries
+The keys are `help.rs` `NORMAL` (`<leader> f` / `<leader> /`) and
+`WORKSPACE_SEARCH` (`:grep`). All of them post `TabAction::OpenSearch` (`root: Option<String>` carries
 `--root` as typed; `parse_grep_args` splits it off, the shell resolves
 it). The modal's root is the
 editor's current project root (`Tab::search_root`), and Enter comes
@@ -664,13 +621,7 @@ hit.
 
 ## Markdown preview (`src/preview.rs`)
 
-| Key | Action |
-| --- | ------ |
-| `:preview` / `<leader> m p` | Open the active markdown buffer's rendered view in a split at the right (again: move the keys to / from it) |
-| `<leader> l` (rightmost pane) | Give the preview the keys |
-| `:q` (preview focused) | Close the preview |
-| `Esc` / `h` at col 0 / `<leader> h` (preview focused) | Back to the buffer |
-| `:preview!` / `<leader> m o` | Open the file in `[ui] markdown_viewer` (default `mdx`) on the user's terminal; missing or empty: the OS opener, detached |
+The keys are `help.rs` `PREVIEW`.
 
 `md_preview: Option<MdPreview { path, view: MarkdownView, rev, cursor_row
 }>` lives outside the `SplitTree`: `render` splits the panes' area 50/50
@@ -692,7 +643,7 @@ unfocused. `<leader> m` is a group (`leader_m_pending`, `LEADER_TREE`
 posted as `TabAction::SuspendAndRun` (`md_viewer_running` keeps its
 name; `after_resume` -> `md_viewer_resumed` first: `<name> exited with
 an error` on a failed exit, nothing on a clean one), the OS opener runs
-detached and reports through `poll` (`md_launch`). Here: `EDITOR_PREVIEW_HERE`. Tests (`preview::tests`):
+detached and reports through `poll` (`md_launch`). Here: `PREVIEW`. Tests (`preview::tests`):
 `preview_opens_follows_an_edit_and_q_closes_it`,
 `preview_refuses_a_non_markdown_buffer`, `preview_bang_launches_the_viewer`,
 `probe_preview_rerender_per_keystroke` (PROBE: 0.38 ms mean in release
@@ -768,7 +719,7 @@ closed, else `run: <name>`) and logs `--- run <name> ---`; the Output
 pane's title reads `debug | run: <name>` while it runs and `debug | run:
 <name> exited N` after (`dap_run_title`, while `dap_state` is Idle;
 cleared by the next debug launch). The picker's title is ` debug | pick
-a launch config | Enter debug  r run `, `EDITOR_PICKER_HERE` has `r`,
+a launch config | Enter debug  r run `, `DAP_LAUNCH` has `r`,
 the debug help section `F5 then r`. Tests: `dap_run_tests`
 (`r_runs_the_entry_and_its_output_reaches_the_console`,
 `r_on_an_attach_row_runs_nothing`,
@@ -898,8 +849,8 @@ focus**: `<leader> o` and `<leader> d p` go through `dap_toggle_panel` ->
 screen (`dap_panel_open && dap.is_some()`), else it leaves it - a hidden
 pane used to keep every key (`/` opened its prompt off screen). The
 leader works from every focused pane. A launch that opens the panel says
-how to use it (`DAP_PANEL_ANNOUNCE`). Here: `EDITOR_DAP_OUTPUT_HERE`
-(`t`, `Home / End`) / `_STACK_` / `_VARIABLES_` / `_WATCHES_HERE`.
+how to use it (`DAP_PANEL_ANNOUNCE`). Here: `DAP_OUTPUT`
+(`t`, `Home / End`) / `DAP_STACK` / `DAP_VARIABLES` / `DAP_WATCHES`.
 Tests (`dap_panel_tests`): `the_output_pane_answers_the_viewer_vocabulary`
 (both views, `t`), `the_console_shows_the_programs_output` (the mapping
 through the tab, colours, a wrapped 300-column line, `End` / `Home`),
@@ -932,7 +883,7 @@ is not sent twice. `d a` pushes it as a watch (`persist_watches`). The
 Output pane's `:` opens `dap_repl: ReplPrompt` (bottom row of the pane,
 `render_dap_repl`; it owns every key but the debug F-keys, so the
 leader / `q` / digits are text; title `... | repl | Enter eval | Up Down
-history | Esc`; Here `EDITOR_DAP_REPL_HERE`, title `Here: debug repl`):
+history | Esc`; Here `DAP_REPL`, title `Here: debug repl`):
 `Enter` logs `> expr` and sends `evaluate(.., "repl")` (the top frame
 when stopped, else none), answers append in order from `dap_repl_rx`
 (`DapTrace::log_value`: `!! value` lines, plain in the console);
@@ -1002,7 +953,7 @@ attach launch (`dap_attaching`: `dap_last_launch.request`) reads
 `debug | attaching...` in the panel title and `attaching...` in the
 Variables / Stack placeholders while initializing (F5 then: `dap: still
 attaching`); the F5 picker tags its row ` attach` (before ` .vscode`).
-Here: `dap_vars::EDITOR_DAP_VARIABLES_HERE` (`l / Enter`, `h`, `c`,
+Here: `DAP_VARIABLES` (`l / Enter`, `h`, `c`,
 `a`). Tests (`dap_slice_b_tests`, a Python fake adapter; `skipped: no
 python3` without one): `expand_a_variable_fetches_its_children_and_h_collapses`,
 `a_large_child_list_is_capped`, `a_scope_switch_rebuilds_the_list_flat`,
@@ -1130,20 +1081,21 @@ attach configs), `debug_set_tests` (Python fake programs listening on
 
 ## The `?` Here section (`EditorTab::here`)
 
-`hint_row` / `help_here` from one `HereKey` table per state, first match
-wins: a debug picker (`EDITOR_PICKER_HERE`), a focused debug panel pane
-(`EDITOR_DAP_*_HERE`, titles `Here: debug output` / `call stack` /
-`variables` / `watches`), the popup
-(`EDITOR_POPUP_HERE`), the file tree's prompt
-(`EDITOR_TREE_PROMPT_HERE`), the location picker, the rename prompt,
-visual block, the explorer sidebar
-(`EDITOR_EXPLORER_HERE`), the tab-level `:` line (`EDITOR_COMMAND_HERE`),
-no buffer open (`EDITOR_EMPTY_HERE`), else the active buffer's mode -
-insert (`EDITOR_INSERT_HERE`), visual (`EDITOR_VISUAL_HERE`), `/` search
-(`EDITOR_SEARCH_HERE`), normal (`EDITOR_NORMAL_HERE`: `i/a/o`, `v/V`,
-`:w`/`:q`, `u`/`U`, `/ n N`, `dd yy p`, folds, `<leader> r d a f / e
-h/j/k/l p 1..9`, the debug F-keys, `<leader> ?`). Titles `Here:
-<state>`.
+`EditorTab::here` returns the focused state's `HelpTable` in the order
+`handle_event` hands out the keys: the popup (`POPUP`), the y / n
+confirm (`CONFIRM`), the file tree's prompt (`TREE_NAME` /
+`TREE_DELETE`), the location picker (`PICKER`), the rename prompt
+(`RENAME`), a focused debug pane (`DAP_REPL` with the `:` line open,
+`DAP_OUTPUT`, `DAP_STACK`, `DAP_VARIABLES`, `DAP_WATCHES`), the launch
+picker (`DAP_LAUNCH`), the exception filters (`DAP_EXCEPTIONS`), the
+explorer (`EXPLORER`), the preview (`PREVIEW`), a `:` line - the tab's
+or the buffer's (`COMMAND`), no buffer (`EMPTY`), visual block
+(`BLOCK`), else the buffer's mode: insert (`COMPLETION` while the list
+is up, else `INSERT`), visual (`VISUAL`), `/` (`SEARCH`), normal
+(`CODE_ACTIONS` while that popup is up, else `NORMAL`). The normal-mode
+topic tables carry `Here: normal mode - <topic>` titles but are never
+the Here section; no key is written in two of them
+(`daily_tests::the_help_is_derived_from_the_tables`).
 
 **The uniform leader.** `handle_leader_key` / `handle_leader_key_explorer`
 first ask `kludge_tab_api::GlobalChord::of_code(code)`: the global chords

@@ -6,7 +6,7 @@ When a chord prefix is pending — `<leader>` in the shell, or one of the
 editor's `<leader> w` / `D` / `t` groups — a sheet opens over the bottom
 of the tab after a short idle delay listing every key that means
 something from here. It replaces nothing (kludge has no hint bar) and
-does not touch the `?` modal. Spec: `docs/WHICH_KEY.md`; model: doom's
+does not touch the `?` modal. Spec: `docs/plans/which-key-spec.md`; model: doom's
 which-key; reference: plyterm commit `d722af4`.
 
 ## Design
@@ -114,7 +114,7 @@ which-key; reference: plyterm commit `d722af4`.
   `leader_w_pending` / `leader_d_pending` / `leader_t_pending`; tests.
 - `crates/kludge-config/src/lib.rs` — `EditorConfig::which_key_delay_ms`,
   parse, `DEFAULT_TOML`.
-- `CLAUDE.md`, `README.md`, `docs/USER_GUIDE.md`, `CHANGELOG.md`,
+- `CLAUDE.md`, `README.md`, `CHANGELOG.md`,
   `crates/kludge-tab-api/CLAUDE.md`, `crates/kludge-core/CLAUDE.md`.
 
 ## Tests that must pass
@@ -169,7 +169,7 @@ which-key; reference: plyterm commit `d722af4`.
 ## Builder brief
 
 You are implementing the which-key sheet in the kludge workspace at
-`/Users/vgupta/source/rust/kludge`. Read `docs/WHICH_KEY.md` section 1
+`/Users/vgupta/source/rust/kludge`. Read `docs/plans/which-key-spec.md` section 1
 fully first, then the Design section above; where they differ, this
 plan wins. Do not implement pin producers, focus-loss handling, or any
 change to the `?` help modal.

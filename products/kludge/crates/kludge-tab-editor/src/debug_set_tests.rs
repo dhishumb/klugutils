@@ -782,11 +782,18 @@ fn the_keys_outside_a_set() {
         .iter()
         .find(|s| s.title.starts_with("Editor - debug sets"))
         .expect("the debug sets section");
-    for key in ["<leader> w 1..9", "<leader> d d", "<leader> d g"] {
+    for key in ["<leader> d d", "<leader> d g"] {
         assert!(set.bindings.iter().any(|(k, _)| *k == key), "{key}");
     }
-    let here = fx.tab.help_here();
-    assert!(here.bindings.iter().any(|(k, _)| k.contains("d d / d g")));
+    let ws = help
+        .iter()
+        .find(|s| s.title == "Editor - workspaces")
+        .expect("the workspaces section");
+    assert!(
+        ws.bindings
+            .iter()
+            .any(|(k, d)| *k == "<leader> w 1..9" && d.contains("debug set"))
+    );
 }
 
 /// The header, drawn: one row over the buffers (or the empty state), the

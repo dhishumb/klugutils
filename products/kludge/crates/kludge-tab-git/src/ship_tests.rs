@@ -1120,7 +1120,7 @@ fn the_pipeline_and_markers_are_ascii() {
         screens[0]
     );
     assert!(screens[2].contains("[draft]"));
-    for (k, _) in ship::KEYS.iter().chain(review::KEYS) {
+    for (k, _, _) in crate::help::GIT_TABLES.iter().flat_map(|t| t.keys) {
         let l = k.to_lowercase();
         assert!(
             !l.contains("ctrl") && !l.contains("alt") && !l.contains("c-"),

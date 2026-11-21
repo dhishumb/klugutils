@@ -808,18 +808,6 @@ fn help_lists_every_pass_two_key() {
             all.push_str(&format!("{k} {d}\n"));
         }
     }
-    for rows in [
-        EDITOR_NORMAL_HERE,
-        EDITOR_INSERT_HERE,
-        EDITOR_VISUAL_HERE,
-        EDITOR_EXPLORER_HERE,
-        pass2::EDITOR_POPUP_HERE,
-        pass2::EDITOR_TREE_PROMPT_HERE,
-    ] {
-        for (k, _, d) in rows {
-            all.push_str(&format!("{k} {d}\n"));
-        }
-    }
     for want in [
         "]c / [c",
         "<leader> g s",
@@ -833,10 +821,6 @@ fn help_lists_every_pass_two_key() {
         "gl",
         "<leader> ,",
         "<leader> r m",
-        "a (file tree)",
-        "r (file tree)",
-        "d (file tree)",
-        "y (file tree)",
         "gv",
         "gi",
         "g; / g,",
@@ -852,7 +836,7 @@ fn help_lists_every_pass_two_key() {
         ":colorscheme",
         "={motion}",
         "gq{motion}",
-        "== / gqq",
+        "gqq",
         "= / gq",
         "Tab / S-Tab",
         "<leader> t c",
@@ -865,6 +849,16 @@ fn help_lists_every_pass_two_key() {
         "[editor] note_links",
     ] {
         assert!(all.contains(want), "`{want}` missing from the ? modal");
+    }
+    // The file tree's edit keys, in its own table.
+    let tree = f
+        .tab
+        .help_sections()
+        .into_iter()
+        .find(|s| s.title == "Editor - file explorer (sidebar)")
+        .unwrap();
+    for k in ["a", "r", "d", "y"] {
+        assert!(tree.bindings.iter().any(|(key, _)| *key == k), "{k}");
     }
     let leader: Vec<&str> = LEADER_TREE.iter().map(|(c, _)| *c).collect();
     for want in [

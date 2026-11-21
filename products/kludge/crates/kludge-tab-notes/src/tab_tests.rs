@@ -536,34 +536,13 @@ fn the_vault_starts_only_when_set_and_a_save_writes_the_file() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The `?` modal lists every new key: the Here tables, the help sections
-/// and the leader sheet's row.
+/// The `?` modal lists every new key: one section per table.
 #[test]
 fn help_lists_every_new_key() {
     let f = fx(&three());
-    let mut all = String::new();
-    for s in f.tab.help_sections() {
-        for (k, d) in s.bindings {
-            all.push_str(&format!("{k} {d}\n"));
-        }
-    }
-    for rows in [
-        crate::NOTES_BROWSE_HERE,
-        crate::NOTES_DETAIL_HERE,
-        crate::NOTES_LINKS_HERE,
-        crate::NOTES_EDIT_HERE,
-        crate::NOTES_TRASH_HERE,
-        crate::NOTES_PURGE_HERE,
-        crate::NOTES_GRAPH_HERE,
-        crate::NOTES_TEMPLATE_HERE,
-        crate::NOTES_PROMPT_HERE,
-    ] {
-        for (k, _, d) in rows {
-            all.push_str(&format!("{k} {d}\n"));
-        }
-    }
+    let all = help_text(&f.tab);
     for want in [
-        "d Move the note to the trash",
+        "d Move the note to the trash at once, no confirm",
         "T The trash",
         "G The note's link graph",
         "b Focus the Links section",
@@ -571,23 +550,88 @@ fn help_lists_every_new_key() {
         "<leader> d Today's note",
         "I Import a folder",
         "f / gf Follow the [[link]] under the cursor",
-        "gf In the detail",
         "[[ Typing [[ lists note titles",
         "r / Enter Restore",
         "x Delete it for good",
         "y Delete the trashed note for good",
         "/ Keep rows whose title holds the text",
         "Enter A new note from it",
-        "kludge notes import <dir> [--category-from-path] [--dry-run]",
+        "P Pin / unpin the note",
+        "E Write every note as <slug>.md",
+        ":export <path> Write the text to a file",
+        "a Then a digit: remove that image attachment",
         "[notes] vault",
         "[notes] trash_days",
-        "{{date}} {{time}} {{title}}",
-        "[[path/to/file.rs]] [[file.rs#symbol]]",
+        "{{date}}, {{time}}, {{title}}",
+        "[[file.rs]] [[file.rs#symbol]] [[repo:path#symbol]]",
         "[[Title]] [[Title#Heading]] [[Title|alias]]",
     ] {
         assert!(all.contains(want), "help lacks `{want}`:\n{all}");
     }
     assert_eq!(f.tab.leader_rows(), vec![("d", "daily note")]);
+}
+
+/// Every key line of the tab's help, `key full` per line.
+fn help_text(tab: &NotesTab) -> String {
+    let mut all = String::new();
+    for s in tab.help_sections() {
+        for (k, d) in s.bindings {
+            all.push_str(&format!("{k} {d}\n"));
+        }
+    }
+    all
+}
+
+/// One source: the reference sections are the tables, every Here
+/// section is one of them, the "most used" list is the browse table's
+/// head - nothing written twice, no key twice in a table.
+#[test]
+fn the_help_is_derived_from_the_tables() {
+    let mut f = fx(&three());
+    let sections = f.tab.help_sections();
+    let titles: Vec<&str> = sections.iter().map(|s| s.title).collect();
+    let want: Vec<&str> = crate::NOTES_TABLES.iter().map(|t| t.title).collect();
+    assert_eq!(titles, want);
+    for t in crate::NOTES_TABLES {
+        let sec = sections.iter().find(|s| s.title == t.title).unwrap();
+        assert_eq!(sec.bindings, t.here_section().bindings, "{}", t.title);
+        assert!(t.here.starts_with("Here: "), "{}", t.here);
+        let mut keys: Vec<&str> = t.keys.iter().map(|(k, _, _)| *k).collect();
+        keys.sort();
+        let n = keys.len();
+        keys.dedup();
+        assert_eq!(keys.len(), n, "{} repeats a key", t.title);
+    }
+    let hints = f.tab.hints();
+    assert!(!hints.is_empty() && hints.len() <= kludge_tab_api::MOST_USED);
+    assert_eq!(hints, crate::NOTES_BROWSE.hints()[..hints.len()].to_vec());
+    assert_eq!(f.tab.hint_row(), crate::NOTES_BROWSE.hints());
+    // Each state's Here is its table.
+    select(&mut f.tab, "Alpha");
+    press(&mut f.tab, KeyCode::Char('l'));
+    assert_eq!(f.tab.help_here().title, crate::NOTES_DETAIL.here);
+    press(&mut f.tab, KeyCode::Esc);
+    press(&mut f.tab, KeyCode::Char('/'));
+    assert_eq!(f.tab.help_here().title, crate::NOTES_FILTER.here);
+    press(&mut f.tab, KeyCode::Esc);
+    press(&mut f.tab, KeyCode::Char('e'));
+    assert_eq!(
+        f.tab.help_here().bindings,
+        crate::NOTES_EDIT.here_section().bindings
+    );
+}
+
+/// The filters' Enter and Esc both leave the filter and drop it (the
+/// help says so: `Enter / Esc` "the filter is not kept").
+#[test]
+fn the_filter_is_not_kept_after_enter() {
+    let mut f = fx(&three());
+    let n = f.tab.visible_notes().len();
+    keys(&mut f.tab, "tzzz");
+    assert_eq!(f.tab.visible_notes().len(), 0);
+    press(&mut f.tab, KeyCode::Enter);
+    assert!(matches!(f.tab.mode, Mode::Browse));
+    assert_eq!(f.tab.visible_notes().len(), n);
 }
 
 /// `?` opens on the right Here table in each new state.
@@ -975,28 +1019,15 @@ fn the_graph_shows_code_and_hub_rows_and_takes_the_depth_keys() {
 #[test]
 fn help_lists_the_k2_keys() {
     let f = fx(&three());
-    let mut all = String::new();
-    for s in f.tab.help_sections() {
-        for (k, d) in s.bindings {
-            all.push_str(&format!("{k} {d}\n"));
-        }
-    }
-    for rows in [crate::NOTES_GRAPH_HERE, crate::NOTES_TEMPLATE_HERE] {
-        for (k, _, d) in rows {
-            all.push_str(&format!("{k} {d}\n"));
-        }
-    }
+    let all = help_text(&f.tab);
     for want in [
-        "[[repo:path#symbol]] A repo-qualified code link",
-        "[[file# (editing)",
-        "n -> decision",
-        "<leader> t d (Editor)",
-        "<leader> t n (Editor)",
+        "[[repo:path#symbol]]",
+        "[[file# After # on a code link",
+        "decision Context / Options considered",
         "@ repo: <name>",
         "1 / 2 / 3 How many levels",
         "Enter A note: select it in the list; a # code row",
-        "then decision (built-in",
-        "kludge notes add --title <t>",
+        "(blank), then decision, then each note",
     ] {
         assert!(all.contains(want), "help lacks `{want}`:\n{all}");
     }

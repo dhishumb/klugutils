@@ -284,36 +284,6 @@ fn short_name(path: &Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
-/// The focused preview's keys.
-pub(crate) const EDITOR_PREVIEW_HERE: &[kludge_tab_api::HereKey] = &[
-    (
-        "h j k l w b e 0 $",
-        "move",
-        "vim motions over the rendered markdown (read-only; counts: 3j)",
-    ),
-    (
-        "gg G { } % PgUp PgDn zz",
-        "jump",
-        "Top / bottom, paragraphs, the matching bracket, a page, centre",
-    ),
-    (
-        "v V y yy Y",
-        "copy",
-        "Select chars / lines of the rendered text and copy them",
-    ),
-    ("/ ? n N", "search", "Search the rendered text"),
-    (":q", "close", "Close the preview"),
-    (
-        "Esc / h at col 0 / <leader> h",
-        "back",
-        "Hand the keys back to the buffer (the preview follows it)",
-    ),
-    (
-        "<leader> m o",
-        "md viewer",
-        "Open the file in [ui] markdown_viewer (:preview!)",
-    ),
-];
 
 #[cfg(test)]
 mod tests {

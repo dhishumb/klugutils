@@ -56,34 +56,50 @@ const PREVIEW_WINDOW: usize = 400;
 /// Largest file a preview reads.
 const PREVIEW_MAX_BYTES: u64 = 4 * 1024 * 1024;
 
-/// The `?` modal's section for a mode's keys: what `F1` in the search
-/// modal opens on (`global_help_sections` holds each).
+/// Each mode's keys as a [`HelpTable`](kludge_tab_api::HelpTable): the
+/// modal's footer hints, its Here section in `?` (what `F1` opens on) and
+/// its section of the key reference (`global_help::tables`).
+const FILES_TABLE: kludge_tab_api::HelpTable = kludge_tab_api::HelpTable {
+    title: "Workspace search - Files",
+    here: "Here: search - Files",
+    keys: files::FILES_HERE,
+};
+const TEXT_TABLE: kludge_tab_api::HelpTable = kludge_tab_api::HelpTable {
+    title: "Workspace search - Text",
+    here: "Here: search - Text",
+    keys: grep::TEXT_HERE,
+};
+const VECTOR_TABLE: kludge_tab_api::HelpTable = kludge_tab_api::HelpTable {
+    title: "Workspace search - Vector",
+    here: "Here: search - Vector",
+    keys: vector::VECTOR_HERE,
+};
+const RAG_TABLE: kludge_tab_api::HelpTable = kludge_tab_api::HelpTable {
+    title: "Workspace search - RAG",
+    here: "Here: search - RAG",
+    keys: rag::RAG_HERE,
+};
+const ASK_TABLE: kludge_tab_api::HelpTable = kludge_tab_api::HelpTable {
+    title: "Workspace search - Ask",
+    here: "Here: search - Ask",
+    keys: ask::ASK_HERE,
+};
+
+/// A mode's key table.
+pub fn help_table(mode: SearchMode) -> &'static kludge_tab_api::HelpTable {
+    match mode {
+        SearchMode::Files => &FILES_TABLE,
+        SearchMode::Text => &TEXT_TABLE,
+        SearchMode::Vector => &VECTOR_TABLE,
+        SearchMode::Rag => &RAG_TABLE,
+        SearchMode::Ask => &ASK_TABLE,
+    }
+}
+
+/// The `?` modal's section title for a mode's keys: what `F1` in the
+/// search modal opens on.
 pub fn help_title(mode: SearchMode) -> &'static str {
-    match mode {
-        SearchMode::Files => "Workspace search - Files",
-        SearchMode::Text => "Workspace search - Text",
-        SearchMode::Vector => "Workspace search - Vector",
-        SearchMode::Rag => "Workspace search - RAG",
-        SearchMode::Ask => "Workspace search - Ask",
-    }
-}
-
-/// A mode's `HereKey` table, the source of its footer hints and its `?`
-/// section.
-pub fn here_table(mode: SearchMode) -> &'static [kludge_tab_api::HereKey] {
-    match mode {
-        SearchMode::Files => files::FILES_HERE,
-        SearchMode::Text => grep::TEXT_HERE,
-        SearchMode::Vector => vector::VECTOR_HERE,
-        SearchMode::Rag => rag::RAG_HERE,
-        SearchMode::Ask => ask::ASK_HERE,
-    }
-}
-
-/// The `?` modal's "Workspace search - <mode>" section, from the mode's
-/// table.
-pub fn help_section(mode: SearchMode) -> kludge_tab_api::HelpSection {
-    kludge_tab_api::here_section(help_title(mode), here_table(mode))
+    help_table(mode).title
 }
 
 /// Footer hints `<key> <short> | ...` for the keys of `table` named in

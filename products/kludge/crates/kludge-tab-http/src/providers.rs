@@ -53,7 +53,6 @@ use crossterm::event::{KeyCode, KeyEvent};
 use kludge_config::ProvidersConfig;
 use kludge_storage::KvStore;
 use kludge_tab_api::valkey::{Reply, ValkeyReader};
-use kludge_tab_api::{HelpSection, HereKey};
 use ratatui::{
     Frame,
     layout::Rect,
@@ -69,58 +68,6 @@ use schema::Json;
 
 /// The saved provider entries: one row per provider (key = its name).
 pub(crate) const TREE_PROVIDERS: &str = "http/providers";
-
-/// The `?` Here table while the providers block has the cursor.
-pub(crate) const HTTP_PROVIDERS_HERE: &[HereKey] = &[
-    (
-        "j / k",
-        "move",
-        "Rows of the providers list (the shown ones); k on the tree's first row comes up here, j past the last goes back",
-    ),
-    (
-        "m / Enter",
-        "toggle",
-        "On the providers row: list the providers from Valkey ([http.providers]), or collapse the list",
-    ),
-    (
-        "Enter / l / o",
-        "fill",
-        "A provider: put its body into the runprovider request (the tab in front, another open tab, or the first in a collection) - its saved entry, else a sample from its schema; the tab is marked modified, nothing is saved",
-    ),
-    (
-        "s",
-        "save entry",
-        "Save the runprovider request's current body (and its own security_context header) as this provider's entry: [x]",
-    ),
-    (
-        "d",
-        "delete entry",
-        "Delete this provider's saved entry (y confirms)",
-    ),
-    (
-        "/",
-        "filter",
-        "Narrow the provider rows (any case); Enter keeps the filter, Esc clears it",
-    ),
-    (
-        "r",
-        "list again",
-        "Read the provider keys from Valkey (and the saved entries) again; the filter stays",
-    ),
-    (
-        "security_context",
-        "shared",
-        "security_context comes from [http.providers] security_context; to override for one request, set the header on the request",
-    ),
-    ("] / [", "area", "Leave the sidebar"),
-];
-
-/// The Here rows while the `/` filter is typed.
-pub(crate) const HTTP_PROVIDERS_FILTER_HINTS: &[(&str, &str)] = &[
-    ("type", "narrow the rows"),
-    ("Enter", "keep the filter"),
-    ("Esc", "clear the filter"),
-];
 
 /// Keys the providers block hands on to the tab: the area keys (`] [`),
 /// the request tabs (`} { x`), send / save (`s S`; `s` on a provider row
@@ -1400,17 +1347,6 @@ impl HttpTab {
             }
             "delete" => self.prompt = Some(Prompt::ProviderDelete("AddressValidation".into())),
             _ => {}
-        }
-    }
-
-    /// The `?` modal's providers section.
-    pub(crate) fn providers_help() -> HelpSection {
-        HelpSection {
-            title: "HTTP - providers",
-            bindings: HTTP_PROVIDERS_HERE
-                .iter()
-                .map(|(k, _, full)| (*k, *full))
-                .collect(),
         }
     }
 }

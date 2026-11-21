@@ -475,7 +475,7 @@ fn the_chat_dataset_prompt_is_the_live_prompt() {
     // out) carries exactly those messages.
     let guides = crate::slm_cmd::sets::parse_train_guides(
         &format!(
-            "{{\"kind\": \"guide\", \"q\": \"{q}\", \"a\": \"Press `zM`.\", \"source\": \"ref:Git tab > Git tab - Preview pane\"}}"
+            "{{\"kind\": \"guide\", \"q\": \"{q}\", \"a\": \"Press `zM`.\", \"source\": \"ref:Git tab > Git - Preview pane\"}}"
         ),
         "g",
     )

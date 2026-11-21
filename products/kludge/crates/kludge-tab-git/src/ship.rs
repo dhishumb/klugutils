@@ -602,30 +602,6 @@ impl Pipeline {
     }
 }
 
-/// Keys of the pipeline view (help modal + Here).
-pub const KEYS: &[(&str, &str)] = &[
-    ("Enter", "run the next step (writing steps stop first)"),
-    (
-        "a",
-        "run all, stopping at stage / commit / push / PR and on a failure",
-    ),
-    ("r", "re-run the failed step"),
-    ("f", "hand the failing step's output to the agent to fix"),
-    ("s", "skip the next step"),
-    ("y (stop)", "yes: stage / push as shown"),
-    ("n / Esc (stop)", "no: stop here (Enter asks again)"),
-    ("j / k", "select a step (its output on the right)"),
-    (
-        "l / Tab",
-        "into the output (a read-only vim viewer; h at column 0 back)",
-    ),
-    ("y", "copy the PR URL"),
-    (
-        "Esc / q",
-        "leave (the pipeline keeps its state; W reopens it)",
-    ),
-];
-
 /// Draw the pipeline over the tab body.
 pub fn render(p: &mut Pipeline, repo_name: &str, frame: &mut Frame, area: Rect) {
     kludge_tab_api::overlay::clear(frame, area);

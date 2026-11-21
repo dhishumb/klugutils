@@ -990,7 +990,7 @@ mod tests {
             SearchMode::Rag,
             SearchMode::Ask,
         ] {
-            let table = super::super::here_table(mode);
+            let table = super::super::help_table(mode).keys;
             let keys: Vec<&str> = table.iter().map(|(k, _, _)| *k).collect();
             let mut dedup = keys.clone();
             dedup.sort();
@@ -1008,7 +1008,7 @@ mod tests {
                     assert!(word.is_ascii(), "{mode:?}: {word}");
                 }
             }
-            let section = super::super::help_section(mode);
+            let section = super::super::help_table(mode).section();
             assert_eq!(section.title, super::super::help_title(mode));
             assert_eq!(section.bindings.len(), table.len());
             // Every footer hint is a row of the table.

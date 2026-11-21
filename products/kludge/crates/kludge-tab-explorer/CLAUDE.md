@@ -6,43 +6,18 @@ listing for directories).
 
 ## Keybindings
 
-| Key            | Action                                  |
-| -------------- | --------------------------------------- |
-| `j` / `↓`      | Cursor down                             |
-| `k` / `↑`      | Cursor up                               |
-| `h` / `←`      | Up to parent directory                  |
-| `l` / `→` / `⏎`| Enter directory, or open file in the **kludge Editor tab** |
-| `gg` / `Home`  | Top of listing                          |
-| `G` / `End`    | Bottom of listing                       |
-| `g.`           | The git repo root above `cwd` (`repo_root`) |
-| `gh`           | Home (`ExplorerTab::home`, `$HOME`; tests set it) - `~` is the shell's popup |
-| `-`            | The previous directory (`prev_dir`, set by `set_cwd`) |
-| `f`            | Filter the listing live (`filter`, `filter_typing`); `Enter` keeps, `Esc` clears |
-| `s` / `S`      | Cycle the sort name / modified / size / extension; reverse it |
-| `b{a-z}`       | Bookmark `cwd` (`files/bookmarks`, every session) |
-| `'` / `'{a-z}` | List the bookmarks (preview pane) / jump |
-| `z`            | Size of the entry or the marked ones, on a worker; `Esc` stops |
-| `L`            | Follow the symlink under the cursor     |
-| `.`            | Show / hide dotfiles and dot-directories (`show_hidden`): status `hidden files: shown` / `hidden`, and the middle pane's title ends in ` +hidden` while on (`short_title_max` shortens the path to keep it in view). Its Here row sits after `f` / `s` |
-| `R`            | Re-read directory (the disk check does it by itself) |
-| `E`            | Alias for `Enter` — open in kludge Editor tab |
-| `I`            | Open *inline* preview-edit (yazi-style three-pane edit, in this tab) |
-| `e`            | Open highlighted file in `$EDITOR` (your nvim / vim / etc.) |
-| `o`            | Open in OS default app (PDF, MS docs, …)|
-| `O`            | A markdown file: open it in `[ui] markdown_viewer` (default `mdx`) on the user's terminal; missing or empty: the OS opener, detached |
-| `Y`            | Copy highlighted path to system clipboard|
-| `/`            | Fuzzy-grep text under cwd via `fzf` (files by name: `<leader> f` / `F3`) |
-| `m`            | Toggle the mark on the entry (and step down) - was `Space`, which is only the leader now |
-| `M`            | Mark every entry here; again unmarks them |
-| `u`            | Clear every mark                        |
-| `y`            | Yank (copy) the marked entries, or the highlighted one |
-| `x`            | Cut highlighted entry                   |
-| `p`            | Paste yanked / cut entry into cwd       |
-| `a`            | Add file (or dir if name ends with `/`) |
-| `r`            | Rename highlighted entry; with marks, bulk rename (`bulk.rs`) |
-| `dd` / `D`     | Trash the marked entries or the entry (one y/n confirm with the count; `trash.rs`) |
-| `X`            | Delete them for good (type `yes`)       |
-| `]`            | Focus the preview (a text file): a read-only vim viewer |
+The keys are written once, in the `HelpTable` consts at the end of
+`src/lib.rs` (`FILES_TABLES`: browse, preview, filter, bookmarks, name
+prompt, the two delete confirms, bulk rename, inline edit). Everything
+else is derived from them: the `?` modal's Here section (`here_table`
+picks the state's table) and categories, the "most used" list, the
+chat's key reference and the generated `docs/guides/keys.md#files`. A
+key change edits the table and the handler together and re-blesses
+keys.md (`KLUDGE_BLESS=1 cargo test -p kludge-core --bin kludge
+keys_md_is_current`). The user guide (`docs/guides/files.md`) is task
+walkthroughs with no key tables (kludge-core `guide_scan`). Tests:
+`pass_tests::help_lists_every_new_key`,
+`pass_tests::the_help_is_derived_from_the_tables`.
 
 ## The listing: `all`, `entries`, sort, filter
 
@@ -115,7 +90,7 @@ Option<BulkRename>`); `:wq` -> `plan` refuses a changed line count (no
 deletes from rename), an empty or non-plain name, a duplicate, or an
 existing path that is not itself being renamed - the buffer stays open
 with the reason on its status; else `apply` moves in two phases through
-temporary names (swaps work). Here: `FILES_BULK_HERE`.
+temporary names (swaps work). Here: `FILES_BULK`.
 
 ## Bookmarks, sizes, symlinks
 
@@ -164,7 +139,7 @@ long lines scroll sideways with the cursor. `]` focuses it
 While focused the tab claims digits and `?` (`claims_digit_key` /
 `claims_help_key`), and `captures_input` while a `/` query is typed.
 The pane's border lights up and its title reads ` preview  L3/40
-read-only `. Here: `FILES_PREVIEW_HERE`. Test:
+read-only `. Here: `FILES_PREVIEW`. Test:
 `the_preview_is_a_vim_viewer` (plan test 7); the glyph guard's
 `files:preview-visual`.
 
@@ -189,7 +164,7 @@ posted as `TabAction::SuspendAndRun` (cwd: the file's directory;
 exited with an error`, then the listing is re-read as after `e`); the
 opener runs detached on a worker and `poll` puts its report on the
 status line. Here: `r` and `O` in
-`FILES_PREVIEW_HERE`, `O` in `FILES_BROWSE_HERE`. Tests
+`FILES_PREVIEW`, `O` in `FILES_BROWSE`. Tests
 (`md_preview_tests`): `markdown_renders_r_toggles_raw_and_v_j_y_yanks_rendered_rows`,
 `capital_o_launches_the_viewer_or_the_os_opener` (a fake viewer: the
 `SuspendAndRun` and the resume status; a fake `open` / `xdg-open` first
@@ -223,18 +198,8 @@ in this file move the cursor, into another file post
 `TabAction::OpenAt` (the Editor opens it there); a list answer (`gr`,
 symbols) and `gf` / `gx` say to use the Editor tab.
 
-| Key            | Action                                  |
-| -------------- | --------------------------------------- |
-| vim motions    | `h j k l w b 0 $ gg G`, counts, operators, text objects, `.` — the shared `kludge-buffer` grammar (no folding here) |
-| `i` / `a` / `o`| Enter insert mode                       |
-| `Esc`          | Insert/visual → normal; in normal mode, close if clean (as `:q`), else warn |
-| `:w`           | Write file                              |
-| `:q`           | Quit editor (refuses if dirty)          |
-| `:q!`          | Quit, discard changes                   |
-| `:wq` / `:x`   | Write + quit                            |
-| `:open`        | Save (if dirty), then hand off to `$EDITOR` and quit |
-| `ZZ`           | Write + quit                            |
-| `ZQ`           | Quit, discard changes                   |
+Its keys are `FILES_EDIT` (`:w`, `:wq` / `:x` / `ZZ`, `:q`, `:q!` /
+`ZQ`, `:open`, `:e <path>`).
 
 `$EDITOR` resolution prefers `$VISUAL`, falls back to `$EDITOR`,
 then `vi`. The child runs with cwd set to the file's parent
@@ -262,13 +227,13 @@ running.
 
 ## The `?` Here section
 
-`ExplorerTab::here` per state - browse (`FILES_BROWSE_HERE`), the inline
-editor (`FILES_EDIT_HERE`), the bulk rename buffer (`FILES_BULK_HERE`),
-a create / rename prompt (`FILES_PROMPT_HERE`), the trash / delete
-confirm (`FILES_CONFIRM_HERE`), the typed permanent delete
-(`FILES_PERMANENT_HERE`), the filter prompt (`FILES_FILTER_HERE`), the
-bookmark list (`FILES_BOOKMARKS_HERE`), the focused preview
-(`FILES_PREVIEW_HERE`) - feeds
-`hint_row` and `help_here` (titled `Here: <state>`; the tab
-is named Explorer in the bar). The glyph guard asserts `Here:
-browse` on its `help` screen.
+`ExplorerTab::here` picks the state's table - browse (`FILES_BROWSE`),
+the inline editor (`FILES_EDIT`), the bulk rename buffer
+(`FILES_BULK`), a create / rename prompt (`FILES_PROMPT`), the trash
+confirm (`FILES_CONFIRM`), the typed permanent delete
+(`FILES_PERMANENT`), the filter prompt (`FILES_FILTER`), the bookmark
+list (`FILES_BOOKMARKS`), the focused preview (`FILES_PREVIEW`) - and
+`Tab::here_table` hands it to the shell; `hint_row` / `help_here` /
+`help_sections` / `hints` are the trait's derived defaults (titled
+`Here: <state>`). The glyph guard asserts `Here: browse` on its `help`
+screen.

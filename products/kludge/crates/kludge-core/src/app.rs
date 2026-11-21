@@ -24,8 +24,7 @@ use kludge_tab_api::{
     WK_COL_GAP, which_key_layout, wk_transition,
 };
 use kludge_tab_api::which_key_rows;
-#[cfg(test)]
-use kludge_tab_api::GLOBAL_LEADER_TREE;
+use kludge_tab_api::{GLOBAL_LEADER_TREE, TAB_GROUP_EXTRA, TAB_LEADER_TREE};
 use kludge_tab_git::GitTab;
 #[cfg(feature = "tab-cloud")]
 use kludge_tab_cloud::CloudTab;
@@ -276,6 +275,16 @@ impl TabSlot {
         self.spec.key
     }
 
+    /// The tab's name in the help (the key reference's `## <title>`, the
+    /// chat's tab lines): `Files` for the explorer, else [`TabSlot::name`].
+    pub(crate) fn help_title(&self) -> &str {
+        crate::help_corpus::TAB_LINES
+            .iter()
+            .find(|(key, ..)| *key == self.spec.key)
+            .map(|(_, title, ..)| *title)
+            .unwrap_or_else(|| self.name())
+    }
+
     pub(crate) fn role(&self) -> TabRole {
         self.spec.role
     }
@@ -330,7 +339,9 @@ enum ChatState {
     Maximized,
 }
 
-/// Inline-terminal visibility. `` ` `` cycles Hidden → Normal → Maximized.
+/// Inline-terminal visibility. `<leader> s` / `` ` `` shows it (Normal,
+/// focused); `Esc` hides it. A shown terminal takes every key but `Esc`,
+/// so `Maximized` is reached only by a cycle that no key can send.
 /// The underlying [`TerminalPane`] stays alive across Hidden so the inner
 /// shell keeps its scrollback / cwd / state.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -657,7 +668,7 @@ fn tab_slots(picker: Picker, dap: Arc<DapManager>) -> Vec<TabSlot> {
             )) as Box<dyn Tab>
         }),
     ));
-    // Valkey / S3 / DynamoDB / Vault. No I/O until it is in front.
+    // Valkey / S3 / DynamoDB / Vault / Lambda. No I/O until it is in front.
     #[cfg(feature = "tab-cloud")]
     slots.push(TabSlot::lazy(
         spec("cloud", "Cloud", TabRole::Other),
@@ -1133,20 +1144,22 @@ impl App {
     fn note_tab_help(&mut self, idx: usize) {
         let mut known = self.services.tab_help.lock().unwrap_or_else(|e| e.into_inner());
         let mut added = false;
-        if let Some(tab) = self.tabs.get(idx).and_then(TabSlot::get) {
-            let name = tab.name().to_string();
-            if !known.contains_key(&name) {
+        if let Some(slot) = self.tabs.get(idx)
+            && let Some(tab) = slot.get()
+        {
+            let title = slot.help_title().to_string();
+            if !known.contains_key(&title) {
                 let mut text = String::new();
                 write_help_sections(&mut text, &tab.help_sections());
-                known.insert(name, text);
+                known.insert(title, text);
                 added = true;
             }
         }
         if !added && idx != 0 {
             return;
         }
-        let names: Vec<&str> = self.tabs.iter().map(TabSlot::name).collect();
-        let text = Arc::new(build_help_text(&names, &known));
+        let titles: Vec<&str> = self.tabs.iter().map(TabSlot::help_title).collect();
+        let text = Arc::new(build_help_text(&titles, &known));
         // The retrieved agents' corpus follows the live sections (a
         // map copy; the corpus is rebuilt on the next retrieved turn).
         self.services.help.set_live(&known);
@@ -2810,7 +2823,7 @@ impl App {
             KeyCode::Char('`') => self.cycle_terminal_state(),
             KeyCode::Char('!') => self.pending_shell = true,
             // A tab can take plain Tab / S-Tab for its own sub-tabs (the
-            // HTTP request / response panes); Alt+Tab still cycles.
+            // HTTP request / response panes); `<leader> N` still switches.
             KeyCode::Tab | KeyCode::BackTab if self.tabs[self.active].claims_tab_key() => {
                 self.tabs[self.active].handle_event(evt)
             }
@@ -2906,7 +2919,7 @@ impl App {
     /// used to show).
     fn open_help(&mut self) {
         let mut help = HelpState::new(
-            self.tabs[self.active].help_here(),
+            self.here_help(),
             self.global_help(),
             self.tabs[self.active].help_sections(),
             self.tabs[self.active].name(),
@@ -2917,6 +2930,32 @@ impl App {
         );
         help.context = self.where_label();
         self.help = Some(help);
+    }
+
+    /// The `?` modal's Here section: the keys of whatever has them now -
+    /// an overlay's table ([`crate::global_help`], the search modal's
+    /// mode), the focused chat input or terminal, else the active tab's.
+    fn here_help(&self) -> HelpSection {
+        use crate::global_help as g;
+        if let Some(s) = self.search.as_ref() {
+            return crate::search::help_table(s.mode).here_section();
+        }
+        let table = if self.session_switch.is_some() {
+            &g::SWITCHER
+        } else if self.profile_picker.is_some() {
+            &g::PROFILE_PICKER
+        } else if self.palette.is_some() {
+            &g::PALETTE
+        } else if self.process_open {
+            &g::PROCESS
+        } else if self.term_focused {
+            &g::TERMINAL
+        } else if self.chat_focused {
+            &g::CHAT_INPUT
+        } else {
+            return self.tabs[self.active].help_here();
+        };
+        table.here_section()
     }
 
     /// `<tab> | profile:<name>` (plus a tab's own note, `http:<name>`):
@@ -3102,10 +3141,6 @@ impl App {
         }
     }
 
-    /// `` ` `` — cycle inline terminal: Hidden → Normal → Maximized → Hidden.
-    /// Spawns the pty lazily on the first transition out of Hidden; never
-    /// drops the [`TerminalPane`] while the pty is alive, so going back to
-    /// Hidden preserves the inner shell's state (history, cwd, scrollback).
     /// `TabAction::SendToTerminal`: show the inline terminal (spawning it
     /// on first use) and paste `text` into it - bracketed when the
     /// program in it asked for that, so a shell doesn't run it line by
@@ -3178,6 +3213,10 @@ impl App {
         }
     }
 
+    /// `<leader> s` / `` ` `` / `terminal.cycle`: show the inline terminal
+    /// and focus it. Spawns the pty lazily on first use; never drops the
+    /// [`TerminalPane`] while the pty is alive, so hiding it (`Esc`) keeps
+    /// the inner shell's state (history, cwd, scrollback).
     fn cycle_terminal_state(&mut self) {
         if self.terminal.is_none() {
             match TerminalPane::spawn(14, 80, &self.ctx) {
@@ -3650,192 +3689,119 @@ mod leader_tests {
     }
 }
 
+/// The `?` modal's global categories: one per shell table
+/// ([`crate::global_help::tables`]).
 fn global_help_sections() -> Vec<HelpSection> {
-    vec![
-        HelpSection {
-            title: "Global",
-            bindings: vec![
-                (
-                    "? / F1",
-                    "Toggle this help (F1 works from inside an editor buffer too)",
-                ),
-                (
-                    "<leader> ?",
-                    "Toggle this help (the chord the editor also answers)",
-                ),
-                ("~", "Toggle system / process popup"),
-                (
-                    "q",
-                    "Quit: asks first - y / q ends this session (quits with --standalone), Esc or any other key stays; [ui] confirm_quit = false skips it",
-                ),
-                ("i / <leader> i", "Focus chat input (the chord works in every tab, a buffer included)"),
-                ("Space", "The leader, in every tab - no tab binds a bare Space; toggles are t / m / Enter"),
-                ("Esc", "Defocus chat or terminal -> return to tab"),
-                (
-                    "<leader> c",
-                    "Cycle chat: collapsed -> normal -> maximized, focusing its input when shown (Esc gives the keys back); also `\\` where the tab is not typing",
-                ),
-                (
-                    "<leader> s",
-                    "Cycle terminal: hidden -> normal -> maximized, state preserved (also `` ` ``)",
-                ),
-                ("!", "Suspend to $SHELL (exit shell to return)"),
-                ("Tab / S-Tab", "Cycle tabs"),
-                ("1..9 / <leader> 1..9", "Jump to tab N (leave an input-capturing tab with Esc first)"),
-                (
-                    "<leader> <leader> e / g / h / c / n / s / f",
-                    "Bring a tab forward by letter: editor / git / http / cloud / notes / settings / files (built on first visit; the second leader shows the letters)",
-                ),
-                (
-                    "<leader> <leader> q",
-                    "Quit, from every tab (an editor buffer too): the q confirm, naming unsaved buffers; in an edit session (kludge <file>) it is :qa - refused while a buffer is dirty",
-                ),
-                (
-                    "<leader> <leader> <leader>",
-                    "Session switcher: the server's sessions; Enter moves this terminal to one (also F4 > Switch session..., keymap session.switch)",
-                ),
-                ("F4", "Open the cross-app command palette (works from anywhere)"),
-                ("<leader> f / F3", "Workspace search - Files mode (F3 works from anywhere)"),
-                ("<leader> /", "Workspace search - Text (grep) mode"),
-                (
-                    "<leader> p",
-                    "Profile picker: @ marks this session's app profile; Enter sets it (also F4 > Set app profile...)",
-                ),
-            ],
-        },
-        HelpSection {
-            title: "Workspace search",
-            bindings: vec![
-                (
-                    "type",
-                    "Edit the query (every printable key, j/k included, until RAG's rows have the keys)",
-                ),
-                (
-                    "Tab / S-Tab",
-                    "Cycle Files | Text | Vector | RAG | Ask, keeping the query",
-                ),
-                ("Up / Down | PgUp / PgDn", "Move the selection"),
-                ("S-Up / S-Down", "Scroll the preview"),
-                ("Enter", "Open the selection in the Editor at its line"),
-                (
-                    "Enter (Ask)",
-                    "Ask a new question; again with the same one opens the selected source",
-                ),
-                (
-                    "F2 (Ask)",
-                    "Send the finished answer + sources to chat as context for your next turn",
-                ),
-                (
-                    "F6",
-                    "Search another folder: path, ~/x, or relative to the root (..); Up/Down recent roots",
-                ),
-                (
-                    "F7",
-                    "Filter form: types, include globs, exclude globs, path prefix (kept for the session)",
-                ),
-                (
-                    "i (Vector / RAG / Ask)",
-                    "When it says 'no index for <root>' (Vector: nothing indexed yet): index the root, then re-run",
-                ),
-                (
-                    "t:py g:a/** !g:*_test.py in:src/",
-                    "Filter tokens in the query (override the F7 form)",
-                ),
-                (
-                    "F1",
-                    "This help, on the current mode's section (? is query text in the modal)",
-                ),
-                ("Esc", "Close the modal"),
-            ],
-        },
-        // One section per mode, each from the mode's `HereKey` table
-        // (the footer's hints come from the same table): Files (fuzzy
-        // paths), Text (grep, replace), Vector (every root's chunks and
-        // every note, by cosine), RAG (what the chat would send, and
-        // acting on it), Ask (a one-shot answer over the pack).
-        crate::search::help_section(SearchMode::Files),
-        crate::search::help_section(SearchMode::Text),
-        crate::search::help_section(SearchMode::Vector),
-        crate::search::help_section(SearchMode::Rag),
-        crate::search::help_section(SearchMode::Ask),
-        HelpSection {
-            title: "Session switcher",
-            bindings: vec![
-                ("j / k | Up / Down", "Select a session (id, tab in front, cwd, attached / detached, age)"),
-                (
-                    "Enter",
-                    "Move this terminal to the selected detached session; the one you leave keeps running detached",
-                ),
-                ("n", "Start a new session in this session's directory and move to it"),
-                ("d", "End the selected detached session for good (asks y)"),
-                ("R", "Re-read the list"),
-                ("Esc / q", "Close"),
-            ],
-        },
-        HelpSection {
-            title: "System popup (~)",
-            bindings: vec![
-                ("j / k", "Select process"),
-                ("/", "Filter (Esc/Enter exits filter input)"),
-                ("K", "Kill selected (with y/N confirm)"),
-                ("g", "Toggle CPU/Mem sparkline focus"),
-                ("~ / Esc", "Close popup"),
-            ],
-        },
-        HelpSection {
-            title: "Chat (when focused)",
-            bindings: vec![
-                ("Enter", "Send"),
-                ("Esc", "Leave chat input"),
-            ],
-        },
-        HelpSection {
-            title: "Terminal (when focused)",
-            bindings: vec![
-                ("Esc", "Leave terminal (stays open)"),
-                ("`", "Close terminal"),
-                ("(any)", "Forwarded to the inner shell"),
-            ],
-        },
-    ]
+    crate::global_help::sections()
 }
 
-/// Build a markdown-style reference block from the global keymap and every
-/// tab's `help_sections()`. Used as the system prompt for the chat agent
-/// so "how do I make a PR?" / "how do I fold a hunk?" type questions get
-/// answered with the actual current keybindings instead of stale training
-/// data. Cheap to call once at startup; the result is interned in an
+/// The `help = "full"` agent's system prompt: what it is (naming `tabs`,
+/// the slots' help titles in tab order) and then the key reference
+/// ([`keys_body`]) - the global keys and every built tab's sections, the
+/// *current* truth. Rebuilt when a session builds a tab whose help no
+/// session had yet (`note_tab_help`); the result is interned in an
 /// `Arc<String>` and reused for every prompt.
 fn build_help_text(tabs: &[&str], known: &HashMap<String, String>) -> String {
+    format!("{}{}", full_prompt_head(tabs), keys_body(tabs, known))
+}
+
+/// The `full` agent's prompt above the keys: what kludge is, naming `tabs`.
+fn full_prompt_head(tabs: &[&str]) -> String {
+    format!(
+        "# kludge - terminal workbench\n\n\
+         You are an assistant embedded in `kludge`, a Ratatui-based terminal app with \
+         a tab per tool ({}) and a chat pane (you). When the user asks how to do \
+         something inside kludge, answer using the keybindings below - they are the \
+         *current* truth. For coding/refactor tasks the user may have other agents \
+         configured (claude, copilot, aider); the router decides which agent handles \
+         each turn, so you only see the prompts the router routed to you.\n\n",
+        tabs.join(", ")
+    )
+}
+
+/// The `full` prompt of a session with every tab of this build built,
+/// from the shipped `keys.md` (`kludge slm eval` hands it to a `full`
+/// agent, as the chat would).
+pub(crate) fn shipped_help_text() -> String {
+    let tabs: Vec<&str> = crate::help_corpus::TAB_LINES
+        .iter()
+        .filter(|(key, ..)| tab_in_build(key))
+        .map(|(_, title, ..)| *title)
+        .collect();
+    let body = crate::help_corpus::HELP_REFERENCE;
+    let body = body.strip_prefix(KEYS_MD_HEAD).unwrap_or(body);
+    format!("{}{body}", full_prompt_head(&tabs))
+}
+
+/// What `docs/guides/keys.md` says above the keys.
+const KEYS_MD_HEAD: &str = "# kludge keys\n\n\
+Every key kludge has, in one place: the global keys, the leader chords, the workspace \
+search modal and each tab's keys, pane by pane, in the default tab order. In the app, \
+`?` opens the same tables on the keys of the pane you are in; from a shell, \
+`kludge keys <what it does>` searches them (see [Finding keys and help](help.md)).\n\n\
+This file is generated from the code's key tables: do not edit it. After a key \
+change, `KLUDGE_BLESS=1 cargo test -p kludge-core --bin kludge keys_md_is_current` \
+rewrites it.\n\n";
+
+/// `docs/guides/keys.md`: [`KEYS_MD_HEAD`] and [`keys_body`].
+#[cfg(test)]
+fn keys_md(tabs: &[&str], known: &HashMap<String, String>) -> String {
+    format!("{KEYS_MD_HEAD}{}", keys_body(tabs, known))
+}
+
+/// The key reference: `## Global` (the global keys, the leader chords,
+/// the tab group, the search modal, the popups), then one `## <tab>` per
+/// tab of `tabs` that some session has built (`known`, by help title),
+/// each holding its `### sections`. The `##` headings are the anchors the
+/// guides link to (`keys.md#files`); `help_corpus::reference_sections`
+/// reads it back.
+fn keys_body(tabs: &[&str], known: &HashMap<String, String>) -> String {
     let mut out = String::new();
-    out.push_str("# kludge - terminal workbench\n\n");
-    out.push_str(
-        "You are an assistant embedded in `kludge`, a Ratatui-based terminal app with \
-         multiple tabs (Files, HTTP, Editor, Git, DB) and a chat pane (you). When the \
-         user asks how to do something inside kludge, answer using the keybindings and \
-         tab descriptions below - they are the *current* truth. For coding/refactor \
-         tasks the user may have other agents configured (claude, copilot, aider); the \
-         router decides which agent handles each turn, so you only see the prompts the \
-         router routed to you.\n\n",
-    );
-    out.push_str("## Tabs\n");
-    for t in tabs {
-        out.push_str(&format!("- {t}\n"));
-    }
-    out.push('\n');
+    out.push_str("## Global\n");
     let global = global_help_sections();
-    out.push_str("## Global keys\n");
-    write_help_sections(&mut out, &global);
-    for (i, t) in tabs.iter().enumerate() {
+    let (first, rest) = global.split_at(1);
+    write_help_sections(&mut out, first);
+    write_leader_sections(&mut out, tabs);
+    write_help_sections(&mut out, rest);
+    for t in tabs {
         // A tab no session has built yet has no help here: it appears
         // once one does.
         let Some(text) = known.get(*t).filter(|s| !s.is_empty()) else {
             continue;
         };
-        out.push_str(&format!("\n## {t} tab (#{})\n", i + 1));
+        out.push_str(&format!("\n## {t}\n"));
         out.push_str(text);
     }
     out
+}
+
+/// The leader trees as reference sections: `<leader>`'s chords
+/// ([`GLOBAL_LEADER_TREE`]) and the tab group, `<leader> <leader>
+/// <letter>` ([`TAB_LEADER_TREE`] for the tabs of `tabs`, then
+/// [`TAB_GROUP_EXTRA`] and the session switcher).
+fn write_leader_sections(out: &mut String, tabs: &[&str]) {
+    out.push_str("### Leader chords (every tab)\n");
+    for (k, d) in GLOBAL_LEADER_TREE {
+        out.push_str(&format!("- `<leader> {k}` - {d}\n"));
+    }
+    out.push_str(
+        "- `<leader> <leader>` - The tab group: a tab's letter, q to quit, the leader again for the session switcher\n",
+    );
+    out.push_str("### Tab group (<leader> <leader>)\n");
+    for (letter, key) in TAB_LEADER_TREE {
+        let Some((_, title, ..)) = crate::help_corpus::TAB_LINES.iter().find(|(k, ..)| k == key) else {
+            continue;
+        };
+        if tabs.contains(title) {
+            out.push_str(&format!(
+                "- `<leader> <leader> {letter}` - Jump to the {title} tab: bring it forward (built on first visit)\n"
+            ));
+        }
+    }
+    for (k, d) in TAB_GROUP_EXTRA {
+        out.push_str(&format!("- `<leader> <leader> {k}` - {d}\n"));
+    }
+    out.push_str("- `<leader> <leader> <leader>` - Session switcher\n");
 }
 
 fn write_help_sections(out: &mut String, sections: &[HelpSection]) {
@@ -7904,6 +7870,12 @@ mod glyph_guard_tests {
 
         press(&mut app, KeyCode::Char('\\'), NONE);
         out.push(("chat".into(), snapshot(&mut app, W, H)));
+        // `!help`: the command table, as the transcript shows it.
+        for c in "!help".chars() {
+            press(&mut app, KeyCode::Char(c), NONE);
+        }
+        press(&mut app, KeyCode::Enter, NONE);
+        out.push(("chat:help".into(), snapshot(&mut app, W, H)));
         // Unfocused: the title names `<leader> i`.
         press(&mut app, KeyCode::Esc, NONE);
         assert!(!app.chat_focused);
@@ -9986,7 +9958,7 @@ mod tab_order_tests {
         assert!(
             app.tab_mut(notes).help_sections()[0]
                 .title
-                .starts_with("DB tab")
+                .starts_with("DB view")
         );
         // Its filter prompt takes `?`; F1 still opens help.
         press(&mut app, KeyCode::Char('/'), NONE);
@@ -10234,7 +10206,7 @@ mod picker_tests {
     }
 
     /// `?` opens on the focused pane's keys: the HTTP Profiles list reads
-    /// `Enter app  s http-only  = follow  n new  l edit`.
+    /// `Enter app  s http-only  = follow  n new  l / Right edit ...`.
     #[cfg(feature = "tab-http")]
     #[test]
     fn help_opens_on_the_here_section() {
@@ -10247,9 +10219,10 @@ mod picker_tests {
             .iter()
             .map(|(k, a)| format!("{k} {a}"))
             .collect();
-        assert_eq!(
-            row.join("  "),
-            "Enter app  s http-only  = follow  n new  l edit"
+        assert!(
+            row.join("  ")
+                .starts_with("Enter app  s http-only  = follow  n new  l / Right edit"),
+            "{row:?}"
         );
         app.open_help();
         let h = app.help.as_ref().unwrap();
@@ -10739,14 +10712,9 @@ mod uniform_leader_tests {
             "t / Left / Right",
         ];
         if cfg!(feature = "tab-http") {
-            want.extend([
-                "m / Enter (method)",
-                "(KV) m",
-                "(Settings) t / Enter",
-                "(Auth API key) Enter",
-                "(Auth OAuth) Enter",
-                "(Headers token preset row) t / Enter",
-            ]);
+            // The URL bar's method, a row's [x], Settings' Follow
+            // redirects, the Auth choice rows, the token preset row.
+            want.extend(["m / M", "t", "e / Enter", "t / Enter"]);
         }
         for k in want {
             assert!(has(k), "`{k}` is in no help section");
@@ -12964,7 +12932,7 @@ mod scroll_perf_tests;
 #[path = "app_frame_tests.rs"]
 mod app_frame_tests;
 
-/// The shipped key reference (`help_reference.md`, read in by
+/// The shipped key reference (`docs/guides/keys.md`, read in by
 /// `help_corpus`) against the one every tab of the default build gives,
 /// and the PROBE of its size.
 #[cfg(test)]
@@ -12972,21 +12940,36 @@ mod help_reference_tests {
     use super::test_support::*;
     use super::*;
 
-    /// The reference a session with every tab built hands a `full` agent.
-    pub(crate) fn every_tab_reference() -> String {
+    /// The help titles and the live help of a session with every tab
+    /// built.
+    fn every_tab() -> (Vec<String>, HashMap<String, String>) {
         let services = test_services();
         let mut app = test_app(services.clone(), std::env::temp_dir());
         for i in 0..app.tabs.len() {
             app.set_active(i);
         }
         let known = services.tab_help.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let names: Vec<&str> = app.tabs.iter().map(TabSlot::name).collect();
-        build_help_text(&names, &known)
+        let titles = app.tabs.iter().map(|s| s.help_title().to_string()).collect();
+        (titles, known)
     }
 
-    /// Plan test 3: `help_reference.md` is the reference built from every
-    /// tab of the default build. On drift it fails with the bless
-    /// command; `KLUDGE_BLESS=1` rewrites the file.
+    /// The prompt a session with every tab built hands a `full` agent.
+    pub(crate) fn every_tab_reference() -> String {
+        let (titles, known) = every_tab();
+        let titles: Vec<&str> = titles.iter().map(String::as_str).collect();
+        build_help_text(&titles, &known)
+    }
+
+    /// `docs/guides/keys.md` as every tab of the default build gives it.
+    pub(crate) fn every_tab_keys_md() -> String {
+        let (titles, known) = every_tab();
+        let titles: Vec<&str> = titles.iter().map(String::as_str).collect();
+        keys_md(&titles, &known)
+    }
+
+    /// `docs/guides/keys.md` is the reference built from every tab of the
+    /// default build. On drift it fails with the bless command;
+    /// `KLUDGE_BLESS=1` rewrites the file.
     #[cfg(all(
         feature = "tab-http",
         feature = "tab-db",
@@ -12995,20 +12978,43 @@ mod help_reference_tests {
         feature = "tab-cloud"
     ))]
     #[test]
-    fn help_reference_is_current() {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/src/help_reference.md");
-        let built = every_tab_reference();
+    fn keys_md_is_current() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/guides/keys.md");
+        let built = every_tab_keys_md();
         if std::env::var_os("KLUDGE_BLESS").is_some() {
             std::fs::write(path, &built).unwrap();
         }
         let shipped = std::fs::read_to_string(path).unwrap_or_default();
         assert!(
             shipped == built,
-            "src/help_reference.md is stale (a tab's keys changed): run\n  \
-             KLUDGE_BLESS=1 cargo test -p kludge-core --bin kludge help_reference_is_current\n\
+            "docs/guides/keys.md is stale (a key table changed): run\n  \
+             KLUDGE_BLESS=1 cargo test -p kludge-core --bin kludge keys_md_is_current\n\
              and commit the file"
         );
         assert_eq!(crate::help_corpus::HELP_REFERENCE, built, "the binary holds what the file says");
+        // The `full` agent's prompt is the same keys under its own head,
+        // which names the real tabs (no stale list).
+        assert_eq!(shipped_help_text(), every_tab_reference());
+        let head = full_prompt_head(&["Editor", "Git"]);
+        assert!(head.contains("(Editor, Git)"), "{head}");
+        assert!(!built.contains("You are an assistant"), "the preamble is the prompt's, not the file's");
+    }
+
+    /// The `##` headings are stable anchors: `Global`, then each tab's help
+    /// title in the default order (`keys.md#files`), never a position.
+    #[test]
+    fn keys_md_heads_each_tab_by_name() {
+        let md = every_tab_keys_md();
+        let tops: Vec<&str> = md.lines().filter_map(|l| l.strip_prefix("## ")).collect();
+        let (titles, _) = every_tab();
+        let mut want = vec!["Global".to_string()];
+        want.extend(titles);
+        assert_eq!(tops, want);
+        assert!(tops.contains(&"Files"), "{tops:?}");
+        assert!(!tops.iter().any(|t| t.contains("(#")), "no positional tab numbers");
+        // The leader trees are in it.
+        assert!(md.contains("### Leader chords (every tab)\n- `<leader> ?` - "));
+        assert!(md.contains("- `<leader> <leader> f` - Jump to the Files tab"));
     }
 
     /// PROBE (ignored): the size of the full reference (a `full` agent's
@@ -13033,3 +13039,105 @@ mod help_reference_tests {
         assert!(chars > 0);
     }
 }
+
+/// The shell's help comes from its tables (`global_help`): the `?`
+/// modal's Here follows whatever has the keys, and `keys.md`'s `##
+/// Global` is the tables, row for row.
+#[cfg(test)]
+mod global_help_tests {
+    use super::test_support::*;
+    use super::*;
+    use crate::global_help as g;
+
+    #[test]
+    fn here_follows_what_has_the_keys() {
+        let dir = crate::search::test_dir("global-here");
+        let mut app = test_app(test_services(), dir.clone());
+        let tab_here = app.tabs[app.active].help_here().title;
+        assert_eq!(app.here_help().title, tab_here);
+
+        app.open_search(SearchMode::Rag, None, None);
+        assert_eq!(app.here_help().title, "Here: search - RAG");
+        app.open_help();
+        let help = app.help.take().unwrap();
+        assert_eq!(help.categories[0], "Here: search - RAG", "? opens on the mode's keys");
+        app.search = None;
+
+        for (open, want) in [
+            (0, g::PALETTE.here),
+            (1, g::SWITCHER.here),
+            (2, g::PROCESS.here),
+            (3, g::CHAT_INPUT.here),
+        ] {
+            match open {
+                0 => app.open_palette(),
+                1 => app.open_session_switch(),
+                2 => app.set_process_open(true),
+                _ => app.focus_chat(),
+            }
+            assert_eq!(app.here_help().title, want);
+            app.palette = None;
+            app.session_switch = None;
+            app.set_process_open(false);
+            app.chat_focused = false;
+        }
+        app.term_focused = true;
+        assert_eq!(app.here_help().title, g::TERMINAL.here);
+        app.term_focused = false;
+        assert_eq!(app.here_help().title, tab_here);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every global table is one section of `keys.md`, its rows as they
+    /// are; the overlays' own keys are there (the palette's, the `?`
+    /// modal's), and the terminal's Esc hides it.
+    #[test]
+    fn keys_md_global_is_the_tables() {
+        let md = super::help_reference_tests::every_tab_keys_md();
+        let global = md.split("\n## Editor").next().unwrap();
+        for t in g::tables() {
+            assert!(global.contains(&format!("### {}\n", t.title)), "{}", t.title);
+            for (k, _, d) in t.keys {
+                assert!(global.contains(&format!("- `{k}` - {d}\n")), "{}: {k}", t.title);
+            }
+        }
+        for want in [
+            "- `Esc` - Hide the terminal",
+            "- `any other key` - Goes to the shell - ` and Space included",
+            "- `q / ?` - Close",
+            "- `g / G | Home / End` - The first / last key",
+            "- `!route <name|auto>` - ",
+            "- `Enter` - Run the selected entry",
+        ] {
+            assert!(global.contains(want), "{want}");
+        }
+        assert!(!global.contains("Leave terminal (stays open)"));
+        assert!(!global.contains("Close terminal"));
+    }
+
+    /// No key twice in one table; every row has a short and a full form;
+    /// all ASCII.
+    #[test]
+    fn the_tables_are_clean() {
+        for t in g::tables() {
+            let mut seen = std::collections::HashSet::new();
+            assert!(!t.keys.is_empty(), "{}", t.title);
+            for (k, s, d) in t.keys {
+                assert!(seen.insert(*k), "{}: {k} twice", t.title);
+                assert!(!s.is_empty() && !d.is_empty(), "{}: {k}", t.title);
+                assert!(k.is_ascii() && s.is_ascii() && d.is_ascii(), "{}: {k}", t.title);
+            }
+        }
+    }
+
+    /// The session switcher's keys in its table are the ones its
+    /// handler answers (`g`, `G`, `R` included).
+    #[test]
+    fn the_switcher_table_names_its_keys() {
+        let keys: Vec<&str> = g::SWITCHER.keys.iter().map(|(k, _, _)| *k).collect();
+        for k in ["j / k | Up / Down", "g / G | Home / End", "Enter", "n", "d", "R", "Esc / q"] {
+            assert!(keys.contains(&k), "{k}");
+        }
+    }
+}
+

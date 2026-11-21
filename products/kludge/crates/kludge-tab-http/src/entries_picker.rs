@@ -20,7 +20,7 @@
 //! moves `entries::entries_generation`, and `poll` re-reads the list.
 
 use crossterm::event::{KeyCode, KeyEvent};
-use kludge_tab_api::{Form, FormOutcome, HereKey};
+use kludge_tab_api::{Form, FormOutcome};
 use ratatui::{
     Frame,
     layout::Rect,
@@ -32,44 +32,6 @@ use ratatui::{
 use crate::entries::{self, Entry};
 use crate::popup::Popup;
 use crate::{HttpTab, SidebarRef, StatusKind};
-
-/// The `?` Here table while the picker is open.
-pub(crate) const HTTP_ENTRIES_HERE: &[HereKey] = &[
-    (
-        "j / k",
-        "move",
-        "Rows: As saved, then each entry that applies to this request",
-    ),
-    (
-        "Enter",
-        "send once",
-        "Send the request with the entry under the cursor (its vars, body, headers) - this send only, the tab is not changed; As saved sends it as it is",
-    ),
-    (
-        "o",
-        "fill",
-        "Fill the tab with the entry: its vars as request vars, its body, its headers; the tab is marked modified, nothing is saved (S saves)",
-    ),
-    (
-        "s",
-        "save as entry",
-        "Save the open tab as an entry (asks a name): its request vars, its body when it differs from the saved request's, its headers that differ; Authorization / Cookie / Host / Content-Length are left out",
-    ),
-    (
-        "d",
-        "delete",
-        "Delete the entry under the cursor (y confirms, any other key keeps it)",
-    ),
-    (
-        "/",
-        "filter",
-        "Narrow the rows by name or var (any case); Enter keeps the filter, Esc clears it",
-    ),
-    ("Esc / q", "close", "Close the picker"),
-];
-
-/// The request pane's / URL bar's row for the key that opens it.
-pub(crate) const ENTRIES_KEY_HERE: (&str, &str) = ("n", "entries");
 
 /// The picker's state.
 pub(crate) struct EntriesPicker {

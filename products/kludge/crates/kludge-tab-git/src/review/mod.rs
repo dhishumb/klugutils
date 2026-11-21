@@ -1810,113 +1810,6 @@ impl ViewLines for ReviewUi {
 /// What the conflicts review says to the staging / discard keys.
 const CONFLICT_KEYS_ONLY: &str = "conflicts: r o / r t / r b resolve as ours / theirs / both, r u undoes, s marks the file resolved";
 
-/// Key reference for the review view (help modal + hints). No Ctrl / Alt.
-pub const KEYS: &[(&str, &str)] = &[
-    ("j / k", "Move one row (file list or diff)"),
-    (
-        "h j k l w b e W B E 0 ^ $ { } %",
-        "vim motions over the diff (read-only, a column cursor; counts: 3j)",
-    ),
-    (
-        "J / K",
-        "Next / previous hunk (collapsed files are skipped)",
-    ),
-    (
-        "] f / [ f",
-        "Next / previous file, expanded (the file list follows)",
-    ),
-    (
-        "gg / G, PgUp / PgDn, zz",
-        "Top / bottom, page up / down, centre",
-    ),
-    (
-        "zc / zo / za",
-        "Collapse / expand / toggle the current file",
-    ),
-    ("zM / zR", "Collapse / expand every file"),
-    (
-        "x",
-        "On a `... unchanged lines` row: show 20 more lines above and below",
-    ),
-    ("X", "Expand every fold in the current file"),
-    (
-        "/ or ? then n / N",
-        "Search the diff forward / back; next / previous match",
-    ),
-    (
-        "m",
-        "Mark the file viewed and jump to the next unviewed one, expanded (v / m toggle it in the list)",
-    ),
-    ("o", "Open the file in the Editor at this line"),
-    (
-        "v / V, y, yy, Y",
-        "Select characters / rows and yank them; yank the line; yank the whole review",
-    ),
-    (
-        "s / u",
-        "Stage / unstage the hunk (work-tree reviews; `u` in the staged review)",
-    ),
-    (
-        "s / u (list)",
-        "Stage / unstage the whole file under the cursor (work-tree reviews; git add / git restore --staged)",
-    ),
-    (
-        "+ / U",
-        "Stage all / unstage all (git add -A / git restore --staged .; work-tree reviews, list or diff)",
-    ),
-    (
-        "V (or v) then s / u",
-        "Stage / unstage just the selected lines",
-    ),
-    (
-        "d, V then d",
-        "Discard the hunk / the selected lines from the work tree (unstaged review; y/N confirm; the index is untouched)",
-    ),
-    (
-        "h (column 0) / l, Enter",
-        "File list / diff; Enter or l on a file jumps to it and expands it",
-    ),
-    ("c (list)", "Collapse / expand that file"),
-    (
-        "t",
-        "Toggle unified / side-by-side (split needs a 120-column diff pane; remembered this session)",
-    ),
-    (
-        "h / l (split)",
-        "Scroll both halves left / right; `h` at the left edge goes to the file list",
-    ),
-    (
-        "R",
-        "Re-list and re-diff, each file keeping its fold state (a PR review: request changes)",
-    ),
-    (
-        "c / s (PR)",
-        "New inline comment / suggestion on this line or the V selection (a draft until A / R / C; `send: now` posts it alone)",
-    ),
-    ("d (PR)", "Drop the draft comment on this line"),
-    (
-        "A / R / C (PR)",
-        "Submit the review: approve / request changes / comment (the drafts go with it)",
-    ),
-    (
-        "p (new PR)",
-        "Write the PR this review previews (n in the PR popup / PRs pane): title / body editor, then gh pr create (its URL copied)",
-    ),
-    (
-        "r o / r t / r b (conflicts)",
-        "Resolve the conflict block(s) of the hunk under the cursor as ours / theirs / both (from the list, a header or a fold: the whole file); rewrites the work-tree file, stages nothing",
-    ),
-    (
-        "r u (conflicts)",
-        "Undo: put the file's conflict markers back (git checkout -m)",
-    ),
-    (
-        "s (conflicts)",
-        "Mark the file resolved (git add) once no block is left - it leaves the list; the last one closes the review",
-    ),
-    ("q / Esc", "Close the review"),
-];
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2244,7 +2137,12 @@ mod tests {
             );
         }
         assert_eq!(ui.cursor_g(), before);
-        for (k, d) in KEYS {
+        let tables = [
+            &crate::help::REVIEW_LIST,
+            &crate::help::REVIEW_DIFF,
+            &crate::help::CONFLICTS,
+        ];
+        for (k, _, d) in tables.iter().flat_map(|t| t.keys) {
             for bad in ["Ctrl", "Alt", "C-", "M-"] {
                 assert!(!k.contains(bad) && !d.contains(bad), "{k}: {d}");
             }

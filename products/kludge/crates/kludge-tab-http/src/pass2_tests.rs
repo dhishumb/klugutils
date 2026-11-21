@@ -1331,28 +1331,33 @@ fn help_lists_every_new_key() {
             .find(|s| s.title == title)
             .unwrap_or_else(|| panic!("{title}"))
     };
-    section_has(find("HTTP - focus & global"), &["yC", "'"]);
+    section_has(find("HTTP - every area"), &["yC", "'"]);
     section_has(
-        find("HTTP - sidebar"),
-        &["C", "X", "I", "H / L", "o (run question)"],
+        find("HTTP - Collections tree"),
+        &["C", "X", "I", "H / L", "zR", "zM", "za", "a", "d"],
+    );
+    section_has(
+        find("HTTP - run? (Enter on a collection or folder)"),
+        &["o", "y"],
     );
     section_has(find("HTTP - runner"), &["s"]);
     section_has(
-        find("HTTP - cookies"),
+        find("HTTP - Cookies"),
         &["v", "n", "d", "D", "X", "e", "Enter", "Esc"],
     );
-    section_has(find("HTTP - history"), &["/", "f", "d", "X", "Enter"]);
+    section_has(find("HTTP - history (')"), &["/", "f", "d", "X", "Enter"]);
     section_has(find("HTTP - response diff"), &["D", "<", ">", "n", "q"]);
-    let rp = find("HTTP - request pane");
     assert!(
-        rp.bindings
+        find("HTTP - request Auth")
+            .bindings
             .iter()
-            .any(|(k, d)| k.contains("(Auth) t") && d.contains("AWS SigV4"))
+            .any(|(k, d)| k.contains("t / T") && d.contains("AWS SigV4"))
     );
     assert!(
-        rp.bindings
+        find("HTTP - request Settings")
+            .bindings
             .iter()
-            .any(|(k, _)| k.contains("(Settings) TLS keys"))
+            .any(|(_, d)| d.contains("_client_cert"))
     );
 
     // Here, per state.

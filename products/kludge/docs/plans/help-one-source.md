@@ -89,3 +89,23 @@ line is a wrong answer from `kludge keys` and from help search.
 3. **Global, chat, CLI, README and the root `CLAUDE.md`.** This includes
    the root file's Cloud tab (five views, Lambda included).
 4. **Gate and release (minor).**
+
+## Done (8.7.0)
+
+All four phases landed on one branch, each area built in its own worktree
+and merged:
+
+- Every tab, the shell's global keys and leader trees, the search modal
+  and the chat commands are `HelpTable`s; `help_sections`, `hints`, the
+  Here section, `!help`, the palette and `docs/guides/keys.md` are
+  derived from them. The HTTP and Settings profile grids share the
+  `profile_grid_keys!` rows.
+- `docs/guides/keys.md` is generated (`keys_md_is_current`, bless with
+  `KLUDGE_BLESS=1`) and shipped in the help corpus; `keybindings.md`,
+  `help_reference.md`, `env.md` and `USER_GUIDE.md` are gone.
+- Every guide is a walkthrough; `guide_scan::KEY_TABLE_ALLOW` is empty
+  and stays, so a new `Key` table in a guide fails.
+- The README is an overview; `kludge --help` lists every verb from the
+  areas' `VERBS` tables.
+- The audit's findings are fixed in the tables (the code kept where it
+  was right, the help corrected).

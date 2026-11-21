@@ -6,6 +6,37 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [8.7.0] — 2026-11-20
+
+Upgrading: no protocol or data change. Kludge is now built and released from the klugutils monorepo (`products/kludge`, tag `kludge-v8.7.0`); until `klug migrate` exists, install with `./scripts/install.sh --upgrade` from `products/kludge` and `kludge server restart`.
+
+### Changed
+
+- **The help comes from one source.** Every pane's keys are written once, in one table per pane or state, and everything that shows keys is made from those tables: the `?` modal (its Here section included), the which-key sheet, `kludge keys`, the chat's help answers and [`docs/guides/keys.md`](docs/guides/keys.md). Before, a key was written in up to nine places that disagreed with each other. `docs/guides/keys.md` is now generated from the code and is the one place to look up a key: every tab, the global keys, the chat commands, the search modal and the inline terminal.
+- **Every key error the help audit found is fixed:** about 90 wrong keys, 50 stale ones, 100 that were missing and 30 places where two help texts disagreed, across all the tabs, the chat and the CLI. Where the help described something the code doesn't do, it now says what the code does.
+- **The guides are walkthroughs.** Each guide in `docs/guides/` walks through tasks ("Resolve a merge conflict", "Debug: your first session", "Import a curl as a flow"), links to its tab's section of `keys.md` for the keys, and carries no key tables of its own.
+- **The README is an overview:** what kludge is, how to install and upgrade, a short tour and links to the guides. Its key and CLI sections are gone.
+- **`kludge --help` lists every verb** of every area.
+- **`!help` and the command palette come from one command table**, so they list the same chat commands in the same words.
+- The Cloud tab is described with all five of its views (Lambda included) wherever the help lists them.
+- The default `keymaps` document says what `terminal.cycle` does: it shows the inline terminal and gives it the keys, and `Esc` hides it again.
+- The default `config` document's `[routes]` comment says how rules match and in what order. A key is `kind:value` conditions, all of which must hold, and any other kind never matches, so the old advice to prefix keys with `00-` / `10-` made rules that never fire. To try a narrower rule first, start its key with the condition that sorts first. A config document you have saved keeps its own text.
+
+### Removed
+
+- `docs/guides/keybindings.md` (replaced by the generated `docs/guides/keys.md`), `docs/guides/env.md` (see `docs/guides/profiles.md`) and `docs/USER_GUIDE.md` (see the README and the guides).
+
+### Measured
+
+The help search on the shipped data, with the bundled BGE small model:
+
+| | 8.6.1 | now |
+| --- | --- | --- |
+| Help recall, dev set | 95.2% (338/355) | 94.4% (335/355) |
+| Help recall, dev guide questions | 89.7% (139/155) | 87.7% (136/155) |
+| Help recall, held-out eval set | 81.5% (44/54) | 83.3% (45/54) |
+| `kludge keys`, top-1 / top-3 / top-5 of 54 | 22 / 40 / 40 | 27 / 41 / 42 |
+
 ## [8.6.1] — 2026-11-20
 
 Upgrading: no protocol or data change; `git checkout v8.6.1 && ./scripts/install.sh --upgrade && kludge server restart`.

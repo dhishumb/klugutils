@@ -49,15 +49,16 @@ pub mod debug_set;
 mod edit_session;
 mod goto;
 mod gutter_git;
+mod help;
 mod lsp_ui;
 mod note_links;
 mod pass2;
 mod preview;
 mod why;
-use daily::{EDITOR_BLOCK_HERE, EDITOR_LSP_PICKER_HERE, EDITOR_RENAME_HERE, prep, same_line};
+use daily::{prep, same_line};
 use kludge_buffer::json_view::{JsonDoc, PaneKey, ViewerPane};
 use lsp_ui::{PickItem, PickOutcome, Picker};
-use preview::{EDITOR_PREVIEW_HERE, MdPreview};
+use preview::MdPreview;
 
 /// A cross-file location: path, 0-based row and char column.
 type JumpLoc = (PathBuf, usize, usize);
@@ -70,7 +71,7 @@ use kludge_dap::{
 use std::sync::mpsc as std_mpsc;
 use kludge_storage::KvStore;
 use kludge_tab_api::{
-    Attachment, ChatContext, HelpSection, SearchMode, SessionCtx, Tab, TabAction, TabRole,
+    Attachment, ChatContext, HelpTable, SearchMode, SessionCtx, Tab, TabAction, TabRole,
     WhichKeySheet, which_key_rows,
 };
 
@@ -147,8 +148,8 @@ pub struct EditorTab {
     /// Two-stage chord state for the test+ship workflow. True after
     /// `<leader> t`, awaiting `s` (run the test+format pass on the
     /// current buffer). Any other key cancels. Emits
-    /// `TabAction::RunChatCommand` which the app shell hands to
-    /// chat as `!agent …` (Phase 1) or `!ship <path>` (Phase 2).
+    /// `TabAction::RunChatCommand` (`ship <path>`), which the app shell
+    /// hands to the chat.
     leader_t_pending: bool,
     /// DAP manager shared with the app shell. Holds the runtime
     /// handle for spawning sessions and the parsed debug config.
@@ -1885,9 +1886,7 @@ impl EditorTab {
     }
 
     /// `<leader> t s` consumer. Picks up the active buffer's path
-    /// and emits `TabAction::RunChatCommand`. Phase 1 dispatches a
-    /// generic `agent` request; Phase 2 will swap to `ship <path>`
-    /// once `cmd_ship` lands.
+    /// and emits `TabAction::RunChatCommand("ship <path>")`.
     fn emit_test_ship(&mut self) {
         let path = match self.active_buffer().map(|b| b.path.clone()) {
             Some(p) => p,
@@ -1899,7 +1898,7 @@ impl EditorTab {
                 return;
             }
         };
-        // Phase 2 — `!ship <path>` runs the specialised workflow:
+        // `!ship <path>` runs the specialised workflow:
         // resolves a per-repo ProjectProfile (heuristic-first
         // detection of formatter / test / pre-commit commands),
         // then drives the existing coder loop with a rich
@@ -2864,7 +2863,7 @@ impl Tab for EditorTab {
                 KeyCode::Esc => self.set_status("debug chord cancelled".into(), StatusKind::Info),
                 other => self.set_status(
                     format!(
-                        "debug chord: unknown key {other:?} - try b/c/n/i/o/s/e/a/h/r/u/p/v/t/z/d/g"
+                        "debug chord: unknown key {other:?} - try b/c/n/i/o/s/e/a/h/r/u/p/t/f/v/w/x/z/d/g"
                     ),
                     StatusKind::Error,
                 ),
@@ -3237,641 +3236,15 @@ impl Tab for EditorTab {
         }
     }
 
-    fn hints(&self) -> Vec<(&'static str, &'static str)> {
-        if self.explorer_focused {
-            return vec![
-                ("j/k", "cursor"),
-                ("l/Enter", "open / expand"),
-                ("h", "collapse / parent"),
-                ("u", "refresh"),
-                (".", "hidden"),
-                ("Sft+Left/Right", "resize"),
-                ("Esc", "leave explorer"),
-            ];
-        }
-        if self.layout.is_none() {
-            return vec![
-                ("E (Files)", "promote to editor"),
-                (":", "command line"),
-                (":e <path>", "open file"),
-                (":enew", "empty buffer"),
-                ("<ldr>e", "explorer"),
-            ];
-        }
-        let mut h = vec![
-            ("<ldr>N", "tab N"),
-            ("Tab", "cycle buf"),
-            ("<ldr>hjkl", "focus pane"),
-            ("<ldr>Tab", "cycle pane"),
-            ("<ldr>e", "explorer"),
-            ("Sft+arrow", "resize"),
-            ("<ldr>z", "max"),
-            ("<ldr>t s", "test+ship"),
-            (":vsp/:sp", "split"),
-            (":q/:bd", "close buf"),
-            (":close", "close pane"),
-            ("za/zM/zR", "fold"),
-            ("U", "redo"),
-        ];
-        if self.maximized {
-            h.insert(0, ("MAX", "maximized"));
-        }
-        h
+    /// Every Editor table, normal mode first: the one source of the
+    /// tab's help (the `?` modal, the key reference, `keys.md`).
+    fn help_tables(&self) -> Vec<&'static HelpTable> {
+        help::EDITOR_TABLES.to_vec()
     }
 
-    /// The keys of the focused state (explorer, a picker, the `:` line,
-    /// the buffer's normal / insert / visual mode, no buffer), short.
-    fn hint_row(&self) -> Vec<(&'static str, &'static str)> {
-        kludge_tab_api::here_hints(self.here().1)
-    }
-
-    /// The `?` modal's Here section for the focused state.
-    fn help_here(&self) -> HelpSection {
-        let (title, rows) = self.here();
-        kludge_tab_api::here_section(title, rows)
-    }
-
-    fn help_sections(&self) -> Vec<HelpSection> {
-        vec![
-            HelpSection {
-                title: "Editor - buffers",
-                bindings: vec![
-                    (":e <path>", "Open file (or focus if already open; creates if missing)"),
-                    (":enew / :new", "New empty unnamed scratch buffer (`:w <path>` to save)"),
-                    (":w <path>", "Save-as: rename the buffer's path and write"),
-                    (":bn / :bp", "Next / previous buffer in active pane"),
-                    (":b <n>", "Switch active pane to buffer N (or partial path match)"),
-                    (":q / :bd", "Close active buffer (pane stays open, switches to next)"),
-                    (":q! / :bd!", "Force close - discard unsaved changes"),
-                    (":close / :close!", "Close active pane (buffer stays in list)"),
-                    (":bdl / :bdr / :bdo", "Close left / right / others"),
-                    (":wa / :wall", "Write every changed file buffer, shown in a pane or not (scratch buffers are skipped)"),
-                    (":wqa / :xa", "Write every changed file buffer, then close them all (nothing closes when a write fails)"),
-                    (":qa / :qa!", "Close every buffer (refused while one has unsaved edits) / discard them all"),
-                    (":cq", "Edit session (kludge <file> as $EDITOR): close everything unsaved, exit 1 (a commit aborts)"),
-                    (":help / :h", "Pop up the global `?` help overlay"),
-                ],
-            },
-            HelpSection {
-                title: "Editor - splits",
-                bindings: vec![
-                    (":sp [path]", "Horizontal split (top/bottom)"),
-                    (":vsp [path]", "Vertical split (left/right)"),
-                    (":only", "Close all panes except the active one"),
-                    ("<leader> h/j/k/l", "Focus pane in that direction"),
-                    ("Tab / S-Tab", "Cycle leaves depth-first"),
-                    ("Shift + Left/Right/Up/Down", "Resize nearest ancestor divider 5%"),
-                    ("<leader> z", "Toggle maximize active pane"),
-                    ("<leader> n / b", "Next / previous pane (also <leader> Tab / S-Tab)"),
-                ],
-            },
-            HelpSection {
-                title: "Editor - markdown preview",
-                bindings: vec![
-                    (
-                        ":preview / <leader> m p",
-                        "Rendered markdown of the buffer in a split at the right; it follows edits and the cursor's heading",
-                    ),
-                    (
-                        "<leader> l / <leader> m p",
-                        "Give the preview the keys (a read-only vim viewer: motions, v / V, y, / ?)",
-                    ),
-                    (":q (in the preview)", "Close the preview"),
-                    ("Esc / h at col 0 / <leader> h", "Back to the buffer"),
-                    (
-                        ":preview! / <leader> m o",
-                        "Open the file in [ui] markdown_viewer (default mdx; missing or empty: the OS opener)",
-                    ),
-                ],
-            },
-            HelpSection {
-                title: "Editor - leaving the editor",
-                bindings: vec![
-                    ("<leader> 1..9", "Jump to top-level kludge tab N (state preserved)"),
-                    ("<leader> ? / F1", "Keybinding help - a bare `?` is buffer text in here"),
-                    ("Esc -> :q!", "Discard buffer first if you want a clean slate"),
-                ],
-            },
-            HelpSection {
-                title: "Editor - test + ship workflow",
-                bindings: vec![
-                    ("<leader> t s", "Hand the active buffer's path off to chat as an agent-driven `add tests + format + pre-commit` pass. Reuses the !agent coder loop; Phase 2 will swap to a dedicated !ship command with a per-repo profile."),
-                    ("<leader> t p", "Open the Git tab's ship pipeline (tests, format, pre-commit, stage, commit, push, PR) over the modified files, stopping before every write"),
-                ],
-            },
-            HelpSection {
-                title: "Editor - clipboard / display",
-                bindings: vec![
-                    (
-                        "Y",
-                        "Yank the line (`yy`) - the register is the system clipboard",
-                    ),
-                    (
-                        "p / P",
-                        "Put after / before the cursor (below / above for whole lines)",
-                    ),
-                    (":set nu", "Absolute line numbers (default)"),
-                    (":set rnu", "Relative line numbers"),
-                    (":set nonu", "Hide line numbers"),
-                ],
-            },
-            HelpSection {
-                title: "Editor - folding",
-                bindings: vec![
-                    ("za", "Toggle the innermost fold at the cursor"),
-                    ("zo / zc", "Open / close it (`zc` outside any fold says so)"),
-                    ("zR / zM", "Open all / close all folds"),
-                    (
-                        "zj / zk",
-                        "Next / previous fold header, open or closed (one hop per fold after zM)",
-                    ),
-                    ("zJ / zK", "Next / previous closed fold header"),
-                    ("zv", "Open the fold(s) under the cursor"),
-                    (
-                        "]z / [z",
-                        "Last line / header of the open fold around the cursor",
-                    ),
-                    (
-                        "zz / zt / zb",
-                        "Scroll the cursor line to centre / top / bottom",
-                    ),
-                    (
-                        "j / k over a fold",
-                        "A closed fold counts as one line (`3j` too)",
-                    ),
-                    (
-                        "/  n  N  *  #  :N",
-                        "Landing inside a closed fold opens it (so do go-to-def, search hits, DAP stops)",
-                    ),
-                    (
-                        "edit on a fold",
-                        "Typing, `dd`, paste or a remote change on a closed fold opens it first",
-                    ),
-                    (
-                        "[editor] fold_gutter",
-                        "`+` closed / `-` open markers left of the line numbers (default on)",
-                    ),
-                    (
-                        "modeline fold:...",
-                        "Where folds come from: `fold:lsp`, `fold:indent` or `fold:md`",
-                    ),
-                ],
-            },
-            HelpSection {
-                title: "Vim - counts, find, WORD, screen",
-                bindings: vec![
-                    (
-                        "{n} before a command",
-                        "Repeat it: `5j` `3w` `2dd` `4x` `3>>`; one `u` undoes it",
-                    ),
-                    ("{n}G / {n}gg", "Go to line n"),
-                    ("f / t {c}", "To / just before the next `c` on the line"),
-                    ("F / T {c}", "Same, backwards"),
-                    ("; / ,", "Repeat the last find / in reverse"),
-                    ("W / B / E", "WORD motions (whitespace-separated)"),
-                    ("ge", "Back to the end of the previous word"),
-                    (
-                        "gj / gk",
-                        "Down / up one screen row of a wrapped line (what `j` / `k` do while wrap is on)",
-                    ),
-                    ("^", "First non-blank character"),
-                    ("H / M / L", "Top / middle / bottom line of the screen"),
-                ],
-            },
-            HelpSection {
-                title: "Vim - operators and text objects",
-                bindings: vec![
-                    (
-                        "d / c / y {motion}",
-                        "Delete / change / yank over a motion: `dw` `de` `db` `d$` `d0` `dG` `dgg` `dj` `dk` `dt)` `cf,`",
-                    ),
-                    ("dd / cc / yy", "Whole lines (`3dd`)"),
-                    ("C / s / S / Y / D", "`c$` / `cl` / `cc` / `yy` / `d$`"),
-                    (
-                        "i... / a...",
-                        "Inside / around: `w` `W` `\"` `'` `` ` `` `(` `b` `{` `B` `[` `<` - `diw` `ci\"` `da(`, and in visual mode",
-                    ),
-                    (
-                        "ip / ap",
-                        "Paragraph (around: with the blank lines after it) - `dip` `vap` `gcip`",
-                    ),
-                    (
-                        "it / at",
-                        "Inside / around an HTML / XML element, innermost first - `cit` `dat` `2it`",
-                    ),
-                    (
-                        "ia / aa",
-                        "A function argument (around: with its comma) - `daa` `cia`",
-                    ),
-                    (
-                        "> / < {motion}",
-                        "Indent / outdent lines: `>>` `<<` `3>>`, visual `>` `<`",
-                    ),
-                ],
-            },
-            HelpSection {
-                title: "Vim - repeat, search word, small edits",
-                bindings: vec![
-                    (
-                        ".",
-                        "Repeat the last change, inserted text included (`3.` overrides the count)",
-                    ),
-                    (
-                        "* / #",
-                        "Search the word under the cursor forward / backward; `n` / `N` continue",
-                    ),
-                    (
-                        "r{c}",
-                        "Replace the character under the cursor (`3rx` replaces three)",
-                    ),
-                    ("~", "Toggle case and step right (`3~`)"),
-                    (
-                        "gu / gU / g~ {motion}",
-                        "Lowercase / uppercase / toggle case over a motion or object (`gUiw`, `gu3w`); `guu` `gUU` `g~~` the line (`3gUU`); visual `u` `U` `~`",
-                    ),
-                    ("J / gJ", "Join lines with / without a space"),
-                    (
-                        "U",
-                        "Redo - no Ctrl needed (`Ctrl+R` still works where it gets through)",
-                    ),
-                    (
-                        "PgUp / PgDn",
-                        "Page up / down - the Ctrl-free stand-in for `Ctrl+U` / `Ctrl+D`",
-                    ),
-                ],
-            },
-            HelpSection {
-                title: "Vim - comment, surround, substitute",
-                bindings: vec![
-                    ("gcc", "Toggle the line's comment (`3gcc` three lines)"),
-                    (
-                        "gc{motion}",
-                        "Toggle comments over a motion / object: `gc3j` `gcip` `gcG`; visual `gc`",
-                    ),
-                    (
-                        "ys{motion}{char}",
-                        "Surround: `ysiw)` -> (word), `ysiw(` -> ( word ), `ysiwt` then a tag (`em>`)",
-                    ),
-                    ("yss{char}", "Surround the whole line"),
-                    ("cs{old}{new}", "Change the surrounding pair: `cs\"'`, `cs)]`, `cst<p>`"),
-                    ("ds{char}", "Delete the surrounding pair: `ds(` `ds\"` `dst`"),
-                    ("S{char} (visual)", "Surround the selection"),
-                    (
-                        ":s/pat/rep/[gci]",
-                        "Substitute on the line; `:%s` all, `:'<,'>s` the selection, `:N,Ms` lines. Rust regex; `&` and `\\1` in rep",
-                    ),
-                    (
-                        "c flag",
-                        "Ask per match: y yes, n no, a all the rest, q quit, l this one and quit",
-                    ),
-                ],
-            },
-            HelpSection {
-                title: "Vim - registers, macros, marks, jumps",
-                bindings: vec![
-                    (
-                        "\"{a-z}",
-                        "Use a named register for the next yank / delete / put (`\"ayy` `\"ap`)",
-                    ),
-                    ("\"{A-Z}", "Append to the register (`\"Ayy`)"),
-                    ("\"0", "The last yank (a delete doesn't touch it)"),
-                    ("\"_", "The blackhole: delete without touching the clipboard"),
-                    ("\"+ / \"*", "The system clipboard (also the default register)"),
-                    (":reg", "List the registers"),
-                    ("q{a-z} ... q", "Record a macro (the modeline says `recording @a`)"),
-                    ("@{a-z} / @@", "Replay it (`3@a`), or the last one again"),
-                    ("m{a-z}", "Set a buffer mark"),
-                    ("m{A-Z}", "Set a global mark (file + position, kept in the workspace)"),
-                    ("'{x} / `{x}", "Jump to the mark's line / exact position"),
-                    ("'' / ``", "Back to where the last jump started"),
-                    (
-                        "<leader> [ / <leader> ]",
-                        "Back / forward through the jump list (G gg / n * % ]d :N go-to-def references)",
-                    ),
-                    (
-                        "<leader> v",
-                        "Visual block: I / A insert on every row, d c y the rectangle, $ to the ends",
-                    ),
-                ],
-            },
-            HelpSection {
-                title: "Editor - LSP",
-                bindings: vec![
-                    ("<leader> r n", "Rename the symbol (prompt prefilled; every file)"),
-                    ("<leader> r r / gr", "References in a picker (type to filter, Enter jumps)"),
-                    ("<leader> r f", "Format the buffer (`[editor] format_on_save` after :w)"),
-                    ("<leader> r s", "Document symbols (outline) picker"),
-                    (
-                        "<leader> r d / gd",
-                        "Go to definition; when the server has none (or no server runs: Groovy, shell, a missing pyright) this file's declarations, then the code index; the status says which and why",
-                    ),
-                    (
-                        "gD",
-                        "Go to declaration (the definition on a server without declarations)",
-                    ),
-                    ("<leader> r t / gy", "Go to the type definition"),
-                    (
-                        "<leader> r i",
-                        "Implementations: one jumps, several open the picker",
-                    ),
-                    (
-                        "gf",
-                        "Open the file named under the cursor (beside this file, then the project); path:line[:col] lands there",
-                    ),
-                    (
-                        "gx",
-                        "Open the URL under the cursor in the OS opener (open / xdg-open)",
-                    ),
-                    ("K", "Hover: the type / docs at the cursor in a popup"),
-                    ("<leader> r w", "Workspace symbols for the word under the cursor"),
-                    ("<leader> r l", "Diagnostics of every open buffer (the list); Enter jumps"),
-                    ("]d / [d", "Next / previous diagnostic in the buffer, wrapping"),
-                ],
-            },
-            HelpSection {
-                title: "Editor - git in the editor",
-                bindings: vec![
-                    (
-                        "gutter + ~ _",
-                        "Git signs: added, changed, deleted below (the buffer, unsaved edits included, against the index; `[editor] git_signs`)",
-                    ),
-                    ("]c / [c", "Next / previous hunk, wrapping"),
-                    ("<leader> g s", "Stage the hunk under the cursor"),
-                    ("<leader> g r", "Reset the hunk to the index (asks y / n; one undo step)"),
-                    ("<leader> g p", "Preview the hunk in a popup (a read-only viewer)"),
-                    ("<leader> g b", "Blame the line: author  date  summary  sha"),
-                    ("<leader> g l", "Toggle the cursor line's blame as text after the line"),
-                ],
-            },
-            HelpSection {
-                title: "Editor - LSP extras, snippets, diagnostics",
-                bindings: vec![
-                    (
-                        "<leader> r h",
-                        "Toggle inlay hints (`: Type`, `name:`), drawn dim after the line (`[editor] inlay_hints`)",
-                    ),
-                    (
-                        "<leader> r v",
-                        "Toggle the line's first diagnostic after it (`[editor] diagnostic_text`)",
-                    ),
-                    (
-                        "<leader> r e / gl",
-                        "Every diagnostic on the line, in full, in a popup",
-                    ),
-                    (
-                        "Tab / S-Tab (snippet)",
-                        "After a snippet completion: next / previous placeholder; typing replaces it, $0 or Esc ends",
-                    ),
-                    (":set lsp", "A large file (over `[editor] large_file_kb`): LSP, syntax and the rest back on"),
-                ],
-            },
-            HelpSection {
-                title: "Editor - buffers, recent files, file tree edits",
-                bindings: vec![
-                    ("<leader> ,", "Buffer picker: open buffers, last used first"),
-                    ("<leader> r m", "This project's recent files (last 50, kept with the workspace)"),
-                    ("a (file tree)", "New file in the selected directory; a trailing / makes a directory"),
-                    ("r (file tree)", "Rename; open buffers follow"),
-                    ("d (file tree)", "Delete (asks; `trash` when it is on PATH); its buffers close"),
-                    ("y (file tree)", "Copy the path"),
-                ],
-            },
-            HelpSection {
-                title: "Vim - pass 2 staples",
-                bindings: vec![
-                    ("gv", "Reselect the last visual selection"),
-                    ("gi", "Insert where insert mode was last left"),
-                    ("g; / g,", "Older / newer change (the changelist, 100 entries)"),
-                    ("%", "On a quote: the string's other quote; else the matching bracket; {n}% to n percent"),
-                    (
-                        "<leader> = / <leader> -",
-                        "Increment / decrement the number at or after the cursor (decimal, -n, 0x hex, 0b binary); 5 <leader> = adds 5",
-                    ),
-                    (
-                        "={motion} / == / visual =",
-                        "Reindent by the buffer's rules (`=ip`, `gg=G`, `3==`); one undo step",
-                    ),
-                    (
-                        "gq{motion} / gqq / visual gq",
-                        "Reflow to `[editor] textwidth` (80), keeping indent and comment leaders (`gqip`)",
-                    ),
-                    (":g/pat/cmd / :v", "On matching / other lines: d, s/a/b/, norm keys (one undo)"),
-                    (":norm[al] {keys}", "Run keys on each line of the range (:%norm A;)"),
-                    (":sort[!] [u] [n] [i]", "Sort the range (whole file by default): reverse, unique, numeric, ignore case"),
-                    (":set so=N", "Keep N rows around the cursor (`[editor] scrolloff`)"),
-                    (":set cuc / nocuc", "Band the cursor's column"),
-                    (":set tt / nott", "Trim trailing whitespace on :w (`[editor] trim_trailing`)"),
-                    (":set bri / nobri", "Wrapped lines continue at their indent (breakindent)"),
-                    (":colorscheme <name>", "Syntax colours for the session: dracula github-dark github-light solarized-dark solarized-light gruvbox-dark, or a .tmTheme"),
-                ],
-            },
-            HelpSection {
-                title: "Editor - agent and selection",
-                bindings: vec![
-                    (
-                        "<leader> t c",
-                        "The agent writes doc comments for the function / type at the cursor (or the selection); a diff popup: y applies, n discards",
-                    ),
-                    ("<leader> t f", "The same for every undocumented public item in the file"),
-                    ("<leader> t a (visual)", "Queue the selection as context for the next chat turn"),
-                    ("<leader> t t (visual)", "Paste the selection into the inline terminal"),
-                ],
-            },
-            HelpSection {
-                title: "Editor - notes about the code",
-                bindings: vec![
-                    ("<leader> t d", "A decision note for the symbol under the cursor (the innermost: a method before its class; the file when none): the Notes tab opens the decision template with [[repo:path#symbol]] filled in, tagged decision and repo:<name>"),
-                    ("<leader> t n", "The notes linking the symbol under the cursor, then its file (the notes/code_links table the Notes tab writes); Enter opens the note at the linking line"),
-                    ("<leader> t w", "Why this symbol is so: the chat's !why on the symbol under the cursor (repo:path#qualname; the file when none) - the notes linking it, the notes naming it, its uses edges and the commits touching it"),
-                    ("[editor] note_links", "true: `2 notes`, dim, at the end of a linked definition line (looked up on open and when the notes change, never per keystroke; line blame takes the slot while on)"),
-                ],
-            },
-            HelpSection {
-                title: "Editor - insert-mode aids",
-                bindings: vec![
-                    (
-                        "( [ { \" ' `",
-                        "Auto-pairs (`[editor] auto_pairs`): typing the closer steps over it, Backspace removes an empty pair; ' stays alone after a letter and in Rust; Markdown pairs backticks only",
-                    ),
-                    (
-                        "Enter / o / O",
-                        "Auto-indent (`[editor] auto_indent`): copy the indent, one more after { ( [ (`:` in Python / YAML), {|} splits in three",
-                    ),
-                ],
-            },
-            HelpSection {
-                title: "Editor - workspace search",
-
-                bindings: vec![
-                    ("<leader> f", "Workspace search modal - Files mode (fuzzy path)"),
-                    ("<leader> /", "Workspace search modal - Text mode (grep)"),
-                    (
-                        ":grep <pattern>",
-                        "Workspace search modal in Text mode, pre-filled with <pattern>",
-                    ),
-                    (
-                        ":grep --root <dir> <pattern>",
-                        "The same, searching <dir> (~, .. and relative paths work)",
-                    ),
-                ],
-            },
-            HelpSection {
-                title: "Editor - file explorer (sidebar)",
-                bindings: vec![
-                    ("<leader> e", "Toggle the explorer sidebar"),
-                    (":Lex / :Lex <path>", "Toggle (or root the tree at <path>)"),
-                    ("<leader> h", "Focus explorer (from leftmost pane)"),
-                    ("<leader> l", "Leave explorer -> focus first pane"),
-                    ("j / k", "Move cursor in the tree"),
-                    ("l / o / Enter", "Open file (in active pane) or expand dir"),
-                    ("h", "Collapse dir, or move to parent"),
-                    (".", "Toggle hidden files"),
-                    ("u", "Refresh tree from disk"),
-                    ("Shift + Left / Right", "Resize sidebar width"),
-                ],
-            },
-            HelpSection {
-                title: "Editor - top-level tab nav",
-                bindings: vec![
-                    ("<leader> 1..9", "Jump to top-level kludge tab N (works from inside a buffer, normal mode)"),
-                    ("F4", "Cross-app command palette (works from insert mode too)"),
-                    (":tab N", "Jump to top-level tab N (1-indexed) via ex command"),
-                    (":tn / :tabn / :tabnext", "Next top-level tab"),
-                    (":tp / :tabp / :tabprev", "Previous top-level tab"),
-                ],
-            },
-            HelpSection {
-                title: "Editor - workspaces",
-                bindings: vec![
-                    (":wsave <name>", "Save current buffers + layout + explorer"),
-                    (
-                        ":wload <name>",
-                        "Restore (dirty file buffers are kept in the shared store; refuses on dirty scratch)",
-                    ),
-                    (":wlist", "List saved workspaces"),
-                    (":wdel <name>", "Delete a workspace"),
-                    ("<leader> w n", "Cycle to next workspace (sorted by name)"),
-                    ("<leader> w p", "Cycle to previous workspace"),
-                    (
-                        "<leader> w 1..9",
-                        "Workspace N: in a debug set its Nth app, else the Nth saved workspace by name",
-                    ),
-                ],
-            },
-            HelpSection {
-                title: "Editor - debug sets (kludge debug --set)",
-                bindings: vec![
-                    (
-                        "kludge debug --set <name> --app <app>=<root>:<port>:<adapter>",
-                        "A session with one workspace and one attached debugger (debugpy / node) per app; the header lists 1 api [attached]  2 web [stopped]  3 worker [off] (waiting, failed)",
-                    ),
-                    (
-                        "<leader> w 1..9",
-                        "Switch to the set's Nth app: its workspace (buffers, splits, explorer at its root) and its debugger in the panel",
-                    ),
-                    (
-                        "<leader> d d",
-                        "This app's debugger off (disconnected, the app keeps running, breakpoints kept) / on (attached again)",
-                    ),
-                    (
-                        "<leader> d g",
-                        "Go to the other stopped app (named on the status line: also stopped: <app> at <file>:<line>)",
-                    ),
-                    (
-                        "(a stop)",
-                        "An app that stops brings its workspace to the front at the line, unless the front app is stopped too",
-                    ),
-                    (
-                        "(app restarted)",
-                        "Its debugger waits and attaches again by itself (every 1 s, backing off to 5 s), breakpoints re-sent",
-                    ),
-                ],
-            },
-            HelpSection {
-                title: "Editor - debug (F-keys, with <leader> d fallback)",
-                bindings: vec![
-                    ("F9 | <leader> d b", "Toggle breakpoint at cursor line"),
-                    (
-                        "F5 | <leader> d c (or Enter)",
-                        "Open launch picker (the `debug` document, then .vscode/launch.json) / continue if stopped",
-                    ),
-                    (
-                        "F5 then r",
-                        "Run the entry without the debugger (output in the debug panel; S-F5 stops it, <leader> d r again)",
-                    ),
-                    (
-                        "Shift+F5 | <leader> d s",
-                        "Stop debugging (or stop the run started with r in the F5 picker)",
-                    ),
-                    ("F10 | <leader> d n", "Step over (next)"),
-                    ("F11 | F8 | <leader> d i", "Step into  (F8 = alias when macOS eats F11)"),
-                    ("Shift+F11 | Shift+F8 | <leader> d o", "Step out"),
-                    ("<leader> o | <leader> d p", "Toggle debug-output panel (auto-opens on F5)"),
-                    (
-                        "<leader> d e",
-                        "Evaluate at the cursor (the visual selection, else the dotted name) in the stopped frame: the value on the status line and in the debug output",
-                    ),
-                    (
-                        "<leader> d a",
-                        "Watch the expression at the cursor (added to Watches, saved)",
-                    ),
-                    ("<leader> d h", "Pause (halt) the running program"),
-                    (
-                        "<leader> d r",
-                        "Restart: end the session and launch the same config again (after a run: run it again)",
-                    ),
-                    (
-                        "<leader> d u",
-                        "Run to cursor: continue to the cursor line (a one-shot breakpoint, gone at the next stop)",
-                    ),
-                    (
-                        "(breakpoint hit)",
-                        "A breakpoint hit brings the Editor forward from any tab (the debug panel opens on the stop)",
-                    ),
-                ],
-            },
-            HelpSection {
-                title: "Editor - debug pane focus + clipboard",
-                bindings: vec![
-                    ("<leader> d t", "Focus the debug output (Esc / q to leave)"),
-                    ("<leader> d v", "Focus variables"),
-                    ("<leader> d f / <leader> d w", "Focus the call stack / watches"),
-                    ("<leader> d z | z / f (in focus)", "Toggle zoom: the focused pane fills the editor (f in the output)"),
-                    ("= / - (in focus)", "Grow / shrink the debug panel by 2 rows ([editor] debug_panel_height is where it starts)"),
-                    ("Tab (in focus)", "Next pane: Stack, Variables, Watches, Output (a narrow panel shows the focused one)"),
-                    (
-                        "vim keys (output)",
-                        "The output is a read-only vim view: h j k l w b e gg G, counts, / ? n N, v / V + y, yy, Y",
-                    ),
-                    ("G (output)", "Back to the tail: follows new output again (moving up stops following)"),
-                    (
-                        ": (output)",
-                        "REPL line: evaluate an expression in the stopped frame (repl context); Up / Down history, Esc closes",
-                    ),
-                    ("j / k / g / G", "Navigate the stack / variables / watches"),
-                    ("t / ] / [ (call stack)", "Next / next / previous thread (more than one thread)"),
-                    (
-                        "l / Enter (variables)",
-                        "Expand a structured variable: its children indented below (200 at most, then `... N more`); Enter on an open one collapses it",
-                    ),
-                    (
-                        "h (variables)",
-                        "Collapse the open variable, else go to its parent",
-                    ),
-                    (
-                        "c (variables)",
-                        "Set the variable's value: a prompt on the pane's bottom row, Enter sets (setVariable; the watches refresh), Esc cancels - adapters that support it",
-                    ),
-                    (
-                        "a (variables)",
-                        "Watch the variable (its evaluateName, else its name)",
-                    ),
-                    ("y (variables)", "Copy `name = value` of selected row to clipboard"),
-                    ("Y (variables)", "Copy every shown variable row (indented)"),
-                    ("Y (output)", "Copy the whole debug output"),
-                ],
-            },
-        ]
+    /// The focused state's table (`EditorTab::here`).
+    fn here_table(&self) -> Option<&'static HelpTable> {
+        Some(self.here())
     }
 
     /// The leader level this tab has pending, for the shell's which-key
@@ -3979,591 +3352,74 @@ impl Tab for EditorTab {
 }
 
 impl EditorTab {
-    /// The focused state's "Here" table and its title.
-    fn here(&self) -> (&'static str, &'static [kludge_tab_api::HereKey]) {
-        if self.dap_picker.is_some() || self.dap_exception_picker.is_some() {
-            return ("Here: debug picker", EDITOR_PICKER_HERE);
+    /// The focused state's key table (its Here section), in the order
+    /// `handle_event` hands out the keys.
+    pub(crate) fn here(&self) -> &'static HelpTable {
+        if self.popup.is_some() {
+            return &help::POPUP;
+        }
+        if self.confirm.is_some() {
+            return &help::CONFIRM;
+        }
+        if let Some((kind, _)) = &self.tree_prompt {
+            return match kind {
+                pass2::TreePrompt::Delete(_) => &help::TREE_DELETE,
+                _ => &help::TREE_NAME,
+            };
+        }
+        if self.picker.is_some() {
+            return &help::PICKER;
+        }
+        if self.rename_prompt.is_some() {
+            return &help::RENAME;
         }
         if self.dap_panel_open && self.dap.is_some() && self.layout.is_some() {
             match self.dap_pane_focus {
-                DapPaneFocus::Output if self.dap_repl.is_some() => {
-                    return ("Here: debug repl", dap_actions::EDITOR_DAP_REPL_HERE);
-                }
-                DapPaneFocus::Output => return ("Here: debug output", EDITOR_DAP_OUTPUT_HERE),
-                DapPaneFocus::Stack => return ("Here: debug call stack", EDITOR_DAP_STACK_HERE),
-                DapPaneFocus::Variables => {
-                    return ("Here: debug variables", dap_vars::EDITOR_DAP_VARIABLES_HERE);
-                }
-                DapPaneFocus::Watches => return ("Here: debug watches", EDITOR_DAP_WATCHES_HERE),
+                DapPaneFocus::Output if self.dap_repl.is_some() => return &help::DAP_REPL,
+                DapPaneFocus::Output => return &help::DAP_OUTPUT,
+                DapPaneFocus::Stack => return &help::DAP_STACK,
+                DapPaneFocus::Variables => return &help::DAP_VARIABLES,
+                DapPaneFocus::Watches => return &help::DAP_WATCHES,
                 DapPaneFocus::None => {}
             }
         }
-        if self.popup.is_some() {
-            return ("Here: popup", pass2::EDITOR_POPUP_HERE);
+        if self.dap_picker.is_some() {
+            return &help::DAP_LAUNCH;
         }
-        if self.tree_prompt.is_some() {
-            return ("Here: file tree prompt", pass2::EDITOR_TREE_PROMPT_HERE);
-        }
-        if self.picker.is_some() {
-            return ("Here: location picker", EDITOR_LSP_PICKER_HERE);
-        }
-        if self.rename_prompt.is_some() {
-            return ("Here: rename prompt", EDITOR_RENAME_HERE);
-        }
-        if self.active_buffer().is_some_and(Buffer::in_block_mode) {
-            return ("Here: visual block", EDITOR_BLOCK_HERE);
-        }
-        if self.explorer_focused && self.command.is_none() {
-            if self.layout.is_none() {
-                return (
-                    "Here: explorer sidebar (no buffer open)",
-                    EDITOR_EXPLORER_HERE,
-                );
-            }
-            return ("Here: explorer sidebar", EDITOR_EXPLORER_HERE);
-        }
-        if self.preview_focused && self.md_preview.is_some() && self.command.is_none() {
-            return ("Here: markdown preview", EDITOR_PREVIEW_HERE);
+        if self.dap_exception_picker.is_some() {
+            return &help::DAP_EXCEPTIONS;
         }
         if self.command.is_some() {
-            return ("Here: command line", EDITOR_COMMAND_HERE);
+            return &help::COMMAND;
+        }
+        if self.explorer_focused {
+            return &help::EXPLORER;
+        }
+        if self.preview_focused && self.md_preview.is_some() {
+            return &help::PREVIEW;
         }
         if self.layout.is_none() {
-            return ("Here: no buffer open", EDITOR_EMPTY_HERE);
+            return &help::EMPTY;
         }
-        match self.active_buffer().map(|b| b.editor.mode) {
-            Some(edtui::EditorMode::Insert) => ("Here: insert mode", EDITOR_INSERT_HERE),
-            Some(edtui::EditorMode::Visual) => ("Here: visual mode", EDITOR_VISUAL_HERE),
-            Some(edtui::EditorMode::Search) => ("Here: search prompt", EDITOR_SEARCH_HERE),
-            _ => ("Here: normal mode", EDITOR_NORMAL_HERE),
+        let Some(buf) = self.active_buffer() else {
+            return &help::NORMAL;
+        };
+        if buf.command.is_some() {
+            return &help::COMMAND;
+        }
+        if buf.in_block_mode() {
+            return &help::BLOCK;
+        }
+        match buf.editor.mode {
+            edtui::EditorMode::Insert if buf.completion.is_some() => &help::COMPLETION,
+            edtui::EditorMode::Insert => &help::INSERT,
+            edtui::EditorMode::Visual => &help::VISUAL,
+            edtui::EditorMode::Search => &help::SEARCH,
+            _ if buf.code_actions.is_some() => &help::CODE_ACTIONS,
+            _ => &help::NORMAL,
         }
     }
 }
-
-/// The Editor's "Here" keys per state: `(key, short, full)`.
-const EDITOR_NORMAL_HERE: &[kludge_tab_api::HereKey] = &[
-    (
-        "i / a / o",
-        "insert",
-        "Insert mode before / after the cursor, on a new line below",
-    ),
-    ("v / V", "visual", "Visual (characters) / visual line mode"),
-    (
-        ":w / :q",
-        "save / close",
-        "Write the buffer / close it (:q! discards, :wq both; :wa writes every buffer, :wqa / :qa all)",
-    ),
-    (
-        "u / U",
-        "undo / redo",
-        "Undo / redo (U is redo: no Ctrl needed)",
-    ),
-    (
-        "/ n N",
-        "search",
-        "Search the buffer; next / previous hit (smart case: /port finds PORT, /Port only Port)",
-    ),
-    (
-        ":e! / :open",
-        "reload / external",
-        "Reload the file from disk, dropping unsaved edits / save and open it in $EDITOR. A clean buffer reloads by itself when the file changes on disk",
-    ),
-    (
-        "dd yy p",
-        "cut / yank / put",
-        "Delete / yank the line, put after the cursor (the system clipboard)",
-    ),
-    ("za zM zR", "fold", "Toggle the fold / close all / open all"),
-    (
-        ":preview / <leader> m p",
-        "md preview",
-        "Rendered markdown in a split that follows the buffer (:preview! / <leader> m o: the external viewer)",
-    ),
-    (
-        "gcc / gc{motion}",
-        "comment",
-        "Toggle line comments (gc3j, gcip; count: 3gcc)",
-    ),
-    (
-        "ys cs ds",
-        "surround",
-        "Surround: ysiw) add, cs\"' change, ds( delete, cst<p> tags",
-    ),
-    (
-        "\"a / \"A / \"0 / \"_",
-        "registers",
-        "Named register, append, last yank, blackhole (\"ayy, \"ap); :reg lists them",
-    ),
-    (
-        "q{a-z} / @{a-z}",
-        "macros",
-        "Record a macro (q stops), replay it (3@a, @@ again)",
-    ),
-    (
-        "m{a-z} / 'x / `x",
-        "marks",
-        "Set a mark (m{A-Z}: global), jump to its line / exact spot; '' back",
-    ),
-    ("]d / [d", "diagnostic", "Next / previous diagnostic, wrapping"),
-    (
-        "gl / <leader> r e",
-        "diagnostics",
-        "Every diagnostic on the line, in full, in a popup (y copies)",
-    ),
-    ("]c / [c", "hunk", "Next / previous git hunk, wrapping"),
-    (
-        "<leader> g",
-        "git",
-        "s stage hunk, r reset hunk, p preview hunk, b blame, B line blame",
-    ),
-    (
-        "gv gi g; g,",
-        "vim",
-        "Reselect, insert where you left off, older / newer change",
-    ),
-    (
-        "== / gqq",
-        "reindent / reflow",
-        "Reindent the line (={motion}, gg=G) / reflow it to [editor] textwidth (gq{motion}, gqip)",
-    ),
-    (
-        "<leader> = / -",
-        "increment",
-        "Add / subtract 1 (5 <leader> = adds 5): decimal, hex, binary",
-    ),
-    ("<leader> ,", "buffers", "Buffer picker, last used first"),
-    (
-        "<leader> t d",
-        "decision note",
-        "A decision note in the Notes tab for the symbol under the cursor (the file when none), its [[repo:path#symbol]] link filled in",
-    ),
-    (
-        "<leader> t n",
-        "notes here",
-        "The notes linking the symbol under the cursor, then its file, in a picker; Enter opens one at its line",
-    ),
-    (
-        "<leader> t w",
-        "why this",
-        "The chat's !why card for the symbol under the cursor (the file when none): decisions, notes, uses, commits",
-    ),
-    (
-        "<leader> t c / t f",
-        "comment",
-        "The agent writes doc comments (the code at the cursor / the file); y applies",
-    ),
-    (
-        "gd",
-        "definition",
-        "Go to definition (LSP; with none, or no server, this file's declarations then the code index - the status says which)",
-    ),
-    (
-        "gD",
-        "declaration",
-        "Go to declaration (the definition on a server without declarations)",
-    ),
-    ("gy", "type definition", "Go to the type definition (LSP)"),
-    ("gr", "references", "LSP references in a picker"),
-    (
-        "gf",
-        "file under cursor",
-        "Open the file named under the cursor, beside this file then in the project; path:line[:col] lands there",
-    ),
-    (
-        "gx",
-        "URL under cursor",
-        "Open the URL under the cursor in the OS opener",
-    ),
-    (
-        "gu / gU",
-        "case",
-        "Lowercase / uppercase a motion (gUiw, gu3w; guu gUU the line); g~ toggles; visual u / U / ~",
-    ),
-    (
-        "K",
-        "hover",
-        "The type / docs at the cursor in a popup (LSP)",
-    ),
-    (
-        "<leader> r",
-        "lsp",
-        "n rename, r references, d definition, t type definition, i implementations, f format, s / w symbols, l diagnostics",
-    ),
-    (
-        "<leader> [ / ]",
-        "jump list",
-        "Back / forward through the jump list (vim's Ctrl-O / Ctrl-I)",
-    ),
-    ("<leader> v", "block", "Visual block mode (vim's Ctrl-V)"),
-    (":s/a/b/g", "substitute", ":s :%s :'<,'>s :N,Ms; flags g c i"),
-    (
-        "<leader> r d / r t / r i",
-        "definition",
-        "Go to definition (as gd) / type definition (as gy) / implementations (one jumps, several: the picker)",
-    ),
-    (
-        "<leader> a",
-        "code actions",
-        "LSP code actions at the cursor",
-    ),
-    (
-        "<leader> f / <leader> /",
-        "search files / text",
-        "The workspace search modal: Files / Text",
-    ),
-    ("<leader> e", "explorer", "Toggle the file explorer sidebar"),
-    (
-        "<leader> h/j/k/l",
-        "focus pane",
-        "Focus the pane in that direction (:vsp / :sp split)",
-    ),
-    (
-        "<leader> p",
-        "profile",
-        "The profile picker: this session's app profile",
-    ),
-    ("<leader> n / b", "next / prev pane", "Cycle the panes (also <leader> Tab / S-Tab)"),
-    ("<leader> 1..9", "tab N", "Jump to kludge tab N"),
-    (
-        "F5 F9 F10 F11",
-        "debug",
-        "Launch / continue, breakpoint, step over, step into; a breakpoint hit brings the Editor forward from any tab",
-    ),
-    (
-        "<leader> w 1..9 / d d / d g",
-        "debug set",
-        "A debug set's app N; its debugger off / on; the other stopped app (outside a set: workspace N)",
-    ),
-    (
-        "<leader> d e a h r u",
-        "debug: eval / pause",
-        "Evaluate / watch the expression at the cursor (while stopped), pause, restart, run to cursor",
-    ),
-    (
-        "<leader> ? / F1",
-        "help",
-        "This help (a bare ? is text in a buffer)",
-    ),
-];
-
-const EDITOR_INSERT_HERE: &[kludge_tab_api::HereKey] = &[
-    ("Esc", "normal", "Back to normal mode"),
-    (
-        "type",
-        "insert",
-        "Text goes into the buffer (completion pops up from the LSP)",
-    ),
-    (
-        "Tab / Enter",
-        "complete",
-        "Accept the completion item when the popup is up",
-    ),
-    (
-        "( [ { \" ' `",
-        "pairs",
-        "Auto-pairs: the closer goes in too; type it to step over, Backspace removes both",
-    ),
-    (
-        "Enter",
-        "indent",
-        "Auto-indent: copy the indent, one more after { ( [; between {} three lines",
-    ),
-    (
-        "Tab / S-Tab",
-        "snippet",
-        "In a snippet: the next / previous placeholder (typing replaces it; $0 ends)",
-    ),
-    ("PgUp / PgDn", "page", "Page up / down"),
-    (
-        "F4",
-        "palette",
-        "The command palette (works in insert mode)",
-    ),
-    ("F1", "help", "This help"),
-];
-
-const EDITOR_VISUAL_HERE: &[kludge_tab_api::HereKey] = &[
-    (
-        "h j k l w b",
-        "extend",
-        "Extend the selection with any motion",
-    ),
-    ("y", "yank", "Yank the selection (the system clipboard)"),
-    ("d / x", "delete", "Delete the selection"),
-    ("c", "change", "Delete the selection and insert"),
-    ("> / <", "indent", "Indent / outdent the selected lines"),
-    (
-        "= / gq",
-        "reindent / reflow",
-        "Reindent the selected lines / reflow them to [editor] textwidth",
-    ),
-    ("gc", "comment", "Toggle comments on the selected lines"),
-    (
-        "u / U / ~",
-        "case",
-        "Lowercase / uppercase / toggle the case of the selection (also gu / gU / g~)",
-    ),
-    ("S{char}", "surround", "Surround the selection: S\" S) St<div>"),
-    (":", "command", "An ex command over the selection (:'<,'>s/a/b/)"),
-    (
-        "<leader> t a",
-        "to chat",
-        "Queue the selection as context for the next chat turn",
-    ),
-    (
-        "<leader> t t",
-        "to terminal",
-        "Paste the selection into the inline terminal (bracketed)",
-    ),
-    (
-        "<leader> t c",
-        "comment",
-        "The agent writes doc comments for the selection (diff preview, y applies)",
-    ),
-    (
-        "i... / a...",
-        "object",
-        "Select inside / around: iw i\" i( a{ ...",
-    ),
-    ("Esc", "normal", "Back to normal mode"),
-];
-
-const EDITOR_SEARCH_HERE: &[kludge_tab_api::HereKey] = &[
-    ("type", "pattern", "The search pattern"),
-    (
-        "Enter",
-        "find",
-        "Jump to the first hit (n / N then walk them)",
-    ),
-    ("Esc", "cancel", "Back to normal mode"),
-];
-
-const EDITOR_COMMAND_HERE: &[kludge_tab_api::HereKey] = &[
-    (
-        "type",
-        "command",
-        "An ex command: :e <path>, :enew, :vsp, :grep <pat>, :wa, :qa, :wsave <name>, :tab N",
-    ),
-    ("Enter", "run", "Run it"),
-    ("Esc", "cancel", "Back without running"),
-];
-
-const EDITOR_EMPTY_HERE: &[kludge_tab_api::HereKey] = &[
-    (
-        ":e <path>",
-        "open",
-        "Open a file (created on :w when missing)",
-    ),
-    (
-        ":enew",
-        "scratch",
-        "A new unnamed buffer (:w <path> saves it)",
-    ),
-    (
-        ":wload <name>",
-        "workspace",
-        "Restore a saved workspace (:wlist lists them)",
-    ),
-    (
-        "<leader> e",
-        "explorer",
-        "The file explorer sidebar: with no buffer open it has the keys (j / k, Enter opens)",
-    ),
-    (
-        "<leader> f",
-        "find file",
-        "The workspace search modal, Files mode",
-    ),
-    ("<leader> p", "profile", "The profile picker"),
-    (":", "command line", "Any ex command"),
-];
-
-const EDITOR_EXPLORER_HERE: &[kludge_tab_api::HereKey] = &[
-    ("j / k", "move", "Cursor in the tree"),
-    (
-        "l / o / Enter",
-        "open",
-        "Open the file in the active pane, or expand the directory",
-    ),
-    (
-        "h",
-        "collapse",
-        "Collapse the directory, or go to its parent",
-    ),
-    (".", "hidden", "Show / hide hidden files"),
-    ("u", "refresh", "Re-read the tree from disk"),
-    (
-        "a",
-        "new",
-        "New file in the selected directory (a trailing / makes a directory)",
-    ),
-    (
-        "r",
-        "rename",
-        "Rename the file / directory; open buffers follow it",
-    ),
-    (
-        "d",
-        "delete",
-        "Delete (asks; to the trash when `trash` is on PATH); its buffers close",
-    ),
-    ("y", "copy path", "Copy the path to the clipboard"),
-    ("S-Left / S-Right", "resize", "Narrow / widen the sidebar"),
-    (
-        "<leader> l / Esc",
-        "leave",
-        "Back to the panes (with no buffer open the explorer keeps the keys)",
-    ),
-    ("<leader> e", "close", "Hide the sidebar"),
-];
-
-/// The debug panel's Output pane (focused): the viewer vocabulary.
-const EDITOR_DAP_OUTPUT_HERE: &[kludge_tab_api::HereKey] = &[
-    (
-        "t",
-        "console / protocol",
-        "Switch the view: the console (the program's output, notes, the REPL - the default) or the protocol trace (every DAP message, stamped)",
-    ),
-    (
-        "h j k l w b e 0 ^ $",
-        "move",
-        "Move through the debug output (counts work: 5j); PgUp / PgDn a page, zz centres",
-    ),
-    (
-        "Home / End",
-        "line start / end",
-        "The start / end of the line (as 0 / $); long lines wrap, so the end is on screen",
-    ),
-    (
-        "gg / G",
-        "top / tail",
-        "First line / the tail - G follows new output again (moving up stops following)",
-    ),
-    (
-        "{ } %",
-        "jump",
-        "Previous / next blank line, the matching bracket",
-    ),
-    (
-        "/ ? n N",
-        "search",
-        "Search the output forward / backward; next / previous hit",
-    ),
-    (
-        "v / V then y",
-        "copy",
-        "Select characters / lines and copy them (the system clipboard; \"a names a register)",
-    ),
-    (
-        "yy / Y",
-        "copy line / all",
-        "Copy the line / the whole output",
-    ),
-    (
-        ":",
-        "repl",
-        "A one-line prompt: Enter evaluates the expression (repl context, the stopped frame) and the value appends here; Up / Down history",
-    ),
-    ("f", "zoom", "The pane fills the editor body (again: back)"),
-    (
-        "= / -",
-        "height",
-        "Grow / shrink the debug panel by 2 rows (this session)",
-    ),
-    (
-        "Tab",
-        "next pane",
-        "Focus the next pane: Stack, Variables, Watches, Output",
-    ),
-    (
-        "Esc / q",
-        "leave",
-        "Back to the buffer (Esc drops a selection or search first)",
-    ),
-    (
-        "<leader> o",
-        "hide",
-        "Hide the debug panel (<leader> d t focuses the output again)",
-    ),
-    (
-        "F5 F10 F11 S-F11",
-        "debug",
-        "Continue, step over / into / out - from the panel too",
-    ),
-];
-
-/// The debug panel's Stack pane (focused).
-const EDITOR_DAP_STACK_HERE: &[kludge_tab_api::HereKey] = &[
-    ("j / k / g / G", "move", "Select a frame"),
-    (
-        "Enter",
-        "select",
-        "Show the frame: its source in the buffer, its variables in Variables",
-    ),
-    (
-        "t ] / [",
-        "thread",
-        "Next / previous thread (more than one)",
-    ),
-    ("z / f", "zoom", "The pane fills the editor body"),
-    (
-        "= / -",
-        "height",
-        "Grow / shrink the debug panel by 2 rows (this session)",
-    ),
-    (
-        "Tab",
-        "next pane",
-        "Focus the next pane: Variables, Watches, Output, Stack",
-    ),
-    ("Esc / q", "leave", "Back to the buffer"),
-    ("<leader> o", "hide", "Hide the debug panel"),
-];
-
-/// The debug panel's Watches pane (focused).
-const EDITOR_DAP_WATCHES_HERE: &[kludge_tab_api::HereKey] = &[
-    ("j / k / g / G", "move", "Select a watch"),
-    (
-        "n / e / d",
-        "new / edit / delete",
-        "Add, change or remove a watch expression",
-    ),
-    ("y", "copy", "Copy `expr = value` of the row"),
-    ("Enter / Esc", "save / cancel", "In the expression prompt"),
-    ("z / f", "zoom", "The pane fills the editor body"),
-    (
-        "= / -",
-        "height",
-        "Grow / shrink the debug panel by 2 rows (this session)",
-    ),
-    (
-        "Tab",
-        "next pane",
-        "Focus the next pane: Output, Stack, Variables, Watches",
-    ),
-    ("Esc / q", "leave", "Back to the buffer"),
-    ("<leader> o", "hide", "Hide the debug panel"),
-];
-
-const EDITOR_PICKER_HERE: &[kludge_tab_api::HereKey] = &[
-    (
-        "j / k",
-        "move",
-        "Pick a launch configuration / exception filter",
-    ),
-    ("Enter", "choose", "Use it (the launch picker: debug it)"),
-    (
-        "r",
-        "run",
-        "Launch picker: run the entry without the debugger - output in the debug panel, S-F5 stops it, <leader> d r runs it again",
-    ),
-    (
-        "?",
-        "why skipped",
-        "Launch picker: the .vscode/launch.json configurations left out, and why (? / Esc back)",
-    ),
-    ("Esc", "cancel", "Close the picker"),
-];
 
 /// Every chord `handle_leader_key` acts on, as whitespace-separated
 /// tokens. This is the canonical table behind the which-key sheet —
@@ -4709,7 +3565,7 @@ impl EditorTab {
                 //   p = toggle output Panel      Esc = cancel
                 self.leader_d_pending = true;
                 self.set_status(
-                    "debug: b bp | c continue | n next | i in | o out | s stop | e eval | a watch | h pause | r restart | u run to | p panel | f frames | v vars | w watches | x exceptions | t trace | z zoom | d on/off | g other stop | Esc"
+                    "debug: b bp | c continue | n next | i in | o out | s stop | e eval | a watch | h pause | r restart | u run to | p panel | t output | f frames | v vars | w watches | x exceptions | z zoom | d on/off | g other stop | Esc"
                         .into(),
                     StatusKind::Info,
                 );
@@ -4809,7 +3665,7 @@ impl EditorTab {
             KeyCode::Char('r') => {
                 self.leader_r_pending = true;
                 self.set_status(
-                    "lsp: n rename | r references | d definition | f format | s symbols | w workspace symbols | l diagnostics | Esc"
+                    "lsp: n rename | r references | d definition | t type | i implementations | f format | s symbols | w workspace symbols | l diagnostics | e line diagnostics | v diagnostic text | h inlay hints | m recent files | Esc"
                         .into(),
                     StatusKind::Info,
                 );

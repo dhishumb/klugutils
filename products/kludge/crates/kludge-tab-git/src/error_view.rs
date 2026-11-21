@@ -18,22 +18,6 @@ use kludge_buffer::viewer::{ViewerAct, ViewerKeys};
 
 use super::{GitTab, Pane, centered};
 
-/// The error view's keys (Here and the `?` modal).
-pub(crate) const KEYS: &[(&str, &str)] = &[
-    (
-        "j k gg G PgUp PgDn zz",
-        "move through the output (read-only; h l w b e 0 $ and counts too)",
-    ),
-    ("/ ? n N", "search the output"),
-    (
-        "v / V, y / yy / Y",
-        "select, copy the selection / the line / the whole output",
-    ),
-    ("Esc", "drop the selection, else close"),
-    ("q", "close"),
-    ("ge", "reopen the last error later (any pane but the Log)"),
-];
-
 /// The popup's footer while nothing is typed.
 const FOOTER: &str = " Esc / q close  y yank  / search ";
 

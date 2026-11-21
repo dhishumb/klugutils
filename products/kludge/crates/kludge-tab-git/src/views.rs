@@ -84,89 +84,6 @@ pub(crate) struct CustomOut {
     pub buffer: Buffer,
 }
 
-/// The reflog's keys (Here + `?`).
-pub(crate) const REFLOG_KEYS: &[(&str, &str)] = &[
-    (
-        "j/k Down/Up",
-        "entry (HEAD@{n}  action  subject, newest first)",
-    ),
-    ("Enter", "review the commit HEAD was at"),
-    (
-        "g",
-        "reset to it: soft / mixed / hard popup (hard: type `hard`) - the undo",
-    ),
-    ("y", "copy the entry's short SHA"),
-    ("Home/G PgUp/PgDn", "top / bottom, a page"),
-    ("Z / Esc", "back to the log"),
-];
-
-/// The tag popup's keys (`T` in Log).
-pub(crate) const TAG_KEYS: &[(&str, &str)] = &[
-    ("j/k Down/Up", "select a tag (newest first)"),
-    ("d", "delete the tag locally (y/N)"),
-    ("p", "push the tag to the remote (origin, else the first)"),
-    ("y", "copy the tag name"),
-    ("R", "reload the list"),
-    ("q / Esc", "close"),
-];
-
-/// The worktree popup's keys (`w` in Branches).
-pub(crate) const WORKTREE_KEYS: &[(&str, &str)] = &[
-    ("j/k Down/Up", "select a worktree"),
-    ("Enter", "switch the tab's repo to the worktree"),
-    (
-        "a",
-        "add: branch + path (a new branch is created; path defaults to ../<repo>-<branch>)",
-    ),
-    ("d", "remove the worktree (y/N; not the main one)"),
-    ("R", "reload the list"),
-    ("q / Esc", "close"),
-];
-
-/// The submodule popup's keys (`M` in Branches).
-pub(crate) const SUBMODULE_KEYS: &[(&str, &str)] = &[
-    ("j/k Down/Up", "select a submodule"),
-    ("Enter", "open the submodule as the tab's repo"),
-    ("u", "git submodule update --init on it"),
-    ("R", "reload the list"),
-    ("q / Esc", "close"),
-];
-
-/// The custom command output viewer's keys.
-pub(crate) const CUSTOM_OUT_KEYS: &[(&str, &str)] = &[
-    (
-        "h j k l w b e 0 $ gg G PgUp PgDn",
-        "vim motions over the output (read-only)",
-    ),
-    (
-        "v / V, y / yy / Y",
-        "select, copy the selection / line / all",
-    ),
-    ("/ ? n N", "search the output"),
-    ("q / Esc", "close"),
-];
-
-/// The PRs pane's keys.
-pub(crate) const PR_PANE_KEYS: &[(&str, &str)] = &[
-    ("j/k Down/Up", "select PR; past the top -> pane above"),
-    ("Enter", "review the PR (base..head)"),
-    ("c", "check out the PR's branch (gh pr checkout)"),
-    (
-        "m",
-        "merge the PR: merge / squash / rebase popup, then type its number (gh pr merge)",
-    ),
-    ("o", "open the PR in the browser (gh pr view --web)"),
-    (
-        "n",
-        "create a PR: the review of this branch against its base opens; p there writes it (gh pr create)",
-    ),
-    ("H", "PR popup (create / approve / comment)"),
-    ("R", "refresh (gh pr list)"),
-    ("P/p", "push / pull popup"),
-    ("h/l Left/Right", "move between columns / Preview"),
-    ("ge", "reopen the last git error (its whole output)"),
-];
-
 /// Keys the shell takes from any pane that types nothing.
 const GLOBAL_RESERVED: &str = "qi?!~\\`0123456789";
 /// The tab-wide keys (`handle_event`'s fallthrough; `g` is the `ge`
@@ -1059,12 +976,10 @@ impl GitTab {
             .collect()
     }
 
-    /// Every custom command, for the `?` modal.
+    /// The user's `[git] commands`, for the `?` modal's custom-commands
+    /// section.
     pub(crate) fn custom_help(&self) -> Vec<(&'static str, &'static str)> {
-        let mut v: Vec<(&'static str, &'static str)> = vec![(
-            "[git] commands",
-            "{ key, name, command, confirm } entries: a plain key runs `command` (sh -c) with {sha} / {branch} / {file} from the Log / Branches / Status cursors, live in those panes (every list pane without placeholders); output in a viewer popup. A key colliding with a built-in is reported and skipped",
-        )];
+        let mut v: Vec<(&'static str, &'static str)> = Vec::new();
         for c in &self.customs {
             let panes: Vec<&str> = live_panes(c.needs)
                 .iter()

@@ -58,7 +58,7 @@ use std::time::{Duration, Instant, SystemTime};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use kludge_storage::{EnvProfile, EnvStore, KvStore};
 use kludge_tab_api::{
-    ChatContext, Clip, Form, FormOutcome, HelpSection, SessionCtx, Tab, TabAction, profile_grid,
+    ChatContext, Clip, Form, FormOutcome, HelpTable, SessionCtx, Tab, TabAction, profile_grid,
 };
 use ratatui::{
     Frame,
@@ -3024,224 +3024,15 @@ impl Tab for CloudTab {
         self.view == ViewId::Valkey || self.detail_focused()
     }
 
-    /// The focused pane / popup's keys, short.
-    fn hint_row(&self) -> Vec<(&'static str, &'static str)> {
-        kludge_tab_api::here_hints(self.here().1)
+    /// Every Cloud table, the Valkey keys first: the one source of the
+    /// tab's help (the `?` modal, the key reference, `keys.md`).
+    fn help_tables(&self) -> Vec<&'static HelpTable> {
+        CLOUD_TABLES.to_vec()
     }
 
-    /// The `?` modal's Here section for the focused pane / popup.
-    fn help_here(&self) -> HelpSection {
-        let (title, rows) = self.here();
-        kludge_tab_api::here_section(title, rows)
-    }
-
-    fn help_sections(&self) -> Vec<HelpSection> {
-        vec![
-            HelpSection {
-                title: "Cloud",
-                bindings: vec![
-                    (
-                        "1 / 2 / 3 / 4 / 5",
-                        "Valkey / S3 / DynamoDB / Vault / Lambda view (<leader> N still jumps tabs)",
-                    ),
-                    (
-                        "A",
-                        "Valkey key: the Adapt view on that provider (a hash with metadata.provider_id; its only way in)",
-                    ),
-                    ("] / [", "Next / previous pane: left, middle, detail"),
-                    ("j/k  g/G  PgDn/PgUp", "Move in the list"),
-                    (
-                        "h j k l w b e 0 $ gg G { } % v V y yy Y / ? n N",
-                        "The detail is a read-only vim viewer (also over a . filter and a ? hit); digits are counts there",
-                    ),
-                    (
-                        "Enter / l",
-                        "Drill in: a namespace / bucket / table, a prefix, a key / object / item",
-                    ),
-                    (
-                        "h / Backspace",
-                        "Up a level (S3 prefix); at the top, back a pane",
-                    ),
-                    (
-                        "/",
-                        "Filter the list live (Enter keeps, Esc clears); Valkey: Enter also sets SCAN MATCH",
-                    ),
-                    (
-                        "?",
-                        "Valkey: search the listed keys' values (Esc cancels; F1 for help)",
-                    ),
-                    ("G", "Middle: the end, and keep loading pages (Esc stops)"),
-                    (
-                        "m",
-                        "Middle: the next page (also loaded at the end of the list)",
-                    ),
-                    ("y", "Copy the row (list); in the detail yy / v V y / Y"),
-                    (
-                        "s",
-                        "Export what the pane shows (asks for a path and a format)",
-                    ),
-                    (
-                        "R",
-                        "Re-read the pane's level, nothing moved (Valkey keys: the SCAN and the open value; detail: the value in place; left: connections, profile, keys)",
-                    ),
-                    (
-                        "w (Valkey keys)",
-                        "Watch: SCAN and the open value again every [cloud] valkey_watch_secs (5 s; w stops, leaving the view too)",
-                    ),
-                    (
-                        "Esc",
-                        "Cancel a running export / search / load; clear a filter",
-                    ),
-                    (
-                        "D",
-                        "Delete the object / item (needs [cloud] allow_writes; confirms)",
-                    ),
-                    (
-                        "P",
-                        "Put a local file / an item (needs [cloud] allow_writes; confirms)",
-                    ),
-                    (
-                        "n / e / d (Valkey, left)",
-                        "Add / edit / remove a Valkey connection (a form: alias, host, port, user, password, timeout, TLS); Enter connects",
-                    ),
-                    ("e (not configured)", "Open the profile in the Settings tab"),
-                ],
-            },
-            HelpSection {
-                title: "Cloud detail",
-                bindings: vec![
-                    (
-                        "h j k l w b e W B E 0 ^ $",
-                        "vim motions over the shown value (read-only); counts: 3j",
-                    ),
-                    (
-                        "gg G { } % PgUp PgDn zz",
-                        "Top / bottom, paragraphs, the matching bracket, a page, centre",
-                    ),
-                    ("z a/o/c/M/R", "Fold: toggle / open / close / all / none"),
-                    (
-                        "/ ?  n / N",
-                        "Search the value forward / back; next / previous hit",
-                    ),
-                    (
-                        "v / V  y  yy  Y",
-                        "Select chars / lines and copy; the line; the whole value",
-                    ),
-                    ("f", "Full size (f / q / Esc back)"),
-                    (".", "JSON path filter (.a.b[0]; . alone clears)"),
-                    ("r", "DynamoDB item: raw attribute-typed JSON / plain"),
-                    ("m", "S3 object: read the next 1 MB"),
-                    (
-                        "z h / z l",
-                        "Scroll sideways; h at column 0 (or Backspace) goes back",
-                    ),
-                ],
-            },
-            HelpSection {
-                title: "Cloud Vault",
-                bindings: vec![
-                    (
-                        "4",
-                        "The Vault view: KV v2 over AWS IAM auth with the profile's credentials (VAULT_ADDRESS; read-only, no export)",
-                    ),
-                    (
-                        "a (applications / tree)",
-                        "Type an application (ap number): Enter lists it and keeps it for the session",
-                    ),
-                    ("d (applications)", "Forget a typed application"),
-                    (
-                        "Enter / l (tree)",
-                        "Expand a folder (one LIST) or open a secret, masked",
-                    ),
-                    ("h (tree)", "Collapse the folder, or its parent"),
-                    (
-                        "v / V (secret)",
-                        "Reveal the row / every row until you leave the secret",
-                    ),
-                    (
-                        "yy (secret)",
-                        "Copy the real value of the revealed row under the cursor; Y needs every row revealed",
-                    ),
-                    ("[ / ] (secret)", "The previous / next version"),
-                    (
-                        "m (secret)",
-                        "The metadata JSON (m again: the values, masked)",
-                    ),
-                    (
-                        "R",
-                        "Applications: log in again and list; tree: re-list; secret: read again",
-                    ),
-                ],
-            },
-            HelpSection {
-                title: "Cloud Lambda",
-                bindings: vec![
-                    (
-                        "5",
-                        "The Lambda view: functions and one function read - config, environment (masked), tags, versions, aliases, policy, logs (read-only; no invoke)",
-                    ),
-                    (
-                        "Enter / l (functions)",
-                        "Open the function: its seven sections load at once, Config first",
-                    ),
-                    (
-                        "/ (functions)",
-                        "Filter the functions by name / runtime (LAMBDA_FUNCTIONS lists them without ListFunctions)",
-                    ),
-                    (
-                        "j / k (sections)",
-                        "Config, Environment, Tags, Versions, Aliases, Policy, Logs: shown in the detail",
-                    ),
-                    (
-                        "v / V (environment)",
-                        "Reveal the row / every row until you leave the section",
-                    ),
-                    (
-                        "yy (environment)",
-                        "Copy the real value of the revealed row under the cursor; Y needs every row revealed",
-                    ),
-                    (
-                        "R",
-                        "Functions: list again; sections: read every section again; detail: the shown section again (Logs: the last lines again)",
-                    ),
-                    (
-                        "/ ? n N (logs)",
-                        "Search the log lines (the detail's viewer search)",
-                    ),
-                    (
-                        "s",
-                        "Export the function list / the section as shown (the environment masked unless revealed)",
-                    ),
-                ],
-            },
-            HelpSection {
-                title: "Cloud Adapt",
-                bindings: vec![
-                    (
-                        "A (Valkey keys)",
-                        "One provider from its hash: provider store, RBAC, installs, runtime registry, users, cache (read-only)",
-                    ),
-                    (
-                        "Esc / [ (sections)",
-                        "Back to the view Adapt was opened from (Esc clears a filter first)",
-                    ),
-                    (
-                        "j / k (sections)",
-                        "Provider, Access, Installs, Runtime, People, Cache, Health: the items in the middle",
-                    ),
-                    ("j / k (items)", "Show the item in the detail"),
-                    (
-                        "d (items / detail)",
-                        "A numbered version: diff its mappings against LATEST (Esc back)",
-                    ),
-                    ("R", "Read the hash and every store again"),
-                    (
-                        "s",
-                        "Export the joined JSON (secrets masked) or what the detail shows",
-                    ),
-                ],
-            },
-        ]
+    /// The focused pane's / popup's table.
+    fn here_table(&self) -> Option<&'static HelpTable> {
+        Some(self.here())
     }
 
     fn chat_context(&self) -> Option<ChatContext> {
@@ -3262,96 +3053,60 @@ impl Tab for CloudTab {
 }
 
 impl CloudTab {
-    /// The focused pane / popup's "Here" table and its title.
-    fn here(&self) -> (&'static str, &'static [kludge_tab_api::HereKey]) {
+    /// The focused pane / popup's table (its Here section).
+    fn here(&self) -> &'static HelpTable {
         match &self.mode {
             Mode::Form {
                 kind: FormKind::DdbQuery { .. },
                 ..
-            } => return ("Here: query form", CLOUD_QUERY_HERE),
-            Mode::Form { .. } | Mode::ConnForm { .. } | Mode::Export(_) => {
-                return ("Here: form", CLOUD_FORM_HERE);
-            }
+            } => return &CLOUD_QUERY,
+            Mode::Form { .. } => return &CLOUD_PUT_FORM,
+            Mode::ConnForm { .. } => return &CLOUD_CONN_FORM,
+            Mode::Export(_) => return &CLOUD_EXPORT,
             Mode::Confirm { .. } | Mode::ConnDelete { .. } | Mode::EntryDelete { .. } => {
-                return ("Here: confirm", CLOUD_CONFIRM_HERE);
+                return &CLOUD_CONFIRM;
             }
             Mode::Normal => {}
         }
         let v = self.view;
         if self.env.is_some() && self.not_configured(v).is_some() {
-            return if v == ViewId::Valkey {
-                ("Here: Valkey not configured", CLOUD_VALKEY_UNSET_HERE)
-            } else if v == ViewId::Vault {
-                ("Here: Vault not configured", CLOUD_UNSET_HERE)
-            } else if v == ViewId::Lambda {
-                ("Here: Lambda not configured", CLOUD_UNSET_HERE)
-            } else if v == ViewId::Adapt {
-                ("Here: Adapt not configured", CLOUD_ADAPT_UNSET_HERE)
-            } else {
-                ("Here: not configured", CLOUD_UNSET_HERE)
-            };
-        }
-        if v == ViewId::Vault {
-            let base = self.vault.base();
-            if let Some((kind, _)) = base.pane(base.focus).and_then(|p| p.prompt.as_ref()) {
-                return if *kind == Prompt::App {
-                    ("Here: Vault application", CLOUD_VAULT_PROMPT_HERE)
-                } else {
-                    ("Here: prompt", CLOUD_PROMPT_HERE)
-                };
-            }
-            return match base.focus {
-                Focus::Left => ("Here: Vault applications", CLOUD_VAULT_APPS_HERE),
-                Focus::Middle => ("Here: Vault secrets", CLOUD_VAULT_TREE_HERE),
-                Focus::Detail if self.vault.table_shown() => {
-                    ("Here: Vault secret", CLOUD_VAULT_SECRET_HERE)
-                }
-                Focus::Detail => ("Here: detail", CLOUD_DETAIL_HERE),
-            };
-        }
-        if v == ViewId::Lambda {
-            let base = self.lambda.base();
-            if base.pane(base.focus).is_some_and(|p| p.prompt.is_some()) {
-                return ("Here: prompt", CLOUD_PROMPT_HERE);
-            }
-            return match base.focus {
-                Focus::Left => ("Here: Lambda functions", CLOUD_LAMBDA_LEFT_HERE),
-                Focus::Middle => ("Here: Lambda sections", CLOUD_LAMBDA_SECTIONS_HERE),
-                Focus::Detail if self.lambda.table_shown() => {
-                    ("Here: Lambda environment", CLOUD_LAMBDA_ENV_HERE)
-                }
-                Focus::Detail if self.lambda.shown() == Some(views::lambda::Section::Logs) => {
-                    ("Here: Lambda logs", CLOUD_LAMBDA_LOGS_HERE)
-                }
-                Focus::Detail => ("Here: Lambda detail", CLOUD_LAMBDA_DETAIL_HERE),
-            };
-        }
-        if v == ViewId::Adapt {
-            let base = self.adapt.base();
-            if base.pane(base.focus).is_some_and(|p| p.prompt.is_some()) {
-                return ("Here: prompt", CLOUD_PROMPT_HERE);
-            }
-            return match base.focus {
-                Focus::Left => ("Here: Adapt sections", CLOUD_ADAPT_SECTIONS_HERE),
-                Focus::Middle => ("Here: Adapt items", CLOUD_ADAPT_ITEMS_HERE),
-                Focus::Detail => ("Here: Adapt detail", CLOUD_ADAPT_DETAIL_HERE),
+            return match v {
+                ViewId::Valkey => &CLOUD_VALKEY_UNSET,
+                ViewId::Adapt => &CLOUD_ADAPT_UNSET,
+                _ => &CLOUD_UNSET,
             };
         }
         let base = self.view_ref(v).base();
-        if base.pane(base.focus).is_some_and(|p| p.prompt.is_some()) {
-            return ("Here: prompt", CLOUD_PROMPT_HERE);
+        if let Some((kind, _)) = base.pane(base.focus).and_then(|p| p.prompt.as_ref()) {
+            return if *kind == Prompt::App {
+                &CLOUD_VAULT_PROMPT
+            } else {
+                &CLOUD_PROMPT
+            };
         }
         match (v, base.focus) {
-            (_, Focus::Detail) => ("Here: detail", CLOUD_DETAIL_HERE),
-            (ViewId::Valkey, Focus::Left) => ("Here: Valkey connections", CLOUD_VALKEY_LEFT_HERE),
-            (ViewId::Valkey, _) => ("Here: Valkey keys", CLOUD_VALKEY_MID_HERE),
-            (ViewId::S3, Focus::Left) => ("Here: S3 buckets", CLOUD_LEFT_HERE),
-            (ViewId::S3, _) => ("Here: S3 objects", CLOUD_S3_MID_HERE),
-            (ViewId::Dynamo, Focus::Left) => ("Here: DynamoDB tables", CLOUD_LEFT_HERE),
-            (ViewId::Dynamo, _) => ("Here: DynamoDB items", CLOUD_DDB_MID_HERE),
-            (ViewId::Adapt, _) => ("Here: Adapt", CLOUD_ADAPT_SECTIONS_HERE),
-            (ViewId::Vault, _) => ("Here: Vault", CLOUD_VAULT_APPS_HERE),
-            (ViewId::Lambda, _) => ("Here: Lambda", CLOUD_LAMBDA_LEFT_HERE),
+            (ViewId::Valkey, Focus::Left) => &CLOUD_VALKEY_LEFT,
+            (ViewId::Valkey, Focus::Middle) => &CLOUD_VALKEY_KEYS,
+            (ViewId::S3, Focus::Left) => &CLOUD_S3_BUCKETS,
+            (ViewId::S3, Focus::Middle) => &CLOUD_S3_OBJECTS,
+            (ViewId::Dynamo, Focus::Left) => &CLOUD_DDB_TABLES,
+            (ViewId::Dynamo, Focus::Middle) => &CLOUD_DDB_ITEMS,
+            (ViewId::Vault, Focus::Left) => &CLOUD_VAULT_APPS,
+            (ViewId::Vault, Focus::Middle) => &CLOUD_VAULT_TREE,
+            (ViewId::Vault, Focus::Detail) if self.vault.table_shown() => &CLOUD_VAULT_SECRET,
+            (ViewId::Lambda, Focus::Left) => &CLOUD_LAMBDA_LEFT,
+            (ViewId::Lambda, Focus::Middle) => &CLOUD_LAMBDA_SECTIONS,
+            (ViewId::Lambda, Focus::Detail) if self.lambda.table_shown() => &CLOUD_LAMBDA_ENV,
+            (ViewId::Lambda, Focus::Detail)
+                if self.lambda.shown() == Some(views::lambda::Section::Logs) =>
+            {
+                &CLOUD_LAMBDA_LOGS
+            }
+            (ViewId::Lambda, Focus::Detail) => &CLOUD_LAMBDA_DETAIL,
+            (ViewId::Adapt, Focus::Left) => &CLOUD_ADAPT_SECTIONS,
+            (ViewId::Adapt, Focus::Middle) => &CLOUD_ADAPT_ITEMS,
+            (ViewId::Adapt, Focus::Detail) => &CLOUD_ADAPT_DETAIL,
+            (_, Focus::Detail) => &CLOUD_DETAIL,
         }
     }
 }
@@ -3411,659 +3166,986 @@ fn sync_conn_form(form: &mut Form) {
 /// and the entry format ([`elasticache::CacheEntry::parse`]).
 const AWS_NONE: &str = "[aws]  none";
 
-/// The Cloud tab's "Here" keys per pane / popup: `(key, short, full)`.
-const CLOUD_VALKEY_LEFT_HERE: &[kludge_tab_api::HereKey] = &[
-    (
-        "j / k",
-        "move",
-        "Connections (@ = this session's), then namespaces",
-    ),
-    (
-        "Enter",
-        "connect / open",
-        "Connect (an [aws] cache with IAM auth as VALKEY_USER - the profile's, else shared's): the first namespace's keys, never every key; on a namespace or * all keys, list its keys",
-    ),
-    (
-        "n",
-        "add",
-        "Add one, section from the cursor: [aws] = [alias=]host[:port] into the profile's ELASTICACHE_CACHES; [manual] = alias, host, port, user, password, timeout, TLS",
-    ),
-    (
-        "e",
-        "edit",
-        "Edit the connection / the profile entry (the profile's own: open it in Settings)",
-    ),
-    (
-        "d",
-        "remove",
-        "Remove the stored connection / the profile entry (y confirms)",
-    ),
-    ("/", "filter", "Filter the list live"),
-    (
-        "R",
-        "re-read",
-        "The connections and the profile (its ELASTICACHE_CACHES), then the keys and the open value; the connection, cursors, expanded nodes and pattern stay",
-    ),
-    ("] / [", "panes", "Next / previous pane"),
-    ("1 - 5", "views", "Valkey / S3 / DynamoDB / Vault / Lambda"),
+/// The Cloud tab's key tables, one per pane / popup, in reference order:
+/// the only place its keys are written (`Tab::help_tables`). The Valkey
+/// keys come first: the view the tab opens on, focused on the keys.
+const CLOUD_TABLES: &[&HelpTable] = &[
+    &CLOUD_VALKEY_KEYS,
+    &CLOUD_VALKEY_LEFT,
+    &CLOUD_DETAIL,
+    &CLOUD_S3_BUCKETS,
+    &CLOUD_S3_OBJECTS,
+    &CLOUD_DDB_TABLES,
+    &CLOUD_DDB_ITEMS,
+    &CLOUD_QUERY,
+    &CLOUD_VAULT_APPS,
+    &CLOUD_VAULT_TREE,
+    &CLOUD_VAULT_SECRET,
+    &CLOUD_VAULT_PROMPT,
+    &CLOUD_LAMBDA_LEFT,
+    &CLOUD_LAMBDA_SECTIONS,
+    &CLOUD_LAMBDA_DETAIL,
+    &CLOUD_LAMBDA_ENV,
+    &CLOUD_LAMBDA_LOGS,
+    &CLOUD_ADAPT_SECTIONS,
+    &CLOUD_ADAPT_ITEMS,
+    &CLOUD_ADAPT_DETAIL,
+    &CLOUD_PROMPT,
+    &CLOUD_CONN_FORM,
+    &CLOUD_PUT_FORM,
+    &CLOUD_EXPORT,
+    &CLOUD_CONFIRM,
+    &CLOUD_VALKEY_UNSET,
+    &CLOUD_UNSET,
+    &CLOUD_ADAPT_UNSET,
 ];
 
-const CLOUD_VALKEY_MID_HERE: &[kludge_tab_api::HereKey] = &[
-    ("j / k", "move", "Keys (type and TTL fill in)"),
-    ("Enter / l", "open", "The key's value in the detail"),
-    ("/", "filter", "Filter live; Enter also sets SCAN MATCH"),
-    (
-        "?",
-        "value search",
-        "Search the listed keys' values (Esc cancels)",
-    ),
-    (
-        "G / m",
-        "load all / more",
-        "Keep loading pages / the next page",
-    ),
-    ("y", "copy", "Copy the key"),
-    (
-        "s",
-        "export",
-        "Export the listed keys {key, type, ttl, value}",
-    ),
-    ("h / [", "connections", "The left pane"),
-    (
-        "R",
-        "re-read",
-        "New keys: SCAN the pattern again (cursor on its key, filter and badges kept) and the open value in place",
-    ),
-    (
-        "w",
-        "watch",
-        "Re-read the keys and the open value every [cloud] valkey_watch_secs (w stops)",
-    ),
-    (
-        "A",
-        "adapt",
-        "The Adapt view on this provider (a hash with metadata.provider_id; Esc / [ back)",
-    ),
-    ("1 - 5", "views", "Valkey / S3 / DynamoDB / Vault / Lambda"),
-];
+// Rows several tables share, written once.
 
-const CLOUD_LEFT_HERE: &[kludge_tab_api::HereKey] = &[
-    (
-        "j / k",
-        "move",
-        "Buckets / tables (named by S3_BUCKETS or AWS_S3_BUCKET_PREFIXES / DYNAMODB_TABLES or AWS_DYNAMODB_TABLES: configured, never listed)",
-    ),
-    ("Enter / l", "open", "List its objects / items"),
-    ("/", "filter", "Filter live"),
-    ("y", "copy", "Copy the name"),
-    ("R", "re-read", "List again"),
-    ("] / [", "panes", "Next / previous pane"),
-    ("1 - 5", "views", "Valkey / S3 / DynamoDB / Vault / Lambda"),
-];
+const VIEWS: kludge_tab_api::HereKey = (
+    "1 - 5",
+    "views",
+    "Valkey / S3 / DynamoDB / Vault / Lambda: keys, buckets, tables, secrets, functions (a function's config, environment, logs); Adapt has no digit (A on a Valkey key); <leader> N still jumps tabs",
+);
+const PANES: kludge_tab_api::HereKey = (
+    "] / [",
+    "panes",
+    "Next / previous pane: left, middle, then the detail once something is open",
+);
+const LEFT_JUMP: kludge_tab_api::HereKey = (
+    "g / G / PgUp / PgDn",
+    "jump",
+    "First / last row; a page up / down (Home / End too)",
+);
+const MID_JUMP: kludge_tab_api::HereKey = (
+    "g / PgUp / PgDn",
+    "jump",
+    "First row; a page up / down (Home too)",
+);
+const LOAD: kludge_tab_api::HereKey = (
+    "G / m",
+    "load all / more",
+    "G (End): the last row, and keep loading pages until there are no more (100,000 rows at most; Esc stops); m: the next page now (reaching the end loads it too)",
+);
+const DV_MOVE: kludge_tab_api::HereKey = (
+    "h j k l w b e W B E 0 ^ $",
+    "move",
+    "vim motions over what is shown (read-only); counts: 3j, 2w",
+);
+const DV_JUMP: kludge_tab_api::HereKey = (
+    "gg G { } % PgUp PgDn zz",
+    "jump",
+    "Top / bottom ({n}G: line n), paragraphs, the matching bracket, a page, the cursor line centred",
+);
+const DV_HOME: kludge_tab_api::HereKey = ("Home / End", "first / last", "The first / last line");
+const DV_FOLD: kludge_tab_api::HereKey = (
+    "z a / z o / z c / z M / z R",
+    "fold",
+    "Fold the JSON block: toggle / open / close / all / none",
+);
+const DV_SIDE: kludge_tab_api::HereKey = (
+    "z h / z l",
+    "sideways",
+    "Scroll 8 columns left / right (the view also follows the cursor)",
+);
+const DV_SEARCH: kludge_tab_api::HereKey = (
+    "/ ? n N",
+    "search",
+    "Search forward / back (smart case; the count is in the title); next / previous hit",
+);
+const DV_COPY: kludge_tab_api::HereKey = (
+    "v V y  yy  Y",
+    "copy",
+    "Select chars / lines and copy them; the line (y + a motion: yw, y$); the whole text",
+);
+const DV_FULL: kludge_tab_api::HereKey = (
+    "f / q",
+    "full size",
+    "The detail over the whole tab (f, q or Esc back)",
+);
 
-const CLOUD_S3_MID_HERE: &[kludge_tab_api::HereKey] = &[
-    ("j / k", "move", "Prefixes and objects"),
-    (
-        "Enter / l",
-        "open",
-        "A prefix: into it; an object: its body in the detail",
-    ),
-    (
-        "h / Backspace",
-        "up",
-        "Up a prefix; at the top, the buckets",
-    ),
-    ("/", "filter", "Filter live"),
-    (
-        "G / m",
-        "load all / more",
-        "Keep loading pages / the next page",
-    ),
-    ("s", "export", "Export the listing"),
-    (
-        "D / P",
-        "delete / put",
-        "Delete the object / put a local file ([cloud] allow_writes)",
-    ),
-    ("y", "copy", "Copy the key"),
-    ("1 - 5", "views", "Valkey / S3 / DynamoDB / Vault / Lambda"),
-];
+/// The Valkey keys (middle).
+const CLOUD_VALKEY_KEYS: HelpTable = HelpTable {
+    title: "Cloud - Valkey keys",
+    here: "Here: Valkey keys",
+    keys: &[
+        (
+            "j / k",
+            "move",
+            "Keys (type and TTL fill in for the rows on screen); the value shows in the detail once the cursor rests",
+        ),
+        ("Enter / l", "open", "The key's value in the detail"),
+        (
+            "/",
+            "filter",
+            "Filter by name live; Enter keeps it and makes it the SCAN MATCH (a bare word is *word* inside the namespace, user:* as written), Esc clears",
+        ),
+        (
+            "?",
+            "value search",
+            "Search the values of the listed keys, ignoring case, up to [cloud] value_search_max_keys (Enter starts, Esc cancels; F1 is help here)",
+        ),
+        (
+            "A",
+            "adapt",
+            "The Adapt view on the provider whose hash is under the cursor (a hash with metadata.provider_id) - its only way in; Esc / [ back",
+        ),
+        (
+            "w",
+            "watch",
+            "SCAN again and re-read the open value every [cloud] valkey_watch_secs (5 s); w again, or leaving the view, stops",
+        ),
+        LOAD,
+        MID_JUMP,
+        ("y", "copy", "Copy the key"),
+        (
+            "s",
+            "export",
+            "Export the listed keys as {key, type, ttl, value}",
+        ),
+        (
+            "R",
+            "re-read",
+            "New keys: SCAN the pattern again (cursor on its key, filter and badges kept) and the open value in place",
+        ),
+        (
+            "Esc",
+            "clear",
+            "Stop a running value search / G / export; else drop the value-search hits, then the filter and its SCAN MATCH",
+        ),
+        ("h / Left / Backspace", "connections", "The left pane"),
+        PANES,
+        VIEWS,
+    ],
+};
 
-const CLOUD_DDB_MID_HERE: &[kludge_tab_api::HereKey] = &[
-    ("j / k", "move", "Items of the scan / filter / query"),
-    (
-        "Enter / l",
-        "open",
-        "The item in the detail (r there: raw typed JSON)",
-    ),
-    (
-        "/",
-        "filter",
-        "Filter the items' JSON live; Enter on an expression (status = \"a\" AND age > 3) scans with it",
-    ),
-    (
-        "Q",
-        "query",
-        "Query the table or an index: key condition, filter, limit, order, consistent",
-    ),
-    (
-        "Esc",
-        "back to the scan",
-        "Clear the text filter, then the query / filter expression",
-    ),
-    (
-        "G / m / n",
-        "load all / more",
-        "Keep loading batches / the next batch (a query: the next page)",
-    ),
-    (
-        "s",
-        "export",
-        "Export all / the selected items as jsonl / csv",
-    ),
-    (
-        "D / P",
-        "delete / put",
-        "Delete the item / put one ([cloud] allow_writes)",
-    ),
-    ("h", "tables", "Back to the tables"),
-    ("1 - 5", "views", "Valkey / S3 / DynamoDB / Vault / Lambda"),
-];
+/// The Valkey connections and namespace tree (left).
+const CLOUD_VALKEY_LEFT: HelpTable = HelpTable {
+    title: "Cloud - Valkey connections and namespaces",
+    here: "Here: Valkey connections",
+    keys: &[
+        (
+            "j / k",
+            "move",
+            "Connections ([aws], [manual]; @ = this session's), then the namespace tree",
+        ),
+        (
+            "Enter / l",
+            "connect / open",
+            "A connection: connect (an [aws] cache with IAM auth as VALKEY_USER - the profile's, else shared's) and list its first namespace, never every key. A collapsed namespace: expand it; an open or leaf one, or * all keys: list its keys",
+        ),
+        (
+            "h / Left / Backspace",
+            "collapse",
+            "Collapse the namespace node, or its parent",
+        ),
+        (
+            "n",
+            "add",
+            "Add a Valkey connection, in the section under the cursor ([aws] or [manual]): the connection form; Enter on it connects",
+        ),
+        (
+            "e",
+            "edit",
+            "A [manual] connection: the form, prefilled; an [aws] row: its ELASTICACHE_CACHES entry (alias, host, port); the profile's own: open the profile in Settings",
+        ),
+        (
+            "d",
+            "remove",
+            "Remove the [manual] connection / the [aws] entry from the profile (y confirms); the profile's own one: e edits it",
+        ),
+        (
+            "/",
+            "filter",
+            "Filter connections and namespaces live (every node, open or not)",
+        ),
+        (
+            "?",
+            "value search",
+            "To the keys, searching the values of the listed keys",
+        ),
+        LEFT_JUMP,
+        (
+            "y",
+            "copy",
+            "Copy the namespace / the connection's name (never its URL)",
+        ),
+        (
+            "R",
+            "re-read",
+            "The connections and the profile (its ELASTICACHE_CACHES), then the keys and the open value; the connection, cursors, expanded nodes and pattern stay",
+        ),
+        ("Esc", "clear", "Clear the filter"),
+        PANES,
+        VIEWS,
+    ],
+};
 
-const CLOUD_VAULT_APPS_HERE: &[kludge_tab_api::HereKey] = &[
-    (
-        "a",
-        "application",
-        "Type an application (ap number): Enter lists it and keeps it for the session",
-    ),
-    (
-        "Enter / l",
-        "open",
-        "List the application (a typed one, or one under --- all ---)",
-    ),
-    (
-        "d",
-        "forget",
-        "Forget the typed application under the cursor",
-    ),
-    ("/", "filter", "Filter the list live"),
-    ("y", "copy", "Copy the application's name"),
-    (
-        "R",
-        "log in again",
-        "A new Vault login, then the top level and the open application",
-    ),
-    ("] / [", "panes", "Next / previous pane"),
-    ("1 - 5", "views", "Valkey / S3 / DynamoDB / Vault / Lambda"),
-];
+/// The detail (right) of Valkey, S3 and DynamoDB: a read-only vim viewer.
+const CLOUD_DETAIL: HelpTable = HelpTable {
+    title: "Cloud - detail",
+    here: "Here: detail",
+    keys: &[
+        DV_MOVE,
+        DV_JUMP,
+        DV_HOME,
+        DV_SEARCH,
+        DV_COPY,
+        DV_FOLD,
+        DV_FULL,
+        (
+            ".",
+            "filter",
+            "JSON: the value at a path (.a.b[0], [\"a b\"]; . alone clears). A Valkey table: only the rows whose field / index / score / id holds the text (empty shows all)",
+        ),
+        (
+            "Enter",
+            "open row",
+            "A Valkey table row (hash field, list / set element, sorted-set member, stream entry): its value full size, pretty when JSON (Esc back to the table)",
+        ),
+        (
+            "m",
+            "more",
+            "An S3 object: read the next 1 MB; a Valkey list / set / sorted set: the next 200 elements",
+        ),
+        (
+            "r",
+            "raw",
+            "A DynamoDB item: raw attribute-typed JSON / plain",
+        ),
+        (
+            "s",
+            "export",
+            "Export the value / the S3 object (the whole body) / the item",
+        ),
+        (
+            "R",
+            "re-read",
+            "The value again; Valkey: in place, the . filter, row filter, zoomed row, search and place re-applied ((key gone) when it is)",
+        ),
+        DV_SIDE,
+        (
+            "h at col 0 / Backspace / [",
+            "back",
+            "Back to the list (digits are counts here: [ first to switch views)",
+        ),
+        (
+            "Esc",
+            "clear / back",
+            "A selection, then the search, a . filter, a zoomed row, a row filter, full size; then back to the list",
+        ),
+    ],
+};
 
-const CLOUD_VAULT_TREE_HERE: &[kludge_tab_api::HereKey] = &[
-    (
-        "j / k",
-        "move",
-        "Folders (+ / -) and secrets of the application",
-    ),
-    (
-        "Enter / l",
-        "open",
-        "A folder: expand it (one LIST); a secret: its keys, values masked",
-    ),
-    ("h", "collapse", "Collapse the folder, or its parent"),
-    ("/", "filter", "Filter the loaded folders and secrets"),
-    ("a", "application", "Type another application"),
-    ("y", "copy", "Copy the path (never a value)"),
-    (
-        "R",
-        "re-list",
-        "LIST the application and every opened folder again",
-    ),
-    ("] / [", "panes", "Next / previous pane"),
-    ("1 - 5", "views", "Valkey / S3 / DynamoDB / Vault / Lambda"),
-];
+/// The S3 buckets (left).
+const CLOUD_S3_BUCKETS: HelpTable = HelpTable {
+    title: "Cloud - S3 buckets",
+    here: "Here: S3 buckets",
+    keys: &[
+        (
+            "j / k",
+            "move",
+            "Buckets (S3_BUCKETS or AWS_S3_BUCKET_PREFIXES name them: never listed then)",
+        ),
+        ("Enter / l", "open", "List its objects in the middle"),
+        (
+            "/",
+            "filter",
+            "Filter by name live (Enter keeps, Esc clears)",
+        ),
+        LEFT_JUMP,
+        ("y", "copy", "Copy the bucket's name"),
+        ("R", "re-read", "List the buckets again"),
+        ("Esc", "clear", "Clear the filter"),
+        PANES,
+        VIEWS,
+    ],
+};
 
-const CLOUD_VAULT_SECRET_HERE: &[kludge_tab_api::HereKey] = &[
-    (
-        "v",
-        "reveal row",
-        "Reveal / mask the value under the cursor (until you leave the secret)",
-    ),
-    (
-        "V",
-        "reveal all",
-        "Reveal / mask every value of this secret",
-    ),
-    (
-        "yy",
-        "copy value",
-        "Copy the real value of the revealed row under the cursor",
-    ),
-    (
-        "Y",
-        "copy all",
-        "Copy every key and value - refused while anything is masked",
-    ),
-    (
-        "[ / ]",
-        "versions",
-        "The previous / next version of the secret",
-    ),
-    (
-        "m",
-        "metadata",
-        "The metadata JSON (m again: the values, masked)",
-    ),
-    (
-        "j k / ? n N",
-        "move / search",
-        "vim motions and search over what is shown (read-only)",
-    ),
-    ("R", "re-read", "Read the secret again"),
-    (
-        "h at col 0 / Esc",
-        "back",
-        "Back to the tree (the values are masked again)",
-    ),
-];
+/// A bucket's prefixes and objects (middle).
+const CLOUD_S3_OBJECTS: HelpTable = HelpTable {
+    title: "Cloud - S3 objects",
+    here: "Here: S3 objects",
+    keys: &[
+        ("j / k", "move", "Prefixes and objects"),
+        (
+            "Enter / l",
+            "open",
+            "A prefix: into it; an object: its body in the detail",
+        ),
+        (
+            "h / Left / Backspace",
+            "up",
+            "Up a prefix (the parent's cursor comes back); at the top, the buckets",
+        ),
+        (
+            "/",
+            "filter",
+            "Filter by name live (Enter keeps, Esc clears)",
+        ),
+        LOAD,
+        MID_JUMP,
+        ("y", "copy", "Copy s3://bucket/key"),
+        ("s", "export", "Export the listing"),
+        (
+            "D / P",
+            "delete / put",
+            "Delete the object / put a local file of at most 5 MB ([cloud] allow_writes; y confirms)",
+        ),
+        ("R", "re-read", "List this prefix again"),
+        (
+            "Esc",
+            "clear",
+            "Stop a running G / export; else clear the filter",
+        ),
+        PANES,
+        VIEWS,
+    ],
+};
 
-const CLOUD_VAULT_PROMPT_HERE: &[kludge_tab_api::HereKey] = &[
-    ("type", "application", "The ap number (e.g. ap000001)"),
-    (
-        "Enter",
-        "list",
-        "List it (LIST <kv>/metadata/<ap>/) and keep it for the session",
-    ),
-    ("Esc", "cancel", "Nothing changes"),
-];
+/// The DynamoDB tables (left).
+const CLOUD_DDB_TABLES: HelpTable = HelpTable {
+    title: "Cloud - DynamoDB tables",
+    here: "Here: DynamoDB tables",
+    keys: &[
+        (
+            "j / k",
+            "move",
+            "Tables (DYNAMODB_TABLES or AWS_DYNAMODB_TABLES name them: never listed then)",
+        ),
+        ("Enter / l", "open", "Scan its items into the middle"),
+        (
+            "Q",
+            "query",
+            "Query the open table or one of its indexes (the query form)",
+        ),
+        (
+            "/",
+            "filter",
+            "Filter by name live (Enter keeps, Esc clears)",
+        ),
+        LEFT_JUMP,
+        ("y", "copy", "Copy the table's name"),
+        ("R", "re-read", "List the tables again"),
+        ("Esc", "clear", "Clear the filter"),
+        PANES,
+        VIEWS,
+    ],
+};
 
-const CLOUD_LAMBDA_LEFT_HERE: &[kludge_tab_api::HereKey] = &[
-    (
-        "j / k",
-        "move",
-        "Functions: name, runtime, memory, timeout, last modified (LAMBDA_FUNCTIONS: configured)",
-    ),
-    (
-        "Enter / l",
-        "open",
-        "Open the function: Config, Environment, Tags, Versions, Aliases, Policy, Logs load at once",
-    ),
-    ("/", "filter", "Filter by name / runtime live"),
-    ("y", "copy", "Copy the function's name"),
-    ("s", "export", "Export the function list as JSON"),
-    ("R", "re-list", "List the functions again"),
-    ("] / [", "panes", "Next / previous pane"),
-    ("1 - 5", "views", "Valkey / S3 / DynamoDB / Vault / Lambda"),
-];
+/// A table's items (middle).
+const CLOUD_DDB_ITEMS: HelpTable = HelpTable {
+    title: "Cloud - DynamoDB items",
+    here: "Here: DynamoDB items",
+    keys: &[
+        ("j / k", "move", "Items of the scan / filter / query"),
+        (
+            "Enter / l",
+            "open",
+            "The item in the detail (r there: raw typed JSON)",
+        ),
+        (
+            "/",
+            "filter",
+            "Filter the items by any attribute's text live; Enter on an expression (status = \"a\" AND age > 3) scans with it",
+        ),
+        (
+            "Q",
+            "query",
+            "Query the table or an index: key condition, filter, limit, order, consistent",
+        ),
+        LOAD,
+        (
+            "n",
+            "next page",
+            "The next page now, as m (LastEvaluatedKey; a query's next page)",
+        ),
+        MID_JUMP,
+        ("y", "copy", "Copy the item as JSON"),
+        (
+            "s",
+            "export",
+            "Export all / the selected items as jsonl / csv",
+        ),
+        (
+            "D / P",
+            "delete / put",
+            "Delete the item / put one as DynamoDB JSON ([cloud] allow_writes; y confirms)",
+        ),
+        (
+            "R",
+            "re-read",
+            "Run the scan / filter / query again, the cursor kept",
+        ),
+        (
+            "Esc",
+            "back to the scan",
+            "Stop a running G / export; else clear the text filter, then the query / filter expression",
+        ),
+        ("h / Left / Backspace", "tables", "Back to the tables"),
+        PANES,
+        VIEWS,
+    ],
+};
 
-const CLOUD_LAMBDA_SECTIONS_HERE: &[kludge_tab_api::HereKey] = &[
-    (
-        "j / k",
-        "section",
-        "Config, Environment, Tags, Versions, Aliases, Policy, Logs: shown in the detail (... loading, ! failed, - not permitted / none)",
-    ),
-    ("Enter / l / ]", "detail", "Into the section's detail"),
-    (
-        "s",
-        "export",
-        "Export the section as shown (the environment masked)",
-    ),
-    ("y", "copy", "Copy the function's name"),
-    ("R", "re-read", "Read every section of the function again"),
-    ("h / [", "functions", "Back to the functions"),
-    ("1 - 5", "views", "Valkey / S3 / DynamoDB / Vault / Lambda"),
-];
+/// The DynamoDB query form (`Q`).
+const CLOUD_QUERY: HelpTable = HelpTable {
+    title: "Cloud - DynamoDB query form (Q)",
+    here: "Here: query form",
+    keys: &[
+        (
+            "t / Left / Right",
+            "choose",
+            "index (the table or a GSI / LSI), sort-key condition, order",
+        ),
+        (
+            "type",
+            "values",
+            "Key values (\"...\" forces a string; else the key's type), filter expression, limit",
+        ),
+        (
+            "y / n",
+            "consistent",
+            "Consistent read on / off (table and LSI)",
+        ),
+        (
+            "Tab / S-Tab / Down / Up",
+            "next field",
+            "Move between the fields",
+        ),
+        (
+            "Enter",
+            "query",
+            "Run it: the items pane shows the results (n: the next page)",
+        ),
+        ("Esc", "cancel", "Nothing changes"),
+    ],
+};
 
-const CLOUD_LAMBDA_ENV_HERE: &[kludge_tab_api::HereKey] = &[
-    (
-        "v",
-        "reveal row",
-        "Reveal / mask the value under the cursor (until you leave the section)",
-    ),
-    (
-        "V",
-        "reveal all",
-        "Reveal / mask every value of the environment",
-    ),
-    (
-        "yy",
-        "copy value",
-        "Copy the real value of the revealed row under the cursor",
-    ),
-    (
-        "Y",
-        "copy all",
-        "Copy every key and value - refused while anything is masked",
-    ),
-    (
-        "s",
-        "export",
-        "Export the environment as JSON: masked values stay masked",
-    ),
-    (
-        "j k / ? n N",
-        "move / search",
-        "vim motions and search over what is shown (read-only)",
-    ),
-    ("R", "re-read", "Read the function (GetFunction) again"),
-    (
-        "h at col 0 / Esc",
-        "back",
-        "Back to the sections (the values are masked again)",
-    ),
-];
+/// The Vault applications (left).
+const CLOUD_VAULT_APPS: HelpTable = HelpTable {
+    title: "Cloud - Vault applications",
+    here: "Here: Vault applications",
+    keys: &[
+        (
+            "a",
+            "application",
+            "Type an application (ap number): Enter lists it and keeps it for the session",
+        ),
+        (
+            "Enter / l",
+            "open",
+            "List the application (a typed one, or one under --- all ---)",
+        ),
+        (
+            "d",
+            "forget",
+            "Forget the typed application under the cursor",
+        ),
+        ("/", "filter", "Filter the list live"),
+        LEFT_JUMP,
+        ("y", "copy", "Copy the application's name"),
+        (
+            "R",
+            "log in again",
+            "A new Vault login, then the top level and the open application",
+        ),
+        ("Esc", "clear", "Clear the filter"),
+        PANES,
+        VIEWS,
+    ],
+};
 
-const CLOUD_LAMBDA_LOGS_HERE: &[kludge_tab_api::HereKey] = &[
-    (
-        "R",
-        "re-fetch",
-        "Read the last log lines again ([cloud] lambda_log_lines, FilterLogEvents)",
-    ),
-    (
-        "/ ? n N",
-        "search",
-        "Search the log lines forward / back; next / previous hit",
-    ),
-    (
-        "h j k l w b e 0 $ gg G",
-        "move",
-        "vim motions over the lines (read-only; counts: 3j)",
-    ),
-    (
-        "v V y  yy  Y",
-        "copy",
-        "Select chars / lines and copy; the line; every line",
-    ),
-    (
-        "f",
-        "full size",
-        "The log over the whole tab (f / q / Esc back)",
-    ),
-    ("s", "export", "Export the lines to a .log file"),
-    (
-        "h at col 0 / Esc",
-        "back",
-        "Back to the sections (digits are counts here: [ first to switch views)",
-    ),
-];
+/// An application's folders and secrets (middle).
+const CLOUD_VAULT_TREE: HelpTable = HelpTable {
+    title: "Cloud - Vault secrets",
+    here: "Here: Vault secrets",
+    keys: &[
+        (
+            "j / k",
+            "move",
+            "Folders (+ / -) and secrets of the application",
+        ),
+        (
+            "Enter / l",
+            "open",
+            "A folder: expand it (one LIST); a secret: its keys, values masked",
+        ),
+        (
+            "h / Left / Backspace",
+            "collapse",
+            "Collapse the folder, or its parent; at the top, the applications",
+        ),
+        ("/", "filter", "Filter the loaded folders and secrets"),
+        ("a", "application", "Type another application"),
+        MID_JUMP,
+        ("y", "copy", "Copy the path (never a value)"),
+        (
+            "R",
+            "re-list",
+            "LIST the application and every opened folder again",
+        ),
+        ("Esc", "clear", "Clear the filter"),
+        PANES,
+        VIEWS,
+    ],
+};
 
-const CLOUD_LAMBDA_DETAIL_HERE: &[kludge_tab_api::HereKey] = &[
-    (
-        "h j k l w b e 0 $",
-        "move",
-        "vim motions over the JSON (read-only; environment values masked; counts: 3j)",
-    ),
-    (
-        "gg G { } % PgUp PgDn zz",
-        "jump",
-        "Top / bottom, paragraphs, the matching bracket, a page, centre",
-    ),
-    ("za zM zR", "fold", "Toggle / close all / open all"),
-    (
-        "/ ? n N",
-        "search",
-        "Search forward / back; next / previous hit",
-    ),
-    (
-        "v V y  yy  Y",
-        "copy",
-        "Select chars / lines and copy; the line; the whole text",
-    ),
-    (
-        ".",
-        "JSON filter",
-        "The value at a path (.Runtime; . alone clears)",
-    ),
-    (
-        "f",
-        "full size",
-        "The detail over the whole tab (f / q / Esc back)",
-    ),
-    ("s", "export", "Export the section as JSON"),
-    ("R", "re-read", "Read the shown section again"),
-    (
-        "h at col 0 / Esc",
-        "back",
-        "Back to the sections (digits are counts here: [ first to switch views)",
-    ),
-];
+/// An open Vault secret (the detail's masked table).
+const CLOUD_VAULT_SECRET: HelpTable = HelpTable {
+    title: "Cloud - Vault secret",
+    here: "Here: Vault secret",
+    keys: &[
+        (
+            "v",
+            "reveal row",
+            "Reveal / mask the value under the cursor (until you leave the secret)",
+        ),
+        (
+            "V",
+            "reveal all",
+            "Reveal / mask every value of this secret",
+        ),
+        (
+            "yy",
+            "copy value",
+            "Copy the real value of the revealed row under the cursor",
+        ),
+        (
+            "Y",
+            "copy all",
+            "Copy every key and value - refused while anything is masked",
+        ),
+        (
+            "[ / ]",
+            "versions",
+            "The previous / next version of the secret",
+        ),
+        (
+            "m",
+            "metadata",
+            "The metadata JSON (m again: the values, masked)",
+        ),
+        DV_MOVE,
+        DV_SEARCH,
+        DV_FULL,
+        ("R", "re-read", "Read the secret again"),
+        (
+            "h at col 0 / Backspace / Esc",
+            "back",
+            "Back to the tree (the values are masked again)",
+        ),
+    ],
+};
 
-const CLOUD_ADAPT_SECTIONS_HERE: &[kludge_tab_api::HereKey] = &[
-    (
-        "j / k",
-        "section",
-        "Provider, Access, Installs, Runtime, People, Cache, Health (the items in the middle)",
-    ),
-    ("Enter / l / ]", "items", "Into the section's items"),
-    (
-        "s",
-        "export",
-        "The joined provider JSON (secrets masked), or what the detail shows",
-    ),
-    ("y", "copy", "Copy the provider id"),
-    ("R", "re-read", "Read the hash and every store again"),
-    ("/", "filter", "Filter the sections"),
-    (
-        "Esc / [",
-        "back",
-        "Back to the view Adapt was opened from (Esc clears a filter first)",
-    ),
-    ("1 - 5", "views", "Valkey / S3 / DynamoDB / Vault / Lambda"),
-];
+/// The Vault `a` prompt.
+const CLOUD_VAULT_PROMPT: HelpTable = HelpTable {
+    title: "Cloud - Vault application prompt (a)",
+    here: "Here: Vault application",
+    keys: &[
+        ("type", "application", "The ap number (e.g. ap000001)"),
+        (
+            "Enter",
+            "list",
+            "List it (LIST <kv>/metadata/<ap>/) and keep it for the session",
+        ),
+        ("Esc", "cancel", "Nothing changes"),
+    ],
+};
 
-const CLOUD_ADAPT_ITEMS_HERE: &[kludge_tab_api::HereKey] = &[
-    (
-        "j / k",
-        "item",
-        "Versions, roles, installs, segments, people, hash fields, flags: shown in the detail",
-    ),
-    ("Enter / l / ]", "detail", "Into the item's detail"),
-    (
-        "d",
-        "diff",
-        "A numbered version: its mappings against LATEST (Esc back)",
-    ),
-    ("/", "filter", "Filter the items"),
-    ("y", "copy", "Copy the row (a user / install: its id)"),
-    (
-        "s",
-        "export",
-        "The joined provider JSON (secrets masked), or what the detail shows",
-    ),
-    ("R", "re-read", "Read the hash and every store again"),
-    ("h / [", "sections", "Back to the sections"),
-];
+/// The Lambda functions (left).
+const CLOUD_LAMBDA_LEFT: HelpTable = HelpTable {
+    title: "Cloud - Lambda functions",
+    here: "Here: Lambda functions",
+    keys: &[
+        (
+            "j / k",
+            "move",
+            "Functions: name, runtime, memory, timeout, last modified (LAMBDA_FUNCTIONS names them: never listed then)",
+        ),
+        (
+            "Enter / l",
+            "open",
+            "Open the function: Config, Environment, Tags, Versions, Aliases, Policy, Logs load at once",
+        ),
+        ("/", "filter", "Filter by name / runtime live"),
+        LEFT_JUMP,
+        ("y", "copy", "Copy the function's name"),
+        ("s", "export", "Export the function list as JSON"),
+        ("R", "re-list", "List the functions again"),
+        ("Esc", "clear", "Clear the filter"),
+        PANES,
+        VIEWS,
+    ],
+};
 
-const CLOUD_ADAPT_DETAIL_HERE: &[kludge_tab_api::HereKey] = &[
-    (
-        "h j k l w b e 0 $",
-        "move",
-        "vim motions over the item (read-only; counts: 3j)",
-    ),
-    (
-        "z a",
-        "fold",
-        "A version's mappings start folded: z a opens them",
-    ),
-    (
-        "/ ? n N",
-        "search",
-        "Search forward / back; next / previous hit",
-    ),
-    (
-        "v V y  yy  Y",
-        "copy",
-        "Select chars / lines and copy; the line; the whole text",
-    ),
-    (
-        "d",
-        "diff",
-        "A numbered version: its mappings against LATEST (Esc back)",
-    ),
-    (
-        "f",
-        "full size",
-        "The detail over the whole tab (f / q / Esc back)",
-    ),
-    (
-        "s",
-        "export",
-        "The joined provider JSON (secrets masked), or what is shown",
-    ),
-    (
-        "h at col 0 / Esc",
-        "back",
-        "Back from a diff, then to the items",
-    ),
-];
+/// A function's sections (middle).
+const CLOUD_LAMBDA_SECTIONS: HelpTable = HelpTable {
+    title: "Cloud - Lambda sections",
+    here: "Here: Lambda sections",
+    keys: &[
+        (
+            "j / k",
+            "section",
+            "Config, Environment, Tags, Versions, Aliases, Policy, Logs: shown in the detail (... loading, ! failed, - not permitted / none)",
+        ),
+        ("Enter / l / ]", "detail", "Into the section's detail"),
+        (
+            "s",
+            "export",
+            "Export the section as shown (the environment masked)",
+        ),
+        ("y", "copy", "Copy the function's name"),
+        ("R", "re-read", "Read every section of the function again"),
+        (
+            "h / Left / Backspace / [",
+            "functions",
+            "Back to the functions",
+        ),
+        VIEWS,
+    ],
+};
 
-const CLOUD_DETAIL_HERE: &[kludge_tab_api::HereKey] = &[
-    (
-        "h j k l w b e 0 $",
-        "move",
-        "vim motions over the shown value (read-only; W B E ^ too, counts: 3j)",
-    ),
-    (
-        "gg G { } % PgUp PgDn zz",
-        "jump",
-        "Top / bottom, paragraphs, the matching bracket, a page, centre",
-    ),
-    ("za zM zR", "fold", "Toggle / close all / open all"),
-    (
-        "/ ? n N",
-        "search",
-        "Search the value forward / back; next / previous hit",
-    ),
-    (
-        "v V y  yy  Y",
-        "copy",
-        "Select chars / lines and copy; the line; the whole value (the filtered one after .)",
-    ),
-    (
-        "f",
-        "full size",
-        "The detail over the whole tab (f / q / Esc back)",
-    ),
-    (
-        ".",
-        "JSON filter",
-        "The value at a path (.a.b[0]; . alone clears)",
-    ),
-    ("r", "raw", "DynamoDB: raw attribute-typed JSON / plain"),
-    (
-        "m",
-        "more",
-        "S3: read the next 1 MB; a Valkey list / set / zset: the next 200",
-    ),
-    (
-        "Enter",
-        "open row",
-        "A Valkey hash / list / set / zset / stream row: its value full size (Esc back)",
-    ),
-    (
-        ". (table)",
-        "filter rows",
-        "A Valkey table: only the rows whose field / index / score / id holds the text",
-    ),
-    (
-        "R",
-        "re-read",
-        "The value again; Valkey: in place, the . filter, row filter, zoom, search and place re-applied ((key gone) when it is)",
-    ),
-    (
-        "h at col 0 / Backspace / Esc",
-        "back",
-        "Back to the list (digits are counts here: [ first to switch views)",
-    ),
-];
+/// A Lambda section's JSON (the detail).
+const CLOUD_LAMBDA_DETAIL: HelpTable = HelpTable {
+    title: "Cloud - Lambda detail",
+    here: "Here: Lambda detail",
+    keys: &[
+        DV_MOVE,
+        DV_JUMP,
+        DV_HOME,
+        DV_SEARCH,
+        DV_COPY,
+        DV_FOLD,
+        DV_FULL,
+        (
+            ".",
+            "JSON filter",
+            "The value at a path (.Runtime; . alone clears)",
+        ),
+        ("s", "export", "Export the section as JSON"),
+        ("R", "re-read", "Read the shown section again"),
+        (
+            "h at col 0 / Backspace / [ / Esc",
+            "back",
+            "Back to the sections (digits are counts here: [ first to switch views)",
+        ),
+    ],
+};
 
-const CLOUD_ADAPT_UNSET_HERE: &[kludge_tab_api::HereKey] = &[
-    (
-        "e",
-        "edit profile",
-        "Open the profile in the Settings tab (its cloud credentials)",
-    ),
-    ("Esc / [", "back", "Back to the view Adapt was opened from"),
-    ("1 - 5", "views", "Valkey / S3 / DynamoDB / Vault / Lambda"),
-    ("R", "retry", "Try the login again"),
-];
-const CLOUD_UNSET_HERE: &[kludge_tab_api::HereKey] = &[
-    (
-        "e",
-        "edit profile",
-        "Open the profile in the Settings tab to set the keys",
-    ),
-    ("1 - 5", "views", "Valkey / S3 / DynamoDB / Vault / Lambda"),
-    ("R", "retry", "Try the login again"),
-];
+/// The Environment section (the detail's masked table).
+const CLOUD_LAMBDA_ENV: HelpTable = HelpTable {
+    title: "Cloud - Lambda environment",
+    here: "Here: Lambda environment",
+    keys: &[
+        (
+            "v",
+            "reveal row",
+            "Reveal / mask the value under the cursor (until you leave the section)",
+        ),
+        (
+            "V",
+            "reveal all",
+            "Reveal / mask every value of the environment",
+        ),
+        (
+            "yy",
+            "copy value",
+            "Copy the real value of the revealed row under the cursor",
+        ),
+        (
+            "Y",
+            "copy all",
+            "Copy every key and value - refused while anything is masked",
+        ),
+        (
+            "s",
+            "export",
+            "Export the environment as JSON: masked values stay masked",
+        ),
+        DV_MOVE,
+        DV_SEARCH,
+        DV_FULL,
+        ("R", "re-read", "Read the function (GetFunction) again"),
+        (
+            "h at col 0 / Backspace / [ / Esc",
+            "back",
+            "Back to the sections (the values are masked again)",
+        ),
+    ],
+};
 
-const CLOUD_VALKEY_UNSET_HERE: &[kludge_tab_api::HereKey] = &[
-    (
-        "n",
-        "add connection",
-        "Add a Valkey connection: [aws] (ElastiCache: TLS, password or IAM auth) or [manual] (user / password, TLS toggle)",
-    ),
-    (
-        "e",
-        "edit profile",
-        "Open the profile in the Settings tab (its cloud credentials)",
-    ),
-    ("1 - 5", "views", "Valkey / S3 / DynamoDB / Vault / Lambda"),
-];
+/// The Logs section (the detail).
+const CLOUD_LAMBDA_LOGS: HelpTable = HelpTable {
+    title: "Cloud - Lambda logs",
+    here: "Here: Lambda logs",
+    keys: &[
+        (
+            "R",
+            "re-fetch",
+            "Read the last log lines again ([cloud] lambda_log_lines, FilterLogEvents)",
+        ),
+        DV_SEARCH,
+        DV_MOVE,
+        DV_JUMP,
+        DV_COPY,
+        DV_FULL,
+        ("s", "export", "Export the lines to a .log file"),
+        (
+            "h at col 0 / Backspace / [ / Esc",
+            "back",
+            "Back to the sections (digits are counts here: [ first to switch views)",
+        ),
+    ],
+};
 
-const CLOUD_PROMPT_HERE: &[kludge_tab_api::HereKey] = &[
-    (
-        "type",
-        "query",
-        "The filter (applied live) or the value search",
-    ),
-    (
-        "Enter",
-        "keep / search",
-        "Keep the filter (Valkey: SCAN MATCH) / run the value search",
-    ),
-    ("Esc", "clear", "Clear the filter / drop the search"),
-];
+/// The Adapt sections (left).
+const CLOUD_ADAPT_SECTIONS: HelpTable = HelpTable {
+    title: "Cloud - Adapt sections (A on a Valkey key)",
+    here: "Here: Adapt sections",
+    keys: &[
+        (
+            "j / k",
+            "section",
+            "Provider, Access, Installs, Runtime, People, Cache, Health (the items in the middle)",
+        ),
+        ("Enter / l / ]", "items", "Into the section's items"),
+        (
+            "s",
+            "export",
+            "The joined provider JSON (secrets masked), or what the detail shows",
+        ),
+        ("y", "copy", "Copy the provider id"),
+        ("R", "re-read", "Read the hash and every store again"),
+        ("/", "filter", "Filter the sections"),
+        (
+            "Esc / [",
+            "back",
+            "Back to the view Adapt was opened from (Esc clears a filter first)",
+        ),
+        VIEWS,
+    ],
+};
 
-const CLOUD_FORM_HERE: &[kludge_tab_api::HereKey] = &[
-    ("type", "edit", "The field's text"),
-    (
-        "t / Left / Right",
-        "flip",
-        "A [x] toggle or a choice (section): flip it; y / n set a toggle",
-    ),
-    ("Tab / S-Tab", "next field", "Move between the fields"),
-    ("Enter", "submit", "Save / run it"),
-    ("Esc", "cancel", "Nothing changes"),
-];
+/// A section's items (middle).
+const CLOUD_ADAPT_ITEMS: HelpTable = HelpTable {
+    title: "Cloud - Adapt items",
+    here: "Here: Adapt items",
+    keys: &[
+        (
+            "j / k",
+            "item",
+            "Versions, roles, installs, segments, people, hash fields, flags: shown in the detail (a version's mappings start folded: z a opens them)",
+        ),
+        ("Enter / l / ]", "detail", "Into the item's detail"),
+        (
+            "d",
+            "diff",
+            "A numbered version: its mappings against LATEST (Esc back)",
+        ),
+        ("/", "filter", "Filter the items"),
+        ("y", "copy", "Copy the row (a user / install: its id)"),
+        (
+            "s",
+            "export",
+            "The joined provider JSON (secrets masked), or what the detail shows",
+        ),
+        ("R", "re-read", "Read the hash and every store again"),
+        (
+            "h / Left / Backspace / [",
+            "sections",
+            "Back to the sections",
+        ),
+        VIEWS,
+    ],
+};
 
-const CLOUD_QUERY_HERE: &[kludge_tab_api::HereKey] = &[
-    (
-        "Left / Right",
-        "choose",
-        "index (the table or a GSI / LSI), sort-key condition, order",
-    ),
-    (
-        "type",
-        "values",
-        "Key values (\"...\" forces a string; else the key's type), filter expression, limit",
-    ),
-    (
-        "y / n",
-        "consistent",
-        "Consistent read on / off (table and LSI)",
-    ),
-    ("Tab / S-Tab", "next field", "Move between the fields"),
-    (
-        "Enter",
-        "query",
-        "Run it: the items pane shows the results (n: next page)",
-    ),
-    ("Esc", "cancel", "Nothing changes"),
-];
+/// An Adapt item (the detail).
+const CLOUD_ADAPT_DETAIL: HelpTable = HelpTable {
+    title: "Cloud - Adapt detail",
+    here: "Here: Adapt detail",
+    keys: &[
+        DV_MOVE,
+        DV_JUMP,
+        DV_SEARCH,
+        DV_COPY,
+        DV_FOLD,
+        (
+            "d",
+            "diff",
+            "A numbered version: its mappings against LATEST (Esc back)",
+        ),
+        DV_FULL,
+        (
+            "s",
+            "export",
+            "The joined provider JSON (secrets masked), or what is shown",
+        ),
+        (
+            "h at col 0 / Backspace / Esc",
+            "back",
+            "Back from a diff, then to the items",
+        ),
+    ],
+};
 
-const CLOUD_CONFIRM_HERE: &[kludge_tab_api::HereKey] = &[
-    ("y", "yes", "Do it"),
-    ("any other key", "cancel", "Nothing changes"),
-];
+/// A list's `/` filter or the Valkey `?` value-search line.
+const CLOUD_PROMPT: HelpTable = HelpTable {
+    title: "Cloud - list filter and value search",
+    here: "Here: prompt",
+    keys: &[
+        (
+            "type",
+            "query",
+            "The filter (applied live) or the value search's text",
+        ),
+        (
+            "Enter",
+            "keep / search",
+            "Keep the filter (Valkey keys: also the SCAN MATCH; DynamoDB items: an expression scans) / run the value search",
+        ),
+        ("Backspace", "erase", "Erase the last character"),
+        ("Esc", "clear", "Clear the filter / drop the search"),
+    ],
+};
+
+/// The Valkey connection form (`n` / `e` in the Valkey left pane).
+const CLOUD_CONN_FORM: HelpTable = HelpTable {
+    title: "Cloud - Valkey connection form (n / e)",
+    here: "Here: connection form",
+    keys: &[
+        (
+            "type",
+            "edit",
+            "Fields: alias, section, host, port, user, password, timeout ms, TLS, IAM auth, cache name, serverless. [aws] takes alias, host, port (the rest follow from the cache); [manual] also user, password (kept unless typed), timeout ms, TLS",
+        ),
+        (
+            "t / Left / Right",
+            "flip",
+            "The section [aws] / [manual], or a [x] toggle; y / n set a toggle",
+        ),
+        (
+            "Tab / S-Tab / Down / Up",
+            "next field",
+            "Move between the fields (a greyed one is fixed by the section)",
+        ),
+        (
+            "Enter",
+            "save",
+            "[aws]: the entry [alias=]host[:port] in the profile's ELASTICACHE_CACHES (IAM auth, TLS); [manual]: a stored connection",
+        ),
+        ("Esc", "cancel", "Nothing changes"),
+    ],
+};
+
+/// The S3 / DynamoDB put form (`P`).
+const CLOUD_PUT_FORM: HelpTable = HelpTable {
+    title: "Cloud - put form (P)",
+    here: "Here: form",
+    keys: &[
+        (
+            "type",
+            "edit",
+            "S3: the local file and the key; DynamoDB: the item as DynamoDB JSON",
+        ),
+        (
+            "Tab / S-Tab / Down / Up",
+            "next field",
+            "Move between the fields",
+        ),
+        ("Enter", "put", "Put it (y confirms)"),
+        ("Esc", "cancel", "Nothing changes"),
+    ],
+};
+
+/// The export chooser (`s`).
+const CLOUD_EXPORT: HelpTable = HelpTable {
+    title: "Cloud - export (s)",
+    here: "Here: export",
+    keys: &[
+        (
+            "type",
+            "path",
+            "The file to write (relative to the session's directory)",
+        ),
+        (
+            "t / Left / Right",
+            "choose",
+            "A choice: the format, all or the selected items",
+        ),
+        (
+            "Tab / S-Tab / Down / Up",
+            "next field",
+            "Move between the path and the choices",
+        ),
+        (
+            "Enter",
+            "export",
+            "Write it (an existing file asks first; Esc stops a long one)",
+        ),
+        ("Esc", "cancel", "Nothing changes"),
+    ],
+};
+
+/// A y / n confirm (a write, a removal, an overwrite).
+const CLOUD_CONFIRM: HelpTable = HelpTable {
+    title: "Cloud - confirm",
+    here: "Here: confirm",
+    keys: &[
+        ("y", "yes", "Do it"),
+        ("any other key", "cancel", "Nothing changes"),
+    ],
+};
+
+/// The Valkey view with no connection yet.
+const CLOUD_VALKEY_UNSET: HelpTable = HelpTable {
+    title: "Cloud - Valkey: no connection yet",
+    here: "Here: Valkey not configured",
+    keys: &[
+        (
+            "n",
+            "add connection",
+            "Add a Valkey connection: [aws] (an ElastiCache cache into the profile's ELASTICACHE_CACHES: TLS, IAM auth) or [manual] (user / password, TLS toggle)",
+        ),
+        (
+            "e",
+            "edit profile",
+            "Open the profile in the Settings tab (its cloud credentials)",
+        ),
+        VIEWS,
+    ],
+};
+
+/// S3, DynamoDB, Vault or Lambda without credentials (or a failed login).
+const CLOUD_UNSET: HelpTable = HelpTable {
+    title: "Cloud - not configured (S3, DynamoDB, Vault, Lambda)",
+    here: "Here: not configured",
+    keys: &[
+        (
+            "e",
+            "edit profile",
+            "Open the profile in the Settings tab to set the keys",
+        ),
+        ("R", "retry", "Try the login again"),
+        VIEWS,
+    ],
+};
+
+/// Adapt without credentials.
+const CLOUD_ADAPT_UNSET: HelpTable = HelpTable {
+    title: "Cloud - Adapt not configured",
+    here: "Here: Adapt not configured",
+    keys: &[
+        (
+            "e",
+            "edit profile",
+            "Open the profile in the Settings tab (its cloud credentials)",
+        ),
+        ("R", "retry", "Try the login again"),
+        ("Esc / [", "back", "Back to the view Adapt was opened from"),
+        VIEWS,
+    ],
+};
 
 /// An in-memory clipboard for tests.
 #[doc(hidden)]

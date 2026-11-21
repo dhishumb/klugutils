@@ -71,10 +71,10 @@ from the key path in ``in `editor.tab_width` `` for the type errors
 `Config::from_toml_str` reports without a span (it goes through
 `toml::Value`).
 
-## Keys (grid, tab doesn't capture input)
+## What the grid keys do (the keys themselves: the tables, below)
 
-`j/k` (tree or grid), `h/l` tree / grid (`l` / `Enter` in the tree
-opens), `Enter` edit the value in a one-field form, prefilled (arrays /
+`j/k` (tree or grid), `h` grid -> tree (`l` / `Enter` in the tree
+opens; `l` in the grid does nothing), `Enter` edit the value in a one-field form, prefilled (arrays /
 inline tables open raw mode at their line; on a table it toggles the
 fold), `zc zo za`, `a` add under the current table (a two-field form,
 `key` + TOML `value`, titled `add property under [<table>]`), `A` add
@@ -293,10 +293,20 @@ here, `measure_settings_save_to_reload` in `kludge-core`.
 
 ## The `?` Here section and `open_target`
 
-`SettingsTab::here` per state: a form, the filter, a confirm, raw TOML,
-raw `.env`, history, the copy-to-profile picker, the tree, the config
-grid, or a profile (the shared `profile_grid::HERE` plus `s`, `w`, `R`,
-`u`, `c`, `Y/P`, `h`), titled `Here: <state>`.
+The keys are written once, in the `HelpTable` consts of `src/lib.rs`
+(`SETTINGS_TABLES`: the config grid, the tree, the profile grid, a
+form, the filter, a confirm, raw text, history, the copy-to-profile
+picker); `SettingsTab::here` picks the state's (`here_table`), and the
+`?` modal, the chat's key reference and `docs/guides/keys.md#settings`
+are derived from them. The profile grid's table is
+`kludge_tab_api::profile_grid_keys![...]`: the shared grid's rows, then
+`s`, `w`, `R`, `u`, `c`, `Y / P`, `h`. A key change edits the table and
+the handler together and re-blesses keys.md. Test:
+`tests::the_help_is_derived_from_the_tables`.
+
+From the tree with a config document open, `a` / `A` / `d` / `y` / `p`
+/ `g` / `G` / `z` still act on the grid's cursor row (`grid_key`'s
+first match doesn't check the focus); the tree's table leaves them out.
 
 `Tab::open_target("profile:<name>")` (`TabAction::OpenTabAt`, the Cloud
 tab's `e`): the name lowercased, the profile node opened through

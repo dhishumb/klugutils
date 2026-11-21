@@ -28,7 +28,8 @@ use kludge_buffer::{Buffer, EditOutcome};
 use kludge_config::Config;
 use kludge_storage::KvStore;
 use kludge_tab_api::{
-    Attachment, ChatContext, Form, FormOutcome, HelpSection, SessionCtx, Tab, TabAction, TabRole,
+    Attachment, ChatContext, Form, FormOutcome, HelpSection, HelpTable, HereKey, SessionCtx, Tab,
+    TabAction, TabRole,
     WhichKeySheet, which_key_rows,
 };
 
@@ -42,6 +43,7 @@ mod conflict_tests;
 pub mod draft_prompt;
 pub mod grounding;
 mod error_view;
+mod help;
 #[cfg(test)]
 mod error_view_tests;
 mod git;
@@ -4470,253 +4472,6 @@ impl GitTab {
     }
 }
 
-/// The Status pane's keys (Here + `?`).
-const STATUS_KEYS: &[(&str, &str)] = &[
-    ("h/l Left/Right", "move between columns / Preview"),
-    ("j/k Down/Up", "cursor; past the edge -> pane below / above"),
-    ("Enter", "review the file's changes"),
-    (
-        "s/u",
-        "stage / unstage the file (the marked files while any are marked)",
-    ),
-    (
-        "d",
-        "discard the file's changes (untracked: delete it); with marks, every marked file in one y/N",
-    ),
-    ("m", "mark / unmark the file, then the next row"),
-    (
-        "*",
-        "mark every file (again, with all marked: clear the marks)",
-    ),
-    ("Esc", "clear the marks"),
-    ("+/U", "stage all / unstage all"),
-    ("c", "commit (inline editor, LLM draft)"),
-    (
-        "W",
-        "ship pipeline (wrap up): tests, format, pre-commit, stage, commit, push, PR - stops before each write",
-    ),
-    (
-        "a",
-        "amend HEAD, editing its message (warns when HEAD is pushed)",
-    ),
-    (
-        "A",
-        "amend HEAD with what is staged, message kept (--no-edit)",
-    ),
-    ("y", "copy the file's path"),
-    ("o", "open the file in the Editor"),
-    (
-        "M",
-        "conflicts review on the conflicted (U/U) file (Enter on one too)",
-    ),
-    ("P/p", "push / pull popup"),
-    ("H/T", "PRs / stash popup"),
-    (
-        "Y/N",
-        "continue / abort the rebase, merge, cherry-pick or revert in progress",
-    ),
-    ("r/R", "repo / refresh"),
-    ("ge", GE_HELP),
-];
-
-/// `ge`'s line in the panes' tables (every pane but the Log, where `g`
-/// is reset).
-const GE_HELP: &str = "reopen the last git error (its whole output)";
-
-/// The Branches pane's keys.
-const BRANCH_KEYS: &[(&str, &str)] = &[
-    ("h/l Left/Right", "move between columns / Preview"),
-    ("j/k Down/Up", "cursor; past the edge -> pane below / above"),
-    (
-        "Enter",
-        "check out (a remote branch as a tracking branch); on `remotes/` open / close the fold",
-    ),
-    (
-        "n",
-        "new branch from the cursor branch (prompt; checked out)",
-    ),
-    ("d", "delete the branch (-d; y/N; not the checked-out one)"),
-    ("D", "force delete (-D; type the branch name to confirm)"),
-    ("R", "rename the branch (prompt)"),
-    ("m", "merge it into HEAD (prompt with a --no-ff toggle)"),
-    ("b", "rebase HEAD onto it (y/N)"),
-    ("f", "fetch --all --prune"),
-    ("u", "set HEAD's upstream to it"),
-    ("y", "copy the branch name"),
-    (
-        "w",
-        "worktrees: list, a add (branch + path), d remove, Enter switches the tab's repo to it",
-    ),
-    (
-        "M",
-        "submodules: list, u update --init, Enter opens it as the tab's repo",
-    ),
-    ("P/p", "push / pull popup"),
-    ("H", "PRs (list / create)"),
-    ("ge", GE_HELP),
-];
-
-/// The Log pane's keys.
-const LOG_KEYS: &[(&str, &str)] = &[
-    ("h/l Left/Right", "move between columns / Preview"),
-    (
-        "j/k Down/Up",
-        "cursor (past the last row: the next 200 commits)",
-    ),
-    ("Enter", "review the commit"),
-    ("Home/G", "top / bottom (G loads 200 more)"),
-    (
-        "C",
-        "cherry-pick the commit onto HEAD (the V range, oldest first); conflicts open the conflicts review",
-    ),
-    (
-        "V",
-        "mark a range from here (move, then C picks it; V / Esc clears)",
-    ),
-    ("v", "revert the commit (--no-edit; y/N)"),
-    (
-        "g",
-        "reset HEAD to the commit: soft / mixed / hard popup (hard: type `hard`)",
-    ),
-    (
-        "t",
-        "tag the commit: name, optional message (a message makes it annotated)",
-    ),
-    ("T", "tags: list, d delete, p push to the remote"),
-    (
-        "Z",
-        "reflog in this pane's place (Enter review, g reset to it - the undo; Esc back)",
-    ),
-    (
-        "B",
-        "bisect: the commit is bad, prompt for a good one; then g / b / s / R",
-    ),
-    (
-        "r",
-        "reword the commit (HEAD: amend --only; older: rebase -i)",
-    ),
-    ("I", "interactive rebase from the cursor commit"),
-    ("/", "search: text = message, s/text = -S, a/name = author"),
-    ("f", "file history: filter by a path (--follow)"),
-    ("M", "show / hide merge commits"),
-    ("y", "copy the short SHA"),
-    (
-        "Y",
-        "copy the full SHA (continues what is in progress instead)",
-    ),
-    ("c", "check out the commit (detached HEAD; y/N)"),
-    (
-        "N",
-        "abort the rebase / merge / cherry-pick / revert in progress",
-    ),
-    ("P/p", "push / pull popup"),
-    ("R", "refresh"),
-];
-
-/// The Log pane's keys while a bisect runs (ahead of `LOG_KEYS`; the
-/// title says `bisect: testing <sha> (N steps left)`).
-const LOG_BISECT_KEYS: &[(&str, &str)] = &[
-    ("g (bisect)", "mark the commit under test good"),
-    ("b (bisect)", "mark the commit under test bad"),
-    ("s (bisect)", "skip the commit under test"),
-    ("R (bisect)", "bisect reset (back where you started)"),
-    (
-        "Enter (bisect)",
-        "review a commit (the cursor jumps to the one under test after each step)",
-    ),
-];
-
-/// The Stashes pane's keys.
-const STASH_PANE_KEYS: &[(&str, &str)] = &[
-    (
-        "j/k Down/Up",
-        "select stash; past the edge -> pane below / above",
-    ),
-    ("Enter", "review the stash"),
-    ("a", "apply this stash"),
-    ("p", "pop this stash"),
-    ("d", "drop this stash (y/N)"),
-    (
-        "n",
-        "stash push: message, --keep-index, --include-untracked, --staged",
-    ),
-    ("r", "rename (git: drop + store; it becomes stash@{0})"),
-    ("T", "stash popup"),
-    ("h/l Left/Right", "move between columns / Preview"),
-    ("ge", GE_HELP),
-];
-
-/// The stash popup's keys (`T`).
-const STASH_POPUP_KEYS: &[(&str, &str)] = &[
-    ("j/k", "select"),
-    ("Enter / l / D", "show the stash's diff in the Preview"),
-    ("a / p", "apply / pop the selected stash"),
-    ("d", "drop the selected stash (y/N)"),
-    (
-        "n",
-        "stash push: message, --keep-index, --include-untracked, --staged",
-    ),
-    ("r", "rename (git: drop + store; it becomes stash@{0})"),
-    ("R", "refresh the list"),
-    ("q / Esc", "close"),
-];
-
-/// The Preview pane's keys.
-const PREVIEW_KEYS: &[(&str, &str)] = &[
-    (
-        "h j k l w b e 0 $ gg G { } % PgUp PgDn",
-        "vim motions over the diff (read-only; W B E ^ zz, counts: 3j)",
-    ),
-    (
-        "v / V, y / yy / Y",
-        "select, copy the selection / the line / the diff",
-    ),
-    ("/ ? n N", "search the diff"),
-    ("]/[", "next / previous hunk"),
-    ("s/u", "stage / unstage the hunk"),
-    (
-        "d",
-        "discard the hunk from the work tree (y/N; index untouched)",
-    ),
-    (
-        "V then d",
-        "discard just the selected lines (Esc drops the selection)",
-    ),
-    ("o", "open the file in the Editor at this line"),
-    ("za zM zR", "fold one / all / none"),
-    ("gb", "blame"),
-    ("ge", GE_HELP),
-    ("h Left (column 0)", "-> left column"),
-    ("r/R", "repo / refresh"),
-];
-
-/// The interactive-rebase planner's keys.
-const REBASE_KEYS: &[(&str, &str)] = &[
-    (
-        "I (Log)",
-        "open the planner with the cursor commit as the base",
-    ),
-    ("j/k", "row"),
-    ("J/K", "move the row down / up"),
-    (
-        "p/s/f/d",
-        "pick / squash / fixup / drop (d on an exec line removes it)",
-    ),
-    ("e", "edit: stop after the commit to amend it (Y continues)"),
-    ("x", "add an `exec <command>` line after the row (prompt)"),
-    ("Enter", "execute: `git rebase -i` with this todo"),
-    ("Y / N", "rebase --continue / --abort"),
-    ("q/Esc", "cancel (no rebase started)"),
-];
-
-/// Keys inside a prompt / choice popup (push, pull, new branch, ...).
-const FORM_KEYS: &[(&str, &str)] = &[
-    ("Enter", "submit"),
-    ("Tab / Down, S-Tab / Up", "next / previous field"),
-    ("t / Left / Right", "flip a toggle, cycle a choice"),
-    ("Esc", "cancel"),
-];
-
 /// Chords the review view answers, for the which-key sheet.
 const REVIEW_CHORDS: &[(&str, &str)] = &[
     ("z c", "collapse file"),
@@ -5420,378 +5175,47 @@ impl Tab for GitTab {
         }
     }
 
-    fn hints(&self) -> Vec<(&'static str, &'static str)> {
-        if self.body_modal.is_some() {
-            return vec![
-                ("i/a/o", "insert"),
-                ("Esc", "normal"),
-                (":wq / ZZ", "save & finish"),
-                (":q! / ZQ", "abort"),
-            ];
-        }
-        if self.error_ui.is_some() {
-            return error_view::KEYS.to_vec();
-        }
-        if self.form.is_some() {
-            return FORM_KEYS.to_vec();
-        }
-        if self.pending_confirm.is_some() {
-            return vec![("y", "confirm"), ("n/Esc", "cancel")];
-        }
-        if self.ship_open {
-            return ship::KEYS.to_vec();
-        }
-        if self.review.is_some() {
-            return review::KEYS
-                .iter()
-                .take(12)
-                .chain(review::KEYS.iter().filter(|(k, _)| *k == "t"))
-                .copied()
-                .collect();
-        }
-        if self.dropdown_open {
-            return vec![
-                ("j/k", "select"),
-                ("Enter", "open"),
-                ("Esc", "cancel"),
-            ];
-        }
-        if self.error.is_some() {
-            return vec![("r", "rescan after editing config")];
-        }
-        if self.blame.is_some() {
-            return vec![
-                ("j/k", "select line"),
-                ("g/G", "top / bottom"),
-                ("PgUp/PgDn", "page"),
-                ("q/Esc", "close"),
-            ];
-        }
-        if self.rebase.is_some() {
-            return REBASE_KEYS.to_vec();
-        }
-        if self.custom_out.is_some() {
-            return views::CUSTOM_OUT_KEYS.to_vec();
-        }
-        if let Some(l) = &self.list_popup {
-            return match l.kind {
-                views::ListKind::Tags => views::TAG_KEYS.to_vec(),
-                views::ListKind::Worktrees => views::WORKTREE_KEYS.to_vec(),
-                views::ListKind::Submodules => views::SUBMODULE_KEYS.to_vec(),
-            };
-        }
-        if self.stashes.is_some() {
-            return STASH_POPUP_KEYS.to_vec();
-        }
-        if let Some(ui) = self.prs.as_ref() {
-            return match &ui.mode {
-                PrMode::Loading | PrMode::DetailLoading(_) | PrMode::ThreadsLoading(_) => {
-                    vec![("Esc", "close")]
-                }
-                PrMode::List => vec![
-                    ("j/k", "select"),
-                    ("Enter", "view"),
-                    ("n", "new PR: review the branch, p writes it"),
-                    ("o", "open in browser"),
-                    ("R", "refresh"),
-                    ("q/Esc", "close"),
-                ],
-                PrMode::Detail => vec![
-                    ("a", "approve"),
-                    ("c", "comment"),
-                    ("t", "threads"),
-                    ("D", "view diff"),
-                    ("o", "open in browser"),
-                    ("h/Esc", "back"),
-                ],
-                PrMode::Threads(_) => vec![
-                    ("j/k", "thread"),
-                    ("r", "reply"),
-                    ("x", "resolve / unresolve"),
-                    ("o", "open in browser"),
-                    ("h/Esc", "back"),
-                ],
-            };
-        }
-        let mut keys = match self.focus {
-            Pane::Status => STATUS_KEYS.to_vec(),
-            Pane::Branches => BRANCH_KEYS.to_vec(),
-            Pane::Log if self.reflog.is_some() => views::REFLOG_KEYS.to_vec(),
-            Pane::Log if self.bisect.is_some() => LOG_BISECT_KEYS
-                .iter()
-                .chain(LOG_KEYS.iter())
-                .copied()
-                .collect(),
-            Pane::Log => LOG_KEYS.to_vec(),
-            Pane::Prs => views::PR_PANE_KEYS.to_vec(),
-            Pane::Stashes => STASH_PANE_KEYS.to_vec(),
-            Pane::Diff => PREVIEW_KEYS.to_vec(),
-        };
-        // The `[git] commands` live in this pane.
-        if !(self.focus == Pane::Log && self.reflog.is_some()) {
+    /// Every Git table, the Status pane first: the one source of the
+    /// tab's help (`help.rs`).
+    fn help_tables(&self) -> Vec<&'static HelpTable> {
+        help::GIT_TABLES.to_vec()
+    }
+
+    /// The table of whatever has the keys (a pane, the review, a popup,
+    /// a prompt).
+    fn here_table(&self) -> Option<&'static HelpTable> {
+        Some(self.here())
+    }
+
+    /// The Here table's keys, plus the `[git] commands` live in the
+    /// focused pane: they are the user's config, so no static table can
+    /// hold them.
+    fn hint_row(&self) -> Vec<(&'static str, &'static str)> {
+        let mut keys = self.here().hints();
+        if self.here_takes_customs() {
             keys.extend(self.custom_hints());
         }
         keys
     }
 
-    /// The focused pane / popup's keys: `hints` is already per state.
-    fn hint_row(&self) -> Vec<(&'static str, &'static str)> {
-        self.hints()
-    }
-
-    /// The `?` modal's Here section: the same keys under the state's
-    /// name; the review view lists all of its keys.
+    /// The Here table's section, plus the live `[git] commands` (see
+    /// `hint_row`).
     fn help_here(&self) -> HelpSection {
-        let title = if self.body_modal.is_some() {
-            "Here: message editor"
-        } else if self.error_ui.is_some() {
-            "Here: git error"
-        } else if self.form.is_some() {
-            "Here: prompt"
-        } else if self.pending_confirm.is_some() {
-            "Here: confirm"
-        } else if self.ship_open {
-            "Here: ship pipeline"
-        } else if self.review.is_some() {
-            return HelpSection {
-                title: "Here: review view",
-                bindings: review::KEYS.to_vec(),
-            };
-        } else if self.dropdown_open {
-            "Here: repo dropdown"
-        } else if self.error.is_some() {
-            "Here: no repo"
-        } else if self.blame.is_some() {
-            "Here: blame"
-        } else if self.rebase.is_some() {
-            "Here: interactive rebase"
-        } else if self.custom_out.is_some() {
-            "Here: custom command output"
-        } else if let Some(l) = &self.list_popup {
-            match l.kind {
-                views::ListKind::Tags => "Here: tags",
-                views::ListKind::Worktrees => "Here: worktrees",
-                views::ListKind::Submodules => "Here: submodules",
-            }
-        } else if self.stashes.is_some() {
-            "Here: stash popup"
-        } else if let Some(ui) = self.prs.as_ref() {
-            match ui.mode {
-                PrMode::List => "Here: PR list",
-                PrMode::Detail => "Here: PR detail",
-                PrMode::Threads(_) => "Here: PR threads",
-                _ => "Here: PRs loading",
-            }
-        } else {
-            match self.focus {
-                Pane::Status => "Here: Status pane",
-                Pane::Branches => "Here: Branches pane",
-                Pane::Log if self.reflog.is_some() => "Here: reflog",
-                Pane::Log if self.bisect.is_some() => "Here: Log pane (bisecting)",
-                Pane::Log => "Here: Log pane",
-                Pane::Prs => "Here: PRs pane",
-                Pane::Stashes => "Here: Stashes pane",
-                Pane::Diff => "Here: Preview pane",
-            }
-        };
-        HelpSection {
-            title,
-            bindings: self.hint_row(),
+        let mut sec = self.here().here_section();
+        if self.here_takes_customs() {
+            sec.bindings.extend(self.custom_hints());
         }
+        sec
     }
 
+    /// One section per table; the custom-commands section also lists the
+    /// user's `[git] commands` (config, not a static table).
     fn help_sections(&self) -> Vec<HelpSection> {
-        vec![
-            HelpSection {
-                title: "Git tab - navigation",
-                bindings: vec![
-                    ("r", "Open the repo dropdown (j/k/Enter/Esc inside)"),
-                    (
-                        "R",
-                        "Refresh status / branches / log for the active repo (in Branches: rename)",
-                    ),
-                    (
-                        "h / l (Left / Right)",
-                        "Move pane focus geometrically. Under 180 cols: any left-column pane -> Preview; `h` from the Preview returns to the left pane last active. From 180 cols (three columns): Branches / Log <-> Status / Stashes / PRs <-> Preview, landing on the pane level with the cursor row.",
-                    ),
-                    (
-                        "B / S / L / D",
-                        "Direct shortcut: focus Branches, Status, Log, Preview (in Branches `D` is force delete; in Log `B` is bisect)",
-                    ),
-                    (
-                        "O / Z",
-                        "Focus the PRs / Stashes pane (in Log `Z` is the reflog, `B` bisect)",
-                    ),
-                    (
-                        "j / k (Down / Up)",
-                        "Move the cursor; past a pane's last / first row, focus the pane below / above (Status > Branches > Log > Stashes > PRs; with three columns, within a column: Branches > Log, Status > Stashes > PRs). The Preview shows the Status file / Log commit selected last.",
-                    ),
-                    (
-                        "Enter (Status)",
-                        "Review the working-tree (or staged) changes, cursor on that file",
-                    ),
-                    ("Enter (Log)", "Review the selected commit"),
-                    (
-                        "Enter (PRs)",
-                        "Review the PR (merge base..head); fetches pull/<n>/head if needed",
-                    ),
-                    ("Enter (Stashes)", "Review the selected stash"),
-                ],
-            },
-            HelpSection {
-                title: "Git tab - review view",
-                bindings: review::KEYS.to_vec(),
-            },
-            HelpSection {
-                title: "Git tab - ship pipeline (W, !ship --commit / --pr)",
-                bindings: ship::KEYS.to_vec(),
-            },
-            HelpSection {
-                title: "Git tab - Status pane",
-                bindings: STATUS_KEYS.to_vec(),
-            },
-            HelpSection {
-                title: "Git tab - Branches pane",
-                bindings: BRANCH_KEYS.to_vec(),
-            },
-            HelpSection {
-                title: "Git tab - Log pane",
-                bindings: LOG_KEYS.to_vec(),
-            },
-            HelpSection {
-                title: "Git tab - bisect (B in Log)",
-                bindings: LOG_BISECT_KEYS.to_vec(),
-            },
-            HelpSection {
-                title: "Git tab - reflog (Z in Log)",
-                bindings: views::REFLOG_KEYS.to_vec(),
-            },
-            HelpSection {
-                title: "Git tab - tags (T in Log)",
-                bindings: views::TAG_KEYS.to_vec(),
-            },
-            HelpSection {
-                title: "Git tab - worktrees (w in Branches)",
-                bindings: views::WORKTREE_KEYS.to_vec(),
-            },
-            HelpSection {
-                title: "Git tab - submodules (M in Branches)",
-                bindings: views::SUBMODULE_KEYS.to_vec(),
-            },
-            HelpSection {
-                title: "Git tab - PRs pane",
-                bindings: views::PR_PANE_KEYS.to_vec(),
-            },
-            HelpSection {
-                title: "Git tab - custom commands ([git] commands)",
-                bindings: self.custom_help(),
-            },
-            HelpSection {
-                title: "Git tab - custom command output",
-                bindings: views::CUSTOM_OUT_KEYS.to_vec(),
-            },
-            HelpSection {
-                title: "Git tab - Stashes pane",
-                bindings: STASH_PANE_KEYS.to_vec(),
-            },
-            HelpSection {
-                title: "Git tab - Preview pane",
-                bindings: PREVIEW_KEYS.to_vec(),
-            },
-            HelpSection {
-                title: "Git tab - push / pull",
-                bindings: vec![
-                    (
-                        "P",
-                        "Push popup: push / --force-with-lease (type the branch name to confirm) / -u <remote> <branch> (preselected without an upstream)",
-                    ),
-                    (
-                        "p",
-                        "Pull popup: ff-only / rebase / merge (`--no-rebase`), then - HEAD on a branch other than the base - merge <base> / rebase onto <base> (origin/<base> fetched first); conflicts open the conflicts review",
-                    ),
-                    (
-                        "f (Branches)",
-                        "Fetch every remote, pruning deleted branches (`git fetch --all --prune`)",
-                    ),
-                    (
-                        "Y / N",
-                        "Continue / abort a rebase, merge or cherry-pick in progress (the header says which)",
-                    ),
-                ],
-            },
-            HelpSection {
-                title: "Git tab - prompts",
-                bindings: FORM_KEYS.to_vec(),
-            },
-            HelpSection {
-                title: "Git tab - error view (opens on a failure with more than one line; ge)",
-                bindings: error_view::KEYS.to_vec(),
-            },
-            HelpSection {
-                title: "Git tab - pull requests (requires `gh`)",
-                bindings: vec![
-                    ("H", "Open the PR popup (`gh pr list`)"),
-                    ("n (in list)", "Create a PR - the review of the branch against its base opens first; `p` there opens the title / body editor (base, head and the commits as `#` lines), then `gh pr create` (the new PR's URL is copied to the clipboard). Edit `# Merging into:` / `# From branch:` to retarget."),
-                    ("Enter (in list)", "View detail (`gh pr view`)"),
-                    ("a (in detail)", "Approve - inline kludge editor for the body"),
-                    ("c (in detail)", "Comment - inline kludge editor for the body"),
-                    ("t (in detail)", "Review threads sub-view (`gh api ... /comments`)"),
-                    ("j / k (in threads)", "Select thread"),
-                    (
-                        "r / Enter (in threads)",
-                        "Reply to the selected thread - inline editor; posts via `gh api`",
-                    ),
-                    (
-                        "x (in threads)",
-                        "Resolve / unresolve the selected thread (GraphQL; resolved threads are dimmed)",
-                    ),
-                    (
-                        "o (list / threads, PRs pane)",
-                        "Open the PR in the browser (`gh pr view --web`)",
-                    ),
-                    (
-                        "D (in detail)",
-                        "Show PR's full diff in the Diff pane (folds + scrolls)",
-                    ),
-                    ("o (in detail)", "Open in browser (`gh pr view --web`)"),
-                    ("h / Backspace", "Back from detail to list"),
-                    ("q / Esc", "Close the PR popup"),
-                ],
-            },
-            HelpSection {
-                title: "Git tab - stash popup",
-                bindings: STASH_POPUP_KEYS.to_vec(),
-            },
-            HelpSection {
-                title: "Git tab - interactive rebase",
-                bindings: REBASE_KEYS.to_vec(),
-            },
-            HelpSection {
-                title: "Git tab - conflict resolution",
-                bindings: vec![
-                    (
-                        "M / Enter (Status, on a U/U file)",
-                        "Open the conflicts review (opens by itself when a merge / rebase / pull stops on conflicts): each file's ours text against its theirs text",
-                    ),
-                    (
-                        "r o / r t / r b (conflicts review)",
-                        "Resolve the block(s) under the cursor's hunk as ours / theirs / both; from the list, a header or a fold: the whole file",
-                    ),
-                    (
-                        "r u (conflicts review)",
-                        "Put the file's conflict markers back",
-                    ),
-                    (
-                        "s (conflicts review)",
-                        "Mark the file resolved (git add) once no block is left",
-                    ),
-                    (
-                        "Y / N",
-                        "Continue / abort the rebase, merge, cherry-pick or revert in progress",
-                    ),
-                ],
-            },
-        ]
+        let mut secs = kludge_tab_api::table_sections(&self.help_tables());
+        if let Some(sec) = secs.iter_mut().find(|s| s.title == help::CUSTOM.title) {
+            sec.bindings.extend(self.custom_help());
+        }
+        secs
     }
 
     fn take_pending_action(&mut self) -> Option<TabAction> {

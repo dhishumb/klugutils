@@ -733,7 +733,7 @@ fn the_leader_tree_lists_the_new_keys() {
         "<leader> d h",
         "<leader> d r",
         "<leader> d u",
-        ": (output)",
+        ":",
     ] {
         assert!(help.contains(&k), "{k} missing from ? help");
     }

@@ -5,6 +5,28 @@ inspired by Bruno: left collection sidebar, top method+URL+send
 bar, tabbed middle pane for request fields, response pane
 underneath.
 
+## Keybindings
+
+The keys are written once, in `src/help.rs` (`HTTP_TABLES`: one
+`HelpTable` per area, sub-tab, overlay, picker, form and prompt - the
+keys every area answers first, then the sidebar's tree / forms /
+pickers / collection vars / providers / Profiles / Cookies, the URL bar,
+the request pane's sub-tabs (each ending with the shared `REQ_NAV`,
+`REQ_SAVE`, `REQ_SEND` rows), the field editors and the body editor,
+the send pickers, entries, the curl form, the response and its search /
+filter / forms / diff / code picker, WebSocket, history, the runner, the
+forms and prompts). Everything else is derived from them: the `?`
+modal's Here section (`HttpTab::here_now` picks the state's table, in
+`handle_key_inner`'s order) and categories, the "most used" list (the
+first table's head), the chat's key reference and the generated
+`docs/guides/keys.md#http`. A key change edits the table and the
+handler together and re-blesses keys.md (`KLUDGE_BLESS=1 cargo test -p
+kludge-core --bin kludge keys_md_is_current`). The user guide
+(`docs/guides/http.md`) is task walkthroughs with no key tables
+(kludge-core `guide_scan`). Tests: `help_tests::
+the_help_is_derived_from_the_tables`, `here_follows_the_state`,
+`the_tables_match_the_handlers`.
+
 ## Persisted state
 
 - `http/collections` — one row per collection (key = name): its
@@ -59,30 +81,7 @@ Rows (`SidebarRow::{Collection, Folder, Request}`, `tree_rows`): a
 collection, then its folders (children first, `folders` order) and
 requests; folder folds are per session (`tree.collapsed`, by name).
 `tree_key` runs before the tab's single-letter globals in the
-Collections view:
-
-| Key | Does |
-| --- | --- |
-| `j/k g/G` | move |
-| `Enter` | collection / folder: run it (`Prompt::Run`, `y/n`; `runner.rs`); request: open in its request tab (`open_request_tab`) |
-| `l` / `Right` / `o` | collection / folder: fold; request: open |
-| `h` / `Left` | collection / folder: fold an open one, else go to the parent row |
-| `e` | collection / folder: its inherited settings as `.bru` text (`inherit.rs`) |
-| `a` | save the working request as a new one in the cursor's folder (footer prompt) |
-| `n` / `N` | new request / folder in the cursor's folder (form) |
-| `c` | clone the request (form, `<name> copy`) |
-| `r` | rename collection / folder / request (form) |
-| `m` | move the request to another folder or collection (picker) |
-| `d` | delete collection / folder / request (footer `y/n`) |
-| `J` / `K` | swap the request (or folder) with its next / previous sibling |
-| `y` / `p` | yank the request into an in-tab slot / paste it at the cursor |
-| `I` | import: a picker (`PickKind::Import`, `popup::IMPORT_ROWS`) - `1 curl from the clipboard` (the [curl import form](#the-curl-import-form-86), preselected when the clipboard holds a curl) / `2 file or folder` (the path form: path, link y/n - Bruno, Postman, OpenAPI, Insomnia v4, HAR 1.2; a file holding a curl opens the curl form) |
-| `X` | export: a picker (`export::Format`: Bruno folder / Postman v2.1 / OpenAPI 3 / hurl), then the path; Postman is the safe copy since 8.1 (no secret value, the entries as `_kludge` examples); the hurl row is `kl http hurl`'s file (send jobs, `{{kludge_token}}`), not `kludge http export --format hurl`'s safe one |
-| `C` | the Cookies view (`cookies.rs`) |
-| `R` | re-read a linked collection |
-| `v` | the collection's vars grid (below) |
-| `H` / `L` | previous / next sidebar view: Collections, Profiles, Cookies (`cycle_side_view`) |
-| `zR` / `zM` / `za` | open / close every collection and folder; fold the row (`tree_z_key`, `z` pending -> the `http/z` which-key level, `Esc` cancels) |
+Collections view (its keys: `help.rs` `TREE`).
 
 **How it starts** (`[http] tree_start`, `TreeStart`): `collapsed` (the
 default) - `HttpTab::new` closes every collection and folder
@@ -193,7 +192,8 @@ being edited keeps every key.
 `Tab` / `S-Tab` switch the request / response sub-tabs. The shell only
 hands a plain `Tab` to a tab whose `Tab::claims_tab_key()` is true (the
 HTTP tab: request or response focused, no WS session); elsewhere it
-cycles kludge's tabs, and `Alt+Tab` always does.
+cycles kludge's tabs (`<leader> N` switches tabs from anywhere; there
+is no Alt binding).
 
 `g` is a prefix (`g_pending`, reported through `Tab::which_key` for the
 sheet): `gt` / `gT` switch request tabs, `gg` and `g<other>` run the
@@ -410,15 +410,14 @@ a streaming transcript:
   `<binary N bytes>`).
 - `- system` — connect / open / close / error status changes.
 
-| Key       | Action (in WS response pane)                    |
-| --------- | ----------------------------------------------- |
-| `i`       | Enter the input bar (only while session `open`) |
-| `Enter`   | Send the typed line as a Text frame             |
-| `Esc`     | Leave input mode                                |
-| `x`       | Close the socket + dismiss the WS pane          |
+Keys: `help.rs` `WEBSOCKET` / `WEBSOCKET_INPUT` (`i` types, `Enter`
+sends, `Esc` stops typing; out of input `Esc` closes the socket).
+`handle_ws_response_key` also reads `x` as close, but `route_key`'s
+global `x` (close the request tab) runs first, so it never gets there.
 
-`captures_input` returns true while the input bar is active so
-global keys don't eat keystrokes. The session lives at the tab
+`captures_input` returns true while the input bar is active so the
+shell's keys don't eat keystrokes; the tab's own letter globals in
+`route_key` still run before the WS handler (an open question). The session lives at the tab
 level (not inside a slot): hitting Send while a WS is open closes
 the current one and starts a new one against whatever URL is
 typed.
@@ -1412,30 +1411,19 @@ the red): `open_note` is set by `note_open` and cleared by the next
 `a_pin_then_a_request_and_an_unknown_target`); kludge-core
 `env_tests::open_tab_targets_open_the_request_and_pin_the_profile`.
 
-## The `?` Here section (`HttpTab::here`)
+## The `?` Here section (`HttpTab::here_now`)
 
-`hint_row` / `help_here` (kludge-tab-api) per area / state. `here()`
-picks a title and a source: a fixed `HereKey` table (full
-descriptions), the area's dynamic `hints` with its own keys first and
-the `HTTP_GLOBAL_HINTS` after (`pane_hints_first`: the URL bar, the
-request pane by sub-tab and body kind, the collection vars), or a
-popup's `hints` as they are. The permanent Profiles footer stays.
-
-| State | Title | Rows |
-| --- | --- | --- |
-| a pass-2 popup | `Popup::here_title` (`Here: cookie form`, `Here: copy as code`, ...) | `popup_hints` |
-| history | `Here: history` | `HTTP_HISTORY_HERE` |
-| a prompt / a field being edited / response search | `Here: prompt` / `Here: editing a field` / `Here: response search` | `hints` |
-| Cookies view | `Here: Cookies` | `HTTP_COOKIES_HERE` |
-| the response diff | `Here: response diff` | `HTTP_DIFF_HERE` |
-| profile raw `.env` | `Here: profile raw .env` | `HTTP_RAW_HERE` |
-| runner results | `Here: runner results` | `HTTP_RUNNER_HERE` (`j/k g/G`, `Enter`, `H/L` older / newer run, `Esc`, `s` save report, `q`) |
-| body / script editor | `Here: body editor` | `HTTP_BODY_EDIT_HERE` (`:w`, `:wq`, `=`, `q/Esc`, `:q!`) |
-| Profiles list | `Here: Profiles list` | `HTTP_PROFILES_LIST_HERE`: `Enter app  s http-only  = follow  n new  l edit` |
-| Profiles grid | `Here: Profiles grid` | `HTTP_PROFILES_GRID_HERE` (the grid's keys + `w/r`, `R`, `h/Esc`) |
-| Collections tree | `Here: Collections tree` | `HTTP_TREE_HERE` |
-| collection vars / URL bar / request pane (and its tab strip: `gt`/`gT`, `x`) | `Here: collection vars` / `Here: URL bar` / `Here: request pane` | `pane_hints_first` |
-| response | `Here: response` | `HTTP_RESPONSE_HERE` |
+`here_table` returns `here_now()` (`help.rs`): the state's table, tested
+in the order `handle_key_inner` hands keys out - a prompt (name, run?,
+confirm), the providers filter, a popup (entries, the curl form, the
+token form, a form, a picker by `PickKind`), the tree's move picker /
+form, the raw `.env`, the body editor, a response form, the runner, a
+field being edited (one-line / key-value cell / multipart part /
+number), the history (its search, its clear confirm), the JSON filter /
+response search, then the focused area (Cookies, Profiles list / grid,
+providers, collection vars, the tree; the URL bar; the request
+sub-tab, with the Headers token preset row; the response, its diff,
+WebSocket). The permanent Profiles footer stays.
 
 `Tab::profile_pin_label` is `Some("HTTP")` (the palette's "Set HTTP
 profile..."), `pin_profile(name)` does what the Profiles list's `s`

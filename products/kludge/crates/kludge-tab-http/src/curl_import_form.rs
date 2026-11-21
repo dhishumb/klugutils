@@ -29,7 +29,7 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use kludge_storage::MASK;
-use kludge_tab_api::{Form, FormOutcome, HereKey};
+use kludge_tab_api::{Form, FormOutcome};
 use ratatui::{
     Frame,
     layout::Rect,
@@ -51,32 +51,6 @@ const F_REPLACE: usize = 2;
 
 /// The collection choice shows at most this many characters of names.
 const CHOICE_WIDTH: usize = 46;
-
-/// The `?` Here table while the form is open.
-pub(crate) const CURL_IMPORT_HERE: &[HereKey] = &[
-    (
-        "t / Left / Right",
-        "collection",
-        "On the collection row: the next / previous collection; the verdict follows (a flow of a request, or a new request)",
-    ),
-    (
-        "type",
-        "name",
-        "The flow's (entry's) name, or the new request's; starts as the verdict's and follows it until you type",
-    ),
-    (
-        "t / y / n",
-        "replace",
-        "On the replace row: overwrite a flow (or request) of that name",
-    ),
-    ("Tab / Up / Down", "field", "Next / previous field"),
-    (
-        "Enter",
-        "import",
-        "Save it: a flow of the matched request (n on the request runs it), or a new request opened in its tab",
-    ),
-    ("Esc", "cancel", "Close the form, nothing saved"),
-];
 
 /// What the curl is to the chosen collection.
 #[derive(Clone, PartialEq, Eq)]

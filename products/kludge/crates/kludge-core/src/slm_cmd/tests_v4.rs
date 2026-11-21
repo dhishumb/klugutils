@@ -806,7 +806,9 @@ fn rescore_scores_a_saved_eval_file_again() {
              "drafts": {"a": {"text": c01.a, "label": "correct"}},
              "excerpts": {"chunks": [c01.source, c01.source], "tokens": 600}},
             {"id": "x1", "kind": "kludge", "question": "fold all?", "reference": "`zM` closes all folds.",
-             "source": c01.source, "required": ["zM"],
+             // A section that holds neither compound whole (c01's, the
+             // key reference's folding section, holds both).
+             "source": "docs/guides/help.md#Tab jumps", "required": ["zM"],
              "drafts": {"a": {"text": answer, "label": "invented", "excerpts_sent": true}},
              "excerpts": {"chunks": [], "tokens": 50, "texts": [
                  "--- Editor tab > Editor - view ---\n| `zz` `zt` `zb` | scroll |",

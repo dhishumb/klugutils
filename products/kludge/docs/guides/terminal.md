@@ -1,81 +1,71 @@
 # Inline terminal
 
-A real shell pty embedded in the chat slot — handy when you want to
-poke at the file system or run a quick command without leaving kludge.
+A real shell inside kludge, in the slot the chat uses: handy for a quick
+command without leaving the tab you are in. The keys are in
+[keys.md](keys.md#terminal-when-focused).
 
 ## Toggle / resize
 
-The terminal lives in three visibility states. `` ` `` cycles them:
+You want a command prompt without leaving kludge. Press `<leader> s`
+(or `` ` `` where the tab is not typing). The terminal opens at the
+bottom and has every key, started on first use. Type your commands. Press
+`Esc` to hide it and give the keys back to the tab. The shell keeps
+running: its history, directory and scrollback are all there when you
+open it again. The terminal fills the slot and resizes with the window.
 
-```
-hidden  →  normal (16 lines)  →  maximized (full body)  →  hidden
-```
+## Come back to a hidden shell
 
-| Key       | When                          | Action                                                |
-| --------- | ----------------------------- | ----------------------------------------------------- |
-| `` ` ``   | tab focused, no widget editing | Cycle to next state                                  |
-| `` ` ``   | terminal focused              | Forwarded to the inner shell (literal backtick char)  |
-| `Esc`     | terminal focused              | Leave the terminal (it stays open) → return to tab   |
-| `i`       | any time                      | Hide the terminal and focus the chat input            |
+You hid the terminal and want it again. Press `<leader> s` or `` ` ``
+from the tab. The shell is exactly as you left it, output that arrived
+meanwhile included. The shell only goes away when you `exit` it (the pane
+closes) or quit kludge.
 
-**State is preserved across Hidden.** Going to Hidden does *not* kill
-the inner shell — its history, cwd, and scrollback are kept. The pty
-keeps reading output in the background; show it again with `` ` `` and
-you're right where you left off. The shell only goes away when you
-`exit` it (or quit kludge).
+## What goes to the shell
 
-Maximized takes over the entire frame below the tab bar — useful when
-you actually want to do shell work without being squeezed into 16 rows.
+While the terminal has the keys, everything except `Esc` is the shell's,
+including `` ` ``, `Space`, `i` and the shell's own `Ctrl` keys. So
+`Ctrl-C` interrupts the running program and `Ctrl-D` sends end of file.
+kludge's leader chords, tab keys, `F1` and `F4` do not work until you
+press `Esc`. `Alt` plus a key reaches it as `Esc` then the key. `Esc` itself cannot
+be sent to the shell (no vi mode at the prompt). Pasted text goes to the
+shell.
 
-The chat pane and terminal share the bottom slot. While the terminal is
-visible, chat is hidden. Cycle the terminal to Hidden (or press `i`) to
-bring chat back.
+## Switch to chat and back
 
-## What it runs
+The terminal and the chat share the bottom slot. Press `Esc` to hide the
+terminal, then `\` or `<leader> c` for the chat, or `<leader> i` to focus
+its input from any tab. Showing the terminal over a maximized chat
+drops the chat to normal size.
 
-`$SHELL` in the current working directory, with `TERM=xterm-256color`.
-Default size is 80×14 but it auto-resizes when the host terminal area
-changes.
+## Where it runs
 
-When the inner shell exits (e.g. you `exit`), the pane closes
-automatically.
+The shell is your `$SHELL`, started in the directory the session started
+in, with `TERM=xterm-256color` and the active profile's `[env]` part
+applied. Each session has
+its own terminal, and it survives detaching.
 
-## Key handling
+## Terminal, `!` or `!sh`
 
-While the terminal is focused, every keystroke is translated to xterm
-sequences and written to the pty:
+| Need | Use |
+| --- | --- |
+| A long-running interactive shell beside the tab | the inline terminal, `<leader> s` |
+| A full-screen program, or the whole host terminal | `!` suspends kludge to `$SHELL`; exit the shell to return |
+| One command whose output the chat agent should read | `!sh <cmd>` in the chat |
 
-| Key                       | Bytes sent                                             |
-| ------------------------- | ------------------------------------------------------ |
-| Printable chars           | the char (utf-8)                                       |
-| `Enter`                   | `\r`                                                   |
-| `Tab` / `Shift-Tab`       | `\t` / `ESC[Z`                                         |
-| `Backspace`               | `0x7f`                                                 |
-| `↑/↓/→/←`                 | `ESC[A` / `B` / `C` / `D`                              |
-| `Home/End/PgUp/PgDn`      | `ESC[H` / `F` / `5~` / `6~`                            |
-| `F1`–`F12`                | xterm function-key sequences                           |
-| `Ctrl-<letter>`           | `<letter & 0x1f>`                                      |
-| `Alt-<key>`               | ESC prefix + key                                       |
+## What the shell receives
 
-So `Ctrl-C` in the inner shell interrupts the inner shell as expected;
-`Ctrl-D` sends EOF; etc.
+Each key press is turned into the xterm sequence a real terminal would
+send.
 
-## Implementation notes
-
-- Backed by `portable-pty` for the pty pair, `vt100::Parser` for screen
-  state, and `tui-term::PseudoTerminal` for rendering.
-- The reader runs on a dedicated OS thread; bytes flow through an mpsc
-  channel to the main loop and are processed each tick.
-- On drop kludge sends `kill()` to the child, so quitting the app
-  cleans up the shell.
-- zellij users: kludge runs inside zellij just fine, but the inline
-  terminal is a real pty so deep nesting (zellij → kludge → inline
-  shell → another zellij) is asking for trouble.
-
-## When to use vs `!` (suspend) vs `!sh`
-
-| Need                                        | Best tool                       |
-| -------------------------------------------- | ------------------------------- |
-| Long-running interactive shell               | inline terminal (`` ` ``)       |
-| One-off interactive editing in the host shell | `!` to suspend kludge          |
-| One-shot output you want to feed the chat agent | `!sh <cmd>` from chat        |
+| Pressed | Sent to the shell |
+| --- | --- |
+| A printable character | the character (UTF-8) |
+| `Enter` | `\r` |
+| `Tab` / `Shift-Tab` | `\t` / `ESC[Z` |
+| `Backspace` | `0x7f` |
+| Arrow keys | `ESC[A` `B` `C` `D` (up, down, right, left) |
+| `Home` `End` `PgUp` `PgDn` | `ESC[H` `ESC[F` `ESC[5~` `ESC[6~` |
+| `Delete` / `Insert` | `ESC[3~` / `ESC[2~` |
+| `F1` to `F12` | the xterm function-key sequences |
+| `Ctrl` plus a letter | the control character |
+| `Alt` plus a key | `ESC` then the key |

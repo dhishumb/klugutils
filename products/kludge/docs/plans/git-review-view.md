@@ -138,7 +138,7 @@ side-by-side is phase 3 of the same plan.
 - `crates/kludge-tab-git/Cargo.toml`: add `similar` (already in the
   tree via kludge-core).
 - `crates/kludge-tab-git/CLAUDE.md`, root `CLAUDE.md` (Git tab bullet),
-  `README.md`, `docs/guides/git.md`, `docs/USER_GUIDE.md`, `CHANGELOG.md`.
+  `README.md`, `docs/guides/git.md`, `CHANGELOG.md`.
 
 ## Tests that must pass
 
@@ -234,7 +234,7 @@ never `cargo fmt` without `-p`+path, never `git stash`/`checkout --`/
    new allowlist entries.
 6. **Docs:** `crates/kludge-tab-git/CLAUDE.md` (default view, review
    view, keys, the section model and cache keys), `README.md` Git
-   section, `docs/guides/git.md`, `docs/USER_GUIDE.md`, `help_sections`
+   section, `docs/guides/git.md`, `help_sections`
    / `hints` / which-key rows, `CHANGELOG.md` `[Unreleased]` → Added.
 
 **Tests:** 1–12 above, next to the code (temp repos via `git init` as

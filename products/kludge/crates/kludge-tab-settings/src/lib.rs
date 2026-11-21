@@ -40,7 +40,7 @@ use kludge_buffer::{Buffer, ESC_DIRTY_MSG, EditOutcome, StatusKind};
 use kludge_storage::{ConfigStore, EnvStore, EnvVar, HistoryEntry, KvHandle, Section, doc};
 pub use kludge_tab_api::Clip;
 use kludge_tab_api::{
-    ChatContext, Form, FormOutcome, HelpSection, ProfileGrid, SessionCtx, Tab, TabAction,
+    ChatContext, Form, FormOutcome, HelpTable, ProfileGrid, SessionCtx, Tab, TabAction,
     profile_grid,
 };
 use ratatui::{
@@ -1598,161 +1598,280 @@ impl SettingsTab {
 }
 
 impl SettingsTab {
-    /// The focused state's "Here" table and its title.
-    fn here(&self) -> (&'static str, Vec<kludge_tab_api::HereKey>) {
-        let fixed = |t: &'static str, r: &[kludge_tab_api::HereKey]| (t, r.to_vec());
+    /// The focused state's table (its Here section).
+    fn here(&self) -> &'static HelpTable {
         match &self.mode {
-            Mode::Form { .. } => return fixed("Here: form", SETTINGS_FORM_HERE),
-            Mode::Filter { .. } => return fixed("Here: filter", SETTINGS_FILTER_HERE),
-            Mode::Confirm { .. } => {
-                return fixed("Here: confirm", SETTINGS_CONFIRM_HERE);
-            }
-            Mode::Raw { .. } => return fixed("Here: raw TOML", SETTINGS_RAW_HERE),
-            Mode::EnvRaw { .. } => return fixed("Here: raw .env", SETTINGS_RAW_HERE),
-            Mode::History { .. } => {
-                return fixed("Here: history", SETTINGS_HISTORY_HERE);
-            }
-            Mode::EnvPick { .. } => {
-                return fixed("Here: copy to profile", SETTINGS_PICK_HERE);
-            }
+            Mode::Form { .. } => return &SETTINGS_FORM,
+            Mode::Filter { .. } => return &SETTINGS_FILTER,
+            Mode::Confirm { .. } => return &SETTINGS_CONFIRM,
+            Mode::Raw { .. } | Mode::EnvRaw { .. } => return &SETTINGS_RAW,
+            Mode::History { .. } => return &SETTINGS_HISTORY,
+            Mode::EnvPick { .. } => return &SETTINGS_PICK,
             Mode::Grid => {}
         }
         if self.focus == Focus::Tree {
-            return fixed("Here: tree", SETTINGS_TREE_HERE);
+            &SETTINGS_TREE
+        } else if self.env.is_some() {
+            &SETTINGS_PROFILE
+        } else {
+            &SETTINGS_GRID
         }
-        if self.env.is_some() {
-            let mut rows = profile_grid::HERE.to_vec();
-            rows.extend_from_slice(SETTINGS_PROFILE_HERE);
-            return ("Here: profile", rows);
-        }
-        fixed("Here: config grid", SETTINGS_GRID_HERE)
     }
 }
 
-/// The Settings tab's "Here" keys per state: `(key, short, full)`.
-const SETTINGS_TREE_HERE: &[kludge_tab_api::HereKey] = &[
-    ("j / k", "move", "Config documents, overlays, profiles"),
-    (
-        "l / Enter",
-        "open",
-        "Open the document or profile in the grid",
-    ),
-    (
-        "s",
-        "use profile",
-        "With a profile open: make it this session's (profile:<name>)",
-    ),
-    ("w", "save", "Save the open document / profile"),
-    (
-        "R / u",
-        "raw / history",
-        "Raw text / saved versions of the open one",
-    ),
-    ("/", "filter", "Filter the open document's keys and values"),
+/// The Settings tab's key tables, one per state, in reference order: the
+/// only place its keys are written (`Tab::help_tables`).
+const SETTINGS_TABLES: &[&HelpTable] = &[
+    &SETTINGS_GRID,
+    &SETTINGS_TREE,
+    &SETTINGS_PROFILE,
+    &SETTINGS_FORM,
+    &SETTINGS_FILTER,
+    &SETTINGS_CONFIRM,
+    &SETTINGS_RAW,
+    &SETTINGS_HISTORY,
+    &SETTINGS_PICK,
 ];
 
-const SETTINGS_GRID_HERE: &[kludge_tab_api::HereKey] = &[
-    ("j / k", "move", "Rows of the document"),
-    ("h", "tree", "Back to the tree"),
-    (
-        "Enter",
-        "edit / fold",
-        "Edit the value in a form; on a table, fold",
-    ),
-    ("a / A", "add", "Add a property under the table / a table"),
-    ("d", "delete", "Delete the row (y confirms)"),
-    (
-        "y / p",
-        "yank / paste",
-        "Yank the value (a table as TOML) / paste into it",
-    ),
-    (
-        "Y / P",
-        "whole doc",
-        "Yank the whole document / replace it from the clipboard",
-    ),
-    ("/", "filter", "Filter keys and values"),
-    (
-        "w",
-        "save",
-        "Validate, save (history kept), reload every session",
-    ),
-    ("R", "raw", "Raw TOML at this row"),
-    ("u", "history", "The document's saved versions"),
-    ("zc / zo", "fold", "Close / open the table"),
-];
+/// A config document's property grid.
+const SETTINGS_GRID: HelpTable = HelpTable {
+    title: "Settings - config grid",
+    here: "Here: config grid",
+    keys: &[
+        (
+            "j / k  g / G",
+            "move",
+            "Rows of the document (Down / Up, Home / End too; PgUp / PgDn a page)",
+        ),
+        (
+            "Enter",
+            "edit / fold",
+            "Edit the value in a one-line form (an array or inline table opens raw mode at its line); on a table, fold it",
+        ),
+        (
+            "a",
+            "add",
+            "Add a property under the current table (a key and a TOML value)",
+        ),
+        ("A", "add table", "Add a table (a.b for a nested one)"),
+        ("d", "delete", "Delete the row (y confirms)"),
+        (
+            "y",
+            "yank",
+            "Yank the value (a string's text, else TOML); on a table, the table and its sub-tables as TOML",
+        ),
+        (
+            "p",
+            "paste",
+            "Paste the clipboard into the value; on a table, merge a TOML fragment into it (w saves)",
+        ),
+        (
+            "Y / P",
+            "whole document",
+            "Yank the whole document / replace it from the clipboard (validated, y / n with the line counts, history kept)",
+        ),
+        (
+            "/",
+            "filter",
+            "Filter keys and values; Esc clears a kept filter",
+        ),
+        (
+            "w",
+            "save",
+            "Validate, save (history kept) and reload every session",
+        ),
+        ("R", "raw", "Raw TOML at this row"),
+        ("u", "history", "The document's saved versions"),
+        (
+            "zc / zo / za",
+            "fold",
+            "Close / open / toggle the table's fold",
+        ),
+        ("h / Left", "tree", "Back to the tree"),
+    ],
+};
 
-const SETTINGS_PROFILE_HERE: &[kludge_tab_api::HereKey] = &[
-    (
-        "s",
-        "use profile",
-        "Make this profile this session's (profile:<name> in the tab bar)",
-    ),
-    ("w", "save", "Save the profile (history kept)"),
-    ("R", "raw", "Raw .env text (# [http] / # [env] markers)"),
-    ("u", "history", "The profile's saved versions"),
-    ("c", "copy", "Copy the var or range to another profile"),
-    (
-        "Y / P",
-        "whole profile",
-        "Yank it as .env text / replace it from the clipboard",
-    ),
-    ("h", "tree", "Back to the tree"),
-];
+/// The tree (left): documents, overlays, profiles.
+const SETTINGS_TREE: HelpTable = HelpTable {
+    title: "Settings - tree",
+    here: "Here: tree",
+    keys: &[
+        (
+            "j / k",
+            "move",
+            "The config documents, the overlays, the profiles",
+        ),
+        (
+            "l / Enter / Right",
+            "open",
+            "Open it in the grid (asks first when the open one has unsaved edits)",
+        ),
+        ("w", "save", "Save the open document or profile"),
+        (
+            "R / u",
+            "raw / history",
+            "The open one's raw text / saved versions",
+        ),
+        (
+            "Y / P",
+            "yank / replace",
+            "Yank the open document or profile / replace it from the clipboard",
+        ),
+        (
+            "/",
+            "filter",
+            "Filter the open document's keys and values (not a profile's)",
+        ),
+        (
+            "s",
+            "use profile",
+            "With a profile open: make it this session's app profile (profile:<name> on the status row)",
+        ),
+        (
+            "n / C / D",
+            "new / clone / delete",
+            "With a profile open: a new profile / a copy of the open one / delete it",
+        ),
+        (
+            "I / E",
+            "import / export",
+            "With a profile open: import a .env file into it / export its http, env or both parts",
+        ),
+    ],
+};
 
-const SETTINGS_FORM_HERE: &[kludge_tab_api::HereKey] = &[
-    ("type", "edit", "The field's text"),
-    ("Tab / S-Tab", "next field", "Move between the fields"),
-    ("Enter", "submit", "Apply it"),
-    ("Esc", "cancel", "Leave the document as it was"),
-];
+/// A profile open in the grid: the shared profile grid's keys, then the
+/// tab's own.
+const SETTINGS_PROFILE: HelpTable = HelpTable {
+    title: "Settings - profile grid",
+    here: "Here: profile",
+    keys: kludge_tab_api::profile_grid_keys![
+        (
+            "s",
+            "use profile",
+            "Make this profile this session's app profile (profile:<name> on the status row)",
+        ),
+        ("w", "save", "Save the profile (history kept)"),
+        (
+            "R",
+            "raw",
+            "Raw .env text (# [http] / # [env] markers); :w parses, a bad line is named by its number",
+        ),
+        ("u", "history", "The profile's saved versions"),
+        (
+            "c",
+            "copy",
+            "Copy the var or the V range to another profile (the same part)",
+        ),
+        (
+            "Y / P",
+            "whole profile",
+            "Yank it as .env text with the real values / replace it from the clipboard's .env text (y / n with the counts, then saved)",
+        ),
+        (
+            "h / Left",
+            "tree",
+            "Back to the tree (a V range is dropped)"
+        ),
+    ],
+};
 
-const SETTINGS_FILTER_HERE: &[kludge_tab_api::HereKey] = &[
-    (
-        "type",
-        "filter",
-        "Keys and values that match (applied as typed)",
-    ),
-    ("Enter", "keep", "Keep the filter"),
-    ("Esc", "clear", "Clear it"),
-];
+/// A one-line form (edit a value, add a property or a table).
+const SETTINGS_FORM: HelpTable = HelpTable {
+    title: "Settings - form",
+    here: "Here: form",
+    keys: &[
+        ("type", "edit", "The field's text"),
+        ("Tab / S-Tab", "next field", "Move between the fields"),
+        ("Enter", "submit", "Apply it (w saves the document)"),
+        ("Esc", "cancel", "Leave the document as it was"),
+    ],
+};
 
-const SETTINGS_CONFIRM_HERE: &[kludge_tab_api::HereKey] = &[
-    ("y", "confirm", "Do it"),
-    ("n / Esc", "cancel", "Nothing changes"),
-];
+/// `/` typing.
+const SETTINGS_FILTER: HelpTable = HelpTable {
+    title: "Settings - filter (/)",
+    here: "Here: filter",
+    keys: &[
+        (
+            "type",
+            "filter",
+            "Keys and values that hold the text (applied as typed)",
+        ),
+        ("Backspace", "erase", "Erase a character"),
+        (
+            "Enter",
+            "keep",
+            "Keep the filter and go back to the grid (Esc there clears it)",
+        ),
+        ("Esc", "clear", "Clear the filter"),
+    ],
+};
 
-const SETTINGS_RAW_HERE: &[kludge_tab_api::HereKey] = &[
-    ("vim keys", "edit", "The shared vim buffer"),
-    (
-        ":w",
-        "save",
-        "Validate and save; line N: <error> keeps it unsaved",
-    ),
-    (":wq", "save + back", "Save and back to the grid"),
-    (":q / Esc", "back", "Back to the grid when clean"),
-    (":q!", "discard", "Back, dropping the edits"),
-];
+/// A y / n question (delete, replace, discard unsaved edits).
+const SETTINGS_CONFIRM: HelpTable = HelpTable {
+    title: "Settings - confirm",
+    here: "Here: confirm",
+    keys: &[
+        ("y", "confirm", "Do it (a lowercase y only)"),
+        ("any other key", "cancel", "Nothing changes"),
+    ],
+};
 
-const SETTINGS_HISTORY_HERE: &[kludge_tab_api::HereKey] = &[
-    (
-        "j / k",
-        "move",
-        "Versions; the diff shows what restoring would change",
-    ),
-    (
-        "Enter",
-        "restore",
-        "Restore the version (itself a save with history)",
-    ),
-    ("Esc / q", "back", "Back to the grid"),
-];
+/// `R`: raw TOML, or a profile's raw `.env` text.
+const SETTINGS_RAW: HelpTable = HelpTable {
+    title: "Settings - raw text (R)",
+    here: "Here: raw text",
+    keys: &[
+        (
+            "vim keys",
+            "edit",
+            "A full vim buffer: the document's TOML, or the profile's .env text under # [http] / # [env] markers",
+        ),
+        (
+            ":w",
+            "save",
+            "Validate with the real parser and save; line N: <error> keeps it unsaved",
+        ),
+        (":wq / :x / ZZ", "save + back", "Save and back to the grid"),
+        (
+            "q / :q / Esc",
+            "back",
+            "Back to the grid when unchanged (edited: it stays open and says so)",
+        ),
+        (":q! / ZQ", "discard", "Back, dropping the edits"),
+    ],
+};
 
-const SETTINGS_PICK_HERE: &[kludge_tab_api::HereKey] = &[
-    ("j / k", "move", "The profile to copy into"),
-    ("Enter", "copy", "Copy the vars into its same parts"),
-    ("Esc", "cancel", "Nothing copied"),
-];
+/// `u`: the saved versions.
+const SETTINGS_HISTORY: HelpTable = HelpTable {
+    title: "Settings - history (u)",
+    here: "Here: history",
+    keys: &[
+        (
+            "j / k",
+            "move",
+            "The versions; the diff shows what restoring would change",
+        ),
+        (
+            "Enter",
+            "restore",
+            "Restore the version (itself a save, with history)",
+        ),
+        ("Esc / q", "back", "Back to the grid"),
+    ],
+};
+
+/// `c`: which profile to copy into.
+const SETTINGS_PICK: HelpTable = HelpTable {
+    title: "Settings - copy to a profile (c)",
+    here: "Here: copy to profile",
+    keys: &[
+        ("j / k", "move", "The profile to copy into"),
+        ("Enter", "copy", "Copy the vars into its same parts"),
+        ("Esc / q", "cancel", "Nothing copied"),
+    ],
+};
 
 fn type_color(ty: &str) -> Color {
     match ty {
@@ -2153,119 +2272,16 @@ impl Tab for SettingsTab {
         }
     }
 
-    fn hints(&self) -> Vec<(&'static str, &'static str)> {
-        vec![
-            ("Enter", "edit value / fold table"),
-            ("a / A", "add property / table"),
-            ("d", "delete (confirm)"),
-            ("w", "save + reload"),
-            ("R", "raw TOML"),
-            ("u", "history"),
-            ("/", "filter"),
-        ]
+    /// Every Settings table, the config grid first: the one source of
+    /// the tab's help.
+    fn help_tables(&self) -> Vec<&'static HelpTable> {
+        SETTINGS_TABLES.to_vec()
     }
 
-    /// The focused state's keys (tree, config grid, profile grid, a
-    /// form, the filter, raw mode, history), short.
-    fn hint_row(&self) -> Vec<(&'static str, &'static str)> {
-        kludge_tab_api::here_hints(&self.here().1)
-    }
-
-    /// The `?` modal's Here section for the focused state.
-    fn help_here(&self) -> HelpSection {
-        let (title, rows) = self.here();
-        kludge_tab_api::here_section(title, &rows)
-    }
-
-    fn help_sections(&self) -> Vec<HelpSection> {
-        vec![
-            HelpSection {
-                title: "Settings - grid",
-                bindings: vec![
-                    ("j/k", "Move (tree or grid)"),
-                    ("h/l", "Focus tree / grid (l or Enter in the tree opens)"),
-                    (
-                        "Enter",
-                        "Edit the value in a one-line form (arrays / inline tables open raw mode); on a table, fold",
-                    ),
-                    ("zc / zo / za", "Close / open / toggle the table's fold"),
-                    (
-                        "a",
-                        "Add a property under the current table (compact key + TOML value form)",
-                    ),
-                    ("A", "Add a table (a.b for nested)"),
-                    ("d", "Delete the row (y to confirm)"),
-                    (
-                        "y",
-                        "Yank the value (a string's text, else TOML); on a table, the whole table and its sub-tables as TOML",
-                    ),
-                    (
-                        "p",
-                        "Paste the clipboard into the value; on a table, merge a TOML fragment into it (w saves)",
-                    ),
-                    ("Y", "Yank the whole document"),
-                    (
-                        "P",
-                        "Replace the whole document from the clipboard (validated, y/n with the line delta, history kept)",
-                    ),
-                    ("/", "Filter keys and values (Esc clears)"),
-                    ("w", "Validate, save (history kept), reload every session"),
-                    ("R", "Raw TOML mode at the current row"),
-                    ("u", "History of the document"),
-                ],
-            },
-            HelpSection {
-                title: "Settings - raw mode",
-                bindings: vec![
-                    ("vim motions", "The shared vim buffer (edtui)"),
-                    (
-                        ":w",
-                        "Validate with the document's parser; line N: <error> keeps it unsaved",
-                    ),
-                    (":wq", "Save and back to the grid"),
-                    (
-                        ":q / q / Esc",
-                        "Back to the grid (clean buffer); :q! discards",
-                    ),
-                ],
-            },
-            HelpSection {
-                title: "Settings - profiles",
-                bindings: {
-                    let mut b: Vec<(&'static str, &'static str)> = profile_grid::HELP.to_vec();
-                    b.extend([
-                        ("c", "Copy the var or range to another profile (same part)"),
-                        (
-                            "s",
-                            "Use this profile in this session (profile:<name> in the tab bar)",
-                        ),
-                        (
-                            "R",
-                            "Raw .env text (# [http] / # [env] markers); :w parses, bad lines by number",
-                        ),
-                        ("u", "History of the profile"),
-                        ("w", "Save the profile (history kept)"),
-                        (
-                            "Y",
-                            "Yank the whole profile as .env text with # [http] / # [env] markers (real values)",
-                        ),
-                        (
-                            "P",
-                            "Replace the profile's vars from .env text on the clipboard (y/n with counts, saved)",
-                        ),
-                    ]);
-                    b
-                },
-            },
-            HelpSection {
-                title: "Settings - history",
-                bindings: vec![
-                    ("j/k", "Move; the diff shows what restoring would change"),
-                    ("Enter", "Restore the version (itself a save with history)"),
-                    ("Esc / q", "Back to the grid"),
-                ],
-            },
-        ]
+    /// The focused state's table (tree, config grid, profile grid, a
+    /// form, the filter, a confirm, raw text, history, the copy picker).
+    fn here_table(&self) -> Option<&'static HelpTable> {
+        Some(self.here())
     }
 
     fn chat_context(&self) -> Option<ChatContext> {

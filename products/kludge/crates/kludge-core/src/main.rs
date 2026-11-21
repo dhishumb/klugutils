@@ -3,6 +3,7 @@ mod app;
 mod ask_cmd;
 mod bundle;
 mod chat;
+mod cli_help;
 mod cli_out;
 mod client;
 #[cfg(feature = "tab-cloud")]
@@ -23,8 +24,11 @@ mod embeddings_cmd;
 mod fetch_models;
 mod frontend;
 mod glyph_probe;
+mod global_help;
 #[cfg(test)]
 mod glyph_scan;
+#[cfg(test)]
+mod guide_scan;
 mod help;
 mod help_corpus;
 mod help_keys;
@@ -452,73 +456,10 @@ fn print_help() {
     eprintln!("{}", help_text());
 }
 
-/// `kludge --help`'s text.
+/// `kludge --help`'s text: the sessions, then every area's verbs
+/// ([`cli_help`]).
 fn help_text() -> String {
-    format!(
-        ":(){{:k|:l|:u|:d|:g|:e&}};: {} - terminal workbench\n\
-         \n\
-         USAGE:\n  \
-             kludge                        Attach a client, starting the server if needed.\n  \
-             kludge --tab <tab>            The same, the new session on that tab (-t; {tabs}).\n  \
-             kludge <file>[:line[:col]] ...   Edit the files in a new session; exits when the last one closes (use as $EDITOR).\n  \
-             \x20                             `:cq` exits 1; `+LINE <file>` works too; a new file needs a `/` or `.` in its path.\n  \
-             kl [tab]                      `kludge` under a second name: `kl` attaches, `kl e` / `kl http` land on that tab.\n  \
-             \x20                             Under `kl` one argument that names a tab wins: `kl notes` is the Notes tab,\n  \
-             \x20                             `kludge notes` the subcommand; anything else is `kludge`'s (`kl --list`).\n  \
-             \x20                             A file of that name in the current directory wins over the tab: it is edited.\n  \
-             kludge --tab http --request <path> [--profile <p>]\n  \
-             \x20                             The HTTP tab with saved request <path> (collection/folder/name) open\n  \
-             \x20                             (`kl http open <path>`); --profile pins its HTTP profile. Nothing is sent.\n  \
-             kludge --list                 List running sessions.\n  \
-             kludge --attach <id>          Re-attach to a detached session.\n  \
-             kludge --end <id>             End a session for good (closes it, not just detach).\n  \
-             kludge --end-detached         End every session with no client attached.\n  \
-             kludge --check-update         Ask the install checkout's remote for a newer vX.Y.Z tag now.\n  \
-             kludge --standalone           Run single-process, no server (escape hatch).\n  \
-             kludge server <cmd>           start | stop | status | restart the daemon.\n  \
-             kludge config <cmd>           list | export [doc] | import <doc> <file> | edit [doc] | bundle export|import.\n  \
-             kludge profile <cmd>          list | show <name> [--reveal] | set <name> <KEY> (value on stdin) | unset <name> <KEY>...\n                                   | import <name> <file|-> [--http|--env] | export <name> [--http|--env|--all].\n  \
-             kludge db <cmd>               list | rows | get | delete | drop | compact | clear-history | clear-index | vacuum\n                                   | export | import | backup | seal | recover | unlock (`kludge db --help`).\n  \
-             kludge debug vscode [dir]     Print .vscode/launch.json as [[launch]] TOML for the `debug` document.\n  \
-             kludge kg search <query|-> [--repo <root>] [--k n] [--json]  Hybrid search of the code index (- : the query on stdin).\n  \
-             kludge kg symbol <name|path#name|-> [--repo <root>] [--json]  Where a symbol is declared.\n  \
-             kludge kg neighbourhood <text> [--budget <tokens>] [--k n] [--repo <root>] [--json]  A question's context, packed to a budget.\n  \
-             kludge kg why <symbol|repo:path#symbol> [--json]  Notes, uses and commits behind a symbol.\n  \
-             kludge kg index [<path>|--all] [--reset] [--json]  Index code roots (through the server when one runs).\n  \
-             kludge kg roots               The roots `kg index --all` covers.\n  \
-             kludge kg hub [<root>|--all] [--json]  A repo's hub: languages, layout, entry points, deps, who depends on it.\n  \
-             kludge kg deps [--json]       Every `depends` edge between indexed repos.\n  \
-             kludge kg links <repo:path#sym> [--json]  The notes linking to a symbol or file.\n  \
-             kludge kg show <name|repo:path#sym> [--notes] [--json]  A symbol's source (its indexed lines), the linking notes.\n  \
-             kludge keys <query|-> [--tab <t>] [-n 8] [--json]  Find a keybinding or command by what it does (no model).\n  \
-             kludge ask <question|-> [--agent <name>] [--profile <p>] [--repo <root>] [--k n] [--budget <tokens>] [--json]\n  \
-             \x20                             A one-shot answer from the store (code, notes, HTTP history; secrets masked).\n  \
-             kludge http import <path> [--link]  Import a Bruno folder / Postman v2.1 / OpenAPI 3 into the HTTP tab.\n  \
-             kludge http import --curl <cmd|->   Add a curl command as a request (the `curl` collection).\n  \
-             kludge http run <collection[/folder]> [opts]  Run requests headless, as the tab's runner does.\n  \
-             kludge http ls|show|send|token|presets|curl|code|history|providers ...  Quick access (`kl http ls`; see `kludge http --help`).\n  \
-             kludge notes import <dir> [--category-from-path] [--dry-run]  A folder of markdown into the Notes tab.\n  \
-             kludge notes ls|show|search|daily|links ...  Quick access, read-only (`kl notes ls`; see `kludge notes --help`).\n  \
-             kludge notes add --title <t> [--template decision] [--link <repo:path#sym>]... [--tag <t>]... [--category <c>] [--body-file <f>|-]  One note (prints its id).\n  \
-             kludge cloud check [profile] [--valkey <name>|--all-valkey]  Resolve cloud credentials, probe S3 / DynamoDB / Valkey (read-only).\n  \
-             kludge cloud valkey list|rm <name>  The Cloud tab's Valkey connections.\n  \
-             kludge cloud valkey add <name> --aws|--manual --host <h> [--port <p>] [--user <u>] [--password-stdin] [--tls|--no-tls] [--timeout <ms>]\n  \
-             kludge cloud valkey add <name> <url> [--aws|--manual]  The same from a redis[s]:// url.\n  \
-             kludge cloud login [profile] [--vault] [--json]  Resolve the credentials only (stored set or the login; no AWS call).\n  \
-             kludge cloud logout [profile|--all]  Remove stored temporary cloud credentials.\n  \
-             kludge completions zsh|bash|fish  A completion script for kludge and kl: source <(kludge completions zsh).\n  \
-             kludge fetch-models [opts]    Download the bundled-embedder model from GitHub Releases.\n  \
-             kludge embeddings check [--json]  Probe the embedder; compare every vector table with it (exit 1 + the fix).\n  \
-             kludge fetch-models --llm [--from <file>...]  The local model: download it, or install it from files on disk.\n  \
-             kludge init [--force]         Interactive first-run wizard (config overlay + embedding backend).\n  \
-             kludge models <list|refresh>  Inspect or refresh the per-agent models[] catalog.\n  \
-             kludge --help                 Show this help.\n  \
-             kludge --version              Print the binary's release version.\n\
-         \n\
-         Override the database file with KLUDGE_DB_PATH=/path/kludge.db.",
-        env!("CARGO_PKG_VERSION"),
-        tabs = tab_choices(),
-    )
+    cli_help::help_text(env!("CARGO_PKG_VERSION"), &tab_choices())
 }
 
 #[cfg(test)]
@@ -536,6 +477,94 @@ mod help_tests {
         let h = super::help_text();
         for want in ["kludge kg neighbourhood <text>", "kludge kg why <symbol"] {
             assert!(h.contains(want), "{want} in\n{h}");
+        }
+    }
+
+    /// Every verb of every `VERBS` table (the completions' and the key
+    /// search's source) is in `kludge --help` with its synopsis, the
+    /// verbs that have no table are named too, and every `VERBS` table in
+    /// the source is one the key search (and so this test) reads.
+    #[test]
+    fn every_verb_is_in_the_help() {
+        let h = super::help_text();
+        assert!(h.is_ascii(), "{h}");
+        for (area, _, verbs) in crate::help_keys::cli_areas() {
+            for (verb, usage) in verbs {
+                for line in usage.lines().map(str::trim).filter(|l| l.starts_with("kludge ")) {
+                    assert!(h.contains(line), "kludge {area} {verb}: `{line}` not in\n{h}");
+                }
+            }
+        }
+        let mut want = vec![
+            "kludge server start | stop | status [--json] | restart",
+            "kludge debug vscode [dir]",
+            "kludge debug --set <name> [--app <app>=<root>:<port>:<adapter>]...",
+            "kludge slm dataset",
+            "kludge slm eval",
+            "kludge slm bench",
+            "kludge slm recall",
+            "--dry-run] [--json]",
+            "kludge fetch-models --llm --from <file>...",
+            "kludge completions zsh | bash | fish",
+        ];
+        #[cfg(feature = "tab-http")]
+        want.extend([
+            "kludge http import <url> [--preset <PREFIX> | --token -]",
+            "kludge http import --curl <cmd|->",
+            "kludge http run <collection[/folder]>",
+            "kludge http open <path> [--profile p]",
+            "kludge http export <collection>",
+            "kludge http entries <collection|path>",
+            "kludge http hurl <path|collection[/folder]>",
+        ]);
+        #[cfg(feature = "tab-notes")]
+        want.extend(["kludge notes import <dir>", "kludge notes add --title <t>"]);
+        #[cfg(feature = "tab-cloud")]
+        want.extend([
+            "kludge cloud check [profile]",
+            "kludge cloud s3 ls",
+            "kludge cloud ddb scan <table>",
+            "kludge cloud valkey keys",
+            "kludge cloud vault ls",
+            "kludge cloud valkey list | rm <name>",
+            "[--iam [--cache <name>] [--serverless]]",
+            "[--db <n>]",
+            "kludge cloud valkey add <name> <url>",
+        ]);
+        for w in want {
+            assert!(h.contains(w), "`{w}` not in\n{h}");
+        }
+        // Every `const VERBS` in the source is an area the loop above read.
+        #[cfg(all(feature = "tab-http", feature = "tab-notes", feature = "tab-cloud"))]
+        {
+            fn walk(dir: &std::path::Path, n: &mut usize) {
+                for e in std::fs::read_dir(dir).unwrap().flatten() {
+                    let p = e.path();
+                    if p.is_dir() {
+                        walk(&p, n);
+                    } else if p.extension().is_some_and(|x| x == "rs") {
+                        let text = std::fs::read_to_string(&p).unwrap_or_default();
+                        *n += text
+                            .lines()
+                            .filter(|l| l.starts_with("pub(crate) const VERBS:"))
+                            .count();
+                    }
+                }
+            }
+            let mut n = 0;
+            walk(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut n);
+            assert_eq!(n, crate::help_keys::cli_areas().len(), "a VERBS table no area reads");
+        }
+    }
+
+    /// `kludge --help` names every area: the session commands, then one
+    /// `<area> - <what>` line per area, verbs under it.
+    #[test]
+    fn help_names_every_area() {
+        let h = super::help_text();
+        for a in crate::cli_help::areas() {
+            assert!(h.contains(&format!("\n  {} - {}", a.name, a.about)), "{} in\n{h}", a.name);
+            assert!(a.missing.is_some() || !a.lines.is_empty(), "{} has no verbs", a.name);
         }
     }
 

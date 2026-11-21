@@ -84,28 +84,6 @@ impl Popup {
             kind,
         }
     }
-
-    /// The `?` Here title.
-    pub(crate) fn here_title(&self) -> &'static str {
-        match self {
-            Popup::Form { kind, .. } => match kind {
-                FormKind::Cookie(_) => "Here: cookie form",
-                FormKind::RunOptions(_) => "Here: run options",
-                FormKind::RunReport(_) => "Here: save the run report",
-                FormKind::Export { .. } => "Here: export path",
-                FormKind::SendToken => "Here: paste a token",
-            },
-            Popup::Pick { kind, .. } => match kind {
-                PickKind::Diff(_) => "Here: diff against",
-                PickKind::Codegen => "Here: copy as code",
-                PickKind::Export(_) => "Here: export format",
-                PickKind::SendAuth(_) => "Here: send with auth",
-                PickKind::Import(_) => "Here: import",
-            },
-            Popup::Entries(_) => "Here: entries",
-            Popup::CurlImport(_) => "Here: import curl",
-        }
-    }
 }
 
 impl HttpTab {
@@ -313,38 +291,6 @@ impl HttpTab {
                 true
             }
             None => false,
-        }
-    }
-
-    /// The popup's keys for `hint_row` / the Here section.
-    pub(crate) fn popup_hints(&self) -> Vec<(&'static str, &'static str)> {
-        match &self.popup {
-            Some(Popup::Form {
-                kind: FormKind::SendToken,
-                ..
-            }) => vec![
-                ("type / paste", "the token (masked)"),
-                ("Enter", "send once with it"),
-                ("Esc", "cancel (nothing sent)"),
-            ],
-            Some(Popup::Form { .. }) => vec![
-                ("Tab / Down", "next field"),
-                ("S-Tab / Up", "previous field"),
-                ("Enter", "submit"),
-                ("Esc", "cancel"),
-            ],
-            Some(Popup::Pick { .. }) => vec![
-                ("j / k", "move"),
-                ("Enter / 1-9", "choose"),
-                ("Esc / q", "cancel"),
-            ],
-            Some(Popup::Entries(_)) => {
-                kludge_tab_api::here_hints(crate::entries_picker::HTTP_ENTRIES_HERE)
-            }
-            Some(Popup::CurlImport(_)) => {
-                kludge_tab_api::here_hints(crate::curl_import_form::CURL_IMPORT_HERE)
-            }
-            None => Vec::new(),
         }
     }
 

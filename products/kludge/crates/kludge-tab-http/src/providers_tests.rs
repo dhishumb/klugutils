@@ -896,9 +896,9 @@ fn the_here_table_and_help_name_the_keys_and_the_override() {
     press(&mut t, KeyCode::Char('k'));
     let here = t.help_here();
     assert_eq!(here.title, "Here: providers");
-    assert!(here.bindings.iter().any(|(_, d)| d.contains(
-        "security_context comes from [http.providers] security_context; to override for one request, set the header on the request"
-    )));
+    assert!(here.bindings.iter().any(|(k, d)| *k == "s"
+        && d.contains("its own security_context header")
+        && d.contains("security_context comes from [http.providers]")));
     for k in ["s", "d", "/"] {
         assert!(here.bindings.iter().any(|(key, _)| *key == k), "{k}");
     }
