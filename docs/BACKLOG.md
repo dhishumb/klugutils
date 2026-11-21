@@ -5,7 +5,7 @@ Collected from each product's session when its own repo froze. Each repo is clea
 | Product | Repo, frozen at |
 |---|---|
 | Ply | v3.11.1 |
-| Kludge | v8.6.0, its Rust 1.100 cleanup still to land |
+| Kludge | v8.7.0 (help from one source); 8.6.1 cleaned Rust 1.100 |
 | Issei | v3.2.1 |
 | Tatami | v1.3.7 |
 | Ermine | v3.4.2 |
@@ -73,11 +73,19 @@ Collected from each product's session when its own repo froze. Each repo is clea
 - **Yoink:** 15 clippy suggestions (collapsible ifs and the like).
 
 ## Kludge (from its session)
-- **In progress:** the help fix (products/kludge/docs/plans/help-one-source.md). An audit found about 91 wrong, 53 stale, 106 missing and 33 conflicting help entries. The key tables in code become the only source, and `docs/guides/keys.md` is generated from them. Done by Kludge's session in products/kludge.
-- **Code bugs found by that audit:**
-  - the Git rebase planner's `Y`/`N` are documented but not handled;
-  - the Notes filter: Enter is documented as keeping it, but it drops it.
-- **Load-sensitive test:** `slm_cmd::tests_v4::the_pr_set_holds_out_its_eval_and_eval_runs_headless`.
+- **Done:** the help fix shipped as kludge-v8.7.0 (0a3b2cc0); see products/kludge/docs/plans/help-one-source.md.
+- **Behaviour bugs the help audit found.** The help now says what the code does; each needs a decision or a fix:
+  - Git: the rebase planner ignores `Y`/`N` until it closes; the Preview drops the keys every other pane takes (`P p c W H T M + U I D`); the reflog swallows `Y`/`N`.
+  - HTTP: WebSocket `x` closes the request tab, not the socket (the pane's footer says it closes the socket); while typing a WebSocket message, tab letters (`s S x y Y v A E I ' ] [ } {`) act instead of being typed.
+  - Editor: `:bpcond!` / `:bplog!` / `:bphit!` with no space are "not an editor command"; the launch picker ignores `q` (the exception picker closes on it).
+  - Notes: `i` (attach an image) and `Tab` never reach the tab (the shell takes them first); the DB view's `Tab` is dead the same way; the Notes filters drop the filter on Enter; the DB filter's Enter keeps the prompt open; `:w` in the Notes editor saves nothing.
+  - Settings: with the tree focused, `a A d y p g G z` act on the hidden grid row.
+  - Cloud: on the Valkey "no connection" screen, `?` opens value search on an empty pane.
+  - Shell: `!norag <prompt>` is "unknown command" (only `!<agent> !norag ...` works); the terminal's Maximized state is unreachable by any key; with the chat focused the shell takes Esc, so it never cancels `!apply` or the `!agent` confirm, or closes the `@` picker; F1 / F3 / F4 do nothing while the chat or terminal has the keys.
+- **The test-binary guard is path-based:** a test binary copied outside `target/` is not seen as a test, so it read the real recovery.pub and sealed the test key in temp dirs (seen three times during the help work; the blobs are deleted). Consider an extra signal besides the path.
+- **A real panic risk:** HTTP `poll_tests::a_placeholder_overrides_neither_shared_nor_a_collection_var` hit a subtract overflow at kludge-tab-http lib.rs ~10174 once (the background collection load racing the test).
+- **Load-sensitive tests:** `slm_cmd::tests_v4::the_pr_set_holds_out_its_eval_and_eval_runs_headless`; the glyph guard's 60 s settle under heavy load.
+- **Small:** `measure_help_recall`'s header names `ollama:nomic-embed-text` while it loads bundled BGE; the golden `compact_system_prompt_6_3.txt` keeps its 6.3 name though its text changed; the tree is not rustfmt-clean under rustfmt 1.11 (`cargo fmt --all` touches about 113 files); help recall dev / dev-guides dipped 3 items each in 8.7.0 (misses listed in the measure log).
 - **Older follow-ups:**
   - the embedding cache across branch switches;
   - a path-level index run;
@@ -96,4 +104,4 @@ Collected from each product's session when its own repo froze. Each repo is clea
 - Ermine's release worktree keeps dist/ tarballs from 1.18.2 to 3.4.2 (about 160 MB each) and target/.
 - Ply's repo: two stale agent worktrees (`git worktree remove`), an old `.claude/settings.local.json`, and a photo (`1000016777.jpg`).
 - megabox: `~/ermine` is a tar copy, on Rust 1.99.1. klugutils needs its own megabox smoke path. Linux work is paused until the move is done.
-- Installs pending on the home Mac: Ply 3.11.x, Ermine 3.4.x, Issei 3.2.x, Kludge 8.6.x, Pluck 3.33.x, Tatami 1.3.7, Yoink 1.1.0. These will go through klug.
+- Installs pending on the home Mac: Ply 3.11.x, Ermine 3.4.x, Issei 3.2.x, Kludge 8.7.x, Pluck 3.33.x, Tatami 1.3.7, Yoink 1.1.0. These will go through klug.
