@@ -65,6 +65,9 @@ Optionally put it on your PATH:
 cp target/release/yoink ~/.local/bin/yoink
 ```
 
+Or install it into `~/.cargo/bin` the way klugutils does:
+`scripts/install.sh` (`cargo install --locked --force`).
+
 ## Workspace
 
 This repo is a Cargo workspace with three crates:
@@ -124,12 +127,15 @@ client's job; yoink just reads the file.
 
 ## Where's the vault?
 
-By default, both the vault and the unencrypted config live under
-**`~/.yoink/`** on every platform:
+By default, both the vault and the unencrypted config live in one
+folder on every platform: **`~/.klugutils/data/yoink/`** once that
+folder exists (`$KLUG_HOME/data/yoink/` when set), else **`~/.yoink/`**.
+`scripts/install.sh --migrate` (what `klug migrate` runs) moves
+`~/.yoink` there once. `yoink path` prints where the vault is.
 
-- `~/.yoink/vault.yoink` — the encrypted vault
-- `~/.yoink/vault.yoink.bak` — rotating backup of the previous version
-- `~/.yoink/config.toml` — unencrypted preferences (holds the
+- `vault.yoink` — the encrypted vault
+- `vault.yoink.bak` — rotating backup of the previous version
+- `config.toml` — unencrypted preferences (holds the
   `vault_path` override if you change the location via **Settings →
   Vault location** inside the TUI)
 

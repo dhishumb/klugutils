@@ -15,9 +15,10 @@ pub struct AppConfig {
 }
 
 impl AppConfig {
+    /// `config.toml` in the data folder: `~/.klugutils/data/yoink/` once
+    /// it exists, else `~/.yoink/` (`storage::default_data_dir`).
     pub fn config_path() -> Result<PathBuf> {
-        let home = std::env::var_os("HOME").ok_or_else(|| Error::Msg("$HOME not set".into()))?;
-        Ok(PathBuf::from(home).join(".yoink").join("config.toml"))
+        Ok(crate::storage::default_data_dir()?.join("config.toml"))
     }
 
     pub fn load_or_default() -> Result<Self> {

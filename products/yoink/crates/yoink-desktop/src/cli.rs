@@ -35,6 +35,8 @@ pub enum Cmd {
     Gen(GenArgs),
     /// Import logins from a Google Password Manager / Chrome CSV export.
     Import(ImportArgs),
+    /// Print where the vault is and check it is a yoink vault (asks for no password).
+    Path,
 }
 
 #[derive(Debug, Args)]
@@ -118,30 +120,21 @@ pub fn run(cmd: Cmd) -> Result<()> {
         Cmd::Rm(a) => rm(a),
         Cmd::Gen(a) => generate(a),
         Cmd::Import(a) => import(a),
+        Cmd::Path => path(),
     }
 }
 
-fn adopt(args: AdoptArgs) -> Result<()> {
-    use std::fs;
-    use std::io::Read;
+/// Where the vault is, checked without unlocking it: the installer's
+/// `--migrate` runs this after moving the data folder.
+fn path() -> Result<()> {
+    let s = storage()?;
+    println!("{}", s.vault.display());
+    crate::storage::check_vault_file(&s.vault)
+}
 
+fn adopt(args: AdoptArgs) -> Result<()> {
     let path = expand_tilde(&args.path);
-    if !path.exists() {
-        return Err(Error::Msg(format!("no file at {}", path.display())));
-    }
-    if path.is_dir() {
-        return Err(Error::Msg(
-            "path points to a directory, not a vault file".into(),
-        ));
-    }
-    let mut header = [0u8; 8];
-    let mut f = fs::File::open(&path)?;
-    f.read_exact(&mut header).map_err(|_| Error::BadFormat)?;
-    if &header != yoink_core::crypto::MAGIC {
-        return Err(Error::Msg(
-            "file is not a yoink vault (wrong magic bytes)".into(),
-        ));
-    }
+    crate::storage::check_vault_file(&path)?;
 
     let cfg = crate::config::AppConfig {
         vault_path: Some(path.clone()),

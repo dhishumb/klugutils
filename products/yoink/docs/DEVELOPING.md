@@ -60,7 +60,7 @@ yoink/
     │   │   │   ├── generator.rs
     │   │   │   └── settings.rs
     │   │   ├── clipboard.rs    # arboard + autoclear
-    │   │   ├── config.rs       # AppConfig (~/.yoink/config.toml)
+    │   │   ├── config.rs       # AppConfig (config.toml in the data folder)
     │   │   └── storage.rs      # FilesystemStorage impl
     │   └── tests/integration.rs
     └── yoink-mobile/           # Dioxus UI (desktop preview + Android target)
@@ -399,8 +399,11 @@ connected device (`adb devices`).
 cargo test --workspace
 ```
 
-Current count: **33 tests** (20 in yoink-core, 2 in yoink-desktop unit,
-11 in yoink-desktop integration).
+Current count: **46 tests** (29 in yoink-core, 4 in yoink-desktop unit,
+13 in yoink-desktop integration). The installer's
+`--migrate` has a scratch-HOME test of its own,
+`scripts/migrate-test.sh` (a test vault with a known test password;
+needs `expect`).
 
 ### Test placement
 
@@ -503,7 +506,7 @@ Quick map of "where does X live":
 | Trait: VaultReader / VaultWriter | `yoink-core/src/storage.rs` |
 | In-memory test storage | `yoink-core/src/storage.rs` (MemoryStorage) |
 | Filesystem storage (atomic write, .bak) | `yoink-desktop/src/storage.rs` |
-| AppConfig + ~/.yoink/config.toml | `yoink-desktop/src/config.rs` |
+| AppConfig + config.toml (data folder: klug-paths, `~/.klugutils/data/yoink` else `~/.yoink`) | `yoink-desktop/src/config.rs` |
 | TUI event loop + screen wiring | `yoink-desktop/src/tui.rs` |
 | TUI screens | `yoink-desktop/src/ui/*.rs` |
 | CLI subcommands | `yoink-desktop/src/cli.rs` |

@@ -692,9 +692,12 @@ So if the machine loses power mid-save you'll find either the old file
 intact, the new one intact, or both — never a corrupt half-written
 vault. The `.bak` gives you one generation of rollback.
 
-The unencrypted preference file lives at `~/.yoink/config.toml` and
-currently holds only the `vault_path` override (when set). Delete it
-to revert to the default location.
+The unencrypted preference file lives at `config.toml` beside the
+default vault (`~/.klugutils/data/yoink/` once that folder exists, else
+`~/.yoink/`) and currently holds only the `vault_path` override (when
+set). Delete it to revert to the default location. `yoink path` prints
+where the vault is, and checks it is a yoink vault without asking for
+the password.
 
 ---
 

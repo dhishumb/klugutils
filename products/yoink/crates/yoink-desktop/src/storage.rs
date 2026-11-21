@@ -104,10 +104,40 @@ impl VaultWriter for FilesystemStorage {
     }
 }
 
-/// Default data directory: `~/.yoink/` (across platforms).
+/// Default data directory: `~/.klugutils/data/yoink/` once that folder
+/// exists (`$KLUG_HOME/data/yoink` when set), else `~/.yoink/` (across
+/// platforms). klug-paths holds the rule for every klugutils product.
 pub fn default_data_dir() -> Result<PathBuf> {
-    let home = std::env::var_os("HOME").ok_or_else(|| Error::Msg("$HOME not set".into()))?;
-    Ok(PathBuf::from(home).join(".yoink"))
+    default_data_dir_in(&klug_paths::System)
+}
+
+/// [`default_data_dir`] with the environment given.
+pub fn default_data_dir_in(env: &dyn klug_paths::Env) -> Result<PathBuf> {
+    klug_paths::data_dir_in(env, klug_paths::Product::Yoink)
+        .ok_or_else(|| Error::Msg("$HOME not set".into()))
+}
+
+/// What `yoink path` checks without asking for the password: that `path`
+/// is a file starting with the vault's magic bytes.
+pub fn check_vault_file(path: &Path) -> Result<()> {
+    use std::io::Read;
+    if !path.exists() {
+        return Err(Error::Msg(format!("no file at {}", path.display())));
+    }
+    if path.is_dir() {
+        return Err(Error::Msg(
+            "path points to a directory, not a vault file".into(),
+        ));
+    }
+    let mut header = [0u8; 8];
+    let mut f = fs::File::open(path)?;
+    f.read_exact(&mut header).map_err(|_| Error::BadFormat)?;
+    if &header != yoink_core::crypto::MAGIC {
+        return Err(Error::Msg(
+            "file is not a yoink vault (wrong magic bytes)".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
@@ -132,6 +162,45 @@ mod tests {
         vault::save(&s, &Vault::new(), b"pw").unwrap();
         assert!(s.vault.exists());
         assert!(s.backup.exists());
+    }
+
+    #[test]
+    fn the_data_dir_is_the_new_folder_once_it_exists() {
+        use klug_paths::MapEnv;
+        let home = TempDir::new().unwrap();
+        let env = MapEnv::new().with_var("HOME", home.path());
+        assert_eq!(
+            default_data_dir_in(&env).unwrap(),
+            home.path().join(".yoink")
+        );
+        let new = home.path().join(".klugutils/data/yoink");
+        fs::create_dir_all(&new).unwrap();
+        assert_eq!(default_data_dir_in(&env).unwrap(), new);
+        // KLUG_HOME moves the root; without its data/yoink, ~/.yoink.
+        let root = home.path().join("kh");
+        let moved = env.clone().with_var("KLUG_HOME", &root);
+        assert_eq!(
+            default_data_dir_in(&moved).unwrap(),
+            home.path().join(".yoink")
+        );
+        fs::create_dir_all(root.join("data/yoink")).unwrap();
+        assert_eq!(
+            default_data_dir_in(&moved).unwrap(),
+            root.join("data/yoink")
+        );
+        assert!(default_data_dir_in(&MapEnv::new()).is_err());
+    }
+
+    #[test]
+    fn check_vault_file_reads_only_the_header() {
+        let dir = TempDir::new().unwrap();
+        let s = FilesystemStorage::with_data_dir(dir.path().to_path_buf());
+        assert!(check_vault_file(&s.vault).is_err());
+        vault::save(&s, &Vault::new(), b"pw").unwrap();
+        check_vault_file(&s.vault).unwrap();
+        fs::write(&s.vault, b"not a vault at all").unwrap();
+        assert!(check_vault_file(&s.vault).is_err());
+        assert!(check_vault_file(dir.path()).is_err());
     }
 
     #[test]

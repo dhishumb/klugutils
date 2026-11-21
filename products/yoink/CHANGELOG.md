@@ -1,5 +1,26 @@
 # Changelog
 
+## v1.2.0 (2026-11-20)
+
+- **The vault's folder moves to `~/.klugutils/data/yoink`.** Every
+  klugutils tool now keeps its files in one folder under
+  `~/.klugutils/data/` (`$KLUG_HOME/data/` when set). Yoink reads the
+  vault and `config.toml` there once that folder exists, and from
+  `~/.yoink` until then, so a machine that hasn't moved keeps working.
+  A `vault_path` in `config.toml` still wins.
+- **`scripts/install.sh`**, what `klug install` and `klug update` now
+  run: the same `cargo install --locked --force` into `~/.cargo/bin`.
+  `--migrate` (what `klug migrate` runs, once) renames `~/.yoink` to
+  `~/.klugutils/data/yoink`, points a `vault_path` that named the old
+  folder at the new one, installs, and checks the vault is a yoink
+  vault at the new path without unlocking it. Any failure renames the
+  folder back, restores `config.toml` and the previous binary, and
+  exits non-zero. `scripts/migrate-test.sh` runs it in a scratch HOME
+  against a test vault, with failures injected.
+- **`yoink path`** prints where the vault is and checks it is a yoink
+  vault, asking for no password.
+- `yoink adopt` and `yoink path` share one header check.
+
 ## v1.1.0 (2026-11-20)
 
 - **Import from Google Password Manager, Chrome, Edge or Brave:**

@@ -2888,6 +2888,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "klug-paths"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "sha2",
+]
+
+[[package]]
 name = "konst"
 version = "0.2.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6455,7 +6463,7 @@ checksum = "fdd20c5420375476fbd4394763288da7eb0cc0b8c11deed431a91562af7335d3"
 
 [[package]]
 name = "yoink-core"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "argon2",
  "base64",
@@ -6476,12 +6484,13 @@ dependencies = [
 
 [[package]]
 name = "yoink-desktop"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "arboard",
  "chrono",
  "clap",
  "crossterm",
+ "klug-paths",
  "ratatui",
  "rpassword",
  "serde",
@@ -6494,7 +6503,7 @@ dependencies = [
 
 [[package]]
 name = "yoink-mobile"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "arboard",
  "dioxus",

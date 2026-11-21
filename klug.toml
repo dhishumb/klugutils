@@ -120,11 +120,12 @@ upstream = "https://github.com/dhishumb/yoink.git"
 tag = "v1.1.0"
 binaries = ["~/.cargo/bin/yoink"]
 version = ["~/.cargo/bin/yoink", "--version"]
-# No install script yet. The root is a virtual workspace; the yoink binary is
-# crates/yoink-desktop. --force because cargo refuses a same-version reinstall.
-# cargo install builds in a temporary target dir and removes it.
-install = ["cargo", "install", "--locked", "--force", "--path", "crates/yoink-desktop"]
-upgrade = ["cargo", "install", "--locked", "--force", "--path", "crates/yoink-desktop"]
+# scripts/install.sh runs `cargo install --locked --force --path
+# crates/yoink-desktop` (the root is a virtual workspace; --force because cargo
+# refuses a same-version reinstall), building in products/yoink/target, which
+# klug removes afterwards. --migrate moves ~/.yoink to data/yoink.
+install = ["scripts/install.sh"]
+upgrade = ["scripts/install.sh", "--upgrade"]
 config = ["~/.yoink"]                            # crates/yoink-desktop/src/storage.rs
 platforms = ["macos", "linux"]                   # linux: works; clipboard copy needs a fix on bare X11
 
