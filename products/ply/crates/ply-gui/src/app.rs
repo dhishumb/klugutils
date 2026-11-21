@@ -3967,10 +3967,10 @@ impl State {
 
     /// Where the sidecar reads a pane's terminal context from.
     /// Write the current key bindings and palette command list for the
-    /// AI sidecar to `~/.ply/run/keymap.txt`.
+    /// AI sidecar to `run/keymap.txt` in ply's folder (`~/.ply/run` before
+    /// a migrate).
     fn write_keymap_file(&self) -> Option<std::path::PathBuf> {
-        let home = std::env::var_os("HOME")?;
-        let path = std::path::Path::new(&home).join(".ply/run/keymap.txt");
+        let path = ply_config::paths::home()?.join("run").join("keymap.txt");
         let mut out = format!("Keymap preset: {}\n", self.keymap_preset);
         for (title, binds) in self.keymap.help_sections() {
             out.push_str(&format!("\n## {title}\n"));
@@ -3985,10 +3985,8 @@ impl State {
     }
 
     fn context_path(pane: PaneId) -> Option<std::path::PathBuf> {
-        let home = std::env::var_os("HOME")?;
         Some(
-            std::path::Path::new(&home)
-                .join(".ply")
+            ply_config::paths::home()?
                 .join("run")
                 .join(format!("ctx-{}.txt", pane.0)),
         )
@@ -7883,6 +7881,7 @@ mod tests {
                             focused: false,
                             name: String::new(),
                             floating: false,
+                            started: 0,
                         }
                     })
                     .collect(),

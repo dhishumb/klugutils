@@ -25,8 +25,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// 20 = `FocusPaneById`. 21 = `RunPlace::SplitAt`. 22 =
 /// `PaneSummary::floating`. 23 = `RunSplit` (before / size) and
 /// `RunPlace::Tab`'s tiling. 24 = `QueryHistory` / `History` (shell
-/// history and directory frecency), `ClearHistory`.
-pub const PROTOCOL_VERSION: u32 = 24;
+/// history and directory frecency), `ClearHistory`. 25 =
+/// `PaneSummary::started`.
+pub const PROTOCOL_VERSION: u32 = 25;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -232,6 +233,12 @@ pub struct PaneSummary {
     /// In its tab's floating layer rather than the tiled tree; it can't be
     /// split (`RunPlace::SplitAt` refuses it).
     pub floating: bool,
+    /// Unix seconds the pane's own process (its shell, or what `ply run`
+    /// started) started, from the OS; 0 when unknown or only on disk. A
+    /// hot-swap keeps it. `klug migrate` asks whether any shell from
+    /// before the move is still alive, still holding `~/.ply` paths
+    /// (`ply daemon shells --before`).
+    pub started: u64,
 }
 
 /// One tab of a session as the session picker shows it.

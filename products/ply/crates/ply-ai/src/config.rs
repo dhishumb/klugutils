@@ -203,8 +203,8 @@ impl AiConfig {
                 return p;
             }
         }
-        let home = std::env::var_os("HOME").unwrap_or_else(|| "/tmp".into());
-        PathBuf::from(home).join(".ply/config.toml")
+        // Ply's folder: ~/.klugutils/data/ply once migrated, else ~/.ply.
+        ply_config::paths::in_home("config.toml")
     }
 
     /// Load and parse the `[ai]` block. Returns the default config (a

@@ -68,6 +68,22 @@ last time and then:
 an existing `target/release/`; `PLY_SKIP_MACAPP=1` skips the .app
 rebuild (only useful when iterating on the binaries).
 
+### Moving to `~/.klugutils/data/ply` (`--migrate`)
+
+`klug migrate` runs `./scripts/install.sh --migrate` in place of
+`--upgrade`, once per Mac. It renames `~/.ply` to
+`~/.klugutils/data/ply` while plyd runs, leaves `~/.ply` as a symlink
+to it, installs, and hot-swaps the daemon: no shell ends. Shells
+started before the move keep their `~/.ply` paths through the link;
+new ones get the new folder. The key stays `db-key` in the login
+keychain (both paths are the same folder). If any check fails —
+the key, the socket, a shell from before — the folder, the binaries
+and the daemon go back and it exits 1. It refuses up front when
+`PLY_STATE_DIR` or `XDG_DATA_HOME` is set, or the running plyd can't
+hot-swap. Run again, it is `--upgrade`. `ply daemon shells --before
+<the time in ~/.klugutils/data/ply/migrated-at + 1>` lists the shells
+from before the move; klug removes the symlink once there are none.
+
 ### What happens when the daemon restarts
 
 - After `restart now` the new `ply` starts the new `plyd`. If instead

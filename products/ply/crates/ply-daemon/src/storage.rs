@@ -937,7 +937,7 @@ impl Storage {
         match self.seal_with(&key, true)? {
             Some(line) => Ok(line),
             None => bail!(
-                "no recovery recipient: set DHISHUMB_RECOVERY_PUB or create ~/.config/dhishumb/recovery.pub"
+                "no recovery recipient: set DHISHUMB_RECOVERY_PUB or create ~/.klugutils/recovery.pub (or ~/.config/dhishumb/recovery.pub)"
             ),
         }
     }
@@ -1419,7 +1419,9 @@ fn remove_legacy(legacy: &Path) {
 }
 
 /// Where the recovery recipient comes from: `DHISHUMB_RECOVERY_PUB`, else
-/// `~/.config/dhishumb/recovery.pub`. A debug build reads neither, only
+/// `~/.klugutils/recovery.pub` (`$KLUG_HOME/recovery.pub`) when it exists,
+/// else `~/.config/dhishumb/recovery.pub` ([`klug_paths::recovery_pub`]).
+/// A debug build reads none of them, only
 /// `PLY_TEST_RECOVERY_PUB`, the way its keystore is a directory: every
 /// scratch plyd a test starts is a debug build, and one that inherited
 /// the user's environment would seal its throwaway key to their real
@@ -1428,11 +1430,24 @@ fn recovery_pub_source(debug: bool, var: impl Fn(&str) -> Option<String>) -> Opt
     if debug {
         return var("PLY_TEST_RECOVERY_PUB");
     }
-    var("DHISHUMB_RECOVERY_PUB").or_else(|| {
-        let home = var("HOME")?;
-        let p = Path::new(&home).join(".config/dhishumb/recovery.pub");
-        Some(p.to_string_lossy().into_owned())
-    })
+    if let Some(r) = var("DHISHUMB_RECOVERY_PUB") {
+        return Some(r);
+    }
+    klug_paths::recovery_pub_in(&VarEnv(&var)).map(|p| p.to_string_lossy().into_owned())
+}
+
+/// The environment as `recovery_pub_source`'s `var` reads it, for
+/// klug-paths. No password database: the recipient's file follows `$HOME`.
+struct VarEnv<'a, F: Fn(&str) -> Option<String>>(&'a F);
+
+impl<F: Fn(&str) -> Option<String>> klug_paths::Env for VarEnv<'_, F> {
+    fn var_os(&self, key: &str) -> Option<std::ffi::OsString> {
+        (self.0)(key).map(Into::into)
+    }
+
+    fn passwd_home(&self) -> Option<PathBuf> {
+        None
+    }
 }
 
 /// The age X25519 recipient the key is sealed to, from `source`: the
@@ -1462,21 +1477,10 @@ fn recovery_recipient(source: Option<&str>) -> Result<Option<age::x25519::Recipi
 }
 
 /// Where the state lives. PLY_STATE_DIR overrides; otherwise
-/// $XDG_DATA_HOME/ply, then $HOME/.ply, then /tmp.
+/// $XDG_DATA_HOME/ply, then ply's folder (`~/.klugutils/data/ply` once
+/// migrated, else `~/.ply`), then /tmp: [`ply_config::paths::state_dir`].
 pub fn default_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("PLY_STATE_DIR") {
-        return PathBuf::from(dir);
-    }
-    if let Ok(dir) = std::env::var("XDG_DATA_HOME") {
-        return PathBuf::from(dir).join("ply");
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        return PathBuf::from(home).join(".ply");
-    }
-    PathBuf::from("/tmp").join(format!(
-        "ply-{}-state",
-        std::env::var("USER").unwrap_or_else(|_| "anon".into())
-    ))
+    ply_config::paths::state_dir()
 }
 
 /// A state in `dir` with its key in a directory keystore beside it, for
@@ -2014,6 +2018,33 @@ mod tests {
             recovery_pub_source(false, |k| (k == "HOME").then(|| "/h".to_string())),
             Some("/h/.config/dhishumb/recovery.pub".to_string())
         );
+    }
+
+    #[test]
+    fn a_release_build_reads_klugutils_recovery_pub_once_it_is_there() {
+        let home = tempfile::tempdir().unwrap();
+        let h = home.path().to_string_lossy().into_owned();
+        let env = |k: &str| (k == "HOME").then(|| h.clone());
+        let old = format!("{h}/.config/dhishumb/recovery.pub");
+        assert_eq!(recovery_pub_source(false, env), Some(old));
+        let new = home.path().join(".klugutils/recovery.pub");
+        std::fs::create_dir_all(new.parent().unwrap()).unwrap();
+        std::fs::write(&new, "age1x\n").unwrap();
+        assert_eq!(
+            recovery_pub_source(false, env),
+            Some(new.to_string_lossy().into_owned())
+        );
+        // The variable still comes first, and a debug build still reads
+        // only its test variable.
+        let with_var = |k: &str| match k {
+            "DHISHUMB_RECOVERY_PUB" => Some("age1var".to_string()),
+            _ => env(k),
+        };
+        assert_eq!(
+            recovery_pub_source(false, with_var),
+            Some("age1var".to_string())
+        );
+        assert_eq!(recovery_pub_source(true, env), None);
     }
 
     #[test]

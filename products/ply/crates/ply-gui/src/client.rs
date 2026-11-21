@@ -13,19 +13,10 @@ use winit::event_loop::EventLoopProxy;
 
 use crate::app::UserEvent;
 
-const DAEMON_SOCK_REL: &str = "ply/sock";
-
+/// plyd's socket: `$XDG_RUNTIME_DIR/ply/sock`, else `run/sock` in ply's
+/// folder (`~/.klugutils/data/ply` once migrated, else `~/.ply`).
 pub fn daemon_socket_path() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
-        PathBuf::from(xdg).join(DAEMON_SOCK_REL)
-    } else if let Some(home) = std::env::var_os("HOME") {
-        PathBuf::from(home).join(".ply/run/sock")
-    } else {
-        PathBuf::from("/tmp").join(format!(
-            "ply-{}/sock",
-            std::env::var("USER").unwrap_or_else(|_| "anon".into())
-        ))
-    }
+    ply_config::paths::socket_path()
 }
 
 /// Connect and complete the `Hello` exchange. A daemon from a different

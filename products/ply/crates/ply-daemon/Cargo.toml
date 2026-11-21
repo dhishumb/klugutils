@@ -10,6 +10,7 @@ name = "plyd"
 path = "src/main.rs"
 
 [dependencies]
+klug-paths = { workspace = true }
 ply-protocol = { workspace = true }
 ply-mux = { workspace = true }
 

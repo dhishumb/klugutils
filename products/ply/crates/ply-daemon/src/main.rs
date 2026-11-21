@@ -51,15 +51,16 @@ async fn shutdown(mux: &Arc<Mutex<Mux>>, sock: &std::path::Path) {
     let _ = fs::remove_file(sock);
 }
 
-/// The AI sidecar's hand-offs in `~/.ply/run`: `ctx-<pane>.txt` (a pane's
+/// The AI sidecar's hand-offs in `run/` in ply's folder (`~/.ply/run`
+/// before a migrate): `ctx-<pane>.txt` (a pane's
 /// last screenful) and `ai-diff-*.patch`. They used to stay forever; now
 /// nothing older than `max_age` does. A cold start clears them all (no
 /// sidecar that reads one survived); a running daemon sweeps every few
 /// minutes with an hour's grace, and the GUI writes a pane's context
 /// afresh each time the pane is back at a prompt.
 fn sweep_ai_scratch(max_age: std::time::Duration) {
-    if let Some(home) = std::env::var_os("HOME") {
-        sweep_ai_scratch_in(&std::path::Path::new(&home).join(".ply/run"), max_age);
+    if let Some(home) = ply_config::paths::home() {
+        sweep_ai_scratch_in(&home.join("run"), max_age);
     }
 }
 
@@ -139,6 +140,22 @@ async fn main() -> Result<()> {
                         std::process::exit(1);
                     }
                 };
+            }
+            // The installer's migrate, before it moves a folder: which
+            // Keychain account (and which store) the key for `dir` (else
+            // the state folder) is filed under. Reads nothing, creates
+            // nothing. `account <name>`, then `keystore <kind> [<dir>]`.
+            "--key-account" => {
+                let dir = args
+                    .next()
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(storage::default_dir);
+                println!("account {}", keystore::account_for(&dir));
+                match keystore::store_kind(&dir) {
+                    (kind, Some(at)) => println!("keystore {kind} {}", at.display()),
+                    (kind, None) => println!("keystore {kind}"),
+                }
+                return Ok(());
             }
             "--help" | "-h" => {
                 println!("plyd — ply's session daemon");

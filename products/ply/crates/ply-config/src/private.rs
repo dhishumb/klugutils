@@ -72,8 +72,10 @@ pub fn tighten(root: &Path) {
 /// Every directory ply writes its own data to, for this environment.
 pub fn dirs() -> Vec<PathBuf> {
     let mut out = Vec::new();
-    if let Some(home) = std::env::var_os("HOME") {
-        out.push(Path::new(&home).join(".ply"));
+    // Ply's folder: ~/.klugutils/data/ply once migrated (its `~/.ply`
+    // symlink is left alone by `tighten`), else ~/.ply.
+    if let Some(home) = crate::paths::home() {
+        out.push(home);
     }
     if let Some(d) = std::env::var_os("PLY_STATE_DIR") {
         out.push(PathBuf::from(d));

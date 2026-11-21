@@ -902,8 +902,9 @@ async fn open_diff_pane(diff: &str) -> Result<&'static str> {
         .ok()
         .and_then(|p| p.parse::<u64>().ok())
         .map(PaneId);
-    let home = std::env::var_os("HOME").context("HOME not set")?;
-    let dir = std::path::Path::new(&home).join(".ply").join("run");
+    let dir = ply_config::paths::home()
+        .context("HOME not set")?
+        .join("run");
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
@@ -951,16 +952,7 @@ async fn open_diff_pane(diff: &str) -> Result<&'static str> {
 
 /// Same resolution as the GUI client.
 fn daemon_socket_path() -> std::path::PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
-        std::path::PathBuf::from(xdg).join("ply/sock")
-    } else if let Some(home) = std::env::var_os("HOME") {
-        std::path::PathBuf::from(home).join(".ply/run/sock")
-    } else {
-        std::path::PathBuf::from("/tmp").join(format!(
-            "ply-{}/sock",
-            std::env::var("USER").unwrap_or_else(|_| "anon".into())
-        ))
-    }
+    ply_config::paths::socket_path()
 }
 
 /// The messages one turn sends: `history` with the terminal context

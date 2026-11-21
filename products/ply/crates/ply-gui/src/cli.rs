@@ -51,6 +51,7 @@ pub fn ls_json(list: &[SessionInfo]) -> serde_json::Value {
                                 "name": p.name,
                                 "focused": p.focused,
                                 "floating": p.floating,
+                                "started": p.started,
                             })
                         })
                         .collect();
@@ -377,12 +378,15 @@ pub fn focus_pane(args: &[String]) -> Result<()> {
 /// (XDG_RUNTIME_DIR, else HOME), the way SIGTERM does, so a script that
 /// started one under a scratch HOME can end it without signalling pids.
 /// Never starts a daemon, and never looks at any other socket.
+const DAEMON_USAGE: &str =
+    "usage: ply daemon stop [--force] | shells [--before <unix secs>] [--json]";
+
 pub fn daemon(args: &[String]) -> Result<()> {
-    const USAGE: &str = "usage: ply daemon stop [--force]";
     let force = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["stop"] => false,
         ["stop", "--force"] => true,
-        _ => bail!("{USAGE}"),
+        ["shells", ..] => return shells(&args[1..]),
+        _ => bail!("{DAEMON_USAGE}"),
     };
     let path = client::daemon_socket_path();
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -424,6 +428,119 @@ pub fn daemon(args: &[String]) -> Result<()> {
         }
         Ok(())
     })
+}
+
+/// `ply daemon shells [--before <unix secs>] [--json]`: the panes whose
+/// process (a shell, or what `ply run` started) is alive, with when it
+/// started; with `--before`, only those that started before then, or
+/// whose start isn't known. `klug migrate` leaves `~/.ply` as a symlink
+/// for shells started before it, which may hold `~/.ply` paths, and asks
+/// this, with the time of the migrate, before it removes the link.
+///
+/// Read-only, and never starts a daemon: with none running there are no
+/// shells. Like every ply command it says `Hello` once; a daemon of
+/// another build takes that as its cue to switch to the installed plyd.
+fn shells(args: &[String]) -> Result<()> {
+    let mut before: Option<u64> = None;
+    let mut json_out = false;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--before" => {
+                let v = it.next().context(DAEMON_USAGE)?;
+                before = Some(
+                    v.parse()
+                        .map_err(|_| anyhow::anyhow!("--before takes Unix seconds, not {v:?}"))?,
+                );
+            }
+            "--json" => json_out = true,
+            _ => bail!("{DAEMON_USAGE}"),
+        }
+    }
+    let path = client::daemon_socket_path();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("build runtime")?;
+    let list: Option<Vec<SessionInfo>> = rt.block_on(async {
+        let Ok(stream) = tokio::net::UnixStream::connect(&path).await else {
+            return Ok::<_, anyhow::Error>(None);
+        };
+        match client::hello(stream).await? {
+            (stream, ServerMsg::Hello(_)) => {
+                let (mut r, mut w) = stream.into_split();
+                write_frame(&mut w, &ClientMsg::ListSessions).await?;
+                match read_frame::<_, ServerMsg>(&mut r).await? {
+                    ServerMsg::Sessions(list) => Ok(Some(list)),
+                    ServerMsg::Error(e) => bail!("{e}"),
+                    other => bail!("unexpected reply: {other:?}"),
+                }
+            }
+            (_, ServerMsg::VersionMismatch { daemon, client }) => {
+                bail!("plyd is {daemon} and this ply is {client}; ask again once it has switched")
+            }
+            (_, other) => bail!("plyd refused: {other:?}"),
+        }
+    })?;
+    let running = list.is_some();
+    let found = live_shells(&list.unwrap_or_default(), before);
+    if json_out {
+        let rows: Vec<serde_json::Value> = found
+            .iter()
+            .map(|(session, p)| {
+                json!({
+                    "session": session,
+                    "pane": p.id.0,
+                    "process": p.process,
+                    "started": p.started,
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            json!({
+                "running": running,
+                "socket": path.display().to_string(),
+                "before": before,
+                "count": rows.len(),
+                "shells": rows,
+            })
+        );
+        return Ok(());
+    }
+    if !running {
+        println!("plyd isn't running ({}): no shells", path.display());
+        return Ok(());
+    }
+    for (session, p) in &found {
+        let when = if p.started == 0 {
+            "start unknown".to_string()
+        } else {
+            format!("started {}", p.started)
+        };
+        println!("{session}\tpane {}\t{}\t{when}", p.id.0, p.process);
+    }
+    match before {
+        Some(t) => println!("{} shells started before {t}", found.len()),
+        None => println!("{} shells", found.len()),
+    }
+    Ok(())
+}
+
+/// The panes of `list` with a process alive in them (sessions only on
+/// disk have none, and neither has a pane whose program has exited) that
+/// started before `before`, or whose start isn't known: an unknown age
+/// might be an old one.
+fn live_shells(
+    list: &[SessionInfo],
+    before: Option<u64>,
+) -> Vec<(String, ply_protocol::PaneSummary)> {
+    list.iter()
+        .filter(|s| s.attached)
+        .flat_map(|s| s.panes.iter().map(move |p| (s.name.clone(), p.clone())))
+        .filter(|(_, p)| p.started != 0 || !p.process.is_empty())
+        .filter(|(_, p)| before.is_none_or(|t| p.started == 0 || p.started < t))
+        .collect()
 }
 
 const STORE_USAGE: &str = "usage: ply store status [--json] | unlock | seal | export <file> \
@@ -778,6 +895,7 @@ mod tests {
             focused: false,
             name: String::new(),
             floating,
+            started: 0,
         };
         let panes = vec![pane(1, false), pane(2, true)];
         let list = [SessionInfo {
@@ -802,6 +920,56 @@ mod tests {
             .map(|p| (p["id"].as_u64().unwrap(), p["floating"].as_bool().unwrap()))
             .collect();
         assert_eq!(floats, [(1, false), (2, true)]);
+        assert_eq!(v[0]["tabs"][0]["panes"][0]["started"], 0);
+    }
+
+    #[test]
+    fn shells_before_a_time_are_the_older_live_ones() {
+        let pane = |id, process: &str, started| ply_protocol::PaneSummary {
+            id: PaneId(id),
+            title: String::new(),
+            index: id as u32,
+            cwd: String::new(),
+            process: process.into(),
+            idle: true,
+            focused: false,
+            name: String::new(),
+            floating: false,
+            started,
+        };
+        let session = |name: &str, attached, panes: Vec<ply_protocol::PaneSummary>| SessionInfo {
+            name: name.into(),
+            pane_count: panes.len() as u32,
+            attached,
+            panes,
+            windows: Vec::new(),
+            clients: 0,
+            last_used: 0,
+        };
+        let list = [
+            session(
+                "work",
+                true,
+                vec![
+                    pane(1, "zsh", 100), // before the migrate
+                    pane(2, "zsh", 200), // after it
+                    pane(3, "zsh", 0),   // alive, age unknown: counts
+                    pane(4, "", 0),      // its program has exited
+                ],
+            ),
+            // Only on disk: no process, whatever the layout says.
+            session("saved", false, vec![pane(9, "zsh", 50)]),
+        ];
+        let ids = |before| -> Vec<u64> {
+            live_shells(&list, before)
+                .iter()
+                .map(|(_, p)| p.id.0)
+                .collect()
+        };
+        assert_eq!(ids(None), [1, 2, 3]);
+        assert_eq!(ids(Some(150)), [1, 3]);
+        assert_eq!(ids(Some(100)), [3]);
+        assert_eq!(live_shells(&list, Some(150))[0].0, "work");
     }
 
     #[test]

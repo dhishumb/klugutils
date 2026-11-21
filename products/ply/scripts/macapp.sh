@@ -24,8 +24,17 @@
 #
 # Usage:
 #   ./scripts/macapp.sh                   # build dist/Plyterm.app
-#   ./scripts/macapp.sh --install         # also copy it into /Applications
+#   ./scripts/macapp.sh --install         # also copy it into $APP_DIR
 #   ./scripts/macapp.sh --target <path>   # write to a custom dir instead
+#
+# Environment (install.sh sets these):
+#   APP_DIR        where --install puts it: /Applications when writable,
+#                  else ~/Applications
+#   PLY_SHIM_BIN   the installed `ply` the shim execs first
+#   SIGN_IDENTITY  the code-signing identity (PLY_CODESIGN_CERT wins;
+#                  default klugutils-codesign when it exists, else
+#                  ply-codesign; `-` signs ad hoc)
+#   KLUG_SCRATCH=1 a scratch HOME: ad-hoc signing, never /Applications
 #
 # Exit codes:
 #   0  success
@@ -85,6 +94,7 @@ fi
 #                             shim resolve at run-time.
 RESOLVED=""
 for candidate in \
+    "${PLY_SHIM_BIN:-}" \
     "$HOME/.local/bin/ply" \
     "/usr/local/bin/ply" \
     "$REPO_ROOT/target/release/ply" \
@@ -192,11 +202,24 @@ touch "$APP"
 # grants persist across rebuilds (mirrors what install.sh does for the
 # loose binaries). Skipped silently if the cert isn't around — see
 # docs/CODE_SIGNING.md for the one-time setup.
+SCRATCH="${KLUG_SCRATCH:-0}"
+has_identity() {
+    security find-identity -p codesigning -v 2>/dev/null | grep -q "\"$1\""
+}
 sign_app_for_tcc() {
-    local target="$1"
-    local cert="${PLY_CODESIGN_CERT:-ply-codesign}"
-    if ! security find-identity -p codesigning -v 2>/dev/null \
-            | grep -q "\"$cert\""; then
+    local target="$1" cert
+    if [[ "$SCRATCH" == "1" ]]; then
+        cert="-"
+    elif [[ -n "${PLY_CODESIGN_CERT:-}" ]]; then
+        cert="$PLY_CODESIGN_CERT"
+    elif [[ -n "${SIGN_IDENTITY:-}" ]]; then
+        cert="$SIGN_IDENTITY"
+    elif has_identity klugutils-codesign; then
+        cert="klugutils-codesign"
+    else
+        cert="ply-codesign"
+    fi
+    if [[ "$cert" != "-" ]] && ! has_identity "$cert"; then
         return
     fi
     if codesign --force --deep --sign "$cert" "$target" 2>/dev/null; then
@@ -210,7 +233,19 @@ sign_app_for_tcc "$APP"
 ok "built $APP"
 
 if [[ "$INSTALL" == "1" ]]; then
-    DEST="/Applications/Plyterm.app"
+    if [[ -z "${APP_DIR:-}" ]]; then
+        if [[ "$SCRATCH" != "1" && -w /Applications ]]; then
+            APP_DIR="/Applications"
+        else
+            APP_DIR="$HOME/Applications"
+        fi
+    fi
+    if [[ "$SCRATCH" == "1" && "$APP_DIR" == "/Applications" ]]; then
+        warn "KLUG_SCRATCH=1 never installs into /Applications"
+        exit 1
+    fi
+    mkdir -p "$APP_DIR"
+    DEST="$APP_DIR/Plyterm.app"
     info "installing to $DEST (will overwrite any existing Plyterm.app)"
     rm -rf "$DEST"
     cp -R "$APP" "$DEST"
@@ -224,7 +259,7 @@ if [[ "$INSTALL" == "1" ]]; then
 
 Launch options:
   - Spotlight / Launchpad: search for "Plyterm"
-  - Finder:                open /Applications/Plyterm.app
+  - Finder:                open $DEST
   - Drag $DEST onto the Dock to pin it
 
 The .app is a thin shim — it execs whatever \`ply\` is on PATH,

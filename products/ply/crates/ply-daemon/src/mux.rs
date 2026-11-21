@@ -743,6 +743,7 @@ impl Pane {
             cwd: pid.and_then(proc_cwd),
             process,
             idle,
+            started: own.and_then(proc_started),
         }
     }
 }
@@ -755,6 +756,9 @@ pub struct PaneStatus {
     pub cwd: Option<std::path::PathBuf>,
     pub process: String,
     pub idle: bool,
+    /// Unix seconds the pane's own process (its shell) started, from the
+    /// OS, so a hot-swap doesn't reset it: `ply daemon shells --before`.
+    pub started: Option<u64>,
 }
 
 /// Whether a process name is an interactive shell: the user's `$SHELL`
@@ -2039,6 +2043,49 @@ fn proc_name(pid: libc::pid_t) -> Option<String> {
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn proc_name(_pid: libc::pid_t) -> Option<String> {
+    None
+}
+
+/// When `pid` started, in Unix seconds.
+#[cfg(target_os = "macos")]
+fn proc_started(pid: libc::pid_t) -> Option<u64> {
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: `info` is ours and `size` its exact size; the kernel writes
+    // at most that much.
+    let n = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            &mut info as *mut _ as *mut libc::c_void,
+            size,
+        )
+    };
+    (n == size && info.pbi_start_tvsec > 0).then_some(info.pbi_start_tvsec)
+}
+
+#[cfg(target_os = "linux")]
+fn proc_started(pid: libc::pid_t) -> Option<u64> {
+    // Field 22 of /proc/<pid>/stat is the start in clock ticks since boot;
+    // the name before it (in parentheses) may hold spaces, so count from
+    // its closing one.
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after = &stat[stat.rfind(')')? + 1..];
+    let ticks: u64 = after.split_whitespace().nth(19)?.parse().ok()?;
+    let btime: u64 = std::fs::read_to_string("/proc/stat")
+        .ok()?
+        .lines()
+        .find_map(|l| l.strip_prefix("btime "))?
+        .trim()
+        .parse()
+        .ok()?;
+    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    (hz > 0).then(|| btime + ticks / hz as u64)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn proc_started(_pid: libc::pid_t) -> Option<u64> {
     None
 }
 

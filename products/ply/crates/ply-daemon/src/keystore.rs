@@ -74,48 +74,51 @@ impl Drop for Key {
     }
 }
 
+/// The plain account, for the user's real state.
+pub const ACCOUNT: &str = "db-key";
+
 /// The account a state directory's key is filed under: `db-key` for the
-/// default `~/.ply`, and `db-key-<12 hex of sha256(canonical dir)>` for any
-/// other (a `PLY_STATE_DIR`, a scratch HOME), so a scratch run can never
-/// read or overwrite the key the user's real state needs.
+/// user's real folder, `~/.ply` or (after a migrate) `~/.klugutils/data/ply`,
+/// and `db-key-<12 hex of sha256(canonical dir)>` for any other (a
+/// `PLY_STATE_DIR`, a scratch HOME, a `KLUG_HOME`), so a scratch run can
+/// never read or overwrite the key the user's real state needs. The real
+/// home is the password database's, never `$HOME`: the login keychain is
+/// per user, so a scratch HOME's ~/.ply must not get the real account.
+/// The migrate's `~/.ply` symlink resolves to the new folder, so both
+/// spellings give `db-key`. The rule is klug-paths', shared by every
+/// klugutils product that files its key by folder.
 pub fn account_for(state_dir: &Path) -> String {
-    use sha2::{Digest, Sha256};
-    let canon = std::fs::canonicalize(state_dir).unwrap_or_else(|_| state_dir.to_path_buf());
-    // The user's real home from the password database, not `$HOME`: the
-    // login keychain is per user, so a scratch HOME's ~/.ply must not get
-    // the account the real one uses.
-    let default = real_home()
-        .map(|h| h.join(".ply"))
-        .and_then(|d| std::fs::canonicalize(d).ok());
-    if std::env::var_os("PLY_STATE_DIR").is_none() && default.as_deref() == Some(canon.as_path()) {
-        return "db-key".into();
-    }
-    let digest = Sha256::digest(canon.as_os_str().as_encoded_bytes());
-    let hex: String = digest.iter().take(6).map(|b| format!("{b:02x}")).collect();
-    format!("db-key-{hex}")
+    account_in(&klug_paths::System, state_dir)
 }
 
-fn real_home() -> Option<PathBuf> {
-    use std::os::unix::ffi::OsStrExt;
-    let mut buf = vec![0 as libc::c_char; 4096];
-    let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
-    let mut out: *mut libc::passwd = std::ptr::null_mut();
-    // SAFETY: getpwuid_r fills `pw` with pointers into `buf`, both ours and
-    // alive for the whole call and the read of `pw_dir` after it.
-    let rc = unsafe {
-        libc::getpwuid_r(
-            libc::getuid(),
-            &mut pw,
-            buf.as_mut_ptr(),
-            buf.len(),
-            &mut out,
-        )
-    };
-    if rc != 0 || out.is_null() || pw.pw_dir.is_null() {
-        return None;
+/// [`account_for`] with the environment (and the password database's
+/// home) given.
+pub fn account_in(env: &dyn klug_paths::Env, state_dir: &Path) -> String {
+    klug_paths::key_account_in(
+        env,
+        klug_paths::Product::Ply,
+        ACCOUNT,
+        state_dir,
+        env.var_os("PLY_STATE_DIR").is_some(),
+    )
+}
+
+/// Which store a key for `state_dir` is kept in, and where, without
+/// creating anything: `plyd --key-account` (the installer's migrate
+/// asks before it moves a folder). The same choice as
+/// [`Keystore::from_env`].
+pub fn store_kind(state_dir: &Path) -> (&'static str, Option<PathBuf>) {
+    if cfg!(debug_assertions) {
+        let dir = std::env::var_os("PLY_TEST_KEYSTORE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| state_dir.join(".test-keystore"));
+        return ("test", Some(dir));
     }
-    let dir = unsafe { std::ffi::CStr::from_ptr(pw.pw_dir) };
-    Some(PathBuf::from(std::ffi::OsStr::from_bytes(dir.to_bytes())))
+    if cfg!(target_os = "macos") {
+        ("keychain", None)
+    } else {
+        ("secret-service", None)
+    }
 }
 
 /// What a read found.
@@ -328,37 +331,91 @@ mod tests {
         assert!(Key::from_hex("abc").is_none());
     }
 
-    #[test]
-    fn a_scratch_home_never_gets_the_real_account() {
-        // `$HOME` pointed elsewhere doesn't make its ~/.ply the real one.
+    use klug_paths::MapEnv;
+
+    /// A home standing in for the password database's, with the old and
+    /// the new real folders in it.
+    fn real_home() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
         let home = tempfile::tempdir().unwrap();
-        let ply = home.path().join(".ply");
-        std::fs::create_dir_all(&ply).unwrap();
-        assert_ne!(account_for(&ply), "db-key");
-        assert_eq!(
-            real_home()
-                .map(|h| h.join(".ply"))
-                .as_deref()
-                .map(account_for)
-                .as_deref(),
-            std::env::var_os("PLY_STATE_DIR")
-                .is_none()
-                .then_some("db-key")
-                .filter(|_| { real_home().is_some_and(|h| h.join(".ply").exists()) }),
-            "the real ~/.ply is the one account named plainly"
-        );
+        let old = home.path().join(".ply");
+        let new = home.path().join(".klugutils/data/ply");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+        (home, old, new)
     }
 
     #[test]
-    fn a_scratch_dir_never_gets_the_real_account() {
+    fn the_old_and_the_new_real_folder_both_get_db_key() {
+        let (home, old, new) = real_home();
+        let env = MapEnv::new()
+            .with_var("HOME", home.path())
+            .with_passwd_home(home.path());
+        assert_eq!(account_in(&env, &old), "db-key");
+        assert_eq!(account_in(&env, &new), "db-key");
+    }
+
+    #[test]
+    fn the_migrate_symlink_keeps_db_key() {
+        // After `--migrate`: the folder lives in data/ply and ~/.ply links
+        // to it. Both spellings are the real store.
+        let home = tempfile::tempdir().unwrap();
+        let new = home.path().join(".klugutils/data/ply");
+        std::fs::create_dir_all(&new).unwrap();
+        let link = home.path().join(".ply");
+        std::os::unix::fs::symlink(&new, &link).unwrap();
+        let env = MapEnv::new().with_passwd_home(home.path());
+        assert_eq!(account_in(&env, &new), "db-key");
+        assert_eq!(account_in(&env, &link), "db-key");
+    }
+
+    #[test]
+    fn a_scratch_home_never_gets_the_real_account() {
+        // `$HOME` pointed elsewhere doesn't make its ~/.ply (or its new
+        // folder) the real one: only the password database's home does.
+        let (scratch, old, new) = real_home();
+        let real = tempfile::tempdir().unwrap();
+        let env = MapEnv::new()
+            .with_var("HOME", scratch.path())
+            .with_passwd_home(real.path());
+        for dir in [&old, &new] {
+            let a = account_in(&env, dir);
+            assert!(
+                a.starts_with("db-key-") && a.len() == "db-key-".len() + 12,
+                "{a}"
+            );
+        }
+        assert_ne!(account_in(&env, &old), account_in(&env, &new));
+    }
+
+    #[test]
+    fn an_override_never_gets_the_real_account() {
+        let (home, old, new) = real_home();
+        let env = MapEnv::new().with_passwd_home(home.path());
+        for var in ["PLY_STATE_DIR", "KLUG_HOME"] {
+            let env = env.clone().with_var(var, home.path());
+            assert_ne!(account_in(&env, &old), "db-key", "{var}");
+            assert_ne!(account_in(&env, &new), "db-key", "{var}");
+        }
+    }
+
+    #[test]
+    fn a_scratch_dirs_hash_is_the_one_it_always_had() {
+        // What 3.11 computed: sha256 of the canonical path's bytes, the
+        // first six bytes in hex. A changed hash would strand every
+        // scratch store's key.
+        use sha2::{Digest, Sha256};
         let dir = tempfile::tempdir().unwrap();
-        let a = account_for(dir.path());
-        assert!(
-            a.starts_with("db-key-") && a.len() == "db-key-".len() + 12,
-            "{a}"
+        let canon = std::fs::canonicalize(dir.path()).unwrap();
+        let digest = Sha256::digest(canon.as_os_str().as_encoded_bytes());
+        let hex: String = digest.iter().take(6).map(|b| format!("{b:02x}")).collect();
+        let env = MapEnv::new();
+        assert_eq!(account_in(&env, dir.path()), format!("db-key-{hex}"));
+        // And pinned, for a path that doesn't exist (taken as given).
+        assert_eq!(
+            account_in(&env, Path::new("/nonexistent/ply-state")),
+            "db-key-56543b531311"
         );
-        assert_ne!(a, "db-key");
         let other = tempfile::tempdir().unwrap();
-        assert_ne!(a, account_for(other.path()));
+        assert_ne!(account_in(&env, dir.path()), account_in(&env, other.path()));
     }
 }

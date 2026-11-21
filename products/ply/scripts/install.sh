@@ -12,6 +12,21 @@
 #             touched. Use this when ~/.ply/ is already set up and
 #             you just want fresher binaries on $PATH.
 #
+#   --migrate --upgrade, after moving ~/.ply to ~/.klugutils/data/ply
+#             (klug migrate runs it). It builds first, refuses when the
+#             state's Keychain account isn't the plain `db-key` (a
+#             PLY_STATE_DIR or XDG_DATA_HOME store), renames the folder
+#             while plyd runs (one rename(2): open files stay valid),
+#             leaves ~/.ply as a symlink to it for shells started before,
+#             installs, and hot-swaps plyd as --upgrade does: no shell
+#             ends, nothing is stopped. Then it checks the state opens
+#             with its key, the socket answers in the new folder and
+#             every shell from before is alive. Any failure puts the
+#             folder, the binaries and the daemon back and exits 1. Run
+#             again after a success, it is --upgrade.
+#             KLUG_MIGRATE_FAIL_AFTER=rename|install fails on purpose,
+#             for tests.
+#
 # Either way, an install never ends a running shell. The daemon (plyd)
 # owns every shell, so if plyd is unchanged only the plyterm window is
 # relaunched on the new build and every shell keeps running. If plyd
@@ -32,6 +47,15 @@
 #
 # Override targets:
 #   PREFIX=/usr/local        ./scripts/install.sh   # install to /usr/local/bin
+#   BIN_DIR=...              ./scripts/install.sh   # the bin dir itself (default $PREFIX/bin)
+#   APP_DIR=...              ./scripts/install.sh   # where Plyterm.app goes (default
+#                                                   # /Applications when writable, else ~/Applications)
+#   SIGN_IDENTITY=...        ./scripts/install.sh   # code-signing identity (default
+#                                                   # klugutils-codesign when it exists, else
+#                                                   # pyre-codesign / ply-codesign); PLY_CODESIGN_CERT wins
+#   KLUG_SCRATCH=1           ./scripts/install.sh   # a scratch HOME: ad-hoc signing, no
+#                                                   # certificate, nothing in /Applications, no
+#                                                   # window relaunch; bin and app dirs from HOME
 #   PLY_CONFIG_DIR=...      ./scripts/install.sh   # use a different config dir
 #   SKIP_BUILD=1             ./scripts/install.sh   # reuse existing target/release/*
 #   PLY_BIN=./bundle        ./scripts/install.sh --upgrade   # release-tarball flow
@@ -48,6 +72,7 @@ MODE="full"
 for arg in "$@"; do
     case "$arg" in
         --upgrade) MODE="upgrade" ;;
+        --migrate) MODE="migrate" ;;
         --full)    MODE="full" ;;
         -h|--help)
             sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'
@@ -64,8 +89,37 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
 PREFIX="${PREFIX:-$HOME/.local}"
-BIN_DIR="$PREFIX/bin"
-CONFIG_DIR="${PLY_CONFIG_DIR:-$HOME/.ply}"
+BIN_DIR="${BIN_DIR:-$PREFIX/bin}"
+
+# KLUG_SCRATCH=1: an install into a scratch HOME (klug's and this repo's
+# migrate tests). Ad-hoc signing, no certificate made, nothing in
+# /Applications, and no window relaunched: the windows on this Mac are
+# the user's, whatever HOME says.
+SCRATCH="${KLUG_SCRATCH:-0}"
+
+# Ply's folder: ~/.klugutils/data/ply once it exists (klug migrate), else
+# ~/.ply; the same rule as ply's own (ply_config::paths). A new install on
+# a Mac already laid out by klug (~/.klugutils/data exists) starts there.
+KLUG_ROOT="${KLUG_HOME:-$HOME/.klugutils}"
+NEW_DIR="$KLUG_ROOT/data/ply"
+OLD_DIR="$HOME/.ply"
+if [[ -d "$NEW_DIR" ]] || { [[ -d "$KLUG_ROOT/data" ]] && [[ ! -e "$OLD_DIR" ]]; }; then
+    PLY_HOME_DIR="$NEW_DIR"
+else
+    PLY_HOME_DIR="$OLD_DIR"
+fi
+CONFIG_DIR="${PLY_CONFIG_DIR:-$PLY_HOME_DIR}"
+
+# Where Plyterm.app goes: /Applications when this user can write there,
+# else ~/Applications (a managed Mac). A scratch install never uses
+# /Applications.
+if [[ -z "${APP_DIR:-}" ]]; then
+    if [[ "$SCRATCH" != "1" && -w /Applications ]]; then
+        APP_DIR="/Applications"
+    else
+        APP_DIR="$HOME/Applications"
+    fi
+fi
 
 BINS=(ply plyd ply-ai)
 
@@ -73,6 +127,291 @@ bold() { printf '\033[1m%s\033[0m\n' "$*"; }
 info() { printf '\033[36m▸\033[0m %s\n' "$*"; }
 ok()   { printf '\033[32m✓\033[0m %s\n' "$*"; }
 warn() { printf '\033[33m⚠\033[0m %s\n' "$*" >&2; }
+
+# Daemon bookkeeping, defined before anything is built or moved: a
+# failed --migrate puts things back from an EXIT trap, at any step.
+
+# The plyd release installed last time, read before this install writes
+# its own: it is what a daemon started since then is running.
+PLYD_VERSION_FILE="$BIN_DIR/.plyd.version"
+PREV_PLYD_VERSION="$(cat "$PLYD_VERSION_FILE" 2>/dev/null || true)"
+
+# Daemons that were running when a different plyd was installed
+# (`note_stale_daemons`).
+STALE_DAEMONS="$BIN_DIR/.plyd.stale-pids"
+
+# Every running plyd, by pid. macOS pgrep (and pkill) leave out the
+# caller's own ancestors, and a shell in a plyterm pane has plyd above
+# it: run from there, `pgrep -x plyd` found nothing, so the installer
+# thought no daemon was running, skipped the swap and said the daemon
+# was unchanged — while the daemon swapped itself on the new window's
+# handshake. `-a` puts the ancestors back. Linux pgrep never drops
+# them, and its `-a` means something else.
+#
+# A scratch install counts only daemons running its own $BIN_DIR/plyd:
+# the user's plyd is on this Mac too, and its pid must not even be
+# written into a scratch folder's bookkeeping.
+plyd_pids() {
+    local all pid
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+        all="$(pgrep -a -x plyd 2>/dev/null || true)"
+    else
+        all="$(pgrep -x plyd 2>/dev/null || true)"
+    fi
+    if [[ "$SCRATCH" != "1" ]]; then
+        [[ -z "$all" ]] || printf '%s\n' "$all"
+        return 0
+    fi
+    for pid in $all; do
+        [[ "$(ps -o comm= -p "$pid" 2>/dev/null || true)" == "$BIN_DIR/plyd" ]] && printf '%s\n' "$pid"
+    done
+    return 0
+}
+
+# The daemons running the installed binary, one pid per line. Only these
+# are ever swapped: a leftover test plyd from `target/debug` (integration
+# tests spawn them) must not make the user's one look like one of several.
+installed_daemons() {
+    local pid exe
+    for pid in $(plyd_pids); do
+        exe="$(ps -o comm= -p "$pid" 2>/dev/null || true)"
+        [[ "$exe" == "$BIN_DIR/plyd" ]] && printf '%s\n' "$pid"
+    done
+    return 0
+}
+
+# The processes plyd started, by pid: every pane's shell (or command).
+# `-a` as in `plyd_pids`: run from a pane, this shell is one of them.
+daemon_children() {
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+        pgrep -a -P "$1" 2>/dev/null || true
+    else
+        pgrep -P "$1" 2>/dev/null || true
+    fi
+}
+
+# Every running window, the same way. The window that started plyd is
+# its parent, and so an ancestor of every shell in a pane: after a cold
+# start, `pgrep -x ply` from inside plyterm missed it, and the install
+# said nothing about the window and never relaunched it.
+ply_pids() {
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+        pgrep -a -x ply 2>/dev/null || true
+    else
+        pgrep -x ply 2>/dev/null || true
+    fi
+}
+
+# 2.0.0 is the first plyd release that hot-swaps on SIGUSR1; a 1.x plyd
+# treats SIGUSR1 as fatal (default action: terminate) and dies instead
+# of swapping. SIGUSR1 is only ever sent to a daemon known to be at
+# least this.
+HOTSWAP_SINCE="2.0.0"
+
+# `a >= b` for dotted versions (numeric per field; a pre-release suffix
+# like `-rc1` is ignored, so it counts as its release).
+version_ge() {
+    local IFS=. i
+    local -a a b
+    read -r -a a <<< "${1%%-*}"
+    read -r -a b <<< "${2%%-*}"
+    for i in 0 1 2; do
+        local x="${a[i]:-0}" y="${b[i]:-0}"
+        [[ "$x" =~ ^[0-9]+$ && "$y" =~ ^[0-9]+$ ]] || return 1
+        if (( 10#$x > 10#$y )); then return 0; fi
+        if (( 10#$x < 10#$y )); then return 1; fi
+    done
+    return 0
+}
+
+# Where plyd keeps its socket, and the swap-status file next to it. The
+# same lookup as plyd's own (`ply_config::paths::run_dir`): the run folder
+# moves with ply's folder.
+ply_runtime_dir() {
+    if [[ -n "${XDG_RUNTIME_DIR:-}" ]]; then
+        printf '%s\n' "$XDG_RUNTIME_DIR/ply"
+    elif [[ -d "$NEW_DIR" ]]; then
+        printf '%s\n' "$NEW_DIR/run"
+    elif [[ -n "${HOME:-}" ]]; then
+        printf '%s\n' "$HOME/.ply/run"
+    else
+        printf '%s\n' "/tmp/ply-${USER:-anon}"
+    fi
+}
+
+# Run "$@" for at most $1 seconds; its output on stdout, and 124 if it
+# had to be stopped. macOS has no timeout(1).
+run_with_timeout() {
+    local secs="$1" out p i=0 rc
+    shift
+    out="$(mktemp)"
+    "$@" >"$out" 2>&1 &
+    p=$!
+    while kill -0 "$p" 2>/dev/null && (( i < secs * 10 )); do
+        sleep 0.1
+        i=$((i + 1))
+    done
+    if kill -0 "$p" 2>/dev/null; then
+        kill "$p" 2>/dev/null
+        wait "$p" 2>/dev/null
+        cat "$out"
+        echo "no answer within ${secs}s"
+        rm -f "$out"
+        return 124
+    fi
+    wait "$p"
+    rc=$?
+    cat "$out"
+    rm -f "$out"
+    return "$rc"
+}
+
+# Before a swap: the new plyd must read the session state's key itself.
+# A new build is a new binary to the keychain, so its first read brings
+# up macOS's prompt for it — here, in the foreground, where the user can
+# answer it (Always Allow), never in a daemon with every shell waiting.
+# The swap then hands the key over anyway; this is what lets the next
+# cold start open the state. A build that can't read it isn't swapped in.
+check_new_build_key() {
+    local out
+    info "checking the new plyd can read the session state's key (macOS may ask once: Always Allow)…"
+    if out="$(run_with_timeout 120 "$BIN_DIR/plyd" --check-key)"; then
+        ok "$out"
+        return 0
+    fi
+    warn "the new plyd can't read the session state's key: ${out#plyd: }"
+    warn "the daemon was left on the old build, with every shell, layout and the state as they were"
+    return 1
+}
+
+# `pid` runs the installed build (it swapped, or the build it runs was
+# put back): no longer one to hold back for.
+unmark_stale() {
+    [[ -f "$STALE_DAEMONS" ]] || return 0
+    grep -vx "$1" "$STALE_DAEMONS" > "$STALE_DAEMONS.tmp" || true
+    if [[ -s "$STALE_DAEMONS.tmp" ]]; then
+        mv "$STALE_DAEMONS.tmp" "$STALE_DAEMONS"
+    else
+        rm -f "$STALE_DAEMONS.tmp" "$STALE_DAEMONS"
+    fi
+}
+
+# Put the binaries installed before this run back, so what is installed
+# is what the daemon runs: left in place, the new `ply` meeting the old
+# daemon would have it swap itself without the checks above. Returns 1
+# when there is no previous build to put back.
+restore_previous_build() {
+    local b
+    for b in "${BINS[@]}"; do
+        [[ -x "$BIN_DIR/.$b.prev" ]] || return 1
+    done
+    for b in "${BINS[@]}"; do
+        cp -p "$BIN_DIR/.$b.prev" "$BIN_DIR/.$b.back" && mv -f "$BIN_DIR/.$b.back" "$BIN_DIR/$b"
+        # The next install must see this build as changed again.
+        rm -f "$BIN_DIR/.$b.sha256"
+    done
+    printf '%s\n' "$PREV_PLYD_VERSION" > "$PLYD_VERSION_FILE"
+}
+
+# The swap went through but the new image couldn't open the state: put
+# the previous build back (all three binaries) and swap the daemon onto
+# it. Returns 0 when the daemon is on the previous build again.
+swap_back() {
+    local pid="$1" dir="$2" status i=0
+    if ! restore_previous_build; then
+        warn "no previous build to go back to; the daemon stays on this one, locked"
+        return 1
+    fi
+    rm -f "$dir/swap-status"
+    kill -USR1 "$pid" 2>/dev/null || return 1
+    while [[ ! -s "$dir/swap-status" && "$i" -lt 150 ]]; do
+        sleep 0.1
+        i=$((i + 1))
+    done
+    status="$(head -1 "$dir/swap-status" 2>/dev/null || true)"
+    [[ "$status" == ok\ * ]]
+}
+
+# Swap the running daemon onto the plyd just installed, keeping every
+# shell. Only when that is known to be safe: exactly one plyd, running
+# the installed binary, started since the last install (so it runs the
+# version that install recorded), and that version hot-swaps. Anything
+# else returns 1 and the caller falls back to "restart when ready".
+# On success the daemon is no longer stale.
+#
+# Under --migrate the folder has to go back before the build does, so
+# this never puts the previous build back itself there: a key the new
+# build can't read returns 1, and a state the new daemon couldn't open
+# returns 3 (swapped, and to be swapped back), for the migrate's
+# rollback.
+hot_swap_daemon() {
+    local running pid dir status i=0
+    [[ -n "$PREV_PLYD_VERSION" ]] || return 1
+    version_ge "$PREV_PLYD_VERSION" "$HOTSWAP_SINCE" || return 1
+    running="$(installed_daemons)"
+    [[ -n "$running" && "$(printf '%s\n' "$running" | wc -l | tr -d ' ')" == "1" ]] || return 1
+    pid="$running"
+    if printf '%s\n' "$PREV_STALE_PIDS" | grep -qx "$pid"; then
+        return 1   # running something older than the last install
+    fi
+    if ! check_new_build_key; then
+        [[ "$MODE" == "migrate" ]] && return 1
+        if restore_previous_build; then
+            unmark_stale "$pid"
+            warn "this build was not installed: the previous one is back in $BIN_DIR"
+            warn "run the installer again where you can answer the keychain prompt"
+            return 2
+        fi
+        return 1
+    fi
+    dir="$(ply_runtime_dir)"
+    rm -f "$dir/swap-status"
+    info "switching the running daemon (pid $pid) to the new build in place…"
+    kill -USR1 "$pid" 2>/dev/null || return 1
+    # The new image writes `ok <version>` once every pane is adopted; the
+    # old one writes `failed <why>` if it refused and is still serving.
+    while [[ ! -s "$dir/swap-status" && "$i" -lt 150 ]]; do
+        sleep 0.1
+        i=$((i + 1))
+    done
+    status="$(head -1 "$dir/swap-status" 2>/dev/null || true)"
+    case "$status" in
+        ok\ *)
+            ok "daemon is now plyd ${status#ok }, same pid; every shell kept running"
+            unmark_stale "$pid"
+            # Safe now that the daemon is this build: a client of another
+            # version would start the upgrade path. The old image handed
+            # the key over, so the state should be open; if it isn't, the
+            # previous build had it open, so go back to that.
+            if "$BIN_DIR/ply" store status 2>/dev/null | grep -q '^state: locked'; then
+                warn "the new daemon couldn't open the session state:"
+                "$BIN_DIR/ply" store status 2>/dev/null | head -1 >&2 || true
+                [[ "$MODE" == "migrate" ]] && return 3
+                if swap_back "$pid" "$dir"; then
+                    unmark_stale "$pid"
+                    warn "switched back to plyd $PREV_PLYD_VERSION; every shell, layout and the state are as they were"
+                    warn "this build is not installed; the previous one is back in $BIN_DIR"
+                    return 2
+                fi
+                warn "nothing is being saved until  ply store unlock"
+            fi
+            return 0
+            ;;
+        failed\ *)
+            warn "the daemon declined the switch: ${status#failed }"
+            warn "it is still running the old build, with every shell"
+            return 1
+            ;;
+        *)
+            if kill -0 "$pid" 2>/dev/null; then
+                warn "the daemon didn't report back on the switch within 15s"
+            else
+                warn "the daemon (pid $pid) is gone — reopen plyterm; sessions return from disk"
+            fi
+            return 1
+            ;;
+    esac
+}
 
 # 1. Locate or build the binaries. Priority: PLY_BIN → existing
 # target/release/* → fresh cargo build (unless SKIP_BUILD=1).
@@ -122,6 +461,252 @@ for b in "${BINS[@]}"; do
     fi
 done
 
+# 1b. --migrate: move ~/.ply to ~/.klugutils/data/ply under a running plyd.
+#
+# Nothing is stopped. The move is one rename(2) on one filesystem, so
+# every file plyd and the shells have open stays valid, and ~/.ply is
+# left as a symlink to the new folder: shells started before hold
+# ~/.ply paths (ZDOTDIR, PLY_SHELL_INTEGRATION) and keep working. The
+# install and the hot-swap below are --upgrade's; the new plyd then
+# resolves everything to the new folder. Any failure from the move on
+# puts the folder, the binaries and the daemon back (migrate_on_exit).
+MIGRATING=0         # the folder was moved by this run
+INSTALLED=0         # the new binaries are in $BIN_DIR
+SWAPPED=0           # the running plyd was swapped onto them
+SWAP_PID=""         # that plyd
+SHELLS_BEFORE=""    # its children (every pane's process) before the move
+MIGRATE_AT=""       # Unix seconds of the move
+MIGRATE_MADE=""     # the topmost folder the move had to create
+MIGRATE_OLD_ACCOUNT=""  # a scratch store's hashed account, re-filed after
+REFILED_KEY=""      # the scratch test-keystore copy made for the new account
+MIGRATE_DONE=0
+
+dev_of() {
+    if [[ "$(uname -s)" == "Darwin" ]]; then stat -f %d "$1"; else stat -c %d "$1"; fi
+}
+
+canon_dir() {
+    (cd -P "$1" 2>/dev/null && pwd)
+}
+
+migrate_refuse() {
+    warn "--migrate: $*"
+    warn "nothing was changed"
+    exit 1
+}
+
+# Everything that has to hold before anything is touched.
+migrate_preflight() {
+    if [[ -n "${PLY_STATE_DIR:-}" || -n "${XDG_DATA_HOME:-}" ]]; then
+        migrate_refuse "the session state isn't in ~/.ply (PLY_STATE_DIR or XDG_DATA_HOME is set); its key's Keychain account is a hashed one, which a move would strand"
+    fi
+    if [[ -L "$OLD_DIR" || ! -e "$OLD_DIR" ]]; then
+        if [[ -d "$NEW_DIR" ]]; then
+            info "ply's folder is already $NEW_DIR: nothing to move, upgrading"
+            MODE="upgrade"
+            return 0
+        fi
+        if [[ ! -L "$OLD_DIR" ]]; then
+            info "there is no $OLD_DIR to move: upgrading"
+            MODE="upgrade"
+            return 0
+        fi
+        migrate_refuse "$OLD_DIR is a symlink, but $NEW_DIR isn't a folder"
+    fi
+    [[ -d "$OLD_DIR" ]] || migrate_refuse "$OLD_DIR isn't a folder"
+    if [[ -e "$NEW_DIR" || -L "$NEW_DIR" ]]; then
+        migrate_refuse "both $OLD_DIR and $NEW_DIR exist; move one of them aside by hand first"
+    fi
+    # One filesystem, or `mv` would copy instead of rename: plyd's open
+    # files would then point at the old copy.
+    local anc
+    anc="$(dirname "$NEW_DIR")"
+    while [[ ! -e "$anc" ]]; do anc="$(dirname "$anc")"; done
+    if [[ "$(dev_of "$OLD_DIR")" != "$(dev_of "$anc")" ]]; then
+        migrate_refuse "$NEW_DIR would be on another filesystem than $OLD_DIR; the move has to be a rename"
+    fi
+    # The key: the real ~/.ply's is filed under `db-key`, and so is the
+    # new folder's (klug-paths' rule; the symlink resolves to it). Any
+    # other account is a hash of the folder's path, which the move
+    # changes: refused, but in a scratch install on a debug build, whose
+    # keys are files in the folder itself and are re-filed after the move.
+    local out account kind
+    out="$("$SOURCE_DIR/plyd" --key-account "$OLD_DIR")" \
+        || migrate_refuse "the new plyd couldn't say which account the state's key is under"
+    account="$(awk '$1 == "account" {print $2}' <<<"$out")"
+    kind="$(awk '$1 == "keystore" {print $2}' <<<"$out")"
+    if [[ "$account" != "db-key" ]]; then
+        if [[ "$SCRATCH" == "1" && "$kind" == "test" ]]; then
+            MIGRATE_OLD_ACCOUNT="$account"
+        else
+            migrate_refuse "the state's key is filed under $account, not db-key: this isn't your real ~/.ply (a scratch HOME, or KLUG_HOME set), and the move would strand the key"
+        fi
+    fi
+    # The running daemon has to switch builds in place: nothing is ever
+    # stopped, and the folder goes back only onto a build that can.
+    local running pid b
+    running="$(installed_daemons)"
+    if [[ -n "$running" ]]; then
+        if [[ "$(printf '%s\n' "$running" | wc -l | tr -d ' ')" != "1" ]]; then
+            migrate_refuse "more than one plyd runs $BIN_DIR/plyd"
+        fi
+        pid="$running"
+        if [[ -z "$PREV_PLYD_VERSION" ]] || ! version_ge "$PREV_PLYD_VERSION" "$HOTSWAP_SINCE" \
+            || grep -qx "$pid" "$STALE_DAEMONS" 2>/dev/null; then
+            migrate_refuse "the running plyd (pid $pid) can't switch to a new build in place; run --upgrade, type \`restart now\` in the palette when ready, then --migrate"
+        fi
+        for b in "${BINS[@]}"; do
+            [[ -x "$BIN_DIR/$b" ]] || migrate_refuse "no installed $BIN_DIR/$b to go back to if the move fails"
+        done
+    fi
+    return 0
+}
+
+migrate_fail() {
+    warn "--migrate failed: $*"
+    exit 1   # migrate_on_exit puts everything back
+}
+
+# Rename the folder, leave the symlink, re-file a scratch key.
+migrate_move() {
+    if [[ ! -d "$KLUG_ROOT" ]]; then
+        MIGRATE_MADE="$KLUG_ROOT"
+    elif [[ ! -d "$KLUG_ROOT/data" ]]; then
+        MIGRATE_MADE="$KLUG_ROOT/data"
+    fi
+    if [[ -n "$MIGRATE_MADE" ]]; then
+        mkdir -p "$KLUG_ROOT/data"
+        chmod 700 "$MIGRATE_MADE" "$KLUG_ROOT/data"
+    fi
+    SWAP_PID="$(installed_daemons)"
+    if [[ -n "$SWAP_PID" ]]; then
+        SHELLS_BEFORE="$(daemon_children "$SWAP_PID" | tr '\n' ' ')"
+    fi
+    MIGRATE_AT="$(date +%s)"
+    [[ ! -e "$NEW_DIR" && ! -L "$NEW_DIR" ]] || migrate_fail "$NEW_DIR appeared"
+    info "moving $OLD_DIR to $NEW_DIR (plyd keeps running; its open files stay valid)…"
+    mv "$OLD_DIR" "$NEW_DIR" || migrate_fail "couldn't rename $OLD_DIR to $NEW_DIR"
+    MIGRATING=1
+    if [[ "${KLUG_MIGRATE_FAIL_AFTER:-}" == "rename" ]]; then
+        migrate_fail "KLUG_MIGRATE_FAIL_AFTER=rename"
+    fi
+    ln -s "$NEW_DIR" "$OLD_DIR" || migrate_fail "couldn't link $OLD_DIR to $NEW_DIR"
+    ok "moved $OLD_DIR to $NEW_DIR; $OLD_DIR links to it for the shells already running"
+    if [[ -n "$MIGRATE_OLD_ACCOUNT" ]]; then
+        local out account store from
+        out="$("$SOURCE_DIR/plyd" --key-account "$NEW_DIR")" \
+            || migrate_fail "the new plyd couldn't name the new folder's account"
+        account="$(awk '$1 == "account" {print $2}' <<<"$out")"
+        store="$(awk '$1 == "keystore" {print $3}' <<<"$out")"
+        from="$store/$MIGRATE_OLD_ACCOUNT"
+        if [[ -n "$account" && "$account" != "$MIGRATE_OLD_ACCOUNT" && -f "$from" && ! -e "$store/$account" ]]; then
+            cp -p "$from" "$store/$account" || migrate_fail "couldn't re-file the scratch key"
+            REFILED_KEY="$store/$account"
+            info "scratch: the test key is re-filed from $MIGRATE_OLD_ACCOUNT to $account"
+        fi
+    fi
+    # When the move happened, for klug's cleanup: it removes the symlink
+    # once no shell from before then is alive (ply daemon shells --before).
+    (umask 077 && printf '%s\n' "$MIGRATE_AT" > "$NEW_DIR/migrated-at") \
+        || migrate_fail "couldn't write $NEW_DIR/migrated-at"
+}
+
+# After the install: swap plyd onto the new build, then check the state
+# opens with its key, the socket answers in the new folder and every
+# shell from before the move is alive.
+migrate_switch_and_check() {
+    local rc=0 out sock st db p ppid n
+    if [[ -n "$SWAP_PID" ]]; then
+        hot_swap_daemon && rc=0 || rc=$?
+        case "$rc" in
+            0) SWAPPED=1 ;;
+            3) SWAPPED=1; migrate_fail "the new plyd couldn't open the session state in $NEW_DIR" ;;
+            *) migrate_fail "plyd (pid $SWAP_PID) didn't switch to the new build" ;;
+        esac
+    else
+        info "no plyd is running; the next one starts in $NEW_DIR"
+    fi
+    if [[ "${KLUG_MIGRATE_FAIL_AFTER:-}" == "install" ]]; then
+        migrate_fail "KLUG_MIGRATE_FAIL_AFTER=install"
+    fi
+    if ! out="$(run_with_timeout 120 "$BIN_DIR/plyd" --check-key)"; then
+        migrate_fail "the state in $NEW_DIR doesn't open with its key: ${out#plyd: }"
+    fi
+    ok "$out"
+    [[ -n "$SWAP_PID" ]] || return 0
+    sock="$(ply_runtime_dir)/sock"
+    [[ -S "$sock" ]] || migrate_fail "no socket at $sock"
+    if [[ -z "${XDG_RUNTIME_DIR:-}" && "$(canon_dir "$(dirname "$sock")")" != "$(canon_dir "$NEW_DIR")/run" ]]; then
+        migrate_fail "the socket isn't in $NEW_DIR/run: $sock"
+    fi
+    st="$("$BIN_DIR/ply" store status --json 2>&1)" || migrate_fail "plyd doesn't answer at $sock: $st"
+    [[ "$st" == *'"state":"open"'* ]] || migrate_fail "the state isn't open after the switch: $st"
+    db="$(grep -o '"db":"[^"]*"' <<<"$st" | head -1 | cut -d'"' -f4)"
+    if [[ "$(canon_dir "$(dirname "$db")")" != "$(canon_dir "$NEW_DIR")" ]]; then
+        migrate_fail "plyd has the state open from $db, not from $NEW_DIR"
+    fi
+    ok "plyd answers at $sock with the state open from $NEW_DIR"
+    n=0
+    for p in $SHELLS_BEFORE; do
+        ppid="$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')"
+        [[ "$ppid" == "$SWAP_PID" ]] || migrate_fail "pane process $p from before the move is gone"
+        n=$((n + 1))
+    done
+    ok "plyd (pid $SWAP_PID) kept all $n of its shells from before the move"
+}
+
+# EXIT trap of a migrate: unless it finished, put back what it changed,
+# in the order that leaves plyd consistent: the folder first, so the
+# build swapped back in resolves ~/.ply again.
+migrate_on_exit() {
+    local rc=$?
+    trap - EXIT
+    if [[ "$MIGRATE_DONE" == "1" ]]; then
+        exit "$rc"
+    fi
+    set +e
+    if [[ "$MIGRATING" == "1" || "$INSTALLED" == "1" ]]; then
+        warn "putting everything back as it was…"
+    fi
+    [[ -n "$REFILED_KEY" ]] && rm -f "$REFILED_KEY"
+    if [[ "$MIGRATING" == "1" ]]; then
+        rm -f "$NEW_DIR/migrated-at"
+        [[ -L "$OLD_DIR" ]] && rm -f "$OLD_DIR"
+        if [[ ! -e "$OLD_DIR" ]] && mv "$NEW_DIR" "$OLD_DIR"; then
+            ok "$OLD_DIR is back where it was"
+        else
+            warn "couldn't move $NEW_DIR back to $OLD_DIR: do that by hand"
+        fi
+    fi
+    if [[ -n "$MIGRATE_MADE" ]]; then
+        rmdir "$KLUG_ROOT/data" 2>/dev/null
+        [[ "$MIGRATE_MADE" == "$KLUG_ROOT" ]] && rmdir "$KLUG_ROOT" 2>/dev/null
+    fi
+    if [[ "$SWAPPED" == "1" ]]; then
+        if swap_back "$SWAP_PID" "$(ply_runtime_dir)"; then
+            unmark_stale "$SWAP_PID"
+            ok "plyd (pid $SWAP_PID) is back on plyd $PREV_PLYD_VERSION, every shell kept; the previous build is in $BIN_DIR"
+        else
+            warn "plyd (pid $SWAP_PID) didn't switch back; its shells are still running"
+        fi
+    elif [[ "$INSTALLED" == "1" ]]; then
+        if restore_previous_build; then
+            ok "the previous build is back in $BIN_DIR"
+        else
+            warn "there was no previous build to put back in $BIN_DIR"
+        fi
+    fi
+    exit 1
+}
+
+if [[ "$MODE" == "migrate" ]]; then
+    migrate_preflight
+fi
+if [[ "$MODE" == "migrate" ]]; then
+    trap migrate_on_exit EXIT
+    migrate_move
+fi
+
 # 2. Install binaries. Retire the pre-1.2 names (pyre / pyred / pyre-ai)
 # so two daemons never fight over the state file; the old daemon itself
 # is stopped by the first `ply` launch, which also moves ~/.pyre to ~/.ply.
@@ -131,7 +716,7 @@ for old in pyre pyred pyre-ai; do
         rm -f "$BIN_DIR/$old" && info "removed old $BIN_DIR/$old (renamed to plyterm)"
     fi
 done
-if [[ -d /Applications/Pyre.app ]]; then
+if [[ "$SCRATCH" != "1" && -d /Applications/Pyre.app ]]; then
     rm -rf /Applications/Pyre.app && info "removed /Applications/Pyre.app (now Plyterm.app)"
 fi
 
@@ -147,11 +732,6 @@ binary_changed() {
     old="$(cat "$sidecar" 2>/dev/null)" || return 0
     [[ "$new" != "$old" ]]
 }
-
-# The plyd release installed last time, read before this install writes
-# its own: it is what a daemon started since then is running.
-PLYD_VERSION_FILE="$BIN_DIR/.plyd.version"
-PREV_PLYD_VERSION="$(cat "$PLYD_VERSION_FILE" 2>/dev/null || true)"
 
 PLY_CHANGED=0
 PLYD_CHANGED=0
@@ -191,40 +771,13 @@ for b in "${BINS[@]}"; do
         ok "installed $BIN_DIR/$b (unchanged)"
     fi
 done
-
-# Every running plyd, by pid. macOS pgrep (and pkill) leave out the
-# caller's own ancestors, and a shell in a plyterm pane has plyd above
-# it: run from there, `pgrep -x plyd` found nothing, so the installer
-# thought no daemon was running, skipped the swap and said the daemon
-# was unchanged — while the daemon swapped itself on the new window's
-# handshake. `-a` puts the ancestors back. Linux pgrep never drops
-# them, and its `-a` means something else.
-plyd_pids() {
-    if [[ "$(uname -s)" == "Darwin" ]]; then
-        pgrep -a -x plyd 2>/dev/null || true
-    else
-        pgrep -x plyd 2>/dev/null || true
-    fi
-}
-
-# Every running window, the same way. The window that started plyd is
-# its parent, and so an ancestor of every shell in a pane: after a cold
-# start, `pgrep -x ply` from inside plyterm missed it, and the install
-# said nothing about the window and never relaunched it.
-ply_pids() {
-    if [[ "$(uname -s)" == "Darwin" ]]; then
-        pgrep -a -x ply 2>/dev/null || true
-    else
-        pgrep -x ply 2>/dev/null || true
-    fi
-}
+INSTALLED=1
 
 # A plyd that was running when a different plyd was installed keeps
 # running the old code until it restarts, and the *next* install may
 # find plyd unchanged against its record. Remember those daemons by pid
 # (pruning any that have since gone) so a later install still treats
 # the running daemon as old and doesn't relaunch a window onto it.
-STALE_DAEMONS="$BIN_DIR/.plyd.stale-pids"
 note_stale_daemons() {
     local running pid keep=""
     running="$(plyd_pids)"
@@ -351,32 +904,53 @@ EOF
     fi
 }
 
+has_identity() {
+    security find-identity -p codesigning -v 2>/dev/null | grep -q "\"$1\""
+}
+
+# The identity to sign with: PLY_CODESIGN_CERT (ply's own knob), else
+# SIGN_IDENTITY (klug's, for every product), else `klugutils-codesign`
+# when it exists (the one certificate klug makes), else today's: a
+# `pyre-codesign` from a pre-1.2 install (no new trust prompt, TCC
+# grants carry over), else `ply-codesign`. A scratch install signs
+# ad hoc (`-`).
+signing_identity() {
+    if [[ "$SCRATCH" == "1" ]]; then echo "-"; return; fi
+    if [[ -n "${PLY_CODESIGN_CERT:-}" ]]; then echo "$PLY_CODESIGN_CERT"; return; fi
+    if [[ -n "${SIGN_IDENTITY:-}" ]]; then echo "$SIGN_IDENTITY"; return; fi
+    if has_identity klugutils-codesign; then echo "klugutils-codesign"; return; fi
+    if has_identity pyre-codesign; then echo "pyre-codesign"; return; fi
+    echo "ply-codesign"
+}
+
 sign_for_tcc() {
     if [[ "$(uname -s)" != "Darwin" ]]; then return; fi
     if [[ "${PLY_SKIP_CODESIGN:-0}" == "1" ]]; then
         info "PLY_SKIP_CODESIGN=1 — skipping signing"
         return
     fi
-    # Default identity: keep using a `pyre-codesign` cert from a pre-1.2
-    # install when one exists (no new trust prompt, TCC grants carry
-    # over), else `ply-codesign`.
-    local default_cert="ply-codesign"
-    if security find-identity -p codesigning -v 2>/dev/null | grep -q '"pyre-codesign"'; then
-        default_cert="pyre-codesign"
+    local cert b
+    cert="$(signing_identity)"
+    if [[ "$cert" == "-" ]]; then
+        for b in "${BINS[@]}"; do
+            codesign --force --sign - "$BIN_DIR/$b" 2>/dev/null \
+                || warn "ad-hoc codesign failed for $BIN_DIR/$b"
+        done
+        ok "signed binaries ad hoc"
+        return
     fi
-    local cert="${PLY_CODESIGN_CERT:-$default_cert}"
-    if ! security find-identity -p codesigning -v 2>/dev/null \
-            | grep -q "\"$cert\""; then
+    if ! has_identity "$cert"; then
         # Only auto-create the default cert. If the user explicitly set
-        # PLY_CODESIGN_CERT to something else, assume they manage that
-        # cert themselves and don't surprise them with creation.
+        # PLY_CODESIGN_CERT or SIGN_IDENTITY to something else, assume
+        # they manage that cert themselves (klug makes klugutils-codesign)
+        # and don't surprise them with creation.
         if [[ "$cert" == "ply-codesign" ]]; then
             if ! create_codesign_cert "$cert"; then
                 return
             fi
         else
             info "no '$cert' code-signing identity in your login keychain"
-            info "(skipping signing — set PLY_CODESIGN_CERT or see docs/CODE_SIGNING.md)"
+            info "(skipping signing — set SIGN_IDENTITY / PLY_CODESIGN_CERT or see docs/CODE_SIGNING.md)"
             return
         fi
     fi
@@ -430,221 +1004,19 @@ maybe_install_macapp() {
         info "(rebuild it with \`iconutil -c icns assets/plyterm.iconset -o assets/plyterm.icns\`)"
         return
     fi
+    if [[ "$SCRATCH" == "1" && "$APP_DIR" == "/Applications" ]]; then
+        warn "KLUG_SCRATCH=1 never installs into /Applications — skipping Plyterm.app"
+        return
+    fi
     info "building Plyterm.app for the Dock + Launchpad…"
-    if "$REPO_ROOT/scripts/macapp.sh" --install >/dev/null 2>&1; then
-        ok "installed /Applications/Plyterm.app (drag onto Dock to pin)"
+    if PLY_SHIM_BIN="$BIN_DIR/ply" APP_DIR="$APP_DIR" KLUG_SCRATCH="$SCRATCH" \
+        SIGN_IDENTITY="$(signing_identity)" \
+        "$REPO_ROOT/scripts/macapp.sh" --install >/dev/null 2>&1; then
+        ok "installed $APP_DIR/Plyterm.app (drag onto Dock to pin)"
     else
         warn "Plyterm.app build/install failed — ply still works from CLI"
         warn "(run \`./scripts/macapp.sh\` directly for the error)"
     fi
-}
-
-# 2.0.0 is the first plyd release that hot-swaps on SIGUSR1; a 1.x plyd
-# treats SIGUSR1 as fatal (default action: terminate) and dies instead
-# of swapping. SIGUSR1 is only ever sent to a daemon known to be at
-# least this.
-HOTSWAP_SINCE="2.0.0"
-
-# `a >= b` for dotted versions (numeric per field; a pre-release suffix
-# like `-rc1` is ignored, so it counts as its release).
-version_ge() {
-    local IFS=. i
-    local -a a b
-    read -r -a a <<< "${1%%-*}"
-    read -r -a b <<< "${2%%-*}"
-    for i in 0 1 2; do
-        local x="${a[i]:-0}" y="${b[i]:-0}"
-        [[ "$x" =~ ^[0-9]+$ && "$y" =~ ^[0-9]+$ ]] || return 1
-        if (( 10#$x > 10#$y )); then return 0; fi
-        if (( 10#$x < 10#$y )); then return 1; fi
-    done
-    return 0
-}
-
-# Where plyd keeps its socket, and the swap-status file next to it. The
-# same lookup as plyd's own (`sock.rs`).
-ply_runtime_dir() {
-    if [[ -n "${XDG_RUNTIME_DIR:-}" ]]; then
-        printf '%s\n' "$XDG_RUNTIME_DIR/ply"
-    elif [[ -n "${HOME:-}" ]]; then
-        printf '%s\n' "$HOME/.ply/run"
-    else
-        printf '%s\n' "/tmp/ply-${USER:-anon}"
-    fi
-}
-
-# Run "$@" for at most $1 seconds; its output on stdout, and 124 if it
-# had to be stopped. macOS has no timeout(1).
-run_with_timeout() {
-    local secs="$1" out p i=0 rc
-    shift
-    out="$(mktemp)"
-    "$@" >"$out" 2>&1 &
-    p=$!
-    while kill -0 "$p" 2>/dev/null && (( i < secs * 10 )); do
-        sleep 0.1
-        i=$((i + 1))
-    done
-    if kill -0 "$p" 2>/dev/null; then
-        kill "$p" 2>/dev/null
-        wait "$p" 2>/dev/null
-        cat "$out"
-        echo "no answer within ${secs}s"
-        rm -f "$out"
-        return 124
-    fi
-    wait "$p"
-    rc=$?
-    cat "$out"
-    rm -f "$out"
-    return "$rc"
-}
-
-# Before a swap: the new plyd must read the session state's key itself.
-# A new build is a new binary to the keychain, so its first read brings
-# up macOS's prompt for it — here, in the foreground, where the user can
-# answer it (Always Allow), never in a daemon with every shell waiting.
-# The swap then hands the key over anyway; this is what lets the next
-# cold start open the state. A build that can't read it isn't swapped in.
-check_new_build_key() {
-    local out
-    info "checking the new plyd can read the session state's key (macOS may ask once: Always Allow)…"
-    if out="$(run_with_timeout 120 "$BIN_DIR/plyd" --check-key)"; then
-        ok "$out"
-        return 0
-    fi
-    warn "the new plyd can't read the session state's key: ${out#plyd: }"
-    warn "the daemon was left on the old build, with every shell, layout and the state as they were"
-    return 1
-}
-
-# `pid` runs the installed build (it swapped, or the build it runs was
-# put back): no longer one to hold back for.
-unmark_stale() {
-    [[ -f "$STALE_DAEMONS" ]] || return 0
-    grep -vx "$1" "$STALE_DAEMONS" > "$STALE_DAEMONS.tmp" || true
-    if [[ -s "$STALE_DAEMONS.tmp" ]]; then
-        mv "$STALE_DAEMONS.tmp" "$STALE_DAEMONS"
-    else
-        rm -f "$STALE_DAEMONS.tmp" "$STALE_DAEMONS"
-    fi
-}
-
-# Put the binaries installed before this run back, so what is installed
-# is what the daemon runs: left in place, the new `ply` meeting the old
-# daemon would have it swap itself without the checks above. Returns 1
-# when there is no previous build to put back.
-restore_previous_build() {
-    local b
-    for b in "${BINS[@]}"; do
-        [[ -x "$BIN_DIR/.$b.prev" ]] || return 1
-    done
-    for b in "${BINS[@]}"; do
-        cp -p "$BIN_DIR/.$b.prev" "$BIN_DIR/.$b.back" && mv -f "$BIN_DIR/.$b.back" "$BIN_DIR/$b"
-        # The next install must see this build as changed again.
-        rm -f "$BIN_DIR/.$b.sha256"
-    done
-    printf '%s\n' "$PREV_PLYD_VERSION" > "$PLYD_VERSION_FILE"
-}
-
-# The swap went through but the new image couldn't open the state: put
-# the previous build back (all three binaries) and swap the daemon onto
-# it. Returns 0 when the daemon is on the previous build again.
-swap_back() {
-    local pid="$1" dir="$2" status i=0
-    if ! restore_previous_build; then
-        warn "no previous build to go back to; the daemon stays on this one, locked"
-        return 1
-    fi
-    rm -f "$dir/swap-status"
-    kill -USR1 "$pid" 2>/dev/null || return 1
-    while [[ ! -s "$dir/swap-status" && "$i" -lt 150 ]]; do
-        sleep 0.1
-        i=$((i + 1))
-    done
-    status="$(head -1 "$dir/swap-status" 2>/dev/null || true)"
-    [[ "$status" == ok\ * ]]
-}
-
-# Swap the running daemon onto the plyd just installed, keeping every
-# shell. Only when that is known to be safe: exactly one plyd, running
-# the installed binary, started since the last install (so it runs the
-# version that install recorded), and that version hot-swaps. Anything
-# else returns 1 and the caller falls back to "restart when ready".
-# On success the daemon is no longer stale.
-hot_swap_daemon() {
-    local running pid exe dir status i=0
-    [[ -n "$PREV_PLYD_VERSION" ]] || return 1
-    version_ge "$PREV_PLYD_VERSION" "$HOTSWAP_SINCE" || return 1
-    # Only daemons running the installed binary count: a leftover test
-    # plyd from `target/debug` (integration tests spawn them) must not
-    # make the user's one look like one of several.
-    running=""
-    for pid in $(plyd_pids); do
-        exe="$(ps -o comm= -p "$pid" 2>/dev/null || true)"
-        [[ "$exe" == "$BIN_DIR/plyd" ]] && running+="$pid"$'\n'
-    done
-    running="${running%$'\n'}"
-    [[ -n "$running" && "$(printf '%s\n' "$running" | wc -l | tr -d ' ')" == "1" ]] || return 1
-    pid="$running"
-    if printf '%s\n' "$PREV_STALE_PIDS" | grep -qx "$pid"; then
-        return 1   # running something older than the last install
-    fi
-    if ! check_new_build_key; then
-        if restore_previous_build; then
-            unmark_stale "$pid"
-            warn "this build was not installed: the previous one is back in $BIN_DIR"
-            warn "run the installer again where you can answer the keychain prompt"
-            return 2
-        fi
-        return 1
-    fi
-    dir="$(ply_runtime_dir)"
-    rm -f "$dir/swap-status"
-    info "switching the running daemon (pid $pid) to the new build in place…"
-    kill -USR1 "$pid" 2>/dev/null || return 1
-    # The new image writes `ok <version>` once every pane is adopted; the
-    # old one writes `failed <why>` if it refused and is still serving.
-    while [[ ! -s "$dir/swap-status" && "$i" -lt 150 ]]; do
-        sleep 0.1
-        i=$((i + 1))
-    done
-    status="$(head -1 "$dir/swap-status" 2>/dev/null || true)"
-    case "$status" in
-        ok\ *)
-            ok "daemon is now plyd ${status#ok }, same pid; every shell kept running"
-            unmark_stale "$pid"
-            # Safe now that the daemon is this build: a client of another
-            # version would start the upgrade path. The old image handed
-            # the key over, so the state should be open; if it isn't, the
-            # previous build had it open, so go back to that.
-            if "$BIN_DIR/ply" store status 2>/dev/null | grep -q '^state: locked'; then
-                warn "the new daemon couldn't open the session state:"
-                "$BIN_DIR/ply" store status 2>/dev/null | head -1 >&2 || true
-                if swap_back "$pid" "$dir"; then
-                    unmark_stale "$pid"
-                    warn "switched back to plyd $PREV_PLYD_VERSION; every shell, layout and the state are as they were"
-                    warn "this build is not installed; the previous one is back in $BIN_DIR"
-                    return 2
-                fi
-                warn "nothing is being saved until  ply store unlock"
-            fi
-            return 0
-            ;;
-        failed\ *)
-            warn "the daemon declined the switch: ${status#failed }"
-            warn "it is still running the old build, with every shell"
-            return 1
-            ;;
-        *)
-            if kill -0 "$pid" 2>/dev/null; then
-                warn "the daemon didn't report back on the switch within 15s"
-            else
-                warn "the daemon (pid $pid) is gone — reopen plyterm; sessions return from disk"
-            fi
-            return 1
-            ;;
-    esac
 }
 
 # Put a running plyterm on the new build without ending a shell. plyd
@@ -672,6 +1044,15 @@ hot_swap_daemon() {
 relaunch_running_app() {
     if [[ "$(uname -s)" != "Darwin" ]]; then return; fi
     if [[ -n "${PLY_NO_RELAUNCH:-}" ]]; then return; fi
+    if [[ "$SCRATCH" == "1" ]]; then
+        # The windows on this Mac are the user's whatever HOME says: a
+        # scratch install never ends or opens one. Its own daemon (one
+        # running $BIN_DIR/plyd) still switches builds, as --upgrade's.
+        if [[ "$MODE" != "migrate" && -s "$STALE_DAEMONS" && -n "$(installed_daemons)" ]]; then
+            hot_swap_daemon || true
+        fi
+        return
+    fi
     local gui=0 daemon=0
     if [[ -n "$(ply_pids)" ]]; then gui=1; fi
     if [[ -n "$(plyd_pids)" ]]; then daemon=1; fi
@@ -679,7 +1060,10 @@ relaunch_running_app() {
         return   # nothing running; the next launch picks up the new binaries
     fi
     local swapped=0 rc=1
-    if [[ -s "$STALE_DAEMONS" && "$daemon" == "1" ]]; then
+    if [[ "$MODE" == "migrate" ]]; then
+        # The migrate swapped (or found no daemon) already.
+        [[ "$SWAPPED" == "1" ]] && rc=0
+    elif [[ -s "$STALE_DAEMONS" && "$daemon" == "1" ]]; then
         hot_swap_daemon && rc=0 || rc=$?
     fi
     if [[ "$rc" == "0" ]]; then
@@ -713,7 +1097,7 @@ relaunch_running_app() {
         return   # only the daemon is running; the next window is the new one
     fi
     local app=""
-    for cand in "/Applications/Plyterm.app" "$HOME/Applications/Plyterm.app"; do
+    for cand in "$APP_DIR/Plyterm.app" "/Applications/Plyterm.app" "$HOME/Applications/Plyterm.app"; do
         if [[ -d "$cand" ]]; then app="$cand"; break; fi
     done
     if [[ -z "$app" ]]; then
@@ -742,8 +1126,10 @@ relaunch_running_app() {
 }
 
 # 3. Upgrade mode stops here — leave config alone (but still refresh
-# the Mac .app so its shim points at the new binary).
-if [[ "$MODE" == "upgrade" ]]; then
+# the Mac .app so its shim points at the new binary). A migrate is an
+# upgrade whose daemon swap (forced: the new build must resolve the new
+# folder) and checks decide whether the move stays.
+if [[ "$MODE" == "upgrade" || "$MODE" == "migrate" ]]; then
     maybe_install_macapp
     case ":${PATH}:" in
         *":${BIN_DIR}:"*) ;;
@@ -754,7 +1140,17 @@ if [[ "$MODE" == "upgrade" ]]; then
             ;;
     esac
     echo
-    bold "ply upgraded."
+    if [[ "$MODE" == "migrate" ]]; then
+        migrate_switch_and_check
+        MIGRATE_DONE=1
+        trap - EXIT
+        bold "ply migrated: its folder is now $NEW_DIR"
+        echo "  $OLD_DIR links there for the shells started before the move. klug"
+        echo "  removes the link once none of them is left:"
+        echo "    ply daemon shells --before $((MIGRATE_AT + 1))"
+    else
+        bold "ply upgraded."
+    fi
     relaunch_running_app
     exit 0
 fi

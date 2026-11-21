@@ -42,10 +42,7 @@ fn sanitise(name: &str) -> String {
 /// fallback to `/tmp` so we never panic, but anything sensible should
 /// have `$HOME` set.
 pub fn path_for(session: &str) -> PathBuf {
-    let home = std::env::var_os("HOME").unwrap_or_else(|| "/tmp".into());
-    PathBuf::from(home)
-        .join(".ply/ai_history")
-        .join(format!("{}.jsonl", sanitise(session)))
+    ply_config::paths::in_home("ai_history").join(format!("{}.jsonl", sanitise(session)))
 }
 
 /// Load existing history. Missing file → empty Vec; malformed lines

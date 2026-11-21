@@ -2065,6 +2065,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
+name = "klug-paths"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "kqueue"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2882,7 +2890,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "ply-ai"
-version = "3.11.1"
+version = "3.12.0"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -2901,9 +2909,11 @@ dependencies = [
 
 [[package]]
 name = "ply-config"
-version = "3.11.1"
+version = "3.12.0"
 dependencies = [
+ "klug-paths",
  "serde",
+ "tempfile",
  "thiserror 2.0.21",
  "toml 0.8.23",
  "toml_edit 0.22.27",
@@ -2912,16 +2922,17 @@ dependencies = [
 
 [[package]]
 name = "ply-core"
-version = "3.11.1"
+version = "3.12.0"
 
 [[package]]
 name = "ply-daemon"
-version = "3.11.1"
+version = "3.12.0"
 dependencies = [
  "age",
  "anyhow",
  "getrandom 0.4.3",
  "keyring",
+ "klug-paths",
  "libc",
  "ply-config",
  "ply-mux",
@@ -2943,7 +2954,7 @@ dependencies = [
 
 [[package]]
 name = "ply-finder"
-version = "3.11.1"
+version = "3.12.0"
 dependencies = [
  "grep",
  "ignore",
@@ -2952,7 +2963,7 @@ dependencies = [
 
 [[package]]
 name = "ply-gui"
-version = "3.11.1"
+version = "3.12.0"
 dependencies = [
  "age",
  "anyhow",
@@ -2986,7 +2997,7 @@ dependencies = [
 
 [[package]]
 name = "ply-mux"
-version = "3.11.1"
+version = "3.12.0"
 dependencies = [
  "ply-protocol",
  "serde",
@@ -2994,7 +3005,7 @@ dependencies = [
 
 [[package]]
 name = "ply-palette"
-version = "3.11.1"
+version = "3.12.0"
 dependencies = [
  "ply-protocol",
  "thiserror 2.0.21",
@@ -3002,7 +3013,7 @@ dependencies = [
 
 [[package]]
 name = "ply-protocol"
-version = "3.11.1"
+version = "3.12.0"
 dependencies = [
  "postcard",
  "serde",
@@ -3012,7 +3023,7 @@ dependencies = [
 
 [[package]]
 name = "ply-term"
-version = "3.11.1"
+version = "3.12.0"
 dependencies = [
  "bitflags 2.13.2",
  "tracing",

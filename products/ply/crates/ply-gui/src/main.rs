@@ -336,6 +336,9 @@ fn print_help() {
         "    ply daemon stop [--force] save every session and stop plyd; refuses while shells run unless --force"
     );
     println!(
+        "    ply daemon shells [--before <unix secs>] [--json]  live shells and when they started (--before: only older ones)"
+    );
+    println!(
         "    ply store status [--json] | unlock | seal | export <file> | import <file> [--replace] | recover"
     );
     println!(
@@ -778,8 +781,7 @@ fn run_restore(name: String) -> Result<()> {
 /// up where the user left off. Lives next to the daemon's socket / state in
 /// `~/.ply/`.
 pub fn last_session_path() -> std::path::PathBuf {
-    let home = std::env::var_os("HOME").unwrap_or_else(|| "/tmp".into());
-    std::path::PathBuf::from(home).join(".ply/last_session")
+    ply_config::paths::in_home("last_session")
 }
 
 fn load_last_session() -> Option<String> {

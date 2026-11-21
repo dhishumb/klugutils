@@ -6,6 +6,64 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [3.12.0] — 2026-11-20
+
+### Added
+
+- **Ply's folder can live in `~/.klugutils/data/ply`, and
+  `install.sh --migrate` moves it there without ending a shell.** Every
+  klugutils product is moving its files under one root so that one
+  `klug migrate` / `klug update` can look after all of them. Ply now
+  asks the shared `klug-paths` crate where its folder is: the new one
+  once it exists, else `~/.ply` as before, so a Mac that hasn't migrated
+  works unchanged. The state, the socket (`run/sock`), `config.toml`,
+  the shell integration, the AI hand-offs, `last_session` and the AI
+  history all follow it; `PLY_STATE_DIR`, `PLY_CONFIG` and the `XDG_*`
+  variables still come first, exactly as before. `--migrate` builds
+  first, refuses when the state's key isn't filed under the plain
+  `db-key` account (a `PLY_STATE_DIR` or `XDG_DATA_HOME` store), renames
+  the folder while plyd runs (one rename on one filesystem, so every
+  open file stays valid), leaves `~/.ply` as a symlink to it for the
+  shells already running (they hold `~/.ply` paths), installs, and
+  hot-swaps plyd as `--upgrade` does. It then checks the state opens
+  with its key, the socket answers and every shell from before is
+  alive; any failure puts the folder, the binaries and the daemon back
+  and exits 1. Run again, it is `--upgrade`.
+- **`ply daemon shells [--before <unix secs>] [--json]`** lists the
+  live panes and when each one's process started, and `ply ls --json`
+  gives every pane's `started` (protocol 25). The start time comes from
+  the OS, so a hot-swap doesn't reset it. klug removes the `~/.ply`
+  symlink only once no shell from before the migrate (its time is in
+  `migrated-at`) is left.
+- **`plyd --key-account [dir]`** says which Keychain account (and which
+  store) the state's key is filed under, without reading or creating
+  anything. The migrate asks it before moving the folder.
+
+### Changed
+
+- **The Keychain account rule is klug-paths'.** The state's key is
+  `db-key` for the real `~/.ply` and for the real
+  `~/.klugutils/data/ply` (the symlink resolves to the same folder), and
+  only when neither `PLY_STATE_DIR` nor `KLUG_HOME` is set; any other
+  folder keeps the same `db-key-<hash>` it always had. The real home is
+  still the password database's, never `$HOME`.
+- **The recovery recipient** is read from `DHISHUMB_RECOVERY_PUB`, then
+  `~/.klugutils/recovery.pub` once it exists, then
+  `~/.config/dhishumb/recovery.pub` as before. A debug build still reads
+  only `PLY_TEST_RECOVERY_PUB`.
+- **The installer takes `SIGN_IDENTITY`, `APP_DIR`, `BIN_DIR` and
+  `KLUG_SCRATCH`.** It signs with `klugutils-codesign` when that
+  identity exists, else as before (`pyre-codesign`, `ply-codesign`;
+  `PLY_CODESIGN_CERT` still wins). Plyterm.app goes to `/Applications`
+  when it is writable, else `~/Applications`. `KLUG_SCRATCH=1` is an
+  install into a scratch HOME: ad-hoc signing, no certificate made,
+  nothing in `/Applications`, no window ended or opened, and only a
+  daemon running the scratch `plyd` is swapped.
+  `scripts/test-migrate.sh` runs `--migrate` that way, against a
+  scratch plyd with a shell in it: the shell survives, the two
+  injected failures (`KLUG_MIGRATE_FAIL_AFTER=rename|install`) put
+  everything back, and a cold start opens the state from the new folder.
+
 ## [3.11.1] — 2026-11-20
 
 ### Changed

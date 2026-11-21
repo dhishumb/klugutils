@@ -3,19 +3,11 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 
-/// Where the daemon socket lives. Prefers $XDG_RUNTIME_DIR, falls back to
-/// $HOME/.ply/run, then /tmp.
+/// Where the daemon socket lives: $XDG_RUNTIME_DIR/ply, else the `run`
+/// folder in ply's folder (`~/.klugutils/data/ply/run` once migrated, else
+/// `~/.ply/run`), then /tmp: [`ply_config::paths::run_dir`].
 pub fn socket_path() -> Result<PathBuf> {
-    let dir = if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
-        PathBuf::from(xdg).join("ply")
-    } else if let Some(home) = std::env::var_os("HOME") {
-        PathBuf::from(home).join(".ply").join("run")
-    } else {
-        PathBuf::from("/tmp").join(format!(
-            "ply-{}",
-            std::env::var("USER").unwrap_or_else(|_| "anon".into())
-        ))
-    };
+    let dir = ply_config::paths::run_dir();
     fs::create_dir_all(&dir).with_context(|| format!("create_dir_all {dir:?}"))?;
     // The socket grants full control of every shell in every session:
     // owner-only directory, and the socket itself is chmod'ed after bind.

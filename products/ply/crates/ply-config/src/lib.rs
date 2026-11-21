@@ -4,6 +4,7 @@
 // overrides font dimensions and theme colors. Missing fields fall back to
 // hardcoded defaults that match the historical look.
 
+pub mod paths;
 pub mod private;
 
 use std::path::PathBuf;
@@ -670,6 +671,11 @@ pub fn migrate_legacy_home() {
     if std::env::var_os("PLY_STATE_DIR").is_some() || std::env::var_os("PLY_CONFIG").is_some() {
         return;
     }
+    // Once ply's folder has moved to ~/.klugutils/data/ply, `~/.ply` is
+    // only ever the migrate's symlink or nothing: never a folder again.
+    if paths::is_migrated() {
+        return;
+    }
     let Some(home) = std::env::var_os("HOME") else {
         return;
     };
@@ -688,21 +694,10 @@ pub fn migrate_legacy_home() {
 }
 
 /// Standard config-file location. PLY_CONFIG overrides; otherwise prefers
-/// `$XDG_CONFIG_HOME/ply/config.toml`, then `$HOME/.ply/config.toml`.
+/// `$XDG_CONFIG_HOME/ply/config.toml`, then `config.toml` in ply's folder
+/// (`~/.klugutils/data/ply` once migrated, else `~/.ply`): [`paths::config_path`].
 pub fn default_path() -> PathBuf {
-    if let Ok(p) = std::env::var("PLY_CONFIG") {
-        return PathBuf::from(p);
-    }
-    if let Ok(dir) = std::env::var("XDG_CONFIG_HOME") {
-        return PathBuf::from(dir).join("ply").join("config.toml");
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        return PathBuf::from(home).join(".ply").join("config.toml");
-    }
-    PathBuf::from("/tmp").join(format!(
-        "ply-{}-config.toml",
-        std::env::var("USER").unwrap_or_else(|_| "anon".into())
-    ))
+    paths::config_path()
 }
 
 /// Load config from `path`. Missing file = `Ok(Config::default())`. Parse

@@ -1,4 +1,7 @@
-//! Shell integration files, written under `~/.ply/shell/` at daemon start.
+//! Shell integration files, written under `shell/` in ply's folder
+//! (`~/.klugutils/data/ply` once migrated, else `~/.ply`) at daemon start.
+//! A shell started before a migrate keeps its `~/.ply/shell` paths; the
+//! migrate's `~/.ply` symlink keeps them working.
 //!
 //! zsh reads its startup files from `$ZDOTDIR`. plyd points new shells at
 //! a shim directory whose files source the user's real ones and then load
@@ -31,8 +34,7 @@ const ZLOGIN: &str = r#"# ply ZDOTDIR shim — sources your real .zlogin.
 
 /// Where the files live. `None` if there's no home directory.
 pub fn dir() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    Some(Path::new(&home).join(".ply").join("shell"))
+    Some(ply_config::paths::home()?.join("shell"))
 }
 
 /// Write (or refresh) the integration files. Best-effort: on any error we
