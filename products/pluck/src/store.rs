@@ -42,9 +42,14 @@ pub const ITEMS_FILE: &str = "items.json";
 /// clipboard manager.
 pub const ISOLATED_ENV: &str = crate::brand::ISOLATED_ENV;
 
+/// `PLUCK_ISOLATED` set, or `KLUG_SCRATCH=1` (a scratch `HOME` install
+/// must never take the user's hotkeys or clipboard, 3.34.0).
 pub fn isolated() -> bool {
     static ISO: OnceLock<bool> = OnceLock::new();
-    *ISO.get_or_init(|| std::env::var_os(ISOLATED_ENV).is_some_and(|v| !v.is_empty()))
+    *ISO.get_or_init(|| {
+        std::env::var_os(ISOLATED_ENV).is_some_and(|v| !v.is_empty())
+            || crate::paths::klug_scratch()
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -372,25 +372,46 @@ pub fn detect() -> Option<Found> {
         .clone()
 }
 
+/// Ermine's folder, as Ermine resolves it: `$ERMINE_DIR` (not empty),
+/// else `~/.klugutils/data/ermine` once it exists, else `$HOME/.ermine`
+/// (`klug_paths::data_dir`, 3.34.0). Its socket's name and `extras.toml`
+/// come from it.
+pub fn ermine_dir() -> Option<PathBuf> {
+    ermine_dir_in(&klug_paths::System)
+}
+
+/// `ermine_dir` with the environment given.
+pub fn ermine_dir_in(env: &dyn klug_paths::Env) -> Option<PathBuf> {
+    match env.var_os("ERMINE_DIR").filter(|v| !v.is_empty()) {
+        Some(d) => Some(PathBuf::from(d)),
+        None => klug_paths::data_dir_in(env, klug_paths::Product::Ermine),
+    }
+}
+
 /// Ermine's socket, as `ermine-cli` finds it (Ermine's docs/RPC.md):
-/// `$ERMINE_RPC_SOCKET`, else `<runtime>/ermine-<uid>/<fnv1a64(home)>.sock`
+/// `$ERMINE_RPC_SOCKET`, else `<runtime>/ermine-<uid>/<fnv1a64(dir)>.sock`
 /// with the runtime `$XDG_RUNTIME_DIR`, `$TMPDIR`, else the user's temp
-/// directory (launchd may give the daemon no `$TMPDIR`), and the home
-/// `$ERMINE_DIR`, else `~/.ermine`.
+/// directory (launchd may give the daemon no `$TMPDIR`), and the dir
+/// Ermine's folder (`ermine_dir`).
 pub fn socket_path() -> Option<PathBuf> {
-    let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty());
+    socket_path_in(&klug_paths::System, user_temp_dir)
+}
+
+/// `socket_path` with the environment and the user's temp dir given.
+fn socket_path_in(
+    env: &dyn klug_paths::Env,
+    temp_dir: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    let var = |k: &str| env.var_os(k).filter(|v| !v.is_empty());
     if let Some(s) = var("ERMINE_RPC_SOCKET") {
         return Some(PathBuf::from(s));
     }
     let runtime = var("XDG_RUNTIME_DIR")
         .or_else(|| var("TMPDIR"))
         .map(PathBuf::from)
-        .or_else(user_temp_dir)
+        .or_else(temp_dir)
         .unwrap_or_else(|| PathBuf::from("/tmp"));
-    let home = match var("ERMINE_DIR") {
-        Some(d) => PathBuf::from(d),
-        None => directories::BaseDirs::new()?.home_dir().join(".ermine"),
-    };
+    let home = ermine_dir_in(env)?;
     let uid = user_id();
     Some(runtime.join(format!("ermine-{uid}")).join(format!(
         "{:016x}.sock",
@@ -1531,7 +1552,7 @@ impl BrowserSource {
         b.issei = super::issei::detect().map(|p| Arc::new(super::cli::Bin(p)) as Arc<dyn Runner>);
         b.gh_bin = github::detect_gh();
         if let Some(home) = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf()) {
-            b.extras = github::read_extras(&github::extras_path(&home));
+            b.extras = ermine_dir().and_then(|d| github::read_extras(&github::extras_path(&d)));
             say!(
                 "github: Ermine's extras.toml {}",
                 if b.extras.is_some() {
@@ -4013,6 +4034,56 @@ pub(crate) mod tests {
         );
         assert_eq!(fnv1a64(b""), 0xcbf2_9ce4_8422_2325);
         assert_eq!(host_of("https://u@a.example:8080/x?y"), "a.example");
+    }
+
+    /// 3.34.0: Ermine's folder, socket and extras.toml are found in
+    /// `~/.klugutils/data/ermine` once it exists, else in `~/.ermine`;
+    /// `ERMINE_DIR` and `ERMINE_RPC_SOCKET` still win.
+    #[test]
+    fn ermine_is_found_in_data_ermine_once_it_exists_else_in_dot_ermine() {
+        use klug_paths::MapEnv;
+        let t = std::env::temp_dir().join(format!("pluck-test-{}-ermine-dir", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        let home = t.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let env = MapEnv::new()
+            .with_var("HOME", &home)
+            .with_var("XDG_RUNTIME_DIR", t.join("run"));
+        let sock = |dir: &Path| {
+            t.join("run")
+                .join(format!("ermine-{}", user_id()))
+                .join(format!(
+                    "{:016x}.sock",
+                    fnv1a64(dir.to_string_lossy().as_bytes())
+                ))
+        };
+        let no_temp = || None;
+        let old = home.join(".ermine");
+        assert_eq!(ermine_dir_in(&env), Some(old.clone()));
+        assert_eq!(socket_path_in(&env, no_temp), Some(sock(&old)));
+        assert_eq!(
+            github::extras_path(&ermine_dir_in(&env).unwrap()),
+            old.join("extras.toml")
+        );
+        let new = home.join(".klugutils/data/ermine");
+        std::fs::create_dir_all(&new).unwrap();
+        assert_eq!(ermine_dir_in(&env), Some(new.clone()));
+        assert_eq!(socket_path_in(&env, no_temp), Some(sock(&new)));
+        assert_eq!(
+            github::extras_path(&ermine_dir_in(&env).unwrap()),
+            new.join("extras.toml")
+        );
+        // Ermine's own overrides win; an empty ERMINE_DIR is unset.
+        let mine = env.clone().with_var("ERMINE_DIR", "/x/e");
+        assert_eq!(
+            socket_path_in(&mine, no_temp),
+            Some(sock(Path::new("/x/e")))
+        );
+        let empty = env.clone().with_var("ERMINE_DIR", "");
+        assert_eq!(ermine_dir_in(&empty), Some(new));
+        let fixed = env.clone().with_var("ERMINE_RPC_SOCKET", "/x/s.sock");
+        assert_eq!(socket_path_in(&fixed, no_temp), Some("/x/s.sock".into()));
+        let _ = std::fs::remove_dir_all(&t);
     }
 
     // ───────── 3.26.0: Jira keys and people ─────────

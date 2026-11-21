@@ -244,9 +244,13 @@ fn seal(check: bool, json: bool) -> Result<(), Fail> {
     let recipient = current_recipient()?;
     if !check {
         let Some(r) = recipient.as_deref() else {
-            return fail(
-                "store seal: no recovery key (put its public half in ~/.config/dhishumb/recovery.pub)",
-            );
+            return fail(format!(
+                "store seal: no recovery key (put its public half in {})",
+                recovery::recipient_path().map_or_else(
+                    || "~/.config/dhishumb/recovery.pub".into(),
+                    |p| p.display().to_string()
+                )
+            ));
         };
         let key = usable_key(Mode::ReadOnly)?;
         recovery::seal_into(&dir, &key, r).map_err(|e| Fail(format!("store seal: {e}"), 1))?;

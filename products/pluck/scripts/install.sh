@@ -17,6 +17,27 @@
 #             (pluck daemon restart; PLUCK_NO_RELAUNCH=1 leaves it on the
 #             old build until you restart it). Use this after a `git pull`.
 #
+#   --migrate (3.34.0, docs/plans/klug-migrate.md; `klug migrate` runs it)
+#             Moves Pluck's folder from ~/.pluck to ~/.klugutils/data/pluck
+#             ($KLUG_HOME/data/pluck) while upgrading:
+#               1. builds and stages the new build first (nothing touched);
+#               2. refuses when the store's Keychain account is not the
+#                  plain db-key (a hashed account is filed under the
+#                  folder's path, so a moved store would not open);
+#               3. stops Pluck (pluck daemon stop);
+#               4. renames ~/.pluck to data/pluck (one rename, same disk);
+#               5. rewrites the LaunchAgent's plist (launchd.log's path);
+#               6. installs as --upgrade does, the key proof included;
+#               7. starts it;
+#               8. checks the store opens, the socket answers, the daemon
+#                  runs the new version on data/pluck with the counts it
+#                  had, and `pluck show` works over the socket.
+#             On any failure after the stop it stops Pluck, renames the
+#             folder back, puts Pluck.app.prev and the plist back, starts
+#             the old one and exits 1. Run again after a success, or with
+#             only data/pluck there, it is --upgrade. Test hook:
+#             KLUG_MIGRATE_FAIL_AFTER=rename|install fails on purpose.
+#
 # An upgrade never leaves the running Pluck worse off (3.17.1; the
 # safe-upgrade rule of docs/plans/security-baseline.md). Every rebuild is
 # a new binary to the Keychain, so, in order:
@@ -71,12 +92,27 @@
 #   PLUCK_NO_RELAUNCH=1     ./scripts/install.sh --upgrade   # keep the old one running
 #   PLUCK_KEEP_HOARDER=1    ./scripts/install.sh   # stop Hoarder but delete none of
 #                                                  # its files, data, keychain items
-#   PLUCK_APP_DIR=<dir>     ./scripts/install.sh   # where Pluck.app goes (default
-#                                                  # /Applications; scratch tests)
+#   APP_DIR=<dir>           ./scripts/install.sh   # where Pluck.app goes: default
+#                                                  # /Applications when writable, else
+#                                                  # ~/Applications (PLUCK_APP_DIR, the
+#                                                  # old name, still works)
+#   SIGN_IDENTITY=<name>    ./scripts/install.sh   # the signing identity (default
+#                                                  # klugutils-codesign when it exists,
+#                                                  # else pluck-codesign; PLUCK_CODESIGN_CERT
+#                                                  # wins; see codesign-lib.sh)
+#   KLUG_SCRATCH=1          ./scripts/install.sh   # a scratch-HOME install (tests):
+#                                                  # ad-hoc signing, no certificate, no
+#                                                  # launchctl (the app itself refuses it
+#                                                  # too), no Hoarder clean-up, nothing in
+#                                                  # /Applications; HOME, PREFIX and APP_DIR
+#                                                  # (default $HOME/Applications) come from
+#                                                  # the environment, and HOME must not be
+#                                                  # your real one
 #
 # On macOS the .app is signed with a local self-signed certificate
 # ("pluck-codesign"; created on first run with one password prompt) so
-# the Accessibility grant and saved Secrets survive upgrades. ~/.local/bin/pluck is a symlink to the bundle's binary: one
+# the Accessibility grant and saved Secrets survive upgrades. ~/.local/bin/pluck is a symlink to the bundle's binary
+# (wherever APP_DIR put it): one
 # binary, one code identity, and the CLI and the daemon can never be on
 # different versions.
 
@@ -86,9 +122,10 @@ MODE="full"
 for arg in "$@"; do
     case "$arg" in
         --upgrade) MODE="upgrade" ;;
+        --migrate) MODE="migrate" ;;
         --full)    MODE="full" ;;
         -h|--help)
-            sed -n '2,83p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *)
@@ -102,26 +139,84 @@ done
 APP_NAME="Pluck"
 CLI="pluck"
 AGENT_LABEL="com.dhishumb.pluck"
-DATA_DIR="${PLUCK_HOME:-$HOME/.pluck}"
+# Pluck's folder as the app finds it (klug-paths, 3.34.0): $PLUCK_HOME,
+# else data/pluck under ~/.klugutils ($KLUG_HOME) once it exists, else
+# ~/.pluck.
+KLUG_ROOT="${KLUG_HOME:-$HOME/.klugutils}"
+OLD_DIR="$HOME/.pluck"
+NEW_DIR="$KLUG_ROOT/data/pluck"
+pluck_data_dir() {
+    if [[ -n "${PLUCK_HOME:-}" ]]; then
+        printf '%s\n' "$PLUCK_HOME"
+    elif [[ -d "$NEW_DIR" ]]; then
+        printf '%s\n' "$NEW_DIR"
+    else
+        printf '%s\n' "$OLD_DIR"
+    fi
+}
+DATA_DIR="$(pluck_data_dir)"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 # shellcheck source=scripts/codesign-lib.sh
 source "$REPO_ROOT/scripts/codesign-lib.sh"
 
+bold() { printf '\033[1m%s\033[0m\n' "$*"; }
+info() { printf '\033[36m▸\033[0m %s\n' "$*"; }
+ok()   { printf '\033[32m✓\033[0m %s\n' "$*"; }
+warn() { printf '\033[33m⚠\033[0m %s\n' "$*" >&2; }
+
+# KLUG_SCRATCH=1: a scratch-HOME install (docs/plans/klug-migrate.md). The
+# HOME must be a scratch one: never the home the password database gives
+# this user.
+SCRATCH=0; [[ "${KLUG_SCRATCH:-}" == "1" ]] && SCRATCH=1
+if [[ "$SCRATCH" == "1" ]]; then
+    REAL_HOME="$(/usr/bin/perl -e 'print((getpwuid($<))[7])' 2>/dev/null || true)"
+    if [[ -z "${HOME:-}" || ! -d "$HOME" ]]; then
+        warn "KLUG_SCRATCH=1 needs HOME set to a scratch folder that exists"
+        exit 1
+    fi
+    if [[ -z "$REAL_HOME" || "$HOME" -ef "$REAL_HOME" ]]; then
+        warn "KLUG_SCRATCH=1 with HOME=$HOME: that is your real home (or it cannot be told apart); refused"
+        exit 1
+    fi
+    export KLUG_SCRATCH=1
+fi
+
 PREFIX="${PREFIX:-$HOME/.local}"
 BIN_DIR="$PREFIX/bin"
-APP="${PLUCK_APP_DIR:-/Applications}/${APP_NAME}.app"
+# Where Pluck.app goes: APP_DIR (PLUCK_APP_DIR is its old name), else
+# /Applications when it is writable, else ~/Applications (an account that
+# may only install into its own home). A scratch install: $HOME/Applications,
+# and never /Applications.
+if [[ -z "${APP_DIR:-}" ]]; then
+    if [[ -n "${PLUCK_APP_DIR:-}" ]]; then
+        APP_DIR="$PLUCK_APP_DIR"
+    elif [[ "$SCRATCH" == "1" ]]; then
+        APP_DIR="$HOME/Applications"
+    elif [[ -w /Applications ]]; then
+        APP_DIR="/Applications"
+    else
+        APP_DIR="$HOME/Applications"
+    fi
+fi
+APP_DIR="${APP_DIR%/}"
+if [[ "$SCRATCH" == "1" ]]; then
+    case "$APP_DIR" in
+        /Applications|/Applications/*|"")
+            warn "KLUG_SCRATCH=1 with APP_DIR=${APP_DIR:-(empty)}: a scratch install never uses /Applications"
+            exit 1
+            ;;
+    esac
+fi
+APP="$APP_DIR/${APP_NAME}.app"
 APP_PREV="${APP}.prev"
 APP_BIN="$APP/Contents/MacOS/$CLI"
 IS_MAC=0; [[ "$(uname -s)" == "Darwin" ]] && IS_MAC=1
 USE_APP=0; [[ "$IS_MAC" == "1" && "${PLUCK_SKIP_MACAPP:-0}" != "1" ]] && USE_APP=1
 UID_NUM="$(id -u)"
-
-bold() { printf '\033[1m%s\033[0m\n' "$*"; }
-info() { printf '\033[36m▸\033[0m %s\n' "$*"; }
-ok()   { printf '\033[32m✓\033[0m %s\n' "$*"; }
-warn() { printf '\033[33m⚠\033[0m %s\n' "$*" >&2; }
+PLIST="$HOME/Library/LaunchAgents/${AGENT_LABEL}.plist"
+json_at() { printf '%s' "$1" | /usr/bin/plutil -extract "$2" raw -o - - 2>/dev/null; }
 
 # The pre-3.0 install (OLD_* names, hoarder_* functions).
 # shellcheck source=scripts/hoarder-lib.sh
@@ -173,7 +268,9 @@ case "$SOURCE_BIN" in /*) ;; *) SOURCE_BIN="$REPO_ROOT/$SOURCE_BIN" ;; esac
 #    .prev, then swap. Nothing installed or running changes until the key
 #    is proved (see the top of this file).
 mkdir -p "$BIN_DIR"
+MIGRATING=0   # --migrate: 1 from the stop until the post-check passes
 abort() {
+    if [[ "$MIGRATING" == "1" ]]; then migrate_fail "$*"; fi
     warn "$*"
     warn "nothing was changed: the running daemon and the installed ${APP_NAME} are as they were"
     warn "(the new build is kept for a retry: dist/${APP_NAME}.app or $BIN_DIR/.${CLI}.new)"
@@ -192,7 +289,9 @@ else
     STAGED="$BIN_DIR/.${CLI}.new"
     rm -f "$STAGED"
     install -m 755 "$SOURCE_BIN" "$STAGED"
-    if [[ "$IS_MAC" == "1" ]]; then sign_for_tcc "$STAGED" || true; fi
+    if [[ "$IS_MAC" == "1" ]]; then
+        sign_for_tcc "$STAGED" || { [[ "$SCRATCH" == "1" ]] && codesign --force --sign - "$STAGED" 2>/dev/null; } || true
+    fi
     STAGED_BIN="$STAGED"
 fi
 if ! NEW_VERSION="$("$STAGED_BIN" --version 2>/dev/null | awk '{print $2}')" || [[ -z "$NEW_VERSION" ]]; then
@@ -200,17 +299,201 @@ if ! NEW_VERSION="$("$STAGED_BIN" --version 2>/dev/null | awk '{print $2}')" || 
 fi
 ok "staged ${APP_NAME} $NEW_VERSION"
 
+# 6. (Used from M on.) Smoke test the daemon: up to 10 s for `pluck status` to say running.
+check_daemon() {
+    local out=""
+    for _ in $(seq 1 40); do
+        out="$("$CLI_BIN" status 2>&1 || true)"
+        if [[ "$(printf '%s\n' "$out" | head -1)" == "running" ]]; then
+            ok "daemon running:"
+            printf '%s\n' "$out" | sed 's/^/    /'
+            return 0
+        fi
+        sleep 0.25
+    done
+    warn "the daemon is not answering after 10 s. \`$CLI status\` says:"
+    printf '%s\n' "$out" | sed 's/^/    /' >&2
+    warn "log: $DATA_DIR/pluck.log (and $DATA_DIR/launchd.log)"
+    return 1
+}
+
+# M. --migrate: ~/.pluck → data/pluck (see the top of this file). The
+#    checks first; nothing is stopped or moved until they pass.
+MOVED=0        # the folder was renamed into data/pluck
+SWAPPED=0      # 2d kept the installed app as .prev (ours to put back)
+PLIST_HAD=0    # there was a LaunchAgent plist before
+PLIST_SAVED="" # a copy of it, put back on failure
+BEFORE_JSON=""
+migrate_hook() {
+    if [[ "${KLUG_MIGRATE_FAIL_AFTER:-}" == "$1" ]]; then
+        migrate_fail "KLUG_MIGRATE_FAIL_AFTER=$1 (a test's injected failure)"
+    fi
+}
+# The device a path is on (its nearest existing ancestor's).
+device_of() {
+    local p="$1"
+    while [[ ! -e "$p" && "$p" != "/" ]]; do p="$(dirname "$p")"; done
+    if [[ "$IS_MAC" == "1" ]]; then stat -f %d "$p"; else stat -c %d "$p"; fi
+}
+# Wait (10 s at most) until no process holds the daemon's instance lock
+# (`flock`, as the app takes it): a daemon still exiting would otherwise
+# write into the old folder after the rename.
+lock_free() {
+    local lock="$1/pluck.lock"
+    [[ -e "$lock" ]] || return 0
+    local _
+    for _ in $(seq 1 40); do
+        if /usr/bin/perl -e 'use Fcntl ":flock"; open(my $f, "<", $ARGV[0]) or exit 0;
+                exit(flock($f, LOCK_EX | LOCK_NB) ? 0 : 1)' "$lock"; then
+            return 0
+        fi
+        sleep 0.25
+    done
+    return 1
+}
+# Undo a failed --migrate: stop whatever runs, rename the folder back,
+# put the plist and the previous app back, start the old one, exit 1.
+migrate_fail() {
+    trap - EXIT
+    MIGRATING=0
+    set +e
+    warn "migrate failed: $1"
+    warn "putting ${APP_NAME} back as it was…"
+    "$STAGED_BIN" daemon stop >/dev/null 2>&1
+    if [[ "$MOVED" == "1" ]]; then
+        if [[ -e "$OLD_DIR" ]]; then
+            warn "$OLD_DIR exists again, so $NEW_DIR was left where it is: move it back by hand"
+            warn "${APP_NAME} was not restarted"
+            exit 1
+        fi
+        if mv "$NEW_DIR" "$OLD_DIR"; then
+            ok "renamed $NEW_DIR back to $OLD_DIR"
+            DATA_DIR="$OLD_DIR"
+        else
+            warn "could not rename $NEW_DIR back to $OLD_DIR: do it by hand"
+            exit 1
+        fi
+    fi
+    if [[ -n "$PLIST_SAVED" ]]; then
+        cp -p "$PLIST_SAVED" "$PLIST" && rm -f "$PLIST_SAVED" && ok "put the LaunchAgent's plist back"
+    fi
+    if [[ "$SWAPPED" == "1" && -d "$APP_PREV" ]]; then
+        rm -rf "$APP"
+        mv "$APP_PREV" "$APP" && ok "put the previous build back ($APP)"
+        ln -sfn "$APP_BIN" "$BIN_DIR/$CLI"
+    fi
+    if [[ -x "$APP_BIN" ]]; then
+        "$APP_BIN" daemon start >/dev/null 2>&1
+        CLI_BIN="$APP_BIN"
+        if check_daemon >/dev/null 2>&1; then
+            ok "the previous ${APP_NAME} runs on $DATA_DIR again"
+        else
+            warn "the previous ${APP_NAME} did not answer; start it: $CLI daemon start"
+        fi
+    fi
+    warn "nothing was migrated: $1"
+    exit 1
+}
+migrate_exit() {
+    local rc=$?
+    if [[ "$MIGRATING" == "1" ]]; then migrate_fail "the install stopped (exit $rc)"; fi
+}
+if [[ "$MODE" == "migrate" ]]; then
+    if [[ "$USE_APP" != "1" ]]; then
+        warn "--migrate needs ${APP_NAME}.app (macOS, without PLUCK_SKIP_MACAPP=1)"
+        exit 1
+    fi
+    if [[ -n "${PLUCK_HOME:-}" ]]; then
+        warn "--migrate moves $OLD_DIR, but PLUCK_HOME is set ($PLUCK_HOME): unset it"
+        exit 1
+    fi
+    if [[ -L "$OLD_DIR" ]]; then
+        warn "$OLD_DIR is a symlink; --migrate moves only a real folder"
+        exit 1
+    fi
+    if [[ -d "$OLD_DIR" && -e "$NEW_DIR" ]]; then
+        if rmdir "$OLD_DIR" 2>/dev/null; then
+            info "removed the empty $OLD_DIR ($NEW_DIR is in use)"
+        else
+            warn "both $OLD_DIR and $NEW_DIR exist; ${APP_NAME} uses $NEW_DIR. Move or remove one by hand."
+            exit 1
+        fi
+    fi
+    if [[ ! -d "$OLD_DIR" ]]; then
+        if [[ -d "$NEW_DIR" ]]; then
+            ok "already in $NEW_DIR: nothing to move, upgrading"
+        else
+            info "no $OLD_DIR: nothing to move, upgrading"
+        fi
+        MODE="upgrade"
+    fi
+fi
+if [[ "$MODE" == "migrate" ]]; then
+    if [[ "$(device_of "$OLD_DIR")" != "$(device_of "$NEW_DIR")" ]]; then
+        warn "$OLD_DIR and $NEW_DIR are on different disks; --migrate only renames. Nothing was changed."
+        exit 1
+    fi
+    BEFORE_JSON="$("$STAGED_BIN" doctor --json 2>/dev/null || true)"
+    seen_dir="$(json_at "$BEFORE_JSON" data_dir)"
+    account="$(json_at "$BEFORE_JSON" store.account)"
+    source_word="$(json_at "$BEFORE_JSON" store.source)"
+    if [[ -z "$seen_dir" || ! "$seen_dir" -ef "$OLD_DIR" ]]; then
+        abort "the new build finds its folder at ${seen_dir:-nothing}, not $OLD_DIR"
+    fi
+    if [[ "$account" != "db-key" ]]; then
+        if [[ "$SCRATCH" == "1" && "$source_word" == "test" ]]; then
+            info "scratch: account $account, the key from PLUCK_TEST_KEY: the move keeps it"
+        else
+            abort "the store's Keychain account is ${account:-unknown}, not db-key: a hashed account is filed under the folder's path, so the moved store would not open"
+        fi
+    fi
+    [[ -f "$PLIST" ]] && PLIST_HAD=1
+    info "stopping ${APP_NAME}…"
+    MIGRATING=1
+    trap migrate_exit EXIT
+    if ! stop_out="$("$STAGED_BIN" daemon stop 2>&1)"; then
+        migrate_fail "could not stop ${APP_NAME}: $stop_out"
+    fi
+    ok "stopped: $stop_out"
+    if ! lock_free "$OLD_DIR"; then
+        migrate_fail "a ${APP_NAME} process still holds $OLD_DIR/pluck.lock after 10 s"
+    fi
+    ( umask 077; mkdir -p "$(dirname "$NEW_DIR")" )
+    if ! mv "$OLD_DIR" "$NEW_DIR"; then
+        migrate_fail "could not rename $OLD_DIR to $NEW_DIR"
+    fi
+    MOVED=1
+    DATA_DIR="$NEW_DIR"
+    ok "moved $OLD_DIR → $NEW_DIR"
+    migrate_hook rename
+    if [[ "$PLIST_HAD" == "1" ]]; then
+        PLIST_SAVED="$(mktemp "${TMPDIR:-/tmp}/pluck-plist.XXXXXX")"
+        cp -p "$PLIST" "$PLIST_SAVED"
+        if grep -qF "$OLD_DIR/launchd.log" "$PLIST"; then
+            OLD_LOG="$OLD_DIR/launchd.log" NEW_LOG="$NEW_DIR/launchd.log" \
+                /usr/bin/perl -0pi -e 's/\Q$ENV{OLD_LOG}\E/$ENV{NEW_LOG}/g' "$PLIST"
+            ok "the LaunchAgent's plist names $NEW_DIR/launchd.log"
+        else
+            info "the LaunchAgent's plist does not name $OLD_DIR/launchd.log; it is rewritten at the start"
+        fi
+    fi
+fi
+
 # 2a. The one prompt, in the foreground, before anything is swapped.
-echo
-bold "macOS will ask once whether ${APP_NAME} $NEW_VERSION may use its store key:"
-bold "choose Always Allow (it asks for your login password). Deny stops the install."
+if [[ "$SCRATCH" != "1" ]]; then
+    echo
+    bold "macOS will ask once whether ${APP_NAME} $NEW_VERSION may use its store key:"
+    bold "choose Always Allow (it asks for your login password). Deny stops the install."
+fi
 if ! "$STAGED_BIN" store unlock; then
     abort "the new build could not read the store key, so it was not installed"
 fi
 
-# 2b. What the running daemon has now, to check against after the swap.
-BEFORE_JSON="$("$STAGED_BIN" doctor --json 2>/dev/null || true)"
-json_at() { printf '%s' "$1" | /usr/bin/plutil -extract "$2" raw -o - - 2>/dev/null; }
+# 2b. What the running daemon has now, to check against after the swap
+#     (--migrate took it before the stop).
+if [[ "$MODE" != "migrate" ]]; then
+    BEFORE_JSON="$("$STAGED_BIN" doctor --json 2>/dev/null || true)"
+fi
 
 # 2c. An encrypted copy of the data files (the newest two kept).
 if [[ -d "$DATA_DIR" || -n "${PLUCK_HOME:-}" ]]; then
@@ -225,6 +508,7 @@ if [[ "$USE_APP" == "1" ]]; then
     if [[ -d "$APP" ]]; then
         rm -rf "$APP_PREV"
         mv "$APP" "$APP_PREV"
+        SWAPPED=1
         ok "kept the previous build as $APP_PREV"
     fi
     mkdir -p "$(dirname "$APP")"
@@ -251,6 +535,7 @@ else
     CLI_BIN="$BIN_DIR/$CLI"
     PREV_BIN="$BIN_DIR/$CLI.prev"
 fi
+if [[ "$MIGRATING" == "1" ]]; then migrate_hook install; fi
 
 # 3. Smoke test — `--version` returns before any UI / clipboard / data dir work.
 if version_out="$("$CLI_BIN" --version 2>&1)"; then
@@ -276,7 +561,7 @@ fi
 #    is copied to ~/.hoarder so the daemon's migration sees it. The rest
 #    (app, data, keychain, certificate) goes in step 7, after the
 #    migration has run.
-if hoarder_present; then
+if [[ "$SCRATCH" != "1" ]] && hoarder_present; then
     info "retiring the ${OLD_NAME} install…"
     hoarder_stop
     hoarder_remove_cli
@@ -286,13 +571,16 @@ fi
 # 5. The daemon: install the LaunchAgent (writes
 #    ~/Library/LaunchAgents/com.dhishumb.pluck.plist and loads it; KeepAlive
 #    restarts it after a crash) or, on --upgrade, restart the supervised one.
-PLIST="$HOME/Library/LaunchAgents/${AGENT_LABEL}.plist"
+#    --migrate: the agent again when there was one (install rewrites its
+#    plist for this build and folder), else a plain start.
 start_daemon() {
     if [[ "$USE_APP" != "1" ]]; then
         info "no ${APP_NAME}.app: start the daemon yourself ($CLI daemon &)"
         return 1
     fi
-    if [[ "$MODE" == "upgrade" && -f "$PLIST" ]]; then
+    if [[ "$MODE" == "migrate" && "$PLIST_HAD" != "1" ]]; then
+        "$CLI_BIN" daemon start >/dev/null || { warn "$CLI daemon start failed"; return 1; }
+    elif [[ "$MODE" == "upgrade" && -f "$PLIST" ]]; then
         if [[ -n "${PLUCK_NO_RELAUNCH:-}" ]]; then
             info "PLUCK_NO_RELAUNCH=1 — the daemon keeps the old build until: $CLI daemon restart"
             return 0
@@ -303,24 +591,6 @@ start_daemon() {
         # bootstrap + RunAtLoad starts it; kickstart is a no-op if it runs.
         "$CLI_BIN" daemon start >/dev/null || true
     fi
-}
-
-# 6. Smoke test the daemon: up to 10 s for `pluck status` to say running.
-check_daemon() {
-    local out=""
-    for _ in $(seq 1 40); do
-        out="$("$CLI_BIN" status 2>&1 || true)"
-        if [[ "$(printf '%s\n' "$out" | head -1)" == "running" ]]; then
-            ok "daemon running:"
-            printf '%s\n' "$out" | sed 's/^/    /'
-            return 0
-        fi
-        sleep 0.25
-    done
-    warn "the daemon is not answering after 10 s. \`$CLI status\` says:"
-    printf '%s\n' "$out" | sed 's/^/    /' >&2
-    warn "log: $DATA_DIR/pluck.log (and $DATA_DIR/launchd.log)"
-    return 1
 }
 
 DAEMON_OK=0
@@ -335,7 +605,7 @@ post_check() {
     # A first install with no daemon yet has no store key: nothing to open.
     if [[ "$(json_at "$after" store.open)" != "true" && "$(json_at "$after" store.line)" != "no store key yet"* ]]; then
         why="the new build cannot open the store: $(json_at "$after" store.line)"
-    elif [[ "$USE_APP" == "1" && "$MODE" == "upgrade" && -z "${PLUCK_NO_RELAUNCH:-}" ]]; then
+    elif [[ "$USE_APP" == "1" ]] && { [[ "$MODE" == "migrate" ]] || [[ "$MODE" == "upgrade" && -z "${PLUCK_NO_RELAUNCH:-}" ]]; }; then
         local v; v="$(json_at "$after" daemon.version)"
         if [[ "$DAEMON_OK" != "1" ]]; then
             why="the daemon did not come back on the new build"
@@ -355,6 +625,16 @@ post_check() {
             fi
         fi
     fi
+    if [[ -z "$why" && "$MODE" == "migrate" ]]; then
+        local seen; seen="$(json_at "$after" data_dir)"
+        if [[ -z "$seen" || ! "$seen" -ef "$NEW_DIR" ]]; then
+            why="the new build uses ${seen:-no folder}, not $NEW_DIR"
+        elif ! show_panel; then
+            why="\`$CLI show\` over the socket failed: $show_out"
+        else
+            ok "\`$CLI show\` over the socket: the panel opened"
+        fi
+    fi
     if [[ -z "$why" ]]; then
         ok "post-check: the store is open$( [[ -n "$(json_at "$after" daemon.pid)" ]] && printf ', the daemon runs %s, counts as before' "$(json_at "$after" daemon.version)")"
         return 0
@@ -362,7 +642,22 @@ post_check() {
     warn "post-check failed: $why"
     roll_back "$why"
 }
+# `pluck show` over the socket. A daemon that has just started answers
+# the socket before its panel exists ("the panel is not ready yet"): asked
+# again for up to 10 s; any other answer is final. What it said last is in
+# $show_out.
+show_out=""
+show_panel() {
+    local _
+    for _ in $(seq 1 40); do
+        if show_out="$("$CLI_BIN" show 2>&1)"; then return 0; fi
+        [[ "$show_out" == *"not ready yet"* ]] || return 1
+        sleep 0.25
+    done
+    return 1
+}
 roll_back() {
+    if [[ "$MIGRATING" == "1" ]]; then migrate_fail "$1"; fi
     if [[ ! -e "$PREV_BIN" ]]; then
         warn "there is no previous build to put back; the backup is in $DATA_DIR/backup/pre-$NEW_VERSION"
         exit 1
@@ -383,6 +678,12 @@ roll_back() {
     exit 1
 }
 post_check
+if [[ "$MIGRATING" == "1" ]]; then
+    MIGRATING=0
+    trap - EXIT
+    [[ -n "$PLIST_SAVED" ]] && rm -f "$PLIST_SAVED"
+    ok "migrated: ${APP_NAME}'s folder is $NEW_DIR"
+fi
 
 # 7. Delete what is left of Hoarder, now that the daemon has had its first
 #    start (the ~/.hoarder → ~/.pluck copy runs then). Secret values are
@@ -392,7 +693,7 @@ post_check
 #    keychain entries only when no Secret still points at them.
 HOARDER_LEFT=""
 retire_old_leftovers() {
-    if [[ "$IS_MAC" != "1" ]] || ! hoarder_present; then return 0; fi
+    if [[ "$IS_MAC" != "1" || "$SCRATCH" == "1" ]] || ! hoarder_present; then return 0; fi
     if [[ -n "${PLUCK_KEEP_HOARDER:-}" ]]; then
         info "PLUCK_KEEP_HOARDER=1 — ${OLD_NAME}'s files, data and keychain entries kept"
         return 0
@@ -466,10 +767,14 @@ clean_build() {
 }
 clean_build
 
-if [[ "$MODE" == "upgrade" ]]; then
+if [[ "$MODE" == "upgrade" || "$MODE" == "migrate" ]]; then
     path_hint
     echo
-    bold "${APP_NAME} upgraded."
+    if [[ "$MODE" == "migrate" ]]; then
+        bold "${APP_NAME} upgraded; its data is now in $NEW_DIR."
+    else
+        bold "${APP_NAME} upgraded."
+    fi
     [[ "$DAEMON_OK" == "1" || "$USE_APP" != "1" ]] || exit 1
     exit 0
 fi

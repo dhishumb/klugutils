@@ -365,13 +365,16 @@ cd pluck
 ```
 
 `install.sh` builds the release binary, assembles and signs
-`/Applications/Pluck.app`, links `~/.local/bin/pluck` to the binary
+`/Applications/Pluck.app` (`~/Applications` when `/Applications` is not
+writable; `APP_DIR` picks another), links `~/.local/bin/pluck` to the binary
 inside it, retires a Hoarder install if there is one, installs and
 starts the LaunchAgent (`pluck daemon install`), and checks that
 `pluck status` says `running`. It signs with a local self-signed
 certificate (`pluck-codesign`, created on the first run with one
-password prompt) so the Accessibility grant and Keychain access survive
-upgrades. Once it is installed, the build is deleted (`cargo clean`, and
+password prompt), or with `klugutils-codesign` once klug has made that
+one certificate for every product (`SIGN_IDENTITY` names another;
+`PLUCK_CODESIGN_CERT` still wins), so the Accessibility grant and
+Keychain access survive upgrades. Once it is installed, the build is deleted (`cargo clean`, and
 the `dist/Pluck.app` copy): build it, install it, keep nothing else;
 `KEEP_BUILD=1` keeps `target/` for the next build. `./scripts/install.sh
 --help` lists the knobs (`PREFIX`, `SKIP_BUILD`, `KEEP_BUILD`,
@@ -388,8 +391,14 @@ the daemon starts or on the first paste. Until you allow it, a picked
 item lands on the clipboard and you press `Cmd+v`.
 
 Upgrade: `git pull && ./scripts/install.sh --upgrade` (restarts the
-daemon on the new build). Uninstall: `./scripts/uninstall.sh` (keeps
-`~/.pluck`); `--purge` also deletes the data, the old `~/.hoarder`,
+daemon on the new build). Once, to move into klugutils' layout:
+`./scripts/install.sh --migrate` (3.34.0; `klug migrate` runs it) stops
+Pluck, renames `~/.pluck` to `~/.klugutils/data/pluck`, rewrites the
+LaunchAgent's plist, upgrades, checks the daemon on the moved folder, and
+puts everything back if anything fails; run again, it is `--upgrade`.
+Pluck reads `~/.klugutils/data/pluck` whenever that folder exists, else
+`~/.pluck`. Uninstall: `./scripts/uninstall.sh` (keeps
+the data folder); `--purge` also deletes the data, the old `~/.hoarder`,
 `/Applications/Hoarder.app` and the Secret values in the Keychain (asks
 first; `--yes` skips the question). `./scripts/make-dmg.sh` packs
 `dist/Pluck-<version>.dmg` for a Mac that won't build from source (only

@@ -1,5 +1,55 @@
 # Changelog
 
+## v3.34.0 — 2026-11-20
+
+- **Pluck reads the klugutils layout, and `install.sh --migrate` moves it
+  there** (docs/plans/klug-migrate.md, wave 2). Pluck's folder is
+  `~/.klugutils/data/pluck` once that folder exists, else `~/.pluck`
+  (`$PLUCK_HOME` still wins), through the shared `klug-paths` crate, so a
+  Mac that has not migrated keeps working. The socket, the log, the lock
+  and launchd's `launchd.log` follow the folder.
+- **The Keychain account rule, kept once for every product.** The store
+  key is `db-key` for the user's real folder, the old one or the new one,
+  under the home the password database gives this user (never `$HOME`),
+  with neither `PLUCK_HOME` nor `KLUG_HOME` set; any other folder gets
+  `db-key-<12 hex>` exactly as before, so a scratch `HOME` without
+  `PLUCK_HOME` is hashed too. Secret values follow it. Existing scratch
+  hashes are unchanged.
+- **The other products' paths Pluck works out itself** go through the
+  same crate: Ermine's socket name and its `extras.toml` come from
+  `$ERMINE_DIR`, else `data/ermine` once it exists, else `~/.ermine`; the
+  recovery recipient is `$DHISHUMB_RECOVERY_PUB`, else
+  `~/.klugutils/recovery.pub` once klug has copied it there, else
+  `~/.config/dhishumb/recovery.pub`. Ply, Kludge, Issei and Tatami are
+  reached through their own CLIs, which find their own sockets; the
+  scratch-plyd guard of the live tests now also checks Ply's migrated
+  fallback socket.
+- **`./scripts/install.sh --migrate`** builds and stages first, refuses a
+  store whose account is hashed (the moved store would not open), stops
+  Pluck, renames `~/.pluck` to `~/.klugutils/data/pluck`, rewrites the
+  LaunchAgent's plist (`launchd.log`), upgrades as `--upgrade` does (the
+  key proof included), starts it, and checks the store opens, the daemon
+  runs the new version on the moved folder with the counts it had, and
+  `pluck show` works over the socket. Any failure puts the folder,
+  `Pluck.app.prev`, the plist and the old daemon back and exits 1. Run
+  again, or with only the new folder there, it is `--upgrade`.
+- **One signing certificate, either app folder.** `SIGN_IDENTITY` names
+  the identity (`PLUCK_CODESIGN_CERT` still wins); without either the
+  installer signs with `klugutils-codesign` when it exists, else
+  `pluck-codesign` as before. `APP_DIR` (was `PLUCK_APP_DIR`, still
+  honoured) defaults to `/Applications` when it is writable, else
+  `~/Applications`; `~/.local/bin/pluck` links into the app wherever it is.
+- **`KLUG_SCRATCH=1`** is a scratch-`HOME` install: ad-hoc signing, no
+  certificate, no Hoarder clean-up, nothing in `/Applications`, and a
+  refusal when `HOME` is the real one. The app honours it too: it never
+  runs `launchctl` (the plist is written, not loaded; `pluck daemon start`
+  starts a detached daemon), it is isolated (no clipboard, no hotkeys), and
+  a debug build takes `PLUCK_TEST_KEY` for a folder that is not the real
+  one. `scripts/test-migrate-scratch.sh` runs `--migrate` in a scratch
+  `HOME` with history items, with a failure injected after the rename and
+  after the install (`KLUG_MIGRATE_FAIL_AFTER`), and checks everything is
+  put back each time, then that the history is read from `data/pluck`.
+
 ## v3.33.3 — 2026-11-20
 
 - **No notice after a build.** Cargo 1.100 ended every build with "the

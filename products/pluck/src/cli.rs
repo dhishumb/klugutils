@@ -1023,7 +1023,15 @@ fn agent(a: AgentCmd) -> Result<(), String> {
             // does, so the daemon's startup check keeps it.
             crate::config::init();
             la::install()?;
-            format!("installed and loaded {}", la::label())
+            if la::no_launchctl() {
+                format!(
+                    "wrote the plist of {} ({}=1: not loaded)",
+                    la::label(),
+                    crate::paths::SCRATCH_ENV
+                )
+            } else {
+                format!("installed and loaded {}", la::label())
+            }
         }
         AgentCmd::Uninstall => {
             crate::config::init();

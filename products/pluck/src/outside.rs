@@ -36,9 +36,12 @@ const LONGEST: Duration = Duration::from_secs(12 * 3600);
 pub const GRACE: Duration = Duration::from_secs(30);
 
 /// The directory the files go in: created 0700, refused when it is not a
-/// plain directory of ours (a symlink, someone else's).
+/// plain directory of ours (a symlink, someone else's). A scratch Pluck
+/// (`$PLUCK_HOME`, or `KLUG_SCRATCH=1` since 3.34.0) keeps them in its
+/// data folder, so its start-up `sweep` never removes the files the
+/// user's own Pluck has handed to an editor.
 pub fn dir() -> Result<PathBuf, String> {
-    let base = if crate::paths::home_overridden() {
+    let base = if crate::paths::home_overridden() || crate::paths::klug_scratch() {
         crate::paths::dir().ok_or("no Pluck directory")?.join("tmp")
     } else {
         std::env::temp_dir()

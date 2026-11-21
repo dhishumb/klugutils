@@ -20,16 +20,25 @@
 #
 # Knobs:
 #   PLUCK_SKIP_CODESIGN=1       don't sign (falls back to ad-hoc in make-dmg)
-#   PLUCK_CODESIGN_CERT=<name>  use an existing identity instead of
-#                               auto-creating "pluck-codesign"
+#   PLUCK_CODESIGN_CERT=<name>  use an existing identity (wins over all below)
+#   SIGN_IDENTITY=<name>        the klugutils-wide knob: the identity every
+#                               product's installer signs with (klug sets it)
+#   KLUG_SCRATCH=1              a scratch-HOME install: ad-hoc signing (-),
+#                               no certificate looked up or created
 #
-# The default identity is "pluck-codesign" (3.1.0+). Builds up to 3.0.0
+# Without either name (3.34.0): "klugutils-codesign" when that identity
+# exists (`klug identity create`, one certificate for every product), else
+# "pluck-codesign", created on first use as before, so a Mac that has not
+# moved to klugutils signs as it always did.
+#
+# "pluck-codesign" was the default from 3.1.0. Builds up to 3.0.0
 # were signed with "hoarder-codesign"; that certificate can be deleted in
 # Keychain Access once no Hoarder-era build is left. Switching identity
 # costs a one-time re-grant of Accessibility for Pluck and, for Secrets
 # the old build saved, one "allow" Keychain prompt each when first read.
 
 PLUCK_DEFAULT_CERT="pluck-codesign"
+KLUG_DEFAULT_CERT="klugutils-codesign"
 
 _cs_info() { printf '\033[36m▸\033[0m %s\n' "$*"; }
 _cs_ok()   { printf '\033[32m✓\033[0m %s\n' "$*"; }
@@ -128,7 +137,20 @@ resolve_codesign_identity() {
         _cs_info "PLUCK_SKIP_CODESIGN=1 — not signing"
         return 1
     fi
-    local cert="${PLUCK_CODESIGN_CERT:-$PLUCK_DEFAULT_CERT}"
+    if [[ "${KLUG_SCRATCH:-}" == "1" ]]; then
+        _cs_info "KLUG_SCRATCH=1 — ad-hoc signing, no certificate" >&2
+        return 1
+    fi
+    local cert
+    if [[ -n "${PLUCK_CODESIGN_CERT:-}" ]]; then
+        cert="$PLUCK_CODESIGN_CERT"
+    elif [[ -n "${SIGN_IDENTITY:-}" ]]; then
+        cert="$SIGN_IDENTITY"
+    elif codesign_identity_exists "$KLUG_DEFAULT_CERT"; then
+        cert="$KLUG_DEFAULT_CERT"
+    else
+        cert="$PLUCK_DEFAULT_CERT"
+    fi
     if ! codesign_identity_exists "$cert"; then
         if [[ "$cert" == "$PLUCK_DEFAULT_CERT" ]]; then
             create_codesign_cert "$cert" >&2 || return 1

@@ -1512,7 +1512,10 @@ pub(crate) mod tests {
     /// A scratch plyd's environment, for a live test: `XDG_RUNTIME_DIR`,
     /// `PLY_STATE_DIR` and `HOME` all under `root`, itself under the temp
     /// dir, so neither the socket (`$XDG_RUNTIME_DIR/ply/sock`) nor Ply's
-    /// fallback (`$HOME/.ply/run/sock`) can be the user's daemon's. Made
+    /// fallbacks (`$HOME/.ply/run/sock`, and since klugutils
+    /// `$HOME/.klugutils/data/ply/run/sock`, as `klug_paths` finds them;
+    /// `KLUG_HOME` is removed from the stop's environment) can be the
+    /// user's daemon's. Made
     /// before the test's first `ply` call (which may start the daemon);
     /// dropped, even when the test fails, it runs `ply daemon stop
     /// --force` under exactly that environment, once it has checked the
@@ -1548,14 +1551,30 @@ pub(crate) mod tests {
             g
         }
 
-        /// The socket `ply daemon stop` will stop under this env.
+        /// The socket `ply daemon stop` will stop under this env
+        /// (`klug_paths::socket_path`: `$XDG_RUNTIME_DIR/ply/sock`).
         pub fn socket(&self) -> PathBuf {
-            self.runtime.join("ply").join("sock")
+            let env = klug_paths::MapEnv::new()
+                .with_var("HOME", &self.home)
+                .with_var("XDG_RUNTIME_DIR", &self.runtime);
+            klug_paths::socket_path_in(&env, klug_paths::Product::Ply)
+                .unwrap_or_else(|| self.runtime.join("ply").join("sock"))
         }
 
-        /// Ply's fallback socket, were `XDG_RUNTIME_DIR` ever not set.
-        fn fallback(&self) -> PathBuf {
-            self.home.join(".ply").join("run").join("sock")
+        /// Ply's fallback sockets, were `XDG_RUNTIME_DIR` ever not set:
+        /// the old folder's and the migrated one's (`KLUG_HOME` unset).
+        fn fallbacks(&self) -> [PathBuf; 2] {
+            use klug_paths::Product::Ply;
+            let env = klug_paths::MapEnv::new().with_var("HOME", &self.home);
+            [
+                klug_paths::legacy_run_dir_in(&env, Ply)
+                    .unwrap_or_default()
+                    .join("sock"),
+                klug_paths::new_dir_in(&env, Ply)
+                    .unwrap_or_default()
+                    .join("run")
+                    .join("sock"),
+            ]
         }
 
         /// `root` is under the temp dir (and is not it); each var and both
@@ -1591,12 +1610,14 @@ pub(crate) mod tests {
                     self.root.display()
                 ));
             }
+            let [fallback, migrated] = self.fallbacks();
             for (what, p) in [
                 ("XDG_RUNTIME_DIR", &self.runtime),
                 ("PLY_STATE_DIR", &self.state),
                 ("HOME", &self.home),
                 ("the socket", &self.socket()),
-                ("the fallback socket", &self.fallback()),
+                ("the fallback socket", &fallback),
+                ("the migrated fallback socket", &migrated),
             ] {
                 if !under(p, &self.root) {
                     return Err(format!(
@@ -1617,6 +1638,7 @@ pub(crate) mod tests {
                 .env("XDG_RUNTIME_DIR", &self.runtime)
                 .env("PLY_STATE_DIR", &self.state)
                 .env("HOME", &self.home)
+                .env_remove("KLUG_HOME")
                 .stdin(std::process::Stdio::null())
                 .output()
                 .map_err(|e| format!("ply daemon stop: {e}"))?;
@@ -1682,6 +1704,13 @@ pub(crate) mod tests {
         };
         let g = guard(root.join("run"), root.join("home"), &root);
         assert_eq!(g.socket(), root.join("run/ply/sock"));
+        assert_eq!(
+            g.fallbacks(),
+            [
+                root.join("home/.ply/run/sock"),
+                root.join("home/.klugutils/data/ply/run/sock")
+            ]
+        );
         assert!(g.stop().unwrap().starts_with("plyd isn't running"));
         drop(g);
         let r = root.display();

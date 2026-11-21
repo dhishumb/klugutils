@@ -559,16 +559,18 @@ fn toml_strings(v: &str) -> Option<Vec<String>> {
     Some(out)
 }
 
-/// `~/.ermine/extras.toml` (Ermine's), read only. None when it is not
+/// Ermine's `extras.toml` (`extras_path`), read only. None when it is not
 /// there or not readable.
 pub fn read_extras(path: &Path) -> Option<Extras> {
     let text = std::fs::read_to_string(path).ok()?;
     Some(parse_extras(&text))
 }
 
-/// Where Ermine's extras keep their settings.
-pub fn extras_path(home: &Path) -> PathBuf {
-    home.join(".ermine").join("extras.toml")
+/// Where Ermine's extras keep their settings: `extras.toml` in Ermine's
+/// folder (`browser::ermine_dir`: `$ERMINE_DIR`, else
+/// `~/.klugutils/data/ermine` once it exists, else `~/.ermine`).
+pub fn extras_path(ermine_dir: &Path) -> PathBuf {
+    ermine_dir.join("extras.toml")
 }
 
 /// `~` and `~/rest` against `home`; anything else as it is.
@@ -2257,7 +2259,8 @@ mod tests {
             .unwrap()
             .home_dir()
             .to_path_buf();
-        let extras = read_extras(&extras_path(&home));
+        let extras =
+            crate::sources::browser::ermine_dir().and_then(|d| read_extras(&extras_path(&d)));
         let place = resolve("", &[], extras.as_ref(), &home);
         let gh = detect_gh().expect("gh");
         eprintln!(

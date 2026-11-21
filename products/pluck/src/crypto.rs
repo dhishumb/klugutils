@@ -652,9 +652,11 @@ pub fn test_key() -> Option<[u8; 32]> {
     if cfg!(test) { None } else { test_override() }
 }
 
-/// `PLUCK_TEST_KEY`, honoured only by a debug build with `$PLUCK_HOME` set.
+/// `PLUCK_TEST_KEY`, honoured only by a debug build with `$PLUCK_HOME`
+/// set, or under `KLUG_SCRATCH=1` for a folder that is not the user's
+/// real one (`paths::test_key_allowed`).
 fn test_override() -> Option<[u8; 32]> {
-    if !cfg!(debug_assertions) || !crate::paths::home_overridden() {
+    if !cfg!(debug_assertions) || !crate::paths::test_key_allowed() {
         return None;
     }
     parse_key(&std::env::var(TEST_KEY_ENV).ok()?)

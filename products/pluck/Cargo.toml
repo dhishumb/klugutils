@@ -1,6 +1,6 @@
 [package]
 name = "pluck"
-version = "3.33.3"
+version = "3.34.0"
 edition = "2024"
 build = "build.rs"
 description = "Pluck: one key to reach everything: clipboard history, notes and secrets, Kludge, Issei, Ply, Tatami, containers and Artifactory (macOS; Windows compiles)"
@@ -24,6 +24,10 @@ global-hotkey = "0.9"
 # `pluck copy --image` input. Same version clipboard-rs already pulls in.
 image = { version = "0.25", default-features = false, features = ["png"] }
 keyring-core = "1.0.0"
+# Where each klugutils product keeps its files (Pluck's own, Ermine's socket
+# and extras.toml, the shared recovery.pub) and the Keychain account rule:
+# ~/.klugutils/data/<t> once it exists, else the old folder.
+klug-paths = { path = "../../shared/klug-paths" }
 raw-window-handle = "0.6"
 serde = { version = "1.0.228", features = ["derive", "rc"] }
 serde_json = "1.0.149"

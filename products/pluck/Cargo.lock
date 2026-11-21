@@ -1770,6 +1770,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
+name = "klug-paths"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "kurbo"
 version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2583,7 +2591,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "pluck"
-version = "3.33.3"
+version = "3.34.0"
 dependencies = [
  "age",
  "apple-native-keyring-store",
@@ -2599,6 +2607,7 @@ dependencies = [
  "global-hotkey",
  "image",
  "keyring-core",
+ "klug-paths",
  "libc",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",

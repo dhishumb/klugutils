@@ -21,6 +21,14 @@
 //! still never installs or loads an agent by itself (`sync_on_startup`
 //! is skipped); only the explicit commands do.
 //!
+//! **`KLUG_SCRATCH=1`** (3.34.0, a scratch-`HOME` install,
+//! docs/plans/klug-migrate.md): nothing here runs `launchctl` at all, so
+//! the user's real agent can never be booted out, kickstarted or replaced,
+//! whatever the label. `install` still writes the plist (under the scratch
+//! `HOME`, naming the current data folder's `launchd.log`) and loads
+//! nothing; `pluck daemon start` starts a detached daemon; the daemon
+//! never installs or loads an agent by itself.
+//!
 //! Because of `KeepAlive`, three things need care:
 //! - A launchd-started copy that finds another instance running must not
 //!   exit (launchd would restart it every 5 s); `main` makes it wait for
@@ -216,8 +224,17 @@ pub fn parse_print(text: &str) -> AgentStatus {
 
 /// True when this process was started by our LaunchAgent.
 pub fn launched_by_agent() -> bool {
-    std::env::var("XPC_SERVICE_NAME").is_ok_and(|v| v == label())
+    !no_launchctl() && std::env::var("XPC_SERVICE_NAME").is_ok_and(|v| v == label())
 }
+
+/// `KLUG_SCRATCH=1`: never run `launchctl` (see the module docs).
+pub fn no_launchctl() -> bool {
+    crate::paths::klug_scratch()
+}
+
+/// What a refused `launchctl` says.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const SCRATCH_NO_LAUNCHCTL: &str = "KLUG_SCRATCH=1: no launchctl";
 
 /// The pre-3.0 agent (`brand::legacy::AGENT_LABEL`) is still loaded. Its
 /// daemon would record every copy a second time and fight Pluck for the
@@ -355,6 +372,14 @@ pub fn restart() -> Result<(), String> {
 /// Skipped entirely with `$PLUCK_HOME` set.
 #[cfg(target_os = "macos")]
 pub fn sync_on_startup() {
+    if no_launchctl() {
+        say!(
+            "launchagent: {}=1; not installing or loading {} by itself",
+            crate::paths::SCRATCH_ENV,
+            label()
+        );
+        return;
+    }
     if crate::paths::home_overridden() {
         say!(
             "launchagent: {} is set; not installing or loading {} by itself",
@@ -472,7 +497,7 @@ pub fn control_start() -> Result<String, String> {
     if daemon_status().is_some() {
         return Ok("already running".into());
     }
-    let how = if is_installed() {
+    let how = if is_installed() && !no_launchctl() {
         start()?;
         format!("started by launchd ({})", label())
     } else {
@@ -599,6 +624,13 @@ mod imp {
     }
 
     fn launchctl(args: &[&str]) -> Result<String, String> {
+        if super::no_launchctl() {
+            return Err(format!(
+                "{} (launchctl {})",
+                super::SCRATCH_NO_LAUNCHCTL,
+                args.join(" ")
+            ));
+        }
         let out = Command::new("/bin/launchctl")
             .args(args)
             .output()
@@ -685,6 +717,14 @@ mod imp {
         )
         .map_err(|e| format!("{}: {e}", path.display()))?;
         say!("launchagent: wrote {}", path.display());
+        if super::no_launchctl() {
+            say!(
+                "launchagent: {}; {} is not loaded",
+                super::SCRATCH_NO_LAUNCHCTL,
+                label()
+            );
+            return Ok(());
+        }
         if launched_by_agent() {
             // Reloading would stop this very process.
             say!(

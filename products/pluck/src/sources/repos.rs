@@ -1257,7 +1257,8 @@ impl ReposSource {
             Arc::new(|t: &str| crate::paste::copy_text(t, true)),
         );
         if let Some(home) = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf()) {
-            r.extras = github::read_extras(&github::extras_path(&home));
+            r.extras = super::browser::ermine_dir()
+                .and_then(|d| github::read_extras(&github::extras_path(&d)));
             r.home = home;
             r.place = r.resolve();
         }

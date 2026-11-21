@@ -10,6 +10,9 @@
 #
 # User data is kept unless you ask for it to go:
 #
+# The data folder is ~/.klugutils/data/pluck once `install.sh --migrate`
+# moved it there (3.34.0), else ~/.pluck.
+#
 #   ./scripts/uninstall.sh              # data in ~/.pluck (and ~/.hoarder) kept
 #   ./scripts/uninstall.sh --purge      # also deletes ~/.pluck, the pre-3.0
 #                                       # ~/.hoarder and Application Support
@@ -28,7 +31,7 @@ for arg in "$@"; do
         --purge) PURGE=1 ;;
         --yes|-y) YES=1 ;;
         -h|--help)
-            sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *)
@@ -45,7 +48,10 @@ AGENT_LABEL="com.dhishumb.pluck"
 KEYCHAIN_SERVICE="Pluck"
 # The data files' key (3.17.0+; account db-key, db-key-<hex> for scratch dirs).
 DATA_KEY_SERVICE="dev.dhishumb.pluck"
-DATA_DIR="$HOME/.pluck"
+# Pluck's folder as the app finds it (klug-paths): data/pluck under
+# ~/.klugutils (or $KLUG_HOME) once it exists, else ~/.pluck.
+DATA_DIR="${KLUG_HOME:-$HOME/.klugutils}/data/pluck"
+[[ -d "$DATA_DIR" ]] || DATA_DIR="$HOME/.pluck"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PREFIX="${PREFIX:-$HOME/.local}"
@@ -102,7 +108,8 @@ stop_app "$AGENT_LABEL" "$CLI"
 # 2. The CLI link and the bundles.
 remove_paths "$BIN_DIR/$CLI" "/Applications/${APP_NAME}.app" \
     "/Applications/${APP_NAME}.app.prev" "$BIN_DIR/$CLI.prev" "$BIN_DIR/.$CLI.new" \
-    "$HOME/Applications/${APP_NAME}.app" "$REPO_ROOT/dist/${APP_NAME}.app"
+    "$HOME/Applications/${APP_NAME}.app" "$HOME/Applications/${APP_NAME}.app.prev" \
+    "$REPO_ROOT/dist/${APP_NAME}.app"
 
 # 2a. The pre-3.0 install too, in case install.sh never retired it (its
 #     data, keychain entries and certificate only with --purge).

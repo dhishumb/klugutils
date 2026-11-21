@@ -1,44 +1,82 @@
-//! All Pluck data files live under `~/.pluck/` (or `$PLUCK_HOME`); the
-//! names come from `brand`. `atomic_write` is how every one of those
-//! files is saved.
+//! All Pluck data files live in one folder: `$PLUCK_HOME` when set, else
+//! `~/.klugutils/data/pluck` once it exists, else `~/.pluck` (3.34.0,
+//! docs/plans/klug-migrate.md; `klug_paths` holds the rule for every
+//! product). The names come from `brand`. `atomic_write` is how every one
+//! of those files is saved.
 
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-/// Overrides `~/.pluck` when set and non-empty. Tests and a hand-started
-/// scratch instance use it; data, lock and log all follow it.
+use klug_paths::{Env, Product};
+
+/// Overrides the data folder when set and non-empty. Tests and a
+/// hand-started scratch instance use it; data, lock and log all follow it.
 pub const HOME_ENV: &str = crate::brand::HOME_ENV;
+
+/// `KLUG_SCRATCH=1`: an install or a run in a scratch `HOME`
+/// (docs/plans/klug-migrate.md). Pluck then never runs `launchctl` (the
+/// LaunchAgent's plist is still written, under the scratch `HOME`), never
+/// watches the clipboard or registers hotkeys (as `PLUCK_ISOLATED`), and a
+/// debug build takes `PLUCK_TEST_KEY` for a folder that is not the user's
+/// real one, so a scratch `~/.pluck` can be moved like the real one
+/// without a Keychain item.
+pub const SCRATCH_ENV: &str = "KLUG_SCRATCH";
 
 /// True when `$PLUCK_HOME` points the data dir somewhere else. Such a
 /// scratch instance leaves the user's real login item and legacy files
 /// alone.
 pub fn home_overridden() -> bool {
-    std::env::var_os(HOME_ENV).is_some_and(|d| !d.is_empty())
+    home_overridden_in(&klug_paths::System)
 }
 
-/// Returns `~/.pluck/` (or `$PLUCK_HOME`), creating it (0700) if
+fn home_overridden_in(env: &dyn Env) -> bool {
+    env.var_os(HOME_ENV).is_some_and(|d| !d.is_empty())
+}
+
+/// `KLUG_SCRATCH=1` is set (see `SCRATCH_ENV`).
+pub fn klug_scratch() -> bool {
+    std::env::var_os(SCRATCH_ENV).is_some_and(|v| v == "1")
+}
+
+/// Whether a debug build may take its store key from `PLUCK_TEST_KEY`:
+/// for a `$PLUCK_HOME` store, or under `KLUG_SCRATCH=1` for a folder that
+/// is not the user's real one (a scratch `HOME`'s `~/.pluck` or
+/// `~/.klugutils/data/pluck`). Never for the real folder.
+pub fn test_key_allowed() -> bool {
+    home_overridden() || (klug_scratch() && dir().is_some_and(|d| dir_tag(&d).is_some()))
+}
+
+/// Returns the data folder (see the module docs), creating it (0700) if
 /// missing.
 pub fn dir() -> Option<PathBuf> {
-    // Unit tests never reach the real `~/.pluck`.
+    // Unit tests never reach the real folder.
     #[cfg(test)]
-    let dir = resolve_dir(std::env::var_os(HOME_ENV), || {
-        Some(std::env::temp_dir().join(format!("pluck-unit-{}", std::process::id())))
-    })?;
+    let dir = match std::env::var_os(HOME_ENV) {
+        Some(d) if !d.is_empty() => PathBuf::from(d),
+        _ => std::env::temp_dir().join(format!("pluck-unit-{}", std::process::id())),
+    };
     #[cfg(not(test))]
-    let dir = resolve_dir(std::env::var_os(HOME_ENV), home)?;
+    let dir = resolve_dir_in(&klug_paths::System)?;
     create_private_dir(&dir);
     Some(dir)
 }
 
-fn home() -> Option<PathBuf> {
-    Some(directories::BaseDirs::new()?.home_dir().to_path_buf())
+/// Pure part of `dir`: `$PLUCK_HOME` (not empty) wins, else
+/// `default_dir_in`.
+fn resolve_dir_in(env: &dyn Env) -> Option<PathBuf> {
+    match env.var_os(HOME_ENV) {
+        Some(d) if !d.is_empty() => Some(PathBuf::from(d)),
+        _ => default_dir_in(env),
+    }
 }
 
-/// `~/.pluck`, whatever `$PLUCK_HOME` says.
-pub fn default_dir() -> Option<PathBuf> {
-    Some(home()?.join(crate::brand::DATA_DIR))
+/// Pluck's own folder whatever `$PLUCK_HOME` says:
+/// `<root>/data/pluck` (`~/.klugutils`, or `$KLUG_HOME`) once that folder
+/// exists, else `<home>/.pluck` (`$HOME`, else the password database's).
+fn default_dir_in(env: &dyn Env) -> Option<PathBuf> {
+    klug_paths::data_dir_in(env, Product::Pluck)
 }
 
 /// `create_dir_all`, with the last component owner-only (0700).
@@ -58,38 +96,43 @@ pub fn create_private_dir(dir: &Path) {
 }
 
 /// The Keychain account of the data key for `dir` (the account rule of
-/// docs/plans/security-baseline.md): `db-key` for the default `~/.pluck`,
-/// `db-key-<first 12 hex of sha256(canonical dir)>` for any other, so a
-/// scratch `$PLUCK_HOME` (tests, hand-started daemons) can never read,
-/// overwrite or delete the user's real item. Secret values follow the
-/// same rule (`secrets::account`).
+/// docs/plans/security-baseline.md, kept in `klug_paths::key_account`
+/// since 3.34.0): `db-key` for the user's real folder, `~/.pluck` or
+/// `~/.klugutils/data/pluck` under the home the password database gives
+/// this uid (never `$HOME`), with neither `$PLUCK_HOME` nor `$KLUG_HOME`
+/// set; `db-key-<first 12 hex of sha256(canonical dir)>` for any other,
+/// so a scratch folder (tests, hand-started daemons, a scratch `HOME`)
+/// can never read, overwrite or delete the user's real item. Secret
+/// values follow the same rule (`secrets::account`).
 pub fn key_account(dir: &Path) -> String {
-    match dir_tag(dir) {
-        None => KEY_ACCOUNT.to_string(),
-        Some(tag) => format!("{KEY_ACCOUNT}-{tag}"),
-    }
+    key_account_in(&klug_paths::System, dir)
+}
+
+fn key_account_in(env: &dyn Env, dir: &Path) -> String {
+    klug_paths::key_account_in(
+        env,
+        Product::Pluck,
+        KEY_ACCOUNT,
+        dir,
+        home_overridden_in(env),
+    )
 }
 
 /// The data key's Keychain account for the default data dir.
 pub const KEY_ACCOUNT: &str = "db-key";
 
-/// None for the default data dir; else the first 12 hex digits of the
-/// SHA-256 of the canonical path. A dir that cannot be canonicalized is
-/// hashed as given (and so is never mistaken for the default).
+/// None for the user's real folder (`key_account` is plain); else the 12
+/// hex digits `key_account` appends.
 pub fn dir_tag(dir: &Path) -> Option<String> {
-    let canon = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-    let default = default_dir().map(|d| fs::canonicalize(&d).unwrap_or(d));
-    tag_unless_default(&canon, default.as_deref())
+    tag_of(&key_account(dir))
 }
 
-/// Pure part of `dir_tag`.
-fn tag_unless_default(canon: &Path, default: Option<&Path>) -> Option<String> {
-    if default == Some(canon) {
-        return None;
-    }
-    use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(canon.as_os_str().as_encoded_bytes());
-    Some(digest.iter().take(6).map(|b| format!("{b:02x}")).collect())
+/// The tag in an account `key_account` made: None for the plain one.
+fn tag_of(account: &str) -> Option<String> {
+    account
+        .strip_prefix(KEY_ACCOUNT)?
+        .strip_prefix('-')
+        .map(str::to_string)
 }
 
 /// Tighten the data dir on start: the dir and every subdirectory 0700,
@@ -137,18 +180,7 @@ fn tighten_unix(path: &Path, depth: usize) -> usize {
     changed
 }
 
-/// Pure part of `dir`: the override wins, else `<home>/.pluck`.
-fn resolve_dir(
-    override_dir: Option<OsString>,
-    home: impl FnOnce() -> Option<PathBuf>,
-) -> Option<PathBuf> {
-    match override_dir {
-        Some(d) if !d.is_empty() => Some(PathBuf::from(d)),
-        _ => Some(home()?.join(crate::brand::DATA_DIR)),
-    }
-}
-
-/// Returns `~/.pluck/<name>` (parent dir auto-created).
+/// Returns `<data dir>/<name>` (the folder auto-created).
 pub fn file(name: &str) -> Option<PathBuf> {
     Some(dir()?.join(name))
 }
@@ -158,7 +190,7 @@ pub const BLOBS_DIR: &str = "blobs";
 /// The daemon's Unix socket (see `ipc`).
 pub const SOCKET_FILE: &str = crate::brand::SOCKET_FILE;
 
-/// Returns `~/.pluck/blobs/` (created if missing).
+/// Returns `<data dir>/blobs/` (created if missing).
 pub fn blobs_dir() -> Option<PathBuf> {
     let d = dir()?.join(BLOBS_DIR);
     create_private_dir(&d);
@@ -239,45 +271,130 @@ pub(crate) fn test_dir(name: &str) -> PathBuf {
 mod tests {
     use super::*;
 
-    #[test]
-    fn home_override_wins_and_empty_is_ignored() {
-        let home = || Some(PathBuf::from("/Users/x"));
-        assert_eq!(
-            resolve_dir(None, home),
-            Some(PathBuf::from("/Users/x/.pluck"))
-        );
-        assert_eq!(
-            resolve_dir(Some(OsString::new()), home),
-            Some(PathBuf::from("/Users/x/.pluck"))
-        );
-        assert_eq!(
-            resolve_dir(Some(OsString::from("/tmp/h")), home),
-            Some(PathBuf::from("/tmp/h"))
-        );
+    use klug_paths::MapEnv;
+
+    /// The account as Pluck computed it before 3.34.0 (`dir_tag`): sha256
+    /// of the canonical folder, the first six bytes in hex.
+    fn account_before_3_34(dir: &Path) -> String {
+        use sha2::{Digest, Sha256};
+        let canon = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        let digest = Sha256::digest(canon.as_os_str().as_encoded_bytes());
+        let hex: String = digest.iter().take(6).map(|b| format!("{b:02x}")).collect();
+        format!("{KEY_ACCOUNT}-{hex}")
     }
 
     #[test]
-    fn the_default_dir_has_the_plain_account_and_any_other_a_tagged_one() {
-        let real = Path::new("/Users/x/.pluck");
-        assert_eq!(tag_unless_default(real, Some(real)), None);
-        let scratch = tag_unless_default(Path::new("/tmp/pk"), Some(real)).unwrap();
-        assert_eq!(scratch.len(), 12);
-        assert!(scratch.chars().all(|c| c.is_ascii_hexdigit()));
-        // sha256("/tmp/pk"), first 6 bytes: stable across runs.
+    fn the_folder_is_pluck_home_then_data_pluck_once_it_exists_then_dot_pluck() {
+        let t = test_dir("klug-dir");
+        let home = t.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let env = MapEnv::new()
+            .with_var("HOME", &home)
+            .with_passwd_home(&home);
+        // Not migrated: the old folder, its socket and launchd's log in it.
+        assert_eq!(resolve_dir_in(&env), Some(home.join(".pluck")));
         assert_eq!(
-            tag_unless_default(Path::new("/tmp/pk"), Some(real)).unwrap(),
-            scratch
+            klug_paths::socket_path_in(&env, Product::Pluck),
+            Some(home.join(".pluck").join(SOCKET_FILE))
         );
-        assert_ne!(
-            tag_unless_default(Path::new("/tmp/pk2"), Some(real)).unwrap(),
-            scratch
+        // An empty PLUCK_HOME is ignored.
+        assert_eq!(
+            resolve_dir_in(&env.clone().with_var(HOME_ENV, "")),
+            Some(home.join(".pluck"))
         );
-        // No home dir: never the default.
-        assert!(tag_unless_default(real, None).is_some());
-        // A test dir is never the default dir.
+        // Migrated: data/pluck, and everything in the folder follows it.
+        let new = home.join(".klugutils").join("data").join("pluck");
+        fs::create_dir_all(&new).unwrap();
+        assert_eq!(resolve_dir_in(&env), Some(new.clone()));
+        assert_eq!(
+            klug_paths::socket_path_in(&env, Product::Pluck),
+            Some(new.join(SOCKET_FILE))
+        );
+        assert_eq!(
+            resolve_dir_in(&env)
+                .unwrap()
+                .join(crate::brand::LAUNCHD_LOG_FILE),
+            new.join("launchd.log"),
+            "the LaunchAgent's plist names the current folder's launchd.log"
+        );
+        // KLUG_HOME moves the root.
+        let root = t.join("klug-root");
+        fs::create_dir_all(root.join("data").join("pluck")).unwrap();
+        assert_eq!(
+            resolve_dir_in(&env.clone().with_var("KLUG_HOME", &root)),
+            Some(root.join("data").join("pluck"))
+        );
+        // PLUCK_HOME wins over both.
+        assert_eq!(
+            resolve_dir_in(&env.clone().with_var(HOME_ENV, "/tmp/h")),
+            Some(PathBuf::from("/tmp/h"))
+        );
+        let _ = fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn db_key_for_the_old_and_the_new_real_folder_and_hashed_for_any_other() {
+        let t = test_dir("klug-account");
+        let real = t.join("real");
+        let old = real.join(".pluck");
+        let new = real.join(".klugutils").join("data").join("pluck");
+        fs::create_dir_all(&old).unwrap();
+        fs::create_dir_all(&new).unwrap();
+        // The password database's home, injected: never the user's.
+        let env = MapEnv::new()
+            .with_var("HOME", &real)
+            .with_passwd_home(&real);
+        assert_eq!(key_account_in(&env, &old), "db-key");
+        assert_eq!(key_account_in(&env, &new), "db-key");
+        assert_eq!(tag_of("db-key"), None);
+        // PLUCK_HOME or KLUG_HOME set: hashed, even for the real folder.
+        let pluck_home = env.clone().with_var(HOME_ENV, &old);
+        assert_eq!(key_account_in(&pluck_home, &old), account_before_3_34(&old));
+        let klug_home = env.clone().with_var("KLUG_HOME", real.join(".klugutils"));
+        assert_eq!(key_account_in(&klug_home, &new), account_before_3_34(&new));
+        // A scratch HOME without PLUCK_HOME: its default folder, old and
+        // then moved, is hashed (HOME is not the password database's).
+        let scratch = t.join("scratch");
+        fs::create_dir_all(&scratch).unwrap();
+        let senv = MapEnv::new()
+            .with_var("HOME", &scratch)
+            .with_passwd_home(&real);
+        let sold = resolve_dir_in(&senv).unwrap();
+        assert_eq!(sold, scratch.join(".pluck"));
+        fs::create_dir_all(&sold).unwrap();
+        let a_old = key_account_in(&senv, &sold);
+        assert_eq!(a_old, account_before_3_34(&sold));
+        let snew = scratch.join(".klugutils").join("data").join("pluck");
+        fs::create_dir_all(&snew).unwrap();
+        assert_eq!(resolve_dir_in(&senv), Some(snew.clone()));
+        let a_new = key_account_in(&senv, &snew);
+        assert_eq!(a_new, account_before_3_34(&snew));
+        assert_ne!(a_old, a_new, "a moved scratch folder has another account");
+        assert_eq!(tag_of(&a_new).map(|t| t.len()), Some(12));
+        // No password database home: never the plain account.
+        let nobody = MapEnv::new().with_var("HOME", &real);
+        assert!(key_account_in(&nobody, &old).starts_with("db-key-"));
+        let _ = fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn existing_scratch_accounts_keep_their_hash() {
+        // The same formula as before: an existing folder (paths::dir
+        // creates it before any account is asked) hashes as it did.
         let d = test_dir("account");
-        assert!(key_account(&d).starts_with("db-key-"));
-        assert_eq!(key_account(&d).len(), "db-key-".len() + 12);
+        assert_eq!(key_account(&d), account_before_3_34(&d));
+        assert_eq!(dir_tag(&d).map(|t| t.len()), Some(12));
+        assert_eq!(
+            klug_paths::hashed_account(KEY_ACCOUNT, Path::new("/tmp/pk")),
+            {
+                use sha2::{Digest, Sha256};
+                let digest = Sha256::digest(b"/tmp/pk");
+                let hex: String = digest.iter().take(6).map(|b| format!("{b:02x}")).collect();
+                format!("db-key-{hex}")
+            }
+        );
+        // Under `cargo test` the data dir is never the real one.
+        assert!(key_account(&dir().unwrap()).starts_with("db-key-"));
         let _ = fs::remove_dir_all(&d);
     }
 

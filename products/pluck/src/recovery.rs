@@ -3,9 +3,11 @@
 //!
 //! An age X25519 key pair. `pluck recovery create` makes it, prints the
 //! secret half (`AGE-SECRET-KEY-1…`) once and never stores it; the public
-//! half (`age1…`) goes to `$HOME/.config/dhishumb/recovery.pub` (0600, its
-//! dir 0700), or to `$DHISHUMB_RECOVERY_PUB` when that is set (tests point
-//! it at a scratch file; honoured in every build, as in every product).
+//! half (`age1…`) goes to `~/.klugutils/recovery.pub` once that file exists
+//! (klug copies it there before the first product moves, 3.34.0), else to
+//! `$HOME/.config/dhishumb/recovery.pub` (0600, its dir 0700), or to
+//! `$DHISHUMB_RECOVERY_PUB` when that is set (tests point it at a scratch
+//! file; honoured in every build, as in every product).
 //!
 //! Pluck seals its own data key to that recipient: `<data dir>/db-key.age`
 //! (the 32 key bytes, age-encrypted) and `<data dir>/db-key.age.recipient`
@@ -32,21 +34,30 @@ pub const PUB_ENV: &str = "DHISHUMB_RECOVERY_PUB";
 pub const BLOB_FILE: &str = "db-key.age";
 pub const BLOB_RECIPIENT_FILE: &str = "db-key.age.recipient";
 
-/// `$DHISHUMB_RECOVERY_PUB`, else `$HOME/.config/dhishumb/recovery.pub`.
+/// `$DHISHUMB_RECOVERY_PUB` (an empty value is unset), else
+/// `~/.klugutils/recovery.pub` when it exists, else
+/// `$HOME/.config/dhishumb/recovery.pub` (`klug_paths::recovery_pub`).
 /// Under `cargo test` an unset variable never means the real file.
 pub fn recipient_path() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os(PUB_ENV).filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(p));
-    }
     #[cfg(test)]
     {
+        if let Some(p) = std::env::var_os(PUB_ENV).filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(p));
+        }
         Some(std::env::temp_dir().join(format!("pluck-unit-{}-recovery.pub", std::process::id())))
     }
     #[cfg(not(test))]
     {
-        let home = directories::BaseDirs::new()?.home_dir().to_path_buf();
-        Some(home.join(".config").join("dhishumb").join("recovery.pub"))
+        recipient_path_in(&klug_paths::System)
     }
+}
+
+/// `recipient_path` with the environment given.
+fn recipient_path_in(env: &dyn klug_paths::Env) -> Option<PathBuf> {
+    if let Some(p) = env.var_os(PUB_ENV).filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(p));
+    }
+    klug_paths::recovery_pub_in(env)
 }
 
 /// The recipient in `path`: its first line that starts `age1`. None when
@@ -284,6 +295,30 @@ pub fn unseal(dir: &Path, secret: &str) -> Result<[u8; 32], UnsealError> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_recipient_is_the_variable_then_klugutils_once_there_then_dhishumb() {
+        use klug_paths::MapEnv;
+        let home = std::env::temp_dir().join(format!("pluck-test-{}-recpath", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let env = MapEnv::new().with_var("HOME", &home);
+        let old = home.join(".config/dhishumb/recovery.pub");
+        let new = home.join(".klugutils/recovery.pub");
+        assert_eq!(super::recipient_path_in(&env), Some(old.clone()));
+        // An empty variable is unset, as before.
+        let empty = env.clone().with_var(super::PUB_ENV, "");
+        assert_eq!(super::recipient_path_in(&empty), Some(old));
+        std::fs::create_dir_all(new.parent().unwrap()).unwrap();
+        std::fs::write(&new, "age1x\n").unwrap();
+        assert_eq!(super::recipient_path_in(&env), Some(new));
+        let set = env.clone().with_var(super::PUB_ENV, "/tmp/r.pub");
+        assert_eq!(
+            super::recipient_path_in(&set),
+            Some(PathBuf::from("/tmp/r.pub"))
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     use super::*;
     use crate::crypto;
 
