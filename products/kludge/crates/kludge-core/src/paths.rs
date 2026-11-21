@@ -1,8 +1,14 @@
 //! Where the daemon keeps its socket, lock and log.
 //!
 //! `$XDG_RUNTIME_DIR/kludge/` when the platform provides one, otherwise
-//! `~/.kludge/run/`. macOS doesn't set `XDG_RUNTIME_DIR`, so in practice
-//! that's the path you'll see there.
+//! `run/` in the data dir. macOS doesn't set `XDG_RUNTIME_DIR`, so in
+//! practice that's the path you'll see there.
+//!
+//! The data dir (8.8.0, klug-paths, `kludge_storage::default_data_dir`):
+//! `~/.klugutils/data/kludge` once that folder exists (`klug migrate`, or
+//! `scripts/install.sh --migrate`, renames `~/.kludge` there), else
+//! `~/.kludge`. The socket, the log, `install.json`, `models/`, `slm/`,
+//! `dap/` and the store all move with it.
 
 use std::io;
 use std::path::PathBuf;
@@ -21,15 +27,20 @@ pub fn runtime_dir() -> io::Result<PathBuf> {
 }
 
 /// [`runtime_dir`]'s path, nothing created: what a probe (is a server
-/// listening?) reads, so a CLI opener never makes `~/.kludge/run`.
+/// listening?) reads, so a CLI opener never makes `<data dir>/run`.
+/// `$XDG_RUNTIME_DIR/kludge` (a non-empty value), else `run/` in the data
+/// dir (klug-paths' `run_dir`).
 pub fn runtime_dir_path() -> io::Result<PathBuf> {
-    Ok(match std::env::var_os("XDG_RUNTIME_DIR") {
-        Some(base) if !base.is_empty() => PathBuf::from(base).join("kludge"),
-        _ => dirs::home_dir()
-            .ok_or_else(|| io::Error::other("no home directory"))?
-            .join(".kludge")
-            .join("run"),
-    })
+    klug_paths::run_dir(klug_paths::Product::Kludge)
+        .ok_or_else(|| io::Error::other("no home directory"))
+}
+
+/// The data dir (8.8.0): `~/.klugutils/data/kludge` once it exists, else
+/// `~/.kludge` (klug-paths' `data_dir`). Not moved by `$KLUDGE_DB_PATH`,
+/// which moves only the store.
+pub fn data_dir() -> io::Result<PathBuf> {
+    klug_paths::data_dir(klug_paths::Product::Kludge)
+        .ok_or_else(|| io::Error::other("no home directory"))
 }
 
 /// Longest path a Unix socket can live at.
@@ -80,31 +91,30 @@ pub fn server_meta_path() -> io::Result<PathBuf> {
 /// failures land here — it's the first place to look when `kludge`
 /// can't reach a server it just spawned.
 pub fn server_log_path() -> io::Result<PathBuf> {
-    Ok(dirs::home_dir()
-        .ok_or_else(|| io::Error::other("no home directory"))?
-        .join(".kludge")
-        .join("server.log"))
+    Ok(data_dir()?.join("server.log"))
 }
 
-/// Whether `$KLUDGE_DB_PATH` puts the store outside `~/.kludge`.
+/// Whether `$KLUDGE_DB_PATH` puts the store outside the data dir.
 pub fn db_overridden() -> bool {
     std::env::var_os("KLUDGE_DB_PATH").is_some_and(|p| !p.is_empty())
 }
 
-/// The home whose `~/.kludge` belongs to the store (the one-time import
-/// of pre-v3.8 config files reads it): `None` when `$KLUDGE_DB_PATH`
-/// puts the store elsewhere, so such a run never reads or moves files
-/// in the real `~/.kludge`. Tests never read the real home either.
-pub fn store_home() -> Option<PathBuf> {
+/// The data dir that belongs to the store (the one-time import of
+/// pre-v3.8 config files reads it, and 8.8.0's `data_move` rewrites the
+/// config's paths into it after a move): `None` when `$KLUDGE_DB_PATH`
+/// puts the store elsewhere, so such a run never reads or moves files in
+/// the real data dir. Tests never read the real one either.
+pub fn store_data_dir() -> Option<PathBuf> {
     if cfg!(test) || db_overridden() {
         return None;
     }
-    dirs::home_dir()
+    Some(kludge_storage::default_data_dir())
 }
 
 /// 7.0, on every start (the server, every CLI opener, the client): the
 /// data dir owner-only - `0700` dirs, `0600` files. The data dir is the
-/// store's directory: `~/.kludge`, where (7.1.1) every entry is tightened,
+/// store's directory: `~/.kludge` (8.8.0: or `~/.klugutils/data/kludge`),
+/// where (7.1.1) every entry is tightened,
 /// or `$KLUDGE_DB_PATH`'s parent, and then only the store's own files and
 /// nothing in the real `~/.kludge`. `deep` (the daemon's and standalone's
 /// start) walks `~/.kludge` to the bottom; otherwise (a CLI opener, the

@@ -1062,7 +1062,7 @@ pub fn startup_services_on(
     let vec = opened.vec.clone();
     let hub = ConfigHub::open(
         kv.clone(),
-        paths::store_home().as_deref(),
+        paths::store_data_dir().as_deref(),
         Overrides::from_env(),
     );
     // (Here, not in `Services::new`, so the log lines print before any

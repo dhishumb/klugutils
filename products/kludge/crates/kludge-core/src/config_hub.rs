@@ -14,8 +14,9 @@
 //! Load order per document: the explicit override file (`$KLUDGE_CONFIG_PATH`
 //! / `$KLUDGE_DEBUG_CONFIG` / `$KLUDGE_RULES_PATH`, tests and isolated
 //! daemons only) -> the store row -> the built-in default. The one-time
-//! import of legacy `~/.kludge/*.toml` files runs in [`ConfigHub::open`]
-//! before anything is read.
+//! import of legacy `<data dir>/*.toml` files (and, 8.8.0, the config's
+//! paths after a data-dir move) runs in [`ConfigHub::open`] before
+//! anything is read.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -130,19 +131,26 @@ pub fn validate(name: &str, text: &str) -> Result<(), String> {
 }
 
 /// First-start work on a store: the one-time import of the legacy files
-/// under `home` (a no-op once the store has a `config` row). Returns log
-/// lines, one per imported file or error. Nothing is seeded: a document
-/// with no row loads its built-in default ([`default_text`]), so a
-/// fresh start writes nothing and later default changes still reach
+/// in its data dir `data_dir` (a no-op once the store has a `config`
+/// row), then (8.8.0) the config's paths into the other data dir moved
+/// into this one ([`crate::data_move`]: after `klug migrate` renamed
+/// `~/.kludge` to `~/.klugutils/data/kludge`, or back). Returns log
+/// lines, one per imported file, moved path or error. Nothing is seeded: a
+/// document with no row loads its built-in default ([`default_text`]), so
+/// a fresh start writes nothing and later default changes still reach
 /// anyone who never saved that document.
-pub fn prepare_store(store: &ConfigStore, home: Option<&Path>) -> Vec<String> {
-    let Some(home) = home else {
+pub fn prepare_store(store: &ConfigStore, data_dir: Option<&Path>) -> Vec<String> {
+    let Some(data_dir) = data_dir else {
         return Vec::new();
     };
-    match store.import_legacy_files(home) {
+    let mut lines = match store.import_legacy_files(data_dir) {
         Ok(r) => r.log_lines(),
         Err(e) => vec![format!("config: import failed: {e}")],
+    };
+    if let Some(folders) = crate::data_move::Folders::for_store(data_dir) {
+        lines.extend(crate::data_move::move_paths(store, &folders));
     }
+    lines
 }
 
 /// Read an override file. Missing means "use the default", like a store
@@ -252,12 +260,12 @@ pub struct ConfigHub {
 }
 
 impl ConfigHub {
-    /// Open over `kv`: import the legacy files under `home` (once, when
+    /// Open over `kv`: [`prepare_store`] in the store's data dir (when
     /// given), then load. Each import line is written
     /// to stderr — the server log under the daemon.
-    pub fn open(kv: KvHandle, home: Option<&Path>, overrides: Overrides) -> Arc<Self> {
+    pub fn open(kv: KvHandle, data_dir: Option<&Path>, overrides: Overrides) -> Arc<Self> {
         let store = ConfigStore::new(kv);
-        for line in prepare_store(&store, home) {
+        for line in prepare_store(&store, data_dir) {
             eprintln!("kludge: {line}");
         }
         let snap = load_snapshot(&store, &overrides);

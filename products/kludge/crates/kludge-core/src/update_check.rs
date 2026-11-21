@@ -51,9 +51,12 @@ pub fn remote_for(configured: &str, install_json: Option<&Path>) -> Option<Remot
     dir.is_dir().then_some(Remote::Checkout(dir))
 }
 
-/// `~/.kludge/install.json`.
+/// `install.json` in the data dir (`~/.klugutils/data/kludge`, before
+/// the move `~/.kludge`), where `scripts/install.sh` writes it.
 pub fn install_json_path() -> Option<PathBuf> {
-    dirs::home_dir().map(|h| h.join(".kludge").join("install.json"))
+    crate::paths::data_dir()
+        .ok()
+        .map(|d| d.join("install.json"))
 }
 
 /// `X.Y.Z` (a leading `v` allowed, a pre-release suffix refused).

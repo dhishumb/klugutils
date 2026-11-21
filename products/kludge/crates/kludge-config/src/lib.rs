@@ -1474,7 +1474,10 @@ impl std::fmt::Debug for OpenAiCompatEmbedConfig {
 #[serde(default)]
 pub struct BundledEmbedConfig {
     /// Root directory holding model subdirs. Tilde-expanded. Empty defaults
-    /// to `$KLUDGE_MODELS_DIR` or `~/.kludge/models`.
+    /// to `$KLUDGE_MODELS_DIR` or the data dir's `models/`
+    /// (`~/.klugutils/data/kludge/models`, before the move `~/.kludge/models`).
+    /// `kludge-core`'s `data_move` rewrites a path under the other data dir
+    /// when the folder moves.
     pub model_dir: String,
     /// SHA-256 of `model.onnx` for integrity checking. Empty = skip check.
     pub sha256: String,
@@ -1799,17 +1802,21 @@ impl Default for BundledEmbedConfig {
 }
 
 impl BundledEmbedConfig {
-    /// Resolve `model_dir` against `$KLUDGE_MODELS_DIR` → `~/.kludge/models`.
-    /// Tilde expansion handled here.
+    /// Resolve `model_dir` against `$KLUDGE_MODELS_DIR` → `models/` in
+    /// the data dir (8.8.0, klug-paths: `~/.klugutils/data/kludge/models`
+    /// once that folder exists, else `~/.kludge/models`). Tilde expansion
+    /// handled here.
     pub fn resolved_model_dir(&self) -> PathBuf {
-        let raw = if !self.model_dir.is_empty() {
-            self.model_dir.clone()
-        } else if let Ok(env) = std::env::var("KLUDGE_MODELS_DIR") {
-            env
-        } else {
-            "~/.kludge/models".into()
-        };
-        expand_tilde(&raw)
+        if !self.model_dir.is_empty() {
+            return expand_tilde(&self.model_dir);
+        }
+        if let Ok(env) = std::env::var("KLUDGE_MODELS_DIR") {
+            return expand_tilde(&env);
+        }
+        match klug_paths::data_dir(klug_paths::Product::Kludge) {
+            Some(dir) => dir.join("models"),
+            None => expand_tilde("~/.kludge/models"),
+        }
     }
 }
 

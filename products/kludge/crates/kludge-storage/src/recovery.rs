@@ -3,7 +3,8 @@
 //! after the Keychain item is lost) for whoever holds the age secret.
 //!
 //! - **The recipient** (`age1...`, the public half) is read from the file
-//!   `$DHISHUMB_RECOVERY_PUB` names, else `$HOME/.config/dhishumb/recovery.pub`
+//!   `$DHISHUMB_RECOVERY_PUB` names, else `~/.klugutils/recovery.pub` when
+//!   it exists, else `$HOME/.config/dhishumb/recovery.pub`
 //!   ([`recipient_path`]) - honoured in every build: it is a public key. A
 //!   test process reads neither ([`recipient_path`] answers `None` there),
 //!   and the functions below take the path, so tests hand theirs in.
@@ -85,20 +86,25 @@ pub fn sidecar_path(db: &Path) -> PathBuf {
 }
 
 /// Where this process reads the recipient from: `$DHISHUMB_RECOVERY_PUB`
-/// when set (an empty value: none), else `$HOME/.config/dhishumb/recovery.pub`
-/// - except in a test process, which gets neither: a test hands its
-/// recipient path in, so an exported variable can't seal a test key to
-/// the owner's real recipient (7.4.0).
+/// when set (an empty value: none), else (8.8.0, klug-paths'
+/// `recovery_pub`) `~/.klugutils/recovery.pub` (`$KLUG_HOME/recovery.pub`)
+/// when that file exists, else `$HOME/.config/dhishumb/recovery.pub` -
+/// except in a test process, which gets none: a test hands its recipient
+/// path in, so an exported variable can't seal a test key to the owner's
+/// real recipient (7.4.0).
 pub fn recipient_path() -> Option<PathBuf> {
     if in_test_process() {
         return None;
     }
-    if let Some(v) = std::env::var_os(RECOVERY_PUB_ENV) {
+    recipient_path_in(&klug_paths::System)
+}
+
+/// [`recipient_path`] with the environment given (no test-process guard).
+pub fn recipient_path_in(env: &dyn klug_paths::Env) -> Option<PathBuf> {
+    if let Some(v) = env.var_os(RECOVERY_PUB_ENV) {
         return (!v.is_empty()).then(|| PathBuf::from(v));
     }
-    std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .map(|h| PathBuf::from(h).join(RECOVERY_PUB_HOME))
+    klug_paths::recovery_pub_in(env)
 }
 
 /// A cargo test binary (`key::is_cargo_test_exe`: both of cargo's
@@ -396,7 +402,7 @@ pub fn recover(
         return Err(RecoverError::failed(SEALED_KEY_WRONG));
     }
     let account = account_for(db);
-    if let Some(r) = crate::encrypt_migration::test_key_refusal(provider, &account) {
+    if let Some(r) = crate::encrypt_migration::test_key_refusal(provider, &account, db) {
         return Err(RecoverError::failed(r.text().to_string()));
     }
     let unavailable =

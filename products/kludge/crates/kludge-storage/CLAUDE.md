@@ -83,11 +83,14 @@ dev.dhishumb.kludge/<account>)`).
 zeroed on drop; `hex()` / `raw_literal()` hand out a zeroed-on-drop
 `Secret`). A `KeyProvider` (`get(account)`, `set(account, key)`,
 `describe`, `is_test_key`) holds one key per Keychain account:
-`keychain_account(data_dir, default_dir)` is `db-key` for the real
-home's `~/.kludge` only (`real_home()`: `getpwuid_r`, never `$HOME`, so
-a scratch `HOME=/tmp/x` is not the default), else `db-key-<first 12 hex
-of sha256(canonical data dir)>`; `account_for(db)` applies it to the
-db's directory. `mint(provider, account)`: the item if there is one,
+`account_for(db)` (8.8.0: klugutils' `klug_paths::key_account`, one copy
+of the rule for every product) is `db-key` for the real home's data dir
+only - `~/.kludge` or `~/.klugutils/data/kludge` (`real_home()`:
+`getpwuid_r`, never `$HOME`, so a scratch `HOME=/tmp/x` is not the
+default), and never while `$KLUDGE_DB_PATH` or `$KLUG_HOME` is set - else
+`db-key-<first 12 hex of sha256(canonical data dir)>`
+(`keychain_account`, the same hash as before 8.8.0; `account_for_in`
+takes an injected environment for tests). `mint(provider, account)`: the item if there is one,
 else 32 random bytes (`SecRandomCopyBytes`; `/dev/urandom` elsewhere)
 `set`, read back and compared. Providers: `Keychain` (macOS, service
 `dev.dhishumb.kludge`, the item 64 hex digits; first the
@@ -121,8 +124,10 @@ no item for its account) and `KEY_WRONG` (an item that does not open
 it) - both end `restore it with: kludge db recover, or kludge db import
 <export>` (`db recover` is 7.1) and the item is never written.
 `TEST_KEY_REAL_STORE`: the test key never opens a store of the
-`db-key` account (`encrypt_migration::test_key_refusal`; tests, and a
-debug run with `KLUDGE_TEST_DB_KEY` but no `KLUDGE_DB_PATH`).
+`db-key` account, nor (8.8.0) one in the real data dir, old or new, that
+an override gives a hashed account (`key::is_users_real_dir`;
+`encrypt_migration::test_key_refusal(provider, account, db)`; tests, and
+a debug run with `KLUDGE_TEST_DB_KEY` but no `KLUDGE_DB_PATH`).
 
 **Opening** (`opening::resolve_key(db)`, under `SqliteStore::open` /
 `open_read_only` / `open_at`; `open_keyed` / `open_read_only_keyed` /
@@ -220,8 +225,9 @@ with_the_ui_off_a_locked_item_needs_a_prompt}`.
 **The recovery blob (7.1, `recovery.rs`, Pluck section 2c).** The
 store's 32 raw key bytes, `age::encrypt`ed to an X25519 recipient
 (`age` 0.11.5, no default features): `recipient_path()` =
-`$DHISHUMB_RECOVERY_PUB` when set (empty: none), else
-`$HOME/.config/dhishumb/recovery.pub` - never the `$HOME` path in a test
+`$DHISHUMB_RECOVERY_PUB` when set (empty: none), else (8.8.0,
+`klug_paths::recovery_pub`) `~/.klugutils/recovery.pub` when it exists,
+else `$HOME/.config/dhishumb/recovery.pub` - none of them in a test
 process (`cfg!(test)` or `is_cargo_test_exe`); `read_recipient` takes
 the first line that is not blank or `#`, checked as a recipient. Files
 beside the store (`blob_path` / `sidecar_path`): `db-key.age` and
@@ -486,10 +492,10 @@ within one millisecond) and trims to the newest 20 per document;
 `kludge config list`. `load_all` reads every document in one scan —
 startup uses it so a warm start is one query, not five.
 
-`import_legacy_files(home)` is the one-time move of pre-v3.8 files:
-only while there is no `config` row, it saves `~/.kludge/{config,
-keymaps,debug,rules}.toml` and `profiles/*.toml` and renames each into
-`~/.kludge/imported/` (never deletes, never overwrites an earlier
+`import_legacy_files(data_dir)` (8.8.0: the data dir itself, was the
+home) is the one-time move of pre-v3.8 files: only while there is no
+`config` row, it saves `<data dir>/{config,keymaps,debug,rules}.toml`
+and `profiles/*.toml` and renames each into `<data dir>/imported/` (never deletes, never overwrites an earlier
 import: `name.1`, ...). `config` is saved last — it is the "done"
 marker. Parsing is not this crate's job; callers (`kludge-core`'s
 `config_hub`) validate.

@@ -63,6 +63,10 @@ kludge-tab-cloud    = { path = "../kludge-tab-cloud", optional = true }
 kludge-agents       = { path = "../kludge-agents", default-features = false }
 kludge-kg           = { path = "../kludge-kg" }
 kludge-agent-azure-oauth = { path = "../kludge-agent-azure-oauth", optional = true }
+# 8.8.0: where the data dir, the socket and the logs are (`~/.klugutils/
+# data/kludge` once it exists, else `~/.kludge`) - klugutils' shared
+# crate, one copy of the rules every product follows. libc and sha2 only.
+klug-paths = { path = "../../../../shared/klug-paths" }
 
 # External
 color-eyre = "0.6.3"
@@ -90,6 +94,10 @@ serde = { version = "1.0.219", features = ["derive"] }
 dirs = "5.0.1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "gzip", "cookies", "multipart"] }
 toml = "0.8"
+# 8.8.0: `data_move` rewrites a path in a stored config document with
+# its comments and order kept. Already in the tree (toml 0.8's parser,
+# kludge-tab-settings uses it directly): no new package.
+toml_edit = "0.22"
 similar = "2"
 arboard = "3"
 ignore = "0.4"

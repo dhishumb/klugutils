@@ -18,13 +18,22 @@
 # build and lets no other app sign itself as kludge. No paid Apple
 # developer account is involved.
 #
-# Knobs:
+# Knobs, the first that applies wins:
 #   KLUDGE_SKIP_CODESIGN=1       don't sign (the Keychain then prompts
 #                                after each rebuild)
-#   KLUDGE_CODESIGN_CERT=<name>  use an existing identity instead of
-#                                auto-creating "kludge-codesign"
+#   KLUG_SCRATCH=1               (8.8.0) a scratch install: an ad-hoc
+#                                signature (`codesign --sign -`); no
+#                                certificate is made, found or used
+#   KLUDGE_CODESIGN_CERT=<name>  use this existing identity
+#   SIGN_IDENTITY=<name>         (8.8.0) klugutils' one identity, which
+#                                `klug` passes; never auto-created
+#   otherwise                    "klugutils-codesign" when that identity
+#                                exists (a Mac `klug identity create` has
+#                                run on), else "kludge-codesign",
+#                                auto-created when missing (as before)
 
 KLUDGE_DEFAULT_CERT="kludge-codesign"
+KLUG_SHARED_CERT="klugutils-codesign"
 
 _cs_info() { printf '\033[36m>\033[0m %s\n' "$*"; }
 _cs_ok()   { printf '\033[32m+\033[0m %s\n' "$*"; }
@@ -123,15 +132,30 @@ EOF
     exit 1
 )
 
-# Print the identity to sign with, creating the default one if needed.
-# Prints nothing (and returns 1) when signing should be skipped.
+# Print the identity to sign with ("-" for an ad-hoc signature), creating
+# the default one if needed. Prints nothing (and returns 1) when signing
+# should be skipped.
 resolve_codesign_identity() {
     if [[ "$(uname -s)" != "Darwin" ]]; then return 1; fi
     if [[ "${KLUDGE_SKIP_CODESIGN:-0}" == "1" ]]; then
         _cs_info "KLUDGE_SKIP_CODESIGN=1 - not signing" >&2
         return 1
     fi
-    local cert="${KLUDGE_CODESIGN_CERT:-$KLUDGE_DEFAULT_CERT}"
+    if [[ "${KLUG_SCRATCH:-0}" == "1" ]]; then
+        _cs_info "KLUG_SCRATCH=1 - an ad-hoc signature, no certificate" >&2
+        printf '%s\n' "-"
+        return 0
+    fi
+    local cert
+    if [[ -n "${KLUDGE_CODESIGN_CERT:-}" ]]; then
+        cert="$KLUDGE_CODESIGN_CERT"
+    elif [[ -n "${SIGN_IDENTITY:-}" ]]; then
+        cert="$SIGN_IDENTITY"
+    elif codesign_identity_exists "$KLUG_SHARED_CERT"; then
+        cert="$KLUG_SHARED_CERT"
+    else
+        cert="$KLUDGE_DEFAULT_CERT"
+    fi
     if ! codesign_identity_exists "$cert"; then
         if [[ "$cert" == "$KLUDGE_DEFAULT_CERT" ]]; then
             create_codesign_cert "$cert" >&2 || return 1
@@ -152,7 +176,15 @@ sign_for_keychain() {
     local target="$1"
     local cert
     cert="$(resolve_codesign_identity)" || return 1
-    _cs_info "codesign may ask once for access to the kludge-codesign key: choose Always Allow"
+    if [[ "$cert" == "-" ]]; then
+        if codesign --force --sign - "$target" 2>/dev/null; then
+            _cs_ok "signed $(basename "$target") ad-hoc (KLUG_SCRATCH=1)"
+            return 0
+        fi
+        _cs_warn "ad-hoc codesign failed for $target"
+        return 1
+    fi
+    _cs_info "codesign may ask once for access to the $cert key: choose Always Allow"
     if codesign --force --sign "$cert" "$target" 2>/dev/null; then
         _cs_ok "signed $(basename "$target") with '$cert' (a new build asks the Keychain once: kludge db unlock)"
         return 0

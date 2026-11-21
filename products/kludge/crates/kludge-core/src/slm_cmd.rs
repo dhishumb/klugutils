@@ -107,15 +107,13 @@ pub(crate) fn configure_local(cfg: &Config) {
     });
 }
 
-/// `$KLUDGE_SLM_DIR`, else `~/.kludge/slm`.
+/// `$KLUDGE_SLM_DIR`, else `slm/` in the data dir (`~/.klugutils/data/
+/// kludge/slm`, before the move `~/.kludge/slm`).
 pub(crate) fn slm_dir() -> PathBuf {
     if let Some(d) = std::env::var_os("KLUDGE_SLM_DIR").filter(|d| !d.is_empty()) {
         return PathBuf::from(d);
     }
-    dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".kludge")
-        .join("slm")
+    kludge_storage::default_data_dir().join("slm")
 }
 
 /// A UTC stamp for directory and file names: `20261102T210500Z`.

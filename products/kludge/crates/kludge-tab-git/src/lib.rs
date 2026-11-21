@@ -8564,8 +8564,9 @@ enum DraftMsg {
 /// attempts the configured primary agent and falls back to direct
 /// ollama HTTP only if the primary produced no tokens. Same Notice /
 /// Done / Error contract on `tx` regardless of which flow.
-/// Diagnostic logger. Appends a timestamped line to
-/// `~/.kludge/draft.log` for every interesting step of the draft
+/// Diagnostic logger. Appends a timestamped line to `draft.log` in the
+/// data dir (`~/.klugutils/data/kludge`, before the move `~/.kludge`;
+/// `kludge_storage::default_data_dir`) for every interesting step of the draft
 /// pipeline. Cheap (open/append/close per call) and self-contained —
 /// no global state, no logger crate. Tail it while reproducing a hang
 /// to see exactly where the pipeline stops emitting.
@@ -8575,14 +8576,8 @@ fn dlog(stage: &str, msg: impl AsRef<str>) {
     if !DRAFT_LOG.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
-    let Ok(home) = std::env::var("HOME") else {
-        return;
-    };
     let line = dlog_line(std::time::SystemTime::now(), stage, msg.as_ref());
-    dlog_append(
-        &std::path::Path::new(&home).join(".kludge/draft.log"),
-        &line,
-    );
+    dlog_append(&kludge_storage::default_data_dir().join("draft.log"), &line);
 }
 
 /// One draft-log line: stamped (`kludge_log::line`, the retention trim

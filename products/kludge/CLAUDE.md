@@ -169,8 +169,11 @@ gated by `tab-http` / `tab-db` / `tab-notes` / `tab-settings` / `tab-cloud` feat
 (`tab-db` is the Notes tab's DB view: core hands a `DbTab` to
 `NotesTab::with_db_view` as a `Box<dyn Tab>`, so the Notes crate still
 never depends on the DB crate). Every crate lives
-in this repo — kludge has no cross-repo path dependencies, so it builds
-anywhere it's cloned. `cargo check
+in this repo, except one (8.8.0): `klug-paths` (`shared/klug-paths` of
+the klugutils monorepo, a path dependency of kludge-storage, -config,
+-core and -dap), the one copy of where every product keeps its data, its
+socket and its Keychain account; so kludge builds from a klugutils
+checkout. `cargo check
 -p kludge-core --no-default-features` produces a slim build of just the
 core tabs (Explorer / Editor / Git). No tab crate depends on another
 tab crate — cross-tab communication routes through `TabAction` only.
@@ -314,10 +317,20 @@ to the server, spawning a detached one first if nothing is listening.
 | `kludge db unlock [--dry-run\|--no-migrate\|--keep-rollback\|--drop-rollback] [--json]` / `kludge db backup --tag <t> [--keep 2] [--json]` | Read the store key in the foreground with Keychain prompts allowed (7.1): a self-signed build has no team ID, so the Keychain item's partition list names the binary's cdhash and every rebuild needs one prompt ("Always Allow" asks for the login password) - `scripts/install.sh` runs it after signing. A plaintext store migrates (the normal opener path); a missing one is a no-op that says so. `unlocked: this build reads the store key (account <account>)`, exit 0; JSON `{account, changed}` (`changed`: this open converted a plaintext store). The server, and any CLI opener whose stdin and stderr are both non-terminals (Pluck), read the Keychain with the UI off (`SecKeychainSetUserInteractionAllowed(false)`, at most 5 s on a `kludge-keychain` thread) and refuse with `kludge: this build cannot read the store key without a prompt (account <account>); run in a terminal: kludge db unlock` (exit 1), never minting a key; `kludge`, `server start` and `restart` resolve the key in the foreground and hand it to the daemon over a pipe (`server --daemonize --key-fd N`: 64 hex digits, the one fd that crosses, read once, zeroed, closed, proved to open the store; never argv or env - `key_handoff.rs`). Proof: `scripts/upgrade-proof.sh`. The safe upgrade's steps (`install.sh`, Pluck baseline section 2): `--dry-run` migrates a copy (SQLite backup API) under a throwaway key, no Keychain - `will encrypt <N> tables, <M> rows; will remove kludge.db-wal, kludge.db-shm and <K> lance.bak-* dirs (<size>)` / `nothing to migrate`; `--no-migrate` gets or mints the key with the prompt allowed and never migrates (an older server may run; plaintext: `unlocked: the key is ready; the store is encrypted when the new server starts`); `--keep-rollback` migrates keeping the checkpointed plaintext as `kludge.db.rollback-6x` (`0600`) and the `lance.bak-*` dirs; `--drop-rollback` removes both (`rollback copy removed`); a leftover copy is named by `db list` and the server log. `backup`: `kludge.db.pre-<t>` (`0600`, encrypted under the store key, a plaintext store's key minted first), one read snapshot, checked, the newest `--keep` kept: `backup: <path> (<N> tables, <M> rows)` (kludge-storage `upgrade.rs`) |
 | `kludge db rows <table> [--prefix <key>] [-n 200] [--after <key>] [--json]` / `get <table> <key> [--reveal] [--json]` | Read-only peeks for scripts (Pluck): rows in key order as `key  bytes  preview` (one line, 120 chars, `...`), `next: <key>` while more follow (`--after` pages; JSON `{table, rows: [{key, bytes, preview, masked}], next}`); one value pretty (JSON, else text, else `(binary, N bytes)`; JSON `{table, key, value, masked, bytes}`). A non-text key reads / is typed `hex:<hex>`; a vector table's key is the id, its value the payload (no embedding); a full-text index is refused (`fts_notes is a full-text index, not a table`). Secrets masked by `kludge_storage::mask_value` - the DB view's rule too (`MASKED_TABLES` strings; any `{key, value}` object - profile vars, HTTP headers / params - by `kludge_profiles::is_masked_var`; any `is_secret_key` field; `env/profiles` cookie values) - unless `get --reveal`. `SqliteStore::open_read_only`, never the server; `cli_out` contract (exit 0 / 1 / 2) |
 
+**The data dir** (8.8.0, `klug-paths`; `kludge_storage::default_data_dir`,
+`kludge-core` `paths::data_dir`): `~/.klugutils/data/kludge`
+(`$KLUG_HOME/data/kludge`) once that folder exists, else `~/.kludge`.
+`klug migrate` (`scripts/install.sh --migrate`) renames the one to the
+other; everything below written `~/.kludge/...` lives in whichever it is
+(the store, `models/`, `run/`, `server.log`, `install.json`, `slm/`,
+`dap/`). `$KLUDGE_DB_PATH` moves only the store. A config path under the
+other folder (`[router.embeddings.bundled] model_dir`, `[router.local]
+path`) is rewritten when the server starts (`kludge-core` `data_move.rs`).
+
 Socket lives at `$XDG_RUNTIME_DIR/kludge/server.sock`, falling back to
-`~/.kludge/run/server.sock` (mode 0600 — an attached session reaches the
+`<data dir>/run/server.sock` (mode 0600 — an attached session reaches the
 whole filesystem, agent credentials and the vault viewer). The server
-logs to `~/.kludge/server.log`.
+logs to `<data dir>/server.log`.
 
 ### What is shared, and what is not
 

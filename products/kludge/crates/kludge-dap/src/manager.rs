@@ -987,7 +987,11 @@ pub fn debugpy_note(launch: &LaunchConfig) -> String {
             let with = match install_command("debugpy", &path) {
                 Some((prog, _)) if prog.ends_with("/uv") => "with uv",
                 Some((prog, _)) if prog.ends_with("/pipx") => "with pipx",
-                _ => "into ~/.kludge/dap/python",
+                _ => "into the kludge venv",
+            };
+            let with = match with {
+                "into the kludge venv" => format!("into {}", kludge_venv_shown()),
+                w => w.to_string(),
             };
             format!("not found - F5 installs it {with}")
         }
@@ -1104,8 +1108,10 @@ fn install_command(adapter: &str, path: &str) -> Option<(String, Vec<String>)> {
 }
 
 /// debugpy's installer, by what `path` has: `uv tool install debugpy`,
-/// else `pipx install debugpy`, else a venv at `~/.kludge/dap/python`.
-/// Each lands where [`find_debugpy`] looks, so the retry finds it.
+/// else `pipx install debugpy`, else a venv at `<data dir>/dap/python`
+/// (`~/.klugutils/data/kludge/dap/python`, before the move
+/// `~/.kludge/dap/python`). Each lands where [`find_debugpy`] looks, so
+/// the retry finds it.
 fn debugpy_install_command(path: &str) -> (String, Vec<String>) {
     let strings = |args: &[&str]| args.iter().map(|a| a.to_string()).collect();
     if let Some(uv) = which_in(path, "uv") {
@@ -1117,13 +1123,13 @@ fn debugpy_install_command(path: &str) -> (String, Vec<String>) {
     if let Some(pipx) = which_in(path, "pipx") {
         return (pipx.display().to_string(), strings(&["install", "debugpy"]));
     }
+    let venv = kludge_venv_shown();
     (
         "sh".into(),
-        strings(&[
-            "-c",
-            "python3 -m venv ~/.kludge/dap/python && \
-             ~/.kludge/dap/python/bin/python -m pip install debugpy",
-        ]),
+        vec![
+            "-c".to_string(),
+            format!("python3 -m venv {venv} && {venv}/bin/python -m pip install debugpy"),
+        ],
     )
 }
 
@@ -1137,10 +1143,9 @@ fn js_debug_install_command() -> (String, Vec<String>) {
         "https://github.com/microsoft/vscode-js-debug/releases/download/\
          v{v}/js-debug-dap-v{v}.tar.gz"
     );
-    let home = dirs::home_dir()
-        .map(|h| h.display().to_string())
-        .unwrap_or_else(|| "~".into());
-    let dest = format!("{home}/.kludge/dap");
+    let dest = kludge_dap_dir(dirs::home_dir().as_deref())
+        .map(|d| d.display().to_string())
+        .unwrap_or_else(|| "~/.kludge/dap".into());
     let tarball = format!("{dest}/js-debug-v{v}.tar.gz");
     // One shell pipeline: ensure dir exists, fetch tarball, untar,
     // clean up. `set -e` so any step's failure fails the whole
@@ -1161,9 +1166,10 @@ fn js_debug_install_command() -> (String, Vec<String>) {
 /// Find an installed `vscode-js-debug` and return the absolute path
 /// to its `dapDebugServer.js` script. Search order:
 ///
-///  1. `~/.kludge/dap/js-debug/src/dapDebugServer.js` — kludge-managed
+///  1. `<data dir>/dap/js-debug/src/dapDebugServer.js` — kludge-managed
 ///     install, created by the auto-install flow (curl + tar from
-///     Microsoft's GitHub releases).
+///     Microsoft's GitHub releases); the data dir is
+///     `~/.klugutils/data/kludge`, before the move `~/.kludge`.
 ///  2. `$NPM_GLOBAL/@vscode/js-debug/src/dapDebugServer.js` — left in
 ///     for users who do happen to have it installed via some npm
 ///     fork; harmless probe.
@@ -1171,9 +1177,9 @@ fn js_debug_install_command() -> (String, Vec<String>) {
 /// Returns None if neither is found, in which case callers fall back
 /// to the install path.
 fn find_vscode_js_debug() -> Option<String> {
-    if let Some(home) = dirs::home_dir() {
-        let kludge_managed = home
-            .join(".kludge/dap/js-debug/src/dapDebugServer.js")
+    if let Some(dap) = kludge_dap_dir(dirs::home_dir().as_deref()) {
+        let kludge_managed = dap
+            .join("js-debug/src/dapDebugServer.js")
             .display()
             .to_string();
         if std::path::Path::new(&kludge_managed).exists() {
@@ -1275,6 +1281,32 @@ impl Debugpy {
     }
 }
 
+/// The data dir's `dap/` for `home` (8.8.0, klug-paths):
+/// `<home>/.klugutils/data/kludge/dap` (`$KLUG_HOME/data/kludge/dap`)
+/// once that folder exists, else `<home>/.kludge/dap`. `home` stands for
+/// `$HOME`, so a test can hand it a temp home; `None` with no home.
+fn kludge_dap_dir(home: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
+    let mut env = klug_paths::MapEnv::new().with_var("HOME", home?);
+    if let Some(root) = std::env::var_os(klug_paths::ROOT_ENV) {
+        env = env.with_var(klug_paths::ROOT_ENV, root);
+    }
+    klug_paths::data_dir_in(&env, klug_paths::Product::Kludge).map(|d| d.join("dap"))
+}
+
+/// The kludge venv for a shell command: `~/<rel>/dap/python` (the data
+/// dir under the home: no space, no quoting needed), `~/.kludge/dap/python`
+/// with no home.
+fn kludge_venv_shown() -> String {
+    let home = dirs::home_dir();
+    match (kludge_dap_dir(home.as_deref()), home) {
+        (Some(dap), Some(h)) => match dap.join("python").strip_prefix(&h) {
+            Ok(rel) => format!("~/{}", rel.display()),
+            Err(_) => dap.join("python").display().to_string(),
+        },
+        _ => "~/.kludge/dap/python".into(),
+    }
+}
+
 /// The extension directories VS Code (and its forks) install into,
 /// under the home directory.
 const VSCODE_EXTENSION_DIRS: &[&str] = &[
@@ -1289,7 +1321,9 @@ const VSCODE_EXTENSION_DIRS: &[&str] = &[
 /// probed with `import debugpy`:
 ///
 ///  1. `env_override` (`$KLUDGE_DEBUGPY_PYTHON`).
-///  2. `~/.kludge/dap/python/bin/python` - the kludge-managed venv.
+///  2. `<data dir>/dap/python/bin/python` - the kludge-managed venv
+///     (`~/.klugutils/data/kludge`, before the move `~/.kludge`; and
+///     `~/.kludge/dap/python` itself, the install hint's path).
 ///  3. `~/.local/pipx/venvs/debugpy/bin/python` - `pipx install debugpy`.
 ///  4. `~/.local/share/uv/tools/debugpy/bin/python` - `uv tool install debugpy`.
 ///  5. `launch_python`, the launch's own interpreter (a project venv
@@ -1328,6 +1362,16 @@ fn find_debugpy_with(
         candidates.push((p.to_string(), format!("$KLUDGE_DEBUGPY_PYTHON ({p})")));
     }
     if let Some(home) = home {
+        // The data dir's venv first (8.8.0: it moves with the data dir).
+        if let Some(dap) = kludge_dap_dir(Some(home))
+            && dap != home.join(".kludge/dap")
+        {
+            let venv = dap.join("python");
+            candidates.push((
+                venv.join("bin/python").display().to_string(),
+                format!("the kludge venv ({})", venv.display()),
+            ));
+        }
         for (rel, note) in [
             (
                 ".kludge/dap/python/bin/python",
@@ -3271,6 +3315,39 @@ mod debugpy_tests {
         );
         assert_eq!(extension_version("x.y"), vec![0, 0]);
         std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// 8.8.0: after the data dir moved to `~/.klugutils/data/kludge`, its
+    /// venv is found there first; the old `~/.kludge/dap/python` (the
+    /// install hint's path) is still a candidate.
+    #[test]
+    fn find_debugpy_finds_the_venv_in_the_moved_data_dir() {
+        let home = temp_home("venv-moved");
+        std::fs::create_dir_all(home.join(".klugutils/data/kludge/dap")).unwrap();
+        let moved = home
+            .join(".klugutils/data/kludge/dap/python/bin/python")
+            .display()
+            .to_string();
+        let old = home
+            .join(".kludge/dap/python/bin/python")
+            .display()
+            .to_string();
+        let all = |_: &str, _: Option<&Path>| true;
+        let found = find_debugpy_with(Some(&home), None, None, None, &all).unwrap();
+        assert_eq!(found.python, moved);
+        assert!(
+            found.note.contains(".klugutils/data/kludge/dap/python"),
+            "{}",
+            found.note
+        );
+        let only_old = |py: &str, _: Option<&Path>| py == old;
+        let found = find_debugpy_with(Some(&home), None, None, None, &only_old).unwrap();
+        assert_eq!(found.python, old);
+        assert_eq!(
+            kludge_dap_dir(Some(&home)),
+            Some(home.join(".klugutils/data/kludge/dap"))
+        );
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

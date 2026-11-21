@@ -52,7 +52,7 @@ pub use mask::{
     mask_value, shown_value,
 };
 pub use opening::{OpenedStore, open, open_at, open_at_with_key, resolve_key, resolve_key_unsealed};
-pub use sqlite_store::{SCHEMA_VERSION, SqliteStore, default_db_path};
+pub use sqlite_store::{SCHEMA_VERSION, SqliteStore, default_data_dir, default_db_path};
 pub use traits::{
     CompactReport, KvHandle, KvStore, Replaced, SearchHit, StorageError, StorageResult, TableStats,
     TextHit, TextSearch, VectorHandle, VectorRow, VectorStore,

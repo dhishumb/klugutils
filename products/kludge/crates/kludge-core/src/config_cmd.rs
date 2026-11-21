@@ -37,7 +37,7 @@ pub(crate) fn open_store() -> color_eyre::Result<CliStore> {
     let store = ConfigStore::new(kv.clone());
     let server = crate::server::server_running();
     if !server {
-        for line in config_hub::prepare_store(&store, crate::paths::store_home().as_deref()) {
+        for line in config_hub::prepare_store(&store, crate::paths::store_data_dir().as_deref()) {
             eprintln!("kludge: {line}");
         }
     }

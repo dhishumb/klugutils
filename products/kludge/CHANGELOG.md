@@ -6,6 +6,29 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [8.8.0] — 2026-11-20
+
+Upgrading: no protocol or data format change. Kludge now reads its data dir through klugutils' shared `klug-paths`: `~/.klugutils/data/kludge` once that folder exists, else `~/.kludge` as before, so `./scripts/install.sh --upgrade && kludge server restart` changes nothing on a Mac that has not migrated. `klug migrate` moves it with `./scripts/install.sh --migrate`.
+
+### Added
+
+- **`scripts/install.sh --migrate`** moves the data dir from `~/.kludge` to `~/.klugutils/data/kludge` (`$KLUG_HOME/data/kludge`); `klug migrate` runs it in place of `--upgrade`, once per Mac. It builds first, refuses a store whose Keychain account is hashed (it would not open after the move), stops the server, renames the folder in one step (`models/` goes with it, nothing is copied), installs as `--upgrade` does (the dry run, the key prompt, the backup, the restart), then checks that the store opens from the new folder, the socket answers, and the embedder still finds its model. On any failure it stops the new server, renames the folder back (and the model path), puts the previous binary back, starts the old server and exits 1. Run again after a success, or when only the new folder exists, it is `--upgrade`.
+- **The model path follows the folder.** When the server starts on a store in one of the two folders, a `[router.embeddings.bundled] model_dir` or `[router.local] path` under the other one that no longer exists is rewritten to the same path in this one, in `config` and every `profile:<name>` overlay. The rest of the document is untouched, the old text stays in its history, and the server log says what moved: `config: config: moved with the data dir: router.embeddings.bundled.model_dir: ~/.kludge/models -> ~/.klugutils/data/kludge/models`. It works in both directions, which is how a failed migrate puts the path back.
+- **`install.sh` signs with `SIGN_IDENTITY`**: by default `klugutils-codesign` when that identity exists (made by `klug identity create`), else `kludge-codesign` as before. `KLUDGE_CODESIGN_CERT` still wins.
+- **`KLUG_SCRATCH=1`** makes a scratch install for tests: an ad-hoc signature, no certificate created or used, `HOME` and `PREFIX` from the environment. It refuses to run when `HOME` is your real home.
+- `scripts/test-migrate.sh` runs `--migrate` in a scratch HOME on debug builds and the test key (no Keychain, no real folder): the old folder made by the previous build with a collection, a fake `models/` and a `model_dir` into it; an injected failure after the rename and after the install (`KLUG_MIGRATE_FAIL_AFTER=rename|install`) each put everything back; then the migrate itself, and a second run that changes nothing.
+
+### Changed
+
+- Every path that was built from `~/.kludge` comes from the data dir: the store, the socket (`run/`, unless `XDG_RUNTIME_DIR` is set), `server.log`, `dap.log`, `draft.log`, `install.json`, `slm/`, `models/` (the bundled embedder's default `model_dir`), and the debugger's `dap/` (debugpy's venv, vscode-js-debug). The debugpy venv is also still found at `~/.kludge/dap/python`, where the install hint puts it. `$KLUDGE_DB_PATH`, `$KLUDGE_MODELS_DIR`, `$KLUDGE_SLM_DIR` and `$XDG_RUNTIME_DIR` still win.
+- **The Keychain account** is `db-key` for the real data dir, old or new, under the password database's home, and never while `$KLUDGE_DB_PATH` or `$KLUG_HOME` is set. Any other folder keeps its hashed account, unchanged (`db-key-<12 hex of sha256(the folder)>`). One rule for every product, in `klug-paths`.
+- The test key never opens a store in your real data dir, old or new, even when `$KLUDGE_DB_PATH` gives it a hashed account.
+- **The recovery recipient** is `$DHISHUMB_RECOVERY_PUB`, then `~/.klugutils/recovery.pub` when it exists, then `~/.config/dhishumb/recovery.pub`.
+
+### Fixed
+
+- A failed `install.sh --upgrade` put the previous binary back by copying it over the installed one in place. macOS then killed it on its first run ("Killed: 9", a stale code signature), so "the previous server is running" never came true. It is now copied beside the installed one and renamed over it.
+
 ## [8.7.0] — 2026-11-20
 
 Upgrading: no protocol or data change. Kludge is now built and released from the klugutils monorepo (`products/kludge`, tag `kludge-v8.7.0`); until `klug migrate` exists, install with `./scripts/install.sh --upgrade` from `products/kludge` and `kludge server restart`.

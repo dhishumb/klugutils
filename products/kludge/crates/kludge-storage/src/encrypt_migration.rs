@@ -132,7 +132,7 @@ pub fn prepare(
     older_server: &dyn Fn() -> Option<String>,
 ) -> Result<(DbKey, Option<MigrationReport>), OpenRefusal> {
     let account = account_for(db);
-    if let Some(r) = test_key_refusal(provider, &account) {
+    if let Some(r) = test_key_refusal(provider, &account, db) {
         return Err(r);
     }
     match file_state(db).map_err(io_failed("read the store's header"))? {
@@ -154,10 +154,18 @@ pub fn prepare(
 
 /// The public test key never touches the real store (a test, or a debug
 /// run with `KLUDGE_TEST_DB_KEY` and no `KLUDGE_DB_PATH`): nothing is
-/// read, minted or migrated for [`DEFAULT_ACCOUNT`](crate::key::DEFAULT_ACCOUNT).
-pub(crate) fn test_key_refusal(provider: &dyn KeyProvider, account: &str) -> Option<OpenRefusal> {
-    (provider.is_test_key() && account == crate::key::DEFAULT_ACCOUNT)
-        .then(|| OpenRefusal::Failed(crate::key::TEST_KEY_REAL_STORE.into()))
+/// read, minted or migrated for [`DEFAULT_ACCOUNT`](crate::key::DEFAULT_ACCOUNT),
+/// nor (8.8.0) for a store in the user's real data dir, old or new, that
+/// an override (`$KLUDGE_DB_PATH`, `$KLUG_HOME`) gives a hashed account
+/// ([`crate::key::is_users_real_dir`]).
+pub(crate) fn test_key_refusal(
+    provider: &dyn KeyProvider,
+    account: &str,
+    db: &Path,
+) -> Option<OpenRefusal> {
+    (provider.is_test_key()
+        && (account == crate::key::DEFAULT_ACCOUNT || crate::key::is_users_real_dir(db)))
+    .then(|| OpenRefusal::Failed(crate::key::TEST_KEY_REAL_STORE.into()))
 }
 
 /// The provider's key for an encrypted store, proved to open it. Never

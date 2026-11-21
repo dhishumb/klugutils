@@ -3228,9 +3228,10 @@ leftover_lines` names an older kludge's plaintext leftovers by name only
 (a sled `db/` with `conf`, `config.toml.bak.*`, `config.default.*.toml`,
 `imported/`; `LEGACY_LEFTOVER_LINE`, pinned by
 `the_leftover_line_is_pinned`): printed by `kludge db list` and logged by
-`serve` at start, never opened or deleted. `paths::store_home()` is `None`
-under `KLUDGE_DB_PATH` (and in tests), so the legacy config import never
-reads the real `~/.kludge` then; `server_running()` / `server_meta()`
+`serve` at start, never opened or deleted. `paths::store_data_dir()`
+(8.8.0; was `store_home`) is `None` under `KLUDGE_DB_PATH` (and in
+tests), so the legacy config import and `data_move`'s path rewrite never
+read the real data dir then; `server_running()` / `server_meta()`
 read `paths::runtime_dir_path()` and create nothing. Test binaries never
 call `store_key::install`, so they keep the fixed test key; the guard
 `store_key::tests::only_main_installs_the_keychain_and_spawned_binaries_get_the_test_key`

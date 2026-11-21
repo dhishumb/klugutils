@@ -93,7 +93,7 @@ pub fn backup(
     }
     let state = file_state(db).map_err(|e| format!("kludge: db backup: {e}"))?;
     let account = account_for(db);
-    if let Some(r) = test_key_refusal(provider, &account) {
+    if let Some(r) = test_key_refusal(provider, &account, db) {
         return Err(refused(r));
     }
     let key = match state {

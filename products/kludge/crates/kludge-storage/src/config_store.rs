@@ -293,18 +293,18 @@ impl ConfigStore {
         Ok(out)
     }
 
-    /// One-time move of the legacy files under `<home>/.kludge/` into
-    /// the store. Runs only while the store has no `config` row, so it is
+    /// One-time move of the legacy files in the data dir `root`
+    /// (`~/.kludge`, 8.8.0: or `~/.klugutils/data/kludge`) into the store.
+    /// Runs only while the store has no `config` row, so it is
     /// idempotent: `config.toml`, `keymaps.toml`, `debug.toml`,
     /// `rules.toml` and `profiles/*.toml` are saved as their documents
-    /// and then moved (never deleted) into `<home>/.kludge/imported/`.
-    pub fn import_legacy_files(&self, home: &Path) -> StorageResult<ImportReport> {
+    /// and then moved (never deleted) into `<root>/imported/`.
+    pub fn import_legacy_files(&self, root: &Path) -> StorageResult<ImportReport> {
         let mut report = ImportReport::default();
         if self.kv.get(DOCS_TABLE, doc::CONFIG.as_bytes())?.is_some() {
             report.skipped = true;
             return Ok(report);
         }
-        let root = home.join(".kludge");
         let imported = root.join("imported");
         let mut files: Vec<(String, PathBuf, PathBuf)> = doc::FIXED
             .iter()
@@ -582,7 +582,7 @@ pub(crate) mod tests {
         .unwrap();
 
         let s = store();
-        let r = s.import_legacy_files(&home).unwrap();
+        let r = s.import_legacy_files(&root).unwrap();
         assert!(!r.skipped);
         assert!(r.errors.is_empty(), "{:?}", r.errors);
         assert_eq!(r.imported.len(), 5);
@@ -607,7 +607,7 @@ pub(crate) mod tests {
         // Second start: the config row exists, so nothing is read or moved
         // - not even a file dropped back in.
         std::fs::write(root.join("config.toml"), "# new\n").unwrap();
-        let again = s.import_legacy_files(&home).unwrap();
+        let again = s.import_legacy_files(&root).unwrap();
         assert!(again.skipped);
         assert!(again.imported.is_empty());
         assert_eq!(s.load("config").unwrap().as_deref(), Some(texts[0].1));
@@ -623,7 +623,7 @@ pub(crate) mod tests {
         std::fs::write(root.join("keymaps.toml"), "[global]\n").unwrap();
         std::fs::write(root.join("imported").join("keymaps.toml"), "older\n").unwrap();
         let s = store();
-        let r = s.import_legacy_files(&home).unwrap();
+        let r = s.import_legacy_files(&root).unwrap();
         assert_eq!(r.imported.len(), 1);
         assert_eq!(s.load("keymaps").unwrap().as_deref(), Some("[global]\n"));
         assert_eq!(
@@ -633,7 +633,7 @@ pub(crate) mod tests {
         );
         assert!(root.join("imported").join("keymaps.toml.1").is_file());
         // No config row yet, so a later start looks again - and finds nothing.
-        let again = s.import_legacy_files(&home).unwrap();
+        let again = s.import_legacy_files(&root).unwrap();
         assert!(!again.skipped && again.imported.is_empty());
         let _ = std::fs::remove_dir_all(&home);
     }

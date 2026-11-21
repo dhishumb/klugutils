@@ -11,6 +11,8 @@ mod cloud_cmd;
 mod completions;
 mod config_cmd;
 mod config_hub;
+// 8.8.0: the config's paths follow the data dir when it moves (klug migrate).
+mod data_move;
 mod db_cmd;
 #[cfg(unix)]
 mod key_handoff;
@@ -125,19 +127,11 @@ fn main() -> color_eyre::Result<()> {
     paths::tighten_data_dir(daemon || args.first().map(String::as_str) == Some("--standalone"));
     // Language servers' stderr goes to dap.log only from this binary: a
     // test binary never runs `main`, so its servers write no file (7.1.1).
-    kludge_lsp::set_stderr_log(
-        dirs::home_dir()
-            .map(|h| h.join(".kludge").join("dap.log"))
-            .unwrap_or_else(|| std::path::PathBuf::from("/tmp/kludge-dap.log")),
-    );
+    kludge_lsp::set_stderr_log(dap_log_path());
     // The DAP trace's default file, likewise only from this binary: a
     // test's `DapManager` keeps its trace in memory unless its `debug`
     // document names a `trace_path`.
-    kludge_dap::set_default_trace_path(
-        dirs::home_dir()
-            .map(|h| h.join(".kludge").join("dap.log"))
-            .unwrap_or_else(|| std::path::PathBuf::from("/tmp/kludge-dap.log")),
-    );
+    kludge_dap::set_default_trace_path(dap_log_path());
     // Language servers run at the background class (macOS `taskpolicy
     // -c utility`), behind the frame path; `KLUDGE_QOS=off` keeps them
     // at the default (8.2).
@@ -296,6 +290,15 @@ fn main() -> color_eyre::Result<()> {
     }
 
     run_standalone()
+}
+
+/// `dap.log` in the data dir (`~/.klugutils/data/kludge`, before the
+/// move `~/.kludge`), else `/tmp/kludge-dap.log` with no home: the
+/// language servers' stderr, the DAP trace and a panic's dump.
+fn dap_log_path() -> std::path::PathBuf {
+    paths::data_dir()
+        .map(|d| d.join("dap.log"))
+        .unwrap_or_else(|_| std::path::PathBuf::from("/tmp/kludge-dap.log"))
 }
 
 /// Whether the binary was started under its second name, `kl` (the
@@ -778,9 +781,7 @@ fn install_panic_hook() {
 
         // Best-effort dump to dap.log first — we want this in the
         // file even if the terminal restore below fails.
-        let log_path = dirs::home_dir()
-            .map(|h| h.join(".kludge").join("dap.log"))
-            .unwrap_or_else(|| std::path::PathBuf::from("/tmp/kludge-dap.log"));
+        let log_path = dap_log_path();
         {
             let thread = std::thread::current();
             let thread_name = thread.name().unwrap_or("<unnamed>");

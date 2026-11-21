@@ -329,13 +329,32 @@ fn write_plaintext_fixture() {
 #[test]
 fn the_test_key_never_opens_the_real_store() {
     let fixed = crate::key::FixedKey::new(DbKey::test_key());
+    let scratch = Path::new("/nonexistent/kludge-scratch/kludge.db");
     assert_eq!(
-        test_key_refusal(&fixed, crate::key::DEFAULT_ACCOUNT),
+        test_key_refusal(&fixed, crate::key::DEFAULT_ACCOUNT, scratch),
         Some(OpenRefusal::Failed(crate::key::TEST_KEY_REAL_STORE.into()))
     );
-    assert_eq!(test_key_refusal(&fixed, "db-key-0123456789ab"), None);
+    assert_eq!(
+        test_key_refusal(&fixed, "db-key-0123456789ab", scratch),
+        None
+    );
     let real = FakeKeys::default();
-    assert_eq!(test_key_refusal(&real, crate::key::DEFAULT_ACCOUNT), None);
+    assert_eq!(
+        test_key_refusal(&real, crate::key::DEFAULT_ACCOUNT, scratch),
+        None
+    );
+    // 8.8.0: a store in the real data dir, old or new, that an override
+    // gives a hashed account is refused as well (nothing is opened).
+    if let Some(home) = crate::key::real_home() {
+        for dir in [".kludge", ".klugutils/data/kludge"] {
+            let db = home.join(dir).join("kludge.db");
+            assert_eq!(
+                test_key_refusal(&fixed, "db-key-0123456789ab", &db),
+                Some(OpenRefusal::Failed(crate::key::TEST_KEY_REAL_STORE.into())),
+                "{dir}"
+            );
+        }
+    }
     // Every test process's default provider is a test key.
     if cfg!(debug_assertions) {
         assert!(crate::key::provider().is_test_key());

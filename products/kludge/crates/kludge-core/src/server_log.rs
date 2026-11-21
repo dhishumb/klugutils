@@ -236,7 +236,7 @@ impl Retention {
     /// The server's: `server.log`, `dap.log` (and a configured trace path,
     /// and `/tmp/kludge-dap.log` when it is this user's), `draft.log`.
     pub(crate) fn for_server(trace: Option<PathBuf>) -> Self {
-        let dir = dirs::home_dir().map(|h| h.join(".kludge"));
+        let dir = crate::paths::data_dir().ok();
         let mut logs: Vec<PathBuf> = Vec::new();
         if let Ok(p) = crate::paths::server_log_path() {
             logs.push(p);

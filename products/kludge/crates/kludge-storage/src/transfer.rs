@@ -329,7 +329,7 @@ pub fn import(
         std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
     }
     let account = account_for(db);
-    if let Some(r) = crate::encrypt_migration::test_key_refusal(provider, &account) {
+    if let Some(r) = crate::encrypt_migration::test_key_refusal(provider, &account, db) {
         return Err(refusal(r));
     }
     let backup = backup_path(db, stamp);

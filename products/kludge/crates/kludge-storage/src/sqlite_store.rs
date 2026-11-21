@@ -61,15 +61,24 @@ const READERS: usize = 3;
 /// The most rows vec0 returns from one KNN query.
 const KNN_MAX: usize = 4096;
 
-/// The database file: `$KLUDGE_DB_PATH`, else `~/.kludge/kludge.db`.
+/// The database file: `$KLUDGE_DB_PATH`, else `kludge.db` in
+/// [`default_data_dir`].
 pub fn default_db_path() -> PathBuf {
     if let Ok(p) = std::env::var("KLUDGE_DB_PATH")
         && !p.is_empty()
     {
         return PathBuf::from(p);
     }
-    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-    home.join(".kludge").join("kludge.db")
+    default_data_dir().join("kludge.db")
+}
+
+/// Kludge's data dir (8.8.0, klug-paths): `~/.klugutils/data/kludge`
+/// (`$KLUG_HOME/data/kludge`) once that folder exists, else `~/.kludge`
+/// (`~` = `$HOME` when not empty, else the password database's home);
+/// `./.kludge` with no home at all. `$KLUDGE_DB_PATH` moves only the
+/// store, not this.
+pub fn default_data_dir() -> PathBuf {
+    klug_paths::data_dir(klug_paths::Product::Kludge).unwrap_or_else(|| PathBuf::from(".kludge"))
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {

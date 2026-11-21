@@ -406,24 +406,59 @@ pub fn mint(provider: &dyn KeyProvider, account: &str) -> Result<DbKey, KeyError
 /// The Keychain account of a data dir: [`DEFAULT_ACCOUNT`] for the
 /// default one only, else `db-key-<first 12 hex of sha256(data dir)>` -
 /// so a scratch HOME, `KLUDGE_DB_PATH` or an isolated daemon can never
-/// read, overwrite or delete the real item. Both paths canonical.
+/// read, overwrite or delete the real item. Both paths canonical. The
+/// hash is klug-paths' `hashed_account`, the one every product computes.
 pub fn keychain_account(data_dir: &Path, default_dir: Option<&Path>) -> String {
     if default_dir == Some(data_dir) {
         return DEFAULT_ACCOUNT.to_string();
     }
-    use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(data_dir.as_os_str().as_encoded_bytes());
-    let hex: String = digest.iter().take(6).map(|b| format!("{b:02x}")).collect();
-    format!("{DEFAULT_ACCOUNT}-{hex}")
+    klug_paths::hashed_account(DEFAULT_ACCOUNT, data_dir)
 }
 
-/// The account for the store at `db`: its directory against `~/.kludge`
-/// of the real home directory (the password database's, never `$HOME`:
-/// a scratch `HOME=/tmp/x` is not the default data dir).
+/// The account for the store at `db` (8.8.0, klug-paths'
+/// `key_account`): [`DEFAULT_ACCOUNT`] when its directory is the user's
+/// real data dir - `~/.kludge` or `~/.klugutils/data/kludge` of the
+/// password database's home, never `$HOME` (a scratch `HOME=/tmp/x` is
+/// not it) - and neither `$KLUDGE_DB_PATH` nor `$KLUG_HOME` is set; any
+/// other directory's account is its hash ([`keychain_account`]).
 pub fn account_for(db: &Path) -> String {
-    let dir = data_dir_of(db);
-    let default = real_home().map(|h| canonical(&h.join(".kludge")));
-    keychain_account(&canonical(&dir), default.as_deref())
+    account_for_in(&klug_paths::System, db, db_path_overridden())
+}
+
+/// [`account_for`] with the environment and the `$KLUDGE_DB_PATH` answer
+/// given (tests inject the password database's home).
+pub fn account_for_in(env: &dyn klug_paths::Env, db: &Path, db_path_set: bool) -> String {
+    klug_paths::key_account_in(
+        env,
+        klug_paths::Product::Kludge,
+        DEFAULT_ACCOUNT,
+        &data_dir_of(db),
+        db_path_set,
+    )
+}
+
+/// `$KLUDGE_DB_PATH` set and not empty (as `default_db_path` reads it).
+fn db_path_overridden() -> bool {
+    std::env::var_os("KLUDGE_DB_PATH").is_some_and(|p| !p.is_empty())
+}
+
+/// Whether `db`'s directory is one of the user's real data dirs (old or
+/// new, under the password database's home) whatever `$KLUDGE_DB_PATH` or
+/// `$KLUG_HOME` say: the test key never opens a store there
+/// (`encrypt_migration::test_key_refusal`), even when an override would
+/// give it a hashed account.
+pub fn is_users_real_dir(db: &Path) -> bool {
+    match real_home() {
+        Some(home) => is_users_real_dir_in(&home, db),
+        None => false,
+    }
+}
+
+/// [`is_users_real_dir`] with the password database's home given.
+pub fn is_users_real_dir_in(home: &Path, db: &Path) -> bool {
+    // No variables at all: only the folder decides.
+    let env = klug_paths::MapEnv::new().with_passwd_home(home);
+    klug_paths::is_real_dir_in(&env, klug_paths::Product::Kludge, &data_dir_of(db), false)
 }
 
 /// The directory holding `db`.
@@ -434,40 +469,11 @@ pub fn data_dir_of(db: &Path) -> PathBuf {
     }
 }
 
-fn canonical(p: &Path) -> PathBuf {
-    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
-}
-
-/// This user's home directory from the password database.
-#[cfg(unix)]
+/// This user's home directory from the password database (klug-paths:
+/// `getpwuid_r(getuid())`; the same as `geteuid` for a process that is not
+/// setuid, which kludge never is).
 pub fn real_home() -> Option<PathBuf> {
-    use std::ffi::CStr;
-    use std::os::unix::ffi::OsStrExt;
-    let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
-    let mut out: *mut libc::passwd = std::ptr::null_mut();
-    let mut buf = vec![0 as libc::c_char; 16 * 1024];
-    // SAFETY: every pointer is valid for the call; `buf` outlives the
-    // reads of `pw`'s strings below.
-    let rc = unsafe {
-        libc::getpwuid_r(
-            libc::geteuid(),
-            &mut pw,
-            buf.as_mut_ptr(),
-            buf.len(),
-            &mut out,
-        )
-    };
-    if rc != 0 || out.is_null() || pw.pw_dir.is_null() {
-        return None;
-    }
-    // SAFETY: `pw_dir` is a NUL-terminated string inside `buf`.
-    let dir = unsafe { CStr::from_ptr(pw.pw_dir) };
-    Some(PathBuf::from(std::ffi::OsStr::from_bytes(dir.to_bytes())))
-}
-
-#[cfg(not(unix))]
-pub fn real_home() -> Option<PathBuf> {
-    None
+    klug_paths::passwd_home()
 }
 
 // -----------------------------------------------------------------
@@ -837,6 +843,79 @@ pub(crate) mod tests {
         assert_ne!(keychain_account(home, None), "db-key");
         // sha256("/tmp/scratch/.kludge")[..6], computed independently.
         assert_eq!(other, "db-key-ca6e41c63238");
+    }
+
+    /// A home under the temp dir, its real path (`/tmp` is `/private/tmp`
+    /// on macOS), with `rel` made under it.
+    fn injected_home(tag: &str, rel: &[&str]) -> PathBuf {
+        let home =
+            std::env::temp_dir().join(format!("kludge-key-home-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        for r in rel {
+            std::fs::create_dir_all(home.join(r)).unwrap();
+        }
+        std::fs::canonicalize(&home).unwrap()
+    }
+
+    /// 8.8.0 (klug migrate): `db-key` for the real data dir, old
+    /// (`~/.kludge`) and new (`~/.klugutils/data/kludge`), of the password
+    /// database's home; never with `$KLUDGE_DB_PATH` or `$KLUG_HOME` set,
+    /// nor for a scratch dir, nor under `$HOME` alone.
+    #[test]
+    fn the_account_is_db_key_for_the_old_and_the_new_real_dir() {
+        let home = injected_home(
+            "real",
+            &[".kludge", ".klugutils/data/kludge", "scratch/.kludge"],
+        );
+        let env = klug_paths::MapEnv::new().with_passwd_home(&home);
+        let old = home.join(".kludge").join("kludge.db");
+        let new = home.join(".klugutils/data/kludge").join("kludge.db");
+        assert_eq!(account_for_in(&env, &old, false), DEFAULT_ACCOUNT);
+        assert_eq!(account_for_in(&env, &new, false), DEFAULT_ACCOUNT);
+        // An override set: hashed, for either.
+        for db in [&old, &new] {
+            let a = account_for_in(&env, db, true);
+            assert_ne!(a, DEFAULT_ACCOUNT, "{}", db.display());
+            assert_eq!(a, keychain_account(&data_dir_of(db), None));
+        }
+        let klug_home = env.clone().with_var("KLUG_HOME", home.join(".klugutils"));
+        assert_ne!(account_for_in(&klug_home, &new, false), DEFAULT_ACCOUNT);
+        // A scratch dir: its hash, as before 8.8.0 (the canonical path's).
+        let scratch = home.join("scratch/.kludge");
+        let a = account_for_in(&env, &scratch.join("kludge.db"), false);
+        assert_eq!(a, keychain_account(&scratch, Some(&home.join(".kludge"))));
+        assert!(
+            a.starts_with("db-key-") && a.len() == "db-key-".len() + 12,
+            "{a}"
+        );
+        // `$HOME` is not the real home: a scratch HOME's `.kludge` hashes.
+        let other = klug_paths::MapEnv::new()
+            .with_var("HOME", &home)
+            .with_passwd_home(home.join("scratch"));
+        assert_ne!(account_for_in(&other, &old, false), DEFAULT_ACCOUNT);
+        // The real dir whatever the overrides say: the test key's guard.
+        assert!(is_users_real_dir_in(&home, &old));
+        assert!(is_users_real_dir_in(&home, &new));
+        assert!(!is_users_real_dir_in(&home, &scratch.join("kludge.db")));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// The hash is unchanged by 8.8.0: klug-paths gives the vector the
+    /// 7.0 code computed, and an existing scratch dir keeps its account.
+    #[test]
+    fn the_hashed_account_is_unchanged() {
+        assert_eq!(
+            klug_paths::hashed_account(DEFAULT_ACCOUNT, Path::new("/tmp/scratch/.kludge")),
+            "db-key-ca6e41c63238"
+        );
+        let home = injected_home("hash", &["d"]);
+        let d = home.join("d");
+        let env = klug_paths::MapEnv::new().with_passwd_home(home.join("elsewhere"));
+        assert_eq!(
+            account_for_in(&env, &d.join("kludge.db"), false),
+            keychain_account(&d, None)
+        );
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
