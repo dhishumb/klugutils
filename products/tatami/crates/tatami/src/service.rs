@@ -30,15 +30,14 @@ fn log_dir() -> PathBuf {
     tatami_state_dir().join("log")
 }
 
-/// Mirrors tatami-state's resolution without depending on the crate.
-fn tatami_state_dir() -> PathBuf {
+/// Mirrors tatami-state's resolution without depending on the crate:
+/// `$TATAMI_STATE_DIR`, else klug-paths' `tatami_state_dir` (the new
+/// `data/tatami/state` once it exists, else the old folder).
+pub(crate) fn tatami_state_dir() -> PathBuf {
     if let Some(d) = std::env::var_os("TATAMI_STATE_DIR") {
         return PathBuf::from(d);
     }
-    if let Some(d) = std::env::var_os("XDG_STATE_HOME") {
-        return PathBuf::from(d).join("tatami");
-    }
-    PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/state/tatami")
+    klug_paths::tatami_state_dir().unwrap_or_else(|| PathBuf::from("/tmp/tatami-state"))
 }
 
 fn uid() -> u32 {
@@ -140,6 +139,18 @@ pub fn run(args: &[String]) -> ExitCode {
             println!("logs: {}", log_dir().join("tatamid.log").display());
             ExitCode::SUCCESS
         }
+        // The plist alone, for the installer's `--migrate`: the log moves
+        // with the state folder. Loading it (or not) is the caller's.
+        Some("write-plist") => match write_plist(&plist) {
+            Ok(_) => {
+                println!("wrote {}", plist.display());
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("tatami: {e}");
+                ExitCode::FAILURE
+            }
+        },
         Some("uninstall") => {
             let _ = launchctl(&["bootout", &target]);
             match fs::remove_file(&plist) {
@@ -271,7 +282,7 @@ pub fn run(args: &[String]) -> ExitCode {
         }
         Some(other) => {
             eprintln!(
-                "tatami: unknown service command `{other}` (install|uninstall|enable|disable|start|stop|restart|status)"
+                "tatami: unknown service command `{other}` (install|write-plist|uninstall|enable|disable|start|stop|restart|status)"
             );
             ExitCode::FAILURE
         }

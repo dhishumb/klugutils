@@ -20,4 +20,5 @@ embed_plist = { workspace = true }
 objc2 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+klug-paths = { workspace = true }
 

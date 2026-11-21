@@ -6,6 +6,46 @@ All notable changes to tatami will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-11-20
+
+### Added
+
+- **One folder for everything, `~/.klugutils/data/tatami`.** tatami
+  kept its files in three places: the config in `~/.config/tatami`,
+  the layout, profiles, desks and log in `~/.local/state/tatami`, and
+  the socket in `~/.tatami/run`. klugutils gives every product one
+  folder, so once `~/.klugutils/data/tatami` exists (`$KLUG_HOME` moves
+  it) tatami reads `config/`, `state/` and `run/sock` there. Until then
+  it reads the old folders exactly as before. `TATAMI_CONFIG`,
+  `TATAMI_STATE_DIR`, `TATAMI_SOCK` and `XDG_RUNTIME_DIR` still win.
+  The rules live in klugutils' `klug-paths` crate, which Pluck uses to
+  find the socket too.
+- **`scripts/install.sh --migrate`** moves the three folders in, once
+  (`klug migrate` runs it): it builds first, stops tatamid (the layout
+  is saved), moves the folders (an only `~/.tatami/config.toml` joins
+  `config/`), checks every file arrived unchanged, installs, points the
+  launchd agent's log at `state/log/`, starts tatamid and checks it
+  answers on the new socket and loaded `state.json`. Any failure moves
+  everything back, restores the binaries and the agent, starts the old
+  daemon and exits non-zero with the reason. Run again, it is
+  `--upgrade`. `scripts/migrate-test.sh` runs it in a scratch HOME,
+  with failures injected (`KLUG_MIGRATE_FAIL_AFTER=rename|install`).
+- **`tatami paths`** prints where this binary finds the config,
+  keymaps, state, log and socket. `tatami service write-plist` writes
+  the launchd agent's plist without loading it (the migrate's step).
+
+### Changed
+
+- **The signing identity is klugutils' when the Mac has it.** With no
+  `TATAMI_CODESIGN_CERT`, the installer signs with `SIGN_IDENTITY`,
+  else `klugutils-codesign` when it exists, else `tatami-codesign` as
+  before. macOS ties the Accessibility grant to the signature, so the
+  first install under the new identity loses it once; the installer
+  says so, and tatamid has to be ticked again.
+- **`KLUG_SCRATCH=1`** makes the installer safe in a scratch HOME:
+  ad-hoc signing, no certificate, no launchctl, no pgrep or pkill, and
+  tatamid is not started (it would manage the real desktop).
+
 ## [1.3.7] - 2026-11-19
 
 ### Changed

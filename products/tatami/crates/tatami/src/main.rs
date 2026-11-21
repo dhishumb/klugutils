@@ -31,6 +31,10 @@ fn main() -> ExitCode {
             println!("{}", socket_path().display());
             ExitCode::SUCCESS
         }
+        Some("paths") => {
+            print!("{}", paths());
+            ExitCode::SUCCESS
+        }
         Some("config-template") => {
             print!("{}", tatami_config::CONFIG_TEMPLATE);
             ExitCode::SUCCESS
@@ -47,6 +51,21 @@ fn main() -> ExitCode {
         Some("subscribe") => subscribe(args),
         Some(_) => request(args),
     }
+}
+
+/// Where everything is, as this binary resolves it (the overrides, then
+/// `~/.klugutils/data/tatami` once it exists, then the old folders). One
+/// `name path` pair a line, for people and for the installer's `--migrate`.
+fn paths() -> String {
+    let state = service::tatami_state_dir();
+    format!(
+        "config  {}\nkeymaps {}\nstate   {}\nlog     {}\nsocket  {}\n",
+        tatami_config::config_path().display(),
+        tatami_config::keymaps_dir().display(),
+        state.display(),
+        state.join("log").join("tatamid.log").display(),
+        socket_path().display(),
+    )
 }
 
 fn connect() -> Result<UnixStream, String> {
@@ -165,6 +184,7 @@ usage: tatami <command> [args...]      send a command to the running daemon
        tatami subscribe <topic>...     stream events as JSON lines (--all for every topic)
        tatami keymap [name]            print a keymap preset to copy and edit
        tatami socket-path              print the daemon socket path
+       tatami paths                    print where the config, the state and the socket are
        tatami service enable|disable   start tatamid at login (the launchd agent), or not
        tatami service start|stop|restart|status   the daemon through launchd
        tatami config-template          print the commented default config

@@ -1,26 +1,83 @@
-//! Where the daemon listens. `$XDG_RUNTIME_DIR/tatami/sock`, else
-//! `~/.tatami/run/sock`, else `/tmp/tatami-$USER/sock`. The directory is
-//! owner-only; the daemon chmods the socket to 0600 after bind and checks
-//! the peer uid, because the socket grants control of every window.
+//! Where the daemon listens. `$TATAMI_SOCK`, else
+//! `$XDG_RUNTIME_DIR/tatami/sock`, else `~/.klugutils/data/tatami/run/sock`
+//! once that folder exists, else `~/.tatami/run/sock`, else
+//! `/tmp/tatami-$USER/sock`. Everything after `TATAMI_SOCK` is klug-paths'
+//! `tatami_run_dir`, the rule Pluck uses to find this socket too. The
+//! directory is owner-only; the daemon chmods the socket to 0600 after bind
+//! and checks the peer uid, because the socket grants control of every
+//! window.
 
 use std::path::PathBuf;
 
+use klug_paths::Env;
+
 pub fn socket_dir() -> PathBuf {
-    if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR") {
-        return PathBuf::from(xdg).join("tatami");
+    socket_dir_in(&klug_paths::System)
+}
+
+/// [`socket_dir`] with the environment given.
+pub fn socket_dir_in(env: &dyn Env) -> PathBuf {
+    if let Some(dir) = klug_paths::tatami_run_dir_in(env) {
+        return dir;
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        return PathBuf::from(home).join(".tatami").join("run");
-    }
-    PathBuf::from("/tmp").join(format!(
-        "tatami-{}",
-        std::env::var("USER").unwrap_or_else(|_| "anon".into())
-    ))
+    let user = env.var_os("USER").and_then(|u| u.into_string().ok());
+    PathBuf::from("/tmp").join(format!("tatami-{}", user.as_deref().unwrap_or("anon")))
 }
 
 pub fn socket_path() -> PathBuf {
-    if let Some(p) = std::env::var_os("TATAMI_SOCK") {
+    socket_path_in(&klug_paths::System)
+}
+
+/// [`socket_path`] with the environment given.
+pub fn socket_path_in(env: &dyn Env) -> PathBuf {
+    if let Some(p) = env.var_os("TATAMI_SOCK") {
         return PathBuf::from(p);
     }
-    socket_dir().join("sock")
+    socket_dir_in(env).join("sock")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use klug_paths::MapEnv;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("tatami-sock-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn the_socket_moves_with_the_data_folder() {
+        let home = scratch("move");
+        let env = MapEnv::new().with_var("HOME", &home);
+        // Not migrated: the old folder.
+        assert_eq!(socket_path_in(&env), home.join(".tatami/run/sock"));
+        // Migrated: inside data/tatami.
+        let new = home.join(".klugutils/data/tatami");
+        std::fs::create_dir_all(&new).unwrap();
+        assert_eq!(socket_path_in(&env), new.join("run/sock"));
+        // KLUG_HOME moves the root.
+        let root = home.join("kh");
+        std::fs::create_dir_all(root.join("data/tatami")).unwrap();
+        let moved = env.clone().with_var("KLUG_HOME", &root);
+        assert_eq!(socket_path_in(&moved), root.join("data/tatami/run/sock"));
+        // The overrides still win, in today's order.
+        let xdg = env.with_var("XDG_RUNTIME_DIR", "/run/u");
+        assert_eq!(socket_path_in(&xdg), PathBuf::from("/run/u/tatami/sock"));
+        let named = xdg.with_var("TATAMI_SOCK", "/x/s");
+        assert_eq!(socket_path_in(&named), PathBuf::from("/x/s"));
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn no_home_falls_back_to_tmp() {
+        let env = MapEnv::new().with_var("USER", "pat");
+        assert_eq!(socket_path_in(&env), PathBuf::from("/tmp/tatami-pat/sock"));
+        assert_eq!(
+            socket_path_in(&MapEnv::new()),
+            PathBuf::from("/tmp/tatami-anon/sock")
+        );
+    }
 }

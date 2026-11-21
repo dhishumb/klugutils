@@ -21,7 +21,7 @@ pub use action::{
 pub use frame::{FrameError, MAX_FRAME, read_frame, write_frame};
 pub use geom::{Axis, Point, Rect, Size};
 pub use ipc::{IpcEvent, Request, Response, WindowHandle};
-pub use sock::{socket_dir, socket_path};
+pub use sock::{socket_dir, socket_dir_in, socket_path, socket_path_in};
 
 /// Bumped whenever `Request`, `Response` or `IpcEvent` change shape.
 pub const PROTOCOL_VERSION: u32 = 1;

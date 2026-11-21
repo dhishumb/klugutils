@@ -4,7 +4,7 @@ members = ["crates/*"]
 
 [workspace.package]
 edition = "2024"
-version = "1.3.7"
+version = "1.4.0"
 license = "MIT"
 authors = ["vikram <vikramgupta2@gmail.com>"]
 
@@ -16,6 +16,9 @@ tatami-core = { path = "crates/tatami-core" }
 tatami-config = { path = "crates/tatami-config" }
 tatami-state = { path = "crates/tatami-state" }
 tatami-platform = { path = "crates/tatami-platform" }
+# Where every klugutils product keeps its files: ~/.klugutils/data/tatami
+# once it exists, else the three old folders (docs/plans/klug-migrate.md).
+klug-paths = { path = "../../shared/klug-paths" }
 
 # Errors
 thiserror = "2"

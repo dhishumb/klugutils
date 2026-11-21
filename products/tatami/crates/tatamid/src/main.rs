@@ -359,8 +359,15 @@ fn tighten_modes() {
     if std::env::var_os("TATAMI_SOCK").is_none() {
         tighten(&tatami_protocol::socket_dir());
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        tighten(&PathBuf::from(home).join(".tatami"));
+    // The folder above the socket's: `~/.klugutils/data/tatami` once
+    // migrated (it holds all three), else `~/.tatami`.
+    match klug_paths::new_dir(klug_paths::Product::Tatami).filter(|d| d.is_dir()) {
+        Some(dir) => tighten(&dir),
+        None => {
+            if let Some(home) = std::env::var_os("HOME") {
+                tighten(&PathBuf::from(home).join(".tatami"));
+            }
+        }
     }
 }
 

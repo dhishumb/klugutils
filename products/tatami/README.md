@@ -161,7 +161,10 @@ config watcher are std threads that poke it.
 
 State: `~/.local/state/tatami/state.json`, profiles in `profiles/`,
 desks in `desks/`. Socket: `$XDG_RUNTIME_DIR/tatami/sock` or
-`~/.tatami/run/sock`. Logs with `RUST_LOG=debug tatamid`.
+`~/.tatami/run/sock`. After `scripts/install.sh --migrate` all three
+folders are one, `~/.klugutils/data/tatami/{config,state,run}`;
+`tatami paths` prints where this binary looks. Logs with
+`RUST_LOG=debug tatamid`.
 
 ## Development
 

@@ -4,17 +4,28 @@
 # Installs two binaries: tatamid (the window manager daemon) and tatami
 # (the CLI). Same shape as plyterm's and kludge's installers.
 #
-# Two install modes:
+# Three install modes:
 #
 #   default   Full install — build (or reuse) release binaries, install
-#             and sign them, seed ~/.config/tatami/config.toml if missing,
-#             install the launchd agent so tatamid starts at login, start
-#             (or restart) the daemon, print the next steps. Safe to re-run.
+#             and sign them, seed the config if missing, install the
+#             launchd agent so tatamid starts at login, start (or
+#             restart) the daemon, print the next steps. Safe to re-run.
 #
 #   --upgrade Binary-only — install and sign the binaries, move a running
 #             daemon onto the new build, and stop. No launchd changes; the
 #             config is touched only to move a template-default line along
 #             with a changed built-in default (migrate_config).
+#
+#   --migrate Once per Mac (klug migrate runs it): build, stop tatamid,
+#             move the three old folders into ~/.klugutils/data/tatami
+#             (~/.config/tatami → config/, ~/.local/state/tatami → state/,
+#             ~/.tatami → run/, an only config.toml in ~/.tatami joining
+#             config/), install, point the launchd agent's log at the new
+#             state folder, start tatamid and check that it answers on the
+#             new socket and loaded state.json. Any failure moves
+#             everything back, restores the binaries and the agent, starts
+#             the old daemon and exits non-zero. Run again after success,
+#             it is --upgrade.
 #
 # A running tatamid is touched only when its binary changed, and then it
 # is hot-swapped: `tatami hot-swap` makes the daemon start the new binary
@@ -34,17 +45,29 @@
 #
 # Override targets:
 #   PREFIX=/usr/local          ./scripts/install.sh   # install to /usr/local/bin
+#   BIN_DIR=/some/bin          ./scripts/install.sh   # install exactly there
 #   SKIP_BUILD=1               ./scripts/install.sh   # reuse target/release/*
 #   TATAMI_BIN=./bundle        ./scripts/install.sh --upgrade
 #   TATAMI_SKIP_CODESIGN=1     ./scripts/install.sh   # don't sign (Accessibility re-prompts per build)
-#   TATAMI_CODESIGN_CERT=name  ./scripts/install.sh   # sign with your own identity
+#   TATAMI_CODESIGN_CERT=name  ./scripts/install.sh   # sign with this identity, whatever else is set
+#   SIGN_IDENTITY=name         ./scripts/install.sh   # klugutils' knob; default below
 #   TATAMI_NO_SERVICE=1        ./scripts/install.sh   # don't install the launchd agent
 #   TATAMI_NO_RELAUNCH=1       ./scripts/install.sh   # don't touch a running daemon
+#   KLUG_SCRATCH=1             ./scripts/install.sh   # scratch HOME: see below
+#   KLUG_MIGRATE_FAIL_AFTER=rename|install            # --migrate fails there on purpose (tests)
 #
 # Why sign: macOS ties the Accessibility grant to the code signature. An
 # unsigned (ad-hoc) build has a new identity every time, so the checkbox
-# would need re-ticking after every install. A self-signed identity in
-# your login keychain, created once here, keeps the grant.
+# would need re-ticking after every install. The identity is
+# TATAMI_CODESIGN_CERT, else SIGN_IDENTITY, else `klugutils-codesign` when
+# that identity exists (`klug identity create`), else `tatami-codesign`
+# (created here once, in your login keychain). Moving to a new identity
+# makes macOS forget the grant once; the installer says so.
+#
+# KLUG_SCRATCH=1 is for tests in a scratch HOME: ad-hoc signing, no
+# certificate, no launchctl, no pgrep/pkill, and tatamid is never started
+# (it would manage the real desktop beside yours). HOME and the bin dir
+# come from the environment.
 
 set -euo pipefail
 
@@ -52,6 +75,7 @@ MODE="full"
 for arg in "$@"; do
     case "$arg" in
         --upgrade) MODE="upgrade" ;;
+        --migrate) MODE="migrate" ;;
         --full)    MODE="full" ;;
         -h|--help)
             sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'
@@ -67,11 +91,16 @@ done
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
+SCRATCH="${KLUG_SCRATCH:-0}"
 PREFIX="${PREFIX:-$HOME/.local}"
-BIN_DIR="$PREFIX/bin"
-CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/tatami"
-STATE_DIR="${TATAMI_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/tatami}"
+BIN_DIR="${BIN_DIR:-$PREFIX/bin}"
 LABEL="com.vgupta.tatami"
+PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+# klug-paths' root: $KLUG_HOME, else ~/.klugutils. Without a trailing
+# slash, so it compares equal to the paths the binary prints.
+KLUG_ROOT="${KLUG_HOME:-${HOME%/}/.klugutils}"
+KLUG_ROOT="${KLUG_ROOT%/}"
+NEW_DIR="$KLUG_ROOT/data/tatami"
 
 BINS=(tatamid tatami)
 
@@ -83,6 +112,9 @@ warn() { printf '\033[33m⚠\033[0m %s\n' "$*" >&2; }
 if [[ "$(uname -s)" != "Darwin" ]]; then
     warn "tatami is a macOS window manager; nothing to install here"
     exit 1
+fi
+if [[ "$SCRATCH" == "1" ]]; then
+    info "KLUG_SCRATCH=1 — HOME=$HOME, bin dir $BIN_DIR; ad-hoc signing, no launchctl, no daemon"
 fi
 
 # 1. Locate or build the binaries.
@@ -118,6 +150,35 @@ for b in "${BINS[@]}"; do
     fi
 done
 
+# Where the config and the state are, as the new build resolves them
+# (`tatami paths`: the overrides, then ~/.klugutils/data/tatami once it
+# exists, then the old folders). A build from before `paths` gets the old
+# rule spelled out here.
+CONFIG_DIR="" CONFIG_FILE="" STATE_DIR=""
+resolve_dirs() {
+    local cli="$1" out
+    if out="$("$cli" paths 2>/dev/null)" && [[ -n "$out" ]]; then
+        CONFIG_FILE="$(printf '%s\n' "$out" | sed -n 's/^config  *//p')"
+        STATE_DIR="$(printf '%s\n' "$out" | sed -n 's/^state  *//p')"
+    else
+        CONFIG_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/tatami/config.toml"
+        STATE_DIR="${TATAMI_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/tatami}"
+    fi
+    CONFIG_DIR="$(dirname "$CONFIG_FILE")"
+}
+resolve_dirs "$SOURCE_DIR/tatami"
+
+# launchd, pgrep and pkill see the real session even from a scratch HOME,
+# so a scratch run never asks them anything.
+service_loaded() {
+    [[ "$SCRATCH" == "1" ]] && return 1
+    launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1
+}
+daemon_running() {
+    [[ "$SCRATCH" == "1" ]] && return 1
+    pgrep -a -x tatamid >/dev/null 2>&1
+}
+
 # 2. Install, remembering each unsigned build's hash: the installed copy
 # is re-signed below, so its bytes never match a fresh build, and the
 # hash is what tells the relaunch step whether the daemon changed.
@@ -129,25 +190,38 @@ binary_changed() {
     [[ "$new" != "$old" ]]
 }
 
-mkdir -p "$BIN_DIR"
+# The identity the installed tatamid is signed with now, if any.
+current_signer() {
+    [[ -x "$BIN_DIR/tatamid" ]] || return 0
+    # Unsigned or ad hoc: no Authority line, and codesign exits non-zero.
+    { codesign -dvv "$BIN_DIR/tatamid" 2>&1 || true; } | sed -n 's/^Authority=//p' | head -1
+}
+
 DAEMON_CHANGED=0
-for b in "${BINS[@]}"; do
-    sidecar="$BIN_DIR/.$b.sha256"
-    changed=0
-    if binary_changed "$SOURCE_DIR/$b" "$sidecar"; then changed=1; fi
-    [[ "$b" == "tatamid" ]] && DAEMON_CHANGED=$changed
-    install -m 755 "$SOURCE_DIR/$b" "$BIN_DIR/$b"
-    if hash="$(shasum -a 256 "$SOURCE_DIR/$b" 2>/dev/null | awk '{print $1}')" && [[ -n "$hash" ]]; then
-        printf '%s\n' "$hash" > "$sidecar" || rm -f "$sidecar"
-    else
-        rm -f "$sidecar"
-    fi
-    if [[ "$changed" == "1" ]]; then
-        ok "installed $BIN_DIR/$b"
-    else
-        ok "installed $BIN_DIR/$b (unchanged)"
-    fi
-done
+install_binaries() {
+    local b sidecar changed hash
+    PREV_SIGNER="$(current_signer)"
+    mkdir -p "$BIN_DIR"
+    for b in "${BINS[@]}"; do
+        sidecar="$BIN_DIR/.$b.sha256"
+        changed=0
+        if binary_changed "$SOURCE_DIR/$b" "$sidecar"; then changed=1; fi
+        [[ "$b" == "tatamid" ]] && DAEMON_CHANGED=$changed
+        install -m 755 "$SOURCE_DIR/$b" "$BIN_DIR/$b"
+        if hash="$(shasum -a 256 "$SOURCE_DIR/$b" 2>/dev/null | awk '{print $1}')" && [[ -n "$hash" ]]; then
+            printf '%s\n' "$hash" > "$sidecar" || rm -f "$sidecar"
+        else
+            rm -f "$sidecar"
+        fi
+        if [[ "$changed" == "1" ]]; then
+            ok "installed $BIN_DIR/$b"
+        else
+            ok "installed $BIN_DIR/$b (unchanged)"
+        fi
+    done
+    sign_for_tcc
+    smoke_test
+}
 
 # 3. Sign with a stable self-signed identity (see the header). The cert
 # shape and keychain steps are the ones plyterm's installer settled on:
@@ -206,13 +280,40 @@ EOF
     return 1
 }
 
+has_identity() {
+    security find-identity -p codesigning -v 2>/dev/null | grep -q "\"$1\""
+}
+
+# TATAMI_CODESIGN_CERT, else SIGN_IDENTITY, else klugutils' shared
+# identity when this Mac has it, else tatami's own.
+sign_identity() {
+    if [[ -n "${TATAMI_CODESIGN_CERT:-}" ]]; then
+        printf '%s\n' "$TATAMI_CODESIGN_CERT"
+    elif [[ -n "${SIGN_IDENTITY:-}" ]]; then
+        printf '%s\n' "$SIGN_IDENTITY"
+    elif has_identity klugutils-codesign; then
+        printf 'klugutils-codesign\n'
+    else
+        printf 'tatami-codesign\n'
+    fi
+}
+
 sign_for_tcc() {
+    local b failed=0 cert
     if [[ "${TATAMI_SKIP_CODESIGN:-0}" == "1" ]]; then
         info "TATAMI_SKIP_CODESIGN=1 — skipping signing (Accessibility will re-prompt after each install)"
         return
     fi
-    local cert="${TATAMI_CODESIGN_CERT:-tatami-codesign}"
-    if ! security find-identity -p codesigning -v 2>/dev/null | grep -q "\"$cert\""; then
+    if [[ "$SCRATCH" == "1" ]]; then
+        for b in "${BINS[@]}"; do
+            codesign --force --sign - --identifier "$LABEL" "$BIN_DIR/$b" 2>/dev/null \
+                || { warn "ad-hoc codesign failed for $BIN_DIR/$b"; failed=1; }
+        done
+        [[ "$failed" == "0" ]] && ok "signed binaries ad hoc (KLUG_SCRATCH=1)"
+        return
+    fi
+    cert="$(sign_identity)"
+    if ! has_identity "$cert"; then
         if [[ "$cert" == "tatami-codesign" ]]; then
             create_codesign_cert "$cert" || return
         else
@@ -221,29 +322,40 @@ sign_for_tcc() {
         fi
     fi
     info "signing binaries with '$cert' (the Accessibility grant will persist)…"
-    local failed=0
     for b in "${BINS[@]}"; do
         if ! codesign --force --sign "$cert" --identifier "$LABEL" "$BIN_DIR/$b" 2>/dev/null; then
             warn "codesign failed for $BIN_DIR/$b"; failed=1
         fi
     done
-    [[ "$failed" == "0" ]] && ok "signed binaries with '$cert'"
+    [[ "$failed" == "0" ]] || return 0
+    ok "signed binaries with '$cert'"
+    # The daemon's signature is what the Accessibility grant belongs to.
+    if [[ -n "${PREV_SIGNER:-}" && "$PREV_SIGNER" != "$cert" ]]; then
+        echo
+        warn "tatamid is now signed by '$cert' (it was '$PREV_SIGNER'). macOS ties the"
+        warn "Accessibility grant to the signature, so it has forgotten tatami's. That is"
+        warn "expected, once per Mac: tick tatamid again in System Settings → Privacy &"
+        warn "Security → Accessibility (opened for you once the daemon is up)."
+        echo
+    fi
 }
-sign_for_tcc
 
 # 4. Smoke test and PATH shadow check.
-if version_out="$("$BIN_DIR/tatami" --version 2>&1)"; then
-    ok "smoke test: $version_out"
-else
-    warn "smoke test failed — \`$BIN_DIR/tatami --version\` did not run cleanly"
-fi
-if resolved="$(command -v tatami 2>/dev/null)" && [[ -n "$resolved" ]] && ! [[ "$resolved" -ef "$BIN_DIR/tatami" ]]; then
-    echo
-    warn "\`tatami\` on your PATH is NOT the one just installed:"
-    warn "    runs:      $resolved"
-    warn "    installed: $BIN_DIR/tatami"
-    warn "Put $BIN_DIR earlier in PATH, or remove the other copy."
-fi
+smoke_test() {
+    local version_out resolved
+    if version_out="$("$BIN_DIR/tatami" --version 2>&1)"; then
+        ok "smoke test: $version_out"
+    else
+        warn "smoke test failed — \`$BIN_DIR/tatami --version\` did not run cleanly"
+    fi
+    if resolved="$(command -v tatami 2>/dev/null)" && [[ -n "$resolved" ]] && ! [[ "$resolved" -ef "$BIN_DIR/tatami" ]]; then
+        echo
+        warn "\`tatami\` on your PATH is NOT the one just installed:"
+        warn "    runs:      $resolved"
+        warn "    installed: $BIN_DIR/tatami"
+        warn "Put $BIN_DIR earlier in PATH, or remove the other copy."
+    fi
+}
 
 # 5. The running daemon. Hot swap first: the daemon execs the new binary
 # in place and the new image writes `ok <version>` to swap-status next to
@@ -252,12 +364,6 @@ fi
 # the cold restart: via launchd when the agent is installed (it respawns
 # the new build), else by hand; `quit` saves state and un-parks every
 # window first, and the new build puts them back from state.json.
-service_loaded() {
-    launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1
-}
-daemon_running() {
-    pgrep -a -x tatamid >/dev/null 2>&1
-}
 hot_swap_daemon() {
     local sock status out line pid
     sock="$("$BIN_DIR/tatami" socket-path 2>/dev/null)" || return 1
@@ -285,6 +391,24 @@ hot_swap_daemon() {
     warn "no word from the daemon after 10 s — see $STATE_DIR/log/tatamid.log"
     return 0
 }
+# `tatami quit` (saves the layout, un-parks every window; launchd does not
+# restart a clean exit), then SIGTERM if it will not go. $1 is the CLI to
+# ask: the old one before an install, the new one after.
+stop_daemon() {
+    local cli="$1"
+    daemon_running || return 0
+    "$cli" quit >/dev/null 2>&1 || pkill -TERM -x tatamid 2>/dev/null || true
+    for _ in $(seq 1 40); do
+        daemon_running || return 0
+        sleep 0.25
+    done
+    pkill -TERM -x tatamid 2>/dev/null || true
+    for _ in $(seq 1 20); do
+        daemon_running || return 0
+        sleep 0.25
+    done
+    return 1
+}
 restart_daemon() {
     if [[ -n "${TATAMI_NO_RELAUNCH:-}" ]]; then return; fi
     if ! daemon_running; then return; fi
@@ -294,11 +418,7 @@ restart_daemon() {
     fi
     if hot_swap_daemon; then return; fi
     info "restarting the running daemon on the new build (layout is saved and restored)…"
-    "$BIN_DIR/tatami" quit >/dev/null 2>&1 || pkill -TERM -x tatamid 2>/dev/null || true
-    for _ in $(seq 1 40); do
-        daemon_running || break
-        sleep 0.25
-    done
+    stop_daemon "$BIN_DIR/tatami" || true
     if service_loaded; then
         launchctl kickstart "gui/$(id -u)/$LABEL" >/dev/null 2>&1 || true
         ok "launchd restarted tatamid"
@@ -320,7 +440,7 @@ verify_daemon() {
     if [[ -z "$reply" ]]; then
         warn "tatamid is not answering on its socket after 10 s — see $STATE_DIR/log/tatamid.log"
         warn "and \`tatami service status\`; \`tatami service start\` starts it"
-        return
+        return 1
     fi
     ok "tatamid is running: ${reply#pong: }"
     case "$reply" in
@@ -332,6 +452,10 @@ verify_daemon() {
     esac
 }
 start_daemon_by_hand() {
+    if [[ "$SCRATCH" == "1" ]]; then
+        info "KLUG_SCRATCH=1 — not starting tatamid (it would manage the real desktop)"
+        return
+    fi
     mkdir -p "$STATE_DIR/log"
     # Fully detached: no inherited stdio, or a pipeline running this script
     # (`install.sh | tee`) would wait on the daemon forever.
@@ -370,8 +494,8 @@ migrate_config() {
     fi
 }
 
-if [[ "$MODE" == "upgrade" ]]; then
-    migrate_config "$CONFIG_DIR/config.toml"
+finish_upgrade() {
+    migrate_config "$CONFIG_FILE"
     restart_daemon
     case ":${PATH}:" in
         *":${BIN_DIR}:"*) ;;
@@ -379,6 +503,309 @@ if [[ "$MODE" == "upgrade" ]]; then
     esac
     echo
     bold "tatami upgraded."
+}
+
+# --- --migrate ----------------------------------------------------------
+#
+# The three old folders, as tatami found them before klugutils (klug-paths'
+# tatami_legacy_*_dir): the config folder ($XDG_CONFIG_HOME when not
+# empty), the state folder ($XDG_STATE_HOME when set), and ~/.tatami (the
+# socket's run/, and the oldest config.toml).
+OLD_CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/tatami"
+if [[ -n "${XDG_STATE_HOME+set}" ]]; then
+    OLD_STATE="$XDG_STATE_HOME/tatami"
+else
+    OLD_STATE="$HOME/.local/state/tatami"
+fi
+OLD_HOME_DIR="$HOME/.tatami"
+STAGE="$KLUG_ROOT/data/.tatami.migrating"
+
+MIG_ACTIVE=0          # a failure from here on rolls everything back
+MIG_BACKUP=""         # the old binaries, sidecars and plist
+MIG_MOVES=()          # "src<TAB>dst", in the order done
+MIG_STAGED=0          # STAGE was renamed to NEW_DIR
+MIG_MADE_ROOT=()      # folders made for data/tatami, removed on rollback when empty
+MIG_WAS_RUNNING=0
+MIG_WAS_LOADED=0
+MIG_HAD_PLIST=0
+MIG_STARTED=0
+MIG_LOADED_NEW=0      # this run loaded the agent (with the new plist)
+
+fail() {
+    warn "migrate failed: $*"
+    exit 1
+}
+fail_point() {
+    if [[ "${KLUG_MIGRATE_FAIL_AFTER:-}" == "$1" ]]; then
+        fail "KLUG_MIGRATE_FAIL_AFTER=$1 (failing on purpose)"
+    fi
+}
+move() {
+    local src="$1" dst="$2"
+    mkdir -p "$(dirname "$dst")"
+    mv "$src" "$dst" || fail "could not move $src to $dst"
+    MIG_MOVES+=("$src"$'\t'"$dst")
+    info "moved $src → ${dst/#"$STAGE"/$NEW_DIR}"
+}
+# Folders a stray old daemon or a half-run left behind with no file in
+# them (sockets aside): not data, so not worth refusing over.
+only_empty_dirs() {
+    [[ -d "$1" && ! -L "$1" ]] || return 1
+    [[ -z "$(find "$1" \( -type f -o -type l \) -print -quit 2>/dev/null)" ]]
+}
+# The hash of every file under each folder given, sorted: the same list
+# before and after the move proves nothing was lost or changed.
+hashes() {
+    local d
+    for d in "$@"; do
+        if [[ -d "$d" ]]; then
+            (cd "$d" && find . -type f -exec shasum -a 256 {} + 2>/dev/null)
+        fi
+    done | awk '{print $1}' | sort
+}
+
+rollback() {
+    set +e
+    local i src dst
+    warn "rolling back: tatami goes back to its old folders and binaries"
+    if [[ "$MIG_STARTED" == "1" ]]; then
+        stop_daemon "$BIN_DIR/tatami" || warn "the new tatamid would not stop"
+    fi
+    if [[ "$MIG_WAS_LOADED" == "1" || "$MIG_LOADED_NEW" == "1" ]]; then
+        launchctl bootout "gui/$(id -u)/$LABEL" >/dev/null 2>&1
+    fi
+    if [[ "$MIG_STAGED" == "1" ]]; then
+        mv "$NEW_DIR" "$STAGE" || warn "could not move $NEW_DIR back to $STAGE"
+    fi
+    for (( i=${#MIG_MOVES[@]}-1; i>=0; i-- )); do
+        src="${MIG_MOVES[$i]%%$'\t'*}"
+        dst="${MIG_MOVES[$i]#*$'\t'}"
+        if [[ "$dst" == "<rmdir>" ]]; then
+            (umask 077; mkdir -p "$src")
+            continue
+        fi
+        mkdir -p "$(dirname "$src")"
+        if mv "$dst" "$src"; then
+            info "moved back $src"
+        else
+            warn "could not move $dst back to $src — do it by hand"
+        fi
+    done
+    # What is left in the stage is only the folders made for the new
+    # layout; anything else stays for a person to look at.
+    if [[ -d "$STAGE" ]]; then
+        find "$STAGE" -depth -type d -empty -delete 2>/dev/null
+        [[ -e "$STAGE" ]] && warn "left $STAGE (not empty) — look inside before removing it"
+    fi
+    for (( i=${#MIG_MADE_ROOT[@]}-1; i>=0; i-- )); do
+        rmdir "${MIG_MADE_ROOT[$i]}" 2>/dev/null
+    done
+    if [[ -n "$MIG_BACKUP" ]]; then
+        for b in "${BINS[@]}"; do
+            if [[ -e "$MIG_BACKUP/$b" ]]; then
+                cp -p "$MIG_BACKUP/$b" "$BIN_DIR/$b" || warn "could not restore $BIN_DIR/$b"
+            else
+                rm -f "$BIN_DIR/$b"
+            fi
+            if [[ -e "$MIG_BACKUP/.$b.sha256" ]]; then
+                cp -p "$MIG_BACKUP/.$b.sha256" "$BIN_DIR/.$b.sha256"
+            else
+                rm -f "$BIN_DIR/.$b.sha256"
+            fi
+        done
+        if [[ "$MIG_HAD_PLIST" == "1" ]]; then
+            cp -p "$MIG_BACKUP/plist" "$PLIST" || warn "could not restore $PLIST"
+            info "restored the previous binaries and $PLIST"
+        else
+            info "restored the previous binaries"
+        fi
+    fi
+    STATE_DIR="$OLD_STATE"
+    if [[ "$MIG_WAS_LOADED" == "1" ]]; then
+        launchctl bootstrap "gui/$(id -u)" "$PLIST" >/dev/null 2>&1 \
+            && ok "launchd started the old tatamid" \
+            || warn "launchctl could not load $PLIST — \`tatami service start\`"
+    elif [[ "$MIG_WAS_RUNNING" == "1" ]]; then
+        start_daemon_by_hand
+    fi
+    [[ -n "$MIG_BACKUP" ]] && rm -rf "$MIG_BACKUP"
+}
+on_exit() {
+    local rc=$?
+    if [[ "$MIG_ACTIVE" == "1" && "$rc" != "0" ]]; then
+        MIG_ACTIVE=0
+        rollback
+        warn "tatami is as it was before --migrate; nothing under $NEW_DIR"
+    fi
+    exit "$rc"
+}
+trap on_exit EXIT
+
+migrate() {
+    local d b leftovers=() cli want_state want_config want_sock got before after log since
+    if [[ -n "${TATAMI_CONFIG:-}" || -n "${TATAMI_STATE_DIR:-}" ]]; then
+        fail "TATAMI_CONFIG / TATAMI_STATE_DIR are set: --migrate moves the default folders only; unset them first"
+    fi
+
+    # Already migrated: old folders with nothing in them are leftovers;
+    # anything else is two copies, and a person must choose.
+    if [[ -d "$NEW_DIR" ]]; then
+        for d in "$OLD_CONFIG" "$OLD_STATE" "$OLD_HOME_DIR"; do
+            if only_empty_dirs "$d"; then
+                rm -rf "$d" && info "removed the empty leftover $d"
+            elif [[ -e "$d" ]]; then
+                leftovers+=("$d")
+            fi
+        done
+        if (( ${#leftovers[@]} )); then
+            fail "$NEW_DIR exists and so do ${leftovers[*]}; nothing moved. Merge by hand, then run again"
+        fi
+        ok "already migrated: $NEW_DIR"
+        install_binaries
+        resolve_dirs "$BIN_DIR/tatami"
+        if [[ -f "$PLIST" ]] && ! grep -qF "$STATE_DIR/log/tatamid.log" "$PLIST"; then
+            "$BIN_DIR/tatami" service write-plist >/dev/null \
+                && ok "pointed $PLIST at $STATE_DIR/log (launchd reads it at the next load)"
+        fi
+        finish_upgrade
+        return
+    fi
+    [[ -e "$STAGE" ]] && fail "$STAGE is left from a migrate that was killed; move its contents back by hand"
+
+    # Before anything moves: what to put back.
+    MIG_BACKUP="$(mktemp -d "${TMPDIR:-/tmp}/tatami-migrate.XXXXXX")"
+    for b in "${BINS[@]}"; do
+        if [[ -e "$BIN_DIR/$b" ]]; then cp -p "$BIN_DIR/$b" "$MIG_BACKUP/$b"; fi
+        if [[ -e "$BIN_DIR/.$b.sha256" ]]; then cp -p "$BIN_DIR/.$b.sha256" "$MIG_BACKUP/.$b.sha256"; fi
+    done
+    if [[ -f "$PLIST" ]]; then cp -p "$PLIST" "$MIG_BACKUP/plist"; MIG_HAD_PLIST=1; fi
+    if daemon_running; then MIG_WAS_RUNNING=1; fi
+    if service_loaded; then MIG_WAS_LOADED=1; fi
+
+    # Stop it as --upgrade's cold restart does: quit saves the layout and
+    # un-parks every window. The CLI that knows the running daemon's
+    # socket is the installed one (or the new build, which resolves the
+    # same old socket while data/tatami does not exist). One that will
+    # not stop is still serving, and nothing has changed yet.
+    cli="$BIN_DIR/tatami"; [[ -x "$cli" ]] || cli="$SOURCE_DIR/tatami"
+    if [[ "$MIG_WAS_RUNNING" == "1" ]]; then
+        info "stopping tatamid (the layout is saved and every window un-parked)…"
+        if ! stop_daemon "$cli"; then
+            rm -rf "$MIG_BACKUP"
+            fail "tatamid would not stop; nothing moved"
+        fi
+        ok "stopped tatamid"
+    fi
+    MIG_ACTIVE=1
+    before="$(hashes "$OLD_CONFIG" "$OLD_STATE" "$OLD_HOME_DIR")"
+
+    # Move: everything into a stage beside the new folder, which becomes
+    # data/tatami in one rename at the end, so tatami sees either the old
+    # folders or a complete new one.
+    for d in "$KLUG_ROOT" "$KLUG_ROOT/data"; do
+        if [[ ! -d "$d" ]]; then
+            (umask 077; mkdir -p "$d") || fail "could not make $d"
+            MIG_MADE_ROOT+=("$d")
+        fi
+    done
+    (umask 077; mkdir "$STAGE") || fail "could not make $STAGE"
+    [[ -e "$OLD_CONFIG" || -L "$OLD_CONFIG" ]] && move "$OLD_CONFIG" "$STAGE/config"
+    [[ -e "$OLD_STATE" || -L "$OLD_STATE" ]] && move "$OLD_STATE" "$STAGE/state"
+    if [[ -d "$OLD_HOME_DIR" ]]; then
+        [[ -e "$OLD_HOME_DIR/run" ]] && move "$OLD_HOME_DIR/run" "$STAGE/run"
+        # The oldest config.toml joins config/ when it is the only one
+        # (the one tatami was reading), with its keymaps.
+        if [[ -e "$OLD_HOME_DIR/config.toml" && ! -e "$STAGE/config/config.toml" ]]; then
+            move "$OLD_HOME_DIR/config.toml" "$STAGE/config/config.toml"
+            if [[ -e "$OLD_HOME_DIR/keymaps" && ! -e "$STAGE/config/keymaps" ]]; then
+                move "$OLD_HOME_DIR/keymaps" "$STAGE/config/keymaps"
+            fi
+        fi
+        # Anything else (an unused config.toml) is kept, in run/.
+        for d in "$OLD_HOME_DIR"/* "$OLD_HOME_DIR"/.[!.]*; do
+            [[ -e "$d" || -L "$d" ]] || continue
+            [[ -e "$STAGE/run/$(basename "$d")" ]] && fail "both $d and run/$(basename "$d") exist"
+            move "$d" "$STAGE/run/$(basename "$d")"
+        done
+        rmdir "$OLD_HOME_DIR" || fail "could not remove the emptied $OLD_HOME_DIR"
+        MIG_MOVES+=("$OLD_HOME_DIR"$'\t'"<rmdir>")
+    fi
+    (umask 077; mkdir -p "$STAGE/config/keymaps" "$STAGE/state/log" "$STAGE/run")
+    after="$(hashes "$STAGE/config" "$STAGE/state" "$STAGE/run")"
+    [[ "$before" == "$after" ]] || fail "the moved files differ from the old ones (one is missing or changed)"
+    mv "$STAGE" "$NEW_DIR" || fail "could not rename $STAGE to $NEW_DIR"
+    MIG_STAGED=1
+    ok "moved tatami's folders into $NEW_DIR (config/, state/, run/)"
+    fail_point rename
+
+    install_binaries
+    fail_point install
+
+    # Everything now resolves under data/tatami: check it with the binary.
+    resolve_dirs "$BIN_DIR/tatami"
+    want_config="$NEW_DIR/config/config.toml"
+    want_state="$NEW_DIR/state"
+    [[ "$CONFIG_FILE" == "$want_config" ]] || fail "tatami reads its config from $CONFIG_FILE, not $want_config"
+    [[ "$STATE_DIR" == "$want_state" ]] || fail "tatami keeps its state in $STATE_DIR, not $want_state"
+    if [[ -z "${XDG_RUNTIME_DIR+set}" && -z "${TATAMI_SOCK+set}" ]]; then
+        want_sock="$NEW_DIR/run/sock"
+        got="$("$BIN_DIR/tatami" socket-path)"
+        [[ "$got" == "$want_sock" ]] || fail "tatami's socket is $got, not $want_sock"
+    fi
+    ok "tatami resolves config, state and socket under $NEW_DIR"
+
+    # The launchd agent names the log, which moved with the state.
+    if [[ "$MIG_HAD_PLIST" == "1" ]]; then
+        "$BIN_DIR/tatami" service write-plist >/dev/null || fail "could not rewrite $PLIST"
+        grep -qF "$STATE_DIR/log/tatamid.log" "$PLIST" || fail "$PLIST does not name $STATE_DIR/log/tatamid.log"
+        ok "pointed the launchd agent's log at $STATE_DIR/log/tatamid.log"
+    fi
+
+    # Start it again (only if it ran, or launchd had it), and check that
+    # it answers on the new socket and loaded the moved state.json.
+    if [[ "$SCRATCH" == "1" ]]; then
+        info "KLUG_SCRATCH=1 — not starting tatamid (it would manage the real desktop)"
+    elif [[ "$MIG_WAS_RUNNING" == "1" || "$MIG_WAS_LOADED" == "1" ]]; then
+        # The daemon trims its log as it starts, so its lines are found by
+        # their stamp (RFC 3339 UTC, to the second), not by an offset.
+        log="$STATE_DIR/log/tatamid.log"
+        since="$(date -u +%Y-%m-%dT%H:%M:%S)"
+        MIG_STARTED=1
+        if [[ "$MIG_WAS_LOADED" == "1" || "$MIG_HAD_PLIST" == "1" ]]; then
+            MIG_LOADED_NEW=1
+            "$BIN_DIR/tatami" service install >/dev/null || fail "launchd would not load $PLIST"
+            ok "launchd started tatamid from $BIN_DIR"
+        else
+            start_daemon_by_hand
+        fi
+        verify_daemon || fail "tatamid does not answer on $("$BIN_DIR/tatami" socket-path)"
+        if [[ -f "$STATE_DIR/state.json" ]]; then
+            if awk -v since="$since" 'substr($0, 1, 19) >= since' "$log" 2>/dev/null \
+                    | grep -qF -e "from $STATE_DIR/state.json" -e "ignoring $STATE_DIR/state.json"; then
+                ok "tatamid loaded $STATE_DIR/state.json"
+            else
+                fail "tatamid did not say it loaded $STATE_DIR/state.json (see $log)"
+            fi
+        fi
+    else
+        info "tatamid was not running; start it with \`tatami service start\` or \`tatamid\`"
+    fi
+
+    MIG_ACTIVE=0
+    rm -rf "$MIG_BACKUP"
+    echo
+    bold "tatami migrated to $NEW_DIR."
+}
+
+if [[ "$MODE" == "migrate" ]]; then
+    migrate
+    exit 0
+fi
+
+install_binaries
+
+if [[ "$MODE" == "upgrade" ]]; then
+    finish_upgrade
     exit 0
 fi
 
@@ -386,7 +813,6 @@ fi
 # the template (every option at its default, commented) is there to be
 # edited — the menu's "Edit config…" opens it.
 mkdir -p "$CONFIG_DIR/keymaps" "$STATE_DIR/log"
-CONFIG_FILE="$CONFIG_DIR/config.toml"
 if [[ -f "$CONFIG_FILE" ]]; then
     migrate_config "$CONFIG_FILE"
     info "$CONFIG_FILE already exists — leaving it alone"
@@ -396,7 +822,9 @@ else
 fi
 
 # 7. Start at login, and run now.
-if [[ "${TATAMI_NO_SERVICE:-0}" == "1" ]]; then
+if [[ "$SCRATCH" == "1" ]]; then
+    info "KLUG_SCRATCH=1 — no launchd agent, and tatamid is not started"
+elif [[ "${TATAMI_NO_SERVICE:-0}" == "1" ]]; then
     info "TATAMI_NO_SERVICE=1 — not installing the launchd agent"
     if daemon_running; then restart_daemon; else start_daemon_by_hand; fi
 elif service_loaded; then
@@ -415,7 +843,7 @@ else
         start_daemon_by_hand
     fi
 fi
-verify_daemon
+[[ "$SCRATCH" == "1" ]] || verify_daemon || true
 
 # 8. Next steps.
 echo
@@ -446,7 +874,7 @@ Next steps:
   - Desks:           one layout per set of monitors, switched when you dock
                      or undock; tatami desk list, or the menu
 
-Layout:
+Layout (\`tatami paths\` prints it):
   $CONFIG_FILE      config (+ keymaps/ for your own presets)
   $STATE_DIR/state.json   live layout, saved a second after every change
   $STATE_DIR/profiles/    named layouts; desks/ one layout per set of monitors

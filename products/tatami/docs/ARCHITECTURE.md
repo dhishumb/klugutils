@@ -443,7 +443,8 @@ takes a fast path that touches neither the map nor the allocator.
 ## Persistence
 
 `~/.local/state/tatami/state.json` (`$TATAMI_STATE_DIR`,
-`$XDG_STATE_HOME`), version 1: `version`, `saved_at`, `model`,
+`$XDG_STATE_HOME`; `~/.klugutils/data/tatami/state/` once that folder
+exists, klug-paths' `tatami_state_dir`), version 1: `version`, `saved_at`, `model`,
 `focused_monitor` (uuid), and `monitors[]` each with `uuid`, `name`,
 `frame`, `active` and `workspaces[]`; a workspace has `name`, `root`
 (an untagged tree of `{layout, weight, children}` and `{weight,
@@ -518,7 +519,9 @@ request timing out meanwhile. `checkpoint` is an alias of `profile` and
 ## IPC
 
 Socket: `$TATAMI_SOCK`, else `$XDG_RUNTIME_DIR/tatami/sock`, else
-`~/.tatami/run/sock`. Directory 0700, socket 0600, and the peer's uid
+`~/.klugutils/data/tatami/run/sock` once that folder exists, else
+`~/.tatami/run/sock` (klug-paths' `tatami_run_dir`, which Pluck uses
+to find it too). Directory 0700, socket 0600, and the peer's uid
 must equal the daemon's. A stale socket is detected by connecting.
 Frames are `u32` little-endian length + JSON, capped at 16 MiB.
 

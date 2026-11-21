@@ -19,8 +19,10 @@ scripts/install.sh --upgrade                                                    
 - Quit Rectangle (and any other WM) before manual tests; two managers fight
   over every frame.
 - `tatamid` must be signed with the same identity across builds
-  (`scripts/install.sh` does it with the `tatami-codesign` keychain
-  identity) or macOS forgets the Accessibility grant.
+  (`scripts/install.sh` does it with `klugutils-codesign` when that
+  identity exists, else `tatami-codesign`; `SIGN_IDENTITY` overrides) or
+  macOS forgets the Accessibility grant. Changing identity costs one
+  Accessibility re-grant.
 - Install with `scripts/install.sh`, never by copying binaries: it keeps
   the hash sidecars that decide whether the daemon needs a restart, and
   it restarts it cleanly (`tatami quit` saves and un-parks first).

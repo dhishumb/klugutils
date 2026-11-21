@@ -58,6 +58,14 @@ Any identity `security find-identity -p codesigning -v` lists. The
 installer never auto-creates a cert with a name other than
 `tatami-codesign`.
 
+With no `TATAMI_CODESIGN_CERT`, the identity is `SIGN_IDENTITY` when
+set, else klugutils' shared `klugutils-codesign` when the Mac has it
+(`klug identity create`), else `tatami-codesign`. Moving from one
+identity to another makes macOS forget the Accessibility grant once
+(it belongs to the signature); the installer says so, and tatamid has
+to be ticked again. `KLUG_SCRATCH=1` (scratch-HOME tests) signs ad hoc
+and never touches the keychain.
+
 ## Checking
 
 ```sh

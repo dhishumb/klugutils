@@ -10,7 +10,6 @@
 mod keys;
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -455,29 +454,23 @@ fn builtin_rules() -> Vec<Rule> {
     rules
 }
 
-/// `$TATAMI_CONFIG`, else `$XDG_CONFIG_HOME/tatami/config.toml`, else
-/// `~/.config/tatami/config.toml` — unless only `~/.tatami/config.toml`
-/// exists, which is then used.
+/// `$TATAMI_CONFIG`, else `~/.klugutils/data/tatami/config/config.toml`
+/// once that folder exists, else `$XDG_CONFIG_HOME/tatami/config.toml`,
+/// else `~/.config/tatami/config.toml` — unless only
+/// `~/.tatami/config.toml` exists, which is then used. Everything after
+/// `TATAMI_CONFIG` is klug-paths' `tatami_config_dir`.
 pub fn config_path() -> PathBuf {
-    config_path_from(|k| std::env::var_os(k), dirs::home_dir())
+    config_path_in(&klug_paths::System)
 }
 
-fn config_path_from(env: impl Fn(&str) -> Option<OsString>, home: Option<PathBuf>) -> PathBuf {
-    if let Some(p) = env("TATAMI_CONFIG").filter(|p| !p.is_empty()) {
+fn config_path_in(env: &dyn klug_paths::Env) -> PathBuf {
+    if let Some(p) = env.var_os("TATAMI_CONFIG").filter(|p| !p.is_empty()) {
         return p.into();
     }
-    let home = home.unwrap_or_else(std::env::temp_dir);
-    let base = env("XDG_CONFIG_HOME")
-        .filter(|p| !p.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".config"));
-    let primary = base.join("tatami").join("config.toml");
-    let legacy = home.join(".tatami").join("config.toml");
-    if !primary.exists() && legacy.exists() {
-        legacy
-    } else {
-        primary
-    }
+    // No home and no XDG_CONFIG_HOME: the temp dir stands in for the home.
+    klug_paths::tatami_config_dir_in(env)
+        .unwrap_or_else(|| std::env::temp_dir().join(".config").join("tatami"))
+        .join("config.toml")
 }
 
 /// `keymaps/` beside `config.toml`, wherever that resolved to.
@@ -965,41 +958,46 @@ preset = "tatami"
 
     #[test]
     fn config_path_resolution() {
+        use klug_paths::MapEnv;
         let dir = scratch("paths");
         let home = dir.join("home");
-        let env = |pairs: &'static [(&'static str, &'static str)]| {
-            move |k: &str| {
-                pairs
-                    .iter()
-                    .find(|(n, _)| *n == k)
-                    .map(|(_, v)| OsString::from(*v))
-            }
-        };
+        let env = MapEnv::new().with_var("HOME", &home);
         assert_eq!(
-            config_path_from(env(&[("TATAMI_CONFIG", "/etc/t.toml")]), Some(home.clone())),
+            config_path_in(&env.clone().with_var("TATAMI_CONFIG", "/etc/t.toml")),
             PathBuf::from("/etc/t.toml")
         );
         assert_eq!(
-            config_path_from(env(&[("XDG_CONFIG_HOME", "/xdg")]), Some(home.clone())),
+            config_path_in(&env.clone().with_var("XDG_CONFIG_HOME", "/xdg")),
             PathBuf::from("/xdg/tatami/config.toml")
         );
         assert_eq!(
-            config_path_from(env(&[]), Some(home.clone())),
+            config_path_in(&env),
             home.join(".config/tatami/config.toml")
         );
-        // Only the legacy file exists: use it.
+        // Only the oldest file exists: use it.
         std::fs::create_dir_all(home.join(".tatami")).unwrap();
         std::fs::write(home.join(".tatami/config.toml"), "").unwrap();
-        assert_eq!(
-            config_path_from(env(&[]), Some(home.clone())),
-            home.join(".tatami/config.toml")
-        );
+        assert_eq!(config_path_in(&env), home.join(".tatami/config.toml"));
         // Both exist: the XDG one wins.
         std::fs::create_dir_all(home.join(".config/tatami")).unwrap();
         std::fs::write(home.join(".config/tatami/config.toml"), "").unwrap();
         assert_eq!(
-            config_path_from(env(&[]), Some(home.clone())),
+            config_path_in(&env),
             home.join(".config/tatami/config.toml")
+        );
+        // Migrated: data/tatami/config, over every old folder and
+        // XDG_CONFIG_HOME (the migrate moved that folder in); TATAMI_CONFIG
+        // still wins, and the keymaps sit beside the file.
+        let new = home.join(".klugutils/data/tatami");
+        std::fs::create_dir_all(&new).unwrap();
+        assert_eq!(config_path_in(&env), new.join("config/config.toml"));
+        assert_eq!(
+            config_path_in(&env.clone().with_var("XDG_CONFIG_HOME", "/xdg")),
+            new.join("config/config.toml")
+        );
+        assert_eq!(
+            config_path_in(&env.clone().with_var("TATAMI_CONFIG", "/etc/t.toml")),
+            PathBuf::from("/etc/t.toml")
         );
         let _ = std::fs::remove_dir_all(dir);
     }

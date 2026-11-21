@@ -36,12 +36,14 @@ What the installer does, in full mode:
 
 - builds `tatamid` and `tatami` and copies them to `~/.local/bin/`
   (`PREFIX=` to change), warning if that directory is not on `PATH`;
-- signs both with a local self-signed identity (`tatami-codesign`) so the
-  Accessibility grant survives upgrades. The first run creates the
-  identity and macOS asks for your password once
-  ([CODE_SIGNING.md](CODE_SIGNING.md)); `TATAMI_SKIP_CODESIGN=1` skips;
-- writes `~/.config/tatami/config.toml` if there isn't one (never
-  touched afterwards);
+- signs both with a local self-signed identity so the Accessibility
+  grant survives upgrades: klugutils' shared `klugutils-codesign` when
+  the Mac has it, else `tatami-codesign`, which the first run creates
+  (macOS asks for your password once; [CODE_SIGNING.md](CODE_SIGNING.md));
+  `TATAMI_SKIP_CODESIGN=1` skips;
+- writes `config.toml` if there isn't one (never touched afterwards);
+  `tatami paths` prints where it and everything else is ([Where tatami
+  keeps its files](#where-tatami-keeps-its-files));
 - installs a launchd agent so `tatamid` starts at login and is
   restarted if it dies (`TATAMI_NO_SERVICE=1` skips), and starts it.
 
@@ -66,6 +68,34 @@ and puts every window back on screen, launchd (or the script) starts
 the new build, and the new build restores the layout. Nothing else is
 touched. `TATAMI_NO_RELAUNCH=1` leaves a running daemon alone;
 `SKIP_BUILD=1` reuses `target/release/`.
+
+### Where tatami keeps its files
+
+Since 1.4, tatami keeps everything in one folder,
+`~/.klugutils/data/tatami/` (`$KLUG_HOME/data/tatami` when set), once
+that folder exists:
+
+| | before | after `--migrate` |
+|---|---|---|
+| config.toml, keymaps/ | `~/.config/tatami/` (or an only `~/.tatami/config.toml`) | `config/` |
+| state.json, profiles/, desks/, log/ | `~/.local/state/tatami/` | `state/` |
+| the socket | `~/.tatami/run/sock` | `run/sock` |
+
+`./scripts/install.sh --migrate` (which `klug migrate` runs) moves
+them once: it stops tatamid (the layout is saved first), moves the
+three folders in, installs, points the launchd agent's log at
+`state/log/`, starts tatamid and checks it answers on the new socket
+and loaded `state.json`. If any step fails it moves everything back,
+puts the old binaries and agent back, starts the old daemon and exits
+with the reason. Running it again changes nothing. Until then tatami
+reads the old folders as before. `TATAMI_CONFIG`, `TATAMI_STATE_DIR`,
+`TATAMI_SOCK` and `XDG_RUNTIME_DIR` still win; `tatami paths` prints
+what this binary resolves.
+
+When the signing identity changes (`tatami-codesign` to
+`klugutils-codesign`), macOS forgets the Accessibility grant once: the
+installer says so, and tatamid has to be ticked again under Privacy &
+Security → Accessibility.
 
 Quit Rectangle, yabai, AeroSpace or Amethyst first. Two managers fight
 over every window, and Rectangle's Alt shortcuts collide with tatami's.
@@ -96,7 +126,8 @@ start `tatamid` from a terminal, the grant is attributed to the
 terminal app instead; that is fine for trying things, but use the
 launchd agent for daily use.
 
-The log is `~/.local/state/tatami/log/tatamid.log` under launchd
+The log is `log/tatamid.log` in the state folder
+(`~/.local/state/tatami/`, or `~/.klugutils/data/tatami/state/`) under launchd
 (`RUST_LOG=debug` in the agent's environment for more; the plist is
 `~/Library/LaunchAgents/com.vgupta.tatami.plist`). It keeps the last
 hour only, and errors and panics the last day: copy what you need soon
@@ -422,7 +453,7 @@ A tile whose app ignores or refuses a size is logged
 ## Layouts that survive a restart
 
 The tree of every workspace on every monitor is saved to
-`~/.local/state/tatami/state.json` a second after the last change, every
+`state.json` in the state folder (`tatami paths`) a second after the last change, every
 five seconds when something changed, and on quit. It is plain JSON,
 readable and hand-editable.
 
@@ -591,6 +622,7 @@ tatami subscribe workspace focus mode     # or --all
 ```
 
 The daemon listens on a Unix socket (`$XDG_RUNTIME_DIR/tatami/sock`, else
+`~/.klugutils/data/tatami/run/sock` once migrated, else
 `~/.tatami/run/sock`; `tatami socket-path` prints it). Frames are a
 4-byte little-endian length and a JSON body:
 `{"id":1,"args":["focus","left"],"protocol":1}` →
@@ -604,7 +636,8 @@ itself over it.
 tatami ping                 # alive, trusted, window and workspace counts
 tatami doctor               # socket, process, other window managers, Spaces setting
 tatami service status
-tail -f ~/.local/state/tatami/log/tatamid.log
+tatami paths                # where the config, state, log and socket are
+tail -f "$(tatami paths | sed -n 's/^log  *//p')"
 cargo run -p tatami-platform --example probe -- windows     # what Accessibility reports, per app
 ```
 
@@ -636,6 +669,7 @@ cargo run -p tatami-platform --example probe -- windows     # what Accessibility
 ```sh
 tatami service uninstall
 rm ~/.local/bin/{tatamid,tatami}
-rm -rf ~/.config/tatami ~/.local/state/tatami    # config, layouts, profiles, log
+rm -rf ~/.klugutils/data/tatami                  # config, layouts, profiles, log (migrated)
+rm -rf ~/.config/tatami ~/.local/state/tatami    # the same, not migrated
 security delete-identity -c tatami-codesign      # optional: the signing identity
 ```

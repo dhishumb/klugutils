@@ -1,0 +1,239 @@
+#!/usr/bin/env bash
+# Scratch-HOME test of `scripts/install.sh --migrate` (docs/plans/klug-migrate.md,
+# wave 2). Builds a debug tatami, lays out the three old folders in a
+# scratch HOME (state.json, a profile, a desk, a keymap, the log, run/, the
+# launchd plist), then:
+#
+#   1. KLUG_MIGRATE_FAIL_AFTER=rename, then =install: each fails and leaves
+#      every file, the binaries and the plist exactly as they were;
+#   2. --migrate: everything is under ~/.klugutils/data/tatami, unchanged,
+#      the old folders are gone, the plist names the new log, and the
+#      installed `tatami` resolves config, state and socket there;
+#   3. --migrate again: nothing moves (idempotent);
+#   4. the oldest layout (only ~/.tatami/config.toml): it joins config/;
+#      with both, the unused oldest one is kept in run/.
+#
+# KLUG_SCRATCH=1 throughout: ad-hoc signing, no launchctl, no pgrep/pkill.
+# tatamid is never started: it would manage the real desktop next to the
+# user's own tatamid, so "answers on the new socket and loaded state.json"
+# is not checked here, only the moves and where the binary looks.
+#
+# Usage: scripts/migrate-test.sh   (from anywhere; KEEP=1 keeps the scratch dir)
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+pass=0
+ok()   { printf '  ok   %s\n' "$*"; pass=$((pass + 1)); }
+die()  { printf '  FAIL %s\n' "$*" >&2; exit 1; }
+step() { printf '\n== %s\n' "$*"; }
+
+real_tatamid="$(pgrep -x tatamid 2>/dev/null | sort | tr '\n' ' ' || true)"
+
+step "build (debug)"
+CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}" cargo build -q -p tatamid -p tatami
+NEW_BIN="$ROOT/target/debug"
+NEW_VERSION="$("$NEW_BIN/tatami" --version | awk '{print $2}')"
+echo "built tatami $NEW_VERSION"
+
+SCR="$(mktemp -d "${TMPDIR:-/tmp}/tatami-migrate-test.XXXXXX")"
+SCR="$(cd "$SCR" && pwd -P)"
+cleanup() {
+    if [[ "${KEEP:-0}" == "1" ]]; then echo "kept $SCR"; else rm -rf "$SCR"; fi
+}
+trap cleanup EXIT
+
+# A scratch HOME with nothing of the user's in reach.
+scratch_env() {
+    export HOME="$SCR/$1/home"
+    export KLUG_HOME="$HOME/.klugutils"
+    export KLUG_SCRATCH=1
+    export BIN_DIR="$SCR/$1/bin"
+    export TATAMI_BIN="$NEW_BIN"
+    unset XDG_CONFIG_HOME XDG_STATE_HOME XDG_RUNTIME_DIR XDG_DATA_HOME
+    unset TATAMI_CONFIG TATAMI_STATE_DIR TATAMI_SOCK KLUG_MIGRATE_FAIL_AFTER
+    unset SIGN_IDENTITY TATAMI_CODESIGN_CERT
+    mkdir -p "$HOME" "$BIN_DIR"
+    case "$HOME" in "$SCR"/*) ;; *) die "HOME is not in the scratch dir" ;; esac
+}
+
+# The binaries a previous release left: stand-ins, so a restore is visible.
+old_binaries() {
+    local b
+    for b in tatamid tatami; do
+        printf '#!/bin/sh\necho "%s 1.3.7"\n' "$b" > "$BIN_DIR/$b"
+        chmod 755 "$BIN_DIR/$b"
+        echo "old-$b" > "$BIN_DIR/.$b.sha256"
+    done
+}
+
+plist_for() {
+    mkdir -p "$HOME/Library/LaunchAgents"
+    cat > "$HOME/Library/LaunchAgents/com.vgupta.tatami.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key><string>com.vgupta.tatami</string>
+	<key>ProgramArguments</key><array><string>$BIN_DIR/tatamid</string></array>
+	<key>StandardOutPath</key><string>$1</string>
+	<key>StandardErrorPath</key><string>$1</string>
+</dict>
+</plist>
+EOF
+}
+
+STATE_JSON='{"version":1,"saved_at":"2026-11-20T10:00:00Z","model":"tatami","monitors":[]}'
+
+# Today's layout, as tatami 1.3.7 and its installer leave it.
+old_layout() {
+    local c="$HOME/.config/tatami" s="$HOME/.local/state/tatami" t="$HOME/.tatami"
+    mkdir -p "$c/keymaps" "$s/profiles" "$s/desks" "$s/log" "$t/run"
+    "$NEW_BIN/tatami" config-template > "$c/config.toml"
+    printf '[keys]\npreset = "mine"\n' >> "$c/config.toml"
+    printf 'extends = "tatami"\n[binds]\n"alt+z" = "fullscreen"\n' > "$c/keymaps/mine.toml"
+    printf '%s\n' "$STATE_JSON" > "$s/state.json"
+    printf '%s\n' "$STATE_JSON" > "$s/profiles/work.json"
+    printf '%s\n' "$STATE_JSON" > "$s/desks/0123456789abcdef.json"
+    printf '2026-11-20T10:00:00Z INFO tatamid 1.3.7\n' > "$s/log/tatamid.log"
+    printf 'ok 1.3.7\n' > "$t/run/swap-status"
+    chmod -R go-rwx "$c" "$s" "$t"
+    plist_for "$s/log/tatamid.log"
+}
+
+# Every file under the scratch dir with its hash, for "nothing changed".
+tree_hash() {
+    (cd "$SCR/$1" && find . \( -type f -o -type l -o -type d \) -print0 | sort -z \
+        | xargs -0 shasum -a 256 2>/dev/null; find . -type d | sort) | shasum -a 256 | awk '{print $1}'
+}
+
+run_install() {
+    : > "$SCR/out.log"
+    "$ROOT/scripts/install.sh" "$@" > "$SCR/out.log" 2>&1
+}
+
+field() { "$BIN_DIR/tatami" paths | sed -n "s/^$1  *//p"; }
+
+# ---------------------------------------------------------------------------
+step "before: the new build reads the old folders"
+scratch_env a
+old_binaries
+old_layout
+[[ "$("$NEW_BIN/tatami" paths | sed -n 's/^state  *//p')" == "$HOME/.local/state/tatami" ]] \
+    && ok "state resolves to ~/.local/state/tatami" || die "state before migrate"
+[[ "$("$NEW_BIN/tatami" socket-path)" == "$HOME/.tatami/run/sock" ]] \
+    && ok "socket resolves to ~/.tatami/run/sock" || die "socket before migrate"
+cp -R "$HOME" "$SCR/a-original-home"
+before="$(tree_hash a)"
+
+for point in rename install; do
+    step "--migrate with KLUG_MIGRATE_FAIL_AFTER=$point"
+    if KLUG_MIGRATE_FAIL_AFTER="$point" run_install --migrate; then
+        cat "$SCR/out.log"; die "--migrate succeeded with a failure injected after $point"
+    fi
+    ok "exits non-zero"
+    grep -q "KLUG_MIGRATE_FAIL_AFTER=$point" "$SCR/out.log" && ok "says why" || die "no reason given"
+    grep -q "rolling back" "$SCR/out.log" && ok "rolled back" || die "no rollback"
+    [[ ! -e "$KLUG_HOME" ]] && ok "no ~/.klugutils left behind" || die "$KLUG_HOME left behind"
+    after="$(tree_hash a)"
+    if [[ "$before" != "$after" ]]; then
+        cat "$SCR/out.log"
+        diff -r "$SCR/a-original-home" "$HOME" || true
+        die "the scratch HOME or bin dir changed"
+    fi
+    ok "every old folder, file, binary and the plist are as they were"
+    [[ "$("$BIN_DIR/tatami")" == "tatami 1.3.7" ]] && ok "the previous tatami is back" || die "binary not restored"
+done
+
+step "--migrate"
+run_install --migrate || { cat "$SCR/out.log"; die "--migrate failed"; }
+ok "exits 0"
+NEW="$KLUG_HOME/data/tatami"
+for d in "$HOME/.config/tatami" "$HOME/.local/state/tatami" "$HOME/.tatami"; do
+    [[ ! -e "$d" ]] && ok "gone: ${d#"$HOME"/}" || die "still there: $d"
+done
+[[ ! -e "$KLUG_HOME/data/.tatami.migrating" ]] && ok "no stage left" || die "stage left"
+O="$SCR/a-original-home"
+for pair in \
+    ".config/tatami/config.toml:config/config.toml" \
+    ".config/tatami/keymaps/mine.toml:config/keymaps/mine.toml" \
+    ".local/state/tatami/state.json:state/state.json" \
+    ".local/state/tatami/profiles/work.json:state/profiles/work.json" \
+    ".local/state/tatami/desks/0123456789abcdef.json:state/desks/0123456789abcdef.json" \
+    ".local/state/tatami/log/tatamid.log:state/log/tatamid.log" \
+    ".tatami/run/swap-status:run/swap-status"; do
+    from="${pair%%:*}" to="${pair#*:}"
+    cmp -s "$O/$from" "$NEW/$to" && ok "arrived: $to" || die "missing or changed: $to"
+done
+[[ "$(stat -f %Lp "$NEW")" == "700" ]] && ok "data/tatami is 0700" || die "data/tatami mode $(stat -f %Lp "$NEW")"
+[[ "$(field config)" == "$NEW/config/config.toml" ]] && ok "tatami paths: config" || die "config: $(field config)"
+[[ "$(field keymaps)" == "$NEW/config/keymaps" ]] && ok "tatami paths: keymaps" || die "keymaps: $(field keymaps)"
+[[ "$(field state)" == "$NEW/state" ]] && ok "tatami paths: state" || die "state: $(field state)"
+[[ "$(field socket)" == "$NEW/run/sock" ]] && ok "tatami paths: socket" || die "socket: $(field socket)"
+[[ "$("$BIN_DIR/tatami" keymap mine 2>/dev/null | grep -c 'alt+z')" -ge 1 ]] \
+    && ok "the moved keymap loads from config/keymaps" || die "keymap 'mine' not found"
+PL="$HOME/Library/LaunchAgents/com.vgupta.tatami.plist"
+grep -qF "$NEW/state/log/tatamid.log" "$PL" && ok "plist names the new log" || die "plist: $(cat "$PL")"
+! grep -qF ".local/state" "$PL" && ok "plist names no old path" || die "plist still names the old log"
+grep -qF "<string>$BIN_DIR/tatamid</string>" "$PL" && ok "plist runs $BIN_DIR/tatamid" || die "plist daemon path"
+[[ "$("$BIN_DIR/tatami" --version)" == "tatami $NEW_VERSION"* ]] && ok "installed tatami $NEW_VERSION" || die "version"
+codesign -dv "$BIN_DIR/tatamid" 2>&1 | grep -q 'Signature=adhoc' && ok "signed ad hoc" || die "not ad-hoc signed"
+
+step "--migrate again"
+snap="$(tree_hash a)"
+run_install --migrate || { cat "$SCR/out.log"; die "second --migrate failed"; }
+grep -q "already migrated" "$SCR/out.log" && ok "says it is already migrated" || die "no 'already migrated'"
+for d in "$HOME/.config/tatami" "$HOME/.local/state/tatami" "$HOME/.tatami"; do
+    [[ ! -e "$d" ]] || die "re-created: $d"
+done
+ok "no old folder re-created"
+cmp -s "$O/.local/state/tatami/state.json" "$NEW/state/state.json" && ok "state.json untouched" || die "state.json changed"
+[[ "$snap" == "$(tree_hash a)" ]] && ok "nothing in the scratch HOME or bin dir changed" || die "second run changed files"
+
+# ---------------------------------------------------------------------------
+step "oldest layout: only ~/.tatami/config.toml"
+scratch_env b
+old_binaries
+mkdir -p "$HOME/.tatami/run" "$HOME/.tatami/keymaps" "$HOME/.local/state/tatami"
+printf '[keys]\npreset = "old"\n' > "$HOME/.tatami/config.toml"
+printf 'extends = "tatami"\n' > "$HOME/.tatami/keymaps/old.toml"
+printf '%s\n' "$STATE_JSON" > "$HOME/.local/state/tatami/state.json"
+[[ "$("$NEW_BIN/tatami" paths | sed -n 's/^config  *//p')" == "$HOME/.tatami/config.toml" ]] \
+    && ok "before: config resolves to ~/.tatami/config.toml" || die "oldest config not found before"
+run_install --migrate || { cat "$SCR/out.log"; die "--migrate failed (oldest)"; }
+NEW="$KLUG_HOME/data/tatami"
+grep -q 'preset = "old"' "$NEW/config/config.toml" && ok "config.toml joined config/" || die "oldest config not in config/"
+[[ -f "$NEW/config/keymaps/old.toml" ]] && ok "its keymaps joined config/keymaps" || die "oldest keymaps lost"
+[[ -d "$NEW/run" && ! -e "$HOME/.tatami" ]] && ok "the old .tatami is now run/" || die ".tatami not moved"
+[[ "$(field config)" == "$NEW/config/config.toml" ]] && ok "tatami paths: config" || die "config: $(field config)"
+[[ ! -e "$HOME/Library/LaunchAgents/com.vgupta.tatami.plist" ]] && ok "no plist made where there was none" || die "plist appeared"
+
+step "both config.toml files: the one in use wins, the oldest is kept in run/"
+scratch_env c
+old_binaries
+mkdir -p "$HOME/.tatami" "$HOME/.config/tatami"
+printf '# oldest\n' > "$HOME/.tatami/config.toml"
+printf '# current\n' > "$HOME/.config/tatami/config.toml"
+run_install --migrate || { cat "$SCR/out.log"; die "--migrate failed (both)"; }
+NEW="$KLUG_HOME/data/tatami"
+grep -q '# current' "$NEW/config/config.toml" && ok "config/config.toml is the one in use" || die "wrong config won"
+grep -q '# oldest' "$NEW/run/config.toml" && ok "the unused oldest is kept in run/" || die "oldest config lost"
+
+step "already migrated, with an old folder that still holds files"
+mkdir -p "$HOME/.local/state/tatami"
+printf '{}\n' > "$HOME/.local/state/tatami/state.json"
+if run_install --migrate; then die "--migrate went ahead with two copies"; fi
+grep -q "Merge by hand" "$SCR/out.log" && ok "refuses, naming both" || die "no reason"
+[[ -f "$HOME/.local/state/tatami/state.json" ]] && ok "touched neither" || die "moved something"
+rm -rf "$HOME/.local/state/tatami"
+mkdir -p "$HOME/.local/state/tatami/log"
+run_install --migrate || { cat "$SCR/out.log"; die "--migrate failed on an empty leftover"; }
+[[ ! -e "$HOME/.local/state/tatami" ]] && ok "an empty leftover is removed" || die "empty leftover stays"
+
+# ---------------------------------------------------------------------------
+step "the user's tatamid"
+now="$(pgrep -x tatamid 2>/dev/null | sort | tr '\n' ' ' || true)"
+[[ "$now" == "$real_tatamid" ]] && ok "same pid(s) as before: ${now:-none}" || die "tatamid pids changed: '$real_tatamid' → '$now'"
+
+printf '\n%d checks passed\n' "$pass"

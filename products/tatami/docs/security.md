@@ -15,6 +15,11 @@ process, so a scanner's finding can be checked against it.
 | `~/.config/tatami/` (`$XDG_CONFIG_HOME/tatami`, `$TATAMI_CONFIG`) | `config.toml`, `keymaps/` | dirs `0700`, files `0600` |
 | `~/.tatami/run/` (`$XDG_RUNTIME_DIR/tatami`, `$TATAMI_SOCK`) | `sock` (the control socket), `swap-status`, the hot-swap manifest (a layout, for the one image it is handed to, then deleted) | dir `0700`, files `0600` |
 
+After `scripts/install.sh --migrate` the three folders are one,
+`~/.klugutils/data/tatami/` (`0700`): `config/`, `state/` (log included)
+and `run/`, with the same contents and modes. The overrides above still
+win. `tatami paths` prints what a binary resolves.
+
 New files and directories are made with these modes
 (`tatami_protocol::private`). On every start the daemon tightens the
 three trees above: an install from before 1.3.2 had `0755` dirs and
@@ -63,7 +68,7 @@ its app's bundle id and its window-server number
 
 | What | Where to | When | What it carries | Asked for by the user |
 |---|---|---|---|---|
-| Control socket | `~/.tatami/run/sock`, `0600` in a `0700` dir; a client whose uid is not ours is refused (`getpeereid`) | any `tatami` command, Pluck's Tatami source | requests in; replies and `subscribe` events out, which include window titles, bundle ids, frames | yes (a command they ran) |
+| Control socket | `~/.tatami/run/sock` (migrated: `~/.klugutils/data/tatami/run/sock`), `0600` in a `0700` dir; a client whose uid is not ours is refused (`getpeereid`) | any `tatami` command, Pluck's Tatami source | requests in; replies and `subscribe` events out, which include window titles, bundle ids, frames | yes (a command they ran) |
 | `/bin/sh -c <cmd>` | a child process with tatamid's environment (launchd's, plus `RUST_LOG`) | an `exec` binding or command fires | the command from the user's own config | yes (their config) |
 | `/bin/sh -c "<editor> <config path>"` (`open -t` when unset) | a child process | `tatami edit-config`, the menu's "Edit config…" | the config file's path | yes |
 | `tatami service enable\|disable` | the CLI next to the daemon | the menu's "Start at login" toggle | nothing but the flag | yes |
