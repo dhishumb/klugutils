@@ -8,21 +8,35 @@ the sqlite-vec extension are compiled in.
 
 ```sh
 git clone https://github.com/dhishumb/issei.git && cd issei
-git checkout v3.2.1             # optional: pin to the latest tagged release
+git checkout v3.3.0             # optional: pin to the latest tagged release
 ./scripts/install.sh            # builds release + installs to ~/.local/bin/issei
 ```
 
 To upgrade to a newer release:
 
 ```sh
-git fetch --tags && git checkout v3.2.1
+git fetch --tags && git checkout v3.3.0
 ./scripts/install.sh --upgrade  # replaces only the binary
-issei --version                 # → issei 3.2.1
+issei --version                 # → issei 3.3.0
 ```
 
 Each release's CHANGELOG entry has an *Upgrading* line saying whether
 anything has to be run afterwards; the store upgrades itself when it is
 opened.
+
+To move the store into klugutils' layout (`klug migrate` runs this for
+you), once per Mac:
+
+```sh
+./scripts/install.sh --migrate  # ~/.config/issei → ~/.klugutils/data/issei, then --upgrade
+```
+
+It builds first, renames the folder (one rename, no copy), installs, and
+checks that the store opens there with its key; on a failure the folder
+goes back and so does the previous binary. It refuses, changing nothing,
+when `ISSEI_HOME` is set or the store's key is not under the Keychain
+account `db-key` (a store under `$XDG_CONFIG_HOME`). Run again, it moves
+nothing.
 
 An upgrade never leaves the issei you have worse off. The installer
 stages the new binary as `issei.new`, signs it, and has *it* check the
@@ -125,7 +139,10 @@ All optional; issei says in place what is missing.
 
 ## Where things live
 
-`~/.config/issei/` (override with `ISSEI_HOME`):
+`~/.klugutils/data/issei/` once that folder exists (`klug migrate`, or
+`./scripts/install.sh --migrate`, moves it there), else
+`~/.config/issei/` (`$XDG_CONFIG_HOME/issei`); `ISSEI_HOME` overrides
+both:
 
 | Path | What |
 |---|---|
@@ -133,7 +150,7 @@ All optional; issei says in place what is missing.
 | `issei.db.pre-<version>` | the store as it was before that release first changed it, encrypted under the same key; the last two are kept |
 | `issei.db.rollback-1x` | the plaintext store from before the 2.0 migration, kept until `issei doctor --apply` (or `doctor` at a terminal) has seen the new issei open the encrypted one (then deleted); `store check` and `doctor --json` only name it |
 | `issei.db.failed-<version>` | an encrypted store the installer set aside when its check failed after the migration; the plaintext went back in its place |
-| `db-key.age`, `db-key.age.recipient` | the store key sealed to your recovery key (`~/.config/dhishumb/recovery.pub`, from `pluck recovery create`), for `issei store recover` on another Mac |
+| `db-key.age`, `db-key.age.recipient` | the store key sealed to your recovery key (`~/.klugutils/recovery.pub` when it is there, else `~/.config/dhishumb/recovery.pub`; from `pluck recovery create`), for `issei store recover` on another Mac |
 | `launch/<project>.json` | last generated debug attach config |
 | `logs/issei.log` | the tool's own log |
 | `tmp/` | editor round-trip files (deleted after each) |
@@ -144,7 +161,7 @@ Migration Assistant carries the login keychain across, and with it the
 store key. For a fresh Mac, either `issei store export ~/issei.export`
 here (a passphrase, asked twice) and `issei store import ~/issei.export`
 there (`--rewrite /Users/old=/Users/new` when your home moved;
-`--replace` if issei already has data there), or copy `~/.config/issei`
+`--replace` if issei already has data there), or copy the store folder
 across and run `issei store recover` with the recovery secret that
 `pluck recovery create` showed you once.
 

@@ -1,6 +1,6 @@
 [package]
 name = "issei"
-version = "3.2.1"
+version = "3.3.0"
 edition = "2024"
 rust-version = "1.91"
 description = "issei (一斉) — one place for every project's local/dev/qa/prod env, and a launcher that brings a set of apps up together or not at all."
@@ -54,9 +54,10 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "json"] }
 
 # Misc
-# sha256 for the Keychain account of a scratch store (already in the
-# tree under rustls).
-ring = "0.17"
+# Where the store lives (`~/.klugutils/data/issei` once it exists, else
+# `~/.config/issei`), the Keychain account rule for it, and where the
+# recovery recipient is: one copy for every klugutils product.
+klug-paths = { path = "../../shared/klug-paths" }
 # The recovery key: the store key sealed to an age X25519 recipient
 # (`db::recovery`); no plugins, no ssh keys.
 age = { version = "0.12", default-features = false }
@@ -77,6 +78,9 @@ security-framework-sys = "2"
 
 [dev-dependencies]
 tempfile = "3"
+# sha256, to check that a scratch store's Keychain account is the hash
+# issei has always filed it under (already in the tree under rustls).
+ring = "0.17"
 assert_cmd = "2"
 predicates = "3"
 

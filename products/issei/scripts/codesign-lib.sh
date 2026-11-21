@@ -16,13 +16,23 @@
 # store key silently, so no other app may use the key to sign itself as
 # issei. codesign asks once on the first signing ("Always Allow").
 #
-# Knobs:
+# Knobs, the first that applies wins:
 #   ISSEI_SKIP_CODESIGN=1       don't sign (the store will then prompt
 #                               or refuse after every rebuild)
+#   KLUG_SCRATCH=1              an install into a scratch HOME: ad-hoc
+#                               (`-`), no identity looked up or made
 #   ISSEI_CODESIGN_CERT=<name>  use an existing identity instead of
 #                               auto-creating "issei-codesign"
+#   SIGN_IDENTITY=<name>        the same, klugutils' name for it (`klug`
+#                               passes klugutils-codesign); `-` is ad-hoc
+#   (neither)                   klugutils-codesign when that identity
+#                               exists (klug identity create), else
+#                               issei-codesign, made on first use
+# Only issei-codesign is ever created here; a named identity that is
+# missing means no signature, never a new certificate under that name.
 
 ISSEI_DEFAULT_CERT="issei-codesign"
+KLUG_SHARED_CERT="klugutils-codesign"
 
 _cs_info() { printf '\033[36m▸\033[0m %s\n' "$*"; }
 _cs_ok()   { printf '\033[32m✓\033[0m %s\n' "$*"; }
@@ -118,17 +128,34 @@ EOF
 resolve_codesign_identity() {
     if [[ "$(uname -s)" != "Darwin" ]]; then return 1; fi
     if [[ "${ISSEI_SKIP_CODESIGN:-0}" == "1" ]]; then
-        _cs_info "ISSEI_SKIP_CODESIGN=1 — not signing"
+        _cs_info "ISSEI_SKIP_CODESIGN=1 — not signing" >&2
         return 1
     fi
-    local cert="${ISSEI_CODESIGN_CERT:-$ISSEI_DEFAULT_CERT}"
+    if [[ "${KLUG_SCRATCH:-0}" == "1" ]]; then
+        printf '%s\n' "-"
+        return 0
+    fi
+    local cert
+    if [[ -n "${ISSEI_CODESIGN_CERT:-}" ]]; then
+        cert="$ISSEI_CODESIGN_CERT"
+    elif [[ -n "${SIGN_IDENTITY:-}" ]]; then
+        cert="$SIGN_IDENTITY"
+    elif codesign_identity_exists "$KLUG_SHARED_CERT"; then
+        cert="$KLUG_SHARED_CERT"
+    else
+        cert="$ISSEI_DEFAULT_CERT"
+    fi
+    if [[ "$cert" == "-" ]]; then
+        printf '%s\n' "-"
+        return 0
+    fi
     if ! codesign_identity_exists "$cert"; then
         if [[ "$cert" == "$ISSEI_DEFAULT_CERT" ]]; then
             create_codesign_cert "$cert" >&2 || return 1
         else
             # The user named a cert explicitly; don't surprise them by
             # creating one under that name.
-            _cs_info "no '$cert' code-signing identity in your login keychain — not signing"
+            _cs_info "no '$cert' code-signing identity in your login keychain — not signing" >&2
             return 1
         fi
     fi
@@ -136,12 +163,21 @@ resolve_codesign_identity() {
 }
 
 # Sign $1 (a binary or a .app) with the resolved identity. Returns 0 on a
-# successful stable-identity signature, 1 if signing was skipped or failed
+# successful stable-identity signature (or the ad-hoc one asked for:
+# KLUG_SCRATCH=1, SIGN_IDENTITY=-), 1 if signing was skipped or failed
 # (the caller decides whether to fall back to ad-hoc).
 sign_for_tcc() {
     local target="$1"
     local cert
     cert="$(resolve_codesign_identity)" || return 1
+    if [[ "$cert" == "-" ]]; then
+        if codesign --force --sign - "$target" 2>/dev/null; then
+            _cs_ok "signed $(basename "$target") ad-hoc (a scratch install: no identity, no Keychain grant)"
+            return 0
+        fi
+        _cs_warn "ad-hoc codesign failed for $target"
+        return 1
+    fi
     if codesign --force --deep --sign "$cert" "$target" 2>/dev/null; then
         _cs_ok "signed $(basename "$target") with '$cert' (the Keychain grant for the store key persists across upgrades)"
         return 0

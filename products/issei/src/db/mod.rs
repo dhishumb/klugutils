@@ -232,17 +232,20 @@ FROM (SELECT p.slug AS slug, a.app_id AS app_id,
 "#,
 ];
 
-/// Where the store lives: `$ISSEI_HOME`, else `$XDG_CONFIG_HOME/issei`,
-/// else `~/.config/issei`.
+/// Where the store lives: `$ISSEI_HOME`, else `~/.klugutils/data/issei`
+/// (`$KLUG_HOME/data/issei`) once that folder exists, else
+/// `$XDG_CONFIG_HOME/issei`, else `~/.config/issei` (klug-paths'
+/// `data_dir`).
 pub fn store_root() -> anyhow::Result<PathBuf> {
-    if let Some(p) = std::env::var_os("ISSEI_HOME") {
+    store_root_in(&klug_paths::System)
+}
+
+/// [`store_root`] with the environment given.
+pub fn store_root_in(env: &dyn klug_paths::Env) -> anyhow::Result<PathBuf> {
+    if let Some(p) = env.var_os(key::HOME_VAR) {
         return Ok(PathBuf::from(p));
     }
-    if let Some(p) = std::env::var_os("XDG_CONFIG_HOME") {
-        return Ok(PathBuf::from(p).join("issei"));
-    }
-    let base = directories::BaseDirs::new().context("no home directory")?;
-    Ok(base.home_dir().join(".config").join("issei"))
+    klug_paths::data_dir_in(env, klug_paths::Product::Issei).context("no home directory")
 }
 
 /// An open store. Not `Sync`: the UI thread owns one; a background task
@@ -1005,6 +1008,41 @@ mod tests {
             .query_row("SELECT count(*) FROM lock", [], |r| r.get(0))
             .unwrap();
         assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn the_store_moves_to_klugutils_once_that_folder_exists() {
+        let home = tempfile::tempdir().unwrap();
+        let h = home.path();
+        let env = klug_paths::MapEnv::new()
+            .with_var("HOME", h)
+            .with_passwd_home(h);
+        let old = h.join(".config").join("issei");
+        let new = h.join(".klugutils").join("data").join("issei");
+        assert_eq!(store_root_in(&env).unwrap(), old, "not migrated");
+        let xdg = env.clone().with_var("XDG_CONFIG_HOME", h.join("xdg"));
+        assert_eq!(store_root_in(&xdg).unwrap(), h.join("xdg").join("issei"));
+        std::fs::create_dir_all(&new).unwrap();
+        assert_eq!(store_root_in(&env).unwrap(), new, "migrated");
+        assert_eq!(store_root_in(&xdg).unwrap(), new, "migrated wins over XDG");
+        let k = h.join("klug");
+        std::fs::create_dir_all(k.join("data").join("issei")).unwrap();
+        let klug = env.clone().with_var("KLUG_HOME", &k);
+        assert_eq!(
+            store_root_in(&klug).unwrap(),
+            k.join("data").join("issei"),
+            "KLUG_HOME is the root"
+        );
+        let own = env.clone().with_var(key::HOME_VAR, h.join("own"));
+        assert_eq!(
+            store_root_in(&own).unwrap(),
+            h.join("own"),
+            "ISSEI_HOME wins"
+        );
+        assert!(
+            store_root_in(&klug_paths::MapEnv::new()).is_err(),
+            "no home"
+        );
     }
 
     #[test]

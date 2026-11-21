@@ -1035,7 +1035,8 @@ pub enum StoreCmd {
         json: bool,
     },
     /// Seal the store key to the recovery recipient
-    /// (~/.config/dhishumb/recovery.pub); `--check` only reports.
+    /// (`$DHISHUMB_RECOVERY_PUB`, else ~/.klugutils/recovery.pub, else
+    /// ~/.config/dhishumb/recovery.pub); `--check` only reports.
     Seal {
         #[arg(long)]
         check: bool,
@@ -1067,6 +1068,16 @@ pub enum StoreCmd {
     /// to the Keychain and gets one dialog (answer "Always Allow");
     /// install.sh takes it for you, this does the same by hand.
     Unlock,
+    /// For the installer's `--migrate`: where the store is, where it was
+    /// before klugutils (`~/.config/issei`) and where it moves
+    /// (`~/.klugutils/data/issei`), each with its Keychain account.
+    /// Reads no key and opens nothing. One `name: value` per line.
+    #[command(hide = true)]
+    Where {
+        /// `{"root","account","issei_home","legacy","legacy_account","new","new_account","migrated"}`.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// A passphrase or a secret, never from argv or env: one line from
@@ -1171,7 +1182,8 @@ fn store_cmd(cmd: StoreCmd) -> anyhow::Result<()> {
             if !check {
                 if recovery::recipient().is_none() {
                     anyhow::bail!(
-                        "store seal: no recovery key (put its public half in ~/.config/dhishumb/recovery.pub)"
+                        "store seal: no recovery key (put its public half in {})",
+                        recovery::recipient_path_shown()
                     );
                 }
                 let k = crate::db::key::load(&root)?.ok_or_else(|| {
@@ -1198,6 +1210,22 @@ fn store_cmd(cmd: StoreCmd) -> anyhow::Result<()> {
             }
             if !c.ok {
                 std::process::exit(1);
+            }
+            Ok(())
+        }
+        StoreCmd::Where { json } => {
+            let v = cli_out::store_where(&root);
+            if json {
+                print_json(&v);
+            } else {
+                for (k, val) in v.as_object().into_iter().flatten() {
+                    let shown = match val {
+                        serde_json::Value::String(s) => s.clone(),
+                        serde_json::Value::Bool(b) => if *b { "yes" } else { "no" }.to_string(),
+                        _ => String::new(),
+                    };
+                    println!("{k}: {shown}");
+                }
             }
             Ok(())
         }

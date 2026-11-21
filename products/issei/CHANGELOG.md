@@ -7,6 +7,69 @@ ships as one (see CLAUDE.md).
 
 ## [Unreleased]
 
+## [3.3.0] — 2026-11-20
+
+**3.3.0** (minor: reads the klugutils folder, and `install.sh
+--migrate`). The store opens from `~/.klugutils/data/issei` once that
+folder exists, with the same Keychain item. *Upgrading:* nothing to run;
+`klug migrate` (or `./scripts/install.sh --migrate`) moves the store
+when you choose to.
+
+### Added
+- **The klugutils folder.** The store is `$ISSEI_HOME`, else
+  `~/.klugutils/data/issei` (`$KLUG_HOME/data/issei`) once that folder
+  exists, else `~/.config/issei` (`$XDG_CONFIG_HOME/issei`) as before.
+  The rule comes from klugutils' `shared/klug-paths`, the one copy every
+  product reads.
+- **`./scripts/install.sh --migrate`** (what `klug migrate` runs in
+  place of `--upgrade`, once per Mac): builds, renames `~/.config/issei`
+  to `~/.klugutils/data/issei` (one rename on one volume, no copy),
+  installs as `--upgrade` does, and checks that the installed issei
+  reads the store from there and opens it with its key (`doctor
+  --apply`, then `store unlock`). On any failure the folder is renamed
+  back, the previous binary restored, and the exit is non-zero. It
+  refuses, changing nothing, while `ISSEI_HOME` is set, when the store's
+  key is not under the Keychain account `db-key` (a store under
+  `$XDG_CONFIG_HOME`: after the move its key would be looked up under
+  another account), when both folders hold a store, or when they are on
+  different volumes. Run again, it moves nothing.
+  `KLUG_MIGRATE_FAIL_AFTER=rename|install` injects a failure, for tests.
+- **Signing:** `SIGN_IDENTITY` names the identity; with none named,
+  `klugutils-codesign` when it exists (`klug identity create`), else
+  `issei-codesign` as before. `ISSEI_CODESIGN_CERT` and
+  `ISSEI_SKIP_CODESIGN` still win. `BIN_DIR` overrides `$PREFIX/bin`.
+- **`KLUG_SCRATCH=1`:** an install into a scratch HOME signs ad-hoc and
+  never looks up or makes a certificate; it is refused when HOME is your
+  real home.
+- `issei store where [--json]` (hidden, for the installer): the store's
+  folder, the old and the new one, each with its Keychain account. Reads
+  no key.
+- `tests/migrate.rs`: `--migrate` in a scratch HOME on the test key: a
+  story made in `~/.config/issei` is read from `data/issei` afterwards;
+  a failure injected after the rename, after the install, or in the
+  post-check leaves the old folder and binary in place; a hashed store
+  is refused, and so is a scratch install into the real home.
+  `ISSEI_MIGRATE_OLD_BIN` makes the old store with another build (it
+  passes with a 3.2.1 debug build).
+
+### Changed
+- **The Keychain account** is `db-key` for the real folder, old
+  (`~/.config/issei`) or new (`~/.klugutils/data/issei`), under the
+  passwd database's home, and only while neither `ISSEI_HOME` nor
+  `KLUG_HOME` is set. Any other folder keeps the hashed account it had
+  (`db-key-<12 hex of sha256(canonical dir)>`, unchanged). An
+  `ISSEI_HOME` that names `~/.config/issei` itself now gets the hashed
+  account. `$XDG_CONFIG_HOME` still never makes a folder real.
+- **The recovery recipient** is `$DHISHUMB_RECOVERY_PUB`, else
+  `~/.klugutils/recovery.pub` when it exists, else
+  `~/.config/dhishumb/recovery.pub`. `store seal` names the file it
+  looked for.
+
+### Removed
+- `ring` as a direct dependency (it hashed the account; klug-paths
+  does now). It stays in the tree under rustls, and the key tests use it
+  to check that the hash has not changed.
+
 ## [3.2.1] — 2026-11-19
 
 **3.2.1** (patch: hygiene, no behaviour change). Builds without a

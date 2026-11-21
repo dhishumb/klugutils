@@ -292,6 +292,39 @@ pub fn store_json(root: &std::path::Path) -> Value {
     v
 }
 
+/// `store where --json`: the store's folder and the two it moves
+/// between (`db::store_root`, klug-paths' `legacy_dir` and `new_dir`),
+/// each with the Keychain account issei files its key under there.
+/// Nothing is read from the Keychain.
+pub fn store_where(root: &std::path::Path) -> Value {
+    use crate::db::key;
+    use klug_paths::Product;
+    let legacy = klug_paths::legacy_dir(Product::Issei);
+    let new = klug_paths::new_dir(Product::Issei);
+    let mut v = serde_json::Map::new();
+    v.insert("root".into(), json!(root));
+    v.insert("account".into(), json!(key::account_for(root)));
+    v.insert(
+        "issei_home".into(),
+        json!(std::env::var_os(key::HOME_VAR).is_some()),
+    );
+    v.insert("legacy".into(), json!(legacy));
+    v.insert(
+        "legacy_account".into(),
+        json!(legacy.as_deref().map(key::account_for)),
+    );
+    v.insert("new".into(), json!(new));
+    v.insert(
+        "new_account".into(),
+        json!(new.as_deref().map(key::account_for)),
+    );
+    v.insert(
+        "migrated".into(),
+        json!(new.as_deref().is_some_and(std::path::Path::is_dir)),
+    );
+    Value::Object(v)
+}
+
 /// The same as one line of `issei doctor`.
 pub fn store_line(root: &std::path::Path) -> String {
     use crate::db::{key, recovery};

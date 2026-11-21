@@ -113,11 +113,11 @@ Lint, settings, store and logs are global.
 
 ```sh
 git clone https://github.com/dhishumb/issei.git && cd issei
-git checkout v3.2.1             # optional: pin to the latest tagged release
+git checkout v3.3.0             # optional: pin to the latest tagged release
 ./scripts/install.sh            # cargo build --release → ~/.local/bin/issei
 ```
 
-To upgrade: `git fetch --tags && git checkout v3.2.1 && ./scripts/install.sh
+To upgrade: `git fetch --tags && git checkout v3.3.0 && ./scripts/install.sh
 --upgrade` (the binary only). `issei --version` says what is installed;
 [CHANGELOG.md](CHANGELOG.md) says what each version changed and whether
 anything has to be run after it (so far, nothing). See
@@ -539,7 +539,10 @@ written, never required.
 
 ## Where things live
 
-`~/.config/issei/` (override with `ISSEI_HOME`):
+`~/.klugutils/data/issei/` once that folder exists (`klug migrate`, or
+`./scripts/install.sh --migrate`, moves it there), else
+`~/.config/issei/` (`$XDG_CONFIG_HOME/issei`); `ISSEI_HOME` overrides
+both:
 
 | Path | What |
 |---|---|

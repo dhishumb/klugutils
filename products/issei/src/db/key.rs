@@ -6,11 +6,16 @@
 //! (`issei-codesign`, see `scripts/codesign-lib.sh`) and a rebuild
 //! keeps reading it; any other process gets the Keychain's prompt.
 //!
-//! The account is `db-key` for the real store only
-//! (`~/.config/issei`, the home from the passwd database, not `$HOME`);
-//! every other data directory (a scratch `ISSEI_HOME`, a test, another
-//! user) uses `db-key-<12 hex of sha256(canonical dir)>`, so nothing
-//! run against a scratch store can touch the real key. In a debug build
+//! The account is `db-key` for the real store only: `~/.config/issei`
+//! or, once moved there, `~/.klugutils/data/issei`, both under the home
+//! from the passwd database (not `$HOME`), and only while neither
+//! `ISSEI_HOME` nor `KLUG_HOME` is set (the rule is klug-paths'
+//! `key_account`, the same for every klugutils product). `$XDG_CONFIG_HOME`
+//! never makes a folder real: honouring it would hand a scratch run that
+//! sets it the real account. Every other data directory (a scratch
+//! `ISSEI_HOME`, a test, another user, an XDG store) uses
+//! `db-key-<12 hex of sha256(canonical dir)>`, so nothing run against a
+//! scratch store can touch the real key. In a debug build
 //! a scratch directory may instead take its key from `ISSEI_TEST_KEY`
 //! (64 hex), which is what the tests do; the real store never does, and
 //! a release binary ignores the variable.
@@ -136,29 +141,31 @@ pub enum Source {
     Test,
 }
 
-/// The real store's directory: `.config/issei` under the home the
-/// passwd database gives this uid (not `$HOME`, which a scratch run
-/// overrides).
-fn real_root() -> Option<std::path::PathBuf> {
-    let user = nix::unistd::User::from_uid(nix::unistd::getuid()).ok()??;
-    Some(user.dir.join(".config").join("issei"))
+/// The variable that moves the store anywhere (`db::store_root`); set,
+/// no folder is the real one.
+pub const HOME_VAR: &str = "ISSEI_HOME";
+
+/// The Keychain account for the store under `root`: [`REAL_ACCOUNT`]
+/// for the user's real folder, old (`~/.config/issei`) or new
+/// (`~/.klugutils/data/issei`), under the passwd database's home, with
+/// neither `ISSEI_HOME` nor `KLUG_HOME` set; else
+/// `db-key-<12 hex of sha256(canonical root)>`, the hash issei has
+/// always used.
+pub fn account_for(root: &Path) -> String {
+    account_for_in(&klug_paths::System, root)
 }
 
-/// The Keychain account for the store under `root`.
-pub fn account_for(root: &Path) -> String {
-    let canon = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let is_real = real_root()
-        .map(|r| std::fs::canonicalize(&r).unwrap_or(r))
-        .is_some_and(|r| r == canon);
-    if is_real {
-        return REAL_ACCOUNT.to_string();
-    }
-    let digest = ring::digest::digest(&ring::digest::SHA256, canon.as_os_str().as_encoded_bytes());
-    let hex: String = digest.as_ref()[..6]
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    format!("{REAL_ACCOUNT}-{hex}")
+/// [`account_for`] with the environment and the passwd database's home
+/// given (tests inject both).
+pub fn account_for_in(env: &dyn klug_paths::Env, root: &Path) -> String {
+    let override_set = env.var_os(HOME_VAR).is_some();
+    klug_paths::key_account_in(
+        env,
+        klug_paths::Product::Issei,
+        REAL_ACCOUNT,
+        root,
+        override_set,
+    )
 }
 
 /// Whether `root` is the real store (its key is the real one).
@@ -404,6 +411,77 @@ mod tests {
         assert_eq!(src, Source::Test);
         assert_eq!(reload(dir.path()).unwrap(), k);
         assert!(!forget(dir.path()).unwrap(), "nothing kept for a test key");
+    }
+
+    /// The formula issei filed scratch keys under before klug-paths:
+    /// sha256 of the canonical dir, the first six bytes in hex.
+    fn hash_as_before(dir: &Path) -> String {
+        let canon = std::fs::canonicalize(dir).unwrap();
+        let d = ring::digest::digest(&ring::digest::SHA256, canon.as_os_str().as_encoded_bytes());
+        let hex: String = d.as_ref()[..6].iter().map(|b| format!("{b:02x}")).collect();
+        format!("db-key-{hex}")
+    }
+
+    #[test]
+    fn the_old_and_the_new_real_folder_get_db_key() {
+        let home = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(home.path()).unwrap();
+        let old = home.join(".config").join("issei");
+        let new = home.join(".klugutils").join("data").join("issei");
+        let env = klug_paths::MapEnv::new()
+            .with_var("HOME", &home)
+            .with_passwd_home(&home);
+        // Before either exists (the account a first open would use) and after.
+        assert_eq!(account_for_in(&env, &old), REAL_ACCOUNT);
+        assert_eq!(account_for_in(&env, &new), REAL_ACCOUNT);
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+        assert_eq!(account_for_in(&env, &old), REAL_ACCOUNT);
+        assert_eq!(account_for_in(&env, &new), REAL_ACCOUNT);
+        // `$HOME` is not the real home: the passwd database's is.
+        let elsewhere = klug_paths::MapEnv::new()
+            .with_var("HOME", &home)
+            .with_passwd_home("/nonexistent-home");
+        assert_eq!(account_for_in(&elsewhere, &old), hash_as_before(&old));
+        assert_eq!(account_for_in(&elsewhere, &new), hash_as_before(&new));
+        // ISSEI_HOME or KLUG_HOME set: never the real account, even on
+        // the real folder.
+        for var in [HOME_VAR, "KLUG_HOME"] {
+            let set = env.clone().with_var(var, &old);
+            assert_eq!(account_for_in(&set, &old), hash_as_before(&old), "{var}");
+            assert_eq!(account_for_in(&set, &new), hash_as_before(&new), "{var}");
+        }
+        // XDG_CONFIG_HOME moves the store but never makes it real.
+        let xdg = home.join("xdg");
+        std::fs::create_dir_all(xdg.join("issei")).unwrap();
+        let env_xdg = env.clone().with_var("XDG_CONFIG_HOME", &xdg);
+        assert_eq!(
+            account_for_in(&env_xdg, &xdg.join("issei")),
+            hash_as_before(&xdg.join("issei"))
+        );
+        assert_eq!(account_for_in(&env_xdg, &old), REAL_ACCOUNT);
+    }
+
+    #[test]
+    fn a_scratch_folder_keeps_the_hash_it_always_had() {
+        let home = tempfile::tempdir().unwrap();
+        let env = klug_paths::MapEnv::new()
+            .with_var("HOME", home.path())
+            .with_passwd_home(home.path());
+        let scratch = home.path().join("scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let a = account_for_in(&env, &scratch);
+        assert_eq!(a, hash_as_before(&scratch));
+        assert_eq!(a.len(), "db-key-".len() + 12, "{a}");
+        // The same through the real environment (the tests' passwd home
+        // is never a temp dir).
+        assert_eq!(account_for(&scratch), a);
+        // A pinned value (`printf %s /private/tmp/issei-scratch |
+        // shasum -a 256`): the bytes hashed are the canonical path's.
+        assert_eq!(
+            klug_paths::hashed_account(REAL_ACCOUNT, Path::new("/private/tmp/issei-scratch")),
+            "db-key-725700254917"
+        );
     }
 
     #[test]

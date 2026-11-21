@@ -4,7 +4,9 @@
 //! every dhishumb product, so Pluck reads them all the same way:
 //!
 //! - the recipient (`age1…`) in `$DHISHUMB_RECOVERY_PUB`, else
-//!   `$HOME/.config/dhishumb/recovery.pub`;
+//!   `~/.klugutils/recovery.pub` (`$KLUG_HOME/recovery.pub`) when it
+//!   exists, else `$HOME/.config/dhishumb/recovery.pub` (klug-paths'
+//!   `recovery_pub`);
 //! - the sealed key at `<data dir>/db-key.age` (0600) with
 //!   `<data dir>/db-key.age.recipient` (0600) naming the recipient it
 //!   was sealed to (an X25519 stanza does not);
@@ -23,17 +25,27 @@ use anyhow::Context;
 
 use super::key::{self, Key};
 
-/// `$DHISHUMB_RECOVERY_PUB`, else `~/.config/dhishumb/recovery.pub`.
+/// `$DHISHUMB_RECOVERY_PUB`, else `~/.klugutils/recovery.pub` when it
+/// exists, else `~/.config/dhishumb/recovery.pub`.
 pub fn recipient_path() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("DHISHUMB_RECOVERY_PUB") {
+    recipient_path_in(&klug_paths::System)
+}
+
+/// [`recipient_path`] with the environment given.
+pub fn recipient_path_in(env: &dyn klug_paths::Env) -> Option<PathBuf> {
+    if let Some(p) = env.var_os("DHISHUMB_RECOVERY_PUB") {
         return Some(PathBuf::from(p));
     }
-    std::env::var_os("HOME").map(|h| {
-        PathBuf::from(h)
-            .join(".config")
-            .join("dhishumb")
-            .join("recovery.pub")
-    })
+    klug_paths::recovery_pub_in(env)
+}
+
+/// Where the recipient is looked for, for a message: the file
+/// [`recipient_path`] names, or the new place when there is no home.
+pub fn recipient_path_shown() -> String {
+    recipient_path().map_or_else(
+        || "~/.klugutils/recovery.pub".to_string(),
+        |p| p.display().to_string(),
+    )
 }
 
 /// The current recipient, when the file is there and holds one.
@@ -301,6 +313,39 @@ mod tests {
             "nothing to do"
         );
         unsafe { std::env::remove_var("DHISHUMB_RECOVERY_PUB") };
+    }
+
+    #[test]
+    fn the_recipient_is_the_variable_then_klugutils_then_dhishumb() {
+        let home = tempfile::tempdir().unwrap();
+        let h = home.path();
+        let env = klug_paths::MapEnv::new()
+            .with_var("HOME", h)
+            .with_passwd_home(h);
+        let old = h.join(".config/dhishumb/recovery.pub");
+        let new = h.join(".klugutils/recovery.pub");
+        assert_eq!(recipient_path_in(&env), Some(old.clone()), "nothing moved");
+        std::fs::create_dir_all(new.parent().unwrap()).unwrap();
+        std::fs::write(&new, "age1x\n").unwrap();
+        assert_eq!(
+            recipient_path_in(&env),
+            Some(new),
+            "the copy in ~/.klugutils"
+        );
+        let k = h.join("klug");
+        std::fs::create_dir_all(&k).unwrap();
+        std::fs::write(k.join("recovery.pub"), "age1x\n").unwrap();
+        let klug = env.clone().with_var("KLUG_HOME", &k);
+        assert_eq!(recipient_path_in(&klug), Some(k.join("recovery.pub")));
+        let own = env
+            .clone()
+            .with_var("DHISHUMB_RECOVERY_PUB", h.join("mine.pub"));
+        assert_eq!(
+            recipient_path_in(&own),
+            Some(h.join("mine.pub")),
+            "the variable wins"
+        );
+        assert_eq!(recipient_path_in(&klug_paths::MapEnv::new()), None);
     }
 
     #[test]
