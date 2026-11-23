@@ -131,6 +131,31 @@ The user's answers (2026-11-23):
      runs `yoink store unlock` in a terminal session (Ply), as other entries do
      for their unlock verbs.
    - Root search reaches logins by title, like other entries.
+9b. **Shortcuts for every entry** (Pluck 3.35.0; the user, 2026-11-23: "can
+   each entry get a shortcut? ... it gets tedious sometimes to search"; they
+   chose "Both"):
+   - **Jump keys:** with the menu open, press `Space` on an empty search
+     (i.e. `Ctrl+Shift+Space`, `Space` while still holding `Ctrl+Shift`).
+     That enters jump mode: every row shows its letter, and one more key opens
+     that entry, at any depth. `Esc` leaves jump mode. The letters are one
+     flat table: b Browser, g Google search, w Confluence, k Passwords,
+     h HTTP, d DynamoDB, s S3, r Valkey, q Databases, a Ask, c Search code,
+     e Open editor, n Notes, x Containers, p Projects, o Processes, m Windows,
+     f Artifacts. An entry whose tool isn't found has no letter.
+   - The letters can be changed in Settings › Hotkeys (`jump_keys` in
+     config.json) and are shown on the rows in jump mode.
+   - *Why `Space`:* most `Ctrl+letter` keys are taken in the panel, and a
+     leading space in the search is useless.
+   - **Global shortcuts, set by default:** `Ctrl+Shift+b` Browser,
+     `Ctrl+Shift+k` Passwords, `Ctrl+Shift+h` HTTP. Processes and Notes keep
+     the user's `Ctrl+Shift+p` and `Ctrl+Shift+n`.
+   - Existing configs have `browser_hotkey` and `http_hotkey` as `""`, so a
+     one-time upgrade step (a `seen_*` flag, as 3.22.0 did) fills in these
+     defaults only where the value is still empty.
+   - A new `passwords_hotkey` field is added.
+   - Before choosing the defaults, check that they clash with nothing in
+     Ermine's, Ply's or Tatami's key maps. If one does, pick the nearest free
+     letter and report it.
 10. **TUI stays ratatui;** it reads through the same storage layer.
 11. **Versions:** Yoink 2.0.0 (the vault format changes) and Pluck 3.35.0.
 
@@ -184,6 +209,12 @@ The user's answers (2026-11-23):
     old vault opening;
   - `--migrate` still works from the old `~/.yoink`.
 - **Pluck:**
+  - jump mode: `Space` on an empty search shows the letters, each letter opens
+    its entry (including DynamoDB, two levels down), `Space` in a non-empty
+    search is a plain space, `Esc` leaves, and a changed letter in
+    `jump_keys` works;
+  - the upgrade step fills only empty `browser_hotkey`, `http_hotkey` and
+    `passwords_hotkey`, once;
   - the entry appears only when `yoink` is found;
   - the list from a fixture `yoink` script;
   - Enter puts the value through `paste_secret` (history unchanged, and the
@@ -242,7 +273,7 @@ The CLI contract in Design 8 is fixed: Pluck is being built against it at the
 same time, so change it only by reporting why. Also update klug.toml's
 `[tenant.yoink]` (Design 7) and Yoink's setup in `scripts/migrate-e2e.sh`.
 
-**Pluck builder:** Design 9 and the Pluck tests, against the Design 8 contract.
+**Pluck builder:** Design 9, 9b and the Pluck tests, against the Design 8 contract.
 Use a fixture `yoink` shell script in tests (no real Yoink needed). Follow the
 entry table from `docs/plans/pluck-menu-browser.md` §2, `paste::paste_secret`
 for secrets, and how the Browser entry opens a URL. Add Yoink to
