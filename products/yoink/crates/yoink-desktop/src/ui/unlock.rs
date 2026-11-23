@@ -6,25 +6,41 @@ use ratatui::{
     widgets::{Block, Borders, Paragraph},
 };
 
+/// What Enter does on the unlock screen.
+#[derive(Debug, Clone)]
+pub enum UnlockMode {
+    /// Locked with the key in the keystore: Enter reads it again.
+    Keystore,
+    /// The keystore did not give the key: the transfer password unwraps
+    /// `vault.key`, and the key goes into the keystore when there is one
+    /// (`store`) or stays in memory.
+    Password { why: String, store: bool },
+    /// A Yoink 1.x vault: its master password migrates it.
+    Migrate { from: String },
+    /// `adopt <path>`: that vault's transfer password.
+    Adopt { path: std::path::PathBuf },
+}
+
 pub struct UnlockState {
+    pub mode: UnlockMode,
     pub password: String,
     pub error: Option<String>,
     pub attempts: u32,
 }
 
 impl UnlockState {
-    pub fn new() -> Self {
+    pub fn new(mode: UnlockMode) -> Self {
         Self {
+            mode,
             password: String::new(),
             error: None,
             attempts: 0,
         }
     }
-}
 
-impl Default for UnlockState {
-    fn default() -> Self {
-        Self::new()
+    /// Whether this mode types a password.
+    pub fn wants_password(&self) -> bool {
+        !matches!(self.mode, UnlockMode::Keystore)
     }
 }
 
@@ -65,15 +81,40 @@ pub fn render(f: &mut Frame, area: Rect, state: &UnlockState) {
     let banner = Paragraph::new(banner).alignment(Alignment::Center);
     f.render_widget(banner, chunks[0]);
 
-    let mask: String = "•".repeat(state.password.chars().count());
-    let input = Paragraph::new(mask)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(" master password "),
-        )
+    let (title, note) = match &state.mode {
+        UnlockMode::Keystore => (
+            " locked ",
+            "the key is in this machine's keystore".to_string(),
+        ),
+        UnlockMode::Password { why, .. } => (" transfer password ", why.clone()),
+        UnlockMode::Migrate { from } => (
+            " master password (Yoink 1.x) ",
+            format!(
+                "{from} is a 1.x vault: its master password migrates it to 2.0 and becomes the transfer password"
+            ),
+        ),
+        UnlockMode::Adopt { path } => (
+            " transfer password of that vault ",
+            format!("adopt {}", path.display()),
+        ),
+    };
+    let shown = if state.wants_password() {
+        "•".repeat(state.password.chars().count())
+    } else {
+        "press Enter to unlock".to_string()
+    };
+    let input = Paragraph::new(shown)
+        .block(Block::default().borders(Borders::ALL).title(title))
         .style(Style::default().fg(Color::White));
     f.render_widget(input, chunks[1]);
+    if state.error.is_none() {
+        f.render_widget(
+            Paragraph::new(note)
+                .alignment(Alignment::Center)
+                .style(Style::default().fg(Color::DarkGray)),
+            chunks[3],
+        );
+    }
 
     if let Some(err) = &state.error {
         let msg = Paragraph::new(err.as_str())

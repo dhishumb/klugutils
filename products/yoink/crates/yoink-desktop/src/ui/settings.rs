@@ -70,12 +70,6 @@ pub struct TimeoutEditState {
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone)]
-pub struct VaultLocationState {
-    pub value: String,
-    pub error: Option<String>,
-}
-
 #[derive(Debug, Clone, Default)]
 pub struct ManageCategoriesState {
     pub cursor: usize,
@@ -98,7 +92,6 @@ pub enum SettingsView {
     Menu { cursor: usize },
     ChangePassword(PasswordChangeState),
     EditTimeout(TimeoutEditState),
-    EditVaultLocation(VaultLocationState),
     ManageCategories(ManageCategoriesState),
 }
 
@@ -123,7 +116,7 @@ impl Default for SettingsState {
 }
 
 pub const MENU_ITEMS: [&str; 5] = [
-    "Change master password",
+    "Change transfer password",
     "Idle auto-lock timeout",
     "Clipboard clear timeout",
     "Manage categories",
@@ -161,7 +154,6 @@ pub fn render(f: &mut Frame, area: Rect, state: &SettingsState, ctx: MenuContext
         SettingsView::Menu { cursor } => render_menu(f, chunks[1], *cursor, &ctx),
         SettingsView::ChangePassword(s) => render_password_change(f, chunks[1], s),
         SettingsView::EditTimeout(s) => render_timeout_edit(f, chunks[1], s),
-        SettingsView::EditVaultLocation(s) => render_vault_location(f, chunks[1], s),
         SettingsView::ManageCategories(s) => {
             render_manage_categories(f, chunks[1], s, ctx.custom_categories)
         }
@@ -174,7 +166,6 @@ pub fn render(f: &mut Frame, area: Rect, state: &SettingsState, ctx: MenuContext
             .unwrap_or_else(|| "↑/↓ select  Enter open  Esc back to list".into()),
         SettingsView::ChangePassword(_) => "Enter next  Esc cancel".into(),
         SettingsView::EditTimeout(_) => "Enter save  Esc cancel".into(),
-        SettingsView::EditVaultLocation(_) => "Enter save  Esc cancel".into(),
         SettingsView::ManageCategories(s) => match &s.overlay {
             Some(CategoryOverlay::Add { .. }) => "Enter add  Esc cancel".into(),
             Some(CategoryOverlay::Delete { .. }) => "y delete  n cancel".into(),
@@ -250,7 +241,7 @@ fn render_password_change(f: &mut Frame, area: Rect, state: &PasswordChangeState
 
     f.render_widget(
         step_field(
-            "current master password",
+            "current transfer password",
             &state.current,
             state.step == PasswordStep::Current,
         ),
@@ -258,7 +249,7 @@ fn render_password_change(f: &mut Frame, area: Rect, state: &PasswordChangeState
     );
     f.render_widget(
         step_field(
-            "new master password",
+            "new transfer password",
             &state.new,
             state.step == PasswordStep::New,
         ),
@@ -305,45 +296,6 @@ fn render_timeout_edit(f: &mut Frame, area: Rect, state: &TimeoutEditState) {
             .style(Style::default().fg(Color::Red));
         f.render_widget(msg, chunks[1]);
     }
-}
-
-fn render_vault_location(f: &mut Frame, area: Rect, state: &VaultLocationState) {
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3),
-            Constraint::Length(2),
-            Constraint::Length(4),
-            Constraint::Min(0),
-        ])
-        .split(area);
-
-    let input = Paragraph::new(state.value.as_str()).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title(" vault path (absolute file path) ")
-            .border_style(Style::default().fg(Color::Magenta)),
-    );
-    f.render_widget(input, chunks[0]);
-
-    if let Some(err) = &state.error {
-        let msg = Paragraph::new(err.as_str())
-            .alignment(Alignment::Center)
-            .style(Style::default().fg(Color::Red));
-        f.render_widget(msg, chunks[1]);
-    }
-
-    let note = Paragraph::new(vec![
-        Line::from(Span::styled(
-            "Saving will rename the existing vault file (and its .bak) to the new location.",
-            Style::default().fg(Color::DarkGray),
-        )),
-        Line::from(Span::styled(
-            "Cross-filesystem moves are not supported — do those manually.",
-            Style::default().fg(Color::DarkGray),
-        )),
-    ]);
-    f.render_widget(note, chunks[2]);
 }
 
 fn render_manage_categories(

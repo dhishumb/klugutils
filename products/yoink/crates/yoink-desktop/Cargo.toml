@@ -10,7 +10,7 @@ name = "yoink"
 path = "src/main.rs"
 
 [dependencies]
-yoink-core.workspace = true
+yoink-core = { workspace = true, features = ["store"] }
 klug-paths.workspace = true
 
 # TUI
@@ -24,12 +24,17 @@ clap = { version = "4.5", features = ["derive"] }
 arboard = "3.4"
 rpassword = "7"
 toml = "0.8"
+libc = "0.2"
 
 # Re-used utilities
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 chrono.workspace = true
 uuid.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 tempfile = "3"
+# A scratch recovery pair in the CLI tests.
+age.workspace = true

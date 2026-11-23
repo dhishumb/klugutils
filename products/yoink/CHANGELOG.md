@@ -1,5 +1,70 @@
 # Changelog
 
+## v2.0.0 (2026-11-23)
+
+The vault moves onto the storage every klugutils tool uses (security
+baseline §2, §2b, §2c, §3), and Pluck can read it.
+
+- **The vault is a SQLCipher 4 database,** `vault.db` in the data folder,
+  opened with a raw 32-byte key (the same rusqlite 0.42 / SQLCipher 4.20.0
+  as Issei and Ermine), edited in place: a change writes its rows, never
+  the whole file.
+- **The key is in your login keychain** (service `dev.dhishumb.yoink`,
+  account `db-key`; the Secret Service on Linux), so the CLI, the TUI and
+  Pluck need nothing typed. A program's call (`--json`, or no terminal on
+  stdin) never shows a keychain dialog: a refused or missing key is exit 3
+  with the line that names `yoink store unlock`. Scratch folders get
+  hashed accounts (klug-paths), so nothing run against one can touch the
+  real key.
+- **The transfer password replaces the master password.** `vault.key`
+  holds the key wrapped with it (Argon2id at 64 MiB / 3 passes or
+  stronger, then XChaCha20-Poly1305 with the header as AAD). Copy
+  `vault.db` and `vault.key` to another computer and `yoink adopt
+  <vault.db>` asks the password once, keeps the key in that machine's
+  keychain and proves it opens the vault. `yoink password change`
+  re-wraps the key. With no keychain (SSH, Linux without a Secret
+  Service) yoink asks the password each run and keeps the key in memory.
+- **Upgrading from 1.x never disrupts.** `yoink migrate` (and the
+  installer, and `yoink store unlock`, and the TUI) asks the master
+  password once, writes vault.db and vault.key, reads every entry back
+  and compares it field by field, and only then renames `vault.yoink` to
+  `vault.yoink.pre-2.0.0` (`.bak` is kept too). Any failure leaves
+  `vault.yoink` the vault; a second run does nothing. The old master
+  password becomes the transfer password. A 1.x `vault_path` outside the
+  data folder migrates into it; the old file stays where it was, renamed.
+- **Recovery:** with `~/.klugutils/recovery.pub` present, the key is
+  sealed to it as `db-key.age` on every open where it is missing or stale;
+  `yoink store recover` rebuilds the keychain item from the recovery
+  secret. `yoink store status --json` reports `{store, exists, encrypted,
+  account, key, entries, recovery, …}` and `yoink store seal` seals by hand.
+- **For Pluck's Passwords entry:** `yoink ls --json` and `yoink get <q>
+  --json` (`[{id, title, username, url, category, tags, updated_at}]`, no
+  secrets), `yoink reveal <id> --field password|username|url|notes|title|card.*`
+  (one value, no newline, never in argv or a log), `yoink gen` (no
+  newline for a program) and `yoink gen --save <title> [--username]
+  [--url]` (`{"id": …}` on stderr). Exit codes: 0 ok, 1 not found, 2
+  usage, 3 locked or no key. `--password-stdin` lets a script hand over
+  the transfer password where there is no keychain.
+- **Files:** the data folder is 0700 and every file in it 0600, tightened
+  on every open (1.x left 0755 / 0644).
+- **`scripts/install.sh`** builds, signs (`SIGN_IDENTITY`, else
+  klugutils-codesign, else yoink-codesign; ad-hoc for scratch) and installs
+  `~/.local/bin/yoink`; backs up the data folder; migrates a 1.x vault in
+  the foreground; runs `yoink store unlock` (the one keychain prompt);
+  swaps; tightens the modes; checks `store status`; and only then removes
+  1.x's `~/.cargo/bin/yoink`. A failure at any step rolls back to 1.x as
+  it was. `--migrate` (the folder move) is kept. `scripts/migrate-test.sh`
+  runs all of it in scratch HOMEs from a real 1.2.0.
+- **The TUI** opens without a password when the keychain has the key;
+  the unlock screen asks the transfer password otherwise, migrates a 1.x
+  vault with its master password, and adopts a vault.db from the first-run
+  menu. Settings › Vault location no longer moves the file (it says how
+  to carry the vault to another machine instead).
+- **`scripts/audit.sh`** (cargo audit, `--deny warnings`) is a gate now;
+  `.cargo/audit.toml` lists what is kept and why. Rust 1.100's clippy
+  lints in the 1.x code are fixed.
+- yoink-mobile still reads 1.x `vault.yoink` blobs only.
+
 ## v1.2.0 (2026-11-20)
 
 - **The vault's folder moves to `~/.klugutils/data/yoink`.** Every

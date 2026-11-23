@@ -3,7 +3,20 @@ name = "yoink-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Yoink core: vault format, crypto, model, generator"
+description = "Yoink core: vault format, crypto, model, generator, and the SQLCipher store"
+
+[features]
+# The desktop's vault (2.0.0): the SQLCipher store, its key in the login
+# keychain / Secret Service, the password-wrapped transfer key, recovery
+# and the 1.x migration. Off for yoink-mobile, which reads 1.x blobs only.
+store = [
+    "dep:rusqlite",
+    "dep:serde_json",
+    "dep:age",
+    "dep:klug-paths",
+    "dep:security-framework",
+    "dep:keyring",
+]
 
 [dependencies]
 argon2.workspace = true
@@ -20,6 +33,17 @@ uuid.workspace = true
 chrono.workspace = true
 thiserror.workspace = true
 csv.workspace = true
+rusqlite = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+age = { workspace = true, optional = true }
+klug-paths = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { workspace = true, optional = true }
 
 [dev-dependencies]
 rmpv = "1"
+tempfile = "3"

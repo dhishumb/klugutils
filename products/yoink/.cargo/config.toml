@@ -5,3 +5,9 @@
 # really rejects it fails the build. Turn it back on with the dioxus upgrade.
 [future-incompat-report]
 frequency = "never"
+
+# Under cargo (tests, `cargo run`) no test reads the user's recovery
+# recipient: a fixture one nobody holds the secret half of (Issei's). A
+# test of recovery points this at its own pair.
+[env]
+DHISHUMB_RECOVERY_PUB = { value = "crates/yoink-core/tests/fixtures/recovery.pub", relative = true }

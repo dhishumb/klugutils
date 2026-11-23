@@ -26,7 +26,8 @@
 #   3. the old layout, made by the new binaries while data/<t> is absent,
 #      with real data: an Issei story; a Kludge collection, models/ and slm/
 #      build output, and a server; an Ermine store holding a session (no
-#      Ermine running: it would open a browser window); a Yoink vault with an imported login;
+#      Ermine running: it would open a browser window); a Yoink 2.0 vault (vault.db +
+#      vault.key, made by `yoink init` on the test key) with an imported login;
 #      Tatami's state.json, a profile, a keymap and its plist; a Ply session
 #      with a live zsh in a scratch plyd; Pluck history (one item pinned);
 #      the recovery recipient (Issei's test fixture, a public key nobody
@@ -162,6 +163,8 @@ export PLUCK_TEST_KEY=ababababababababababababababababababababababababababababab
 export PLUCK_ISOLATED=1
 export KLUDGE_TEST_DB_KEY=6b6c756467652074657374206b6579202d206e6f742061207365637265742121
 export YOINK_DEBUG=1
+# Yoink 2.0's vault key in debug builds (scratch accounts only).
+export YOINK_TEST_KEY=796f696e6b2d746573742d6b65792d6e6f742d612d7365637265742d21212121
 # The installers install these builds (klug passes the environment on).
 P="$WT/products"
 export ISSEI_BIN="$P/issei/target/debug/issei"
@@ -169,6 +172,7 @@ export KLUDGE_BIN="$P/kludge/target/debug/kludge"
 export PLY_BIN="$P/ply/target/debug"
 export TATAMI_BIN="$P/tatami/target/debug"
 export PLUCK_BIN="$P/pluck/target/debug/pluck"
+export YOINK_BIN="$P/yoink/target/debug/yoink"
 # Ermine's installer takes a whole bundle: a debug one, kept out of bundle/
 # (klug's preflight builds its release bundle there).
 export ERMINE_BUNDLE="$T/ermine-bundle"
@@ -222,7 +226,7 @@ teardown() {
     # Keychain: the scratch accounts this run used or could have used.
     for a in $(sort -u "$ACCOUNTS_FILE"); do
         [[ "$a" == db-key-* && "$a" != db-key ]] || continue
-        for svc in dev.dhishumb.issei dev.dhishumb.kludge dev.dhishumb.ply dev.dhishumb.pluck dev.dhishumb.ermine; do
+        for svc in dev.dhishumb.issei dev.dhishumb.kludge dev.dhishumb.ply dev.dhishumb.pluck dev.dhishumb.ermine dev.dhishumb.yoink; do
             if security find-generic-password -s "$svc" -a "$a" >/dev/null 2>&1; then
                 bad "a Keychain item $svc / $a was made by a scratch run; deleting it"
                 security delete-generic-password -s "$svc" -a "$a" >/dev/null 2>&1
@@ -322,7 +326,7 @@ bins_of() {
         issei) echo "$B/issei" ;;
         kludge) echo "$B/kludge" ;;
         ermine) echo "$B/ermine $B/ermine-cli $APP_DIR/Ermine.app/Contents/MacOS/ermine" ;;
-        yoink) echo "$CARGO_INSTALL_ROOT/bin/yoink" ;;
+        yoink) echo "$B/yoink" ;;
         tatami) echo "$B/tatami $B/tatamid" ;;
         ply) echo "$B/ply $B/plyd $B/ply-ai" ;;
         pluck) echo "$B/pluck" ;;
@@ -344,7 +348,7 @@ inst() {   # inst <product> <log> <installer args...>: the product's own install
     (cd "$P/$p" && ./scripts/install.sh "$@") </dev/null >"$log" 2>&1
 }
 
-with_password() {   # Yoink reads its password from the terminal.
+with_password() {   # Yoink reads its transfer password from the terminal (init).
     cat >"$R/pw.exp" <<'EXP'
 set timeout 300
 log_user 0
@@ -434,12 +438,15 @@ old_layout() {
     fi
 
     if sel yoink; then
+        # 2.0.0's layout, made directly: the old *folder* is what klug
+        # migrate moves; the 1.x -> 2.0 format migration is the installer's
+        # (products/yoink/scripts/migrate-test.sh runs it from a real 1.2.0).
         printf 'name,url,username,password,note\ngithub,https://github.com,pat,s3cret-test,\n' >"$R/logins.csv"
         if inst yoink "$SL/yoink-install0.log" \
-            && with_password "$CARGO_INSTALL_ROOT/bin/yoink" init >"$SL/yoink-init.log" 2>&1 \
-            && with_password "$CARGO_INSTALL_ROOT/bin/yoink" import "$R/logins.csv" >>"$SL/yoink-init.log" 2>&1 \
-            && "$CARGO_INSTALL_ROOT/bin/yoink" adopt "$HOME/.yoink/vault.yoink" >>"$SL/yoink-init.log" 2>&1; then
-            ok "yoink: a vault with an imported login in ~/.yoink, $CARGO_INSTALL_ROOT/bin/yoink installed"
+            && with_password "$B/yoink" init >"$SL/yoink-init.log" 2>&1 \
+            && "$B/yoink" import "$R/logins.csv" </dev/null >>"$SL/yoink-init.log" 2>&1 \
+            && [[ -f "$HOME/.yoink/vault.db" && -f "$HOME/.yoink/vault.key" ]]; then
+            ok "yoink: a 2.0 vault (vault.db + vault.key) with an imported login in ~/.yoink, $B/yoink installed"
         else
             cat "$SL/yoink-install0.log" "$SL/yoink-init.log" 2>/dev/null | tail -20 | show; bad "yoink: old layout"
         fi
@@ -520,7 +527,7 @@ EOF
     for p in "${SEL[@]}"; do stamp_old "$p"; bin_sig "$p" >"$R/orig/$p.bins"; done
     [[ ! -e "$NEWD" ]] && ok "no ~/.klugutils/data yet: every product is on its old folder" || bad "$NEWD exists before the migrate"
     for d in "$HOME/.kludge" "$HOME/.ply" "$HOME/.pluck" "$HOME/.config/issei" "$HOME/.yoink" "$HOME/.config/tatami" "$HOME/.local/state/tatami" \
-             "$NEWD/kludge" "$NEWD/ply" "$NEWD/pluck" "$NEWD/issei" "$NEWD/ermine" "$HOME/.ermine"; do
+             "$NEWD/kludge" "$NEWD/ply" "$NEWD/pluck" "$NEWD/issei" "$NEWD/ermine" "$NEWD/yoink" "$HOME/.ermine"; do
         note_account "$(account_of "$d")"
     done
 }
@@ -574,9 +581,13 @@ reads_from() {   # reads_from <product> old|new: its data read back from there
             check "ermine: config.toml in $(basename "$(dirname "$d")")/$(basename "$d")" grep -q 'migrate-e2e marker' "$d/config.toml"
             ;;
         yoink)
-            eq "yoink: yoink path" "$("$CARGO_INSTALL_ROOT/bin/yoink" path 2>&1)" "$d/vault.yoink"
-            out="$(with_password "$CARGO_INSTALL_ROOT/bin/yoink" ls 2>&1)"
-            if grep -q github <<<"$out"; then ok "yoink: the test password unlocks it; ls: $(grep -m1 github <<<"$out" | tr -s ' ')"; else printf '%s\n' "$out" | head -5 | show; bad "yoink: the vault did not unlock or list"; fi
+            eq "yoink: yoink path" "$("$B/yoink" path </dev/null 2>&1)" "$d/vault.db"
+            out="$("$B/yoink" store status --json </dev/null 2>&1)"
+            note_account "$("$JQ" -r '.account // empty' <<<"$out" 2>/dev/null)"
+            eq "yoink: store status key" "$("$JQ" -r .key <<<"$out" 2>/dev/null)" ok
+            eq "yoink: store status store" "$("$JQ" -r .store <<<"$out" 2>/dev/null)" "$d/vault.db"
+            out="$("$B/yoink" ls --json </dev/null 2>&1)"
+            if grep -q '"title":"github"' <<<"$out"; then ok "yoink: ls --json lists the login (its key opens the vault)"; else printf '%s\n' "$out" | head -5 | show; bad "yoink: the vault did not open or list"; fi
             ;;
         tatami)
             # Without XDG_RUNTIME_DIR (set here for Ply), as on a Mac: the socket

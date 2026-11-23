@@ -1,42 +1,72 @@
-//! Unencrypted preferences stored outside the vault. Holds settings
-//! that are needed *before* the vault is decrypted — chiefly, where
-//! the vault file lives.
+//! `config.toml` in the data folder: unencrypted preferences needed before
+//! the vault is open (where it is). Written 0600.
 
 use serde::{Deserialize, Serialize};
-use std::fs;
-use std::path::PathBuf;
-use yoink_core::{Error, Result};
-// (no further imports — Error/Result re-exported above)
+use std::path::{Path, PathBuf};
+use yoink_core::{Error, Result, fsutil};
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppConfig {
-    /// Override for vault file location. If `None`, the OS default is used.
+    /// Yoink 1.x: where `vault.yoink` was, when not in the data folder
+    /// (`yoink adopt` wrote it). 2.0.0 reads it only to migrate that file,
+    /// and drops it once migrated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vault_path: Option<PathBuf>,
+    /// 2.0.0: a `vault.db` used where it is (`yoink adopt --in-place`)
+    /// instead of `<data dir>/vault.db`; its `vault.key` sits beside it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub db_path: Option<PathBuf>,
 }
 
 impl AppConfig {
-    /// `config.toml` in the data folder: `~/.klugutils/data/yoink/` once
-    /// it exists, else `~/.yoink/` (`storage::default_data_dir`).
-    pub fn config_path() -> Result<PathBuf> {
-        Ok(crate::storage::default_data_dir()?.join("config.toml"))
+    pub fn path_in(dir: &Path) -> PathBuf {
+        dir.join("config.toml")
     }
 
-    pub fn load_or_default() -> Result<Self> {
-        let path = Self::config_path()?;
+    pub fn load(dir: &Path) -> Result<Self> {
+        let path = Self::path_in(dir);
         if !path.exists() {
             return Ok(Self::default());
         }
-        let raw = fs::read_to_string(&path)?;
-        toml::from_str(&raw).map_err(|e| Error::Msg(format!("parse config.toml: {e}")))
+        let raw = std::fs::read_to_string(&path)?;
+        toml::from_str(&raw).map_err(|e| Error::Msg(format!("parse {}: {e}", path.display())))
     }
 
-    pub fn save(&self) -> Result<()> {
-        let path = Self::config_path()?;
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+    /// Write it (0600), or remove the file when nothing is set.
+    pub fn save(&self, dir: &Path) -> Result<()> {
+        let path = Self::path_in(dir);
+        if *self == Self::default() {
+            match std::fs::remove_file(&path) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(e.into()),
+            }
         }
+        fsutil::private_dir(dir)?;
         let raw = toml::to_string_pretty(self).map_err(|e| Error::Msg(e.to_string()))?;
-        fs::write(&path, raw)?;
-        Ok(())
+        fsutil::write_private(&path, raw.as_bytes())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_1x_config_reads_and_an_empty_one_is_removed() {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::write(
+            AppConfig::path_in(t.path()),
+            "vault_path = \"/x/vault.yoink\"\n",
+        )
+        .unwrap();
+        let mut c = AppConfig::load(t.path()).unwrap();
+        assert_eq!(c.vault_path.as_deref(), Some(Path::new("/x/vault.yoink")));
+        c.vault_path = None;
+        c.save(t.path()).unwrap();
+        assert!(!AppConfig::path_in(t.path()).exists());
+        c.db_path = Some("/y/vault.db".into());
+        c.save(t.path()).unwrap();
+        assert_eq!(AppConfig::load(t.path()).unwrap(), c);
     }
 }

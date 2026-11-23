@@ -95,10 +95,10 @@ impl DetailState {
     }
 
     pub fn toggle_reveal(&mut self) {
-        if let Some(f) = self.fields.get_mut(self.cursor) {
-            if f.secret {
-                f.reveal = !f.reveal;
-            }
+        if let Some(f) = self.fields.get_mut(self.cursor)
+            && f.secret
+        {
+            f.reveal = !f.reveal;
         }
     }
 

@@ -1,0 +1,41 @@
+//! Writes the 1.2.0 fixture vault with 1.2.0's own vault::save.
+use chrono::{TimeZone, Utc};
+use yoink_core::model::{CardFields, Category, Entry, Vault};
+use yoink_core::{MemoryStorage, vault};
+
+fn main() {
+    let t = |s: i64| Utc.timestamp_opt(1_763_900_000 + s, 123_456_789).unwrap();
+    let mut v = Vault::new();
+    let mut gh = Entry::new(Category::Login, "github");
+    gh.id = uuid::Uuid::parse_str("11111111-1111-4111-8111-111111111111").unwrap();
+    gh.username = Some("pat".into());
+    gh.password = "s3cret-test".into();
+    gh.url = Some("https://github.com".into());
+    gh.tags = vec!["work".into(), "code".into()];
+    gh.created_at = t(0);
+    gh.updated_at = t(60);
+    v.add(gh);
+    let mut card = Entry::new(Category::CreditCard, "amex");
+    card.id = uuid::Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap();
+    card.card = Some(CardFields {
+        holder: Some("Pat Example".into()),
+        number: Some("3782 822463 10005".into()),
+        expiry: Some("12/29".into()),
+        cvv: Some("1234".into()),
+    });
+    card.created_at = t(120);
+    card.updated_at = t(120);
+    v.add(card);
+    let mut note = Entry::new(Category::SecureNote, "wifi");
+    note.id = uuid::Uuid::parse_str("33333333-3333-4333-8333-333333333333").unwrap();
+    note.notes = Some("home: hunter2".into());
+    note.tags = vec!["home".into()];
+    note.created_at = t(180);
+    note.updated_at = t(240);
+    v.add(note);
+    v.settings.idle_lock_secs = 600;
+    v.settings.clipboard_clear_secs = 20;
+    let s = MemoryStorage::new();
+    vault::save(&s, &v, b"fixture-password-1").unwrap();
+    std::fs::write(std::env::args().nth(1).unwrap(), s.take().unwrap()).unwrap();
+}

@@ -143,7 +143,7 @@ fn build_rows<'a>(entries: &[&'a Entry]) -> (Vec<Row<'a>>, Vec<usize>) {
         }
         group_count += 1;
         entry_positions.push(rows.len());
-        rows.push(Row::Entry(*e));
+        rows.push(Row::Entry(e));
     }
     if let (Some(idx), Some(prev)) = (header_idx, current_label.as_ref()) {
         rows[idx] = Row::Header(prev.clone(), group_count);

@@ -1,0 +1,85 @@
+# Security: what yoink keeps, and every way data leaves it
+
+The standard this follows is shared by the klugutils tools (Pluck, Kludge,
+Ply, Tatami, Issei, Ermine, Yoink; `products/pluck/docs/plans/security-baseline.md`
+§2, §2b, §2c, §3): a work machine's scanners find nothing to flag, and
+nothing leaves a tool that the user did not mean to send. Checked for
+2.0.0 (2026-11-23).
+
+## The vault at rest
+
+| What | Where | How it is kept |
+|---|---|---|
+| The vault (every entry: titles, usernames, passwords, URLs, notes, card fields, tags; the settings) | `~/.klugutils/data/yoink/vault.db` once that folder exists, else `~/.yoink/vault.db`; `$YOINK_DIR` overrides both; `config.toml`'s `db_path` for a vault used in place (`yoink adopt --in-place`) | **SQLCipher 4** (4.20.0 on SQLite 3.54.1, the amalgamation bundled by `libsqlite3-sys` 0.40 under rusqlite 0.42, the same as Issei and Ermine; CommonCrypto on macOS, OpenSSL on Linux). Raw 32-byte key (`PRAGMA key = "x'…'"`, no KDF), `cipher_memory_security = ON`, WAL on (frames are encrypted). Edited in place: a save writes its rows inside a transaction. File `0600` (created so; the `-wal` / `-shm` SQLite makes while it is open are created under `umask 077`), folder `0700`, both tightened on every open. |
+| The key, day to day | macOS: the login keychain, generic password, service `dev.dhishumb.yoink`, account `db-key`, the key in hex. Linux: the Secret Service (`keyring` 3, `sync-secret-service`), the same service and account | Made once from the OS random source, written, **read back and compared** before anything is encrypted with it. The login keychain never syncs to iCloud. The item's access list trusts the binary that made it; every build is signed with one stable self-signed identity (`SIGN_IDENTITY`, else `klugutils-codesign`, else `yoink-codesign`, `scripts/codesign-lib.sh`), but with no team ID the keychain goes by the binary's cdhash, so **a rebuilt yoink gets one dialog** ("Always Allow"): `install.sh` takes it by running `yoink store unlock` in the foreground, and `yoink store unlock` does the same by hand. **A program's call** (`--json`, or no terminal on stdin: Pluck's) reads with keychain interaction off (`SecKeychain::disable_user_interaction`) and within 5 s (a reading thread with a time limit): a refused read is exit 3 with the line that names `yoink store unlock`, never a dialog nobody answers. The account is `db-key` only for the real folder, old (`~/.yoink`) or new (`~/.klugutils/data/yoink`), under the passwd database's home (never `$HOME`), and only while neither `YOINK_DIR` nor `KLUG_HOME` is set (klug-paths' `key_account`); every other folder (a scratch run, a test) uses `db-key-<12 hex of sha256(canonical dir)>`, so nothing run against a scratch vault can touch the real key. Proved on 2026-11-23 against the real login keychain with a hashed scratch account (`key::tests::platform_keystore_round_trip_on_a_scratch_account`, `--ignored`): written, read back with interaction off, deleted. |
+| The key, for another computer | `vault.key` beside `vault.db`, `0600` | The key wrapped with the user's **transfer password**: `YOINKK01 | version | Argon2id m,t,p | salt (32) | nonce (24)`, then XChaCha20-Poly1305 over the 32 key bytes with that header as associated data. Argon2id at 64 MiB, t=3, p=1 or stronger (a migration keeps the 1.x vault's costs when they are higher; a password change never lowers them). The password is read from the terminal with echo off, or one stdin line; never argv or env. Minimum 8 characters. `yoink adopt` unwraps it on the other computer, checks the key opens the vault, and only then copies anything or writes the keychain; a wrong password changes nothing. `yoink password change` re-wraps it; the database is unchanged. |
+| No keystore here | | An SSH session, a Linux box without a Secret Service: the CLI and TUI ask for the transfer password (a terminal, or `--password-stdin`) and keep the key in memory only (`Key` is zeroised on drop). **No plaintext fallback, no key file**: tested by `with_no_keystore_a_password_per_run_session_works_and_writes_no_key_file`, which scans every file for the raw key and its hex. A program's call there exits 3. |
+| The recovery copy of the key | `<vault folder>/db-key.age` + `db-key.age.recipient`, `0600` | The key sealed (age 0.11, X25519 only, no plugins) to the recipient in `$DHISHUMB_RECOVERY_PUB`, else `~/.klugutils/recovery.pub` when it exists, else `~/.config/dhishumb/recovery.pub`, whose secret half the user keeps offline (made by `pluck recovery create`). Sealed on every open when missing or stale, and by `yoink store seal`. `yoink store recover` reads the secret from the terminal (echo off) or one stdin line, proves the sealed key opens the vault, and puts it into this machine's keystore (a key there that already opens the vault is never overwritten). |
+| The 1.x vault | `vault.yoink.pre-2.0.0` (and `vault.yoink.bak`), `0600`, where the 1.x vault was | Yoink 1.x's file, kept byte for byte by the migration: Argon2id (the master password) + XChaCha20-Poly1305. The same offline-guessing exposure as before 2.0; delete it once 2.0 is settled. |
+| The migration | | `yoink migrate` (and the installer, `store unlock`, the TUI): the master password decrypts `vault.yoink`; `vault.db.migrating` and `vault.key.migrating` are written; the database is reopened with the key **as the keystore gives it back** and `vault.key` with the password, and every entry and setting is compared field by field (an error names the entry and the field, never a value); only then are both renamed into place and `vault.yoink` renamed to `.pre-2.0.0`. Any failure removes what the run made. The installer backs the data folder up first and restores it on any later failure. |
+| `config.toml` | the data folder, `0600` | `db_path` only (2.0); a 1.x `vault_path` is read to migrate that file, then dropped. No secrets. |
+| Logs | none | Yoink writes no log file. Errors go to stderr as one line; a value is never in one. |
+| Clipboard | the system clipboard | `get --copy`, `y` in the TUI: the password, cleared after the clipboard timeout (15 s by default) if it is still there. Clipboard managers may keep history. Pluck copies through its own self-clearing secret path. |
+| Process-wide | | `umask 077` on the first line of `main`, so anything yoink creates without an explicit mode is the user's alone. |
+
+## What leaves the process
+
+Nothing is sent anywhere. No network code, no telemetry, no update check.
+
+| What | Where to | When | What it carries | Asked for by |
+|---|---|---|---|---|
+| `ls --json`, `get --json` | stdout | a program asks | `[{id, title, username, url, category, tags, updated_at}]`: no password, no notes, no card fields | the caller (Pluck) |
+| `reveal <id> --field f` | stdout, no newline | a program asks | that one value | the caller (Pluck); tested never to be in any process's argv (`ps` while it runs) or in any file |
+| `gen` | stdout (and with `--save` the new login's id on stderr) | asked | a new password | the caller |
+| `store status --json` | stdout | asked | paths, the keystore account, the key's state, the entry count, the recovery shape; never a key | the caller (Pluck's `recovery status`, the installer) |
+| The keystore | the login keychain / the Secret Service | `init`, `adopt`, `migrate`, `store unlock`, `store recover` write; every open reads | the vault key | the user |
+| Clipboard | the system pasteboard | `get --copy`, `y` in the TUI | one password, cleared after the timeout | the user |
+
+### Not in argv
+
+A secret never goes on a command line yoink builds or reads: passwords and
+the recovery secret come from the terminal or stdin; `reveal` writes its
+value to stdout only.
+
+## Dependencies
+
+`scripts/audit.sh` runs `cargo audit --deny warnings` (a release gate
+since 2.0.0). On 2026-11-23, after `cargo update` of url, tokio, rustix,
+anyhow, event-listener, clipboard-win, async-executor and enumset, what is
+kept is in `.cargo/audit.toml`, each with its reason:
+
+- **In yoink-desktop's tree:** basic-toml and proc-macro-error2
+  (unmaintained; only in age 0.11's compile-time i18n proc macro), paste
+  (unmaintained proc macro under ratatui 0.29), bincode 1.3 (unmaintained;
+  reads the oldest 1.x vault layouts, only in `yoink migrate`), chrono
+  (unmaintained, informational; the 1.x format serialises its DateTime),
+  lru 0.12 (unsound `pop` / `IterMut`; ratatui 0.29's layout cache, which
+  only gets and puts, goes with ratatui 0.30). Two of these (basic-toml,
+  proc-macro-error2) are new in 2.0.0, with age; the rest were already in
+  1.2.0's lock, which had no audit gate.
+- **yoink-mobile only** (dioxus 0.6, gtk, wayland, zbus; never in the
+  `yoink` binary, out of the gates): quick-xml 0.39, webbrowser 0.8,
+  glib 0.18, rand 0.7, fxhash, instant, proc-macro-error, zbus_names,
+  zvariant, zvariant_derive.
+
+age is 0.11 (as Ermine, Kludge, Ply), not 0.12, which keeps crypto-bigint
+0.5 (RUSTSEC-2026-0387) out of the lock.
+
+## Tests that guard this
+
+- `crates/yoink-core`: the key (hex, wrap / unwrap, a wrong password, a
+  changed byte), the account rule (never `db-key` for a scratch folder or
+  with `YOINK_DIR` / `KLUG_HOME`), the store (round trip, wrong key, no
+  plaintext on disk, `0600`), recovery (seal, status, unseal, recover),
+  the migration of a fixture vault made by 1.2.0's own code (every field;
+  a wrong password, a failure after `vault.db`, a second run, no keystore,
+  a refusing keystore).
+- `crates/yoink-desktop/tests/cli.rs`: the CLI contract (golden JSON, the
+  four exit codes), adopt, password change, recovery, no keystore, the
+  migration and the modes, `reveal` never in argv or a file. Every run
+  clears the environment and uses a scratch HOME under /tmp and a debug
+  test keystore (`YOINK_TEST_KEY`, `YOINK_TEST_KEYSTORE`, honoured for
+  scratch accounts in debug builds only): no test touches the login
+  keychain.
+- `scripts/migrate-test.sh`: the installer in scratch HOMEs, from a real
+  1.2.0 and its vault, with a failure injected at every step.

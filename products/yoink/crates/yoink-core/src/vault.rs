@@ -216,10 +216,10 @@ mod tests {
         let mut value = rmpv::decode::read_value(&mut cursor).unwrap();
         if let rmpv::Value::Map(top) = &mut value {
             for (k, v) in top.iter_mut() {
-                if k.as_str() == Some("settings") {
-                    if let rmpv::Value::Map(inner) = v {
-                        inner.retain(|(kk, _)| kk.as_str() != Some("custom_categories"));
-                    }
+                if k.as_str() == Some("settings")
+                    && let rmpv::Value::Map(inner) = v
+                {
+                    inner.retain(|(kk, _)| kk.as_str() != Some("custom_categories"));
                 }
             }
         }

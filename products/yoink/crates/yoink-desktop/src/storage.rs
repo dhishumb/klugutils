@@ -1,172 +1,154 @@
-//! Filesystem-backed implementation of [`VaultReader`] + [`VaultWriter`].
-//!
-//! Atomic save: write to `vault.yoink.tmp`, fsync, rename over the
-//! existing `vault.yoink`. The previous `vault.yoink` is rotated to
-//! `vault.yoink.bak` so there's always one generation of rollback.
+//! Where the vault is: the data folder (`$YOINK_DIR`, else
+//! `~/.klugutils/data/yoink` once it exists, else `~/.yoink`), `vault.db`
+//! and `vault.key` in it (or where `config.toml`'s `db_path` says), the
+//! keystore account it is filed under, and a 1.x `vault.yoink` still to
+//! migrate.
 
 use crate::config::AppConfig;
-use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use yoink_core::{
-    Error, Result,
-    storage::{VaultReader, VaultWriter},
-};
+use yoink_core::key::{self, Keyring, Keystore};
+use yoink_core::{Error, Result, store};
+
+pub const DB_FILE: &str = "vault.db";
+pub const KEY_FILE: &str = "vault.key";
+pub const LEGACY_FILE: &str = "vault.yoink";
 
 #[derive(Debug, Clone)]
-pub struct FilesystemStorage {
-    pub vault: PathBuf,
-    pub backup: PathBuf,
-    pub data_dir: PathBuf,
+pub struct Layout {
+    /// The data folder: config.toml, and the account the key is filed by.
+    pub dir: PathBuf,
+    pub config: AppConfig,
+    pub db: PathBuf,
+    pub key_file: PathBuf,
+    pub keyring: Keyring,
 }
 
-impl FilesystemStorage {
-    /// Resolve the vault location from `AppConfig` (if present) and OS defaults.
-    pub fn discover() -> Result<Self> {
-        let config = AppConfig::load_or_default()?;
-        let default_data_dir = default_data_dir()?;
-        let vault = config
+/// What is there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum State {
+    /// No vault, 1.x or 2.0.
+    Empty,
+    /// Only a 1.x vault: `yoink migrate`.
+    Legacy(PathBuf),
+    /// `vault.db`.
+    Ready,
+}
+
+impl Layout {
+    pub fn discover() -> Result<Layout> {
+        Self::discover_in(&klug_paths::System)
+    }
+
+    pub fn discover_in(env: &dyn klug_paths::Env) -> Result<Layout> {
+        let dir = default_data_dir_in(env)?;
+        Self::at_in(env, dir)
+    }
+
+    /// The layout of the data folder `dir`.
+    pub fn at_in(env: &dyn klug_paths::Env, dir: PathBuf) -> Result<Layout> {
+        let config = AppConfig::load(&dir)?;
+        let db = config.db_path.clone().unwrap_or_else(|| dir.join(DB_FILE));
+        let key_file = db
+            .parent()
+            .map(|p| p.join(KEY_FILE))
+            .unwrap_or_else(|| PathBuf::from(KEY_FILE));
+        let account = key::account_for_in(env, &dir);
+        let keyring = Keyring {
+            store: Keystore::for_account(&account)?,
+            account,
+        };
+        Ok(Layout {
+            dir,
+            config,
+            db,
+            key_file,
+            keyring,
+        })
+    }
+
+    /// The folder `vault.db`, `vault.key` and `db-key.age` are in.
+    pub fn store_dir(&self) -> PathBuf {
+        self.db
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.dir.clone())
+    }
+
+    /// The 1.x vault this folder still has: `config.toml`'s `vault_path`,
+    /// else `<data dir>/vault.yoink`, when that file exists.
+    pub fn legacy(&self) -> Option<PathBuf> {
+        let p = self
+            .config
             .vault_path
             .clone()
-            .unwrap_or_else(|| default_data_dir.join("vault.yoink"));
-        Ok(Self::from_vault_path(vault))
+            .unwrap_or_else(|| self.dir.join(LEGACY_FILE));
+        p.is_file().then_some(p)
     }
 
-    /// Build from any vault file path.
-    pub fn from_vault_path(vault: PathBuf) -> Self {
-        let data_dir = vault
-            .parent()
-            .map(|p| p.to_path_buf())
-            .unwrap_or_else(|| PathBuf::from("."));
-        let backup = with_suffix(&vault, ".bak");
-        Self {
-            vault,
-            backup,
-            data_dir,
+    pub fn state(&self) -> State {
+        if self.db.exists() {
+            State::Ready
+        } else if let Some(l) = self.legacy() {
+            State::Legacy(l)
+        } else {
+            State::Empty
         }
     }
 
-    /// Convenience for tests / temp dirs.
-    pub fn with_data_dir(data_dir: PathBuf) -> Self {
-        let vault = data_dir.join("vault.yoink");
-        let backup = with_suffix(&vault, ".bak");
-        Self {
-            vault,
-            backup,
-            data_dir,
+    /// Ok when there is a 2.0 vault; else what to do, as an error with
+    /// the right exit code (1 none, 3 a 1.x vault to migrate).
+    pub fn require_vault(&self) -> Result<()> {
+        match self.state() {
+            State::Ready => Ok(()),
+            State::Legacy(p) => Err(Error::Locked(format!(
+                "the vault at {} is Yoink 1.x's; run in a terminal: yoink migrate (it asks the master password once)",
+                p.display()
+            ))),
+            State::Empty => Err(Error::Missing(format!(
+                "no vault at {}; yoink init makes one (or yoink adopt <vault.db>)",
+                self.db.display()
+            ))),
         }
-    }
-
-    pub fn ensure_data_dir(&self) -> Result<()> {
-        if !self.data_dir.exists() {
-            fs::create_dir_all(&self.data_dir)?;
-        }
-        Ok(())
     }
 }
 
-impl VaultReader for FilesystemStorage {
-    fn exists(&self) -> bool {
-        self.vault.exists()
-    }
-
-    fn load_bytes(&self) -> Result<Vec<u8>> {
-        Ok(fs::read(&self.vault)?)
-    }
-}
-
-impl VaultWriter for FilesystemStorage {
-    fn save_bytes(&self, bytes: &[u8]) -> Result<()> {
-        self.ensure_data_dir()?;
-        // 1. Write the new blob to a temp file and fsync it. If this
-        //    fails, the live vault hasn't been touched.
-        let tmp = with_suffix(&self.vault, ".tmp");
-        {
-            let mut f = fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&tmp)?;
-            f.write_all(bytes)?;
-            f.sync_all()?;
-        }
-        // 2. Only now rotate the previous vault to .bak (best effort).
-        if self.vault.exists() {
-            let _ = fs::rename(&self.vault, &self.backup);
-        }
-        // 3. Rename the fully-written temp file into place.
-        fs::rename(&tmp, &self.vault)?;
-        // 4. Persist the directory entries themselves.
-        if let Ok(dir) = fs::File::open(&self.data_dir) {
-            let _ = dir.sync_all();
-        }
-        Ok(())
-    }
-}
-
-/// Default data directory: `~/.klugutils/data/yoink/` once that folder
-/// exists (`$KLUG_HOME/data/yoink` when set), else `~/.yoink/` (across
-/// platforms). klug-paths holds the rule for every klugutils product.
+/// `$YOINK_DIR`, else `~/.klugutils/data/yoink/` once it exists
+/// (`$KLUG_HOME/data/yoink` when set), else `~/.yoink/`.
 pub fn default_data_dir() -> Result<PathBuf> {
     default_data_dir_in(&klug_paths::System)
 }
 
 /// [`default_data_dir`] with the environment given.
 pub fn default_data_dir_in(env: &dyn klug_paths::Env) -> Result<PathBuf> {
+    if let Some(d) = env.var_os(key::DIR_VAR).filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(d));
+    }
     klug_paths::data_dir_in(env, klug_paths::Product::Yoink)
         .ok_or_else(|| Error::Msg("$HOME not set".into()))
 }
 
-/// What `yoink path` checks without asking for the password: that `path`
-/// is a file starting with the vault's magic bytes.
+/// What `yoink path` checks without a key: that `path` is a 2.0 vault
+/// (an encrypted database) or a 1.x one (its magic bytes).
 pub fn check_vault_file(path: &Path) -> Result<()> {
-    use std::io::Read;
-    if !path.exists() {
-        return Err(Error::Msg(format!("no file at {}", path.display())));
+    match store::file_kind(path)? {
+        store::FileKind::Opaque | store::FileKind::LegacyVault => Ok(()),
+        store::FileKind::Missing => Err(Error::Missing(format!("no file at {}", path.display()))),
+        _ => Err(Error::Msg(format!(
+            "{} is not a yoink vault",
+            path.display()
+        ))),
     }
-    if path.is_dir() {
-        return Err(Error::Msg(
-            "path points to a directory, not a vault file".into(),
-        ));
-    }
-    let mut header = [0u8; 8];
-    let mut f = fs::File::open(path)?;
-    f.read_exact(&mut header).map_err(|_| Error::BadFormat)?;
-    if &header != yoink_core::crypto::MAGIC {
-        return Err(Error::Msg(
-            "file is not a yoink vault (wrong magic bytes)".into(),
-        ));
-    }
-    Ok(())
-}
-
-fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
-    let mut s = path.as_os_str().to_owned();
-    s.push(suffix);
-    PathBuf::from(s)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use klug_paths::MapEnv;
+    use std::fs;
     use tempfile::TempDir;
-    use yoink_core::{model::Vault, vault};
 
     #[test]
-    fn save_rotates_backup() {
-        let dir = TempDir::new().unwrap();
-        let s = FilesystemStorage::with_data_dir(dir.path().to_path_buf());
-        vault::save(&s, &Vault::new(), b"pw").unwrap();
-        assert!(s.vault.exists());
-        assert!(!s.backup.exists());
-        vault::save(&s, &Vault::new(), b"pw").unwrap();
-        assert!(s.vault.exists());
-        assert!(s.backup.exists());
-    }
-
-    #[test]
-    fn the_data_dir_is_the_new_folder_once_it_exists() {
-        use klug_paths::MapEnv;
+    fn the_data_dir_is_yoink_dir_then_the_new_folder_then_the_old() {
         let home = TempDir::new().unwrap();
         let env = MapEnv::new().with_var("HOME", home.path());
         assert_eq!(
@@ -176,7 +158,6 @@ mod tests {
         let new = home.path().join(".klugutils/data/yoink");
         fs::create_dir_all(&new).unwrap();
         assert_eq!(default_data_dir_in(&env).unwrap(), new);
-        // KLUG_HOME moves the root; without its data/yoink, ~/.yoink.
         let root = home.path().join("kh");
         let moved = env.clone().with_var("KLUG_HOME", &root);
         assert_eq!(
@@ -188,27 +169,53 @@ mod tests {
             default_data_dir_in(&moved).unwrap(),
             root.join("data/yoink")
         );
+        let own = env.clone().with_var(key::DIR_VAR, home.path().join("mine"));
+        assert_eq!(default_data_dir_in(&own).unwrap(), home.path().join("mine"));
         assert!(default_data_dir_in(&MapEnv::new()).is_err());
     }
 
     #[test]
-    fn check_vault_file_reads_only_the_header() {
-        let dir = TempDir::new().unwrap();
-        let s = FilesystemStorage::with_data_dir(dir.path().to_path_buf());
-        assert!(check_vault_file(&s.vault).is_err());
-        vault::save(&s, &Vault::new(), b"pw").unwrap();
-        check_vault_file(&s.vault).unwrap();
-        fs::write(&s.vault, b"not a vault at all").unwrap();
-        assert!(check_vault_file(&s.vault).is_err());
-        assert!(check_vault_file(dir.path()).is_err());
-    }
-
-    #[test]
-    fn save_writes_atomically_no_tmp_left() {
-        let dir = TempDir::new().unwrap();
-        let s = FilesystemStorage::with_data_dir(dir.path().to_path_buf());
-        vault::save(&s, &Vault::new(), b"pw").unwrap();
-        let tmp = with_suffix(&s.vault, ".tmp");
-        assert!(!tmp.exists());
+    fn a_layout_finds_the_1x_vault_and_the_db_path() {
+        let home = TempDir::new().unwrap();
+        let dir = home.path().join(".klugutils/data/yoink");
+        fs::create_dir_all(&dir).unwrap();
+        // No passwd home in this environment: never the real account.
+        let env = MapEnv::new().with_var("HOME", home.path());
+        let l = Layout::at_in(&env, dir.clone()).unwrap();
+        assert_eq!(l.db, dir.join("vault.db"));
+        assert_eq!(l.key_file, dir.join("vault.key"));
+        assert_eq!(l.state(), State::Empty);
+        assert!(matches!(l.require_vault(), Err(Error::Missing(_))));
+        fs::write(dir.join("vault.yoink"), b"YOINKv01").unwrap();
+        assert_eq!(l.state(), State::Legacy(dir.join("vault.yoink")));
+        assert_eq!(l.require_vault().unwrap_err().exit_code(), 3);
+        // A 1.x vault_path elsewhere is the one to migrate.
+        let drive = home.path().join("Drive/vault.yoink");
+        fs::create_dir_all(drive.parent().unwrap()).unwrap();
+        fs::write(&drive, b"YOINKv01").unwrap();
+        AppConfig {
+            vault_path: Some(drive.clone()),
+            db_path: None,
+        }
+        .save(&dir)
+        .unwrap();
+        let l = Layout::at_in(&env, dir.clone()).unwrap();
+        assert_eq!(l.legacy(), Some(drive));
+        // An in-place vault.db: the key file sits beside it.
+        let elsewhere = home.path().join("Sync/vault.db");
+        AppConfig {
+            vault_path: None,
+            db_path: Some(elsewhere.clone()),
+        }
+        .save(&dir)
+        .unwrap();
+        let l = Layout::at_in(&env, dir.clone()).unwrap();
+        assert_eq!(l.db, elsewhere);
+        assert_eq!(l.key_file, home.path().join("Sync/vault.key"));
+        assert!(
+            l.keyring.account.starts_with("db-key-"),
+            "{}",
+            l.keyring.account
+        );
     }
 }

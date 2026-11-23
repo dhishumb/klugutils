@@ -3,6 +3,30 @@
 A reference for anyone working *inside* the codebase. End-user docs
 live in [`../README.md`](../README.md) and [`../USERGUIDE.md`](../USERGUIDE.md).
 
+> **2.0.0 (the desktop's vault).** The desktop no longer writes the 1.x
+> blob described below. `yoink-core`'s `store` feature (on for
+> yoink-desktop, off for yoink-mobile) adds:
+>
+> - `store.rs`: the SQLCipher 4 vault (`vault.db`; tables `entries`,
+>   `settings`; `PRAGMA user_version` migrations);
+> - `key.rs`: the 32-byte key, its keystore (login keychain via
+>   `security-framework`, Secret Service via `keyring` 3; debug-only
+>   `YOINK_TEST_KEY` / `YOINK_TEST_KEYSTORE` for scratch accounts), the
+>   account rule (klug-paths' `key_account`), background reads with a time
+>   limit, and `vault.key` (the key wrapped with the transfer password,
+>   `crypto::seal` under the magic `YOINKK01`);
+> - `recovery.rs`: `db-key.age`, sealed to the shared recovery recipient;
+> - `migrate.rs`: 1.x `vault.yoink` → `vault.db` + `vault.key`, checked
+>   field by field before the old file is renamed;
+> - `fsutil.rs`: 0700 / 0600 and atomic private writes.
+>
+> yoink-desktop adds `storage.rs` (the `Layout`: data folder, paths,
+> account), `session.rs` (how a call gets the key: keystore, or the
+> transfer password, never a dialog for a program), `ops.rs` (init, adopt,
+> migrate, unlock, password change, status) and the CLI contract in
+> `cli.rs`. The 1.x format below is still read by the migration and by
+> yoink-mobile. Security: [`security.md`](security.md).
+
 ## Contents
 
 1. [Repository layout](#repository-layout)

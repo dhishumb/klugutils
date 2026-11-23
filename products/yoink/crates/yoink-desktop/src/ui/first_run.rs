@@ -128,7 +128,7 @@ pub fn render(f: &mut Frame, area: Rect, state: &FirstRunState) {
 fn render_menu(f: &mut Frame, area: Rect, cursor: usize, default_vault_path: &str) {
     let descriptions = [
         format!("create a new encrypted vault at {default_vault_path}"),
-        "point yoink at an existing vault file (e.g. one synced down from a cloud drive)"
+        "adopt a vault.db from another machine (vault.key beside it; asks its transfer password)"
             .to_string(),
     ];
     let lines: Vec<Line> = MENU_ITEMS
@@ -183,7 +183,7 @@ fn render_create(f: &mut Frame, area: Rect, state: &CreateState) {
 
     f.render_widget(
         masked_field(
-            "master password",
+            "transfer password (8+ characters)",
             &state.password,
             state.step == CreateStep::Password,
         ),
@@ -221,7 +221,7 @@ fn render_adopt(f: &mut Frame, area: Rect, state: &AdoptState) {
     let input = Paragraph::new(state.path.as_str()).block(
         Block::default()
             .borders(Borders::ALL)
-            .title(" path to vault.yoink (absolute, or ~/...) ")
+            .title(" path to vault.db (absolute, or ~/...) ")
             .border_style(Style::default().fg(Color::Magenta)),
     );
     f.render_widget(input, chunks[0]);
@@ -237,11 +237,11 @@ fn render_adopt(f: &mut Frame, area: Rect, state: &AdoptState) {
 
     let note = Paragraph::new(vec![
         Line::from(Span::styled(
-            "Tip: install your cloud drive client (Drive / iCloud / OneDrive)",
+            "Copy vault.db and vault.key from the other machine into one folder,",
             Style::default().fg(Color::DarkGray),
         )),
         Line::from(Span::styled(
-            "first, let it sync, then point yoink at the synced file.",
+            "then point yoink at vault.db. It is copied into this machine's data folder.",
             Style::default().fg(Color::DarkGray),
         )),
     ]);

@@ -5,15 +5,17 @@ Yoink has two interfaces:
 - A **TUI** (terminal user interface) for everyday browsing and editing.
 - A **CLI** for scripts, one-shot lookups, and quick generation.
 
-Both read and write the same encrypted vault file. Running `yoink`
-with no subcommand launches the TUI; everything else is a CLI command.
+Both read and write the same encrypted vault (`vault.db`, SQLCipher; its
+key is in your login keychain, so day to day there is nothing to type).
+Running `yoink` with no subcommand launches the TUI; everything else is a
+CLI command.
 
 ---
 
 ## Contents
 
 1. [First-time setup](#first-time-setup)
-2. [Syncing across machines](#syncing-across-machines)
+2. [Another computer](#another-computer)
 3. [The TUI](#the-tui)
    - [First-run screen](#first-run-screen)
    - [Unlock screen](#unlock-screen)
@@ -28,7 +30,7 @@ with no subcommand launches the TUI; everything else is a CLI command.
 6. [Importing from Google Password Manager / Chrome](#importing-from-google-password-manager--chrome)
 7. [Categories](#categories)
 8. [Generator formats](#generator-formats)
-9. [Backups, atomic writes, and the .bak file](#backups-atomic-writes-and-the-bak-file)
+9. [The files, and how a save works](#the-files-and-how-a-save-works)
 10. [Migrating from older yoink builds](#migrating-from-older-yoink-builds)
 11. [Troubleshooting](#troubleshooting)
 12. [Keymap cheat sheet](#keymap-cheat-sheet)
@@ -45,95 +47,62 @@ Two equivalent ways to create your first vault:
 yoink init
 ```
 
-**From the TUI:** just run `yoink`. If no vault exists at the configured
-location, you'll be dropped into the [first-run
-screen](#first-run-screen) where "Create new vault" runs the same flow
-interactively.
+**From the TUI:** just run `yoink`. If there is no vault yet, you'll be
+dropped into the [first-run screen](#first-run-screen) where "Create new
+vault" runs the same flow interactively.
 
-Either way, you'll be asked for a master password twice. Pick something
-you can remember and that has serious entropy — this password is the
-only thing standing between an attacker with your disk and your data.
-Yoink enforces a minimum of 8 characters but won't otherwise judge.
+Either way, you choose a **transfer password** (asked twice, at least 8
+characters). Day to day you never type it: the vault's key is kept in
+your login keychain (the Secret Service on Linux). The transfer password
+opens the vault on **another computer** (`vault.db` + `vault.key`, see
+below) or on a machine with no keychain, so pick one with serious
+entropy: it is what protects a copied vault.
 
 After init:
 
 ```bash
-yoink           # launch TUI
+yoink           # launch TUI (no password)
 yoink add       # or use the CLI directly
 ```
 
+**Coming from Yoink 1.x?** The installer moves your vault for you; see
+[Migrating from older yoink builds](#migrating-from-older-yoink-builds).
+Your old master password becomes the transfer password.
+
 ---
 
-## Syncing across machines
+## Another computer
 
-**Yoink does not sync.** It has no servers, no accounts, no cloud
-integrations, no OAuth. Your vault is one local file. To use it on
-multiple machines, you provide your own sync layer — typically by
-putting the vault file inside a folder that's already synced by a cloud
-drive client.
+**Yoink does not sync.** Each machine has its own vault. To carry yours to
+another computer:
 
-### The setup (one-time)
-
-1. **Pick a cloud drive** you already use: Google Drive, iCloud Drive,
-   OneDrive, Dropbox, or anything else that mounts a folder on disk.
-2. **Create the vault on your primary machine** (`yoink init`), then
-   either:
-   - Move the vault file into your cloud-drive folder and update the
-     path via **Settings → Vault location**, or
-   - Create it directly at the cloud-drive path (e.g.,
-     `~/Dropbox/yoink/vault.yoink`) by setting Vault location before
-     adding any entries.
-3. **Wait for the cloud client to sync**, so the file ends up on the
-   provider's servers.
-
-That's it. The vault is encrypted before it ever touches disk, so the
-cloud provider only ever sees opaque ciphertext.
-
-### Onboarding a second machine
-
-1. **Install your cloud client** on the new machine (Drive for Desktop,
-   iCloud for Windows, OneDrive, etc.) and sign in. Let it sync the
-   folder containing the vault.
-2. **Tell yoink where the vault is.** Two ways:
-   - **TUI**: launch `yoink`. Because no vault exists at the default
-     location yet, the [first-run screen](#first-run-screen) appears.
-     Pick "Use existing vault" and enter the path (e.g.
-     `~/Dropbox/yoink/vault.yoink`).
-   - **CLI**: `yoink adopt ~/Dropbox/yoink/vault.yoink`.
-3. **Unlock with the same master password** you set on the first
-   machine. Done.
+1. Copy **both** `vault.db` and `vault.key` from the data folder
+   (`yoink path` names it; `~/.klugutils/data/yoink/`) into one folder on
+   the other computer (a USB stick, AirDrop, scp).
+2. There, run `yoink adopt <that folder>/vault.db` (or launch `yoink` and
+   pick **Use existing vault**). It asks the transfer password once,
+   copies the vault into the data folder (`--in-place` leaves it where it
+   is), keeps the key in that machine's keychain, and proves it opens the
+   vault. A wrong password changes nothing.
+3. From then on that machine is like the first: nothing to type.
 
 ### Things to know
 
-- **No yoink-side authentication.** The cloud provider's desktop client
-  handles its own sign-in. Yoink never sees your Google/Apple/Microsoft
-  credentials.
-- **Concurrent edits can clobber.** If you save on one machine while
-  the other hasn't synced down yet, the older copy will win on next
-  sync. The risk is small in practice (entries are usually added on
-  one machine at a time) but real. If you need stronger guarantees,
-  edit on one machine at a time and let it sync before switching.
-- **Offline behavior depends on the cloud client.** iCloud and Drive
-  cache files locally; you can unlock and read offline. OneDrive's
-  Files On-Demand may keep files "online-only" by default — mark the
-  yoink folder as "Always keep on this device" if so.
-- **Mobile**: cloud sync works the same way for the eventual mobile
-  app — the OS file picker lets you select the vault file from any
-  installed cloud-drive provider, and yoink reads it through the
-  system bookmark. No additional yoink-side configuration.
-
-### Typical paths
-
-| Cloud         | macOS                                                       | Windows                                  |
-| ------------- | ----------------------------------------------------------- | ---------------------------------------- |
-| iCloud Drive  | `~/Library/Mobile Documents/com~apple~CloudDocs/yoink/`     | `%USERPROFILE%\iCloudDrive\yoink\`       |
-| Google Drive  | `~/Library/CloudStorage/GoogleDrive-<email>/My Drive/yoink/` | `G:\My Drive\yoink\` (drive letter varies) |
-| OneDrive      | `~/Library/CloudStorage/OneDrive-Personal/yoink/`           | `%USERPROFILE%\OneDrive\yoink\`          |
-| Dropbox       | `~/Dropbox/yoink/`                                          | `%USERPROFILE%\Dropbox\yoink\`           |
-
-On Linux: Dropbox and Syncthing have native clients; Google Drive
-needs `rclone mount` or `google-drive-ocamlfuse`; iCloud and OneDrive
-have no native Linux clients.
+- **The two copies are separate vaults** from then on: an entry added on
+  one machine is not on the other. Adopt again (on a machine with no
+  vault yet) to carry a newer copy.
+- **Change the transfer password** with `yoink password change` (or
+  Settings › Change transfer password). It re-wraps the key in
+  `vault.key`; the database is untouched. A copy of `vault.key` made
+  before keeps the old password.
+- **No keychain here** (an SSH session, a Linux box without a Secret
+  Service): yoink asks the transfer password each run and keeps the key in
+  memory only; nothing is written in plain text. Scripts can pass
+  `--password-stdin`.
+- **Lost the keychain item** (a new login keychain, a restored Mac):
+  `yoink store unlock` asks the transfer password and puts the key back;
+  `yoink store recover` does the same from your recovery key
+  (`db-key.age`).
 
 ---
 
@@ -141,15 +110,15 @@ have no native Linux clients.
 
 ### First-run screen
 
-If you launch `yoink` and no vault exists at the configured location,
-you're dropped into a first-run menu with two options:
+If you launch `yoink` and there is no vault yet, you're dropped into a
+first-run menu with two options:
 
 ```
   Create new vault
     create a new encrypted vault at <default path>
 
   Use existing vault
-    point yoink at an existing vault file (e.g. one synced down from a cloud drive)
+    adopt a vault.db from another machine (vault.key beside it; asks its transfer password)
 ```
 
 | Key             | Action                  |
@@ -158,23 +127,31 @@ you're dropped into a first-run menu with two options:
 | `Enter`         | Open the selected item  |
 | `Esc` / `q`     | Quit yoink              |
 
-**Create new vault** prompts for a master password (twice). On success
-you're dropped straight into the (empty) list view, ready to add
-entries. Same outcome as `yoink init`.
+**Create new vault** asks for a transfer password (twice). On success
+you're dropped straight into the (empty) list view. Same outcome as
+`yoink init`.
 
-**Use existing vault** opens a text input for the path to a vault file
-(supports `~/`). Yoink validates the file's magic bytes; if it looks
-like a yoink vault, the path is written to `config.toml` and you're
-sent to the [unlock screen](#unlock-screen) to enter the master password.
-The CLI equivalent is `yoink adopt <path>`.
+**Use existing vault** asks for the path to a `vault.db` (supports `~/`),
+then its transfer password on the [unlock screen](#unlock-screen). The
+CLI equivalent is `yoink adopt <path>`.
 
 ### Unlock screen
 
-Type your master password. The input is masked. Press **Enter** to
-unlock; **Esc** quits.
+With the key in your keychain there is no unlock screen: `yoink` opens
+straight to the list. You see this screen when:
 
-After a few wrong attempts the retry counter increments so you can
-see it. Yoink does not throttle — the Argon2id KDF is the cost.
+- **the vault is locked** after the idle timeout (`l` locks it by hand):
+  press **Enter** and the key is read from the keychain again;
+- **the keychain has no key for this vault** (a new keychain, a vault
+  copied in by hand): type the **transfer password**; the key goes back
+  into the keychain;
+- **there is no keychain here** (SSH): type the transfer password; the key
+  stays in memory until yoink quits;
+- **a Yoink 1.x vault** is still here: type its **master password**; the
+  vault is migrated to 2.0 and opens.
+
+Press **Enter** to unlock; **Esc** quits. A wrong password shows a retry
+counter; Argon2id is the cost of each try.
 
 ### List view
 
@@ -306,11 +283,11 @@ you.
 Open from the list with `s` or `S`. Menu:
 
 ```
-  Change master password
+  Change transfer password
   Idle auto-lock timeout       (currently 300s)
   Clipboard clear timeout      (currently 15s)
   Manage categories            (N custom)
-  Vault location               (/path/to/vault.yoink)
+  Vault location               (/path/to/vault.db)
 ```
 
 | Key             | Action                  |
@@ -319,12 +296,10 @@ Open from the list with `s` or `S`. Menu:
 | `Enter`         | Open the selected item  |
 | `Esc` / `q`     | Back to the list        |
 
-**Change master password.** Three-step prompt: current → new → confirm.
-The current entry is checked against the in-memory key (you cannot
-brute-force from this screen because the key is already loaded). The
-new password must be at least 8 chars. On confirm, the whole vault is
-re-encrypted under the new password and the `.bak` is rotated as part
-of the normal atomic-save flow.
+**Change transfer password.** Three-step prompt: current → new →
+confirm. The current one must unwrap `vault.key` to the key that opened
+the vault. The new password must be at least 8 characters. On confirm the
+key is re-wrapped into `vault.key`; the database itself is unchanged.
 
 **Idle auto-lock timeout** and **Clipboard clear timeout** are stored
 inside the encrypted vault. Accepted range: 10–86400 seconds. Changes
@@ -343,20 +318,18 @@ Custom category names are case-insensitive for collision purposes
 ("ssh keys" and "SSH Keys" can't both exist), but the original casing
 you typed is preserved on display.
 
-**Vault location.** A text input prefilled with the current path.
-Supports `~/` expansion. On Enter, yoink:
-
-1. Verifies the destination doesn't already exist.
-2. Creates the parent directory if needed.
-3. `rename`s the current vault file (and its `.bak`) to the new
-   location — same-filesystem only. Cross-filesystem moves return an
-   error; do those manually with `mv` and then update the setting.
-4. Writes the new location to `config.toml` so the override persists
-   across launches.
+**Vault location.** Shows where the vault is. It no longer moves the
+file: a vault goes to another computer by copying `vault.db` and
+`vault.key` and running `yoink adopt` there (see
+[Another computer](#another-computer)).
 
 ---
 
 ## Mobile (preview)
+
+> **2.0.0:** the mobile preview still reads Yoink 1.x `vault.yoink` files
+> only. It does not open 2.0's `vault.db` (SQLCipher, key in the desktop's
+> keychain) yet; what follows describes the 1.x file.
 
 `yoink-mobile` is a separate workspace crate that ships a Dioxus-based
 **read-only** UI on top of the same `yoink-core` library the TUI uses.
@@ -476,33 +449,78 @@ build pipeline internals), see [`docs/DEVELOPING.md`](docs/DEVELOPING.md).
 
 ## CLI reference
 
-All CLI commands that read/write the vault prompt for the master
-password interactively (via `/dev/tty`, not stdin). They do not work in
-non-TTY contexts; use the TUI or wrap them in `expect(1)` if you must.
+Commands that read or write the vault take the key from your keychain
+and ask for nothing. Exit codes: **0** ok, **1** not found (or another
+failure), **2** usage, **3** locked or no key (the line on stderr names
+what to run). A call made with `--json`, or with no terminal on stdin (a
+program's, Pluck's), never shows a keychain dialog and never asks for a
+password: it exits 3 instead. Where there is no keychain at all, a
+terminal is asked the transfer password, and `--password-stdin` reads it
+from one line of stdin. Passwords are never read from argv or the
+environment.
 
 ### `yoink init`
 
-Create a new empty vault at the configured location. Prompts twice for
-the master password; refuses to overwrite an existing vault.
+Create a new empty vault: a new key in your keychain, `vault.db`, and
+`vault.key` (the key wrapped with the transfer password, asked twice on a
+terminal, once from stdin). Refuses when a vault (or a 1.x vault) exists.
 
-### `yoink adopt <path>`
+### `yoink adopt <vault.db> [--in-place]`
 
-Point yoink at an existing vault file at `<path>` (supports `~/`). Used
-when onboarding a new machine that has the vault file synced from a
-cloud drive. Yoink validates the file's magic bytes and writes the
-override to `config.toml`. Does not prompt for the master password —
-the next command that touches the vault (`yoink ls`, the TUI, etc.)
-will.
+Use a vault from another machine: `vault.key` must sit beside the
+`vault.db`. Asks its transfer password once, checks the key opens the
+vault, copies both into the data folder (or, with `--in-place`, uses the
+file where it is via `config.toml`'s `db_path`), and keeps the key in this
+machine's keychain. A wrong password changes nothing; a machine that has
+a vault already refuses.
 
 ```bash
-yoink adopt ~/Dropbox/yoink/vault.yoink
-yoink adopt "/Users/vikram/Library/Mobile Documents/com~apple~CloudDocs/yoink/vault.yoink"
+yoink adopt ~/Downloads/yoink/vault.db
 ```
 
-### `yoink ls [--category <cat>]`
+### `yoink migrate`
+
+Move a Yoink 1.x vault (`vault.yoink`, or the file a 1.x `vault_path`
+named) to 2.0: asks the master password once, writes `vault.db` and
+`vault.key`, compares every entry field by field, then renames
+`vault.yoink` to `vault.yoink.pre-2.0.0`. Any failure leaves
+`vault.yoink` the vault. Run again, it does nothing. The installer runs it
+for you.
+
+### `yoink store unlock | status [--json] | recover [--json] | seal [--check] [--json]`
+
+- **`unlock`**: let this build read the key, in the foreground (a rebuilt
+  yoink gets one keychain dialog: Always Allow). With no key in the
+  keychain it asks the transfer password once and puts the key there; a
+  1.x vault is migrated first. Pluck's locked row runs this.
+- **`status`**: where the vault is and how it is kept; `--json` gives
+  `{store, exists, encrypted, cipher, service, account, keystore, key,
+  error, entries, key_file, legacy, data_dir, recovery, recipient,
+  sealed_to, blob}`, with `key` one of `ok`, `none` (no vault),
+  `missing`, `mismatch`, `locked`, `error`. Asks for nothing.
+- **`recover`**: put the key back into the keychain from `db-key.age`
+  with your recovery secret (`AGE-SECRET-KEY-1…`, asked with echo off, or
+  one stdin line).
+- **`seal`**: seal the key to your recovery recipient now
+  (`~/.klugutils/recovery.pub`); `--check` only reports.
+
+### `yoink password change`
+
+Re-wrap the key under a new transfer password (current, then new twice).
+`vault.db` is unchanged; the old password stops opening `vault.key`.
+
+### `yoink path`
+
+Print where the vault is (`vault.db`, or a 1.x `vault.yoink` not yet
+migrated) and check it is a yoink vault, without a key.
+
+### `yoink ls [--category <cat>] [--json]`
 
 List entries. Output is `<short-id>  <category>  <title>  <username>`,
-one per line. `--category` filters to one category.
+one per line. `--category` filters to one category. `--json` prints
+`[{id, title, username, url, category, tags, updated_at}]` (`category`
+is `login`, `card`, `note` or a custom name; `updated_at` RFC 3339): no
+secrets.
 
 ```bash
 yoink ls
@@ -510,7 +528,7 @@ yoink ls --category login
 yoink ls --category 'ssh keys'
 ```
 
-### `yoink get <query> [-c|--copy] [--show]`
+### `yoink get <query> [-c|--copy] [--show] [--json]`
 
 Search across title, username, url, and tags. With no flags, prints
 the matched entry with the password redacted. With `--copy`, copies
@@ -524,7 +542,21 @@ yoink get github --show     # print password (for piping)
 ```
 
 If multiple entries match and `--copy` wasn't given, all matches are
-listed without their secrets.
+listed without their secrets. `--json` prints the matches as `ls --json`
+does, and exits 1 (with `[]`) when nothing matches.
+
+### `yoink reveal <id> [--field <f>]`
+
+Print one field of one entry on stdout with no newline: for programs.
+`<id>` is the full id or a unique prefix. Fields: `password` (the
+default), `username`, `url`, `notes`, `title`, `card.holder`,
+`card.number`, `card.expiry`, `card.cvv`. Exit 1 when the entry or the
+field is not there, 2 for an unknown field. The value is never in argv
+or a log.
+
+```bash
+yoink reveal 1c9e4b2a --field password | pbcopy
+```
 
 ### `yoink add [--category <cat>]`
 
@@ -542,10 +574,12 @@ yoink add --category 'ssh keys'   # custom category
 
 Remove an entry. The id can be the full UUID or any unique prefix.
 
-### `yoink gen [--format <f>] [--length N] [--no-symbols] [--no-digits] [--no-upper]`
+### `yoink gen [--format <f>] [--length N] [--no-symbols] [--no-digits] [--no-upper] [--save <title> [--username u] [--url u]]`
 
-Generate a secret to stdout. Default format is `password`, default
-length is 20.
+Generate a secret to stdout (a newline only when stdout is a terminal).
+Default format is `password`, default length is 20. `--save` also stores
+it as a new login with that title (and username and URL), and prints
+`{"id": "<uuid>"}` on stderr.
 
 ```bash
 yoink gen
@@ -556,7 +590,8 @@ yoink gen --format alnum --length 24
 yoink gen --no-symbols                    # for systems that hate punctuation
 ```
 
-Entropy is printed on stderr so it doesn't leak into shell substitutions.
+At a terminal the entropy is printed on stderr so it doesn't leak into
+shell substitutions.
 
 ### `yoink import <file> [--dry-run] [--tag <t>] [--allow-duplicates] [--delete]`
 
@@ -677,66 +712,79 @@ or `base64` instead.
 
 ---
 
-## Backups, atomic writes, and the .bak file
+## The files, and how a save works
 
-Every save:
+Everything lives in the data folder (`~/.klugutils/data/yoink/` once that
+folder exists, `$KLUG_HOME/data/yoink/` or `$YOINK_DIR` when set, else
+`~/.yoink/`); `yoink path` prints where the vault is. The folder is 0700
+and every file in it 0600, tightened on every open.
 
-1. Re-encrypts the entire vault from scratch (new salt, new nonce).
-2. Writes the new ciphertext to `vault.yoink.tmp`.
-3. `fsync`s the temp file.
-4. Renames the previous `vault.yoink` to `vault.yoink.bak` (rotating
-   the prior `.bak`).
-5. Renames `vault.yoink.tmp` over `vault.yoink`.
+| File | What |
+|---|---|
+| `vault.db` (+ `-wal`, `-shm` while open) | the vault: SQLCipher 4, raw 32-byte key, WAL |
+| `vault.key` | the key wrapped with your transfer password (Argon2id, XChaCha20-Poly1305) |
+| `db-key.age`, `db-key.age.recipient` | the key sealed to your recovery key (when `recovery.pub` exists) |
+| `config.toml` | unencrypted preferences: `db_path` for an in-place vault |
+| `vault.yoink.pre-2.0.0`, `vault.yoink.bak` | 1.x's vault and its last backup, kept by the migration (delete them once you are happy) |
 
-So if the machine loses power mid-save you'll find either the old file
-intact, the new one intact, or both — never a corrupt half-written
-vault. The `.bak` gives you one generation of rollback.
-
-The unencrypted preference file lives at `config.toml` beside the
-default vault (`~/.klugutils/data/yoink/` once that folder exists, else
-`~/.yoink/`) and currently holds only the `vault_path` override (when
-set). Delete it to revert to the default location. `yoink path` prints
-where the vault is, and checks it is a yoink vault without asking for
-the password.
+A save writes only the rows it changes, inside a SQLite transaction: a
+crash mid-save leaves the vault as it was before the save or after it,
+never half-written. There is no `.bak` in 2.0; `vault.db` with
+`vault.key` is the copy to keep (it opens anywhere with the transfer
+password).
 
 ---
 
 ## Migrating from older yoink builds
 
-Yoink's vault format has evolved. The current format is MessagePack
-inside the AEAD payload. Earlier builds used bincode, with two schema
-revisions before `Settings` and `custom_categories` were added.
+**From 1.x to 2.0.** `scripts/install.sh` (what `klug update` runs) does
+it for you: it backs up the data folder, runs `yoink migrate` in the
+foreground (your master password, once), lets the new build read the key
+(one keychain "Always Allow"), and only removes the old
+`~/.cargo/bin/yoink` once the new one has opened the vault. By hand:
+`yoink migrate`, or `yoink store unlock`, or launch the TUI.
 
-`yoink::vault::load()` tries each format in order:
+The migration decrypts `vault.yoink`, writes `vault.db` and `vault.key`
+(your master password becomes the transfer password, at the old vault's
+Argon2id costs or stronger), reads every entry and setting back and
+compares them field by field, and only then renames `vault.yoink` to
+`vault.yoink.pre-2.0.0`. Any failure (a wrong password, a mismatch, a
+crash) leaves `vault.yoink` the vault; running it again after a success
+does nothing. A 1.x `vault_path` elsewhere (a cloud folder) migrates into
+the data folder and the setting is dropped; the old file stays where it
+was, renamed. If you go back to 1.x, rename `vault.yoink.pre-2.0.0` back.
 
-1. **MessagePack** with named fields (current format).
-2. Bincode with current `Vault` struct.
-3. Bincode with pre-`custom_categories` `Settings`.
-4. Bincode with no `Settings` at all (entries only).
-
-If any of these match, the vault loads. The very next `save()`
-rewrites the file in MessagePack, so the legacy fallback path runs at
-most once per upgraded vault.
-
-If you've been getting `serialization: io error` on launch from a
-pre-MessagePack build, just upgrade to the current binary and try
-again — your data is intact.
+**Within 1.x.** 1.x's `vault.yoink` itself evolved: MessagePack inside the
+AEAD payload, and bincode (with two schema revisions) before it. The
+migration reads all of them.
 
 ---
 
 ## Troubleshooting
 
-**"no vault at … — run `yoink init` first."** You haven't initialized
-a vault yet, or it was moved. Either run `yoink init`, or set the
-right path via Settings → Vault location.
+**"no vault at …; yoink init makes one."** There is no vault here yet:
+`yoink init`, or `yoink adopt <vault.db>` to bring one from another
+machine. (Exit 1.)
 
-**"wrong password or tampered vault."** Either the master password is
-wrong or the file on disk has been modified. Check the `.bak` if you
-suspect the latter.
+**"… has no key for the vault …; run in a terminal: yoink store unlock"**
+(exit 3). This machine's keychain has no key for the vault (a new login
+keychain, a vault copied in by hand). `yoink store unlock` asks the
+transfer password once and puts it back; `yoink store recover` does it
+from your recovery key.
 
-**"vault already exists at …" (on `yoink init`).** `init` won't
-clobber. Either delete the file manually, or pick a different
-location.
+**"this build of yoink is not yet allowed to read the vault key …"**
+(exit 3). A rebuilt yoink is a new binary to the keychain. Run `yoink
+store unlock` in a terminal and answer the dialog with **Always Allow**
+(the installer does this for you).
+
+**"the vault at … is Yoink 1.x's; run in a terminal: yoink migrate"**
+(exit 3). Run it; it asks the master password once.
+
+**"wrong transfer password."** The password does not open `vault.key`.
+Nothing was changed.
+
+**"a vault exists already at …" (on `yoink init` or `adopt`).** Neither
+will clobber a vault.
 
 **Clipboard manager keeps history.** macOS/Linux clipboard apps often
 record everything copied. Yoink's auto-clear writes empty content

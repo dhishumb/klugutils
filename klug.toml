@@ -156,18 +156,24 @@ platforms = ["macos", "linux"]                   # linux: works on X11; needs a 
 
 [tenant.yoink]
 upstream = "https://github.com/dhishumb/yoink.git"
-tag = "v1.2.0"
-binaries = ["~/.cargo/bin/yoink"]
-version = ["~/.cargo/bin/yoink", "--version"]
-# scripts/install.sh runs `cargo install --locked --force --path
-# crates/yoink-desktop` (the root is a virtual workspace; --force because cargo
-# refuses a same-version reinstall), building in products/yoink/target, which
-# klug removes afterwards. --migrate moves ~/.yoink to data/yoink.
+tag = "v2.0.0"
+# 2.0.0: scripts/install.sh builds, signs and installs ~/.local/bin/yoink
+# (no more `cargo install`), migrates a 1.x vault.yoink to vault.db +
+# vault.key on the way (the master password, once), and removes the 1.x
+# ~/.cargo/bin/yoink once the new one has opened the vault. --migrate moves
+# ~/.yoink to data/yoink first.
+binaries = ["~/.local/bin/yoink"]
+# Either place, so a machine still on 1.x (~/.cargo/bin/yoink) counts as
+# installed and `klug update` upgrades it; 2.0.0's is found first.
+version = ["/bin/sh", "-c", 'for b in "$HOME/.local/bin/yoink" "$HOME/.cargo/bin/yoink"; do [ -x "$b" ] && exec "$b" --version; done; exit 1']
 install = ["scripts/install.sh"]
 upgrade = ["scripts/install.sh", "--upgrade"]
+# crates/yoink-core/src/key.rs: the vault key (Linux: the Secret Service, same names).
+keychain = [["dev.dhishumb.yoink", "db-key"]]
+leftovers = ["~/.cargo/bin/yoink"]               # 1.x's cargo install; install.sh removes it
 config = ["~/.yoink", "$KLUG_HOME/data/yoink"]  # crates/yoink-desktop/src/storage.rs
 build = ["cargo", "build", "--release", "--locked", "-p", "yoink-desktop"]
-platforms = ["macos", "linux"]                   # linux: works; clipboard copy needs a fix on bare X11
+platforms = ["macos", "linux"]                   # linux: the Secret Service, else the transfer password each run; clipboard copy needs a fix on bare X11
 
 [tenant.pluck]
 upstream = "https://github.com/dhishumb/pluck.git"

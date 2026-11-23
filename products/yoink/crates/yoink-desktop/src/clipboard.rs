@@ -16,12 +16,11 @@ pub fn copy_with_autoclear(text: &str, clear_after: Duration) -> Result<()> {
     let value = text.to_string();
     thread::spawn(move || {
         thread::sleep(clear_after);
-        if let Ok(mut cb) = Clipboard::new() {
-            if let Ok(current) = cb.get_text() {
-                if current == value {
-                    let _ = cb.set_text(String::new());
-                }
-            }
+        if let Ok(mut cb) = Clipboard::new()
+            && let Ok(current) = cb.get_text()
+            && current == value
+        {
+            let _ = cb.set_text(String::new());
         }
     });
     Ok(())

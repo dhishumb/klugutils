@@ -24,6 +24,17 @@ impl Category {
     pub fn all_builtin() -> [Category; 3] {
         [Category::Login, Category::CreditCard, Category::SecureNote]
     }
+
+    /// The machine name (`ls --json`'s `category`, the store's column):
+    /// `login`, `card`, `note`, or a custom category's own name.
+    pub fn key(&self) -> &str {
+        match self {
+            Category::Login => "login",
+            Category::CreditCard => "card",
+            Category::SecureNote => "note",
+            Category::Custom(s) => s,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,7 +93,7 @@ impl Entry {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
     #[serde(default = "default_idle_lock_secs")]
     pub idle_lock_secs: u64,

@@ -1,6 +1,7 @@
 use crate::{
-    clipboard,
-    storage::FilesystemStorage,
+    clipboard, ops,
+    session::{self, NoKey, Session, Via},
+    storage::{Layout, State},
     ui::{
         detail::{DetailState, EditMode as DetailEditMode, Mode as DetailMode},
         first_run::{
@@ -11,9 +12,9 @@ use crate::{
         list::{ListMode, ListOverlay, ListScreenState},
         settings::{
             CategoryOverlay, MENU_ITEMS, ManageCategoriesState, PasswordChangeState, PasswordStep,
-            SettingsState, SettingsView, TimeoutEditState, VaultLocationState, WhichTimeout,
+            SettingsState, SettingsView, TimeoutEditState, WhichTimeout,
         },
-        unlock::UnlockState,
+        unlock::{UnlockMode, UnlockState},
     },
 };
 use crossterm::{
@@ -29,9 +30,8 @@ use std::time::{Duration, Instant};
 use yoink_core::{
     Error, Result,
     generator::{self as gen_lib, Spec},
-    model::{Category, Vault},
-    storage::VaultReader,
-    vault,
+    model::{Category, Entry, Vault},
+    store::Store,
 };
 
 enum Screen {
@@ -44,33 +44,87 @@ enum Screen {
 }
 
 struct App {
-    storage: FilesystemStorage,
-    password: Option<String>,
+    layout: Layout,
+    /// The open vault, and how its key was had.
+    session: Option<Session>,
+    /// The open vault's entries and settings, as shown.
     vault: Vault,
     screen: Screen,
     last_activity: Instant,
 }
 
 impl App {
-    fn new(storage: FilesystemStorage) -> Self {
-        let screen = if storage.exists() {
-            Screen::Unlock(UnlockState::new())
-        } else {
-            Screen::FirstRun(FirstRunState::new(storage.vault.display().to_string()))
-        };
-        Self {
-            storage,
-            password: None,
+    fn new(layout: Layout) -> Self {
+        let mut app = Self {
+            layout,
+            session: None,
             vault: Vault::new(),
-            screen,
+            screen: Screen::Unlock(UnlockState::new(UnlockMode::Keystore)),
             last_activity: Instant::now(),
-        }
+        };
+        app.start();
+        app
+    }
+
+    /// What the vault's state calls for: a first run, a migration, or the
+    /// key from the keystore (the transfer password when it is not there).
+    fn start(&mut self) {
+        self.screen = match self.layout.state() {
+            State::Empty => {
+                Screen::FirstRun(FirstRunState::new(self.layout.db.display().to_string()))
+            }
+            State::Legacy(p) => Screen::Unlock(UnlockState::new(UnlockMode::Migrate {
+                from: p.display().to_string(),
+            })),
+            State::Ready => match session::from_keystore(&self.layout, true) {
+                Ok(s) => match self.enter(s) {
+                    Ok(()) => return,
+                    Err(e) => {
+                        let mut st = UnlockState::new(UnlockMode::Keystore);
+                        st.error = Some(e.to_string());
+                        Screen::Unlock(st)
+                    }
+                },
+                Err(why) => Screen::Unlock(self.password_screen(&why)),
+            },
+        };
+    }
+
+    /// The unlock screen for a keystore that did not give the key.
+    fn password_screen(&self, why: &NoKey) -> UnlockState {
+        let store = matches!(why, NoKey::Missing | NoKey::WrongKey);
+        let why = match why {
+            NoKey::Missing | NoKey::WrongKey => format!(
+                "no key for this vault in this machine's {}: the transfer password puts it there",
+                self.layout.keyring.store.noun()
+            ),
+            NoKey::Unavailable(w) => {
+                format!("no keystore here ({w}): the key stays in memory until yoink quits")
+            }
+            other => other.line(&self.layout),
+        };
+        UnlockState::new(UnlockMode::Password { why, store })
+    }
+
+    /// Show the vault `s` opened.
+    fn enter(&mut self, s: Session) -> Result<()> {
+        self.vault = s.store.load_vault()?;
+        self.session = Some(s);
+        self.screen = Screen::List(ListScreenState::new());
+        Ok(())
     }
 
     fn lock(&mut self) {
-        self.password = None;
+        let via = self.session.as_ref().map(|s| s.via);
+        self.session = None;
         self.vault = Vault::new();
-        self.screen = Screen::Unlock(UnlockState::new());
+        self.screen = Screen::Unlock(UnlockState::new(match via {
+            Some(Via::Keystore) => UnlockMode::Keystore,
+            _ => UnlockMode::Password {
+                why: "locked: the key was in memory only".into(),
+                store: false,
+            },
+        }));
     }
 
     fn touch(&mut self) {
@@ -90,25 +144,33 @@ impl App {
         Duration::from_secs(self.vault.settings.clipboard_clear_secs.max(1))
     }
 
-    fn save_vault(&self) -> Result<()> {
-        let pw = self.password.as_deref().ok_or(Error::BadPassword)?;
-        vault::save(&self.storage, &self.vault, pw.as_bytes())
+    fn store(&self) -> Result<&Store> {
+        self.session
+            .as_ref()
+            .map(|s| &s.store)
+            .ok_or_else(|| Error::Locked("the vault is locked".into()))
     }
 
-    fn save_vault_with(&self, password: &str) -> Result<()> {
-        vault::save(&self.storage, &self.vault, password.as_bytes())
+    /// One entry written to the vault, in place.
+    fn save_entry(&self, e: &Entry) -> Result<()> {
+        self.store()?.put(e)
+    }
+
+    fn save_settings(&self) -> Result<()> {
+        self.store()?.save_settings(&self.vault.settings)
     }
 }
 
-pub fn run(storage: FilesystemStorage) -> Result<()> {
+pub fn run(layout: Layout) -> Result<()> {
     // No vault? Don't error — drop into the first-run screen instead.
+    session::set_quiet();
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    let result = run_loop(&mut terminal, storage);
+    let result = run_loop(&mut terminal, layout);
 
     disable_raw_mode()?;
     execute!(
@@ -121,11 +183,8 @@ pub fn run(storage: FilesystemStorage) -> Result<()> {
     result
 }
 
-fn run_loop(
-    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
-    storage: FilesystemStorage,
-) -> Result<()> {
-    let mut app = App::new(storage);
+fn run_loop(terminal: &mut Terminal<CrosstermBackend<Stdout>>, layout: Layout) -> Result<()> {
+    let mut app = App::new(layout);
 
     loop {
         terminal.draw(|f| {
@@ -137,7 +196,7 @@ fn run_loop(
                 Screen::Detail(s) => crate::ui::detail::render(f, area, s),
                 Screen::Generator(s) => crate::ui::generator::render(f, area, s),
                 Screen::Settings(s) => {
-                    let vault_path = app.storage.vault.display().to_string();
+                    let vault_path = app.layout.db.display().to_string();
                     let ctx = crate::ui::settings::MenuContext {
                         idle_secs: app.vault.settings.idle_lock_secs,
                         clip_secs: app.vault.settings.clipboard_clear_secs,
@@ -229,7 +288,8 @@ fn handle_first_run(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<
                 KeyCode::Enter => match cs.step {
                     CreateStep::Password => {
                         if cs.password.len() < 8 {
-                            cs.error = Some("master password must be at least 8 chars".into());
+                            cs.error =
+                                Some("the transfer password must be at least 8 characters".into());
                             state.step = FirstRunStep::CreateNew(cs);
                         } else {
                             cs.step = CreateStep::Confirm;
@@ -296,57 +356,34 @@ fn handle_first_run(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<
         Effect::None => Ok(false),
         Effect::Quit => Ok(true),
         Effect::CreateVault(password) => {
-            vault::init(&app.storage, password.as_bytes())?;
-            app.vault = vault::load(&app.storage, password.as_bytes())?;
-            app.password = Some(password);
-            app.screen = Screen::List(ListScreenState::new());
+            match ops::init(&app.layout, &password).and_then(|s| app.enter(s)) {
+                Ok(()) => {}
+                Err(e) => {
+                    if let Screen::FirstRun(state) = &mut app.screen
+                        && let FirstRunStep::CreateNew(cs) = &mut state.step
+                    {
+                        cs.error = Some(e.to_string());
+                    }
+                }
+            }
             Ok(false)
         }
-        Effect::AdoptVault(path) => match validate_and_adopt(app, path) {
-            Ok(()) => Ok(false),
-            Err(e) => {
-                if let Screen::FirstRun(state) = &mut app.screen {
-                    if let FirstRunStep::AdoptExisting(a) = &mut state.step {
+        Effect::AdoptVault(path) => {
+            match crate::storage::check_vault_file(&path) {
+                Ok(()) => {
+                    app.screen = Screen::Unlock(UnlockState::new(UnlockMode::Adopt { path }));
+                }
+                Err(e) => {
+                    if let Screen::FirstRun(state) = &mut app.screen
+                        && let FirstRunStep::AdoptExisting(a) = &mut state.step
+                    {
                         a.error = Some(e.to_string());
                     }
                 }
-                Ok(false)
             }
-        },
+            Ok(false)
+        }
     }
-}
-
-/// Validate that `path` looks like a yoink vault, point the running app
-/// at it, and persist the override to `config.toml`. The unlock screen
-/// (which we transition to on success) handles password entry.
-fn validate_and_adopt(app: &mut App, path: std::path::PathBuf) -> Result<()> {
-    use std::fs;
-    use std::io::Read;
-
-    if !path.exists() {
-        return Err(Error::Msg(format!("no file at {}", path.display())));
-    }
-    if path.is_dir() {
-        return Err(Error::Msg(
-            "path points to a directory, not a vault file".into(),
-        ));
-    }
-    let mut header = [0u8; 8];
-    let mut f = fs::File::open(&path)?;
-    f.read_exact(&mut header).map_err(|_| Error::BadFormat)?;
-    if &header != yoink_core::crypto::MAGIC {
-        return Err(Error::Msg(
-            "file is not a yoink vault (wrong magic bytes)".into(),
-        ));
-    }
-
-    app.storage = FilesystemStorage::from_vault_path(path.clone());
-    let cfg = crate::config::AppConfig {
-        vault_path: Some(path),
-    };
-    cfg.save()?;
-    app.screen = Screen::Unlock(UnlockState::new());
-    Ok(())
 }
 
 fn handle_unlock(app: &mut App, code: KeyCode) -> Result<bool> {
@@ -355,34 +392,95 @@ fn handle_unlock(app: &mut App, code: KeyCode) -> Result<bool> {
     };
     match code {
         KeyCode::Esc => return Ok(true),
-        KeyCode::Enter => match vault::load(&app.storage, state.password.as_bytes()) {
-            Ok(v) => {
-                app.vault = v;
-                app.password = Some(std::mem::take(&mut state.password));
-                app.screen = Screen::List(ListScreenState::new());
+        KeyCode::Enter => {
+            let mode = state.mode.clone();
+            let password = std::mem::take(&mut state.password);
+            let opened = unlock_with(&app.layout, &mode, &password);
+            match opened {
+                Ok(s) => {
+                    if let Err(e) = app.enter(s)
+                        && let Screen::Unlock(state) = &mut app.screen
+                    {
+                        state.error = Some(e.to_string());
+                    }
+                }
+                Err(e) => {
+                    let wrong = matches!(&e, Error::BadPassword)
+                        || e.to_string().contains("wrong transfer password");
+                    if let Screen::Unlock(state) = &mut app.screen {
+                        if wrong {
+                            state.attempts += 1;
+                            state.error = Some(format!("wrong password (try #{})", state.attempts));
+                        } else if matches!(mode, UnlockMode::Keystore) {
+                            // The keystore no longer gives it: the password.
+                            let why = match session::from_keystore(&app.layout, true) {
+                                Err(why) => why,
+                                Ok(_) => NoKey::Failed(e),
+                            };
+                            *state = app_password_screen(&app.layout, &why);
+                        } else {
+                            state.error = Some(e.to_string());
+                        }
+                    }
+                }
             }
-            Err(Error::BadPassword) => {
-                state.attempts += 1;
-                state.password.clear();
-                state.error = Some(format!("wrong password (try #{})", state.attempts));
-            }
-            Err(e) => state.error = Some(e.to_string()),
-        },
+        }
         KeyCode::Backspace => {
             state.password.pop();
         }
-        KeyCode::Char(c) => state.password.push(c),
+        KeyCode::Char(c) if state.wants_password() => state.password.push(c),
         _ => {}
     }
     Ok(false)
 }
 
+/// [`App::password_screen`] without the app.
+fn app_password_screen(layout: &Layout, why: &NoKey) -> UnlockState {
+    let store = matches!(why, NoKey::Missing | NoKey::WrongKey);
+    UnlockState::new(UnlockMode::Password {
+        why: why.line(layout),
+        store,
+    })
+}
+
+/// Open the vault the way the unlock screen's mode says.
+fn unlock_with(layout: &Layout, mode: &UnlockMode, password: &str) -> Result<Session> {
+    match mode {
+        UnlockMode::Keystore => {
+            session::from_keystore(layout, true).map_err(|why| Error::Locked(why.line(layout)))
+        }
+        UnlockMode::Password { store, .. } => {
+            let k = session::key_from_password(layout, password)?;
+            let s = session::open_with(layout, k.clone(), Via::Password)?;
+            if *store && layout.keyring.write(&k).is_ok() {
+                return Ok(Session {
+                    via: Via::Keystore,
+                    ..s
+                });
+            }
+            Ok(s)
+        }
+        UnlockMode::Migrate { .. } => {
+            ops::migrate(layout, password, None)?;
+            let fresh = Layout::at_in(&klug_paths::System, layout.dir.clone())?;
+            match session::from_keystore(&fresh, true) {
+                Ok(s) => Ok(s),
+                Err(_) => {
+                    let k = session::key_from_password(&fresh, password)?;
+                    session::open_with(&fresh, k, Via::Password)
+                }
+            }
+        }
+        UnlockMode::Adopt { path } => ops::adopt(layout, path, false, password),
+    }
+}
+
 fn handle_list(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<bool> {
     // Handle overlays first.
-    if let Screen::List(state) = &mut app.screen {
-        if let Some(overlay) = state.overlay.clone() {
-            return handle_list_overlay(app, code, overlay);
-        }
+    if let Screen::List(state) = &mut app.screen
+        && let Some(overlay) = state.overlay.clone()
+    {
+        return handle_list_overlay(app, code, overlay);
     }
 
     let clip_dur = app.clipboard_clear_duration();
@@ -413,10 +511,10 @@ fn handle_list(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<bool>
                 }
             }
             KeyCode::Char('e') => {
-                if let Some(id) = selected_id {
-                    if let Some(entry) = app.vault.get(id) {
-                        app.screen = Screen::Detail(DetailState::for_edit(entry));
-                    }
+                if let Some(id) = selected_id
+                    && let Some(entry) = app.vault.get(id)
+                {
+                    app.screen = Screen::Detail(DetailState::for_edit(entry));
                 }
             }
             KeyCode::Enter => {
@@ -425,15 +523,15 @@ fn handle_list(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<bool>
                 }
             }
             KeyCode::Char('y') => {
-                if let Some(id) = selected_id {
-                    if let Some(entry) = app.vault.get(id) {
-                        clipboard::copy_with_autoclear(&entry.password, clip_dur)?;
-                        state.status = Some(format!(
-                            "copied {} (clears in {}s)",
-                            entry.title,
-                            clip_dur.as_secs()
-                        ));
-                    }
+                if let Some(id) = selected_id
+                    && let Some(entry) = app.vault.get(id)
+                {
+                    clipboard::copy_with_autoclear(&entry.password, clip_dur)?;
+                    state.status = Some(format!(
+                        "copied {} (clears in {}s)",
+                        entry.title,
+                        clip_dur.as_secs()
+                    ));
                 }
             }
             KeyCode::Char('S') | KeyCode::Char('s') => {
@@ -507,7 +605,7 @@ fn handle_list_overlay(app: &mut App, code: KeyCode, overlay: ListOverlay) -> Re
         ListOverlay::Delete { id, .. } => match code {
             KeyCode::Char('y') => {
                 app.vault.remove(id);
-                app.save_vault()?;
+                app.store()?.delete(id)?;
                 if let Screen::List(s) = &mut app.screen {
                     s.close_overlay();
                     s.status = Some("deleted".into());
@@ -612,12 +710,12 @@ fn handle_detail(app: &mut App, code: KeyCode, _mods: KeyModifiers) -> Result<bo
                     let entry = state.to_entry();
                     let id = entry.id;
                     let new = state.original_id.is_none();
+                    app.save_entry(&entry)?;
                     if new {
                         app.vault.add(entry);
                     } else if let Some(existing) = app.vault.get_mut(id) {
                         *existing = entry;
                     }
-                    app.save_vault()?;
                     app.screen = Screen::List(ListScreenState::new());
                 }
                 _ => {}
@@ -656,19 +754,19 @@ fn handle_generator(app: &mut App, code: KeyCode) -> Result<bool> {
 enum SettingsEffect {
     None,
     Back,
-    ChangePassword(String),
+    ChangePassword { current: String, new: String },
     SaveIdleLock(u64),
     SaveClipboardClear(u64),
-    SaveVaultLocation(std::path::PathBuf),
     AddCategory(String),
     DeleteCategory(String),
 }
 
 fn handle_settings(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<bool> {
-    let current_password = app.password.clone().unwrap_or_default();
+    let layout = app.layout.clone();
+    let session_key = app.session.as_ref().map(|s| s.key.clone());
     let idle_secs = app.vault.settings.idle_lock_secs;
     let clip_secs = app.vault.settings.clipboard_clear_secs;
-    let vault_path_str = app.storage.vault.display().to_string();
+    let vault_path_str = app.layout.db.display().to_string();
     let category_count = app.vault.settings.custom_categories.len();
     let categories_snapshot = app.vault.settings.custom_categories.clone();
 
@@ -715,10 +813,9 @@ fn handle_settings(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<b
                                 SettingsView::ManageCategories(ManageCategoriesState::default());
                         }
                         4 => {
-                            state.view = SettingsView::EditVaultLocation(VaultLocationState {
-                                value: vault_path_str.clone(),
-                                error: None,
-                            });
+                            state.status = Some(format!(
+                                "the vault is {vault_path_str}; to use it on another machine, copy vault.db and vault.key there and run yoink adopt"
+                            ));
                         }
                         _ => {}
                     }
@@ -733,7 +830,10 @@ fn handle_settings(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<b
                 }
                 KeyCode::Enter => match pw_state.step {
                     PasswordStep::Current => {
-                        if pw_state.current != current_password {
+                        let fits = session::key_from_password(&layout, &pw_state.current)
+                            .ok()
+                            .is_some_and(|k| Some(&k) == session_key.as_ref());
+                        if !fits {
                             pw_state.error = Some("current password is wrong".into());
                             pw_state.current.clear();
                         } else {
@@ -760,7 +860,10 @@ fn handle_settings(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<b
                             state.view = SettingsView::ChangePassword(pw_state);
                             SettingsEffect::None
                         } else {
-                            SettingsEffect::ChangePassword(pw_state.new.clone())
+                            SettingsEffect::ChangePassword {
+                                current: pw_state.current.clone(),
+                                new: pw_state.new.clone(),
+                            }
                         }
                     }
                 },
@@ -800,34 +903,6 @@ fn handle_settings(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<b
                 KeyCode::Char(c) if c.is_ascii_digit() => {
                     t_state.value.push(c);
                     state.view = SettingsView::EditTimeout(t_state);
-                    SettingsEffect::None
-                }
-                _ => SettingsEffect::None,
-            },
-            SettingsView::EditVaultLocation(mut v_state) => match code {
-                KeyCode::Esc => {
-                    state.view = SettingsView::Menu { cursor: 0 };
-                    SettingsEffect::None
-                }
-                KeyCode::Enter => {
-                    let trimmed = v_state.value.trim();
-                    if trimmed.is_empty() {
-                        v_state.error = Some("path cannot be empty".into());
-                        state.view = SettingsView::EditVaultLocation(v_state);
-                        SettingsEffect::None
-                    } else {
-                        let expanded = expand_tilde(trimmed);
-                        SettingsEffect::SaveVaultLocation(expanded)
-                    }
-                }
-                KeyCode::Backspace => {
-                    v_state.value.pop();
-                    state.view = SettingsView::EditVaultLocation(v_state);
-                    SettingsEffect::None
-                }
-                KeyCode::Char(c) if !mods.contains(KeyModifiers::CONTROL) => {
-                    v_state.value.push(c);
-                    state.view = SettingsView::EditVaultLocation(v_state);
                     SettingsEffect::None
                 }
                 _ => SettingsEffect::None,
@@ -939,17 +1014,19 @@ fn handle_settings(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<b
         SettingsEffect::Back => {
             app.screen = Screen::List(ListScreenState::new());
         }
-        SettingsEffect::ChangePassword(new_pw) => {
-            app.save_vault_with(&new_pw)?;
-            app.password = Some(new_pw);
+        SettingsEffect::ChangePassword { current, new } => {
+            let done = ops::change_password(&app.layout, &current, &new);
             if let Screen::Settings(state) = &mut app.screen {
                 state.view = SettingsView::Menu { cursor: 0 };
-                state.status = Some("master password updated".into());
+                state.status = Some(match done {
+                    Ok(()) => "transfer password changed (vault.key re-wrapped)".into(),
+                    Err(e) => format!("the transfer password was not changed: {e}"),
+                });
             }
         }
         SettingsEffect::SaveIdleLock(v) => {
             app.vault.settings.idle_lock_secs = v;
-            app.save_vault()?;
+            app.save_settings()?;
             if let Screen::Settings(state) = &mut app.screen {
                 state.view = SettingsView::Menu { cursor: 0 };
                 state.status = Some(format!("idle auto-lock set to {v}s"));
@@ -957,32 +1034,15 @@ fn handle_settings(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<b
         }
         SettingsEffect::SaveClipboardClear(v) => {
             app.vault.settings.clipboard_clear_secs = v;
-            app.save_vault()?;
+            app.save_settings()?;
             if let Screen::Settings(state) = &mut app.screen {
                 state.view = SettingsView::Menu { cursor: 0 };
                 state.status = Some(format!("clipboard clear set to {v}s"));
             }
         }
-        SettingsEffect::SaveVaultLocation(new_path) => match relocate_vault(app, new_path) {
-            Ok(displayed) => {
-                if let Screen::Settings(state) = &mut app.screen {
-                    state.view = SettingsView::Menu { cursor: 0 };
-                    state.status = Some(format!("vault location: {displayed}"));
-                }
-            }
-            Err(e) => {
-                if let Screen::Settings(state) = &mut app.screen {
-                    if let SettingsView::EditVaultLocation(v_state) = &mut state.view {
-                        v_state.error = Some(e.to_string());
-                    } else {
-                        state.status = Some(format!("could not relocate vault: {e}"));
-                    }
-                }
-            }
-        },
         SettingsEffect::AddCategory(name) => {
             app.vault.settings.custom_categories.push(name.clone());
-            app.save_vault()?;
+            app.save_settings()?;
             if let Screen::Settings(state) = &mut app.screen {
                 if let SettingsView::ManageCategories(m_state) = &mut state.view {
                     m_state.overlay = None;
@@ -1003,7 +1063,7 @@ fn handle_settings(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<b
                 }
             } else {
                 app.vault.settings.custom_categories.retain(|c| c != &name);
-                app.save_vault()?;
+                app.save_settings()?;
                 if let Screen::Settings(state) = &mut app.screen {
                     if let SettingsView::ManageCategories(m_state) = &mut state.view {
                         m_state.overlay = None;
@@ -1020,53 +1080,10 @@ fn handle_settings(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<b
 }
 
 fn expand_tilde(s: &str) -> std::path::PathBuf {
-    if let Some(stripped) = s.strip_prefix("~/") {
-        if let Some(home) = std::env::var_os("HOME") {
-            return std::path::PathBuf::from(home).join(stripped);
-        }
+    if let Some(stripped) = s.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        return std::path::PathBuf::from(home).join(stripped);
     }
     std::path::PathBuf::from(s)
-}
-
-/// Move the vault file (and its backup) to a new path, update the in-memory
-/// `Paths`, and persist the new location to `AppConfig`.
-///
-/// Same-filesystem only — `fs::rename` will return EXDEV across filesystems
-/// and we surface that as an error rather than risk a partial copy.
-fn relocate_vault(app: &mut App, new_path: std::path::PathBuf) -> Result<String> {
-    use std::fs;
-
-    if new_path == app.storage.vault {
-        return Ok(new_path.display().to_string());
-    }
-    if let Some(parent) = new_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
-    if new_path.exists() {
-        return Err(Error::Msg(format!(
-            "destination {} already exists",
-            new_path.display()
-        )));
-    }
-
-    let new_storage = FilesystemStorage::from_vault_path(new_path.clone());
-
-    if app.storage.vault.exists() {
-        fs::rename(&app.storage.vault, &new_storage.vault)?;
-    }
-    if app.storage.backup.exists() {
-        // Best-effort backup rename; if it fails we don't roll back the main file.
-        let _ = fs::rename(&app.storage.backup, &new_storage.backup);
-    }
-
-    app.storage = new_storage;
-
-    let cfg = crate::config::AppConfig {
-        vault_path: Some(new_path.clone()),
-    };
-    cfg.save()?;
-
-    Ok(new_path.display().to_string())
 }

@@ -16,7 +16,7 @@ pub const KEY_LEN: usize = 32;
 
 /// Argon2id parameters. Tuned for ~250ms on modern laptop hardware.
 /// Stored in the header so future tuning doesn't break old vaults.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KdfParams {
     pub m_cost: u32, // KiB
     pub t_cost: u32,
@@ -30,6 +30,16 @@ impl KdfParams {
         p_cost: 1,
     };
 
+    /// Each cost at least `self`'s and `other`'s: what a re-wrap uses, so
+    /// a key is never wrapped weaker than the vault it came from.
+    pub fn max(self, other: Self) -> Self {
+        Self {
+            m_cost: self.m_cost.max(other.m_cost),
+            t_cost: self.t_cost.max(other.t_cost),
+            p_cost: self.p_cost.max(other.p_cost),
+        }
+    }
+
     fn to_argon(self) -> Result<Params> {
         Params::new(self.m_cost, self.t_cost, self.p_cost, Some(KEY_LEN))
             .map_err(|e| Error::Kdf(e.to_string()))
@@ -37,6 +47,7 @@ impl KdfParams {
 }
 
 pub struct Header {
+    pub magic: [u8; 8],
     pub version: u16,
     pub kdf: KdfParams,
     pub salt: [u8; SALT_LEN],
@@ -47,11 +58,18 @@ impl Header {
     pub const SIZE: usize = 8 + 2 + 4 + 4 + 4 + SALT_LEN + NONCE_LEN;
 
     pub fn new_random(kdf: KdfParams) -> Self {
+        Self::new_random_with(*MAGIC, kdf)
+    }
+
+    /// A fresh salt and nonce under `magic` (the 1.x vault's, or
+    /// `vault.key`'s).
+    pub fn new_random_with(magic: [u8; 8], kdf: KdfParams) -> Self {
         let mut salt = [0u8; SALT_LEN];
         let mut nonce = [0u8; NONCE_LEN];
         rand::thread_rng().fill_bytes(&mut salt);
         rand::thread_rng().fill_bytes(&mut nonce);
         Self {
+            magic,
             version: VERSION,
             kdf,
             salt,
@@ -61,7 +79,7 @@ impl Header {
 
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(Self::SIZE);
-        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(&self.magic);
         out.extend_from_slice(&self.version.to_le_bytes());
         out.extend_from_slice(&self.kdf.m_cost.to_le_bytes());
         out.extend_from_slice(&self.kdf.t_cost.to_le_bytes());
@@ -72,10 +90,15 @@ impl Header {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<(Self, &[u8])> {
+        Self::decode_with(MAGIC, bytes)
+    }
+
+    /// [`Header::decode`] for a blob that starts with `magic`.
+    pub fn decode_with<'a>(magic: &[u8; 8], bytes: &'a [u8]) -> Result<(Self, &'a [u8])> {
         if bytes.len() < Self::SIZE {
             return Err(Error::BadFormat);
         }
-        if &bytes[..8] != MAGIC {
+        if &bytes[..8] != magic {
             return Err(Error::BadFormat);
         }
         let version = u16::from_le_bytes(bytes[8..10].try_into().unwrap());
@@ -91,6 +114,7 @@ impl Header {
         nonce.copy_from_slice(&bytes[22 + SALT_LEN..22 + SALT_LEN + NONCE_LEN]);
         Ok((
             Self {
+                magic: *magic,
                 version,
                 kdf: KdfParams {
                     m_cost,
@@ -122,7 +146,19 @@ pub fn derive_key(
 
 /// Encrypt `plaintext` and return header || ciphertext bytes ready to write.
 pub fn encrypt(password: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
-    let header = Header::new_random(KdfParams::DEFAULT);
+    seal(*MAGIC, KdfParams::DEFAULT, password, plaintext)
+}
+
+/// Argon2id(`password`) under `params`, then XChaCha20-Poly1305 over
+/// `plaintext` with the header (`magic`, version, costs, salt, nonce) as
+/// associated data: header || ciphertext.
+pub fn seal(
+    magic: [u8; 8],
+    params: KdfParams,
+    password: &[u8],
+    plaintext: &[u8],
+) -> Result<Vec<u8>> {
+    let header = Header::new_random_with(magic, params);
     let header_bytes = header.encode();
     let key = derive_key(password, &header.salt, header.kdf)?;
     let cipher = XChaCha20Poly1305::new(key.expose_secret().as_slice().into());
@@ -143,7 +179,19 @@ pub fn encrypt(password: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
 /// Decrypt a vault blob. Returns the plaintext; caller is responsible for
 /// zeroing it after use.
 pub fn decrypt(password: &[u8], blob: &[u8]) -> Result<Vec<u8>> {
-    let (header, ciphertext) = Header::decode(blob)?;
+    open(MAGIC, password, blob)
+}
+
+/// The costs a sealed blob was made with (its header), without the
+/// password.
+pub fn params_of(magic: &[u8; 8], blob: &[u8]) -> Result<KdfParams> {
+    Ok(Header::decode_with(magic, blob)?.0.kdf)
+}
+
+/// [`seal`]'s inverse; [`Error::BadPassword`] for a wrong password or a
+/// changed byte anywhere.
+pub fn open(magic: &[u8; 8], password: &[u8], blob: &[u8]) -> Result<Vec<u8>> {
+    let (header, ciphertext) = Header::decode_with(magic, blob)?;
     let header_bytes = header.encode();
     let key = derive_key(password, &header.salt, header.kdf)?;
     let cipher = XChaCha20Poly1305::new(key.expose_secret().as_slice().into());

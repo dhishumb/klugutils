@@ -20,77 +20,106 @@
 # Yoink
 
 A local-only password manager with a terminal UI and a scriptable CLI.
-Built in Rust. No cloud, no telemetry, one encrypted file on disk.
+Built in Rust. No cloud, no telemetry, one encrypted database per machine.
 
 ## Why
 
 - **Local-only.** Your vault never leaves your machine. There is no sync,
   no account, no server.
-- **Strong encryption at rest.** Argon2id derives the key from your
-  master password; ChaCha20-Poly1305 authenticates every byte. Header
-  is bound as AAD so it cannot be tampered with.
-- **TUI for browsing, CLI for scripting.** Same vault, two interfaces.
-- **Categories, custom categories, tags, search.** Built for everyday
-  use, not just a credential dump.
-- **Atomic writes + rotating backup.** A crash mid-save can never
-  corrupt the vault.
+- **Encrypted at rest, nothing to type day to day.** Since 2.0.0 the
+  vault is a SQLCipher 4 database (`vault.db`) whose 32-byte key lives in
+  your login keychain (the Secret Service on Linux), the same storage
+  every klugutils tool uses. The CLI, the TUI and Pluck's Passwords entry
+  read the key from there.
+- **Portable with a password.** The same key, wrapped with your transfer
+  password (Argon2id, then ChaCha20-Poly1305), sits beside the database as
+  `vault.key`. Copy both to another computer and `yoink adopt` opens them
+  there with the password.
+- **TUI for browsing, CLI for scripting.** Same vault, two interfaces, and
+  JSON for programs (`ls --json`, `reveal`, `gen --save`).
+- **Categories, custom categories, tags, search.**
 
 ## Threat model
 
 Yoink protects against:
 
-- A stolen disk image / lost laptop (encrypted at rest).
+- A stolen disk image or lost laptop: `vault.db` is encrypted, and its key
+  is in the login keychain, which never syncs and opens with your login.
 - Shoulder-surfers (secrets masked by default, auto-clearing clipboard).
-- Casual file-system snooping.
+- Casual file-system snooping (the folder is 0700, every file 0600).
+
+Anyone who copies **both** `vault.db` and `vault.key` can try passwords
+offline against Argon2id (64 MiB, 3 passes), as they could against 1.x's
+`vault.yoink`: **a strong transfer password is what protects a copied
+vault.** The keychain protects day-to-day use on this machine. The
+recovery copy (`db-key.age`) is useless without the secret half of your
+recovery key.
 
 Yoink does **not** protect against:
 
-- Malware running as your user (keyloggers, memory readers).
+- Malware running as your user (keyloggers, memory readers, anything the
+  keychain lets read the key).
 - Root-level attackers.
 - An evil-maid attack with persistent physical access.
 
+See [docs/security.md](docs/security.md) for every file, the key, and
+every way data leaves yoink.
+
 ## Install
 
-You need Rust ≥ 1.75 (uses edition 2024).
-
 ```bash
-cd pwdmanager/yoink
-cargo build --release -p yoink-desktop
-# the binary is at ./target/release/yoink
+scripts/install.sh            # what `klug install` / `klug update` run
 ```
 
-Optionally put it on your PATH:
+It builds, signs (one stable identity, so the keychain grant survives
+upgrades), and installs `~/.local/bin/yoink`. Upgrading from 1.x, it
+moves your vault to the 2.0 format on the way: it asks your master
+password once (the only prompt besides one keychain "Always Allow"),
+checks every entry, keeps `vault.yoink.pre-2.0.0`, and removes the old
+`~/.cargo/bin/yoink` only once the new one has opened the vault. Any
+failure puts 1.x back as it was. See `scripts/install.sh --help`.
 
-```bash
-cp target/release/yoink ~/.local/bin/yoink
-```
-
-Or install it into `~/.cargo/bin` the way klugutils does:
-`scripts/install.sh` (`cargo install --locked --force`).
+You need Rust ≥ 1.88 (edition 2024).
 
 ## Workspace
 
 This repo is a Cargo workspace with three crates:
 
-- **`yoink-core`** — pure library: vault format, crypto, model,
-  generator. No platform deps. Frontends provide their own storage
-  implementation via the `VaultReader` / `VaultWriter` traits.
+- **`yoink-core`** — the library: model, generator, import, the 1.x vault
+  blob, and (feature `store`) the SQLCipher store, the key in the keystore
+  and in `vault.key`, the recovery copy and the 1.x migration.
 - **`yoink-desktop`** — the TUI + CLI binary that ships as `yoink`.
-- **`yoink-mobile`** — Dioxus read-only UI; runs as a desktop preview
-  today (`cargo run -p yoink-mobile`), targets iOS/Android once the
-  platform bridges land. See
+- **`yoink-mobile`** — Dioxus read-only UI for 1.x `vault.yoink` blobs;
+  a desktop preview today (`cargo run -p yoink-mobile`). It does not read
+  2.0's `vault.db` yet. See
   [USERGUIDE → Mobile (preview)](USERGUIDE.md#mobile-preview).
 
 ## Quickstart
 
 ```bash
-yoink init               # one-time: create vault, set master password
-yoink                    # launch TUI
+yoink init               # one-time: make the vault, choose a transfer password
+yoink                    # launch TUI (no password: the key is in your keychain)
 yoink add                # add an entry from the CLI
 yoink ls                 # list everything
 yoink get github -c      # find "github" and copy password (15s auto-clear)
 yoink gen --length 24    # generate a 24-char password
 yoink import ~/Downloads/"Google Passwords.csv" --tag google   # bring in Chrome / Google logins
+yoink store status       # where the vault is, and whether this build reads its key
+```
+
+## For programs (Pluck)
+
+All JSON on stdout; exit 0 ok, 1 not found, 2 usage, 3 locked or no key
+(the line on stderr names `yoink store unlock`, which the person runs in a
+terminal). A program's call never shows a keychain dialog.
+
+```bash
+yoink ls --json                          # [{id, title, username, url, category, tags, updated_at}], no secrets
+yoink get <query> --json                 # the same, filtered
+yoink reveal <id> --field password       # one value, no newline (username, url, notes, title, card.number, …)
+yoink gen [--length N] [--no-symbols]    # one password (no newline when stdout is not a terminal)
+yoink gen --save <title> [--username u] [--url u]   # also stored as a login; {"id": …} on stderr
+yoink store unlock | status --json | recover
 ```
 
 ## Importing from Google Password Manager
@@ -109,57 +138,63 @@ re-running the import is safe. `--delete` overwrites and removes the
 CSV afterwards, because it holds every password in plaintext. See
 [USERGUIDE → Importing](USERGUIDE.md#importing-from-google-password-manager--chrome).
 
-## Onboarding a new machine
+## Another computer
 
-Put your `vault.yoink` inside a folder that's already synced by your
-cloud drive client of choice (Drive, iCloud, OneDrive, Dropbox, ...).
-On the new machine:
+Each machine has its own vault; nothing syncs. To carry yours over, copy
+`vault.db` and `vault.key` (both, together) to the other computer, then:
 
 ```bash
-yoink adopt ~/Dropbox/yoink/vault.yoink
-yoink                    # unlock with your master password
+yoink adopt ~/Downloads/vault.db     # asks the transfer password once
+yoink                                # from then on, nothing to type
 ```
 
-…or just launch `yoink` and pick **Use existing vault** from the
-first-run menu. See [USERGUIDE.md](USERGUIDE.md#syncing-across-machines)
-for the details. Yoink never talks to cloud APIs — sync is your cloud
-client's job; yoink just reads the file.
+`adopt` copies the database into the data folder (`--in-place` uses it
+where it is), puts the key into that machine's keychain and proves it
+opens the vault. A wrong password changes nothing. `yoink password
+change` re-wraps the key under a new transfer password; the database is
+unchanged. On a machine with no keychain (an SSH session, a Linux box
+without a Secret Service) yoink asks the transfer password each run and
+keeps the key in memory only.
 
 ## Where's the vault?
 
-By default, both the vault and the unencrypted config live in one
-folder on every platform: **`~/.klugutils/data/yoink/`** once that
-folder exists (`$KLUG_HOME/data/yoink/` when set), else **`~/.yoink/`**.
-`scripts/install.sh --migrate` (what `klug migrate` runs) moves
-`~/.yoink` there once. `yoink path` prints where the vault is.
+One folder on every platform: **`~/.klugutils/data/yoink/`** once that
+folder exists (`$KLUG_HOME/data/yoink/`, or `$YOINK_DIR`), else
+**`~/.yoink/`**. `yoink path` prints where the vault is; `yoink store
+status` says what is there.
 
-- `vault.yoink` — the encrypted vault
-- `vault.yoink.bak` — rotating backup of the previous version
-- `config.toml` — unencrypted preferences (holds the
-  `vault_path` override if you change the location via **Settings →
-  Vault location** inside the TUI)
+- `vault.db` — the vault (SQLCipher 4, raw 32-byte key, WAL)
+- `vault.key` — the key wrapped with your transfer password
+- `db-key.age`, `db-key.age.recipient` — the key sealed to your recovery
+  key, when `~/.klugutils/recovery.pub` exists (`yoink store recover`)
+- `config.toml` — unencrypted preferences (`db_path` for an in-place vault)
+- `vault.yoink.pre-2.0.0`, `vault.yoink.bak` — 1.x's vault and its backup,
+  kept by the migration
+
+The folder is 0700 and every file 0600, tightened on every open.
 
 ## Vault format
 
-- Argon2id KDF (Argon2 v0x13, m=64 MiB, t=3, p=1) → 32-byte key.
-- ChaCha20-Poly1305 AEAD with a random 24-byte nonce per save.
-- Header (`magic | version | KDF params | salt | nonce`) is bound as AAD.
-- Plaintext is MessagePack-with-named-fields, so adding a new field
-  to the schema doesn't break older vaults.
-- Older bincode-encoded vaults are decoded on load and rewritten in
-  MessagePack on the next save.
+- `vault.db`: SQLCipher 4 (4.20.0 on SQLite 3.54.1, bundled, the same as
+  Issei and Ermine), opened with `PRAGMA key = "x'<64 hex>'"` and
+  `cipher_memory_security = ON`. Tables `entries` (card fields and tags as
+  JSON columns) and `settings`.
+- `vault.key`: `YOINKK01 | version | Argon2id costs | salt | nonce`, then
+  XChaCha20-Poly1305 over the 32 key bytes with that header as AAD;
+  Argon2id at 64 MiB, t=3, p=1 or stronger.
+- 1.x's `vault.yoink` (Argon2id + XChaCha20-Poly1305 over MessagePack) is
+  read only by `yoink migrate`.
 
 ## Tests
 
 ```bash
-cargo test
+cargo test -p yoink-core -p yoink-desktop   # unit, store, migration, and the CLI contract
+scripts/migrate-test.sh                      # the installer in scratch HOMEs, from a real 1.2.0
+scripts/audit.sh                             # cargo audit (.cargo/audit.toml says what is kept)
 ```
 
-The suite covers crypto round-trips (including byte-flip corruption),
-vault I/O, atomic write + rotation, generator formats, settings
-persistence, master-password rotation, vault relocation, custom
-categories, legacy-format migration, and Google/Chrome CSV import. 44
-tests at last count.
+The tests never touch your keychain: debug builds take their key from
+`YOINK_TEST_KEY` / `YOINK_TEST_KEYSTORE` for scratch folders only.
 
 ## User guide
 
