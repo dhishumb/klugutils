@@ -558,6 +558,27 @@ fn tighter(old: &Option<String>, new: &Option<String>) -> bool {
     matches!((bits(old), bits(new)), (Some(o), Some(n)) if n & !o == 0)
 }
 
+/// The stem of an installer's pre-upgrade copy (`state.db.pre-3.9.0` ->
+/// `state.db`), which the installers rotate: an upgrade writes
+/// `<stem>.pre-<new>` and deletes the oldest `<stem>.pre-*`.
+fn pre_upgrade_stem(name: &str) -> Option<&str> {
+    let (stem, ver) = name.rsplit_once(".pre-")?;
+    (!stem.is_empty() && ver.starts_with(|c: char| c.is_ascii_digit())).then_some(stem)
+}
+
+/// `name` is gone because an installer rotated it out: a newer
+/// `<stem>.pre-*` of the same stem appeared next to it.
+fn rotated_out<'a>(
+    name: &str,
+    was: &BTreeMap<&str, &DirItem>,
+    now: &BTreeMap<&'a str, &DirItem>,
+) -> Option<&'a str> {
+    let stem = pre_upgrade_stem(name)?;
+    now.keys()
+        .copied()
+        .find(|n| !was.contains_key(n) && pre_upgrade_stem(n) == Some(stem))
+}
+
 /// `moved`: `now` is the same thing at its new place; a tighter mode there
 /// is expected (klug copies recovery.pub with mode 600).
 fn changes(before: &Entry, now: &Entry, relaxed: bool, moved: bool) -> (Vec<String>, Vec<String>) {
@@ -771,7 +792,12 @@ fn changes(before: &Entry, now: &Entry, relaxed: bool, moved: bool) -> (Vec<Stri
             let was: BTreeMap<&str, &DirItem> = i0.iter().map(|i| (i.name.as_str(), i)).collect();
             for (n, a) in &was {
                 match now.get(n) {
-                    None => fails.push(format!("{n} is gone")),
+                    None => match rotated_out(n, &was, &now) {
+                        Some(newer) => expect.push(format!(
+                            "{n} is gone (its installer rotated it out for {newer}; it is in the backup)"
+                        )),
+                        None => fails.push(format!("{n} is gone")),
+                    },
                     Some(b) => {
                         if a.kind != b.kind {
                             fails.push(format!("{n} was a {}, now a {}", a.kind, b.kind));
@@ -923,4 +949,53 @@ pub fn verify(ctx: &Ctx, out: &mut dyn Write, name: Option<&str>) -> Result<i32>
     )
     .map_err(w)?;
     Ok(if d.failures.is_empty() { 0 } else { 1 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pre_upgrade_copies_have_a_stem() {
+        assert_eq!(pre_upgrade_stem("state.db.pre-3.9.0"), Some("state.db"));
+        assert_eq!(pre_upgrade_stem("kludge.db.pre-8.4.0"), Some("kludge.db"));
+        assert_eq!(pre_upgrade_stem("config.toml.bak-pre-dracula"), None);
+        assert_eq!(pre_upgrade_stem("state.db"), None);
+        assert_eq!(pre_upgrade_stem(".pre-1.0"), None);
+    }
+
+    fn item(name: &str) -> DirItem {
+        DirItem {
+            name: name.to_string(),
+            kind: "file".to_string(),
+            mode: "600".to_string(),
+            size: Some(1),
+        }
+    }
+
+    #[test]
+    fn a_rotated_pre_upgrade_copy_is_expected_and_any_other_loss_fails() {
+        let before = [
+            item("state.db"),
+            item("state.db.pre-3.9.0"),
+            item("state.db.pre-3.10.0"),
+            item("notes.txt"),
+        ];
+        let after = [
+            item("state.db"),
+            item("state.db.pre-3.10.0"),
+            item("state.db.pre-3.12.0"),
+        ];
+        let was: BTreeMap<&str, &DirItem> = before.iter().map(|i| (i.name.as_str(), i)).collect();
+        let now: BTreeMap<&str, &DirItem> = after.iter().map(|i| (i.name.as_str(), i)).collect();
+        assert_eq!(
+            rotated_out("state.db.pre-3.9.0", &was, &now),
+            Some("state.db.pre-3.12.0")
+        );
+        assert_eq!(rotated_out("notes.txt", &was, &now), None);
+        // Without a newer copy, a lost pre-upgrade copy still fails.
+        let after = [item("state.db"), item("state.db.pre-3.10.0")];
+        let now: BTreeMap<&str, &DirItem> = after.iter().map(|i| (i.name.as_str(), i)).collect();
+        assert_eq!(rotated_out("state.db.pre-3.9.0", &was, &now), None);
+    }
 }
