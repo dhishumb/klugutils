@@ -1044,7 +1044,8 @@ pub enum StoreCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Put the store key back into this Mac's Keychain from the sealed
+    /// Put the store key back into this Mac's Keychain (Linux: the Secret
+    /// Service) from the sealed
     /// copy, with the recovery secret (asked on a terminal; one line on
     /// stdin otherwise).
     Recover {
@@ -1066,7 +1067,9 @@ pub enum StoreCmd {
     /// Let this build of issei read the store key: opens the store once
     /// with the Keychain allowed to ask. A rebuilt issei is a new binary
     /// to the Keychain and gets one dialog (answer "Always Allow");
-    /// install.sh takes it for you, this does the same by hand.
+    /// install.sh takes it for you, this does the same by hand. On Linux
+    /// it reads the Secret Service in the foreground (an unlock prompt
+    /// may come).
     Unlock,
     /// For the installer's `--migrate`: where the store is, where it was
     /// before klugutils (`~/.config/issei`) and where it moves
@@ -1187,7 +1190,10 @@ fn store_cmd(cmd: StoreCmd) -> anyhow::Result<()> {
                     );
                 }
                 let k = crate::db::key::load(&root)?.ok_or_else(|| {
-                    anyhow::anyhow!("store seal: this Mac's Keychain has no key for the store")
+                    anyhow::anyhow!(
+                        "store seal: {} has no key for the store",
+                        crate::db::key::HERE
+                    )
                 })?;
                 recovery::seal(&root, &k)?;
             }
@@ -1249,12 +1255,14 @@ fn store_cmd(cmd: StoreCmd) -> anyhow::Result<()> {
                 print_json(&serde_json::json!({"account": r.account, "changed": r.changed}));
             } else if r.changed {
                 println!(
-                    "recovered: the store key is in this Mac's Keychain (account {})",
+                    "recovered: the store key is in {} (account {})",
+                    crate::db::key::HERE,
                     r.account
                 );
             } else {
                 println!(
-                    "recovered: nothing to do, this Mac's Keychain key already opens the store"
+                    "recovered: nothing to do, {} key already opens the store",
+                    crate::db::key::HERE
                 );
             }
             Ok(())

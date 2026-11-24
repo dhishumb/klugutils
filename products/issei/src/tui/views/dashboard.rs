@@ -36,7 +36,7 @@ pub struct DashboardView {
     filter_edit: Option<String>,
     /// `true`: the keyboard scrolls the log (`l` from the app list).
     log_pane: bool,
-    /// Where `y` looks for `pbcopy`; `None` = `$PATH`.
+    /// Where `y` looks for `pbcopy` (macOS); `None` = `$PATH`.
     search_path: Option<std::ffi::OsString>,
 }
 
@@ -54,7 +54,8 @@ impl DashboardView {
         }
     }
 
-    /// Look for `pbcopy` (the `y` key) on this path instead of `$PATH`.
+    /// Look for `pbcopy` (the `y` key, macOS) on this path instead of
+    /// `$PATH`.
     pub fn search_path(mut self, path: impl Into<std::ffi::OsString>) -> Self {
         self.search_path = Some(path.into());
         self
@@ -109,8 +110,9 @@ impl DashboardView {
         Some((stem, text))
     }
 
-    /// `y`: the shown log to the clipboard through `pbcopy`, on a
-    /// thread; `Msg::LogExported` says how it went.
+    /// `y`: the shown log to the clipboard (`tui::clipboard`: pbcopy on
+    /// macOS, arboard on Linux), on a thread; `Msg::LogExported` says
+    /// how it went.
     fn copy_log(&self) {
         let Some((_, lines)) = self.shown_log() else {
             self.ws
@@ -126,30 +128,9 @@ impl DashboardView {
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let n = lines.len();
-            let res = (|| -> Result<(), String> {
-                let cwd = std::env::temp_dir();
-                let bin = which::which_in("pbcopy", Some(&path), &cwd)
-                    .map_err(|_| "pbcopy is not on PATH — w saves the log to a file".to_string())?;
-                let mut child = std::process::Command::new(&bin)
-                    .stdin(std::process::Stdio::piped())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn()
-                    .map_err(|e| format!("pbcopy: {e}"))?;
-                if let Some(mut stdin) = child.stdin.take() {
-                    use std::io::Write;
-                    let mut text = lines.join("\n");
-                    text.push('\n');
-                    stdin
-                        .write_all(text.as_bytes())
-                        .map_err(|e| format!("pbcopy: {e}"))?;
-                }
-                match child.wait() {
-                    Ok(s) if s.success() => Ok(()),
-                    Ok(s) => Err(format!("pbcopy exited with {s}")),
-                    Err(e) => Err(format!("pbcopy: {e}")),
-                }
-            })();
+            let mut text = lines.join("\n");
+            text.push('\n');
+            let res = crate::tui::clipboard::copy(&text, &path);
             tx.app(Msg::LogExported(
                 res.map(|()| format!("copied {n} line(s) to the clipboard")),
             ));
@@ -275,7 +256,7 @@ impl View<Msg> for DashboardView {
                 ("j/k", "scroll"),
                 ("G", "follow"),
                 ("/", "filter"),
-                ("y", "copy the log (pbcopy)"),
+                ("y", crate::tui::clipboard::HOW),
                 ("w", "save the log to a file"),
                 ("h", "back to the apps"),
             ];
@@ -284,7 +265,7 @@ impl View<Msg> for DashboardView {
             ("j/k", "app"),
             ("l", "its log"),
             ("/", "filter"),
-            ("y", "copy the log (pbcopy)"),
+            ("y", crate::tui::clipboard::HOW),
             ("w", "save the log to a file"),
             ("a", "merged"),
             ("x", "stop all"),

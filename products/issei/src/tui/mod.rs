@@ -4,6 +4,7 @@
 //! and marked.
 
 pub mod app;
+pub mod clipboard;
 pub mod engine;
 pub mod event;
 pub mod host;

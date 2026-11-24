@@ -67,7 +67,7 @@ Lint, settings, store and logs are global.
   `issei launch --profile checkout` from the shell. A profile starts
   its apps in its order, each one once the one before it is up (a
   service answers on its port, a task exited 0). In the Run tab's log
-  pane `y` copies the shown log (`pbcopy`) and `w` saves it to a file.
+  pane `y` copies the shown log (`pbcopy`; the X11 clipboard on Linux) and `w` saves it to a file.
 - **Alias** a project (`e` in the projects list, or `issei alias`): the
   short name issei calls it in the list, in stories and on the CLI.
 - **Debug** with any editor. Apps start with inspector / debugpy listeners
@@ -113,11 +113,11 @@ Lint, settings, store and logs are global.
 
 ```sh
 git clone https://github.com/dhishumb/issei.git && cd issei
-git checkout v3.3.0             # optional: pin to the latest tagged release
+git checkout v3.4.0             # optional: pin to the latest tagged release
 ./scripts/install.sh            # cargo build --release → ~/.local/bin/issei
 ```
 
-To upgrade: `git fetch --tags && git checkout v3.3.0 && ./scripts/install.sh
+To upgrade: `git fetch --tags && git checkout v3.4.0 && ./scripts/install.sh
 --upgrade` (the binary only). `issei --version` says what is installed;
 [CHANGELOG.md](CHANGELOG.md) says what each version changed and whether
 anything has to be run after it (so far, nothing). See
@@ -270,11 +270,32 @@ back in place (with the previous binary) if that check fails; `issei
 store check` is the dry run of all that, which the installer prints
 before it swaps anything, and it names a rollback copy still lying
 there. Over SSH, or with the keychain locked, issei says so and does
-not open the store. Keep a way back in: `pluck recovery create` once, and issei
+not open the store. On Linux the key is in the Secret Service instead
+(see *Linux* below). Keep a way back in: `pluck recovery create` once, and issei
 seals its key to that recovery key (`store seal`); `store recover` puts
 it back into a new Mac's keychain, and `store export` / `store import`
 move the whole store under a passphrase. `docs/security.md` has the
 details and the list of everything that leaves issei.
+
+## Linux
+
+issei 3.4.0 runs on Linux (checked on Arch with X11 and dwm):
+
+- **The store key is in the Secret Service** (gnome-keyring, unlocked at
+  login through PAM, the login keychain's equivalent), under the same
+  service and account (`dev.dhishumb.issei` / `db-key`). Nothing is
+  signed and nothing asks after a rebuild. With no Secret Service
+  running issei says `no Secret Service (start gnome-keyring); the store
+  stays closed` and exits non-zero; it never makes a key it cannot keep,
+  and there is no key file. The recovery key (`db-key.age`) works as on
+  macOS.
+- **`y` on the Run tab** copies through the X11 clipboard (arboard); the
+  copy stays pasteable while issei runs, or after it once a clipboard
+  manager (Pluck) has taken it.
+- **`lsof`** is needed for debug mode (it sees a debugger's port
+  listen); the installer warns when it is missing.
+- `./scripts/install.sh` installs into `~/.local/bin` as on macOS, with
+  no code signing.
 
 ## How a launch works
 

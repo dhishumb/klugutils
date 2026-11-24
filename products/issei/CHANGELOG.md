@@ -7,6 +7,44 @@ ships as one (see CLAUDE.md).
 
 ## [Unreleased]
 
+## [3.4.0] — 2026-11-24
+
+**3.4.0** (minor: issei runs on Linux). The store key lives in the
+Secret Service there, `y` copies through the X11 clipboard, and the
+installer has its Linux path. macOS is unchanged. *Upgrading:* nothing
+to run on macOS. On Linux run `./scripts/install.sh` with a Secret
+Service running (gnome-keyring, unlocked at login).
+
+### Added
+- **The store key on Linux** is kept in the Secret Service
+  (gnome-keyring), through keyring 3 as Ply and Yoink, under the same
+  service and account as the Keychain (`dev.dhishumb.issei` / `db-key`,
+  a scratch folder's `db-key-<hash>`), as 64 hex digits. A program's
+  `--json` call waits at most 5 s for it, then says `the Secret Service
+  did not answer within 5s … run once in a terminal: issei store
+  unlock`; a locked keyring says `the Secret Service is locked …`.
+- **No Secret Service, no store:** issei says `no Secret Service (start
+  gnome-keyring); the store stays closed` and exits non-zero. It makes no
+  key it cannot keep and writes no key file. The recovery key
+  (`db-key.age`) works unchanged.
+- **`y` on the Run tab copies on Linux** through arboard (X11), with one
+  clipboard handle kept for issei's life (an X11 copy lives only while
+  its owner does). macOS keeps `pbcopy`.
+- **`install.sh` on Linux:** `~/.local/bin` as before, no code signing
+  (one line says so), the Secret Service named in its messages, and a
+  warning when `lsof` (debug mode's port check) is missing. `lsof` is
+  documented as a Linux dependency (INSTALL, README).
+
+### Fixed
+- **`install.sh --migrate` on Linux** saw every move as across volumes:
+  `stat -f %d` is GNU stat's file-system status (free inodes), not the
+  device. Linux now asks `stat -c %d`; macOS is unchanged.
+- `url` 2.5.9 (RUSTSEC-2026-0592, a stack overflow in `Url::origin()`
+  on nested `blob:` URLs), under reqwest.
+- Messages about the key name the platform's store: "this Mac's
+  Keychain" on macOS (the words Pluck matches), "this machine's Secret
+  Service" on Linux.
+
 ## [3.3.0] — 2026-11-20
 
 **3.3.0** (minor: reads the klugutils folder, and `install.sh

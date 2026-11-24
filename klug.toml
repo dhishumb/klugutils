@@ -102,7 +102,7 @@ platforms = ["macos"]                            # linux: builds, but no store k
 
 [tenant.issei]
 upstream = "https://github.com/dhishumb/issei.git"
-tag = "v3.3.0"
+tag = "v3.4.0"
 binaries = ["~/.local/bin/issei"]
 version = ["~/.local/bin/issei", "--version"]
 install = ["scripts/install.sh"]
@@ -111,7 +111,7 @@ build = ["cargo", "build", "--release", "--locked"]
 old_identity = "issei-codesign"
 keychain = [["dev.dhishumb.issei", "db-key"]]    # src/db/key.rs
 config = ["~/.config/issei", "$KLUG_HOME/data/issei"]   # its settings live in issei.db
-platforms = ["macos"]                            # linux: builds, but no store key off macOS yet; docs/linux.md
+platforms = ["macos", "linux"]                   # linux: store key in the Secret Service (gnome-keyring); needs lsof
 
 [tenant.tatami]
 upstream = "https://github.com/dhishumb/tatami.git"

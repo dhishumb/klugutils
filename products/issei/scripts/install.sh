@@ -42,6 +42,14 @@
 # issei-codesign (made on the first install). ISSEI_SKIP_CODESIGN=1 signs
 # nothing.
 #
+# Linux: the same flow into ~/.local/bin, with no code signing (the store
+# key is in the Secret Service, which has no per-binary access list; a
+# rebuild reads it with no prompt). A Secret Service must be running
+# (gnome-keyring, unlocked at login through PAM): without one the new
+# build's store check says "no Secret Service (start gnome-keyring)" and
+# nothing is installed. lsof is needed for the Run tab's debug mode
+# (the install warns when it is missing).
+#
 # KLUG_SCRATCH=1 is an install into a scratch HOME (klugutils' tests):
 # ad-hoc signing (-), no certificate made or used, nothing in launchd,
 # and HOME, PREFIX / BIN_DIR, KLUG_HOME taken from the environment. It is
@@ -98,6 +106,14 @@ else
     ISSEI_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/issei"
 fi
 
+OS="$(uname -s)"
+# Where the store key is kept, in words.
+if [[ "$OS" == "Darwin" ]]; then
+    KEYSTORE="login keychain"
+else
+    KEYSTORE="Secret Service"
+fi
+
 bold() { printf '\033[1m%s\033[0m\n' "$*"; }
 info() { printf '\033[36m▸\033[0m %s\n' "$*"; }
 ok()   { printf '\033[32m✓\033[0m %s\n' "$*"; }
@@ -107,7 +123,7 @@ warn() { printf '\033[33m⚠\033[0m %s\n' "$*" >&2; }
 passwd_home() {
     local user
     user="$(id -un)"
-    if [[ "$(uname -s)" == "Darwin" ]]; then
+    if [[ "$OS" == "Darwin" ]]; then
         dscl . -read "/Users/$user" NFSHomeDirectory 2>/dev/null | sed -n 's/^NFSHomeDirectory: //p'
     else
         getent passwd "$user" | cut -d: -f6
@@ -176,11 +192,17 @@ SWAPPED=0        # 1: the new binary is in place (restore the old one on a failu
 LEGACY_DIR=""
 NEW_DIR=""
 
-# The device a path is on (its nearest existing ancestor's).
+# The device a path is on (its nearest existing ancestor's). BSD stat
+# takes -f; GNU stat's -f means the file system's status (whose %d is a
+# count of free inodes), so Linux asks with -c.
 device_of() {
     local p="$1"
     while [[ ! -e "$p" ]]; do p="$(dirname "$p")"; done
-    stat -f %d "$p" 2>/dev/null || stat -c %d "$p"
+    if [[ "$OS" == "Darwin" ]]; then
+        stat -f %d "$p"
+    else
+        stat -c %d "$p"
+    fi
 }
 
 if [[ "$MODE" == "migrate" ]]; then
@@ -268,11 +290,15 @@ install -m 755 "$SOURCE_BIN" "$NEW_BIN"
 # Keychain item; even so, every build is a new binary to the Keychain
 # (no team ID, so the item goes by cdhash), which asks once per build.
 # See scripts/codesign-lib.sh.
-# shellcheck source=codesign-lib.sh
-source "$REPO_ROOT/scripts/codesign-lib.sh"
-if ! sign_for_tcc "$NEW_BIN"; then
-    warn "issei is not signed with a stable identity: the Keychain will ask"
-    warn "(or refuse) each time a rebuilt issei opens the store."
+if [[ "$OS" == "Darwin" ]]; then
+    # shellcheck source=codesign-lib.sh
+    source "$REPO_ROOT/scripts/codesign-lib.sh"
+    if ! sign_for_tcc "$NEW_BIN"; then
+        warn "issei is not signed with a stable identity: the Keychain will ask"
+        warn "(or refuse) each time a rebuilt issei opens the store."
+    fi
+else
+    info "$OS: no code signing (the store key is in the Secret Service, which has no per-binary access list)"
 fi
 
 # 3. Smoke-test the staged binary. `--version` is a pure print — no
@@ -294,13 +320,18 @@ fi
 # open (the TUI, a launch), so that one is never disturbed. On any of
 # those the issei you have stays as it is and nothing is installed.
 echo
-info "the new build checks the store (a Keychain prompt may come now: Always Allow)…"
+if [[ "$OS" == "Darwin" ]]; then
+    info "the new build checks the store (a Keychain prompt may come now: Always Allow)…"
+else
+    info "the new build checks the store (its key in the Secret Service)…"
+fi
 if ! "$NEW_BIN" store check 2>&1 | sed 's/^/    /'; then
     rm -f "$NEW_BIN"
     echo
     warn "nothing was installed: the issei you have is untouched and keeps running."
     warn "Fix what the check says (quit the TUI or let the launch finish, unlock"
-    warn "the keychain, answer its prompt), then run the install again."
+    warn "the $KEYSTORE, answer its prompt; on Linux start gnome-keyring), then run"
+    warn "the install again."
     exit 1
 fi
 
@@ -443,6 +474,14 @@ if [[ "$MODE" == "migrate" ]]; then
     fi
 fi
 
+# 3a''. Linux: the Run tab's debug mode sees a debugger's port with lsof
+# (launch::ports); macOS has it in /usr/sbin.
+if [[ "$OS" != "Darwin" ]] && ! command -v lsof >/dev/null 2>&1; then
+    echo
+    warn "lsof is not installed: the Run tab's debug mode needs it to see a debugger"
+    warn "listen (Arch: pacman -S lsof; Debian/Ubuntu: apt install lsof)."
+fi
+
 # 3b. The one we installed has to be the one `issei` runs.
 if resolved="$(command -v issei 2>/dev/null)" && [[ -n "$resolved" ]] \
     && ! [[ "$resolved" -ef "$BIN_DIR/issei" ]]; then
@@ -503,7 +542,7 @@ if any of them fails to come up, none stay running.
 
 Layout under $ISSEI_DIR (created on first run):
   issei.db             the store: settings, projects, apps, env values,
-                       run history (SQLCipher, 0600; the key is in your login keychain)
+                       run history (SQLCipher, 0600; the key is in your $KEYSTORE)
   issei.db.pre-<ver>   the store as it was before a release first changed it (the last two)
   issei.db.rollback-1x the plaintext from before the 2.0 migration, until \`issei doctor\` has passed
   launch/<project>.json  last generated debug attach config

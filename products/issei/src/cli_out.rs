@@ -346,7 +346,8 @@ pub fn store_line(root: &std::path::Path) -> String {
         String::new()
     };
     format!(
-        "store: {how}; key in the Keychain ({} / {}); {}{leftover}",
+        "store: {how}; key in the {} ({} / {}); {}{leftover}",
+        key::KEYSTORE,
         key::SERVICE,
         key::account_for(root),
         recovery::status(root).line()

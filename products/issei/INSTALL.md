@@ -8,16 +8,16 @@ the sqlite-vec extension are compiled in.
 
 ```sh
 git clone https://github.com/dhishumb/issei.git && cd issei
-git checkout v3.3.0             # optional: pin to the latest tagged release
+git checkout v3.4.0             # optional: pin to the latest tagged release
 ./scripts/install.sh            # builds release + installs to ~/.local/bin/issei
 ```
 
 To upgrade to a newer release:
 
 ```sh
-git fetch --tags && git checkout v3.3.0
+git fetch --tags && git checkout v3.4.0
 ./scripts/install.sh --upgrade  # replaces only the binary
-issei --version                 # → issei 3.3.0
+issei --version                 # → issei 3.4.0
 ```
 
 Each release's CHANGELOG entry has an *Upgrading* line saying whether
@@ -98,6 +98,21 @@ ISSEI_BIN=./issei ./scripts/install.sh
 
 The tarball is single-platform (the host triple of whoever built it).
 
+## On Linux
+
+The same `./scripts/install.sh`, into `~/.local/bin`, with no code
+signing. It needs:
+
+- **a Secret Service** for the store key: gnome-keyring
+  (`--components=secrets`) unlocked at login through PAM (on Arch with
+  `ly`: `auth optional pam_gnome_keyring.so` and `session optional
+  pam_gnome_keyring.so auto_start` in `/etc/pam.d/ly`), or KeePassXC's.
+  Without one the installer's store check says `no Secret Service (start
+  gnome-keyring); the store stays closed` and nothing is installed;
+- **`lsof`** for debug mode (`pacman -S lsof`, `apt install lsof`);
+  the installer warns when it is missing;
+- an X11 session for `y` (copy the log).
+
 ## What the apps need
 
 issei runs the project's own tools; it installs nothing:
@@ -146,7 +161,7 @@ both:
 
 | Path | What |
 |---|---|
-| `issei.db` | the store (SQLCipher; the key is in the login keychain): settings, projects, apps, env values, run history, stories, branches, agent transcripts |
+| `issei.db` | the store (SQLCipher; the key is in the login keychain, or the Secret Service on Linux): settings, projects, apps, env values, run history, stories, branches, agent transcripts |
 | `issei.db.pre-<version>` | the store as it was before that release first changed it, encrypted under the same key; the last two are kept |
 | `issei.db.rollback-1x` | the plaintext store from before the 2.0 migration, kept until `issei doctor --apply` (or `doctor` at a terminal) has seen the new issei open the encrypted one (then deleted); `store check` and `doctor --json` only name it |
 | `issei.db.failed-<version>` | an encrypted store the installer set aside when its check failed after the migration; the plaintext went back in its place |

@@ -227,7 +227,8 @@ impl Check {
                 self.key_account
             ),
             None => format!(
-                "key: none in the Keychain ({} / {})",
+                "key: none in the {} ({} / {})",
+                key::KEYSTORE,
                 key::SERVICE,
                 self.key_account
             ),
@@ -322,9 +323,10 @@ pub fn check(root: &Path) -> anyhow::Result<Check> {
         match key::load(root) {
             Ok(Some(k)) => Some(k),
             Ok(None) => {
-                c.reason = Some(
-                    "the store is encrypted but this Mac's Keychain has no key for it (issei store recover, or issei store import <export>)".into(),
-                );
+                c.reason = Some(format!(
+                    "the store is encrypted but {} has no key for it (issei store recover, or issei store import <export>)",
+                    key::HERE
+                ));
                 None
             }
             Err(e) => {
@@ -356,7 +358,10 @@ pub fn check(root: &Path) -> anyhow::Result<Check> {
                 Ok(conn) => Some(conn),
                 Err(_) => {
                     c.reason.get_or_insert_with(|| {
-                        "this Mac's Keychain key does not open the store (issei store recover, or issei store import <export>)".into()
+                        format!(
+                            "{} key does not open the store (issei store recover, or issei store import <export>)",
+                            key::HERE
+                        )
                     });
                     None
                 }

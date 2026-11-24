@@ -320,8 +320,9 @@ pub fn open_encrypted(path: &Path, k: &key::Key) -> anyhow::Result<Connection> {
     conn.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))
         .map_err(|e| {
             anyhow::anyhow!(
-                "{} cannot be read with the key the Keychain holds ({e}); it was made with another key",
-                path.display()
+                "{} cannot be read with the key the {} holds ({e}); it was made with another key",
+                path.display(),
+                key::KEYSTORE
             )
         })?;
     Ok(conn)
@@ -442,7 +443,8 @@ fn migrate_plaintext(root: &Path, path: &Path, k: &key::Key) -> anyhow::Result<(
     let back = key::reload(root)?;
     anyhow::ensure!(
         &back == k,
-        "the Keychain gave back a different key; the plaintext store is kept"
+        "the {} gave back a different key; the plaintext store is kept",
+        key::KEYSTORE
     );
     let check = open_encrypted(&tmp, &back)?;
     anyhow::ensure!(table_counts(&check)? == counts, "the copy does not match");
@@ -520,7 +522,8 @@ impl Db {
         let k = if encrypted_here {
             key::load(root)?.ok_or_else(|| {
                 anyhow::anyhow!(
-                    "the store is encrypted but this Mac's Keychain has no key for it (account {account}); restore it with: issei store recover, or issei store import <export>"
+                    "the store is encrypted but {} has no key for it (account {account}); restore it with: issei store recover, or issei store import <export>",
+                    key::HERE
                 )
             })?
         } else {
@@ -536,7 +539,8 @@ impl Db {
         let fresh = !path.exists();
         let conn = open_encrypted(&path, &k).map_err(|_| {
             anyhow::anyhow!(
-                "this Mac's Keychain key does not open the store (account {account}); restore it with: issei store recover, or issei store import <export>"
+                "{} key does not open the store (account {account}); restore it with: issei store recover, or issei store import <export>",
+                key::HERE
             )
         })?;
         // The recovery copy of the key, when there is a recipient and

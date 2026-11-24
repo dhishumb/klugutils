@@ -31,8 +31,18 @@
 //! [`Refused`], which says what to run, instead of a dialog nobody is
 //! there to answer.
 //!
-//! Without a reachable Keychain the store is not opened. There is no
-//! plaintext fallback and no key file.
+//! **On Linux** the key is kept in the Secret Service (gnome-keyring,
+//! unlocked at login through PAM: the login keychain's equivalent) under
+//! the same service and account, as 64 hex digits (Ply's and Yoink's
+//! form), through `keyring` 3 as they do. There is no code signing and
+//! no per-binary access list there, so a rebuild reads it with no
+//! prompt. A program's (`--json`) read waits at most
+//! [`BACKGROUND_TIMEOUT`] and is then [`Refused::Timeout`]; a locked
+//! keyring is [`Refused::SecretServiceLocked`].
+//!
+//! Without a reachable Keychain or Secret Service the store is not
+//! opened ([`NO_SECRET_SERVICE`] on Linux) and no key is made. There is
+//! no plaintext fallback and no key file.
 
 use std::path::Path;
 
@@ -44,6 +54,30 @@ pub const SERVICE: &str = "dev.dhishumb.issei";
 pub const REAL_ACCOUNT: &str = "db-key";
 /// The debug-only override for scratch stores.
 pub const TEST_KEY_VAR: &str = "ISSEI_TEST_KEY";
+/// Where the key is kept on this platform, for messages: the Keychain
+/// on macOS, the Secret Service on Linux.
+pub const KEYSTORE: &str = if cfg!(target_os = "linux") {
+    "Secret Service"
+} else {
+    "Keychain"
+};
+/// The same as the subject of a message: "this Mac's Keychain" (the
+/// words Pluck matches on macOS) or "this machine's Secret Service".
+pub const HERE: &str = if cfg!(target_os = "linux") {
+    "this machine's Secret Service"
+} else {
+    "this Mac's Keychain"
+};
+/// Linux: what a call says when no Secret Service answers on the session
+/// bus. The store stays closed and no key is made (Kludge's rule: never
+/// a key file, never a key that cannot be kept).
+pub const NO_SECRET_SERVICE: &str =
+    "no Secret Service (start gnome-keyring); the store stays closed";
+/// Linux: how long a program's (`--json`) call waits on the Secret
+/// Service before it gives up with [`Refused::Timeout`]. gnome-keyring
+/// answers in milliseconds; this bounds a wedged one or an unlock prompt
+/// nobody is there to answer.
+pub const BACKGROUND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The Keychain holds the key but did not hand it over. Each is one
 /// line naming the account and what to do; a program (Pluck) matches
@@ -63,6 +97,18 @@ pub enum Refused {
         "the login keychain is locked, so the store key cannot be read (account {account}); unlock it and run issei again"
     )]
     Locked { account: String },
+    /// Linux: the Secret Service's keyring is locked (or its unlock
+    /// prompt was dismissed).
+    #[error(
+        "the Secret Service is locked, so the store key cannot be read (account {account}); unlock the login keyring and run issei again"
+    )]
+    SecretServiceLocked { account: String },
+    /// Linux: a program's call, and the Secret Service did not answer in
+    /// [`BACKGROUND_TIMEOUT`].
+    #[error(
+        "the Secret Service did not answer within {secs}s (account {account}); run once in a terminal: issei store unlock"
+    )]
+    Timeout { account: String, secs: u64 },
 }
 
 /// Whether a call made with these arguments is a program's: `--json`
@@ -136,6 +182,7 @@ impl Key {
 /// Where a store's key came from, for messages and the doctor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
+    /// The platform's keystore: the Keychain, or the Secret Service.
     Keychain,
     /// `ISSEI_TEST_KEY` (debug builds, scratch directories only).
     Test,
@@ -345,7 +392,9 @@ mod keychain {
 /// The [`Refused`] an OSStatus from a read means, if it is one:
 /// `errSecAuthFailed` (-25293) and `errSecUserCanceled` (-128) are a
 /// binary the item does not allow, `errSecInteractionNotAllowed`
-/// (-25308) a locked keychain that may not ask.
+/// (-25308) a locked keychain that may not ask. (macOS only; the tests
+/// pin the words everywhere.)
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn refused(code: i32, account: &str) -> Option<Refused> {
     let account = account.to_string();
     match code {
@@ -355,12 +404,135 @@ fn refused(code: i32, account: &str) -> Option<Refused> {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+mod keychain {
+    //! The Secret Service, through `keyring` 3 (as Ply and Yoink). The
+    //! item holds the key as 64 hex digits; 32 raw bytes read too.
+
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use anyhow::Context;
+
+    use super::{BACKGROUND_TIMEOUT, Key, NO_SECRET_SERVICE, Refused, SERVICE};
+
+    /// Off for a program's call (`--json`): every call is then bounded
+    /// by [`BACKGROUND_TIMEOUT`].
+    static INTERACTIVE: AtomicBool = AtomicBool::new(true);
+
+    pub fn set_interactive(allowed: bool) {
+        INTERACTIVE.store(allowed, Ordering::Relaxed);
+    }
+
+    /// Run `f` against the Secret Service: at once for a person at a
+    /// terminal (an unlock prompt may take them a while), within
+    /// [`BACKGROUND_TIMEOUT`] for a program. A call that times out is
+    /// left to finish on its own thread; the process does not wait.
+    fn call<T: Send + 'static>(
+        account: &str,
+        f: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+    ) -> anyhow::Result<T> {
+        if INTERACTIVE.load(Ordering::Relaxed) {
+            return f();
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(BACKGROUND_TIMEOUT).unwrap_or_else(|_| {
+            Err(Refused::Timeout {
+                account: account.to_string(),
+                secs: BACKGROUND_TIMEOUT.as_secs(),
+            }
+            .into())
+        })
+    }
+
+    /// A keyring error in the words a person can act on.
+    fn plain(account: &str, what: &str, e: keyring::Error) -> anyhow::Error {
+        match e {
+            keyring::Error::NoStorageAccess(_) => Refused::SecretServiceLocked {
+                account: account.to_string(),
+            }
+            .into(),
+            keyring::Error::PlatformFailure(err) => {
+                anyhow::anyhow!("{NO_SECRET_SERVICE} ({SERVICE} / {account}: {err})")
+            }
+            e => anyhow::anyhow!(
+                "the store's key could not be {what} the Secret Service ({SERVICE} / {account}): {e}"
+            ),
+        }
+    }
+
+    fn entry(account: &str) -> Result<keyring::Entry, keyring::Error> {
+        keyring::Entry::new(SERVICE, account)
+    }
+
+    /// The item's bytes as a key: 64 hex digits, or 32 raw bytes.
+    fn parse(bytes: &[u8]) -> anyhow::Result<Key> {
+        if let Ok(arr) = <[u8; 32]>::try_from(bytes) {
+            return Ok(Key(arr));
+        }
+        std::str::from_utf8(bytes)
+            .ok()
+            .and_then(|s| Key::from_hex(s).ok())
+            .context("the Secret Service item is not a 32-byte key")
+    }
+
+    pub fn load(account: &str) -> anyhow::Result<Option<Key>> {
+        let acct = account.to_string();
+        call(account, move || {
+            match entry(&acct).and_then(|e| e.get_secret()) {
+                Ok(bytes) => parse(&bytes).map(Some),
+                Err(keyring::Error::NoEntry) => Ok(None),
+                Err(e) => Err(plain(&acct, "read from", e)),
+            }
+        })
+    }
+
+    pub fn store(account: &str, k: &Key) -> anyhow::Result<()> {
+        let acct = account.to_string();
+        let hex = k.to_hex();
+        call(account, move || {
+            entry(&acct)
+                .and_then(|e| e.set_secret(hex.as_bytes()))
+                .map_err(|e| plain(&acct, "kept in", e))
+        })?;
+        // Read back: the store is only ever encrypted with a key the
+        // Secret Service really holds.
+        let back = load(account)?.context("the key was not kept in the Secret Service")?;
+        anyhow::ensure!(&back == k, "the Secret Service gave back a different key");
+        Ok(())
+    }
+
+    pub fn load_or_create(account: &str) -> anyhow::Result<Key> {
+        if let Some(k) = load(account)? {
+            return Ok(k);
+        }
+        let k = Key::generate()?;
+        store(account, &k)?;
+        Ok(k)
+    }
+
+    pub fn delete(account: &str) -> anyhow::Result<bool> {
+        let acct = account.to_string();
+        call(account, move || {
+            match entry(&acct).and_then(|e| e.delete_credential()) {
+                Ok(()) => Ok(true),
+                Err(keyring::Error::NoEntry) => Ok(false),
+                Err(e) => Err(plain(&acct, "deleted from", e)),
+            }
+        })
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 mod keychain {
     use super::Key;
 
     fn none<T>() -> anyhow::Result<T> {
-        anyhow::bail!("the store's key lives in the macOS Keychain; there is none here")
+        anyhow::bail!(
+            "the store's key lives in the macOS Keychain or the Secret Service; there is none here"
+        )
     }
 
     pub fn set_interactive(_allowed: bool) {}
@@ -521,5 +693,60 @@ mod tests {
         // Through anyhow the line is the whole message (main prints `{e:#}`).
         let e: anyhow::Error = Refused::Locked { account: a.into() }.into();
         assert!(format!("{e:#}").starts_with("the login keychain is locked"));
+    }
+
+    /// The Linux lines (a program matches their starts, as it does the
+    /// Keychain's), pinned on every platform.
+    #[test]
+    fn the_secret_service_lines_say_what_to_do() {
+        let a = "db-key-0123456789ab";
+        assert_eq!(
+            NO_SECRET_SERVICE,
+            "no Secret Service (start gnome-keyring); the store stays closed"
+        );
+        assert_eq!(
+            Refused::SecretServiceLocked { account: a.into() }.to_string(),
+            "the Secret Service is locked, so the store key cannot be read (account db-key-0123456789ab); unlock the login keyring and run issei again"
+        );
+        assert_eq!(
+            Refused::Timeout {
+                account: a.into(),
+                secs: BACKGROUND_TIMEOUT.as_secs()
+            }
+            .to_string(),
+            "the Secret Service did not answer within 5s (account db-key-0123456789ab); run once in a terminal: issei store unlock"
+        );
+        if cfg!(target_os = "linux") {
+            assert_eq!(HERE, "this machine's Secret Service");
+        } else {
+            assert_eq!(HERE, "this Mac's Keychain", "Pluck matches these words");
+        }
+    }
+
+    /// The real keystore (the login keychain, or on Linux the Secret
+    /// Service) on a hashed scratch account that is deleted at the end,
+    /// never `db-key`. Ignored: it writes an item for a moment. On Linux
+    /// run it inside `dbus-run-session` with a scratch gnome-keyring
+    /// (docs/linux.md in klugutils), never against the login one:
+    /// `cargo test --lib -- --ignored platform_keystore`.
+    #[test]
+    #[ignore]
+    fn platform_keystore_round_trip_on_a_scratch_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let account = account_for(dir.path());
+        assert!(account.starts_with("db-key-"), "{account}");
+        let _ = keychain::delete(&account);
+        assert!(keychain::load(&account).unwrap().is_none());
+        let k = keychain::load_or_create(&account).unwrap();
+        assert_eq!(keychain::load(&account).unwrap().as_ref(), Some(&k));
+        assert_eq!(keychain::load_or_create(&account).unwrap(), k, "kept");
+        // A program's read (bounded on Linux, no dialog on macOS).
+        set_interactive(false);
+        let bg = keychain::load(&account);
+        set_interactive(true);
+        assert_eq!(bg.unwrap().as_ref(), Some(&k));
+        assert!(keychain::delete(&account).unwrap());
+        assert!(!keychain::delete(&account).unwrap());
+        assert!(keychain::load(&account).unwrap().is_none());
     }
 }

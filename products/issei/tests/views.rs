@@ -667,14 +667,23 @@ fn dashboard_copies_and_saves_the_shown_log() {
     v.on_key(code(KeyCode::Enter));
     v.on_key(key('y'));
     pump_until(&bus, &mut v, |m| matches!(m, Msg::LogExported(_)));
-    assert_eq!(
-        ws.borrow().notice.as_deref(),
-        Some("copied 2 line(s) to the clipboard")
-    );
-    assert_eq!(
-        std::fs::read_to_string(&clip).unwrap(),
-        "GET / 200\nGET /x 404\n"
-    );
+    #[cfg(not(target_os = "linux"))]
+    {
+        assert_eq!(
+            ws.borrow().notice.as_deref(),
+            Some("copied 2 line(s) to the clipboard")
+        );
+        assert_eq!(
+            std::fs::read_to_string(&clip).unwrap(),
+            "GET / 200\nGET /x 404\n"
+        );
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = &clip;
+        let notice = ws.borrow().notice.clone().unwrap();
+        assert_copied_on_x11(&notice, 2, "GET / 200\nGET /x 404\n");
+    }
 
     // `w` on the merged log: a 0600 file under the store's logs dir.
     v.on_key(key('/'));
@@ -700,12 +709,44 @@ fn dashboard_copies_and_saves_the_shown_log() {
         "web: GET / 200\nworker: job 1\nweb: GET /x 404\n"
     );
 
-    // Without pbcopy on the path, `y` says so.
-    let mut v = DashboardView::new(ws.clone(), bus.sender()).search_path(d.path());
-    v.on_key(key('y'));
-    pump_until(&bus, &mut v, |m| matches!(m, Msg::LogExported(_)));
-    let notice = ws.borrow().notice.clone().unwrap();
-    assert!(notice.contains("pbcopy is not on PATH"), "{notice}");
+    // Without pbcopy on the path, `y` says so (macOS; Linux needs no
+    // program).
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut v = DashboardView::new(ws.clone(), bus.sender()).search_path(d.path());
+        v.on_key(key('y'));
+        pump_until(&bus, &mut v, |m| matches!(m, Msg::LogExported(_)));
+        let notice = ws.borrow().notice.clone().unwrap();
+        assert!(notice.contains("pbcopy is not on PATH"), "{notice}");
+    }
+}
+
+/// Linux: `y` went to the X11 clipboard through arboard. With an X
+/// server (`DISPLAY`: a scratch Xvfb in the Linux runs) another client
+/// reads it back (`xclip`, when installed); with none the copy fails
+/// with one line naming `w`. Both are checked; neither is skipped
+/// silently.
+#[cfg(target_os = "linux")]
+fn assert_copied_on_x11(notice: &str, n: usize, want: &str) {
+    if std::env::var_os("DISPLAY").is_none() {
+        assert!(
+            notice.contains("no clipboard here") && notice.contains("w saves the log to a file"),
+            "{notice}"
+        );
+        eprintln!("X11 read-back not run: no DISPLAY (run under Xvfb to check it)");
+        return;
+    }
+    assert_eq!(notice, format!("copied {n} line(s) to the clipboard"));
+    let read = std::process::Command::new("xclip")
+        .args(["-o", "-selection", "clipboard"])
+        .output();
+    match read {
+        Ok(out) => {
+            assert!(out.status.success(), "xclip: {out:?}");
+            assert_eq!(String::from_utf8_lossy(&out.stdout), want);
+        }
+        Err(e) => eprintln!("X11 read-back not run: no xclip ({e})"),
+    }
 }
 
 #[test]
