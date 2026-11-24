@@ -70,6 +70,9 @@ pub enum Event {
     ShowBrowser,
     /// Open the panel straight into HTTP (`http_hotkey`, 3.18.0).
     ShowHttp,
+    /// Open the panel straight into Passwords (`passwords_hotkey`,
+    /// 3.35.0), when `yoink` is found.
+    ShowPasswords,
     /// Open the panel straight into Issei (`issei_hotkey`, 3.12.0).
     ShowIssei,
     /// Open the panel straight into Artifactory (`artifactory_hotkey`,
@@ -372,6 +375,7 @@ fn wake_for(event: Event, visible: bool, focused: bool) -> Wake {
             | Event::ShowIssei
             | Event::ShowArtifactory
             | Event::ShowBrowser
+            | Event::ShowPasswords
             | Event::ImportCurl
             | Event::Menu
             | Event::Untuck
@@ -445,6 +449,7 @@ pub fn reload_config() {
         || old.issei_hotkey != new.issei_hotkey
         || old.artifactory_hotkey != new.artifactory_hotkey
         || old.browser_hotkey != new.browser_hotkey
+        || old.passwords_hotkey != new.passwords_hotkey
         || old.copy_hotkey != new.copy_hotkey
         || old.slot_modifier != new.slot_modifier;
     // Also retry when registration had failed (another app held a chord).
@@ -666,6 +671,15 @@ fn bindings(cfg: &config::Config) -> Vec<(String, Event)> {
     let browser = cfg.browser_hotkey.trim();
     if !browser.is_empty() {
         out.push((normalize_accel(browser), Event::ShowBrowser));
+    }
+    // Passwords' (3.35.0): set by default; only with a yoink CLI.
+    let passwords = cfg.passwords_hotkey.trim();
+    if !passwords.is_empty() {
+        if sources::passwords::detect().is_some() {
+            out.push((normalize_accel(passwords), Event::ShowPasswords));
+        } else {
+            say!("passwords_hotkey {passwords} not registered: no yoink CLI was found");
+        }
     }
     let slot_mod = normalize_accel(&cfg.slot_modifier);
     for n in 1..=9usize {
@@ -895,6 +909,7 @@ mod tests {
             Event::ShowIssei,
             Event::ShowArtifactory,
             Event::ShowBrowser,
+            Event::ShowPasswords,
             Event::ImportCurl,
             Event::Menu,
             // 3.25.3: the tuck key, global while something is tucked.
@@ -937,6 +952,9 @@ mod tests {
         let has = |cfg: &crate::config::Config| {
             bindings(cfg).iter().any(|(_, e)| *e == Event::ShowBrowser)
         };
+        // 3.35.0: set by default.
+        assert!(has(&cfg), "the default is registered");
+        cfg.browser_hotkey = String::new();
         assert!(!has(&cfg), "unset: nothing registered");
         cfg.browser_hotkey = "  ".into();
         assert!(!has(&cfg), "blank: nothing registered");

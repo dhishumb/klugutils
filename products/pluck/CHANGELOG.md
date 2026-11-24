@@ -1,5 +1,59 @@
 # Changelog
 
+## v3.35.0 — 2026-11-23
+
+- **Passwords: Yoink in the panel** (plan `docs/plans/yoink-2.0.md`,
+  Design 9). "lets get yoink integrated and make sure its compliant"
+  (the user). A main-menu entry after Notes, shown when the `yoink` CLI
+  (2.0.0, the SQLCipher vault) is found on `PATH` or in `~/.local/bin`.
+  It lists `yoink ls --json` (titles, usernames, sites, tags; no secrets),
+  read once per show and searched by all four; the main menu's search
+  finds a login by its title. `Enter` runs `yoink reveal <id> --field
+  password` (a card's `card.number`) after the panel hid and hands the
+  value, read from the child's stdout, to `paste::paste_secret`: never in
+  argv, the log or clipboard history, and off the clipboard once pasted
+  or after 30 s. A note copies its text (Yoink has no password for a card
+  or a note). `Ctrl+u` copies the username as a normal clip; `Ctrl+o`
+  opens the site in Browser (Ermine, else the default browser; `http` or
+  `https` only), then puts the password on the clipboard with no paste
+  keystroke (`paste::copy_secret`). **New password…** takes the length
+  and symbols in the search field (`24 no symbols`) and runs `yoink gen`;
+  **Save as login…** takes `title, username, URL` and runs `yoink gen
+  --save`. A locked vault (exit 3) is one row whose `Enter` runs `yoink
+  store unlock` in a terminal window (Plyterm first). The root is eight
+  rows now, what `panel_rows = 8` shows; a pending `pluck menu` makes a
+  ninth, which scrolls.
+- **`pluck recovery status` lists Yoink** (2.0.0+: `yoink store status
+  --json`, Ermine's shape; a stale seal names `yoink store seal`, and a
+  vault this Mac cannot open adds Yoink's line, naming `yoink store
+  unlock`). Checked against the real Yoink 2.0.0 in a scratch HOME.
+- **Secrets are marked concealed and transient on the clipboard.**
+  `paste_secret` (a Clipboard secret, a password) and `copy_secret` write
+  the text with `org.nspasteboard.ConcealedType`,
+  `org.nspasteboard.TransientType` and Pluck's no-history type, as
+  `copy_text(_, false)` did (it gains the transient one), so other
+  clipboard managers skip them too; the clip put back afterwards is
+  plain.
+- **Jump keys** (Design 9b): "can each entry get a shortcut? ... it gets
+  tedious sometimes to search" (the user). On the main menu or a group,
+  `Space` with nothing typed (or `Ctrl+Shift+Space` again) lists one
+  letter per entry; the letter opens it at any depth: b Browser, g Google
+  search, w Confluence search, k Passwords, h HTTP, d DynamoDB, s S3,
+  r Valkey, q Databases, a Ask, c Search code, e Open editor, n Notes,
+  x Containers, p Projects, o Processes, m Windows, f Artifacts. An entry
+  whose tool is missing has no letter; `Esc` leaves; a space after typed
+  text is a space. Letters change in Settings › Hotkeys › Jump keys
+  (`jump_keys`, `name=letter`).
+- **Global shortcuts by default: Browser `Ctrl+Shift+a`, Passwords
+  `Ctrl+Shift+y`** (new `passwords_hotkey`). The plan's `Ctrl+Shift+b`,
+  `k` and `h` all clash with Ply's default keymap (`ctrl_shift_alias`
+  gives every `cmd+<key>` a `ctrl+shift+<key>` twin: borders, focus up,
+  focus left), and `Ctrl+Shift+h` is the panel's tuck key; `a` and `y`
+  are the only Ctrl+Shift letters free in Ply, Ermine and Tatami, so
+  HTTP keeps no default. A config from before gets them once
+  (`seen_shortcuts_335`), only where the field is empty and no other
+  shortcut has the chord.
+
 ## v3.34.0 — 2026-11-20
 
 - **Pluck reads the klugutils layout, and `install.sh --migrate` moves it

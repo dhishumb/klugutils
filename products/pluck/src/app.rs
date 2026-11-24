@@ -319,6 +319,9 @@ pub enum Row {
         child: Option<usize>,
         dim: bool,
     },
+    /// A jump key's row (3.35.0, jump mode of the main menu): its letter
+    /// and its place in `root::JUMPS`.
+    Jump { letter: char, index: usize },
 }
 
 impl Row {
@@ -327,6 +330,7 @@ impl Row {
         match self {
             Row::Item(_) | Row::Secret(_) => SourceId::Clipboard,
             Row::Line { source, .. } | Row::Source(source) | Row::Node { source, .. } => *source,
+            Row::Jump { .. } => SourceId::Menu,
             // What the entry opens (a group or Settings: none of them).
             Row::Menu { node, .. } => match node {
                 Node::Entry(id) => match root::entry_of(*id).target {
@@ -385,6 +389,61 @@ impl Row {
             _ => None,
         }
     }
+}
+
+/// Where Passwords puts a value (3.35.0): the system clipboard through
+/// `paste`, or, in tests, a record (`RECORDED`, `take_pastes`), so no test
+/// writes the real clipboard.
+#[derive(Clone, Copy)]
+struct Pastes {
+    /// A secret, pasted (`paste::paste_secret`).
+    secret: fn(String, bool),
+    /// A secret for the user's own paste (`paste::copy_secret`).
+    copy_secret: fn(String),
+    /// A normal clip, pasted (`paste::paste_text`).
+    text: fn(String, bool),
+}
+
+impl Pastes {
+    const SYSTEM: Pastes = Pastes {
+        secret: paste::paste_secret,
+        copy_secret: paste::copy_secret,
+        text: paste::paste_text,
+    };
+    #[cfg(test)]
+    const RECORDED: Pastes = Pastes {
+        secret: |v, _| record_paste("secret", v),
+        copy_secret: |v| record_paste("copy_secret", v),
+        text: |v, _| record_paste("text", v),
+    };
+}
+
+/// What `Pastes::RECORDED` was given: (how, value).
+#[cfg(test)]
+static PASTED: std::sync::Mutex<Vec<(&'static str, String)>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn record_paste(how: &'static str, v: String) {
+    PASTED
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .push((how, v));
+}
+
+/// Wait (up to 10 s) for a recorded paste `pick` accepts; it is taken.
+#[cfg(test)]
+fn wait_pasted(pick: impl Fn(&str, &str) -> bool) -> Option<(&'static str, String)> {
+    let until = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < until {
+        {
+            let mut p = PASTED.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(i) = p.iter().position(|(how, v)| pick(how, v)) {
+                return Some(p.remove(i));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    None
 }
 
 /// An image row's thumbnail: decoded off the UI thread, then uploaded.
@@ -489,6 +548,8 @@ pub fn rows_on_show(panel_rows: usize, event: Event) -> usize {
         // The Browser's top (3.23.0: at most five rows), from detection.
         Event::ShowBrowser => sources::browser::top_len_on_show(),
         Event::ShowHttp => sources::http::TOP_ROWS,
+        // Its logins are read once shown: room for the panel's rows.
+        Event::ShowPasswords => usize::MAX,
         Event::ShowIssei => sources::issei::TOP_ROWS,
         Event::ShowArtifactory => sources::artifactory::TOP_ROWS,
         // The form has its own height.
@@ -543,6 +604,7 @@ fn root_action(reg: &Registry, row: &Row) -> Action {
     match row {
         Row::Source(id) => Action::Drill(*id),
         Row::Menu { node, .. } => Action::Menu(*node),
+        Row::Jump { index, .. } => Action::Jump(*index),
         other => reg
             .get(other.source())
             .map_or(Action::Nothing, |s| s.activate(other)),
@@ -552,7 +614,7 @@ fn root_action(reg: &Registry, row: &Row) -> Action {
 /// A root search hit is drawn after its source's name, dim.
 fn root_prefix<'a>(reg: &'a Registry, row: &Row) -> Option<&'a str> {
     match row {
-        Row::Source(_) | Row::Menu { .. } => None,
+        Row::Source(_) | Row::Menu { .. } | Row::Jump { .. } => None,
         // A search row says what it is itself (`Search Google: …`).
         Row::Node {
             source: SourceId::Browser,
@@ -913,6 +975,12 @@ pub struct PluckApp {
     edit_ui: EditUi,
     /// The root's once-only footer (3.22.0) shows on this root.
     menu_note: bool,
+    /// Jump mode (3.35.0): the main menu lists the jump keys, and a
+    /// letter opens its entry.
+    jump: bool,
+    /// Where Passwords' values go (3.35.0): `paste`'s functions; tests
+    /// record them instead of writing the system clipboard.
+    pastes: Pastes,
     /// The viewport's last frame (3.22.0): the expanded viewer's or the
     /// compact panel's, in points; what a resize compares against.
     frame_size: Option<(f32, f32)>,
@@ -1064,6 +1132,8 @@ impl PluckApp {
             repo_typed: None,
             edit_ui: EditUi::new(),
             menu_note: false,
+            jump: false,
+            pastes: Pastes::SYSTEM,
             frame_size: None,
             snap_gen: u64::MAX,
             cfg_gen: config::generation(),
@@ -1146,6 +1216,8 @@ impl PluckApp {
             repo_typed: None,
             edit_ui: EditUi::new(),
             menu_note: false,
+            jump: false,
+            pastes: Pastes::RECORDED,
             frame_size: None,
             snap_gen: u64::MAX,
             cfg_gen: 0,
@@ -1487,6 +1559,7 @@ impl PluckApp {
             Mode::SaveSecret { .. } | Mode::Rename { .. } | Mode::KeyName | Mode::KeyValue => "",
         };
         match &self.view {
+            View::Root | View::Group { .. } if self.jump => self.jump_rows(),
             View::Root => root_rows(&self.registry, q),
             View::Group { id, .. } => root::group_rows(&self.registry, *id, q),
             View::In {
@@ -1644,6 +1717,7 @@ impl PluckApp {
             r.cancel_save();
         }
         self.repo_typed = None;
+        self.jump = false;
         self.view = view;
         if let View::Note { id, .. } = self.view {
             let (label, body, mono) = id
@@ -2737,6 +2811,247 @@ impl PluckApp {
         }
     }
 
+    // ───────────────────────── jump keys ─────────────────────────
+
+    /// Jump mode on (3.35.0): the jump rows, the first highlighted.
+    fn start_jump(&mut self) {
+        self.jump = true;
+        self.selected = 0;
+        self.scroll_to_selected = true;
+        say!("panel: jump mode");
+    }
+
+    /// The jump rows: each present jump with a letter (`jump_keys`).
+    fn jump_rows(&self) -> Vec<Row> {
+        root::jumps(&self.registry, &self.cfg.jump_keys)
+            .into_iter()
+            .map(|(letter, index)| Row::Jump { letter, index })
+            .collect()
+    }
+
+    /// Jump mode's keys (3.35.0, plan `docs/plans/yoink-2.0.md`, Design
+    /// 9b): on the main menu or a group, `Space` with nothing typed starts
+    /// it (a space in typed text is a space); in it, a letter opens its
+    /// entry and `Esc` leaves. Up, Down and Enter work on its rows as on
+    /// any list. True when a key was taken.
+    fn handle_jump_keys(&mut self, ctx: &egui::Context) -> bool {
+        let on_menu =
+            matches!(self.view, View::Root | View::Group { .. }) && self.mode == Mode::Search;
+        if !on_menu {
+            self.jump = false;
+            return false;
+        }
+        if !self.jump {
+            if self.query.is_empty()
+                && ctx.input_mut(|i| {
+                    let had = i.consume_key(Modifiers::NONE, Key::Space)
+                        || i.consume_key(Modifiers::SHIFT, Key::Space);
+                    if had {
+                        i.events
+                            .retain(|e| !matches!(e, egui::Event::Text(t) if t == " "));
+                    }
+                    had
+                })
+            {
+                self.start_jump();
+                return true;
+            }
+            return false;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            self.jump = false;
+            self.selected = 0;
+            return true;
+        }
+        // Typed text never reaches the field in jump mode.
+        let typed = ctx.input_mut(|i| {
+            let mut t = String::new();
+            i.events.retain(|e| match e {
+                egui::Event::Text(s) => {
+                    t.push_str(s);
+                    false
+                }
+                _ => true,
+            });
+            t
+        });
+        let Some(c) = typed.chars().find(|c| !c.is_whitespace()) else {
+            return false;
+        };
+        let c = c.to_ascii_lowercase();
+        match root::jumps(&self.registry, &self.cfg.jump_keys)
+            .into_iter()
+            .find(|&(l, _)| l == c)
+        {
+            Some((_, i)) => self.jump_to(ctx, i),
+            None => self.status = Some((format!("no jump key {c}"), Instant::now())),
+        }
+        true
+    }
+
+    /// Open jump `i`: its entry (from its group, so Left and Esc go back
+    /// there), then its child (Cloud › DynamoDB) or its engine.
+    fn jump_to(&mut self, ctx: &egui::Context, i: usize) {
+        let Some(j) = root::JUMPS.get(i).copied() else {
+            return;
+        };
+        self.jump = false;
+        self.query.clear();
+        if let Some(b) = self.registry.browser.as_mut() {
+            b.prefer_engine(None);
+        }
+        say!("panel: jump to {}", j.label);
+        let group = root::group_holding(j.entry).map(|g| (g, true));
+        self.open_entry(ctx, j.entry, group);
+        match j.then {
+            root::Then::Open => {}
+            root::Then::Child(label) => {
+                let child = self.rows().iter().find_map(|r| match r {
+                    Row::Node {
+                        text,
+                        child: Some(c),
+                        ..
+                    } if text == label => Some(*c),
+                    _ => None,
+                });
+                match child {
+                    Some(c) => self.descend(c),
+                    None => self.status = Some((format!("{label} is not here"), Instant::now())),
+                }
+            }
+            root::Then::Engine(name) => {
+                if let Some(b) = self.registry.browser.as_mut() {
+                    b.prefer_engine(Some(name));
+                }
+            }
+        }
+    }
+
+    // ───────────────────────── passwords ─────────────────────────
+
+    /// `Ctrl+u` and `Ctrl+o` on a Passwords login (3.35.0), inside
+    /// Passwords or on a root search hit.
+    fn passwords_chords(
+        &mut self,
+        ctx: &egui::Context,
+        row: Option<&Row>,
+        chord: &impl Fn(Key) -> bool,
+    ) -> bool {
+        let Some(
+            row @ Row::Node {
+                source: SourceId::Passwords,
+                dim: false,
+                ..
+            },
+        ) = row
+        else {
+            return false;
+        };
+        let Some(p) = self.registry.passwords.as_ref() else {
+            return false;
+        };
+        let op = if chord(Key::U) {
+            p.username_op(row)
+        } else if chord(Key::O) {
+            p.site_op(row)
+        } else {
+            return false;
+        };
+        if let Some(op) = op {
+            self.passwords_op(ctx, op);
+        }
+        true
+    }
+
+    /// Something only Passwords does (3.35.0, plan
+    /// `docs/plans/yoink-2.0.md`). The panel hides first and Yoink runs on
+    /// a thread, as a clipboard secret's paste does; a value is read from
+    /// `yoink`'s stdout and goes straight into `paste`, never the log.
+    fn passwords_op(&mut self, ctx: &egui::Context, op: sources::passwords::Op) {
+        use sources::passwords::{self as pw, Op};
+        let Some(p) = self.registry.passwords.as_ref() else {
+            return;
+        };
+        let r = p.runner();
+        let pastes = self.pastes;
+        match op {
+            Op::Say(msg) => self.status = Some((msg, Instant::now())),
+            Op::Unlock => {
+                let argv = p.unlock_argv();
+                match terminal::resolve(&self.cfg.terminal) {
+                    Err(e) => {
+                        say!("yoink: store unlock: {e}");
+                        self.status = Some((e, Instant::now()));
+                    }
+                    Ok((kind, inst)) => {
+                        if let Some(p) = self.registry.passwords.as_mut() {
+                            p.forget();
+                        }
+                        self.hide(ctx);
+                        std::thread::spawn(move || {
+                            match terminal::open(kind, &inst, pw::UNLOCK_TITLE, &argv) {
+                                Ok(w) => say!("yoink: store unlock opened in {w}"),
+                                Err(e) => say!("yoink: store unlock: {e}"),
+                            }
+                        });
+                    }
+                }
+            }
+            Op::Copy { id, field } => {
+                self.hide(ctx);
+                std::thread::spawn(move || match pw::reveal(r.as_ref(), &id, field) {
+                    Ok(v) => (pastes.secret)(v, true),
+                    Err(e) => say!("yoink: not copied: {e}"),
+                });
+            }
+            Op::Username { username } => {
+                self.hide(ctx);
+                std::thread::spawn(move || (pastes.text)(username, true));
+            }
+            Op::Site { id, field, url } => {
+                let d = self.registry.browser.as_ref().map(|b| b.driver());
+                self.hide(ctx);
+                std::thread::spawn(move || {
+                    if let Some(d) = d {
+                        let page = sources::browser::Op::Page {
+                            url,
+                            to: Where::Tab,
+                        };
+                        if let Err(e) = d.run(&page) {
+                            say!("yoink: open site: {e}");
+                        }
+                    }
+                    // No paste keystroke: the focus is in the browser,
+                    // maybe in its address bar.
+                    match pw::reveal(r.as_ref(), &id, field) {
+                        Ok(v) => (pastes.copy_secret)(v),
+                        Err(e) => say!("yoink: not copied: {e}"),
+                    }
+                });
+            }
+            Op::Generate(g) => {
+                self.hide(ctx);
+                std::thread::spawn(move || match pw::generate(r.as_ref(), g) {
+                    Ok(v) => (pastes.secret)(v, true),
+                    Err(e) => say!("yoink: no password generated: {e}"),
+                });
+            }
+            Op::Save(g, login) => {
+                if let Some(p) = self.registry.passwords.as_mut() {
+                    p.forget();
+                }
+                self.hide(ctx);
+                std::thread::spawn(move || match pw::save(r.as_ref(), g, &login) {
+                    Ok(v) => {
+                        say!("yoink: a new login saved");
+                        (pastes.secret)(v, true)
+                    }
+                    Err(e) => say!("yoink: not saved: {e}"),
+                });
+            }
+        }
+    }
+
     // ───────────────────────── show / hide ─────────────────────────
 
     /// Rows the panel should have room for right now.
@@ -2878,6 +3193,10 @@ impl PluckApp {
         // 3.27.0: the Browser's bookmarks are read again, once this show.
         if let Some(b) = self.registry.browser.as_mut() {
             b.on_show();
+        }
+        // 3.35.0: Yoink's list too (an unlock or a save since).
+        if let Some(p) = self.registry.passwords.as_mut() {
+            p.on_show();
         }
         self.enter_view(view);
         self.reveal_panel(ctx);
@@ -3240,6 +3559,9 @@ impl PluckApp {
         if let Some(a) = self.registry.artifactory.as_mut() {
             a.on_hide();
         }
+        if let Some(p) = self.registry.passwords.as_mut() {
+            p.on_hide();
+        }
         if let Some(k) = self.registry.kludge.as_mut() {
             k.on_hide();
         }
@@ -3358,7 +3680,26 @@ impl PluckApp {
                     self.show(ctx, clipboard_view());
                 }
             }
+            // 3.35.0: the launcher's chord again on the main menu with
+            // nothing typed (Space while still holding Ctrl+Shift): jump
+            // mode.
+            Event::ShowMenu
+                if self.visible
+                    && self.focused
+                    && self.view == View::Root
+                    && self.mode == Mode::Search
+                    && self.query.is_empty() =>
+            {
+                self.start_jump();
+            }
             Event::ShowMenu => self.show(ctx, View::Root),
+            Event::ShowPasswords if self.registry.passwords.is_none() => {
+                say!("passwords hotkey: no yoink CLI was found; nothing to show");
+            }
+            Event::ShowPasswords => {
+                self.cancel_menu();
+                self.show(ctx, View::open(SourceId::Passwords, 0, false));
+            }
             // Again while the editor is up: save and close. Up behind
             // another app (3.22.1), `main::dispatch` raised it: it stays.
             Event::NewNote if self.visible && self.in_note() && !self.focused => {}
@@ -3475,6 +3816,8 @@ impl PluckApp {
             Action::Menu(node) => self.open_node(ctx, node),
             Action::Browser(op) => self.browser_op(ctx, op),
             Action::Repos(op) => self.repos_op(op),
+            Action::Passwords(op) => self.passwords_op(ctx, op),
+            Action::Jump(i) => self.jump_to(ctx, i),
             Action::OpenNote(id) => {
                 let from = match self.view {
                     View::In { from_root, .. } => NoteFrom::List { from_root },
@@ -5092,7 +5435,11 @@ impl PluckApp {
                 Ok(v) => paste::paste_secret(v, true),
                 Err(e) => say!("secret fetch failed: {e}"),
             },
-            Row::Line { .. } | Row::Source(_) | Row::Node { .. } | Row::Menu { .. } => {}
+            Row::Line { .. }
+            | Row::Source(_)
+            | Row::Node { .. }
+            | Row::Menu { .. }
+            | Row::Jump { .. } => {}
         });
     }
 
@@ -5694,6 +6041,10 @@ impl PluckApp {
                 || consume(Modifiers::CTRL | Modifiers::SHIFT, k)
         };
 
+        // 3.35.0: jump mode (Space on the main menu's empty search).
+        if self.handle_jump_keys(ctx) {
+            return;
+        }
         let in_save = !matches!(self.mode, Mode::Search);
         // Esc while a prod launch waits for its second Enter (3.24.0):
         // forgotten, nothing runs, the level stays.
@@ -5869,6 +6220,7 @@ impl PluckApp {
                     || self.issei_chords(ctx, selected, &chord)
                     || self.artifactory_chords(ctx, selected, &chord)
                     || self.repos_chords(ctx, selected, &chord)
+                    || self.passwords_chords(ctx, selected, &chord)
                 {
                     return;
                 }
@@ -6249,6 +6601,9 @@ impl PluckApp {
                         <= width - 8.0
                 })
             }
+            _ if self.jump && matches!(self.view, View::Root | View::Group { .. }) => {
+                "Jump: press a letter (Esc leaves)".to_string()
+            }
             _ => hint_text(&self.view, &self.registry, self.mode),
         };
         // A secret key's value is dots until Ctrl+e.
@@ -6485,6 +6840,9 @@ impl PluckApp {
         {
             return line;
         }
+        if self.jump && matches!(self.view, View::Root | View::Group { .. }) {
+            return "a letter opens it   Up Down Enter   Esc leave".to_string();
+        }
         // 3.22.0: once, on the first root shown.
         if self.view == View::Root && self.menu_note && self.query.is_empty() {
             return MENU_NOTE.to_string();
@@ -6532,6 +6890,12 @@ impl PluckApp {
                 }
             }
             Some(SourceId::Menu) => vec!["Enter pick".into()],
+            Some(SourceId::Passwords) => self
+                .registry
+                .passwords
+                .as_ref()
+                .map(|p| p.keys(self.rows().get(self.selected)))
+                .unwrap_or_default(),
             Some(SourceId::Browser) => self
                 .registry
                 .browser
@@ -6811,9 +7175,11 @@ impl PluckApp {
                 let (label, slot, pinned) = match item {
                     Row::Item(e) => (e.label.as_deref(), e.slot, e.pinned),
                     Row::Secret(r) => (None, r.slot, false),
-                    Row::Line { .. } | Row::Source(_) | Row::Node { .. } | Row::Menu { .. } => {
-                        (None, None, false)
-                    }
+                    Row::Line { .. }
+                    | Row::Source(_)
+                    | Row::Node { .. }
+                    | Row::Menu { .. }
+                    | Row::Jump { .. } => (None, None, false),
                 };
                 let cy = rect.center().y;
                 // Pin marker column (TEXT and MEDIA tabs).
@@ -6885,6 +7251,13 @@ impl PluckApp {
                         job.append("▸  ", 0.0, dim.clone());
                         let name = self.registry.get(*id).map_or("", |s| s.name());
                         job.append(name, 0.0, fg.clone());
+                    }
+                    // 3.35.0: a jump key, its letter, then where it goes.
+                    Row::Jump { letter, index } => {
+                        let j = &root::JUMPS[*index];
+                        job.append(&letter.to_string(), 0.0, fg.clone());
+                        job.append(j.label, 18.0, fg.clone());
+                        job.append(&root::jump_place(j), 12.0, dim.clone());
                     }
                     // 3.22.0: an entry or a group (a `›` at its right), its
                     // hint dim; a search's alias after the label.
@@ -7368,7 +7741,7 @@ fn preview(row: &Row) -> String {
         },
         Row::Secret(s) => s.label.clone(),
         Row::Line { text, .. } | Row::Node { text, .. } => one_line(text),
-        Row::Source(_) | Row::Menu { .. } => String::new(),
+        Row::Source(_) | Row::Menu { .. } | Row::Jump { .. } => String::new(),
     }
 }
 
@@ -7667,6 +8040,7 @@ mod tests {
             artifactory: None,
             browser: None,
             repos: None,
+            passwords: None,
             menu: Some(MenuSource::new(
                 7,
                 vec!["alpha".into(), "beta".into()],
@@ -7840,6 +8214,7 @@ mod tests {
                     None => root::label(*node).0.to_string(),
                 },
                 Row::Item(_) | Row::Secret(_) => "item".into(),
+                Row::Jump { letter, index } => format!("{letter} {}", root::JUMPS[*index].label),
             })
             .collect()
     }
@@ -11228,6 +11603,10 @@ mod tests {
             start.clone(),
             Arc::new(|_: &str| Ok(())),
         ));
+        // 3.35.0: Passwords, its yoink missing (a call fails to start).
+        reg.passwords = Some(crate::sources::PasswordsSource::new(
+            "/nonexistent/yoink".into(),
+        ));
         (reg, cli, start)
     }
 
@@ -11245,7 +11624,7 @@ mod tests {
     }
 
     #[test]
-    fn the_root_is_seven_entries_with_every_tool_and_four_with_none() {
+    fn the_root_is_eight_entries_with_every_tool_and_four_with_none() {
         let (mut reg, _, _) = full_registry();
         let root = menu_texts(&super::root_rows(&reg, ""));
         assert_eq!(
@@ -11253,6 +11632,7 @@ mod tests {
             [
                 "Clipboard",
                 "Notes",
+                "Passwords",
                 "Browser",
                 "Code",
                 "Data & cloud",
@@ -11260,18 +11640,16 @@ mod tests {
                 "System"
             ]
         );
-        // A pending `pluck menu`: its row first, 8 in all (panel_rows 8).
+        // 3.35.0: 8 rows, what panel_rows shows; a pending `pluck menu`
+        // is its row first, a ninth, and the root scrolls.
+        assert_eq!(root.len(), Config::default().panel_rows, "nothing scrolls");
         reg.menu = Some(MenuSource::new(1, vec!["x".into()], None));
         let root = super::root_rows(&reg, "");
         assert_eq!(menu_texts(&root)[0], "[menu]");
-        assert_eq!(root.len(), 8);
-        assert!(
-            root.len() <= Config::default().panel_rows,
-            "nothing scrolls"
-        );
+        assert_eq!(root.len(), 9);
         // The native show path counts the same from detection.
-        assert_eq!(root::len_on_show(|_| true, false), 7);
-        assert_eq!(root::len_on_show(|_| true, true), 8);
+        assert_eq!(root::len_on_show(|_| true, false), 8);
+        assert_eq!(root::len_on_show(|_| true, true), 9);
         // Nothing optional: Browser still shows (Ermine absent), System for
         // Processes and Settings.
         let mut bare = registry();
@@ -11288,6 +11666,253 @@ mod tests {
             )
         };
         assert_eq!(root::len_on_show(none, false), 4);
+    }
+
+    /// 3.35.0: Passwords shows only with `yoink` found, its logins are
+    /// root search hits by title (under its name), and Enter on one copies
+    /// its password; Ctrl+u and Ctrl+o are its second actions.
+    #[cfg(unix)]
+    #[test]
+    fn passwords_is_an_entry_only_with_yoink_and_root_search_finds_a_login() {
+        use crate::sources::passwords::{Op, fixture};
+        let mut reg = registry();
+        reg.menu = None;
+        assert!(
+            !menu_texts(&super::root_rows(&reg, "")).contains(&"Passwords".to_string()),
+            "no yoink: no entry"
+        );
+        assert!(super::root_rows(&reg, "yoink").is_empty());
+        let bin = fixture::yoink("app-passwords", false);
+        reg.passwords = Some(crate::sources::PasswordsSource::new(bin.clone()));
+        assert_eq!(
+            menu_texts(&super::root_rows(&reg, "")),
+            ["Clipboard", "Notes", "Passwords", "System"]
+        );
+        // The product's name finds the entry.
+        assert_eq!(
+            menu_texts(&super::root_rows(&reg, "yoink")),
+            ["Passwords · yoink"]
+        );
+        // A root search reads the list once, then lists the login.
+        let wake: sources::Waker = Arc::new(|| {});
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            reg.passwords.as_mut().unwrap().visit_root("git", &wake);
+            if !reg.passwords.as_ref().unwrap().rows(0, "git").is_empty() {
+                break;
+            }
+            assert!(Instant::now() < until, "yoink ls did not answer");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let rows = super::root_rows(&reg, "github");
+        let hit = rows
+            .iter()
+            .find(|r| {
+                matches!(
+                    r,
+                    Row::Node {
+                        source: SourceId::Passwords,
+                        ..
+                    }
+                )
+            })
+            .expect("the login is a hit");
+        assert_eq!(root_prefix(&reg, hit), Some("Passwords"));
+        assert_eq!(
+            root_action(&reg, hit),
+            Action::Passwords(Op::Copy {
+                id: fixture::GH_ID.into(),
+                field: "password"
+            })
+        );
+        let p = reg.passwords.as_ref().unwrap();
+        assert!(matches!(p.username_op(hit), Some(Op::Username { .. })));
+        assert!(matches!(p.site_op(hit), Some(Op::Site { .. })));
+        let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    }
+
+    /// Frames until a row reads `text` (a level loading on a thread), and
+    /// highlight it.
+    #[cfg(unix)]
+    fn select_when_shown(app: &mut PluckApp, ctx: &egui::Context, text: &str) {
+        let until = Instant::now() + Duration::from_secs(15);
+        loop {
+            frame(app, ctx, vec![]);
+            if let Some(i) = texts(app).iter().position(|t| t == text) {
+                app.selected = i;
+                return;
+            }
+            assert!(
+                Instant::now() < until,
+                "{text} never showed: {:?}",
+                texts(app)
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Passwords in the panel against `bin` (the fixture, or the real
+    /// Yoink behind a scratch wrapper): a login found by a root search and
+    /// Enter (its password through the secret paste), Ctrl+u inside
+    /// Passwords (its username, a normal clip), New password… with `12 no
+    /// symbols` (a 12-letter secret), and Save as login (the new login
+    /// listed by `yoink get`). Values go to `Pastes::RECORDED`, never the
+    /// system clipboard.
+    #[cfg(unix)]
+    fn passwords_end_to_end(bin: &std::path::Path, title: &str, password: &str, username: &str) {
+        use crate::sources::passwords::{self as pw, Called};
+        // One at a time: the record of pastes is the process's.
+        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _one = ONE.lock().unwrap_or_else(|p| p.into_inner());
+        PASTED.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        let ctx = egui::Context::default();
+        let mut reg = registry();
+        reg.menu = None;
+        reg.passwords = Some(crate::sources::PasswordsSource::new(bin.to_path_buf()));
+        let mut app = PluckApp::for_test(reg);
+        // Root search by title, Enter: the password, as a secret.
+        app.enter_view(View::Root);
+        app.query = title.to_lowercase();
+        select_when_shown(&mut app, &ctx, title);
+        frame(&mut app, &ctx, vec![key_event(Key::Enter, Modifiers::NONE)]);
+        assert!(!app.visible, "Enter hides the panel first");
+        assert_eq!(
+            wait_pasted(|_, v| v == password).map(|p| p.0),
+            Some("secret"),
+            "the password went to paste_secret"
+        );
+        // Inside Passwords, Ctrl+u: the username, a normal clip.
+        app.visible = true;
+        app.query.clear();
+        app.enter_view(View::open(SourceId::Passwords, 0, true));
+        select_when_shown(&mut app, &ctx, title);
+        frame(&mut app, &ctx, vec![key_event(Key::U, Modifiers::CTRL)]);
+        assert_eq!(
+            wait_pasted(|how, v| how == "text" && v == username).map(|p| p.0),
+            Some("text")
+        );
+        // New password…, `12 no symbols`, Enter: a 12-character secret.
+        let gen12 = |how: &str, v: &str| {
+            how == "secret" && v.len() == 12 && v.chars().all(|c| c.is_ascii_alphanumeric())
+        };
+        app.visible = true;
+        app.enter_view(View::open(SourceId::Passwords, 0, true));
+        select_when_shown(&mut app, &ctx, "New password…");
+        frame(&mut app, &ctx, vec![key_event(Key::Enter, Modifiers::NONE)]);
+        app.query = "12 no symbols".into();
+        select_when_shown(&mut app, &ctx, "Copy a new password");
+        frame(&mut app, &ctx, vec![key_event(Key::Enter, Modifiers::NONE)]);
+        assert!(wait_pasted(gen12).is_some(), "a generated password pasted");
+        // Save as login: `14`, then `title, username, URL`.
+        app.visible = true;
+        app.query.clear();
+        app.enter_view(View::open(SourceId::Passwords, 0, true));
+        select_when_shown(&mut app, &ctx, "New password…");
+        frame(&mut app, &ctx, vec![key_event(Key::Enter, Modifiers::NONE)]);
+        app.query = "14".into();
+        select_when_shown(&mut app, &ctx, "Save as login…");
+        frame(&mut app, &ctx, vec![key_event(Key::Enter, Modifiers::NONE)]);
+        app.query = "Grafana e2e, vgupta, grafana.work".into();
+        select_when_shown(&mut app, &ctx, "Save “Grafana e2e” and copy its password");
+        frame(&mut app, &ctx, vec![key_event(Key::Enter, Modifiers::NONE)]);
+        let (_, saved) = wait_pasted(|how, v| how == "secret" && v.chars().count() == 14)
+            .expect("the saved login's password pasted");
+        let r = app.registry.passwords.as_ref().unwrap().runner();
+        match pw::call(
+            r.as_ref(),
+            &["get".into(), "grafana".into(), "--json".into()],
+        ) {
+            Called::Ok(out) => {
+                let got = pw::parse_list(&out).unwrap();
+                let saves: Vec<_> = got.iter().filter(|l| l.title == "Grafana e2e").collect();
+                assert!(!saves.is_empty(), "{out}");
+                // The real Yoink (not the fixture's fixed id): one of them
+                // (a run before may have saved another) holds the password
+                // pasted.
+                if saves
+                    .iter()
+                    .all(|l| l.id != "0d8f4c2e-1111-4a6b-9c1d-000000000009")
+                {
+                    assert!(
+                        saves
+                            .iter()
+                            .any(|l| pw::reveal(r.as_ref(), &l.id, "password").as_deref()
+                                == Ok(saved.as_str())),
+                        "the stored password is the one pasted"
+                    );
+                }
+            }
+            other => panic!("yoink get: {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn passwords_end_to_end_with_the_fixture() {
+        let bin = crate::sources::passwords::fixture::yoink("app-passwords-e2e", false);
+        // The fixture's `get` lists GitHub only; Save as login's check
+        // needs the new one: give it a `get grafana` answer.
+        let script = std::fs::read_to_string(&bin).unwrap().replace(
+            "    git*) printf",
+            "    grafana*) printf '%s\\n' '[{\"id\":\"0d8f4c2e-1111-4a6b-9c1d-000000000009\",\"title\":\"Grafana e2e\"}]' ;;\n    git*) printf",
+        );
+        std::fs::write(&bin, script).unwrap();
+        passwords_end_to_end(
+            &bin,
+            "GitHub",
+            crate::sources::passwords::fixture::GH_PASSWORD,
+            "vgupta",
+        );
+        let saved = std::fs::read_to_string(bin.parent().unwrap().join("saved.log")).unwrap();
+        assert_eq!(
+            saved,
+            "title=Grafana e2e username=vgupta url=grafana.work\n"
+        );
+        let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    }
+
+    /// The same against the real Yoink 2.0.0 (3.35.0 integration pass):
+    /// `PLUCK_REAL_YOINK` names a wrapper that runs the debug `yoink` in a
+    /// scratch HOME with `YOINK_TEST_KEY` (never the real vault or
+    /// Keychain); `PLUCK_REAL_YOINK_LOGIN` is `title:password:username` of
+    /// a login in that vault. `PLUCK_REAL_YOINK_LOCKED` names one with
+    /// `YOINK_TEST_KEYSTORE=refuse`.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "needs a scratch Yoink 2.0.0 wrapper (PLUCK_REAL_YOINK)"]
+    fn passwords_end_to_end_with_the_real_yoink() {
+        use crate::sources::passwords::{self as pw, LOCKED_LINE, Op};
+        let bin = std::env::var_os("PLUCK_REAL_YOINK").expect("PLUCK_REAL_YOINK");
+        let login = std::env::var("PLUCK_REAL_YOINK_LOGIN").expect("PLUCK_REAL_YOINK_LOGIN");
+        let mut parts = login.splitn(3, ':');
+        let (title, password, username) = (
+            parts.next().unwrap(),
+            parts.next().unwrap(),
+            parts.next().unwrap(),
+        );
+        passwords_end_to_end(std::path::Path::new(&bin), title, password, username);
+        // Locked: the one row, whose Enter is the unlock.
+        let locked = std::env::var_os("PLUCK_REAL_YOINK_LOCKED").expect("PLUCK_REAL_YOINK_LOCKED");
+        let mut s = crate::sources::PasswordsSource::new(locked.into());
+        let wake: sources::Waker = Arc::new(|| {});
+        let until = Instant::now() + Duration::from_secs(15);
+        loop {
+            s.visit(&[], "", &wake);
+            if s.locked() {
+                break;
+            }
+            assert!(Instant::now() < until, "{:?}", s.rows_at(&[], 0, ""));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let rows = s.rows_at(&[], 0, "");
+        let Row::Node { text, hint, .. } = &rows[0] else {
+            panic!("{rows:?}")
+        };
+        assert_eq!(text, LOCKED_LINE);
+        assert!(hint.contains("yoink store unlock"), "{hint}");
+        assert_eq!(s.activate(&rows[0]), Action::Passwords(Op::Unlock));
+        let e = pw::reveal(s.runner().as_ref(), "0", "password").unwrap_err();
+        assert!(e.contains("yoink store unlock"), "{e}");
     }
 
     /// 3.29.0: a GitHub link typed in the main menu opens Repos at its
@@ -11743,6 +12368,140 @@ mod tests {
             cli.calls.lock().unwrap()[2],
             ["pane-open", "https://www.google.com/search?q=ab"]
         );
+    }
+
+    /// 3.35.0 (Design 9b): Space on the main menu's empty search lists
+    /// the jump keys; a letter opens its entry at any depth (DynamoDB is
+    /// Data & cloud › Cloud › DynamoDB); Esc leaves; Space in typed text
+    /// is a space; a letter changed in `jump_keys` is the one that works;
+    /// the launcher's chord again on the menu starts it too.
+    #[test]
+    fn space_on_the_empty_menu_shows_jump_keys_and_a_letter_opens_its_entry() {
+        let ctx = egui::Context::default();
+        let (reg, _, _) = full_registry();
+        let mut app = PluckApp::for_test(reg);
+        let space = || {
+            vec![
+                key_event(Key::Space, Modifiers::NONE),
+                egui::Event::Text(" ".into()),
+            ]
+        };
+        app.enter_view(View::Root);
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, space());
+        assert!(app.jump, "Space with nothing typed");
+        assert_eq!(app.query, "", "the space never reaches the field");
+        let shown = texts(&app);
+        for want in [
+            "b Browser",
+            "g Google search",
+            "k Passwords",
+            "h HTTP",
+            "d DynamoDB",
+            "s S3",
+            "r Valkey",
+            "n Notes",
+            "o Processes",
+        ] {
+            assert!(shown.contains(&want.to_string()), "{want}: {shown:?}");
+        }
+        assert!(
+            !shown.iter().any(|t| t.contains("Confluence")),
+            "no Confluence engine set up: no letter"
+        );
+        assert!(app.footer_text().contains("Esc leave"));
+        // d: DynamoDB, two levels down, from its group.
+        frame(&mut app, &ctx, vec![egui::Event::Text("d".into())]);
+        assert!(!app.jump);
+        assert_eq!(app.open_source(), Some(SourceId::Kludge));
+        let crumbs = app
+            .registry
+            .get(SourceId::Kludge)
+            .unwrap()
+            .crumbs(&path(&app));
+        assert_eq!(
+            crumbs.last().map(String::as_str),
+            Some("DynamoDB"),
+            "{crumbs:?}"
+        );
+        assert_eq!(app.query, "", "the letter is not typed");
+        // k: Passwords.
+        app.enter_view(View::Root);
+        frame(&mut app, &ctx, space());
+        frame(&mut app, &ctx, vec![egui::Event::Text("k".into())]);
+        assert_eq!(app.open_source(), Some(SourceId::Passwords));
+        // Esc leaves jump mode, the menu stays.
+        app.enter_view(View::Root);
+        frame(&mut app, &ctx, space());
+        assert!(app.jump);
+        frame(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::Escape, Modifiers::NONE)],
+        );
+        assert!(!app.jump);
+        assert_eq!(app.view, View::Root);
+        assert!(app.visible, "Esc left jump mode, not the panel");
+        // Space after typed text is a space.
+        frame(&mut app, &ctx, vec![egui::Event::Text("ab".into())]);
+        frame(&mut app, &ctx, space());
+        assert!(!app.jump);
+        assert_eq!(app.query, "ab ");
+        // A changed letter: DynamoDB on y; d is nobody's now.
+        app.cfg.jump_keys.insert("dynamodb".into(), "y".into());
+        app.query.clear();
+        app.enter_view(View::Root);
+        frame(&mut app, &ctx, space());
+        assert!(texts(&app).contains(&"y DynamoDB".to_string()));
+        frame(&mut app, &ctx, vec![egui::Event::Text("d".into())]);
+        assert!(app.jump, "d opens nothing now");
+        assert_eq!(app.view, View::Root);
+        frame(&mut app, &ctx, vec![egui::Event::Text("y".into())]);
+        assert_eq!(app.open_source(), Some(SourceId::Kludge));
+        // The launcher's chord again, on the menu with nothing typed.
+        app.enter_view(View::Root);
+        app.visible = true;
+        app.focused = true;
+        app.handle_event(&ctx, Event::ShowMenu);
+        assert!(app.jump);
+        // Enter on a highlighted jump row opens it too.
+        app.selected = texts(&app).iter().position(|t| t == "n Notes").unwrap();
+        frame(&mut app, &ctx, vec![key_event(Key::Enter, Modifiers::NONE)]);
+        assert_eq!(app.open_source(), Some(SourceId::Notes));
+    }
+
+    /// g: Browser with Google's search row first and the field saying so.
+    #[test]
+    fn the_google_jump_puts_its_search_first() {
+        let ctx = egui::Context::default();
+        let (reg, _, _) = full_registry();
+        let mut app = PluckApp::for_test(reg);
+        app.enter_view(View::Root);
+        frame(&mut app, &ctx, vec![]);
+        frame(
+            &mut app,
+            &ctx,
+            vec![
+                key_event(Key::Space, Modifiers::NONE),
+                egui::Event::Text(" ".into()),
+            ],
+        );
+        frame(&mut app, &ctx, vec![egui::Event::Text("g".into())]);
+        assert_eq!(app.open_source(), Some(SourceId::Browser));
+        assert!(
+            app.registry
+                .browser
+                .as_ref()
+                .unwrap()
+                .search_hint()
+                .starts_with("Search Google")
+        );
+        frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::Text("docs.rs/serde".into())],
+        );
+        assert_eq!(texts(&app)[0], "Search Google: docs.rs/serde");
     }
 
     fn argv_of(v: &[&[&str]]) -> Vec<Vec<String>> {
@@ -12357,14 +13116,25 @@ mod tests {
         go(&mut app, Key::Enter, Modifiers::NONE);
         assert_eq!(path(&app), [0], "in S3");
         let s3_typed = presses.replace(0);
+        // 3.35.0: Cloud › S3 by its jump key: hotkey, Space, s.
+        let (reg, _, _) = full_registry();
+        let mut app = PluckApp::for_test(reg);
+        hotkey(&mut app, crate::Event::ShowMenu);
+        go(&mut app, Key::Space, Modifiers::NONE);
+        presses.set(presses.get() + 1);
+        frame(&mut app, &ctx, vec![egui::Event::Text("s".into())]);
+        assert_eq!(path(&app), [0], "in S3");
+        let s3_jump = presses.replace(0);
         // Clipboard, Notes, Browser: hotkey, then Enter on the row (Down
         // for Notes and Browser), the same as 3.21.0's rows.
         println!(
             "keypresses: Google search {browser_search} (browser_hotkey), {menu_search} (menu \
-             hotkey); Cloud › S3 {s3_browse} browsing, {s3_typed} typing s3"
+             hotkey); Cloud › S3 {s3_browse} browsing, {s3_typed} typing s3, {s3_jump} by its \
+             jump key"
         );
         assert_eq!(browser_search, 3);
-        assert_eq!((s3_typed, s3_browse), (4, 8));
+        // 3.35.0: Passwords above Data & cloud is one more Down.
+        assert_eq!((s3_typed, s3_browse, s3_jump), (4, 9, 3));
         assert!(menu_search <= 4, "{menu_search}");
     }
 

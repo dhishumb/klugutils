@@ -1,9 +1,9 @@
 [package]
 name = "pluck"
-version = "3.34.0"
+version = "3.35.0"
 edition = "2024"
 build = "build.rs"
-description = "Pluck: one key to reach everything: clipboard history, notes and secrets, Kludge, Issei, Ply, Tatami, containers and Artifactory (macOS; Windows compiles)"
+description = "Pluck: one key to reach everything: clipboard history, notes and secrets, Yoink's passwords, Kludge, Issei, Ply, Tatami, containers and Artifactory (macOS; Windows compiles)"
 repository = "https://github.com/dhishumb/pluck"
 license = "MIT"
 keywords = ["clipboard", "xclip", "pbcopy", "macos", "cli"]

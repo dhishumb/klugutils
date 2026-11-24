@@ -15,10 +15,11 @@
 //! always present: without Ermine it searches in the default browser;
 //! 3.28.0 its pull requests through `gh`, `github.rs`), Repos (3.29.0, a
 //! GitHub repository browsed and grabbed through `gh` without a clone,
-//! `repos.rs`, always present) and
+//! `repos.rs`, always present), Passwords (3.35.0, Yoink's logins through
+//! the `yoink` CLI, only when it is found, `passwords.rs`) and
 //! a transient `pluck menu` (flat, lines from stdin, present only while
 //! one is pending). Since 3.22.0 the root is `root.rs`'s table: three
-//! entries and four groups, named by what they do, not by the product
+//! entries and four groups (3.35.0: four entries, Passwords after Notes), named by what they do, not by the product
 //! behind them; `Registry` order is what root search walks.
 //!
 //! `cli.rs` and `env.rs` (3.12.0) are what the two tool sources share:
@@ -50,6 +51,7 @@ pub mod issei;
 pub mod kludge;
 pub mod menu;
 pub mod notes;
+pub mod passwords;
 pub mod processes;
 pub mod repos;
 pub mod root;
@@ -73,6 +75,7 @@ pub use issei::IsseiSource;
 pub use kludge::KludgeSource;
 pub use menu::MenuSource;
 pub use notes::NotesSource;
+pub use passwords::PasswordsSource;
 pub use processes::ProcessSource;
 pub use repos::ReposSource;
 pub use tatami::{TatamiSource, TatamiThen};
@@ -81,6 +84,7 @@ pub use tatami::{TatamiSource, TatamiThen};
 pub enum SourceId {
     Clipboard,
     Notes,
+    Passwords,
     Processes,
     Tatami,
     Containers,
@@ -99,6 +103,7 @@ impl SourceId {
         match self {
             SourceId::Clipboard => "clipboard",
             SourceId::Notes => "notes",
+            SourceId::Passwords => "passwords",
             SourceId::Processes => "processes",
             SourceId::Tatami => "tatami",
             SourceId::Containers => "containers",
@@ -124,6 +129,8 @@ pub enum Action {
     Drill(SourceId),
     /// Open an entry or a group of the main menu (3.22.0).
     Menu(root::Node),
+    /// Open the jump key `root::JUMPS[n]` (3.35.0).
+    Jump(usize),
     /// Send SIGTERM (or SIGKILL with `force`) and stay open.
     Signal {
         pid: u32,
@@ -158,6 +165,9 @@ pub enum Action {
     Browser(browser::Op),
     /// Open Repos (3.29.0) at what the field holds (a GitHub link).
     Repos(repos::Op),
+    /// Something only Passwords does (3.35.0): copy a password, a
+    /// username, open a site, generate one, unlock the vault.
+    Passwords(passwords::Op),
     /// Stay open and rebuild the rows. Nothing returns it in phase one; a
     /// phase-two `Run` item with `keep_open` will.
     #[allow(dead_code)]
@@ -543,7 +553,8 @@ pub trait Source {
     }
 }
 
-/// The sources in root order: Clipboard, Notes, Processes, Tatami (when its
+/// The sources in root order: Clipboard, Notes, Passwords (when `yoink` was
+/// found; 3.35.0), Processes, Tatami (when its
 /// CLI was found), Containers (when Podman or Docker was found), Kludge,
 /// HTTP (both when `kludge` was found) and Issei (when its CLI was found),
 /// Artifactory (when curl was found), Browser (always; 3.22.0), Repos
@@ -554,6 +565,7 @@ pub trait Source {
 pub struct Registry {
     pub clipboard: ClipboardSource,
     pub notes: NotesSource,
+    pub passwords: Option<PasswordsSource>,
     pub processes: ProcessSource,
     pub tatami: Option<TatamiSource>,
     pub containers: Option<ContainersSource>,
@@ -575,6 +587,7 @@ impl Registry {
         r.artifactory = artifactory::detect().map(ArtifactorySource::new);
         r.browser = Some(BrowserSource::new(browser::detect()));
         r.repos = Some(ReposSource::new());
+        r.passwords = passwords::detect().map(PasswordsSource::new);
         r
     }
 
@@ -594,6 +607,7 @@ impl Registry {
         Registry {
             clipboard: ClipboardSource::default(),
             notes: NotesSource::default(),
+            passwords: None,
             processes: ProcessSource::new(),
             tatami: tatami.map(TatamiSource::new),
             containers: engines.any().then(|| ContainersSource::new(engines)),
@@ -609,7 +623,11 @@ impl Registry {
 
     /// Every source, in root order.
     pub fn sources(&self) -> Vec<&dyn Source> {
-        let mut v: Vec<&dyn Source> = vec![&self.clipboard, &self.notes, &self.processes];
+        let mut v: Vec<&dyn Source> = vec![&self.clipboard, &self.notes];
+        if let Some(p) = &self.passwords {
+            v.push(p);
+        }
+        v.push(&self.processes);
         if let Some(t) = &self.tatami {
             v.push(t);
         }
@@ -648,6 +666,7 @@ impl Registry {
         match id {
             SourceId::Clipboard => Some(&mut self.clipboard),
             SourceId::Notes => Some(&mut self.notes),
+            SourceId::Passwords => self.passwords.as_mut().map(|s| s as &mut dyn Source),
             SourceId::Processes => Some(&mut self.processes),
             SourceId::Tatami => self.tatami.as_mut().map(|s| s as &mut dyn Source),
             SourceId::Containers => self.containers.as_mut().map(|s| s as &mut dyn Source),
@@ -731,6 +750,7 @@ pub fn detected(id: SourceId) -> bool {
         | SourceId::Processes
         | SourceId::Browser
         | SourceId::Repos => true,
+        SourceId::Passwords => passwords::detect().is_some(),
         SourceId::Tatami => tatami::detect().is_some(),
         SourceId::Containers => containers::detect().any(),
         SourceId::Kludge | SourceId::Http => kludge::detect().is_some(),

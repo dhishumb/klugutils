@@ -47,6 +47,11 @@ pub struct Form {
     copy: Option<String>,
     slot: Option<String>,
     browser: Option<String>,
+    /// 3.35.0: Passwords' hotkey, and the jump keys while typed (and why
+    /// the last ones were refused).
+    passwords: Option<String>,
+    jump_keys: Option<String>,
+    jump_said: Option<String>,
     /// Settings › Browser's Confluence address while typed, and what the
     /// last one saved said (which search path, or why it was refused).
     confluence: Option<String>,
@@ -236,7 +241,7 @@ impl Form {
             "Show launcher",
             &mut self.menu,
             &cfg.menu_hotkey,
-            "Ctrl+Shift+Space · Alt+Space  (the main menu: Clipboard, Notes, Browser, the groups)",
+            "Ctrl+Shift+Space · Alt+Space  (the main menu; Space or this key again: jump keys)",
         ) {
             cfg.menu_hotkey = v.clone();
             commit_hotkey(e, |c| c.menu_hotkey = v);
@@ -326,7 +331,7 @@ impl Form {
             "Show Artifacts",
             &mut self.artifactory,
             &cfg.artifactory_hotkey,
-            "empty = off · Ctrl+Shift+a  (Artifactory's trash can under your alias)",
+            "empty = off  (Artifactory's trash can under your alias)",
             true,
         ) {
             cfg.artifactory_hotkey = v.clone();
@@ -337,12 +342,30 @@ impl Form {
             "Show Browser",
             &mut self.browser,
             &cfg.browser_hotkey,
-            "empty = off · Ctrl+Shift+b  (type, Enter: a Google search)",
+            "empty = off · Ctrl+Shift+a  (type, Enter: a Google search)",
             true,
         ) {
             cfg.browser_hotkey = v.clone();
             commit_hotkey(e, |c| c.browser_hotkey = v);
         }
+        if let Some(v) = hotkey_row_inner(
+            ui,
+            "Show Passwords",
+            &mut self.passwords,
+            &cfg.passwords_hotkey,
+            "empty = off · Ctrl+Shift+y  (Yoink's logins; needs the yoink CLI)",
+            true,
+        ) {
+            cfg.passwords_hotkey = v.clone();
+            commit_hotkey(e, |c| c.passwords_hotkey = v);
+        }
+        note(
+            ui,
+            "Ctrl+Shift+b, k and h are Ply's (it gives every Cmd chord a Ctrl+Shift twin) and \
+             Ctrl+Shift+h is the panel's tuck key, so Browser and Passwords default to \
+             Ctrl+Shift+a and Ctrl+Shift+y, and HTTP has none until you set one.",
+        );
+        self.jump_keys_row(ui, cfg, e);
         if let Some(v) = hotkey_row(
             ui,
             "Copy chord",
@@ -372,13 +395,100 @@ impl Form {
     }
 }
 
+impl Form {
+    /// The jump keys (3.35.0): `Space` on the main menu's empty search
+    /// shows them; each letter opens its entry. Changed ones are typed as
+    /// `name=letter`, comma-separated.
+    fn jump_keys_row(&mut self, ui: &mut Ui, cfg: &mut Config, e: &mut Edits) {
+        let current = jump_keys_text(&cfg.jump_keys);
+        ui.horizontal(|ui| {
+            label(ui, "Jump keys");
+            let mut text = self.jump_keys.clone().unwrap_or_else(|| current.clone());
+            let r = ui.add(
+                egui::TextEdit::singleline(&mut text)
+                    .hint_text("changed letters: dynamodb=y, s3=3")
+                    .desired_width(f32::INFINITY),
+            );
+            if r.changed() {
+                self.jump_keys = Some(text);
+            }
+            if r.lost_focus()
+                && let Some(t) = self.jump_keys.take()
+            {
+                match parse_jump_keys(&t) {
+                    Ok(map) => {
+                        self.jump_said = None;
+                        if map != cfg.jump_keys {
+                            cfg.jump_keys = map.clone();
+                            save(e, |c| c.jump_keys = map);
+                        }
+                    }
+                    Err(why) => self.jump_said = Some(why),
+                }
+            }
+        });
+        if let Some(why) = &self.jump_said {
+            note(ui, why.clone());
+        }
+        let letters = crate::sources::root::jump_letters(&cfg.jump_keys);
+        let table: Vec<String> = crate::sources::root::JUMPS
+            .iter()
+            .zip(letters)
+            .map(|(j, l)| match l {
+                Some(l) => format!("{l} {}", j.label),
+                None => format!("(none) {}", j.label),
+            })
+            .collect();
+        note(
+            ui,
+            format!(
+                "Space on the main menu with nothing typed (or the launcher's key again) shows \
+                 these; one letter opens it, Esc leaves. Names: {}. Now: {}.",
+                crate::sources::root::JUMPS
+                    .iter()
+                    .map(|j| j.name)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                table.join(" · ")
+            ),
+        );
+    }
+}
+
+/// `jump_keys` as the field shows it: `name=letter, …`.
+pub fn jump_keys_text(map: &std::collections::BTreeMap<String, String>) -> String {
+    map.iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The field's `name=letter, …`: every name a jump's, every letter one
+/// letter or digit.
+pub fn parse_jump_keys(text: &str) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let mut map = std::collections::BTreeMap::new();
+    for part in text.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let (name, letter) = part
+            .split_once('=')
+            .ok_or_else(|| format!("{part}: write name=letter"))?;
+        let name = name.trim().to_lowercase();
+        if !crate::sources::root::JUMPS.iter().any(|j| j.name == name) {
+            return Err(format!("{name}: not a jump (see the names below)"));
+        }
+        let l = crate::sources::root::jump_letter(letter)
+            .ok_or_else(|| format!("{name}: one letter or digit"))?;
+        map.insert(name, l.to_string());
+    }
+    Ok(map)
+}
+
 /// The Hotkeys section's last line: the keys inside the panel, spelled
 /// out (no ⌘ ⌃ ⇧ ⏎ glyphs: the user reads them as keys of their own).
 pub fn panel_keys_note() -> String {
     format!(
         "In the panel: {MOD_LABEL}p pin · {MOD_LABEL}s save as secret · {MOD_LABEL}n name · \
          {MOD_LABEL}1–9 assign slot · {MOD_LABEL}Backspace delete · {MOD_LABEL}, settings · Tab switch tabs · \
-         in the launcher: Enter or Right open, Left or Esc back · \
+         in the launcher: Enter or Right open, Left or Esc back, Space (nothing typed) jump keys · \
          in a reading view: {} expanded or compact (code search opens expanded, the rest compact) · \
          anywhere: {} tucks it away ({} again from any app, or the toggle hotkey, brings it back as it was)",
         crate::app::EXPAND_KEY,
@@ -946,4 +1056,23 @@ fn number_row(ui: &mut Ui, name: &str, value: &mut i64, min: i64, max: i64, hint
             .changed()
     })
     .inner
+}
+
+#[cfg(test)]
+mod jump_key_tests {
+    use super::*;
+
+    #[test]
+    fn the_jump_keys_field_reads_name_equals_letter() {
+        let m = parse_jump_keys(" DynamoDB=Y, s3 = 3 ,").unwrap();
+        assert_eq!(jump_keys_text(&m), "dynamodb=y, s3=3");
+        assert_eq!(parse_jump_keys("").unwrap().len(), 0);
+        assert!(
+            parse_jump_keys("nope=x")
+                .unwrap_err()
+                .contains("not a jump")
+        );
+        assert!(parse_jump_keys("s3=xy").unwrap_err().contains("one letter"));
+        assert!(parse_jump_keys("s3").is_err());
+    }
 }

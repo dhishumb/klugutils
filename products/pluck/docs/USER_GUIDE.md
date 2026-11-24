@@ -123,13 +123,16 @@ directly; `Ctrl+Shift+n` (**New note**) opens the [note editor](#notes).
 Since 3.22.0 ("i also think it would be a good time to maybe organize
 the dmenu a little since it is getting big. we should also maybe rename
 the items to more generic terms rather than products that i have") the
-main menu is seven rows, named by what they do, four of them groups:
+main menu is named by what each entry does, four of its rows groups;
+3.35.0 adds **Passwords** after Notes (when `yoink` is found), so it is
+eight rows, what the panel shows by default:
 
 ```
 ┌──────────────────────────────────────────────────────────┐
 │ Search                                                   │
 │ Clipboard      copy history                              │
 │ Notes          quick notes                               │
+│ Passwords      logins; Enter copies a password           │
 │ Browser        tabs, panes, search the web               │
 │ Code           repos, search code, ask, knowledge notes › │
 │ Data & cloud   cloud storage, databases, HTTP requests  › │
@@ -190,6 +193,46 @@ errors and version messages (`kludge cloud logout`, `needs Kludge
 - The first time 3.22.0 opens the main menu its footer says once: "The
   menu is grouped now: type to find anything, or Settings › Help for
   where things went."
+
+### Jump keys (3.35.0)
+
+"can each entry get a shortcut? ... it gets tedious sometimes to search"
+(the user). On the main menu (or a group) with nothing typed, press
+`Space`, or the launcher's key again (`Ctrl+Shift+Space` and, still
+holding `Ctrl+Shift`, `Space` once more). The list becomes the jump keys,
+each with its letter, and one letter opens that entry wherever it is:
+
+```
+b  Browser
+g  Google search          Browser
+w  Confluence search      Browser
+k  Passwords
+h  HTTP                   Data & cloud
+d  DynamoDB               Data & cloud › Cloud
+s  S3                     Data & cloud › Cloud
+r  Valkey                 Data & cloud › Cloud
+q  Databases              Data & cloud
+a  Ask                    Code
+c  Search code            Code
+e  Open editor            Code
+n  Notes
+x  Containers             Run
+p  Projects               Run
+o  Processes              System
+m  Windows                System
+f  Artifacts              Run
+```
+
+- An entry whose tool is not found has no letter (no `kludge`: no h, d,
+  s, r, q, a, c, e), and Confluence has one only once its search is set
+  up (Settings › Browser).
+- `g` and `w` open Browser with that engine's search first: type, then
+  `Enter`.
+- `Up`, `Down` and `Enter` work on the jump rows too; `Esc` leaves jump
+  mode (the menu stays). A space after typed text is a plain space.
+- Change a letter in Settings › Hotkeys › **Jump keys** (`jump_keys` in
+  config.json), as `name=letter`, comma-separated: `dynamodb=y, s3=3`.
+  A letter you give takes it from the entry that had it.
 
 `Ctrl+Shift+v` and `pluck show` still open straight into the Clipboard,
 with no root above it and no `Left back`: the everyday path has no extra
@@ -255,6 +298,54 @@ before 3.25.3 keeps your setting.
   room for all of them. Each view's Help lists them all.
 - Secrets are masked as before in both sizes: a multi-line secret is one
   masked block until `Ctrl+e`.
+
+## Passwords
+
+3.35.0 (plan `docs/plans/yoink-2.0.md`): Yoink, the password manager,
+from the panel. Passwords is on the main menu after Notes when the `yoink`
+CLI (Yoink 2.0.0 or later) is found on `PATH` or in `~/.local/bin`;
+`Ctrl+Shift+y` (**Show Passwords**) opens it straight away, and `k` is its
+jump key.
+
+```
+┌──────────────────────────────────────────────────────────┐
+│ Search Passwords                                         │
+│ ▸  New password…   length and symbols; Enter copies one  │
+│ GitHub             vgupta                     github.com │
+│ Work VPN           vikram.gupta         vpn.work.example │
+│ Visa card                                           card │
+│ Enter copy password   Ctrl+u copy username   Ctrl+o open site   Esc │
+└──────────────────────────────────────────────────────────┘
+```
+
+- **The list** is `yoink ls --json`, read once each time the panel opens
+  (no password is in it). Type to search titles, usernames, sites and
+  tags. Typing at the main menu finds a login by its title.
+- **`Enter`** copies the password (a card's number, a note's text) as a
+  secret: it is read from Yoink's output, never put on a command line or
+  in the log, never kept in your clipboard history, marked concealed and
+  transient so other clipboard tools skip it too, and taken off the
+  clipboard once pasted (with Paste on select), or after 30 seconds, as
+  a Clipboard secret is.
+- **`Ctrl+u`** copies the username, as a normal clip.
+- **`Ctrl+o`** opens the site in Browser (Ermine, else your default
+  browser), then puts the password on the clipboard for your own
+  `Cmd+v` (no paste keystroke: the focus is in the browser).
+- **New password…** asks the length and symbols in the search field
+  (`24`, `no symbols`, `32 no symbols`; 8 to 128, 20 with symbols when
+  nothing is typed): `Enter` runs `yoink gen` and copies the result as a
+  secret. **Save as login…** under it asks `title, username, URL` (the
+  last two can be left out) and runs `yoink gen --save`, which stores the
+  new password as a login and copies it.
+- **Locked** (Yoink exits 3: this Mac has no key for the vault, or the
+  Keychain would have to ask): the list is one row, "The vault is locked
+  · Enter unlocks it in a terminal". `Enter` runs `yoink store unlock` in
+  a terminal window (Plyterm first, as Containers' shells do), where the
+  Keychain can ask; the list is read again the next time the panel
+  opens.
+- A copy that fails after the panel hid (Yoink locked meanwhile, a
+  missing entry) is written to Pluck's log (`yoink: not copied: …`); the
+  panel does not reopen to say so.
 
 ## Browser
 
@@ -1846,6 +1937,8 @@ Clipboard only; on macOS `Cmd` works in place of `Ctrl` for them.
 | Type text       | At the main menu: its entries, then every source's matches, then `Search Google: …` |
 | `Enter` / `Right` | Open the highlighted entry or group (main menu), or group (a tree level); act on a search hit |
 | `Left`          | Up one level: an entry to its group, a group to the main menu (with an empty search field) |
+| `Space` (nothing typed) | Main menu or a group: jump keys; then a letter opens its entry, `Esc` leaves (3.35.0) |
+| `Enter` · `Ctrl+u` · `Ctrl+o` (a login) | Passwords: copy the password · copy the username · open the site, then copy the password (3.35.0) |
 | `Esc`           | The same; close at the main menu                                        |
 | `Enter` · `Shift+Enter` · `Ctrl+Enter` (Browser: New tab, a search, an address or a bookmark) | Open it in a new tab of Ermine · in a new pane beside the page · private |
 | `Enter` (Browser, Tabs) | Go to the tab or the pane                                       |
@@ -2136,8 +2229,25 @@ window still edits `config.json`; the daemon reads it when it starts.
 - **Show Artifacts** — off (empty) by default: straight into
   [Artifactory](#artifactory) (Run › Artifacts; `artifactory_hotkey`).
   Registered only when `/usr/bin/curl` is there (macOS).
-- **Show Browser** — off (empty) by default: straight into
-  [Browser](#browser), ready to type a search (`browser_hotkey`).
+- **Show Browser** — default `Ctrl+Shift+a` (3.35.0; off before):
+  straight into [Browser](#browser), ready to type a search
+  (`browser_hotkey`).
+- **Show Passwords** — default `Ctrl+Shift+y` (3.35.0): straight into
+  [Passwords](#passwords) (`passwords_hotkey`). Registered only when
+  `yoink` was found.
+- **Jump keys** — the letters of the main menu's [jump
+  keys](#jump-keys-3350) that you changed, as `name=letter, …`
+  (`jump_keys`); the note under it lists every name and the letters in
+  effect.
+- **Why not `Ctrl+Shift+b`, `k` and `h`** (3.35.0): Ply gives every
+  `Cmd` chord a `Ctrl+Shift` twin by default (`ctrl_shift_alias`:
+  `Ctrl+Shift+b` is its borders, `k` focus up, `h` focus left), and
+  `Ctrl+Shift+h` is the panel's tuck key. Of the `Ctrl+Shift` letters
+  only `a` and `y` are free in Ply, Ermine and Tatami, so Browser and
+  Passwords have those and Show HTTP stays off until you set it.
+  Upgrading from 3.34 or earlier fills these in once, only where the
+  field was empty and no other shortcut of yours has the chord; a field
+  you clear afterwards stays clear.
 - **Copy chord** — default `Ctrl+Shift+c`. Pluck sends the OS copy
   keystroke to the app you're in; plain `Ctrl+c` is deliberately not
   used because it is the interrupt key in terminals.
@@ -2342,7 +2452,10 @@ instead of *Always Allow*, it says so (the daemon would still be locked).
   store status --json` (with "Ply's saved state is locked: run `ply store
   unlock`" when it is), Kludge 7.1.0+ from `kludge db seal --check
   --json`, Issei 2.0.0+ from `issei doctor --json` (never `--apply`),
-  and Ermine 2.0.0+ from `ermine store status --json`. An older version
+  Ermine 2.0.0+ from `ermine store status --json`, and Yoink 2.0.0+
+  (3.35.0) from `yoink store status --json` (a vault this Mac cannot
+  open adds Yoink's line, naming `yoink store unlock`; `yoink store seal`
+  seals it now, and Yoink also seals at its start). An older version
   says what it needs (`needs Issei 2.0.0`). These are read-only calls.
 - **The Keychain item is gone** (a password reset, a new Mac with
   `~/.pluck` copied over): `pluck daemon stop`, then `pluck store

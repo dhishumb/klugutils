@@ -17,8 +17,9 @@ pluck ls                   # index, kind, age, preview
 ```
 
 Press **`Ctrl+Shift+v`** anywhere for the panel: type to filter, `Up`/`Down`, `Enter` pastes.
-Press **`Ctrl+Shift+Space`** for the launcher (Clipboard, Notes, Browser, and
-the Code, Data & cloud, Run and System groups), **`Ctrl+Shift+n`** to jot a note, and pipe lines into **`pluck
+Press **`Ctrl+Shift+Space`** for the launcher (Clipboard, Notes, Passwords,
+Browser, and the Code, Data & cloud, Run and System groups; `Space` there
+shows a jump key for every entry), **`Ctrl+Shift+n`** to jot a note, and pipe lines into **`pluck
 menu`** to pick one from a script, dmenu-style.
 
 ## How it works
@@ -37,7 +38,8 @@ short-lived clients that talk to it over a private Unix socket
   their own tab) and a one-line footer of keys.
 - **A launcher, too** — `Ctrl+Shift+Space` opens the panel one level up, on the
   main menu (3.22.0: grouped, named by what each entry does): **Clipboard**,
-  **Notes**, **Browser**, then **Code** (repos, search code, ask,
+  **Notes**, **Passwords** (3.35.0: Yoink's logins; `Enter` copies a
+  password as a self-clearing secret), **Browser**, then **Code** (repos, search code, ask,
   knowledge notes, open the editor), **Data & cloud** (cloud storage, databases, HTTP),
   **Run** (projects, containers, artifacts) and **System** (windows,
   processes, settings). Typing there searches everything at once, the old
@@ -456,7 +458,9 @@ command line.
 | Key | Where | Action |
 | --- | --- | --- |
 | `Ctrl+Shift+v` | anywhere | Toggle the panel (Clipboard); open behind another app: bring it back; tucked away: back as it was |
-| `Ctrl+Shift+Space` | anywhere | Open the launcher: Clipboard, Notes, Browser, Code, Data & cloud, Run, System |
+| `Ctrl+Shift+Space` | anywhere | Open the launcher: Clipboard, Notes, Passwords, Browser, Code, Data & cloud, Run, System; again (or `Space` with nothing typed): jump keys, one letter per entry |
+| `Ctrl+Shift+a` | anywhere | Open Browser directly (3.35.0 default) |
+| `Ctrl+Shift+y` | anywhere | Open Passwords directly, when `yoink` is installed (3.35.0) |
 | `Ctrl+Shift+p` | anywhere | Open Processes directly |
 | `Ctrl+Shift+n` | anywhere | New note (the panel as a note editor) |
 | `Ctrl+Shift+c` | anywhere | Copy in the current app |

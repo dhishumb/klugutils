@@ -1493,6 +1493,8 @@ pub struct BrowserSource {
     cli: Option<Arc<dyn Runner>>,
     start: Arc<dyn Starter>,
     engines: Vec<Engine>,
+    /// The jump keys' engine (3.35.0, `prefer_engine`), by index.
+    prefer: Option<usize>,
     /// Whether Ermine answers: None until a probe or a call said.
     running: Option<bool>,
     /// Asked on `on_open` (a socket connect, never a process).
@@ -1585,6 +1587,7 @@ impl BrowserSource {
             running: None,
             probe,
             probed: false,
+            prefer: None,
             tabs: Load::Idle,
             bookmarks: Load::Idle,
             features: Arc::new(Mutex::new(None)),
@@ -1617,6 +1620,25 @@ impl BrowserSource {
         self.bookmarks = Load::Idle;
         self.tabs = Load::Idle;
         self.probed = false;
+        self.prefer = None;
+    }
+
+    /// Whether an engine of this name is set up (3.35.0: the jump keys'
+    /// Google and Confluence).
+    pub fn has_engine(&self, name: &str) -> bool {
+        self.engines
+            .iter()
+            .any(|e| e.name.eq_ignore_ascii_case(name))
+    }
+
+    /// The jump keys' engine (3.35.0): its search row first at the top,
+    /// and the field says so. None: as before. Dropped on the next show.
+    pub fn prefer_engine(&mut self, name: Option<&str>) {
+        self.prefer = name.and_then(|n| {
+            self.engines
+                .iter()
+                .position(|e| e.name.eq_ignore_ascii_case(n))
+        });
     }
 
     /// Config `browser_engines` changed.
@@ -1735,6 +1757,9 @@ impl BrowserSource {
 
     /// The search field's hint at the top (3.28.0): what typing finds.
     pub fn search_hint(&self) -> String {
+        if let Some(e) = self.prefer.and_then(|i| self.engines.get(i)) {
+            return format!("Search {}: type, then Enter", e.name);
+        }
         if self.installed() {
             TOP_HINT.into()
         } else {
@@ -2081,8 +2106,13 @@ impl BrowserSource {
             return prs.iter().map(|p| self.pr_row(p, now, false)).collect();
         }
         let t = Typed::new(q);
+        // 3.35.0: a jump key's engine, before anything else.
+        let prefer = self.prefer.filter(|&i| i < self.engines.len());
+        let mut out: Vec<Row> = prefer
+            .map(|i| self.engine_row(i, q).into_iter().collect())
+            .unwrap_or_default();
         // 3.26.0: a Jira key or `@person` first.
-        let mut out = self.jira_rows(q);
+        out.extend(self.jira_rows(q));
         if looks_url(q) && !is_jump_label(q) {
             out.push(self.node(&format!("Open: {q}"), self.open_hint(), OPEN_ID, None));
         }
@@ -2116,7 +2146,7 @@ impl BrowserSource {
             let more = format!("{} more in Pull requests", prs.len() - TOP_PRS_MAX);
             out.push(self.dim(&more, MORE_PRS_ID));
         }
-        for i in 0..self.engines.len() {
+        for i in (0..self.engines.len()).filter(|&i| Some(i) != prefer) {
             out.extend(self.engine_row(i, q));
         }
         out

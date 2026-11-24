@@ -6,6 +6,7 @@
 //! ```text
 //! Clipboard          copy history
 //! Notes              quick notes
+//! Passwords          logins, generate one        (3.35.0, when `yoink` is found)
 //! Browser            tabs, panes, search the web
 //! Code             › repos, search code, ask, knowledge notes, open the editor
 //! Data & cloud     › cloud storage, databases, HTTP requests
@@ -21,6 +22,8 @@
 //! and a group with none is hidden. Each entry has aliases (the product
 //! names and obvious synonyms): a root search that matches one shows the
 //! entry with the alias dim after it (`Cloud · kludge`).
+
+use std::collections::BTreeMap;
 
 use super::{Registry, SourceId};
 use crate::app::Row;
@@ -65,6 +68,7 @@ pub enum Target {
 pub enum EntryId {
     Clipboard,
     Notes,
+    Passwords,
     Browser,
     Repos,
     SearchCode,
@@ -122,8 +126,11 @@ const fn entry(
     }
 }
 
-/// The entries at the root, before the groups.
-pub const DIRECT: [Entry; 3] = [
+/// The entries at the root, before the groups. 3.35.0 (plan
+/// `docs/plans/yoink-2.0.md`, Design 9): Passwords after Notes, so the
+/// root is 8 rows, what `panel_rows = 8` shows (a pending `pluck menu`
+/// makes a ninth, which scrolls).
+pub const DIRECT: [Entry; 4] = [
     entry(
         EntryId::Clipboard,
         "Clipboard",
@@ -137,6 +144,13 @@ pub const DIRECT: [Entry; 3] = [
         "quick notes",
         &[],
         Target::Source(SourceId::Notes),
+    ),
+    entry(
+        EntryId::Passwords,
+        "Passwords",
+        "logins; Enter copies a password",
+        &["yoink", "password", "login", "vault", "generate"],
+        Target::Source(SourceId::Passwords),
     ),
     entry(
         EntryId::Browser,
@@ -475,4 +489,229 @@ pub fn group_len_on_show(found: impl Fn(SourceId) -> bool, g: GroupId) -> usize 
             Target::Source(id) | Target::At(id, _) => found(id),
         })
         .count()
+}
+
+/// What a jump does once its entry is open (3.35.0).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Then {
+    /// Nothing more.
+    Open,
+    /// Open the entry's child of this label (Cloud › DynamoDB).
+    Child(&'static str),
+    /// Browser, its search with this engine first (`Search Google: …`).
+    Engine(&'static str),
+}
+
+/// A jump key (3.35.0, plan `docs/plans/yoink-2.0.md`, Design 9b): "can
+/// each entry get a shortcut? ... it gets tedious sometimes to search"
+/// (the user). `Space` on an empty search of the main menu lists these,
+/// each with its letter; the letter opens it, at any depth.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Jump {
+    /// Its key in `jump_keys` (config.json).
+    pub name: &'static str,
+    pub letter: char,
+    pub label: &'static str,
+    pub entry: EntryId,
+    pub then: Then,
+}
+
+const fn jump(
+    name: &'static str,
+    letter: char,
+    label: &'static str,
+    entry: EntryId,
+    then: Then,
+) -> Jump {
+    Jump {
+        name,
+        letter,
+        label,
+        entry,
+        then,
+    }
+}
+
+/// The jump keys, one flat table (Design 9b's letters).
+pub const JUMPS: [Jump; 18] = [
+    jump("browser", 'b', "Browser", EntryId::Browser, Then::Open),
+    jump(
+        "google",
+        'g',
+        "Google search",
+        EntryId::Browser,
+        Then::Engine("Google"),
+    ),
+    jump(
+        "confluence",
+        'w',
+        "Confluence search",
+        EntryId::Browser,
+        Then::Engine("Confluence"),
+    ),
+    jump(
+        "passwords",
+        'k',
+        "Passwords",
+        EntryId::Passwords,
+        Then::Open,
+    ),
+    jump("http", 'h', "HTTP", EntryId::Http, Then::Open),
+    jump(
+        "dynamodb",
+        'd',
+        "DynamoDB",
+        EntryId::Cloud,
+        Then::Child("DynamoDB"),
+    ),
+    jump("s3", 's', "S3", EntryId::Cloud, Then::Child("S3")),
+    jump(
+        "valkey",
+        'r',
+        "Valkey",
+        EntryId::Cloud,
+        Then::Child("Valkey"),
+    ),
+    jump(
+        "databases",
+        'q',
+        "Databases",
+        EntryId::Databases,
+        Then::Open,
+    ),
+    jump("ask", 'a', "Ask", EntryId::Ask, Then::Open),
+    jump("code", 'c', "Search code", EntryId::SearchCode, Then::Open),
+    jump(
+        "editor",
+        'e',
+        "Open editor",
+        EntryId::OpenEditor,
+        Then::Open,
+    ),
+    jump("notes", 'n', "Notes", EntryId::Notes, Then::Open),
+    jump(
+        "containers",
+        'x',
+        "Containers",
+        EntryId::Containers,
+        Then::Open,
+    ),
+    jump("projects", 'p', "Projects", EntryId::Projects, Then::Open),
+    jump(
+        "processes",
+        'o',
+        "Processes",
+        EntryId::Processes,
+        Then::Open,
+    ),
+    jump("windows", 'm', "Windows", EntryId::Windows, Then::Open),
+    jump(
+        "artifacts",
+        'f',
+        "Artifacts",
+        EntryId::Artifacts,
+        Then::Open,
+    ),
+];
+
+/// A letter `jump_keys` may give: one lowercase ASCII letter or digit.
+pub fn jump_letter(v: &str) -> Option<char> {
+    let mut c = v.trim().chars();
+    match (c.next(), c.next()) {
+        (Some(l), None) if l.is_ascii_alphanumeric() => Some(l.to_ascii_lowercase()),
+        _ => None,
+    }
+}
+
+/// Each jump's letter, by `JUMPS` index: a `jump_keys` override first,
+/// then the table's letter unless an override took it. None: no letter.
+pub fn jump_letters(overrides: &BTreeMap<String, String>) -> Vec<Option<char>> {
+    let set: Vec<Option<char>> = JUMPS
+        .iter()
+        .map(|j| overrides.get(j.name).and_then(|v| jump_letter(v)))
+        .collect();
+    let taken: Vec<char> = set.iter().flatten().copied().collect();
+    JUMPS
+        .iter()
+        .zip(&set)
+        .map(|(j, o)| match o {
+            Some(c) => Some(*c),
+            None if taken.contains(&j.letter) => None,
+            None => Some(j.letter),
+        })
+        .collect()
+}
+
+/// Whether `j` can be opened: its entry is present, and for an engine
+/// jump the Browser has that engine (Confluence once it is set up).
+fn jump_present(reg: &Registry, j: &Jump) -> bool {
+    present(reg, entry_of(j.entry).target)
+        && match j.then {
+            Then::Engine(name) => reg.browser.as_ref().is_some_and(|b| b.has_engine(name)),
+            Then::Open | Then::Child(_) => true,
+        }
+}
+
+/// The jumps shown in jump mode: (letter, `JUMPS` index) of each present
+/// one with a letter, in table order.
+pub fn jumps(reg: &Registry, overrides: &BTreeMap<String, String>) -> Vec<(char, usize)> {
+    jump_letters(overrides)
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, l)| Some((l?, i)))
+        .filter(|&(_, i)| jump_present(reg, &JUMPS[i]))
+        .collect()
+}
+
+/// Where a jump goes, for its row's hint: `Data & cloud › Cloud`.
+pub fn jump_place(j: &Jump) -> String {
+    let e = entry_of(j.entry);
+    match group_holding(j.entry) {
+        Some(g) if j.label != e.label => format!("{} › {}", group_of(g).label, e.label),
+        Some(g) => group_of(g).label.to_string(),
+        None if j.label != e.label => e.label.to_string(),
+        None => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod jump_tests {
+    use super::*;
+
+    #[test]
+    fn the_table_has_one_letter_each_and_names_once() {
+        let mut letters: Vec<char> = JUMPS.iter().map(|j| j.letter).collect();
+        letters.sort_unstable();
+        letters.dedup();
+        assert_eq!(letters.len(), JUMPS.len(), "no letter twice");
+        let mut names: Vec<&str> = JUMPS.iter().map(|j| j.name).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), JUMPS.len());
+    }
+
+    #[test]
+    fn an_override_takes_its_letter_from_whoever_had_it() {
+        let none = BTreeMap::new();
+        let d = jump_letters(&none);
+        let at = |n: &str| JUMPS.iter().position(|j| j.name == n).unwrap();
+        assert_eq!(d[at("dynamodb")], Some('d'));
+        // DynamoDB on y; S3 on d: DynamoDB keeps y, S3 d, nobody loses.
+        let o: BTreeMap<String, String> =
+            [("dynamodb".into(), "Y".into()), ("s3".into(), "d".into())].into();
+        let l = jump_letters(&o);
+        assert_eq!(l[at("dynamodb")], Some('y'));
+        assert_eq!(l[at("s3")], Some('d'));
+        // HTTP on b: Browser has none now.
+        let o: BTreeMap<String, String> = [("http".into(), "b".into())].into();
+        let l = jump_letters(&o);
+        assert_eq!(l[at("http")], Some('b'));
+        assert_eq!(l[at("browser")], None);
+        // Not a letter: ignored.
+        let o: BTreeMap<String, String> = [("http".into(), "hh".into())].into();
+        assert_eq!(jump_letters(&o)[at("http")], Some('h'));
+        assert_eq!(jump_place(&JUMPS[at("dynamodb")]), "Data & cloud › Cloud");
+        assert_eq!(jump_place(&JUMPS[at("browser")]), "");
+        assert_eq!(jump_place(&JUMPS[at("google")]), "Browser");
+    }
 }

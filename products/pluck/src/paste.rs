@@ -99,19 +99,38 @@ pub fn copy_text(text: &str, history: bool) -> Result<(), String> {
             .map_err(|e| format!("clipboard write: {e:?}"));
     }
     store::suppress_capture_of(Fingerprint::Text(text.to_string()));
-    // Marked concealed (nspasteboard.org: other clipboard managers skip
-    // it) and with Pluck's own type, which every Pluck daemon skips.
-    ctx.set(vec![
-        ClipboardContent::Text(text.to_string()),
-        ClipboardContent::Other("org.nspasteboard.ConcealedType".into(), Vec::new()),
-        ClipboardContent::Other(store::NO_HISTORY_TYPE.into(), Vec::new()),
-    ])
-    .map_err(|e| format!("clipboard write: {e:?}"))
+    ctx.set(secret_contents(text))
+        .map_err(|e| format!("clipboard write: {e:?}"))
+}
+
+/// The pasteboard types a secret is written with, beside its text
+/// (nspasteboard.org): concealed (do not show or record it) and transient
+/// (do not keep it), which other clipboard managers honour, and Pluck's
+/// own type, which every Pluck daemon skips whatever its settings say.
+/// 3.35.0: `paste_secret` and `copy_secret` (Passwords) use them too, as
+/// `copy_text(_, false)` already did (it gains the transient type).
+pub const SECRET_TYPES: [&str; 3] = [
+    "org.nspasteboard.ConcealedType",
+    "org.nspasteboard.TransientType",
+    store::NO_HISTORY_TYPE,
+];
+
+/// `text` and the empty `SECRET_TYPES` markers, for one clipboard write.
+pub fn secret_contents(text: &str) -> Vec<ClipboardContent> {
+    let mut v = vec![ClipboardContent::Text(text.to_string())];
+    v.extend(
+        SECRET_TYPES
+            .iter()
+            .map(|t| ClipboardContent::Other((*t).to_string(), Vec::new())),
+    );
+    v
 }
 
 /// How long a secret stays on the clipboard waiting for the user's own
 /// ⌘v when the paste keystroke is not synthesized.
-const SECRET_LINGER: Duration = Duration::from_secs(30);
+pub const SECRET_LINGER: Duration = Duration::from_secs(30);
+/// How often a lingering secret checks whether the clipboard changed.
+const SECRET_TICK: Duration = Duration::from_millis(500);
 
 /// The caller hides the panel (a viewport command, applied after the
 /// current frame) and calls this on a worker thread. With `restore_focus`
@@ -177,33 +196,98 @@ pub fn paste_secret(value: String, restore_focus: bool) {
             return;
         }
     };
-    let previous = ctx.get_text().ok().filter(|t| !t.is_empty());
+    let paste = || synthesize_paste();
+    let paste: Option<&dyn Fn() -> Result<(), String>> = synth.then_some(&paste);
+    hold_secret(&ctx, &value, paste, SECRET_LINGER, SECRET_TICK);
+}
 
-    store::suppress_capture_of(Fingerprint::Text(value.clone()));
-    if let Err(e) = ctx.set_text(value.clone()) {
-        say!("clipboard set_text failed: {e:?}");
+/// A secret put on the clipboard for the user's own paste, with no focus
+/// hand-back and no keystroke (3.35.0: Passwords' Open site, where the
+/// focus is in the browser, maybe in its address bar). As `paste_secret`
+/// without the keystroke: never in history, gone after `SECRET_LINGER` or
+/// once something else is copied.
+pub fn copy_secret(value: String) {
+    if store::isolated() {
+        say!("isolated; not writing the system clipboard");
         return;
     }
-    if synth {
-        thread::sleep(Duration::from_millis(20));
-        if let Err(e) = synthesize_paste() {
-            say!("paste synth failed ({e}); secret is on the clipboard for 5 s");
-            thread::sleep(Duration::from_millis(5000));
-        } else {
-            // Give the target app time to read the pasteboard.
-            thread::sleep(Duration::from_millis(500));
+    match ClipboardContext::new() {
+        Ok(ctx) => hold_secret(&ctx, &value, None, SECRET_LINGER, SECRET_TICK),
+        Err(e) => say!("clipboard ctx init failed: {e:?}"),
+    }
+}
+
+/// Where a secret is held: the system clipboard, or a fake in tests.
+pub(crate) trait Board {
+    fn text(&self) -> Option<String>;
+    /// Plain text (the clip that was there before, put back).
+    fn put(&self, text: &str) -> Result<(), String>;
+    /// A secret: the text with `SECRET_TYPES`.
+    fn put_secret(&self, text: &str) -> Result<(), String>;
+    fn clear(&self);
+}
+
+impl Board for ClipboardContext {
+    fn text(&self) -> Option<String> {
+        self.get_text().ok()
+    }
+    fn put(&self, text: &str) -> Result<(), String> {
+        self.set_text(text.to_string())
+            .map_err(|e| format!("clipboard set_text failed: {e:?}"))
+    }
+    fn put_secret(&self, text: &str) -> Result<(), String> {
+        self.set(secret_contents(text))
+            .map_err(|e| format!("clipboard write failed: {e:?}"))
+    }
+    fn clear(&self) {
+        let _ = Clipboard::clear(self);
+    }
+}
+
+/// `paste_secret`'s hold, on `board`: capture of `value` suppressed (the
+/// watcher skips it, so history never has it), the value put with
+/// `SECRET_TYPES` (other clipboard tools skip it too), then either
+/// `paste` sent and the board restored once the target took it, or (no
+/// `paste`) the value left for the user's own paste until the board
+/// changes or `linger` passes (checked every `tick`). Restored means the
+/// text that was there before (its capture suppressed too), or cleared.
+pub(crate) fn hold_secret(
+    board: &dyn Board,
+    value: &str,
+    paste: Option<&dyn Fn() -> Result<(), String>>,
+    linger: Duration,
+    tick: Duration,
+) {
+    let previous = board.text().filter(|t| !t.is_empty());
+
+    store::suppress_capture_of(Fingerprint::Text(value.to_string()));
+    if let Err(e) = board.put_secret(value) {
+        say!("{e}");
+        return;
+    }
+    match paste {
+        Some(paste) => {
+            thread::sleep(Duration::from_millis(20));
+            if let Err(e) = paste() {
+                say!("paste synth failed ({e}); secret is on the clipboard for 5 s");
+                thread::sleep(Duration::from_millis(5000));
+            } else {
+                // Give the target app time to read the pasteboard.
+                thread::sleep(Duration::from_millis(500));
+            }
         }
-    } else {
-        say!(
-            "secret on the clipboard; paste with Cmd/Ctrl+v (cleared after {} s)",
-            SECRET_LINGER.as_secs()
-        );
-        let deadline = std::time::Instant::now() + SECRET_LINGER;
-        while std::time::Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(500));
-            if ctx.get_text().ok().as_deref() != Some(value.as_str()) {
-                // The user copied something else; nothing of ours is left.
-                return;
+        None => {
+            say!(
+                "secret on the clipboard; paste with Cmd/Ctrl+v (cleared after {} s)",
+                linger.as_secs()
+            );
+            let deadline = std::time::Instant::now() + linger;
+            while std::time::Instant::now() < deadline {
+                thread::sleep(tick);
+                if board.text().as_deref() != Some(value) {
+                    // The user copied something else; nothing of ours is left.
+                    return;
+                }
             }
         }
     }
@@ -211,11 +295,9 @@ pub fn paste_secret(value: String, restore_focus: bool) {
         Some(prev) => {
             // Already in history; don't let it bubble to the front again.
             store::suppress_capture_of(Fingerprint::Text(prev.clone()));
-            let _ = ctx.set_text(prev);
+            let _ = board.put(&prev);
         }
-        None => {
-            let _ = ctx.clear();
-        }
+        None => board.clear(),
     }
     say!("secret removed from the system clipboard");
 }
@@ -297,6 +379,129 @@ fn synthesize_chord(letter: char) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::sync::Mutex;
+
+    /// A clipboard in memory: what each write put, whether the capture
+    /// would have skipped it right then (never in history), and whether it
+    /// carried `SECRET_TYPES` (other clipboard tools skip it).
+    #[derive(Default)]
+    struct FakeBoard {
+        now: Mutex<Option<String>>,
+        puts: Mutex<Vec<(String, bool, bool)>>,
+    }
+
+    impl FakeBoard {
+        fn write(&self, text: &str, secret: bool) -> Result<(), String> {
+            self.puts.lock().unwrap().push((
+                text.to_string(),
+                store::capture_skips_text(text),
+                secret,
+            ));
+            *self.now.lock().unwrap() = Some(text.to_string());
+            Ok(())
+        }
+    }
+
+    impl Board for FakeBoard {
+        fn text(&self) -> Option<String> {
+            self.now.lock().unwrap().clone()
+        }
+        fn put(&self, text: &str) -> Result<(), String> {
+            self.write(text, false)
+        }
+        fn put_secret(&self, text: &str) -> Result<(), String> {
+            self.write(text, true)
+        }
+        fn clear(&self) {
+            *self.now.lock().unwrap() = None;
+        }
+    }
+
+    const TICK: Duration = Duration::from_millis(5);
+
+    /// 3.35.0: a secret goes out as its text plus the concealed, transient
+    /// and no-history types, each empty, and Pluck's own capture skips a
+    /// payload with any of them.
+    #[test]
+    fn a_secret_write_carries_the_concealed_transient_and_no_history_types() {
+        let c = secret_contents("pw");
+        assert!(matches!(&c[0], ClipboardContent::Text(t) if t == "pw"));
+        let others: Vec<&str> = c[1..]
+            .iter()
+            .map(|x| match x {
+                ClipboardContent::Other(t, data) => {
+                    assert!(data.is_empty(), "markers carry nothing");
+                    t.as_str()
+                }
+                _ => panic!("only markers after the text"),
+            })
+            .collect();
+        assert_eq!(
+            others,
+            [
+                "org.nspasteboard.ConcealedType",
+                "org.nspasteboard.TransientType",
+                store::NO_HISTORY_TYPE
+            ]
+        );
+        assert!(others.iter().all(|t| store::is_sensitive_type(t, true)));
+        assert!(store::is_sensitive_type(store::NO_HISTORY_TYPE, false));
+    }
+
+    /// One test: the suppression slot is process-wide.
+    #[test]
+    fn a_held_secret_never_reaches_history_and_leaves_after_its_linger() {
+        // No keystroke: it waits `linger`, then the old text comes back.
+        let b = FakeBoard::default();
+        *b.now.lock().unwrap() = Some("old clip".into());
+        let t = std::time::Instant::now();
+        hold_secret(&b, "s3cret!", None, Duration::from_millis(80), TICK);
+        assert!(
+            t.elapsed() >= Duration::from_millis(80),
+            "the clear timer ran"
+        );
+        assert_eq!(
+            *b.puts.lock().unwrap(),
+            [
+                ("s3cret!".to_string(), true, true),
+                ("old clip".to_string(), true, false)
+            ],
+            "the secret (concealed) and the restored clip (plain): both skipped by \
+             the capture"
+        );
+        assert_eq!(b.text().as_deref(), Some("old clip"));
+
+        // Nothing there before: cleared.
+        let b = FakeBoard::default();
+        hold_secret(&b, "s3cret!", None, Duration::from_millis(30), TICK);
+        assert_eq!(b.text(), None);
+
+        // The user copies something else meanwhile: left alone.
+        let b = std::sync::Arc::new(FakeBoard::default());
+        let b2 = b.clone();
+        let copier = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            *b2.now.lock().unwrap() = Some("their own".into());
+        });
+        hold_secret(b.as_ref(), "s3cret!", None, Duration::from_secs(5), TICK);
+        copier.join().unwrap();
+        assert_eq!(b.text().as_deref(), Some("their own"));
+
+        // With the keystroke: pasted, then restored at once.
+        let b = FakeBoard::default();
+        *b.now.lock().unwrap() = Some("old clip".into());
+        let pasted = std::cell::Cell::new(false);
+        let paste = || {
+            pasted.set(true);
+            Ok(())
+        };
+        hold_secret(&b, "s3cret!", Some(&paste), SECRET_LINGER, TICK);
+        assert!(pasted.get());
+        assert!(b.puts.lock().unwrap()[0].2, "pasted concealed too");
+        assert_eq!(b.text().as_deref(), Some("old clip"));
+        assert_eq!(SECRET_LINGER, Duration::from_secs(30));
+    }
 
     /// `put_on_clipboard` suppresses the image as clipboard-rs will hand it
     /// back to the watcher: decoded, re-encoded as RGBA PNG. That only works

@@ -528,7 +528,7 @@ fn create(rotate: bool) -> Result<(), Fail> {
     println!();
     println!("{said}");
     println!(
-        "Kludge, Issei, Ply and Ermine seal at their next start, or now with: {}.",
+        "Kludge, Issei, Ply, Ermine and Yoink seal at their next start, or now with: {}.",
         PRODUCTS
             .iter()
             .map(|(_, _, cmd)| *cmd)
@@ -579,6 +579,8 @@ const PRODUCTS: &[(&str, &str, &str)] = &[
     ("issei", "Issei", "issei store seal"),
     ("ply", "Ply", "ply store seal"),
     ("ermine", "Ermine", "ermine store seal"),
+    // 3.35.0: Yoink 2.0.0.
+    ("yoink", "Yoink", YOINK_SEAL),
 ];
 
 /// One installed product's seal, in words.
@@ -590,15 +592,22 @@ struct ProductSeal {
 }
 
 fn product_seals() -> Vec<ProductSeal> {
-    let mut out = Vec::new();
-    for (bin, name, _) in PRODUCTS {
-        let home = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf());
-        let Some(found) = crate::sources::cli::find_binary(
+    let home = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf());
+    product_seals_with(|bin| {
+        crate::sources::cli::find_binary(
             bin,
             std::env::var_os("PATH").as_deref(),
             home.as_deref(),
             crate::command::is_executable,
-        ) else {
+        )
+    })
+}
+
+/// `product_seals` with the binaries `find` finds (tests: a fixture).
+fn product_seals_with(find: impl Fn(&str) -> Option<PathBuf>) -> Vec<ProductSeal> {
+    let mut out = Vec::new();
+    for (bin, name, _) in PRODUCTS {
+        let Some(found) = find(bin) else {
             continue;
         };
         let t = std::time::Duration::from_secs(10);
@@ -612,6 +621,9 @@ fn product_seals() -> Vec<ProductSeal> {
                 crate::command::run(&found, &["doctor", "--json"], t)
             }),
             "ply" => ply_seal_word(&said, || {
+                crate::command::run(&found, &["store", "status", "--json"], t)
+            }),
+            "yoink" => yoink_seal_word(&said, || {
                 crate::command::run(&found, &["store", "status", "--json"], t)
             }),
             _ => ermine_seal_word(&said, || {
@@ -660,6 +672,58 @@ pub fn ermine_seal_word(version: &str, status: impl FnOnce() -> Said) -> String 
         Ok(v) => shared_words(&v, "ermine store seal"),
         Err(_) => "unknown".into(),
     }
+}
+
+/// The first Yoink with a store (2.0.0: SQLCipher, `store status --json`).
+pub const YOINK_STORE: (u32, u32, u32) = (2, 0, 0);
+/// What seals Yoink's key now.
+pub const YOINK_SEAL: &str = "yoink store seal";
+/// `store status --json`'s `key` when the vault cannot be opened here.
+const YOINK_KEY_CLOSED: [&str; 4] = ["missing", "mismatch", "locked", "error"];
+
+/// Yoink 2.0.0+: `yoink store status --json` is Ermine's shape (`{store,
+/// exists, encrypted, cipher, service, account, keystore, key, error,
+/// entries, key_file, legacy, data_dir, recovery, recipient, sealed_to,
+/// blob}`); `recovery` (the shared word, `sealed_to` and `blob` beside
+/// it; an object in the shared shape is read too) gives the words. A key
+/// that does not open the vault here (`key` missing, mismatch, locked or
+/// error; the call still exits 0) adds Yoink's `error` line, which names
+/// `yoink store unlock`; a call that exits 3 is that line alone.
+pub fn yoink_seal_word(version: &str, status: impl FnOnce() -> Said) -> String {
+    if parse_version(version).is_none_or(|v| v < YOINK_STORE) {
+        return crate::sources::passwords::NEEDS_NEWER.into();
+    }
+    let out = match status() {
+        Ok(out) => out,
+        Err(crate::command::Failure::Exit(e)) => {
+            return e
+                .lines()
+                .map(str::trim)
+                .find(|l| l.starts_with("yoink:"))
+                .map(str::to_string)
+                .unwrap_or_else(|| "unknown (yoink store status --json failed)".into());
+        }
+        Err(_) => return "unknown (yoink store status --json failed)".into(),
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(out.trim()) else {
+        return "unknown".into();
+    };
+    let word = match v.get("recovery") {
+        Some(r @ serde_json::Value::Object(_)) => shared_words(r, YOINK_SEAL),
+        Some(serde_json::Value::String(_)) => shared_words(&v, YOINK_SEAL),
+        _ => "unknown".into(),
+    };
+    let key = v.get("key").and_then(|k| k.as_str()).unwrap_or("");
+    if !YOINK_KEY_CLOSED.contains(&key) {
+        return word;
+    }
+    let why = v
+        .get("error")
+        .and_then(|e| e.as_str())
+        .filter(|e| !e.trim().is_empty())
+        .map(|e| format!("yoink: {}", e.trim_start_matches("yoink: ")))
+        .unwrap_or_else(|| format!("the vault key is {key}: run `yoink store unlock`"));
+    format!("{word}; {why}")
 }
 
 /// The daemon's store, when it did not open (its doctor's line).
@@ -1061,6 +1125,78 @@ mod tests {
     use super::*;
 
     use crate::command::Failure;
+
+    #[test]
+    fn yoink_status_needs_200_and_reads_either_recovery_shape() {
+        let never = || -> Said { panic!("must not run below 2.0.0") };
+        assert_eq!(yoink_seal_word("yoink 1.2.0", never), "needs Yoink 2.0.0");
+        assert_eq!(yoink_seal_word("", never), "needs Yoink 2.0.0");
+        // Issei's shape: the word with sealed_to and blob beside it.
+        let flat = r#"{"store":"/x/vault.db","exists":true,"encrypted":true,"account":"db-key","key":{},"entries":3,"recovery":"sealed","sealed_to":"age1x","blob":"/x/db-key.age"}"#;
+        assert_eq!(
+            yoink_seal_word("yoink 2.0.0", || Ok(flat.into())),
+            "sealed to the current key"
+        );
+        // The shared shape as its own object.
+        let nested = r#"{"store":"/x/vault.db","recovery":{"recovery":"stale","recipient":"age1y","sealed_to":"age1x","blob":"/x/db-key.age"}}"#;
+        assert_eq!(
+            yoink_seal_word("yoink 2.1.0", || Ok(nested.into())),
+            "sealed to an older key; run `yoink store seal`"
+        );
+        // 2.0.0 as built: locked still answers (exit 0), saying so in
+        // key and error (measured against the real binary, 2026-11-23).
+        let locked_status = r#"{"account":"db-key-b05e9989ec53","blob":null,"cipher":null,"encrypted":true,"entries":null,"error":"this build of yoink is not yet allowed to read the vault key from the Keychain (account db-key-b05e9989ec53); run once in a terminal: yoink store unlock","exists":true,"key":"locked","recovery":"none","sealed_to":null}"#;
+        assert_eq!(
+            yoink_seal_word("yoink 2.0.0", || Ok(locked_status.into())),
+            "unknown (no recovery key); yoink: this build of yoink is not yet allowed to read \
+             the vault key from the Keychain (account db-key-b05e9989ec53); run once in a \
+             terminal: yoink store unlock"
+        );
+        let missing = r#"{"key":"missing","error":null,"recovery":"none"}"#;
+        assert!(
+            yoink_seal_word("yoink 2.0.0", || Ok(missing.into()))
+                .ends_with("the vault key is missing: run `yoink store unlock`")
+        );
+        // Locked (exit 3): Yoink's line, naming the unlock.
+        let locked = "yoink: the vault is locked: ...; run in a terminal: yoink store unlock\n";
+        assert!(
+            yoink_seal_word("yoink 2.0.0", || Err(Failure::Exit(locked.into())))
+                .contains("yoink store unlock")
+        );
+        assert_eq!(
+            yoink_seal_word("yoink 2.0.0", || Err(Failure::TimedOut)),
+            "unknown (yoink store status --json failed)"
+        );
+    }
+
+    /// `pluck recovery status` lists Yoink: the fixture as the only tool
+    /// found (nothing real runs).
+    #[cfg(unix)]
+    #[test]
+    fn recovery_status_lists_yoink_from_its_store_status() {
+        assert!(
+            PRODUCTS
+                .iter()
+                .any(|(b, n, _)| *b == "yoink" && *n == "Yoink")
+        );
+        let bin = crate::sources::passwords::fixture::yoink("recovery-yoink", false);
+        let found = bin.clone();
+        let seals = product_seals_with(|b| (b == "yoink").then(|| found.clone()));
+        assert_eq!(seals.len(), 1);
+        assert_eq!(seals[0].name, "Yoink");
+        assert_eq!(seals[0].version.as_deref(), Some("2.0.0"));
+        assert_eq!(seals[0].word, "sealed to the current key");
+        // Locked: the line that names the unlock.
+        std::fs::write(bin.parent().unwrap().join("locked"), "").unwrap();
+        let found = bin.clone();
+        let seals = product_seals_with(|b| (b == "yoink").then(|| found.clone()));
+        assert!(
+            seals[0].word.contains("yoink store unlock"),
+            "{}",
+            seals[0].word
+        );
+        let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    }
 
     #[test]
     fn kludge_status_needs_710_and_reads_the_shared_shape() {

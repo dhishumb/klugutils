@@ -146,9 +146,22 @@ pub struct Config {
     /// can re-register when the binary moves (e.g. ~/.cargo/bin → /Applications).
     pub autostart_path: String,
     /// Opens the panel straight into Browser (3.22.0), on its first
-    /// search row. Empty (the default) means off, and a blank value stays
-    /// blank.
+    /// search row. 3.35.0: `SHORTCUT_DEFAULTS`' chord by default (a config
+    /// that had it empty gets it once, `seen_shortcuts_335`); a blank
+    /// value is off.
     pub browser_hotkey: String,
+    /// Opens the panel straight into Passwords (3.35.0), when `yoink` is
+    /// found. `SHORTCUT_DEFAULTS`' chord by default; a blank value is off.
+    pub passwords_hotkey: String,
+    /// The main menu's jump keys (3.35.0, `sources::root::JUMPS`): a
+    /// jump's name → the letter that opens it, for the ones changed from
+    /// the table's. One letter or digit each.
+    pub jump_keys: BTreeMap<String, String>,
+    /// 3.35.0's shortcut defaults were filled into this config's empty
+    /// `browser_hotkey`, `http_hotkey` and `passwords_hotkey`, once.
+    /// Missing (a config from before): false, so the step runs.
+    #[serde(default)]
+    pub seen_shortcuts_335: bool,
     /// The Browser's search engines (3.22.0): a `Search <name>…` row each,
     /// and a `Search <name>: <query>` row at the root. Each `url` is an
     /// `https://` template with `{}` once, where the query goes
@@ -189,6 +202,19 @@ pub struct Config {
     /// `Ctrl+Shift+m` in the view flips and saves it.
     pub viewer_expand: BTreeMap<String, bool>,
 }
+
+/// 3.35.0's global shortcuts (plan `docs/plans/yoink-2.0.md`, Design
+/// 9b). The plan asked for Ctrl+Shift+b, Ctrl+Shift+k and Ctrl+Shift+h,
+/// "unless they clash"; all three do: Ply's default keymap aliases every
+/// `cmd+<key>` to `ctrl+shift+<key>` (`ctrl_shift_alias = true`: b
+/// borders, k focus up, h focus left), and Ctrl+Shift+h is Pluck's own
+/// `TUCK_KEY`. The only Ctrl+Shift letters free in Ply, Ermine, Tatami
+/// and Pluck's panel are a and y: Browser takes a (next to b), Passwords
+/// y (Yoink), and HTTP has none left, so it stays off until the user
+/// picks one.
+pub const SHORTCUT_BROWSER: &str = "Ctrl+Shift+a";
+pub const SHORTCUT_PASSWORDS: &str = "Ctrl+Shift+y";
+pub const SHORTCUT_HTTP: &str = "";
 
 /// The reading views that open expanded until `Ctrl+Shift+m` says
 /// otherwise (3.25.3): code search's, a code hit's lines (`code`) and the
@@ -257,7 +283,7 @@ impl Default for Config {
             containers_hotkey: String::new(),
             kludge_hotkey: String::new(),
             kludge_profile: String::new(),
-            http_hotkey: String::new(),
+            http_hotkey: SHORTCUT_HTTP.into(),
             http_profile: String::new(),
             http_runprovider: BTreeMap::new(),
             http_import_collection: String::new(),
@@ -280,7 +306,11 @@ impl Default for Config {
             paste_on_select: true,
             trim_newlines: true,
             autostart_path: String::new(),
-            browser_hotkey: String::new(),
+            browser_hotkey: SHORTCUT_BROWSER.into(),
+            passwords_hotkey: SHORTCUT_PASSWORDS.into(),
+            jump_keys: BTreeMap::new(),
+            // A new config has the defaults already.
+            seen_shortcuts_335: true,
             browser_engines: vec![Engine::google()],
             browser_jira: String::new(),
             browser_github_host: String::new(),
@@ -581,6 +611,65 @@ impl Config {
         };
         self.viewer_width = frac(self.viewer_width, d.viewer_width);
         self.viewer_height = frac(self.viewer_height, d.viewer_height);
+        // 3.35.0: a jump key that names no jump, or is not one letter or
+        // digit, is dropped, with a log line.
+        self.jump_keys.retain(|name, v| {
+            let known = crate::sources::root::JUMPS.iter().any(|j| j.name == name);
+            let ok = known && crate::sources::root::jump_letter(v).is_some();
+            if !ok {
+                say!("jump_keys: {name} = {v:?} dropped (not a jump, or not one letter)");
+            }
+            ok
+        });
+        for v in self.jump_keys.values_mut() {
+            if let Some(c) = crate::sources::root::jump_letter(v) {
+                *v = c.to_string();
+            }
+        }
+        self.fill_shortcuts_335();
+    }
+
+    /// 3.35.0's upgrade step, once (`seen_shortcuts_335`): an empty
+    /// `browser_hotkey`, `http_hotkey` or `passwords_hotkey` gets its
+    /// default, unless another of this config's shortcuts already uses
+    /// that chord. A value the user set is kept; one cleared after the
+    /// step stays clear.
+    fn fill_shortcuts_335(&mut self) {
+        if self.seen_shortcuts_335 {
+            return;
+        }
+        self.seen_shortcuts_335 = true;
+        let used: Vec<String> = [
+            &self.toggle_hotkey,
+            &self.menu_hotkey,
+            &self.processes_hotkey,
+            &self.notes_hotkey,
+            &self.tatami_hotkey,
+            &self.containers_hotkey,
+            &self.kludge_hotkey,
+            &self.http_hotkey,
+            &self.issei_hotkey,
+            &self.artifactory_hotkey,
+            &self.browser_hotkey,
+            &self.passwords_hotkey,
+            &self.copy_hotkey,
+        ]
+        .iter()
+        .map(|h| h.trim().to_lowercase())
+        .filter(|h| !h.is_empty())
+        .collect();
+        for (field, default) in [
+            (&mut self.browser_hotkey, SHORTCUT_BROWSER),
+            (&mut self.http_hotkey, SHORTCUT_HTTP),
+            (&mut self.passwords_hotkey, SHORTCUT_PASSWORDS),
+        ] {
+            if field.trim().is_empty()
+                && !default.is_empty()
+                && !used.contains(&default.to_lowercase())
+            {
+                *field = default.to_string();
+            }
+        }
     }
 }
 
@@ -648,7 +737,8 @@ mod tests {
 
     #[test]
     fn containers_settings_default_and_sanitize() {
-        let (cfg, rewrite) = parse(r#"{"toggle_hotkey": "Ctrl+Shift+v"}"#).unwrap();
+        let (cfg, rewrite) =
+            parse(r#"{"seen_shortcuts_335": true, "toggle_hotkey": "Ctrl+Shift+v"}"#).unwrap();
         assert_eq!(cfg.terminal, "auto", "missing → auto");
         assert!(
             !cfg.containers_show_all,
@@ -656,16 +746,16 @@ mod tests {
         );
         assert_eq!(cfg.containers_hotkey, "", "missing → off");
         assert!(!rewrite);
-        let (blank, _) = parse(r#"{"containers_hotkey": "   "}"#).unwrap();
+        let (blank, _) =
+            parse(r#"{"seen_shortcuts_335": true, "containers_hotkey": "   "}"#).unwrap();
         assert_eq!(blank.containers_hotkey.trim(), "", "blank → still off");
-        let (set, _) = parse(
-            r#"{"containers_hotkey": "Ctrl+Shift+d", "containers_show_all": true, "terminal": "Ghostty"}"#,
+        let (set, _) = parse(r#"{"seen_shortcuts_335": true, "containers_hotkey": "Ctrl+Shift+d", "containers_show_all": true, "terminal": "Ghostty"}"#,
         )
         .unwrap();
         assert_eq!(set.containers_hotkey, "Ctrl+Shift+d");
         assert!(set.containers_show_all);
         assert_eq!(set.terminal, "ghostty", "case is normalised");
-        let (odd, rewrite) = parse(r#"{"terminal": "xterm"}"#).unwrap();
+        let (odd, rewrite) = parse(r#"{"seen_shortcuts_335": true, "terminal": "xterm"}"#).unwrap();
         assert_eq!(odd.terminal, "auto", "unknown → auto");
         assert!(rewrite, "and config.json is rewritten to say so");
     }
@@ -683,7 +773,7 @@ mod tests {
 
     #[test]
     fn the_artifactory_keys_are_empty_unless_set_and_trimmed() {
-        let (cfg, rewrite) = parse("{}").unwrap();
+        let (cfg, rewrite) = parse(r#"{"seen_shortcuts_335": true}"#).unwrap();
         assert_eq!(
             (
                 cfg.artifactory_url.as_str(),
@@ -695,8 +785,7 @@ mod tests {
             "missing → unset, and the hotkey off"
         );
         assert!(!rewrite);
-        let (set, rewrite) = parse(
-            r#"{"artifactory_url": " https://artifactory.example.com/artifactory/ ",
+        let (set, rewrite) = parse(r#"{"seen_shortcuts_335": true, "artifactory_url": " https://artifactory.example.com/artifactory/ ",
                 "artifactory_repo": " pypi-prereleases-local, pypi-local ",
                 "artifactory_alias": " xxx-xxxxxxx-, yyy- ", "artifactory_hotkey": "Ctrl+Shift+a"}"#,
         )
@@ -730,16 +819,14 @@ mod tests {
     #[test]
     fn an_artifactory_host_alone_gets_https_and_keeps_its_path() {
         // As the user typed it: a host only.
-        let (cfg, rewrite) = parse(
-            r#"{"artifactory_url": "artifactor.xyz.com", "artifactory_repo": "pypi-prereleases-local",
+        let (cfg, rewrite) = parse(r#"{"seen_shortcuts_335": true, "artifactory_url": "artifactor.xyz.com", "artifactory_repo": "pypi-prereleases-local",
                 "artifactory_alias": "xxx-xxxx"}"#,
         )
         .unwrap();
         assert_eq!(cfg.artifactory_url, "https://artifactor.xyz.com");
         assert!(rewrite, "config.json says the https:// in effect");
         // A config from 3.15 (no repository) still loads, unchanged.
-        let (old, rewrite) = parse(
-            r#"{"artifactory_url": "https://a.example.com/artifactory", "artifactory_alias": "xxx-"}"#,
+        let (old, rewrite) = parse(r#"{"seen_shortcuts_335": true, "artifactory_url": "https://a.example.com/artifactory", "artifactory_alias": "xxx-"}"#,
         )
         .unwrap();
         assert_eq!(old.artifactory_url, "https://a.example.com/artifactory");
@@ -752,8 +839,7 @@ mod tests {
     fn http_keeps_what_was_kludges_and_its_hotkey_is_off_unless_set() {
         // A 3.17 config: HTTP starts from Kludge's profile and the
         // collection the form used last; the file is rewritten with them.
-        let (cfg, rewrite) = parse(
-            r#"{"kludge_profile": "dev", "kludge_import_collection": "Orders",
+        let (cfg, rewrite) = parse(r#"{"seen_shortcuts_335": true, "kludge_profile": "dev", "kludge_import_collection": "Orders",
                 "run_places": {"kludge:": "ply:main"}}"#,
         )
         .unwrap();
@@ -770,8 +856,7 @@ mod tests {
         let saved = serde_json::to_string(&cfg).unwrap();
         assert!(!saved.contains("kludge_import_collection"));
         // Once HTTP has its own, Kludge's does not move it.
-        let (cfg, rewrite) = parse(
-            r#"{"kludge_profile": "dev", "http_profile": "", "http_hotkey": "Ctrl+Shift+h",
+        let (cfg, rewrite) = parse(r#"{"seen_shortcuts_335": true, "kludge_profile": "dev", "http_profile": "", "http_hotkey": "Ctrl+Shift+h",
                 "http_runprovider": {"dev": "providers/runprovider"}}"#,
         )
         .unwrap();
@@ -786,19 +871,82 @@ mod tests {
 
     #[test]
     fn the_kludge_hotkey_is_off_unless_set() {
-        let (cfg, rewrite) = parse(r#"{"toggle_hotkey": "Ctrl+Shift+v"}"#).unwrap();
+        let (cfg, rewrite) =
+            parse(r#"{"seen_shortcuts_335": true, "toggle_hotkey": "Ctrl+Shift+v"}"#).unwrap();
         assert_eq!(cfg.kludge_hotkey, "", "missing → off");
         assert_eq!(cfg.kludge_profile, "", "missing → Kludge's active profile");
         assert_eq!(cfg.http_import_collection, "", "missing → none yet");
         assert!(!rewrite);
-        let (blank, _) = parse(r#"{"kludge_hotkey": "  "}"#).unwrap();
+        let (blank, _) = parse(r#"{"seen_shortcuts_335": true, "kludge_hotkey": "  "}"#).unwrap();
         assert_eq!(blank.kludge_hotkey.trim(), "", "blank → still off");
         let (set, _) =
-            parse(r#"{"kludge_hotkey": "Ctrl+Shift+k", "kludge_profile": " dev "}"#).unwrap();
+            parse(r#"{"seen_shortcuts_335": true, "kludge_hotkey": "Ctrl+Shift+k", "kludge_profile": " dev "}"#).unwrap();
         assert_eq!(set.kludge_hotkey, "Ctrl+Shift+k");
         assert_eq!(set.kludge_profile, "dev", "trimmed");
-        let (last, _) = parse(r#"{"http_import_collection": " Orders "}"#).unwrap();
+        let (last, _) =
+            parse(r#"{"seen_shortcuts_335": true, "http_import_collection": " Orders "}"#).unwrap();
         assert_eq!(last.http_import_collection, "Orders", "trimmed");
+    }
+
+    /// 3.35.0: a config from before has `browser_hotkey` and
+    /// `http_hotkey` as "" and no `passwords_hotkey`: the step fills only
+    /// what is empty, once, and never a chord another shortcut has.
+    #[test]
+    fn the_335_step_fills_only_empty_shortcuts_once() {
+        let old = r#"{"browser_hotkey": "", "http_hotkey": "", "kludge_hotkey": "Ctrl+Shift+k"}"#;
+        let (cfg, rewrite) = parse(old).unwrap();
+        assert!(rewrite, "written back with the defaults");
+        assert!(cfg.seen_shortcuts_335);
+        assert_eq!(cfg.browser_hotkey, SHORTCUT_BROWSER);
+        assert_eq!(cfg.passwords_hotkey, SHORTCUT_PASSWORDS);
+        assert_eq!(cfg.http_hotkey, SHORTCUT_HTTP, "no free chord: off");
+        // Set ones are kept.
+        let (cfg, _) = parse(
+            r#"{"browser_hotkey": "Alt+b", "passwords_hotkey": "Alt+p", "http_hotkey": "Alt+h"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                cfg.browser_hotkey.as_str(),
+                cfg.passwords_hotkey.as_str(),
+                cfg.http_hotkey.as_str()
+            ),
+            ("Alt+b", "Alt+p", "Alt+h")
+        );
+        // A chord another shortcut already has is not given again.
+        let (cfg, _) =
+            parse(r#"{"browser_hotkey": "", "artifactory_hotkey": "ctrl+shift+A"}"#).unwrap();
+        assert_eq!(cfg.browser_hotkey, "", "Artifacts has it");
+        // Once: cleared after the step, it stays clear, and nothing is
+        // rewritten for it.
+        let (mut cfg, _) = parse(old).unwrap();
+        cfg.browser_hotkey = String::new();
+        cfg.passwords_hotkey = String::new();
+        let text = serde_json::to_string(&cfg).unwrap();
+        let (again, rewrite) = parse(&text).unwrap();
+        assert!(!rewrite);
+        assert_eq!(
+            (
+                again.browser_hotkey.as_str(),
+                again.passwords_hotkey.as_str()
+            ),
+            ("", "")
+        );
+        // A new config: the defaults, the step already done.
+        let d = Config::default();
+        assert!(d.seen_shortcuts_335);
+        assert_eq!(d.browser_hotkey, SHORTCUT_BROWSER);
+    }
+
+    #[test]
+    fn jump_keys_keep_one_letter_for_a_known_jump() {
+        let (cfg, rewrite) =
+            parse(r#"{"jump_keys": {"dynamodb": "Y", "nope": "z", "s3": "ss"}}"#).unwrap();
+        assert!(rewrite);
+        assert_eq!(
+            cfg.jump_keys,
+            [("dynamodb".to_string(), "y".to_string())].into()
+        );
     }
 
     #[test]
@@ -807,9 +955,11 @@ mod tests {
         // and the file is not rewritten for it.
         let (cfg, rewrite) =
             parse(r#"{"toggle_hotkey": "Ctrl+Shift+v", "kludge_hotkey": "Ctrl+Shift+k"}"#).unwrap();
-        assert!(!rewrite);
+        // 3.35.0: rewritten once, for the shortcut defaults it now has.
+        assert!(rewrite);
+        assert!(cfg.seen_shortcuts_335);
         assert_eq!(cfg.browser_engines, [Engine::google()], "Google, only");
-        assert_eq!(cfg.browser_hotkey, "", "off");
+        assert_eq!(cfg.browser_hotkey, SHORTCUT_BROWSER, "3.35.0's default");
         assert!(!cfg.seen_menu_322);
         assert_eq!(
             (cfg.viewer_width, cfg.viewer_height),
@@ -856,12 +1006,12 @@ mod tests {
     fn the_3_28_github_keys_default_empty_and_are_cleaned() {
         // 3.27.1 wrote none: empty (extras.toml's, else github.com and
         // ~/source; no orgs), and the file is not rewritten for it.
-        let (cfg, rewrite) = parse(r#"{"browser_jira": ""}"#).unwrap();
+        let (cfg, rewrite) = parse(r#"{"seen_shortcuts_335": true, "browser_jira": ""}"#).unwrap();
         assert!(!rewrite);
         assert_eq!(cfg.browser_github_host, "");
         assert!(cfg.browser_repo_roots.is_empty() && cfg.browser_pr_orgs.is_empty());
         let (cfg, rewrite) = parse(
-            r#"{"browser_github_host": " HTTPS://GHE.Work.Example/ ",
+            r#"{"seen_shortcuts_335": true, "browser_github_host": " HTTPS://GHE.Work.Example/ ",
                 "browser_repo_roots": [" ~/source ", "", "~/My Projects", "~/source"],
                 "browser_pr_orgs": ["acme", " acme ", "octo"]}"#,
         )
@@ -871,7 +1021,9 @@ mod tests {
         assert_eq!(cfg.browser_repo_roots, ["~/source", "~/My Projects"]);
         assert_eq!(cfg.browser_pr_orgs, ["acme", "octo"]);
         // A host Pull requests could not ask: dropped.
-        let (cfg, _) = parse(r#"{"browser_github_host": "github.com/acme"}"#).unwrap();
+        let (cfg, _) =
+            parse(r#"{"seen_shortcuts_335": true, "browser_github_host": "github.com/acme"}"#)
+                .unwrap();
         assert_eq!(cfg.browser_github_host, "");
     }
 
@@ -942,7 +1094,7 @@ mod tests {
         assert!(cfg.expands("code"), "a code hit's lines open expanded");
         assert!(cfg.expands("preview"), "code search's hit list too");
         let (set, rewrite) =
-            parse(r#"{"viewer_expand": {"json": true, "code": false, "run": true}}"#).unwrap();
+            parse(r#"{"seen_shortcuts_335": true, "viewer_expand": {"json": true, "code": false, "run": true}}"#).unwrap();
         assert!(!rewrite);
         assert!(
             set.expands("json") && set.expands("run"),
