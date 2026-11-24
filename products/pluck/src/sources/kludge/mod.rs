@@ -356,11 +356,12 @@ pub fn find_binary(
     cli::find_binary("kludge", path_var, home, is_exe)
 }
 
-/// The `kludge` CLI, looked up once per run. None off macOS.
+/// The `kludge` CLI, looked up once per run. None off macOS and Linux
+/// (3.38.0: Linux too, behind the same version checks).
 pub fn detect() -> Option<PathBuf> {
     static BIN: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     BIN.get_or_init(|| {
-        if !cfg!(target_os = "macos") {
+        if !cfg!(any(target_os = "macos", target_os = "linux")) {
             return None;
         }
         let home = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf());

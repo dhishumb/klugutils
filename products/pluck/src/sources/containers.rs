@@ -104,12 +104,12 @@ pub fn find_engine(
     candidates.into_iter().find(|c| is_exe(c))
 }
 
-/// The engines, looked up once per run. None off macOS.
+/// The engines, looked up once per run. None off macOS and Linux (3.38.0).
 pub fn detect() -> Engines {
     static FOUND: std::sync::OnceLock<Engines> = std::sync::OnceLock::new();
     FOUND
         .get_or_init(|| {
-            if !cfg!(target_os = "macos") {
+            if !cfg!(any(target_os = "macos", target_os = "linux")) {
                 return Engines::default();
             }
             let home = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf());

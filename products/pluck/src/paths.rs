@@ -314,8 +314,12 @@ mod tests {
             resolve_dir_in(&env)
                 .unwrap()
                 .join(crate::brand::LAUNCHD_LOG_FILE),
-            new.join("launchd.log"),
-            "the LaunchAgent's plist names the current folder's launchd.log"
+            new.join(if cfg!(target_os = "linux") {
+                "systemd.log"
+            } else {
+                "launchd.log"
+            }),
+            "the LaunchAgent's plist (the systemd unit) names the current folder's log"
         );
         // KLUG_HOME moves the root.
         let root = t.join("klug-root");

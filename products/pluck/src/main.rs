@@ -31,7 +31,10 @@ mod store;
 mod storecli;
 mod terminal;
 mod transfer;
+#[cfg(target_os = "linux")]
+mod x11;
 
+#[cfg(not(target_os = "linux"))]
 use std::cell::RefCell;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -151,7 +154,7 @@ fn set_umask() {
 /// Rust ignores SIGPIPE by default; clients only (the daemon writes to
 /// sockets whose peer may have gone and must survive that).
 fn restore_sigpipe() {
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     // SAFETY: resetting a signal disposition to its default, before any
     // threads that could be writing exist.
     unsafe {
@@ -198,7 +201,11 @@ fn run_daemon() {
     // so (`crypto::LOCKED_LINE`); it never asks, hangs or mints a key.
     let key = crypto::init(crypto::Mode::Owner);
     match &key.why {
-        Some(why) => say!("store key: {}; the Keychain said: {why}", key.note),
+        Some(why) => say!(
+            "store key: {}; {} said: {why}",
+            key.note,
+            crypto::STORE_NAME
+        ),
         None => say!("store key: {}", key.note),
     }
     // On the first start after the 3.0 rename this seeds the data dir
@@ -249,7 +256,8 @@ fn run_daemon() {
     }
 
     let viewport = egui::ViewportBuilder::default()
-        // A tiler rule can match this title (decision 16).
+        // A tiler rule can match this title (decision 16), and on X11 its
+        // class (`pluck`): dwm's `{ "pluck", NULL, "Pluck panel", 0, 1, -1 }`.
         .with_title(brand::PANEL_TITLE)
         .with_app_id(brand::APP_ID)
         .with_inner_size([
@@ -262,6 +270,10 @@ fn run_daemon() {
         .with_resizable(false)
         .with_taskbar(false)
         .with_visible(false);
+    // X11 (3.38.0): a dialog, which dwm and other tilers float without a
+    // rule (its size is the panel's own; it is never tiled).
+    #[cfg(target_os = "linux")]
+    let viewport = viewport.with_window_type(egui::X11WindowType::Dialog);
     let options = eframe::NativeOptions {
         viewport,
         // We place the window ourselves on every show; never restore a
@@ -573,11 +585,31 @@ pub struct Hotkeys {
 /// `Hotkeys::apply`.
 static HOTKEY_TABLE: RwLock<Vec<(u32, Event)>> = RwLock::new(Vec::new());
 
+#[cfg(not(target_os = "linux"))]
 thread_local! {
     /// The UI (main) thread's hotkeys. Registration happens on the main
     /// thread (AppKit's event target; the Win32 manager's hidden window),
     /// so the socket thread reaches it through `platform::on_main_thread`.
     static HOTKEYS: RefCell<Option<Hotkeys>> = const { RefCell::new(None) };
+}
+
+/// Linux (3.38.0): the X11 manager runs its own thread and takes calls
+/// from any, and `platform::on_main_thread` is a plain call there, so the
+/// hotkeys live behind a lock: a `Reload` from the socket thread reaches
+/// the same manager the UI thread made (a thread-local made it look
+/// "not set up yet").
+#[cfg(target_os = "linux")]
+static HOTKEYS_LOCK: std::sync::Mutex<Option<Hotkeys>> = std::sync::Mutex::new(None);
+
+/// Run `f` on the hotkeys.
+#[cfg(not(target_os = "linux"))]
+fn with_hotkeys<R>(f: impl FnOnce(&mut Option<Hotkeys>) -> R) -> R {
+    HOTKEYS.with(|h| f(&mut h.borrow_mut()))
+}
+
+#[cfg(target_os = "linux")]
+fn with_hotkeys<R>(f: impl FnOnce(&mut Option<Hotkeys>) -> R) -> R {
+    f(&mut HOTKEYS_LOCK.lock().unwrap_or_else(|p| p.into_inner()))
 }
 
 /// "CmdOrCtrl" is the Electron/Tauri spelling users expect in config.json;
@@ -601,6 +633,20 @@ fn normalize_accel(accel: &str) -> String {
         }
     }
     out
+}
+
+/// A failed registration in words. On X11 (3.38.0) `AlreadyRegistered`
+/// is another client's grab of the same chord (a window manager, a
+/// terminal, another Pluck): said so, with where to change it, never
+/// passed over silently.
+fn grab_failure(e: &global_hotkey::Error) -> String {
+    match e {
+        global_hotkey::Error::AlreadyRegistered(_) => format!(
+            "another program already holds this chord ({e}); \
+             pick another in Settings › Hotkeys or config.json"
+        ),
+        other => other.to_string(),
+    }
 }
 
 /// (accelerator, what it does) for every global shortcut in `cfg`.
@@ -735,7 +781,10 @@ impl Hotkeys {
                     e.to_string()
                 })?;
                 if let Err(e) = manager.register(hotkey) {
-                    say!("FAILED to register global shortcut {accel} (something is tucked): {e}");
+                    say!(
+                        "FAILED to register global shortcut {accel} (something is tucked): {}",
+                        grab_failure(&e)
+                    );
                     return Err(e.to_string());
                 }
                 say!("registered global shortcut {accel} (something is tucked)");
@@ -800,7 +849,10 @@ impl Hotkeys {
                     table.push((hotkey.id(), event));
                     self.registered.push((hotkey, accel));
                 }
-                Err(e) => say!("FAILED to register global shortcut {accel}: {e}"),
+                Err(e) => say!(
+                    "FAILED to register global shortcut {accel}: {}",
+                    grab_failure(&e)
+                ),
             }
         }
         HOTKEYS_OK.store(
@@ -821,7 +873,7 @@ fn init_hotkeys(cfg: &config::Config) {
     let mut hotkeys = Hotkeys::new();
     hotkeys.apply(cfg);
     let listening = hotkeys.manager.is_some();
-    HOTKEYS.with(|h| *h.borrow_mut() = Some(hotkeys));
+    with_hotkeys(|h| *h = Some(hotkeys));
     if !listening {
         return;
     }
@@ -854,7 +906,7 @@ pub fn reload_hotkeys() {
     let cfg = config::get();
     say!("re-registering global hotkeys");
     platform::on_main_thread(move || {
-        HOTKEYS.with(|h| match h.borrow_mut().as_mut() {
+        with_hotkeys(|h| match h.as_mut() {
             Some(hotkeys) => hotkeys.apply(&cfg),
             None => say!("hotkeys are not set up yet; nothing to re-register"),
         });
@@ -869,7 +921,7 @@ pub fn reload_hotkeys() {
 pub fn tuck_hotkey(on: bool) -> Result<(), String> {
     let mut out = Err("the global hotkeys are not set up".to_string());
     platform::on_main_thread(|| {
-        out = HOTKEYS.with(|h| match h.borrow_mut().as_mut() {
+        out = with_hotkeys(|h| match h.as_mut() {
             Some(hotkeys) => hotkeys.set_tuck(on),
             None => Err("the global hotkeys are not set up".into()),
         });

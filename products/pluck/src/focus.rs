@@ -161,7 +161,67 @@ mod imp {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+/// Linux (3.38.0, X11): the window the window manager had active before
+/// the panel took it (`_NET_ACTIVE_WINDOW`), and its `WM_CLASS`, which
+/// picks the paste chord (`paste::paste_chord`). Hiding the panel already
+/// gives the focus back under dwm (it focuses the top of its stack); the
+/// window is asked for again only when something else has it.
+#[cfg(target_os = "linux")]
+mod imp {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static PREV: AtomicU32 = AtomicU32::new(0);
+    static PREV_CLASS: Mutex<Option<(String, String)>> = Mutex::new(None);
+
+    fn ours(class: &Option<(String, String)>) -> bool {
+        class
+            .as_ref()
+            .is_some_and(|(_, c)| c.eq_ignore_ascii_case(crate::brand::APP_ID))
+    }
+
+    pub fn capture_prev_app() {
+        let Some(w) = crate::x11::active_window() else {
+            say!("previous window: none (no input focus, no _NET_ACTIVE_WINDOW)");
+            return;
+        };
+        let class = crate::x11::window_class(w);
+        if ours(&class) {
+            say!("previous window: 0x{w:x} is the panel; the one before is kept");
+            return;
+        }
+        PREV.store(w, Ordering::Relaxed);
+        say!(
+            "previous window = 0x{w:x} ({})",
+            class
+                .as_ref()
+                .map_or("no WM_CLASS".to_string(), |(i, c)| format!("{i} / {c}"))
+        );
+        *PREV_CLASS.lock().unwrap_or_else(|p| p.into_inner()) = class;
+    }
+
+    pub fn restore_prev_app() {
+        let w = PREV.load(Ordering::Relaxed);
+        if w == 0 {
+            return;
+        }
+        if crate::x11::active_window() == Some(w) {
+            return;
+        }
+        let ok = crate::x11::activate(w);
+        say!(
+            "restore focus to window 0x{w:x}: {}",
+            if ok { "asked" } else { "no X server" }
+        );
+    }
+
+    /// The `WM_CLASS` of the window the panel came from.
+    pub fn prev_class() -> Option<(String, String)> {
+        PREV_CLASS.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 mod imp {
     pub fn capture_prev_app() {}
     pub fn restore_prev_app() {}

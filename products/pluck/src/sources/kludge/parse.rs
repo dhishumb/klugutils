@@ -596,7 +596,12 @@ pub fn store_closed(stderr: &str) -> Option<String> {
     for line in strip_ansi(stderr).lines() {
         let l = line.trim();
         let t = l.strip_prefix("kludge: ").unwrap_or(l);
-        if t.starts_with("the store key is in the macOS Keychain") {
+        // Kludge 8.10.0 on Linux (Pluck 3.38.0): the Secret Service's
+        // words for the same cases.
+        if t.starts_with("the store key is in the macOS Keychain")
+            || t.starts_with("the store key is in the Secret Service")
+            || t.starts_with("no Secret Service (start gnome-keyring)")
+        {
             if t.contains("(keychain locked)") {
                 let sep = if l.ends_with('.') { " " } else { ". " };
                 return Some(format!("{l}{sep}{UNLOCK}"));
@@ -613,6 +618,8 @@ pub fn store_closed(stderr: &str) -> Option<String> {
         }
         if t.starts_with("the store is encrypted but this Mac's Keychain has no key for it")
             || t.starts_with("this Mac's Keychain key does not open the store")
+            || t.starts_with("the store is encrypted but this machine's Secret Service has no key")
+            || t.starts_with("this machine's Secret Service key does not open the store")
         {
             return Some(l.to_string());
         }
@@ -3918,5 +3925,24 @@ mod tests {
             error_text("kludge: db rows: no table `x/y`\n"),
             "kludge: db rows: no table `x/y`"
         );
+    }
+}
+
+#[cfg(test)]
+mod linux_closed {
+    use super::{store_closed, store_is_closed};
+
+    /// Kludge 8.10.0's Linux refusals are shown as they are (3.38.0).
+    #[test]
+    fn kludge_linux_store_lines_read_as_closed() {
+        for line in [
+            "kludge: no Secret Service (start gnome-keyring); the store stays closed",
+            "kludge: the store key is in the Secret Service, which is unavailable here (no Secret Service); the store stays closed",
+            "kludge: the store is encrypted but this machine's Secret Service has no key for it (account db-key); restore it with: kludge db recover, or kludge db import <export>",
+            "kludge: this machine's Secret Service key does not open the store (account db-key-0123456789ab); restore it with: kludge db recover, or kludge db import <export>",
+        ] {
+            assert_eq!(store_closed(line).as_deref(), Some(line), "{line}");
+            assert!(store_is_closed(line));
+        }
     }
 }

@@ -1,5 +1,66 @@
 # Changelog
 
+## v3.38.0 — 2026-11-24
+
+**Linux (X11).** Plan `docs/plans/linux-wave-1.md` in klugutils,
+Designs 1 and 6 ("Everything"). macOS is unchanged.
+
+- **The store key in the Secret Service.** The data key and the Secret
+  values go where the Keychain's go on macOS: service
+  `dev.dhishumb.pluck`, account `db-key` (a scratch folder's
+  `db-key-<hash>`), through `keyring` 3 as plyd and Yoink use it
+  (`username` is the account's attribute). No Secret Service: the store
+  stays closed and says "no Secret Service (start gnome-keyring); the
+  store stays closed"; no key is made that cannot be kept, and none is
+  ever written to a file. `pluck store unlock` and every store verb exit 1
+  with that line. The recovery key (`db-key.age`) works unchanged.
+- **Running:** a systemd user unit, `pluck.service`, written by `pluck
+  daemon install` (`Restart=always` after 5 s, `KillMode=process` so a
+  window Pluck started outlives a restart, stderr appended to
+  `systemd.log`); `pluck daemon start|stop|restart|status` and Settings ›
+  Launch at login drive it. `scripts/install.sh` hands over to
+  `scripts/install-linux.sh`: the binary in `~/.local/bin`, the unit, the
+  same safe-upgrade order (stage, prove the key, back up, keep
+  `pluck.prev`, swap, check, roll back) and `--upgrade` / `--migrate`;
+  the macOS-only steps are skipped in one line. `pluck.log` is written on
+  Linux too. Links and files open with `xdg-open`.
+- **The clipboard:** one long-lived clipboard context. Each copy used to
+  open two X connections and a thread that never ended; a copy now stays
+  pasteable after Pluck writes it, and history works on X11 (30
+  clipboard changes: threads and file descriptors unchanged).
+- **The panel:** shown centred on the monitor under the pointer
+  (RandR), hidden at start (X11 mapped it at start, focused), an X11
+  dialog with class `pluck` and title "Pluck panel", so dwm floats it
+  (the rule, to be sure: `{ "pluck", NULL, "Pluck panel", 0, 1, -1 }`).
+  It takes the focus when it shows (checked again for half a second, as
+  macOS does). As on macOS it stays open when it loses the focus; Esc,
+  the hotkey or an action closes it.
+- **Hotkeys (X11 grabs), on Super:** Super+v the clipboard, Super+Space
+  the main menu, Super+y Passwords, Super+a Browser, Super+c copy,
+  Super+Shift+n a note, Super+Shift+k Processes, Super+Shift+1…9 the
+  slots. Alt is dwm's, Ctrl+Shift+c and v are the terminals', and Ply's
+  Linux keymap takes Super with the other letters (and mirrors each onto
+  Ctrl+Shift). config.json overrides them as on macOS; a chord another
+  program holds is logged by name ("another program already holds this
+  chord … pick another"). A hotkey changed in Settings is registered
+  again on Linux too (the hotkeys were in a thread-local the socket
+  thread's Reload could not reach).
+- **A terminal-safe paste:** a picked clip goes in with Ctrl+Shift+v when
+  the window is a terminal by `WM_CLASS` (Ply, st, alacritty, kitty) and
+  Ctrl+v elsewhere; the copy hotkey sends Ctrl+Shift+c there. The keys
+  wait for the hotkey's own modifiers to be let go.
+- **Integrations:** Kludge, HTTP, Issei, Passwords (Yoink), Browser
+  (Ermine), Containers and Artifactory are on, behind the same version
+  checks; Tatami stays macOS-only. Kludge 8.10.0's and Issei 3.4.0's
+  Secret Service lines read as a closed store, shown as they are.
+- **Apps** (System › Apps, Linux): the desktop entries of the XDG data
+  dirs, Enter starts one (detached); Terminal (Ply: `ply-main` when it is
+  there, else `ply`) and Browser (Ermine) first. A command for a terminal
+  runs in Ply.
+- Tests: the clipboard tests accept the refusal with no X display (and
+  say so); under Xvfb they run in full; the window-sizing tests give
+  their monitor in each OS's own units.
+
 ## v3.37.0 — 2026-11-24
 
 Needs Kludge 8.9.0 for the new parts; with an older Kludge everything is

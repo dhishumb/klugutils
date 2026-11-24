@@ -67,7 +67,13 @@ pub const TEST_KEY_ENV: &str = "PLUCK_TEST_KEY";
 
 /// The one line a store whose key the Keychain did not hand over
 /// without a dialog shows: in the panel, `pluck doctor` and the log.
+#[cfg(not(target_os = "linux"))]
 pub const LOCKED_LINE: &str = "Pluck's data is locked: run `pluck store unlock` in a terminal";
+/// Linux (3.38.0): no Secret Service answered (none running, or its
+/// collection locked past `QUIET_BOUND`). Pluck never makes a key it
+/// cannot keep, and never writes one to a file.
+#[cfg(target_os = "linux")]
+pub const LOCKED_LINE: &str = "no Secret Service (start gnome-keyring); the store stays closed";
 /// How long a data-key call with dialogs off may take before Pluck gives
 /// up on it (securityd answers in milliseconds; this bounds a wedged one).
 pub const QUIET_BOUND: Duration = Duration::from_secs(5);
@@ -106,24 +112,42 @@ pub trait Vault {
     fn delete(&self, service: &str, account: &str) -> Result<(), String>;
 }
 
-/// The OS keychain through `keyring_core` (the login keychain on macOS).
+/// The OS keychain: the login keychain on macOS (through `keyring_core`),
+/// the Secret Service on Linux (3.38.0, through `keyring` 3, as plyd and
+/// Yoink). The same service and account names on both.
 pub struct Keychain;
 
-/// Set `keyring_core`'s default store once per process.
+/// Set up the OS store once per process (`keyring_core`'s default store;
+/// nothing to set up for the Secret Service, which is reached per call).
 pub fn keychain_ready() -> Result<(), String> {
-    static READY: OnceLock<Result<(), String>> = OnceLock::new();
-    READY
-        .get_or_init(|| crate::secrets::pick_default_store().map_err(describe))
-        .clone()
+    os_store::ready()
 }
 
+/// What the store is called in a line the user reads.
+#[cfg(not(target_os = "linux"))]
+pub const STORE_NAME: &str = "the Keychain";
+#[cfg(target_os = "linux")]
+pub const STORE_NAME: &str = "the Secret Service";
+/// The same, at the start of a note (`Keychain (account db-key)`).
+#[cfg(not(target_os = "linux"))]
+const KC: &str = "Keychain";
+#[cfg(target_os = "linux")]
+const KC: &str = "Secret Service";
+
+/// What a read of an item that is not there says.
+#[cfg(not(target_os = "linux"))]
+pub const MISSING_ITEM: &str = "no such Keychain item";
+#[cfg(target_os = "linux")]
+pub const MISSING_ITEM: &str = "no such Secret Service item";
+
 /// A keychain error in words, never with the item's bytes.
+#[cfg(not(target_os = "linux"))]
 pub fn describe(e: keyring_core::Error) -> String {
     use keyring_core::Error as E;
     match e {
         E::NoStorageAccess(p) => format!("no access to the Keychain: {p}"),
         E::PlatformFailure(p) => format!("Keychain failure: {p}"),
-        E::NoEntry => "no such Keychain item".into(),
+        E::NoEntry => MISSING_ITEM.into(),
         E::BadEncoding(_) | E::BadDataFormat(..) => "the Keychain item is not text".into(),
         E::NoDefaultStore => "no Keychain on this platform".into(),
         E::Ambiguous(v) => format!("{} Keychain items match", v.len()),
@@ -131,31 +155,87 @@ pub fn describe(e: keyring_core::Error) -> String {
     }
 }
 
-impl Keychain {
-    fn entry(service: &str, account: &str) -> Result<keyring_core::Entry, String> {
-        keychain_ready()?;
-        keyring_core::Entry::new(service, account).map_err(describe)
+/// A Secret Service error in words, never with the item's bytes.
+#[cfg(target_os = "linux")]
+pub fn describe(e: keyring::Error) -> String {
+    use keyring::Error as E;
+    match e {
+        E::NoStorageAccess(p) => format!("no Secret Service ({p})"),
+        E::PlatformFailure(p) => format!("no Secret Service ({p})"),
+        E::NoEntry => MISSING_ITEM.into(),
+        E::BadEncoding(_) => "the Secret Service item is not text".into(),
+        E::Ambiguous(v) => format!("{} Secret Service items match", v.len()),
+        other => other.to_string(),
+    }
+}
+
+/// Generic passwords by service and account in the OS store, with "not
+/// there" as `None` (get) or Ok (delete). The one place that knows which
+/// store this platform has; `Keychain` and `secrets` go through it.
+pub(crate) mod os_store {
+    #[cfg(not(target_os = "linux"))]
+    pub fn ready() -> Result<(), String> {
+        use std::sync::OnceLock;
+        static READY: OnceLock<Result<(), String>> = OnceLock::new();
+        READY
+            .get_or_init(|| crate::secrets::pick_default_store().map_err(super::describe))
+            .clone()
     }
 
-    fn get_now(service: &str, account: &str) -> Result<Option<String>, String> {
-        match Self::entry(service, account)?.get_password() {
+    #[cfg(target_os = "linux")]
+    pub fn ready() -> Result<(), String> {
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn entry(service: &str, account: &str) -> Result<keyring_core::Entry, String> {
+        ready()?;
+        keyring_core::Entry::new(service, account).map_err(super::describe)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn entry(service: &str, account: &str) -> Result<keyring::Entry, String> {
+        keyring::Entry::new(service, account).map_err(super::describe)
+    }
+
+    #[cfg(target_os = "linux")]
+    use keyring::Error as KeyError;
+    #[cfg(not(target_os = "linux"))]
+    use keyring_core::Error as KeyError;
+
+    pub fn get(service: &str, account: &str) -> Result<Option<String>, String> {
+        match entry(service, account)?.get_password() {
             Ok(v) => Ok(Some(v)),
-            Err(keyring_core::Error::NoEntry) => Ok(None),
-            Err(e) => Err(describe(e)),
+            Err(KeyError::NoEntry) => Ok(None),
+            Err(e) => Err(super::describe(e)),
         }
+    }
+
+    pub fn set(service: &str, account: &str, value: &str) -> Result<(), String> {
+        entry(service, account)?
+            .set_password(value)
+            .map_err(super::describe)
+    }
+
+    pub fn delete(service: &str, account: &str) -> Result<(), String> {
+        match entry(service, account)?.delete_credential() {
+            Ok(()) | Err(KeyError::NoEntry) => Ok(()),
+            Err(e) => Err(super::describe(e)),
+        }
+    }
+}
+
+impl Keychain {
+    fn get_now(service: &str, account: &str) -> Result<Option<String>, String> {
+        os_store::get(service, account)
     }
 
     fn set_now(service: &str, account: &str, value: &str) -> Result<(), String> {
-        Self::entry(service, account)?
-            .set_password(value)
-            .map_err(describe)
+        os_store::set(service, account, value)
     }
 
     fn delete_now(service: &str, account: &str) -> Result<(), String> {
-        match Self::entry(service, account)?.delete_credential() {
-            Ok(()) | Err(keyring_core::Error::NoEntry) => Ok(()),
-            Err(e) => Err(describe(e)),
-        }
+        os_store::delete(service, account)
     }
 }
 
@@ -187,7 +267,7 @@ fn bounded_for<T: Send + 'static>(
     });
     rx.recv_timeout(bound).unwrap_or_else(|_| {
         Err(format!(
-            "the Keychain did not answer in {} ms",
+            "{STORE_NAME} did not answer in {} ms",
             bound.as_millis()
         ))
     })
@@ -321,15 +401,25 @@ impl KeyState {
 /// Kludge 7.0, docs/plans/pluck-move-mac.md).
 pub fn no_item_line(account: &str) -> String {
     format!(
-        "the store is encrypted but this Mac's Keychain has no key for it (account {account}); \
+        "the store is encrypted but {HERE} has no key for it (account {account}); \
          restore it with: pluck store recover, or pluck store import <export>"
     )
 }
 
+/// Where the key is looked for, in a line the user reads.
+#[cfg(not(target_os = "linux"))]
+pub(crate) const HERE: &str = "this Mac's Keychain";
+#[cfg(target_os = "linux")]
+pub(crate) const HERE: &str = "the Secret Service";
+#[cfg(not(target_os = "linux"))]
+pub(crate) const HERE_KEY: &str = "this Mac's Keychain key";
+#[cfg(target_os = "linux")]
+pub(crate) const HERE_KEY: &str = "the Secret Service's key";
+
 /// The line for an item whose key does not open the data.
 pub fn wrong_item_line(account: &str) -> String {
     format!(
-        "this Mac's Keychain key does not open the store (account {account}); \
+        "{HERE_KEY} does not open the store (account {account}); \
          restore it with: pluck store recover, or pluck store import <export>"
     )
 }
@@ -393,7 +483,7 @@ pub fn resolve(dir: &Path, account: &str, vault: &dyn Vault, mode: Mode) -> KeyS
                 f,
                 Source::KeyFile,
                 account,
-                format!("the Keychain is unavailable ({why}); still using .key"),
+                format!("{STORE_NAME} is unavailable ({why}); still using .key"),
             ),
             // A read that would have asked (a new build's cdhash, a
             // locked login keychain), or no Keychain answering: closed,
@@ -408,7 +498,7 @@ pub fn resolve(dir: &Path, account: &str, vault: &dyn Vault, mode: Mode) -> KeyS
                         Source::KeyFile,
                         account,
                         format!(
-                            "the Keychain item (account {account}) is not a key; still using .key"
+                            "{STORE_NAME} item (account {account}) is not a key; still using .key"
                         ),
                     ),
                     None => KeyState::closed(account, wrong_item_line(account)),
@@ -423,16 +513,14 @@ pub fn resolve(dir: &Path, account: &str, vault: &dyn Vault, mode: Mode) -> KeyS
                                 Source::Keychain,
                                 account,
                                 format!(
-                                    "Keychain (account {account}); deleted .key, which held the same key"
+                                    "{KC} (account {account}); deleted .key, which held the same key"
                                 ),
                             ),
                             Err(e) => KeyState::with(
                                 k,
                                 Source::Keychain,
                                 account,
-                                format!(
-                                    "Keychain (account {account}); could not delete .key ({e})"
-                                ),
+                                format!("{KC} (account {account}); could not delete .key ({e})"),
                             ),
                         }
                     } else {
@@ -440,7 +528,7 @@ pub fn resolve(dir: &Path, account: &str, vault: &dyn Vault, mode: Mode) -> KeyS
                             k,
                             Source::Keychain,
                             account,
-                            format!("Keychain (account {account})"),
+                            format!("{KC} (account {account})"),
                         )
                     }
                 }
@@ -451,7 +539,7 @@ pub fn resolve(dir: &Path, account: &str, vault: &dyn Vault, mode: Mode) -> KeyS
                             Source::Keychain,
                             account,
                             format!(
-                                "Keychain (account {account}); a different .key was left in place, untouched"
+                                "{KC} (account {account}); a different .key was left in place, untouched"
                             ),
                         )
                     } else if opens(&f, &probes) {
@@ -460,7 +548,7 @@ pub fn resolve(dir: &Path, account: &str, vault: &dyn Vault, mode: Mode) -> KeyS
                             Source::KeyFile,
                             account,
                             format!(
-                                "the Keychain item (account {account}) does not open the store; \
+                                "{STORE_NAME} item (account {account}) does not open the store; \
                                  still using .key (the item is left as it is)"
                             ),
                         )
@@ -472,7 +560,7 @@ pub fn resolve(dir: &Path, account: &str, vault: &dyn Vault, mode: Mode) -> KeyS
                     k,
                     Source::Keychain,
                     account,
-                    format!("Keychain (account {account})"),
+                    format!("{KC} (account {account})"),
                 ),
                 None => KeyState::closed(account, wrong_item_line(account)),
             }
@@ -485,7 +573,7 @@ pub fn resolve(dir: &Path, account: &str, vault: &dyn Vault, mode: Mode) -> KeyS
                 f,
                 Source::KeyFile,
                 account,
-                "still in .key; the daemon moves it into the Keychain at its next start".into(),
+                format!("still in .key; the daemon moves it into {STORE_NAME} at its next start"),
             ),
             None if !probes.is_empty() => KeyState::closed(account, no_item_line(account)),
             None if mode == Mode::Owner => {
@@ -495,12 +583,12 @@ pub fn resolve(dir: &Path, account: &str, vault: &dyn Vault, mode: Mode) -> KeyS
                         k,
                         Source::Keychain,
                         account,
-                        format!("made a new store key in the Keychain (account {account})"),
+                        format!("made a new store key in {STORE_NAME} (account {account})"),
                     ),
                     Err(e) => KeyState::closed(
                         account,
                         format!(
-                            "could not keep a new store key in the Keychain ({e}); the store stays closed"
+                            "could not keep a new store key in {STORE_NAME} ({e}); the store stays closed"
                         ),
                     ),
                 }
@@ -541,7 +629,7 @@ fn move_into_keychain(
             f,
             Source::KeyFile,
             account,
-            format!("could not move .key into the Keychain ({why}); keeping .key and using it"),
+            format!("could not move .key into {STORE_NAME} ({why}); keeping .key and using it"),
         )
     };
     if !opens(&f, probes) {
@@ -558,7 +646,7 @@ fn move_into_keychain(
             Source::Keychain,
             account,
             format!(
-                "moved the key into the Keychain (account {account}), but could not delete .key ({e})"
+                "moved the key into {STORE_NAME} (account {account}), but could not delete .key ({e})"
             ),
         );
     }
@@ -567,7 +655,7 @@ fn move_into_keychain(
         Source::Keychain,
         account,
         format!(
-            "moved .key into the Keychain (service {KEY_SERVICE}, account {account}), {}; .key deleted",
+            "moved .key into {STORE_NAME} (service {KEY_SERVICE}, account {account}), {}; .key deleted",
             probe_names(probes)
         ),
     )
@@ -900,7 +988,8 @@ mod tests {
         assert_eq!((st.source, st.key()), (Source::KeyFile, Some(K)));
         assert!(d.join(KEY_FILE).exists());
         assert!(
-            st.note.starts_with("could not move .key into the Keychain"),
+            st.note
+                .starts_with(&format!("could not move .key into {STORE_NAME}")),
             "{}",
             st.note
         );
@@ -1036,7 +1125,7 @@ mod tests {
             std::thread::sleep(Duration::from_secs(2));
             Ok(())
         });
-        assert_eq!(r, Err("the Keychain did not answer in 50 ms".into()));
+        assert_eq!(r, Err(format!("{STORE_NAME} did not answer in 50 ms")));
         assert!(t.elapsed() < Duration::from_secs(1));
         assert_eq!(bounded_for(Duration::from_secs(1), || Ok(7)), Ok(7));
     }

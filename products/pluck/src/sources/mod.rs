@@ -39,6 +39,7 @@
 //! panel's `BIG_LEVEL` entries to search (`search_size`) hands typed text
 //! to a worker thread (`filter_job`).
 
+pub mod apps;
 pub mod artifactory;
 pub mod browser;
 pub mod cli;
@@ -66,6 +67,7 @@ use crate::app::Row;
 /// newer text) it may end early: its rows are then not used.
 pub type FilterJob = Box<dyn FnOnce(&AtomicBool) -> Vec<Row> + Send>;
 
+pub use apps::AppsSource;
 pub use artifactory::ArtifactorySource;
 pub use browser::BrowserSource;
 pub use clipboard::ClipboardSource;
@@ -94,6 +96,8 @@ pub enum SourceId {
     Artifactory,
     Browser,
     Repos,
+    /// Desktop apps (3.38.0, Linux).
+    Apps,
     Menu,
 }
 
@@ -113,6 +117,7 @@ impl SourceId {
             SourceId::Artifactory => "artifactory",
             SourceId::Browser => "browser",
             SourceId::Repos => "repos",
+            SourceId::Apps => "apps",
             SourceId::Menu => "menu",
         }
     }
@@ -168,6 +173,8 @@ pub enum Action {
     /// Something only Passwords does (3.35.0): copy a password, a
     /// username, open a site, generate one, unlock the vault.
     Passwords(passwords::Op),
+    /// Start the app of Apps' row `id` (3.38.0, Linux) and hide.
+    App(u64),
     /// Stay open and rebuild the rows. Nothing returns it in phase one; a
     /// phase-two `Run` item with `keep_open` will.
     #[allow(dead_code)]
@@ -575,6 +582,7 @@ pub struct Registry {
     pub artifactory: Option<ArtifactorySource>,
     pub browser: Option<BrowserSource>,
     pub repos: Option<ReposSource>,
+    pub apps: Option<AppsSource>,
     pub menu: Option<MenuSource>,
 }
 
@@ -588,6 +596,7 @@ impl Registry {
         r.browser = Some(BrowserSource::new(browser::detect()));
         r.repos = Some(ReposSource::new());
         r.passwords = passwords::detect().map(PasswordsSource::new);
+        r.apps = apps::detect().then(AppsSource::new);
         r
     }
 
@@ -617,6 +626,7 @@ impl Registry {
             artifactory: None,
             browser: None,
             repos: None,
+            apps: None,
             menu: None,
         }
     }
@@ -652,6 +662,9 @@ impl Registry {
         if let Some(r) = &self.repos {
             v.push(r);
         }
+        if let Some(a) = &self.apps {
+            v.push(a);
+        }
         if let Some(m) = &self.menu {
             v.push(m);
         }
@@ -676,6 +689,7 @@ impl Registry {
             SourceId::Artifactory => self.artifactory.as_mut().map(|s| s as &mut dyn Source),
             SourceId::Browser => self.browser.as_mut().map(|s| s as &mut dyn Source),
             SourceId::Repos => self.repos.as_mut().map(|s| s as &mut dyn Source),
+            SourceId::Apps => self.apps.as_mut().map(|s| s as &mut dyn Source),
             SourceId::Menu => self.menu.as_mut().map(|s| s as &mut dyn Source),
         }
     }
@@ -756,6 +770,7 @@ pub fn detected(id: SourceId) -> bool {
         SourceId::Kludge | SourceId::Http => kludge::detect().is_some(),
         SourceId::Issei => issei::detect().is_some(),
         SourceId::Artifactory => artifactory::detect().is_some(),
+        SourceId::Apps => apps::detect(),
         SourceId::Menu => menu::pending_len().is_some(),
     }
 }

@@ -183,7 +183,7 @@ platforms = ["macos", "linux"]                   # linux: the Secret Service, el
 
 [tenant.pluck]
 upstream = "https://github.com/dhishumb/pluck.git"
-tag = "v3.37.0"
+tag = "v3.38.0"
 # ~/.local/bin/pluck links into /Applications/Pluck.app.
 binaries = ["~/.local/bin/pluck"]
 version = ["~/.local/bin/pluck", "--version"]
@@ -201,5 +201,5 @@ agents = ["com.dhishumb.pluck"]
 sockets = ["~/.pluck/pluck.sock", "$KLUG_HOME/data/pluck/pluck.sock"]
 config = ["~/.pluck/config.json", "~/.pluck", "$KLUG_HOME/data/pluck/config.json", "$KLUG_HOME/data/pluck"]
 apps = ["$APP_DIR/Pluck.app"]
-platforms = ["macos"]                            # linux: compiles since e6c2273; no store key, integrations gated; docs/linux.md
+platforms = ["macos", "linux"]                   # linux: X11 (dwm floats the panel), store key in the Secret Service, a systemd user unit; docs/linux.md
 requires = { kludge = ">=8.3.1", issei = ">=3.1.0" }

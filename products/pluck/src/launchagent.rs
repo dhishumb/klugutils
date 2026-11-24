@@ -40,6 +40,21 @@
 //!   job never boots itself out from `install`/`uninstall`; the change to
 //!   the plist file applies at the next login (or after Quit).
 //!
+//! **Linux (3.38.0, plan `docs/plans/linux-wave-1.md`, Design 6):** the
+//! same controls drive a systemd user unit, `pluck.service` in
+//! `$XDG_CONFIG_HOME/systemd/user` (`pluck-scratch-<hash>.service` under a
+//! `$PLUCK_HOME`), written by `unit_text`: `Restart=always` after 5 s
+//! (KeepAlive), `KillMode=process` (what the daemon started, a Ply window,
+//! an app from the launcher, outlives a restart, as a detached process
+//! does under launchd), stderr appended to `systemd.log` in the data
+//! folder, stdout dropped (clipboard-rs prints on every clipboard change),
+//! `WantedBy=default.target`. `PLUCK_UNIT` in its environment is how a
+//! copy knows it is the unit's (launchd's `XPC_SERVICE_NAME`). "Loaded"
+//! is active (running, starting or waiting to restart); `stop` stops it
+//! (enabled, it starts again at the next login); `install` writes, enables
+//! and starts it; `uninstall` disables and removes it. `KLUG_SCRATCH=1`
+//! runs no `systemctl` at all.
+//!
 //! Other platforms: every operation returns "unsupported on this
 //! platform"; the daemon controls that only need the socket still try it.
 
@@ -195,6 +210,7 @@ pub struct AgentStatus {
 /// Parse `launchctl print gui/<uid>/<label>`. Only the job's own
 /// top-level keys count (one tab of indent); nested dictionaries (event
 /// sources, coalitions) have their own `state` lines. Pure.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn parse_print(text: &str) -> AgentStatus {
     let mut st = AgentStatus::default();
     for line in text.lines() {
@@ -222,9 +238,127 @@ pub fn parse_print(text: &str) -> AgentStatus {
     st
 }
 
-/// True when this process was started by our LaunchAgent.
+/// True when this process was started by our LaunchAgent (on Linux, our
+/// systemd unit: `PLUCK_UNIT`, which only the unit sets).
 pub fn launched_by_agent() -> bool {
-    !no_launchctl() && std::env::var("XPC_SERVICE_NAME").is_ok_and(|v| v == label())
+    !no_launchctl() && std::env::var(AGENT_ENV).is_ok_and(|v| v == label())
+}
+
+/// The variable the supervisor puts the job's label in.
+#[cfg(not(target_os = "linux"))]
+const AGENT_ENV: &str = "XPC_SERVICE_NAME";
+#[cfg(target_os = "linux")]
+const AGENT_ENV: &str = UNIT_ENV;
+/// What the systemd unit puts its label in (`launched_by_agent` on Linux).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const UNIT_ENV: &str = "PLUCK_UNIT";
+
+/// The systemd unit's name for `label` (3.38.0): `pluck.service` for the
+/// real one, `pluck-scratch-<hash>.service` for a scratch one. Pure.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn unit_name_for(label: &str) -> String {
+    match label.strip_prefix(LABEL) {
+        Some(rest) if !rest.is_empty() => {
+            format!("{}-{}.service", cli_name!(), rest.trim_start_matches('.'))
+        }
+        _ => concat!(cli_name!(), ".service").to_string(),
+    }
+}
+
+/// One word of a unit file's `ExecStart=` or `Environment=`: `%` doubled
+/// (a specifier otherwise), and quoted with `"` when it holds a space, a
+/// quote or a backslash. Pure.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn unit_word(s: &str) -> String {
+    let s = s.replace('%', "%%");
+    if s.chars()
+        .any(|c| c.is_whitespace() || c == '"' || c == '\\' || c == '\'')
+    {
+        format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+    } else {
+        s
+    }
+}
+
+/// The systemd user unit (3.38.0): `label`'s job runs `exe daemon`,
+/// systemd's own stderr for it goes to `stderr_path`, `env` (empty for the
+/// real unit) joins `PLUCK_UNIT`. Pure, as `plist_xml`: a unit file that
+/// differs from this is rewritten on the next start.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn unit_text(label: &str, exe: &str, stderr_path: &str, env: &[(String, String)]) -> String {
+    let mut envs = vec![format!(
+        "Environment={}",
+        unit_word(&format!("{UNIT_ENV}={label}"))
+    )];
+    envs.extend(
+        env.iter()
+            .map(|(k, v)| format!("Environment={}", unit_word(&format!("{k}={v}")))),
+    );
+    format!(
+        "# Written by `{cli} daemon install`; rewritten when it differs.\n\
+         [Unit]\n\
+         Description={app}: clipboard history and the launcher\n\
+         After=graphical-session.target\n\
+         StartLimitIntervalSec=0\n\
+         \n\
+         [Service]\n\
+         Type=simple\n\
+         ExecStart={exe} daemon\n\
+         {envs}\n\
+         Restart=always\n\
+         RestartSec=5\n\
+         KillMode=process\n\
+         StandardOutput=null\n\
+         StandardError=append:{stderr}\n\
+         \n\
+         [Install]\n\
+         WantedBy=default.target\n",
+        cli = cli_name!(),
+        app = crate::brand::APP_NAME,
+        exe = unit_word(exe),
+        envs = envs.join("\n"),
+        stderr = stderr_path.replace('%', "%%"),
+    )
+}
+
+/// `systemctl --user show` output (`Key=Value` lines) as an
+/// `AgentStatus`, or None when the unit is not active ("not loaded" in
+/// launchd's words). Pure.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn parse_show(text: &str) -> Option<AgentStatus> {
+    let get = |k: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(k)?.strip_prefix('='))
+            .map(str::trim)
+    };
+    let active = get("ActiveState").unwrap_or("");
+    if get("LoadState") != Some("loaded") || matches!(active, "" | "inactive" | "failed") {
+        return None;
+    }
+    let sub = get("SubState").unwrap_or("");
+    let state = match (active, sub) {
+        ("active", "running") => "running".to_string(),
+        ("activating", "auto-restart") => "waiting to restart".to_string(),
+        (a, "") => a.to_string(),
+        (a, s) => format!("{a} ({s})"),
+    };
+    let pid = get("MainPID")
+        .and_then(|p| p.parse::<u32>().ok())
+        .filter(|p| *p > 0);
+    let restarts = get("NRestarts").and_then(|n| n.parse::<u32>().ok());
+    let status = get("ExecMainStatus").and_then(|n| n.parse::<i32>().ok());
+    let last_exit = match (get("ExecMainCode"), status) {
+        // CLD_EXITED, CLD_KILLED, CLD_DUMPED.
+        (Some("1"), Some(n)) if n != 0 => Some(format!("exit code {n}")),
+        (Some("2" | "3"), Some(n)) => Some(format!("signal {n}")),
+        _ => None,
+    };
+    Some(AgentStatus {
+        state,
+        pid,
+        last_exit,
+        runs: restarts.map(|n| n + 1),
+    })
 }
 
 /// `KLUG_SCRATCH=1`: never run `launchctl` (see the module docs).
@@ -266,7 +400,7 @@ pub fn is_loaded() -> bool {
 
 /// The loaded job's state, or None when it is not loaded.
 pub fn status() -> Option<AgentStatus> {
-    imp::print().ok().map(|t| parse_print(&t))
+    imp::status()
 }
 
 /// Write the plist for the running executable and load it (launchd then
@@ -370,7 +504,7 @@ pub fn restart() -> Result<(), String> {
 /// current one, and loads the agent when it is enabled but not loaded
 /// (after Quit, until the next login) so this copy is supervised too.
 /// Skipped entirely with `$PLUCK_HOME` set.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn sync_on_startup() {
     if no_launchctl() {
         say!(
@@ -437,7 +571,7 @@ pub fn sync_on_startup() {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn sync_on_startup() {
     if crate::config::get().autostart {
         say!("launchagent: launch at login is {UNSUPPORTED}");
@@ -574,7 +708,10 @@ pub fn spawn_detached(args: &[&str]) -> Result<u32, String> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .env_remove(crate::cli::BUNDLE_ID_ENV)
-        .env_remove("XPC_SERVICE_NAME");
+        .env_remove("XPC_SERVICE_NAME")
+        .env_remove("PLUCK_UNIT")
+        .env_remove("INVOCATION_ID")
+        .env_remove("JOURNAL_STREAM");
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -655,6 +792,10 @@ mod imp {
 
     pub fn print() -> Result<String, String> {
         launchctl(&["print", &service()])
+    }
+
+    pub fn status() -> Option<super::AgentStatus> {
+        print().ok().map(|t| super::parse_print(&t))
     }
 
     pub fn print_label(label: &str) -> Result<String, String> {
@@ -763,7 +904,180 @@ mod imp {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+mod imp {
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    use super::{AgentStatus, job_env, label, launched_by_agent, unit_name_for, unit_text};
+
+    fn unit() -> String {
+        unit_name_for(&label())
+    }
+
+    /// `$XDG_CONFIG_HOME/systemd/user/<unit>` (else `~/.config/…`).
+    pub fn plist_path() -> Option<PathBuf> {
+        let config = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| Some(directories::BaseDirs::new()?.home_dir().join(".config")))?;
+        Some(config.join("systemd/user").join(unit()))
+    }
+
+    fn stderr_path() -> String {
+        crate::paths::file(crate::brand::LAUNCHD_LOG_FILE)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "/dev/null".into())
+    }
+
+    fn systemctl(args: &[&str]) -> Result<String, String> {
+        if super::no_launchctl() {
+            return Err(format!(
+                "{} (systemctl --user {})",
+                super::SCRATCH_NO_LAUNCHCTL,
+                args.join(" ")
+            ));
+        }
+        let out = Command::new("systemctl")
+            .arg("--user")
+            .args(args)
+            .output()
+            .map_err(|e| format!("systemctl: {e}"))?;
+        if out.status.success() {
+            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        } else {
+            let msg = String::from_utf8_lossy(&out.stderr);
+            Err(format!(
+                "systemctl --user {} → {}: {}",
+                args.join(" "),
+                out.status,
+                msg.trim()
+            ))
+        }
+    }
+
+    pub fn print() -> Result<String, String> {
+        systemctl(&[
+            "show",
+            &unit(),
+            "--property=LoadState,ActiveState,SubState,MainPID,NRestarts,ExecMainCode,ExecMainStatus",
+        ])
+    }
+
+    /// Hoarder never ran here.
+    pub fn print_label(_label: &str) -> Result<String, String> {
+        Err(super::UNSUPPORTED.into())
+    }
+
+    pub fn status() -> Option<AgentStatus> {
+        if super::no_launchctl() {
+            return None;
+        }
+        print().ok().and_then(|t| super::parse_show(&t))
+    }
+
+    pub fn plist_is_current(exe: &str) -> bool {
+        plist_path()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .is_some_and(|s| s == unit_text(&label(), exe, &stderr_path(), &job_env()))
+    }
+
+    /// Load and start: systemd reads the unit file, then starts it.
+    pub fn bootstrap() -> Result<(), String> {
+        systemctl(&["daemon-reload"])?;
+        systemctl(&["start", &unit()])?;
+        say!("launchagent: started {}", unit());
+        Ok(())
+    }
+
+    /// Stop it (it stays enabled: back at the next login). The unit's own
+    /// process does not wait for its own stop.
+    pub fn bootout() -> Result<(), String> {
+        let u = unit();
+        if launched_by_agent() {
+            systemctl(&["stop", "--no-block", &u])?;
+        } else {
+            systemctl(&["stop", &u])?;
+        }
+        say!("launchagent: stopped {u}");
+        Ok(())
+    }
+
+    pub fn kickstart(kill: bool) -> Result<(), String> {
+        let u = unit();
+        systemctl(&[if kill { "restart" } else { "start" }, &u])?;
+        say!(
+            "launchagent: {} {u}",
+            if kill { "restarted" } else { "started" }
+        );
+        Ok(())
+    }
+
+    pub fn install(exe: &str) -> Result<(), String> {
+        let path = plist_path().ok_or("no home directory")?;
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+        crate::paths::atomic_write(
+            &path,
+            unit_text(&label(), exe, &stderr_path(), &job_env()).as_bytes(),
+        )
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+        say!("launchagent: wrote {}", path.display());
+        if super::no_launchctl() {
+            say!(
+                "launchagent: {}; {} is not enabled or started",
+                super::SCRATCH_NO_LAUNCHCTL,
+                unit()
+            );
+            return Ok(());
+        }
+        systemctl(&["daemon-reload"])?;
+        systemctl(&["enable", &unit()])?;
+        if launched_by_agent() {
+            // Restarting would stop this very process.
+            say!(
+                "launchagent: running as {}; the new unit applies at its next start",
+                unit()
+            );
+            return Ok(());
+        }
+        // A copy started now waits on the instance lock if one runs.
+        systemctl(&["restart", &unit()])?;
+        say!("launchagent: enabled and started {}", unit());
+        Ok(())
+    }
+
+    pub fn uninstall(unload: bool) -> Result<(), String> {
+        if !super::no_launchctl() && plist_path().is_some_and(|p| p.is_file()) {
+            let _ = systemctl(&["disable", &unit()]);
+        }
+        if let Some(path) = plist_path() {
+            match std::fs::remove_file(&path) {
+                Ok(()) => say!("launchagent: removed {}", path.display()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("{}: {e}", path.display())),
+            }
+        }
+        if super::no_launchctl() {
+            return Ok(());
+        }
+        if unload {
+            if launched_by_agent() {
+                say!(
+                    "launchagent: running as {}; it runs until Quit or logout",
+                    unit()
+                );
+            } else if status().is_some() {
+                bootout()?;
+            }
+        }
+        let _ = systemctl(&["daemon-reload"]);
+        Ok(())
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 mod imp {
     use super::UNSUPPORTED;
     use std::path::PathBuf;
@@ -771,11 +1085,15 @@ mod imp {
     pub fn plist_path() -> Option<PathBuf> {
         None
     }
+    #[allow(dead_code)]
     pub fn print() -> Result<String, String> {
         Err(UNSUPPORTED.into())
     }
     pub fn print_label(_label: &str) -> Result<String, String> {
         Err(UNSUPPORTED.into())
+    }
+    pub fn status() -> Option<super::AgentStatus> {
+        None
     }
     pub fn bootstrap() -> Result<(), String> {
         Err(UNSUPPORTED.into())
@@ -802,6 +1120,96 @@ pub fn plist_path() -> Option<std::path::PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_systemd_unit_is_named_after_the_label() {
+        assert_eq!(unit_name_for(LABEL), "pluck.service");
+        assert_eq!(
+            unit_name_for(&label_for(Some(OsStr::new("/tmp/pk")))),
+            format!("pluck-scratch-{:08x}.service", fnv1a(b"/tmp/pk") as u32)
+        );
+    }
+
+    #[test]
+    fn the_systemd_unit_restarts_keeps_children_and_names_its_job() {
+        let t = unit_text(
+            LABEL,
+            "/home/x/.local/bin/pluck",
+            "/home/x/.klugutils/data/pluck/systemd.log",
+            &[],
+        );
+        for line in [
+            "ExecStart=/home/x/.local/bin/pluck daemon",
+            "Environment=PLUCK_UNIT=com.dhishumb.pluck",
+            "Restart=always",
+            "RestartSec=5",
+            "KillMode=process",
+            "StartLimitIntervalSec=0",
+            "StandardOutput=null",
+            "StandardError=append:/home/x/.klugutils/data/pluck/systemd.log",
+            "WantedBy=default.target",
+        ] {
+            assert!(t.lines().any(|l| l == line), "{line} missing in:\n{t}");
+        }
+        // A scratch unit runs against its folder; awkward words quoted.
+        let t = unit_text(
+            "com.dhishumb.pluck.scratch-0011aabb",
+            "/tmp/my dir/pluck",
+            "/tmp/pk/systemd.log",
+            &[
+                ("PLUCK_HOME".into(), "/tmp/pk 100%".into()),
+                ("PLUCK_ISOLATED".into(), "1".into()),
+            ],
+        );
+        assert!(
+            t.contains("ExecStart=\"/tmp/my dir/pluck\" daemon\n"),
+            "{t}"
+        );
+        assert!(
+            t.contains("Environment=\"PLUCK_HOME=/tmp/pk 100%%\"\n"),
+            "{t}"
+        );
+        assert!(t.contains("Environment=PLUCK_ISOLATED=1\n"), "{t}");
+        assert!(
+            t.contains("Environment=PLUCK_UNIT=com.dhishumb.pluck.scratch-0011aabb\n"),
+            "{t}"
+        );
+    }
+
+    #[test]
+    fn systemctl_show_reads_as_the_agents_state() {
+        let running = "LoadState=loaded\nActiveState=active\nSubState=running\nMainPID=4242\n\
+                       NRestarts=2\nExecMainCode=0\nExecMainStatus=0\n";
+        assert_eq!(
+            parse_show(running),
+            Some(AgentStatus {
+                state: "running".into(),
+                pid: Some(4242),
+                last_exit: None,
+                runs: Some(3),
+            })
+        );
+        let waiting = "LoadState=loaded\nActiveState=activating\nSubState=auto-restart\n\
+                       MainPID=0\nNRestarts=5\nExecMainCode=1\nExecMainStatus=1\n";
+        let w = parse_show(waiting).unwrap();
+        assert_eq!(w.state, "waiting to restart");
+        assert_eq!(w.pid, None);
+        assert_eq!(w.last_exit.as_deref(), Some("exit code 1"));
+        let killed = "LoadState=loaded\nActiveState=activating\nSubState=auto-restart\n\
+                      ExecMainCode=2\nExecMainStatus=9\n";
+        assert_eq!(
+            parse_show(killed).unwrap().last_exit.as_deref(),
+            Some("signal 9")
+        );
+        for gone in [
+            "LoadState=loaded\nActiveState=inactive\nSubState=dead\n",
+            "LoadState=loaded\nActiveState=failed\nSubState=failed\n",
+            "LoadState=not-found\nActiveState=inactive\n",
+            "",
+        ] {
+            assert_eq!(parse_show(gone), None, "{gone:?}");
+        }
+    }
 
     fn real(exe: &str, stderr: &str) -> String {
         plist_xml(LABEL, exe, stderr, &[])

@@ -74,11 +74,12 @@ const PKG_BASE: u64 = 1 << 32;
 /// A version row: this plus its `Key`'s number.
 const VERSION_BASE: u64 = 1 << 40;
 
-/// `/usr/bin/curl`, when it is there (macOS has it). None off macOS.
+/// `/usr/bin/curl`, when it is there (macOS has it; Linux, 3.38.0, as
+/// its package puts it). None elsewhere.
 pub fn detect() -> Option<PathBuf> {
     static BIN: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     BIN.get_or_init(|| {
-        if !cfg!(target_os = "macos") {
+        if !cfg!(any(target_os = "macos", target_os = "linux")) {
             return None;
         }
         let p = PathBuf::from("/usr/bin/curl");

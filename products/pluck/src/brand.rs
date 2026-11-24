@@ -55,10 +55,14 @@ pub const SETTINGS_APP_ID: &str = concat!(cli_name!(), "-settings");
 pub const SOCKET_FILE: &str = concat!(cli_name!(), ".sock");
 pub const LOCK_FILE: &str = concat!(cli_name!(), ".lock");
 pub const LOG_FILE: &str = concat!(cli_name!(), ".log");
-/// launchd's own stderr for the job (only what is printed before
-/// `log::install` takes over).
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+/// The supervisor's own stderr for the job (only what is printed before
+/// `log::install` takes over): launchd's on macOS, systemd's on Linux
+/// (3.38.0, the unit's `StandardError=append:`).
+#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg(not(target_os = "linux"))]
 pub const LAUNCHD_LOG_FILE: &str = "launchd.log";
+#[cfg(target_os = "linux")]
+pub const LAUNCHD_LOG_FILE: &str = "systemd.log";
 
 /// The app's names before 3.0.0, read only by `migrate` and by the lazy
 /// keychain move in `store::fetch_secret`.

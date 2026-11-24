@@ -2520,7 +2520,7 @@ impl ReposSource {
                 let start = self.start.clone();
                 let p = dest.to_string_lossy().into_owned();
                 std::thread::spawn(move || {
-                    if let Err(e) = start.start(Path::new("/usr/bin/open"), &[p]) {
+                    if let Err(e) = start.start(Path::new(crate::command::OPENER), &[p]) {
                         say!("repos: open: {e}");
                     }
                 });

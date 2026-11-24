@@ -64,16 +64,16 @@ pub const RETENTION_PERIOD: Duration = Duration::from_secs(5 * 60);
 
 /// Route stderr into the log file and start retention. The stderr part
 /// is skipped when stderr is a terminal (a `cargo run` keeps its output);
-/// both are no-ops on platforms other than macOS.
+/// both are no-ops off Unix (3.38.0: Linux too).
 pub fn install() {
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     imp::install();
 }
 
 /// Write out anything still buffered in the stderr pipe. Waits at most
 /// ~0.5 s for the writer thread, so it is safe from a panic hook.
 pub fn flush() {
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     imp::flush();
 }
 
@@ -168,13 +168,13 @@ fn last_byte(path: &Path) -> io::Result<Option<u8>> {
 }
 
 /// The current local time as `YYYY-MM-DD HH:MM:SS.mmm`.
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 pub fn timestamp() -> String {
     stamp_at(SystemTime::now())
 }
 
 /// `t` in local time as `YYYY-MM-DD HH:MM:SS.mmm`.
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 fn stamp_at(t: SystemTime) -> String {
     use std::time::UNIX_EPOCH;
     let since = t.duration_since(UNIX_EPOCH).unwrap_or_default();
@@ -325,7 +325,7 @@ struct Cutoffs {
 }
 
 impl Cutoffs {
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     fn at(now: SystemTime) -> Cutoffs {
         let ago = |d| now.checked_sub(d).unwrap_or(std::time::UNIX_EPOCH);
         Cutoffs {
@@ -467,7 +467,7 @@ fn remove_stale(dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 mod imp {
     use std::os::fd::RawFd;
     use std::path::Path;
@@ -1072,7 +1072,7 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     #[test]
     fn real_cutoffs_are_an_hour_and_a_day_back() {
         let now = SystemTime::now();
@@ -1113,7 +1113,7 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     #[test]
     fn real_timestamps_have_the_documented_shape() {
         let d = crate::paths::test_dir("log-real-ts");

@@ -116,12 +116,17 @@ impl Installed {
 
     /// Look on disk (a few `stat`s; done per open, so a terminal
     /// installed while the daemon runs is picked up).
+    /// Linux (3.38.0): Ply only, through its `ply` CLI (a session's
+    /// window is `ply attach`, detached); there are no app bundles.
     pub fn detect() -> Installed {
-        if !cfg!(target_os = "macos") {
+        if !cfg!(any(target_os = "macos", target_os = "linux")) {
             return Installed::default();
         }
         let home = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf());
         let app = |name: &str| -> Option<PathBuf> {
+            if !cfg!(target_os = "macos") {
+                return None;
+            }
             let mut c = vec![PathBuf::from("/Applications").join(name)];
             if let Some(h) = &home {
                 c.push(h.join("Applications").join(name));
@@ -150,7 +155,7 @@ impl Installed {
             ]
             .into_iter()
             .map(PathBuf::from)
-            .find(|p| p.is_dir()),
+            .find(|p| cfg!(target_os = "macos") && p.is_dir()),
         }
     }
 }

@@ -1,9 +1,9 @@
 [package]
 name = "pluck"
-version = "3.37.0"
+version = "3.38.0"
 edition = "2024"
 build = "build.rs"
-description = "Pluck: one key to reach everything: clipboard history, notes and secrets, Yoink's passwords, Kludge, Issei, Ply, Tatami, containers and Artifactory (macOS; Windows compiles)"
+description = "Pluck: one key to reach everything: clipboard history, notes and secrets, Yoink's passwords, Kludge, Issei, Ply, Tatami, containers and Artifactory (macOS and Linux X11; Windows compiles)"
 repository = "https://github.com/dhishumb/pluck"
 license = "MIT"
 keywords = ["clipboard", "xclip", "pbcopy", "macos", "cli"]
@@ -23,7 +23,6 @@ global-hotkey = "0.9"
 # PNG only: decodes clipboard images for panel thumbnails and validates
 # `pluck copy --image` input. Same version clipboard-rs already pulls in.
 image = { version = "0.25", default-features = false, features = ["png"] }
-keyring-core = "1.0.0"
 # Where each klugutils product keeps its files (Pluck's own, Ermine's socket
 # and extras.toml, the shared recovery.pub) and the Keychain account rule:
 # ~/.klugutils/data/<t> once it exists, else the old folder.
@@ -33,6 +32,12 @@ serde = { version = "1.0.228", features = ["derive", "rc"] }
 serde_json = "1.0.149"
 sha2 = "0.11"
 zeroize = "1.9"
+
+# The Keychain (macOS) and the Credential Manager (Windows), through one
+# native store each. Linux uses the Secret Service through `keyring` 3
+# instead (below), as plyd and Yoink do.
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+keyring-core = "1.0.0"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 apple-native-keyring-store = { version = "1.0.2", features = ["keychain"] }
@@ -46,6 +51,16 @@ security-framework = "3.7"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.186"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# The data key and the Secret values in the Secret Service (3.38.0): the
+# same service and account names as the Keychain's, keyring 3 as plyd and
+# Yoink use it. No Secret Service: the store stays closed.
+keyring = { version = "3", default-features = false, features = ["sync-secret-service"] }
+# X11 (3.38.0): the monitor under the pointer, the focused window and its
+# WM_CLASS (the terminal-safe paste), the Return key's state. Already in
+# the build through global-hotkey, clipboard-rs and enigo.
+x11rb = { version = "0.13", features = ["randr"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.62", features = [

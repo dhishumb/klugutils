@@ -338,12 +338,13 @@ pub fn find(
     Some(Found { cli, app, extras })
 }
 
-/// Ermine, looked up once per run. None off macOS.
+/// Ermine, looked up once per run. None off macOS and Linux (3.38.0:
+/// Linux too; `ermine-cli` and `ermine` in `$PATH` or `~/.local/bin`).
 pub fn detect() -> Option<Found> {
     static FOUND: std::sync::OnceLock<Option<Found>> = std::sync::OnceLock::new();
     FOUND
         .get_or_init(|| {
-            if !cfg!(target_os = "macos") {
+            if !cfg!(any(target_os = "macos", target_os = "linux")) {
                 return None;
             }
             let home = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf());
@@ -1039,7 +1040,8 @@ pub fn jumps(tabs: &[Tab]) -> Vec<Jump<'_>> {
 // ───────────────────────── running ermine-cli ─────────────────────────
 
 /// Starts a program without waiting for it (`ermine <url>`, the default
-/// browser's `/usr/bin/open <url>`): the real spawn, or a fake in tests.
+/// browser's `/usr/bin/open <url>`, `xdg-open` on Linux): the real spawn,
+/// or a fake in tests.
 pub trait Starter: Send + Sync {
     fn start(&self, program: &Path, args: &[String]) -> Result<(), String>;
 }
@@ -1254,7 +1256,7 @@ impl Driver {
     /// The default browser on `url` (no Ermine).
     fn open_default(&self, url: &str) -> Result<String, String> {
         self.start
-            .start(Path::new("/usr/bin/open"), &[url.to_string()])?;
+            .start(Path::new(crate::command::OPENER), &[url.to_string()])?;
         say!("browser: opened in the default browser");
         Ok("opened in the default browser".into())
     }
@@ -4017,7 +4019,7 @@ pub(crate) mod tests {
             .unwrap()
             .iter()
             .map(|(p, a)| {
-                assert_eq!(p, Path::new("/usr/bin/open"));
+                assert_eq!(p, Path::new(crate::command::OPENER));
                 a[0].clone()
             })
             .collect();
@@ -4313,7 +4315,10 @@ pub(crate) mod tests {
         b.driver().run(&op).unwrap();
         assert_eq!(
             start.started.lock().unwrap().clone(),
-            [(PathBuf::from("/usr/bin/open"), vec![issue.to_string()])]
+            [(
+                PathBuf::from(crate::command::OPENER),
+                vec![issue.to_string()]
+            )]
         );
     }
 
@@ -5121,7 +5126,7 @@ pub(crate) mod tests {
         assert_eq!(
             start.started.lock().unwrap()[0],
             (
-                PathBuf::from("/usr/bin/open"),
+                PathBuf::from(crate::command::OPENER),
                 vec!["https://github.com/acme/api/pull/812".to_string()]
             )
         );

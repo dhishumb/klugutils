@@ -92,12 +92,21 @@ pub const STORE_NEWER: &str = "needs Issei 2.0.0";
 /// Keychain): a build not allowed yet (`issei store unlock`, the human's
 /// step), a locked login keychain, any other OSStatus. Shown as they are;
 /// Pluck never runs an unlock, recover, import or `--apply` itself.
-pub const STORE_CLOSED: [&str; 5] = [
+///
+/// Issei 3.4.0 on Linux (Pluck 3.38.0) says the same of the Secret
+/// Service: none running, no key for the store, a key that does not open
+/// it, a locked collection, no answer in time.
+pub const STORE_CLOSED: [&str; 10] = [
     "issei: the store is encrypted but this Mac's Keychain has no key for it",
     "issei: this Mac's Keychain key does not open the store",
     "issei: this build of issei is not yet allowed to read the store key from the Keychain",
     "issei: the login keychain is locked",
     "issei: the store's key could not be read from the Keychain",
+    "issei: no Secret Service (start gnome-keyring); the store stays closed",
+    "issei: the store is encrypted but this machine's Secret Service has no key for it",
+    "issei: this machine's Secret Service key does not open the store",
+    "issei: the Secret Service is locked",
+    "issei: the Secret Service did not answer within",
 ];
 /// Issei 2.0.3: another issei (the TUI, a launch) holds the store while
 /// it upgrades; it passes. A "retry later" hint (`IN_USE_LATER`).
@@ -2890,6 +2899,26 @@ mod tests {
             ))
             .unwrap();
             assert_eq!(event_line(&ev, 3).1, !counts, "{level} dim");
+        }
+    }
+}
+
+#[cfg(test)]
+mod linux_closed {
+    use super::store_closed;
+
+    /// Issei 3.4.0's Linux refusals are shown as they are (3.38.0).
+    #[test]
+    fn issei_linux_store_lines_read_as_closed() {
+        for line in [
+            "issei: no Secret Service (start gnome-keyring); the store stays closed",
+            "issei: the store is encrypted but this machine's Secret Service has no key for it (account db-key)",
+            "issei: this machine's Secret Service key does not open the store (account db-key)",
+            "issei: the Secret Service is locked (account db-key); unlock it and run issei again",
+            "issei: the Secret Service did not answer within 5 s (account db-key)",
+        ] {
+            let stderr = format!("\x1b[31m{line}\x1b[0m\n");
+            assert_eq!(store_closed(&stderr).as_deref(), Some(line), "{line}");
         }
     }
 }

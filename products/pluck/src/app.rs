@@ -1758,6 +1758,11 @@ impl PluckApp {
         if opened == Some(SourceId::Processes) {
             self.refresh_processes(false);
         }
+        if opened == Some(SourceId::Apps)
+            && let Some(a) = self.registry.apps.as_mut()
+        {
+            a.reload();
+        }
         if opened == Some(SourceId::Tatami) {
             self.refresh_tatami(false);
         }
@@ -2832,6 +2837,40 @@ impl PluckApp {
         }
     }
 
+    /// Apps' row `id` (3.38.0, Linux): start it detached, or in Ply for a
+    /// `Terminal=true` entry, and hide. A failure stays in the footer.
+    fn start_app(&mut self, ctx: &egui::Context, id: u64) {
+        use crate::sources::apps::{self, Launch};
+        let Some(launch) = self.registry.apps.as_ref().and_then(|a| a.launch_of(id)) else {
+            return;
+        };
+        match launch {
+            Launch::Run(argv) => match apps::spawn(&argv) {
+                Ok(()) => {
+                    say!("apps: started {}", argv.join(" "));
+                    self.hide(ctx);
+                }
+                Err(e) => {
+                    say!("apps: {e}");
+                    self.status = Some((e, Instant::now()));
+                }
+            },
+            Launch::InTerminal { title, argv } => match terminal::resolve(&self.cfg.terminal) {
+                Err(e) => {
+                    say!("apps: {title}: {e}");
+                    self.status = Some((e, Instant::now()));
+                }
+                Ok((kind, inst)) => {
+                    self.hide(ctx);
+                    std::thread::spawn(move || match terminal::open(kind, &inst, &title, &argv) {
+                        Ok(w) => say!("apps: {title} opened in {w}"),
+                        Err(e) => say!("apps: {title}: {e}"),
+                    });
+                }
+            },
+        }
+    }
+
     // ───────────────────────── jump keys ─────────────────────────
 
     /// Jump mode on (3.35.0): the jump rows, the first highlighted.
@@ -3507,6 +3546,9 @@ impl PluckApp {
         if !self.visible {
             ctx.send_viewport_cmd(ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(ViewportCommand::Focus);
+            // X11 (3.38.0): the focus is taken, not only asked for.
+            #[cfg(target_os = "linux")]
+            platform::raise_window();
             self.visible = true;
             VISIBLE.store(true, Ordering::Release);
             self.shown_at = Some(Instant::now());
@@ -3852,6 +3894,7 @@ impl PluckApp {
             Action::Browser(op) => self.browser_op(ctx, op),
             Action::Repos(op) => self.repos_op(op),
             Action::Passwords(op) => self.passwords_op(ctx, op),
+            Action::App(id) => self.start_app(ctx, id),
             Action::Jump(i) => self.jump_to(ctx, i),
             Action::OpenNote(id) => {
                 let from = match self.view {
@@ -7011,6 +7054,7 @@ impl PluckApp {
             Some(SourceId::Processes) => {
                 vec!["Enter TERM".into(), format!("{m}Backspace KILL")]
             }
+            Some(SourceId::Apps) => vec!["Enter start".into()],
             Some(SourceId::Containers) => {
                 let Some(c) = self.registry.containers.as_ref() else {
                     return String::new();
@@ -7837,6 +7881,15 @@ impl eframe::App for PluckApp {
         if !self.window_configured {
             platform::configure_window(&*frame);
             self.window_configured = true;
+            // X11 (3.38.0): the window is mapped at start whatever
+            // `with_visible(false)` said, and takes the focus; hidden
+            // until a hotkey or `pluck show` asks for it, as on macOS.
+            #[cfg(target_os = "linux")]
+            if !self.visible {
+                root.ctx()
+                    .send_viewport_cmd(ViewportCommand::Visible(false));
+                say!("panel: hidden at start");
+            }
         }
         self.frame_ui(root);
     }
@@ -8096,6 +8149,7 @@ mod tests {
             artifactory: None,
             browser: None,
             repos: None,
+            apps: None,
             passwords: None,
             menu: Some(MenuSource::new(
                 7,
@@ -11231,6 +11285,22 @@ mod tests {
         app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default()
     }
 
+    /// A copy said `want`. Linux with no X display (a headless `cargo
+    /// test`, 3.38.0): the system clipboard refuses the write and says
+    /// so, which is accepted, with a line saying why; the copy was asked
+    /// for all the same. Under Xvfb it is checked in full.
+    fn assert_copied(app: &PluckApp, want: &str) {
+        let got = said(app);
+        if cfg!(target_os = "linux")
+            && std::env::var_os("DISPLAY").is_none()
+            && got.starts_with("clipboard: ")
+        {
+            eprintln!("skipped `{want}`: no X display for the clipboard ({got})");
+            return;
+        }
+        assert_eq!(got, want);
+    }
+
     #[test]
     fn a_code_hits_lines_browse_copy_and_alt_down_goes_to_the_next_hit() {
         let ctx = egui::Context::default();
@@ -11263,7 +11333,7 @@ mod tests {
             |app: &mut PluckApp, k: Key| frame(app, &ctx, vec![key_event(k, Modifiers::CTRL)]);
         // Ctrl+p: `repo/path:line`, the cursor's.
         ctrl(&mut app, Key::P);
-        assert_eq!(said(&app), "copied python/main.py:20");
+        assert_copied(&app, "copied python/main.py:20");
         for _ in 0..2 {
             frame(
                 &mut app,
@@ -11272,7 +11342,7 @@ mod tests {
             );
         }
         ctrl(&mut app, Key::P);
-        assert_eq!(said(&app), "copied python/main.py:22");
+        assert_copied(&app, "copied python/main.py:22");
         // Shift+Down selects lines; Ctrl+y copies them.
         for _ in 0..2 {
             frame(
@@ -11284,7 +11354,7 @@ mod tests {
         let v = app.json_view().unwrap();
         assert_eq!((v.anchor(), v.cursor()), (Some(2), 4));
         ctrl(&mut app, Key::Y);
-        assert_eq!(said(&app), "copied 3 lines");
+        assert_copied(&app, "copied 3 lines");
         // A plain move ends the selection; Ctrl+y the line.
         frame(
             &mut app,
@@ -11293,10 +11363,10 @@ mod tests {
         );
         assert_eq!(app.json_view().unwrap().anchor(), None);
         ctrl(&mut app, Key::Y);
-        assert_eq!(said(&app), "copied line 23");
+        assert_copied(&app, "copied line 23");
         // Ctrl+c: all the code.
         ctrl(&mut app, Key::C);
-        assert_eq!(said(&app), "copied 9 lines");
+        assert_copied(&app, "copied 9 lines");
         // Ctrl+f: the first match at or after the cursor.
         ctrl(&mut app, Key::F);
         frame(&mut app, &ctx, vec![]);
@@ -11411,7 +11481,7 @@ mod tests {
         assert!(!doc.value(pw).unwrap().contains("fake-clip-pass"));
         // Ctrl+c: the item as stored.
         frame(&mut app, &ctx, vec![key_event(Key::C, Modifiers::CTRL)]);
-        assert_eq!(said(&app), "copied the body");
+        assert_copied(&app, "copied the body");
         // Nothing stored changed; Esc back to the list, the item as it was.
         frame(
             &mut app,
@@ -11585,7 +11655,7 @@ mod tests {
         assert_eq!((p.symbol.as_str(), p.first), ("", 31));
         // Ctrl+p on the row: `repo/path:line`.
         frame(&mut app, &ctx, vec![key_event(Key::P, Modifiers::CTRL)]);
-        assert_eq!(said(&app), "copied python/main.py:31");
+        assert_copied(&app, "copied python/main.py:31");
         // Enter: the code view as in 3.20.0; no preview over a detail.
         frame(
             &mut app,
@@ -13071,14 +13141,7 @@ mod tests {
         let (mut app, _f) = json_clipboard_app();
         // JSON set expanded (3.25.3: it opens compact otherwise).
         app.cfg.viewer_expand.insert("json".into(), true);
-        app.monitor = Some(MonitorRect {
-            x: 0.0,
-            y: 0.0,
-            w: 1512.0,
-            h: 982.0,
-            scale: 2.0,
-            visible: (0.0, 33.0, 1512.0, 945.0),
-        });
+        app.monitor = Some(laptop());
         let run = |app: &mut PluckApp, events| {
             app.cfg_gen = config::generation();
             app.snap_gen = store::generation();
@@ -13142,14 +13205,18 @@ mod tests {
         .clear();
     }
 
+    /// A 1512 × 982 pt laptop screen at scale 2, in the OS's native
+    /// units: points on macOS, pixels elsewhere (X11's monitors are in
+    /// pixels, 3.38.0), so the same points come out on both.
     fn laptop() -> MonitorRect {
+        let u = if cfg!(target_os = "macos") { 1.0 } else { 2.0 };
         MonitorRect {
             x: 0.0,
             y: 0.0,
-            w: 1512.0,
-            h: 982.0,
+            w: 1512.0 * u,
+            h: 982.0 * u,
             scale: 2.0,
-            visible: (0.0, 33.0, 1512.0, 945.0),
+            visible: (0.0, 33.0 * u, 1512.0 * u, 945.0 * u),
         }
     }
 

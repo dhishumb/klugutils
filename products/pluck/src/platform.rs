@@ -628,9 +628,107 @@ mod imp {
     }
 }
 
+// ───────────────────────────── Linux (X11) ─────────────────────────────
+
+/// Linux (3.38.0): the panel opens on the monitor under the pointer
+/// (`x11::pointer_and_monitors`), centred as on macOS. Its window is an
+/// X11 dialog (`main::run_daemon`), class `pluck`, title "Pluck panel",
+/// so dwm and other tilers float it. Positions are root-window pixels;
+/// `scale` is winit's (`Xft.dpi` / 96, else 1).
+#[cfg(target_os = "linux")]
+mod imp {
+    use super::MonitorRect;
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// The panel's X11 window, once its first frame ran.
+    static PANEL: AtomicU32 = AtomicU32::new(0);
+
+    pub fn init_app() {}
+    pub fn set_activation_policy(_policy: super::ActivationPolicy) {}
+    pub fn activate_app() {}
+    pub fn activate_pid(_pid: i32) -> bool {
+        false
+    }
+    pub fn configure_window(handle: &impl HasWindowHandle) {
+        let id = match handle.window_handle().map(|h| h.as_raw()) {
+            Ok(RawWindowHandle::Xlib(h)) => h.window as u32,
+            Ok(RawWindowHandle::Xcb(h)) => h.window.get(),
+            _ => 0,
+        };
+        PANEL.store(id, Ordering::Release);
+        say!("panel: X11 window 0x{id:x}");
+    }
+    pub fn present_window(_cfg: crate::config::Config, _rows: usize) {}
+    /// Make the panel the focused window, from any thread: as macOS's
+    /// `activate_and_key`, it checks again a few times (80 ms apart), since
+    /// a window just mapped is not viewable yet and a window manager can
+    /// hand the focus elsewhere meanwhile (seen under dwm: the panel shown
+    /// with nothing focused stayed unfocused, and typing went nowhere).
+    pub fn raise_window() {
+        let w = PANEL.load(Ordering::Acquire);
+        if w == 0 {
+            return;
+        }
+        std::thread::spawn(move || {
+            for attempt in 0..6 {
+                std::thread::sleep(std::time::Duration::from_millis(if attempt == 0 {
+                    30
+                } else {
+                    80
+                }));
+                if !crate::x11::viewable(w) {
+                    continue;
+                }
+                if crate::x11::active_window() == Some(w) {
+                    if attempt > 0 {
+                        say!("panel: focused (attempt {attempt})");
+                    }
+                    return;
+                }
+                crate::x11::take_focus(w);
+            }
+            say!("panel: could not take the focus");
+        });
+    }
+    /// Return, as `key_is_down` takes it.
+    pub const VK_RETURN: u16 = 0xff0d;
+    pub fn key_is_down(vk: u16) -> bool {
+        vk == VK_RETURN && crate::x11::return_is_down()
+    }
+    /// No permission model here: XTest needs none.
+    pub fn accessibility_trusted(_prompt: bool) -> bool {
+        true
+    }
+    pub fn open_accessibility_settings() {}
+    pub fn cursor_monitor() -> Option<MonitorRect> {
+        let ((px, py), monitors) = crate::x11::pointer_and_monitors()?;
+        let m = crate::x11::monitor_at(&monitors, px, py)?;
+        let scale = crate::x11::xft_scale().unwrap_or(1.0);
+        let (x, y, w, h) = (
+            f64::from(m.x),
+            f64::from(m.y),
+            f64::from(m.w),
+            f64::from(m.h),
+        );
+        say!("cursor at ({px}, {py}) on monitor ({x:.0}, {y:.0}) {w:.0}x{h:.0} scale {scale}");
+        Some(MonitorRect {
+            x,
+            y,
+            w,
+            h,
+            scale,
+            visible: (x, y, w, h),
+        })
+    }
+    pub fn exit_now() -> ! {
+        std::process::exit(0)
+    }
+}
+
 // ───────────────────────────── other ─────────────────────────────
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 mod imp {
     use super::MonitorRect;
     use raw_window_handle::HasWindowHandle;

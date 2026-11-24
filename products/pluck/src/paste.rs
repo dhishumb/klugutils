@@ -14,6 +14,55 @@ use enigo::{Direction, Enigo, Key, Keyboard, Settings};
 use crate::store::{self, Fingerprint, Item, Kind};
 use crate::{config, focus};
 
+/// Run `f` on the system clipboard.
+///
+/// X11 (3.38.0): one context for the process's whole run. A clipboard-rs
+/// context opens two X connections and a thread that serves the
+/// selection, and that thread never ends, so a context per call leaked
+/// both on every copy; and the selection lives only while its owner
+/// does, so the one context is also what keeps a copy pasteable. Calls
+/// are serialised: two reads on its one connection would take each
+/// other's replies. Elsewhere a context per call, as before.
+#[cfg(target_os = "linux")]
+pub fn with_clipboard<R>(f: impl FnOnce(&ClipboardContext) -> R) -> Result<R, String> {
+    use std::sync::Mutex;
+    static CTX: Mutex<Option<ClipboardContext>> = Mutex::new(None);
+    let mut slot = CTX.lock().unwrap_or_else(|p| p.into_inner());
+    if slot.is_none() {
+        *slot = Some(ClipboardContext::new().map_err(|e| format!("clipboard: {e:?}"))?);
+    }
+    match slot.as_ref() {
+        Some(ctx) => Ok(f(ctx)),
+        None => Err("clipboard: no context".into()),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn with_clipboard<R>(f: impl FnOnce(&ClipboardContext) -> R) -> Result<R, String> {
+    let ctx = ClipboardContext::new().map_err(|e| format!("clipboard: {e:?}"))?;
+    Ok(f(&ctx))
+}
+
+/// The system clipboard as a `Board`: each call goes through
+/// `with_clipboard`, so a secret held for 30 s never holds the clipboard
+/// from the capture meanwhile.
+pub(crate) struct System;
+
+impl Board for System {
+    fn text(&self) -> Option<String> {
+        with_clipboard(|c| c.get_text().ok()).ok().flatten()
+    }
+    fn put(&self, text: &str) -> Result<(), String> {
+        with_clipboard(|c| Board::put(c, text))?
+    }
+    fn put_secret(&self, text: &str) -> Result<(), String> {
+        with_clipboard(|c| Board::put_secret(c, text))?
+    }
+    fn clear(&self) {
+        let _ = with_clipboard(Board::clear);
+    }
+}
+
 /// Paste any item: text as before; images via `set_image`, files as file
 /// URLs via `set_files` (so pasting into Finder copies the files). For
 /// images and files our own clipboard write is not recorded again; the
@@ -48,12 +97,8 @@ pub fn put_on_clipboard(item: &Item) -> Result<(), String> {
         say!("isolated; not writing the system clipboard");
         return Ok(());
     }
-    let ctx = ClipboardContext::new().map_err(|e| format!("clipboard: {e:?}"))?;
-    match &item.kind {
-        Kind::Text(t) => {
-            store::suppress_capture_of(Fingerprint::Text(t.to_string()));
-            ctx.set_text(t.to_string())
-        }
+    // The image is decoded before the clipboard is taken.
+    let img = match &item.kind {
         Kind::Image { .. } => {
             let png = store::read_blob(&item.kind)?;
             let img = RustImageData::from_bytes(&png).map_err(|e| format!("decode image: {e}"))?;
@@ -61,9 +106,18 @@ pub fn put_on_clipboard(item: &Item) -> Result<(), String> {
             // and reads RGBA PNG); suppress that encoding, not ours.
             let canonical = img.to_png().map_err(|e| format!("encode image: {e}"))?;
             store::suppress_capture_of(Fingerprint::of_png(canonical.get_bytes()));
-            ctx.set_image(img)
+            Some(img)
         }
-        Kind::Files(files) => {
+        _ => None,
+    };
+    with_clipboard(|ctx| match (&item.kind, img) {
+        (Kind::Text(t), _) => {
+            store::suppress_capture_of(Fingerprint::Text(t.to_string()));
+            ctx.set_text(t.to_string())
+        }
+        (Kind::Image { .. }, Some(img)) => ctx.set_image(img),
+        (Kind::Image { .. }, None) => Ok(()),
+        (Kind::Files(files), _) => {
             store::suppress_capture_of(Fingerprint::Files(files.clone()));
             ctx.set_files(
                 files
@@ -72,7 +126,7 @@ pub fn put_on_clipboard(item: &Item) -> Result<(), String> {
                     .collect(),
             )
         }
-    }
+    })?
     .map_err(|e| format!("clipboard write: {e:?}"))
 }
 
@@ -84,7 +138,7 @@ pub fn put_on_clipboard(item: &Item) -> Result<(), String> {
 /// The clipboard's text (the note editor's Control+v on macOS, where
 /// egui only pastes on Command+v).
 pub fn read_text() -> Option<String> {
-    ClipboardContext::new().ok()?.get_text().ok()
+    with_clipboard(|c| c.get_text().ok()).ok().flatten()
 }
 
 pub fn copy_text(text: &str, history: bool) -> Result<(), String> {
@@ -92,14 +146,12 @@ pub fn copy_text(text: &str, history: bool) -> Result<(), String> {
         say!("isolated; not writing the system clipboard");
         return Ok(());
     }
-    let ctx = ClipboardContext::new().map_err(|e| format!("clipboard: {e:?}"))?;
     if history {
-        return ctx
-            .set_text(text.to_string())
+        return with_clipboard(|ctx| ctx.set_text(text.to_string()))?
             .map_err(|e| format!("clipboard write: {e:?}"));
     }
     store::suppress_capture_of(Fingerprint::Text(text.to_string()));
-    ctx.set(secret_contents(text))
+    with_clipboard(|ctx| ctx.set(secret_contents(text)))?
         .map_err(|e| format!("clipboard write: {e:?}"))
 }
 
@@ -147,15 +199,14 @@ pub fn paste_text(text: String, restore_focus: bool) {
     let synth = should_synthesize();
     hand_back_focus(restore_focus);
 
-    match ClipboardContext::new() {
-        Ok(ctx) => {
-            if let Err(e) = ctx.set_text(text) {
-                say!("clipboard set_text failed: {e:?}");
-                return;
-            }
+    match with_clipboard(|ctx| ctx.set_text(text)) {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            say!("clipboard set_text failed: {e:?}");
+            return;
         }
         Err(e) => {
-            say!("clipboard ctx init failed: {e:?}");
+            say!("clipboard ctx init failed: {e}");
             return;
         }
     }
@@ -189,16 +240,13 @@ pub fn paste_secret(value: String, restore_focus: bool) {
     let synth = should_synthesize();
     hand_back_focus(restore_focus);
 
-    let ctx = match ClipboardContext::new() {
-        Ok(c) => c,
-        Err(e) => {
-            say!("clipboard ctx init failed: {e:?}");
-            return;
-        }
-    };
+    if let Err(e) = with_clipboard(|_| ()) {
+        say!("clipboard ctx init failed: {e}");
+        return;
+    }
     let paste = || synthesize_paste();
     let paste: Option<&dyn Fn() -> Result<(), String>> = synth.then_some(&paste);
-    hold_secret(&ctx, &value, paste, SECRET_LINGER, SECRET_TICK);
+    hold_secret(&System, &value, paste, SECRET_LINGER, SECRET_TICK);
 }
 
 /// A secret put on the clipboard for the user's own paste, with no focus
@@ -211,9 +259,9 @@ pub fn copy_secret(value: String) {
         say!("isolated; not writing the system clipboard");
         return;
     }
-    match ClipboardContext::new() {
-        Ok(ctx) => hold_secret(&ctx, &value, None, SECRET_LINGER, SECRET_TICK),
-        Err(e) => say!("clipboard ctx init failed: {e:?}"),
+    match with_clipboard(|_| ()) {
+        Ok(()) => hold_secret(&System, &value, None, SECRET_LINGER, SECRET_TICK),
+        Err(e) => say!("clipboard ctx init failed: {e}"),
     }
 }
 
@@ -342,20 +390,70 @@ pub fn hand_back_focus(restore: bool) {
 }
 
 fn synthesize_paste() -> Result<(), String> {
-    synthesize_chord('v')
+    synthesize_chord('v', in_terminal())
 }
 
-/// Send the OS copy keystroke (⌘c / Ctrl+c) to the frontmost app. The
+/// Send the OS copy keystroke (⌘c / Ctrl+c; Ctrl+Shift+c in a Linux
+/// terminal, where Ctrl+c would interrupt) to the frontmost app. The
 /// clipboard watcher then records the result like any other copy.
 pub fn synthesize_copy() {
-    if let Err(e) = synthesize_chord('c') {
+    if let Err(e) = synthesize_chord('c', in_terminal()) {
         say!("copy synth failed ({e}); check Accessibility permission");
     }
 }
 
-/// Press modifier+letter. Runs on the main thread (see
+/// The terminals whose paste is Ctrl+Shift+v (3.38.0, Linux), by
+/// `WM_CLASS`: Ctrl+v there is a literal ^V, and Ctrl+c an interrupt.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub const TERMINALS: [&str; 4] = ["ply", "st", "alacritty", "kitty"];
+
+/// Whether a window of `WM_CLASS` (instance, class) is one of `TERMINALS`:
+/// the name itself or followed by `-` (`st-256color`), either part, any
+/// case. Pure (tested).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn is_terminal(instance: &str, class: &str) -> bool {
+    [instance, class].iter().any(|n| {
+        let n = n.to_ascii_lowercase();
+        TERMINALS
+            .iter()
+            .any(|t| n == *t || n.strip_prefix(t).is_some_and(|r| r.starts_with('-')))
+    })
+}
+
+/// Whether the window the keystroke goes to is a terminal: the focused
+/// one, else the one the panel came from. macOS: never (⌘v pastes
+/// everywhere).
+#[cfg(target_os = "linux")]
+fn in_terminal() -> bool {
+    let class = crate::x11::active_window()
+        .and_then(crate::x11::window_class)
+        .or_else(focus::prev_class);
+    let yes = class.as_ref().is_some_and(|(i, c)| is_terminal(i, c));
+    say!(
+        "paste target: {} → {}",
+        class.map_or("unknown".into(), |(i, c)| format!("{i} / {c}")),
+        if yes { "Ctrl+Shift" } else { "Ctrl" }
+    );
+    yes
+}
+
+#[cfg(not(target_os = "linux"))]
+fn in_terminal() -> bool {
+    false
+}
+
+/// Press modifier(+Shift)+letter. Runs on the main thread (see
 /// `platform::on_main_thread`); the caller's sleeps stay on the worker.
-fn synthesize_chord(letter: char) -> Result<(), String> {
+/// On X11 the keys the user still holds (the hotkey's Super) would join
+/// the synthesized chord, so it waits for them first (at most 1 s).
+fn synthesize_chord(letter: char, shift: bool) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while crate::x11::modifiers_held() && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
     let mut result = Err("not run".to_string());
     crate::platform::on_main_thread(|| {
         result = (|| -> Result<(), Box<dyn std::error::Error>> {
@@ -367,7 +465,13 @@ fn synthesize_chord(letter: char) -> Result<(), String> {
             let mod_key = Key::Control;
 
             enigo.key(mod_key, Direction::Press)?;
+            if shift {
+                enigo.key(Key::Shift, Direction::Press)?;
+            }
             enigo.key(Key::Unicode(letter), Direction::Click)?;
+            if shift {
+                enigo.key(Key::Shift, Direction::Release)?;
+            }
             enigo.key(mod_key, Direction::Release)?;
             Ok(())
         })()
@@ -379,6 +483,28 @@ fn synthesize_chord(letter: char) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminals_paste_with_ctrl_shift_v_by_wm_class() {
+        for (i, c) in [
+            ("st-256color", "St"),
+            ("ply", "ply"),
+            ("Alacritty", "Alacritty"),
+            ("kitty", "kitty"),
+            ("", "st"),
+        ] {
+            assert!(is_terminal(i, c), "{i} / {c}");
+        }
+        for (i, c) in [
+            ("ermine", "Ermine"),
+            ("steam", "Steam"),
+            ("plywood", "Plywood"),
+            ("", ""),
+            ("Navigator", "firefox"),
+        ] {
+            assert!(!is_terminal(i, c), "{i} / {c}");
+        }
+    }
 
     use std::sync::Mutex;
 

@@ -1949,6 +1949,62 @@ git branch --format='%(refname:short)' | pluck menu | xargs git switch
   1). `pluck menu` with a terminal on stdin opens the launcher's root
   instead.
 
+## On Linux
+
+Pluck 3.38.0 runs on Linux under X11 (built and tested with dwm). What
+differs from macOS:
+
+- **Global shortcuts are on Super.** An X11 grab takes a chord from every
+  other program, and the others are taken: Alt is dwm's, Ctrl+Shift+c
+  and v are the terminals' copy and paste, and Ply's Linux keymap uses
+  Super with most letters (mirrored onto Ctrl+Shift). The defaults:
+
+  | Chord | Does |
+  | --- | --- |
+  | `Super+v` | the clipboard (the panel) |
+  | `Super+Space` | the main menu |
+  | `Super+y` | Passwords |
+  | `Super+a` | Browser |
+  | `Super+c` | copy (Ctrl+c to the window; Ctrl+Shift+c in a terminal) |
+  | `Super+Shift+n` | a new note |
+  | `Super+Shift+k` | Processes |
+  | `Super+Shift+1…9` | paste slot N |
+
+  Change them in Settings › Hotkeys or `config.json`, as on macOS. A
+  chord another program already holds is not taken; `pluck.log` names it
+  ("FAILED to register global shortcut Alt+p: another program already
+  holds this chord").
+- **Pasting into a terminal.** After you pick a clip the panel hides,
+  the window you were in gets the focus back, and Pluck types Ctrl+Shift+v
+  when that window is a terminal (by its `WM_CLASS`: Ply, st, alacritty,
+  kitty), Ctrl+v anywhere else.
+- **The panel** opens centred on the monitor the pointer is on. It is
+  an X11 dialog (class `pluck`, title "Pluck panel"), which dwm floats by
+  itself; to be sure, add to dwm's `config.h` rules
+  `{ "pluck", NULL, "Pluck panel", 0, 1, -1 },`. As on macOS it stays
+  open when another window takes the focus: Esc or the hotkey closes it.
+- **Apps** (main menu › System › Apps): every desktop entry in
+  `~/.local/share/applications` and `/usr/share/applications` (the XDG
+  data dirs), by name; type to filter, Enter starts one. Terminal (Ply:
+  your `ply-main` when it is there, else `ply`) and Browser (Ermine) come
+  first. An entry marked to run in a terminal opens in Ply.
+- **The store key** is in the Secret Service (gnome-keyring, unlocked by
+  PAM at login): `dev.dhishumb.pluck` / `db-key`, as the Keychain item is
+  on macOS. With no Secret Service the store stays closed, nothing is
+  written, and the panel and `pluck doctor` say "no Secret Service (start
+  gnome-keyring); the store stays closed". Secrets (`Ctrl+s`) keep their
+  values there too.
+- **The daemon** is the systemd user unit `pluck.service`: `pluck daemon
+  install|start|stop|restart|status`, Settings › Launch at login, or
+  `systemctl --user status pluck`. It restarts 5 s after it exits. It
+  needs `DISPLAY` in the user manager: display managers such as ly put
+  it there; with `startx`, add `systemctl --user import-environment
+  DISPLAY XAUTHORITY` to `~/.xinitrc`. Its log is `pluck.log` in the
+  data folder (and `systemd.log`, the unit's own stderr).
+- **Not on Linux:** Tatami (its windows source is macOS's), the
+  Accessibility grant (XTest needs none), and Wayland (the hotkeys and the
+  paste are X11's).
+
 ## Keybinds
 
 

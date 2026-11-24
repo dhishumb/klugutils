@@ -118,6 +118,12 @@
 
 set -euo pipefail
 
+# Linux (3.38.0): its own path, scripts/install-linux.sh (no .app, no
+# codesign or Keychain grant, a systemd user unit).
+if [[ "$(uname -s)" == "Linux" ]]; then
+    exec "$(dirname "${BASH_SOURCE[0]}")/install-linux.sh" "$@"
+fi
+
 MODE="full"
 for arg in "$@"; do
     case "$arg" in

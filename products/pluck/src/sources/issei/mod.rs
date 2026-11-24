@@ -184,11 +184,12 @@ pub const TOOL: Tool = Tool {
     newer: NEEDS_NEWER,
 };
 
-/// The `issei` CLI, looked up once per run. None off macOS.
+/// The `issei` CLI, looked up once per run. None off macOS and Linux
+/// (3.38.0: Linux too, behind the same version checks).
 pub fn detect() -> Option<PathBuf> {
     static BIN: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     BIN.get_or_init(|| {
-        if !cfg!(target_os = "macos") {
+        if !cfg!(any(target_os = "macos", target_os = "linux")) {
             return None;
         }
         let home = home_dir();

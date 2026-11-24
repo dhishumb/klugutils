@@ -1,6 +1,6 @@
 # Pluck
 
-One key to reach everything on macOS: clipboard history, notes and
+One key to reach everything on macOS and Linux (X11): clipboard history, notes and
 secrets, Kludge, HTTP, Issei, Ply, Tatami, containers and Artifactory, in a
 **centred, keyboard-driven panel** that pastes any recent copy back into
 the app you were in, with an **`xclip`-style command line** for the same
@@ -607,6 +607,27 @@ choose *Always Allow*), backs the data up encrypted to
 `Pluck.app.prev`, swaps, restarts and checks; a failed check puts the
 old app back. The daemon itself never asks: a build not allowed yet says
 "Pluck's data is locked: run `pluck store unlock` in a terminal".
+
+## Linux
+
+On X11 (3.38.0; built and tested under dwm), everything but Tatami:
+the panel, history, notes, Secrets, the launcher and its sources.
+`./scripts/install.sh` builds, puts `pluck` in `~/.local/bin` and starts
+the systemd user unit `pluck.service`.
+
+- **Needs:** a Secret Service (gnome-keyring, unlocked at login by PAM)
+  for the store key; without one the store stays closed and says so.
+  Building needs `pkg-config` and the D-Bus headers.
+- **Keys:** on Super (Alt is dwm's; Ctrl+Shift+c and v are the
+  terminals'): `Super+v` the clipboard, `Super+Space` the main menu,
+  `Super+y` Passwords, `Super+a` Browser, `Super+c` copy,
+  `Super+Shift+n` a note, `Super+Shift+k` Processes, `Super+Shift+1…9`
+  the slots. A picked clip goes into a terminal (Ply, st, alacritty,
+  kitty) with Ctrl+Shift+v, elsewhere with Ctrl+v.
+- **dwm** floats the panel (an X11 dialog). A rule to be sure:
+  `{ "pluck", NULL, "Pluck panel", 0, 1, -1 },`
+- **Apps:** System › Apps lists the desktop entries; Terminal is Ply,
+  Browser is Ermine.
 
 ## Windows
 

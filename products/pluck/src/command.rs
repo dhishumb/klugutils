@@ -342,14 +342,21 @@ pub fn stream_term(
     }
 }
 
+/// What opens a URL or a file in the user's default app: macOS's `open`,
+/// Linux's `xdg-open` (3.38.0).
+#[cfg(not(target_os = "linux"))]
+pub const OPENER: &str = "/usr/bin/open";
+#[cfg(target_os = "linux")]
+pub const OPENER: &str = "/usr/bin/xdg-open";
+
 /// Send SIGTERM to `pid` (an Issei launch's `stream_term` child).
 pub fn terminate(pid: u32) {
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     // SAFETY: kill(2) with a pid we started and have not reaped yet.
     unsafe {
         libc::kill(pid as libc::pid_t, libc::SIGTERM);
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(unix))]
     {
         let _ = Command::new("/bin/kill")
             .args(["-TERM", &pid.to_string()])

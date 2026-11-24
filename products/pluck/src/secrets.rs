@@ -1,4 +1,5 @@
-//! Secrets: the value lives in the OS keychain (one entry per secret,
+//! Secrets: the value lives in the OS keychain (the Secret Service on
+//! Linux, 3.38.0; one entry per secret,
 //! service `brand::KEYCHAIN_SERVICE`, account = the id, or `<id>-<12 hex>`
 //! for a data dir other than `~/.pluck`, see `account`), the label and
 //! slot in `secrets.json` (encrypted like the other data files).
@@ -8,7 +9,6 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::SystemTime;
 
-use keyring_core::Entry;
 use serde::{Deserialize, Serialize};
 
 use crate::brand::KEYCHAIN_SERVICE;
@@ -59,7 +59,8 @@ fn account_with(id: u64, tag: Option<&str>) -> String {
 
 // The `keyring` facade crate enables an embedded SQL keystore by default
 // (which drags a C `zstd` build into every target), so we wire the one
-// native store per platform straight into `keyring-core` instead.
+// native store per platform straight into `keyring-core` instead. Linux
+// (3.38.0) uses `keyring` 3 with only the Secret Service (`crypto::os_store`).
 
 #[cfg(target_os = "macos")]
 pub(crate) fn pick_default_store() -> Result<(), keyring_core::Error> {
@@ -75,42 +76,29 @@ pub(crate) fn pick_default_store() -> Result<(), keyring_core::Error> {
     Ok(())
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 pub(crate) fn pick_default_store() -> Result<(), keyring_core::Error> {
     Err(keyring_core::Error::PlatformFailure(Box::new(
         std::io::Error::other("no keychain store for this platform"),
     )))
 }
 
-fn entry(service: &str, id: u64) -> Result<Entry, String> {
-    crate::crypto::keychain_ready()?;
-    Entry::new(service, &account(id)).map_err(crate::crypto::describe)
-}
-
 /// Save `value` to the OS keychain under `id` (current service). Returns
 /// Ok on success.
 pub fn save(id: u64, value: &str) -> Result<(), String> {
-    entry(KEYCHAIN_SERVICE, id)?
-        .set_password(value)
-        .map_err(crate::crypto::describe)
+    crate::crypto::os_store::set(KEYCHAIN_SERVICE, &account(id), value)
 }
 
 /// Fetch the value for `id` from the keychain service `service` (see
 /// `service_of`; callers go through `store::fetch_secret`).
 pub fn fetch_from(service: &str, id: u64) -> Result<String, String> {
-    entry(service, id)?
-        .get_password()
-        .map_err(crate::crypto::describe)
+    crate::crypto::os_store::get(service, &account(id))?
+        .ok_or_else(|| crate::crypto::MISSING_ITEM.to_string())
 }
 
 /// Delete the value for `id` under `service`. Ignores "not found".
 pub fn delete_from(service: &str, id: u64) -> Result<(), String> {
-    let entry = entry(service, id)?;
-    match entry.delete_credential() {
-        Ok(()) => Ok(()),
-        Err(keyring_core::Error::NoEntry) => Ok(()),
-        Err(e) => Err(crate::crypto::describe(e)),
-    }
+    crate::crypto::os_store::delete(service, &account(id))
 }
 
 pub const METADATA_FILE: &str = "secrets.json";

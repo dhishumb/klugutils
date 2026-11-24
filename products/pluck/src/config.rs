@@ -212,9 +212,48 @@ pub struct Config {
 /// and Pluck's panel are a and y: Browser takes a (next to b), Passwords
 /// y (Yoink), and HTTP has none left, so it stays off until the user
 /// picks one.
+#[cfg(not(target_os = "linux"))]
 pub const SHORTCUT_BROWSER: &str = "Ctrl+Shift+a";
+#[cfg(not(target_os = "linux"))]
 pub const SHORTCUT_PASSWORDS: &str = "Ctrl+Shift+y";
 pub const SHORTCUT_HTTP: &str = "";
+
+/// The global shortcuts' defaults on macOS (and Windows): Control and
+/// Shift, as since 2.3.0.
+#[cfg(not(target_os = "linux"))]
+pub mod keys {
+    pub const TOGGLE: &str = "Ctrl+Shift+v";
+    pub const MENU: &str = "Ctrl+Shift+Space";
+    pub const PROCESSES: &str = "Ctrl+Shift+p";
+    pub const NOTES: &str = "Ctrl+Shift+n";
+    pub const COPY: &str = "Ctrl+Shift+c";
+    pub const SLOT: &str = "Ctrl+Shift";
+}
+
+/// Linux (3.38.0, plan `docs/plans/linux-wave-1.md`, Design 6): on Super.
+/// An X11 grab takes the chord from every other program, and the others
+/// are taken: Alt is dwm's MODKEY, Ctrl+Shift+c and v are the terminals'
+/// copy and paste (st, alacritty, kitty, Ply), and Ply's Linux keymap
+/// mirrors each of its Super+letter chords onto Ctrl+Shift+letter
+/// (`ctrl_shift_alias`). Ply binds Super with every letter but a, c, m,
+/// q, v and y, Super+1…9 (tabs) and Super+Shift with p and the arrows,
+/// so: Super+v the clipboard, Super+Space the main menu, Super+y
+/// Passwords, Super+a Browser, Super+c copy, Super+Shift+n a note
+/// (Super+n is Ply's focus next), Super+Shift+k Processes (Super+p and
+/// Super+Shift+p are Ply's) and Super+Shift+1…9 the slots.
+#[cfg(target_os = "linux")]
+pub mod keys {
+    pub const TOGGLE: &str = "Super+v";
+    pub const MENU: &str = "Super+Space";
+    pub const PROCESSES: &str = "Super+Shift+k";
+    pub const NOTES: &str = "Super+Shift+n";
+    pub const COPY: &str = "Super+c";
+    pub const SLOT: &str = "Super+Shift";
+}
+#[cfg(target_os = "linux")]
+pub const SHORTCUT_BROWSER: &str = "Super+a";
+#[cfg(target_os = "linux")]
+pub const SHORTCUT_PASSWORDS: &str = "Super+y";
 
 /// The reading views that open expanded until `Ctrl+Shift+m` says
 /// otherwise (3.25.3): code search's, a code hit's lines (`code`) and the
@@ -275,10 +314,10 @@ impl Default for Config {
             autostart: false,
             persist_history: true,
             skip_sensitive_clipboard: true,
-            toggle_hotkey: "Ctrl+Shift+v".into(),
-            menu_hotkey: "Ctrl+Shift+Space".into(),
-            processes_hotkey: "Ctrl+Shift+p".into(),
-            notes_hotkey: "Ctrl+Shift+n".into(),
+            toggle_hotkey: keys::TOGGLE.into(),
+            menu_hotkey: keys::MENU.into(),
+            processes_hotkey: keys::PROCESSES.into(),
+            notes_hotkey: keys::NOTES.into(),
             tatami_hotkey: String::new(),
             containers_hotkey: String::new(),
             kludge_hotkey: String::new(),
@@ -299,8 +338,8 @@ impl Default for Config {
             containers_show_all: false,
             note_wrap: true,
             terminal: "auto".into(),
-            copy_hotkey: "Ctrl+Shift+c".into(),
-            slot_modifier: "Ctrl+Shift".into(),
+            copy_hotkey: keys::COPY.into(),
+            slot_modifier: keys::SLOT.into(),
             max_entry_bytes: DEFAULT_MAX_ENTRY_BYTES,
             max_image_bytes: DEFAULT_MAX_IMAGE_BYTES,
             paste_on_select: true,
@@ -691,6 +730,39 @@ pub(crate) fn save_to(p: &std::path::Path, cfg: &Config) -> std::io::Result<()> 
 mod tests {
     use super::*;
 
+    /// Every default global shortcut parses as global-hotkey reads it, and
+    /// none repeats another. Linux (3.38.0): none on Alt (dwm's MODKEY),
+    /// none Ctrl+Shift+c or v (the terminals' copy and paste), all on Super.
+    #[test]
+    fn the_default_shortcuts_parse_and_never_repeat() {
+        use std::str::FromStr;
+        let d = Config::default();
+        let mut all = vec![
+            d.toggle_hotkey.clone(),
+            d.menu_hotkey.clone(),
+            d.processes_hotkey.clone(),
+            d.notes_hotkey.clone(),
+            d.copy_hotkey.clone(),
+            d.browser_hotkey.clone(),
+            d.passwords_hotkey.clone(),
+        ];
+        all.extend((1..=9).map(|n| format!("{}+{n}", d.slot_modifier)));
+        let mut seen = std::collections::BTreeSet::new();
+        for a in &all {
+            global_hotkey::hotkey::HotKey::from_str(a).unwrap_or_else(|e| panic!("{a}: {e}"));
+            assert!(seen.insert(a.to_lowercase()), "{a} twice");
+            if cfg!(target_os = "linux") {
+                let l = a.to_lowercase();
+                assert!(l.starts_with("super+"), "{a}");
+                assert!(!l.contains("alt"), "{a}");
+                assert!(
+                    !["ctrl+shift+c", "ctrl+shift+v"].contains(&l.as_str()),
+                    "{a}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn defaults_paste_on_select_and_size_the_panel() {
         let d = Config::default();
@@ -719,14 +791,14 @@ mod tests {
     fn a_config_without_menu_hotkey_gets_the_default() {
         let (cfg, _) =
             parse(r#"{"toggle_hotkey": "Ctrl+Shift+v", "copy_hotkey": "Alt+c"}"#).expect("parses");
-        assert_eq!(cfg.menu_hotkey, "Ctrl+Shift+Space");
-        assert_eq!(cfg.processes_hotkey, "Ctrl+Shift+p");
-        assert_eq!(cfg.notes_hotkey, "Ctrl+Shift+n", "missing → default");
+        assert_eq!(cfg.menu_hotkey, keys::MENU);
+        assert_eq!(cfg.processes_hotkey, keys::PROCESSES);
+        assert_eq!(cfg.notes_hotkey, keys::NOTES, "missing → default");
         assert_eq!(cfg.copy_hotkey, "Alt+c", "the others are kept");
         let (blank, _) = parse(r#"{"menu_hotkey": "  "}"#).unwrap();
-        assert_eq!(blank.menu_hotkey, "Ctrl+Shift+Space", "blank → default");
+        assert_eq!(blank.menu_hotkey, keys::MENU, "blank → default");
         let (blank, _) = parse(r#"{"notes_hotkey": ""}"#).unwrap();
-        assert_eq!(blank.notes_hotkey, "Ctrl+Shift+n", "blank → default");
+        assert_eq!(blank.notes_hotkey, keys::NOTES, "blank → default");
         // The Tatami hotkey is off unless set, and blank stays blank.
         assert_eq!(cfg.tatami_hotkey, "", "missing → off");
         let (blank, _) = parse(r#"{"tatami_hotkey": "  "}"#).unwrap();
@@ -914,8 +986,12 @@ mod tests {
             ("Alt+b", "Alt+p", "Alt+h")
         );
         // A chord another shortcut already has is not given again.
-        let (cfg, _) =
-            parse(r#"{"browser_hotkey": "", "artifactory_hotkey": "ctrl+shift+A"}"#).unwrap();
+        // (Its default in another case: `ctrl+shift+A`, `super+A` on Linux.)
+        let taken = SHORTCUT_BROWSER.to_lowercase().replace("+a", "+A");
+        let (cfg, _) = parse(&format!(
+            r#"{{"browser_hotkey": "", "artifactory_hotkey": "{taken}"}}"#
+        ))
+        .unwrap();
         assert_eq!(cfg.browser_hotkey, "", "Artifacts has it");
         // Once: cleared after the step, it stays clear, and nothing is
         // rewritten for it.
@@ -1073,9 +1149,9 @@ mod tests {
             assert!(!saved.contains(k), "{k} still in {saved}");
         }
         assert!(saved.contains("\"panel_rows\""));
-        assert!(saved.contains("\"menu_hotkey\": \"Ctrl+Shift+Space\""));
-        assert!(saved.contains("\"processes_hotkey\": \"Ctrl+Shift+p\""));
-        assert!(saved.contains("\"notes_hotkey\": \"Ctrl+Shift+n\""));
+        assert!(saved.contains(&format!("\"menu_hotkey\": \"{}\"", keys::MENU)));
+        assert!(saved.contains(&format!("\"processes_hotkey\": \"{}\"", keys::PROCESSES)));
+        assert!(saved.contains(&format!("\"notes_hotkey\": \"{}\"", keys::NOTES)));
         let (again, rewrite) = parse(&saved).unwrap();
         assert_eq!(again, cfg);
         assert!(!rewrite, "a clean file is not rewritten again");

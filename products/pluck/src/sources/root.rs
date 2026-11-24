@@ -81,6 +81,7 @@ pub enum EntryId {
     Projects,
     Containers,
     Artifacts,
+    Apps,
     Windows,
     Processes,
     Settings,
@@ -275,6 +276,14 @@ pub const GROUPS: [Group; 4] = [
         hint: "windows, processes, settings",
         aliases: &[],
         members: &[
+            // 3.38.0 (Linux): the desktop apps, Ply and Ermine.
+            entry(
+                EntryId::Apps,
+                "Apps",
+                "desktop apps, the terminal, the browser; Enter starts one",
+                &["application", "program", "desktop", "start"],
+                Target::Source(SourceId::Apps),
+            ),
             entry(
                 EntryId::Windows,
                 "Windows",

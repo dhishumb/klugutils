@@ -338,9 +338,15 @@ fn recover(json: bool) -> Result<(), Fail> {
     if json {
         print_json(&Recovered { account, changed });
     } else if changed {
-        println!("recovered: the store key is in this Mac's Keychain (account {account})");
+        println!(
+            "recovered: the store key is in {} (account {account})",
+            crypto::HERE
+        );
     } else {
-        println!("recovered: nothing to do, this Mac's Keychain key already opens the store");
+        println!(
+            "recovered: nothing to do, {} already opens the store",
+            crypto::HERE_KEY
+        );
     }
     Ok(())
 }
@@ -396,9 +402,17 @@ fn unlock(json: bool) -> Result<(), Fail> {
     let asked = crypto::resolve(&dir, &account, &crypto::Keychain, Mode::ReadOnly);
     crypto::allow_keychain_ui(false);
     match asked.source {
+        Source::Closed if asked.is_locked() && cfg!(target_os = "linux") => {
+            return fail(format!(
+                "store unlock: {} (account {account}; {})",
+                crypto::LOCKED_LINE,
+                asked.why.as_deref().unwrap_or("refused")
+            ));
+        }
         Source::Closed if asked.is_locked() => {
             return fail(format!(
-                "store unlock: the Keychain did not hand over the store key (account {account}): {}",
+                "store unlock: {} did not hand over the store key (account {account}): {}",
+                crypto::STORE_NAME,
                 asked.why.as_deref().unwrap_or("refused")
             ));
         }
@@ -1027,6 +1041,7 @@ pub fn doctor(json: bool) -> i32 {
     println!(
         "store key: {} (service {}, account {})",
         match st.source {
+            Source::Keychain if cfg!(target_os = "linux") => "in the Secret Service",
             Source::Keychain => "in the Keychain",
             Source::KeyFile => "in .key (not moved yet)",
             Source::Test => "test key",

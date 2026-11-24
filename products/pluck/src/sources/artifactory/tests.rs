@@ -1002,8 +1002,11 @@ fn a_refused_login_and_a_dead_server_say_so_never_a_blank_list() {
     a.set_config(&dead, "", ALIAS);
     let rows = top(&mut a);
     let first = texts(&rows)[0].clone();
+    // curl 8.x on macOS says `127.0.0.1 port N`, newer ones (Arch,
+    // 3.38.0) `127.0.0.1:N`.
     assert!(
-        first.starts_with("(Failed to connect to 127.0.0.1 port"),
+        first.starts_with("(Failed to connect to 127.0.0.1 port")
+            || first.starts_with("(Failed to connect to 127.0.0.1:"),
         "{first}"
     );
     let _ = std::fs::remove_dir_all(dir);
