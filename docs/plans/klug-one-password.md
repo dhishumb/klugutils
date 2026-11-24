@@ -35,10 +35,13 @@ for the products' own items.
 2. **The password, once per run.** `klug update`, `klug install` and
    `klug migrate` on macOS ask for it only when the plan holds at least
    one product with Keychain items.
-   - The prompt: "Mac login password (once: lets the new builds use their
-     Keychain keys): ". It is read with echo off, held in a
-     `Zeroizing<String>` for the run, and checked with `SecKeychainUnlock`
-     on the login keychain. Three tries.
+   - The prompt (0.4.1): "Login keychain password (usually your Mac
+     login password; asked once so new builds can use their Keychain
+     keys): ". It is read with echo off and held in a
+     `Zeroizing<String>` for the run. It is checked by a write through
+     `security -i` (see "0.4.1" below), not with `SecKeychainUnlock`.
+     Three tries; a refused one prints "the Keychain did not accept that
+     password (N more tries)".
    - Enter on an empty line skips: the run behaves as today, with dialogs.
    - Not a terminal, or `KLUG_SCRATCH=1`: no prompt, no grants.
 3. **The grant service.**
@@ -111,6 +114,42 @@ for the products' own items.
     docs/security.md line about a dialog per build (now "per build when
     installed by hand; klug grants it with your password once per
     update"); klug's README/help.
+
+## 0.4.1: the login keychain takes any password for an unlock
+
+Proven 2026-11-24 on the user's Mac (macOS 27). klug 0.4.0 checked the
+password with `SecKeychainUnlock` on the login keychain. While that keychain
+is unlocked, the call returns 0 for **any** password (a made-up one was
+"accepted"). A scratch keychain under `*/Library/Keychains/` refuses a wrong
+one (-25293) even when unlocked, so grant-test.sh passed. In the real run,
+every grant then failed with `security: SecKeychainItemSetAccessWithPassword:
+The user name or passphrase you entered is not correct.`, so the user got
+the old Always Allow dialogs and codesign's key never got `codesign:`.
+
+The fix:
+- **The check is a write.** klug checks the password with the same
+  `security -i` path the grants take. That is codesign's key (Design 7): it
+  sets `codesign:` when the key lacks it, or rewrites the key's current list
+  unchanged. With no usable key, it rewrites one of the run's items with its
+  current list. With neither, no password is asked and nothing is granted.
+- **Reading the answer.** `security`'s "passphrase you entered is not
+  correct" (from `SecKeychainItemSetAccessWithPassword` on the login
+  keychain, or from `security`'s own `SecKeychainUnlock` on any other) means
+  a wrong password: klug asks again, three tries in all. Any other failure
+  is reported, and the run goes on without grants. A check passes only when
+  `security` exits 0 with no error and the list reads back as written. The
+  output is read before the password is redacted out of it: a short
+  password like `y` is part of the error's own words.
+- The "password checked" line prints only after that write passed. A later
+  grant refused for the password says "the Keychain refused the password".
+- `klug grant --setup` asks the password, checks it this way, gives
+  codesign's key `codesign:` when it lacks it, and says what it did. It
+  installs nothing.
+- klug no longer calls `SecKeychainUnlock` (grant-test.sh checks the
+  binary's imports). The scratch tests take the same path as a real run.
+  On a scratch keychain, `security`'s own unlock refuses the wrong password
+  before the write. Only the login keychain shows the quirk, and no test
+  may touch it.
 
 ## Files
 

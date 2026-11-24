@@ -2,8 +2,10 @@
 //!
 //! macOS keeps a partition list on every Keychain item: a rebuilt binary
 //! has a new `cdhash:`, so macOS asks before it may read the item, once
-//! per item per build. klug asks the Mac login password once per run, at
-//! the terminal, and serves a private Unix socket while the installers
+//! per item per build. klug asks the login keychain password once per run,
+//! at the terminal, checks it with a real write through `security -i`
+//! (0.4.1: SecKeychainUnlock takes any password on the unlocked login
+//! keychain), and serves a private Unix socket while the installers
 //! run. Each installer calls `"${KLUG_GRANT:-:}" <path>` after it signs a
 //! build; klug checks that the path is the product's, that the build is
 //! signed with klugutils-codesign, and adds the build's cdhash to each of
@@ -25,18 +27,17 @@ use std::time::Duration;
 use zeroize::Zeroizing;
 
 use crate::Ctx;
-use crate::keychain::{self, Code, Item, Keychain, Kind, SecurityLine, Wanted};
+use crate::keychain::{self, Checked, Code, Item, Keychain, Kind, SecurityLine, Wanted};
 use crate::layout;
 use crate::manifest::{Manifest, Tenant};
 use crate::registry::Registry;
 use crate::util::{Result, tilde};
 
 /// What klug asks, once per run.
-pub const PROMPT: &str = "Mac login password (once: lets the new builds use their Keychain keys): ";
+pub const PROMPT: &str = "Login keychain password (usually your Mac login password; asked once so new builds can use their Keychain keys): ";
 
 /// What `klug identity create` asks when codesign's key needs it.
-pub const KEY_PROMPT: &str =
-    "Mac login password (once: lets codesign use the klugutils-codesign key without asking): ";
+pub const KEY_PROMPT: &str = "Login keychain password (usually your Mac login password; asked once so codesign can use the klugutils-codesign key without asking): ";
 
 /// The installers' hook: `"${KLUG_GRANT:-:}" <path>`.
 pub const ENV_GRANT: &str = "KLUG_GRANT";
@@ -68,14 +69,15 @@ pub fn wanted(ctx: &Ctx, m: &Manifest, tenants: &[String]) -> bool {
             .any(|n| m.get(n).is_ok_and(Tenant::has_keychain_items))
 }
 
-/// Asks `prompt` (not echoed) until `check` takes the answer, three tries.
-/// Enter on the empty line, the end of input, three wrong answers or a
-/// failed check all mean None: the run goes on as before, with dialogs.
+/// Asks `prompt` (not echoed) until `check` accepts the answer, three
+/// tries. A refused answer asks again; Enter on the empty line, the end of
+/// input, three refused answers or any other failure all mean None: the
+/// run goes on as before, with dialogs.
 pub fn ask_password(
     ctx: &Ctx,
     out: &mut dyn Write,
     prompt: &str,
-    check: &dyn Fn(&str) -> Result<bool>,
+    check: &dyn Fn(&str) -> Checked,
 ) -> Option<Zeroizing<String>> {
     let as_before = "the Keychain may ask for each new build, as before";
     for left in (0..3).rev() {
@@ -88,33 +90,256 @@ pub fn ask_password(
             return None;
         }
         match check(&pw) {
-            Ok(true) => return Some(pw),
-            Ok(false) if left > 0 => {
+            Checked::Accepted => return Some(pw),
+            Checked::Refused if left > 0 => {
                 let _ = writeln!(
                     out,
-                    "  that is not your login password ({left} more {})",
+                    "  the Keychain did not accept that password ({left} more {})",
                     if left == 1 { "try" } else { "tries" }
                 );
             }
-            Ok(false) => {}
-            Err(e) => {
-                let _ = writeln!(out, "  keychain: could not check it ({e}); {as_before}");
+            Checked::Refused => {}
+            Checked::Failed(e) => {
+                let _ = writeln!(
+                    out,
+                    "  keychain: could not check the password ({e}); {as_before}"
+                );
                 return None;
             }
         }
     }
-    let _ = writeln!(out, "  keychain: three wrong passwords; {as_before}");
+    let _ = writeln!(
+        out,
+        "  keychain: the Keychain did not accept three passwords; {as_before}"
+    );
     None
 }
 
-/// The login password, checked against the login keychain, for one run.
+/// What a password is checked against (0.4.1): one write through
+/// `security -i`, the path the grants take. SecKeychainUnlock is no
+/// check: on the unlocked login keychain it returns 0 for any password
+/// (macOS 27, 2026-11-24), while the writes refuse a wrong one.
+pub struct Verifier {
+    keychain: PathBuf,
+    target: Target,
+}
+
+enum Target {
+    /// codesign's key (Design 7): `codesign:` added when missing, which a
+    /// run wants anyway; else its list written back unchanged.
+    Key {
+        sha1: String,
+        name: String,
+        label: String,
+        list: Vec<String>,
+        adds: bool,
+    },
+    /// No usable key: one of the run's items, its list written back
+    /// unchanged. `from` finds it again.
+    Item {
+        item: Item,
+        from: Wanted,
+        list: Vec<String>,
+    },
+}
+
+impl Verifier {
+    /// The key of the identity `key` names (its SHA-1 and name) when the
+    /// write can be made on it, else the first of `items` it can be made
+    /// on. Err says why there is nothing to check against.
+    pub fn find(
+        kc: &Keychain,
+        key: Option<(&str, &str)>,
+        items: &[Wanted],
+    ) -> std::result::Result<Verifier, String> {
+        let at = |target| Verifier {
+            keychain: kc.path().to_path_buf(),
+            target,
+        };
+        let mut why: Vec<String> = Vec::new();
+        match key {
+            None => why.push("no signing identity".to_string()),
+            Some((sha1, name)) => match kc.identity_key(sha1) {
+                Ok(Some(k)) if k.alike != 1 => why.push(format!(
+                    "{} private keys are labelled {:?}",
+                    k.alike, k.label
+                )),
+                Ok(Some(k)) => match k.partitions {
+                    Some(list) => {
+                        let adds = !list.iter().any(|p| p == "codesign:");
+                        let list = if adds {
+                            keychain::with_partitions(&list, &CODESIGN_PARTITIONS)
+                        } else {
+                            list
+                        };
+                        match SecurityLine::key_partitions(&k.label, &list, kc.path()) {
+                            Ok(_) => {
+                                return Ok(at(Target::Key {
+                                    sha1: sha1.to_string(),
+                                    name: name.to_string(),
+                                    label: k.label,
+                                    list,
+                                    adds,
+                                }));
+                            }
+                            Err(e) => why.push(format!("{name}'s key: {e}")),
+                        }
+                    }
+                    None => why.push(format!("{name}'s key has no partition list")),
+                },
+                Ok(None) => why.push(format!("{name}'s private key is not in this keychain")),
+                Err(e) => why.push(format!("{name}'s key: {e}")),
+            },
+        }
+        for w in items {
+            let Ok(found) = kc.find(w) else { continue };
+            for f in found {
+                let Some(list) = f.access().ok().and_then(|a| a.partitions) else {
+                    continue;
+                };
+                if f.item.kind == Kind::Internet && !matches!(kc.internet_alike(&f.item), Ok(1)) {
+                    continue;
+                }
+                if SecurityLine::partitions(&f.item, &list, kc.path()).is_err() {
+                    continue;
+                }
+                let from = match f.item.kind {
+                    Kind::Generic => Wanted {
+                        pairs: vec![(f.item.service.clone(), f.item.account.clone())],
+                        ..Wanted::default()
+                    },
+                    Kind::Internet => Wanted {
+                        creators: f.item.creator.clone().into_iter().collect(),
+                        ..Wanted::default()
+                    },
+                };
+                return Ok(at(Target::Item {
+                    item: f.item,
+                    from,
+                    list,
+                }));
+            }
+        }
+        why.push("no product item to check it against".to_string());
+        Err(why.join("; "))
+    }
+
+    /// What the check writes to, for messages.
+    pub fn what(&self) -> String {
+        match &self.target {
+            Target::Key { name, .. } => format!("{name}'s key"),
+            Target::Item { item, .. } => item.name(),
+        }
+    }
+
+    /// Whether the check writes codesign's key.
+    pub fn is_key(&self) -> bool {
+        matches!(self.target, Target::Key { .. })
+    }
+
+    /// Makes the write with `pw` and judges it by `security`'s answer and
+    /// the list read back.
+    pub fn check(&self, pw: &str) -> Checked {
+        let (line, want) = match &self.target {
+            Target::Key { label, list, .. } => (
+                SecurityLine::key_partitions(label, list, &self.keychain),
+                list,
+            ),
+            Target::Item { item, list, .. } => {
+                (SecurityLine::partitions(item, list, &self.keychain), list)
+            }
+        };
+        let line = match line {
+            Ok(l) => l,
+            Err(e) => return Checked::Failed(e),
+        };
+        let ran = keychain::run_security(&[line], pw);
+        keychain::judge(&ran, self.read_back().as_deref(), want)
+    }
+
+    fn read_back(&self) -> Option<Vec<String>> {
+        let kc = Keychain::open(&self.keychain).ok()?;
+        match &self.target {
+            Target::Key { sha1, .. } => kc.identity_key(sha1).ok().flatten()?.partitions,
+            Target::Item { item, from, .. } => {
+                kc.find(from)
+                    .ok()?
+                    .into_iter()
+                    .find(|f| f.item == *item)?
+                    .access()
+                    .ok()?
+                    .partitions
+            }
+        }
+    }
+
+    /// What an accepted check did besides checking: None for an unchanged
+    /// rewrite.
+    pub fn done(&self) -> Option<String> {
+        match &self.target {
+            Target::Key {
+                name, adds: true, ..
+            } => Some(format!(
+                "codesign may now use the {name} key without asking (once per Mac)"
+            )),
+            _ => None,
+        }
+    }
+}
+
+/// Finds what to check a password against, asks it (three tries), and says
+/// what the check did. None (and a note) when there is nothing to check
+/// against or no password was accepted.
+fn ask_checked(
+    ctx: &Ctx,
+    out: &mut dyn Write,
+    prompt: &str,
+    kc: &Keychain,
+    key: Option<(&str, &str)>,
+    items: &[Wanted],
+) -> Option<(Zeroizing<String>, Verifier)> {
+    let v = match Verifier::find(kc, key, items) {
+        Ok(v) => v,
+        Err(why) => {
+            let _ = writeln!(
+                out,
+                "  keychain: no password asked: nothing to check it against ({why}); the Keychain may ask, as before"
+            );
+            return None;
+        }
+    };
+    let pw = ask_password(ctx, out, prompt, &|p| v.check(p))?;
+    let _ = writeln!(
+        out,
+        "  keychain: password checked (the Keychain accepted it for {})",
+        v.what()
+    );
+    if let Some(d) = v.done() {
+        let _ = writeln!(out, "  keychain: {d}");
+    }
+    Some((pw, v))
+}
+
+/// The run's products' items: what a password is checked against when
+/// codesign's key can't be.
+fn items_of(m: &Manifest, tenants: &[String]) -> Vec<Wanted> {
+    tenants
+        .iter()
+        .filter_map(|n| m.get(n).ok())
+        .map(Wanted::of)
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+/// The login password, checked by a write to the login keychain, for one
+/// run.
 pub struct Password {
     pw: Zeroizing<String>,
     keychain: PathBuf,
 }
 
 impl Password {
-    /// Asks it when [`wanted`]; None when not asked or skipped.
+    /// Asks it when [`wanted`]; None when not asked, skipped or refused.
     pub fn ask(ctx: &Ctx, out: &mut dyn Write, m: &Manifest, tenants: &[String]) -> Option<Self> {
         if !wanted(ctx, m, tenants) {
             return None;
@@ -133,7 +358,10 @@ impl Password {
                 return None;
             }
         };
-        let pw = ask_password(ctx, out, PROMPT, &|p| kc.check_password(p))?;
+        let name = m.identity();
+        let sha1 = ctx.probe.identity_sha1(&name);
+        let key = sha1.as_deref().map(|s| (s, name.as_str()));
+        let (pw, _) = ask_checked(ctx, out, PROMPT, &kc, key, &items_of(m, tenants))?;
         Some(Password { pw, keychain: path })
     }
 
@@ -155,6 +383,7 @@ impl Password {
             );
             return None;
         };
+        // Silent when the check already gave the key `codesign:`.
         if let Ok(kc) = Keychain::open(&self.keychain) {
             codesign_key(out, &kc, &sha1, &name, &self.pw);
         }
@@ -163,7 +392,7 @@ impl Password {
             Ok(g) => {
                 let _ = writeln!(
                     out,
-                    "  keychain: password checked; each new build is added to its product's Keychain items"
+                    "  keychain: each new build is added to its product's Keychain items"
                 );
                 Some(g)
             }
@@ -213,7 +442,7 @@ fn temp_dirs(ctx: &Ctx) -> Vec<PathBuf> {
 /// Design 7: when the identity's private key has a partition list without
 /// `codesign:`, adds `apple-tool:`, `apple:` and `codesign:` (keeping what
 /// is there), so codesign signs with no dialog. Says so once; silent when
-/// nothing is needed.
+/// nothing is needed (the usual case: the password check did it).
 fn codesign_key(out: &mut dyn Write, kc: &Keychain, sha1: &str, name: &str, pw: &str) {
     let key = match kc.identity_key(sha1) {
         Ok(Some(k)) => k,
@@ -266,7 +495,7 @@ fn codesign_key(out: &mut dyn Write, kc: &Keychain, sha1: &str, name: &str, pw: 
         );
     } else {
         let why = match ran {
-            Ok((_, text)) => keychain::security_errors(&text).join("; "),
+            Ok(r) => keychain::write_failure(&r),
             Err(e) => e,
         };
         let _ = writeln!(
@@ -277,7 +506,7 @@ fn codesign_key(out: &mut dyn Write, kc: &Keychain, sha1: &str, name: &str, pw: 
 }
 
 /// `klug identity create`'s step: asks the password only when codesign's
-/// key needs it.
+/// key needs it; the check itself adds `codesign:`.
 pub fn identity_key_step(ctx: &Ctx, out: &mut dyn Write, name: &str) {
     if !cfg!(target_os = "macos")
         || ctx.os != "macos"
@@ -302,9 +531,7 @@ pub fn identity_key_step(ctx: &Ctx, out: &mut dyn Write, name: &str) {
     if !needed {
         return;
     }
-    if let Some(pw) = ask_password(ctx, out, KEY_PROMPT, &|p| kc.check_password(p)) {
-        codesign_key(out, &kc, &sha1, name, &pw);
-    }
+    let _ = ask_checked(ctx, out, KEY_PROMPT, &kc, Some((&sha1, name)), &[]);
 }
 
 // ------------------------------------------------------------- the scope
@@ -752,7 +979,12 @@ impl Shared {
             }
         }
         match keychain::run_security(&lines, &self.password) {
-            Ok((_, text)) => why.extend(keychain::security_errors(&text)),
+            Ok(r) => {
+                let f = keychain::write_failure(&r);
+                if !f.is_empty() {
+                    why.push(f);
+                }
+            }
             Err(e) => why.push(e),
         }
         let now = Keychain::open(&self.keychain).and_then(|kc| kc.find(wanted));
@@ -827,13 +1059,120 @@ pub fn client(sock: Option<String>, paths: &[String], out: &mut dyn Write) -> i3
     0
 }
 
-/// `klug grant …`: `--list`, the test-only `--serve`, else the client.
+/// `klug grant …`: `--list`, `--setup`, the test-only `--serve`, else the
+/// client.
 pub fn command(ctx: &Ctx, out: &mut dyn Write, rest: &[String]) -> Result<i32> {
     match rest.first().map(String::as_str) {
         Some("--list") => list(ctx, out),
+        Some("--setup") => setup(ctx, out, &rest[1..]),
         Some("--serve") => serve(ctx, out, &rest[1..]),
         _ => Ok(client(ctx.var(ENV_SOCK), rest, out)),
     }
+}
+
+/// The value after `key` in `opts`.
+fn opt(opts: &[String], key: &str) -> Option<String> {
+    opts.iter()
+        .position(|a| a == key)
+        .and_then(|i| opts.get(i + 1))
+        .cloned()
+}
+
+/// `--keychain <file>` for the test-only flags: canonical, and never the
+/// login keychain.
+fn scratch_keychain(path: &str, flag: &str) -> Result<PathBuf> {
+    let kc_path = PathBuf::from(path)
+        .canonicalize()
+        .map_err(|e| format!("--keychain: {e}"))?;
+    let login = keychain::login_keychain()
+        .ok()
+        .and_then(|p| p.canonicalize().ok());
+    if login.as_ref() == Some(&kc_path)
+        || kc_path
+            .file_name()
+            .is_some_and(|n| n == "login.keychain-db")
+    {
+        return Err(format!("klug grant {flag} never uses the login keychain"));
+    }
+    Ok(kc_path)
+}
+
+/// `klug grant --setup`: asks the login keychain password, checks it the
+/// way `klug update` does (a write through `security -i`), lets codesign
+/// use the klugutils-codesign key, says what it did and exits. Installs
+/// nothing. `--keychain <file> --identity <sha1>` are for
+/// tools/klug/scripts/grant-test.sh: a scratch keychain, never the login
+/// one.
+fn setup(ctx: &Ctx, out: &mut dyn Write, args: &[String]) -> Result<i32> {
+    let usage = "usage: klug grant --setup";
+    let m = Manifest::load(&ctx.repo)?;
+    let (path, sha1, name) = match opt(args, "--keychain") {
+        Some(p) => {
+            let sha1 = opt(args, "--identity")
+                .ok_or("usage: klug grant --setup --keychain <file> --identity <sha1>")?;
+            (
+                scratch_keychain(&p, "--setup")?,
+                Some(sha1),
+                "test identity".to_string(),
+            )
+        }
+        None => {
+            if !args.is_empty() {
+                return Err(usage.to_string());
+            }
+            if !cfg!(target_os = "macos") || ctx.os != "macos" {
+                writeln!(out, "klug grant --setup: no Keychain on {}", ctx.os).map_err(w)?;
+                return Ok(1);
+            }
+            if layout::scratch(ctx) {
+                writeln!(
+                    out,
+                    "klug grant --setup: KLUG_SCRATCH=1: no password, no grants"
+                )
+                .map_err(w)?;
+                return Ok(1);
+            }
+            let name = m.identity();
+            (
+                keychain::login_keychain()?,
+                ctx.probe.identity_sha1(&name),
+                name,
+            )
+        }
+    };
+    let kc = Keychain::open(&path)?;
+    writeln!(
+        out,
+        "klug grant --setup: checks the password with a write to {}",
+        tilde(&path, &ctx.home)
+    )
+    .map_err(w)?;
+    let items = items_of(&m, &m.names());
+    let key = sha1.as_deref().map(|s| (s, name.as_str()));
+    let Some((pw, v)) = ask_checked(ctx, out, PROMPT, &kc, key, &items) else {
+        writeln!(out, "klug grant --setup: nothing set up").map_err(w)?;
+        return Ok(1);
+    };
+    match &sha1 {
+        None => writeln!(
+            out,
+            "  keychain: no valid {name} here, so codesign's access is not set (`klug identity create` makes it)"
+        )
+        .map_err(w)?,
+        Some(_) if v.is_key() && v.done().is_none() => writeln!(
+            out,
+            "  keychain: codesign could already use the {name} key without asking"
+        )
+        .map_err(w)?,
+        Some(sha1) if !v.is_key() => codesign_key(out, &kc, sha1, &name, &pw),
+        Some(_) => {}
+    }
+    writeln!(
+        out,
+        "klug grant --setup: done; klug update asks this password once per run and adds each new build to its product's Keychain items"
+    )
+    .map_err(w)?;
+    Ok(0)
 }
 
 /// `klug grant --list`: each product's items in the login keychain, read
@@ -924,39 +1263,66 @@ fn serve(ctx: &Ctx, out: &mut dyn Write, args: &[String]) -> Result<i32> {
     let usage = "usage: klug grant --serve --keychain <file> --identity <sha1> --tenant <t> -- <command...>";
     let split = args.iter().position(|a| a == "--").ok_or(usage)?;
     let (opts, cmd) = (&args[..split], &args[split + 1..]);
-    let opt = |k: &str| {
-        opts.iter()
-            .position(|a| a == k)
-            .and_then(|i| opts.get(i + 1))
-            .cloned()
-    };
-    let (Some(kc_path), Some(leaf), Some(tenant)) =
-        (opt("--keychain"), opt("--identity"), opt("--tenant"))
-    else {
+    let (Some(kc_path), Some(leaf), Some(tenant)) = (
+        opt(opts, "--keychain"),
+        opt(opts, "--identity"),
+        opt(opts, "--tenant"),
+    ) else {
         return Err(usage.to_string());
     };
     if cmd.is_empty() {
         return Err(usage.to_string());
     }
-    let kc_path = PathBuf::from(kc_path)
-        .canonicalize()
-        .map_err(|e| format!("--keychain: {e}"))?;
-    let login = keychain::login_keychain()
-        .ok()
-        .and_then(|p| p.canonicalize().ok());
-    if login.as_ref() == Some(&kc_path)
-        || kc_path
-            .file_name()
-            .is_some_and(|n| n == "login.keychain-db")
-    {
-        return Err("klug grant --serve never uses the login keychain".to_string());
-    }
+    let kc_path = scratch_keychain(&kc_path, "--serve")?;
     let m = Manifest::load(&ctx.repo)?;
     let t = m.get(&tenant)?;
     let kc = Keychain::open(&kc_path)?;
     let pw = ctx.answers.secret().unwrap_or_default();
     let mut env: Vec<(String, String)> = Vec::new();
-    let grants = if kc.check_password(&pw)? {
+    // The same check as a real run: a write through `security -i`.
+    let checked = match Verifier::find(&kc, Some((&leaf, "test identity")), &[Wanted::of(t)]) {
+        Err(why) => {
+            writeln!(
+                out,
+                "klug grant: nothing to check the password against ({why}); no grants"
+            )
+            .map_err(w)?;
+            false
+        }
+        Ok(v) => match v.check(&pw) {
+            Checked::Accepted => {
+                writeln!(
+                    out,
+                    "klug grant: password checked (the Keychain accepted it for {})",
+                    v.what()
+                )
+                .map_err(w)?;
+                if let Some(d) = v.done() {
+                    writeln!(out, "klug grant: {d}").map_err(w)?;
+                }
+                true
+            }
+            Checked::Refused => {
+                writeln!(
+                    out,
+                    "klug grant: wrong password for {}: the Keychain did not accept it for {}; no grants",
+                    kc_path.display(),
+                    v.what()
+                )
+                .map_err(w)?;
+                false
+            }
+            Checked::Failed(e) => {
+                writeln!(
+                    out,
+                    "klug grant: could not check the password ({e}); no grants"
+                )
+                .map_err(w)?;
+                false
+            }
+        },
+    };
+    let grants = if checked {
         codesign_key(out, &kc, &leaf, "test identity", &pw);
         let app_dir = ctx
             .var("APP_DIR")
@@ -975,12 +1341,6 @@ fn serve(ctx: &Ctx, out: &mut dyn Write, args: &[String]) -> Result<i32> {
         env = g.env();
         Some(g)
     } else {
-        writeln!(
-            out,
-            "klug grant: wrong password for {}; no grants",
-            kc_path.display()
-        )
-        .map_err(w)?;
         None
     };
     out.flush().map_err(w)?;
@@ -1010,7 +1370,10 @@ pub fn main_client(argv0: &str, args: &[String]) -> Option<i32> {
     let paths: &[String] = if invoked_as_hook(argv0) {
         args
     } else if args.first().map(String::as_str) == Some("grant")
-        && !matches!(args.get(1).map(String::as_str), Some("--list" | "--serve"))
+        && !matches!(
+            args.get(1).map(String::as_str),
+            Some("--list" | "--setup" | "--serve")
+        )
     {
         &args[1..]
     } else {
@@ -1068,7 +1431,7 @@ mod tests {
         let checked = RefCell::new(0);
         let pw = ask_password(&c, &mut out, PROMPT, &|_| {
             *checked.borrow_mut() += 1;
-            Ok(true)
+            Checked::Accepted
         });
         assert!(pw.is_none());
         assert_eq!(*checked.borrow(), 0, "nothing was checked");
@@ -1077,15 +1440,43 @@ mod tests {
         assert!(text.contains("keychain: skipped"), "{text}");
     }
 
+    /// What `security -i` says when the login keychain refuses the
+    /// password (the user's run, 2026-11-24), and what it says when a
+    /// write takes.
+    const REFUSED: &str = "keychain: \"/Users/me/Library/Keychains/login.keychain-db\"\nclass: \"genp\"\nsecurity: SecKeychainItemSetAccessWithPassword: The user name or passphrase you entered is not correct.\nset-key-partition-list: returned 1\n";
+    const TOOK: &str =
+        "keychain: \"/Users/me/Library/Keychains/login.keychain-db\"\nclass: 0x00000010 \n";
+
+    /// A check as Verifier::check makes it, with `security`'s answer made
+    /// up from `right`: the write takes only for that password. Counts the
+    /// writes.
+    fn fake_check<'a>(right: &'a str, writes: &'a RefCell<usize>) -> impl Fn(&str) -> Checked + 'a {
+        let want: Vec<String> = CODESIGN_PARTITIONS.iter().map(|p| p.to_string()).collect();
+        move |pw: &str| {
+            *writes.borrow_mut() += 1;
+            let ran = if pw == right {
+                Ok(keychain::Ran::of(true, TOOK, pw))
+            } else {
+                Ok(keychain::Ran::of(false, REFUSED, pw))
+            };
+            keychain::judge(&ran, Some(&want), &want)
+        }
+    }
+
     #[test]
-    fn three_tries_then_none_and_the_password_is_never_written() {
+    fn a_refused_password_asks_again_and_three_is_the_limit() {
+        let writes = RefCell::new(0);
+        let check = fake_check("s3cret pw", &writes);
         let c = ctx(&["wrong1", "wrong2", "s3cret pw"], true);
         let mut out = Vec::new();
-        let pw = ask_password(&c, &mut out, PROMPT, &|p| Ok(p == "s3cret pw"));
+        let pw = ask_password(&c, &mut out, PROMPT, &check);
         assert_eq!(pw.as_deref().map(String::as_str), Some("s3cret pw"));
+        assert_eq!(*writes.borrow(), 3);
         let text = String::from_utf8(out).unwrap();
+        assert_eq!(text.matches(PROMPT).count(), 3, "{text}");
         assert!(
-            text.contains("(2 more tries)") && text.contains("(1 more try)"),
+            text.contains("the Keychain did not accept that password (2 more tries)")
+                && text.contains("the Keychain did not accept that password (1 more try)"),
             "{text}"
         );
         assert!(
@@ -1093,14 +1484,44 @@ mod tests {
             "{text}"
         );
 
-        let c = ctx(&["a", "b", "c", "d"], true);
+        // Three refusals: a fourth line is never read or tried.
+        let writes = RefCell::new(0);
+        let check = fake_check("never typed", &writes);
+        let c = ctx(&["a", "b", "c", "never typed"], true);
         let mut out = Vec::new();
-        assert!(ask_password(&c, &mut out, PROMPT, &|_| Ok(false)).is_none());
-        assert!(
-            String::from_utf8(out)
-                .unwrap()
-                .contains("three wrong passwords")
+        assert!(ask_password(&c, &mut out, PROMPT, &check).is_none());
+        assert_eq!(*writes.borrow(), 3);
+        assert_eq!(c.answers.line().as_deref(), Some("never typed"));
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(text.matches(PROMPT).count(), 3, "{text}");
+        assert!(text.contains("did not accept three passwords"), "{text}");
+    }
+
+    #[test]
+    fn another_failure_is_reported_once_and_never_shows_the_password() {
+        let pw = "pa ss\"w0rd";
+        // security echoing the password back (it doesn't, but klug must
+        // not show it if it did): only redacted error lines are kept.
+        let raw = format!(
+            "security: SecItemCopyMatching: The specified item could not be found in the keychain. ({pw})\nset-key-partition-list: returned 1\n"
         );
+        let ran = keychain::Ran::of(false, &raw, pw);
+        let writes = RefCell::new(0);
+        let c = ctx(&[pw, "second"], true);
+        let mut out = Vec::new();
+        let got = ask_password(&c, &mut out, PROMPT, &|_| {
+            *writes.borrow_mut() += 1;
+            keychain::judge(&Ok(ran.clone()), None, &[])
+        });
+        assert!(got.is_none());
+        assert_eq!(*writes.borrow(), 1, "not asked again");
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains("could not check the password (security: SecItemCopyMatching"),
+            "{text}"
+        );
+        assert!(text.contains("<password>"), "{text}");
+        assert!(!text.contains("pa ss"), "{text}");
     }
 
     #[test]

@@ -365,11 +365,39 @@ pub fn redact(text: &str, password: &str) -> String {
     text.replace(password, "<password>")
 }
 
-/// Runs `lines` through `security -i` (the password only on its stdin) and
-/// returns its output, redacted. Whether each line took is for the caller
-/// to read back: `security -i` keeps going after a failed command.
+/// What `security -i` answered, with the password taken out.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Ran {
+    /// It exited 0.
+    pub ok: bool,
+    /// It said the Keychain refused the password. Read from the output
+    /// before redacting: a short password can be part of any word, and
+    /// redacting it first would hide the error.
+    pub refused: bool,
+    /// Its error lines, each redacted.
+    pub errors: Vec<String>,
+}
+
+impl Ran {
+    /// From `security`'s exit and raw output; nothing of `raw` is kept but
+    /// its redacted error lines.
+    pub fn of(ok: bool, raw: &str, password: &str) -> Ran {
+        Ran {
+            ok,
+            refused: refused_password(raw),
+            errors: security_errors(raw)
+                .iter()
+                .map(|l| redact(l, password))
+                .collect(),
+        }
+    }
+}
+
+/// Runs `lines` through `security -i` (the password only on its stdin).
+/// Whether each line took is for the caller to read back: `security -i`
+/// keeps going after a failed command.
 #[cfg(target_os = "macos")]
-pub fn run_security(lines: &[SecurityLine], password: &str) -> Result<(bool, String)> {
+pub fn run_security(lines: &[SecurityLine], password: &str) -> Result<Ran> {
     use std::io::Write;
     use std::process::{Command, Stdio};
     let mut input = Zeroizing::new(String::new());
@@ -393,12 +421,12 @@ pub fn run_security(lines: &[SecurityLine], password: &str) -> Result<(bool, Str
     let out = child
         .wait_with_output()
         .map_err(|e| format!("security -i: {e}"))?;
-    let text = format!(
+    let raw = Zeroizing::new(format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
-    );
-    Ok((out.status.success(), redact(&text, password)))
+    ));
+    Ok(Ran::of(out.status.success(), &raw, password))
 }
 
 /// The lines of `security`'s output worth showing: its errors.
@@ -408,6 +436,70 @@ pub fn security_errors(text: &str) -> Vec<String> {
         .filter(|l| l.starts_with("security:") || l.contains("returned"))
         .map(str::to_string)
         .collect()
+}
+
+/// Whether `security`'s output says the Keychain refused the password:
+/// errSecAuthFailed, from `SecKeychainItemSetAccessWithPassword` (the
+/// login keychain, which `security`'s own unlock lets through) or
+/// `SecKeychainUnlock` (any other keychain).
+pub fn refused_password(text: &str) -> bool {
+    text.lines().any(|l| {
+        let l = l.trim();
+        l.starts_with("security:")
+            && (l.contains("passphrase you entered is not correct") || l.contains("-25293"))
+    })
+}
+
+/// What one password check came to: a single `security -i` write.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Checked {
+    /// The write went through: the Keychain took the password.
+    Accepted,
+    /// The Keychain refused the password.
+    Refused,
+    /// Something else went wrong (from redacted output: no password).
+    Failed(String),
+}
+
+/// Judges one check's write: `ran` is [`run_security`]'s answer for its one
+/// line, `now` the list read back afterwards and `want` the list written.
+/// Accepted only when `security` exited 0 with no error and the list reads
+/// back as written: an unchanged rewrite has nothing else to show for it.
+pub fn judge(ran: &Result<Ran>, now: Option<&[String]>, want: &[String]) -> Checked {
+    let ran = match ran {
+        Ok(r) => r,
+        Err(e) => return Checked::Failed(e.clone()),
+    };
+    if ran.refused {
+        return Checked::Refused;
+    }
+    if !ran.ok || !ran.errors.is_empty() {
+        return Checked::Failed(if ran.errors.is_empty() {
+            "security -i failed".to_string()
+        } else {
+            ran.errors.join("; ")
+        });
+    }
+    let sorted = |l: &[String]| {
+        let mut v = l.to_vec();
+        v.sort();
+        v
+    };
+    match now {
+        Some(l) if sorted(l) == sorted(want) => Checked::Accepted,
+        _ => Checked::Failed("the list read back is not the one written".to_string()),
+    }
+}
+
+/// What klug says about a failed write: "the Keychain refused the
+/// password" when it did, then `security`'s own error lines.
+pub fn write_failure(ran: &Ran) -> String {
+    let errors = ran.errors.join("; ");
+    if ran.refused {
+        format!("the Keychain refused the password: {errors}")
+    } else {
+        errors
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -422,7 +514,7 @@ pub use stub::*;
 mod stub {
     use std::path::{Path, PathBuf};
 
-    use super::{Item, SecurityLine, Wanted};
+    use super::{Item, Ran, SecurityLine, Wanted};
     use crate::util::Result;
 
     const NONE: &str = "no Keychain on this platform";
@@ -433,7 +525,7 @@ mod stub {
         Err(NONE.to_string())
     }
 
-    pub fn run_security(_lines: &[SecurityLine], _password: &str) -> Result<(bool, String)> {
+    pub fn run_security(_lines: &[SecurityLine], _password: &str) -> Result<Ran> {
         Err(NONE.to_string())
     }
 
@@ -445,9 +537,6 @@ mod stub {
         }
         pub fn path(&self) -> &Path {
             &self.0
-        }
-        pub fn check_password(&self, _password: &str) -> Result<bool> {
-            Err(NONE.to_string())
         }
         pub fn find(&self, _w: &Wanted) -> Result<Vec<Found>> {
             Err(NONE.to_string())
@@ -531,7 +620,6 @@ mod sys {
     const UTF8: u32 = 0x0800_0100;
     const NUMBER_SINT64: CFIndex = 4;
     const ERR_NOT_FOUND: OSStatus = -25300;
-    const ERR_AUTH_FAILED: OSStatus = -25293;
     // SecCSFlags (CSCommon.h).
     const CHECK_ALL_ARCHITECTURES: u32 = 1 << 0;
     const DO_NOT_VALIDATE_EXECUTABLE: u32 = 1 << 1;
@@ -631,7 +719,6 @@ mod sys {
         static kSecCodeInfoIdentifier: CFTypeRef;
         fn SecItemCopyMatching(query: CFTypeRef, result: *mut CFTypeRef) -> OSStatus;
         fn SecKeychainOpen(path: *const c_char, keychain: *mut CFTypeRef) -> OSStatus;
-        fn SecKeychainUnlock(kc: CFTypeRef, len: u32, pw: *const c_void, use_pw: u8) -> OSStatus;
         fn SecKeychainSetUserInteractionAllowed(allowed: u8) -> OSStatus;
         fn SecKeychainItemCopyAccess(item: CFTypeRef, access: *mut CFTypeRef) -> OSStatus;
         fn SecAccessCopyACLList(access: CFTypeRef, list: *mut CFTypeRef) -> OSStatus;
@@ -869,21 +956,6 @@ mod sys {
 
         pub fn path(&self) -> &Path {
             &self.1
-        }
-
-        /// Whether `password` is this keychain's (SecKeychainUnlock: an
-        /// unlocked keychain still checks it). No dialog.
-        pub fn check_password(&self, password: &str) -> Result<bool> {
-            no_dialogs();
-            // SAFETY: the bytes and their length; the keychain is ours.
-            let st = unsafe {
-                SecKeychainUnlock(self.0.0, password.len() as u32, password.as_ptr().cast(), 1)
-            };
-            match st {
-                0 => Ok(true),
-                ERR_AUTH_FAILED => Ok(false),
-                st => Err(format!("SecKeychainUnlock: {}", status_text(st))),
-            }
         }
 
         /// Attributes and refs of every item matching `query` (no secret).
@@ -1492,9 +1564,83 @@ mod tests {
         assert!(SecurityLine::key_partitions("x", &s(&["a,b"]), kc).is_err());
     }
 
+    /// `security -i`'s output, macOS 27: the login keychain with a wrong
+    /// password (the user's run, 2026-11-24), a scratch keychain with a
+    /// wrong password, a missing item, and a success (attributes only).
+    const LOGIN_REFUSED: &str = "keychain: \"/Users/me/Library/Keychains/login.keychain-db\"\nversion: 512\nclass: \"genp\"\nattributes:\n    \"acct\"<blob>=\"db-key\"\nsecurity: SecKeychainItemSetAccessWithPassword: The user name or passphrase you entered is not correct.\nset-generic-password-partition-list: returned 1\n";
+    const SCRATCH_REFUSED: &str = "security: SecKeychainUnlock: The user name or passphrase you entered is not correct.\nset-key-partition-list: returned 1\n";
+    const NOT_FOUND: &str = "security: SecItemCopyMatching: The specified item could not be found in the keychain.\nset-key-partition-list: returned 1\n";
+    const TOOK: &str = "keychain: \"/x/Library/Keychains/t.keychain-db\"\nversion: 512\nclass: \"genp\"\nattributes:\n    \"acct\"<blob>=\"acct\"\n";
+
     #[test]
     fn security_errors_are_picked_out() {
         let out = "keychain: \"/x\"\nclass: \"genp\"\nsecurity: SecKeychainUnlock: The user name or passphrase you entered is not correct.\nset-generic-password-partition-list: returned 1\n";
         assert_eq!(security_errors(out).len(), 2);
+        assert_eq!(security_errors(LOGIN_REFUSED).len(), 2);
+        assert!(security_errors(TOOK).is_empty());
+    }
+
+    #[test]
+    fn a_refused_password_is_told_from_other_failures() {
+        assert!(refused_password(LOGIN_REFUSED));
+        assert!(refused_password(SCRATCH_REFUSED));
+        assert!(refused_password(
+            "security: SecKeychainItemSetAccessWithPassword: failed (-25293)\n"
+        ));
+        assert!(!refused_password(NOT_FOUND));
+        assert!(!refused_password(TOOK));
+        // An attribute that happens to hold the words is not an error.
+        assert!(!refused_password(
+            "    \"desc\"<blob>=\"passphrase you entered is not correct\"\n"
+        ));
+        assert!(
+            write_failure(&Ran::of(false, LOGIN_REFUSED, "pw")).starts_with(
+                "the Keychain refused the password: security: SecKeychainItemSetAccessWithPassword"
+            )
+        );
+        assert!(!write_failure(&Ran::of(false, NOT_FOUND, "pw")).contains("refused the password"));
+        // A wrong password that is part of the error's own words (`y`,
+        // `e`, `security`) is still a refusal, and still never shown.
+        for pw in ["y", "e", "security", "passphrase you entered"] {
+            let ran = Ran::of(false, SCRATCH_REFUSED, pw);
+            assert!(ran.refused, "{pw}");
+            assert!(ran.errors.iter().all(|l| !l.contains(pw)), "{pw}: {ran:?}");
+            assert_eq!(judge(&Ok(ran), None, &[]), Checked::Refused, "{pw}");
+        }
+    }
+
+    #[test]
+    fn a_check_is_accepted_only_when_the_write_took() {
+        let want = s(&["apple-tool:", "apple:", "codesign:"]);
+        let ok = |t: &str| -> Result<Ran> { Ok(Ran::of(true, t, "pw")) };
+        let bad = |t: &str| -> Result<Ran> { Ok(Ran::of(false, t, "pw")) };
+        assert_eq!(judge(&ok(TOOK), Some(&want), &want), Checked::Accepted);
+        // The order macOS reads back doesn't matter; the entries do.
+        let shuffled = s(&["codesign:", "apple-tool:", "apple:"]);
+        assert_eq!(judge(&ok(TOOK), Some(&shuffled), &want), Checked::Accepted);
+        assert_eq!(
+            judge(&bad(LOGIN_REFUSED), Some(&want), &want),
+            Checked::Refused
+        );
+        assert_eq!(judge(&bad(SCRATCH_REFUSED), None, &want), Checked::Refused);
+        assert!(matches!(
+            judge(&bad(NOT_FOUND), Some(&want), &want),
+            Checked::Failed(e) if e.contains("could not be found")
+        ));
+        // Exit 0 and no error, but the list didn't change: not a check.
+        assert!(matches!(
+            judge(&ok(TOOK), Some(&s(&["apple-tool:"])), &want),
+            Checked::Failed(_)
+        ));
+        assert!(matches!(judge(&ok(TOOK), None, &want), Checked::Failed(_)));
+        // A non-zero exit with nothing recognisable is a failure too.
+        assert!(matches!(
+            judge(&bad(""), Some(&want), &want),
+            Checked::Failed(_)
+        ));
+        assert_eq!(
+            judge(&Err("security -i: spawn".into()), None, &want),
+            Checked::Failed("security -i: spawn".into())
+        );
     }
 }

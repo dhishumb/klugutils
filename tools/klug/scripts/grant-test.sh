@@ -8,26 +8,36 @@
 # What it does, in a fresh scratch folder:
 #   1. a keychain at <scratch>/Library/Keychains/t.keychain-db (only there
 #      do items get partition lists), never added to the search list or
-#      made default; three throwaway self-signed identities in it: A signs
-#      the readers, B signs a build klug must refuse, C has a key without
-#      `codesign:` for the key step;
+#      made default; four throwaway self-signed identities in it: A signs
+#      the readers, B signs a build klug must refuse, C and D have keys
+#      without `codesign:` for the key step and `klug grant --setup`;
 #   2. a reader (C, below) built three times (v1, v2, v3: one cdhash each)
 #      and signed by A with one identifier, plus one signed by B. v1
 #      creates a generic item, an internet item (creator KlTs) and a
 #      scratch-account item (`db-key-<12 hex>`); v2 and v3 are denied;
 #   3. `klug grant --serve` (the test-only parent: this keychain, A's
 #      SHA-1, a scratch klug.toml whose tenant `demo` owns those items) runs
-#      the installers' hook, `"${KLUG_GRANT:-:}" <path>`:
-#        - with a wrong password: nothing changes;
+#      the installers' hook, `"${KLUG_GRANT:-:}" <path>`. The password is
+#      checked as in a real run (0.4.1): a write through `security -i` to
+#      the identity's key, never SecKeychainUnlock (which takes any
+#      password on the unlocked login keychain):
+#        - with a wrong password: the write is refused, nothing changes;
+#        - with the right one and `codesign:` already on A's key: the check
+#          passes and the key's list is unchanged;
 #        - for v2's bytes outside products/demo, and for B's build: both
 #          refused, nothing changes;
 #        - for v2 in products/demo: granted; v2 reads both items, not the
 #          scratch account's; v3 is still denied; v1 still reads;
-#   4. for C: the key step leaves `codesign:` on C's key;
+#   4. for C: a wrong password leaves C's key alone; the right one is the
+#      check and leaves `codesign:` on C's key;
 #   5. the login keychain is refused as --keychain; the password appears in
 #      no output; every reader runs with user interaction off, so a read
 #      that needed a dialog fails with a code instead (and `timeout` would
-#      catch a hang).
+#      catch a hang);
+#   6. `klug grant --setup --keychain … --identity <D>`: a wrong password
+#      asks again, the right one gives D's key `codesign:`; again: already
+#      set, unchanged; three wrong or an empty line: nothing set up; with no
+#      key, the check falls back to an unchanged write to a product item.
 # At the end (always, by trap) the scratch keychain is deleted by path and
 # the user's search list and default keychain are checked unchanged.
 set -euo pipefail
@@ -87,7 +97,7 @@ env -u CARGO_TARGET_DIR cargo build --quiet --manifest-path "$KLUG_DIR/Cargo.tom
 KLUG="$KLUG_DIR/target/debug/klug"
 
 # ------------------------------------------------------------------ 1. keychain
-step "1. a scratch keychain and three throwaway identities"
+step "1. a scratch keychain and four throwaway identities"
 security create-keychain -p "$PW" "$KC"
 security set-keychain-settings "$KC"         # no auto-lock during the test
 check "the search list is unchanged by creating it" \
@@ -126,8 +136,9 @@ tag="$$"
 SHA_A="$(identity "klug-grant-test-a-$tag" 1)"
 SHA_B="$(identity "klug-grant-test-b-$tag" 1)"
 SHA_C="$(identity "klug-grant-test-c-$tag" 0)"
+SHA_D="$(identity "klug-grant-test-d-$tag" 0)"
 rm -rf "$SCRATCH/id"/*/k.pem "$SCRATCH/id"/*/b.p12
-check "three identities (A $SHA_A)" test -n "$SHA_A" -a -n "$SHA_B" -a -n "$SHA_C"
+check "four identities (A $SHA_A)" test -n "$SHA_A" -a -n "$SHA_B" -a -n "$SHA_C" -a -n "$SHA_D"
 
 # ------------------------------------------------------------------- 2. readers
 step "2. the reader, built three times and signed"
@@ -269,10 +280,14 @@ serve() { # serve <password> <sha1> <out> <paths...>
         -- /bin/sh -c '"${KLUG_GRANT:-:}" "$@"' hook "$@" > "$OUTPUTS/$out" 2>&1 || true
 }
 
+check "klug never calls SecKeychainUnlock (no check that takes any password)" \
+    bash -c "! nm -u '$KLUG' | grep -q '_SecKeychainUnlock\$'"
 before="$(dump)"
 serve "not the password" "$SHA_A" wrong "$V2"
 check "a wrong password: klug says so and grants nothing" \
     grep -q "wrong password" "$OUTPUTS/wrong"
+check "a wrong password is refused by the write to A's key" \
+    grep -q "the Keychain did not accept it for test identity's key; no grants" "$OUTPUTS/wrong"
 check "a wrong password: the installer got no hook (it ran as \`:\`)" \
     bash -c "! grep -q 'granted\\|refused\\|already' '$OUTPUTS/wrong'"
 check "a wrong password changes nothing in the keychain" test "$(dump)" == "$before"
@@ -286,7 +301,13 @@ check "a build signed by another identity is refused" \
 check "refusals change no item" test "$(dump | grep -c "cdhash:$CD2" || true)" == 0
 check "after the refusals v2 is still denied" denied "$V2" "$KC" read-genp acct
 
+keys_before="$(dump | grep 'codesign:')"
 serve "$PW" "$SHA_A" granted "$V2"
+check "the right password: checked by a write to A's key" \
+    grep -q "password checked (the Keychain accepted it for test identity's key)" "$OUTPUTS/granted"
+check "A's key had codesign:, so the check left the key lists as they were" \
+    test "$(dump | grep 'codesign:')" == "$keys_before"
+check "and said nothing about codesign" bash -c "! grep -q 'codesign may now use' '$OUTPUTS/granted'"
 check "v2 is granted both items" \
     grep -q "granted $SVC acct, $SRV acct" "$OUTPUTS/granted"
 check "klug's summary names them" grep -q "keychain: demo: granted" "$OUTPUTS/granted"
@@ -306,6 +327,11 @@ check "a second grant of the same build is a no-op" \
 step "4. codesign's key"
 check "C's key has no codesign: yet" \
     test "$(dump | grep -c 'codesign:')" == 2
+before="$(dump)"
+serve "not the password" "$SHA_C" keywrong "$V2"
+check "a wrong password: the write to C's key is refused" \
+    grep -q "the Keychain did not accept it for test identity's key; no grants" "$OUTPUTS/keywrong"
+check "and C's key (and everything else) is unchanged" test "$(dump)" == "$before"
 serve "$PW" "$SHA_C" key "$V2"
 check "the key step says so once" grep -q "codesign may now use the" "$OUTPUTS/key"
 check "C's key now has codesign: (A's and B's kept theirs)" \
@@ -326,6 +352,59 @@ check "the password is in no output" bash -c "! grep -rqF -- '$(printf '%s' "$PW
 check "the hook outside klug is a no-op" bash -c '"${KLUG_GRANT:-:}" /x'
 check "klug grant outside a run exits 0" \
     bash -c "env -u KLUG_GRANT_SOCK '$KLUG' grant /x | grep -q 'nothing granted'"
+
+# --------------------------------------------------------------- 6. --setup
+step "6. klug grant --setup"
+setup() { # setup <out> <sha1> <answers...>: prints klug's exit code
+    local out="$1" sha="$2" code=0
+    shift 2
+    printf '%s\n' "$@" | KLUG_REPO="$SCRATCH/repo" KLUG_HOME="$SCRATCH/klughome" \
+        timeout 120 "$KLUG" grant --setup --keychain "$KC" --identity "$sha" \
+        > "$OUTPUTS/$out" 2>&1 || code=$?
+    echo "$code"
+}
+check "D's key has no codesign: yet" \
+    test "$(dump | grep -c 'apple-tool:, apple:, codesign:')" == 3
+before="$(dump)"
+check "three wrong passwords: exit 1" test "$(setup setup-wrong "$SHA_D" bad1 bad2 bad3 "$PW")" == 1
+check "  asked three times, then stopped" \
+    test "$(grep -o 'Login keychain password (usually your Mac login password' "$OUTPUTS/setup-wrong" | wc -l | tr -d ' ')" == 3
+check "  said so" grep -q "did not accept three passwords" "$OUTPUTS/setup-wrong"
+check "  and changed nothing" test "$(dump)" == "$before"
+check "an empty line skips: exit 1" test "$(setup setup-skip "$SHA_D" "")" == 1
+check "  said so" grep -q "keychain: skipped" "$OUTPUTS/setup-skip"
+check "  and changed nothing" test "$(dump)" == "$before"
+check "one wrong then right: exit 0" test "$(setup setup "$SHA_D" "wrong one" "$PW")" == 0
+check "  the wrong one is asked again" \
+    grep -q "the Keychain did not accept that password (2 more tries)" "$OUTPUTS/setup"
+check "  the right one is checked by the write to D's key" \
+    grep -q "password checked (the Keychain accepted it for test identity's key)" "$OUTPUTS/setup"
+check "  which gives it codesign:" grep -q "codesign may now use the test identity key" "$OUTPUTS/setup"
+check "  D's key now has codesign:" \
+    test "$(dump | grep -c 'apple-tool:, apple:, codesign:')" == 4
+check "  and it says done" grep -q "klug grant --setup: done" "$OUTPUTS/setup"
+before="$(dump)"
+check "again: exit 0" test "$(setup setup-again "$SHA_D" "$PW")" == 0
+check "  codesign could already use it" grep -q "codesign could already use the test identity key" "$OUTPUTS/setup-again"
+check "  and the key is unchanged" test "$(dump)" == "$before"
+NOKEY="0000000000000000000000000000000000000000"
+# `y` is part of security's own error words: klug reads the refusal before
+# it takes the password out of the output.
+check "no such key: wrong passwords (x, y, z) are refused by an item write (exit 1)" \
+    test "$(setup setup-item-wrong "$NOKEY" x y z)" == 1
+check "  said so" grep -q "did not accept three passwords" "$OUTPUTS/setup-item-wrong"
+check "no such key, right password: exit 0" test "$(setup setup-item "$NOKEY" "$PW")" == 0
+check "  checked by an unchanged write to the product's item" \
+    grep -q "password checked (the Keychain accepted it for $SVC acct)" "$OUTPUTS/setup-item"
+check "  which changed nothing" test "$(dump)" == "$before"
+if out="$(printf 'x\n' | KLUG_REPO="$SCRATCH/repo" KLUG_HOME="$SCRATCH/klughome" \
+        "$KLUG" grant --setup --keychain "$login" --identity "$SHA_A" 2>&1)"; then
+    bad "--setup took the login keychain"
+else
+    check "--setup refuses the login keychain as --keychain" grep -q "never uses the login keychain" <<<"$out"
+fi
+check "the password is in no output (again, with --setup's)" \
+    bash -c "! grep -rqF -- '$(printf '%s' "$PW" | sed "s/'/'\\\\''/g")' '$OUTPUTS'"
 
 if [[ "$FAIL" != "0" ]]; then
     for f in "$OUTPUTS"/*; do

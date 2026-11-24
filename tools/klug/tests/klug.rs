@@ -206,7 +206,7 @@ fn no_terminal_no_password_and_no_grant_service() {
     );
     f.commit("a records the grant variables");
     let out = f.ok(&["install", "a"]);
-    assert!(!out.contains("Mac login password"), "{out}");
+    assert!(!out.contains("Login keychain password"), "{out}");
     assert!(!out.contains("keychain:"), "{out}");
     assert_eq!(
         std::fs::read_to_string(f.home().join("env-a")).unwrap(),

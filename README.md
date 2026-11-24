@@ -19,12 +19,16 @@ Run from this checkout (`./klug help` lists everything):
   installer's `--migrate`, verifies, and cleans up. Run it again to carry on
   after a failure.
 - `./klug update`: upgrades only the products whose code changed. It never
-  pulls; it says when the checkout is behind. On macOS it asks your Mac login
-  password once, at the terminal, so the new builds read their Keychain items
-  with no dialog (Enter on the empty line skips it).
+  pulls; it says when the checkout is behind. On macOS it asks your login
+  keychain password (usually your Mac login password) once, at the terminal,
+  so the new builds read their Keychain items with no dialog (Enter on the
+  empty line skips it).
 - `./klug install [products]`: a new machine (it asks which), or one more product.
 - `./klug identity create | show | retire`: the one signing certificate.
 - `./klug grant --list`: each product's Keychain items and whether klug can
   grant them to new builds (reads attributes only).
+- `./klug grant --setup`: checks your login keychain password the way
+  `klug update` does and lets codesign use the klugutils-codesign key without
+  asking. Installs nothing; a quick way to know the next update will grant.
 - `./klug backups [list | delete]`: what migrate backed up; delete asks.
 - `./klug status`, `plan`, `history`, `snapshot`, `verify`.

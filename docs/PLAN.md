@@ -195,10 +195,11 @@ They come from the certificate move, which is part of installing. Phase 3 can ru
 - `klug identity create | show | retire`, `klug backups [list | delete [name...]]`.
 
 ### One password per update (klug 0.4.0, docs/plans/klug-one-password.md)
-- `klug update`, `install` and `migrate` on macOS ask "Mac login password (once: lets the new builds use their Keychain keys)" when the plan holds a product with Keychain items, checked against the login keychain, three tries; Enter on the empty line skips. No prompt when stdin is not a terminal or under `KLUG_SCRATCH=1`.
+- `klug update`, `install` and `migrate` on macOS ask "Login keychain password (usually your Mac login password; asked once so new builds can use their Keychain keys)" when the plan holds a product with Keychain items, checked by a write to the login keychain (klug 0.4.1: codesign's key, else an unchanged write to one of the run's items), three tries; Enter on the empty line skips. No prompt when stdin is not a terminal or under `KLUG_SCRATCH=1`.
 - While the installers run, klug answers `"${KLUG_GRANT:-:}" <path> || true`, which each product's signing helper calls after a successful codesign: the path must be the product's (in `products/<t>`, where its binaries go, or its staging folder), signed with klugutils-codesign; klug adds the build's `cdhash:` to each of the product's items (klug.toml's `keychain`, `keychain_services`, `keychain_internet_creators`; never a `db-key-<hash>` account) whose access list trusts the build. An item that trusts only an older certificate (Pluck's Secrets) is named: it needs one Always Allow, once.
 - In the same run, klugutils-codesign's key gets `codesign:` in its partition list, so codesign stops asking. `klug identity create` does it too.
 - `klug grant --list`: each product's items and whether klug can grant them (attributes and access lists only).
+- `klug grant --setup` (0.4.1): checks the password the same way and gives codesign's key `codesign:`; installs nothing.
 - A failed install keeps its build folders for a retry; the next successful install removes them.
 
 ## Risks

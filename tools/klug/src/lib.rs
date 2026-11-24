@@ -204,6 +204,9 @@ usage: klug <command> [args]
                            macOS doesn't ask for them (no-op outside a klug run)
   grant --list             each product's Keychain items and who may read them
                            (attributes only; no password, no secret)
+  grant --setup            check your login keychain password the way update does
+                           (a real write, not an unlock) and let codesign use the
+                           klugutils-codesign key; installs nothing
   backups [list|delete [name...]]
                            the backups migrate made; delete asks about each
   history                  the runs and their steps
@@ -211,10 +214,12 @@ usage: klug <command> [args]
   verify [name]            compare the surface with a snapshot (default the newest)
   sync <t> <tag>           git subtree pull a tenant's tag into products/<t>
 
-On macOS, update, install and migrate ask your Mac login password once, at the
-terminal, when a product they install keeps Keychain items: each new build is
-then added to its items' access, so no Keychain dialog asks for them. Enter on
-the empty line skips it (the Keychain asks, as before).
+On macOS, update, install and migrate ask your login keychain password (usually
+your Mac login password) once, at the terminal, when a product they install keeps
+Keychain items: each new build is then added to its items' access, so no Keychain
+dialog asks for them. The password is checked by the first write it is needed for
+(codesign's key), three tries. Enter on the empty line skips it (the Keychain
+asks, as before).
 
 environment: KLUG_HOME (the root, default ~/.klugutils), KEEP_BUILD=1 keeps build
 dirs, APP_DIR (where .app bundles go), KLUG_SCRATCH=1 (scratch installs: ad hoc
