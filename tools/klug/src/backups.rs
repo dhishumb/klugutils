@@ -183,7 +183,7 @@ fn delete(ctx: &Ctx, out: &mut dyn Write, chosen: &[&Backup]) -> Result<i32> {
     Ok(0)
 }
 
-fn remove(path: &Path) -> Result<()> {
+pub fn remove(path: &Path) -> Result<()> {
     // list() only returns real folders; check again right before.
     if !path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
         return Err(format!("{} is not a folder; not deleted", path.display()));

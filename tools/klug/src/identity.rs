@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::PathBuf;
 
+use crate::keychain::Deleted;
 use crate::layout;
 use crate::manifest::Manifest;
 use crate::registry::Registry;
@@ -53,7 +54,7 @@ pub fn ensure(ctx: &Ctx, out: &mut dyn Write, m: &Manifest) -> Result<()> {
 }
 
 /// Which installed binaries and apps each signer signs (by authority).
-fn signers(ctx: &Ctx, m: &Manifest) -> Result<BTreeMap<String, Vec<String>>> {
+pub fn signers(ctx: &Ctx, m: &Manifest) -> Result<BTreeMap<String, Vec<String>>> {
     let reg = Registry::open_read(&ctx.klug_home)?;
     let (app_dir, _) = layout::app_dir(ctx, m, &reg);
     let mut by: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -208,15 +209,37 @@ fn retire(ctx: &Ctx, out: &mut dyn Write, m: &Manifest) -> Result<i32> {
         writeln!(out, "nothing removed").map_err(w)?;
         return Ok(0);
     }
-    let mut failed = 0;
-    for o in &olds {
-        match ctx.probe.delete_identity(o) {
-            Ok(()) => writeln!(out, "  removed {o}").map_err(w)?,
-            Err(e) => {
-                failed += 1;
-                writeln!(out, "  could not remove {o}: {e}").map_err(w)?;
+    let left = remove(out, &olds, &name, &|o| ctx.probe.delete_identity(o))?;
+    Ok(if left.is_empty() { 0 } else { 1 })
+}
+
+/// Removes each of the old identities `olds` (its private key and
+/// certificate, dialogs off), saying what happened to each; never `keep`,
+/// the one identity. `retire` and `klug cleanup` both remove through this.
+/// Returns the ones not removed, with why.
+pub fn remove(
+    out: &mut dyn Write,
+    olds: &[String],
+    keep: &str,
+    delete: &dyn Fn(&str) -> Deleted,
+) -> Result<Vec<(String, Deleted)>> {
+    let w = |e: std::io::Error| e.to_string();
+    let mut left = Vec::new();
+    for o in olds {
+        let d = if o == keep {
+            Deleted::Failed(format!("{keep} is the one identity; never removed"))
+        } else {
+            delete(o)
+        };
+        match &d {
+            Deleted::Done => writeln!(out, "  removed {o}").map_err(w)?,
+            Deleted::Refused(e) | Deleted::Failed(e) => {
+                writeln!(out, "  could not remove {o}: {e}").map_err(w)?
             }
         }
+        if d != Deleted::Done {
+            left.push((o.clone(), d));
+        }
     }
-    Ok(if failed == 0 { 0 } else { 1 })
+    Ok(left)
 }

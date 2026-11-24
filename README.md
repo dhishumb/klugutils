@@ -17,7 +17,8 @@ Run from this checkout (`./klug help` lists everything):
 - `./klug migrate`: once per machine. Builds, backs up, snapshots, then moves
   each product's folder into `~/.klugutils/data/<t>` through its own
   installer's `--migrate`, verifies, and cleans up. Run it again to carry on
-  after a failure.
+  after a failure. The backup, the old certificates and `~/.ply`'s link stay
+  for a rollback until `klug cleanup`.
 - `./klug update`: upgrades only the products whose code changed. It never
   pulls; it says when the checkout is behind. On macOS it asks your login
   keychain password (usually your Mac login password) once, at the terminal,
@@ -31,4 +32,11 @@ Run from this checkout (`./klug help` lists everything):
   `klug update` does and lets codesign use the klugutils-codesign key without
   asking. Installs nothing; a quick way to know the next update will grant.
 - `./klug backups [list | delete]`: what migrate backed up; delete asks.
+- `./klug cleanup [--dry-run] [--all]`: a week after a migrate, removes what it
+  kept for a rollback: the backup (once 7 days old; `--all` for a newer one),
+  the old per-product certificates (once every binary is signed by
+  klugutils-codesign), the products' scratch-store Keychain items (never
+  `db-key`) and the old-folder links like `~/.ply` (once no process from
+  before the move runs). It lists everything, then asks once. `status`,
+  `update` and `migrate` say when it is due.
 - `./klug status`, `plan`, `history`, `snapshot`, `verify`.

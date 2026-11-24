@@ -15,7 +15,8 @@ use std::process::Command;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use klug::probe::Probe;
+use klug::keychain::Deleted;
+use klug::probe::{Probe, Proc};
 use klug::util::Result;
 use klug::{Answers, Ctx, run};
 
@@ -37,6 +38,13 @@ pub struct FakeState {
     pub ply_shells: Rc<Cell<Option<bool>>>,
     /// What plyd was asked: (the ply binary, --before).
     pub ply_asked: Rc<RefCell<Vec<(PathBuf, i64)>>>,
+    /// The running processes (`ps`); None: they can't be listed.
+    pub processes: Rc<RefCell<Option<Vec<Proc>>>>,
+    /// Deletes macOS refuses (it would ask): an identity's name, or
+    /// `service account`.
+    pub refuse: Rc<RefCell<BTreeSet<String>>>,
+    /// Every Keychain delete asked for, in order.
+    pub delete_calls: Rc<RefCell<Vec<String>>>,
 }
 
 /// A fake Keychain, code signer and plyd.
@@ -65,10 +73,43 @@ impl Probe for Fake {
             .push((name.to_string(), true));
         Ok(())
     }
-    fn delete_identity(&self, name: &str) -> Result<()> {
+    fn delete_identity(&self, name: &str) -> Deleted {
+        self.0.delete_calls.borrow_mut().push(name.to_string());
+        if self.0.refuse.borrow().contains(name) {
+            return Deleted::Refused("macOS wanted to ask (fake)".to_string());
+        }
         self.0.deleted.borrow_mut().push(name.to_string());
         self.0.identities.borrow_mut().retain(|(n, _)| n != name);
-        Ok(())
+        Deleted::Done
+    }
+    fn scratch_items(&self, services: &[String]) -> Result<Vec<(String, String)>> {
+        Ok(klug::keychain::scratch_only(
+            self.0
+                .items
+                .borrow()
+                .iter()
+                .filter(|(s, _)| services.contains(s))
+                .cloned()
+                .collect(),
+        ))
+    }
+    fn delete_item(&self, service: &str, account: &str) -> Deleted {
+        let key = format!("{service} {account}");
+        self.0.delete_calls.borrow_mut().push(key.clone());
+        if !klug::keychain::is_scratch_account(account) {
+            return Deleted::Failed("not a scratch account".to_string());
+        }
+        if self.0.refuse.borrow().contains(&key) {
+            return Deleted::Refused("macOS wanted to ask (fake)".to_string());
+        }
+        self.0
+            .items
+            .borrow_mut()
+            .remove(&(service.to_string(), account.to_string()));
+        Deleted::Done
+    }
+    fn processes(&self) -> Option<Vec<Proc>> {
+        self.0.processes.borrow().clone()
     }
     fn ply_shells_before(
         &self,
@@ -249,6 +290,7 @@ impl Fixture {
         env.push(("KLUG_HOME".into(), klug_home.display().to_string()));
         let fake = FakeState::default();
         *fake.signer.borrow_mut() = "fake-codesign".to_string();
+        *fake.processes.borrow_mut() = Some(Vec::new());
         let answers = Script::default();
         let ctx = Ctx {
             repo,

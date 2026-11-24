@@ -10,6 +10,8 @@ From the freeze (2026-11-20), each product is developed in `products/<t>` and re
 6. **Push:** `git pull --rebase origin main`, then `git push origin main <t>-v<X.Y.Z>`.
 7. **Install** only when the user says so: `./klug update` from this checkout. It asks your login keychain password (usually your Mac login password) once, at the terminal, so the new builds read their Keychain items with no dialog (Enter on the empty line skips it, and each build asks as before). It removes the build afterwards; a failed install keeps it for a retry.
 
+8. **A week after a `klug migrate`,** `klug status` and `klug update` end with a `cleanup:` line. Then `./klug cleanup --dry-run` shows what goes (the migrate backup, the old per-product certificates, the products' scratch-store Keychain items, the old-folder links such as `~/.ply`) and what stays and why; `./klug cleanup` asks once and removes it. Its Keychain deletes run with dialogs off, so a delete macOS would ask about is refused instead: klug then asks your login keychain password once and tries again, and names whatever is still left. Only when the user says so, as with installs.
+
 A product's signing helper calls `"${KLUG_GRANT:-:}" <signed path> || true` right after each successful codesign (a no-op outside klug), and klug.toml names the product's Keychain items (`keychain`, `keychain_services`, `keychain_internet_creators`). A new product with Keychain items does both, or each of its builds asks the Keychain once per item.
 
 `klug sync` is retired for a product once it's in `klug.toml`'s `moved`; the mirror guard lets commits to `products/<t>` through.

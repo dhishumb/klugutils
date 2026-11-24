@@ -36,7 +36,11 @@
 #      scenario B: the same with KLUG_MIGRATE_FAIL_AT=<the 4th product> and
 #      KLUG_MIGRATE_FAIL_AFTER=rename, its checks, a second run, and A's
 #      checks;
-#   5. teardown (always, by trap): each scratch daemon is stopped through
+#   5. per scenario, once its daemons are stopped: `klug cleanup --dry-run`
+#      (lists, changes nothing), then `klug cleanup --all` (removes the
+#      backups and any old-folder link, leaves the Keychain alone) and
+#      `klug verify` again;
+#   6. teardown (always, by trap): each scratch daemon is stopped through
 #      its own command on its scratch socket, any `db-key-<hash>` Keychain
 #      item a run made is deleted (never `db-key`), the scratch root goes,
 #      and `ps` shows no scratch process is left.
@@ -785,6 +789,32 @@ ply_link_goes() {
     reads_from ply new
 }
 
+# klug cleanup, the step a week after the migrate, run now with --all on the
+# scratch root once its daemons are stopped: --dry-run lists and changes
+# nothing; the real one removes the backups and any old-folder link; the
+# Keychain is left alone (KLUG_SCRATCH=1); verify still passes.
+cleanup_step() {
+    step "$SCEN: klug cleanup (--dry-run, then --all)"
+    local before rc p
+    before="$(find "$KLUG_HOME/backups" -mindepth 1 -maxdepth 1 2>/dev/null | sort)"
+    if klug "$SL/cleanup-dry.log" cleanup --dry-run; then ok "klug cleanup --dry-run: exit 0"; else bad "klug cleanup --dry-run failed"; fi
+    grep -E '^  (remove|keep) |^to remove|left alone|nothing' "$SL/cleanup-dry.log" | show
+    check "--dry-run lists the migrate backup (made today: kept without --all)" grep -q '^  keep    migrate-' "$SL/cleanup-dry.log"
+    check "--dry-run leaves the Keychain alone (KLUG_SCRATCH=1)" grep -q 'left alone (KLUG_SCRATCH=1)' "$SL/cleanup-dry.log"
+    eq "--dry-run removed no backup" "$(find "$KLUG_HOME/backups" -mindepth 1 -maxdepth 1 2>/dev/null | sort | wc -l | tr -d ' ')" "$(grep -c . <<<"$before")"
+    (cd "$WT" && printf 'y\n' | ./klug cleanup --all) >"$SL/cleanup.log" 2>&1
+    rc=$?
+    grep -E 'removed|kept|could not|left alone|^klug cleanup' "$SL/cleanup.log" | show
+    eq "klug cleanup --all: exit" "$rc" 0
+    check "the migrate backups are gone" test -z "$(find "$KLUG_HOME/backups" -mindepth 1 -maxdepth 1 2>/dev/null)"
+    for p in .ply .kludge .ermine .yoink .pluck .config/issei .config/tatami .local/state/tatami; do
+        if [[ -L "$HOME/$p" ]]; then bad "~/$p is still a link ($(readlink "$HOME/$p"))"; fi
+    done
+    ok "no old-folder link is left in the scratch HOME"
+    check "the data folders stay" test -d "$NEWD"
+    if klug "$SL/verify-after-cleanup.log" verify; then ok "klug verify after cleanup: exit 0"; else grep -E 'FAIL' "$SL/verify-after-cleanup.log" | show; bad "klug verify failed after cleanup"; fi
+}
+
 check_live() {
     local now
     now="$(live_now)"
@@ -817,6 +847,7 @@ if [[ "$SCENARIO" != b ]]; then
     all_migrated
     ply_link_goes
     end_scenario
+    cleanup_step
 fi
 
 # --- scenario B ------------------------------------------------------------------------------
@@ -885,4 +916,5 @@ if [[ "$SCENARIO" != a ]]; then
     all_migrated
     ply_link_goes
     end_scenario
+    cleanup_step
 fi

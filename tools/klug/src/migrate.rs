@@ -561,7 +561,7 @@ pub fn plan_command(ctx: &Ctx, out: &mut dyn Write, rest: &[String]) -> Result<i
     } else {
         writeln!(
             out,
-            "4. backup to {root}/backups/{bdir}/ (mode 600; kept until `klug backups delete`):"
+            "4. backup to {root}/backups/{bdir}/ (mode 600; kept until `klug cleanup`, a week later):"
         )
         .map_err(w)?;
         for it in to_back {
@@ -1099,7 +1099,8 @@ fn migrate(
     reg.set_machine("migrated_at", &now_secs().to_string())?;
     writeln!(
         out,
-        "klug migrate: done; backups stay until `klug backups delete`"
+        "klug migrate: done; the backup, the old certificates and the old-folder links stay for a rollback: run `klug cleanup` on or after {}",
+        crate::cleanup::due_date(ctx)
     )
     .map_err(w)?;
     Ok((0, "ok".to_string()))

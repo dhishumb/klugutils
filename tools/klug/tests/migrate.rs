@@ -918,3 +918,329 @@ fn identity_never_touches_the_real_keychain_and_retire_asks() {
     );
     assert!(f.ok(&["identity", "retire"]).contains("nothing to do"));
 }
+
+// ---------------------------------------------------------------- cleanup
+
+/// `today` moved by `days` (local, as klug reads the backups' ages).
+fn day(days: i64) -> String {
+    klug::util::add_days(&klug::util::local_date(), days).unwrap()
+}
+
+/// A migrated machine with what `klug cleanup` looks at: the migrate's own
+/// backup (today's), one 6 and one 7 days old; klugutils-codesign and two
+/// old identities, every binary on the new one; scratch and real Keychain
+/// items; Ply's link, kept by the migrate. KLUG_SCRATCH is off (the
+/// keychain is the fake's).
+fn migrated(f: &mut Fixture) {
+    seed(f);
+    f.ok(&["migrate", "--allow-untagged"]);
+    assert!(is_link(&f.home().join(".ply")));
+    let b = root(f).join("backups");
+    write(&b.join(format!("migrate-{}", day(-6))).join("x.tar"), "six");
+    write(
+        &b.join(format!("migrate-{}", day(-7))).join("x.tar"),
+        "seven",
+    );
+    f.fake.identities.borrow_mut().extend([
+        ("klugutils-codesign".to_string(), true),
+        ("ply-codesign".to_string(), true),
+        ("hoarder-codesign".to_string(), false),
+    ]);
+    *f.fake.signer.borrow_mut() = "klugutils-codesign".to_string();
+    f.keychain.borrow_mut().extend([
+        (
+            "dev.test.ply".to_string(),
+            "db-key-0123456789ab".to_string(),
+        ),
+        (
+            "dev.test.ermine".to_string(),
+            "db-key-aaaaaaaaaaaa".to_string(),
+        ),
+        // Not a product's service, and not a scratch account: never offered.
+        (
+            "other.service".to_string(),
+            "db-key-0123456789ab".to_string(),
+        ),
+        (
+            "dev.test.ply".to_string(),
+            "db-key-0123456789AB".to_string(),
+        ),
+    ]);
+    f.clear_env("KLUG_SCRATCH");
+}
+
+fn backup_names(f: &Fixture) -> Vec<String> {
+    backup_dirs(f)
+        .iter()
+        .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+        .collect()
+}
+
+#[test]
+fn cleanup_dry_run_lists_every_group_and_changes_nothing() {
+    let mut f = fixture();
+    migrated(&mut f);
+    // plyd from before the move is still running.
+    let plyd = f.home().join("bin/ply").display().to_string();
+    *f.fake.processes.borrow_mut() = Some(vec![klug::probe::Proc {
+        pid: 47053,
+        started: 1_794_331_325, // 2026-11-10
+        exe: plyd,
+    }]);
+    let before = tree(root(&f));
+    let items = f.keychain.borrow().clone();
+    let out = f.ok(&["cleanup", "--dry-run"]);
+    let today = day(0);
+    for want in [
+        format!("remove  migrate-{}  5 B  (7 days old)", day(-7)),
+        format!(
+            "keep    migrate-{}  3 B  (6 days old; kept until {})",
+            day(-6),
+            day(1)
+        ),
+        format!("(made today; kept until {})", day(7)),
+        "remove  ply-codesign".to_string(),
+        "remove  hoarder-codesign".to_string(),
+        "remove  dev.test.ply db-key-0123456789ab".to_string(),
+        "remove  dev.test.ermine db-key-aaaaaaaaaaaa".to_string(),
+        format!("keep    ~/.ply -> {}", data(&f, "ply").display()),
+        format!(
+            "ply 47053 started {}, before the migrate; it may still use ~/.ply",
+            klug::util::local_day(1_794_331_325)
+        ),
+        "to remove: 1 backup, 2 certificates, 2 Keychain items".to_string(),
+        "klug cleanup --dry-run: nothing was removed".to_string(),
+    ] {
+        assert!(out.contains(&want), "missing {want:?} ({today}):\n{out}");
+    }
+    assert!(!out.contains("klugutils-codesign"), "{out}");
+    assert!(!out.contains("other.service"), "{out}");
+    assert!(!out.contains("db-key-0123456789AB"), "{out}");
+    assert!(!out.contains("dev.test.ply db-key\n"), "{out}");
+    // Nothing changed: files, registry, keychain, identities.
+    assert_eq!(tree(root(&f)), before);
+    assert_eq!(*f.keychain.borrow(), items);
+    assert!(f.fake.delete_calls.borrow().is_empty());
+    assert!(is_link(&f.home().join(".ply")));
+}
+
+#[test]
+fn cleanup_asks_once_then_removes_what_is_due() {
+    let mut f = fixture();
+    migrated(&mut f);
+    let link = f.home().join(".ply");
+    // Enter: nothing.
+    let out = f.ok(&["cleanup"]);
+    assert!(out.contains("Remove these? [y/N]"), "{out}");
+    assert!(out.contains("klug cleanup: nothing removed"), "{out}");
+    assert!(f.fake.delete_calls.borrow().is_empty());
+    assert_eq!(backup_names(&f).len(), 3);
+
+    // No old process, but plyd says a shell from before still runs.
+    f.fake.ply_shells.set(Some(true));
+    f.answer(&["y"]);
+    let out = f.ok(&["cleanup"]);
+    assert!(
+        out.contains("Keychain deletes run with dialogs off"),
+        "{out}"
+    );
+    assert!(
+        out.contains("shells from before the migrate still run under plyd"),
+        "{out}"
+    );
+    assert!(out.contains("klug cleanup: removed 5 of 5"), "{out}");
+    assert_eq!(
+        backup_names(&f),
+        [
+            format!("migrate-{}", day(-6)),
+            format!("migrate-{}", day(0))
+        ]
+    );
+    assert_eq!(
+        *f.fake.deleted.borrow(),
+        ["ply-codesign", "hoarder-codesign"]
+    );
+    let ids: Vec<String> = f
+        .fake
+        .identities
+        .borrow()
+        .iter()
+        .map(|(n, _)| n.clone())
+        .collect();
+    assert_eq!(ids, ["klugutils-codesign"]);
+    let left: Vec<(String, String)> = f.keychain.borrow().iter().cloned().collect();
+    for gone in [
+        ("dev.test.ply", "db-key-0123456789ab"),
+        ("dev.test.ermine", "db-key-aaaaaaaaaaaa"),
+    ] {
+        assert!(
+            !left.contains(&(gone.0.to_string(), gone.1.to_string())),
+            "{left:?}"
+        );
+    }
+    for kept in [
+        ("dev.test.ply", "db-key"),
+        ("other.service", "db-key-0123456789ab"),
+        ("dev.test.ply", "db-key-0123456789AB"),
+    ] {
+        assert!(
+            left.contains(&(kept.0.to_string(), kept.1.to_string())),
+            "{left:?}"
+        );
+    }
+    assert!(is_link(&link));
+
+    // plyd says none is left: the link goes, and update no longer asks.
+    f.fake.ply_shells.set(Some(false));
+    f.answer(&["y"]);
+    let out = f.ok(&["cleanup"]);
+    assert!(out.contains("removed the ~/.ply link"), "{out}");
+    assert!(!is_link(&link) && !link.exists());
+    assert!(data(&f, "ply").join("config.toml").is_file());
+    let reg = Registry::open_read(root(&f)).unwrap();
+    assert_eq!(reg.machine("ply_link").unwrap().as_deref(), Some("removed"));
+    assert!(!f.ok(&["update"]).contains("symlink"));
+
+    // --all: the newer backups too.
+    f.answer(&["y"]);
+    let out = f.ok(&["cleanup", "--all"]);
+    assert!(out.contains("removed 2 of 2"), "{out}");
+    assert!(backup_names(&f).is_empty());
+    assert!(f.ok(&["cleanup"]).contains("nothing to remove"));
+}
+
+#[test]
+fn cleanup_keeps_a_certificate_still_signing_and_names_it() {
+    let mut f = fixture();
+    migrated(&mut f);
+    *f.fake.signer.borrow_mut() = "ply-codesign".to_string();
+    let out = f.ok(&["cleanup", "--dry-run"]);
+    assert!(
+        out.contains("keep    ply-codesign: it still signs ~/bin/ply, ~/bin/kludge"),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "keep    hoarder-codesign: not every installed binary is signed by klugutils-codesign yet: ~/bin/ply (ply-codesign), ~/bin/kludge (ply-codesign), ~/bin/issei (ply-codesign) and 4 more"
+        ),
+        "{out}"
+    );
+    // klugutils-codesign missing: kept too.
+    *f.fake.signer.borrow_mut() = "klugutils-codesign".to_string();
+    f.fake
+        .identities
+        .borrow_mut()
+        .retain(|(n, _)| n != "klugutils-codesign");
+    let out = f.ok(&["cleanup", "--dry-run"]);
+    assert!(
+        out.contains("keep    ply-codesign: klugutils-codesign is missing"),
+        "{out}"
+    );
+}
+
+#[test]
+fn cleanup_leaves_a_refused_delete_alone_and_names_it() {
+    let mut f = fixture();
+    migrated(&mut f);
+    f.fake.refuse.borrow_mut().extend([
+        "ply-codesign".to_string(),
+        "dev.test.ply db-key-0123456789ab".to_string(),
+    ]);
+    f.answer(&["y"]);
+    let (code, out) = f.klug(&["cleanup"]);
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        out.contains("macOS refused 2 deletes without asking"),
+        "{out}"
+    );
+    // No terminal: no password is asked, so no retry.
+    assert!(
+        out.contains("no terminal, so no password is asked"),
+        "{out}"
+    );
+    assert!(!out.contains("Login keychain password"), "{out}");
+    assert!(
+        out.contains("left alone: dev.test.ply db-key-0123456789ab"),
+        "{out}"
+    );
+    assert!(out.contains("left alone: ply-codesign"), "{out}");
+    assert!(out.contains("removed 3 of 5"), "{out}");
+    assert!(f.keychain.borrow().contains(&(
+        "dev.test.ply".to_string(),
+        "db-key-0123456789ab".to_string()
+    )));
+}
+
+#[test]
+fn cleanup_never_touches_a_real_folder_or_a_link_elsewhere() {
+    let mut f = fixture();
+    migrated(&mut f);
+    let h = f.home().to_path_buf();
+    // A real folder at an old path (kludge is back in it) and a link that
+    // points outside data/.
+    std::fs::create_dir_all(h.join(".kludge")).unwrap();
+    write(&h.join(".kludge/kludge.db"), "x");
+    std::fs::create_dir_all(h.join("elsewhere")).unwrap();
+    std::os::unix::fs::symlink(h.join("elsewhere"), h.join(".yoink")).unwrap();
+    f.fake.ply_shells.set(Some(false));
+    f.answer(&["y"]);
+    let out = f.ok(&["cleanup", "--all"]);
+    assert!(!out.contains("~/.kludge"), "{out}");
+    assert!(
+        out.contains("keep    ~/.yoink -> ~/elsewhere: it does not point into"),
+        "{out}"
+    );
+    assert!(h.join(".kludge/kludge.db").is_file());
+    assert!(is_link(&h.join(".yoink")));
+    assert!(!is_link(&h.join(".ply")));
+}
+
+#[test]
+fn cleanup_in_a_scratch_run_or_on_linux_leaves_the_keychain_alone() {
+    let mut f = fixture();
+    migrated(&mut f);
+    f.set_env("KLUG_SCRATCH", "1");
+    let out = f.ok(&["cleanup", "--dry-run"]);
+    assert!(out.contains("left alone (KLUG_SCRATCH=1)"), "{out}");
+    assert!(!out.contains("codesign"), "{out}");
+    f.clear_env("KLUG_SCRATCH");
+    f.ctx.os = "linux".to_string();
+    let out = f.ok(&["cleanup", "--dry-run"]);
+    assert!(
+        !out.contains("codesign") && !out.contains("Keychain"),
+        "{out}"
+    );
+    assert!(out.contains("the migrate backups"), "{out}");
+    assert!(out.contains("the old-folder links"), "{out}");
+    assert!(f.fake.delete_calls.borrow().is_empty());
+}
+
+#[test]
+fn the_cleanup_reminder_comes_at_seven_days_and_migrate_says_when() {
+    let f = fixture();
+    seed(&f);
+    let out = f.ok(&["migrate", "--allow-untagged"]);
+    assert!(
+        out.contains(&format!("run `klug cleanup` on or after {}", day(7))),
+        "{out}"
+    );
+    assert!(!out.contains("cleanup: the migrate backup is"), "{out}");
+    let b = root(&f).join("backups");
+    for d in backup_dirs(&f) {
+        std::fs::remove_dir_all(d).unwrap();
+    }
+    write(&b.join(format!("migrate-{}", day(-6))).join("x.tar"), "x");
+    assert!(!f.ok(&["status"]).contains("cleanup:"));
+    assert!(!f.ok(&["update"]).contains("cleanup:"));
+    std::fs::rename(
+        b.join(format!("migrate-{}", day(-6))),
+        b.join(format!("migrate-{}", day(-8))),
+    )
+    .unwrap();
+    let line = "cleanup: the migrate backup is 8 days old (1 B); `klug cleanup` removes it and the old certificates";
+    assert!(f.ok(&["status"]).ends_with(&format!("{line}\n")));
+    assert!(f.ok(&["update"]).ends_with(&format!("{line}\n")));
+    assert!(f.ok(&["migrate", "--allow-untagged"]).contains(line));
+    // --json stays JSON.
+    f.status();
+}

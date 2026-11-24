@@ -131,6 +131,35 @@ fn civil(days: i64) -> (i64, u32, u32) {
     (y, m, d)
 }
 
+/// `2026-11-14` to its day number since 1970-01-01 (the inverse of
+/// `civil`); None for anything else.
+pub fn day_of(date: &str) -> Option<i64> {
+    let b = date.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    let y: i64 = date[..4].parse().ok()?;
+    let m: i64 = date[5..7].parse().ok()?;
+    let d: i64 = date[8..].parse().ok()?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    // `2026-02-31` is not a date: it must read back as itself.
+    (self::date(days * 86_400) == date).then_some(days)
+}
+
+/// `date` moved by `days` (`2026-11-23` + 7 is `2026-11-30`).
+pub fn add_days(date: &str, days: i64) -> Option<String> {
+    day_of(date).map(|d| self::date((d + days) * 86_400))
+}
+
 /// `2026-11-14` (UTC).
 pub fn date(secs: i64) -> String {
     let (y, m, d) = civil(secs.div_euclid(86_400));
@@ -147,6 +176,24 @@ pub fn timestamp(secs: i64) -> String {
         rem / 60 % 60,
         rem % 60
     )
+}
+
+/// The local date of `secs` (`2026-11-10`), else the UTC one.
+pub fn local_day(secs: i64) -> String {
+    let t: libc::time_t = secs as libc::time_t;
+    // SAFETY: localtime_r fills the zeroed struct from a valid time_t.
+    unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&t, &mut tm).is_null() {
+            return date(secs);
+        }
+        format!(
+            "{:04}-{:02}-{:02}",
+            tm.tm_year + 1900,
+            tm.tm_mon + 1,
+            tm.tm_mday
+        )
+    }
 }
 
 /// Today's local date (`date +%Y-%m-%d`), else the UTC one.
@@ -370,6 +417,13 @@ mod tests {
         assert_eq!(date(0), "1970-01-01");
         assert_eq!(timestamp(1_794_682_805), "2026-11-14 19:00:05Z");
         assert_eq!(date(951_782_400), "2000-02-29");
+        assert_eq!(day_of("1970-01-01"), Some(0));
+        assert_eq!(day_of("2000-02-29"), Some(951_782_400 / 86_400));
+        assert_eq!(day_of("2026-02-31"), None);
+        assert_eq!(day_of("2026-11"), None);
+        assert_eq!(add_days("2026-11-23", 7).as_deref(), Some("2026-11-30"));
+        assert_eq!(add_days("2026-12-28", 7).as_deref(), Some("2027-01-04"));
+        assert_eq!(add_days("2028-02-28", 1).as_deref(), Some("2028-02-29"));
     }
 
     #[test]

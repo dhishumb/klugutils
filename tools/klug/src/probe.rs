@@ -4,7 +4,17 @@
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+use crate::keychain::{self, Deleted};
 use crate::util::Result;
+
+/// A running process: its pid, when it started (unix seconds) and the
+/// executable it runs (`ps`'s `comm`, a full path on macOS).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Proc {
+    pub pid: u32,
+    pub started: i64,
+    pub exe: String,
+}
 
 pub trait Probe {
     /// Whether a Keychain item with this service and account exists. Only
@@ -31,9 +41,28 @@ pub trait Probe {
     /// password prompt).
     fn create_identity(&self, name: &str, script: &Path) -> Result<()>;
 
-    /// Removes the identity `name` (certificate, private key and its trust
-    /// setting) from the login keychain.
-    fn delete_identity(&self, name: &str) -> Result<()>;
+    /// Removes the identity `name` (its private key and certificate) from
+    /// the login keychain, with Keychain dialogs off: one macOS would ask
+    /// about is refused, never shown.
+    fn delete_identity(&self, name: &str) -> Deleted;
+
+    /// The scratch-store items (`<base>-<12 hex>` accounts) among the
+    /// generic passwords of `services` in the login keychain, as (service,
+    /// account). Attributes only.
+    fn scratch_items(&self, _services: &[String]) -> Result<Vec<(String, String)>> {
+        Err("no Keychain here".to_string())
+    }
+
+    /// Deletes one scratch-store item from the login keychain (dialogs
+    /// off); any other account is refused.
+    fn delete_item(&self, _service: &str, _account: &str) -> Deleted {
+        Deleted::Failed("no Keychain here".to_string())
+    }
+
+    /// Every running process; None when they can't be listed.
+    fn processes(&self) -> Option<Vec<Proc>> {
+        None
+    }
 
     /// Whether plyd still runs a shell started before `before` (unix
     /// seconds), asked with `<ply> daemon shells --before <before> --json`
@@ -131,21 +160,68 @@ impl Probe for System {
         }
     }
 
-    fn delete_identity(&self, name: &str) -> Result<()> {
-        Self::not_scratch()?;
-        let home = klug_paths::passwd_home().ok_or("no home in the password database")?;
-        let login = home.join("Library/Keychains/login.keychain-db");
-        let login = login.to_string_lossy();
-        // -t also removes the user trust setting add-trusted-cert made.
-        let out = Self::security(&["delete-identity", "-c", name, "-t", &login])?;
-        if out.status.success() {
-            Ok(())
-        } else {
-            Err(format!(
-                "security delete-identity -c {name}: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ))
+    fn delete_identity(&self, name: &str) -> Deleted {
+        if let Err(e) = Self::not_scratch() {
+            return Deleted::Failed(e);
         }
+        // Every identity of that name, valid or not (`find-identity`
+        // without -v): exactly one, or nothing is deleted.
+        let sha1 = match Self::security(&["find-identity", "-p", "codesigning"]) {
+            Ok(out) if out.status.success() => {
+                identity_hash(&String::from_utf8_lossy(&out.stdout), name)
+            }
+            Ok(out) => {
+                return Deleted::Failed(format!(
+                    "security find-identity: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+            Err(e) => return Deleted::Failed(e),
+        };
+        let Some(sha1) = sha1 else {
+            return Deleted::Failed(format!("no single identity named {name}"));
+        };
+        match Self::login() {
+            Ok(kc) => kc.delete_identity(&sha1),
+            Err(e) => Deleted::Failed(e),
+        }
+    }
+
+    fn scratch_items(&self, services: &[String]) -> Result<Vec<(String, String)>> {
+        Self::not_scratch()?;
+        let kc = Self::login()?;
+        let mut v = Vec::new();
+        for s in services {
+            for a in kc.generic_accounts(s)? {
+                v.push((s.clone(), a));
+            }
+        }
+        Ok(keychain::scratch_only(v))
+    }
+
+    fn delete_item(&self, service: &str, account: &str) -> Deleted {
+        if let Err(e) = Self::not_scratch() {
+            return Deleted::Failed(e);
+        }
+        match Self::login() {
+            Ok(kc) => kc.delete_scratch_item(service, account),
+            Err(e) => Deleted::Failed(e),
+        }
+    }
+
+    fn processes(&self) -> Option<Vec<Proc>> {
+        let out = Command::new("/bin/ps")
+            .args(["-axo", "pid=,etime=,comm="])
+            .stdin(Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        Some(parse_ps(
+            &String::from_utf8_lossy(&out.stdout),
+            crate::util::now_secs(),
+        ))
     }
 
     fn ply_shells_before(&self, ply: &Path, before: i64, env: &[(String, String)]) -> Option<bool> {
@@ -178,6 +254,11 @@ impl System {
             .stdin(Stdio::null())
             .output()
             .map_err(|e| format!("security {}: {e}", args.join(" ")))
+    }
+
+    /// The login keychain, opened by path.
+    fn login() -> Result<keychain::Keychain> {
+        keychain::Keychain::open(&keychain::login_keychain()?)
     }
 
     /// Refuses a keychain change from a scratch run (KLUG_SCRATCH=1): no
@@ -273,6 +354,48 @@ pub fn parse_ply_shells(text: &str) -> Option<bool> {
     }
 }
 
+/// `ps -axo pid=,etime=,comm=` output to processes, each started `etime`
+/// (`[[dd-]hh:]mm:ss`) before `now`. Lines that don't parse are skipped.
+pub fn parse_ps(text: &str, now: i64) -> Vec<Proc> {
+    let mut v = Vec::new();
+    for line in text.lines() {
+        let mut parts = line.trim_start().splitn(2, char::is_whitespace);
+        let (Some(pid), Some(rest)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let Some((etime, exe)) = rest.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let (Ok(pid), Some(secs)) = (pid.parse::<u32>(), elapsed(etime)) else {
+            continue;
+        };
+        v.push(Proc {
+            pid,
+            started: now - secs,
+            exe: exe.trim().to_string(),
+        });
+    }
+    v
+}
+
+/// `ps`'s etime (`[[dd-]hh:]mm:ss`) in seconds.
+fn elapsed(t: &str) -> Option<i64> {
+    let (days, hms) = match t.split_once('-') {
+        Some((d, rest)) => (d.parse::<i64>().ok()?, rest),
+        None => (0, t),
+    };
+    let mut secs = 0i64;
+    let parts: Vec<&str> = hms.split(':').collect();
+    if !(2..=3).contains(&parts.len()) {
+        return None;
+    }
+    for p in parts {
+        secs = secs * 60 + p.parse::<i64>().ok()?;
+    }
+    Some(days * 86_400 + secs)
+}
+
 /// `codesign -dvv` output to an authority, `adhoc` or `unsigned`.
 pub fn parse_codesign(text: &str) -> String {
     if let Some(a) = text.lines().find_map(|l| l.strip_prefix("Authority=")) {
@@ -286,7 +409,35 @@ pub fn parse_codesign(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{identity_hash, parse_codesign, parse_identities, parse_ply_shells};
+    use super::{
+        Proc, identity_hash, parse_codesign, parse_identities, parse_ply_shells, parse_ps,
+    };
+
+    #[test]
+    fn process_listings() {
+        let text = "47053 14-01:13:49 /Users/u/.local/bin/plyd\n 9259    02:50:48 /Users/u/.local/bin/kludge\n15690 46:13 /Applications/Pluck App.app/Contents/MacOS/pluck\nnot a line\n";
+        let now = 1_795_559_749;
+        assert_eq!(
+            parse_ps(text, now),
+            [
+                Proc {
+                    pid: 47053,
+                    started: now - (14 * 86_400 + 3600 + 13 * 60 + 49),
+                    exe: "/Users/u/.local/bin/plyd".to_string()
+                },
+                Proc {
+                    pid: 9259,
+                    started: now - (2 * 3600 + 50 * 60 + 48),
+                    exe: "/Users/u/.local/bin/kludge".to_string()
+                },
+                Proc {
+                    pid: 15690,
+                    started: now - (46 * 60 + 13),
+                    exe: "/Applications/Pluck App.app/Contents/MacOS/pluck".to_string()
+                },
+            ]
+        );
+    }
 
     #[test]
     fn identity_hashes() {

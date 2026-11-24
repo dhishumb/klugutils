@@ -79,7 +79,20 @@ pub fn ask_password(
     prompt: &str,
     check: &dyn Fn(&str) -> Checked,
 ) -> Option<Zeroizing<String>> {
-    let as_before = "the Keychain may ask for each new build, as before";
+    ask_password_or(ctx, out, prompt, check, AS_BEFORE)
+}
+
+/// What a run without the password does: the Keychain asks, as before.
+const AS_BEFORE: &str = "the Keychain may ask for each new build, as before";
+
+/// [`ask_password`], saying `as_before` when no password was accepted.
+pub(crate) fn ask_password_or(
+    ctx: &Ctx,
+    out: &mut dyn Write,
+    prompt: &str,
+    check: &dyn Fn(&str) -> Checked,
+    as_before: &str,
+) -> Option<Zeroizing<String>> {
     for left in (0..3).rev() {
         let Some(pw) = ctx.ask_secret(out, prompt) else {
             let _ = writeln!(out, "  keychain: no answer; {as_before}");
@@ -290,7 +303,7 @@ impl Verifier {
 /// Finds what to check a password against, asks it (three tries), and says
 /// what the check did. None (and a note) when there is nothing to check
 /// against or no password was accepted.
-fn ask_checked(
+pub(crate) fn ask_checked(
     ctx: &Ctx,
     out: &mut dyn Write,
     prompt: &str,
@@ -298,17 +311,30 @@ fn ask_checked(
     key: Option<(&str, &str)>,
     items: &[Wanted],
 ) -> Option<(Zeroizing<String>, Verifier)> {
+    ask_checked_or(ctx, out, prompt, kc, key, items, AS_BEFORE)
+}
+
+/// [`ask_checked`], saying `as_before` when no password was accepted.
+pub(crate) fn ask_checked_or(
+    ctx: &Ctx,
+    out: &mut dyn Write,
+    prompt: &str,
+    kc: &Keychain,
+    key: Option<(&str, &str)>,
+    items: &[Wanted],
+    as_before: &str,
+) -> Option<(Zeroizing<String>, Verifier)> {
     let v = match Verifier::find(kc, key, items) {
         Ok(v) => v,
         Err(why) => {
             let _ = writeln!(
                 out,
-                "  keychain: no password asked: nothing to check it against ({why}); the Keychain may ask, as before"
+                "  keychain: no password asked: nothing to check it against ({why}); {as_before}"
             );
             return None;
         }
     };
-    let pw = ask_password(ctx, out, prompt, &|p| v.check(p))?;
+    let pw = ask_password_or(ctx, out, prompt, &|p| v.check(p), as_before)?;
     let _ = writeln!(
         out,
         "  keychain: password checked (the Keychain accepted it for {})",
@@ -322,7 +348,7 @@ fn ask_checked(
 
 /// The run's products' items: what a password is checked against when
 /// codesign's key can't be.
-fn items_of(m: &Manifest, tenants: &[String]) -> Vec<Wanted> {
+pub(crate) fn items_of(m: &Manifest, tenants: &[String]) -> Vec<Wanted> {
     tenants
         .iter()
         .filter_map(|n| m.get(n).ok())
@@ -1080,7 +1106,7 @@ fn opt(opts: &[String], key: &str) -> Option<String> {
 
 /// `--keychain <file>` for the test-only flags: canonical, and never the
 /// login keychain.
-fn scratch_keychain(path: &str, flag: &str) -> Result<PathBuf> {
+pub(crate) fn scratch_keychain(path: &str, flag: &str) -> Result<PathBuf> {
     let kc_path = PathBuf::from(path)
         .canonicalize()
         .map_err(|e| format!("--keychain: {e}"))?;
@@ -1092,7 +1118,7 @@ fn scratch_keychain(path: &str, flag: &str) -> Result<PathBuf> {
             .file_name()
             .is_some_and(|n| n == "login.keychain-db")
     {
-        return Err(format!("klug grant {flag} never uses the login keychain"));
+        return Err(format!("klug {flag} never uses the login keychain"));
     }
     Ok(kc_path)
 }
@@ -1111,7 +1137,7 @@ fn setup(ctx: &Ctx, out: &mut dyn Write, args: &[String]) -> Result<i32> {
             let sha1 = opt(args, "--identity")
                 .ok_or("usage: klug grant --setup --keychain <file> --identity <sha1>")?;
             (
-                scratch_keychain(&p, "--setup")?,
+                scratch_keychain(&p, "grant --setup")?,
                 Some(sha1),
                 "test identity".to_string(),
             )
@@ -1273,7 +1299,7 @@ fn serve(ctx: &Ctx, out: &mut dyn Write, args: &[String]) -> Result<i32> {
     if cmd.is_empty() {
         return Err(usage.to_string());
     }
-    let kc_path = scratch_keychain(&kc_path, "--serve")?;
+    let kc_path = scratch_keychain(&kc_path, "grant --serve")?;
     let m = Manifest::load(&ctx.repo)?;
     let t = m.get(&tenant)?;
     let kc = Keychain::open(&kc_path)?;

@@ -92,7 +92,7 @@ machine(key PRIMARY KEY, value)                        -- os, arch, identity fin
 - **Order on the home Mac:** issei (one key, simplest), kludge, ermine, ply, pluck (with hoarder), tatami, yoink.
   - **Ply** goes after the simpler tenants because plyd holds the key while your shells run. Its hot-swap must keep your sessions (see "upgrades never disrupt").
   - **Yoink** is a password manager, so its key handling is reviewed before it is signed differently.
-- **Old certificates** are removed only by `klug identity retire`, run by you, after both Macs have moved and a week has passed.
+- **Old certificates** are removed only when you say so: `klug cleanup` (klug 0.5.0, [plans/klug-cleanup.md](plans/klug-cleanup.md)) removes them a week after the migrate, with the migrate backup, the scratch-store Keychain items and the old-folder links, after one question; `klug identity retire` removes just the certificates. Either keeps one while an installed binary is not yet signed by `klugutils-codesign`. `klug status`, `update` and `migrate` say when cleanup is due; nothing is ever removed on its own.
 - **Each tenant's installer has to accept `SIGN_IDENTITY`.** That is a small change in each repo, made by that repo's own session during the mirror phase. For Yoink, klug supplies the install steps.
 
 ### 5. Tested here before going to work

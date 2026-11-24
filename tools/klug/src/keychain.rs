@@ -502,6 +502,34 @@ pub fn write_failure(ran: &Ran) -> String {
     }
 }
 
+// --------------------------------------------------------------- deletes
+
+/// What one delete came to (`klug cleanup`, `klug identity retire`).
+/// Deletes run with Keychain dialogs off, so one macOS wants to ask about
+/// is refused with a code instead of showing a dialog.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Deleted {
+    Done,
+    /// macOS wanted to ask (a dialog, the keychain's password): nothing
+    /// was shown and nothing changed.
+    Refused(String),
+    /// Anything else: not found, named twice, an error.
+    Failed(String),
+}
+
+/// errSecInteractionNotAllowed, errSecAuthFailed, userCanceledErr: the
+/// codes for "a dialog was needed".
+pub const REFUSED_CODES: [i32; 3] = [-25308, -25293, -128];
+
+/// The scratch accounts (`<base>-<12 hex>`) among `items`; nothing else is
+/// ever offered for deleting.
+pub fn scratch_only(items: Vec<(String, String)>) -> Vec<(String, String)> {
+    items
+        .into_iter()
+        .filter(|(_, a)| is_scratch_account(a))
+        .collect()
+}
+
 #[cfg(target_os = "macos")]
 pub use sys::*;
 
@@ -514,7 +542,7 @@ pub use stub::*;
 mod stub {
     use std::path::{Path, PathBuf};
 
-    use super::{Item, Ran, SecurityLine, Wanted};
+    use super::{Deleted, Item, Ran, SecurityLine, Wanted};
     use crate::util::Result;
 
     const NONE: &str = "no Keychain on this platform";
@@ -537,6 +565,18 @@ mod stub {
         }
         pub fn path(&self) -> &Path {
             &self.0
+        }
+        pub fn identities(&self) -> Result<Vec<(String, String)>> {
+            Err(NONE.to_string())
+        }
+        pub fn delete_identity(&self, _sha1: &str) -> Deleted {
+            Deleted::Failed(NONE.to_string())
+        }
+        pub fn generic_accounts(&self, _service: &str) -> Result<Vec<String>> {
+            Err(NONE.to_string())
+        }
+        pub fn delete_scratch_item(&self, _service: &str, _account: &str) -> Deleted {
+            Deleted::Failed(NONE.to_string())
         }
         pub fn find(&self, _w: &Wanted) -> Result<Vec<Found>> {
             Err(NONE.to_string())
@@ -603,7 +643,9 @@ mod sys {
     use std::path::{Path, PathBuf};
     use std::sync::OnceLock;
 
-    use super::{Item, Kind, Wanted, decode_partitions};
+    use super::{
+        Deleted, Item, Kind, REFUSED_CODES, Wanted, decode_partitions, is_scratch_account,
+    };
     use crate::util::Result;
 
     type CFTypeRef = *const c_void;
@@ -749,6 +791,8 @@ mod sys {
         fn SecIdentityCopyCertificate(id: CFTypeRef, cert: *mut CFTypeRef) -> OSStatus;
         fn SecIdentityCopyPrivateKey(id: CFTypeRef, key: *mut CFTypeRef) -> OSStatus;
         fn SecCertificateCopyData(cert: CFTypeRef) -> CFTypeRef;
+        fn SecCertificateCopySubjectSummary(cert: CFTypeRef) -> CFTypeRef;
+        fn SecKeychainItemDelete(item: CFTypeRef) -> OSStatus;
         fn SecCopyErrorMessageString(status: OSStatus, reserved: *mut c_void) -> CFTypeRef;
     }
 
@@ -1086,20 +1130,9 @@ mod sys {
             // SAFETY: the Security constants are valid CFStrings.
             unsafe { q.set(kSecClass, kSecClassIdentity) };
             for (id, _) in self.query(q)? {
-                let mut cert: CFTypeRef = std::ptr::null();
-                // SAFETY: a SecIdentityRef; `cert` receives a reference we own.
-                if unsafe { SecIdentityCopyCertificate(id.0, &mut cert) } != 0 {
-                    continue;
-                }
-                let cert = Cf(cert);
-                // SAFETY: a SecCertificateRef; the data is ours.
-                let der = Cf(unsafe { SecCertificateCopyData(cert.0) });
-                let Some(der) = to_bytes(der.0) else { continue };
-                let mut md = [0u8; 20];
-                // SAFETY: the DER bytes and a 20-byte digest buffer.
-                unsafe { CC_SHA1(der.as_ptr().cast(), der.len() as u32, md.as_mut_ptr()) };
-                if !hex(&md).eq_ignore_ascii_case(sha1) {
-                    continue;
+                match certificate(&id) {
+                    Some((_, h)) if h.eq_ignore_ascii_case(sha1) => {}
+                    _ => continue,
                 }
                 let mut key: CFTypeRef = std::ptr::null();
                 // SAFETY: a SecIdentityRef; `key` receives a reference we own.
@@ -1136,6 +1169,142 @@ mod sys {
                 }));
             }
             Ok(None)
+        }
+
+        /// Every identity in this keychain: (its certificate's name, the
+        /// certificate's SHA-1 in upper-case hex, as `security find-identity`
+        /// shows it). Certificates and keys only; no password item is read.
+        pub fn identities(&self) -> Result<Vec<(String, String)>> {
+            let mut q = Dict::new();
+            // SAFETY: the Security constants are valid CFStrings.
+            unsafe { q.set(kSecClass, kSecClassIdentity) };
+            let mut v = Vec::new();
+            for (id, _) in self.query(q)? {
+                let Some((cert, sha1)) = certificate(&id) else {
+                    continue;
+                };
+                // SAFETY: a SecCertificateRef; the summary is ours.
+                let name = to_string(Cf(unsafe { SecCertificateCopySubjectSummary(cert.0) }).0)
+                    .unwrap_or_default();
+                v.push((name, sha1));
+            }
+            Ok(v)
+        }
+
+        /// Deletes the identity whose certificate's SHA-1 is `sha1`: its
+        /// private key, then its certificate. Dialogs are off: one macOS
+        /// would ask about is refused instead. A user trust setting for the
+        /// certificate is left (changing trust settings asks for a password
+        /// in a dialog).
+        pub fn delete_identity(&self, sha1: &str) -> Deleted {
+            let mut q = Dict::new();
+            // SAFETY: the Security constants are valid CFStrings.
+            unsafe { q.set(kSecClass, kSecClassIdentity) };
+            let found = match self.query(q) {
+                Ok(f) => f,
+                Err(e) => return Deleted::Failed(e),
+            };
+            let mut matching = found
+                .iter()
+                .filter_map(|(id, _)| certificate(id).map(|(c, h)| (id, c, h)))
+                .filter(|(_, _, h)| h.eq_ignore_ascii_case(sha1));
+            let (Some((id, cert, _)), None) = (matching.next(), matching.next()) else {
+                return Deleted::Failed(format!(
+                    "no single identity {sha1} in {}",
+                    self.1.display()
+                ));
+            };
+            let mut key: CFTypeRef = std::ptr::null();
+            // SAFETY: a SecIdentityRef; `key` receives a reference we own.
+            let st = unsafe { SecIdentityCopyPrivateKey(id.0, &mut key) };
+            let key = Cf(key);
+            if st != 0 {
+                return deleted(st, "its private key");
+            }
+            match delete(key.0) {
+                Deleted::Done => {}
+                other => return other,
+            }
+            delete(cert.0)
+        }
+
+        /// The accounts of every generic password of `service` (attributes
+        /// only).
+        pub fn generic_accounts(&self, service: &str) -> Result<Vec<String>> {
+            let mut q = Dict::new();
+            // SAFETY: the Security constants are valid CFStrings.
+            unsafe {
+                q.set(kSecClass, kSecClassGenericPassword);
+                q.own(kSecAttrService, string(service));
+            }
+            Ok(self
+                .query(q)?
+                .into_iter()
+                // SAFETY: a valid key.
+                .filter_map(|(_, a)| to_string(get(a.0, unsafe { kSecAttrAccount })))
+                .collect())
+        }
+
+        /// Deletes the generic password `service`/`account`, only when the
+        /// account is a scratch store's (`<base>-<12 hex>`) and names one
+        /// item. Dialogs are off.
+        pub fn delete_scratch_item(&self, service: &str, account: &str) -> Deleted {
+            if !is_scratch_account(account) {
+                return Deleted::Failed(format!(
+                    "{account} is not a scratch account; never deleted"
+                ));
+            }
+            let mut q = Dict::new();
+            // SAFETY: the Security constants are valid CFStrings.
+            unsafe {
+                q.set(kSecClass, kSecClassGenericPassword);
+                q.own(kSecAttrService, string(service));
+                q.own(kSecAttrAccount, string(account));
+            }
+            let found = match self.query(q) {
+                Ok(f) => f,
+                Err(e) => return Deleted::Failed(e),
+            };
+            match found.as_slice() {
+                [(r, _)] => delete(r.0),
+                [] => Deleted::Failed("not found".to_string()),
+                more => Deleted::Failed(format!("{} items match; none deleted", more.len())),
+            }
+        }
+    }
+
+    /// An identity's certificate and its SHA-1 (upper-case hex).
+    fn certificate(id: &Cf) -> Option<(Cf, String)> {
+        let mut cert: CFTypeRef = std::ptr::null();
+        // SAFETY: a SecIdentityRef; `cert` receives a reference we own.
+        if unsafe { SecIdentityCopyCertificate(id.0, &mut cert) } != 0 {
+            return None;
+        }
+        let cert = Cf(cert);
+        // SAFETY: a SecCertificateRef; the data is ours.
+        let der = to_bytes(Cf(unsafe { SecCertificateCopyData(cert.0) }).0)?;
+        let mut md = [0u8; 20];
+        // SAFETY: the DER bytes and a 20-byte digest buffer.
+        unsafe { CC_SHA1(der.as_ptr().cast(), der.len() as u32, md.as_mut_ptr()) };
+        Some((cert, hex(&md).to_ascii_uppercase()))
+    }
+
+    /// Deletes one keychain item (dialogs off).
+    fn delete(item: CFTypeRef) -> Deleted {
+        no_dialogs();
+        // SAFETY: a keychain item ref (password, key or certificate).
+        let st = unsafe { SecKeychainItemDelete(item) };
+        deleted(st, "it")
+    }
+
+    fn deleted(st: OSStatus, what: &str) -> Deleted {
+        match st {
+            0 => Deleted::Done,
+            st if REFUSED_CODES.contains(&st) => Deleted::Refused(format!(
+                "macOS wanted to ask before deleting {what}: {}",
+                status_text(st)
+            )),
+            st => Deleted::Failed(status_text(st)),
         }
     }
 

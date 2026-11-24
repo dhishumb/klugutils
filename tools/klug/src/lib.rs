@@ -3,6 +3,7 @@
 //! nothing visible changed. See docs/PLAN.md and docs/klug-phase2.md.
 
 pub mod backups;
+pub mod cleanup;
 pub mod grant;
 pub mod identity;
 pub mod install;
@@ -209,6 +210,15 @@ usage: klug <command> [args]
                            klugutils-codesign key; installs nothing
   backups [list|delete [name...]]
                            the backups migrate made; delete asks about each
+  cleanup [--dry-run] [--all]
+                           a week after a migrate: removes what it kept for a rollback.
+                           Shows it all, then asks once: the migrate backups 7 or more
+                           days old (--all: the newer ones too), the old per-product
+                           certificates once every binary is signed by klugutils-codesign,
+                           the products' scratch-store Keychain items (<base>-<12 hex>,
+                           never db-key), and the old-folder links (~/.ply) once no process
+                           of the product from before its move runs. Linux: backups and
+                           links. status, update and migrate say when it is due
   history                  the runs and their steps
   snapshot [name]          record the visible surface (default name before-<date>)
   verify [name]            compare the surface with a snapshot (default the newest)
@@ -288,7 +298,12 @@ fn dispatch(args: &[String], ctx: &Ctx, out: &mut dyn Write) -> Result<i32> {
                     .cloned()
                     .collect::<Vec<_>>(),
             )?;
-            status(ctx, out, json)
+            if json {
+                status(ctx, out, json)
+            } else {
+                let r = status(ctx, out, json);
+                remind(ctx, out, r)
+            }
         }
         "select" | "deselect" => {
             let ts = names(rest)?;
@@ -313,8 +328,15 @@ fn dispatch(args: &[String], ctx: &Ctx, out: &mut dyn Write) -> Result<i32> {
             let ts: Vec<String> = rest.iter().filter(|a| *a != "--dry-run").cloned().collect();
             install::install(ctx, out, &names(&ts)?, dry)
         }
-        "migrate" => migrate::command(ctx, out, rest),
-        "update" => update::command(ctx, out, rest),
+        "migrate" => {
+            let r = migrate::command(ctx, out, rest);
+            remind(ctx, out, r)
+        }
+        "update" => {
+            let r = update::command(ctx, out, rest);
+            remind(ctx, out, r)
+        }
+        "cleanup" => cleanup::command(ctx, out, rest),
         "identity" => identity::command(ctx, out, rest),
         "grant" => grant::command(ctx, out, rest),
         "backups" => backups::command(ctx, out, rest),
@@ -337,6 +359,17 @@ fn dispatch(args: &[String], ctx: &Ctx, out: &mut dyn Write) -> Result<i32> {
         },
         other => Err(format!("unknown command {other}\n\n{USAGE}")),
     }
+}
+
+/// After `status`, `update` and `migrate`: one line once a migrate backup
+/// is 7 days old (`klug cleanup`). Never on an error.
+fn remind(ctx: &Ctx, out: &mut dyn Write, r: Result<i32>) -> Result<i32> {
+    if r.is_ok()
+        && let Some(l) = cleanup::reminder(ctx)
+    {
+        writeln!(out, "{l}").map_err(w)?;
+    }
+    r
 }
 
 fn status(ctx: &Ctx, out: &mut dyn Write, json: bool) -> Result<i32> {
