@@ -121,5 +121,5 @@ Collected from each product's session when its own repo froze. Each repo is clea
 - Ermine's release worktree keeps dist/ tarballs from 1.18.2 to 3.4.2 (about 160 MB each) and target/.
 - Ply's repo: two stale agent worktrees (`git worktree remove`), an old `.claude/settings.local.json`, and a photo (`1000016777.jpg`).
 - megabox: `~/ermine` is a tar copy, on Rust 1.99.1. klugutils needs its own megabox smoke path. Linux work is paused until the move is done.
-- Installs pending on the home Mac (2026-11-24): Ply 3.13.0, Kludge 8.9.0, Tatami 1.5.0, Pluck 3.37.0 (and its 2 Secrets need one Always Allow each). They go in one `klug update` once klug 0.4.0 lands.
+- Home Mac on Ply 3.13.0, Kludge 8.9.0, Tatami 1.5.0, Pluck 3.37.0 (2026-11-24). klug 0.4.1 password check proven with `klug grant --setup`; the first no-dialog `klug update` is still to be seen at the next product change. Pluck's 2 Secrets need one Always Allow each at first use.
 - **Scratch Keychain leftovers:** 9 `db-key-<12 hex>` items in the login keychain (7 Ermine, 1 Ply, 1 Pluck), left by test runs. Delete them, and stop Ermine's tests leaving them (Ermine's session).
