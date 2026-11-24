@@ -106,15 +106,20 @@ Collected from each product's session when its own repo froze. Each repo is clea
 - **Kludge's socket-in-folder migrate run** wasn't done in scratch (the path is over 104 bytes under $TMPDIR): `TMPDIR=/tmp ./scripts/test-migrate.sh --socket-in-data-dir`.
 - **Ermine 3.5.0, not verified:** Linux (smoke, install.sh, tests/migrate-scratch.sh on megabox); a release build and real signing; `--migrate` on the real account (`db-key` and the cookie key read before and after); tests/smoke.sh on this build. products/ermine/CLAUDE.md still describes ~/.ermine only.
 
+- **Kludge `kludge-dap` test assumes the old home:** `manager::debugpy_tests::install_command_prefers_what_exists` expects `~/.kludge/dap/python` and fails on a migrated Mac. A test must not read the real home.
+- **Kludge: rustfmt 1.11 reformats 95 files at HEAD,** and clippy `-D warnings` fails in kludge-log, kludge-storage and kludge-config (Rust 1.100 lints). Do it as one formatting-only commit.
+- **Pluck Flows: Ctrl+s to save a flow's edited body.** Kludge has no verb for saving an entry's body yet (`http flows save`).
+- **Ply 3.13.0's centre finder is gone.** "Move pane to…" keeps a move-only picker; a sidebar mode for it would be the follow-up, if wanted.
+
 ## Plans not started
 - Ply: remote attach (docs/plans/remote-attach.md).
 - Ply: shell absorb step 8 (trimming .zshrc). Ask first; never edit ~/.zshrc unasked.
 - Issei: cloning in the story flow (yours, later). The DEMO-1 story is still in your store.
-- Yoink 2.0.0 (docs/yoink-2.0.md).
 - Ply's docs/RELEASING.md release-notes command is broken, and no GitHub releases are made (tags only).
 
 ## Housekeeping (needs your OK)
 - Ermine's release worktree keeps dist/ tarballs from 1.18.2 to 3.4.2 (about 160 MB each) and target/.
 - Ply's repo: two stale agent worktrees (`git worktree remove`), an old `.claude/settings.local.json`, and a photo (`1000016777.jpg`).
 - megabox: `~/ermine` is a tar copy, on Rust 1.99.1. klugutils needs its own megabox smoke path. Linux work is paused until the move is done.
-- Installs pending on the home Mac: Ply 3.11.x, Ermine 3.4.x, Issei 3.2.x, Kludge 8.7.x, Pluck 3.33.x, Tatami 1.3.7, Yoink 1.1.0. These will go through klug.
+- Installs pending on the home Mac (2026-11-24): Ply 3.13.0, Kludge 8.9.0, Tatami 1.5.0, Pluck 3.37.0 (and its 2 Secrets need one Always Allow each). They go in one `klug update` once klug 0.4.0 lands.
+- **Scratch Keychain leftovers:** 9 `db-key-<12 hex>` items in the login keychain (7 Ermine, 1 Ply, 1 Pluck), left by test runs. Delete them, and stop Ermine's tests leaving them (Ermine's session).
