@@ -487,7 +487,18 @@ impl HttpTab {
                 continue;
             }
             if let v @ Verdict::Flow(_) = self.curl_verdict(&text, &c.name) {
-                start = Some((names.iter().position(|n| *n == c.name).unwrap_or(i), v));
+                // 8.9: a flow endpoint's curl goes to the collection with
+                // its request whichever is asked - start on that one.
+                let home = match &v {
+                    Verdict::Flow(e) => e.collection.clone(),
+                    _ => c.name.clone(),
+                };
+                let at = names
+                    .iter()
+                    .position(|n| *n == home)
+                    .or_else(|| names.iter().position(|n| *n == c.name))
+                    .unwrap_or(i);
+                start = Some((at, v));
                 break;
             }
         }
@@ -625,13 +636,12 @@ impl HttpTab {
             CurlDone::Entry(e) => {
                 let name = e.entry.as_deref().unwrap_or_default();
                 let msg = format!(
-                    "flow {name} saved to {} - n on the request runs it ({})",
-                    e.matched,
+                    "flow {name} saved to Flows of {} - Enter there opens it ({})",
+                    e.collection,
                     flow_detail(name, &e.vars, e.headers.len(), e.body, &e.dropped)
                 );
-                if let Some((col, req)) = self.find_request_path(&e.matched) {
-                    self.select_req(col, req);
-                }
+                // 8.9: the new flow selected in the Flows block.
+                self.select_flow(&e.collection, name);
                 self.set_status(msg, StatusKind::Info);
             }
             CurlDone::Request(r) => {

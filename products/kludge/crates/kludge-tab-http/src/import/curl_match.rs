@@ -405,6 +405,37 @@ fn add_capture(caps: &mut Vec<(String, String)>, var: String, value: String) -> 
     }
 }
 
+/// The flow endpoints (8.9, `docs/plans/kludge-flows-section.md`): a URL
+/// whose path ends `<word>/<id>` for one of these words (any case) is a
+/// flow target - a curl of one is always a flow, never a request.
+pub const FLOW_TARGETS: [&str; 2] = ["executeFlow", "previewWorkflow"];
+
+/// The flow word (as [`FLOW_TARGETS`] spells it) and the id of `url` when
+/// its path ends `<word>/<id>` (query and fragment ignored, a trailing `/`
+/// too): `{{CFAAS_HOST}}/api/v1/executeFlow/{{FLOWID}}` is
+/// `("executeFlow", "{{FLOWID}}")`.
+pub fn flow_target(url: &str) -> Option<(&'static str, String)> {
+    let path = url.split(['?', '#']).next().unwrap_or("");
+    let mut segs = path.rsplit('/').filter(|s| !s.trim().is_empty());
+    let id = segs.next()?.trim();
+    let word = segs.next()?.trim();
+    let word = FLOW_TARGETS.iter().find(|w| w.eq_ignore_ascii_case(word))?;
+    Some((word, id.to_string()))
+}
+
+/// A flow target whose id is one `{{VAR}}` (the request a flow fills,
+/// `executeFlow/{{FLOWID}}`): the word and `VAR`.
+pub fn flow_template_var(url: &str) -> Option<(&'static str, String)> {
+    let (word, id) = flow_target(url)?;
+    whole_var(&id).map(|v| (word, v))
+}
+
+/// A flow target whose id is literal text, no `{{` (a curl's, or a
+/// request saved with the id typed in): the word and the id.
+pub fn flow_literal(url: &str) -> Option<(&'static str, String)> {
+    flow_target(url).filter(|(_, id)| !id.contains("{{") && !id.contains("}}"))
+}
+
 /// `{{VAR}}` alone (trimmed): `VAR`.
 fn whole_var(v: &str) -> Option<String> {
     let t = v.trim();

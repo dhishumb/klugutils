@@ -27,6 +27,8 @@ pub(crate) const HTTP_TABLES: &[&HelpTable] = &[
     &COLL_VARS,
     &PROVIDERS,
     &PROVIDERS_FILTER,
+    &FLOWS,
+    &FLOW_TARGET_PICKER,
     &PROFILES_LIST,
     &PROFILES_GRID,
     &PROFILE_RAW,
@@ -49,6 +51,7 @@ pub(crate) const HTTP_TABLES: &[&HelpTable] = &[
     &SEND_AUTH_PICKER,
     &TOKEN_FORM,
     &ENTRIES,
+    &FLOWS_ON_OPEN,
     &CURL_IMPORT,
     &RESPONSE,
     &RESPONSE_SEARCH,
@@ -212,12 +215,12 @@ pub(crate) const TREE: HelpTable = HelpTable {
         (
             "Enter",
             "open / run",
-            "A request: open it in its request tab (focus that tab when it is open); a collection or folder: run every request in it (y / n, o the run options)",
+            "A request: open it in its request tab (focus that tab when it is open; a request with flows - executeFlow, previewWorkflow - asks which flow first); a collection or folder: run every request in it (y / n, o the run options)",
         ),
         (
             "l / o / Right",
             "open / fold",
-            "A request: open it in its tab; a collection or folder: fold or unfold it",
+            "A request: open it in its tab (with flows: asks which flow first); a collection or folder: fold or unfold it",
         ),
         (
             "h / Left",
@@ -460,6 +463,56 @@ pub(crate) const PROVIDERS: HelpTable = HelpTable {
         ),
         ("Esc", "clear filter", "Clear a kept filter"),
         ("] / [", "area", "Leave the sidebar"),
+    ],
+};
+
+/// The Flows block between the providers block and the tree (8.9).
+pub(crate) const FLOWS: HelpTable = HelpTable {
+    title: "HTTP - flows",
+    here: "Here: flows",
+    keys: &[
+        (
+            "j / k  g / G",
+            "move",
+            "Rows of the Flows block; k on the tree's first row comes up here, k on its head goes up to the providers, j past the last goes back to the tree",
+        ),
+        (
+            "m / Enter",
+            "fold",
+            "On the flows row: fold or unfold the list of flows (every collection's)",
+        ),
+        (
+            "Enter / l / o",
+            "open",
+            "A flow: open the request it fills with it applied - its vars as request vars, its body, its headers; the tab is marked modified, nothing is saved. Filling two (executeflow, previewWorkflow): asks which",
+        ),
+        (
+            "d",
+            "delete",
+            "Delete the flow (y deletes, any other key keeps it)",
+        ),
+        (
+            "a",
+            "move into Flows",
+            "Requests saved with a flow id typed in (executeFlow/<id>) become flows named after the id: a store backup first, each request deleted once its flow reads back (y asks first)",
+        ),
+        ("r / R", "read again", "Read the flows from the store again"),
+        ("] / [", "area", "Leave the sidebar"),
+    ],
+};
+
+/// `Enter` on a flow that fills two requests: which one.
+pub(crate) const FLOW_TARGET_PICKER: HelpTable = HelpTable {
+    title: "HTTP - flow's request",
+    here: "Here: flow's request",
+    keys: &[
+        ("j / k  g / G", "move", "The requests the flow fills"),
+        (
+            "Enter / l / 1-9",
+            "open",
+            "Open that request with the flow applied (the tab marked modified, nothing saved)",
+        ),
+        ("Esc / q", "cancel", "Close the picker, nothing opened"),
     ],
 };
 
@@ -1017,6 +1070,39 @@ pub(crate) const TOKEN_FORM: HelpTable = HelpTable {
     ],
 };
 
+/// 8.9: the request opened from the tree has flows - which one.
+pub(crate) const FLOWS_ON_OPEN: HelpTable = HelpTable {
+    title: "HTTP - flows on open",
+    here: "Here: which flow",
+    keys: &[
+        (
+            "j / k  g / G",
+            "move",
+            "Rows: As saved, then each flow that applies to the request just opened",
+        ),
+        (
+            "Enter / o",
+            "apply",
+            "Put the flow into the tab: its vars as request vars, its body, its headers; the tab is marked modified, nothing is saved. As saved: the request as it is",
+        ),
+        (
+            "d",
+            "delete",
+            "Delete the flow under the cursor (y deletes, any other key keeps it)",
+        ),
+        (
+            "/",
+            "filter",
+            "Narrow the rows by name or var (any case); Enter keeps the filter, Esc clears it",
+        ),
+        (
+            "Esc / q",
+            "as saved",
+            "Close the picker: the request as saved (Esc clears a kept filter first)",
+        ),
+    ],
+};
+
 /// `n`: the request's entries.
 pub(crate) const ENTRIES: HelpTable = HelpTable {
     title: "HTTP - entries (n)",
@@ -1084,7 +1170,7 @@ pub(crate) const CURL_IMPORT: HelpTable = HelpTable {
         (
             "Enter",
             "import",
-            "Save it: a flow of the matched request (n on the request runs it), or a new request opened in its tab; never an Authorization header",
+            "Save it: a flow (selected in the Flows block; Enter there opens it), or a new request opened in its tab; never an Authorization header",
         ),
         ("Esc", "cancel", "Close the form, nothing saved"),
     ],
@@ -1495,7 +1581,9 @@ impl HttpTab {
                 Prompt::TreeDelete(_)
                 | Prompt::CloseTab
                 | Prompt::ClearJar
-                | Prompt::ProviderDelete(_) => &CONFIRM,
+                | Prompt::ProviderDelete(_)
+                | Prompt::FlowDelete(..)
+                | Prompt::FlowsAdopt(_) => &CONFIRM,
             };
         }
         if self.providers_typing() {
@@ -1503,6 +1591,7 @@ impl HttpTab {
         }
         if let Some(p) = &self.popup {
             return match p {
+                Popup::Entries(p) if p.on_open => &FLOWS_ON_OPEN,
                 Popup::Entries(_) => &ENTRIES,
                 Popup::CurlImport(_) => &CURL_IMPORT,
                 Popup::Form {
@@ -1516,6 +1605,7 @@ impl HttpTab {
                     PickKind::Export(_) => &EXPORT_PICKER,
                     PickKind::SendAuth(_) => &SEND_AUTH_PICKER,
                     PickKind::Import(_) => &IMPORT_PICKER,
+                    PickKind::FlowTarget { .. } => &FLOW_TARGET_PICKER,
                 },
             };
         }
@@ -1568,6 +1658,7 @@ impl HttpTab {
                     ProfFocus::Grid => &PROFILES_GRID,
                 },
                 SideView::Collections if self.providers.cursor.is_some() => &PROVIDERS,
+                SideView::Collections if self.flows.cursor.is_some() => &FLOWS,
                 SideView::Collections if self.coll_vars_focused() => &COLL_VARS,
                 SideView::Collections => &TREE,
             },

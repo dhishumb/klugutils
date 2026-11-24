@@ -1267,6 +1267,7 @@ work as described under [Kludge](#kludge).
 │ ▸ Token presets                                                │
 │ ▸ History                                                      │
 │ ▸ Providers                                                    │
+│ ▸ Flows                                                        │
 │   Import curl                                                  │
 │ ▸ Import file…                                                 │
 │ ▸ Import from a link… an OpenAPI or Swagger link               │
@@ -1283,8 +1284,9 @@ work as described under [Kludge](#kludge).
 | **Token presets** | The profile's token presets (`kludge http presets`): each with its expiry, grant and host (`expires in 54m · client_credentials · login.example.com`, or `no token cached`). `Enter` fetches the token (`http token --preset`, Kludge caches it so later sends are fast) and shows it, hidden until `Ctrl+e`, with its source and expiry; `Ctrl+c` fetches it and copies it; **Fetch all** fetches each in turn (`3 fetched, 1 failed`). A copied token or curl command is kept out of Pluck's history. With a Kludge older than 5.18.0 the level says `needs a newer Kludge (update Kludge)`. |
 | **History** | The last 50 sends (`kludge http history -n 50 --json`), newest first. `Enter` shows one, with its secrets hidden until `Ctrl+e`. |
 | **Providers** | Kludge's runprovider bodies (below). |
+| **Flows** | (3.37.0, Kludge 8.9.0) Every collection's flows, a section of their own like Providers (below, **Flows**). With an older Kludge the row says `Flows needs Kludge 8.9.0 (this is 8.1.0); a request's flows are under it in Collections`. |
 | **Import curl** | Opens the **Import curl form** (below). Its grey text names the newest curl command on your clipboard by method and URL only (`from the clipboard: POST https://api.example.com/items?…`; headers and body can hold tokens, so they are never shown). A curl command is text that starts with `curl ` once trimmed (a `$ ` prompt in front is fine); clipboard Secrets are never offered. In the **Clipboard**, `Ctrl+i` on such an item opens the form on that one (the footer shows the key only on a curl command, and only with Kludge installed); `pluck import-curl` opens it from a terminal. |
-| **Import file…** | Type a path (`~` works) for an **Import …** row, or pick one of the files offered below: what `kludge http import` takes in `~/Downloads` and `~/Desktop` (and one folder level below), changed in the last 30 days, newest first — `.json` exports from Postman or Insomnia, OpenAPI `.yaml`/`.yml`, `.har`, and Bruno folders (with a `bruno.json`). A `.json` or `.yaml` is offered only when its start looks like such an export. Typing filters them. `Enter` imports into a run view (`imported Fake API (OpenAPI 3): 4 request(s), 1 folder(s)`), then HTTP loads again with the new collection; on a Bruno folder `Ctrl+Enter` imports it linked (`--link`: Kludge re-reads it later). The first time, macOS may ask whether Pluck may read Downloads and Desktop. |
+| **Import file…** | Type a path (`~` works) for an **Import …** row, or pick one of the files offered below: what `kludge http import` takes in `~/Downloads` and `~/Desktop` (and one folder level below), changed in the last 30 days, newest first — `.json` exports from Postman or Insomnia, OpenAPI `.yaml`/`.yml`, `.har`, Bruno folders (with a `bruno.json`), and (3.37.0) a `.sh`, `.curl` or `.txt` holding a curl command. A `.json` or `.yaml` is offered only when its start looks like such an export, a `.sh`, `.curl` or `.txt` only when it starts with `curl`. With Kludge 8.9.0 a curl of an `executeFlow/<id>` or `previewWorkflow/<id>` URL becomes a flow (`imported flow <id> into cfaas (curl)`), never a request, and Flows lists it. Typing filters them. `Enter` imports into a run view (`imported Fake API (OpenAPI 3): 4 request(s), 1 folder(s)`), then HTTP loads again with the new collection; on a Bruno folder `Ctrl+Enter` imports it linked (`--link`: Kludge re-reads it later). The first time, macOS may ask whether Pluck may read Downloads and Desktop. |
 | **Import from a link…** | (3.24.0, Kludge 7.7.0) Type or paste a link to an API's definition, such as `http://localhost:8000/docs`, then `Enter` on **Import …**: `kludge http import <link> --json`, the link passed as it is, never through a shell. Typing runs nothing. The row then reads `Imported Orders API: 12 added, 3 updated, 1 removed, 4 kept`, and `Enter` on it opens the collection. When the link answers 401 or 403, the level shows Kludge's line and offers your token presets (`kludge http presets`), each with `cached, 12m left` or `fetches a token`; a preset that does not resolve shows dim with Kludge's reason and cannot be picked; with none, the level says the profile has none. `Enter` on a preset imports again with `--preset <PREFIX>`. **Paste a token** turns the search field into a hidden field (`Ctrl+e` shows it); the token you copied last (a JWT, or a long string with no spaces) is already in it, still hidden, and the hint says so. Type over it to use another. `Enter` imports with `--token -`: the token goes on stdin, never on a command line, never in Pluck's log, and is never saved. A link must start with `http://` or `https://`. With an older Kludge the row says `needs Kludge 7.7.0`. |
 | **Export a collection…** | (3.26.0, Kludge 8.1.0) "now that i have an import i need export :)". Pick a collection, then **Postman** (a Postman v2.1 `.postman_collection.json`) or **curl** (a `.sh` with one commented curl per request). Pluck runs `kludge http export <collection> --format postman\|curl --out <path> --json`, where `<path>` is a free name in `~/Downloads`: `flows.postman_collection.json`, then `flows-2.postman_collection.json`, `-3` and so on. It never overwrites (never `--force`); if another app takes the name meanwhile, the next one is tried once. The footer says `exported 2 requests (2 entries) to /Users/you/Downloads/…` and, when Kludge left secrets out (they are written as `{{NAME}}` with no value), `left out: API_KEY, OKTA_TOKEN (set them after importing)`. The path is copied to the clipboard. With an older Kludge the row says `Export needs Kludge 8.1.0 (this is 8.0.0)` and nothing runs. 3.27.0: **Hurl** (a `.hurl` file, Kludge 8.2.0) after curl: `--format hurl`, `flows.hurl`, then `flows-2.hurl` …, the same rules and the same footer; with Kludge 8.1.0 its row is grey and says `Hurl needs Kludge 8.2.0 (this is 8.1.0)`, and nothing runs. |
 | **Profile › *name* env** | After the profiles, one level per profile with its keys (`kludge profile show`, Kludge 5.19.0 or newer), in two groups, **HTTP** (the HTTP tab's `{{KEY}}`s) and **Env** (the environment of what a Kludge session starts). Each row is `KEY  value`; a secret value, or one Kludge hides because its name looks secret, shows as `••••••••` until `Ctrl+e`, which fetches the real values for that profile and hides them again on a second press, when you leave the profile's levels or when the panel closes. `Ctrl+c` copies a key's real value, kept out of Pluck's history. `Enter` edits a value: the search field becomes the value (dots for a secret until `Ctrl+e`), filled with the real value; `Ctrl+s` turns secret on or off; `Enter` saves it (`kludge profile set`, the value on stdin, never on a command line), `Esc` cancels. `Ctrl+n` in **HTTP** or **Env** adds a key: type its name (letters, digits and `_`, not starting with a digit), `Enter`, then its value as above. `Ctrl+Backspace` deletes a key once you press it a second time within 3 s (`kludge profile unset`). With an older Kludge the level says `needs a newer Kludge (update Kludge)` and nothing else. |
@@ -1325,6 +1327,33 @@ headers, kept beside the collection, never as a request.
   `--reveal`.
 - **Adding one** is importing a curl into the collection (see the Import
   curl form).
+
+**3.37.0, Kludge 8.9.0: Flows is a section of its own.** "it should be
+similar to providers in its own section. when i select excuteflow or
+preview i should be asked which flow and shown a list" (the user).
+
+- **HTTP › Flows** lists every collection's flows (`kludge http flows
+  --json`): `name · collection · FLOWID` (`nightly-sync · flows · 1234`).
+  A flow that fills one request is that request with the flow: `Enter`
+  opens Edit and send filled from it, `Ctrl+Enter` sends with it. A flow
+  that fills several (`executeFlow` and `previewWorkflow` both use
+  `{{FLOWID}}`) reads `fills 2: Enter asks which`; `Enter` lists them
+  (`kludge http flows targets <collection> <name> --json`, `POST
+  {{BASE}}/executeFlow/{{FLOW_ID}}` in grey), and on one, `Enter` and
+  `Ctrl+Enter` are as above. `Ctrl+Backspace` twice deletes the flow
+  (`kludge http flows delete <collection> <name>`), from its row or a
+  target's; Flows lists again.
+- **Saving the body back to a flow** is not offered: Kludge has no verb
+  that saves an entry's body (Providers' `Ctrl+s` saves through `http
+  providers save`). Edit and send sends what you typed once and saves
+  nothing.
+- **Collections**: only the requests a flow fills open a level (from
+  `http flows --json`'s targets); `listFlows` in the same collection is a
+  plain request again. The level is as above (As saved, then the flows).
+- **After Import curl** of a flow, the panel opens HTTP › Flows with the
+  new flow highlighted (before, the request it was added to), and the
+  footer says `added flow <name> to <request>`.
+- With a Kludge older than 8.9.0 everything is as in 3.26.0.
 
 ### Sends, formatted
 

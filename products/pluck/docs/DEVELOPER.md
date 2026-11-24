@@ -2066,6 +2066,35 @@ each:
     is on screen; only the source's copy is zeroized. In tests `say!`
     also keeps its lines (`brand::said`), so a test asserts that no
     revealed or pasted secret reached the log.
+53. **Flows, a section of its own (3.37.0, Kludge 8.9.0, plan
+    `docs/plans/kludge-flows-section.md` Design 7).** `Item::Flows` is
+    a top row of HTTP (`http::top`, after Providers; `TOP_ROWS` 11) and
+    an `aside` subtree. `flows_kids` lists `http flows --json`
+    (`flow_list_rows`): a flow with one target is an `Item::Entry`
+    (`collection`, `path` = the target, `name`) directly, so Enter
+    (`Op::EditSend`, `http show <path> --entry <n> --json`), Ctrl+Enter
+    (`Op::Run`, `--entry`) and Ctrl+Backspace are the 3.26.0 code paths
+    unchanged; one with several (or none) is an `Item::FlowTargets` lazy
+    level over `http flows targets <c> <n> --json` (`flow_target_rows`,
+    an `Item::Entry` per target). Everything is gated on `flows_ok()`
+    (`FLOWS_SECTION` = 8.9.0): before, `flows_rows` gives the level one
+    info row and `flows_kids` stays `Idle`, as Export does before 8.1.0.
+    `ask_flows` asks `http flows --json` instead of `http entries
+    <collection>` and `flows_known` gets `FlowsOf::Targets`, so only the
+    requests named there become levels (`FlowsOf::Count` keeps 3.26.0's
+    every-request rule for 8.1 to 8.8). `delete_flow` takes
+    `FlowTargets` too and runs `http flows delete`; `flow_deleted` and
+    `reload_http` call `reload_flows` (an import can make a flow).
+    `form_imported` (app.rs) on a flow with 8.9.0 calls `jump_to_flow`
+    and puts the trail on Flows; `take_jump` then answers
+    `take_flow_jump` (Flows' index, the flow's row) once Flows is listed.
+    There is no `entries save` verb in Kludge, so Ctrl+s on a flow is
+    left out. `files::Kind::Curl` offers `.sh` / `.curl` / `.txt` files
+    starting with `curl` in Import file…; Kludge 8.9.0 itself turns a
+    flow curl in a file into a flow. Fixtures `kludge-8.9-http-flows*.json`
+    are live reads of a debug 8.9.0 on a scratch store; the live test
+    (`scripts/live-kludge-flows.sh`, now finding Kludge at
+    `../kludge` in the monorepo) also walks HTTP › Flows.
 
 ## Gotchas, in the order we hit them
 

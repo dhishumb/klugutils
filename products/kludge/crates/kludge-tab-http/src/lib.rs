@@ -115,6 +115,8 @@ mod entries_tests;
 pub mod export;
 #[cfg(test)]
 mod extras_tests;
+pub mod flows;
+mod flows_block;
 #[cfg(test)]
 mod scripting_tests;
 mod headless;
@@ -1037,6 +1039,12 @@ enum Prompt {
     /// `d` on a provider row: delete its saved entry (`y`; any other key
     /// cancels).
     ProviderDelete(String),
+    /// `d` on a flow row: delete flow (collection, name) (`y`; any other
+    /// key cancels).
+    FlowDelete(String, String),
+    /// `a` in the Flows block: move these many flows saved as requests
+    /// into Flows (`y`; any other key cancels).
+    FlowsAdopt(usize),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1371,6 +1379,8 @@ pub struct HttpTab {
     coll_vars: Option<coll_vars::CollVars>,
     /// The sidebar's providers checkbox and list (`[http.providers]`).
     providers: providers::ProvidersState,
+    /// The sidebar's Flows block (8.9, `flows_block.rs`).
+    flows: flows_block::FlowsState,
     /// This session's app profile (the tab bar's, whose `env` part the
     /// session's processes get), from `Tab::profile_changed`.
     app_profile: String,
@@ -1708,6 +1718,7 @@ impl HttpTab {
             tree: TreeState::new(),
             coll_vars: None,
             providers: providers::ProvidersState::default(),
+            flows: flows_block::FlowsState::default(),
             app_profile: kludge_storage::DEFAULT_PROFILES[0].to_string(),
             http_override: None,
             focused: Pane::Sidebar,
@@ -2407,7 +2418,13 @@ impl HttpTab {
     /// request opens in its request tab (`tabs::open_request_tab`).
     fn open_selected(&mut self) {
         match self.cursor_row() {
-            Some(SidebarRow::Request { col, req }) => self.open_request_tab(col, req),
+            Some(SidebarRow::Request { col, req }) => {
+                self.open_request_tab(col, req);
+                // 8.9: a request with flows asks which flow first.
+                if self.current == Some(SidebarRef::Request { col, req }) {
+                    self.open_flow_picker_on_open();
+                }
+            }
             Some(_) => self.load_selected(),
             None => {}
         }
@@ -2755,6 +2772,8 @@ impl HttpTab {
             Prompt::Run(t) => self.start_run(t),
             Prompt::ClearJar => self.clear_jar(),
             Prompt::ProviderDelete(name) => self.delete_provider_entry(&name),
+            Prompt::FlowDelete(c, name) => self.delete_flow(&c, &name),
+            Prompt::FlowsAdopt(_) => self.adopt_flows(),
         }
     }
 
@@ -4380,10 +4399,12 @@ impl HttpTab {
                 KeyCode::Enter => self.submit_prompt(),
                 _ => {}
             },
-            Prompt::ProviderDelete(_) => match code {
-                KeyCode::Char('y') | KeyCode::Char('Y') => self.submit_prompt(),
-                _ => self.prompt = None,
-            },
+            Prompt::ProviderDelete(_) | Prompt::FlowDelete(..) | Prompt::FlowsAdopt(_) => {
+                match code {
+                    KeyCode::Char('y') | KeyCode::Char('Y') => self.submit_prompt(),
+                    _ => self.prompt = None,
+                }
+            }
             Prompt::Run(t) if code == KeyCode::Char('o') => {
                 let t = t.clone();
                 self.prompt = None;
@@ -5372,6 +5393,42 @@ impl HttpTab {
                         Style::default().fg(Color::DarkGray),
                     ),
                 ]),
+                Prompt::FlowDelete(c, name) => Line::from(vec![
+                    Span::styled(
+                        " delete ",
+                        Style::default().fg(Color::Black).bg(Color::LightRed).bold(),
+                    ),
+                    Span::raw(" "),
+                    Span::styled(
+                        format!("flow {} of {c}", providers::cut(name, 60)),
+                        Style::default().fg(Color::LightRed).bold(),
+                    ),
+                    Span::styled(
+                        " ? (y deletes, any other key keeps it) ",
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                ]),
+                Prompt::FlowsAdopt(n) => Line::from(vec![
+                    Span::styled(
+                        " move ",
+                        Style::default()
+                            .fg(Color::Black)
+                            .bg(Color::LightYellow)
+                            .bold(),
+                    ),
+                    Span::raw(" "),
+                    Span::styled(
+                        format!(
+                            "{n} request{} saved as flows into Flows",
+                            if *n == 1 { "" } else { "s" }
+                        ),
+                        Style::default().fg(Color::LightYellow).bold(),
+                    ),
+                    Span::styled(
+                        " (a store backup first; each request goes once its flow reads back)? y moves, any other key keeps them ",
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                ]),
                 Prompt::ClearJar => Line::from(vec![
                     Span::styled(
                         " clear jar ",
@@ -5635,8 +5692,10 @@ impl Tab for HttpTab {
         self.maybe_prune_tokens();
         let others = self.drain_background_sends();
         let run = self.drain_run();
-        let tools =
-            self.drain_resp_tools() | self.poll_providers() | self.poll_entries_picker();
+        let tools = self.drain_resp_tools()
+            | self.poll_providers()
+            | self.poll_entries_picker()
+            | self.poll_flows();
         let tick = self.stream_tick() || self.run_tick();
         self.save_strip_if_quiet();
         // Another session (or the Settings tab, or a CLI import through
@@ -5891,6 +5950,7 @@ impl HttpTab {
             return;
         }
         let inner = self.render_providers(frame, inner);
+        let inner = self.render_flows(frame, inner);
 
         let vars_h = self.coll_vars_height(inner.height.saturating_sub(1));
         let split = Layout::vertical([
@@ -5928,7 +5988,10 @@ impl HttpTab {
                 .iter()
                 .map(|r| ListItem::new(self.row_line(*r)))
                 .collect();
-            let highlight = if self.focused == Pane::Sidebar && self.providers.cursor.is_none() {
+            let highlight = if self.focused == Pane::Sidebar
+                && self.providers.cursor.is_none()
+                && self.flows.cursor.is_none()
+            {
                 Style::default()
                     .bg(Color::LightMagenta)
                     .fg(Color::Black)

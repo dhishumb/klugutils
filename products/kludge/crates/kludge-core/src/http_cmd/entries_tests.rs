@@ -230,15 +230,20 @@ fn the_curl_import_matches_into_entries() {
         import(&env, NIGHTLY, &["--entry", "x", "--name", "y"]).code(),
         2
     );
-    // Another method: a request, as before.
+    // Another method: a request, as before - but a flow endpoint's curl
+    // (8.9) is a flow of its template whatever the method.
+    let out = import(&env, "curl -X PUT https://h.test/health", &["--json"]);
+    assert_eq!(out.code(), 0, "{:?}", out.notes);
+    assert_eq!(out.value["kind"], "request");
+    assert_eq!(out.value["path"], "flows/PUT /health");
     let out = import(
         &env,
         "curl -X PUT https://h.test/executeFlow/1",
-        &["--json"],
+        &["--dry-run", "--json"],
     );
     assert_eq!(out.code(), 0, "{:?}", out.notes);
-    assert_eq!(out.value["kind"], "request");
-    assert_eq!(out.value["path"], "flows/PUT /executeFlow/1");
+    assert_eq!(out.value["kind"], "entry");
+    assert_eq!(out.value["matched"], "flows/runs/executeFlow");
     // A tie: exit 1, nothing changed.
     let out = import(&env, "curl -X GET https://h.test/v1/health", &["--json"]);
     assert_eq!(out.code(), 2, "health captures nothing: {:?}", out.notes);

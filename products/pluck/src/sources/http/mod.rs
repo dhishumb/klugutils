@@ -10,6 +10,7 @@
 //!   Token presets       `http presets`; Enter fetches one's token
 //!   History             `http history --json`, newest first
 //!   Providers           `http providers --json`: the runprovider bodies
+//!   Flows               `http flows --json` (3.37.0, Kludge 8.9.0)
 //!   Import curl         the form (`form.rs`)
 //!   Import file…        `files.rs`
 //!   Import from a link… `link.rs` (3.24.0): an OpenAPI or Swagger URL
@@ -99,6 +100,15 @@
 //! - Import curl (`form.rs`) into a collection: when Kludge's dry run says
 //!   the curl matches one of its requests, it becomes a flow on it.
 //!
+//! 3.37.0 (Kludge 8.9.0, plan `docs/plans/kludge-flows-section.md`):
+//! Flows is a section of its own, like Providers: every collection's
+//! flows (`http flows --json`), a flow that fills one request being that
+//! request with the flow (`Item::Entry`), one that fills several a level
+//! asking which (`Item::FlowTargets`, `http flows targets`). In
+//! Collections only the requests a flow fills are levels; an imported
+//! flow lands in Flows; `http flows delete` deletes. There is no Kludge
+//! verb that saves an entry's body, so a flow has no `Ctrl+s`.
+//!
 //! Export a collection… (`export.rs`): "now that i have an import i need
 //! export :)" (the user). `http export <c> --format postman|curl --out
 //! <free name in ~/Downloads> --json`, never `--force`; the path copied.
@@ -123,8 +133,8 @@ use serde::Deserialize;
 
 use super::cli::{Bin, secret_span};
 use super::kludge::{
-    Built, CAP, DetailState, ERROR_ID, Item, Kids, KludgeSource, LIST_TIMEOUT, Load, Menu, Op,
-    Payload, QueryKind, RUN_ID, Target, call, lock, parse, read,
+    Built, CAP, DetailState, ERROR_ID, INFO_ID, Item, Kids, KludgeSource, LIST_TIMEOUT, Load, Menu,
+    Op, Payload, QueryKind, RUN_ID, Target, call, lock, parse, read,
 };
 use super::{Span, Tone, Waker};
 use crate::app::Row;
@@ -132,7 +142,7 @@ use crate::app::Row;
 /// The root entry, the breadcrumb's first crumb.
 pub const NAME: &str = "HTTP";
 /// Rows of the top level (`top()`), for sizing the panel before it shows.
-pub const TOP_ROWS: usize = 10;
+pub const TOP_ROWS: usize = 11;
 /// Sends the History level lists.
 pub const HISTORY_N: &str = "50";
 /// The first Kludge whose `http send` takes `--edit -` (Edit and send).
@@ -146,6 +156,9 @@ pub const OPEN_OLDER: &str = "Kludge 7.4.0 opens the request itself";
 /// The first Kludge that saves a provider's entry (3.31.0): `http
 /// providers save <name> - [--json]`, the body on stdin.
 pub const PROVIDER_SAVE: (u32, u32, u32) = (8, 4, 0);
+/// The first Kludge with a Flows section (3.37.0): `http flows [--json]`,
+/// `flows targets`, `flows delete`; a flow curl is always a flow.
+pub const FLOWS_SECTION: (u32, u32, u32) = (8, 9, 0);
 /// A request row's Enter (3.30.0): the form, ready to edit.
 pub const ENTER_OPEN: &str = "Enter open (edit before sending)";
 /// The key in Edit and send that shows the request as sent (3.30.0); Esc
@@ -209,6 +222,13 @@ HTTP in Pluck (3.18.0): Kludge's HTTP verbs, the same kludge CLI.
                  Ctrl+Enter: send the runprovider request with it at once
                    (--provider)
                  with more than one runprovider request, the first row picks it
+  Flows          (Kludge 8.9.0) every collection's flows: name · collection ·
+                   FLOWID. Enter: open the request it fills, ready to edit,
+                   filled from the flow; a flow that fills several (executeFlow
+                   and previewWorkflow) asks which first
+                 Ctrl+Enter: send with it at once (--entry)
+                 Ctrl+Backspace twice: delete it (http flows delete)
+                 a body edited there is sent once, never saved to the flow
   Import curl    the form: the curl command you copied last, then where it goes
   Import file…   a Postman, Insomnia, OpenAPI, HAR or Bruno export
   Import from a link…  an OpenAPI or Swagger URL (http://localhost:8000/docs;
@@ -220,10 +240,11 @@ HTTP in Pluck (3.18.0): Kludge's HTTP verbs, the same kludge CLI.
                  ~/Downloads (flows.sh, then flows-2.sh …), never over a
                  file; the path is copied. Secrets are never written: they
                  stay {{NAME}}, and the footer says which to set
-  Flows          (Kludge 8.1.0) a collection with flows (named entries: vars,
-                 a body, extra headers) lists them under each request they
-                 apply to (tag flows). Enter on the request: As saved, then
-                 each flow, its vars dim (FLOW_ID=1234)
+  Flows in Collections  (Kludge 8.1.0) a collection with flows (named entries:
+                 vars, a body, extra headers) lists them under each request
+                 they apply to (tag flows; Kludge 8.9.0: only the requests a
+                 flow fills). Enter on the request: As saved, then each flow,
+                 its vars dim (FLOW_ID=1234)
                  Enter: open it, ready to edit (filled from the flow)
                  Ctrl+Enter: send with it at once (--entry)
                  Ctrl+Backspace twice: delete it   As saved: no flow
@@ -232,7 +253,9 @@ HTTP in Pluck (3.18.0): Kludge's HTTP verbs, the same kludge CLI.
                  requests becomes a flow on it: the form asks for its name
                  (Kludge's, the first value it captured), shows what matched,
                  the vars and headers it keeps and drops; a name taken offers
-                 Ctrl+Enter again to replace it
+                 Ctrl+Enter again to replace it. Kludge 8.9.0: an executeFlow
+                 or previewWorkflow curl is always a flow, and the panel
+                 opens on it in Flows
 
   Profile        HTTP's own (config http_profile); http_hotkey opens HTTP
 ";
@@ -266,6 +289,11 @@ pub(in crate::sources) fn top() -> Built {
                 "Providers",
                 "runprovider bodies from Valkey, sent with --provider",
                 Item::Providers,
+            ),
+            Built::lazy(
+                "Flows",
+                "every collection's flows: FLOWID, body and headers for executeFlow / preview",
+                Item::Flows,
             ),
             Built::leaf("Import curl", "", Item::ImportCurl),
             Built::query("Import file…", QueryKind::ImportFile),
@@ -986,6 +1014,23 @@ impl KludgeSource {
             return;
         }
         self.flows.insert(c.clone(), None);
+        // 3.37.0 (Kludge 8.9.0): which requests the flows fill, from
+        // `http flows --json`'s targets; before, how many there are.
+        if self.flows_ok() == Some(true) {
+            let args: Vec<String> = ["http", "flows", "--json"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+            let col = c.clone();
+            self.spawn(Target::Flows(c), wake, move |r| {
+                Payload::Flows(
+                    call(r, &args, LIST_TIMEOUT, None)
+                        .and_then(|o| read(&args, flow_list(&o.text)))
+                        .map(|v| FlowsOf::Targets(targets_in(&v, &col))),
+                )
+            });
+            return;
+        }
         let args: Vec<String> = ["http", "entries", &c, "--json"]
             .iter()
             .map(|s| s.to_string())
@@ -994,23 +1039,22 @@ impl KludgeSource {
             Payload::Flows(
                 call(r, &args, LIST_TIMEOUT, None)
                     .and_then(|o| read(&args, flows(&o.text)))
-                    .map(|v| v.len()),
+                    .map(|v| FlowsOf::Count(v.len())),
             )
         });
     }
 
     /// How many flows collection `c` has: with any, its requests open a
     /// level (Kludge says which flows apply to each); with none (or a
-    /// failure, logged), it is as before.
-    pub(in crate::sources) fn flows_known(&mut self, c: String, r: Result<usize, String>) {
-        let n = match r {
-            Ok(n) => n,
+    /// failure, logged), it is as before. 3.37.0 (Kludge 8.9.0): only
+    /// the requests the flows fill open a level.
+    pub(in crate::sources) fn flows_known(&mut self, c: String, r: Result<FlowsOf, String>) {
+        let (n, only) = match r {
+            Ok(FlowsOf::Count(n)) => (n, None),
+            Ok(FlowsOf::Targets(t)) => (t.len(), Some(t)),
             Err(e) => {
-                say!(
-                    "kludge: http entries {c}: {}",
-                    e.lines().next().unwrap_or("")
-                );
-                0
+                say!("kludge: http flows {c}: {}", e.lines().next().unwrap_or(""));
+                (0, None)
             }
         };
         self.flows.insert(c.clone(), Some(n));
@@ -1029,7 +1073,10 @@ impl KludgeSource {
             for k in self.kids_of(at).cloned().unwrap_or_default() {
                 match &self.nodes[k].item {
                     Item::Folder { .. } => stack.push(k),
-                    Item::Request { .. } if matches!(self.nodes[k].kids, Kids::Leaf) => {
+                    Item::Request { path }
+                        if matches!(self.nodes[k].kids, Kids::Leaf)
+                            && only.as_ref().is_none_or(|t| t.contains(path)) =>
+                    {
                         self.nodes[k].kids = Kids::Lazy(Load::Idle);
                     }
                     _ => {}
@@ -1068,19 +1115,27 @@ impl KludgeSource {
     /// deletes it (`http entries delete <collection> <name> --json`). The
     /// footer line.
     pub(in crate::sources) fn delete_flow(&mut self, id: u64, wake: &Waker) -> Option<String> {
-        let Item::Entry {
-            collection,
-            path,
-            name,
-        } = self.node_of(id)?.item.clone()
-        else {
-            return None;
+        let (collection, path, name) = match self.node_of(id)?.item.clone() {
+            Item::Entry {
+                collection,
+                path,
+                name,
+            } => (collection, path, name),
+            Item::FlowTargets { collection, name } => (collection, String::new(), name),
+            _ => return None,
         };
         if !self.confirm(format!("delete flow {collection} {name}")) {
             return Some(delete_again(&name));
         }
-        let args: Vec<String> = ["http", "entries", "delete", &collection, &name, "--json"]
+        // 3.37.0: `http flows delete` (Kludge 8.9.0); before, the entry's.
+        let verb = if self.flows_ok() == Some(true) {
+            ["http", "flows", "delete"]
+        } else {
+            ["http", "entries", "delete"]
+        };
+        let args: Vec<String> = verb
             .iter()
+            .chain([&collection.as_str(), &name.as_str(), &"--json"])
             .map(|s| s.to_string())
             .collect();
         self.spawn(Target::Status, wake, move |r| {
@@ -1107,6 +1162,7 @@ impl KludgeSource {
     ) {
         self.status.push(status);
         self.flows.remove(&collection);
+        self.reload_flows();
         if let Some(n) = self.request_node(&path)
             && matches!(self.nodes[n].kids, Kids::Lazy(_))
         {
@@ -1165,6 +1221,10 @@ impl KludgeSource {
                 },
                 format!("{m}Backspace delete"),
             ],
+            Item::FlowTargets { .. } => vec![
+                "Enter pick the request it fills".into(),
+                format!("{m}Backspace delete"),
+            ],
             Item::AsSaved { of } => vec![
                 ENTER_OPEN.into(),
                 match self.nodes.get(*of).map(|x| &x.item) {
@@ -1185,5 +1245,234 @@ impl KludgeSource {
             .then(|| self.export_info())
             .flatten()
             .map(|r| vec![r])
+    }
+}
+
+// ───────── 3.37.0: Flows, a section of its own (Kludge 8.9.0) ─────────
+
+/// What a collection's flows say about its requests: how many there are
+/// (`http entries <collection>`, Kludge 8.1.0), or (8.9.0) the requests
+/// they fill (`http flows`' targets): only those open a level.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FlowsOf {
+    Count(usize),
+    Targets(Vec<String>),
+}
+
+/// One row of `http flows --json` (Kludge 8.9.0).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct Listed {
+    pub name: String,
+    pub collection: String,
+    #[serde(default)]
+    pub flowid: Option<String>,
+    #[serde(default)]
+    pub targets: Vec<String>,
+}
+
+pub fn flow_list(json: &str) -> Result<Vec<Listed>, String> {
+    serde_json::from_str(json).map_err(|e| format!("http flows: {e}"))
+}
+
+/// The requests of collection `c` that its flows fill, each once.
+pub fn targets_in(list: &[Listed], c: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for t in list
+        .iter()
+        .filter(|f| f.collection == c)
+        .flat_map(|f| &f.targets)
+    {
+        if !out.contains(t) {
+            out.push(t.clone());
+        }
+    }
+    out
+}
+
+/// `nightly-sync · flows · 1234` (the id left out when there is none).
+pub fn flow_text(f: &Listed) -> String {
+    match f.flowid.as_deref().filter(|id| !id.is_empty()) {
+        Some(id) => format!("{} · {} · {id}", f.name, f.collection),
+        None => format!("{} · {}", f.name, f.collection),
+    }
+}
+
+/// Flows' level (`http flows --json`): a flow that fills one request is
+/// that request with the flow (`Item::Entry`: Enter opens it editable,
+/// filled from the flow); one that fills several is a level asking which
+/// (`Item::FlowTargets`).
+pub fn flow_list_rows(json: &str) -> Result<Vec<Built>, String> {
+    Ok(flow_list(json)?
+        .into_iter()
+        .map(|f| {
+            let text = flow_text(&f);
+            match f.targets.as_slice() {
+                [one] => Built::leaf(
+                    &text,
+                    one,
+                    Item::Entry {
+                        collection: f.collection.clone(),
+                        path: one.clone(),
+                        name: f.name.clone(),
+                    },
+                ),
+                many => Built::lazy(
+                    &text,
+                    &if many.is_empty() {
+                        "fills no request of its collection".to_string()
+                    } else {
+                        format!("fills {}: Enter asks which", many.len())
+                    },
+                    Item::FlowTargets {
+                        collection: f.collection.clone(),
+                        name: f.name.clone(),
+                    },
+                ),
+            }
+        })
+        .collect())
+}
+
+/// A flow's level (`http flows targets <c> <name> --json`): a row per
+/// request it fills, `METHOD url` dim; each is the request with the flow.
+pub fn flow_target_rows(collection: &str, name: &str, json: &str) -> Result<Vec<Built>, String> {
+    #[derive(Deserialize)]
+    struct T {
+        path: String,
+        #[serde(default)]
+        method: String,
+        #[serde(default)]
+        url: String,
+    }
+    let v: Vec<T> = serde_json::from_str(json).map_err(|e| format!("http flows targets: {e}"))?;
+    Ok(v.into_iter()
+        .map(|t| {
+            Built::leaf(
+                &t.path,
+                &format!("{} {}", t.method, t.url),
+                Item::Entry {
+                    collection: collection.to_string(),
+                    path: t.path.clone(),
+                    name: name.to_string(),
+                },
+            )
+        })
+        .collect())
+}
+
+/// What Flows says with an older Kludge.
+pub fn flows_older(v: Option<(u32, u32, u32)>) -> String {
+    let (a, b, c) = FLOWS_SECTION;
+    match v {
+        Some((x, y, z)) => format!(
+            "Flows needs Kludge {a}.{b}.{c} (this is {x}.{y}.{z}); a request's flows are under it in Collections"
+        ),
+        None => format!("Flows needs Kludge {a}.{b}.{c}"),
+    }
+}
+
+impl KludgeSource {
+    /// Whether this Kludge has the Flows section: Some(false) older, None
+    /// not known yet.
+    pub fn flows_ok(&self) -> Option<bool> {
+        self.version.map(|v| v >= FLOWS_SECTION)
+    }
+
+    /// Flows' level: `http flows --json` (Kludge 8.9.0); before, it stays
+    /// empty (`flows_rows` says why).
+    pub(in crate::sources) fn flows_kids(&mut self, n: usize, wake: &Waker) {
+        if self.flows_ok() != Some(true) {
+            self.nodes[n].kids = Kids::Lazy(Load::Idle);
+            return;
+        }
+        let args: Vec<String> = ["http", "flows", "--json"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        self.spawn(Target::Kids(n), wake, move |r| {
+            Payload::Kids(
+                call(r, &args, LIST_TIMEOUT, None)
+                    .and_then(|o| read(&args, flow_list_rows(&o.text))),
+            )
+        });
+    }
+
+    /// Flows' rows when it has none of its own: what this Kludge needs,
+    /// or that it is being asked.
+    pub(in crate::sources) fn flows_rows(&self, n: usize) -> Option<Vec<Row>> {
+        if self.nodes[n].item != Item::Flows {
+            return None;
+        }
+        match self.flows_ok() {
+            Some(true) => None,
+            Some(false) => Some(vec![self.info(&flows_older(self.version), INFO_ID)]),
+            None => Some(vec![self.info("asking Kludge what it is…", INFO_ID)]),
+        }
+    }
+
+    /// Flows lists again (an import, a delete), also when a listing is on
+    /// its way (its answer is dropped).
+    pub(in crate::sources) fn reload_flows(&mut self) {
+        let Some(f) = self.find(&Item::Flows) else {
+            return;
+        };
+        match self.nodes[f].kids {
+            Kids::Lazy(Load::Ready { .. } | Load::Failed(_)) => {
+                self.nodes[f].kids = Kids::Lazy(Load::Idle);
+            }
+            Kids::Lazy(Load::Loading) => {
+                self.stale.insert(f);
+            }
+            _ => {}
+        }
+    }
+
+    /// Flows' index in the top level.
+    pub fn flows_index(&self) -> Option<usize> {
+        self.kids_of(0)?
+            .iter()
+            .position(|&c| self.nodes[c].item == Item::Flows)
+    }
+
+    /// Open the panel at flow `name` of `collection` in Flows once Flows
+    /// is listed (`take_jump`, 3.37.0: a curl import's flow).
+    pub fn jump_to_flow(&mut self, collection: String, name: String) {
+        self.jump = None;
+        self.jump_flow = Some((collection, name));
+    }
+
+    /// `take_jump` for a flow: Flows' index and the flow's row there (the
+    /// first row when it is not listed). None while Flows loads.
+    pub(in crate::sources) fn take_flow_jump(&mut self) -> Option<(Vec<usize>, usize)> {
+        let (c, name) = self.jump_flow.clone()?;
+        let top = self.kids_of(0)?;
+        let at = top
+            .iter()
+            .position(|&k| self.nodes[k].item == Item::Flows)?;
+        let flows = top[at];
+        match &self.nodes[flows].kids {
+            Kids::Lazy(Load::Ready { .. }) if !self.stale.contains(&flows) => {}
+            Kids::Lazy(Load::Failed(_)) => {}
+            _ => return None,
+        }
+        self.jump_flow = None;
+        let row = self
+            .kids_of(flows)
+            .and_then(|kids| {
+                kids.iter().position(|&k| match &self.nodes[k].item {
+                    Item::Entry {
+                        collection,
+                        name: n,
+                        ..
+                    }
+                    | Item::FlowTargets {
+                        collection,
+                        name: n,
+                    } => *collection == c && *n == name,
+                    _ => false,
+                })
+            })
+            .unwrap_or(0);
+        Some((vec![at], row))
     }
 }

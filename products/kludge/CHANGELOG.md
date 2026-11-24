@@ -6,6 +6,23 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [8.9.0] — 2026-11-24
+
+Upgrading: protocol 26 (`kludge http flows adopt` goes through the server), so restart the server after the install, as `./scripts/install.sh --upgrade && kludge server restart` does. No data format change: flows are the same `http/entries` rows as before. Plan `docs/plans/kludge-flows-section.md`; Pluck 3.37.0 reads the new verbs.
+
+### Added
+
+- **Flows have their own section**, like Providers. The HTTP sidebar has a Flows block between the providers and the tree: `- flows (3)`, then a row per flow of every collection (`name  collection`). `k` on the tree's first row goes up into it, and on up to the providers. `Enter` on a flow opens the request it fills with the flow applied (FLOWID as a request var, its body, its headers; the tab is marked modified, nothing is saved); a flow that fills both executeflow and previewWorkflow asks which first. `d` deletes a flow (`y` asks).
+- **Opening executeflow or previewWorkflow from the tree asks which flow.** When the request has flows, a picker opens at once: `As saved`, then each flow. `Enter` puts the flow into the tab, `Esc` keeps the request as saved. `n` on an open request is as before.
+- **`kludge http flows`**: `flows [filter] --json` lists every collection's flows as `[{name, collection, flowid, targets, saved_at}]` (`targets` are the requests a flow fills); `flows show <collection> <name> [--reveal]` gives one whole, with `flowid` and `targets`; `flows targets <collection> <name> --json` gives `[{path, name, method, url}]`; `flows delete <collection> <name>` removes one (`{collection, flow, deleted}`). `http entries` stays for older callers. Shell completion knows the new words.
+- **`kludge http flows adopt [--dry-run]`** moves flows that were saved as requests (a URL with the id typed in, `executeFlow/abc123`, in a collection that also has the `executeFlow/{{FLOWID}}` request) into Flows. It takes a store backup first (`kludge.db.pre-flows-<time>`, the same backup `kludge db backup` makes; no older backup is removed), saves each as a flow named after the id (FLOWID = the id, the request's body and headers, never `Authorization` / `Cookie` / `Host` / `Content-Length`), reads it back and compares, and only then deletes the request. A request whose id is already a flow with another body is skipped and named. A second run moves nothing and takes no backup. `--dry-run` lists what would move and changes nothing. The Flows block offers the same with `a` (`3 flows saved as requests: a moves them into Flows`), running on a worker.
+
+### Changed
+
+- **A curl of a flow endpoint is always a flow, never a request.** A URL ending `executeFlow/<id>` or `previewWorkflow/<id>` is saved as a flow of the collection that has that request: the one you asked for when it has one, else the only one that does; with several and none of them asked, nothing is saved and the message names them (`... 2 collections have a executeFlow request: cfaas, other - pick one with --collection`). This holds for `kludge http import --curl`, `kludge http import <file>` (the summary reads `imported flow <name> into <collection> (curl)`), the HTTP tab's curl form and a curl that matches the template only loosely (another host typed out, another method). `--name` still asks for a request.
+- After a curl import of a flow in the HTTP tab, the Flows block selects the new flow instead of the tree selecting its request; the status reads `flow <name> saved to Flows of <collection> - Enter there opens it (...)`.
+- The providers block's `j` past its last row now goes into the Flows block, not the tree.
+
 ## [8.8.0] — 2026-11-20
 
 Upgrading: no protocol or data format change. Kludge now reads its data dir through klugutils' shared `klug-paths`: `~/.klugutils/data/kludge` once that folder exists, else `~/.kludge` as before, so `./scripts/install.sh --upgrade && kludge server restart` changes nothing on a Mac that has not migrated. `klug migrate` moves it with `./scripts/install.sh --migrate`.

@@ -19,7 +19,7 @@ use crate::glyphs::GlyphWidths;
 /// most likely failure while developing this. The handshake rejects it
 /// with an actionable message rather than letting the two sides
 /// misinterpret each other's bytes.
-pub const PROTOCOL_VERSION: u32 = 25;
+pub const PROTOCOL_VERSION: u32 = 26;
 
 /// Stable identifier for a session, handed out at attach.
 pub type SessionId = u32;
@@ -336,6 +336,28 @@ impl std::fmt::Debug for CurlImport {
     }
 }
 
+/// One request `kludge http flows adopt` moved into Flows, or skipped
+/// (8.9, protocol 26): the flow id is no secret (it is in the URL).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdoptedFlow {
+    pub request: String,
+    pub collection: String,
+    pub flow: String,
+    pub flowid: String,
+    pub target: String,
+    /// Why it was skipped (`skipped` only).
+    pub why: Option<String>,
+}
+
+/// Reply to [`ClientMsg::HttpFlowsAdopt`] (protocol 26): the backup taken
+/// first (none when nothing moved), what moved and what was skipped.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlowsAdopted {
+    pub backup: Option<String>,
+    pub moved: Vec<AdoptedFlow>,
+    pub skipped: Vec<AdoptedFlow>,
+}
+
 /// What a [`CurlImport`] saved: a request (`kind` `request`), or (8.1) an
 /// entry of the collection when the command matched one of its requests
 /// (`kind` `entry`: `name` is the entry's, `path` the matched request's).
@@ -628,6 +650,12 @@ pub enum ClientMsg {
     /// checked the name. [`ServerMsg::HttpProviderSaved`] or `Refused {
     /// reason }` (nothing saved). Its `Debug` shows the body's length only.
     HttpProviderSave { name: String, body: String },
+    /// Move the flows saved as requests into Flows (control connection
+    /// only; protocol 26): `kludge http flows adopt` sends this when a
+    /// server runs, so every session's HTTP tab re-reads its collections
+    /// and flows. A store backup first; [`ServerMsg::HttpFlowsAdopted`] or
+    /// `Refused { reason }` (the backup failed: nothing changed).
+    HttpFlowsAdopt,
 }
 
 /// Server → client. Its `Debug` counts a frame's cells (the screen can
@@ -725,6 +753,8 @@ pub enum ServerMsg {
         replaced: bool,
         bytes: u64,
     },
+    /// Reply to [`ClientMsg::HttpFlowsAdopt`].
+    HttpFlowsAdopted(FlowsAdopted),
 }
 
 /// `<N bytes, not shown>` for a `Debug` field.
@@ -905,6 +935,7 @@ impl std::fmt::Debug for ClientMsg {
                 .field("name", name)
                 .field("body", &Len(body.len()))
                 .finish(),
+            ClientMsg::HttpFlowsAdopt => f.write_str("HttpFlowsAdopt"),
         }
     }
 }
@@ -990,6 +1021,7 @@ impl std::fmt::Debug for ServerMsg {
                 .field("replaced", replaced)
                 .field("bytes", bytes)
                 .finish(),
+            ServerMsg::HttpFlowsAdopted(a) => f.debug_tuple("HttpFlowsAdopted").field(a).finish(),
         }
     }
 }

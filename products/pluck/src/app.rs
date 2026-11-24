@@ -4353,7 +4353,8 @@ impl PluckApp {
     /// The import went through: HTTP › Collections › its collection › folder,
     /// the new request highlighted once HTTP is listed again
     /// (`take_jump`), and the footer says where it went. A flow (3.26.0):
-    /// the request it was added to, `added flow <name> to <request>`.
+    /// the request it was added to, `added flow <name> to <request>`;
+    /// 3.37.0 (Kludge 8.9.0): HTTP › Flows, the new flow highlighted.
     fn form_imported(&mut self, imp: sources::kludge::Imported, newer: bool) {
         let from_root = matches!(
             self.form_back,
@@ -4379,6 +4380,25 @@ impl PluckApp {
         } else {
             imp.path.clone()
         };
+        // 3.37.0 (Kludge 8.9.0): a flow lands in Flows, selected.
+        if imp.is_flow()
+            && let Some(k) = self.registry.http.as_mut()
+            && k.flows_ok() == Some(true)
+            && let Some(f) = k.flows_index()
+        {
+            k.jump_to_flow(
+                imp.collection.clone(),
+                imp.entry.clone().unwrap_or_default(),
+            );
+            if let View::In { trail, .. } = &mut self.view {
+                *trail = Trail {
+                    path: vec![f],
+                    above: vec![(f, String::new())],
+                };
+            }
+            self.status = Some((imp.flow_line(), Instant::now()));
+            return;
+        }
         if let Some(k) = self.registry.http.as_mut() {
             k.jump_to(path);
             // HTTP's level (loading again) until the request is found.
@@ -8905,8 +8925,8 @@ mod tests {
         app.visible = true;
         app.enter_view(View::open(SourceId::Http, 0, true));
         if let View::In { trail, .. } = &mut app.view {
-            trail.path = vec![7];
-            trail.above = vec![(7, String::new())];
+            trail.path = vec![8];
+            trail.above = vec![(8, String::new())];
         }
         let url = "http://localhost:8000/secured/docs";
         app.query = url.into();
@@ -9887,8 +9907,8 @@ mod tests {
         let (mut app, _) = form_app(false);
         app.enter_view(View::open(SourceId::Http, 0, true));
         settle_app(&mut app, &ctx, |a| texts(a).len() > 1);
-        app.selected = 5;
-        assert_eq!(texts(&app)[5], "Import curl");
+        app.selected = 6;
+        assert_eq!(texts(&app)[6], "Import curl");
         key(&mut app, &ctx, Key::Enter);
         assert_eq!(app.view, View::ImportCurl);
         assert_eq!(
@@ -9907,7 +9927,7 @@ mod tests {
         );
         key(&mut app, &ctx, Key::Escape);
         assert_eq!(path(&app), Vec::<usize>::new(), "back at HTTP's top");
-        assert_eq!(app.selected, 5, "on Import curl");
+        assert_eq!(app.selected, 6, "on Import curl");
         assert!(app.registry.http.as_ref().unwrap().form().is_none());
         // Opened on a hidden panel (`pluck import-curl`): Esc hides.
         app.visible = false;
@@ -10098,6 +10118,48 @@ mod tests {
         assert_eq!(
             app.status.as_ref().map(|s| s.0.as_str()),
             Some("added flow nightly to executeFlow")
+        );
+    }
+
+    /// 3.37.0 (Kludge 8.9.0): a curl that becomes a flow lands on it in
+    /// HTTP › Flows, highlighted; not on the request.
+    #[test]
+    fn with_kludge_8_9_an_imported_flow_lands_on_it_in_flows() {
+        let ctx = egui::Context::default();
+        let (mut app, f) = flows_app();
+        *f.version.lock().unwrap() = "kludge 8.9.0";
+        app.enter_view(View::open(SourceId::Http, 0, true));
+        settle_app(&mut app, &ctx, |a| {
+            a.registry.http.as_ref().unwrap().version_known() == Some((8, 9, 0))
+        });
+        app.cfg.http_import_collection = "flows".into();
+        app.open_import_form(
+            &ctx,
+            Some("curl -X POST https://flows.example.test/executeFlow/1234 -d '{}'".into()),
+        );
+        settle_form(&mut app, &ctx, |a| known(a) && form(a).is_flow());
+        let f = app.registry.http.as_mut().unwrap().form_mut().unwrap();
+        f.flow = "nightly-sync".into();
+        f.edited(Field::Flow);
+        press(&mut app, &ctx, Key::Enter, Modifiers::CTRL);
+        settle_form(&mut app, &ctx, |a| !a.in_form());
+        let flows = app.registry.http.as_ref().unwrap().flows_index().unwrap();
+        settle_app(&mut app, &ctx, |a| {
+            path(a) == [flows] && texts(a).iter().any(|t| t.starts_with("nightly-sync"))
+        });
+        assert_eq!(path(&app), [flows]);
+        assert_eq!(
+            texts(&app)[app.selected],
+            "nightly-sync · flows · 1234",
+            "{:?}",
+            texts(&app)
+        );
+        assert!(
+            app.status
+                .as_ref()
+                .is_some_and(|s| s.0.starts_with("added flow nightly-sync")),
+            "{:?}",
+            app.status
         );
     }
 

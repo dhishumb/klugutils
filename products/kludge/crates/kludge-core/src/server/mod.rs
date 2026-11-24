@@ -224,6 +224,7 @@ fn handle_control(msg: ClientMsg, services: &Services, registry: &Registry) -> S
             http_entry_delete(services, &collection, &name)
         }
         ClientMsg::HttpProviderSave { name, body } => http_provider_save(services, &name, &body),
+        ClientMsg::HttpFlowsAdopt => http_flows_adopt(services),
         ClientMsg::BundleImport { text, mode, only } => bundle_import(services, &text, &mode, only),
         ClientMsg::DbOp(op) => match crate::db_cmd::perform(&*services.kv, &op) {
             Ok(lines) => {
@@ -238,7 +239,7 @@ fn handle_control(msg: ClientMsg, services: &Services, registry: &Registry) -> S
         ClientMsg::NotesAdd { note } => notes_add(services, note),
         _ => ServerMsg::Refused {
             reason:
-                "expected a control request (EndSession / EndDetached / Status / ConfigPut / EnvPut / EnvEdit / BundleImport / DbOp / KgIndex / HttpImport / HttpCurlImport / HttpUrlImport / HttpEntryDelete / HttpProviderSave / NotesAdd)"
+                "expected a control request (EndSession / EndDetached / Status / ConfigPut / EnvPut / EnvEdit / BundleImport / DbOp / KgIndex / HttpImport / HttpCurlImport / HttpUrlImport / HttpEntryDelete / HttpProviderSave / HttpFlowsAdopt / NotesAdd)"
                     .into(),
         },
     }
@@ -578,6 +579,47 @@ fn http_provider_save(services: &Services, name: &str, body: &str) -> ServerMsg 
 
 #[cfg(not(feature = "tab-http"))]
 fn http_provider_save(_: &Services, _: &str, _: &str) -> ServerMsg {
+    ServerMsg::Refused {
+        reason: "this kludge was built without the HTTP tab (feature tab-http)".into(),
+    }
+}
+
+/// `ClientMsg::HttpFlowsAdopt`: `kludge http flows adopt` against a
+/// running server - the store backup (`http_cmd::flows_backup`, the
+/// server's handed key), then the moves; every session's HTTP tab
+/// re-reads its collections and flows on its next poll. The log counts.
+#[cfg(feature = "tab-http")]
+fn http_flows_adopt(services: &Services) -> ServerMsg {
+    http_flows_adopt_with(services, crate::http_cmd::flows_backup)
+}
+
+/// [`http_flows_adopt`] with the backup given (the tests' own store).
+#[cfg(feature = "tab-http")]
+fn http_flows_adopt_with(services: &Services, backup: kludge_tab_http::flows::Backup) -> ServerMsg {
+    let tag = kludge_tab_http::flows::backup_tag();
+    match kludge_tab_http::flows::adopt(&services.kv, false, &|| backup(&tag)) {
+        Ok(r) => {
+            eprintln!("kludge server: {} (`kludge http flows adopt`)", r.line());
+            let row = |a: kludge_tab_http::flows::Adopted| kludge_ipc::AdoptedFlow {
+                request: a.request,
+                collection: a.collection,
+                flow: a.flow,
+                flowid: a.flowid,
+                target: a.target,
+                why: a.why,
+            };
+            ServerMsg::HttpFlowsAdopted(kludge_ipc::FlowsAdopted {
+                backup: r.backup,
+                moved: r.moved.into_iter().map(row).collect(),
+                skipped: r.skipped.into_iter().map(row).collect(),
+            })
+        }
+        Err(reason) => ServerMsg::Refused { reason },
+    }
+}
+
+#[cfg(not(feature = "tab-http"))]
+fn http_flows_adopt(_: &Services) -> ServerMsg {
     ServerMsg::Refused {
         reason: "this kludge was built without the HTTP tab (feature tab-http)".into(),
     }
@@ -2364,6 +2406,60 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 8.9: `kludge http flows adopt` against a running server: the
+    /// backup first, the request moved into Flows before the reply (a
+    /// read-only open of the file sees it); a failing backup is refused
+    /// with its reason and changes nothing.
+    #[cfg(feature = "tab-http")]
+    #[test]
+    fn http_flows_adopt_moves_through_the_server_after_the_backup() {
+        let dir = crate::search::test_dir("flows-adopt-server");
+        let services = crate::app::test_support::test_services_in(&dir);
+        let req = |name: &str, url: &str| kludge_tab_http::SavedRequest {
+            name: name.into(),
+            method: "POST".into(),
+            url: url.into(),
+            body: "{\"a\": 1}".into(),
+            body_kind: kludge_tab_http::BodyKind::Json,
+            ..Default::default()
+        };
+        let c = kludge_tab_http::Collection {
+            name: "cfaas".into(),
+            requests: vec![
+                req("executeflow", "{{H}}/api/v1/executeFlow/{{FLOWID}}"),
+                req("old", "{{H}}/api/v1/executeFlow/lit-9"),
+            ],
+            ..Default::default()
+        };
+        kludge_tab_http::import::put_collection(&*services.kv, &c).unwrap();
+        match http_flows_adopt_with(&services, |_| Err("disk full".into())) {
+            ServerMsg::Refused { reason } => assert_eq!(reason, "disk full"),
+            other => panic!("{other:?}"),
+        }
+        assert!(kludge_tab_http::entries::load_all(&*services.kv).is_empty());
+        let reply = http_flows_adopt_with(&services, |tag| Ok(format!("backup-{tag}")));
+        let done = match reply {
+            ServerMsg::HttpFlowsAdopted(d) => d,
+            other => panic!("{other:?}"),
+        };
+        assert!(done.backup.as_deref().unwrap().starts_with("backup-flows-"));
+        assert_eq!(done.moved.len(), 1);
+        assert_eq!(
+            (done.moved[0].request.as_str(), done.moved[0].flow.as_str()),
+            ("cfaas/old", "lit-9")
+        );
+        let ro = kludge_storage::SqliteStore::open_read_only(dir.join("kludge.db")).unwrap();
+        assert_eq!(
+            kludge_tab_http::entries::load_for(&ro, "cfaas")[0].name,
+            "lit-9"
+        );
+        let json = kludge_tab_http::import::collection_json(&ro, "cfaas")
+            .unwrap()
+            .unwrap();
+        assert!(!json.contains("lit-9"), "{json}");
         let _ = std::fs::remove_dir_all(dir);
     }
 

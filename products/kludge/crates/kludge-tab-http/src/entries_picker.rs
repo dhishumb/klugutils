@@ -13,6 +13,11 @@
 //! | `/` | filter the rows (name, vars; any case): `Enter` keeps it, `Esc` clears it |
 //! | `Esc` / `q` | close |
 //!
+//! 8.9: opening a request with flows from the tree (executeflow,
+//! previewWorkflow) opens the picker at once (`on_open`): `Enter` puts
+//! the flow under the cursor into the tab (as `o` does), `Esc` (or `As
+//! saved`) leaves the request as saved; `s` is not offered there.
+//!
 //! It lives in the tab's one popup slot (`Popup::Entries`), so it takes
 //! every key while open, draws over the whole tab and holds a tree
 //! reload, like the `w` picker it is shaped after. A save or delete
@@ -54,6 +59,9 @@ pub(crate) struct EntriesPicker {
     naming: Option<Form>,
     /// [`entries::entries_generation`] when the list was read.
     generation: u64,
+    /// 8.9: opened with the request from the tree - `Enter` applies the
+    /// flow, `Esc` keeps the request as saved.
+    pub(crate) on_open: bool,
 }
 
 impl EntriesPicker {
@@ -101,12 +109,42 @@ impl HttpTab {
             );
             return;
         };
-        let Some(c) = self.collections.get(col) else {
+        if let Some(p) = self.entries_picker_for(col, req) {
+            self.popup = Some(Popup::Entries(Box::new(p)));
+        }
+    }
+
+    /// 8.9: the tree opened the request in front - with flows that apply,
+    /// the picker at once (`on_open`: `Enter` applies, `Esc` as saved).
+    pub(crate) fn open_flow_picker_on_open(&mut self) {
+        let Some(SidebarRef::Request { col, req }) = self.current else {
             return;
         };
-        let Some(r) = c.requests.get(req) else {
+        if self.popup.is_some() {
+            return;
+        }
+        let Some(mut p) = self.entries_picker_for(col, req) else {
             return;
         };
+        if p.entries.is_empty() {
+            return;
+        }
+        p.on_open = true;
+        let n = p.entries.len();
+        self.popup = Some(Popup::Entries(Box::new(p)));
+        self.set_status(
+            format!(
+                "{n} flow{} for this request - Enter applies one, Esc keeps it as saved",
+                if n == 1 { "" } else { "s" }
+            ),
+            StatusKind::Info,
+        );
+    }
+
+    /// The picker for request `req` of `col`, its entries read.
+    fn entries_picker_for(&self, col: usize, req: usize) -> Option<EntriesPicker> {
+        let c = self.collections.get(col)?;
+        let r = c.requests.get(req)?;
         let path = format!("{}/{}", c.name, crate::headless::request_rel(r));
         let mut p = EntriesPicker {
             col,
@@ -120,9 +158,10 @@ impl HttpTab {
             confirm: None,
             naming: None,
             generation: 0,
+            on_open: false,
         };
         self.reload_entries_into(&mut p);
-        self.popup = Some(Popup::Entries(Box::new(p)));
+        Some(p)
     }
 
     /// Read the entries of `p`'s request again (the live URL decides what
@@ -242,9 +281,24 @@ impl HttpTab {
                     p.filter.clear();
                     p.refilter();
                 } else {
+                    if p.on_open {
+                        self.set_status("as saved: no flow applied".into(), StatusKind::Info);
+                    }
                     return;
                 }
             }
+            // 8.9, opened with the request: Enter applies the flow (`o`).
+            KeyCode::Enter if p.on_open => {
+                match p.selected().cloned() {
+                    None => self.set_status("as saved: no flow applied".into(), StatusKind::Info),
+                    Some(e) => {
+                        self.fill_with_entry(&e);
+                        self.say_flow_applied(&e);
+                    }
+                }
+                return;
+            }
+            KeyCode::Char('s') if p.on_open => {}
             KeyCode::Char('j') | KeyCode::Down => p.cursor = (p.cursor + 1).min(last),
             KeyCode::Char('k') | KeyCode::Up => p.cursor = p.cursor.saturating_sub(1),
             KeyCode::Char('g') | KeyCode::Home => p.cursor = 0,
@@ -455,11 +509,17 @@ impl HttpTab {
     /// Draw the picker over `area` (the whole tab).
     pub(crate) fn render_entries_picker(&self, frame: &mut Frame, area: Rect, p: &EntriesPicker) {
         let rows = p.rows();
-        let title = format!(" entries of {} ", p.path);
+        let title = if p.on_open {
+            format!(" flows of {} - which one? ", p.path)
+        } else {
+            format!(" entries of {} ", p.path)
+        };
         let footer = if p.confirm.is_some() {
             " y deletes the entry  any other key keeps it".to_string()
         } else if p.typing {
             format!(" filter: {}  (Enter keeps, Esc clears)", p.filter)
+        } else if p.on_open {
+            " Enter applies it  d delete  / filter  Esc as saved".to_string()
         } else if !p.filter.is_empty() {
             format!(
                 " /{}  Enter send  o fill  s save  d delete  Esc clear",
@@ -560,6 +620,7 @@ impl HttpTab {
             confirm: None,
             naming: None,
             generation: entries::entries_generation(),
+            on_open: which == "open",
         };
         p.refilter();
         if which == "save" {

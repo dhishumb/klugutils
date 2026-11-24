@@ -56,6 +56,8 @@ the_help_is_derived_from_the_tables`, `here_follows_the_state`,
 - `http/entries` (8.1) - entries: key `<collection>\x1f<name>`, value
   `{v: 1, name, collection, request, vars, body, body_kind, headers,
   saved_at}`. See [Entries and the safe export](#entries-and-the-safe-export-81).
+  Shown as **Flows** since 8.9 (no format change): see
+  [Flows](#flows-flowsrs-flows_blockrs-89).
 - `http/providers` - the providers checkbox's entries, one row per
   provider (key = its name): `{v: 1, name, body, header, saved_at}`. See
   [Providers](#providers-providersrs-httpproviders).
@@ -1732,6 +1734,11 @@ The name starts as `Verdict::default_name` (the dry run's entry name -
 the first capture - or `METHOD /path`) and follows a new verdict until
 typed into (`prefilled` vs the field).
 
+8.9: a flow endpoint's curl (`FLOW_TARGETS`) is a flow whichever
+collection is picked - `import_curl_matched` routes it to the one
+collection holding its `{{FLOWID}}` request, so the verdict reads `flow
+of cfaas/...` with `curl` chosen too.
+
 `Enter` (`submit_curl_import`): a flow - `check_name`, a taken entry
 name without replace is ``entry <name> exists in <c> - another name, or
 turn on replace``, then `import_curl_matched(.., entry: Some(name))`; a
@@ -1741,11 +1748,12 @@ unique), a typed taken name without replace ``request <name> exists in
 the hint line says `not saved - why is under the verdict`, the reason in
 red in the box (`CurlImport::error`, cleared by the next key). Saved:
 `tree.writes` bumped, `refresh_collections`, the generation adopted;
-status ``flow <name> saved to <c>/<rel> - n on the request runs it
+status ``flow <name> saved to Flows of <c> - Enter there opens it
 (body; left out Authorization: the request's auth sends the token)``
 (`flow_detail`: the vars only when they are not just the name, the
 credentials only - it must fit a 48-character FLOWID at 140 columns),
-the matched request selected; a request: `new request <path>` (+ ` (a
+the new flow selected in the Flows block (`select_flow`, 8.9: the
+sidebar focused, the block unfolded); a request: `new request <path>` (+ ` (a
 new collection)`, `; left out Authorization (your presets and profiles
 supply credentials)`), selected and opened in its request tab. Store
 calls are the store's sync row reads / writes on the key path. Here:
@@ -1946,3 +1954,82 @@ keys and the screen ASCII); kludge-core `http_cmd::entries_tests`,
 `cli_out::tests` rows, the glyph guard's `http:entries-picker` /
 `http:entries-save-form`; `kludge-ipc`
 `a_curl_import_debug_never_shows_a_value`, `the_protocol_is_23`.
+
+## Flows (`flows.rs`, `flows_block.rs`, 8.9)
+
+Plan `docs/plans/kludge-flows-section.md` (a contract with Pluck 3.37.0:
+the verbs and JSON names are fixed). Flows are the entries above, given
+a section of their own like Providers; storage, format and the apply
+rules are the entries'.
+
+**Core** (`flows.rs`): `targets_of(c, e)` - the requests of `e`'s
+collection it applies to (`applies_to`, WebSocket left out, tree order);
+`flowid_var` / `flowid` (the `FLOWID` / `FLOW_ID` var any case, else the
+first; masked by `is_secret_key`); `list(kv, filter) -> Vec<FlowListed>`,
+`find`, `targets -> Vec<FlowTarget>`, `show` (the entry's JSON plus
+`flowid` / `targets`) for `kludge http flows`. **Adopt**: `candidates` -
+per collection with a template (`flow_template_var`: `<word>/{{VAR}}`),
+each request whose URL is `flow_literal` (`<word>/<literal>`) with the
+same word becomes `Entry { name = id, vars {VAR: id}, request = the
+template's path, body / headers = what_a_flow_holds(c, template, r, ..)
+}` (the curl import's rule, shared with `entry_of_match`); `State::{New,
+Saved (an identical flow is there: only the request goes), Skip(why)}`
+(a bad name, a name holding another flow, a name two requests claim
+differently). `adopt(kv, dry_run, backup)`: nothing movable or a dry
+run returns the list; else `backup()?` first, then per candidate save
+(New), read back (`find`), compare (`same_flow`: vars, body, kind,
+headers), and only the read-back ones are removed from their
+collection row (one `save_row` per collection). `adoptable(kv)` counts.
+The backup is the binary's (`install_backup(http_cmd::flows_backup)` in
+`main`; `installed_backup()` - none in this crate's tests, so the TUI's
+`a` there says `no store backup here`).
+
+**The block** (`flows_block.rs`, `FlowsState` on the tab): drawn by
+`render_flows` after `render_providers` (rows: `- flows (N)` / `+
+flows`, a row per flow `name  collection` at most a third of the
+sidebar, scrolled; with `adoptable` two dim lines `N flows saved as
+requests:` / `a moves them into Flows`). Its cursor (`Some(0)` head,
+`Some(i + 1)` flow): `tree_key` gives keys to the providers block, then
+the Flows block, while either has the cursor; `k` on the tree's first
+row enters Flows' last row, `k` on its head the providers' last
+(`providers_last_row`), the providers' `j` past its last enters Flows'
+head (8.9; it went to the tree), Flows' `j` past its last goes to the
+tree. Keys (`help::FLOWS`): `j k g G`, `m` / `Enter` on the head fold,
+`Enter` / `l` / `o` on a flow `open_flow` (no target: a status; one:
+`apply_flow_on` = `open_request_tab` + `fill_with_entry` +
+`say_flow_applied`; several: `Popup::Pick` `PickKind::FlowTarget {col,
+flow, reqs}` -> `flow_target_chosen`, `help::FLOW_TARGET_PICKER`), `d`
+-> `Prompt::FlowDelete(c, n)` (`y` -> `delete_flow`), `a` ->
+`Prompt::FlowsAdopt(n)` (`y` -> `adopt_flows`: `flows::adopt` on a
+`kludge-flows-adopt` thread, the result merged by `poll_flows` ->
+`adopt_done`: the collections re-read, one status line), `r` / `R`
+re-read; `PASS_KEYS` and `Esc` / `Tab` go to the tab. `poll_flows`
+re-reads when `entries_generation()` or `collections_generation()`
+moved (`load_flows`; first use `ensure_flows`).
+
+**The picker on open** (`entries_picker.rs` `on_open`): the tree's
+`open_selected` on a request calls `open_flow_picker_on_open` after
+`open_request_tab`: with flows that apply, the entries picker opens at
+once (title ` flows of <path> - which one? `, `help::FLOWS_ON_OPEN`,
+`Here: which flow`): `Enter` / `o` fill the tab with the flow
+(`fill_with_entry` + `say_flow_applied`), `As saved` / `Esc` / `q`
+close with `as saved: no flow applied`, `s` is inert; the rest as `n`'s.
+
+Tests: `flows::tests` (`the_flow_endpoints`,
+`the_list_spans_collections_with_their_targets`,
+`a_flow_curl_is_a_flow_through_every_import`,
+`an_ambiguous_flow_curl_names_the_candidates_and_saves_nothing`,
+`adopt_moves_skips_a_conflict_and_runs_once`), `flows_block::tests`
+(`opening_executeflow_from_the_tree_opens_the_flow_picker`,
+`a_request_without_flows_opens_without_the_picker`,
+`enter_on_a_flow_with_two_targets_asks_which`,
+`after_an_import_the_new_flow_is_selected`,
+`the_block_moves_deletes_and_offers_the_move`); kludge-core
+`http_cmd::flows_tests` (the CLI: two collections, targets / show /
+delete, a flow curl never a request, the ambiguous collection, adopt's
+dry run byte-identical, the real run with a real backup and a second
+run, a conflict skipped, `http entries` still answering),
+`completions::tests::http_entry_and_format_complete_the_entries_and_the_formats`
+(`flows`), the glyph guard's `http:flows-list`, `http:flows-delete`,
+`http:flows-adopt`, `http:flows-target`, `http:flows-on-open`;
+`kludge-ipc` `the_protocol_is_26`.

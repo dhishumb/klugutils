@@ -276,6 +276,31 @@ pub fn http_entry_delete(collection: &str, name: &str) -> color_eyre::Result<(St
     }
 }
 
+/// Move the flows saved as requests into Flows through the running server
+/// (8.9, `kludge http flows adopt`): the server takes the backup and does
+/// the moves. `Err` carries the server's reason.
+#[cfg(feature = "tab-http")]
+pub fn http_flows_adopt() -> color_eyre::Result<kludge_tab_http::flows::AdoptReport> {
+    use kludge_tab_http::flows::{AdoptReport, Adopted};
+    let row = |a: kludge_ipc::AdoptedFlow| Adopted {
+        request: a.request,
+        collection: a.collection,
+        flow: a.flow,
+        flowid: a.flowid,
+        target: a.target,
+        why: a.why,
+    };
+    match control(ClientMsg::HttpFlowsAdopt)? {
+        ServerMsg::HttpFlowsAdopted(a) => Ok(AdoptReport {
+            dry_run: false,
+            backup: a.backup,
+            moved: a.moved.into_iter().map(row).collect(),
+            skipped: a.skipped.into_iter().map(row).collect(),
+        }),
+        other => Err(color_eyre::eyre::eyre!("unexpected reply: {other:?}")),
+    }
+}
+
 /// Save provider `name`'s entry through the running server (8.4):
 /// `(replaced, bytes)`. `Err` carries the server's reason.
 #[cfg(feature = "tab-http")]
@@ -742,6 +767,7 @@ fn paint_loop(
                 | ServerMsg::HttpUrlImported(_)
                 | ServerMsg::HttpEntryDeleted { .. }
                 | ServerMsg::HttpProviderSaved { .. }
+                | ServerMsg::HttpFlowsAdopted(_)
                 | ServerMsg::NoteAdded { .. } => {}
             }
             if !more_waiting(reader) {

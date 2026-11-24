@@ -122,6 +122,10 @@ fn main() -> color_eyre::Result<()> {
         daemon,
         handed,
     );
+    // The store backup the HTTP tab's Flows `a` (8.9) takes first; a test
+    // binary never runs `main`, so its tabs have none.
+    #[cfg(feature = "tab-http")]
+    kludge_tab_http::flows::install_backup(http_cmd::flows_backup);
     // The whole of `~/.kludge` for the process that serves (the daemon,
     // standalone); the top level for everything else (7.1.1).
     paths::tighten_data_dir(daemon || args.first().map(String::as_str) == Some("--standalone"));

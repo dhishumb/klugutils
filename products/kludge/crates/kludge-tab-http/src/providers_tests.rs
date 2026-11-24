@@ -102,9 +102,17 @@ fn status(t: &HttpTab) -> String {
         .unwrap_or_default()
 }
 
+/// From the tree's first row up to the providers block: `k` into the
+/// Flows block's head (8.9; no flows here), `k` again into the providers.
+fn up_to_providers(t: &mut HttpTab) {
+    press(t, KeyCode::Char('k'));
+    assert_eq!(t.flows.cursor, Some(0), "the Flows block's head first");
+    press(t, KeyCode::Char('k'));
+}
+
 /// The cursor on the providers row, the list on.
 fn listed(t: &mut HttpTab) {
-    press(t, KeyCode::Char('k'));
+    up_to_providers(t);
     assert_eq!(t.providers.cursor, Some(0));
     keys(t, "m");
     drain(t);
@@ -288,7 +296,7 @@ fn unconfigured_or_without_the_cloud_addon_the_row_is_inert() {
         sc.contains("[ ] providers (set [http.providers] valkey, prefix)"),
         "{sc}"
     );
-    press(&mut t, KeyCode::Char('k'));
+    up_to_providers(&mut t);
     keys(&mut t, "m\n/");
     t.poll();
     assert!(!t.providers.on && t.providers.query.is_none());
@@ -303,7 +311,7 @@ fn unconfigured_or_without_the_cloud_addon_the_row_is_inert() {
     let mut t = tab(&rt, kv, None, cfg());
     let sc = screen(&mut t, 260, 30);
     assert!(sc.contains("[ ] providers (needs the Cloud addon)"), "{sc}");
-    press(&mut t, KeyCode::Char('k'));
+    up_to_providers(&mut t);
     keys(&mut t, "m");
     assert!(!t.providers.on && status(&t).contains("Cloud addon"));
 }
@@ -893,7 +901,7 @@ fn the_headless_runner_sends_the_shared_header() {
 fn the_here_table_and_help_name_the_keys_and_the_override() {
     let rt = rt();
     let mut t = tab(&rt, Arc::new(MemKv::default()), Some(mock()), cfg());
-    press(&mut t, KeyCode::Char('k'));
+    up_to_providers(&mut t);
     let here = t.help_here();
     assert_eq!(here.title, "Here: providers");
     assert!(here.bindings.iter().any(|(k, d)| *k == "s"

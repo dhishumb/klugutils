@@ -14,19 +14,19 @@ use crate::popup::Popup;
 use crate::test_support::{MemClip, MemKv, Req, fixture, keys, net_rt, respond, serve, settle};
 use crate::{Auth, AuthKind, HeadlessReq, HttpTab, Pane};
 
-const EXEC_FLOW: &str = "aaaa1111bbbb2222cccc3333_dddd4444eeee5555ffff6666";
-const PREVIEW_FLOW: &str = "1111aaaa2222bbbb3333cccc_4444dddd5555eeee6666ffff";
+pub(crate) const EXEC_FLOW: &str = "aaaa1111bbbb2222cccc3333_dddd4444eeee5555ffff6666";
+pub(crate) const PREVIEW_FLOW: &str = "1111aaaa2222bbbb3333cccc_4444dddd5555eeee6666ffff";
 
 /// The user's curls as pasted (`--request`, `--url`, a line per header,
 /// a multi-line body).
-const EXEC_CURL: &str = "curl --request POST \\
+pub(crate) const EXEC_CURL: &str = "curl --request POST \\
   --url http://localhost:8002/api/v1/executeFlow/aaaa1111bbbb2222cccc3333_dddd4444eeee5555ffff6666 \\
   --header 'Authorization: Bearer fake-live-1' \\
   --header 'Content-Type: application/json' \\
   --data '{
   \"__cfaas__\": {\"id\": \"\", \"forceNewCfaasId\": true, \"persistState\": false}
 }'";
-const PREVIEW_CURL: &str = "curl --request POST \\
+pub(crate) const PREVIEW_CURL: &str = "curl --request POST \\
   --url https://cfaas-dev.example.test/api/v1/previewWorkflow/1111aaaa2222bbbb3333cccc_4444dddd5555eeee6666ffff \\
   --header 'Authorization: Bearer fake-live-2' \\
   --header 'Content-Type: application/json' \\
@@ -42,7 +42,10 @@ const TOKEN: &str = "profile-token-1";
 /// The cfaas collection (the Postman fixture), `executeflow` with a
 /// Bearer `{{TOKEN}}` auth; profile `dev` with `CFAAS_HOST` = `base` and
 /// `TOKEN`. The tab on `dev`, its clipboard in memory.
-fn setup(rt: &tokio::runtime::Runtime, base: &str) -> (HttpTab, Arc<dyn KvStore>, MemClip) {
+pub(crate) fn setup(
+    rt: &tokio::runtime::Runtime,
+    base: &str,
+) -> (HttpTab, Arc<dyn KvStore>, MemClip) {
     let kv: Arc<dyn KvStore> = Arc::new(MemKv::default());
     let envs = EnvStore::new(kv.clone());
     envs.seed_defaults().unwrap();
@@ -77,14 +80,14 @@ fn setup(rt: &tokio::runtime::Runtime, base: &str) -> (HttpTab, Arc<dyn KvStore>
     (t, kv, clip)
 }
 
-fn form(t: &HttpTab) -> &crate::curl_import_form::CurlImport {
+pub(crate) fn form(t: &HttpTab) -> &crate::curl_import_form::CurlImport {
     match &t.popup {
         Some(Popup::CurlImport(ci)) => ci,
         _ => panic!("no curl import form; status {:?}", t.status),
     }
 }
 
-fn status(t: &HttpTab) -> String {
+pub(crate) fn status(t: &HttpTab) -> String {
     t.status.as_ref().map(|s| s.0.clone()).unwrap_or_default()
 }
 
@@ -105,7 +108,7 @@ fn cfaas_requests(kv: &Arc<dyn KvStore>) -> Vec<String> {
 
 /// Import both curls through the tab: the clipboard's from the URL bar's
 /// `I`, the second over its text. Each form shows the flow before Enter.
-fn import_both(t: &mut HttpTab, clip: &MemClip) {
+pub(crate) fn import_both(t: &mut HttpTab, clip: &MemClip) {
     *clip.0.lock().unwrap() = EXEC_CURL.to_string();
     t.focused = Pane::Url;
     keys(t, "I");
@@ -128,7 +131,7 @@ fn import_both(t: &mut HttpTab, clip: &MemClip) {
     assert_eq!(
         status(t),
         format!(
-            "flow {EXEC_FLOW} saved to cfaas/executeflow - n on the request runs it (body; left out Authorization: the request's auth sends the token)"
+            "flow {EXEC_FLOW} saved to Flows of cfaas - Enter there opens it (body; left out Authorization: the request's auth sends the token)"
         )
     );
     t.open_curl_import(PREVIEW_CURL, None);
@@ -188,11 +191,10 @@ fn both_live_curls_become_flows_of_their_requests() {
                     && !k.eq_ignore_ascii_case("authorization"))
         );
     }
-    // The tree selects the matched request.
-    assert_eq!(
-        t.cursor_row(),
-        Some(crate::SidebarRow::Request { col: 0, req: 1 })
-    );
+    // 8.9: the Flows block selects the new flow (the preview's, last).
+    assert_eq!(t.focused, Pane::Sidebar);
+    let at = t.flows.cursor.expect("the Flows block has the cursor");
+    assert_eq!(t.flows.flows[at - 1].name, PREVIEW_FLOW);
 }
 
 /// Plan test 2: `n` on executeflow lists its flow, `Enter` sends once
@@ -426,8 +428,10 @@ fn every_way_into_the_form() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Changing the collection recomputes the verdict and the untouched name
-/// follows it; a typed name stays.
+/// Changing the collection recomputes the verdict; a typed name stays.
+/// 8.9: a flow endpoint's curl is a flow whichever collection is picked:
+/// it goes to the one collection with its request (cfaas), never a
+/// request in `curl`.
 #[test]
 fn the_verdict_and_the_name_follow_the_collection() {
     let rt = net_rt();
@@ -439,15 +443,15 @@ fn the_verdict_and_the_name_follow_the_collection() {
     keys(&mut t, "\t\tt");
     let ci = form(&t);
     assert_eq!(ci.collection(), "curl");
-    assert_eq!(
-        ci.verdict().line(),
-        "new request in curl (a new collection)"
+    assert!(
+        ci.verdict()
+            .line()
+            .starts_with("flow of cfaas/executeflow - "),
+        "{}",
+        ci.verdict().line()
     );
-    assert_eq!(
-        ci.form().value(1),
-        format!("POST /api/v1/executeFlow/{EXEC_FLOW}")
-    );
-    // Back to cfaas: a flow again, the name its FLOWID.
+    assert_eq!(ci.form().value(1), EXEC_FLOW);
+    // Back to cfaas: a flow, the name its FLOWID.
     keys(&mut t, "t");
     assert_eq!(form(&t).form().value(1), EXEC_FLOW);
     // Type into the name: it stays when the collection changes.

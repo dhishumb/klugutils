@@ -1,0 +1,15 @@
+[
+  {
+    "_fixture": "Kludge 8.9.0's `http flows targets flows nightly-sync --json` (a live read of a debug 8.9.0 on a scratch store, 2026-11-24)",
+    "method": "POST",
+    "name": "executeFlow",
+    "path": "flows/executeFlow",
+    "url": "{{BASE}}/executeFlow/{{FLOW_ID}}"
+  },
+  {
+    "method": "GET",
+    "name": "previewFlow",
+    "path": "flows/previewFlow",
+    "url": "{{BASE}}/previewFlow{{FLOW_ID}}"
+  }
+]

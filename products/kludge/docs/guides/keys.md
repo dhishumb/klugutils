@@ -961,8 +961,8 @@ This file is generated from the code's key tables: do not edit it. After a key c
 - `paste a curl` - A curl command pasted into the URL field fills the open request (nothing saved; I imports it instead)
 ### HTTP - Collections tree
 - `j / k  gg / G` - Rows of the tree; top / bottom
-- `Enter` - A request: open it in its request tab (focus that tab when it is open); a collection or folder: run every request in it (y / n, o the run options)
-- `l / o / Right` - A request: open it in its tab; a collection or folder: fold or unfold it
+- `Enter` - A request: open it in its request tab (focus that tab when it is open; a request with flows - executeFlow, previewWorkflow - asks which flow first); a collection or folder: run every request in it (y / n, o the run options)
+- `l / o / Right` - A request: open it in its tab (with flows: asks which flow first); a collection or folder: fold or unfold it
 - `h / Left` - Fold the open collection or folder, else go to the row's parent
 - `zR / zM / za` - Open / close every collection and folder; fold the row ([http] tree_start: how the tree starts)
 - `n / N` - A new blank request / a new folder in the cursor's folder (asks the name)
@@ -1026,6 +1026,18 @@ This file is generated from the code's key tables: do not edit it. After a key c
 - `type` - Narrow the provider rows (any case); Backspace erases
 - `Enter` - Keep the filter and give the keys back to the list
 - `Esc` - Clear the filter
+### HTTP - flows
+- `j / k  g / G` - Rows of the Flows block; k on the tree's first row comes up here, k on its head goes up to the providers, j past the last goes back to the tree
+- `m / Enter` - On the flows row: fold or unfold the list of flows (every collection's)
+- `Enter / l / o` - A flow: open the request it fills with it applied - its vars as request vars, its body, its headers; the tab is marked modified, nothing is saved. Filling two (executeflow, previewWorkflow): asks which
+- `d` - Delete the flow (y deletes, any other key keeps it)
+- `a` - Requests saved with a flow id typed in (executeFlow/<id>) become flows named after the id: a store backup first, each request deleted once its flow reads back (y asks first)
+- `r / R` - Read the flows from the store again
+- `] / [` - Leave the sidebar
+### HTTP - flow's request
+- `j / k  g / G` - The requests the flow fills
+- `Enter / l / 1-9` - Open that request with the flow applied (the tab marked modified, nothing saved)
+- `Esc / q` - Close the picker, nothing opened
 ### HTTP - Profiles list
 - `Enter` - Make the profile under the cursor this session's app profile (@); the HTTP profile follows it unless pinned
 - `s` - Pin it as the HTTP profile only, for {{KEY}} and cookies in this tab (*); the app profile stays
@@ -1195,12 +1207,18 @@ This file is generated from the code's key tables: do not edit it. After a key c
 - `d` - Delete the entry under the cursor (y deletes, any other key keeps it)
 - `/` - Narrow the rows by name or var (any case); Enter keeps the filter, Esc clears it
 - `Esc / q` - Close the picker (Esc clears a kept filter first)
+### HTTP - flows on open
+- `j / k  g / G` - Rows: As saved, then each flow that applies to the request just opened
+- `Enter / o` - Put the flow into the tab: its vars as request vars, its body, its headers; the tab is marked modified, nothing is saved. As saved: the request as it is
+- `d` - Delete the flow under the cursor (y deletes, any other key keeps it)
+- `/` - Narrow the rows by name or var (any case); Enter keeps the filter, Esc clears it
+- `Esc / q` - Close the picker: the request as saved (Esc clears a kept filter first)
 ### HTTP - import curl (I)
 - `t / Left / Right` - On the collection row: the next / previous collection; the verdict follows (a flow of a request, a new request, or the nearest request and why it does not match)
 - `type` - The flow's (entry's) name, or the new request's; it starts as the verdict's and follows it until you type
 - `t / y / n` - On the replace row: overwrite a flow (or request) of that name
 - `Tab / Up / Down` - Next / previous field
-- `Enter` - Save it: a flow of the matched request (n on the request runs it), or a new request opened in its tab; never an Authorization header
+- `Enter` - Save it: a flow (selected in the Flows block; Enter there opens it), or a new request opened in its tab; never an Authorization header
 - `Esc` - Close the form, nothing saved
 ### HTTP - response
 - `Tab / S-Tab  H / L` - Body, Headers, Cookies, Logs

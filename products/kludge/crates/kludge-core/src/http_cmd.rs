@@ -248,14 +248,37 @@ pub(crate) const VERBS: &[(&str, &str)] = &[
          requests, folders, entries, vars, secrets_omitted}.",
     ),
     (
+        "flows",
+        "kludge http flows [filter] [--json]\n\
+         kludge http flows show <collection> <name> [--reveal] [--json]\n\
+         kludge http flows targets <collection> <name> [--json]\n\
+         kludge http flows delete <collection> <name> [--json]\n\
+         kludge http flows adopt [--dry-run] [--json]\n\
+         Flows (8.9): named sets of vars, body and headers kept beside a collection,\n\
+         filling its flow requests (executeFlow/{{FLOWID}}, previewWorkflow/{{FLOWID}}:\n\
+         any request whose URL uses one of the flow's vars). The list: name  collection\n\
+         FLOWID  targets, every collection; a filter matches the name, collection or\n\
+         id; --json [{name, collection, flowid, targets, saved_at}]. `show`: one flow\n\
+         whole (secrets masked unless --reveal; --json adds flowid and targets).\n\
+         `targets`: the requests it fills, --json [{path, name, method, url}].\n\
+         `delete`: removes it (through the running server when there is one; --json\n\
+         {collection, flow, deleted}). `adopt`: requests saved with a flow id typed\n\
+         in (executeFlow/<id>) in a collection that has the {{FLOWID}} request become\n\
+         flows named after the id - a store backup first, each flow read back before\n\
+         its request is deleted; a name another flow holds is skipped and reported.\n\
+         --dry-run lists them and changes nothing. --json {dry_run, backup, moved:\n\
+         [{request, collection, flow, flowid, target}], skipped: [{..., why}]}.\n\
+         Through the running server when there is one.",
+    ),
+    (
         "entries",
         "kludge http entries <collection|path> [--reveal] [--json]\n\
          kludge http entries delete <collection> <name> [--json]\n\
-         A collection's entries (named sets of vars, body and headers for its\n\
-         requests), or the ones that apply to request <path>: name  VAR=value ...\n\
-         (N headers, body); --json the entries whole. Secret values masked unless\n\
-         --reveal. `delete` removes one (through the running server when there is\n\
-         one); --json prints {collection, entry, deleted}.",
+         A collection's entries (flows; `kludge http flows` since 8.9, this verb\n\
+         kept for older callers), or the ones that apply to request <path>: name\n\
+         VAR=value ... (N headers, body); --json the entries whole. Secret values\n\
+         masked unless --reveal. `delete` removes one (through the running server\n\
+         when there is one); --json prints {collection, entry, deleted}.",
     ),
 ];
 
@@ -414,6 +437,30 @@ enum Verb {
     EntriesDelete {
         collection: String,
         name: String,
+    },
+    /// `flows [filter]` (8.9).
+    Flows {
+        filter: String,
+    },
+    /// `flows show <collection> <name> [--reveal]`.
+    FlowShow {
+        collection: String,
+        name: String,
+        reveal: bool,
+    },
+    /// `flows targets <collection> <name>`.
+    FlowTargets {
+        collection: String,
+        name: String,
+    },
+    /// `flows delete <collection> <name>`.
+    FlowDelete {
+        collection: String,
+        name: String,
+    },
+    /// `flows adopt [--dry-run]`.
+    FlowsAdopt {
+        dry_run: bool,
     },
 }
 
@@ -717,6 +764,44 @@ fn parse_verb(verb: &str, args: &[String]) -> Result<Cmd, Usage> {
                 [] => return Err(Usage("needs <collection> or <path>".into())),
             }
         }
+        "flows" => {
+            let reveal = a.flag(&["--reveal"]);
+            let dry_run = a.flag(&["--dry-run"]);
+            let pos = a.positionals(0, 3)?;
+            let verb = match pos.as_slice() {
+                [v, c, n] if v == "show" => Verb::FlowShow {
+                    collection: c.clone(),
+                    name: n.clone(),
+                    reveal,
+                },
+                [v, c, n] if v == "targets" => Verb::FlowTargets {
+                    collection: c.clone(),
+                    name: n.clone(),
+                },
+                [v, c, n] if v == "delete" => Verb::FlowDelete {
+                    collection: c.clone(),
+                    name: n.clone(),
+                },
+                [v, ..] if matches!(v.as_str(), "show" | "targets" | "delete") => {
+                    return Err(Usage(format!("flows {v} takes <collection> <name>")));
+                }
+                [v] if v == "adopt" => Verb::FlowsAdopt { dry_run },
+                [filter] => Verb::Flows {
+                    filter: filter.clone(),
+                },
+                [] => Verb::Flows {
+                    filter: String::new(),
+                },
+                [_, extra, ..] => return Err(Usage(format!("unexpected `{extra}`"))),
+            };
+            if dry_run && !matches!(verb, Verb::FlowsAdopt { .. }) {
+                return Err(Usage("--dry-run goes with flows adopt".into()));
+            }
+            if reveal && !matches!(verb, Verb::FlowShow { .. }) {
+                return Err(Usage("--reveal goes with flows show".into()));
+            }
+            verb
+        }
         "send" => {
             let include = a.flag(&["-i", "--include"]);
             let fail = a.flag(&["--fail", "-f"]);
@@ -862,6 +947,9 @@ pub(crate) struct CliEnv {
     pub tty: bool,
     /// A server runs: `entries delete` goes through it (tests: false).
     pub server: bool,
+    /// The store backup `flows adopt` takes first (`tag` -> its path):
+    /// [`flows_backup`]; the tests' own.
+    pub backup: kludge_tab_http::flows::Backup,
 }
 
 impl CliEnv {
@@ -889,6 +977,7 @@ impl CliEnv {
             valkey: reader,
             tty: crate::cli_out::stdout_is_tty(),
             server: crate::server::server_running(),
+            backup: flows_backup,
         })
     }
 
@@ -1271,6 +1360,11 @@ fn exec(env: &CliEnv, cmd: Cmd) -> Out {
                 }
             }
         }
+        v @ (Verb::Flows { .. }
+        | Verb::FlowShow { .. }
+        | Verb::FlowTargets { .. }
+        | Verb::FlowDelete { .. }
+        | Verb::FlowsAdopt { .. }) => flows_out(env, v, json),
         Verb::EntriesDelete { collection, name } => {
             let done = if env.server {
                 crate::client::http_entry_delete(&collection, &name).map_err(|e| e.to_string())
@@ -1300,6 +1394,149 @@ fn exec(env: &CliEnv, cmd: Cmd) -> Out {
 
 /// The start of every `http entries` failure line (exit 1).
 const ENTRIES_PREFIX: &str = "kludge: http entries: ";
+
+/// The start of every `http flows` failure line (exit 1).
+const FLOWS_PREFIX: &str = "kludge: http flows: ";
+
+/// The store backup `flows adopt` takes first (installed into
+/// `kludge_tab_http::flows` by `main`): `kludge.db.pre-<tag>` beside the
+/// store, under its key, every older backup kept (`kludge db backup`'s
+/// path; an upgrade's `--keep 2` prunes later).
+pub(crate) fn flows_backup(tag: &str) -> Result<String, String> {
+    let db = kludge_storage::default_db_path();
+    kludge_storage::upgrade::backup(&db, &*kludge_storage::key::provider(), tag, usize::MAX)
+        .map(|b| b.path.display().to_string())
+}
+
+/// `http flows ...` (8.9).
+fn flows_out(env: &CliEnv, verb: Verb, json: bool) -> Out {
+    use kludge_tab_http::flows;
+    let fail = |e: String| Out::failure(format!("{FLOWS_PREFIX}{e}"));
+    match verb {
+        Verb::Flows { filter } => {
+            let list = flows::list(&*env.kv, &filter);
+            let rows: Vec<Vec<String>> = list
+                .iter()
+                .map(|f| {
+                    vec![
+                        f.name.clone(),
+                        f.collection.clone(),
+                        f.flowid.clone().unwrap_or_else(|| "-".into()),
+                        if f.targets.is_empty() {
+                            "(no request it fills)".to_string()
+                        } else {
+                            f.targets.join(", ")
+                        },
+                    ]
+                })
+                .collect();
+            Out::data(json, json!(list), table(&rows))
+        }
+        Verb::FlowShow {
+            collection,
+            name,
+            reveal,
+        } => match flows::show(&*env.kv, &collection, &name, reveal) {
+            Err(e) => fail(e),
+            Ok(v) => {
+                let masked = v["masked"].as_bool().unwrap_or(false);
+                let (_, e) = match flows::find(&*env.kv, &collection, &name) {
+                    Ok(x) => x,
+                    Err(e) => return fail(e),
+                };
+                let mut text = format!("{}\n", e.row(reveal));
+                for t in v["targets"].as_array().into_iter().flatten() {
+                    text.push_str(&format!("  fills {}\n", t.as_str().unwrap_or("")));
+                }
+                let out = Out::data(json, v, text);
+                if masked {
+                    out.note("http flows: secret values masked (--reveal shows them)")
+                } else {
+                    out
+                }
+            }
+        },
+        Verb::FlowTargets { collection, name } => {
+            match flows::targets(&*env.kv, &collection, &name) {
+                Err(e) => fail(e),
+                Ok(list) => {
+                    let rows: Vec<Vec<String>> = list
+                        .iter()
+                        .map(|t| vec![t.method.clone(), t.path.clone(), t.url.clone()])
+                        .collect();
+                    Out::data(json, json!(list), table(&rows))
+                }
+            }
+        }
+        Verb::FlowDelete { collection, name } => {
+            let done = if env.server {
+                crate::client::http_entry_delete(&collection, &name).map_err(|e| e.to_string())
+            } else {
+                flows::find(&*env.kv, &collection, &name).and_then(|(c, e)| {
+                    kludge_tab_http::entries::delete(&*env.kv, &c.name, &e.name)
+                        .map(|e| (e.collection, e.name))
+                })
+            };
+            match done {
+                Err(e) => fail(e),
+                Ok((collection, flow)) => Out::data(
+                    json,
+                    json!({ "collection": collection, "flow": flow, "deleted": true }),
+                    String::new(),
+                )
+                .note(format!(
+                    "http flows: deleted flow {flow} from {collection}{}",
+                    if env.server {
+                        " (through the running server)"
+                    } else {
+                        ""
+                    }
+                )),
+            }
+        }
+        Verb::FlowsAdopt { dry_run } => {
+            let done = if env.server && !dry_run {
+                crate::client::http_flows_adopt().map_err(|e| e.to_string())
+            } else {
+                let tag = flows::backup_tag();
+                let backup = env.backup;
+                flows::adopt(&env.kv, dry_run, &|| backup(&tag))
+            };
+            match done {
+                Err(e) => fail(e),
+                Ok(r) => adopt_out(&r, json, env.server && !dry_run),
+            }
+        }
+        _ => fail("not a flows verb".into()),
+    }
+}
+
+/// `flows adopt`'s output: a line per request (`moved` / `would move` /
+/// `skipped ... - why`), then the summary on stderr.
+fn adopt_out(r: &kludge_tab_http::flows::AdoptReport, json: bool, via_server: bool) -> Out {
+    let verb = if r.dry_run { "would move" } else { "moved" };
+    let mut text = String::new();
+    for m in &r.moved {
+        text.push_str(&format!(
+            "{verb} {} -> flow {} of {} (fills {})\n",
+            m.request, m.flow, m.collection, m.target
+        ));
+    }
+    for m in &r.skipped {
+        text.push_str(&format!(
+            "skipped {}: {}\n",
+            m.request,
+            m.why.as_deref().unwrap_or("")
+        ));
+    }
+    let mut out = Out::data(json, json!(r), text).note(format!("http flows adopt: {}", r.line()));
+    if r.dry_run {
+        out = out.note("http flows adopt: dry run, nothing changed");
+    } else if via_server {
+        out = out.note("http flows adopt: through the running server");
+    }
+    out
+}
 
 /// The start of every `http export` failure line (exit 1).
 const EXPORT_PREFIX: &str = "kludge: http export: ";
@@ -2382,6 +2619,9 @@ mod edit_tests;
 mod entries_tests;
 
 #[cfg(test)]
+mod flows_tests;
+
+#[cfg(test)]
 mod url_tests;
 
 #[cfg(test)]
@@ -2771,6 +3011,7 @@ pub(crate) mod tests {
                 valkey: self.valkey.clone(),
                 tty: false,
                 server: false,
+                backup: |_| Err("no store backup in this test".into()),
             }
         }
     }

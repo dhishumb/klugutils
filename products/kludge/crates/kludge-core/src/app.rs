@@ -6542,6 +6542,49 @@ mod glyph_guard_tests {
                 assert!(screen_text(&buf).contains(want), "{which}: {}", screen_text(&buf));
                 out.push((format!("http:providers-{which}"), buf));
             }
+            // 8.9: the Flows block (a long FLOWID, the move line), its
+            // delete and move questions, the two-target picker, and the
+            // entries picker opened with a request (`on_open`).
+            for (which, want) in [
+                ("list", "- flows  (2)"),
+                ("delete", "delete  flow nightly of cfaas"),
+                ("adopt", "move  1 request saved as flows into Flows"),
+                ("target", "open flow nightly on which request?"),
+            ] {
+                let tab = app.tab_mut(http).as_any_mut().unwrap();
+                tab.downcast_mut::<HttpTab>()
+                    .unwrap()
+                    .show_flows_sample(which);
+                let buf = snapshot(&mut app, W, H);
+                assert!(
+                    screen_text(&buf).contains(want),
+                    "{which}: {}",
+                    screen_text(&buf)
+                );
+                out.push((format!("http:flows-{which}"), buf));
+                let tab = app.tab_mut(http).as_any_mut().unwrap();
+                let h = tab.downcast_mut::<HttpTab>().unwrap();
+                h.show_entries_sample("close");
+            }
+            {
+                let tab = app.tab_mut(http).as_any_mut().unwrap();
+                tab.downcast_mut::<HttpTab>()
+                    .unwrap()
+                    .show_entries_sample("open");
+                let buf = snapshot(&mut app, W, H);
+                let t = screen_text(&buf);
+                assert!(
+                    t.contains("flows of guard/executeFlow - which one?")
+                        && t.contains("Enter applies it")
+                        && !t.contains("sample-secret"),
+                    "http:flows-on-open: {t}"
+                );
+                out.push(("http:flows-on-open".into(), buf));
+                let tab = app.tab_mut(http).as_any_mut().unwrap();
+                tab.downcast_mut::<HttpTab>()
+                    .unwrap()
+                    .show_entries_sample("close");
+            }
         }
 
         app.open_at(OpenTarget {
@@ -8031,6 +8074,8 @@ mod glyph_guard_tests {
             "http:import-picker",
             "http:send-auth-picker",
             "http:entries-picker",
+            "http:flows-target",
+            "http:flows-on-open",
             "help",
             "profile-picker",
             "session-switch",

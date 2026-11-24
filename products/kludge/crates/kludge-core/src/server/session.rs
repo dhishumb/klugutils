@@ -535,7 +535,8 @@ impl WireFrontend {
                 | ClientMsg::HttpCurlImport(_)
                 | ClientMsg::HttpUrlImport(_)
                 | ClientMsg::HttpEntryDelete { .. }
-                | ClientMsg::HttpProviderSave { .. },
+                | ClientMsg::HttpProviderSave { .. }
+                | ClientMsg::HttpFlowsAdopt,
             ) => None,
         }
     }

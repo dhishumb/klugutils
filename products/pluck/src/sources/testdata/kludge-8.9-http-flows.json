@@ -1,0 +1,23 @@
+[
+  {
+    "_fixture": "Kludge 8.9.0's `http flows --json` (a live read of a debug 8.9.0 on a scratch store, 2026-11-24)",
+    "collection": "flows",
+    "flowid": "5678",
+    "name": "5678",
+    "saved_at": 1795536013,
+    "targets": [
+      "flows/executeFlow",
+      "flows/previewFlow"
+    ]
+  },
+  {
+    "collection": "flows",
+    "flowid": "1234",
+    "name": "nightly-sync",
+    "saved_at": 1795536013,
+    "targets": [
+      "flows/executeFlow",
+      "flows/previewFlow"
+    ]
+  }
+]

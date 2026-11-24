@@ -604,6 +604,15 @@ You copied a curl of one run from a browser or Bruno and want it as a
 flow of a saved request, not a new one. A **flow** (an entry) is a named
 set of vars, body and headers for one run of a request.
 
+Since 8.9 a curl of a flow endpoint - a URL ending `executeFlow/<id>` or
+`previewWorkflow/<id>` - is always a flow, never a request, whichever
+way it comes in (the form, `kludge http import --curl`, or a file
+through `kludge http import <file>`). It goes to the collection that has
+the `executeFlow/{{FLOWID}}` (or `previewWorkflow/...`) request: the one
+you picked when it has one, else the only one that does. When several
+do and you picked none of them, nothing is saved and the message names
+them.
+
 1. Copy the curl, then press `I` in the URL bar or the request pane (in
    the tree: `I`, then `1`). A curl in a file: in the tree `I`, `2`, the
    path.
@@ -613,19 +622,52 @@ set of vars, body and headers for one run of a request.
    `Right` pick another collection.
 3. The name starts as the first captured value (or `METHOD /path`);
    type another to keep it.
-4. `Enter` saves. `Esc` saves nothing.
+4. `Enter` saves. `Esc` saves nothing. The new flow is selected in the
+   Flows block of the sidebar.
 
 The curl's `Authorization` is never saved; the request's own auth sends
 the token. A taken name keeps the form open: `Tab` to `replace`, `y`,
 `Enter`. A new request opens in its tab instead.
 
+### The Flows block
+
+Flows have their own block in the Collections view, between the
+providers and the tree: `- flows (3)`, then one row per flow of every
+collection (`name  collection`). `k` on the tree's first row goes up into
+it. On a flow, `Enter` opens the request it fills with the flow applied
+(FLOWID as a request var, its body, its headers); the tab is marked
+modified and nothing is saved. A flow that fills both executeflow and
+previewWorkflow asks which first. `d` deletes a flow after `y`.
+
 ### Run a flow
 
-Open the request and press `n` in the URL bar or request pane: the
-picker lists `As saved` and every flow that applies. `Enter` sends once
-with it (its vars, body and headers; the tab is unchanged). `o` fills
-the tab with the flow so you can edit before `s`. `s` saves the open tab
-as a flow, `d` deletes one after `y`, `/` filters.
+Open executeflow or previewWorkflow from the tree: when the request has
+flows, a picker asks which one at once - `As saved`, then each flow.
+`Enter` puts the flow into the tab, `Esc` keeps the request as saved;
+send it as usual.
+
+On a request already open, press `n` in the URL bar or request pane:
+the picker lists `As saved` and every flow that applies. `Enter` sends
+once with it (its vars, body and headers; the tab is unchanged). `o`
+fills the tab with the flow so you can edit before `s`. `s` saves the
+open tab as a flow, `d` deletes one after `y`, `/` filters.
+
+### Move flows saved as requests into Flows
+
+Before 8.9 a curl of a run could end up as a request with its id typed
+into the URL (`executeFlow/abc123`). When the collection also has the
+`executeFlow/{{FLOWID}}` request, the Flows block says `3 flows saved as
+requests:` / `a moves them into Flows`. `a`, then `y`, first backs the
+store up (`kludge.db.pre-flows-<time>` beside it), then saves each as a
+flow named after its id (FLOWID = the id, its body, its headers), reads
+it back, and only then deletes the request. A request whose id is
+already a flow with another body is left alone and named on the status
+line. From the shell:
+
+```
+kludge http flows adopt --dry-run   # what would move; changes nothing
+kludge http flows adopt             # the backup, then the moves
+```
 
 ### How a curl matches a request
 
@@ -924,7 +966,12 @@ active`), `--var K=V` (in memory) and `--json`, and exits 0, 1 or 2.
 | `kl http curl <path>` / `code <path> --lang py\|js\|go\|rust\|httpie` | the same as `yc` / `yC`; not masked |
 | `kl http hurl <path\|collection> [-o f] [--run]` | a hurl file; `--run` runs `hurl --test` with the profile's values in a 0600 variables file |
 | `kl http history ...`, `providers ...` | see above |
-| `kludge http entries <collection\|path> [--reveal]` | the flows; `entries delete <collection> <name>` removes one |
+| `kludge http flows [filter]` | every collection's flows: `name  collection  FLOWID  targets`; `--json` `[{name, collection, flowid, targets, saved_at}]` |
+| `kludge http flows show <collection> <name> [--reveal]` | one flow whole (secrets masked unless `--reveal`), with its `flowid` and `targets` |
+| `kludge http flows targets <collection> <name>` | the requests it fills; `--json` `[{path, name, method, url}]` |
+| `kludge http flows delete <collection> <name>` | removes one; `--json` `{collection, flow, deleted}` |
+| `kludge http flows adopt [--dry-run]` | moves the flows saved as requests into Flows (a store backup first); `--json` `{dry_run, backup, moved, skipped}` |
+| `kludge http entries <collection\|path> [--reveal]` | the flows, as before 8.9 (kept for older callers); `entries delete <collection> <name>` removes one |
 
 ### Send with a one-shot edit
 

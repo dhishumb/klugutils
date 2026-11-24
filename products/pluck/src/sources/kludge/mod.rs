@@ -795,6 +795,16 @@ pub enum Item {
     AsSaved {
         of: usize,
     },
+    /// 3.37.0 (Kludge 8.9.0): HTTP's Flows level, `http flows --json`:
+    /// every collection's flows, a row each (`Item::Entry` when it fills
+    /// one request, else `Item::FlowTargets`).
+    Flows,
+    /// A flow that fills several requests: its level asks which (`http
+    /// flows targets <collection> <name> --json`), an `Item::Entry` each.
+    FlowTargets {
+        collection: String,
+        name: String,
+    },
 }
 
 impl Item {
@@ -830,6 +840,7 @@ impl Item {
                 | Item::Providers
                 | Item::RunproviderMenu
                 | Item::Export
+                | Item::Flows
         )
     }
 }
@@ -1243,8 +1254,9 @@ pub(in crate::sources) enum Payload {
     LinkDone(super::http::link::Outcome),
     /// `http presets --json` as choices (a 401's, the Auth row's).
     Choices(super::http::link::Choices),
-    /// How many flows a collection has (3.26.0).
-    Flows(Result<usize, String>),
+    /// How many flows a collection has (3.26.0), or (3.37.0, Kludge
+    /// 8.9.0) which of its requests they fill.
+    Flows(Result<super::http::FlowsOf, String>),
     /// What exporting node `node`'s format said.
     Exported {
         node: usize,
@@ -1368,6 +1380,9 @@ pub struct KludgeSource {
     /// The `http ls` path of a request just imported: the panel opens
     /// there once HTTP is listed again.
     pub(in crate::sources) jump: Option<String>,
+    /// 3.37.0: the flow (collection, name) a curl import just made: the
+    /// panel opens at it in Flows once Flows is listed again.
+    pub(in crate::sources) jump_flow: Option<(String, String)>,
     /// Lazy levels whose load on its way began before something changed
     /// them (an import): its answer is dropped and they load again.
     pub(in crate::sources) stale: HashSet<usize>,
@@ -2009,6 +2024,7 @@ impl KludgeSource {
             support: None,
             form_seq: 0,
             jump: None,
+            jump_flow: None,
             stale: HashSet::new(),
             scan: Scan::default(),
             home: home_dir(),
@@ -2877,6 +2893,19 @@ impl KludgeSource {
                 })
             }
             Item::Export => self.export_kids(n, wake),
+            // 3.37.0: Flows, a section of its own (Kludge 8.9.0).
+            Item::Flows => self.flows_kids(n, wake),
+            Item::FlowTargets { collection, name } => {
+                let args = a(&["http", "flows", "targets", &collection, &name, "--json"]);
+                self.spawn(target, wake, move |r| {
+                    Payload::Kids(call(r, &args, LIST_TIMEOUT, None).and_then(|o| {
+                        read(
+                            &args,
+                            super::http::flow_target_rows(&collection, &name, &o.text),
+                        )
+                    }))
+                })
+            }
             // HTTP's History and Providers (3.18.0, `sources::http`).
             Item::HttpHistory => self.spawn(
                 target,
@@ -3857,6 +3886,10 @@ impl KludgeSource {
                 Some(false) => super::http::export::older(self.version),
                 _ => "Postman, curl or Hurl, into ~/Downloads".into(),
             },
+            Item::Flows => match self.flows_ok() {
+                Some(false) => super::http::flows_older(self.version),
+                _ => node.hint.clone(),
+            },
             _ => node.hint.clone(),
         };
         // A leaf (or a collection) with a run says how it is going.
@@ -4598,6 +4631,8 @@ impl KludgeSource {
     /// Something was imported: HTTP lists again, also when a listing is
     /// on its way (it began before the import; its answer is dropped).
     pub fn reload_http(&mut self) {
+        // 3.37.0: an import can make a flow; Flows lists again too.
+        self.reload_flows();
         let Some(http) = self.find(&Item::Http) else {
             return;
         };
@@ -4632,6 +4667,9 @@ impl KludgeSource {
     /// while HTTP loads (or nothing was asked).
     pub fn take_jump(&mut self) -> Option<(Vec<usize>, usize)> {
         self.receive();
+        if self.jump_flow.is_some() {
+            return self.take_flow_jump();
+        }
         let want = self.jump.clone()?;
         let top = self.kids_of(0)?;
         let h = top.iter().position(|&c| self.nodes[c].item == Item::Http)?;
@@ -5545,7 +5583,10 @@ impl KeyEditor for KludgeSource {
     /// deletes it (`profile unset`, the part named). The footer line.
     fn delete_key(&mut self, id: u64, wake: &Waker) -> Option<String> {
         // 3.26.0: a flow, the same way.
-        if matches!(self.node_of(id)?.item, Item::Entry { .. }) {
+        if matches!(
+            self.node_of(id)?.item,
+            Item::Entry { .. } | Item::FlowTargets { .. }
+        ) {
             return self.delete_flow(id, wake);
         }
         let Item::EnvKey {
@@ -5611,6 +5652,8 @@ fn empty_line(item: &Item) -> &'static str {
         Item::HttpHistory => "no sends yet",
         Item::RunproviderMenu => super::http::NO_RUNPROVIDER,
         Item::Providers => "no providers under [http.providers] prefix",
+        Item::Flows => "no flows yet: Import curl of an executeFlow or previewWorkflow makes one",
+        Item::FlowTargets { .. } => "this flow fills no request of its collection",
         Item::Tokens => "no token presets in this profile",
         Item::Sessions { .. } => NO_SESSION,
         Item::Notes | Item::Category => "no notes",
@@ -5888,6 +5931,10 @@ impl Source for KludgeSource {
         }
         // Export a collection… before Kludge 8.1.0 (3.26.0).
         if let Some(rows) = self.export_rows(n) {
+            return rows;
+        }
+        // Flows before Kludge 8.9.0 (3.37.0).
+        if let Some(rows) = self.flows_rows(n) {
             return rows;
         }
         // 3.31.1: a wildcard at an S3 folder, over its whole listing.

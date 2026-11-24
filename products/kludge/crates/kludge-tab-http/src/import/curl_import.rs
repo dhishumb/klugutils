@@ -229,6 +229,13 @@ pub fn import_curl_matched(
 ) -> Result<CurlDone, CurlError> {
     let opts = opts.checked().map_err(CurlError::Usage)?;
     let (curl, left_out) = curl_request_kept(text).map_err(CurlError::Request)?;
+    // 8.9: a flow endpoint's curl is always a flow (unless `--name` asks
+    // for a request).
+    if opts.name.is_none()
+        && let Some((word, id)) = super::curl_match::flow_literal(&curl.url)
+    {
+        return flow_of_curl(kv, &curl, left_out, &opts, dry_run, word, &id).map(CurlDone::Entry);
+    }
     let want = opts.collection.as_deref().unwrap_or(CURL_COLLECTION);
     let found = if opts.name.is_some() {
         None
@@ -293,34 +300,47 @@ pub fn import_curl_matched(
         .map_err(CurlError::Request)
 }
 
-/// The entry `curl` makes of match `m` of `c` (saved unless `dry_run`).
-fn entry_of_match(
-    kv: &Arc<dyn KvStore>,
+/// What a flow of request `req` of `c` holds for `theirs` (a curl's
+/// request, or a request saved with its id typed in): see
+/// [`what_a_flow_holds`].
+pub(crate) struct FlowHeld {
+    pub body: Option<String>,
+    pub body_kind: Option<String>,
+    pub headers: BTreeMap<String, String>,
+    /// The header names left out (`left_out` first).
+    pub dropped: Vec<String>,
+}
+
+/// The body and headers an entry of request `req` of `c` keeps from
+/// `theirs`, `vars` its vars: the body when it has one and it is not the
+/// request's (its vars substituted; a `text` body that parses as JSON is
+/// `json`); the enabled headers minus [`NEVER_HELD`], minus any equal to
+/// the request's effective one and minus a JSON body's own `Content-Type`
+/// - each named in `dropped`.
+///
+/// [`NEVER_HELD`]: crate::entries::NEVER_HELD
+pub(crate) fn what_a_flow_holds(
     c: &Collection,
-    m: &super::curl_match::Match,
-    curl: &SavedRequest,
+    req: usize,
+    theirs: &SavedRequest,
+    vars: &BTreeMap<String, String>,
     left_out: Vec<String>,
-    opts: &CurlImportOpts,
-    dry_run: bool,
-) -> Result<EntryImported, CurlError> {
-    use crate::entries::{self, Entry};
-    let r = &c.requests[m.req];
-    let vars: BTreeMap<String, String> = m.captures.iter().cloned().collect();
-    // The body when it has one and it is not the request's (its vars
-    // substituted).
-    let theirs = entries::body_text(curl);
-    let ours = crate::apply_vars(&entries::body_text(r), &vars);
-    let (body, body_kind) = if theirs.trim().is_empty() || entries::same_body(&theirs, &ours) {
+) -> FlowHeld {
+    use crate::entries;
+    let r = &c.requests[req];
+    let text = entries::body_text(theirs);
+    let ours = crate::apply_vars(&entries::body_text(r), vars);
+    let (body, body_kind) = if text.trim().is_empty() || entries::same_body(&text, &ours) {
         (None, None)
     } else {
-        let mut kind = entries::kind_name(curl).unwrap_or("text");
+        let mut kind = entries::kind_name(theirs).unwrap_or("text");
         if kind == "text"
-            && serde_json::from_str::<serde_json::Value>(theirs.trim())
+            && serde_json::from_str::<serde_json::Value>(text.trim())
                 .is_ok_and(|v| v.is_object() || v.is_array())
         {
             kind = "json";
         }
-        (Some(theirs), Some(kind.to_string()))
+        (Some(text), Some(kind.to_string()))
     };
     // Headers: never the credentials, never what the request sends anyway.
     let (inherited, _) = crate::inherit::effective(Some(c), &r.folder, &r.headers, &r.auth);
@@ -328,7 +348,11 @@ fn entry_of_match(
     let mut dropped = left_out;
     let json_body = matches!(body_kind.as_deref(), Some("json"))
         || (body_kind.is_none() && r.body_kind == crate::BodyKind::Json);
-    for h in curl.headers.iter().filter(|h| h.enabled && !h.key.trim().is_empty()) {
+    for h in theirs
+        .headers
+        .iter()
+        .filter(|h| h.enabled && !h.key.trim().is_empty())
+    {
         let name = h.key.trim();
         let never = entries::NEVER_HELD
             .iter()
@@ -336,7 +360,7 @@ fn entry_of_match(
         let same = inherited.iter().any(|x| {
             x.enabled
                 && x.key.trim().eq_ignore_ascii_case(name)
-                && crate::apply_vars(&x.value, &vars) == h.value
+                && crate::apply_vars(&x.value, vars) == h.value
         });
         // The JSON body's own `Content-Type` is the request's already.
         let implied = json_body
@@ -354,6 +378,147 @@ fn entry_of_match(
         headers.retain(|k, _| !k.eq_ignore_ascii_case(name));
         headers.insert(name.to_string(), h.value.clone());
     }
+    FlowHeld {
+        body,
+        body_kind,
+        headers,
+        dropped,
+    }
+}
+
+/// The collections holding a flow template for `word` (a request whose
+/// URL ends `<word>/{{VAR}}`), in store order.
+pub(crate) fn flow_holders(all: &[Collection], word: &str) -> Vec<usize> {
+    all.iter()
+        .enumerate()
+        .filter(|(_, c)| {
+            c.requests.iter().any(|r| {
+                super::curl_match::flow_template_var(&r.url).is_some_and(|(w, _)| w == word)
+            })
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// 8.9: a curl of a flow endpoint (`<word>/<id>`, [`FLOW_TARGETS`]) as a
+/// flow. The collection: the asked one when it holds a `<word>/{{VAR}}`
+/// request, else the one collection that does (none or several: a
+/// refusal naming them, nothing saved). Its requests are matched as any
+/// curl's; with no match (another host typed out, another method) the
+/// flow still goes on that request, `VAR` = the id.
+///
+/// [`FLOW_TARGETS`]: super::curl_match::FLOW_TARGETS
+fn flow_of_curl(
+    kv: &Arc<dyn KvStore>,
+    curl: &SavedRequest,
+    left_out: Vec<String>,
+    opts: &CurlImportOpts,
+    dry_run: bool,
+    word: &str,
+    id: &str,
+) -> Result<EntryImported, CurlError> {
+    let all = crate::load_collections(&**kv);
+    let holders = flow_holders(&all, word);
+    let asked = opts.collection.as_deref().and_then(|want| {
+        holders
+            .iter()
+            .copied()
+            .find(|&i| all[i].name == want)
+            .or_else(|| {
+                holders
+                    .iter()
+                    .copied()
+                    .find(|&i| all[i].name.eq_ignore_ascii_case(want))
+            })
+    });
+    let ci = match (asked, holders.as_slice()) {
+        (Some(i), _) => i,
+        (None, [one]) => *one,
+        (None, []) => {
+            return Err(CurlError::Failed(format!(
+                "the curl is a flow ({word}/{id}) but no collection has a {word}/{{{{FLOWID}}}} request - import that collection first (--name imports the curl as a request)"
+            )));
+        }
+        (None, many) => {
+            let names: Vec<&str> = many.iter().map(|&i| all[i].name.as_str()).collect();
+            return Err(CurlError::Failed(format!(
+                "the curl is a flow ({word}/{id}) and {} collections have a {word} request: {} - pick one with --collection",
+                names.len(),
+                names.join(", ")
+            )));
+        }
+    };
+    let c = &all[ci];
+    let profile = crate::entries::profile_vars(
+        kv,
+        opts.profile
+            .as_deref()
+            .unwrap_or(kludge_storage::DEFAULT_PROFILES[0]),
+    );
+    let found = super::curl_match::matches(c, &profile, curl);
+    let is_template = |i: usize| {
+        super::curl_match::flow_template_var(&c.requests[i].url).is_some_and(|(w, _)| w == word)
+    };
+    let found: Vec<_> = found.into_iter().filter(|m| is_template(m.req)).collect();
+    let best = super::curl_match::best(&found).map_err(|(a, b)| {
+        CurlError::Failed(format!(
+            "the curl matches {a} and {b} - pass --name to import it as a request"
+        ))
+    })?;
+    let m = match best {
+        Some(m) => m.clone(),
+        None => {
+            // The template, its method first, the id as its var.
+            let templates: Vec<(usize, String)> = crate::runner::requests_in_order(c, "")
+                .into_iter()
+                .filter_map(|i| {
+                    super::curl_match::flow_template_var(&c.requests[i].url)
+                        .filter(|(w, _)| *w == word)
+                        .map(|(_, var)| (i, var))
+                })
+                .collect();
+            let pick = templates
+                .iter()
+                .find(|(i, _)| c.requests[*i].method.eq_ignore_ascii_case(&curl.method))
+                .or(templates.first())
+                .cloned();
+            let Some((req, var)) = pick else {
+                return Err(CurlError::Failed(format!(
+                    "{} has no {word}/{{{{FLOWID}}}} request",
+                    c.name
+                )));
+            };
+            super::curl_match::Match {
+                req,
+                path: format!(
+                    "{}/{}",
+                    c.name,
+                    crate::headless::request_rel(&c.requests[req])
+                ),
+                captures: vec![(var, id.to_string())],
+                literals: 0,
+                home: false,
+            }
+        }
+    };
+    entry_of_match(kv, c, &m, curl, left_out, opts, dry_run)
+}
+
+/// The entry `curl` makes of match `m` of `c` (saved unless `dry_run`).
+fn entry_of_match(
+    kv: &Arc<dyn KvStore>,
+    c: &Collection,
+    m: &super::curl_match::Match,
+    curl: &SavedRequest,
+    left_out: Vec<String>,
+    opts: &CurlImportOpts,
+    dry_run: bool,
+) -> Result<EntryImported, CurlError> {
+    use crate::entries::{self, Entry};
+    let vars: BTreeMap<String, String> = m.captures.iter().cloned().collect();
+    let held = what_a_flow_holds(c, m.req, curl, &vars, left_out);
+    let (body, body_kind, headers, dropped) =
+        (held.body, held.body_kind, held.headers, held.dropped);
     let name = match (&opts.entry, m.captures.first()) {
         (Some(n), _) => Some(n.clone()),
         (None, Some((_, v))) if dry_run => Some(v.clone()),
@@ -1112,7 +1277,8 @@ mod tests {
     /// No captures and no `--entry`: exit 2 for real, but a dry run
     /// answers with no name (exit 0); a dry run never checks a taken name
     /// and saves nothing; `--entry` with no match is exit 1; another
-    /// method is a new request; a tie is exit 1, nothing changed.
+    /// method is a new request (a flow endpoint's is a flow, 8.9); a tie
+    /// is exit 1, nothing changed.
     #[test]
     fn dry_runs_refusals_and_the_request_fallback() {
         let (dir, kv) = store();
@@ -1149,8 +1315,22 @@ mod tests {
                 .unwrap_err(),
             CurlError::Failed("the curl matches no request of flows".into())
         );
-        // Another method: a request, as before (a dry run says so).
-        let put = "curl -X PUT https://h.test/executeFlow/1";
+        // 8.9: a flow endpoint with another method is still a flow (of
+        // the template); another method on any other request is a request.
+        let CurlDone::Entry(f) = import_curl_matched(
+            &kv,
+            "curl -X PUT https://h.test/executeFlow/1",
+            &mopts(None, false),
+            true,
+        )
+        .unwrap() else {
+            panic!("not a flow")
+        };
+        assert_eq!(
+            (f.matched.as_str(), f.entry.as_deref()),
+            ("flows/executeFlow", Some("1"))
+        );
+        let put = "curl -X PUT https://h.test/health";
         assert_eq!(
             import_curl_matched(&kv, put, &mopts(None, false), true).unwrap(),
             CurlDone::WouldAddRequest {
@@ -1163,7 +1343,7 @@ mod tests {
         else {
             panic!("not a request")
         };
-        assert_eq!(r.path, "flows/PUT /executeFlow/1");
+        assert_eq!(r.path, "flows/PUT /health");
         // A tie.
         let mut c = crate::load_collections(&*kv).remove(0);
         let mut twin = c.requests[0].clone();

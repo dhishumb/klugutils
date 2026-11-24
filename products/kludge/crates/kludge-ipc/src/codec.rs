@@ -258,6 +258,18 @@ mod tests {
                 replaced: true,
                 bytes: 42,
             },
+            ServerMsg::HttpFlowsAdopted(crate::proto::FlowsAdopted {
+                backup: Some("/tmp/x/kludge.db.pre-flows-1".into()),
+                moved: vec![crate::proto::AdoptedFlow {
+                    request: "cfaas/executeFlow abc".into(),
+                    collection: "cfaas".into(),
+                    flow: "abc".into(),
+                    flowid: "abc".into(),
+                    target: "cfaas/executeflow".into(),
+                    why: None,
+                }],
+                skipped: Vec::new(),
+            }),
             ServerMsg::HttpUrlImported(crate::proto::UrlImported {
                 collection: "Shop API".into(),
                 source: "http://127.0.0.1:8000/docs".into(),
@@ -390,6 +402,7 @@ mod tests {
                 name: "getMarketMovers".into(),
                 body: "{\"input\":{}}".into(),
             },
+            ClientMsg::HttpFlowsAdopt,
         ] {
             let mut buf = Vec::new();
             write_msg(&mut buf, &msg).unwrap();
@@ -744,10 +757,11 @@ mod tests {
     /// `HttpEntryDeleted` (8.1, HTTP entries) are 23; `KgIndexStats`'s
     /// per-reason counts and `files_same_content` (8.3) are 24;
     /// `HttpProviderSave` / `HttpProviderSaved` (8.4, `kludge http
-    /// providers save`) are 25.
+    /// providers save`) are 25; `HttpFlowsAdopt` / `HttpFlowsAdopted` (8.9,
+    /// `kludge http flows adopt`) are 26.
     #[test]
-    fn the_protocol_is_25() {
-        assert_eq!(crate::proto::PROTOCOL_VERSION, 25);
+    fn the_protocol_is_26() {
+        assert_eq!(crate::proto::PROTOCOL_VERSION, 26);
     }
 
     /// A provider body can hold a credential: the save's `Debug` names

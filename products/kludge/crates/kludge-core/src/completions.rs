@@ -963,6 +963,14 @@ fn http_words(n: &Names, rest: &[String], cur: &str) -> Vec<String> {
             }
             ("entries", 1) if pos[0] == "delete" => n.collections(),
             ("entries", 2) if pos[0] == "delete" => n.entries(Some(pos[1])),
+            // 8.9: `flows [filter] | show | targets | delete <c> <n> | adopt`.
+            ("flows", 0) => ["show", "targets", "delete", "adopt"]
+                .map(String::from)
+                .to_vec(),
+            ("flows", 1) if matches!(pos[0], "show" | "targets" | "delete") => n.collections(),
+            ("flows", 2) if matches!(pos[0], "show" | "targets" | "delete") => {
+                n.entries(Some(pos[1]))
+            }
             _ => Vec::new(),
         },
     )
@@ -1349,8 +1357,18 @@ mod tests {
             candidates(&n, false, &w("http entries delete api ")),
             ["nightly", "weekly"]
         );
+        // 8.9: `http flows` - its words, then a collection and a flow.
+        assert_eq!(
+            candidates(&n, false, &w("http flows ")),
+            ["show", "targets", "delete", "adopt"]
+        );
+        assert_eq!(
+            candidates(&n, false, &w("http flows targets api ")),
+            ["nightly", "weekly"]
+        );
         let v = candidates(&n, false, &w("http "));
         assert!(v.iter().any(|x| x == "export") && v.iter().any(|x| x == "entries"));
+        assert!(v.iter().any(|x| x == "flows"));
         let f = flags_of(crate::http_cmd::usage_of("export"));
         for (flag, takes) in [
             ("--format", true),

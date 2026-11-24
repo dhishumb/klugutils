@@ -1,5 +1,37 @@
 # Changelog
 
+## v3.37.0 — 2026-11-24
+
+Needs Kludge 8.9.0 for the new parts; with an older Kludge everything is
+as in 3.36.0.
+
+- **HTTP › Flows** (plan `docs/plans/kludge-flows-section.md`, Design 7).
+  "it should be similar to providers in its own section. when i select
+  excuteflow or preview i should be asked which flow and shown a list"
+  (the user). A new row after Providers lists every collection's flows
+  (`kludge http flows --json`) as `name · collection · FLOWID`. A flow
+  that fills one request opens Edit and send for it with the flow
+  applied (`http show <path> --entry <name> --json`) on `Enter`, and
+  `Ctrl+Enter` sends with it (`--entry`). A flow that fills several
+  (executeFlow and previewWorkflow) asks which first: its level lists
+  them (`http flows targets <collection> <name> --json`, `METHOD url` in
+  grey), and `Enter` / `Ctrl+Enter` on one are as above.
+  `Ctrl+Backspace` twice deletes a flow (`http flows delete`). Before
+  Kludge 8.9.0 the level says what it needs.
+- **Collections**: only the requests a flow fills open a level of
+  flows (from `http flows --json`'s targets); before, every request of a
+  collection with any flow did.
+- **Import curl**: a curl that becomes a flow lands on it in HTTP ›
+  Flows, highlighted, instead of on its request.
+- **Import file…** also offers a `.sh`, `.curl` or `.txt` that starts
+  with `curl`; Kludge 8.9.0 makes a flow of an executeFlow or
+  previewWorkflow one, and Flows lists again after any import.
+- Not done: saving an edited body back to a flow (`Ctrl+s`, as
+  Providers have). Kludge has no verb that saves an entry's body.
+- `scripts/live-kludge-flows.sh` builds the monorepo's Kludge
+  (`products/kludge`) by default instead of `~/source/rust/kludge`, and
+  its live test walks HTTP › Flows too.
+
 ## v3.36.0 — 2026-11-23
 
 - **Passwords: open a login, reveal a field in place** (plan

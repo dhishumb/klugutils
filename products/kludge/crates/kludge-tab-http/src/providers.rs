@@ -1014,6 +1014,12 @@ impl HttpTab {
         self.set_status(format!("provider {name}: entry deleted"), StatusKind::Info);
     }
 
+    /// The providers block's last cursor row (the Flows block's `k` on its
+    /// head comes up here).
+    pub(crate) fn providers_last_row(&self) -> usize {
+        self.providers.rows() - 1
+    }
+
     /// Whether the `/` filter is being typed (it owns every key).
     pub(crate) fn providers_typing(&self) -> bool {
         self.providers.query.is_some()
@@ -1062,9 +1068,10 @@ impl HttpTab {
             KeyCode::Char('j') | KeyCode::Down => {
                 if at < last {
                     self.providers.cursor = Some(at + 1);
-                } else if !self.tree_rows().is_empty() {
+                } else {
+                    // On down into the Flows block's head (8.9).
                     self.providers.cursor = None;
-                    self.sidebar_cursor = 0;
+                    self.flows.cursor = Some(0);
                 }
             }
             KeyCode::Char('k') | KeyCode::Up => self.providers.cursor = Some(at.saturating_sub(1)),

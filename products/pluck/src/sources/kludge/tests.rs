@@ -371,6 +371,12 @@ pub const ENTRY_EXISTS_81: &str =
     include_str!("../testdata/kludge-8.1-spec-http-import-entry-exists-stderr.txt");
 pub const SHOW_ENTRY_81: &str = include_str!("../testdata/kludge-8.1-spec-http-show-entry.json");
 
+/// 3.37.0: Kludge 8.9.0's Flows section, live reads of a debug 8.9.0 on
+/// a scratch store holding the `flows` collection below.
+pub const FLOWS_89: &str = include_str!("../testdata/kludge-8.9-http-flows.json");
+pub const FLOW_TARGETS_89: &str = include_str!("../testdata/kludge-8.9-http-flows-targets.json");
+pub const FLOW_DELETE_89: &str = include_str!("../testdata/kludge-8.9-http-flows-delete.json");
+
 /// The `flows` collection 8.1.0's tests add to `http ls`.
 pub fn flows_collection(f: &Fake) {
     let mut v = f.imported.lock().unwrap();
@@ -442,8 +448,10 @@ impl Fake {
         }
         // 3.26.0: Kludge 8.1.0 matches the curl against the collection's
         // requests: `executeFlow/…` is a flow (named `9012`, taken unless
-        // `--replace`), `listFlows` one that captures nothing.
-        if self.version.lock().unwrap().contains("8.1") && flag("--collection").is_some() {
+        // `--replace`), `listFlows` one that captures nothing. 3.37.0:
+        // Kludge 8.9.0 the same.
+        let v = *self.version.lock().unwrap();
+        if (v.contains("8.1") || v.contains("8.9")) && flag("--collection").is_some() {
             if a.contains(&"--dry-run") {
                 return ok(
                     if cmd.contains("executeFlow") {
@@ -901,6 +909,14 @@ impl Runner for Fake {
                 v["entry"] = (*name).into();
                 ok(&v.to_string())
             }
+            // 3.37.0 (Kludge 8.9.0): the Flows section.
+            ["http", "flows", "delete", _, name, "--json"] => {
+                let mut v: serde_json::Value = serde_json::from_str(FLOW_DELETE_89).unwrap();
+                v["flow"] = (*name).into();
+                ok(&v.to_string())
+            }
+            ["http", "flows", "targets", "flows", _, "--json"] => ok(FLOW_TARGETS_89),
+            ["http", "flows", "--json"] => ok(FLOWS_89),
             ["http", "entries", "flows", "--json"] => ok(ENTRIES_81),
             ["http", "entries", p, "--json"] if p.starts_with("flows/") => ok(ENTRIES_81),
             ["http", "entries", _, "--json"] => ok("[]"),

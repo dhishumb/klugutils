@@ -54,6 +54,13 @@ pub(crate) enum PickKind {
     /// `I` in the tree: row 0 the curl on the clipboard (`None`: it held
     /// none), row 1 the path form.
     Import(Option<String>),
+    /// `Enter` on a flow in the Flows block (8.9): open flow `flow` of
+    /// collection `col` on one of these requests.
+    FlowTarget {
+        col: usize,
+        flow: String,
+        reqs: Vec<usize>,
+    },
 }
 
 pub(crate) enum Popup {
@@ -160,6 +167,9 @@ impl HttpTab {
             PickKind::Export(col) => self.ask_export_path(col, cursor),
             PickKind::SendAuth(presets) => self.send_auth_chosen(&presets, cursor),
             PickKind::Import(curl) => self.import_chosen(curl, cursor),
+            PickKind::FlowTarget { col, flow, reqs } => {
+                self.flow_target_chosen(col, &flow, &reqs, cursor)
+            }
         }
     }
 

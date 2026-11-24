@@ -24,7 +24,7 @@
 pub mod bruno;
 pub mod curl_import;
 mod curl_match;
-pub use curl_match::Near;
+pub use curl_match::{FLOW_TARGETS, Near, flow_literal, flow_target, flow_template_var};
 pub mod har;
 pub mod insomnia;
 pub mod openapi;
@@ -143,11 +143,17 @@ pub struct ImportReport {
     pub refreshed: Option<RefreshCounts>,
     /// Profile merges and parser notes.
     pub lines: Vec<String>,
+    /// 8.9: a file holding a flow endpoint's curl saved a flow (its name),
+    /// no request.
+    pub flow: Option<String>,
 }
 
 impl ImportReport {
     /// One line for a status bar or the CLI.
     pub fn summary(&self) -> String {
+        if let Some(f) = &self.flow {
+            return format!("imported flow {f} into {} (curl)", self.collection);
+        }
         match self.refreshed {
             Some(c) => c.note(&self.collection),
             None => format!(
@@ -328,6 +334,7 @@ pub fn import_into_store(
             linked: true,
             refreshed: Some(counts),
             lines,
+            flow: None,
         });
     }
 
@@ -369,6 +376,7 @@ pub fn import_into_store(
         linked: link,
         refreshed: None,
         lines,
+        flow: None,
     })
 }
 
@@ -379,12 +387,22 @@ pub const CURL_COLLECTION: &str = "curl";
 /// (made when missing), named `METHOD /path` (made unique there) -
 /// [`curl_import::place_request`] with the default options. The report
 /// ends with how to save it as a flow instead (the CLI; the tab's path
-/// form opens its curl form for such a file).
+/// form opens its curl form for such a file). 8.9: a flow endpoint's curl
+/// ([`FLOW_TARGETS`]) is a flow instead, never a request
+/// ([`import_curl_matched`]'s rule; a refusal saves nothing).
 fn add_curl_request(
     kv: &std::sync::Arc<dyn KvStore>,
     imp: Imported,
     path: &Path,
 ) -> Result<ImportReport, String> {
+    if imp
+        .collection
+        .requests
+        .first()
+        .is_some_and(|r| flow_literal(&r.url).is_some())
+    {
+        return add_curl_flow(kv, path);
+    }
     let mut r = imp
         .collection
         .requests
@@ -415,6 +433,48 @@ fn add_curl_request(
         linked: false,
         refreshed: None,
         lines,
+        flow: None,
+    })
+}
+
+/// A file holding a flow endpoint's curl: the flow, as `kludge http import
+/// --curl - < file` saves it (the default options: the one collection
+/// with the flow's request, named after the id).
+fn add_curl_flow(kv: &std::sync::Arc<dyn KvStore>, path: &Path) -> Result<ImportReport, String> {
+    let text = read_text(path)?;
+    let e = match import_curl_matched(kv, text.trim(), &CurlImportOpts::default(), false) {
+        Ok(CurlDone::Entry(e)) => e,
+        Ok(_) => return Err("the curl made no flow".into()),
+        Err(e) if e.message().contains("--replace") => {
+            return Err(format!(
+                "{} - kludge http import --curl - --replace < {}",
+                e.message(),
+                path.display()
+            ));
+        }
+        Err(e) => return Err(e.message().to_string()),
+    };
+    let mut lines = vec![format!(
+        "flow `{}` saved to {} {}",
+        e.entry.clone().unwrap_or_default(),
+        e.collection,
+        e.detail()
+    )];
+    if !e.dropped.is_empty() {
+        lines.push(format!(
+            "left out {} (credentials and the request's own headers)",
+            e.dropped.join(", ")
+        ));
+    }
+    Ok(ImportReport {
+        collection: e.collection.clone(),
+        format: Format::Curl.label(),
+        requests: 0,
+        folders: 0,
+        linked: false,
+        refreshed: None,
+        lines,
+        flow: e.entry,
     })
 }
 

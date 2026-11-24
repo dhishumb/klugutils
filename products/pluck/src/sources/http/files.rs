@@ -3,7 +3,8 @@
 //! days. Shallow (the folder and one level below), hidden entries
 //! skipped, capped, newest first. Run on a thread; nothing is read but
 //! directory entries, their times and the first 8 KiB of a `.json` or
-//! `.yaml` (whether it looks like an export `http import` takes).
+//! `.yaml` (whether it looks like an export `http import` takes), or
+//! (3.37.0) of a `.sh`, `.curl` or `.txt` (whether it is a curl command).
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -25,6 +26,10 @@ pub enum Kind {
     Har,
     /// A folder with a `bruno.json`.
     Bruno,
+    /// 3.37.0: a `.sh`, `.curl` or `.txt` file holding a curl command
+    /// (Kludge 8.9.0 makes a flow of an executeFlow / previewWorkflow one,
+    /// never a request; an older Kludge a request in `curl`).
+    Curl,
 }
 
 impl Kind {
@@ -34,6 +39,7 @@ impl Kind {
             Kind::Yaml => "OpenAPI",
             Kind::Har => "HAR",
             Kind::Bruno => "Bruno folder",
+            Kind::Curl => "curl command",
         }
     }
 }
@@ -58,6 +64,7 @@ pub fn kind_of(path: &Path, is_dir: bool) -> Option<Kind> {
         "json" => sniff(path, &JSON_MARKS).then_some(Kind::Json),
         "yaml" | "yml" => sniff(path, &["openapi:"]).then_some(Kind::Yaml),
         "har" => Some(Kind::Har),
+        "sh" | "curl" | "txt" => starts_curl(path).then_some(Kind::Curl),
         _ => None,
     }
 }
@@ -70,6 +77,25 @@ const JSON_MARKS: [&str; 4] = [
     "\"openapi\"",
     "\"log\"",
 ];
+
+/// Whether `path` starts with a curl command, as Kludge detects one:
+/// `curl` then a space, a tab or a line continuation; a leading `$ `
+/// allowed.
+fn starts_curl(path: &Path) -> bool {
+    use std::io::Read;
+    let mut head = Vec::new();
+    if std::fs::File::open(path)
+        .and_then(|f| f.take(SNIFF).read_to_end(&mut head))
+        .is_err()
+    {
+        return false;
+    }
+    let head = String::from_utf8_lossy(&head);
+    let t = head.trim_start();
+    let t = t.strip_prefix("$ ").unwrap_or(t);
+    t.strip_prefix("curl")
+        .is_some_and(|rest| rest.starts_with([' ', '\t', '\\']))
+}
 
 /// How much of a file `sniff` reads.
 const SNIFF: u64 = 8 * 1024;
@@ -200,6 +226,8 @@ mod tests {
             r#"{"info": {"schema": "https://schema.getpostman.com/json/collection/v2.1.0/"}}"#
         } else if name.ends_with(".yaml") || name.ends_with(".yml") {
             "openapi: 3.0.0\n"
+        } else if name.starts_with("flow") {
+            "$ curl -X POST https://h.test/api/v1/executeFlow/abc -d '{}'\n"
         } else {
             "{}"
         };
@@ -218,6 +246,7 @@ mod tests {
         touch(&dl.join("api.yaml"), 1);
         touch(&dl.join("old.har"), 40);
         touch(&dl.join("notes.txt"), 0);
+        touch(&dl.join("flow.sh"), 4);
         touch(&dl.join("plain.json"), 0);
         touch(&dl.join("plain.yaml"), 0);
         touch(&dl.join(".hidden.json"), 0);
@@ -241,6 +270,7 @@ mod tests {
                 ("~/Downloads/api.yaml".to_string(), Kind::Yaml),
                 ("~/Downloads/postman.json".to_string(), Kind::Json),
                 ("~/Downloads/sub/deep.yml".to_string(), Kind::Yaml),
+                ("~/Downloads/flow.sh".to_string(), Kind::Curl),
                 ("~/Desktop/x.HAR".to_string(), Kind::Har),
             ]
         );

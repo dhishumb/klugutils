@@ -9,7 +9,7 @@
 # collection shaped like the user's, and runs Pluck's
 # live_flows_on_a_scratch_kludge against it.
 #
-#   scripts/live-kludge-flows.sh            # Kludge from ~/source/rust/kludge
+#   scripts/live-kludge-flows.sh            # Kludge from this checkout's products/kludge
 #   KLUDGE_REPO=/path KLUDGE_TARGET=/dir scripts/live-kludge-flows.sh
 #
 # KLUDGE_TARGET reuses a Kludge build dir between runs; without it the
@@ -17,7 +17,9 @@
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")/.." && pwd)"
-repo="${KLUDGE_REPO:-$HOME/source/rust/kludge}"
+# The monorepo's Kludge, beside this product (klugutils/products/kludge).
+repo="${KLUDGE_REPO:-$(cd "$here/../kludge" 2>/dev/null && pwd)}"
+[ -n "$repo" ] || { echo "no Kludge beside this product (../kludge); set KLUDGE_REPO" >&2; exit 1; }
 scratch="$(mktemp -d /tmp/plkf.XXXXXX)"
 trap 'rm -rf "$scratch"' EXIT
 target="${KLUDGE_TARGET:-$scratch/target}"

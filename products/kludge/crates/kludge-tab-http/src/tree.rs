@@ -814,11 +814,15 @@ impl HttpTab {
         if self.coll_vars_key(key) {
             return true;
         }
-        // The providers block above the tree (`providers.rs`).
+        // The providers block above the tree (`providers.rs`), then the
+        // Flows block between them (8.9, `flows_block.rs`).
         if self.providers.cursor.is_some() {
             return self.providers_key(key);
         }
-        if !self.coll_vars_focused() && self.providers_key(key) {
+        if self.flows.cursor.is_some() {
+            return self.flows_key(key);
+        }
+        if !self.coll_vars_focused() && self.flows_key(key) {
             return true;
         }
         match key.code {

@@ -68,6 +68,7 @@ impl HttpTab {
         };
         self.side_view = SideView::Collections;
         self.providers.cursor = None;
+        self.flows.cursor = None;
         self.focused = Pane::Sidebar;
         self.edit_target = None;
         self.select_req(col, req);

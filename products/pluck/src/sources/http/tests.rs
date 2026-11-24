@@ -29,6 +29,7 @@ fn http_is_its_own_entry_with_its_levels_and_its_own_profile() {
             "Token presets",
             "History",
             "Providers",
+            "Flows",
             "Import curl",
             "Import file…",
             "Import from a link…",
@@ -53,7 +54,7 @@ fn http_is_its_own_entry_with_its_levels_and_its_own_profile() {
     k.set_profile("dev");
     assert!(hint_of(&k.rows_at(&[], 0, "")[0]).contains("config http_profile"));
     // Help: Pluck's keys for HTTP, then what Kludge prints.
-    let help = k.rows_at(&[], 0, "").remove(9);
+    let help = k.rows_at(&[], 0, "").remove(10);
     let Action::Detail(id) = k.activate(&help) else {
         panic!("Help opens a detail")
     };
@@ -397,7 +398,7 @@ fn the_import_curl_row_opens_the_form_with_the_clipboard_curl_and_a_preview() {
     let (mut k, f) = fake_http();
     settle(&mut k, &[1], "", |k| !loading(k, &[1]));
     k.set_clipboard_curl(Some(ORDER_CURL.into()));
-    let row = k.rows_at(&[], 0, "").remove(5);
+    let row = k.rows_at(&[], 0, "").remove(6);
     assert_eq!(texts(std::slice::from_ref(&row)), ["Import curl"]);
     assert_eq!(
         hint_of(&row),
@@ -704,7 +705,7 @@ fn import_file_offers_recent_collections_filters_and_imports_or_links() {
     let home = scratch_home("import");
     k.home = Some(home.clone());
     settle(&mut k, &[1], "", |k| !loading(k, &[1]));
-    let level = [6];
+    let level = [7];
     assert_eq!(
         k.crumbs(&level).last().map(String::as_str),
         Some("Import file…")
@@ -1635,7 +1636,7 @@ fn a_secret_stays_masked_formatted_copied_and_exported() {
 // ───────── 3.24.0: Import from a link…, and Auth in Edit and send ─────────
 
 /// The Import from a link… level (HTTP's 8th row).
-const LINK_AT: usize = 7;
+const LINK_AT: usize = 8;
 
 /// The link level's rows for `q`, once `done` holds.
 fn link_rows(k: &mut KludgeSource, q: &str, done: impl Fn(&[Row]) -> bool) -> Vec<Row> {
@@ -2054,7 +2055,7 @@ fn the_auth_row_picks_as_saved_a_preset_or_a_pasted_token_for_one_send() {
 const COLLECTIONS: usize = 1;
 const FLOWS: usize = 3;
 /// HTTP's Export a collection… row.
-const EXPORT_AT: usize = 8;
+const EXPORT_AT: usize = 9;
 
 /// The fake Kludge says it is `version`, the `flows` collection is in
 /// `http ls`, and the source has asked and listed.
@@ -2398,6 +2399,263 @@ fn ctrl_backspace_twice_deletes_a_flow_and_its_request_lists_them_again() {
     assert!(entries_calls(&f).len() > before);
     // `As saved` is no flow: nothing to delete.
     assert_eq!(k.delete_key(id_of(&rows[0]), &waker()), None);
+}
+
+// ───────── 3.37.0: Flows, a section of its own (Kludge 8.9.0) ─────────
+
+/// HTTP's Flows row.
+const FLOWS_AT: usize = 5;
+
+fn flows_calls(f: &Fake) -> Vec<Vec<String>> {
+    calls(f)
+        .into_iter()
+        .filter(|c| c.len() >= 2 && c[..2] == ["http", "flows"])
+        .collect()
+}
+
+/// Flows' level, listed (Kludge 8.9.0).
+fn flows_section(k: &mut KludgeSource) -> Vec<Row> {
+    settle(k, &[FLOWS_AT], "", |k| {
+        !loading(k, &[FLOWS_AT]) && !k.rows_at(&[FLOWS_AT], 0, "").is_empty()
+    });
+    k.rows_at(&[FLOWS_AT], 0, "")
+}
+
+#[test]
+fn the_flows_row_lists_every_collections_flows_with_their_id() {
+    let (mut k, f) = fake_http();
+    on_version(&mut k, &f, "kludge 8.9.0");
+    let top = k.rows_at(&[], 0, "");
+    assert_eq!(texts(&top)[FLOWS_AT], "Flows");
+    let rows = flows_section(&mut k);
+    assert_eq!(
+        texts(&rows),
+        ["5678 · flows · 5678", "nightly-sync · flows · 1234"]
+    );
+    // Both fill two requests: each is a level that asks which.
+    for r in &rows {
+        assert!(matches!(r, Row::Node { child: Some(_), .. }), "{r:?}");
+        assert_eq!(hint_of(r), "fills 2: Enter asks which");
+        assert_eq!(
+            k.keys(r),
+            ["Enter pick the request it fills", "Ctrl+Backspace delete"]
+        );
+    }
+    assert_eq!(flows_calls(&f), [args(&["http", "flows", "--json"])]);
+    // A flow that fills one request is that request with the flow.
+    let one = super::flow_list_rows(
+        r#"[{"name":"n1","collection":"cfaas","flowid":"abc","targets":["cfaas/executeflow"]},
+            {"name":"n2","collection":"cfaas","flowid":null,"targets":[]}]"#,
+    )
+    .unwrap();
+    assert_eq!(one[0].text, "n1 · cfaas · abc");
+    assert_eq!(
+        one[0].item,
+        Item::Entry {
+            collection: "cfaas".into(),
+            path: "cfaas/executeflow".into(),
+            name: "n1".into()
+        }
+    );
+    assert!(matches!(one[0].kids, BuiltKids::Leaf));
+    assert_eq!(one[1].text, "n2 · cfaas");
+    assert_eq!(one[1].hint, "fills no request of its collection");
+}
+
+#[test]
+fn enter_on_a_flow_with_two_targets_asks_which_then_edit_and_send_has_it_applied() {
+    let (mut k, f) = fake_http();
+    on_version(&mut k, &f, "kludge 8.9.0");
+    let rows = flows_section(&mut k);
+    let Action::Descend(c) = k.activate(&rows[1]) else {
+        panic!("a flow with two targets opens a level: {:?}", rows[1])
+    };
+    let at = [FLOWS_AT, c];
+    settle(&mut k, &at, "", |k| !loading(k, &at));
+    let targets = k.rows_at(&at, 0, "");
+    assert_eq!(texts(&targets), ["flows/executeFlow", "flows/previewFlow"]);
+    assert_eq!(
+        targets.iter().map(hint_of).collect::<Vec<_>>(),
+        [
+            "POST {{BASE}}/executeFlow/{{FLOW_ID}}",
+            "GET {{BASE}}/previewFlow{{FLOW_ID}}"
+        ]
+    );
+    assert!(flows_calls(&f).contains(&args(&[
+        "http",
+        "flows",
+        "targets",
+        "flows",
+        "nightly-sync",
+        "--json"
+    ])));
+    // A target: Enter opens Edit and send with the flow applied (`http
+    // show <path> --entry <name>`); Ctrl+Enter sends with it.
+    let n = id_of(&targets[0]) as usize;
+    assert_eq!(
+        k.nodes[n].item,
+        Item::Entry {
+            collection: "flows".into(),
+            path: "flows/executeFlow".into(),
+            name: "nightly-sync".into()
+        }
+    );
+    assert_eq!(k.activate(&targets[0]), Action::Http(Op::EditSend(n)));
+    assert_eq!(k.ctrl_enter(n as u64), Some(Op::Run(n)));
+    k.begin_edit_send(n, &waker()).unwrap();
+    drive_edit(&mut k, |k| {
+        k.edit_form().unwrap().state != super::edit::EditState::Loading
+    });
+    assert!(calls(&f).contains(&args(&[
+        "http",
+        "show",
+        "flows/executeFlow",
+        "--entry",
+        "nightly-sync",
+        "--json"
+    ])));
+    let form = k.edit_form().unwrap();
+    assert_eq!(form.title, "flows/executeFlow · flow nightly-sync");
+    // The flow's body and headers in the form; its FLOWID goes with
+    // `--entry` (Kludge applies the vars on the send).
+    assert!(form.body.contains("full"), "{}", form.body);
+    assert!(
+        form.headers
+            .iter()
+            .any(|h| h.name == "X-Tenant" && h.value == "acme")
+    );
+    k.submit_edit_send(&waker()).unwrap();
+    let id = drive_edit(&mut k, |_| false).expect("it went");
+    finished(&mut k, id);
+    let (sent, _) = f.inputs.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(
+        sent[..9],
+        args(&[
+            "http",
+            "send",
+            "flows/executeFlow",
+            "-i",
+            "--json",
+            "--entry",
+            "nightly-sync",
+            "--edit",
+            "-"
+        ])[..]
+    );
+    let id = k.start_run(n, &waker()).unwrap();
+    finished(&mut k, id);
+    assert_eq!(
+        calls_of(&f, ["http", "send"]).last().unwrap(),
+        &args(&[
+            "http",
+            "send",
+            "flows/executeFlow",
+            "-i",
+            "--json",
+            "--entry",
+            "nightly-sync"
+        ])
+    );
+}
+
+#[test]
+fn with_kludge_8_9_only_the_requests_a_flow_fills_are_levels_in_collections() {
+    let (mut k, f) = fake_http();
+    on_version(&mut k, &f, "kludge 8.9.0");
+    let rows = flows_level(&mut k);
+    assert_eq!(
+        texts(&rows),
+        ["POST executeFlow", "GET previewFlow", "GET listFlows"]
+    );
+    assert!(matches!(&rows[0], Row::Node { child: Some(_), tag, .. } if tag == "flows"));
+    assert!(matches!(&rows[1], Row::Node { child: Some(_), tag, .. } if tag == "flows"));
+    assert!(
+        matches!(&rows[2], Row::Node { child: None, .. }),
+        "listFlows has no flow: {:?}",
+        rows[2]
+    );
+    // Which: `http flows --json`'s targets, once; no `http entries <c>`.
+    assert_eq!(flows_calls(&f), [args(&["http", "flows", "--json"])]);
+    assert!(entries_calls(&f).is_empty());
+}
+
+#[test]
+fn a_flow_just_imported_is_where_the_panel_opens_in_flows() {
+    let (mut k, f) = fake_http();
+    on_version(&mut k, &f, "kludge 8.9.0");
+    assert_eq!(k.flows_index(), Some(FLOWS_AT));
+    k.jump_to_flow("flows".into(), "nightly-sync".into());
+    // None while Flows is not listed; then Flows, the flow's row.
+    assert_eq!(k.take_jump(), None);
+    flows_section(&mut k);
+    assert_eq!(k.take_jump(), Some((vec![FLOWS_AT], 1)));
+    assert_eq!(k.take_jump(), None, "once");
+    // An import (or a delete) lists Flows again.
+    let before = flows_calls(&f).len();
+    k.reload_http();
+    flows_section(&mut k);
+    assert_eq!(flows_calls(&f).len(), before + 1);
+}
+
+#[test]
+fn ctrl_backspace_twice_on_a_flow_in_flows_deletes_it_with_http_flows_delete() {
+    use crate::sources::env::KeyEditor;
+    let (mut k, f) = fake_http();
+    on_version(&mut k, &f, "kludge 8.9.0");
+    let rows = flows_section(&mut k);
+    let id = id_of(&rows[0]);
+    assert_eq!(
+        k.delete_key(id, &waker()).as_deref(),
+        Some("Ctrl+Backspace again within 3 s to delete flow 5678")
+    );
+    assert_eq!(k.delete_key(id, &waker()).as_deref(), Some("deleting…"));
+    assert_eq!(status_starting(&mut k, "deleted"), "deleted flow 5678");
+    assert!(calls(&f).contains(&args(&[
+        "http", "flows", "delete", "flows", "5678", "--json"
+    ])));
+    assert!(
+        !calls(&f)
+            .iter()
+            .any(|c| c.len() > 2 && c[..3] == ["http", "entries", "delete"])
+    );
+    // Flows lists again.
+    let before = flows_calls(&f).iter().filter(|c| c[2] == "--json").count();
+    flows_section(&mut k);
+    let after = flows_calls(&f).iter().filter(|c| c[2] == "--json").count();
+    assert_eq!(after, before + 1);
+}
+
+#[test]
+fn before_kludge_8_9_flows_says_what_it_needs_and_collections_are_as_before() {
+    let (mut k, f) = fake_http();
+    on_version(&mut k, &f, "kludge 8.1.0");
+    assert_eq!(
+        hint_of(&k.rows_at(&[], 0, "")[FLOWS_AT]),
+        "Flows needs Kludge 8.9.0 (this is 8.1.0); a request's flows are under it in Collections"
+    );
+    settle(&mut k, &[FLOWS_AT], "", |_| true);
+    let rows = k.rows_at(&[FLOWS_AT], 0, "");
+    assert_eq!(
+        texts(&rows),
+        [
+            "(Flows needs Kludge 8.9.0 (this is 8.1.0); a request's flows are under it in Collections)"
+        ]
+    );
+    // Collections as 3.26.0: every request of a collection with flows is
+    // a level, asked with `http entries`.
+    let rows = flows_level(&mut k);
+    assert!(
+        rows.iter()
+            .all(|r| matches!(r, Row::Node { child: Some(_), .. }))
+    );
+    assert!(flows_calls(&f).is_empty(), "no `http flows` before 8.9.0");
+    assert_eq!(
+        entries_calls(&f),
+        [args(&["http", "entries", "flows", "--json"])]
+    );
+    // Not listed: an import's jump stays on the request (`form_imported`
+    // asks `flows_ok` first).
+    assert_eq!(k.flows_ok(), Some(false));
 }
 
 #[test]
@@ -3476,4 +3734,28 @@ fn live_flows_on_a_scratch_kludge() {
             "{name}: never the curl's token: {text}"
         );
     }
+    // 3.37.0 (Kludge 8.9.0): HTTP › Flows lists both, each filling both
+    // requests; a flow's level asks which.
+    if k.flows_ok() != Some(true) {
+        eprintln!("this Kludge has no Flows section: the Flows half is skipped");
+        return;
+    }
+    let rows = wait(&mut k, &[FLOWS_AT]);
+    let mut got = texts(&rows);
+    got.sort();
+    assert_eq!(
+        got,
+        [
+            "1111aaaa2222bbbb3333cccc_4444dddd5555eeee6666ffff · cfaas · 1111aaaa2222bbbb3333cccc_4444dddd5555eeee6666ffff",
+            "aaaa1111bbbb2222cccc3333_dddd4444eeee5555ffff6666 · cfaas · aaaa1111bbbb2222cccc3333_dddd4444eeee5555ffff6666"
+        ]
+    );
+    let Action::Descend(c) = k.activate(&rows[0]) else {
+        panic!("two targets: a level {:?}", rows[0])
+    };
+    let targets = wait(&mut k, &[FLOWS_AT, c]);
+    assert_eq!(
+        texts(&targets),
+        ["cfaas/executeflow", "cfaas/previewWorkflow"]
+    );
 }
