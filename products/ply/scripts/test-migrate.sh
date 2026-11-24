@@ -14,6 +14,8 @@
 #   5. the scratch plyd is stopped with `ply daemon stop --force` on the
 #      scratch socket, and `ps` shows no scratch plyd left.
 #
+# macOS and Linux; the Plyterm.app and signing checks are macOS's.
+#
 # Never a bare `ply`, never the user's socket: every ply command here
 # runs with the scratch XDG_RUNTIME_DIR. SKIP_BUILD=1 reuses target/debug.
 set -euo pipefail
@@ -63,10 +65,23 @@ SOCK="$XDG_RUNTIME_DIR/ply/sock"
 APPS_BEFORE="$(stat -f %m /Applications/Plyterm.app 2>/dev/null || echo none)"
 
 # The scratch daemon's pid, and every scratch plyd still alive (any plyd
-# whose binary is under $T: only this script starts those).
+# whose binary is under $T: only this script starts those). Linux's `ps`
+# names only the command, so its binary is read from /proc.
 PLYD_PID=""
 scratch_plyds() {
-    ps -axo pid=,comm= | awk -v t="$T/" 'index($2, t) == 1 && $2 ~ /\/plyd$/ {print $1}'
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+        ps -axo pid=,comm= | awk -v t="$T/" 'index($2, t) == 1 && $2 ~ /\/plyd$/ {print $1}'
+        return
+    fi
+    local p exe
+    for p in $(pgrep -x plyd || true); do
+        exe="$(readlink "/proc/$p/exe" 2>/dev/null || true)"
+        [[ "$exe" == "$T/"*/plyd* ]] && echo "$p"
+    done
+    return 0
+}
+inode_of() {
+    if [[ "$(uname -s)" == "Darwin" ]]; then stat -f %i "$1"; else stat -c %i "$1"; fi
 }
 no_scratch_plyds() { [[ -z "$(scratch_plyds)" ]]; }
 
@@ -163,7 +178,13 @@ OLD_ACCOUNT="$(json_str account <<<"$st")"
 pass "plyd $PLYD_PID serves zsh $SHELL_PID from $OLD (account $OLD_ACCOUNT, test keystore)"
 
 # What a rollback has to give back: the installed binaries, by hash.
-bin_hashes() { (cd "$BIN" && shasum -a 256 ply plyd ply-ai); }
+bin_hashes() {
+    if command -v shasum >/dev/null; then
+        (cd "$BIN" && shasum -a 256 ply plyd ply-ai)
+    else
+        (cd "$BIN" && sha256sum ply plyd ply-ai)
+    fi
+}
 HASHES="$(bin_hashes)"
 
 assert_back_as_before() {   # assert_back_as_before <label>
@@ -240,13 +261,20 @@ all="$("$BIN/ply" daemon shells --json)"
 pass "ply daemon shells --before $((MIGRATED_AT + 1)): $N_SHELLS (of $(json_num count <<<"$all") live)"
 APPS_AFTER="$(stat -f %m /Applications/Plyterm.app 2>/dev/null || echo none)"
 [[ "$APPS_AFTER" == "$APPS_BEFORE" ]] || fail "/Applications/Plyterm.app changed"
-if [[ -d "$REPO_ROOT/assets" && -f "$REPO_ROOT/assets/plyterm.icns" ]]; then
+if [[ "$(uname -s)" == "Darwin" && -d "$REPO_ROOT/assets" && -f "$REPO_ROOT/assets/plyterm.icns" ]]; then
     [[ -d "$HOME/Applications/Plyterm.app" ]] || fail "no Plyterm.app in the scratch ~/Applications"
     [[ "$(codesign -dv "$HOME/Applications/Plyterm.app" 2>&1)" == *Signature=adhoc* ]] \
         || fail "the scratch Plyterm.app isn't signed ad hoc"
     pass "Plyterm.app went to the scratch ~/Applications, signed ad hoc; /Applications untouched"
 fi
-[[ "$(codesign -dv "$BIN/plyd" 2>&1)" == *Signature=adhoc* ]] || fail "plyd isn't signed ad hoc"
+if [[ "$(uname -s)" == "Darwin" ]]; then
+    [[ "$(codesign -dv "$BIN/plyd" 2>&1)" == *Signature=adhoc* ]] || fail "plyd isn't signed ad hoc"
+else
+    [[ -f "$HOME/.local/share/applications/plyterm.desktop" ]] || fail "no plyterm.desktop in the scratch ~/.local/share"
+    grep -qx "Exec=$BIN/ply -f" "$HOME/.local/share/applications/plyterm.desktop" \
+        || fail "plyterm.desktop doesn't run $BIN/ply"
+    pass "plyterm.desktop went to the scratch ~/.local/share/applications, Exec=$BIN/ply -f"
+fi
 
 step "3b. a cold start reads the state from $NEW"
 "$BIN/ply" daemon stop --force
@@ -262,13 +290,13 @@ st="$(store_json)"
 pass "plyd $PLYD_PID opened $NEW/state.db with its key and brought session mig back"
 
 step "4. --migrate again is an upgrade"
-inode="$(stat -f %i "$NEW")"
+inode="$(inode_of "$NEW")"
 if ! PLY_SKIP_MACAPP=1 install_sh --migrate >"$T/m4.log" 2>&1; then
     cat "$T/m4.log"
     fail "a second --migrate failed"
 fi
 grep -q 'already' "$T/m4.log" || { cat "$T/m4.log"; fail "the second --migrate didn't see the move was done"; }
-[[ -L "$OLD" && "$(stat -f %i "$NEW")" == "$inode" ]] || fail "the second --migrate moved something"
+[[ -L "$OLD" && "$(inode_of "$NEW")" == "$inode" ]] || fail "the second --migrate moved something"
 pass "nothing moved; it upgraded"
 
 step "5. stop the scratch plyd"

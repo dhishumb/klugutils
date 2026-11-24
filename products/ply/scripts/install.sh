@@ -27,6 +27,15 @@
 #             KLUG_MIGRATE_FAIL_AFTER=rename|install fails on purpose,
 #             for tests.
 #
+# On Linux, a running plyd that can't switch builds in place (older than
+# 2.0.0, or already running something older than the last install) makes
+# --upgrade and --migrate stop before anything is installed, and exit 75:
+# there is no window to hold back for, and the first new `ply` to meet that
+# daemon would replace it, ending every shell. It says how many shells it
+# holds and how to restart it when you're ready (klug reports the product
+# as waiting). The Linux install also puts plyterm.desktop and the icon in
+# ~/.local/share, so launchers list Plyterm.
+#
 # Either way, an install never ends a running shell. The daemon (plyd)
 # owns every shell, so if plyd is unchanged only the plyterm window is
 # relaunched on the new build and every shell keeps running. If plyd
@@ -163,21 +172,55 @@ plyd_pids() {
         return 0
     fi
     for pid in $all; do
-        [[ "$(ps -o comm= -p "$pid" 2>/dev/null || true)" == "$BIN_DIR/plyd" ]] && printf '%s\n' "$pid"
+        runs_installed_plyd "$pid" && printf '%s\n' "$pid"
     done
     return 0
+}
+
+# The file process $1 was started from. macOS `ps -o comm=` is the path it
+# was launched by. Linux's is only the name, so the kernel's link is read
+# instead; it says `<path> (deleted)` once an install has replaced the
+# file under a running daemon, which is still the binary it started from.
+exe_of() {
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+        ps -o comm= -p "$1" 2>/dev/null || true
+    else
+        local exe
+        exe="$(readlink "/proc/$1/exe" 2>/dev/null || true)"
+        printf '%s\n' "${exe% (deleted)}"
+    fi
+}
+
+# Is process $1 a plyd started from $BIN_DIR/plyd? Linux's link is the
+# resolved path, so $BIN_DIR is resolved too.
+runs_installed_plyd() {
+    local exe want="$BIN_DIR/plyd"
+    exe="$(exe_of "$1")"
+    if [[ "$(uname -s)" != "Darwin" && -d "$BIN_DIR" ]]; then
+        want="$(cd -P "$BIN_DIR" && pwd)/plyd"
+    fi
+    [[ -n "$exe" && "$exe" == "$want" ]]
 }
 
 # The daemons running the installed binary, one pid per line. Only these
 # are ever swapped: a leftover test plyd from `target/debug` (integration
 # tests spawn them) must not make the user's one look like one of several.
 installed_daemons() {
-    local pid exe
+    local pid
     for pid in $(plyd_pids); do
-        exe="$(ps -o comm= -p "$pid" 2>/dev/null || true)"
-        [[ "$exe" == "$BIN_DIR/plyd" ]] && printf '%s\n' "$pid"
+        runs_installed_plyd "$pid" && printf '%s\n' "$pid"
     done
     return 0
+}
+
+# sha256 of a file, in hex: shasum where there is one (macOS, most Linux),
+# else coreutils' sha256sum (Arch puts shasum off the default PATH).
+sha256_of() {
+    if command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1" 2>/dev/null | awk '{print $1}'
+    elif command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" 2>/dev/null | awk '{print $1}'
+    fi
 }
 
 # The processes plyd started, by pid: every pane's shell (or command).
@@ -274,7 +317,11 @@ run_with_timeout() {
 # cold start open the state. A build that can't read it isn't swapped in.
 check_new_build_key() {
     local out
-    info "checking the new plyd can read the session state's key (macOS may ask once: Always Allow)…"
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+        info "checking the new plyd can read the session state's key (macOS may ask once: Always Allow)…"
+    else
+        info "checking the new plyd can read the session state's key…"
+    fi
     if out="$(run_with_timeout 120 "$BIN_DIR/plyd" --check-key)"; then
         ok "$out"
         return 0
@@ -282,6 +329,48 @@ check_new_build_key() {
     warn "the new plyd can't read the session state's key: ${out#plyd: }"
     warn "the daemon was left on the old build, with every shell, layout and the state as they were"
     return 1
+}
+
+# A 2.x daemon keeps its state in plaintext, `state.redb`; the first 3.x
+# image to open it migrates it into the encrypted `state.db` and removes
+# it. A swap onto such a build keeps a 0600 copy aside first, and a swap
+# back puts it back (with the new `state.db` moved aside): the old build
+# then reads the layouts it wrote, rather than starting each adopted
+# shell in a tab of its own. The copy goes once the new build is kept.
+# The folder is plyd's: PLY_STATE_DIR, else $XDG_DATA_HOME/ply, else ply's.
+LEGACY_KEPT=""
+legacy_state_dir() {
+    if [[ -n "${PLY_STATE_DIR:-}" ]]; then
+        printf '%s\n' "$PLY_STATE_DIR"
+    elif [[ -n "${XDG_DATA_HOME:-}" ]]; then
+        printf '%s\n' "$XDG_DATA_HOME/ply"
+    else
+        printf '%s\n' "$PLY_HOME_DIR"
+    fi
+}
+keep_legacy_state() {
+    local d
+    d="$(legacy_state_dir)"
+    [[ -f "$d/state.redb" && ! -e "$d/state.db" ]] || return 0
+    if (umask 077 && cp -p "$d/state.redb" "$d/state.redb.pre-swap"); then
+        LEGACY_KEPT="state.redb.pre-swap"
+        info "kept a copy of the plaintext session state for a switch back ($d/state.redb.pre-swap)"
+    fi
+}
+restore_legacy_state() {
+    local d f
+    [[ -n "$LEGACY_KEPT" ]] || return 0
+    d="$(legacy_state_dir)"
+    [[ -f "$d/$LEGACY_KEPT" ]] || return 0
+    for f in state.db state.db-wal state.db-shm; do
+        [[ -e "$d/$f" ]] && mv -f "$d/$f" "$d/$f.rolled-back"
+    done
+    mv -f "$d/$LEGACY_KEPT" "$d/state.redb" && LEGACY_KEPT=""
+}
+drop_legacy_state() {
+    [[ -n "$LEGACY_KEPT" ]] || return 0
+    rm -f "$(legacy_state_dir)/$LEGACY_KEPT"
+    LEGACY_KEPT=""
 }
 
 # `pid` runs the installed build (it swapped, or the build it runs was
@@ -323,6 +412,7 @@ swap_back() {
         return 1
     fi
     rm -f "$dir/swap-status"
+    restore_legacy_state
     kill -USR1 "$pid" 2>/dev/null || return 1
     while [[ ! -s "$dir/swap-status" && "$i" -lt 150 ]]; do
         sleep 0.1
@@ -366,8 +456,9 @@ hot_swap_daemon() {
     fi
     dir="$(ply_runtime_dir)"
     rm -f "$dir/swap-status"
+    keep_legacy_state
     info "switching the running daemon (pid $pid) to the new build in place…"
-    kill -USR1 "$pid" 2>/dev/null || return 1
+    kill -USR1 "$pid" 2>/dev/null || { drop_legacy_state; return 1; }
     # The new image writes `ok <version>` once every pane is adopted; the
     # old one writes `failed <why>` if it refused and is still serving.
     while [[ ! -s "$dir/swap-status" && "$i" -lt 150 ]]; do
@@ -395,9 +486,11 @@ hot_swap_daemon() {
                 fi
                 warn "nothing is being saved until  ply store unlock"
             fi
+            [[ "$MODE" == "migrate" ]] || drop_legacy_state
             return 0
             ;;
         failed\ *)
+            drop_legacy_state
             warn "the daemon declined the switch: ${status#failed }"
             warn "it is still running the old build, with every shell"
             return 1
@@ -460,6 +553,50 @@ for b in "${BINS[@]}"; do
         exit 1
     fi
 done
+
+# 1a. Linux: wait for a daemon that can't switch builds in place.
+#
+# On macOS an install goes ahead and holds the window back until `restart
+# now`. Linux has no window the installer relaunches, and the first new
+# `ply` to meet the old daemon (a window opened from the launcher, a `ply`
+# in a shell) would replace it at a moment nobody chose, ending every
+# shell. So nothing is installed and nothing is stopped: the user restarts
+# the daemon when ready, then runs this again. Exit 75 (EX_TEMPFAIL): klug
+# reports the product as waiting and goes on with the others.
+# PLY_NO_RELAUNCH=1 installs anyway, as on macOS.
+WAIT_FOR_RESTART=75
+linux_wait_for_unswappable_daemon() {
+    [[ "$(uname -s)" == "Linux" && -z "${PLY_NO_RELAUNCH:-}" ]] || return 0
+    [[ "$MODE" == "upgrade" || "$MODE" == "migrate" || "$MODE" == "full" ]] || return 0
+    local running n pid p why="" shells count
+    running="$(installed_daemons)"
+    [[ -n "$running" ]] || return 0
+    n="$(printf '%s\n' "$running" | wc -l | tr -d ' ')"
+    pid="$(printf '%s\n' "$running" | head -1)"
+    if [[ "$n" != "1" ]]; then
+        why="$n daemons run $BIN_DIR/plyd"
+    elif [[ -z "$PREV_PLYD_VERSION" ]]; then
+        why="its version isn't known ($PLYD_VERSION_FILE is missing)"
+    elif ! version_ge "$PREV_PLYD_VERSION" "$HOTSWAP_SINCE"; then
+        why="plyd $PREV_PLYD_VERSION predates switching in place ($HOTSWAP_SINCE)"
+    elif grep -qx "$pid" "$STALE_DAEMONS" 2>/dev/null; then
+        why="it runs a build older than the last install"
+    fi
+    [[ -n "$why" ]] || return 0
+    count=0
+    for p in $running; do
+        shells="$(daemon_children "$p" | wc -l | tr -d ' ')"
+        count=$((count + shells))
+    done
+    echo
+    warn "plyd $(printf '%s\n' "$running" | tr '\n' ' ' | sed 's/ $//') holds $count shell$([[ "$count" == 1 ]] || echo s); they end when it restarts, and it can't switch to the new build in place: $why"
+    warn "nothing was installed and nothing was stopped; every shell is still running"
+    echo "  When you're ready: type \`restart now\` in plyterm's palette (Super+;), or"
+    echo "  run \`kill -TERM $pid\` (sessions, tabs, layout and scrollback come back;"
+    echo "  the shells don't). Then run this again."
+    exit "$WAIT_FOR_RESTART"
+}
+linux_wait_for_unswappable_daemon
 
 # 1b. --migrate: move ~/.ply to ~/.klugutils/data/ply under a running plyd.
 #
@@ -727,7 +864,7 @@ fi
 # a changed daemon is what makes the relaunch below hold back.
 binary_changed() {
     local src="$1" sidecar="$2" new old
-    new="$(shasum -a 256 "$src" 2>/dev/null | awk '{print $1}')" || return 0
+    new="$(sha256_of "$src")" || return 0
     [[ -n "$new" && -r "$sidecar" ]] || return 0
     old="$(cat "$sidecar" 2>/dev/null)" || return 0
     [[ "$new" != "$old" ]]
@@ -750,8 +887,7 @@ for b in "${BINS[@]}"; do
         cp -p "$BIN_DIR/$b" "$BIN_DIR/.$b.prev" 2>/dev/null || rm -f "$BIN_DIR/.$b.prev"
     fi
     install -m 755 "$SOURCE_DIR/$b" "$BIN_DIR/$b"
-    if hash="$(shasum -a 256 "$SOURCE_DIR/$b" 2>/dev/null | awk '{print $1}')" \
-        && [[ -n "$hash" ]]; then
+    if hash="$(sha256_of "$SOURCE_DIR/$b")" && [[ -n "$hash" ]]; then
         printf '%s\n' "$hash" > "$sidecar" || rm -f "$sidecar"
     else
         rm -f "$sidecar"
@@ -1024,6 +1160,27 @@ maybe_install_macapp() {
     fi
 }
 
+# 2c. Linux: a desktop entry and the icon, so app launchers (and Pluck's)
+# list Plyterm. Refreshed on every install, like the Mac's .app; Exec is
+# the installed path, since a launcher's PATH may not have $BIN_DIR.
+maybe_install_desktop_entry() {
+    if [[ "$(uname -s)" == "Darwin" ]]; then return; fi
+    local data="${XDG_DATA_HOME:-$HOME/.local/share}" src="$REPO_ROOT/assets/plyterm.desktop"
+    if [[ ! -f "$src" ]]; then
+        [[ -f "${SOURCE_DIR:-}/plyterm.desktop" ]] || return 0
+        src="$SOURCE_DIR/plyterm.desktop"
+    fi
+    mkdir -p "$data/applications" "$data/icons/hicolor/256x256/apps" "$data/icons/hicolor/scalable/apps"
+    sed -e "s|^Exec=ply |Exec=$BIN_DIR/ply |" -e "s|^TryExec=ply\$|TryExec=$BIN_DIR/ply|" \
+        "$src" > "$data/applications/plyterm.desktop.tmp" \
+        && mv -f "$data/applications/plyterm.desktop.tmp" "$data/applications/plyterm.desktop"
+    [[ -f "$REPO_ROOT/assets/plyterm-256.png" ]] \
+        && cp -f "$REPO_ROOT/assets/plyterm-256.png" "$data/icons/hicolor/256x256/apps/plyterm.png"
+    [[ -f "$REPO_ROOT/assets/plyterm.svg" ]] \
+        && cp -f "$REPO_ROOT/assets/plyterm.svg" "$data/icons/hicolor/scalable/apps/plyterm.svg"
+    ok "installed $data/applications/plyterm.desktop (app launchers list Plyterm)"
+}
+
 # Put a running plyterm on the new build without ending a shell. plyd
 # owns every PTY, so restarting it ends every shell; the window (`ply`)
 # can restart freely, and the new one reattaches to the same daemon.
@@ -1047,7 +1204,6 @@ maybe_install_macapp() {
 # real icon. The helper's `-a` is `ply_pids`'s: the window can be its
 # ancestor, and macOS pkill would spare it.
 relaunch_running_app() {
-    if [[ "$(uname -s)" != "Darwin" ]]; then return; fi
     if [[ -n "${PLY_NO_RELAUNCH:-}" ]]; then return; fi
     if [[ "$SCRATCH" == "1" ]]; then
         # The windows on this Mac are the user's whatever HOME says: a
@@ -1076,6 +1232,15 @@ relaunch_running_app() {
     elif [[ "$rc" == "2" ]]; then
         return   # rolled back: the window is already on the build it had
     fi
+    if [[ -s "$STALE_DAEMONS" && "$(uname -s)" != "Darwin" ]]; then
+        echo
+        bold "The daemon changed; the running one was left alone, and so was every shell."
+        echo "  Shells keep running on the old build until you restart. When you're ready,"
+        echo "  type \`restart now\` in plyterm's palette (Super+;): every shell ends, and"
+        echo "  sessions, tabs, layout and scrollback come back. Opening a new plyterm"
+        echo "  window replaces the daemon the same way, so open one only when you're ready."
+        return
+    fi
     if [[ -s "$STALE_DAEMONS" ]]; then
         echo
         bold "The daemon changed; the running one was left alone, and so was every shell."
@@ -1100,6 +1265,22 @@ relaunch_running_app() {
     fi
     if [[ "$gui" == "0" ]]; then
         return   # only the daemon is running; the next window is the new one
+    fi
+    if [[ "$(uname -s)" != "Darwin" ]]; then
+        # No app to reopen: however the user starts plyterm (a launcher, a
+        # window manager's key, a script of their own) is theirs. The
+        # windows are left as they are and say so themselves if they lost
+        # the daemon (one from another protocol can't reattach).
+        echo
+        bold "plyterm's open windows are still on the old build."
+        if [[ "$swapped" == "1" ]]; then
+            echo "  The daemon switched to the new build in place, so every shell keeps running."
+        else
+            echo "  The daemon is unchanged, so every shell keeps running."
+        fi
+        echo "  Close each window and open plyterm again when convenient: the new window"
+        echo "  reattaches to the same sessions. (Windows: pid $(ply_pids | tr '\n' ' ' | sed 's/ $//').)"
+        return
     fi
     local app=""
     for cand in "$APP_DIR/Plyterm.app" "/Applications/Plyterm.app" "$HOME/Applications/Plyterm.app"; do
@@ -1136,6 +1317,7 @@ relaunch_running_app() {
 # folder) and checks decide whether the move stays.
 if [[ "$MODE" == "upgrade" || "$MODE" == "migrate" ]]; then
     maybe_install_macapp
+    maybe_install_desktop_entry
     case ":${PATH}:" in
         *":${BIN_DIR}:"*) ;;
         *)
@@ -1147,6 +1329,7 @@ if [[ "$MODE" == "upgrade" || "$MODE" == "migrate" ]]; then
     echo
     if [[ "$MODE" == "migrate" ]]; then
         migrate_switch_and_check
+        drop_legacy_state
         MIGRATE_DONE=1
         trap - EXIT
         bold "ply migrated: its folder is now $NEW_DIR"
@@ -1232,8 +1415,10 @@ EOF
     ok "wrote default config to $CONFIG_FILE"
 fi
 
-# 4b. Build & install Plyterm.app (macOS only — silently no-ops elsewhere).
+# 4b. Build & install Plyterm.app (macOS only — silently no-ops elsewhere),
+# or the desktop entry (Linux).
 maybe_install_macapp
+maybe_install_desktop_entry
 
 # 5. Tell the user what to do next.
 echo
@@ -1267,7 +1452,8 @@ Next steps:
 
 Layout under $CONFIG_DIR:
   config.toml          live config (theme/font reload live; keys on relaunch)
-  state.db             sessions, encrypted (key in the login keychain; ply store status)
+  state.db             sessions, encrypted (key in the login keychain, or the Secret Service
+                       on Linux; ply store status)
   shell/               zsh integration shim (written by the daemon)
   run/                 AI sidecar context + keymap files (transient)
   ai_history/          per-session JSONL chat logs (created on use)

@@ -944,6 +944,51 @@ pub struct FinderOverlay<'a> {
     pub preview: Option<&'a str>,
 }
 
+/// A surface on `window` and an adapter that can draw to it, from
+/// `backends` only; `None` when they have no surface or adapter for it.
+async fn gpu_adapter(
+    window: &Arc<Window>,
+    backends: Backends,
+) -> Option<(wgpu::Surface<'static>, wgpu::Adapter)> {
+    let instance = Instance::new(InstanceDescriptor {
+        backends,
+        ..Default::default()
+    });
+    // With no driver for any of `backends` (no Vulkan ICD at all), there
+    // is no surface either: that is "none here", not a failure.
+    let surface = match instance.create_surface(window.clone()) {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::warn!(?backends, error = %e, "no surface");
+            return None;
+        }
+    };
+    let adapter = instance
+        .request_adapter(&RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: Some(&surface),
+            force_fallback_adapter: false,
+        })
+        .await;
+    adapter.map(|a| (surface, a))
+}
+
+/// BGRA as before wherever the surface offers it (Vulkan, Metal); RGBA
+/// where only that is offered (some OpenGL drivers). sRGB-encoded unless
+/// `PLY_SURFACE=plain` asked for no conversion. The shaders write the
+/// same values into either order; wgpu swizzles.
+fn pick_surface_format(offered: &[TextureFormat], plain: bool) -> TextureFormat {
+    let wanted: [TextureFormat; 2] = if plain {
+        [TextureFormat::Bgra8Unorm, TextureFormat::Rgba8Unorm]
+    } else {
+        [TextureFormat::Bgra8UnormSrgb, TextureFormat::Rgba8UnormSrgb]
+    };
+    wanted
+        .into_iter()
+        .find(|f| offered.contains(f))
+        .unwrap_or(wanted[0])
+}
+
 impl Renderer {
     pub async fn new(
         window: Arc<Window>,
@@ -962,22 +1007,22 @@ impl Renderer {
         let line_height = logical_line_height * scale_factor;
         let padding = PADDING_LOGICAL * scale_factor;
 
-        let instance = Instance::new(InstanceDescriptor {
-            backends: Backends::PRIMARY,
-            ..Default::default()
-        });
-        let surface = instance
-            .create_surface(window.clone())
-            .context("create surface")?;
-
-        let adapter = instance
-            .request_adapter(&RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: Some(&surface),
-                force_fallback_adapter: false,
-            })
-            .await
-            .context("no compatible adapter")?;
+        // Vulkan, Metal or DX12 first (`WGPU_BACKEND` overrides, e.g.
+        // `gl` to try the fallback on purpose). A Linux box without a
+        // Vulkan driver (an old GPU, a VM, a bare X server) still has
+        // OpenGL: try that before giving up.
+        let first = wgpu::util::backend_bits_from_env().unwrap_or(Backends::PRIMARY);
+        let (surface, adapter) = match gpu_adapter(&window, first).await {
+            Some(found) => found,
+            None if cfg!(target_os = "linux") && first != Backends::GL => {
+                tracing::warn!(backends = ?first, "no GPU adapter; falling back to OpenGL");
+                gpu_adapter(&window, Backends::GL)
+                    .await
+                    .context("no compatible adapter (no Vulkan, and no OpenGL)")?
+            }
+            None => anyhow::bail!("no compatible adapter"),
+        };
+        tracing::info!(backend = ?adapter.get_info().backend, gpu = %adapter.get_info().name, "renderer");
 
         let (device, queue) = adapter
             .request_device(
@@ -1006,15 +1051,11 @@ impl Renderer {
             .map(|v| v.to_ascii_lowercase())
             .map(|v| v == "plain" || v == "linear" || v == "unorm")
             .unwrap_or(false);
-        let surface_format = if plain_surface {
-            TextureFormat::Bgra8Unorm
-        } else {
-            TextureFormat::Bgra8UnormSrgb
-        };
+        let caps = surface.get_capabilities(&adapter);
+        let surface_format = pick_surface_format(&caps.formats, plain_surface);
         // Pick a composite alpha mode the surface actually offers. We prefer
         // PreMultiplied for transparency; if not advertised, fall back to
         // Opaque (which silently disables transparency on this platform).
-        let caps = surface.get_capabilities(&adapter);
         let alpha_mode = if theme.bg_opacity < 1.0
             && caps
                 .alpha_modes
@@ -5935,6 +5976,21 @@ fn push_underline(
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_surface_format_is_bgra_where_offered_and_rgba_where_only_that_is() {
+        use TextureFormat::*;
+        // Vulkan and Metal: what ply always used.
+        let vk = [Bgra8UnormSrgb, Bgra8Unorm, Rgba8UnormSrgb, Rgba8Unorm];
+        assert_eq!(pick_surface_format(&vk, false), Bgra8UnormSrgb);
+        assert_eq!(pick_surface_format(&vk, true), Bgra8Unorm);
+        // An OpenGL surface with RGBA only.
+        let gl = [Rgba8Unorm, Rgba8UnormSrgb];
+        assert_eq!(pick_surface_format(&gl, false), Rgba8UnormSrgb);
+        assert_eq!(pick_surface_format(&gl, true), Rgba8Unorm);
+        // Nothing known offered: the old choice, for wgpu to refuse loudly.
+        assert_eq!(pick_surface_format(&[Rgba16Float], false), Bgra8UnormSrgb);
+    }
+
     /// The font each glyph of `text` lands on, per style, shaped the way
     /// rows are (`Shaping::Advanced` so fallback runs per glyph).
     fn glyph_fonts(fs: &mut FontSystem, family: &str, text: &str) -> Vec<(char, fontdb::ID)> {
@@ -6132,7 +6188,13 @@ mod tests {
         assert_eq!(drawn, 12);
     }
 
+    /// A monospace family the platform ships: Menlo on macOS, DejaVu Sans
+    /// Mono on Linux (nearly every desktop has it; Menlo, asked for there,
+    /// fell back to a proportional sans and four tests failed on it).
+    #[cfg(target_os = "macos")]
     const SNAP_FAMILY: &str = "Menlo";
+    #[cfg(not(target_os = "macos"))]
+    const SNAP_FAMILY: &str = "DejaVu Sans Mono";
     const SNAP_FONT: f32 = 26.0;
     const SNAP_LINE: f32 = 32.0;
 

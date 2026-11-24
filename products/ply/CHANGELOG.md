@@ -6,6 +6,65 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [3.14.0] — 2026-11-24
+
+Linux, so plyterm runs on the klugutils Linux box as it does on the Mac.
+
+### Added
+
+- **The primary selection (X11).** A mouse selection was copied to the
+  clipboard only, so a middle click in another X program pasted
+  whatever was selected before, and a middle click in plyterm did
+  nothing. A selection is now also the primary selection, and a middle
+  click that the pane doesn't take (no mouse mode in the program, or
+  Shift held) pastes the primary selection, bracketed when the program
+  asked for that, as every X terminal does.
+- **An OpenGL fallback.** The window needed a Vulkan driver on Linux and
+  closed with "no compatible adapter" without one (an old GPU, a VM, a
+  bare X server). It now tries OpenGL before giving up, says so in its
+  log, and takes the RGBA surface format where that is all the driver
+  offers. `WGPU_BACKEND=gl` picks OpenGL on purpose.
+- **A desktop entry.** On Linux the installer puts `plyterm.desktop` (and
+  the icon) in `~/.local/share`, so app launchers list Plyterm. It runs
+  the installed `ply -f`: a launcher's output is often a file or a pipe,
+  which a bare `ply` takes for a script.
+
+### Changed
+
+- **Linux upgrades switch the daemon in place.** On Linux, `install.sh
+  --upgrade` installed the binaries and never touched the running plyd:
+  the hot-swap and the window relaunch were macOS-only, and the check
+  for "the daemon runs the installed binary" read `ps -o comm=`, which on
+  Linux is only the name, so it never matched. The next window then met
+  an old daemon. The installer now reads `/proc/<pid>/exe` (which says
+  `(deleted)` once the file was replaced) and swaps a running daemon in
+  place on Linux too: same pid, every shell kept. The windows are left
+  open (a window manager's key or a launcher opened them, not the
+  installer) and it says which to reopen. `--migrate` uses the same
+  check, so it no longer moves the folder past a daemon it can't see.
+  Hashes use `sha256sum` where there is no `shasum` (Arch).
+- **A 2.x daemon is taken over.** Proven on scratch from a 2.1.0 plyd
+  (`scripts/test-adopt-old.sh`): `--upgrade` and `--migrate` swap it in
+  place, the shells live, and its plaintext `state.redb` becomes the
+  encrypted `state.db` with the key in the Secret Service. A copy of
+  `state.redb` is kept aside during the switch and put back if the
+  installer switches back, so the old build gets its layouts back
+  instead of a tab per shell; it goes once the new build is kept.
+- **A daemon that can't switch in place waits (Linux).** One older than
+  2.0.0, one still running a build older than the last install, or
+  several: `--upgrade` and `--migrate` install nothing, stop nothing,
+  say how many shells it holds and how to restart it when ready, and
+  exit 75, which klug reports as waiting. On macOS the install goes
+  ahead and holds the window back, as before. `PLY_NO_RELAUNCH=1`
+  installs anyway.
+- **Secret Service writes time out.** Storing a new state key waited
+  for as long as gnome-keyring took; a locked collection waits on its
+  unlock prompt, and plyd writes the key at start, where on a hot-swap
+  every adopted shell waits behind it. After 5 s it now gives up with
+  "the Secret Service didn't answer" and runs without persistence (the
+  installer then switches back), and writes no key file: the file is
+  only for a machine with no Secret Service at all.
+
 ## [3.13.0] — 2026-11-24
 
 ### Changed

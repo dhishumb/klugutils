@@ -2004,7 +2004,16 @@ impl ApplicationHandler<UserEvent> for App {
                     ElementState::Pressed => {
                         let px = state.cursor_px.x as f32;
                         let py = state.cursor_px.y as f32;
-                        state.report_mouse_press(button, px, py);
+                        let reported = state.report_mouse_press(button, px, py);
+                        // X11's middle click: a press the pane didn't
+                        // take (no mouse mode, or Shift held) pastes the
+                        // primary selection, as every X terminal does.
+                        #[cfg(target_os = "linux")]
+                        if !reported && matches!(wbutton, WMouseButton::Middle) {
+                            state.paste_primary();
+                        }
+                        #[cfg(not(target_os = "linux"))]
+                        let _ = reported;
                     }
                     ElementState::Released => {
                         state.report_mouse_release(button);
@@ -5365,6 +5374,30 @@ impl State {
     }
 
     fn paste_from_clipboard(&mut self) {
+        let Some(cb) = self.clipboard.as_mut() else {
+            return;
+        };
+        match cb.get_text() {
+            Ok(t) => self.paste_text(t),
+            Err(e) => tracing::warn!(error = %e, "clipboard get failed"),
+        }
+    }
+
+    /// The X11 primary selection (what was last selected, anywhere),
+    /// pasted by a middle click.
+    #[cfg(target_os = "linux")]
+    fn paste_primary(&mut self) {
+        use arboard::{GetExtLinux, LinuxClipboardKind};
+        let Some(cb) = self.clipboard.as_mut() else {
+            return;
+        };
+        match cb.get().clipboard(LinuxClipboardKind::Primary).text() {
+            Ok(t) => self.paste_text(t),
+            Err(e) => tracing::debug!(error = %e, "no primary selection to paste"),
+        }
+    }
+
+    fn paste_text(&mut self, text: String) {
         let Some(pane) = self.focused_pane else {
             return;
         };
@@ -5372,16 +5405,6 @@ impl State {
             return;
         };
         let bracketed = parser.bracketed_paste();
-        let Some(cb) = self.clipboard.as_mut() else {
-            return;
-        };
-        let text = match cb.get_text() {
-            Ok(t) => t,
-            Err(e) => {
-                tracing::warn!(error = %e, "clipboard get failed");
-                return;
-            }
-        };
         let bytes = if bracketed {
             // A pasted `ESC [ 2 0 1 ~` would end the paste early and let
             // the rest run as keystrokes; strip it like other terminals.
@@ -5824,6 +5847,19 @@ impl State {
             return;
         };
         let text = sel.to_text(parser);
+        // X11: a selection is also the primary selection, so a middle
+        // click here or in any other X client pastes it.
+        #[cfg(target_os = "linux")]
+        if let Some(cb) = self.clipboard.as_mut() {
+            use arboard::{LinuxClipboardKind, SetExtLinux};
+            if let Err(e) = cb
+                .set()
+                .clipboard(LinuxClipboardKind::Primary)
+                .text(text.clone())
+            {
+                tracing::warn!(error = %e, "primary selection set failed");
+            }
+        }
         self.copy_text_to_clipboard(text);
     }
 

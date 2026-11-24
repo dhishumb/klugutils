@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name=Plyterm
+GenericName=Terminal
+Comment=GPU terminal whose shells outlive the window
+# scripts/install.sh writes the installed path here (launchers don't all
+# have ~/.local/bin on their PATH). `-f`: a launcher's stdout is often a
+# file or a pipe, which a bare `ply` takes for a script and opens nothing.
+Exec=ply -f
+TryExec=ply
+Icon=plyterm
+Terminal=false
+Categories=System;TerminalEmulator;
+Keywords=terminal;shell;sessions;multiplexer;
+StartupWMClass=ply

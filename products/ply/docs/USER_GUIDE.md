@@ -74,6 +74,31 @@ pane's saved directory. `restart` on its own only explains.
 running, just launch plyterm. [UPGRADING.md](UPGRADING.md) has a
 verify-and-fix checklist for the machine you upgraded.
 
+### On Linux
+
+The same installer, with these differences:
+
+- **The key** to `state.db` goes in the Secret Service (gnome-keyring,
+  KeePassXC); with none running, a `0600` file beside the state. A
+  Secret Service that doesn't answer within 5 s (a locked collection
+  waiting on its unlock prompt) fails the write and leaves no file.
+- **The daemon switches in place** as on macOS, from any plyd since
+  2.0.0 (a 2.1.0 daemon's plaintext `state.redb` becomes the encrypted
+  `state.db`). The windows are not relaunched: the installer says which
+  are open, and you close and reopen them when convenient; shells and
+  sessions stay. A window too old for the new daemon's protocol shows
+  "lost plyd — quit and reopen plyterm".
+- **A daemon that can't switch** (older than 2.0.0, or still running a
+  build older than the last install) makes `--upgrade` and `--migrate`
+  install nothing and exit 75, saying how many shells it holds. Restart
+  it when you're ready (`restart now` in the palette, or
+  `kill -TERM <pid>`) and run the installer again.
+- **A desktop entry**, `~/.local/share/applications/plyterm.desktop`
+  with the icon, so launchers list Plyterm. Window managers see the
+  class `ply`.
+- **Rendering** uses Vulkan, else OpenGL (`WGPU_BACKEND=gl` forces it).
+- **Keys:** `⌘` in this guide is Super.
+
 ## Starting and quitting
 
 ```sh
@@ -516,7 +541,10 @@ jump between shell prompts. Shift+scroll-wheel browses scrollback;
 `d` and `t` only type into a pane that is sitting at a shell prompt
 and only if the tool is installed. `copy output` in the palette puts
 the last command's output on the clipboard. Mouse drag selects and
-copies on release; `⌘c` / `⌘v` copy and paste.
+copies on release; `⌘c` / `⌘v` copy and paste. On Linux a selection is
+also the X primary selection, and a middle click pastes the primary
+selection (Shift+middle click when the program in the pane takes the
+mouse).
 
 ## Reading diffs
 

@@ -97,8 +97,9 @@ Features at a glance:
 ### Prerequisites
 
 - **macOS 13+** (Apple Silicon builds are published; Intel builds
-  from source) or **Linux** with a Vulkan-capable GPU driver, from
-  source.
+  from source) or **Linux** (X11; Vulkan, else OpenGL), from source.
+  On Linux the state key goes in the Secret Service (gnome-keyring);
+  see [Installing and upgrading](docs/USER_GUIDE.md#on-linux).
 - **GitHub CLI** logged in (`brew install gh && gh auth login`). The
   repository is private, so release downloads need it.
 - **zsh** for automatic shell integration (other shells work, without

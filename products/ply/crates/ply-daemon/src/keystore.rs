@@ -26,6 +26,27 @@ pub const SERVICE: &str = "dev.dhishumb.ply";
 /// this only bounds a wedged one.
 const NON_INTERACTIVE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How long a Secret Service write may take. gnome-keyring answers in
+/// milliseconds, but a locked collection puts up its unlock prompt and
+/// waits on it, and plyd writes a new key at start, where on a hot-swap
+/// every adopted shell waits behind it.
+#[cfg(target_os = "linux")]
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// `f`'s answer, or `None` when it takes longer than `limit`. It runs on a
+/// thread of its own, which is left to finish (or not) on its own: a
+/// keychain or D-Bus call can't be cancelled.
+fn bounded<T: Send + 'static>(
+    limit: Duration,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx.recv_timeout(limit).ok()
+}
+
 /// The state key. Its `Debug` never shows it, and it is wiped on drop.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Key(pub [u8; 32]);
@@ -199,12 +220,8 @@ impl Keystore {
         if interactive {
             return call();
         }
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(call());
-        });
-        rx.recv_timeout(NON_INTERACTIVE_TIMEOUT)
-            .unwrap_or_else(|_| Found::Unavailable("the keychain didn't answer".into()))
+        bounded(NON_INTERACTIVE_TIMEOUT, call)
+            .unwrap_or_else(|| Found::Unavailable("the keychain didn't answer".into()))
     }
 
     fn read_now(&self, account: &str, interactive: bool) -> Found {
@@ -307,14 +324,37 @@ mod linux {
         }
     }
 
+    /// The Secret Service, else (none running) the 0600 file. One that is
+    /// there but doesn't answer in [`WRITE_TIMEOUT`] is an error, not a
+    /// reason for the file: it is most likely waiting on its unlock
+    /// prompt, and the key belongs in it once that is answered.
     pub fn write(account: &str, key: &Key, fallback: &Path) -> Result<()> {
-        match keyring::Entry::new(SERVICE, account).and_then(|e| e.set_password(&key.hex())) {
-            Ok(()) => Ok(()),
-            Err(e) => {
+        write_bounded(account, key, fallback, WRITE_TIMEOUT, |account, hex| {
+            keyring::Entry::new(SERVICE, account).and_then(|e| e.set_password(hex))
+        })
+    }
+
+    /// [`write`] with the store call and its limit given, for tests.
+    pub(super) fn write_bounded(
+        account: &str,
+        key: &Key,
+        fallback: &Path,
+        limit: Duration,
+        set: impl FnOnce(&str, &str) -> keyring::Result<()> + Send + 'static,
+    ) -> Result<()> {
+        let (owned, hex) = (account.to_string(), key.hex());
+        match bounded(limit, move || set(&owned, &hex)) {
+            Some(Ok(())) => Ok(()),
+            Some(Err(e)) => {
                 tracing::warn!(error = %e, "no Secret Service; keeping the state key in a 0600 file");
                 ply_config::private::write(fallback, key.hex())
                     .with_context(|| format!("write {fallback:?}"))
             }
+            None => bail!(
+                "the Secret Service didn't answer within {}s (a locked keyring waiting on its \
+                 unlock prompt?); no key was stored",
+                limit.as_secs()
+            ),
         }
     }
 }
@@ -322,6 +362,46 @@ mod linux {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_call_that_outlasts_its_limit_is_none_and_a_quick_one_answers() {
+        assert_eq!(bounded(Duration::from_secs(5), || 7), Some(7));
+        let t = std::time::Instant::now();
+        let slow = bounded(Duration::from_millis(100), || {
+            std::thread::sleep(Duration::from_secs(3));
+            7
+        });
+        assert_eq!(slow, None);
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+    }
+
+    /// A Secret Service that hangs (its unlock prompt up) fails the write
+    /// in time and leaves no key file; one that isn't there at all gets
+    /// the file, as before.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_hung_secret_service_write_times_out_without_a_key_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("db-key");
+        let key = Key::generate().unwrap();
+        let t = std::time::Instant::now();
+        let hung = linux::write_bounded("a", &key, &file, Duration::from_millis(200), |_, _| {
+            std::thread::sleep(Duration::from_secs(3));
+            Ok(())
+        });
+        let err = format!("{:#}", hung.unwrap_err());
+        assert!(err.contains("didn't answer"), "{err}");
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+        assert!(!file.exists());
+        linux::write_bounded("a", &key, &file, Duration::from_secs(5), |_, _| {
+            Err(keyring::Error::NoStorageAccess("no D-Bus".into()))
+        })
+        .unwrap();
+        assert_eq!(
+            Key::from_hex(&std::fs::read_to_string(&file).unwrap()),
+            Some(key)
+        );
+    }
 
     #[test]
     fn key_hex_roundtrips_and_debug_hides_it() {
