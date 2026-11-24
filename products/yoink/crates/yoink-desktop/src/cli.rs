@@ -2,7 +2,11 @@
 //! stdout; exit 0 ok, 1 not found, 2 usage, 3 locked or no key):
 //!
 //! - `yoink ls --json`: `[{id, title, username, url, category, tags,
-//!   updated_at}]`, no secrets;
+//!   updated_at, fields}]`, no secrets. `fields` (2.0.1) names the
+//!   non-empty fields the entry has, never their values: any of
+//!   `password, username, url, notes, card.holder, card.number,
+//!   card.expiry, card.cvv`, in that order, each a name `reveal --field`
+//!   takes;
 //! - `yoink get <query> --json`: the same, filtered by the query;
 //! - `yoink reveal <id> --field password|username|url|notes|title|card.holder|card.number|card.expiry|card.cvv`:
 //!   one value on stdout, no newline, never in argv or a log;
@@ -10,6 +14,11 @@
 //!   `--save <title> [--username u] [--url u]` also stores it as a new
 //!   login and prints `{"id": …}` on stderr;
 //! - `yoink store unlock | status --json | recover`.
+//!
+//! A 1.x vault's master password (`migrate`, and `store unlock` migrating
+//! first) is asked twice at a terminal, and two different answers are exit
+//! 2 with nothing changed; with `--password-stdin` or no terminal it is one
+//! line of stdin.
 
 use crate::clipboard;
 use crate::ops::{self, Unlocked};
@@ -61,7 +70,8 @@ pub enum Cmd {
     Import(ImportArgs),
     /// Print where the vault is and check it is a yoink vault (asks for no password).
     Path,
-    /// Move a Yoink 1.x vault (vault.yoink) to 2.0's vault.db + vault.key.
+    /// Move a Yoink 1.x vault (vault.yoink) to 2.0's vault.db + vault.key
+    /// (asks its master password twice at a terminal).
     Migrate,
     /// The vault key on this machine.
     Store {
@@ -79,7 +89,8 @@ pub enum Cmd {
 pub enum StoreCmd {
     /// Let this build read the vault key (the Keychain may ask once:
     /// Always Allow). With no key in the keystore, asks the transfer
-    /// password once and puts the key there. Migrates a 1.x vault first.
+    /// password once and puts the key there. Migrates a 1.x vault first
+    /// (its master password, twice at a terminal).
     Unlock,
     /// How the vault is kept: `{store, exists, encrypted, account, key,
     /// entries, recovery, …}` with --json.
@@ -130,7 +141,8 @@ pub struct LsArgs {
     /// Limit to a category: login, card, note.
     #[arg(long)]
     pub category: Option<String>,
-    /// `[{id, title, username, url, category, tags, updated_at}]`.
+    /// `[{id, title, username, url, category, tags, updated_at, fields}]`
+    /// (`fields`: the names of the non-empty fields, never their values).
     #[arg(long)]
     pub json: bool,
 }
@@ -251,8 +263,8 @@ pub fn run(cmd: Cmd, password_stdin: bool) -> Result<()> {
         Cmd::Gen(a) => generate(a, password_stdin),
         Cmd::Import(a) => import(a, password_stdin),
         Cmd::Path => path(),
-        Cmd::Migrate => migrate(),
-        Cmd::Store { cmd } => store_cmd(cmd),
+        Cmd::Migrate => migrate(password_stdin),
+        Cmd::Store { cmd } => store_cmd(cmd, password_stdin),
         Cmd::Password {
             cmd: PasswordCmd::Change,
         } => change_password(),
@@ -289,6 +301,12 @@ fn ask_password(prompt: &str, password_stdin: bool) -> Result<Zeroizing<String>>
         ));
     }
     read_secret(prompt)
+}
+
+/// Whether a migration asks the 1.x master password twice: at a terminal,
+/// unless `--password-stdin` says one line is coming.
+fn confirm_master(password_stdin: bool) -> bool {
+    io::stdin().is_terminal() && !password_stdin
 }
 
 /// A new password, asked twice on a terminal (once from stdin).
@@ -369,7 +387,7 @@ fn adopt(args: AdoptArgs) -> Result<()> {
     Ok(())
 }
 
-fn migrate() -> Result<()> {
+fn migrate(password_stdin: bool) -> Result<()> {
     let l = Layout::discover()?;
     if l.legacy().is_none() {
         if l.state() == crate::storage::State::Ready {
@@ -384,7 +402,7 @@ fn migrate() -> Result<()> {
             l.dir.join(crate::storage::LEGACY_FILE).display()
         )));
     }
-    let pw = read_secret("Master password (Yoink 1.x): ")?;
+    let pw = ops::ask_master(&mut |p| read_secret(p), confirm_master(password_stdin))?;
     let fail = migrate_fail_at();
     let m = ops::migrate(&l, &pw, fail.as_deref())?;
     let l = Layout::discover()?;
@@ -419,13 +437,18 @@ fn change_password() -> Result<()> {
     Ok(())
 }
 
-fn store_cmd(cmd: StoreCmd) -> Result<()> {
+fn store_cmd(cmd: StoreCmd, password_stdin: bool) -> Result<()> {
     let l = Layout::discover()?;
     match cmd {
         StoreCmd::Unlock => {
             let fail = migrate_fail_at();
             let mut ask = |p: &str| read_secret(p);
-            match ops::unlock(&l, &mut ask, fail.as_deref())? {
+            match ops::unlock(
+                &l,
+                &mut ask,
+                confirm_master(password_stdin),
+                fail.as_deref(),
+            )? {
                 Unlocked::NoVault => println!(
                     "no vault yet at {}: nothing to unlock (yoink init makes one)",
                     l.db.display()
@@ -558,7 +581,29 @@ fn parse_category(s: &str) -> Category {
     }
 }
 
-/// One entry as `ls --json` prints it: no secrets.
+/// The fields `ls --json` lists in `fields` when an entry has them, in
+/// this order: the names `reveal --field` takes, less `title`.
+pub const LISTED_FIELDS: [&str; 8] = [
+    "password",
+    "username",
+    "url",
+    "notes",
+    "card.holder",
+    "card.number",
+    "card.expiry",
+    "card.cvv",
+];
+
+/// The names of the non-empty fields `e` has, never their values.
+pub fn fields_of(e: &Entry) -> Vec<&'static str> {
+    LISTED_FIELDS
+        .into_iter()
+        .filter(|f| matches!(field_ref(e, f), Ok(Some(v)) if !v.is_empty()))
+        .collect()
+}
+
+/// One entry as `ls --json` prints it: no secrets, and `fields` names
+/// what it has.
 pub fn entry_json(e: &Entry) -> serde_json::Value {
     serde_json::json!({
         "id": e.id.to_string(),
@@ -568,6 +613,7 @@ pub fn entry_json(e: &Entry) -> serde_json::Value {
         "category": e.category.key(),
         "tags": e.tags,
         "updated_at": e.updated_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "fields": fields_of(e),
     })
 }
 
@@ -664,15 +710,20 @@ fn find_by_id<'a>(entries: &'a [Entry], id: &str) -> Result<&'a Entry> {
 
 /// The value of `field` in `e`; `None` when the entry has none.
 pub fn field_of(e: &Entry, field: &str) -> Result<Option<String>> {
+    Ok(field_ref(e, field)?.map(str::to_owned))
+}
+
+/// [`field_of`], borrowed: no copy of the value is made.
+fn field_ref<'a>(e: &'a Entry, field: &str) -> Result<Option<&'a str>> {
     let card = |f: fn(&yoink_core::model::CardFields) -> &Option<String>| {
-        e.card.as_ref().and_then(|c| f(c).clone())
+        e.card.as_ref().and_then(|c| f(c).as_deref())
     };
     Ok(match field {
-        "password" => Some(e.password.clone()).filter(|p| !p.is_empty()),
-        "username" => e.username.clone(),
-        "url" => e.url.clone(),
-        "notes" => e.notes.clone(),
-        "title" => Some(e.title.clone()),
+        "password" => Some(e.password.as_str()).filter(|p| !p.is_empty()),
+        "username" => e.username.as_deref(),
+        "url" => e.url.as_deref(),
+        "notes" => e.notes.as_deref(),
+        "title" => Some(e.title.as_str()),
         "card.holder" => card(|c| &c.holder),
         "card.number" => card(|c| &c.number),
         "card.expiry" => card(|c| &c.expiry),
@@ -936,6 +987,7 @@ mod tests {
             keys,
             [
                 "category",
+                "fields",
                 "id",
                 "tags",
                 "title",
@@ -946,5 +998,30 @@ mod tests {
         );
         assert!(!v.to_string().contains("swordfish"));
         assert_eq!(v["category"], "login");
+        assert_eq!(v["fields"], serde_json::json!(["password"]));
+    }
+
+    #[test]
+    fn fields_name_the_non_empty_fields_in_order_and_never_title() {
+        let mut e = Entry::new(Category::Login, "site");
+        assert!(fields_of(&e).is_empty(), "a bare entry has none");
+        e.username = Some(String::new());
+        e.notes = Some("n".into());
+        e.url = Some("https://x".into());
+        e.password = "p".into();
+        assert_eq!(fields_of(&e), ["password", "url", "notes"], "empty is none");
+        e.card = Some(yoink_core::model::CardFields {
+            holder: Some("h".into()),
+            number: Some(String::new()),
+            expiry: None,
+            cvv: Some("1".into()),
+        });
+        assert_eq!(
+            fields_of(&e),
+            ["password", "url", "notes", "card.holder", "card.cvv"]
+        );
+        for f in LISTED_FIELDS {
+            assert!(field_of(&e, f).is_ok(), "{f} is a field reveal takes");
+        }
     }
 }

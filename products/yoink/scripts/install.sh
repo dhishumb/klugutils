@@ -10,7 +10,7 @@
 #        it, and check it runs (`--version`);
 #     2. back up the data folder (and a 1.x vault_path outside it);
 #     3. a 1.x vault: `<staged> migrate` in the foreground: it asks the
-#        master password once, makes vault.db and vault.key, checks every
+#        master password twice (to confirm it), makes vault.db and vault.key, checks every
 #        entry, and only then renames vault.yoink to vault.yoink.pre-2.0.0;
 #     4. `<staged> store unlock` in the foreground: the one Keychain prompt
 #        a new build gets (answer Always Allow);
@@ -334,11 +334,11 @@ esac
 ok "backed up the vault folder to $BACKUP"
 fail_at backup
 
-# --- 3. a 1.x vault: migrate it (the master password, once) -----------------
+# --- 3. a 1.x vault: migrate it (the master password, twice) ----------------
 if [[ "$STATE" == "legacy" ]]; then
     echo
     info "Yoink 1.x vault: moving it to 2.0's vault.db + vault.key."
-    info "It asks your master password once; it becomes the transfer password."
+    info "It asks your master password twice; it becomes the transfer password."
     "$NEW_BIN" migrate || fail "the migration did not finish (vault.yoink is untouched)"
 fi
 fail_at migrate

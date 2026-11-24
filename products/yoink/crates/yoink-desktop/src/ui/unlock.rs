@@ -5,6 +5,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
 };
+use zeroize::Zeroizing;
 
 /// What Enter does on the unlock screen.
 #[derive(Debug, Clone)]
@@ -24,6 +25,9 @@ pub enum UnlockMode {
 pub struct UnlockState {
     pub mode: UnlockMode,
     pub password: String,
+    /// [`UnlockMode::Migrate`]: the first answer, while the second is
+    /// typed to confirm it.
+    pub first: Option<Zeroizing<String>>,
     pub error: Option<String>,
     pub attempts: u32,
 }
@@ -33,6 +37,7 @@ impl UnlockState {
         Self {
             mode,
             password: String::new(),
+            first: None,
             error: None,
             attempts: 0,
         }
@@ -87,6 +92,10 @@ pub fn render(f: &mut Frame, area: Rect, state: &UnlockState) {
             "the key is in this machine's keystore".to_string(),
         ),
         UnlockMode::Password { why, .. } => (" transfer password ", why.clone()),
+        UnlockMode::Migrate { .. } if state.first.is_some() => (
+            " confirm the master password ",
+            "type the master password again".to_string(),
+        ),
         UnlockMode::Migrate { from } => (
             " master password (Yoink 1.x) ",
             format!(

@@ -123,11 +123,8 @@ fn Unlock(
 
     // On mount: try a biometric unlock if a key is already stored.
     let _ = use_resource(move || async move {
-        match platform::current().retrieve_master_key() {
-            BiometricResult::Authenticated(key) => {
-                attempt_unlock_with(screen, vault, &key, error);
-            }
-            _ => {}
+        if let BiometricResult::Authenticated(key) = platform::current().retrieve_master_key() {
+            attempt_unlock_with(screen, vault, &key, error);
         }
     });
 
@@ -199,12 +196,13 @@ fn try_unlock(
     let pw_bytes = password.read().as_bytes().to_vec();
     let was_ok = attempt_unlock_with(screen, vault, &pw_bytes, error);
     password.set(String::new());
-    if was_ok && *remember.read() {
-        if let Err(e) = platform::current().store_master_key(&pw_bytes) {
-            // Non-fatal: warn in the error slot but still let the user in.
-            let mut error = error;
-            error.set(Some(format!("biometric save failed: {e}")));
-        }
+    if was_ok
+        && *remember.read()
+        && let Err(e) = platform::current().store_master_key(&pw_bytes)
+    {
+        // Non-fatal: warn in the error slot but still let the user in.
+        let mut error = error;
+        error.set(Some(format!("biometric save failed: {e}")));
     }
 }
 
@@ -553,12 +551,11 @@ fn copy_with_autoclear(text: &str) {
     }
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(CLIPBOARD_CLEAR_SECS));
-        if let Ok(mut cb) = arboard::Clipboard::new() {
-            if let Ok(current) = cb.get_text() {
-                if current == owned {
-                    let _ = cb.set_text(String::new());
-                }
-            }
+        if let Ok(mut cb) = arboard::Clipboard::new()
+            && let Ok(current) = cb.get_text()
+            && current == owned
+        {
+            let _ = cb.set_text(String::new());
         }
     });
 }

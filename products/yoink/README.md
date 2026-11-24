@@ -114,8 +114,9 @@ All JSON on stdout; exit 0 ok, 1 not found, 2 usage, 3 locked or no key
 terminal). A program's call never shows a keychain dialog.
 
 ```bash
-yoink ls --json                          # [{id, title, username, url, category, tags, updated_at}], no secrets
+yoink ls --json                          # [{id, title, username, url, category, tags, updated_at, fields}], no secrets
 yoink get <query> --json                 # the same, filtered
+                                         # fields: the names of the non-empty fields (password, username, url, notes, card.*), never values
 yoink reveal <id> --field password       # one value, no newline (username, url, notes, title, card.number, …)
 yoink gen [--length N] [--no-symbols]    # one password (no newline when stdout is not a terminal)
 yoink gen --save <title> [--username u] [--url u]   # also stored as a login; {"id": …} on stderr

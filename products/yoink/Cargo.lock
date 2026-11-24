@@ -7140,7 +7140,7 @@ checksum = "fdd20c5420375476fbd4394763288da7eb0cc0b8c11deed431a91562af7335d3"
 
 [[package]]
 name = "yoink-core"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "age",
  "argon2",
@@ -7168,7 +7168,7 @@ dependencies = [
 
 [[package]]
 name = "yoink-desktop"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "age",
  "arboard",
@@ -7191,7 +7191,7 @@ dependencies = [
 
 [[package]]
 name = "yoink-mobile"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "arboard",
  "dioxus",

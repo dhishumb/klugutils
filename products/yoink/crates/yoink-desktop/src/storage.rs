@@ -101,7 +101,7 @@ impl Layout {
         match self.state() {
             State::Ready => Ok(()),
             State::Legacy(p) => Err(Error::Locked(format!(
-                "the vault at {} is Yoink 1.x's; run in a terminal: yoink migrate (it asks the master password once)",
+                "the vault at {} is Yoink 1.x's; run in a terminal: yoink migrate (it asks the master password twice)",
                 p.display()
             ))),
             State::Empty => Err(Error::Missing(format!(

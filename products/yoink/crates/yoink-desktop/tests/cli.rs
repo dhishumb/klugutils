@@ -71,10 +71,16 @@ impl Scratch {
     }
 
     fn cmd(&self, keys: &Keys, args: &[&str]) -> Command {
+        let mut c = self.cmd_for(env!("CARGO_BIN_EXE_yoink"), keys);
+        c.args(args);
+        c
+    }
+
+    /// `program` with the scratch environment and `keys`.
+    fn cmd_for(&self, program: impl AsRef<std::ffi::OsStr>, keys: &Keys) -> Command {
         let r = self.root();
-        let mut c = Command::new(env!("CARGO_BIN_EXE_yoink"));
-        c.args(args)
-            .env_clear()
+        let mut c = Command::new(program);
+        c.env_clear()
             .env("HOME", &self.home)
             .env("PATH", "/usr/bin:/bin")
             .env("TMPDIR", r.join("tmp"))
@@ -109,10 +115,77 @@ impl Scratch {
         child.wait_with_output().unwrap()
     }
 
+    /// The binary at a terminal: expect(1) runs it in a pty and types
+    /// `answers` at its password prompts in turn (an empty line once they
+    /// run out). Its exit code, its output (each prompt as `<<PROMPT: …>>`)
+    /// and the prompts.
+    fn at_terminal(
+        &self,
+        keys: &Keys,
+        args: &[&str],
+        answers: &[&str],
+    ) -> (i32, String, Vec<String>) {
+        let script = self.root().join("answer.exp");
+        std::fs::write(&script, ANSWER_EXP).unwrap();
+        let mut c = self.cmd_for(expect_bin(), keys);
+        c.arg(&script).arg(env!("CARGO_BIN_EXE_yoink")).args(args);
+        for (i, a) in answers.iter().enumerate() {
+            c.env(format!("ANSWER_{i}"), a);
+        }
+        let o = c
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        let text = out(&o).replace('\r', "");
+        let prompts = text
+            .lines()
+            .filter_map(|l| l.strip_prefix("<<PROMPT: ")?.strip_suffix(">>"))
+            .map(str::to_string)
+            .collect();
+        (code(&o), format!("{text}{}", err(&o)), prompts)
+    }
+
     /// The account the binary files this vault's key under.
     fn account(&self) -> String {
         key::account_for(&self.dir)
     }
+}
+
+/// Answers each password prompt from `ANSWER_<n>`; prints the output with
+/// each prompt marked, and exits as the program did.
+const ANSWER_EXP: &str = r#"set timeout 300
+log_user 0
+set out ""
+set n 0
+spawn -noecho {*}$argv
+expect {
+    -re {[^\r\n]*\r?\n} { append out $expect_out(0,string); exp_continue }
+    -re {[^\r\n]*[Pp]assword[^:\r\n]*: $} {
+        append out "<<PROMPT: $expect_out(0,string)>>\n"
+        if {[info exists env(ANSWER_$n)]} { send -- "$env(ANSWER_$n)\r" } else { send "\r" }
+        incr n
+        exp_continue
+    }
+    eof { append out $expect_out(buffer) }
+}
+puts -nonewline $out
+catch wait result
+exit [lindex $result 3]
+"#;
+
+/// expect(1): in /usr/bin on macOS.
+fn expect_bin() -> PathBuf {
+    [
+        "/usr/bin/expect",
+        "/bin/expect",
+        "/usr/local/bin/expect",
+        "/opt/homebrew/bin/expect",
+    ]
+    .iter()
+    .map(PathBuf::from)
+    .find(|p| p.exists())
+    .expect("the terminal tests need expect(1)")
 }
 
 fn out(o: &Output) -> String {
@@ -171,9 +244,9 @@ fn fixture_vault(s: &Scratch) -> Key {
     k
 }
 
-const GH: &str = r#"{"category":"login","id":"11111111-1111-4111-8111-111111111111","tags":["work","code"],"title":"github","updated_at":"2026-01-02T03:05:05Z","url":"https://github.com","username":"pat"}"#;
-const CARD: &str = r#"{"category":"card","id":"22222222-2222-4222-8222-222222222222","tags":[],"title":"amex","updated_at":"2026-01-02T03:06:05Z","url":null,"username":null}"#;
-const NOTE: &str = r#"{"category":"note","id":"33333333-3333-4333-8333-333333333333","tags":[],"title":"wifi","updated_at":"2026-01-02T03:08:05Z","url":null,"username":null}"#;
+const GH: &str = r#"{"category":"login","fields":["password","username","url"],"id":"11111111-1111-4111-8111-111111111111","tags":["work","code"],"title":"github","updated_at":"2026-01-02T03:05:05Z","url":"https://github.com","username":"pat"}"#;
+const CARD: &str = r#"{"category":"card","fields":["card.holder","card.number","card.expiry","card.cvv"],"id":"22222222-2222-4222-8222-222222222222","tags":[],"title":"amex","updated_at":"2026-01-02T03:06:05Z","url":null,"username":null}"#;
+const NOTE: &str = r#"{"category":"note","fields":["notes"],"id":"33333333-3333-4333-8333-333333333333","tags":[],"title":"wifi","updated_at":"2026-01-02T03:08:05Z","url":null,"username":null}"#;
 
 #[test]
 fn golden_json_for_ls_get_and_reveal() {
@@ -190,6 +263,18 @@ fn golden_json_for_ls_get_and_reveal() {
 
     let o = s.run(&k, &["ls", "--json", "--category", "card"], None);
     assert_eq!(out(&o), format!("[{CARD}]\n"));
+
+    // `fields` names only what an entry has, each a field reveal takes.
+    let all: serde_json::Value =
+        serde_json::from_str(&out(&s.run(&k, &["ls", "--json"], None))).unwrap();
+    for e in all.as_array().unwrap() {
+        let id = e["id"].as_str().unwrap();
+        for f in e["fields"].as_array().unwrap() {
+            let o = s.run(&k, &["reveal", id, "--field", f.as_str().unwrap()], None);
+            assert_eq!(code(&o), 0, "{id} {f}: {}", err(&o));
+            assert!(!out(&o).is_empty(), "{id} {f}");
+        }
+    }
 
     // get matches title, username, url and tags.
     for q in ["github", "PAT", "github.com", "code"] {
@@ -222,6 +307,60 @@ fn golden_json_for_ls_get_and_reveal() {
     assert_eq!((code(&o), out(&o).as_str()), (2, ""));
     assert_eq!(code(&s.run(&k, &["ls", "--no-such-flag"], None)), 2);
     assert_eq!(code(&s.run(&k, &["reveal"], None)), 2);
+}
+
+/// No secret value is anywhere in what `ls --json` and `get --json`
+/// print: `fields` carries names only.
+#[test]
+fn no_secret_value_is_in_ls_or_get_json() {
+    let s = Scratch::new();
+    let k = Keys::Fixed(fixture_vault(&s));
+    let secrets = [
+        "s3cret-test",
+        "Pat Example",
+        "3782 822463 10005",
+        "3782",
+        "12/29",
+        "1234",
+        "home: hunter2",
+        "hunter2",
+    ];
+    let mut printed = vec![
+        out(&s.run(&k, &["ls", "--json"], None)),
+        out(&s.run(&k, &["ls", "--json", "--category", "card"], None)),
+        out(&s.run(&k, &["ls", "--json", "--category", "note"], None)),
+    ];
+    for q in ["github", "amex", "wifi", "a"] {
+        let o = s.run(&k, &["get", q, "--json"], None);
+        assert_eq!(code(&o), 0, "{q}: {}", err(&o));
+        printed.push(out(&o));
+    }
+    for json in &printed {
+        assert!(json.contains("\"fields\":["), "{json}");
+        for secret in secrets {
+            assert!(!json.contains(secret), "{secret:?} in {json}");
+        }
+        // Every string in it is a field name, a public field, or metadata.
+        let v: serde_json::Value = serde_json::from_str(json).unwrap();
+        for e in v.as_array().unwrap() {
+            for f in e["fields"].as_array().unwrap() {
+                assert!(
+                    [
+                        "password",
+                        "username",
+                        "url",
+                        "notes",
+                        "card.holder",
+                        "card.number",
+                        "card.expiry",
+                        "card.cvv"
+                    ]
+                    .contains(&f.as_str().unwrap()),
+                    "{f}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -360,7 +499,11 @@ fn the_revealed_value_is_never_in_argv_or_a_file() {
             .any(|l| l.trim_start().starts_with(&format!("{pid} "))),
         "the reveal is running while ps looks"
     );
-    assert!(!ps.contains(secret), "the value is in no process's argv");
+    let holding: Vec<&str> = ps.lines().filter(|l| l.contains(secret)).collect();
+    assert!(
+        holding.is_empty(),
+        "the value is in no process's argv: {holding:?}"
+    );
     let o = child.wait_with_output().unwrap();
     assert_eq!(out(&o), secret);
     assert_eq!(err(&o), "");
@@ -772,4 +915,97 @@ fn a_1x_vault_path_elsewhere_migrates_into_the_data_folder() {
             .len(),
         3
     );
+}
+
+/// What a data folder holds, by name.
+fn names_in(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    v.sort();
+    v
+}
+
+const MASTER_PROMPTS: [&str; 2] = [
+    "Master password (Yoink 1.x): ",
+    "Confirm the master password: ",
+];
+
+/// A 1.x vault at a terminal, migrated by `args`: two different answers
+/// are exit 2 and change nothing; the same twice migrates.
+fn migrates_at_a_terminal_only_when_both_answers_agree(args: &[&str], done: &str) {
+    let s = Scratch::new();
+    std::fs::copy(legacy_fixture(), s.dir.join("vault.yoink")).unwrap();
+    let before = std::fs::read(s.dir.join("vault.yoink")).unwrap();
+
+    let (c, o, prompts) = s.at_terminal(
+        &Keys::Dir,
+        args,
+        &["fixture-password-1", "fixture-password-2"],
+    );
+    assert_eq!(c, 2, "{args:?}: {o}");
+    assert_eq!(prompts, MASTER_PROMPTS, "{args:?}: {o}");
+    assert!(
+        o.contains("the two passwords differ; nothing was changed"),
+        "{o}"
+    );
+    assert_eq!(
+        std::fs::read(s.dir.join("vault.yoink")).unwrap(),
+        before,
+        "vault.yoink byte for byte"
+    );
+    assert_eq!(
+        names_in(&s.dir),
+        ["vault.yoink"],
+        "no vault.db, vault.key or *.migrating"
+    );
+    assert!(names_in(&s.keystore).is_empty(), "no key kept");
+
+    let (c, o, prompts) = s.at_terminal(
+        &Keys::Dir,
+        args,
+        &["fixture-password-1", "fixture-password-1"],
+    );
+    assert_eq!(c, 0, "{args:?}: {o}");
+    assert_eq!(prompts, MASTER_PROMPTS, "{args:?}: no more prompts: {o}");
+    assert!(o.contains(done), "{o}");
+    assert!(s.dir.join("vault.db").exists() && s.dir.join("vault.key").exists());
+    assert!(!s.dir.join("vault.yoink").exists());
+    assert_eq!(
+        std::fs::read(s.dir.join("vault.yoink.pre-2.0.0")).unwrap(),
+        before
+    );
+    let o = s.run(
+        &Keys::Dir,
+        &["reveal", "11111111", "--field", "password"],
+        None,
+    );
+    assert_eq!(out(&o), "s3cret-test", "{}", err(&o));
+}
+
+#[test]
+fn migrate_at_a_terminal_asks_the_master_password_twice() {
+    migrates_at_a_terminal_only_when_both_answers_agree(&["migrate"], "Migrated 3 entries");
+}
+
+#[test]
+fn store_unlock_on_a_1x_vault_at_a_terminal_asks_the_master_password_twice() {
+    migrates_at_a_terminal_only_when_both_answers_agree(&["store", "unlock"], "unlocked");
+}
+
+/// `--password-stdin` at a terminal: one prompt, as a script expects.
+#[test]
+fn migrate_with_password_stdin_asks_once_even_at_a_terminal() {
+    let s = Scratch::new();
+    std::fs::copy(legacy_fixture(), s.dir.join("vault.yoink")).unwrap();
+    let (c, o, prompts) = s.at_terminal(
+        &Keys::Dir,
+        &["migrate", "--password-stdin"],
+        &["fixture-password-1"],
+    );
+    assert_eq!(c, 0, "{o}");
+    assert_eq!(prompts, MASTER_PROMPTS[..1], "{o}");
+    assert!(s.dir.join("vault.db").exists());
 }

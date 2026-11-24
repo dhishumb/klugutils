@@ -1,16 +1,19 @@
 #!/usr/bin/env bash
-# The path the user's Mac takes to Yoink 2.0.0, in a scratch HOME: Yoink
+# The path the user's Mac takes to Yoink 2.0.x, in a scratch HOME: Yoink
 # 1.2.0 in ~/.cargo/bin (cargo install's records too) with its vault in
 # $KLUG_HOME/data/yoink/vault.yoink (the migrated layout) and klug's
 # registry recording that install; then `./klug update` from this checkout,
 # driven through a terminal (expect) as a person would, the master password
-# typed at the one prompt that reaches it through klug.
+# typed at the two prompts that reach it through klug (2.0.1: the second
+# confirms it).
 #
-# Checks: klug sees 1.2.0 and plans 2.0.0; exactly one password prompt;
+# Checks: klug sees 1.2.0 and plans this checkout's version ($VERSION, from
+# Cargo.toml; klug.toml's pin must match); exactly two password prompts,
+# the master password's and its confirmation;
 # vault.db + vault.key, vault.yoink.pre-2.0.0 (byte for byte) and .bak kept;
 # every entry and setting equal (an independent checker built against
 # yoink-core reads vault.yoink.pre-2.0.0 with the master password and
-# vault.db with the key, and compares); ~/.local/bin/yoink is 2.0.0 and
+# vault.db with the key, and compares); ~/.local/bin/yoink is $VERSION and
 # ~/.cargo/bin/yoink (and cargo's record of it) gone; klug status, history
 # and verify afterwards; a second `klug update` leaves yoink alone.
 #
@@ -24,6 +27,8 @@ set -uo pipefail
 YOINK="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 WT="$(git -C "$YOINK" rev-parse --show-toplevel)"
 MASTER="klug-update-master-1"
+VERSION="$(sed -n 's/^version = "\(.*\)"$/\1/p' "$YOINK/Cargo.toml" | head -1)"
+[[ -n "$VERSION" ]] || { echo "no version in $YOINK/Cargo.toml" >&2; exit 1; }
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
 REAL_CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
 REAL_RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
@@ -44,17 +49,17 @@ cleanup() {
 }
 trap cleanup EXIT
 
-step "build: Yoink 2.0.0 (debug), klug (release), Yoink 1.2.0 (debug, from the tag)"
-(cd "$YOINK" && cargo build -q --locked -p yoink-desktop) || die "yoink 2.0.0 build"
+step "build: Yoink $VERSION (debug), klug (release), Yoink 1.2.0 (debug, from the tag)"
+(cd "$YOINK" && cargo build -q --locked -p yoink-desktop) || die "yoink $VERSION build"
 NEW="$YOINK/target/debug/yoink"
-[[ "$("$NEW" --version)" == "yoink 2.0.0" ]] || die "not 2.0.0: $("$NEW" --version)"
+[[ "$("$NEW" --version)" == "yoink $VERSION" ]] || die "not $VERSION: $("$NEW" --version)"
 env -u CARGO_TARGET_DIR cargo build -q --release --locked --manifest-path "$WT/tools/klug/Cargo.toml" || die "klug build"
 mkdir -p "$S/v120"
 git -C "$WT" archive yoink-v1.2.0 products/yoink shared/klug-paths | tar -x -C "$S/v120"
 (cd "$S/v120/products/yoink" && CARGO_TARGET_DIR="$S/v120/target" cargo build -q --locked -p yoink-desktop) || die "1.2.0 build"
 OLD="$S/v120/target/debug/yoink"
 [[ "$("$OLD" --version)" == "yoink 1.2.0" ]] || die "not 1.2.0"
-ok "yoink 2.0.0, klug, and yoink 1.2.0 built"
+ok "yoink $VERSION, klug, and yoink 1.2.0 built"
 
 # The checker: the 1.x file read with the master password (the 1.x reader,
 # unchanged since 1.2.0) against vault.db read with the key; every entry
@@ -130,8 +135,8 @@ set out ""
 set asked 0
 spawn {*}$argv
 expect {
-    -re {[Pp]assword[^:\r\n]*: $} { incr asked; append out "<<PROMPT: $expect_out(0,string)>>\n"; send "$env(TEST_PW)\r"; exp_continue }
     -re {[^\r\n]*\r?\n} { append out $expect_out(0,string); exp_continue }
+    -re {[^\r\n]*[Pp]assword[^:\r\n]*: $} { incr asked; append out "<<PROMPT: $expect_out(0,string)>>\n"; send "$env(TEST_PW)\r"; exp_continue }
     eof { append out $expect_out(buffer) }
 }
 puts -nonewline $out
@@ -186,21 +191,22 @@ show < "$S/status-before.out"
 grep -E '^ *yoink' "$S/status-before.out" | grep -q '1\.2\.0' && ok "klug status: yoink installed 1.2.0" || bad "klug status does not show yoink 1.2.0"
 "$KLUG" update --dry-run > "$S/dry.out" 2>&1
 show < "$S/dry.out"
-grep -q 'yoink' "$S/dry.out" && grep -q '1\.2\.0' "$S/dry.out" && grep -q '2\.0\.0' "$S/dry.out" && ok "klug update --dry-run plans yoink 1.2.0 -> 2.0.0" || bad "the dry run does not plan yoink 1.2.0 -> 2.0.0"
+grep -q 'yoink' "$S/dry.out" && grep -q '1\.2\.0' "$S/dry.out" && grep -qF "$VERSION" "$S/dry.out" && ok "klug update --dry-run plans yoink 1.2.0 -> $VERSION" || bad "the dry run does not plan yoink 1.2.0 -> $VERSION"
 
-step "./klug update, at a terminal (expect), the master password typed at its prompt"
+step "./klug update, at a terminal (expect), the master password typed at its two prompts"
 t0=$(date +%s)
 (cd "$WT" && with_pw ./klug update) > "$S/update.out" 2>&1
 rc=$?
 show < "$S/update.out"
 echo "       ($(($(date +%s) - t0))s)"
 [[ "$rc" == 0 ]] && ok "klug update: exit 0" || bad "klug update: exit $rc"
-grep -q '==> \[1/1\] yoink 1.2.0 -> 2.0.0' "$S/update.out" && ok "klug ran yoink 1.2.0 -> 2.0.0" || bad "no '==> [1/1] yoink 1.2.0 -> 2.0.0' line"
-grep -q 'password prompts answered: 1$' "$S/update.out" && ok "exactly one password prompt reached the terminal through klug" || bad "not exactly one password prompt"
-# expect's match starts at "password"; the line on the terminal is
-# "Master password (Yoink 1.x): ".
-grep -q '<<PROMPT: password (Yoink 1.x): >>' "$S/update.out" && ok "it was the migration's: 'Master password (Yoink 1.x):'" || bad "the prompt was not the migration's"
-grep -q 'ok: yoink 2.0.0' "$S/update.out" && ok "klug: ok: yoink 2.0.0" || bad "no 'ok: yoink 2.0.0'"
+grep -qF "==> [1/1] yoink 1.2.0 -> $VERSION" "$S/update.out" && ok "klug ran yoink 1.2.0 -> $VERSION" || bad "no '==> [1/1] yoink 1.2.0 -> $VERSION' line"
+grep -q 'password prompts answered: 2$' "$S/update.out" && ok "exactly two password prompts reached the terminal through klug" || bad "not exactly two password prompts"
+prompts="$(sed -n 's/^.*<<PROMPT: \(.*\)>>.*$/\1/p' "$S/update.out" | tr -d '\r')"
+[[ "$prompts" == $'Master password (Yoink 1.x): \nConfirm the master password: ' ]] \
+    && ok "they were the migration's: 'Master password (Yoink 1.x):', then 'Confirm the master password:'" \
+    || { printf '%s\n' "$prompts" | show; bad "the prompts were not the migration's two"; }
+grep -qF "ok: yoink $VERSION" "$S/update.out" && ok "klug: ok: yoink $VERSION" || bad "no 'ok: yoink $VERSION'"
 
 step "after"
 [[ -f "$D/vault.db" && -f "$D/vault.key" ]] && ok "vault.db and vault.key in \$KLUG_HOME/data/yoink" || bad "no vault.db / vault.key"
@@ -217,14 +223,14 @@ acct="$(ls "$S/keystore")"
 show < "$S/check.out"
 gid="$(yoink get github --json </dev/null | sed -n 's/.*"id":"\([0-9a-f-]*\)".*/\1/p')"
 [[ "$(yoink reveal "$gid" --field password </dev/null)" == "$before_pw" ]] && ok "reveal github = what 1.2.0's get --show printed" || bad "reveal github"
-[[ "$(command -v yoink)" == "$H/.local/bin/yoink" && "$(yoink --version)" == "yoink 2.0.0" ]] && ok "yoink is 2.0.0 at ~/.local/bin/yoink" || bad "yoink on PATH: $(command -v yoink) $(yoink --version 2>&1)"
+[[ "$(command -v yoink)" == "$H/.local/bin/yoink" && "$(yoink --version)" == "yoink $VERSION" ]] && ok "yoink is $VERSION at ~/.local/bin/yoink" || bad "yoink on PATH: $(command -v yoink) $(yoink --version 2>&1)"
 [[ ! -e "$H/.cargo/bin/yoink" ]] && ok "~/.cargo/bin/yoink is gone" || bad "~/.cargo/bin/yoink is still there"
 grep -q yoink-desktop "$H/.cargo/.crates.toml" 2>/dev/null && bad "cargo still records yoink-desktop" || ok "cargo's install record of yoink-desktop is gone (cargo uninstall)"
 grep -q '"key":"ok"' <<<"$(yoink store status --json </dev/null)" && ok "yoink store status: key ok" || bad "store status"
 
 step "klug after the update"
 "$KLUG" status > "$S/status-after.out" 2>&1; show < "$S/status-after.out"
-grep -E '^ *yoink' "$S/status-after.out" | grep -q '2\.0\.0' && ok "klug status: yoink 2.0.0" || bad "klug status after"
+grep -E '^ *yoink' "$S/status-after.out" | grep -qF "$VERSION" && ok "klug status: yoink $VERSION" || bad "klug status after"
 "$KLUG" history > "$S/history.out" 2>&1; tail -4 "$S/history.out" | show
 "$KLUG" verify > "$S/verify.out" 2>&1
 vrc=$?
@@ -234,7 +240,7 @@ show < "$S/verify.out"
 rc2=$?
 show < "$S/update2.out"
 [[ "$rc2" == 0 ]] && ! grep -q '==> ' "$S/update2.out" && ok "a second klug update runs nothing" || bad "the second klug update ran something (exit $rc2)"
-[[ "$(yoink --version)" == "yoink 2.0.0" && -f "$D/vault.db" ]] && ok "and yoink is still 2.0.0 on its vault" || bad "after the second update"
+[[ "$(yoink --version)" == "yoink $VERSION" && -f "$D/vault.db" ]] && ok "and yoink is still $VERSION on its vault" || bad "after the second update"
 
 step "strays"
 left="$(ps -axo pid=,command= | awk -v t="$S/" 'index($0, t) > 0 && $2 !~ /(^|\/)(awk|ps)$/')"

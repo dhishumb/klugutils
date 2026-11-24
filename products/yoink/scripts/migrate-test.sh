@@ -11,7 +11,8 @@
 #      1.2.0: the data folder as it was (vault.yoink un-renamed), no
 #      ~/.local/bin/yoink, the 1.2.0 binary in ~/.cargo/bin, and 1.2.0
 #      opens the old vault with the master password;
-#   3. the upgrade from 1.2.0 with the migration: one password, vault.db +
+#   3. the upgrade from 1.2.0 with the migration: the master password
+#      twice (2.0.1: the second confirms it), vault.db +
 #      vault.key, vault.yoink.pre-2.0.0 and .bak kept, 0700 / 0600, the
 #      1.x ~/.cargo/bin/yoink removed, and the entries read back (reveal);
 #   4. --migrate from the old ~/.yoink (KLUG_MIGRATE_FAIL_AFTER=rename
@@ -207,7 +208,7 @@ D="$KLUG_HOME/data/yoink"
 cp -p "$D/vault.yoink" "$SCR/vault.yoink.orig"
 run_install --upgrade || { cat "$SCR/out.log"; die "the upgrade failed"; }
 ok "install.sh --upgrade: exit 0"
-grep -q "password prompts answered: 1$" "$SCR/out.log" && ok "one password prompt (the master password, for the migration)" || { grep "password prompts" "$SCR/out.log"; die "not exactly one password prompt"; }
+grep -q "password prompts answered: 2$" "$SCR/out.log" && ok "two password prompts answered (the master password for the migration, and its confirmation)" || { grep "password prompts" "$SCR/out.log"; die "not exactly two password prompts"; }
 [[ "$("$BIN" --version)" == "yoink $NEW_VERSION" ]] && ok "installed $BIN" || die "version"
 [[ ! -e "$OLD_BIN" ]] && ok "the 1.x $OLD_BIN is removed" || die "$OLD_BIN is still there"
 [[ -f "$D/vault.db" && -f "$D/vault.key" ]] && ok "vault.db and vault.key" || die "no vault.db"

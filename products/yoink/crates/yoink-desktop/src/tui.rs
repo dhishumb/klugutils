@@ -395,6 +395,23 @@ fn handle_unlock(app: &mut App, code: KeyCode) -> Result<bool> {
         KeyCode::Enter => {
             let mode = state.mode.clone();
             let password = std::mem::take(&mut state.password);
+            // A 1.x master password is typed twice: the first Enter keeps
+            // it and asks again; two different answers start over, with
+            // nothing decrypted or written.
+            if matches!(mode, UnlockMode::Migrate { .. }) {
+                match state.first.take() {
+                    None => {
+                        state.first = Some(zeroize::Zeroizing::new(password));
+                        state.error = None;
+                        return Ok(false);
+                    }
+                    Some(first) if *first != password => {
+                        state.error = Some(ops::DIFFER.to_string());
+                        return Ok(false);
+                    }
+                    Some(_) => {}
+                }
+            }
             let opened = unlock_with(&app.layout, &mode, &password);
             match opened {
                 Ok(s) => {
@@ -1086,4 +1103,91 @@ fn expand_tilde(s: &str) -> std::path::PathBuf {
         return std::path::PathBuf::from(home).join(stripped);
     }
     std::path::PathBuf::from(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+    use std::path::Path;
+    use yoink_core::key::Keystore;
+
+    /// A scratch data folder with the 1.2.0 fixture vault, on a scratch
+    /// test keystore (never the login keychain).
+    fn legacy_layout(root: &Path) -> Layout {
+        let dir = root.join("data");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(root.join("keystore")).unwrap();
+        std::fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../yoink-core/tests/fixtures/vault-1.2.0.yoink"),
+            dir.join(crate::storage::LEGACY_FILE),
+        )
+        .unwrap();
+        let mut l = Layout::at_in(&klug_paths::System, dir).unwrap();
+        l.keyring.store = Keystore::TestDir(root.join("keystore"));
+        l
+    }
+
+    fn type_in(app: &mut App, text: &str) {
+        for c in text.chars() {
+            handle_unlock(app, KeyCode::Char(c)).unwrap();
+        }
+        handle_unlock(app, KeyCode::Enter).unwrap();
+    }
+
+    fn unlock_state(app: &App) -> &UnlockState {
+        match &app.screen {
+            Screen::Unlock(s) => s,
+            _ => panic!("not the unlock screen"),
+        }
+    }
+
+    fn screen_text(app: &App) -> String {
+        let mut t = Terminal::new(TestBackend::new(110, 16)).unwrap();
+        t.draw(|f| crate::ui::unlock::render(f, f.area(), unlock_state(app)))
+            .unwrap();
+        let buf = t.backend().buffer();
+        buf.content().iter().map(|c| c.symbol()).collect()
+    }
+
+    /// The 1.x unlock screen takes the master password twice; two
+    /// different answers start over with nothing decrypted or written.
+    #[test]
+    fn the_1x_unlock_screen_confirms_the_master_password() {
+        let root = tempfile::TempDir::new().unwrap();
+        let l = legacy_layout(root.path());
+        let dir = l.dir.clone();
+        let before = std::fs::read(dir.join("vault.yoink")).unwrap();
+        let mut app = App::new(l);
+        assert!(matches!(
+            unlock_state(&app).mode,
+            UnlockMode::Migrate { .. }
+        ));
+        assert!(screen_text(&app).contains("master password (Yoink 1.x)"));
+
+        type_in(&mut app, "fixture-password-1");
+        let st = unlock_state(&app);
+        assert!(st.first.is_some() && st.password.is_empty() && st.error.is_none());
+        assert!(screen_text(&app).contains("confirm the master password"));
+
+        type_in(&mut app, "fixture-password-2");
+        let st = unlock_state(&app);
+        assert_eq!(st.error.as_deref(), Some(ops::DIFFER));
+        assert!(st.first.is_none(), "starts over");
+        assert!(screen_text(&app).contains("master password (Yoink 1.x)"));
+        assert_eq!(std::fs::read(dir.join("vault.yoink")).unwrap(), before);
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(names, ["vault.yoink"], "nothing written");
+        assert!(
+            std::fs::read_dir(root.path().join("keystore"))
+                .unwrap()
+                .next()
+                .is_none()
+        );
+    }
 }

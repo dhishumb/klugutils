@@ -147,8 +147,9 @@ straight to the list. You see this screen when:
   into the keychain;
 - **there is no keychain here** (SSH): type the transfer password; the key
   stays in memory until yoink quits;
-- **a Yoink 1.x vault** is still here: type its **master password**; the
-  vault is migrated to 2.0 and opens.
+- **a Yoink 1.x vault** is still here: type its **master password**, then
+  type it again to confirm; the vault is migrated to 2.0 and opens. Two
+  different answers change nothing and ask again.
 
 Press **Enter** to unlock; **Esc** quits. A wrong password shows a retry
 counter; Argon2id is the cost of each try.
@@ -481,7 +482,9 @@ yoink adopt ~/Downloads/yoink/vault.db
 ### `yoink migrate`
 
 Move a Yoink 1.x vault (`vault.yoink`, or the file a 1.x `vault_path`
-named) to 2.0: asks the master password once, writes `vault.db` and
+named) to 2.0: asks the master password twice (the second to confirm;
+two different answers are exit 2 and change nothing; with
+`--password-stdin` or no terminal, one line of stdin), writes `vault.db` and
 `vault.key`, compares every entry field by field, then renames
 `vault.yoink` to `vault.yoink.pre-2.0.0`. Any failure leaves
 `vault.yoink` the vault. Run again, it does nothing. The installer runs it
@@ -518,9 +521,11 @@ migrated) and check it is a yoink vault, without a key.
 
 List entries. Output is `<short-id>  <category>  <title>  <username>`,
 one per line. `--category` filters to one category. `--json` prints
-`[{id, title, username, url, category, tags, updated_at}]` (`category`
-is `login`, `card`, `note` or a custom name; `updated_at` RFC 3339): no
-secrets.
+`[{id, title, username, url, category, tags, updated_at, fields}]`
+(`category` is `login`, `card`, `note` or a custom name; `updated_at` RFC
+3339; `fields` the names of the non-empty fields the entry has, any of
+`password, username, url, notes, card.holder, card.number, card.expiry,
+card.cvv`, never their values): no secrets.
 
 ```bash
 yoink ls
@@ -739,7 +744,7 @@ password).
 
 **From 1.x to 2.0.** `scripts/install.sh` (what `klug update` runs) does
 it for you: it backs up the data folder, runs `yoink migrate` in the
-foreground (your master password, once), lets the new build read the key
+foreground (your master password, typed twice), lets the new build read the key
 (one keychain "Always Allow"), and only removes the old
 `~/.cargo/bin/yoink` once the new one has opened the vault. By hand:
 `yoink migrate`, or `yoink store unlock`, or launch the TUI.
@@ -778,7 +783,7 @@ store unlock` in a terminal and answer the dialog with **Always Allow**
 (the installer does this for you).
 
 **"the vault at … is Yoink 1.x's; run in a terminal: yoink migrate"**
-(exit 3). Run it; it asks the master password once.
+(exit 3). Run it; it asks the master password twice.
 
 **"wrong transfer password."** The password does not open `vault.key`.
 Nothing was changed.

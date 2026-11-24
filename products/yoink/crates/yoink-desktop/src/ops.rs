@@ -10,6 +10,29 @@ use yoink_core::key::{self, Found, Key, Keystore, MIN_PASSWORD_LEN};
 use yoink_core::migrate::{self, Migrated};
 use yoink_core::store::{self, Store};
 use yoink_core::{Error, Result, fsutil, recovery};
+use zeroize::Zeroizing;
+
+/// The prompts for a 1.x vault's master password: the CLI's, the TUI's
+/// title, and the scripts' expect patterns use these words.
+pub const MASTER_PROMPT: &str = "Master password (Yoink 1.x): ";
+pub const CONFIRM_MASTER_PROMPT: &str = "Confirm the master password: ";
+/// What a confirmation that differs says (CLI and TUI).
+pub const DIFFER: &str = "the two passwords differ; nothing was changed";
+
+/// The 1.x master password for a migration. With `confirm` (a person at a
+/// terminal) it is asked twice, and two different answers stop here, exit
+/// 2, before anything is decrypted or written; otherwise (`--password-stdin`,
+/// no terminal) once.
+pub fn ask_master(
+    ask: &mut dyn FnMut(&str) -> Result<Zeroizing<String>>,
+    confirm: bool,
+) -> Result<Zeroizing<String>> {
+    let pw = ask(MASTER_PROMPT)?;
+    if confirm && *ask(CONFIRM_MASTER_PROMPT)? != *pw {
+        return Err(Error::Usage(DIFFER.into()));
+    }
+    Ok(pw)
+}
 
 /// A transfer password long enough to use.
 pub fn check_new_password(pw: &str) -> Result<()> {
@@ -240,9 +263,11 @@ pub enum Unlocked {
 /// foreground (the Keychain may ask; answer "Always Allow"). A 1.x vault
 /// is migrated first. When the keystore has no key (or a wrong one) the
 /// transfer password unwraps `vault.key` and the key goes into it.
+/// `confirm` asks the master password twice (see [`ask_master`]).
 pub fn unlock(
     layout: &Layout,
-    ask: &mut dyn FnMut(&str) -> Result<zeroize::Zeroizing<String>>,
+    ask: &mut dyn FnMut(&str) -> Result<Zeroizing<String>>,
+    confirm: bool,
     fail_at: Option<&str>,
 ) -> Result<Unlocked> {
     let mut layout = layout.clone();
@@ -251,7 +276,7 @@ pub fn unlock(
             "yoink: {} is a Yoink 1.x vault; migrating it first (the master password becomes the transfer password)",
             p.display()
         ));
-        let pw = ask("Master password (Yoink 1.x): ")?;
+        let pw = ask_master(ask, confirm)?;
         let m = migrate(&layout, &pw, fail_at)?;
         announce(&format!(
             "migrated: {} entries; the 1.x vault is kept as {}",
@@ -384,4 +409,97 @@ pub fn where_lines(layout: &Layout) -> Vec<(String, String)> {
 /// Whether this keystore is a debug build's stand-in.
 pub fn is_test_keystore(layout: &Layout) -> bool {
     !matches!(layout.keyring.store, Keystore::Platform)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    /// An `ask` that answers in turn and records the prompts.
+    fn answers<'a>(
+        given: &'a [&'a str],
+        asked: &'a RefCell<Vec<String>>,
+    ) -> impl FnMut(&str) -> Result<Zeroizing<String>> + 'a {
+        move |p: &str| {
+            let mut a = asked.borrow_mut();
+            let n = a.len();
+            a.push(p.to_string());
+            Ok(Zeroizing::new(
+                given.get(n).copied().unwrap_or("").to_string(),
+            ))
+        }
+    }
+
+    #[test]
+    fn the_master_password_is_asked_twice_only_to_confirm() {
+        let asked = RefCell::new(Vec::new());
+        let pw = ask_master(&mut answers(&["one", "one"], &asked), true).unwrap();
+        assert_eq!(*pw, "one");
+        assert_eq!(*asked.borrow(), [MASTER_PROMPT, CONFIRM_MASTER_PROMPT]);
+
+        let asked = RefCell::new(Vec::new());
+        let e = ask_master(&mut answers(&["one", "two"], &asked), true).unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert_eq!(e.to_string(), DIFFER);
+
+        let asked = RefCell::new(Vec::new());
+        let pw = ask_master(&mut answers(&["one", "two"], &asked), false).unwrap();
+        assert_eq!(*pw, "one");
+        assert_eq!(*asked.borrow(), [MASTER_PROMPT], "once without a terminal");
+    }
+
+    /// A scratch data folder with the 1.2.0 fixture vault, on a scratch
+    /// test keystore (never the login keychain).
+    fn legacy_layout(root: &Path) -> Layout {
+        let dir = root.join("data");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(root.join("keystore")).unwrap();
+        std::fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../yoink-core/tests/fixtures/vault-1.2.0.yoink"),
+            dir.join(crate::storage::LEGACY_FILE),
+        )
+        .unwrap();
+        let mut l = Layout::at_in(&klug_paths::System, dir).unwrap();
+        l.keyring.store = Keystore::TestDir(root.join("keystore"));
+        l
+    }
+
+    #[test]
+    fn unlock_stops_before_migrating_when_the_two_answers_differ() {
+        let root = tempfile::TempDir::new().unwrap();
+        let l = legacy_layout(root.path());
+        let before = std::fs::read(l.dir.join("vault.yoink")).unwrap();
+        let asked = RefCell::new(Vec::new());
+        let r = unlock(
+            &l,
+            &mut answers(&["fixture-password-1", "fixture-password-2"], &asked),
+            true,
+            None,
+        );
+        assert_eq!(r.err().map(|e| e.exit_code()), Some(2));
+        assert_eq!(*asked.borrow(), [MASTER_PROMPT, CONFIRM_MASTER_PROMPT]);
+        assert_eq!(std::fs::read(l.dir.join("vault.yoink")).unwrap(), before);
+        let names: Vec<_> = std::fs::read_dir(&l.dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(names, ["vault.yoink"], "nothing written");
+        assert!(
+            std::fs::read_dir(root.path().join("keystore"))
+                .unwrap()
+                .next()
+                .is_none()
+        );
+
+        // Without a terminal: one prompt, and a wrong answer is the
+        // migration's own refusal (exit 1), still with nothing written.
+        let asked = RefCell::new(Vec::new());
+        let r = unlock(&l, &mut answers(&["wrong", "wrong"], &asked), false, None);
+        assert_eq!(r.err().map(|e| e.exit_code()), Some(1));
+        assert_eq!(*asked.borrow(), [MASTER_PROMPT]);
+        assert_eq!(std::fs::read(l.dir.join("vault.yoink")).unwrap(), before);
+    }
 }

@@ -1,5 +1,21 @@
 # Changelog
 
+## v2.0.1 (2026-11-23)
+
+- **The master password is asked twice.** `yoink migrate`, the
+  migrate-first step of `yoink store unlock` (and so the installer and
+  `klug update`), and the TUI's 1.x unlock screen ask the Yoink 1.x
+  master password, then "Confirm the master password: ". Two different
+  answers stop with exit 2 and "the two passwords differ; nothing was
+  changed", before anything is decrypted or written. With
+  `--password-stdin` or no terminal it is still one line of stdin, so
+  scripts feed it once.
+- **`ls --json` and `get --json` gain `fields`:** the names of the
+  non-empty fields an entry has, never their values, any of `password,
+  username, url, notes, card.holder, card.number, card.expiry, card.cvv`
+  in that order, each a name `reveal --field` takes. Pluck's Passwords
+  shows only the rows an entry has. Additive: older readers ignore it.
+
 ## v2.0.0 (2026-11-23)
 
 The vault moves onto the storage every klugutils tool uses (security
