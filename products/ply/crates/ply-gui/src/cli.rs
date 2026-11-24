@@ -28,6 +28,24 @@ fn request(msg: ClientMsg) -> Result<ServerMsg> {
     })
 }
 
+/// One line of `ply ls`: `*` for a session running in the daemon (vs
+/// only saved on disk), its name, and the windows open on it in words.
+/// With more than one, the session is sized to the smallest of them
+/// (tmux's rule), which leaves empty space in the bigger ones; the line
+/// says so, since nothing on screen does.
+pub fn ls_line(s: &SessionInfo) -> String {
+    let mark = if s.attached { "* " } else { "  " };
+    let windows = match s.clients {
+        0 => String::new(),
+        1 => "  (1 window)".into(),
+        n => format!(
+            "  ({n} clients, sized to the smallest ({}×{}))",
+            s.cols, s.rows
+        ),
+    };
+    format!("{mark}{}{windows}", s.name)
+}
+
 /// `ply ls --json`: every session with its tabs and panes.
 pub fn ls_json(list: &[SessionInfo]) -> serde_json::Value {
     let sessions: Vec<serde_json::Value> = list
@@ -797,6 +815,32 @@ fn wait_for_key() {
 mod tests {
     use super::*;
 
+    #[test]
+    fn ls_names_the_smallest_window_only_when_there_are_several() {
+        let session = |clients, attached| SessionInfo {
+            name: "work".into(),
+            pane_count: 1,
+            attached,
+            panes: Vec::new(),
+            windows: Vec::new(),
+            clients,
+            last_used: 0,
+            cols: 120,
+            rows: 40,
+        };
+        assert_eq!(ls_line(&session(0, false)), "  work");
+        assert_eq!(ls_line(&session(0, true)), "* work");
+        assert_eq!(ls_line(&session(1, true)), "* work  (1 window)");
+        assert_eq!(
+            ls_line(&session(2, true)),
+            "* work  (2 clients, sized to the smallest (120×40))"
+        );
+        assert_eq!(
+            ls_line(&session(3, true)),
+            "* work  (3 clients, sized to the smallest (120×40))"
+        );
+    }
+
     fn args(s: &str) -> Vec<String> {
         s.split_whitespace().map(String::from).collect()
     }
@@ -911,6 +955,8 @@ mod tests {
             }],
             clients: 0,
             last_used: 0,
+            cols: 0,
+            rows: 0,
         }];
         let v = ls_json(&list);
         let floats: Vec<_> = v[0]["tabs"][0]["panes"]
@@ -945,6 +991,8 @@ mod tests {
             windows: Vec::new(),
             clients: 0,
             last_used: 0,
+            cols: 0,
+            rows: 0,
         };
         let list = [
             session(

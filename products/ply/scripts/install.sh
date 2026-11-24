@@ -1180,7 +1180,7 @@ preset      = "dracula"      # "ply", "one_dark", or any Ghostty theme name
 bg_opacity  = 0.92
 
 [window]
-decorations = true
+decorations = false          # no title bar; true brings it back (Cmd+b toggles)
 maximized   = false
 # blur      = 20             # macOS blur behind a translucent window
 # cols = 100                 # initial grid size when not maximized

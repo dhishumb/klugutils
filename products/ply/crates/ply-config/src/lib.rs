@@ -357,6 +357,8 @@ impl TabBar {
 #[derive(Debug, Clone)]
 pub struct Window {
     /// Show the OS-level window decorations (title bar, traffic lights).
+    /// Off by default: a tiler places the window, and the title bar is
+    /// a band of nothing above the panes.
     pub decorations: bool,
     /// How the title bar looks when it is shown (macOS).
     pub titlebar: Titlebar,
@@ -368,8 +370,12 @@ pub struct Window {
     /// (`bg_opacity < 1`). 0 = off. Ghostty's `background-blur = 20`
     /// is the look most people mean by "transparent terminal".
     pub blur: u32,
-    /// Logical pixels between the window edge and the grid.
+    /// Logical pixels between the window's side edges and the grid.
     pub padding: f32,
+    /// Logical pixels between the window's top and bottom edges and the
+    /// grid. 0 by default: rows are the scarce direction, and a pane's
+    /// border is drawn inside the window when there is no room outside.
+    pub padding_y: f32,
     /// Initial grid size when not maximized.
     pub cols: u16,
     pub rows: u16,
@@ -440,12 +446,13 @@ impl Default for Config {
                 blink: true,
             },
             window: Window {
-                decorations: true,
+                decorations: false,
                 titlebar: Titlebar::Transparent,
                 tab_bar: TabBar::Sidebar,
                 maximized: false,
                 blur: 0,
                 padding: 4.0,
+                padding_y: 0.0,
                 cols: 100,
                 rows: 32,
             },
@@ -600,6 +607,7 @@ struct RawWindow {
     maximized: Option<bool>,
     blur: Option<u32>,
     padding: Option<f32>,
+    padding_y: Option<f32>,
     cols: Option<u16>,
     rows: Option<u16>,
 }
@@ -752,6 +760,9 @@ fn try_load(path: &std::path::Path) -> Result<Config, ConfigError> {
     }
     if let Some(p) = raw.window.padding {
         cfg.window.padding = p.clamp(0.0, 64.0);
+    }
+    if let Some(p) = raw.window.padding_y {
+        cfg.window.padding_y = p.clamp(0.0, 64.0);
     }
     if let Some(c) = raw.window.cols {
         cfg.window.cols = c.clamp(20, 500);
@@ -1594,6 +1605,48 @@ preset = "zellij"
         let cfg = load(&path);
         assert_eq!(cfg.window.tab_bar, TabBar::Sidebar);
         assert_eq!(cfg.window.padding, 9.0, "the rest of the file still loads");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// No band above or below the panes unless asked for: no title bar
+    /// (a tiler places the window) and no top / bottom padding. The
+    /// sides keep theirs.
+    #[test]
+    fn the_window_defaults_leave_no_bands() {
+        let w = Config::default().window;
+        assert!(!w.decorations);
+        assert_eq!(w.titlebar, Titlebar::Transparent);
+        assert_eq!(w.tab_bar, TabBar::Sidebar);
+        assert_eq!(w.padding, 4.0);
+        assert_eq!(w.padding_y, 0.0);
+        let dir = std::env::temp_dir().join(format!("ply-bands-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        // An empty [window] keeps them; asking for the title bar gets it.
+        std::fs::write(&path, "[window]\n").unwrap();
+        let w = load(&path).window;
+        assert!(!w.decorations);
+        assert_eq!((w.padding, w.padding_y), (4.0, 0.0));
+        std::fs::write(&path, "[window]\ndecorations = true\n").unwrap();
+        assert!(load(&path).window.decorations);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn padding_y_parses_and_is_clamped_like_padding() {
+        let dir = std::env::temp_dir().join(format!("ply-padding-y-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        for (v, want) in [("6.0", 6.0), ("0", 0.0), ("-3.0", 0.0), ("500.0", 64.0)] {
+            std::fs::write(&path, format!("[window]\npadding_y = {v}\npadding = {v}\n")).unwrap();
+            let w = load(&path).window;
+            assert_eq!(w.padding_y, want, "padding_y = {v}");
+            assert_eq!(w.padding, w.padding_y, "clamped alike: {v}");
+        }
+        // One without the other: padding_y doesn't follow padding.
+        std::fs::write(&path, "[window]\npadding = 12.0\n").unwrap();
+        let w = load(&path).window;
+        assert_eq!((w.padding, w.padding_y), (12.0, 0.0));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

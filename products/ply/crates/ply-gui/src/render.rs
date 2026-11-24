@@ -565,6 +565,10 @@ pub struct Renderer {
     padding: f32,
     /// Configured padding in logical px (`[window] padding`).
     padding_logical: f32,
+    /// Above and below the grid, physical and logical px
+    /// (`[window] padding_y`).
+    padding_y: f32,
+    padding_y_logical: f32,
     /// Space the native title bar takes when the traffic lights share
     /// the strip: left of the first chip, and the strip's minimum height.
     /// Logical points and their physical-pixel form.
@@ -605,6 +609,7 @@ pub struct Renderer {
 }
 
 const PADDING_LOGICAL: f32 = 4.0;
+const PADDING_Y_LOGICAL: f32 = 0.0;
 
 /// Toggle for the "boring terminal" reduced-feature render path. When
 /// `PLY_DIAL_BACK=1` is set, the renderer skips every cosmetic / optimization
@@ -892,14 +897,15 @@ pub struct HelpOverlay<'a> {
     pub cursor: usize,
 }
 
-/// Finder overlay (file picker / session switcher). Rendered as a centered
+/// Finder overlay (file picker, move-pane picker, …). Rendered as a centered
 /// popup card on top of any panes. Only one of palette / finder is active at
 /// a time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FinderKindHint {
     Files,
     Ripgrep,
-    Sessions,
+    /// Sessions and their tabs, where a pane can go.
+    MovePane,
     Themes,
     Fonts,
     /// Shell history: the command, then a red exit badge and the directory.
@@ -912,7 +918,7 @@ pub enum FinderKindHint {
 
 pub struct FinderOverlay<'a> {
     pub kind: FinderKindHint,
-    pub kind_label: &'a str, // "files", "rg", "sessions"
+    pub kind_label: &'a str, // "files", "rg", "move pane to"
     pub input: &'a str,
     pub cursor_col: usize,
     /// Visible rows of result text, top-to-bottom. The element at index
@@ -921,10 +927,8 @@ pub struct FinderOverlay<'a> {
     pub selected_visible: usize,
     pub total_matches: usize,
     pub total_items: usize,
-    /// When `Some`, the picker is in inline-rename mode for that session
-    /// name. The renderer prefixes the input with "rename <old> →" and
-    /// dims the results below to signal "not a filter".
-    /// `Some("session" | "tab" | "pane")` while a rename is in progress.
+    /// `Some("tab" | "pane")` while the rename editor is up: the renderer
+    /// prefixes the input with "rename <kind> →".
     pub rename_kind: Option<&'a str>,
     /// Per-row hint shown beneath the input (chord cheat sheet). Optional.
     pub footer: Option<&'a str>,
@@ -1143,6 +1147,8 @@ impl Renderer {
             cell_width,
             padding,
             padding_logical: PADDING_LOGICAL,
+            padding_y: PADDING_Y_LOGICAL * scale_factor,
+            padding_y_logical: PADDING_Y_LOGICAL,
             chrome_left_logical: 0.0,
             chrome_top_logical: 0.0,
             chrome_left: 0.0,
@@ -1154,10 +1160,14 @@ impl Renderer {
         })
     }
 
-    /// `[window] padding`: logical px between the window edge and the grid.
-    pub fn set_padding(&mut self, logical: f32) {
-        self.padding_logical = logical.max(0.0);
+    /// `[window] padding` and `padding_y`: logical px between the
+    /// window's sides and the grid, and between its top / bottom and the
+    /// grid.
+    pub fn set_padding(&mut self, side: f32, vertical: f32) {
+        self.padding_logical = side.max(0.0);
         self.padding = self.padding_logical * self.scale_factor;
+        self.padding_y_logical = vertical.max(0.0);
+        self.padding_y = self.padding_y_logical * self.scale_factor;
     }
 
     /// What the native title bar reserves, in logical points: the right
@@ -1202,6 +1212,7 @@ impl Renderer {
             width: self.config.width as f32,
             height: self.config.height as f32,
             padding: self.padding,
+            padding_y: self.padding_y,
             cell: (self.cell_width, self.line_height),
             lights: if off { 0.0 } else { self.chrome_top },
             tab_bar: if off { TabBar::Hidden } else { self.tab_bar },
@@ -1221,6 +1232,7 @@ impl Renderer {
         self.font_size = self.logical_font_size * sf;
         self.line_height = self.logical_line_height * sf;
         self.padding = self.padding_logical * sf;
+        self.padding_y = self.padding_y_logical * sf;
         self.chrome_left = self.chrome_left_logical * sf;
         self.chrome_top = self.chrome_top_logical * sf;
         self.cell_width = estimate_cell_width(
@@ -2250,7 +2262,7 @@ impl Renderer {
                             style_history_line(line, &mut content, &mut ranges)
                         }
                         FinderKindHint::Ripgrep => style_rg_line(line, &mut content, &mut ranges),
-                        FinderKindHint::Sessions => {
+                        FinderKindHint::MovePane => {
                             style_session_line(line, &mut content, &mut ranges)
                         }
                         FinderKindHint::Rename | FinderKindHint::Themes | FinderKindHint::Fonts => {
@@ -3902,43 +3914,17 @@ impl Renderer {
                 self.theme.border_inactive
             };
             let t = self.scale_factor.max(1.0).round();
-            let x0 = pane_left - t;
-            let y0 = pane_top - t;
-            let w = pane_w_px + 2.0 * t;
-            let h = pane_h_px + 2.0 * t;
-            // top / bottom / left / right
-            self.rects.push(Rect {
-                x: x0,
-                y: y0,
-                w,
-                h: t,
-                color,
-                ..Default::default()
-            });
-            self.rects.push(Rect {
-                x: x0,
-                y: y0 + h - t,
-                w,
-                h: t,
-                color,
-                ..Default::default()
-            });
-            self.rects.push(Rect {
-                x: x0,
-                y: y0,
-                w: t,
-                h,
-                color,
-                ..Default::default()
-            });
-            self.rects.push(Rect {
-                x: x0 + w - t,
-                y: y0,
-                w: t,
-                h,
-                color,
-                ..Default::default()
-            });
+            let win = (self.config.width as f32, self.config.height as f32);
+            for [x, y, w, h] in pane_border([pane_left, pane_top, pane_w_px, pane_h_px], t, win) {
+                self.rects.push(Rect {
+                    x,
+                    y,
+                    w,
+                    h,
+                    color,
+                    ..Default::default()
+                });
+            }
         }
         // Per-pane labels live in the global title strip; nothing to draw on
         // the pane itself beyond the border. (See `draw_title_strip` below.)
@@ -4885,7 +4871,11 @@ fn overlaps(a: [f32; 4], x: f32, y: f32, w: f32, h: f32) -> bool {
 struct Chrome {
     width: f32,
     height: f32,
+    /// Side padding: left of the grid and right of it.
     padding: f32,
+    /// Above and below the grid. The bottom also gets whatever is left
+    /// under the last whole row, always less than a row.
+    padding_y: f32,
     /// Cell width, line height.
     cell: (f32, f32),
     /// Height of the native title bar the traffic lights float in; 0
@@ -4933,13 +4923,13 @@ impl Chrome {
     }
 
     fn grid_top(&self) -> f32 {
-        self.padding + self.top_reserve()
+        self.padding_y + self.top_reserve()
     }
 
     fn cells_in(&self, width: u32, height: u32) -> (u16, u16) {
         let chrome = (
             self.padding * 2.0,
-            self.padding * 2.0 + self.top_reserve() + self.bottom_reserve(),
+            self.padding_y * 2.0 + self.top_reserve() + self.bottom_reserve(),
         );
         cells_in(width, height, chrome, self.cell)
     }
@@ -4981,6 +4971,27 @@ impl Chrome {
         py < self.top_reserve()
             || (self.tab_bar == TabBar::Bottom && py >= self.height - self.strip_h())
     }
+}
+
+/// A pane's border: four `t`-thick edges just outside its cell rect
+/// `[x, y, w, h]` (top, bottom, left, right), kept inside the window. With
+/// no top / bottom padding the outside of a pane on the window's edge is
+/// off screen, and a border there would simply vanish; that edge is drawn
+/// on the pane's own first (or last) pixel row or column instead, so the
+/// panes stay told apart without giving up a row for it.
+fn pane_border(cell_rect: [f32; 4], t: f32, win: (f32, f32)) -> [[f32; 4]; 4] {
+    let [x, y, w, h] = cell_rect;
+    let x0 = (x - t).max(0.0);
+    let y0 = (y - t).max(0.0);
+    let x1 = (x + w + t).min(win.0);
+    let y1 = (y + h + t).min(win.1);
+    let (bw, bh) = ((x1 - x0).max(0.0), (y1 - y0).max(0.0));
+    [
+        [x0, y0, bw, t],
+        [x0, y1 - t, bw, t],
+        [x0, y0, t, bh],
+        [x1 - t, y0, t, bh],
+    ]
 }
 
 /// The tab whose rectangle holds `(px, py)`.
@@ -5067,15 +5078,98 @@ mod tab_bar_tests {
     /// What a Retina window's transparent title bar reserves.
     const LIGHTS: f32 = 56.0;
 
+    /// Padded all round, `padding_y = padding`: the layout before 3.13.
     fn chrome(tab_bar: TabBar, lights: f32) -> Chrome {
         Chrome {
             width: 1000.0,
             height: 700.0,
             padding: PAD,
+            padding_y: PAD,
             cell: CELL,
             lights,
             tab_bar,
         }
+    }
+
+    /// The defaults: side padding only, no title bar.
+    fn bare(tab_bar: TabBar) -> Chrome {
+        Chrome {
+            padding_y: 0.0,
+            ..chrome(tab_bar, 0.0)
+        }
+    }
+
+    #[test]
+    fn with_the_defaults_the_grid_meets_the_top_and_bottom_edges() {
+        for bar in [TabBar::Sidebar, TabBar::Hidden] {
+            let c = bare(bar);
+            assert_eq!(c.grid_top(), 0.0, "{bar:?}: no band above row 0");
+            let rows = c.grid_size().1;
+            assert_eq!(rows, (700.0 / CELL.1).floor() as u16, "{bar:?}");
+            // Below the last row: only what is left of a row.
+            let below = c.height - (c.grid_top() + rows as f32 * CELL.1);
+            assert!((0.0..CELL.1).contains(&below), "{bar:?}: {below}");
+            // The sides keep their padding.
+            assert_eq!(
+                c.grid_size().0,
+                ((1000.0 - PAD * 2.0) / CELL.0).floor() as u16
+            );
+            // The sidebar runs the window's full height.
+            let g = c.sidebar();
+            assert_eq!((g.rect[1], g.rect[3]), (0.0, 700.0));
+        }
+    }
+
+    /// `decorations = true` with `titlebar = "transparent"`: the lights
+    /// float over the canvas and their band is reserved as before, with
+    /// or without top padding.
+    #[test]
+    fn a_transparent_title_bar_still_reserves_the_lights_band() {
+        for bar in [TabBar::Sidebar, TabBar::Hidden, TabBar::Bottom] {
+            let c = Chrome {
+                lights: LIGHTS,
+                ..bare(bar)
+            };
+            assert_eq!(c.grid_top(), LIGHTS, "{bar:?}");
+            assert!(c.drags(LIGHTS - 1.0) && !c.drags(LIGHTS), "{bar:?}");
+            assert_eq!(chrome(bar, LIGHTS).grid_top(), PAD + LIGHTS, "{bar:?}");
+        }
+        let c = Chrome {
+            lights: LIGHTS,
+            ..bare(TabBar::Sidebar)
+        };
+        assert_eq!(c.grid_size().1, ((700.0 - LIGHTS) / CELL.1).floor() as u16);
+        assert_eq!(c.sidebar().rect[1], LIGHTS, "the sidebar sits under them");
+    }
+
+    #[test]
+    fn a_pane_border_stays_inside_the_window() {
+        let win = (1000.0, 700.0);
+        let t = 2.0;
+        let inside = |r: [f32; 4]| {
+            r[0] >= 0.0 && r[1] >= 0.0 && r[0] + r[2] <= win.0 && r[1] + r[3] <= win.1
+        };
+        // A pane on row 0 with no top padding: the top edge is the pane's
+        // own first pixel row, not a row above the window.
+        let [top, bottom, left, right] = pane_border([PAD, 0.0, 400.0, 360.0], t, win);
+        assert_eq!(top, [PAD - t, 0.0, 400.0 + 2.0 * t, t]);
+        assert_eq!(bottom[1], 360.0, "the bottom edge is outside, as ever");
+        assert_eq!((left[1], left[3]), (0.0, 360.0 + t));
+        assert_eq!(right[0], PAD + 400.0);
+        // Away from the edges it is the frame it always was.
+        let [top, bottom, left, right] = pane_border([PAD, 100.0, 400.0, 360.0], t, win);
+        assert_eq!(top, [PAD - t, 100.0 - t, 400.0 + 2.0 * t, t]);
+        assert_eq!(bottom, [PAD - t, 460.0, 400.0 + 2.0 * t, t]);
+        assert_eq!(left, [PAD - t, 100.0 - t, t, 360.0 + 2.0 * t]);
+        assert_eq!(right, [PAD + 400.0, 100.0 - t, t, 360.0 + 2.0 * t]);
+        // The last row ending a pixel above the bottom edge, and a pane
+        // flush with both sides (`padding = 0`): every edge on screen.
+        for r in pane_border([0.0, 340.0, 1000.0, 359.0], t, win) {
+            assert!(inside(r), "{r:?}");
+        }
+        let [_, bottom, left, right] = pane_border([0.0, 340.0, 1000.0, 359.0], t, win);
+        assert_eq!(bottom[1], 700.0 - t);
+        assert_eq!((left[0], right[0]), (0.0, 1000.0 - t));
     }
 
     fn tabs() -> Vec<TabLabel> {
@@ -5177,15 +5271,22 @@ mod tab_bar_tests {
 
     #[test]
     fn a_click_on_the_grids_first_row_is_row_zero_in_every_mode() {
-        for bar in [TabBar::Hidden, TabBar::Bottom, TabBar::Top] {
+        for bar in [TabBar::Sidebar, TabBar::Hidden, TabBar::Bottom, TabBar::Top] {
             for lights in [0.0, LIGHTS] {
-                let c = chrome(bar, lights);
-                let (x, y) = (PAD + 1.0, c.grid_top() + 1.0);
-                assert_eq!(c.cell_at(x, y), (0, 0), "{bar:?} lights={lights}");
-                let (x, y) = (x + CELL.0 * 3.0, y + CELL.1 * 2.0);
-                assert_eq!(c.cell_at(x, y), (3, 2), "{bar:?} lights={lights}");
-                // Just above row 0 is not row 1.
-                assert_eq!(c.cell_at(PAD + 1.0, c.grid_top() - 1.0).1, 0);
+                for padding_y in [0.0, PAD] {
+                    let c = Chrome {
+                        padding_y,
+                        ..chrome(bar, lights)
+                    };
+                    let at = format!("{bar:?} lights={lights} padding_y={padding_y}");
+                    let (x, y) = (PAD + 1.0, c.grid_top() + 1.0);
+                    assert_eq!(c.cell_at(x, y), (0, 0), "{at}");
+                    let (x, y) = (x + CELL.0 * 3.0, y + CELL.1 * 2.0);
+                    assert_eq!(c.cell_at(x, y), (3, 2), "{at}");
+                    // Just above row 0 is not row 1, nor is the very top.
+                    assert_eq!(c.cell_at(PAD + 1.0, c.grid_top() - 1.0).1, 0, "{at}");
+                    assert_eq!(c.cell_at(PAD + 1.0, 0.0).1, 0, "{at}");
+                }
             }
         }
         // A bottom bar: the last row is right above the strip.
@@ -5651,58 +5752,20 @@ fn style_rg_line(line: &str, content: &mut String, ranges: &mut Vec<(std::ops::R
     push_span(&line[p2 + 1..], 0, content, ranges);
 }
 
-/// Session-picker line. Three shapes:
-///   - session header: "name"                    → bright
-///   - tab row:        "    ▸ name"              → marker dim, name bright
-///   - pane sub-row:   "        └ pane N: label" → arrow dim, body default
+/// Move-pane picker line. Two shapes:
+///   - session: "name"       → bright
+///   - tab:     "    ▸ name" → marker dim, name bright
 fn style_session_line(
     line: &str,
     content: &mut String,
     ranges: &mut Vec<(std::ops::Range<usize>, u8)>,
 ) {
-    if let Some(rest) = line.strip_prefix("    ▸ ") {
-        // Tab row — "▸ Tab N[: name]  (k panes)[ · active]": name bright,
-        // counts dim, "active" in the accent.
-        push_span("    ▸ ", 1, content, ranges);
-        let (name, tail) = match rest.find("  (") {
-            Some(i) => rest.split_at(i),
-            None => (rest, ""),
-        };
-        push_span(name, 0, content, ranges);
-        if let Some(a) = tail.find("active") {
-            push_span(&tail[..a], 1, content, ranges);
-            push_span("active", 2, content, ranges);
-            push_span(&tail[a + "active".len()..], 1, content, ranges);
-        } else {
-            push_span(tail, 1, content, ranges);
+    match line.strip_prefix("    ▸ ") {
+        Some(name) => {
+            push_span("    ▸ ", 1, content, ranges);
+            push_span(name, 0, content, ranges);
         }
-        return;
-    }
-    if line.starts_with("    ") {
-        // Pane sub-row — entire line dim except the trailing label.
-        if let Some(idx) = line.find(": ") {
-            let (lhs, rhs) = line.split_at(idx + 2);
-            push_span(lhs, 1, content, ranges);
-            push_span(rhs, 0, content, ranges);
-        } else {
-            push_span(line, 1, content, ranges);
-        }
-        return;
-    }
-    // Session header — name up to the first "  " is bright, the rest is dim,
-    // and "attached" gets the accent.
-    if let Some(idx) = line.find("  ") {
-        push_span(&line[..idx], 0, content, ranges);
-        let tail = &line[idx..];
-        if let Some(att) = tail.find("attached") {
-            push_span(&tail[..att], 1, content, ranges);
-            push_span("attached", 2, content, ranges);
-            push_span(&tail[att + "attached".len()..], 1, content, ranges);
-        } else {
-            push_span(tail, 1, content, ranges);
-        }
-    } else {
-        push_span(line, 0, content, ranges);
+        None => push_span(line, 0, content, ranges),
     }
 }
 

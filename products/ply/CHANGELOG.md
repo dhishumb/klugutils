@@ -6,6 +6,55 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [3.13.0] — 2026-11-24
+
+### Changed
+
+- **One session picker: the sidebar.** Cmd+o opened a picker in the
+  middle of the window listing every session and tab, while Cmd+s (and
+  Cmd+t) already opened the same tree as a sidebar down the left edge.
+  Two pickers for one job; the left one stays. The `sessions` action
+  (Cmd+o, the palette's `sessions`, the zellij preset's Ctrl+o then `w`)
+  now opens the sidebar on the sessions group with the search already
+  started: type, Enter goes there, one Esc closes it. It opens whatever
+  `[window] tab_bar` says. `⌘s o`, the centre picker's second door, is
+  gone; the sessions group keeps `m` and `!`. What only the centre
+  picker did goes with it: Tab to list a session's panes and jump to
+  one, rename and delete on a highlighted row, and new-session-from-the-
+  query. `new <name>` and `rename session <name>` in the palette, `⌘t r`,
+  Cmd+r and `ply delete <name>` do those. `move pane to` (`⌘s m`,
+  `⌘p m`) keeps its centred list of sessions and tabs: it asks where a
+  pane goes, not where you go.
+- **No title bar by default.** `[window] decorations` now defaults to
+  `false`: a tiler places the window, and the transparent title bar left
+  a band of nothing above the panes. `decorations = true` brings it
+  back exactly as it was, traffic-lights band included; Cmd+b still
+  toggles it. A fresh install's starter config says `false` too.
+- **No padding above and below the grid.** `[window] padding` (default
+  4) is now the sides only; the new `padding_y` (default 0, clamped
+  0..64 like `padding`) is the top and bottom. Row 0 starts at the
+  window's top edge and the bottom keeps only what is left of a row.
+  The pane border, drawn outside the cells, would have fallen off the
+  window at the top; it is drawn on the pane's own first pixel row
+  there instead, so panes are still told apart without giving up a row.
+  A config reload that changes either padding resizes the shells too
+  (it changed the grid without telling them).
+
+### Added
+
+- **`ply ls` says when a session is sized to its smallest window.** With
+  two windows on one session the panes run at the smaller one's size in
+  each direction (tmux's rule), and the bigger window shows empty space
+  past them with nothing to say why. The line now reads `(2 clients,
+  sized to the smallest (120×40))`. Behaviour is unchanged.
+  `SessionInfo` carries the grid (protocol 26).
+
+### Security
+
+- **`url` 2.5.9** (with `form_urlencoded` 1.2.3), for RUSTSEC-2026-0592
+  (a stack overflow in `Url::origin()` on nested `blob:` URLs), so the
+  release audit passes again.
+
 ## [3.12.0] — 2026-11-20
 
 ### Added

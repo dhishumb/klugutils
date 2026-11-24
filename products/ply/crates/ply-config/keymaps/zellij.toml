@@ -122,7 +122,9 @@ passthrough = ["locked"]
 "]" = "prompt next"
 
 [modes.session]
-"w" = ["sessions", "normal"]
+# The sessions sidebar, searching. It stays in this mode while it is up,
+# so no "normal" after it: Esc closes it.
+"w" = "sessions"
 
 [modes.tmux]
 '"' = ["split down", "normal"]

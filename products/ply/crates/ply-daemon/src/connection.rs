@@ -646,6 +646,8 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
                             windows: Vec::new(),
                             clients: 0,
                             last_used: 0,
+                            cols: 0,
+                            rows: 0,
                         },
                     };
                     infos.insert(name, info);
@@ -1098,6 +1100,8 @@ fn saved_session_info(name: &str, snap: &ply_protocol::LayoutSnapshot) -> Sessio
         windows,
         clients: 0,
         last_used: 0,
+        cols: 0,
+        rows: 0,
     }
 }
 
@@ -1170,6 +1174,8 @@ fn live_session_info(name: &str, s: &Session) -> SessionInfo {
         windows,
         clients: s.client_sizes.len() as u32,
         last_used: s.last_used,
+        cols: s.cols,
+        rows: s.rows,
     }
 }
 

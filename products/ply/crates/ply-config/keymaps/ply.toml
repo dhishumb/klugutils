@@ -162,12 +162,12 @@ ctrl_shift_alias = true
 "8" = ["tab 8", "normal"]
 "9" = ["tab 9", "normal"]
 
-# ---- ⌘s — sessions. `m` is here as well as under ⌘p: moving a pane is
-# as much a session thought as a pane one, and you shouldn't have to
-# remember which.
+# ---- ⌘s — sessions. ⌘s opens the sidebar (sessions ▸ tabs; j / k, `/`
+# to search, Enter to go); ⌘o opens it already searching. `m` is here as
+# well as under ⌘p: moving a pane is as much a session thought as a pane
+# one, and you shouldn't have to remember which.
 
 [modes.sessions]
-"o" = ["sessions", "normal"]
 "m" = ["move pane to", "normal"]
 "!" = ["clear all sessions", "normal"]
 

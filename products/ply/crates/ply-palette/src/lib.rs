@@ -163,7 +163,7 @@ pub enum Action {
     ToggleSync,
     Zoom,
     BreakPane,
-    /// Open the session picker to choose where the focused pane goes.
+    /// Open the move-pane picker to choose where the focused pane goes.
     MovePaneTo,
     MoveTab(Direction),
     /// Swap the focused pane with its neighbour (`None` = next in order).
@@ -641,7 +641,7 @@ promote | master      make the pane the master (dwm zoom); from the master, the 
 masters + | masters - one more / one fewer pane in the master column (dwm's nmaster)
 new tab, close tab, next tab, prev tab, tab <n>, move tab left|right
 rename pane | rename tab <name> | rename session <name>
-sessions              session picker
+sessions              the sessions sidebar, searching (Cmd+o)
 new session <name>    create / switch to a session
 copy mode             enter copy mode (vi keys, v / Ctrl+v visual, y yank)
 copy | paste

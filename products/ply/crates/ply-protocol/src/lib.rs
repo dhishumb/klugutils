@@ -26,8 +26,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// `PaneSummary::floating`. 23 = `RunSplit` (before / size) and
 /// `RunPlace::Tab`'s tiling. 24 = `QueryHistory` / `History` (shell
 /// history and directory frecency), `ClearHistory`. 25 =
-/// `PaneSummary::started`.
-pub const PROTOCOL_VERSION: u32 = 25;
+/// `PaneSummary::started`. 26 = `SessionInfo::cols` / `rows`.
+pub const PROTOCOL_VERSION: u32 = 26;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -270,6 +270,12 @@ pub struct SessionInfo {
     /// Unix seconds of the last attach or keystroke since the daemon
     /// started; 0 when there has been none (or it is only on disk).
     pub last_used: u64,
+    /// The session's grid. With several windows attached it is the
+    /// smallest of them in each direction (tmux's rule), so a bigger
+    /// window shows empty space past it; `ply ls` says so. 0 × 0 when it
+    /// is only on disk.
+    pub cols: u16,
+    pub rows: u16,
 }
 
 /// Where `ClientMsg::RunIn` puts the new pane.

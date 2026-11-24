@@ -248,7 +248,7 @@ The `zellij` preset mirrors zellij's defaults:
 | resize  | `Ctrl+n` | `h j k l` resize · `+`/`-` grow/shrink · `f`/`F` grow/shrink float               |
 | move    | `Ctrl+h` | `h j k l` swap pane · `n` or `Tab` swap with the next · `H J K L` nudge a float      |
 | scroll  | `Ctrl+s` | `j/k` line · `d/u` half page · `Ctrl+f/b` page · `s` or `/` search · `[`/`]` prompt jump · `Ctrl+c` back to bottom |
-| session | `Ctrl+o` | `w` session picker                                                                    |
+| session | `Ctrl+o` | `w` sessions sidebar, searching (Ctrl+o alone shows it too)                           |
 | tmux    | `Ctrl+b` | `"` split down · `%` split right · `c` new tab · `x` close · `,` rename tab · `z` zoom · `n`/`p` next/prev tab · `[` scroll |
 | locked  | `Ctrl+g` | everything passes through to the application until `Ctrl+g` again                    |
 
@@ -290,15 +290,16 @@ popup, and a mode that keeps the keys until Esc (resize, move) gets a
 badge in the bottom-right corner.
 
 Pause after `⌘t` or `⌘s` and a sidebar opens down the left edge in
-place of the which-key sheet: every session and its tabs, the ⌘o
-picker's tree, with this window's session and tab in the accent. The
-letters act as they always did (`⌘t n`, `⌘t 3`, `⌘s o`); on top of
+place of the which-key sheet: every session and its tabs, with this
+window's session and tab in the accent. It is plyterm's one session
+picker: Cmd+o opens it too (see [Working with sessions](#working-with-sessions)).
+The letters act as they always did (`⌘t n`, `⌘t 3`, `⌘s m`); on top of
 them `j` / `k` or `↓` / `↑` move a highlight (it starts on the current
 tab for `⌘t`, the current session for `⌘s`) and Enter jumps there.
-`/` searches: type to filter the tree with the ⌘o matcher, Backspace
-to edit, Enter to jump to the highlighted match, `Esc` to stop
-searching, and a second `Esc` to close the sidebar. The sidebar lays
-over the terminal; nothing resizes. In the zellij preset's tab mode
+`/` searches: type to filter the tree (fuzzy, and two letters swapped
+still match), Backspace to edit, Enter to jump to the highlighted
+match, `Esc` to stop searching, and a second `Esc` to close the
+sidebar. The sidebar lays over the terminal; nothing resizes. In the zellij preset's tab mode
 `j` / `k` and the arrows already switch tabs, and the highlight
 follows the tab you land on. `[window] tab_bar = "hidden"` keeps the
 popup over the which-key sheet instead, `"bottom"` keeps a clickable
@@ -399,23 +400,27 @@ masters = 1           # master panes a tab starts with
 
 ## Working with sessions
 
-`⌘o` (zellij: `Ctrl+o w`, palette: `sessions`) opens the session
-picker.
+Cmd+o (zellij: Ctrl+o then `w`, palette: `sessions`) opens the
+sessions sidebar down the left edge with the search already started.
+It is the same sidebar Cmd+s shows (see [Tabs](#tabs)), and it opens
+whatever `[window] tab_bar` says.
 
-- **Type to search everything**: a query matches every session, tab
-  and pane — expanded or not — by session name, tab name, pane name and
-  what the pane is running (its title). Hits show under their session
-  and tab, the best one highlighted. The match is fuzzy, so `wlogs`
-  finds tab `logs` in session `work`; `*` works as a wildcard too.
-- **↑ ↓** moves through the rows; **Tab** expands a session to show
-  its tabs, and each tab's panes under it — the same session → tab →
-  pane shape as the tab bar.
-- **Enter** on a session attaches to it; on a tab row switches to that
-  tab; on a pane row focuses that pane.
-- **`⌘r`** renames the highlighted row (session, tab of the attached
-  session, or pane). **`⌘⌫`** deletes a session (not the attached one).
-- **Type a name that matches nothing** + Enter creates a new session
-  (or `⌘n`).
+- **Type to search**: a query matches session and tab names. Hits show
+  under their session, the best one highlighted. The match is fuzzy, so
+  `wlogs` finds tab `logs` in session `work`; `*` works as a wildcard
+  too, and two letters swapped (`klugde`) still find `kludge`.
+- **↑ ↓** move through the rows; **Enter** on a session goes to it, on
+  a tab switches to that tab; **Esc** closes the sidebar.
+- **New session**: `new <name>` in the Cmd+: palette.
+- **Rename**: `rename session <name>` in the palette; `⌘t r` renames
+  the tab, `⌘r` the focused pane.
+- **Delete**: `ply delete <name>` (not from the window).
+- **Move the focused pane to another session**: `⌘s m` (or `⌘p m`)
+  opens a picker of every session and its tabs; Enter sends the pane
+  there, still running.
+
+Before 3.13 Cmd+o opened a second picker in the middle of the window
+with the same tree; it is gone, and so is `⌘s o`.
 
 Sessions live in `~/.ply/state.db`, encrypted (see below): tabs, pane
 trees, floats, pane names, each pane's directory and its last screen
@@ -612,7 +617,7 @@ promote | master      make the pane the master (dwm zoom); from the master, the 
 masters + | masters - one more / one fewer pane in the master column (dwm's nmaster)
 new tab, close tab, next tab, prev tab, tab <n>, move tab left|right
 rename pane | rename tab <name> | rename session <name>
-sessions              session picker
+sessions              the sessions sidebar, searching (Cmd+o)
 new session <name>    create / switch to a session
 copy mode             enter copy mode
 copy | paste
@@ -855,6 +860,21 @@ cols = 120
 rows = 40
 ```
 
+### Padding
+
+```toml
+[window]
+padding   = 4   # the default: logical px left and right of the grid
+padding_y = 0   # the default: above and below it
+```
+
+With `padding_y = 0` the first row starts at the window's top edge and
+the bottom keeps only what is left of a row (always less than one
+line). A pane's border sits outside its cells; where that would be
+off the window, at the top edge, it is drawn on the pane's own first
+pixel row instead, so panes stay told apart without giving up a row.
+Both are clamped to 0..64.
+
 ### Opaque window
 
 ```toml
@@ -883,7 +903,16 @@ it used to be, always on. A change applies when you save the file.
 
 ### Title bar
 
-With `decorations = true` (or after `⌘b`) the traffic lights float
+There is none by default (`decorations = false`): the panes start at
+the window's top edge, and a tiler such as Tatami places the window.
+Cmd+b (`borders` in the palette) toggles it for this run. To keep it:
+
+```toml
+[window]
+decorations = true
+```
+
+With `decorations = true` (or after Cmd+b) the traffic lights float
 over plyterm's own canvas, over the terminal's colours, with no title
 text: the Ghostty look. With `tab_bar = "top"` they sit in the tab
 strip, which grows to the title bar's height with its chips starting
@@ -942,7 +971,9 @@ and the fix for each; the short version:
 
 ```sh
 ply --version
-ply ls                     # what sessions does the daemon know about?
+ply ls                     # what sessions does the daemon know about? With two or
+                           # more windows on one: "N clients, sized to the smallest
+                           # (cols×rows)" — the bigger windows show empty space
 pgrep -laf plyd            # is the daemon running? from which binary?
 gh release view v3.11.1 --repo dhishumb/plyterm --json assets
 ```

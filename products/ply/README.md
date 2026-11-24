@@ -188,8 +188,9 @@ cargo run --release -p ply-gui
    `ollama pull llama3.2` for a starter model). Ask it "what key does
    X?" — it has your bindings. See [AI sidecar](#ai-sidecar) for
    aalpaca / Anthropic / OpenAI / Copilot.
-6. Press **`⌘o`** to open the session picker. Type a new name +
-   `Enter` to spawn a session under it.
+6. Press **Cmd+o** to open the sessions sidebar down the left edge,
+   already searching: type part of a session or tab name, `Enter`
+   goes there. `new <name>` in the Cmd+: palette makes a new session.
 
 The task-by-task reference is [docs/USER_GUIDE.md](docs/USER_GUIDE.md).
 
@@ -220,7 +221,7 @@ follows is the most useful subset. Two kinds of chord:
 - **Fast paths**: one press, one action, for the things you do every
   minute — `⌘d` split right, `⌘w` close pane, `⌘z` zoom, `⌘n` cycle
   panes, `⌘←↑↓→` resize, `⌘⇧←↑↓→` (or `⌘hjkl`) move focus, `⌘[` `⌘]`
-  `⌘1`-`⌘9` tabs, `⌘o` `⌘e` `⌘f` finders. Linux/Windows muscle memory
+  `⌘1`-`⌘9` tabs, `⌘o` sessions, `⌘e` `⌘f` finders. Linux/Windows muscle memory
   works via `Ctrl+Shift` as a fallback.
 - **Two keys, never three**: everything else is a ⌘ group chord and one
   letter — `⌘p` panes, `⌘t` tabs, `⌘s` sessions, `⌘g` go/find. There is
@@ -298,9 +299,12 @@ chords still work.
 
 | Key     | Action                                    |
 | ------- | ----------------------------------------- |
-| `o`     | Session picker                            |
 | `m`     | Move pane to… (same as `⌘p m`)            |
 | `!`     | Wipe **all** sessions                     |
+
+Pause on Cmd+s and the sidebar lists every session and its tabs (`j`
+`k`, `/` to search, Enter goes there). Cmd+o opens it already
+searching.
 
 **`⌘g` — go / find**
 
@@ -398,10 +402,12 @@ with.
 
 | Chord    | Action                                                  |
 | -------- | ------------------------------------------------------- |
-| `⌘o`     | Session picker: every session and tab by name; type to search, Tab shows panes |
-| `⌘r`     | Rename highlighted session / tab / pane in the picker    |
-| `⌘⌫`     | Delete the highlighted session (not the attached one)    |
+| Cmd+o    | Sessions sidebar, searching: type a session or tab name, Enter goes there, Esc closes |
+| Cmd+: `new <name>` | New session                                   |
+| Cmd+: `rename session <name>` | Rename this session                |
 | `⌘s !`    | Wipe **all** sessions on the daemon (with confirmation) |
+
+`ply delete <name>` deletes one session (its shells and saved state).
 
 ### Finders & palette
 
@@ -617,7 +623,8 @@ re-renders them cleanly (tmux-style). If the daemon itself restarts
 pane names and a fresh shell in each pane's last working directory —
 no stale output.
 
-`⌘o` opens the picker; type a new name + Enter to spawn one. CLI:
+Cmd+o opens the sessions sidebar to switch; `new <name>` in the palette
+spawns one. CLI:
 
 ```sh
 ply attach <name>
@@ -687,15 +694,18 @@ preset      = "dracula"        # built in: ply, dracula, one_dark, Tokyo Night
 bg_opacity  = 0.92
 
 [window]
-decorations = true
-titlebar    = "transparent"    # traffic lights float over plyterm's canvas (Ghostty
-                               # style); "native" for the plain system bar
+decorations = false            # no title bar (default): the panes start at the top
+                               # edge and a tiler places the window. true brings it back
+titlebar    = "transparent"    # with decorations: traffic lights float over plyterm's
+                               # canvas (Ghostty style); "native" for the plain system bar
 tab_bar     = "sidebar"        # ⌘t / ⌘s open a searchable list on the left;
                                # "hidden" for the bottom popup instead,
                                # "bottom" or "top" for an always-on strip
 maximized   = false
 blur        = 20               # macOS background blur radius (needs bg_opacity < 1)
-padding     = 4                # logical px between window edge and grid
+padding     = 4                # logical px between the window's sides and the grid
+padding_y   = 0                # logical px above and below it (default 0: no bands;
+                               # pane borders are drawn inside the window instead)
 cols        = 100              # initial grid size when not maximized
 rows        = 32
 

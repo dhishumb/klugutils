@@ -109,13 +109,24 @@ Per frame, in order:
    hidden settings — `Chrome` holds the geometry every offset and
    hit-test reads), palette, finder card, which-key sheet, the hidden
    bar's tab popup and mode badge, the ⌘t / ⌘s tab sidebar
-   (`sidebar.rs` holds its list and key state machine), help overlay —
+   (`sidebar.rs` holds its list and key state machine; it is also the
+   only session picker — the `sessions` action opens it searching, with
+   any `tab_bar` — and the finder card's tree is left only for `move
+   pane to`), help overlay —
    each contributes more rects + text areas. The sheet, the popup and
    the sidebar lay over the grid rather than reserving rows (the PTY
    must not resize because ⌘ paused), so pane text is clipped out from
    under them: the sheet by the rows' bottom bound, the popup and the
    sidebar by splitting each row they cross into the stretches either
    side.
+
+   `Chrome` takes the side padding (`[window] padding`) and the
+   top / bottom padding (`padding_y`, 0 by default) separately, so with
+   no title bar row 0 sits on the window's top edge and the bottom keeps
+   only the sub-row remainder. Pane borders are 1 physical px outside
+   the cell rect; `pane_border` keeps each edge inside the window, so at
+   the top edge the border lands on the pane's first pixel row instead
+   of off screen.
 
 ### Why per-row buffers?
 

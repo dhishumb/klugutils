@@ -309,7 +309,7 @@ fn print_help() {
         "    ply -f | --foreground …   run the window attached to this terminal (logs on stderr)"
     );
     println!(
-        "    ply ls [--json]           list sessions: * running, (N windows) open on it (--json: tabs, panes, cwd, process)"
+        "    ply ls [--json]           list sessions: * running, (N windows) open on it; several share the smallest one's size (--json: tabs, panes, cwd, process)"
     );
     println!("    ply rename <old> <new>    rename a session (in-memory + on-disk state)");
     println!("    ply delete <name>         remove a session (kills shells, drops on-disk state)");
@@ -485,18 +485,7 @@ fn fetch_sessions() -> Result<Vec<ply_protocol::SessionInfo>> {
 
 fn run_ls() -> Result<()> {
     for s in fetch_sessions()? {
-        // `*`: running in the daemon (vs only saved on disk); a window
-        // open on it says so in words.
-        let windows = match s.clients {
-            0 => String::new(),
-            1 => "  (1 window)".into(),
-            n => format!("  ({n} windows)"),
-        };
-        println!(
-            "{}{}{windows}",
-            if s.attached { "* " } else { "  " },
-            s.name
-        );
+        println!("{}", cli::ls_line(&s));
     }
     // On stderr: stdout stays one session per line.
     if let Ok(st) = cli::store_status()

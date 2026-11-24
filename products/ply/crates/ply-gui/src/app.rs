@@ -541,7 +541,9 @@ struct DividerDrag {
 enum FinderKind {
     Files,
     Ripgrep,
-    Sessions,
+    /// Where the focused pane goes: every session and its tabs (`move
+    /// pane to`). Choosing a session to go to is the sidebar's job.
+    MovePane,
     /// Theme picker: presets + every Ghostty theme, previewed live.
     Themes,
     /// Font picker: every installed monospace family, previewed live.
@@ -552,24 +554,18 @@ enum FinderKind {
     Dirs,
 }
 
-/// One row in the sessions picker. Each visible line is either the session
-/// header itself or, when the user has expanded a session with Tab, one of
-/// its panes. The arrow keys step through both kinds, which lets `⌘r`
-/// rename the right thing and Enter jump straight to a specific pane.
+/// One row of a sessions ▸ tabs tree (the sidebar, the move-pane
+/// picker): a session, or one of its tabs.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum SessionRowKind {
-    /// Index into `FinderState.sessions`.
+    /// Index of the session.
     Session(usize),
-    /// `(session_idx, tab_idx)` — a tab row under an expanded session.
+    /// `(session_idx, tab_idx)`.
     Tab(usize, usize),
-    /// `(session_idx, tab_idx, pane_idx within that tab)`.
-    Pane(usize, usize, usize),
 }
 
 #[derive(Debug, Clone)]
 enum RenameTarget {
-    /// Rename a session — old name kept so the daemon can match it.
-    Session(String),
     /// Rename a pane — we already know its PaneId from the layout.
     Pane(PaneId),
     /// Rename a tab of the *attached* session by 0-based index (the
@@ -582,7 +578,7 @@ impl FinderKind {
         match self {
             FinderKind::Files => "files",
             FinderKind::Ripgrep => "rg",
-            FinderKind::Sessions => "sessions",
+            FinderKind::MovePane => "move pane to",
             FinderKind::Themes => "theme",
             FinderKind::Fonts => "font",
             FinderKind::History => "history",
@@ -602,22 +598,15 @@ struct FinderState {
     items: Arc<Vec<String>>,
     /// Parallel to `items` when in Ripgrep mode (used to recover line numbers).
     hits: Vec<SearchHit>,
-    /// Parallel to `items` when in Sessions mode (so we can show pane counts
-    /// and rename the right one).
+    /// The MovePane kind: the session list its rows index.
     sessions: Vec<ply_protocol::SessionInfo>,
-    /// Parallel to `items` for the Sessions kind: tells us whether each
-    /// visible row is a session header or one of its panes.
+    /// Parallel to `items` for the MovePane kind: whether each row is a
+    /// session or one of its tabs.
     rows: Vec<SessionRowKind>,
-    /// Parallel to `items` for the Sessions kind: what a typed query is
-    /// matched against — the names along the row's path (session, tab,
-    /// pane), without the counts and markers the display text carries.
+    /// Parallel to `items` for the MovePane, History and Dirs kinds: what
+    /// a typed query is matched against — for MovePane the session or tab
+    /// name, without the markers the display text carries.
     keys: Vec<String>,
-    /// When `Some`, the picker is in inline-rename mode. Variants identify
-    /// what's being renamed and the original value; `input` holds the new
-    /// name being typed.
-    rename_target: Option<RenameTarget>,
-    /// Sessions whose pane list is currently expanded inline in the picker.
-    expanded: std::collections::HashSet<String>,
     matches: Vec<RankedMatch>,
     selected: usize,
     /// Whether we're awaiting an asynchronous data fetch (e.g. ListSessions).
@@ -625,9 +614,8 @@ struct FinderState {
     /// Preview text for the highlighted item, keyed by its item index so
     /// it is only re-read when the highlight moves.
     preview: Option<(usize, String)>,
-    /// When `Some`, the sessions picker is choosing a destination for this
-    /// pane rather than a session to attach to: Enter moves it there and
-    /// leaves you where you are.
+    /// The MovePane kind's pane: Enter moves it to the highlighted session
+    /// or tab and leaves you where you are.
     move_pane: Option<PaneId>,
     /// Parallel to `items` for the History and Dirs kinds: the rows the
     /// daemon sent.
@@ -657,8 +645,6 @@ impl FinderState {
             sessions: Vec::new(),
             rows: Vec::new(),
             keys: Vec::new(),
-            rename_target: None,
-            expanded: std::collections::HashSet::new(),
             matches,
             selected: 0,
             pending: false,
@@ -679,8 +665,6 @@ impl FinderState {
             sessions: Vec::new(),
             rows: Vec::new(),
             keys: Vec::new(),
-            rename_target: None,
-            expanded: std::collections::HashSet::new(),
             matches: Vec::new(),
             selected: 0,
             pending: false,
@@ -702,33 +686,9 @@ impl FinderState {
             sessions: Vec::new(),
             rows: Vec::new(),
             keys: Vec::new(),
-            rename_target: None,
-            expanded: std::collections::HashSet::new(),
             matches: Vec::new(),
             selected: 0,
             pending: false,
-            preview: None,
-            move_pane: None,
-            history: Vec::new(),
-        }
-    }
-
-    fn new_sessions() -> Self {
-        Self {
-            kind: FinderKind::Sessions,
-            cwd: std::path::PathBuf::new(),
-            input: String::new(),
-            cursor: 0,
-            items: Arc::new(Vec::new()),
-            hits: Vec::new(),
-            sessions: Vec::new(),
-            rows: Vec::new(),
-            keys: Vec::new(),
-            rename_target: None,
-            expanded: std::collections::HashSet::new(),
-            matches: Vec::new(),
-            selected: 0,
-            pending: true,
             preview: None,
             move_pane: None,
             history: Vec::new(),
@@ -769,11 +729,13 @@ impl FinderState {
         self.preview = None;
     }
 
-    /// The sessions picker in "where should this pane go" mode.
+    /// "Where should this pane go?": every session and its tabs, once
+    /// the daemon's session list arrives.
     fn new_move_pane(pane: PaneId) -> Self {
         Self {
             move_pane: Some(pane),
-            ..Self::new_sessions()
+            pending: true,
+            ..Self::new_list(FinderKind::MovePane, Vec::new())
         }
     }
 
@@ -788,21 +750,9 @@ impl FinderState {
             FinderKind::History | FinderKind::Dirs => {
                 self.matches = finder.rank_in_order(&self.keys, &self.input);
             }
-            FinderKind::Sessions => {
-                // A rename in progress holds the new name in `input`; that
-                // is not a query.
-                let query = if self.rename_target.is_some() {
-                    ""
-                } else {
-                    &self.input
-                };
-                let expanded = |si: usize| {
-                    self.sessions
-                        .get(si)
-                        .is_some_and(|s| self.expanded.contains(&s.name))
-                };
+            FinderKind::MovePane => {
                 (self.matches, self.selected) =
-                    session_matches(&self.rows, &self.keys, query, expanded, finder);
+                    session_matches(&self.rows, &self.keys, &self.input, finder);
             }
             FinderKind::Ripgrep => {
                 // Synchronous part: re-rank existing hits against any fuzzy
@@ -876,7 +826,7 @@ impl FinderState {
             }),
             FinderKind::History => self.history.get(idx).map(history_preview),
             // The whole window previews the theme / font; no side column.
-            FinderKind::Sessions | FinderKind::Themes | FinderKind::Fonts | FinderKind::Dirs => {
+            FinderKind::MovePane | FinderKind::Themes | FinderKind::Fonts | FinderKind::Dirs => {
                 None
             }
         };
@@ -895,45 +845,10 @@ impl FinderState {
         }
     }
 
-    /// Resolve the SessionRow under the highlight to the underlying session
-    /// (and pane, if the row is a pane sub-row). Only meaningful when
-    /// `kind == Sessions`.
-    fn selected_row(&self) -> Option<SessionRowKind> {
-        let idx = self.matches.get(self.selected)?.index;
-        self.rows.get(idx).copied()
-    }
-
-    fn selected_session(&self) -> Option<&ply_protocol::SessionInfo> {
-        match self.selected_row()? {
-            SessionRowKind::Session(si)
-            | SessionRowKind::Tab(si, _)
-            | SessionRowKind::Pane(si, _, _) => self.sessions.get(si),
-        }
-    }
-
-    fn selected_pane(&self) -> Option<&ply_protocol::PaneSummary> {
-        if let SessionRowKind::Pane(si, wi, pi) = self.selected_row()? {
-            self.sessions.get(si)?.windows.get(wi)?.panes.get(pi)
-        } else {
-            None
-        }
-    }
-
-    /// Re-derive the row list: every session, each of its tabs and each
-    /// tab's panes, in that order — the session → tab → pane shape of the
-    /// top strip. `self.items[i]` is the display text for `self.rows[i]`
-    /// and `self.keys[i]` what a query matches; `rerank` decides which rows
-    /// show (every session and tab; a session's panes only when Tab has
-    /// expanded it).
-    ///
-    /// The rows are names and nothing else. They used to carry pane and
-    /// tab counts, "· active", "· attached" and every pane's title, which
-    /// for a session of agent panes is a screenful of "✳ Terminal crash"
-    /// to read past for the one tab name you came for.
-    fn rebuild_session_rows(&mut self, pane_names: &HashMap<PaneId, String>) {
-        if self.kind != FinderKind::Sessions {
-            return;
-        }
+    /// The move-pane picker's rows: every session and each of its tabs,
+    /// by name and nothing else. `self.items[i]` is the display text for
+    /// `self.rows[i]` and `self.keys[i]` what a query matches.
+    fn rebuild_session_rows(&mut self) {
         self.rows.clear();
         self.keys.clear();
         let mut items: Vec<String> = Vec::new();
@@ -946,25 +861,6 @@ impl FinderState {
                 let tab = tab_label(wi, &w.name);
                 items.push(format!("    ▸ {tab}"));
                 self.keys.push(tab);
-                for (pi, p) in w.panes.iter().enumerate() {
-                    self.rows.push(SessionRowKind::Pane(si, wi, pi));
-                    let name = pane_names
-                        .get(&p.id)
-                        .map(|n| n.as_str())
-                        .filter(|n| !n.is_empty());
-                    let label = name.or((!p.title.is_empty()).then_some(p.title.as_str()));
-                    let text = match label {
-                        Some(lbl) => format!("        └ pane {}: {}", p.index, lbl),
-                        None => format!("        └ pane {}", p.index),
-                    };
-                    items.push(text);
-                    self.keys.push(format!(
-                        "pane {} {} {}",
-                        p.index,
-                        name.unwrap_or(""),
-                        p.title
-                    ));
-                }
             }
         }
         self.items = Arc::new(items);
@@ -1141,7 +1037,14 @@ struct State {
     tab_flash: TabFlash,
     /// With `tab_bar = "sidebar"`: the ⌘t / ⌘s group's sessions ▸ tabs
     /// list, open exactly while one of those groups is (`sync_sidebar`).
+    /// It is also the session picker: the `sessions` action (⌘o) opens it
+    /// on the sessions group, searching, whatever `tab_bar` says.
     sidebar: Option<Sidebar>,
+    /// The `sessions` action opened the sidebar: it shows even with
+    /// another `tab_bar`, until its group closes.
+    sidebar_pinned: bool,
+    /// Start the sidebar's search when `sync_sidebar` next has one up.
+    sidebar_search: bool,
     /// The last key press, so a layout change can tell whether you
     /// caused it (and gets the popup) or something else did.
     last_key_at: Option<Instant>,
@@ -1330,7 +1233,7 @@ impl ApplicationHandler<UserEvent> for App {
                 return;
             }
         };
-        renderer.set_padding(self.config.window.padding);
+        renderer.set_padding(self.config.window.padding, self.config.window.padding_y);
         renderer.set_tab_bar(self.config.window.tab_bar);
         if lights_in_strip && let Some((left, top)) = crate::macos::titlebar_inset(&window) {
             renderer.set_chrome_inset(left, top);
@@ -1451,6 +1354,8 @@ impl ApplicationHandler<UserEvent> for App {
             super_solo: false,
             tab_flash: TabFlash::new(crate::tabflash::FLASH_TTL),
             sidebar: None,
+            sidebar_pinned: false,
+            sidebar_search: false,
             last_key_at: None,
             fg_rgb: self.config.theme.fg,
             bg_rgb: self.config.theme.bg,
@@ -1540,17 +1445,6 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Server(ServerMsg::Layout(layout)) => {
                 state.apply_layout(layout);
                 state.sync_sidebar();
-                // If the sessions picker is open, re-emit its rows so a
-                // pane/session rename that propagated via Layout shows up
-                // immediately. Without this, the daemon's `Sessions` reply
-                // can land BEFORE the `Layout` event in flight, and the
-                // picker rebuilds with stale `pane_names`.
-                if let Mode::Finder(fs) = &mut state.mode
-                    && fs.kind == FinderKind::Sessions
-                {
-                    fs.rebuild_session_rows(&state.pane_names);
-                    fs.rerank(&mut state.finder_matcher);
-                }
                 state.window.request_redraw();
             }
             UserEvent::Server(ServerMsg::PaneReplay { pane, bytes }) => {
@@ -1790,26 +1684,19 @@ impl ApplicationHandler<UserEvent> for App {
                 state.window.request_redraw();
             }
             UserEvent::Server(ServerMsg::Sessions(list)) => {
-                // Always cache the session list so the top-strip tab
-                // bar has data even when the finder isn't open. The
-                // finder branch below still re-uses it for the picker.
+                // Always cache the session list: the sidebar and the
+                // strip read it, and the move-pane picker is waiting on it.
                 let list = normalize_session_tabs(list);
                 state.sessions = list.clone();
                 state.sync_sidebar();
                 state.window.request_redraw();
                 if let Mode::Finder(fs) = &mut state.mode
-                    && fs.kind == FinderKind::Sessions
+                    && fs.kind == FinderKind::MovePane
                 {
                     fs.sessions = list;
-                    fs.hits.clear();
                     fs.pending = false;
-                    // Drop expansion entries for sessions that disappeared.
-                    let alive: std::collections::HashSet<String> =
-                        fs.sessions.iter().map(|s| s.name.clone()).collect();
-                    fs.expanded.retain(|n| alive.contains(n));
-                    fs.rebuild_session_rows(&state.pane_names);
+                    fs.rebuild_session_rows();
                     fs.rerank(&mut state.finder_matcher);
-                    state.window.request_redraw();
                 }
             }
             UserEvent::Server(ServerMsg::History { kind, items }) => {
@@ -2664,19 +2551,6 @@ impl State {
             }),
             _ => None,
         };
-        // The rename prompt reads "rename <kind> → <editable name>". The
-        // input is seeded with the current name, so the prefix names the
-        // KIND being renamed — spelling the name out here too printed it
-        // twice ("rename work → work", "rename Tab 2: foo → foo").
-        let finder_rename_kind: Option<&'static str> = match &self.mode {
-            Mode::Finder(fs) => match &fs.rename_target {
-                Some(RenameTarget::Session(_)) => Some("session"),
-                Some(RenameTarget::Pane(_)) => Some("pane"),
-                Some(RenameTarget::Tab(_)) => Some("tab"),
-                None => None,
-            },
-            _ => None,
-        };
         let finder_location: Option<String> = match &self.mode {
             Mode::Finder(fs) if fs.kind == FinderKind::Files || fs.kind == FinderKind::Ripgrep => {
                 Some(display_path(&fs.cwd))
@@ -2697,11 +2571,6 @@ impl State {
                         "Enter save · Esc cancel · empty value clears the label",
                     ),
                     RenameTarget::Tab(_) => ("rename tab", "tab", "Enter rename tab · Esc cancel"),
-                    RenameTarget::Session(_) => (
-                        "rename session",
-                        "session",
-                        "Enter rename session · Esc cancel",
-                    ),
                 };
                 Some(FinderOverlay {
                     kind: FinderKindHint::Rename,
@@ -2721,42 +2590,21 @@ impl State {
             }
             Mode::Finder(fs) => {
                 let (visible, selected_visible) = fs.visible_window();
-                let footer = match (&fs.kind, &fs.rename_target) {
-                    (FinderKind::Sessions, Some(RenameTarget::Pane(_))) => {
-                        Some("Enter save pane label · empty value clears · Esc cancel")
-                    }
-                    (FinderKind::Sessions, Some(RenameTarget::Session(_))) => {
-                        Some("Enter rename session · Esc cancel")
-                    }
-                    (FinderKind::Sessions, Some(RenameTarget::Tab(_))) => {
-                        Some("Enter rename tab · Esc cancel")
-                    }
-                    (FinderKind::Sessions, None) => {
-                        Some("Enter go · Tab panes · ⌘n new · ⌘r rename · ⌘⌫ delete · Esc close")
-                    }
-                    (FinderKind::Files, _) | (FinderKind::Ripgrep, _) => {
-                        Some("Enter open · Esc close")
-                    }
-                    (FinderKind::Themes, _) | (FinderKind::Fonts, _) => {
+                let footer = match fs.kind {
+                    FinderKind::MovePane => Some("Enter move the pane here · Esc cancel"),
+                    FinderKind::Files | FinderKind::Ripgrep => Some("Enter open · Esc close"),
+                    FinderKind::Themes | FinderKind::Fonts => {
                         Some("↑↓ preview live · Enter keep (saved to config.toml) · Esc revert")
                     }
-                    (FinderKind::History, _) => {
+                    FinderKind::History => {
                         Some("Enter type it at the prompt · ⇧Enter run it · Esc close")
                     }
-                    (FinderKind::Dirs, _) => Some("Enter cd the pane there · Esc close"),
-                };
-                // Same list, different question — say so, because "Enter
-                // attach" and "Enter move the pane here" are very
-                // different things to do by reflex.
-                let footer = if fs.move_pane.is_some() && fs.rename_target.is_none() {
-                    Some("Enter move the pane here · Esc cancel")
-                } else {
-                    footer
+                    FinderKind::Dirs => Some("Enter cd the pane there · Esc close"),
                 };
                 let kind_hint = match fs.kind {
                     FinderKind::Files => FinderKindHint::Files,
                     FinderKind::Ripgrep => FinderKindHint::Ripgrep,
-                    FinderKind::Sessions => FinderKindHint::Sessions,
+                    FinderKind::MovePane => FinderKindHint::MovePane,
                     FinderKind::Themes => FinderKindHint::Themes,
                     FinderKind::Fonts => FinderKindHint::Fonts,
                     FinderKind::History => FinderKindHint::History,
@@ -2764,27 +2612,14 @@ impl State {
                 };
                 Some(FinderOverlay {
                     kind: kind_hint,
-                    kind_label: if fs.move_pane.is_some() {
-                        "move pane to"
-                    } else {
-                        fs.kind.label()
-                    },
+                    kind_label: fs.kind.label(),
                     input: fs.input.as_str(),
                     cursor_col: fs.input[..fs.cursor].chars().count(),
                     visible,
                     selected_visible,
                     total_matches: fs.matches.len(),
-                    // Sessions: the sessions and tabs a query searches,
-                    // not the panes it only sees once they are expanded.
-                    total_items: match fs.kind {
-                        FinderKind::Sessions => fs
-                            .rows
-                            .iter()
-                            .filter(|r| !matches!(r, SessionRowKind::Pane(..)))
-                            .count(),
-                        _ => fs.items.len(),
-                    },
-                    rename_kind: finder_rename_kind,
+                    total_items: fs.items.len(),
+                    rename_kind: None,
                     footer,
                     pending: fs.pending,
                     location: finder_location.as_deref(),
@@ -3215,7 +3050,7 @@ impl State {
     }
 
     /// Enter in the inline rename editor. A pane's empty name clears its
-    /// label; a tab or session can't be nameless, so that is refused here
+    /// label; a tab can't be nameless, so that is refused here
     /// (with the editor still open) rather than bounced by the daemon.
     fn commit_rename(&self, target: &RenameTarget, input: &str) -> Result<(), String> {
         let name = input.trim().to_string();
@@ -3233,17 +3068,6 @@ impl State {
                     index: Some(*index),
                     name,
                 });
-            }
-            RenameTarget::Session(old) => {
-                if name.is_empty() {
-                    return Err("new name cannot be empty".into());
-                }
-                if name != *old {
-                    let _ = self.commands.send(ClientMsg::RenameSession {
-                        old: old.clone(),
-                        new: name,
-                    });
-                }
             }
         }
         Ok(())
@@ -3409,9 +3233,16 @@ impl State {
                 self.blink_anchor = Instant::now();
             }
             Action::Sessions => {
-                let _ = self.commands.send(ClientMsg::ListSessions);
-                self.mode = Mode::Finder(FinderState::new_sessions());
-                self.blink_anchor = Instant::now();
+                // The sidebar is the session picker: its sessions group,
+                // up at once and searching. `sync_sidebar` (run after
+                // every key) opens it and asks for a fresh session list.
+                let Some(mode) = sessions_group_mode(&self.keymap, self.key_mode.as_deref()) else {
+                    return Some("no sessions group in this keymap".into());
+                };
+                self.key_mode = Some(mode);
+                self.sidebar_pinned = true;
+                self.sidebar_search = true;
+                self.which_key.pin();
             }
             Action::MovePaneTo => {
                 let p = match need_pane(pane) {
@@ -4587,12 +4418,16 @@ impl State {
     /// the daemon for a fresh session list; the cached one may predate
     /// another window's new tab.
     fn sync_sidebar(&mut self) {
-        let want = (self.renderer.tab_bar() == ply_config::TabBar::Sidebar
-            && matches!(self.mode, Mode::Terminal))
-        .then(|| self.key_mode.as_deref().and_then(Group::of))
-        .flatten();
+        let want = sidebar_group(
+            self.renderer.tab_bar(),
+            self.sidebar_pinned,
+            matches!(self.mode, Mode::Terminal),
+            self.key_mode.as_deref(),
+        );
         let Some(group) = want else {
             self.sidebar = None;
+            self.sidebar_pinned = false;
+            self.sidebar_search = false;
             return;
         };
         let names: Vec<String> = self.windows.iter().map(|w| w.name.clone()).collect();
@@ -4602,12 +4437,19 @@ impl State {
             &names,
             self.active_window,
         );
-        match self.sidebar.as_mut() {
-            Some(sb) if sb.group() == group => sb.set_rows(rows, &mut self.finder_matcher),
-            _ => {
-                self.sidebar = Some(Sidebar::new(group, rows, &mut self.finder_matcher));
-                let _ = self.commands.send(ClientMsg::ListSessions);
+        let sb = match self.sidebar.as_mut() {
+            Some(sb) if sb.group() == group => {
+                sb.set_rows(rows, &mut self.finder_matcher);
+                sb
             }
+            _ => {
+                let _ = self.commands.send(ClientMsg::ListSessions);
+                self.sidebar
+                    .insert(Sidebar::new(group, rows, &mut self.finder_matcher))
+            }
+        };
+        if std::mem::take(&mut self.sidebar_search) {
+            sb.search(&mut self.finder_matcher);
         }
     }
 
@@ -4652,7 +4494,7 @@ impl State {
             Outcome::Jump(t) => {
                 // The window's own session needs only the tab (and none
                 // when it is the one you are on: ⌘t Enter at speed);
-                // another is an attach first, as the ⌘o picker does it.
+                // another is an attach first.
                 let mine = self.current_session.as_deref() == Some(t.session.as_str());
                 if !mine {
                     let (cols, rows) = self.renderer.grid_size();
@@ -5033,216 +4875,17 @@ impl State {
             }
 
             Mode::Finder(mut fs) => {
-                // Sessions-only: ⌘r / Ctrl-r / F2 starts inline rename on
-                // the highlighted row — renames the SESSION when on a
-                // session header and the PANE when on an expanded pane row.
-                let ctrl_or_cmd =
-                    (self.mods.control_key() || self.mods.super_key()) && !self.mods.shift_key();
-                // Not while choosing where a pane goes: those chords manage
-                // sessions, and the footer is promising a move.
-                if fs.kind == FinderKind::Sessions
-                    && fs.rename_target.is_none()
-                    && fs.move_pane.is_none()
-                {
-                    let rename_chord = matches!(&event.logical_key, WKey::Named(NamedKey::F2))
-                        || (ctrl_or_cmd
-                            && matches!(&event.logical_key, WKey::Character(s) if s.eq_ignore_ascii_case("r")));
-                    if rename_chord {
-                        if let Some(row) = fs.selected_row() {
-                            match row {
-                                SessionRowKind::Session(_) => {
-                                    if let Some(info) = fs.selected_session() {
-                                        let name = info.name.clone();
-                                        fs.input.clear();
-                                        fs.input.push_str(&name);
-                                        fs.cursor = fs.input.len();
-                                        fs.rename_target = Some(RenameTarget::Session(name));
-                                    }
-                                }
-                                SessionRowKind::Tab(si, wi) => {
-                                    // The daemon renames tabs of the
-                                    // attached session only.
-                                    let is_current = fs
-                                        .sessions
-                                        .get(si)
-                                        .map(|s| {
-                                            Some(s.name.as_str()) == self.current_session.as_deref()
-                                        })
-                                        .unwrap_or(false);
-                                    let name = fs
-                                        .sessions
-                                        .get(si)
-                                        .and_then(|s| s.windows.get(wi))
-                                        .map(|w| w.name.clone());
-                                    if is_current && let Some(name) = name {
-                                        fs.input.clear();
-                                        fs.input.push_str(&name);
-                                        fs.cursor = fs.input.len();
-                                        fs.rename_target = Some(RenameTarget::Tab(wi));
-                                    }
-                                }
-                                SessionRowKind::Pane(_, _, _) => {
-                                    if let Some(p) = fs.selected_pane() {
-                                        let pane_id = p.id;
-                                        let existing = self
-                                            .pane_names
-                                            .get(&pane_id)
-                                            .cloned()
-                                            .unwrap_or_default();
-                                        fs.input.clear();
-                                        fs.input.push_str(&existing);
-                                        fs.cursor = fs.input.len();
-                                        fs.rename_target = Some(RenameTarget::Pane(pane_id));
-                                    }
-                                }
-                            }
-                        }
-                        self.mode = Mode::Finder(fs);
-                        self.blink_anchor = Instant::now();
-                        self.window.request_redraw();
-                        return;
-                    }
-                    // Sessions-only: ⌘n / Ctrl-n creates a session named by
-                    // whatever is typed (or an unused `session-N` when the
-                    // box is empty) and attaches to it. Enter only created
-                    // one when NOTHING matched, so typing a name that was a
-                    // prefix of an existing session left no way to make it.
-                    let new_chord = fs.move_pane.is_none()
-                        && ctrl_or_cmd
-                        && matches!(&event.logical_key, WKey::Character(s) if s.eq_ignore_ascii_case("n"));
-                    if new_chord {
-                        let typed = fs.input.trim();
-                        let name = if typed.is_empty() {
-                            let taken: Vec<&str> =
-                                fs.sessions.iter().map(|s| s.name.as_str()).collect();
-                            (1..)
-                                .map(|n| format!("session-{n}"))
-                                .find(|c| !taken.contains(&c.as_str()))
-                                .expect("an unused session-N always exists")
-                        } else {
-                            typed.to_string()
-                        };
-                        let (cols, rows) = self.renderer.grid_size();
-                        let _ = self.commands.send(ClientMsg::Attach {
-                            session: name,
-                            cols,
-                            rows,
-                        });
-                        self.mode = Mode::Terminal;
-                        self.window.request_redraw();
-                        return;
-                    }
-                    // Sessions-only: Cmd+Backspace (or Cmd+Delete) deletes
-                    // the highlighted session — kills its shells, removes
-                    // on-disk state, refreshes the picker. Only fires on a
-                    // session row (not an expanded pane row); use
-                    // `ply delete <name>` for the currently-attached
-                    // session. macOS emits either Backspace or Delete for
-                    // the physical Delete key depending on context, so we
-                    // accept both.
-                    let is_delete_key = matches!(
-                        &event.logical_key,
-                        WKey::Named(NamedKey::Backspace) | WKey::Named(NamedKey::Delete)
-                    );
-                    let delete_chord = fs.move_pane.is_none() && ctrl_or_cmd && is_delete_key;
-                    if delete_chord {
-                        tracing::info!(
-                            super_ = self.mods.super_key(),
-                            ctrl = self.mods.control_key(),
-                            shift = self.mods.shift_key(),
-                            logical = ?event.logical_key,
-                            "session-picker delete chord fired"
-                        );
-                        if let Some(SessionRowKind::Session(_)) = fs.selected_row()
-                            && let Some(info) = fs.selected_session()
-                        {
-                            let name = info.name.clone();
-                            let attached_to_self = self
-                                .current_session
-                                .as_deref()
-                                .map(|s| s == name)
-                                .unwrap_or(false);
-                            tracing::info!(
-                                session = %name,
-                                attached_to_self,
-                                "session-picker deleting"
-                            );
-                            if !attached_to_self {
-                                let _ = self.commands.send(ClientMsg::DeleteSession { name });
-                                // Refresh so the deleted row disappears.
-                                let _ = self.commands.send(ClientMsg::ListSessions);
-                                fs.pending = true;
-                            }
-                        }
-                        self.mode = Mode::Finder(fs);
-                        self.window.request_redraw();
-                        return;
-                    }
-                    // Tab shows or hides the panes of the highlighted
-                    // session (from its header or any of its tabs).
-                    if matches!(&event.logical_key, WKey::Named(NamedKey::Tab)) {
-                        if let Some(info) = fs.selected_session() {
-                            let name = info.name.clone();
-                            if !fs.expanded.remove(&name) {
-                                fs.expanded.insert(name);
-                            }
-                            fs.rebuild_session_rows(&self.pane_names);
-                            fs.rerank(&mut self.finder_matcher);
-                        }
-                        self.mode = Mode::Finder(fs);
-                        self.blink_anchor = Instant::now();
-                        self.window.request_redraw();
-                        return;
-                    }
-                }
                 match &event.logical_key {
                     WKey::Named(NamedKey::Escape) => {
-                        if fs.rename_target.is_some() {
-                            // Cancel the rename, restore plain picker.
-                            fs.rename_target = None;
-                            fs.input.clear();
-                            fs.cursor = 0;
-                            fs.rerank(&mut self.finder_matcher);
-                            self.mode = Mode::Finder(fs);
-                        } else {
-                            match fs.kind {
-                                FinderKind::Themes => self.end_theme_picker(false),
-                                FinderKind::Fonts => self.end_font_picker(false),
-                                _ => {}
-                            }
-                            self.mode = Mode::Terminal;
+                        match fs.kind {
+                            FinderKind::Themes => self.end_theme_picker(false),
+                            FinderKind::Fonts => self.end_font_picker(false),
+                            _ => {}
                         }
+                        self.mode = Mode::Terminal;
                     }
                     WKey::Named(NamedKey::Enter) => {
-                        if let Some(target) = fs.rename_target.take() {
-                            let new = fs.input.trim().to_string();
-                            match target {
-                                RenameTarget::Session(old) => {
-                                    if !new.is_empty() && new != old {
-                                        let _ = self
-                                            .commands
-                                            .send(ClientMsg::RenameSession { old, new });
-                                    }
-                                }
-                                RenameTarget::Pane(pane) => {
-                                    let _ = self
-                                        .commands
-                                        .send(ClientMsg::RenamePane { pane, name: new });
-                                }
-                                RenameTarget::Tab(index) => {
-                                    let _ = self.commands.send(ClientMsg::RenameWindow {
-                                        index: Some(index),
-                                        name: new,
-                                    });
-                                }
-                            }
-                            // Refresh the list so the rename shows up.
-                            let _ = self.commands.send(ClientMsg::ListSessions);
-                            fs.input.clear();
-                            fs.cursor = 0;
-                            fs.pending = true;
-                            self.mode = Mode::Finder(fs);
-                        } else if matches!(fs.kind, FinderKind::History | FinderKind::Dirs) {
+                        if matches!(fs.kind, FinderKind::History | FinderKind::Dirs) {
                             // ⇧Enter runs the command rather than leaving
                             // it on the line to edit.
                             if let Some(e) = self.type_history_pick(&fs, self.mods.shift_key()) {
@@ -5260,20 +4903,16 @@ impl State {
                         }
                     }
                     WKey::Named(NamedKey::ArrowUp) => {
-                        if fs.rename_target.is_none() {
-                            fs.move_up();
-                        }
+                        fs.move_up();
                         self.mode = Mode::Finder(fs);
                     }
                     WKey::Named(NamedKey::ArrowDown) => {
-                        if fs.rename_target.is_none() {
-                            fs.move_down();
-                        }
+                        fs.move_down();
                         self.mode = Mode::Finder(fs);
                     }
                     key => {
                         let edit = edit_line(&mut fs.input, &mut fs.cursor, key, self.mods);
-                        if edit == LineEdit::Changed && fs.rename_target.is_none() {
+                        if edit == LineEdit::Changed {
                             fs.rerank(&mut self.finder_matcher);
                         }
                         self.mode = Mode::Finder(fs);
@@ -5485,105 +5124,40 @@ impl State {
                     self.open_via_editor_at(&hit.path, hit.line);
                 }
             }
-            FinderKind::Sessions => {
-                let (cols, rows) = self.renderer.grid_size();
-                let row = fs.rows.get(idx).copied();
-                // "Move this pane where?" rather than "attach where?": the
-                // highlighted row names a destination tab, the pane goes
-                // there with whatever it is running, and you stay put.
-                if let Some(moving) = fs.move_pane {
-                    let dest = match row {
-                        Some(SessionRowKind::Session(si)) => fs.sessions.get(si).and_then(|info| {
-                            // No tab picked, so the session's active one. For
-                            // the session this window is attached to that
-                            // means *this client's* active tab — the daemon's
-                            // `active` is whichever tab any client touched
-                            // last — and the pane being moved is the focused
-                            // one, so it is already there: nothing to send.
-                            let mine = Some(info.name.as_str()) == self.current_session.as_deref();
-                            if mine {
-                                None
-                            } else {
-                                let wi = info.windows.iter().position(|w| w.active).unwrap_or(0);
-                                Some((info.name.clone(), wi))
-                            }
-                        }),
-                        Some(SessionRowKind::Tab(si, wi))
-                        | Some(SessionRowKind::Pane(si, wi, _)) => {
-                            fs.sessions.get(si).map(|info| (info.name.clone(), wi))
-                        }
-                        // Typing a name that matches nothing would mean
-                        // moving into a session that doesn't exist yet;
-                        // the daemon creates it, so let it through.
-                        None => {
-                            let typed = fs.input.trim();
-                            (!typed.is_empty()).then(|| (typed.to_string(), 0))
-                        }
-                    };
-                    if let Some((session, window)) = dest {
-                        let _ = self.commands.send(ClientMsg::MovePaneTo {
-                            pane: moving,
-                            session,
-                            window,
-                        });
-                    }
-                    // The caller drops us back to the terminal.
+            // "Move this pane where?": the highlighted row names a
+            // destination tab, the pane goes there with whatever it is
+            // running, and you stay put.
+            FinderKind::MovePane => {
+                let Some(moving) = fs.move_pane else {
                     return;
-                }
-                match row {
-                    // Session row: attach (creating if needed).
-                    Some(SessionRowKind::Session(si)) => {
-                        if let Some(info) = fs.sessions.get(si) {
-                            let _ = self.commands.send(ClientMsg::Attach {
-                                session: info.name.clone(),
-                                cols,
-                                rows,
-                            });
+                };
+                let dest = match fs.rows.get(idx).copied() {
+                    Some(SessionRowKind::Session(si)) => fs.sessions.get(si).and_then(|info| {
+                        // No tab picked, so the session's active one. For
+                        // the session this window is attached to that
+                        // means *this client's* active tab — the daemon's
+                        // `active` is whichever tab any client touched
+                        // last — and the pane being moved is the focused
+                        // one, so it is already there: nothing to send.
+                        let mine = Some(info.name.as_str()) == self.current_session.as_deref();
+                        if mine {
+                            None
+                        } else {
+                            let wi = info.windows.iter().position(|w| w.active).unwrap_or(0);
+                            Some((info.name.clone(), wi))
                         }
-                    }
-                    // Tab row: attach to the parent session and switch to
-                    // that tab. Attach + FocusWindow go back-to-back so the
-                    // daemon receives them in order.
+                    }),
                     Some(SessionRowKind::Tab(si, wi)) => {
-                        if let Some(info) = fs.sessions.get(si) {
-                            let _ = self.commands.send(ClientMsg::Attach {
-                                session: info.name.clone(),
-                                cols,
-                                rows,
-                            });
-                            let _ = self.commands.send(ClientMsg::FocusWindow { index: wi });
-                        }
+                        fs.sessions.get(si).map(|info| (info.name.clone(), wi))
                     }
-                    // Pane row: attach, switch to its tab, focus the pane.
-                    Some(SessionRowKind::Pane(si, wi, pi)) => {
-                        if let (Some(info), Some(p)) = (
-                            fs.sessions.get(si),
-                            fs.sessions
-                                .get(si)
-                                .and_then(|s| s.windows.get(wi))
-                                .and_then(|w| w.panes.get(pi)),
-                        ) {
-                            let _ = self.commands.send(ClientMsg::Attach {
-                                session: info.name.clone(),
-                                cols,
-                                rows,
-                            });
-                            let _ = self.commands.send(ClientMsg::FocusWindow { index: wi });
-                            let _ = self.commands.send(ClientMsg::FocusPane { pane: p.id });
-                        }
-                    }
-                    // No row highlighted — fall back to "type a name + Enter
-                    // creates that session".
-                    None => {
-                        let trimmed = fs.input.trim();
-                        if !trimmed.is_empty() {
-                            let _ = self.commands.send(ClientMsg::Attach {
-                                session: trimmed.to_string(),
-                                cols,
-                                rows,
-                            });
-                        }
-                    }
+                    None => None,
+                };
+                if let Some((session, window)) = dest {
+                    let _ = self.commands.send(ClientMsg::MovePaneTo {
+                        pane: moving,
+                        session,
+                        window,
+                    });
                 }
             }
         }
@@ -6187,7 +5761,10 @@ impl State {
             t.set_max_history(cfg.scrollback.lines);
             t.set_default_cursor_style(self.default_cursor);
         }
-        self.renderer.set_padding(cfg.window.padding);
+        // Padding moves the grid's edges: compared below, with the tab bar.
+        let grid_before = self.renderer.grid_size();
+        self.renderer
+            .set_padding(cfg.window.padding, cfg.window.padding_y);
         crate::render::set_ligatures(cfg.font.ligatures);
         self.keymap = Keymap::from_config(&cfg.keys);
         self.which_key
@@ -6219,7 +5796,6 @@ impl State {
         // Moving or hiding the tab bar gives the grid a strip's worth of
         // rows, or takes them; hidden ↔ sidebar changes neither, the
         // sidebar being an overlay.
-        let grid_before = self.renderer.grid_size();
         self.renderer.set_tab_bar(cfg.window.tab_bar);
         self.sync_sidebar();
         if chrome_changed || self.renderer.grid_size() != grid_before {
@@ -6598,15 +6174,45 @@ fn save_last_session(name: &str) {
     }
 }
 
-/// Which session-picker rows to show, and which to highlight first.
+/// The key mode the `sessions` action opens the sidebar in: the sessions
+/// group you are already in (zellij's `Ctrl+o w`), else the keymap's
+/// own — ply's `sessions`, which the zellij preset inherits. `None` for a
+/// keymap with neither: a mode it doesn't define could not be left.
+fn sessions_group_mode(keymap: &Keymap, current: Option<&str>) -> Option<String> {
+    if let Some(m) = current
+        && Group::of(m) == Some(Group::Sessions)
+    {
+        return Some(m.to_string());
+    }
+    ["sessions", "session"]
+        .into_iter()
+        .find(|m| keymap.has_mode(m))
+        .map(str::to_string)
+}
+
+/// Which group's sidebar should be up: the ⌘t / ⌘s group being in, at
+/// the terminal (not under a picker or the palette), with `tab_bar =
+/// "sidebar"` — or with any tab bar when the `sessions` action opened it.
+fn sidebar_group(
+    tab_bar: ply_config::TabBar,
+    pinned: bool,
+    at_terminal: bool,
+    key_mode: Option<&str>,
+) -> Option<Group> {
+    let allowed = tab_bar == ply_config::TabBar::Sidebar || pinned;
+    (allowed && at_terminal)
+        .then(|| key_mode.and_then(Group::of))
+        .flatten()
+}
+
+/// Which rows of a sessions ▸ tabs tree (the sidebar, the move-pane
+/// picker) to show, and which to highlight first.
 ///
-/// With no query it is the tree of names: every session and every tab,
-/// and the panes of the sessions `expanded` says are open. A query matches
-/// session names, tab names and the panes on show, and lists the hits in
-/// tree order under their session (a session hit brings its tabs along,
-/// so typing a session's name lists what is in it). The best match is
-/// highlighted. `*` is accepted as a wildcard; the matcher is fuzzy, so it
-/// already means "anything here".
+/// With no query it is the whole tree. A query matches session and tab
+/// names, and lists the hits in tree order under their session (a
+/// session hit brings its tabs along, so typing a session's name lists
+/// what is in it). The best match is highlighted. `*` is accepted as a
+/// wildcard; the matcher is fuzzy, so it already means "anything here".
 ///
 /// Fuzzy means the letters must come in order, so "klugde" finds nothing
 /// in "kludge". Two neighbouring letters swapped is the commonest slip, so
@@ -6615,33 +6221,23 @@ pub(crate) fn session_matches(
     rows: &[SessionRowKind],
     keys: &[String],
     query: &str,
-    expanded: impl Fn(usize) -> bool,
     finder: &mut Finder,
 ) -> (Vec<RankedMatch>, usize) {
     let session_of = |r: &SessionRowKind| match *r {
-        SessionRowKind::Session(si) | SessionRowKind::Tab(si, _) | SessionRowKind::Pane(si, ..) => {
-            si
-        }
+        SessionRowKind::Session(si) | SessionRowKind::Tab(si, _) => si,
     };
-    let on_show =
-        |r: &SessionRowKind| !matches!(r, SessionRowKind::Pane(..)) || expanded(session_of(r));
     let query = query.replace('*', "");
     if query.trim().is_empty() {
-        let matches = rows
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| on_show(r))
-            .map(|(index, _)| RankedMatch { index, score: 0 })
+        let matches = (0..rows.len())
+            .map(|index| RankedMatch { index, score: 0 })
             .collect();
         return (matches, 0);
     }
     let mut score: Vec<Option<u32>> = vec![None; rows.len()];
     let mut rank = |q: &str, score: &mut Vec<Option<u32>>| {
         for m in finder.rank(keys, q) {
-            if on_show(&rows[m.index]) {
-                let s = &mut score[m.index];
-                *s = Some(s.map_or(m.score, |old| old.max(m.score)));
-            }
+            let s = &mut score[m.index];
+            *s = Some(s.map_or(m.score, |old| old.max(m.score)));
         }
     };
     rank(&query, &mut score);
@@ -6655,27 +6251,18 @@ pub(crate) fn session_matches(
             }
         }
     }
-    // A hit keeps its session's header and its tab's row on screen, and a
-    // session hit keeps its tabs.
+    // A hit keeps its session's header on screen, and a session hit
+    // keeps its tabs.
     let mut keep: Vec<bool> = score.iter().map(Option::is_some).collect();
     let mut session_row = HashMap::new();
-    let mut tab_row = HashMap::new();
     for (i, r) in rows.iter().enumerate() {
         match *r {
             SessionRowKind::Session(si) => {
                 session_row.entry(si).or_insert(i);
             }
-            SessionRowKind::Tab(si, wi) => {
-                tab_row.insert((si, wi), i);
+            SessionRowKind::Tab(si, _) => {
                 if session_row.get(&si).is_some_and(|&h| score[h].is_some()) {
                     keep[i] = true;
-                }
-            }
-            SessionRowKind::Pane(si, wi, _) => {
-                if score[i].is_some()
-                    && let Some(&t) = tab_row.get(&(si, wi))
-                {
-                    keep[t] = true;
                 }
             }
         }
@@ -7087,7 +6674,7 @@ fn help_overlay_sections() -> Vec<HelpSection<'static>> {
         },
         HintChip {
             key: "Fast paths",
-            desc: "one press, no second key: ⌘d split · ⌘⇧p split ↓ · ⌘w close · ⌘z zoom · ⌘n cycle · ⌘←↑↓→ resize · ⌘⇧←↑↓→ or ⌘hjkl focus · ⌘[ ⌘] ⌘1-9 tabs · ⌘o ⌘e ⌘f finders",
+            desc: "one press, no second key: ⌘d split · ⌘⇧p split ↓ · ⌘w close · ⌘z zoom · ⌘n cycle · ⌘←↑↓→ resize · ⌘⇧←↑↓→ or ⌘hjkl focus · ⌘[ ⌘] ⌘1-9 tabs · ⌘o sessions · ⌘e ⌘f finders",
         },
         HintChip {
             key: "Sticky modes",
@@ -7142,10 +6729,6 @@ fn help_overlay_sections() -> Vec<HelpSection<'static>> {
         HintChip {
             key: "Rename the focused pane",
             desc: "⌘r  · ⌘p c  → popup; Enter saves; empty value clears",
-        },
-        HintChip {
-            key: "Rename any pane from the session popup",
-            desc: "⌘o → Tab to expand → ↑↓ to the pane row → ⌘r",
         },
         HintChip {
             key: "Cycle the tiling layout",
@@ -7208,40 +6791,20 @@ fn help_overlay_sections() -> Vec<HelpSection<'static>> {
     ];
     static SESSIONS: &[HintChip] = &[
         HintChip {
-            key: "Open the session manager",
-            desc: "⌘o  · ⌘s o  — popup lists every session and its panes",
-        },
-        HintChip {
-            key: "Navigate the popup",
-            desc: "↑ ↓ moves through sessions AND their (expanded) panes",
-        },
-        HintChip {
-            key: "Expand a session to see its tabs and panes",
-            desc: "Tab on a session row toggles the drilldown: session → tabs → panes",
-        },
-        HintChip {
-            key: "Switch to a session",
-            desc: "highlight a session row → Enter",
-        },
-        HintChip {
-            key: "Create a session",
-            desc: "⌘n — uses whatever you've typed as the name, or picks session-N when empty",
-        },
-        HintChip {
-            key: "Jump straight to a tab or pane",
-            desc: "expand the session with Tab → highlight the tab or pane row → Enter",
-        },
-        HintChip {
-            key: "Rename whatever is highlighted",
-            desc: "⌘r renames the session, tab (attached session only) or pane under the cursor",
-        },
-        HintChip {
-            key: "Delete a session",
-            desc: "⌘⌫ on its row — kills its shells and its saved state; not the attached one",
+            key: "Find a session or tab",
+            desc: "Cmd+o  — the sidebar opens searching: type, ↑↓, Enter goes there; Esc closes. Cmd+s opens it without the search (j k, / to search)",
         },
         HintChip {
             key: "Make a brand-new session",
-            desc: "type a name not in the list → Enter (or ⌘: then `new <name>`)",
+            desc: "Cmd+: then `new <name>`",
+        },
+        HintChip {
+            key: "Rename the session",
+            desc: "Cmd+: then `rename session <name>`",
+        },
+        HintChip {
+            key: "Delete a session",
+            desc: "`ply delete <name>` — kills its shells and its saved state",
         },
         HintChip {
             key: "Make a session from the shell",
@@ -7896,6 +7459,8 @@ mod tests {
             windows,
             clients: 0,
             last_used: 0,
+            cols: 0,
+            rows: 0,
         }
     }
 
@@ -7906,68 +7471,125 @@ mod tests {
             .collect()
     }
 
+    /// The row under the move-pane picker's highlight.
+    fn picked(fs: &FinderState) -> Option<SessionRowKind> {
+        fs.rows.get(fs.matches.get(fs.selected)?.index).copied()
+    }
+
+    fn move_picker(sessions: Vec<ply_protocol::SessionInfo>) -> FinderState {
+        let mut fs = FinderState::new_move_pane(PaneId(99));
+        fs.sessions = sessions;
+        fs.rebuild_session_rows();
+        fs
+    }
+
     #[test]
-    fn a_session_picker_query_searches_every_tab() {
-        let mut fs = FinderState::new_sessions();
-        fs.sessions = vec![
+    fn a_move_pane_query_searches_every_tab() {
+        let mut fs = move_picker(vec![
             session("main", &[("1", &["zsh"]), ("edit", &["nvim", "zsh"])], 0),
             session("work", &[("logs", &["docker compose up"])], 10),
-        ];
+        ]);
         let mut finder = Finder::new();
-        fs.rebuild_session_rows(&HashMap::new());
         fs.rerank(&mut finder);
         // No query: every session and tab, by name and nothing else.
         assert_eq!(shown(&fs), ["main", "▸ Tab 1", "▸ edit", "work", "▸ logs"]);
+        assert_eq!(fs.items.len(), 5, "no pane rows: a pane goes to a tab");
 
         // A tab in another session, shown under it and highlighted.
         fs.input = "logs".into();
         fs.rerank(&mut finder);
         assert_eq!(shown(&fs), ["work", "▸ logs"]);
-        assert!(matches!(fs.selected_row(), Some(SessionRowKind::Tab(1, 0))));
+        assert!(matches!(picked(&fs), Some(SessionRowKind::Tab(1, 0))));
 
         // A session's name lists its tabs.
         fs.input = "main".into();
         fs.rerank(&mut finder);
         assert_eq!(shown(&fs), ["main", "▸ Tab 1", "▸ edit"]);
-        assert!(matches!(
-            fs.selected_row(),
-            Some(SessionRowKind::Session(0))
-        ));
+        assert!(matches!(picked(&fs), Some(SessionRowKind::Session(0))));
 
-        // What a pane runs is not a name to search by until Tab shows it.
+        // What a pane runs is not a name to search by.
         fs.input = "docker".into();
         fs.rerank(&mut finder);
         assert!(shown(&fs).is_empty());
-        fs.expanded.insert("work".into());
-        fs.rerank(&mut finder);
-        assert_eq!(
-            shown(&fs),
-            ["work", "▸ logs", "└ pane 1: docker compose up"]
-        );
 
-        // Clearing the query brings the tree back, with the expanded panes.
         fs.input.clear();
         fs.rerank(&mut finder);
-        assert_eq!(fs.matches.len(), 6);
+        assert_eq!(fs.matches.len(), 5);
+        assert_eq!(FinderKind::MovePane.label(), "move pane to");
     }
 
     #[test]
-    fn a_session_picker_query_forgives_two_letters_swapped() {
-        let mut fs = FinderState::new_sessions();
-        fs.sessions = vec![
+    fn a_move_pane_query_forgives_two_letters_swapped() {
+        let mut fs = move_picker(vec![
             session(
                 "claude-dev",
                 &[("kludge", &["✳ Terminal crash"]), ("signals", &["zsh"])],
                 0,
             ),
             session("editor", &[("flowsmith", &["nvim"])], 10),
-        ];
+        ]);
         let mut finder = Finder::new();
-        fs.rebuild_session_rows(&HashMap::new());
         fs.input = "klugde".into();
         fs.rerank(&mut finder);
         assert_eq!(shown(&fs), ["claude-dev", "▸ kludge"]);
-        assert!(matches!(fs.selected_row(), Some(SessionRowKind::Tab(0, 0))));
+        assert!(matches!(picked(&fs), Some(SessionRowKind::Tab(0, 0))));
+    }
+
+    /// The `sessions` action (Cmd+o, the palette's `sessions`, zellij's
+    /// Ctrl+o w) opens the sidebar on a sessions group: the one you are in,
+    /// else the keymap's own. There is no centre session finder to open.
+    #[test]
+    fn the_sessions_action_opens_the_sidebar_on_a_sessions_group() {
+        let ply = Keymap::preset("ply");
+        let zellij = Keymap::preset("zellij");
+        assert_eq!(sessions_group_mode(&ply, None).as_deref(), Some("sessions"));
+        assert_eq!(
+            sessions_group_mode(&ply, Some("panes")).as_deref(),
+            Some("sessions"),
+            "from another group, to the sessions one"
+        );
+        assert_eq!(
+            sessions_group_mode(&zellij, Some("session")).as_deref(),
+            Some("session"),
+            "zellij's Ctrl+o w stays in Ctrl+o's mode"
+        );
+        assert_eq!(
+            sessions_group_mode(&zellij, None).as_deref(),
+            Some("sessions")
+        );
+        // A keymap with no sessions group: nothing to open it in, rather
+        // than a mode Esc could never leave.
+        assert_eq!(sessions_group_mode(&Keymap::default(), None), None);
+
+        use ply_config::TabBar;
+        for mode in ["sessions", "session"] {
+            // Opened by the action, it shows whatever the tab bar…
+            for bar in [TabBar::Sidebar, TabBar::Hidden, TabBar::Top, TabBar::Bottom] {
+                assert_eq!(
+                    sidebar_group(bar, true, true, Some(mode)),
+                    Some(Group::Sessions),
+                    "{bar:?} {mode}"
+                );
+            }
+            // …while ⌘s on its own opens it only for the sidebar setting.
+            assert_eq!(
+                sidebar_group(TabBar::Sidebar, false, true, Some(mode)),
+                Some(Group::Sessions)
+            );
+            assert_eq!(sidebar_group(TabBar::Hidden, false, true, Some(mode)), None);
+            // Not under the palette or a picker.
+            assert_eq!(
+                sidebar_group(TabBar::Sidebar, true, false, Some(mode)),
+                None
+            );
+        }
+        // Leaving the group closes it (Esc → normal).
+        assert_eq!(sidebar_group(TabBar::Sidebar, true, true, None), None);
+        assert_eq!(
+            sidebar_group(TabBar::Hidden, true, true, Some("tabs")),
+            Some(Group::Tabs)
+        );
+        assert_eq!(sidebar_group(TabBar::Sidebar, true, true, Some("go")), None);
     }
 
     #[test]

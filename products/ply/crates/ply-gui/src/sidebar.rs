@@ -1,14 +1,19 @@
-//! The tab sidebar. With `[window] tab_bar = "sidebar"` the ⌘t / ⌘s
-//! groups open the ⌘o picker's sessions ▸ tabs tree down the left edge,
-//! in place of the hidden bar's bottom card and the group's which-key
-//! sheet: the card lists the tabs on one line, which is no help for
-//! finding one among many, and says nothing about other sessions.
+//! The tab sidebar, and plyterm's one session picker. With `[window]
+//! tab_bar = "sidebar"` the ⌘t / ⌘s groups open a sessions ▸ tabs tree
+//! down the left edge, in place of the hidden bar's bottom card and the
+//! group's which-key sheet: the card lists the tabs on one line, which is
+//! no help for finding one among many, and says nothing about other
+//! sessions. The `sessions` action (Cmd+o) opens it on the sessions
+//! group with the search already started, whatever `tab_bar` says; it
+//! replaced a second, centred picker that listed the same tree.
 //!
 //! Letters act, `/` searches. The group's own bindings keep working
-//! exactly as they did (⌘t n, ⌘t 3, ⌘s o); on top of them j / k and the
+//! exactly as they did (⌘t n, ⌘t 3, ⌘s m); on top of them j / k and the
 //! arrows move a highlight and Enter jumps to it. `/` starts a search:
-//! typed keys filter the tree (the ⌘o matcher), Enter jumps to the
-//! highlighted match, Esc leaves the search and a second Esc the group.
+//! typed keys filter the tree (fuzzy, forgiving two letters swapped),
+//! Enter jumps to the highlighted match, Esc leaves the search and a
+//! second Esc the group. Opened by Cmd+o, one Esc closes it, as the old
+//! picker's did.
 //! A key the group binds keeps its binding — the zellij preset's `tab`
 //! mode moves the active tab with j / k and the arrows, and the highlight
 //! follows it there.
@@ -145,8 +150,8 @@ pub fn build_rows(
 pub struct Sidebar {
     group: Group,
     rows: Vec<Row>,
-    /// Parallel to `rows`: the shape and the text a query matches, as the
-    /// ⌘o picker has them, so its matcher can be reused as it is.
+    /// Parallel to `rows`: the shape and the text a query matches, as
+    /// `session_matches` (shared with the move-pane picker) takes them.
     kinds: Vec<SessionRowKind>,
     keys: Vec<String>,
     /// `Some` while searching (empty right after `/`).
@@ -155,6 +160,9 @@ pub struct Sidebar {
     matches: Vec<RankedMatch>,
     /// Index into `matches`.
     selected: usize,
+    /// Opened searching (Cmd+o): Esc closes it rather than going back to
+    /// the tree.
+    esc_closes: bool,
 }
 
 impl Sidebar {
@@ -169,6 +177,7 @@ impl Sidebar {
             query: None,
             matches: Vec::new(),
             selected: 0,
+            esc_closes: false,
         };
         sb.load(rows);
         sb.refilter(finder);
@@ -178,6 +187,16 @@ impl Sidebar {
 
     pub fn group(&self) -> Group {
         self.group
+    }
+
+    /// Start a search, as if `/` had been pressed, for the `sessions`
+    /// action (Cmd+o): the picker you type into at once. Esc from it
+    /// closes the sidebar.
+    pub fn search(&mut self, finder: &mut Finder) {
+        self.query = Some(String::new());
+        self.esc_closes = true;
+        self.refilter(finder);
+        self.home();
     }
 
     /// The search text, while searching.
@@ -247,6 +266,7 @@ impl Sidebar {
                 Key::Enter => {
                     return self.target().map_or(Outcome::Handled, Outcome::Jump);
                 }
+                Key::Esc if self.esc_closes => return Outcome::Pass,
                 Key::Esc => self.stop_search(finder),
             }
             return Outcome::Handled;
@@ -322,13 +342,12 @@ impl Sidebar {
     /// Re-run the query; the best hit gets the highlight.
     fn refilter(&mut self, finder: &mut Finder) {
         let q = self.query.as_deref().unwrap_or("");
-        (self.matches, self.selected) =
-            session_matches(&self.kinds, &self.keys, q, |_| false, finder);
+        (self.matches, self.selected) = session_matches(&self.kinds, &self.keys, q, finder);
     }
 }
 
 /// The first row of `len` to show in `cap` lines so `selected` is on
-/// screen, centred where the list allows (the ⌘o picker's scrolling).
+/// screen, centred where the list allows.
 pub fn scroll_start(len: usize, selected: usize, cap: usize) -> usize {
     if cap == 0 || len <= cap {
         return 0;
@@ -392,6 +411,8 @@ mod tests {
                 .collect(),
             clients: 0,
             last_used: 0,
+            cols: 0,
+            rows: 0,
         }
     }
 
@@ -571,6 +592,38 @@ mod tests {
         assert_eq!(sb.query(), None);
         // A group that binds `/` keeps it.
         assert_eq!(sb.key(Key::Char('/'), true, &mut f), Outcome::Pass);
+    }
+
+    /// Cmd+o: the sidebar opens on the sessions group already searching,
+    /// on the session you are in; typing filters, Enter goes, and one Esc
+    /// closes it (the keymap's Esc, so the group goes too).
+    #[test]
+    fn opened_by_the_sessions_action_it_is_already_searching() {
+        let mut f = Finder::new();
+        let mut sb = Sidebar::new(Group::Sessions, rows(), &mut f);
+        sb.search(&mut f);
+        assert_eq!(sb.query(), Some(""));
+        assert_eq!(sb.shown().count(), 7, "the whole tree to start");
+        assert_eq!(view(&sb)[0], "[main]", "on the current session");
+        // Letters the group binds (`m`) are text now.
+        for c in "work".chars() {
+            assert_eq!(sb.key(Key::Char(c), true, &mut f), Outcome::Handled);
+        }
+        assert_eq!(view(&sb), ["[work]", "work/1", "work/2"]);
+        assert_eq!(
+            sb.key(Key::Enter, true, &mut f),
+            Outcome::Jump(Target {
+                session: "work".into(),
+                tab: None,
+            })
+        );
+        assert_eq!(sb.key(Key::Esc, true, &mut f), Outcome::Pass, "Esc closes");
+        assert_eq!(sb.query(), Some("work"), "nothing reset on the way out");
+        // Opened by ⌘s and searched with `/`, Esc still backs out a level.
+        let mut sb = Sidebar::new(Group::Sessions, rows(), &mut f);
+        sb.key(Key::Char('/'), false, &mut f);
+        assert_eq!(sb.key(Key::Esc, true, &mut f), Outcome::Handled);
+        assert_eq!(sb.query(), None);
     }
 
     #[test]

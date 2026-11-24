@@ -65,7 +65,9 @@ multiplexer, written in Rust. What it has:
   exit status and output, screen).
 * Config lives in `~/.ply/config.toml`: [font], [theme] (presets, \
   any Ghostty theme name or file, bg_opacity), [window] (blur, \
-  padding, cols/rows, maximized), [cursor], [scrollback], [bell], \
+  padding (sides), padding_y (top / bottom, 0 by default), \
+  decorations (off by default), cols/rows, maximized), [cursor], \
+  [scrollback], [bell], \
   [mouse], [shell], [clipboard], [keys], [ai] (providers: ollama, \
   aalpaca, anthropic, openai, copilot; profiles).
 * Kitty graphics and OSC 8 hyperlinks work; ply advertises as \

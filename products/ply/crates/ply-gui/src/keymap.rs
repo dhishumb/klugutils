@@ -835,6 +835,46 @@ extends = "ply"
         );
     }
 
+    /// One session picker: the sidebar. ⌘s o (the centre picker's second
+    /// door) is gone; ⌘o and zellij's Ctrl+o w run `sessions`, which opens
+    /// the sidebar searching, and nothing after it — a trailing `normal`
+    /// would close the sidebar it just opened.
+    #[test]
+    fn cmd_o_is_the_sidebar_and_the_sessions_group_has_no_o() {
+        for preset in ["ply", "zellij"] {
+            let km = Keymap::preset(preset);
+            assert!(km.lookup(Some("sessions"), &c("o")).is_none(), "{preset}");
+            assert_eq!(
+                km.lookup(None, &c("cmd+o")),
+                Some(&[Action::Sessions][..]),
+                "{preset}"
+            );
+            // The group keeps its other letters.
+            assert!(km.lookup(Some("sessions"), &c("m")).is_some(), "{preset}");
+            assert!(km.lookup(Some("sessions"), &c("!")).is_some(), "{preset}");
+        }
+        let km = Keymap::preset("zellij");
+        assert_eq!(
+            km.lookup(None, &c("ctrl+o")),
+            Some(&[Action::Mode("session".into())][..])
+        );
+        assert_eq!(
+            km.lookup(Some("session"), &c("w")),
+            Some(&[Action::Sessions][..])
+        );
+        // No binding anywhere chains anything after `sessions`.
+        for preset in ["ply", "zellij"] {
+            let km = Keymap::preset(preset);
+            for map in std::iter::once(&km.direct).chain(km.modes.values()) {
+                for (chord, acts) in &map.binds {
+                    if let Some(i) = acts.iter().position(|a| *a == Action::Sessions) {
+                        assert_eq!(i, acts.len() - 1, "{preset} {chord:?}");
+                    }
+                }
+            }
+        }
+    }
+
     /// ⌃⌘f is the window's fullscreen in every preset (zellij extends
     /// ply), and the old `fullscreen` alias for pane zoom is gone.
     #[test]
