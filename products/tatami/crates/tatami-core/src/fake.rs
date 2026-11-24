@@ -36,6 +36,10 @@ pub struct Behaviour {
     /// This many frame writes answer success and change nothing, as an
     /// app busy with something else does now and then.
     pub drop_writes: u8,
+    /// A slow app: a write's position applies at once and its size this
+    /// long after the write (on the fake's clock, `set_now`), as Teams,
+    /// Zoom or a busy Outlook resize a window.
+    pub size_after: Option<std::time::Duration>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -69,6 +73,8 @@ struct FakeWindow {
     behaviour: Behaviour,
     /// Its app hid it, or put it away without closing it.
     hidden: bool,
+    /// A size still to apply, and when (`Behaviour::size_after`).
+    pending_size: Option<(Size, std::time::Instant)>,
 }
 
 #[derive(Debug, Default)]
@@ -78,6 +84,10 @@ struct State {
     windows: Vec<FakeWindow>,
     /// What `mouse_location` answers; `None` until `set_mouse`.
     mouse: Option<tatami_protocol::Point>,
+    /// A mouse button is held (`mouse_down`).
+    mouse_down: bool,
+    /// The fake's clock, for `Behaviour::size_after`.
+    now: Option<std::time::Instant>,
     observed: Vec<i32>,
     focused: Option<WindowHandle>,
     /// What an app says its focused window is, where it differs from
@@ -213,6 +223,7 @@ impl FakePlatform {
             info,
             behaviour: Behaviour::default(),
             hidden: false,
+            pending_size: None,
         });
         handle
     }
@@ -275,8 +286,47 @@ impl FakePlatform {
         }
     }
 
+    /// The user drags or resizes a window: the button is held during the
+    /// change, and stays held until `set_mouse_down(false)` or an app's own
+    /// change (`app_set_frame`).
     pub fn user_set_frame(&self, w: WindowHandle, r: Rect) {
-        self.st.borrow_mut().apply_frame(w, r);
+        let mut st = self.st.borrow_mut();
+        st.mouse_down = true;
+        st.apply_frame(w, r);
+    }
+
+    /// The app moves or resizes its own window, no button held.
+    pub fn app_set_frame(&self, w: WindowHandle, r: Rect) {
+        let mut st = self.st.borrow_mut();
+        st.mouse_down = false;
+        st.apply_frame(w, r);
+    }
+
+    pub fn set_mouse_down(&self, on: bool) {
+        self.st.borrow_mut().mouse_down = on;
+    }
+
+    /// Advance the fake's clock to `now`: a slow app's sizes that are due
+    /// land, with their events.
+    pub fn set_now(&self, now: std::time::Instant) {
+        let mut st = self.st.borrow_mut();
+        st.now = Some(now);
+        let due: Vec<(WindowHandle, Size)> = st
+            .windows
+            .iter_mut()
+            .filter_map(|w| match w.pending_size {
+                Some((s, at)) if at <= now => {
+                    w.pending_size = None;
+                    Some((w.info.handle, s))
+                }
+                _ => None,
+            })
+            .collect();
+        for (h, s) in due {
+            let Ok(win) = st.window(h) else { continue };
+            let f = win.info.frame;
+            st.apply_frame(h, Rect::new(f.x, f.y, s.w, s.h));
+        }
     }
 
     /// The window enters (or leaves) macOS native fullscreen, landing on
@@ -457,7 +507,16 @@ impl Platform for FakePlatform {
             win.behaviour.drop_writes -= 1;
             return Ok(());
         }
-        let got = accept(&win.behaviour, win.info.frame, r);
+        let (b, cur) = (win.behaviour, win.info.frame);
+        let got = accept(&b, cur, r);
+        if let (Some(d), Some(now)) = (b.size_after, st.now) {
+            // The newest write's size is the one that lands.
+            let win = st.window(w)?;
+            win.pending_size =
+                ((got.w, got.h) != (cur.w, cur.h)).then(|| (Size { w: got.w, h: got.h }, now + d));
+            st.apply_frame(w, Rect::new(got.x, got.y, cur.w, cur.h));
+            return Ok(());
+        }
         st.apply_frame(w, got);
         Ok(())
     }
@@ -593,6 +652,10 @@ impl Platform for FakePlatform {
 
     fn mouse_location(&self) -> Option<tatami_protocol::Point> {
         self.st.borrow().mouse
+    }
+
+    fn mouse_down(&self) -> bool {
+        self.st.borrow().mouse_down
     }
 
     fn warp_mouse(&self, p: tatami_protocol::Point) {

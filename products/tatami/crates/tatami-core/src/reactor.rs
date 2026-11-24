@@ -136,6 +136,17 @@ const VERIFY_AFTER: [Duration; 3] = [
     Duration::from_millis(90),
     Duration::from_millis(250),
 ];
+/// Before a window is taken to refuse a size, one more look this long
+/// after the first write. A slow app (Teams, Zoom, Outlook while busy)
+/// moves a window at once and resizes it hundreds of milliseconds later;
+/// judged at 130 ms it was given its old size as a minimum, and the
+/// layout overlapped its neighbours to make room for it.
+const LATE_VERIFY: Duration = Duration::from_millis(800);
+/// Transactions in a row that may end with a tile out of its slot before
+/// the sweep stops asking again for that slot. One is a write the app
+/// dropped, and the sweep's rewrite lands it; two is an app that ignores
+/// writes, and asking every few seconds for ever would only churn.
+const SLOT_TRIES: u8 = 2;
 /// A frame request is skipped when the window is already this close.
 const SKIP_EPS: f64 = 1.0;
 /// A reported frame counts as the one we asked for within this.
@@ -146,10 +157,19 @@ const MATCH_EPS: f64 = 2.0;
 struct FrameTx {
     win: WindowId,
     target: Rect,
+    /// The frame from before the latest write: what the window had when
+    /// it was asked, then what each verify read back. A second write that
+    /// changed no size from this is the sign of a minimum; the live
+    /// `frame` is no measure, a move echo has already changed it.
+    before: Rect,
     /// 1-based.
     attempt: u8,
     /// Writes in a row that returned an AX error (`ERROR_RETRY`).
     errors: u8,
+    /// When the first write went out (`LATE_VERIFY`).
+    started: Instant,
+    /// The last look before giving up is scheduled (`LATE_VERIFY`).
+    late: bool,
     deadline: Instant,
 }
 
@@ -171,6 +191,17 @@ struct Managed {
     shape_until: Option<Instant>,
     /// Rescans in a row that found it off screen (`HIDDEN_AFTER`).
     off_screen: u8,
+    /// Where the layout last put this tile (`sweep_misplaced` compares
+    /// the window server's frame with it).
+    slot: Option<Rect>,
+    /// Transactions in a row that ended with the window out of `slot`
+    /// (`SLOT_TRIES`); a new slot or a landing resets it.
+    missed: u8,
+    /// Its app errored on every write and the transaction gave up: its
+    /// workspace is laid out again on the window's next frame or focus
+    /// event, or on the next sweep, whichever comes first, so a window
+    /// that becomes ready later still lands in its slot.
+    relay: bool,
     /// Asked to leave native fullscreen: the tries left
     /// (`LEAVE_FULLSCREEN_TRIES`).
     unfull: u8,
@@ -297,8 +328,10 @@ pub struct Reactor<P: Platform> {
     overview_help: bool,
     /// A line of text being asked for on the sheet (a profile's name).
     prompt: Option<Prompt>,
-    /// A tiled window the user is moving by hand, and when to act on it.
-    drag: Option<(WindowId, Instant)>,
+    /// A window moved without our asking, when to act on it, and whether
+    /// a mouse button was down at any of its moves (the user's hand, not
+    /// the app resizing itself).
+    drag: Option<(WindowId, Instant, bool)>,
     /// Windows whose app refused a frame write outright; floated at the end of the step.
     /// Next window-server scan for apps NSWorkspace never told us about.
     next_app_scan: Instant,
@@ -391,15 +424,22 @@ fn text_match(pat: &str, text: &str) -> bool {
 }
 
 /// `frame` is where `target` asked, allowing for a size the app insists on.
+/// Per dimension: a stubborn size records only the refused one (the other
+/// is 0), and that one may sit at the insisted size while the other must
+/// be the asked one. Both at once never matched a window that refused only
+/// its width, so its own echo looked like the user dragging it.
 fn satisfied(w: &Window, frame: &Rect, target: &Rect, eps: f64) -> bool {
     if frame.approx_eq(target, eps) {
         return true;
     }
     w.stubborn.is_some_and(|s| {
+        let fits = |got: f64, want: f64, insist: f64| {
+            (got - want).abs() <= eps || (insist > 0.0 && (got - insist).abs() <= eps)
+        };
         (frame.x - target.x).abs() <= eps
             && (frame.y - target.y).abs() <= eps
-            && (frame.w - s.w).abs() <= eps
-            && (frame.h - s.h).abs() <= eps
+            && fits(frame.w, target.w, s.w)
+            && fits(frame.h, target.h, s.h)
     })
 }
 
@@ -948,7 +988,7 @@ impl<P: Platform> Reactor<P> {
             .filter(|_| self.trusted)
             .and_then(|s| s.next_deadline());
         let fl = self.flash.as_ref().map(|(_, t)| *t);
-        let dr = self.drag.map(|(_, t)| t);
+        let dr = self.drag.map(|(_, t, _)| t);
         let pk = self.overview_peek_at;
         [
             self.keys.due(),
@@ -2557,7 +2597,7 @@ impl<P: Platform> Reactor<P> {
     /// old workspace was hidden with it, and shown again fitted into the
     /// old monitor.
     fn settle_drag(&mut self) {
-        let Some((id, at)) = self.drag else {
+        let Some((id, at, by_hand)) = self.drag else {
             return;
         };
         if at > self.now {
@@ -2595,6 +2635,14 @@ impl<P: Platform> Reactor<P> {
             return;
         }
         if floating {
+            return;
+        }
+        // Only the user's own drag swaps tiles. An app resizing its own
+        // window over a neighbour (Teams opening a meeting, Zoom changing
+        // views) swapped them, and the layout seemed to shuffle by itself.
+        if !by_hand {
+            tracing::debug!(app = %self.wins[id].w.app_label(), window = ?self.wins[id].w.handle, "app moved its own tile; laying it out again");
+            self.relayout(ws);
             return;
         }
         let other = self.ws_windows(ws).into_iter().find(|&o| {
@@ -2820,11 +2868,28 @@ impl<P: Platform> Reactor<P> {
             }
             let shown = self.model.is_visible(m.ws);
             if parking::is_parked(&at, &mons) != shown {
-                continue;
-            }
-            // Where we put it and still wrong: a hide that was given up
-            // on, asked again here without a word. Anywhere else is news.
-            if !at.approx_eq(&m.w.expected.unwrap_or(m.w.frame), MATCH_EPS) {
+                // Hidden and parked, or shown and in view. A tile on show
+                // must still be in its slot: an app that resizes its own
+                // window sends no event for it at times (Teams, Zoom), and
+                // a write it errored on until it gave up (`relay`) is
+                // asked again here.
+                let off = m.missed < SLOT_TRIES
+                    && m.slot.is_some_and(|s| !satisfied(&m.w, &at, &s, MATCH_EPS));
+                if !(shown && m.w.kind.in_tree() && (off || m.relay)) {
+                    continue;
+                }
+                if !at.approx_eq(&m.w.frame, MATCH_EPS) {
+                    tracing::info!(
+                        app = %m.w.app_label(),
+                        window = ?m.w.handle,
+                        at = ?at,
+                        believed = ?m.w.frame,
+                        "tile is out of its slot; laying its workspace out again"
+                    );
+                }
+            } else if !at.approx_eq(&m.w.expected.unwrap_or(m.w.frame), MATCH_EPS) {
+                // Where we put it and still wrong: a hide that was given up
+                // on, asked again here without a word. Anywhere else is news.
                 tracing::info!(
                     app = %m.w.app_label(),
                     window = ?m.w.handle,
@@ -3130,6 +3195,9 @@ impl<P: Platform> Reactor<P> {
             last_refused: None,
             shape_until: on_word.then(|| self.now + SHAPE_RECHECK_FOR),
             off_screen: 0,
+            slot: None,
+            missed: 0,
+            relay: false,
             unfull: 0,
         });
         self.by_handle.insert(handle, id);
@@ -3520,7 +3588,10 @@ impl<P: Platform> Reactor<P> {
             let sw = self.model.switch(self.focused_monitor, ws);
             self.apply_switch(sw, false);
         }
-        if self.note_focused(id) {
+        // An app that errored on every write answers focus once it is
+        // ready: lay it out then (`relay`).
+        let relay = std::mem::take(&mut self.wins[id].relay) && self.wins[id].w.kind.in_tree();
+        if self.note_focused(id) || relay {
             self.relayout(ws);
         }
     }
@@ -3645,6 +3716,13 @@ impl<P: Platform> Reactor<P> {
                 p.rect
             };
             overlapping |= p.z > 0;
+            if let Some(m) = self.wins.get_mut(p.window) {
+                if m.slot != Some(rect) {
+                    m.slot = Some(rect);
+                    m.missed = 0;
+                }
+                m.relay = false;
+            }
             changed |= self.request_frame(p.window, rect);
         }
         let mut i = 0;
@@ -3678,18 +3756,21 @@ impl<P: Platform> Reactor<P> {
         self.scratch = out;
     }
 
-    /// Ask for `rect` unless the window is (or is already asked to be) there.
-    /// Starts a verify transaction except for known-stubborn windows.
+    /// Ask for `rect` unless the window is (or is already asked to be) there,
+    /// and start a verify transaction. A window with a known minimum is
+    /// checked once, not retried: the write is not worth a visible stutter,
+    /// but one the app dropped must not stand as done (`expected` would
+    /// skip every later write of the same slot).
     fn request_frame(&mut self, id: WindowId, rect: Rect) -> bool {
         let m = &mut self.wins[id];
         let cur = m.w.expected.unwrap_or(m.w.frame);
         if satisfied(&m.w, &cur, &rect, SKIP_EPS) {
             return false;
         }
+        let before = m.w.frame;
         m.w.expected = Some(rect);
-        // A known minimum makes a size write not worth checking, but
-        // hiding a window or showing it again always is: one that stays
-        // put covers the workspace switched to, or leaves a hole in it.
+        // Hiding a window or showing it again is always retried: one that
+        // stays put covers the workspace switched to, or leaves a hole in it.
         let mons: Vec<Rect> = self.monitors.values().map(|m| m.info.frame).collect();
         let parking = parking::is_parked(&rect, &mons) || parking::is_parked(&cur, &mons);
         let m = &mut self.wins[id];
@@ -3720,23 +3801,30 @@ impl<P: Platform> Reactor<P> {
             took_us = t0.elapsed().as_micros() as u64,
             "set frame"
         );
-        if !stubborn || errored {
-            let tx = FrameTx {
-                win: id,
-                target: rect,
-                attempt: 1,
-                errors: u8::from(errored),
-                deadline: self.now
-                    + if errored {
-                        ERROR_RETRY[0]
-                    } else {
-                        VERIFY_AFTER[0]
-                    },
-            };
-            match self.txs.iter_mut().find(|t| t.win == id) {
-                Some(t) => *t = tx,
-                None => self.txs.push(tx),
-            }
+        let tx = FrameTx {
+            win: id,
+            target: rect,
+            before,
+            // A known minimum: this is the last attempt, so the one
+            // verify ends it.
+            attempt: if stubborn && !errored {
+                VERIFY_AFTER.len() as u8
+            } else {
+                1
+            },
+            errors: u8::from(errored),
+            started: self.now,
+            late: false,
+            deadline: self.now
+                + if errored {
+                    ERROR_RETRY[0]
+                } else {
+                    VERIFY_AFTER[0]
+                },
+        };
+        match self.txs.iter_mut().find(|t| t.win == id) {
+            Some(t) => *t = tx,
+            None => self.txs.push(tx),
         }
         true
     }
@@ -3765,6 +3853,10 @@ impl<P: Platform> Reactor<P> {
             if m.stubborn_until.is_some_and(|t| t <= now) {
                 m.stubborn_until = None;
                 m.w.stubborn = None;
+                // Asked for while the minimum held, the slot may be one
+                // the window never reached; kept, the expectation would
+                // skip the write that asks again.
+                m.w.expected = None;
                 if !again.contains(&m.ws) {
                     again.push(m.ws);
                 }
@@ -3804,15 +3896,18 @@ impl<P: Platform> Reactor<P> {
             };
             // An app at its minimum size answers two writes with the same
             // size and the right position; a third try would only add a
-            // visible stutter, so it is stubborn now.
+            // visible stutter. Measured against what the window had before
+            // this write, not against `frame`, which a move echo of this
+            // very write has already updated.
             let clamped = tx.attempt >= 2
                 && (actual.x - tx.target.x).abs() <= MATCH_EPS
                 && (actual.y - tx.target.y).abs() <= MATCH_EPS
-                && (actual.w - m.w.frame.w).abs() <= MATCH_EPS
-                && (actual.h - m.w.frame.h).abs() <= MATCH_EPS;
-            if actual.approx_eq(&tx.target, MATCH_EPS) {
+                && (actual.w - tx.before.w).abs() <= MATCH_EPS
+                && (actual.h - tx.before.h).abs() <= MATCH_EPS;
+            if satisfied(&m.w, &actual, &tx.target, MATCH_EPS) {
                 m.w.frame = actual;
                 m.w.expected = None;
+                m.missed = 0;
                 self.txs.swap_remove(i);
             } else if parking::is_parked(&tx.target, &mons) && parking::is_parked(&actual, &mons) {
                 // A parking write asks for the window's own size off the
@@ -3829,7 +3924,8 @@ impl<P: Platform> Reactor<P> {
             } else if tx.errors > 0 {
                 // The last write errored: the app is busy. A slower clock,
                 // and past its end the window is left where it is, still
-                // a tile; the next layout writes again. Nothing about its
+                // a tile; its next frame or focus event, or the next
+                // sweep, lays it out again (`relay`). Nothing about its
                 // size is learned from an error.
                 if usize::from(tx.errors) < ERROR_RETRY.len() {
                     let res = self
@@ -3840,6 +3936,8 @@ impl<P: Platform> Reactor<P> {
                         Ok(()) => {
                             t.errors = 0;
                             t.attempt = 1;
+                            t.before = actual;
+                            t.started = now;
                             t.deadline = now + VERIFY_AFTER[0];
                         }
                         Err(_) => {
@@ -3852,17 +3950,19 @@ impl<P: Platform> Reactor<P> {
                     tracing::warn!(
                         app = %m.w.app_label(),
                         window = ?m.w.handle,
-                        "app errors on every frame write; leaving the window until the next layout"
+                        "app errors on every frame write; laying it out again on its next event"
                     );
                     m.w.frame = actual;
                     m.w.expected = None;
+                    m.relay = true;
                     self.txs.swap_remove(i);
                 }
-            } else if usize::from(tx.attempt) < VERIFY_AFTER.len() && !clamped {
+            } else if !tx.late && usize::from(tx.attempt) < VERIFY_AFTER.len() && !clamped {
                 let res = self
                     .p
                     .set_window_frame(m.w.handle, tx.target, SetOrder::PosSizePos);
                 let t = &mut self.txs[i];
+                t.before = actual;
                 match res {
                     Ok(()) => {
                         t.deadline = now + VERIFY_AFTER[usize::from(t.attempt)];
@@ -3887,6 +3987,13 @@ impl<P: Platform> Reactor<P> {
                 m.w.frame = actual;
                 m.w.expected = None;
                 self.txs.swap_remove(i);
+            } else if !tx.late {
+                // About to give up: one more look, later, without a write.
+                // A slow app finishes a resize long after it moved.
+                let t = &mut self.txs[i];
+                t.late = true;
+                t.deadline = (tx.started + LATE_VERIFY).max(now);
+                i += 1;
             } else {
                 // Only the refused dimension is a minimum; the other one was
                 // accepted and must stay free to shrink (a column of two).
@@ -3901,6 +4008,18 @@ impl<P: Platform> Reactor<P> {
                     w: refused(actual.w, tx.target.w),
                     h: refused(actual.h, tx.target.h),
                 };
+                m.w.frame = actual;
+                m.w.expected = None;
+                self.txs.swap_remove(i);
+                if min.w == 0.0 && min.h == 0.0 {
+                    m.missed = m.missed.saturating_add(1);
+                    // The size landed and the position did not: nothing
+                    // about a minimum, and a window marked stubborn for it
+                    // would have its next writes checked only once. Left
+                    // to the next layout or the sweep.
+                    tracing::debug!(app = %m.w.app_label(), window = ?m.w.handle, got = ?actual, "window did not move");
+                    continue;
+                }
                 if m.last_refused == Some(min) {
                     tracing::debug!(app = %m.w.app_label(), window = ?m.w.handle, "still refuses its frame");
                 } else {
@@ -3913,14 +4032,18 @@ impl<P: Platform> Reactor<P> {
                     );
                 }
                 m.last_refused = Some(min);
-                m.w.stubborn = Some(min);
                 m.stubborn_until = Some(now + STUBBORN_FOR);
-                m.w.frame = actual;
-                m.w.expected = None;
-                if !regrow.contains(&m.ws) {
+                // The layout changes only for a new minimum; the same one
+                // again would only write this window again, and a window
+                // that ignores every write would be written for ever.
+                if m.w.stubborn.replace(min) != Some(min) && !regrow.contains(&m.ws) {
                     regrow.push(m.ws);
                 }
-                self.txs.swap_remove(i);
+                // At its insisted size in the right place is in its slot;
+                // anywhere else is a miss (`SLOT_TRIES`).
+                if !satisfied(&m.w, &actual, &tx.target, MATCH_EPS) {
+                    m.missed = m.missed.saturating_add(1);
+                }
             }
         }
         for ws in regrow {
@@ -3961,22 +4084,31 @@ impl<P: Platform> Reactor<P> {
         }
         m.w.expected = None;
         let ws = m.ws;
+        if kind.in_tree() && std::mem::take(&mut m.relay) {
+            // Its app errored on every write until now, and this event
+            // says it answers again: into its slot, not taken for a drag.
+            self.relayout(ws);
+            return;
+        }
+        // Asked on every move: a drag's last events can arrive after the
+        // button is up, and one held move is enough.
+        let by_hand = self.p.mouse_down() || self.drag.is_some_and(|d| d.0 == id && d.2);
         match kind {
             WindowKind::NativeFullscreen => {
                 self.check_native_fullscreen(id);
             }
             WindowKind::Tiled | WindowKind::Fullscreen => {
-                // The user is dragging or resizing a tiled window. Decide
-                // once it settles (see `settle_drag`), not on every move
-                // event, or the window fights the pointer.
-                self.drag = Some((id, self.now + DRAG_SETTLE));
+                // The user is dragging or resizing a tiled window, or its
+                // app is. Decide once it settles (see `settle_drag`), not
+                // on every move event, or the window fights the pointer.
+                self.drag = Some((id, self.now + DRAG_SETTLE, by_hand));
             }
             WindowKind::Floating => {
                 if self.model.is_visible(ws) {
                     // Carried to another monitor it changes workspace once
                     // it comes to rest (`settle_drag`); otherwise a float
                     // goes where the user puts it.
-                    self.drag = Some((id, self.now + DRAG_SETTLE));
+                    self.drag = Some((id, self.now + DRAG_SETTLE, by_hand));
                 } else {
                     self.relayout(ws);
                 }

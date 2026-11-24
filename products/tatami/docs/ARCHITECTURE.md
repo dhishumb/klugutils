@@ -123,7 +123,7 @@ tatamid (all of the above)    tatami (protocol, config)
   `tatami/src/service.rs`.
 - **tatamid**: wiring: run loop, `step()`, autosave, IPC, signals,
   config watcher, profiles and desks, the log's trim
-  (`logtrim`: an hour, errors a day). **tatami**: the CLI, `service`,
+  (`logtrim`: an hour, warnings and errors a day). **tatami**: the CLI, `service`,
   `doctor`.
 
 ## The reactor
@@ -236,13 +236,18 @@ gaps, focused leaf, accordion padding, the default master ratio and
 `min: MinOf` (each window's known minimum size). A master container
 splits its length by the ratio (the master never below its minimum, the
 stack keeping its own when both fit) and tiles the stack across the
-split like any row. Tiles share their length by weight, water-filling:
-a child that would fall below its minimum is clamped there and the rest
-share what is left, until stable; whole points, the last unclamped
-child absorbing the rounding. If the minimums alone exceed the space,
-each child keeps its minimum and they overlap evenly, first at the left
-edge, last at the right, so nothing leaves the monitor. Minimums never
-touch weights. Accordions offset by `accordion_padding`, stack by `z`.
+split like any row; if the master's and the stack's minimums exceed the
+length, each keeps its minimum, master at the leading edge and stack at
+the trailing one, and the side on the focus path is raised. Tiles share
+their length by weight, water-filling: a child that would fall below its
+floor is clamped there and the rest share what is left, until stable;
+whole points, floors rounded up, the last unclamped child absorbing the
+rounding. A child's floor is its minimum, and for a child the user grew
+(weight above the row's mean) also its weighted share, so a resize is
+never capped by a neighbour's minimum. If the floors alone exceed the
+space, each child takes the larger of its floor and its share and they
+overlap evenly, first at the left edge, last at the right, so nothing
+leaves the monitor. Minimums never touch weights. Accordions offset by `accordion_padding`, stack by `z`.
 
 **Liveness.** The workspace's terminate notification misses a quit and
 relaunch of the same bundle and a re-exec, and the rescans only add,
@@ -282,26 +287,48 @@ frames (`kCGWindowBounds`, the one account of a window's place that is
 not its app's): a window on screen that is in view with its workspace
 hidden, or parked with its workspace showing, and has no frame
 transaction or drag pending, gets that frame as its `frame` and its
-workspace laid out again. A profile restore rescans every app before it matches.
+workspace laid out again. So does a tile on show whose frame is off its
+`slot` (the rect the last layout gave it) by more than `MATCH_EPS`, per
+`satisfied`: an app that resizes its own window does not always send an
+event. A slot is asked again only while fewer than `SLOT_TRIES` (2)
+transactions in a row ended with the window elsewhere; a new slot or a
+landing resets the count, so a window that ignores writes is not
+written every three seconds for ever. A profile restore rescans every app before it matches.
 A window coming back from hidden or minimized during a restore takes
 its slot (`try_restore_slot` in `set_away`).
 
 **Frame transactions** (`request_frame`, `verify_frames`). A request
 within 1 pt of the current or pending frame is skipped. Every write is
 `SetOrder::PosSizePos`, read back at 40, 90 and 250 ms and rewritten on
-a mismatch; a second answer with an unchanged size at the right
-position stops early. On giving up, `stubborn` records only the refused
-dimension (the other stays free to shrink) and the workspace is laid
-out again with that minimum. Stubborn holds for `STUBBORN_FOR` (30 s)
-and skips verifies, except for a write into or out of parking; `expire_stubborn` then forgets it and lays the
-workspace out again, so a size ignored while the app was launching is
-asked for once more. A frame event matching `expected` is our own
-echo. A write that returns an AX *error* means the app is busy: the
-transaction retries on `ERROR_RETRY` (0.5, 2, 5 s) and past the last
-try leaves the window where it is until the next layout, learning
-nothing about its size. The window is a tile throughout: `classify`
-floats by rule or by the window's own word, never on a write that
-failed.
+a mismatch; a second answer whose size is unchanged from the frame
+before that write (`FrameTx::before`, not the live `frame` a move echo
+has already changed) at the right position stops early. Before giving
+up, one more read at `LATE_VERIFY` (800 ms after the first write): a
+slow app resizes long after it moves. On giving up, `stubborn` records
+only the refused dimension (the other stays free to shrink) and, for a
+new minimum, the workspace is laid out again with it; a window whose
+size landed and position did not learns no minimum. `satisfied`
+compares per dimension: a refused one may sit at its insisted size,
+the other must be the asked one. Stubborn holds for `STUBBORN_FOR`
+(30 s); its writes are verified once, with no rewrite (a write into or
+out of parking gets the full retries). `expire_stubborn` then forgets
+it, clears `expected`, and lays the workspace out again, so a size
+ignored while the app was launching is asked for once more. A frame
+event matching `expected` is our own echo. A write that returns an AX
+*error* means the app is busy: the transaction retries on
+`ERROR_RETRY` (0.5, 2, 5 s) and past the last try leaves the window
+where it is, learning nothing about its size, and marks it `relay`:
+its next frame or focus event, or the next sweep, lays its workspace
+out again. The window is a tile throughout: `classify` floats by rule
+or by the window's own word, never on a write that failed.
+
+**Drags** (`on_window_frame`, `settle_drag`). A frame change that is
+not our echo and comes with no transaction pending is settled
+`DRAG_SETTLE` after its last event. A tile dropped on another monitor
+moves there; one whose centre is over a sibling swaps with it only if
+a mouse button was held during one of its moves
+(`Platform::mouse_down`, `NSEvent.pressedMouseButtons`); anything else
+is its app's own doing and the workspace is laid out again.
 
 **Commands** (`reactor/commands.rs`):
 
@@ -569,8 +596,12 @@ client) is accepted.
 tests with no permissions. The pure crates test logic directly (tree,
 layout, workspaces, parking, keymap, which-key clock, config, matcher,
 codec). `FakePlatform` misbehaves like real apps: `Behaviour {
-ignore_frames, min_size, grid }`, `set_resizable`, `user_set_frame` (a
-hand drag), `set_native_fullscreen`, `move_silently`, `set_screens`, `set_mouse`. It
+ignore_frames, min_size, grid, drop_writes, error_writes, size_after, … }`
+(`size_after`: the position lands at once, the size later on the fake's
+clock, `set_now`, which `T` keeps with its own), `set_resizable`,
+`user_set_frame` (a hand drag, button held), `app_set_frame` (the app's
+own change, no button), `set_native_fullscreen`, `move_silently`,
+`set_screens`, `set_mouse`, `set_mouse_down`. It
 logs every call (`FakeCall`) and queues the events macOS would send
 back. In `reactor/tests.rs`, `settle()` pumps events and runs every
 timer due within a second until quiet; `calls()` takes the log, so a
@@ -593,6 +624,16 @@ the fix: sabotage once and watch it go red.
   row drifted off the monitor.
 - **Retries are visible.** 60/150/400 ms made a window at its minimum
   twitch for half a second; now 40/90/250 ms with an early stop.
+- **Slow is not stubborn.** Teams and Zoom move a window at once and
+  resize it hundreds of milliseconds later; read at 130 ms the old
+  size looked like a minimum, and the layout overlapped the neighbours
+  for a size the window was about to leave. One read-only look at
+  800 ms comes before any minimum.
+- **Overlap is not the answer to a minimum.** 1.4.0 overlapped a
+  neighbour rather than shrink it, so that a resize was never capped.
+  At work that was the bug: Outlook, Teams and Zoom on top of each
+  other. Water-filling with a grown tile's share as its floor keeps
+  both promises.
 - **Fixed-size windows cannot tile.** System Settings even claims a
   settable size but pins its width at 736, hence the built-in rules.
   The reverse is worse: an app still launching claims its size is not

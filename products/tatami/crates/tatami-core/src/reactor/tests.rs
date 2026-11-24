@@ -93,6 +93,7 @@ fn fake_with(mons: Vec<MonitorInfo>, wins: &[Win]) -> (FakePlatform, Vec<WindowH
 /// Start and settle, keeping the platform call log.
 fn start_logged(f: FakePlatform, c: Config, saved: Option<SavedState>) -> T {
     let now = Instant::now();
+    f.set_now(now);
     let mut t = T {
         r: Reactor::new(f, c, saved, now),
         now,
@@ -118,7 +119,14 @@ impl T {
         self.r.platform()
     }
 
+    /// The fake's clock follows the test's (`Behaviour::size_after`).
+    fn tick(&mut self) {
+        let now = self.now;
+        self.fake().set_now(now);
+    }
+
     fn pump(&mut self) {
+        self.tick();
         for _ in 0..50 {
             let evs = self.fake().take_events();
             if evs.is_empty() {
@@ -140,6 +148,7 @@ impl T {
             match self.r.next_due() {
                 Some(d) if d <= self.now + Duration::from_secs(1) => {
                     self.now = self.now.max(d);
+                    self.tick();
                     let o = self.r.on_timer(self.now);
                     self.out.extend(o);
                     self.pump();
@@ -153,6 +162,7 @@ impl T {
     /// Let `d` pass and run what came due.
     fn elapse(&mut self, d: Duration) {
         self.now += d;
+        self.tick();
         let o = self.r.on_timer(self.now);
         self.out.extend(o);
         self.pump();
@@ -577,9 +587,12 @@ fn min_size_window_retries_then_its_slot_grows_to_fit() {
     let mut t = start_logged(f, cfg(), None);
     let calls = t.calls();
     assert!(set_frames(&calls, h[1]).contains(&SetOrder::PosSizePos));
-    // b keeps its 700; a keeps its half and is overlapped, ending at the edge.
+    // b keeps its 700 and a shrinks to what is left: side by side, no
+    // overlap.
     assert_eq!(t.frame(h[1]), r(300.0, 0.0, 700.0, H));
-    assert_eq!(t.frame(h[0]), r(0.0, 0.0, 500.0, H));
+    assert_eq!(t.frame(h[0]), r(0.0, 0.0, 300.0, H));
+    let id = t.r.by_handle[&h[1]];
+    assert_eq!(t.r.wins[id].w.stubborn, Some(Size { w: 700.0, h: 0.0 }));
     assert!(!t.r.tx_pending());
 }
 
@@ -4263,4 +4276,229 @@ fn a_window_that_will_not_leave_fullscreen_gives_its_slot_up() {
         r(0.0, 25.0, W, H - 25.0),
         "b has the desktop"
     );
+}
+
+// ---- tiles never overlap -------------------------------------------------------
+
+#[test]
+fn a_slow_app_that_resizes_late_lands_without_a_false_minimum() {
+    // Teams, Zoom or a busy Outlook move a window at once and resize it
+    // a few hundred milliseconds later. Judged at the second read-back,
+    // the old size was taken for a minimum, and the layout made room for
+    // it: the neighbours shrank or were overlapped.
+    let (mut t, h) = setup(vec![mon("m1", 0.0)], &[win("com.outlook", "outlook", 0.0)]);
+    let pid = t.fake().add_app("com.teams", "Teams");
+    t.pump();
+    let n = t
+        .fake()
+        .add_window(pid, "meeting", r(10.0, 10.0, 800.0, 600.0));
+    t.fake().set_behaviour(
+        n,
+        Behaviour {
+            size_after: Some(Duration::from_millis(300)),
+            ..Behaviour::default()
+        },
+    );
+    t.settle();
+    let id = t.r.by_handle[&n];
+    assert_eq!(t.r.wins[id].w.stubborn, None, "no minimum learned");
+    assert_eq!(t.frame(n), r(500.0, 0.0, 500.0, H), "it landed in its slot");
+    assert_eq!(
+        t.frame(h[0]),
+        r(0.0, 0.0, 500.0, H),
+        "outlook keeps its half"
+    );
+    assert!(!t.r.tx_pending());
+}
+
+#[test]
+fn a_stubborn_window_whose_write_is_dropped_is_written_again() {
+    // A window with a known minimum was written once and never checked:
+    // when its app dropped the write, the expectation stood, every later
+    // layout skipped it, and it overlapped its new neighbour for good.
+    let (f, h) = fake_with(
+        vec![mon("m1", 0.0)],
+        &[win("com.a", "a", 0.0), win("com.teams", "teams", 400.0)],
+    );
+    f.set_behaviour(
+        h[1],
+        Behaviour {
+            min_size: Some(Size { w: 700.0, h: 0.0 }),
+            ..Behaviour::default()
+        },
+    );
+    let mut t = start(f, cfg(), None);
+    assert_eq!(t.frame(h[1]), r(300.0, 0.0, 700.0, H));
+    t.fake().set_behaviour(
+        h[1],
+        Behaviour {
+            min_size: Some(Size { w: 700.0, h: 0.0 }),
+            drop_writes: 1,
+            ..Behaviour::default()
+        },
+    );
+    t.focus(h[1]);
+    t.ok("move left");
+    assert_eq!(t.frame(h[0]), r(700.0, 0.0, 300.0, H), "a moved over");
+    assert_eq!(t.frame(h[1]).x, 300.0, "teams dropped the write");
+    t.elapse(super::APP_SCAN_EVERY);
+    t.settle();
+    assert_eq!(
+        t.frame(h[1]),
+        r(0.0, 0.0, 700.0, H),
+        "asked again, it lands"
+    );
+}
+
+#[test]
+fn an_app_that_resizes_its_window_without_an_event_is_put_back() {
+    // No frame event came: only the window server's frame says so.
+    let (mut t, h) = setup(
+        vec![mon("m1", 0.0)],
+        &[win("com.a", "a", 0.0), win("com.zoom", "zoom", 400.0)],
+    );
+    t.fake().move_silently(h[1], r(500.0, 0.0, 300.0, 400.0));
+    t.elapse(super::APP_SCAN_EVERY);
+    t.settle();
+    assert_eq!(t.frame(h[1]), r(500.0, 0.0, 500.0, H));
+    assert_eq!(t.frame(h[0]), r(0.0, 0.0, 500.0, H));
+}
+
+#[test]
+fn an_app_resizing_its_tile_over_a_neighbour_does_not_swap_but_a_drag_does() {
+    let (mut t, h) = setup(
+        vec![mon("m1", 0.0)],
+        &[
+            win("com.teams", "teams", 0.0),
+            win("com.zoom", "zoom", 500.0),
+        ],
+    );
+    let (a, b) = (t.frame(h[0]), t.frame(h[1]));
+    // Teams grows its own window so its centre is over Zoom's half.
+    t.fake().app_set_frame(h[0], r(300.0, 0.0, 700.0, H));
+    t.settle();
+    assert_eq!(t.frame(h[0]), a, "laid out again, in its own slot");
+    assert_eq!(t.frame(h[1]), b, "zoom stays put");
+    // The user drags it there, button held: that swaps.
+    t.fake().user_set_frame(h[0], r(600.0, 100.0, 300.0, 300.0));
+    t.settle();
+    assert_eq!(t.frame(h[0]), b);
+    assert_eq!(t.frame(h[1]), a);
+}
+
+/// One tile, and a window of another app whose first `errors` writes fail
+/// (an app still launching), past every retry.
+fn a_window_that_errors_until_it_gives_up() -> (T, Vec<WindowHandle>, WindowHandle) {
+    let (mut t, h) = setup(vec![mon("m1", 0.0)], &[win("com.a", "a", 0.0)]);
+    let pid = t.fake().add_app("com.zoom", "Zoom");
+    t.pump();
+    let n = t
+        .fake()
+        .add_window(pid, "zoom", r(10.0, 10.0, 100.0, 100.0));
+    t.fake().set_behaviour(
+        n,
+        Behaviour {
+            error_writes: u8::try_from(super::ERROR_RETRY.len()).unwrap(),
+            ..Behaviour::default()
+        },
+    );
+    // No sweep until the test asks for one: it would lay the window out
+    // in the same tick as the give-up.
+    t.r.next_app_scan = t.now + Duration::from_secs(60);
+    t.settle();
+    for d in super::ERROR_RETRY {
+        t.elapse(d);
+    }
+    assert!(!t.r.tx_pending(), "given up");
+    assert_eq!(t.frame(n), r(10.0, 10.0, 100.0, 100.0), "not placed yet");
+    (t, h, n)
+}
+
+#[test]
+fn a_window_that_errored_until_given_up_lands_on_the_sweep() {
+    let (mut t, h, n) = a_window_that_errors_until_it_gives_up();
+    let to_sweep = t.r.next_app_scan - t.now;
+    t.elapse(to_sweep);
+    t.settle();
+    assert_eq!(t.frame(n), r(500.0, 0.0, 500.0, H));
+    assert_eq!(t.frame(h[0]), r(0.0, 0.0, 500.0, H));
+}
+
+#[test]
+fn a_window_that_errored_until_given_up_lands_on_its_next_focus() {
+    let (mut t, _, n) = a_window_that_errors_until_it_gives_up();
+    // No timers: the focus event alone.
+    let o =
+        t.r.on_platform_event(PlatformEvent::WindowFocused(n), t.now);
+    t.out.extend(o);
+    t.pump();
+    assert_eq!(t.frame(n), r(500.0, 0.0, 500.0, H));
+}
+
+#[test]
+fn a_stubborn_window_is_checked_so_a_dropped_write_is_not_taken_for_done() {
+    // Without the sweep: the next layout of the same slot writes again,
+    // since the one check found the window elsewhere. Unchecked, the
+    // write stood as done and every layout after it skipped the window.
+    let (f, h) = fake_with(
+        vec![mon("m1", 0.0)],
+        &[win("com.a", "a", 0.0), win("com.teams", "teams", 400.0)],
+    );
+    f.set_behaviour(
+        h[1],
+        Behaviour {
+            min_size: Some(Size { w: 700.0, h: 0.0 }),
+            ..Behaviour::default()
+        },
+    );
+    let mut t = start(f, cfg(), None);
+    t.r.next_app_scan = t.now + Duration::from_secs(60);
+    t.fake().set_behaviour(
+        h[1],
+        Behaviour {
+            min_size: Some(Size { w: 700.0, h: 0.0 }),
+            drop_writes: 1,
+            ..Behaviour::default()
+        },
+    );
+    t.focus(h[1]);
+    t.ok("move left");
+    assert_eq!(t.frame(h[1]).x, 300.0, "teams dropped the write");
+    assert!(!t.r.tx_pending(), "checked, and given up on");
+    t.ok("balance-sizes");
+    assert_eq!(t.frame(h[1]), r(0.0, 0.0, 700.0, H));
+    assert_eq!(t.frame(h[0]), r(700.0, 0.0, 300.0, H));
+}
+
+#[test]
+fn a_window_that_snaps_its_width_is_where_it_was_asked_to_be() {
+    // A terminal floors its width to whole cells: 500 becomes 496, a
+    // minimum of the width alone (its height was taken). Compared on
+    // both dimensions at once, the window never matched its slot, and
+    // the sweep wrote it again and again.
+    let (f, h) = fake_with(
+        vec![mon("m1", 0.0)],
+        &[win("com.a", "a", 0.0), win("com.term", "shell", 400.0)],
+    );
+    f.set_behaviour(
+        h[1],
+        Behaviour {
+            grid: Some(8.0),
+            ..Behaviour::default()
+        },
+    );
+    let mut t = start_logged(f, cfg(), None);
+    let id = t.r.by_handle[&h[1]];
+    assert_eq!(t.r.wins[id].w.stubborn, Some(Size { w: 496.0, h: 0.0 }));
+    assert_eq!(t.frame(h[1]), r(500.0, 0.0, 496.0, H));
+    assert_eq!(
+        set_frames(&t.calls(), h[1]).len(),
+        2,
+        "the write and one retry; the layout with its minimum is already met"
+    );
+    for _ in 0..3 {
+        t.elapse(super::APP_SCAN_EVERY);
+        t.settle();
+    }
+    assert!(set_frames(&t.calls(), h[1]).is_empty(), "left alone");
 }

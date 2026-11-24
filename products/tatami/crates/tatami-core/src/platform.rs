@@ -371,6 +371,10 @@ pub trait Platform {
     /// Where the pointer is, in AX coordinates. "Where control is" when
     /// macOS cannot tell us which app has focus.
     fn mouse_location(&self) -> Option<tatami_protocol::Point>;
+    /// Whether a mouse button is held now. A tile that moves while one is
+    /// held is the user's drag; one that moves without is its app's own
+    /// doing (`settle_drag` swaps only for the first).
+    fn mouse_down(&self) -> bool;
     /// Move the pointer (AX coordinates). Keyboard focus crossing to another
     /// monitor brings the pointer along, so "act where the pointer is" and
     /// the keys agree.

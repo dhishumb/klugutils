@@ -59,10 +59,15 @@ scripts/install.sh --upgrade                                                    
 - AX frame writes return success even when the app ignores them. Always
   read back. Every write is position→size→position (`PosSizePos`): Chrome
   clamps a grow written size-first from the old position, and the three
-  writes cost less than one visible retry. Verify at 40/90/250 ms; a
-  window that answers two writes with the same size at the right position
-  is "stubborn" after the second, and only the refused dimension becomes
-  a minimum. Don't add special cases per app.
+  writes cost less than one visible retry. Verify at 40/90/250 ms, then
+  one late look at 800 ms (`LATE_VERIFY`) before anything is called a
+  minimum: slow apps (Teams, Zoom) apply the position first and the size
+  late. The "same size" check compares with the frame from before the
+  write (`FrameTx::before`), never the live frame. Only the refused
+  dimension becomes a minimum; a position-only miss never does. Every
+  write, stubborn or not, gets a transaction. Rows water-fill (the others
+  shrink to their own minimums) and overlap only when the minimums alone
+  don't fit (1.5.0). Don't add special cases per app.
 - `AXWindows` only lists windows on the current Space. We assume one
   Space per monitor.
 - Keys are **physical**: the tap gives a keycode and a shift flag, so

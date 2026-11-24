@@ -1,7 +1,8 @@
-//! The log keeps the last hour, and errors and panics the last day. A
-//! window manager's log is for "what just happened", and kept longer it is
-//! a diary of the user's day: which apps, when; an error is kept longer so
-//! that a failure overnight still leaves a trace in the morning. launchd
+//! The log keeps the last hour, and warnings, errors and panics the last
+//! day. A window manager's log is for "what just happened", and kept
+//! longer it is a diary of the user's day: which apps, when; a warning or
+//! an error is kept longer so that a failure overnight, or a window that
+//! refused its frame during a meeting, still leaves a trace hours later. launchd
 //! holds the file open for append as our stdout and stderr, so it cannot
 //! be rotated by rename; instead the file is rewritten in place with the
 //! lines still kept, and launchd's next append lands after them. A line
@@ -17,8 +18,8 @@ pub const KEEP: Duration = Duration::from_secs(60 * 60);
 pub const KEEP_ERRORS: Duration = Duration::from_secs(24 * 60 * 60);
 pub const EVERY: Duration = Duration::from_secs(5 * 60);
 
-/// Keep the records stamped at or after `cutoff`, and the error and panic
-/// records at or after `error_cutoff` (RFC 3339 UTC, compared to the
+/// Keep the records stamped at or after `cutoff`, and the warning, error
+/// and panic records at or after `error_cutoff` (RFC 3339 UTC, compared to the
 /// second). A record is a stamped line and the unstamped lines after it (a
 /// panic's message and backtrace). Returns the bytes dropped.
 pub fn trim(path: &Path, cutoff: &str, error_cutoff: &str) -> io::Result<usize> {
@@ -48,7 +49,7 @@ fn kept(body: &[u8], cutoff: &[u8], error_cutoff: &[u8]) -> Vec<u8> {
     let mut record: Vec<&[u8]> = Vec::new();
     let flush = |record: &mut Vec<&[u8]>, out: &mut Vec<u8>| {
         let keep = record.first().and_then(|l| stamp(l)).is_some_and(|s| {
-            s >= cutoff || (s >= error_cutoff && record.iter().any(|l| is_error(l)))
+            s >= cutoff || (s >= error_cutoff && record.iter().any(|l| kept_a_day(l)))
         });
         if keep {
             record.iter().for_each(|l| out.extend_from_slice(l));
@@ -66,12 +67,16 @@ fn kept(body: &[u8], cutoff: &[u8], error_cutoff: &[u8]) -> Vec<u8> {
     out
 }
 
-/// An `ERROR` line, or the default panic message (`thread 'main'
-/// panicked at …`) that follows the panic hook's own error line.
-fn is_error(line: &[u8]) -> bool {
+/// A `WARN` or `ERROR` line, or the default panic message (`thread 'main'
+/// panicked at …`) that follows the panic hook's own error line. Warnings
+/// are what a tile out of place leaves behind ("refuses its frame", "app
+/// errors on every frame write"); cut after an hour, an overlap seen at
+/// work had no trace by the time anyone looked.
+fn kept_a_day(line: &[u8]) -> bool {
     let plain = strip_colour(line);
     let mut words = plain.split(|&b| b == b' ').filter(|w| !w.is_empty());
-    words.nth(1) == Some(b"ERROR".as_slice()) || plain.windows(12).any(|w| w == b"panicked at ")
+    matches!(words.nth(1), Some(b"ERROR" | b"WARN"))
+        || plain.windows(12).any(|w| w == b"panicked at ")
 }
 
 /// `2026-11-05T17:48:08` from the start of a line, past any colour codes
@@ -130,9 +135,10 @@ mod tests {
     }
 
     #[test]
-    fn errors_and_panics_stay_a_day() {
+    fn warnings_errors_and_panics_stay_a_day() {
         let p = scratch("day");
         let error = "\x1b[2m2026-11-05T03:00:00.000000Z\x1b[0m \x1b[31mERROR\x1b[0m config: bad\n";
+        let warn = "2026-11-05T03:30:00.000000Z  WARN window refuses its frame\n";
         let panic = "2026-11-05T04:00:00.000000Z ERROR panic: panicked at src/x.rs:1:1:\n\
                      boom\n\
                      note: run with `RUST_BACKTRACE=1`\n";
@@ -145,7 +151,8 @@ mod tests {
             format!(
                 "2026-11-04T15:00:00.000000Z ERROR older than a day\n\
                  {error}\
-                 2026-11-05T03:30:00.000000Z  WARN a warning is not an error\n\
+                 {warn}\
+                 2026-11-04T15:30:00.000000Z  WARN a warning older than a day\n\
                  {panic}\
                  2026-11-05T04:30:00.000000Z  INFO mentions ERROR later on\n\
                  {bare_panic}{new}"
@@ -155,7 +162,7 @@ mod tests {
         trim(&p, HOUR, DAY).unwrap();
         assert_eq!(
             fs::read_to_string(&p).unwrap(),
-            format!("{error}{panic}{bare_panic}{new}")
+            format!("{error}{warn}{panic}{bare_panic}{new}")
         );
         fs::remove_file(&p).unwrap();
     }

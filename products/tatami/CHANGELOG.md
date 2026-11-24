@@ -6,6 +6,68 @@ All notable changes to tatami will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-11-24
+
+### Changed
+
+- **Tiles no longer overlap; a minimum shrinks the neighbours instead.**
+  Outlook as master with Teams over Zoom in the stack overlapped on a
+  wide monitor: a window with a minimum width kept it, and its
+  neighbours kept their full share and were covered. A row now
+  water-fills: a child with a known minimum gets it, and the others
+  share what is left by weight, each down to its own minimum. Tiles
+  overlap only when the minimums alone do not fit, and then evenly and
+  on screen, as before. A resize still wins: a tile the user grew keeps
+  its grown size first, and only the default-weight tiles give way, so
+  growing a tile beside two with minimums is never capped.
+- **A master and stack whose minimums do not fit overlap on screen.**
+  The stack got what the master left, even below its own minimum, and
+  its window kept that minimum and ran off the monitor. Each side now
+  keeps its minimum, the master from the leading edge and the stack to
+  the trailing one, and the side with the focused window is on top.
+  While both fit, both keep their minimums, as before.
+- **Warnings stay in the log for a day, like errors.** "window refuses
+  its frame" and the other warnings a tile out of place leaves were cut
+  after an hour, so an overlap at work had no trace by the time anyone
+  looked. Info and debug lines still go after an hour.
+
+### Fixed
+
+- **A slow app no longer gets a false minimum.** Teams, Zoom and a busy
+  Outlook move a window at once and resize it a few hundred
+  milliseconds later. The second read-back, 130 ms in, compared against
+  a frame a move echo had already changed, saw the old size twice and
+  took it for a minimum; the layout then made room for a size the
+  window was about to leave. The check now compares with the frame from
+  before the write, takes one more look 800 ms after the first write
+  before deciding, and a window whose size landed but whose position
+  did not is never taken to have a minimum.
+- **A window with a known minimum is checked after every write.** Its
+  writes were not read back at all, so one its app dropped stood as
+  done: every later layout skipped the window and it covered its new
+  neighbour until the minimum expired, and the expiry did not clear it
+  either. Each write is now checked once (no retries, so no stutter),
+  the expectation is cleared when the minimum expires, and a window
+  whose minimum is in one dimension only is compared per dimension:
+  its own move echo had looked like the user dragging it.
+- **A tile out of its slot is put back by the 3-second sweep.** An app
+  that resizes its own window sometimes sends no event, and tatami
+  believed the window was where it had put it. The sweep now compares
+  the window server's frame of every tile on show with its slot and
+  lays the workspace out again when they differ, unless a write or a
+  drag is pending. A window that ignores writes is asked twice, not for
+  ever.
+- **An app resizing its own tile no longer swaps it with a neighbour.**
+  A frame change tatami did not ask for was taken for a drag, and a
+  window whose centre ended over another tile swapped places with it.
+  Only a change made while a mouse button is held is a drag now; an
+  app's own resize is laid out again in its slot.
+- **A window whose app errored until tatami gave up lands later.** After
+  7.5 s of errors the window was left where it was until something
+  else laid its workspace out. Its next frame or focus event, or the
+  next sweep, now lays it out, so a window that becomes ready late
+  still lands in its slot.
+
 ## [1.4.0] - 2026-11-20
 
 ### Added

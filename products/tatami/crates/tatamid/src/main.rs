@@ -1177,7 +1177,8 @@ fn timestamp_name() -> String {
     format!("auto-{secs}")
 }
 
-/// Cut the log to its last hour, and its errors to the last day (`logtrim`).
+/// Cut the log to its last hour, and its warnings and errors to the last
+/// day (`logtrim`).
 fn trim_log() {
     let now = std::time::SystemTime::now();
     let cutoff = rfc3339_at(now - logtrim::KEEP);

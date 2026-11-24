@@ -154,8 +154,10 @@ Hidden workspaces park their windows with one point still on their own
 monitor (macOS refuses fully off-screen moves); quitting un-parks
 everything, and a restart after a crash un-parks strays. Frame changes are
 transactions: write position-size-position, read back, retry at 40, 90 and
-250 ms, and a window that keeps refusing a size keeps it (apps with minimum
-widths); the layout then treats that size as a minimum.
+250 ms, with one late look at 800 ms for slow apps; a window that keeps
+refusing a size keeps it (apps with minimum widths), and the layout treats
+that size as a minimum: its neighbours shrink to make room, and tiles
+overlap only when the minimums alone do not fit.
 All state lives on the main thread's run loop; the socket, signals and
 config watcher are std threads that poke it.
 

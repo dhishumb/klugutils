@@ -483,6 +483,11 @@ impl Platform for MacPlatform {
         })
     }
 
+    fn mouse_down(&self) -> bool {
+        // A bit per button, as of now (not as of the event being handled).
+        objc2_app_kit::NSEvent::pressedMouseButtons() != 0
+    }
+
     fn warp_mouse(&self, p: tatami_protocol::Point) {
         // CG's global space is AX's: top-left origin of the primary display.
         let err = objc2_core_graphics::CGWarpMouseCursorPosition(CGPoint { x: p.x, y: p.y });

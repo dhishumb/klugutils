@@ -439,16 +439,24 @@ Some windows cannot fill a tile and tatami floats them:
 - dialogs and sheets by subrole, which are never adopted unless a rule
   names them.
 
-Apps with a **minimum width** (many Electron apps, Finder, browsers at
-narrow widths) do tile, but never below that width. Your resizes always
-win: a tile gets at least its share, and a neighbour that cannot shrink
-keeps its minimum and is overlapped instead, with the focused tile on
-top and the row still ending at the screen edge. Four such apps side by
-side on a 1920 px monitor overlap from the start: pair two of them with
-`alt+e`, or move one to another workspace.
+Apps with a **minimum width** (many Electron apps, Teams, Zoom,
+Finder, browsers at narrow widths) do tile, but never below that width.
+Tiles do not overlap: a tile with a minimum keeps it and its neighbours
+share what is left, each down to its own minimum; in a master layout
+the master and the stack each keep theirs. Your resizes always win: a
+tile you grew keeps its size first and the others give way. Only when
+the minimums alone do not fit the monitor do tiles overlap, with the
+focused tile on top and everything still on screen. Four such apps side
+by side on a 1920 px monitor overlap from the start: pair two of them
+with `alt+e`, or move one to another workspace. A meeting window, a
+pop-out or a compose window is a tile like any other; `alt+t` floats
+it.
 
 A tile whose app ignores or refuses a size is logged
-(`window refuses its frame`) and remembered for that dimension.
+(`window refuses its frame`) and remembered for that dimension for
+half a minute. An app that resizes its own tile is put back in its
+slot (within three seconds when it sends no event), and only a drag
+with the mouse button held swaps two tiles.
 
 ## Layouts that survive a restart
 

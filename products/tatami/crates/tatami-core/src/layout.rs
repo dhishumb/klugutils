@@ -104,13 +104,16 @@ fn min_len(tree: &Tree, node: NodeId, axis: Axis, inner: f64, min: MinOf<'_>) ->
 }
 
 /// Where each child of a tiles container goes along its axis: `(start, len)`
-/// per child, plus whether they overlap. Weights are the user's intent (a
-/// resize is a weight change), so every child gets at least its weighted
-/// share. A child whose minimum is larger keeps that minimum and the row
-/// overlaps: the children are spaced so the first starts at the left edge
-/// and the last ends at the right, and `place` raises the focused one. The
-/// alternative, shrinking the neighbours to pay for a minimum, capped
-/// every resize once the neighbours hit their own minimums.
+/// per child, plus whether they overlap. Water-fill: a child whose share
+/// would fall below its floor keeps the floor, and the rest share what is
+/// left in their weight ratios, until stable. A child's floor is its known
+/// minimum; a child the user grew (weight above the row's mean) also keeps
+/// its weighted share, so a resize is never capped by a neighbour's
+/// minimum: the default-weight neighbours give way first. Only when the
+/// floors alone exceed the space do the children overlap, each at the
+/// larger of its floor and its share, spaced so the first starts at the
+/// leading edge and the last ends at the trailing one; `place` raises the
+/// focused one.
 fn tile_spans(
     tree: &Tree,
     kids: &[NodeId],
@@ -124,44 +127,76 @@ fn tile_spans(
     let avail = (len - inner * (n - 1) as f64).max(0.0);
     let weights: Vec<f64> = kids.iter().map(|&c| weight(tree, c)).collect();
     let wsum: f64 = weights.iter().sum();
-    let mut lens: Vec<f64> = weights.iter().map(|w| avail * w / wsum).collect();
-    let mut overflow = false;
-    for (i, &c) in kids.iter().enumerate() {
-        let m = min_len(tree, c, axis, inner, min);
-        if m > lens[i] + 0.5 {
-            lens[i] = m;
-            overflow = true;
-        }
-    }
+    let grown = wsum / n as f64 * (1.0 + 1e-3);
+    let share: Vec<f64> = weights.iter().map(|w| avail * w / wsum).collect();
+    let floor: Vec<f64> = kids
+        .iter()
+        .zip(&weights)
+        .zip(&share)
+        .map(|((&c, &w), &s)| {
+            let m = min_len(tree, c, axis, inner, min);
+            if w > grown { m.max(s) } else { m }
+        })
+        .collect();
     let mut out = Vec::with_capacity(n);
-    if !overflow {
-        // Whole points, the last child absorbing the rounding.
+    if floor.iter().sum::<f64>() > avail + 0.5 {
+        let lens: Vec<f64> = floor
+            .iter()
+            .zip(&share)
+            .map(|(f, s)| f.max(*s).round())
+            .collect();
+        let total: f64 = lens.iter().sum();
+        let last = lens[n - 1];
+        let k = if total - last > 0.0 {
+            ((len - last) / (total - last)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let mut cum = 0.0;
-        for (i, len_i) in lens.iter().enumerate() {
-            let l = if i + 1 == n {
-                (avail - cum).max(0.0)
-            } else {
-                len_i.round()
-            };
-            out.push((start + cum + i as f64 * inner, l));
+        for &l in &lens {
+            out.push(((start + cum * k).round(), l));
             cum += l;
         }
-        return (out, false);
+        return (out, true);
     }
-    let lens: Vec<f64> = lens.iter().map(|l| l.round()).collect();
-    let total: f64 = lens.iter().sum();
-    let last = lens[n - 1];
-    let k = if total - last > 0.0 {
-        ((len - last) / (total - last)).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
+    let mut fixed = vec![false; n];
+    let (mut left, mut free_w) = (avail, wsum);
+    loop {
+        let mut more = false;
+        for i in 0..n {
+            if !fixed[i] && left * weights[i] / free_w < floor[i] {
+                fixed[i] = true;
+                more = true;
+            }
+        }
+        if !more {
+            break;
+        }
+        left = avail - (0..n).filter(|&i| fixed[i]).map(|i| floor[i]).sum::<f64>();
+        free_w = (0..n).filter(|&i| !fixed[i]).map(|i| weights[i]).sum();
+        if free_w <= 0.0 {
+            break;
+        }
+    }
+    // Whole points: a floor rounds up so it is never cut, a share to the
+    // nearest, and the last child still sharing absorbs the difference.
+    let mut lens: Vec<f64> = (0..n)
+        .map(|i| {
+            if fixed[i] {
+                floor[i].ceil()
+            } else {
+                (left * weights[i] / free_w).round()
+            }
+        })
+        .collect();
+    let absorb = (0..n).rev().find(|&i| !fixed[i]).unwrap_or(n - 1);
+    lens[absorb] = (lens[absorb] + avail - lens.iter().sum::<f64>()).max(0.0);
     let mut cum = 0.0;
-    for &l in &lens {
-        out.push(((start + cum * k).round(), l));
+    for (i, &l) in lens.iter().enumerate() {
+        out.push((start + cum + i as f64 * inner, l));
         cum += l;
     }
-    (out, true)
+    (out, false)
 }
 
 /// The axis a layout's row of tiles runs along: a master layout's stack
@@ -201,10 +236,13 @@ fn weight(tree: &Tree, id: NodeId) -> f64 {
 }
 
 /// A master container's two areas: the master's rect and the stack's,
-/// split along the layout's axis by the container's ratio. The master
-/// never goes below its minimum; the stack keeps its own minimum when
-/// both fit.
-fn master_split(tree: &Tree, id: NodeId, rect: Rect, ctx: &Ctx) -> (Rect, Rect) {
+/// split along the layout's axis by the container's ratio, plus whether
+/// they overlap. Each keeps its minimum while both fit. When the two
+/// minimums exceed the length, each keeps its minimum anyway, the master
+/// at the leading edge and the stack at the trailing one, and they
+/// overlap by the shortfall: cut to the length, the stack's window kept
+/// its minimum and ran off the monitor.
+fn master_split(tree: &Tree, id: NodeId, rect: Rect, ctx: &Ctx) -> (Rect, Rect, bool) {
     let layout = tree.layout_of(id);
     let axis = layout.axis();
     let kids = tree.children(id);
@@ -216,10 +254,14 @@ fn master_split(tree: &Tree, id: NodeId, rect: Rect, ctx: &Ctx) -> (Rect, Rect) 
         .iter()
         .map(|&c| min_len(tree, c, axis, ctx.inner, ctx.min))
         .fold(0.0, f64::max);
-    let m_len = (avail * ratio)
-        .round()
-        .min((avail - s_min).max(m_min))
-        .max(m_min);
+    if m_min + s_min > avail + 0.5 {
+        let m_len = m_min.ceil().min(len);
+        let s_len = s_min.ceil().min(len);
+        let master = with_span(rect, axis, start, m_len);
+        let stack = with_span(rect, axis, start + len - s_len, s_len);
+        return (master, stack, true);
+    }
+    let m_len = (avail * ratio).round().min(avail - s_min).max(m_min);
     let master = with_span(rect, axis, start, m_len);
     let stack = with_span(
         rect,
@@ -227,7 +269,7 @@ fn master_split(tree: &Tree, id: NodeId, rect: Rect, ctx: &Ctx) -> (Rect, Rect) 
         start + m_len + ctx.inner,
         (len - m_len - ctx.inner).max(0.0),
     );
-    (master, stack)
+    (master, stack, false)
 }
 
 /// AeroSpace's accordion offsets: the raised child leaves `pad` on each side
@@ -318,9 +360,17 @@ fn place(tree: &Tree, id: NodeId, rect: Rect, z: u16, ctx: &Ctx, out: &mut Vec<P
                     place(tree, c, r, z.saturating_add(dz), ctx, out);
                 }
             } else if layout.is_master() && n > 1 {
-                let (master, stack) = master_split(tree, id, rect, ctx);
-                place(tree, children[0], master, z, ctx, out);
-                place_row(tree, id, &children[1..], stack, z, ctx, out);
+                let (master, stack, overlap) = master_split(tree, id, rect, ctx);
+                // Overlapping, the side on the way to the focused window
+                // (or the container's most recent) is on top.
+                let (mz, sz) = match overlap.then(|| raised_index(tree, id, children, ctx.focused))
+                {
+                    Some(0) => (z, z.saturating_add(1)),
+                    Some(_) => (z.saturating_add(1), z),
+                    None => (z, z),
+                };
+                place(tree, children[0], master, mz, ctx, out);
+                place_row(tree, id, &children[1..], stack, sz, ctx, out);
             } else {
                 place_row(tree, id, children, rect, z, ctx, out);
             }
@@ -396,7 +446,7 @@ pub fn node_rect(tree: &Tree, root: NodeId, prm: &Params<'_>, node: NodeId) -> O
         ));
     }
     if layout.is_master() && n > 1 {
-        let (master, stack) = master_split(tree, p, pr, &ctx);
+        let (master, stack, _) = master_split(tree, p, pr, &ctx);
         if i == 0 {
             return Some(master);
         }
@@ -452,37 +502,115 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_minimum_above_its_share_overlaps_instead_of_shrinking_the_others() {
-        let ws = wids(3);
+    /// `h_tiles` of `n` windows laid out in `w` x 800 with `min`, no gaps.
+    fn row(
+        n: usize,
+        w: f64,
+        min: MinOf<'_>,
+        grow: Option<(usize, f64)>,
+    ) -> (Vec<WindowId>, Vec<Placement>) {
+        let ws = wids(n);
         let mut t = Tree::new();
         let root = t.new_root(Layout::HTiles);
-        let a = t.insert_window(root, None, ws[0]);
-        let b = t.insert_window(root, Some(a), ws[1]);
-        t.insert_window(root, Some(b), ws[2]);
-        let min = |w: WindowId| (w == ws[1]).then_some(Size { w: 700.0, h: 0.0 });
-        let mut out = Vec::new();
+        let mut last = None;
+        let mut leaves = Vec::new();
+        for &x in &ws {
+            last = Some(t.insert_window(root, last, x));
+            leaves.extend(last);
+        }
+        if let Some((i, px)) = grow {
+            assert!(t.resize(leaves[i], Axis::H, px, &|_| Some(w), 0.55));
+        }
         let g = gaps(0.0, 0.0);
         let p = Params {
-            area: Rect::new(0.0, 0.0, 1000.0, 800.0),
+            area: Rect::new(0.0, 0.0, w, 800.0),
             gaps: &g,
             focused: None,
             accordion_padding: 0.0,
             master_ratio: 0.55,
-            min: &min,
+            min,
         };
+        let mut out = Vec::new();
         compute(&t, root, &p, &mut out);
-        let r = |w: WindowId| out.iter().find(|p| p.window == w).unwrap().rect;
+        (ws, out)
+    }
+
+    fn rect_of(out: &[Placement], w: WindowId) -> Rect {
+        out.iter().find(|p| p.window == w).unwrap().rect
+    }
+
+    #[test]
+    fn a_minimum_above_its_share_shrinks_the_others_and_nothing_overlaps() {
+        // Outlook, Teams and Zoom on one row, Teams with a minimum of 700:
+        // the other two share what is left instead of being overlapped.
+        let ws = wids(3);
+        let min = |w: WindowId| (w == ws[1]).then_some(Size { w: 700.0, h: 0.0 });
+        let (ws, out) = row(3, 1000.0, &min, None);
+        let r = |w| rect_of(&out, w);
         assert_eq!(r(ws[1]).w, 700.0, "keeps its minimum");
-        assert_eq!(r(ws[0]).w, 333.0, "the others keep their weighted share");
-        assert_eq!(r(ws[2]).w, 333.0);
+        assert_eq!(r(ws[0]), Rect::new(0.0, 0.0, 150.0, 800.0));
+        assert_eq!(r(ws[1]).x, 150.0);
+        assert_eq!(r(ws[2]), Rect::new(850.0, 0.0, 150.0, 800.0));
+        assert!(out.iter().all(|p| p.z == 0), "no overlap, nothing raised");
+    }
+
+    #[test]
+    fn the_others_shrink_only_down_to_their_own_minimums() {
+        // Two minimums above their shares: the third, with none, pays.
+        let ws = wids(3);
+        let min = |w: WindowId| {
+            if w == ws[0] {
+                Some(Size { w: 400.0, h: 0.0 })
+            } else if w == ws[1] {
+                Some(Size { w: 450.0, h: 0.0 })
+            } else {
+                Some(Size { w: 100.0, h: 0.0 })
+            }
+        };
+        let (ws, out) = row(3, 1000.0, &min, None);
+        let r = |w| rect_of(&out, w);
+        assert_eq!((r(ws[0]).w, r(ws[1]).w, r(ws[2]).w), (400.0, 450.0, 150.0));
+        assert_eq!(r(ws[2]).right(), 1000.0);
+        assert!(out.iter().all(|p| p.z == 0));
+    }
+
+    #[test]
+    fn a_resized_child_keeps_its_size_first() {
+        // a grown to half the row; b has a minimum of 300 above its share.
+        // a keeps its half, c gives way down to what is left.
+        let ws = wids(3);
+        let min = |w: WindowId| (w == ws[1]).then_some(Size { w: 300.0, h: 0.0 });
+        let (ws, out) = row(3, 900.0, &min, Some((0, 150.0)));
+        let r = |w| rect_of(&out, w);
+        assert_eq!(r(ws[0]).w, 450.0, "the resize wins");
+        assert_eq!(r(ws[1]).w, 300.0, "the minimum holds");
+        assert_eq!(r(ws[2]), Rect::new(750.0, 0.0, 150.0, 800.0));
+        assert!(out.iter().all(|p| p.z == 0));
+        // Grown past what the minimums leave, it still grows, and only
+        // then do the tiles overlap, on screen.
+        let (ws, out) = row(3, 900.0, &min, Some((0, 500.0)));
+        let r = |w| rect_of(&out, w);
+        assert!(r(ws[0]).w > 700.0, "{:?}", r(ws[0]));
+        assert_eq!(r(ws[1]).w, 300.0);
         assert_eq!(r(ws[0]).x, 0.0);
-        assert_eq!(r(ws[2]).right(), 1000.0, "and everything stays on screen");
-        let z = |w: WindowId| out.iter().find(|p| p.window == w).unwrap().z;
-        assert!(
-            z(ws[0]) == 0 && z(ws[1]) > 0 && z(ws[2]) > 0,
-            "the first child is raised when nothing is focused"
-        );
+        assert_eq!(r(ws[2]).right(), 900.0);
+        assert!(out.iter().any(|p| p.z > 0), "overlapping, one is raised");
+    }
+
+    #[test]
+    fn rounding_with_a_minimum_leaves_no_gap() {
+        let ws = wids(4);
+        let min = |w: WindowId| (w == ws[2]).then_some(Size { w: 333.3, h: 0.0 });
+        let (_, out) = row(4, 1001.5, &min, None);
+        for pair in out.windows(2) {
+            assert_eq!(pair[1].rect.x, pair[0].rect.right(), "no gap, no overlap");
+        }
+        assert_eq!(out[0].rect.x, 0.0);
+        assert_eq!(out[3].rect.right(), 1001.5);
+        assert!(out[2].rect.w >= 333.3, "a minimum is never cut by rounding");
+        for p in &out[..3] {
+            assert_eq!(p.rect.w.fract(), 0.0, "whole points");
+        }
     }
 
     #[test]
@@ -838,6 +966,76 @@ mod tests {
             !t.resize(l[0], Axis::V, 100.0, &|_| Some(600.0), 0.55),
             "the master has nothing to trade height with"
         );
+    }
+
+    #[test]
+    fn master_and_stack_minimums_that_fit_keep_both() {
+        // Outlook as master with a minimum of 700 on a 1000 wide row: the
+        // stack keeps its own 250 and the master gives up its ratio.
+        let (t, root, _, ws) = master(3, Layout::HMaster);
+        let min = |w: WindowId| {
+            if w == ws[0] {
+                Some(Size { w: 300.0, h: 0.0 })
+            } else {
+                Some(Size { w: 450.0, h: 0.0 })
+            }
+        };
+        let g = gaps(0.0, 0.0);
+        let p = Params {
+            area: Rect::new(0.0, 0.0, 1000.0, 600.0),
+            gaps: &g,
+            focused: None,
+            accordion_padding: 0.0,
+            master_ratio: 0.6,
+            min: &min,
+        };
+        let mut out = Vec::new();
+        compute(&t, root, &p, &mut out);
+        assert_eq!(out[0].rect, Rect::new(0.0, 0.0, 550.0, 600.0));
+        assert_eq!(out[1].rect, Rect::new(550.0, 0.0, 450.0, 300.0));
+        assert!(out.iter().all(|p| p.z == 0));
+    }
+
+    #[test]
+    fn master_and_stack_minimums_above_the_width_overlap_on_screen() {
+        // 700 + 500 in 1000: each keeps its minimum, the master from the
+        // left edge and the stack to the right one, overlapping by the
+        // 200 that does not fit; the focused side is on top.
+        let (t, root, l, ws) = master(3, Layout::HMaster);
+        let min = |w: WindowId| {
+            if w == ws[0] {
+                Some(Size { w: 700.0, h: 0.0 })
+            } else {
+                Some(Size { w: 500.0, h: 0.0 })
+            }
+        };
+        let g = gaps(0.0, 0.0);
+        let area = Rect::new(0.0, 0.0, 1000.0, 600.0);
+        let mut p = Params {
+            area,
+            gaps: &g,
+            focused: Some(l[2]),
+            accordion_padding: 0.0,
+            master_ratio: 0.55,
+            min: &min,
+        };
+        let mut out = Vec::new();
+        compute(&t, root, &p, &mut out);
+        assert_eq!(out[0].rect, Rect::new(0.0, 0.0, 700.0, 600.0));
+        assert_eq!(out[1].rect, Rect::new(500.0, 0.0, 500.0, 300.0));
+        assert_eq!(out[2].rect, Rect::new(500.0, 300.0, 500.0, 300.0));
+        assert!(
+            out[0].z > 0 && out[1].z == 0 && out[2].z == 0,
+            "stack on top"
+        );
+        for pl in &out {
+            let leaf = t.leaf_of_window(root, pl.window).unwrap();
+            assert_eq!(node_rect(&t, root, &p, leaf), Some(pl.rect));
+        }
+        p.focused = Some(l[0]);
+        out.clear();
+        compute(&t, root, &p, &mut out);
+        assert!(out[0].z == 0 && out[1].z > 0, "master on top");
     }
 
     #[test]
