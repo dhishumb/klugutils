@@ -83,7 +83,7 @@ yoink/
     │   │   │   ├── detail.rs
     │   │   │   ├── generator.rs
     │   │   │   └── settings.rs
-    │   │   ├── clipboard.rs    # arboard + autoclear
+    │   │   ├── clipboard.rs    # arboard + autoclear; Linux: the serve-clipboard helper
     │   │   ├── config.rs       # AppConfig (config.toml in the data folder)
     │   │   └── storage.rs      # FilesystemStorage impl
     │   └── tests/integration.rs
@@ -422,6 +422,17 @@ connected device (`adb devices`).
 ```bash
 cargo test --workspace
 ```
+
+Linux adds `crates/yoink-desktop/tests/linux.rs` (2.1.0): a copy read by
+another X client after `yoink` exits, cleared after the timeout, and
+left alone once another program owns the clipboard (needs `DISPLAY`: a
+scratch Xvfb, never :0; without one it checks the error line); the key
+going to the Secret Service on `init` and `adopt`, and the vault
+opening from it (only with `YOINK_TEST_SECRET_SERVICE=1`, inside
+`dbus-run-session` with its own gnome-keyring unlocked by a test
+password; it says why otherwise); and no Secret Service on the bus. The
+three terminal tests in `tests/cli.rs` need expect(1): on a Linux box
+without it they say so and do not run (macOS ships it).
 
 Current count: **46 tests** (29 in yoink-core, 4 in yoink-desktop unit,
 13 in yoink-desktop integration). The installer's

@@ -3,7 +3,9 @@
 #
 # 2.0.0 installs ~/.local/bin/yoink (BIN_DIR), signed with one stable
 # identity, and on the way moves a Yoink 1.x vault (vault.yoink) to the
-# SQLCipher vault (vault.db + vault.key) whose key is in the login keychain:
+# SQLCipher vault (vault.db + vault.key) whose key is in the login keychain
+# (on Linux the Secret Service: gnome-keyring, unlocked at login; there is
+# no code signing there):
 #
 #   default, --upgrade  (the same: yoink runs no daemon)
 #     1. build (or take YOINK_BIN), stage it as <bin dir>/yoink.new, sign
@@ -247,6 +249,8 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
         warn "yoink is not signed with a stable identity: the Keychain will ask (or refuse)"
         warn "each time a rebuilt yoink reads the vault key."
     fi
+else
+    info "$(uname -s): no code signing (the vault key is in the Secret Service, which has no per-binary access list)"
 fi
 version_out="$("$NEW_BIN" --version 2>&1)" || fail "\`$NEW_BIN --version\` did not run"
 ok "staged $NEW_BIN ($version_out)"
@@ -345,7 +349,11 @@ fail_at migrate
 
 # --- 4. this build reads the key (the one Keychain prompt) ------------------
 echo
-info "the new build reads the vault key (a Keychain prompt may come now: Always Allow)…"
+if [[ "$(uname -s)" == "Darwin" ]]; then
+    info "the new build reads the vault key (a Keychain prompt may come now: Always Allow)…"
+else
+    info "the new build reads the vault key from the Secret Service…"
+fi
 unlock_rc=0
 "$NEW_BIN" store unlock || unlock_rc=$?
 [[ "$unlock_rc" == "0" ]] || fail "\`yoink store unlock\` did not open the vault"

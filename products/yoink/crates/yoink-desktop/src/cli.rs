@@ -83,6 +83,11 @@ pub enum Cmd {
         #[command(subcommand)]
         cmd: PasswordCmd,
     },
+    /// Linux: the clipboard helper `--copy` and the TUI start, which
+    /// serves a copy (the text on stdin) after yoink exits and clears it
+    /// after `secs` (see `clipboard`). Not for people.
+    #[command(hide = true, name = "serve-clipboard")]
+    ServeClipboard { secs: u64 },
 }
 
 #[derive(Debug, Subcommand)]
@@ -268,6 +273,7 @@ pub fn run(cmd: Cmd, password_stdin: bool) -> Result<()> {
         Cmd::Password {
             cmd: PasswordCmd::Change,
         } => change_password(),
+        Cmd::ServeClipboard { secs } => clipboard::serve(secs),
     }
 }
 

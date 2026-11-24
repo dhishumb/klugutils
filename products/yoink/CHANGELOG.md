@@ -1,5 +1,32 @@
 # Changelog
 
+## v2.1.0 (2026-11-24)
+
+Linux (X11) gets a copy that lasts. macOS is unchanged.
+
+- **A copy outlives the command on X11.** An X11 selection lives only
+  while its owner runs, so `yoink get --copy` (and the TUI's `y`) lost
+  the copy as yoink exited. The copy now goes to a helper, `yoink
+  serve-clipboard <secs>` (hidden; this binary in a session of its own,
+  the password on its stdin, never argv), which says it holds the
+  selection before yoink returns, serves it until another program
+  copies something, or until the clipboard timeout, when it clears it if
+  it is still Yoink's, and exits. A new copy's helper replaces the old.
+  The copy is marked for clipboard managers to leave out of history.
+- **The Secret Service, checked:** `yoink init` and `yoink adopt` keep
+  the vault key in it (keyring 3's attributes `service` =
+  `dev.dhishumb.yoink`, `username` = the account) and the vault opens
+  from it with nothing typed, proved in a scratch gnome-keyring
+  (`tests/linux.rs`). Without one the line now says `no Secret Service
+  (start gnome-keyring)`; a locked one says it is locked.
+- `install.sh` on Linux says in one line that nothing is signed, and
+  that it reads the key from the Secret Service.
+- Tests: the three expect(1) terminal tests say why they do not run on a
+  Linux box without expect (macOS ships it).
+
+*Upgrading:* nothing to run (`./scripts/install.sh --upgrade`, or `klug
+update`).
+
 ## v2.0.1 (2026-11-23)
 
 - **The master password is asked twice.** `yoink migrate`, the

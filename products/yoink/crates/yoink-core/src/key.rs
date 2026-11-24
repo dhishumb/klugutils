@@ -481,7 +481,10 @@ mod platform {
                 }
             }
             Err(keyring::Error::NoEntry) => Found::Missing,
-            Err(e) => Found::Unavailable(format!("Secret Service: {e}")),
+            Err(e @ keyring::Error::NoStorageAccess(_)) => {
+                Found::Unavailable(format!("the Secret Service is locked: {e}"))
+            }
+            Err(e) => Found::Unavailable(format!("no Secret Service (start gnome-keyring): {e}")),
         }
     }
 
@@ -490,7 +493,9 @@ mod platform {
             .and_then(|e| e.set_password(k.to_hex().as_str()))
             .map_err(|e| match e {
                 keyring::Error::NoStorageAccess(_) | keyring::Error::PlatformFailure(_) => {
-                    Error::Locked(format!("no Secret Service to keep the vault key in: {e}"))
+                    Error::Locked(format!(
+                        "no Secret Service to keep the vault key in (start gnome-keyring): {e}"
+                    ))
                 }
                 e => Error::Msg(format!(
                     "the vault key could not be kept in the Secret Service ({SERVICE} / {account}): {e}"

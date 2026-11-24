@@ -157,6 +157,21 @@ unchanged. On a machine with no keychain (an SSH session, a Linux box
 without a Secret Service) yoink asks the transfer password each run and
 keeps the key in memory only.
 
+## Linux
+
+Yoink runs on Linux (checked on Arch with X11 and dwm). The vault key is
+in the Secret Service (gnome-keyring, unlocked at login), under the same
+service and account as the macOS keychain; `yoink adopt` puts it there.
+Without a Secret Service, yoink says `no Secret Service (start
+gnome-keyring)` and asks the transfer password each run instead.
+
+**Copying on X11** (2.1.0): an X11 copy lives only as long as the
+program that made it, and `yoink get --copy` exits at once. So the copy
+is handed to a small helper (`yoink serve-clipboard`, started for you,
+the password on its stdin) that serves it until you copy something else
+or the clipboard timeout clears it. It marks the copy for clipboard
+managers to leave out of their history.
+
 ## Where's the vault?
 
 One folder on every platform: **`~/.klugutils/data/yoink/`** once that

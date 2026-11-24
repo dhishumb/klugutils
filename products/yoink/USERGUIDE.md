@@ -794,7 +794,18 @@ will clobber a vault.
 **Clipboard manager keeps history.** macOS/Linux clipboard apps often
 record everything copied. Yoink's auto-clear writes empty content
 after the timeout, but the manager may have kept the original. If
-this matters to you, disable history for your clipboard tool.
+this matters to you, disable history for your clipboard tool. (On
+Linux the copy is marked `x-kde-passwordManagerHint: secret`, which
+managers that honour it leave out.)
+
+**Linux: the copy vanished at once (before 2.1.0).** An X11 copy lives
+only while the program that made it runs. Since 2.1.0 `yoink get
+--copy` and the TUI's `y` hand the copy to `yoink serve-clipboard`, a
+helper in its own session that serves it until another program copies
+something or the clipboard timeout passes (then it clears it, if it is
+still Yoink's) and exits. A second copy's helper replaces the first.
+`ps` shows it as `yoink serve-clipboard <secs>`; the password is never
+on its command line.
 
 **Letter shortcuts type into the search bar.** You're in search mode.
 Press `Esc` or `Enter` to return to normal mode. The border color of

@@ -162,7 +162,7 @@ platforms = ["macos", "linux"]                   # linux: works on X11; needs a 
 
 [tenant.yoink]
 upstream = "https://github.com/dhishumb/yoink.git"
-tag = "v2.0.1"
+tag = "v2.1.0"
 # 2.0.0: scripts/install.sh builds, signs and installs ~/.local/bin/yoink
 # (no more `cargo install`), migrates a 1.x vault.yoink to vault.db +
 # vault.key on the way (the master password, twice), and removes the 1.x
@@ -179,7 +179,7 @@ keychain = [["dev.dhishumb.yoink", "db-key"]]
 leftovers = ["~/.cargo/bin/yoink"]               # 1.x's cargo install; install.sh removes it
 config = ["~/.yoink", "$KLUG_HOME/data/yoink"]  # crates/yoink-desktop/src/storage.rs
 build = ["cargo", "build", "--release", "--locked", "-p", "yoink-desktop"]
-platforms = ["macos", "linux"]                   # linux: the Secret Service, else the transfer password each run; clipboard copy needs a fix on bare X11
+platforms = ["macos", "linux"]                   # linux: the Secret Service, else the transfer password each run; X11 copies served by a helper
 
 [tenant.pluck]
 upstream = "https://github.com/dhishumb/pluck.git"

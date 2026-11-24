@@ -19,7 +19,7 @@ nothing leaves a tool that the user did not mean to send. Checked for
 | The migration | | `yoink migrate` (and the installer, `store unlock`, the TUI): the master password, asked twice at a terminal (two different answers stop before anything is decrypted or written; one line with `--password-stdin` or no terminal), decrypts `vault.yoink`; `vault.db.migrating` and `vault.key.migrating` are written; the database is reopened with the key **as the keystore gives it back** and `vault.key` with the password, and every entry and setting is compared field by field (an error names the entry and the field, never a value); only then are both renamed into place and `vault.yoink` renamed to `.pre-2.0.0`. Any failure removes what the run made. The installer backs the data folder up first and restores it on any later failure. |
 | `config.toml` | the data folder, `0600` | `db_path` only (2.0); a 1.x `vault_path` is read to migrate that file, then dropped. No secrets. |
 | Logs | none | Yoink writes no log file. Errors go to stderr as one line; a value is never in one. |
-| Clipboard | the system clipboard | `get --copy`, `y` in the TUI: the password, cleared after the clipboard timeout (15 s by default) if it is still there. Clipboard managers may keep history. Pluck copies through its own self-clearing secret path. |
+| Clipboard | the system clipboard | `get --copy`, `y` in the TUI: the password, cleared after the clipboard timeout (15 s by default) if it is still there. Clipboard managers may keep history. Pluck copies through its own self-clearing secret path. On Linux (2.1.0) an X11 copy dies with its owner, so it is served by a helper, `yoink serve-clipboard <secs>` (this binary, its own session, stderr to /dev/null): the password goes to it on a stdin pipe, never argv or the environment, and lives in its memory (`Zeroizing`) until another program takes the selection or the timeout passes; then it clears the selection if it still holds the password, and exits. The copy is marked `x-kde-passwordManagerHint: secret` (arboard's `exclude_from_history`). Any X client can read the selection while it is served, as with any copy. |
 | Process-wide | | `umask 077` on the first line of `main`, so anything yoink creates without an explicit mode is the user's alone. |
 
 ## What leaves the process
@@ -33,7 +33,7 @@ Nothing is sent anywhere. No network code, no telemetry, no update check.
 | `gen` | stdout (and with `--save` the new login's id on stderr) | asked | a new password | the caller |
 | `store status --json` | stdout | asked | paths, the keystore account, the key's state, the entry count, the recovery shape; never a key | the caller (Pluck's `recovery status`, the installer) |
 | The keystore | the login keychain / the Secret Service | `init`, `adopt`, `migrate`, `store unlock`, `store recover` write; every open reads | the vault key | the user |
-| Clipboard | the system pasteboard | `get --copy`, `y` in the TUI | one password, cleared after the timeout | the user |
+| Clipboard | the system pasteboard; on Linux the X11 CLIPBOARD selection, served by the `serve-clipboard` helper | `get --copy`, `y` in the TUI | one password, cleared after the timeout | the user |
 
 ### Not in argv
 

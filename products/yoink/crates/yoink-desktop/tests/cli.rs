@@ -174,18 +174,34 @@ catch wait result
 exit [lindex $result 3]
 "#;
 
+const EXPECT_PATHS: [&str; 4] = [
+    "/usr/bin/expect",
+    "/bin/expect",
+    "/usr/local/bin/expect",
+    "/opt/homebrew/bin/expect",
+];
+
 /// expect(1): in /usr/bin on macOS.
 fn expect_bin() -> PathBuf {
-    [
-        "/usr/bin/expect",
-        "/bin/expect",
-        "/usr/local/bin/expect",
-        "/opt/homebrew/bin/expect",
-    ]
-    .iter()
-    .map(PathBuf::from)
-    .find(|p| p.exists())
-    .expect("the terminal tests need expect(1)")
+    EXPECT_PATHS
+        .iter()
+        .map(PathBuf::from)
+        .find(|p| p.exists())
+        .expect("the terminal tests need expect(1)")
+}
+
+/// Whether the terminal tests can run here. macOS ships expect(1), so
+/// there they always run (and fail loudly without it). A Linux box may
+/// lack it (megabox has no expect and nothing is installed for tests):
+/// there they say so and do not run.
+fn terminal_tests_run(test: &str) -> bool {
+    if cfg!(target_os = "macos") || EXPECT_PATHS.iter().any(|p| Path::new(p).exists()) {
+        return true;
+    }
+    eprintln!(
+        "{test}: not run: no expect(1) on this machine (the terminal tests drive yoink through it)"
+    );
+    false
 }
 
 fn out(o: &Output) -> String {
@@ -936,6 +952,9 @@ const MASTER_PROMPTS: [&str; 2] = [
 /// A 1.x vault at a terminal, migrated by `args`: two different answers
 /// are exit 2 and change nothing; the same twice migrates.
 fn migrates_at_a_terminal_only_when_both_answers_agree(args: &[&str], done: &str) {
+    if !terminal_tests_run(&format!("{args:?} at a terminal")) {
+        return;
+    }
     let s = Scratch::new();
     std::fs::copy(legacy_fixture(), s.dir.join("vault.yoink")).unwrap();
     let before = std::fs::read(s.dir.join("vault.yoink")).unwrap();
@@ -998,6 +1017,9 @@ fn store_unlock_on_a_1x_vault_at_a_terminal_asks_the_master_password_twice() {
 /// `--password-stdin` at a terminal: one prompt, as a script expects.
 #[test]
 fn migrate_with_password_stdin_asks_once_even_at_a_terminal() {
+    if !terminal_tests_run("migrate --password-stdin at a terminal") {
+        return;
+    }
     let s = Scratch::new();
     std::fs::copy(legacy_fixture(), s.dir.join("vault.yoink")).unwrap();
     let (c, o, prompts) = s.at_terminal(
