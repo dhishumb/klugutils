@@ -68,6 +68,14 @@ pub struct Tenant {
     pub old_identity: Option<String>,
     #[serde(default)]
     pub keychain: Vec<(String, String)>,
+    /// Services whose every generic-password account is this product's
+    /// (Pluck's Secrets, service `Pluck`): `klug update` grants them too.
+    #[serde(default)]
+    pub keychain_services: Vec<String>,
+    /// Creators (four-character codes) of internet passwords this product
+    /// saves (Ermine's logins, `ErMn`).
+    #[serde(default)]
+    pub keychain_internet_creators: Vec<String>,
     #[serde(default)]
     pub agents: Vec<String>,
     #[serde(default)]
@@ -111,6 +119,13 @@ impl Tenant {
             .unwrap_or_else(|| vec!["target".to_string()])
     }
 
+    /// Whether it owns any Keychain item klug can grant a new build.
+    pub fn has_keychain_items(&self) -> bool {
+        !self.keychain.is_empty()
+            || !self.keychain_services.is_empty()
+            || !self.keychain_internet_creators.is_empty()
+    }
+
     /// Whether this OS (`macos`, `linux`) is one of its platforms; no list
     /// means every platform.
     pub fn allowed_on(&self, os: &str) -> bool {
@@ -147,6 +162,15 @@ impl Manifest {
                 if cmd.as_ref().is_some_and(|c| c.is_empty()) {
                     return Err(format!("klug.toml: tenant {name} has an empty `{field}`"));
                 }
+            }
+            if let Some(c) = t
+                .keychain_internet_creators
+                .iter()
+                .find(|c| c.len() != 4 || !c.is_ascii())
+            {
+                return Err(format!(
+                    "klug.toml: {name} keychain_internet_creators entry {c:?} must be four ASCII characters"
+                ));
             }
             for dep in t.requires.keys() {
                 if !self.tenant.contains_key(dep) {
@@ -292,6 +316,14 @@ mod tests {
         assert!(!m.get("tatami").unwrap().allowed_on("linux"));
         assert_eq!(m.get("ermine").unwrap().build_dirs(), ["target", "bundle"]);
         assert_eq!(m.get("issei").unwrap().build_dirs(), ["target"]);
+        // Pluck's Secrets and Ermine's logins are granted with the db-keys.
+        assert_eq!(m.get("pluck").unwrap().keychain_services, ["Pluck"]);
+        assert_eq!(
+            m.get("ermine").unwrap().keychain_internet_creators,
+            ["ErMn"]
+        );
+        assert!(!m.get("tatami").unwrap().has_keychain_items());
+        assert!(m.get("ply").unwrap().has_keychain_items());
     }
 
     #[test]
@@ -301,6 +333,8 @@ mod tests {
         assert!(Manifest::parse(&format!("{base}after=['x']\n")).is_err());
         assert!(Manifest::parse(&format!("{base}build_dirs=['../x']\n")).is_err());
         assert!(Manifest::parse(&format!("{base}requires={{b='>=1.0.0'}}\n")).is_err());
+        assert!(Manifest::parse(&format!("{base}keychain_internet_creators=['ErMn']\n")).is_ok());
+        assert!(Manifest::parse(&format!("{base}keychain_internet_creators=['Er']\n")).is_err());
     }
 
     #[test]

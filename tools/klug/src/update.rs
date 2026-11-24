@@ -8,6 +8,7 @@
 
 use std::io::Write;
 
+use crate::grant;
 use crate::install::{execute, installer_env, show_plan};
 use crate::live::{self, git};
 use crate::manifest::Manifest;
@@ -101,8 +102,14 @@ pub fn command(ctx: &Ctx, out: &mut dyn Write, rest: &[String]) -> Result<i32> {
         }
         return Ok(0);
     }
-    let env = installer_env(ctx, &m, &reg, false)?;
-    let code = execute(ctx, out, &m, &reg, &p, "update", &env)?;
+    let tenants: Vec<String> = p.steps.iter().map(|s| s.tenant.clone()).collect();
+    let grants = grant::begin(ctx, out, &m, &reg, &tenants);
+    let mut env = installer_env(ctx, &m, &reg, false)?;
+    if let Some(g) = &grants {
+        env.extend(g.env());
+    }
+    let code = execute(ctx, out, &m, &reg, &p, "update", &env, grants.as_ref())?;
+    drop(grants);
     migrate::ply_link_retry(ctx, out, &m, &reg)?;
     Ok(code)
 }

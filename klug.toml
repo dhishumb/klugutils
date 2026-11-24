@@ -27,6 +27,11 @@
 #   backup_exclude  what `klug migrate`'s backup leaves out, relative to each
 #              old folder (it still moves with the folder)
 #   keychain   [service, account] items it owns; only their existence is checked
+#   keychain_services  services whose every account it owns (Pluck's Secrets)
+#   keychain_internet_creators  creator codes of internet passwords it saves
+#              (Ermine's logins). With `keychain`, these are the items klug
+#              grants each new build on macOS (docs/plans/klug-one-password.md);
+#              scratch accounts (`<base>-<12 hex>`) never are
 #   agents     LaunchAgent labels (~/Library/LaunchAgents/<label>.plist)
 #   systemd    systemd user units (~/.config/systemd/user/<unit>), Linux
 #   sockets    socket paths (XDG_RUNTIME_DIR is unset on macOS, so the
@@ -145,6 +150,7 @@ leftovers = ["~/.local/lib/.ermine.prev"]        # scripts/install.sh: $LIB_DIR/
 old_identity = "ermine-codesign"
 # crates/ermine-app/src/store.rs: the store key and the cookie key.
 keychain = [["dev.dhishumb.ermine", "db-key"], ["dev.dhishumb.ermine", "cookies"]]
+keychain_internet_creators = ["ErMn"]            # crates/ermine-app/src/passwords.rs: saved logins
 # The RPC socket is $TMPDIR/ermine-<uid>/<hash>.sock and exists only while
 # Ermine runs, so it is not part of the surface.
 config = [
@@ -187,8 +193,10 @@ build_dirs = ["target", "dist"]
 build = ["cargo", "build", "--release", "--locked"]
 old_identity = "pluck-codesign"                  # and hoarder-codesign, which its installer removes
 # src/brand.rs: the data key. Secret values sit under service "Pluck", one
-# account per secret; their names are user data, so they are not listed.
+# account per secret; their names are user data, so they are not listed:
+# keychain_services names the service instead.
 keychain = [["dev.dhishumb.pluck", "db-key"]]
+keychain_services = ["Pluck"]
 agents = ["com.dhishumb.pluck"]
 sockets = ["~/.pluck/pluck.sock", "$KLUG_HOME/data/pluck/pluck.sock"]
 config = ["~/.pluck/config.json", "~/.pluck", "$KLUG_HOME/data/pluck/config.json", "$KLUG_HOME/data/pluck"]

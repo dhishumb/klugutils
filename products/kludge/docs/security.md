@@ -312,7 +312,11 @@ are created `0600` (and every file and directory is tightened on the server's st
   the item's partition list on the binary's cdhash: every rebuild, even
   under the same `kludge-codesign` identity, reads with the UI off as
   errSecAuthFailed, and with the UI on asks once ("Always Allow" takes
-  the login password).
+  the login password). Under `klug update` (klugutils' klug 0.4.0) it
+  doesn't: klug asks the login password once per update and, when
+  `codesign-lib.sh` signs the staged build (`"${KLUG_GRANT:-:}"`), adds
+  its cdhash to the item's partition list. Installed by hand, it asks
+  once per build.
   - **UI policy.** The server, and any CLI opener whose stdin and stderr
     are both non-terminals (Pluck runs headless), read the Keychain with
     the UI off (`SecKeychainSetUserInteractionAllowed(false)`) on a

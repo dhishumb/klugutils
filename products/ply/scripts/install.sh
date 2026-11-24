@@ -960,7 +960,12 @@ sign_for_tcc() {
         if ! codesign --force --sign "$cert" "$BIN_DIR/$b" 2>/dev/null; then
             warn "codesign failed for $BIN_DIR/$b"
             failed=1
+            continue
         fi
+        # klug's Keychain grant (klugutils docs/plans/klug-one-password.md): in a
+        # klug run, adds this build to the product's Keychain items so macOS
+        # doesn't ask for them; a no-op (`:`) otherwise. Never fails the install.
+        "${KLUG_GRANT:-:}" "$BIN_DIR/$b" || true
     done
     if [[ "$failed" == "0" ]]; then
         ok "signed binaries with '$cert'"

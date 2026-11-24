@@ -83,6 +83,13 @@ secrets included, so the state is encrypted:
   the exec, named by `--key-fd` (only the fd number is on the command
   line); the new image reads it and closes it before it spawns anything.
   It is sent only to a build whose `--version` says `keyfd 1`.
+- **Under klug, no prompt.** `klug update` (klugutils' klug 0.4.0) asks
+  the Mac login password once per update, at the terminal, and
+  `install.sh` calls `"${KLUG_GRANT:-:}"` on each binary it signs: klug
+  adds plyd's new cdhash to the item's partition list (the item's access
+  list already trusts plyd signed with klugutils-codesign), so
+  `--check-key` below reads with no prompt. Installed by hand, it asks
+  once per build.
 - **An install asks first, in the foreground.** Before it swaps the
   daemon, `install.sh` runs the new `plyd --check-key`, which reads the
   key itself; the macOS prompt a new build needs comes up there (choose

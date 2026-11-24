@@ -43,7 +43,13 @@ code for each release; the last check was 3.17.1.
 - **Every rebuild is a new binary to the Keychain** (3.17.1). With no
   team ID macOS files the item's access by cdhash, so a new build reads
   it only after one dialog ("Always Allow" asks for the login
-  password). The data key is therefore read with Keychain dialogs off
+  password), per build when installed by hand. `klug update`
+  (klugutils' klug 0.4.0) asks the login password once per update and,
+  when `codesign-lib.sh` signs the bundle (`"${KLUG_GRANT:-:}"`), adds
+  its cdhash to the data key and to every Secret (service `Pluck`)
+  whose access list trusts it. A Secret made by a build signed with the
+  old `pluck-codesign` trusts only that certificate: it needs one Always
+  Allow from a klugutils-codesign build, once, and is granted after that. The data key is therefore read with Keychain dialogs off
   (`SecKeychainSetUserInteractionAllowed(false)` through
   `security-framework`, held for that one call) and at most 5 s. A read
   that would have asked (errSecAuthFailed), a locked login keychain or

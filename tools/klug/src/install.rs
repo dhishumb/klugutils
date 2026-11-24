@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use crate::Ctx;
+use crate::grant::{self, Grants};
 use crate::layout;
 use crate::live::{self, Info};
 use crate::manifest::{Manifest, Tenant};
@@ -209,6 +210,24 @@ pub fn run_installer(
     Ok(status.success())
 }
 
+/// After a failed install: its build stays for a retry (the next
+/// successful install removes it). Says which folders.
+pub fn kept(out: &mut dyn Write, name: &str, t: &Tenant, dir: &Path) {
+    let dirs: Vec<String> = t
+        .build_dirs()
+        .into_iter()
+        .filter(|d| dir.join(d).symlink_metadata().is_ok())
+        .map(|d| format!("products/{name}/{d}"))
+        .collect();
+    if !dirs.is_empty() {
+        let _ = writeln!(
+            out,
+            "  kept {} for a retry (the next successful install removes it)",
+            dirs.join(" ")
+        );
+    }
+}
+
 /// Removes what the build left in the tenant's dir, unless KEEP_BUILD=1.
 pub fn clean(ctx: &Ctx, out: &mut dyn Write, name: &str, t: &Tenant, dir: &Path) {
     if ctx.var("KEEP_BUILD").as_deref() == Some("1") {
@@ -385,12 +404,20 @@ pub fn install(ctx: &Ctx, out: &mut dyn Write, only: &[String], dry_run: bool) -
         command.push(' ');
         command.push_str(n);
     }
-    let env = installer_env(ctx, &m, &reg, false)?;
-    execute(ctx, out, &m, &reg, &plan, &command, &env)
+    let tenants: Vec<String> = plan.steps.iter().map(|s| s.tenant.clone()).collect();
+    let grants = grant::begin(ctx, out, &m, &reg, &tenants);
+    let mut env = installer_env(ctx, &m, &reg, false)?;
+    if let Some(g) = &grants {
+        env.extend(g.env());
+    }
+    execute(ctx, out, &m, &reg, &plan, &command, &env, grants.as_ref())
 }
 
 /// Runs `plan`'s steps through each tenant's installer (`install` or
 /// `upgrade`), recording a run called `command`. The first failure stops it.
+/// With `grants`, each installer's `klug grant` calls are answered for its
+/// own product only.
+#[allow(clippy::too_many_arguments)]
 pub fn execute(
     ctx: &Ctx,
     out: &mut dyn Write,
@@ -399,6 +426,7 @@ pub fn execute(
     plan: &Plan,
     command: &str,
     env: &[(String, String)],
+    grants: Option<&Grants>,
 ) -> Result<i32> {
     let w = |e: std::io::Error| e.to_string();
     let verb = command.split_whitespace().next().unwrap_or("install");
@@ -434,9 +462,15 @@ pub fn execute(
             .map_err(w)?;
         }
         out.flush().map_err(w)?;
+        if let Some(g) = grants {
+            g.enter(ctx, &s.tenant, t);
+        }
         let started = Instant::now();
         let ran = run_installer(ctx, &dir, t.command(s.upgrade), &log, env);
         let seconds = started.elapsed().as_secs() as i64;
+        if let Some(g) = grants {
+            g.leave(out);
+        }
         let after = live::installed_version(ctx, t);
         let failure = match (&ran, &after) {
             (Err(e), _) => Some(e.clone()),
@@ -459,8 +493,8 @@ pub fn execute(
             log_path: Some(log.display().to_string()),
             seconds,
         })?;
-        clean(ctx, out, &s.tenant, t, &dir);
         if let Some(why) = failure {
+            kept(out, &s.tenant, t, &dir);
             reg.set_state(&s.tenant, "failed")?;
             reg.finish_run(run, "failed")?;
             writeln!(
@@ -480,6 +514,7 @@ pub fn execute(
             writeln!(out, "  `klug {verb}` again carries on from {}", s.tenant).map_err(w)?;
             return Ok(1);
         }
+        clean(ctx, out, &s.tenant, t, &dir);
         record_ok(ctx, reg, &s.tenant, t, t.pin())?;
         writeln!(out, "  ok: {} {} ({seconds}s)", s.tenant, t.pin()).map_err(w)?;
     }

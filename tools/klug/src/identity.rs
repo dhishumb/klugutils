@@ -97,10 +97,13 @@ pub fn command(ctx: &Ctx, out: &mut dyn Write, rest: &[String]) -> Result<i32> {
                 return Ok(1);
             }
             if exists(ctx, &name)? {
-                writeln!(out, "{name} already exists; nothing to do").map_err(w)?;
-                return Ok(0);
+                writeln!(out, "{name} already exists").map_err(w)?;
+            } else {
+                ensure(ctx, out, &m)?;
             }
-            ensure(ctx, out, &m)?;
+            // Design 7: codesign may use the key with no dialog. Asks the
+            // password only when the key's partition list lacks codesign:.
+            crate::grant::identity_key_step(ctx, out, &name);
             Ok(0)
         }
         ["show"] | [] => {

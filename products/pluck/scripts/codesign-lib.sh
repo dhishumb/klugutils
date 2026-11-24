@@ -172,7 +172,12 @@ sign_for_tcc() {
     local cert
     cert="$(resolve_codesign_identity)" || return 1
     if codesign --force --deep --sign "$cert" "$target" 2>/dev/null; then
-        _cs_ok "signed $(basename "$target") with '$cert' (the Accessibility grant persists across upgrades; the Keychain asks once per build)"
+        _cs_ok "signed $(basename "$target") with '$cert' (the Accessibility grant persists across upgrades; klug grants the Keychain, else it asks once per build)"
+        # klug's Keychain grant (klugutils docs/plans/klug-one-password.md): in a
+        # klug run, adds this build to the product's Keychain items so macOS
+        # doesn't ask for them; a no-op (`:`) otherwise. Never fails the install.
+        # To stderr: install.sh drops bundle-app.sh's stdout.
+        "${KLUG_GRANT:-:}" "$target" >&2 || true
         return 0
     fi
     _cs_warn "codesign failed for $target"

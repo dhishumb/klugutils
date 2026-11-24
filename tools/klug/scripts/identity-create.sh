@@ -10,6 +10,10 @@
 # imported so that only /usr/bin/codesign may use its private key, then
 # trusted in the user domain (one password prompt). The private key lives
 # only in a 0700 temp dir that is removed on every exit, and in the keychain.
+# `klug identity create` then adds `codesign:` to the key's partition list
+# (src/grant.rs, with the login password typed at the terminal), so codesign
+# signs with no dialog; macOS's own trust dialog above can't take a password
+# from klug, so a new identity is two password entries, once per Mac.
 set -euo pipefail
 
 cert="${1:?usage: identity-create.sh <name>}"
@@ -101,6 +105,7 @@ security add-trusted-cert -r trustRoot -p codeSign \
 
 if security find-identity -p codesigning -v 2>/dev/null | grep -q "\"$cert\""; then
     info "created '$cert' in your login keychain"
+    info "klug lets codesign use its key next (your login password, once); if you skip that,"
     info "codesign asks once for access to its key on the first signing: choose Always Allow"
     exit 0
 fi

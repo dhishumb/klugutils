@@ -3,8 +3,10 @@
 //! nothing visible changed. See docs/PLAN.md and docs/klug-phase2.md.
 
 pub mod backups;
+pub mod grant;
 pub mod identity;
 pub mod install;
+pub mod keychain;
 pub mod layout;
 pub mod live;
 pub mod manifest;
@@ -24,6 +26,7 @@ use std::process::Command;
 use manifest::Manifest;
 use registry::Registry;
 use util::{Result, timestamp};
+use zeroize::Zeroizing;
 
 /// Where klug works and what it may touch.
 pub struct Ctx {
@@ -51,6 +54,17 @@ pub struct Ctx {
 pub trait Answers {
     /// The next line without its newline; None at the end of input.
     fn line(&self) -> Option<String>;
+
+    /// Whether a person is there to answer (stdin is a terminal). klug
+    /// asks for a password only then.
+    fn terminal(&self) -> bool {
+        false
+    }
+
+    /// The next line, not echoed; wiped when dropped.
+    fn secret(&self) -> Option<Zeroizing<String>> {
+        self.line().map(Zeroizing::new)
+    }
 }
 
 /// The terminal.
@@ -62,6 +76,42 @@ impl Answers for Stdin {
         match std::io::stdin().read_line(&mut s) {
             Ok(0) | Err(_) => None,
             Ok(_) => Some(s.trim_end_matches(['\n', '\r']).to_string()),
+        }
+    }
+
+    fn terminal(&self) -> bool {
+        // SAFETY: isatty on a file descriptor.
+        unsafe { libc::isatty(0) == 1 }
+    }
+
+    fn secret(&self) -> Option<Zeroizing<String>> {
+        // Echo off (the Enter still echoes: ECHONL), restored after the line.
+        // SAFETY: termios calls on fd 0 with a zeroed, then filled, struct.
+        let saved = unsafe {
+            let mut t: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(0, &mut t) == 0 {
+                let old = t;
+                t.c_lflag = (t.c_lflag & !libc::ECHO) | libc::ECHONL;
+                libc::tcsetattr(0, libc::TCSANOW, &t);
+                Some(old)
+            } else {
+                None
+            }
+        };
+        let mut s = Zeroizing::new(String::new());
+        let read = std::io::stdin().read_line(&mut s);
+        if let Some(old) = saved {
+            // SAFETY: restores the settings read above.
+            unsafe { libc::tcsetattr(0, libc::TCSANOW, &old) };
+        }
+        match read {
+            Ok(0) | Err(_) => None,
+            Ok(_) => {
+                while s.ends_with(['\n', '\r']) {
+                    s.pop();
+                }
+                Some(s)
+            }
         }
     }
 }
@@ -93,6 +143,18 @@ impl Ctx {
             let _ = writeln!(out);
         }
         a.map(|s| s.trim().to_string())
+    }
+
+    /// Asks for a secret (not echoed); None at the end of input. The
+    /// answer is never written anywhere.
+    pub fn ask_secret(&self, out: &mut dyn Write, question: &str) -> Option<Zeroizing<String>> {
+        let _ = write!(out, "{question}");
+        let _ = out.flush();
+        let a = self.answers.secret();
+        if a.is_none() {
+            let _ = writeln!(out);
+        }
+        a
     }
 
     /// A y/N question: only `y` or `yes` is a yes.
@@ -137,6 +199,11 @@ usage: klug <command> [args]
   identity create|show|retire
                            the one signing certificate, klugutils-codesign, and the
                            old per-product ones (retire asks before removing any)
+  grant <path...>          run by an installer klug started, after it signs a build:
+                           klug adds the build to its product's Keychain items, so
+                           macOS doesn't ask for them (no-op outside a klug run)
+  grant --list             each product's Keychain items and who may read them
+                           (attributes only; no password, no secret)
   backups [list|delete [name...]]
                            the backups migrate made; delete asks about each
   history                  the runs and their steps
@@ -144,9 +211,14 @@ usage: klug <command> [args]
   verify [name]            compare the surface with a snapshot (default the newest)
   sync <t> <tag>           git subtree pull a tenant's tag into products/<t>
 
+On macOS, update, install and migrate ask your Mac login password once, at the
+terminal, when a product they install keeps Keychain items: each new build is
+then added to its items' access, so no Keychain dialog asks for them. Enter on
+the empty line skips it (the Keychain asks, as before).
+
 environment: KLUG_HOME (the root, default ~/.klugutils), KEEP_BUILD=1 keeps build
 dirs, APP_DIR (where .app bundles go), KLUG_SCRATCH=1 (scratch installs: ad hoc
-signing, no launchctl, no certificate)
+signing, no launchctl, no certificate, no password)
 ";
 
 fn w(e: std::io::Error) -> String {
@@ -239,6 +311,7 @@ fn dispatch(args: &[String], ctx: &Ctx, out: &mut dyn Write) -> Result<i32> {
         "migrate" => migrate::command(ctx, out, rest),
         "update" => update::command(ctx, out, rest),
         "identity" => identity::command(ctx, out, rest),
+        "grant" => grant::command(ctx, out, rest),
         "backups" => backups::command(ctx, out, rest),
         "history" => history(ctx, out),
         "snapshot" | "verify" => {

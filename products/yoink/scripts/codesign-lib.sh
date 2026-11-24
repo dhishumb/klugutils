@@ -180,6 +180,10 @@ sign_for_tcc() {
     fi
     if codesign --force --deep --sign "$cert" "$target" 2>/dev/null; then
         _cs_ok "signed $(basename "$target") with '$cert' (the Keychain grant for the vault key persists across upgrades)"
+        # klug's Keychain grant (klugutils docs/plans/klug-one-password.md): in a
+        # klug run, adds this build to the product's Keychain items so macOS
+        # doesn't ask for them; a no-op (`:`) otherwise. Never fails the install.
+        "${KLUG_GRANT:-:}" "$target" || true
         return 0
     fi
     _cs_warn "codesign failed for $target"

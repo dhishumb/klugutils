@@ -224,6 +224,12 @@ sign_app_for_tcc() {
     fi
     if codesign --force --deep --sign "$cert" "$target" 2>/dev/null; then
         ok "signed $(basename "$target") with '$cert'"
+        if [[ "$cert" != "-" ]]; then
+            # klug's Keychain grant (klugutils docs/plans/klug-one-password.md): in a
+            # klug run, adds this build to the product's Keychain items so macOS
+            # doesn't ask for them; a no-op (`:`) otherwise. Never fails the install.
+            "${KLUG_GRANT:-:}" "$target" >&2 || true
+        fi
     else
         warn "codesign failed for $target — bundle stays unsigned"
     fi

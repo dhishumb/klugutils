@@ -8,6 +8,8 @@ From the freeze (2026-11-20), each product is developed in `products/<t>` and re
 4. **Pin it:** set `tag = "v<X.Y.Z>"` for that tenant in `klug.toml`, in the same commit. klug reads the version it should install from there.
 5. **Tag, annotated:** `git tag -a <t>-v<X.Y.Z> -m "<t> v<X.Y.Z>"`. Lightweight tags are skipped by `push --follow-tags`.
 6. **Push:** `git pull --rebase origin main`, then `git push origin main <t>-v<X.Y.Z>`.
-7. **Install** only when the user says so. Until `klug migrate` exists, that is the product's own `products/<t>/scripts/install.sh --upgrade`, run from this checkout. Delete the build afterwards.
+7. **Install** only when the user says so: `./klug update` from this checkout. It asks your Mac login password once, at the terminal, so the new builds read their Keychain items with no dialog (Enter on the empty line skips it, and each build asks as before). It removes the build afterwards; a failed install keeps it for a retry.
+
+A product's signing helper calls `"${KLUG_GRANT:-:}" <signed path> || true` right after each successful codesign (a no-op outside klug), and klug.toml names the product's Keychain items (`keychain`, `keychain_services`, `keychain_internet_creators`). A new product with Keychain items does both, or each of its builds asks the Keychain once per item.
 
 `klug sync` is retired for a product once it's in `klug.toml`'s `moved`; the mirror guard lets commits to `products/<t>` through.

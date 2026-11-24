@@ -87,7 +87,7 @@ machine(key PRIMARY KEY, value)                        -- os, arch, identity fin
 
 **Moving a tenant over:**
 - One tenant at a time, with an ordinary `klug install` that signs with the new certificate.
-- **Keychain:** the tenant's own installer proves its key as it does now. Each Keychain item asks once ("Always Allow"), and after that upgrades never ask.
+- **Keychain:** the tenant's own installer proves its key as it does now. Each Keychain item asks once ("Always Allow"). After that, upgrades through klug never ask: `klug update`, `install` and `migrate` ask the Mac login password once, at the terminal, and add each new build to its product's items (klug 0.4.0, [plans/klug-one-password.md](plans/klug-one-password.md)). Installed by hand, a build still asks once per item.
 - **Privacy grants** (Accessibility, Input Monitoring and so on) are tied to the certificate, so they reset once. Pluck and Tatami need Accessibility granted again; klug says exactly which setting, and the registry records the move.
 - **Order on the home Mac:** issei (one key, simplest), kludge, ermine, ply, pluck (with hoarder), tatami, yoink.
   - **Ply** goes after the simpler tenants because plyd holds the key while your shells run. Its hot-swap must keep your sessions (see "upgrades never disrupt").
@@ -193,6 +193,13 @@ They come from the certificate move, which is part of installing. Phase 3 can ru
 - `klug update [--fetch] [--dry-run]`: `--upgrade` for the installed products whose tree changed; never pulls.
 - `klug install [t...]`: asks on an empty machine; a new product starts in `data/<t>`.
 - `klug identity create | show | retire`, `klug backups [list | delete [name...]]`.
+
+### One password per update (klug 0.4.0, docs/plans/klug-one-password.md)
+- `klug update`, `install` and `migrate` on macOS ask "Mac login password (once: lets the new builds use their Keychain keys)" when the plan holds a product with Keychain items, checked against the login keychain, three tries; Enter on the empty line skips. No prompt when stdin is not a terminal or under `KLUG_SCRATCH=1`.
+- While the installers run, klug answers `"${KLUG_GRANT:-:}" <path> || true`, which each product's signing helper calls after a successful codesign: the path must be the product's (in `products/<t>`, where its binaries go, or its staging folder), signed with klugutils-codesign; klug adds the build's `cdhash:` to each of the product's items (klug.toml's `keychain`, `keychain_services`, `keychain_internet_creators`; never a `db-key-<hash>` account) whose access list trusts the build. An item that trusts only an older certificate (Pluck's Secrets) is named: it needs one Always Allow, once.
+- In the same run, klugutils-codesign's key gets `codesign:` in its partition list, so codesign stops asking. `klug identity create` does it too.
+- `klug grant --list`: each product's items and whether klug can grant them (attributes and access lists only).
+- A failed install keeps its build folders for a retry; the next successful install removes them.
 
 ## Risks
 - **Moving certificates resets macOS privacy grants** once per tenant, and asks once per Keychain item. Each installer proves the key before swapping, and the old binary and old certificate stay until the new ones are proven.

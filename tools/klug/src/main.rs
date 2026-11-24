@@ -20,7 +20,13 @@ fn repo() -> Option<PathBuf> {
 }
 
 fn main() {
+    let argv0 = std::env::args().next().unwrap_or_default();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // The installers' hook (`"$KLUG_GRANT" <path>`) and `klug grant
+    // <path>` need no checkout: they only talk to the klug that ran them.
+    if let Some(code) = klug::grant::main_client(&argv0, &args) {
+        std::process::exit(code);
+    }
     let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
         eprintln!("klug: HOME is not set");
         std::process::exit(2);

@@ -177,11 +177,44 @@ fn a_wrong_version_after_install_is_a_failure() {
         "{out}"
     );
     assert_eq!(f.state("b").0, "failed");
+    // A failed install keeps its build for a retry.
+    assert!(out.contains("kept products/b/target for a retry"), "{out}");
+    assert!(f.product("b").join("target/release/b").exists());
     let plan = f.ok(&["plan"]);
     assert!(
         plan.contains("b       1.9.0 -> 2.0.0  (its last install failed (installed 1.9.0))"),
         "{plan}"
     );
+    // The next successful install removes it.
+    write(&f.product("b").join("VERSION"), "2.0.0");
+    f.commit("b reports the right version");
+    let out = f.ok(&["install", "b"]);
+    assert!(out.contains("removed products/b/target"), "{out}");
+    assert!(!f.product("b").join("target").exists());
+}
+
+#[test]
+fn no_terminal_no_password_and_no_grant_service() {
+    // Tenant a keeps a Keychain item, but nobody is at a terminal (the
+    // scripted answers): no prompt, and the installers get no hook.
+    let f = Fixture::new();
+    write(
+        &f.product("a").join("scripts/install.sh"),
+        &format!(
+            "{INSTALLER}echo \"hook=[${{KLUG_GRANT:-}}] sock=[${{KLUG_GRANT_SOCK:-}}]\" >> \"$HOME/env-$name\"\n"
+        ),
+    );
+    f.commit("a records the grant variables");
+    let out = f.ok(&["install", "a"]);
+    assert!(!out.contains("Mac login password"), "{out}");
+    assert!(!out.contains("keychain:"), "{out}");
+    assert_eq!(
+        std::fs::read_to_string(f.home().join("env-a")).unwrap(),
+        "hook=[] sock=[]\n"
+    );
+    // `klug grant` outside a run grants nothing and still exits 0.
+    let out = f.ok(&["grant", "/nonexistent/build"]);
+    assert!(out.contains("nothing granted"), "{out}");
 }
 
 #[test]

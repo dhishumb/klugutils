@@ -186,7 +186,11 @@ sign_for_keychain() {
     fi
     _cs_info "codesign may ask once for access to the $cert key: choose Always Allow"
     if codesign --force --sign "$cert" "$target" 2>/dev/null; then
-        _cs_ok "signed $(basename "$target") with '$cert' (a new build asks the Keychain once: kludge db unlock)"
+        _cs_ok "signed $(basename "$target") with '$cert' (klug grants the Keychain; by hand, a new build asks once: kludge db unlock)"
+        # klug's Keychain grant (klugutils docs/plans/klug-one-password.md): in a
+        # klug run, adds this build to the product's Keychain items so macOS
+        # doesn't ask for them; a no-op (`:`) otherwise. Never fails the install.
+        "${KLUG_GRANT:-:}" "$target" || true
         return 0
     fi
     _cs_warn "codesign failed for $target"

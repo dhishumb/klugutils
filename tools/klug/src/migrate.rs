@@ -26,7 +26,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use crate::install::{clean, installer_env, record_ok, run_installer};
+use crate::grant;
+use crate::install::{clean, installer_env, kept, record_ok, run_installer};
 use crate::layout::{self, Layout, MIGRATE_ORDER};
 use crate::live::{self, Info, git};
 use crate::manifest::Manifest;
@@ -797,6 +798,9 @@ fn migrate(
     }
     let work: Vec<&Item> = items.iter().filter(|i| i.work()).collect();
     let work_names: Vec<String> = work.iter().map(|i| i.name.clone()).collect();
+    // Asked first, so the long builds run with nobody waiting on a prompt;
+    // used once the identity is known to exist.
+    let password = grant::Password::ask(ctx, out, m, &work_names);
 
     // 2. preflight
     writeln!(out, "preflight:").map_err(w)?;
@@ -940,7 +944,11 @@ fn migrate(
     }
 
     // 5. per product
-    let env = installer_env(ctx, m, reg, true)?;
+    let grants = password.and_then(|p| p.start(ctx, out, m, reg));
+    let mut env = installer_env(ctx, m, reg, true)?;
+    if let Some(g) = &grants {
+        env.extend(g.env());
+    }
     let total = work.len();
     let mut moved: Vec<String> = Vec::new();
     for (i, it) in work.iter().enumerate() {
@@ -968,9 +976,15 @@ fn migrate(
         {
             env.push(("KLUG_MIGRATE_FAIL_AFTER".to_string(), String::new()));
         }
+        if let Some(g) = &grants {
+            g.enter(ctx, &it.name, t);
+        }
         let started = Instant::now();
         let ran = run_installer(ctx, &dir, &t.migrate_command(), &log, &env);
         let seconds = started.elapsed().as_secs() as i64;
+        if let Some(g) = &grants {
+            g.leave(out);
+        }
         let after = live::installed_version(ctx, t);
         let now = layout::layout(ctx, &it.name).unwrap_or_else(|| it.layout.clone());
         let failure = match (&ran, &after) {
@@ -1001,8 +1015,8 @@ fn migrate(
             log_path: Some(log.display().to_string()),
             seconds,
         })?;
-        clean(ctx, out, &it.name, t, &dir);
         if let Some(why) = failure {
+            kept(out, &it.name, t, &dir);
             reg.set_state(&it.name, "failed")?;
             writeln!(
                 out,
@@ -1034,6 +1048,7 @@ fn migrate(
             .map_err(w)?;
             return Ok((1, "failed".to_string()));
         }
+        clean(ctx, out, &it.name, t, &dir);
         let version = after.unwrap_or_default();
         record_ok(ctx, reg, &it.name, t, &version)?;
         if it.name == "ply" {

@@ -87,7 +87,8 @@ network.
 `tatami-codesign` signing identity: `openssl` writes a key into a
 `mktemp -d` directory it deletes, and `security import -T
 /usr/bin/codesign` puts it in the login keychain, usable by codesign
-alone (it asks once, "Always Allow"), with user-domain code-signing
+alone (it asks once, "Always Allow"; under klug, klugutils-codesign's
+key is given `codesign:` in its partition list instead, so it doesn't), with user-domain code-signing
 trust. The PKCS#12 password in the script is a fixed local one for that
 transient file, not a secret.
 
