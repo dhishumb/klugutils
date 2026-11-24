@@ -4,8 +4,10 @@
 # checked against the real 2.0.0 on 2026-11-23 (its `ls --json`, `reveal`,
 # `gen`, `store status --json` and `store seal --check --json`, and its
 # exit-3 lines, in a scratch HOME). JSON on stdout; exit 0 ok, 1 not found,
-# 2 usage, 3 locked or no key. Tests copy it into a folder of their own and
-# steer it with files next to it:
+# 2 usage, 3 locked or no key. Yoink 2.0.1 (docs/plans/passwords-drilldown.md,
+# Design 2) adds `fields` to `ls --json` and `get --json`: the names of the
+# non-empty fields an entry has, never their values. Tests copy it into a
+# folder of their own and steer it with files next to it:
 #   locked     every verb that needs the vault exits 3 (`store unlock`
 #              removes it, as an unlock in a terminal would); `store status
 #              --json` still answers, with "key": "locked"
@@ -13,6 +15,7 @@
 #              revealed value is never among them)
 #   saved.log  what `gen --save` stored: title, username, url (never the
 #              password)
+#   no-fields  `ls`/`get` leave `fields` out, as Yoink 2.0.0 does
 here=$(cd "$(dirname "$0")" && pwd)
 printf '%s\n' "$*" >>"$here/argv.log"
 
@@ -35,13 +38,19 @@ need_vault() {
     fi
 }
 
-gh_json='{"category":"login","id":"'$GH'","tags":["work","code"],"title":"GitHub","updated_at":"2026-11-20T10:00:00Z","url":"https://github.com/login","username":"vgupta"}'
+# `,"fields":[…]` (Yoink 2.0.1), or nothing with `no-fields` (2.0.0).
+fields() {
+    [ -e "$here/no-fields" ] || printf ',"fields":%s' "$1"
+}
 
+gh_json='{"category":"login","id":"'$GH'","tags":["work","code"],"title":"GitHub","updated_at":"2026-11-20T10:00:00Z","url":"https://github.com/login","username":"vgupta"'$(fields '["password","username","url","notes"]')'}'
+
+# Work VPN and the card have no notes; the note has only its text.
 list() {
     printf '%s' "[$gh_json,"
-    printf '%s' '{"category":"login","id":"'$VPN'","tags":["work"],"title":"Work VPN","updated_at":"2026-11-21T09:30:00Z","url":"vpn.work.example","username":"vikram.gupta"},'
-    printf '%s' '{"category":"card","id":"'$CARD'","tags":[],"title":"Visa card","updated_at":"2026-11-02T08:00:00Z","url":null,"username":null},'
-    printf '%s' '{"category":"note","id":"'$NOTE'","tags":[],"title":"Home wifi","updated_at":"2026-11-03T08:00:00Z","url":null,"username":null}'
+    printf '%s' '{"category":"login","id":"'$VPN'","tags":["work"],"title":"Work VPN","updated_at":"2026-11-21T09:30:00Z","url":"vpn.work.example","username":"vikram.gupta"'"$(fields '["password","username","url"]')"'},'
+    printf '%s' '{"category":"card","id":"'$CARD'","tags":[],"title":"Visa card","updated_at":"2026-11-02T08:00:00Z","url":null,"username":null'"$(fields '["card.holder","card.number","card.expiry","card.cvv"]')"'},'
+    printf '%s' '{"category":"note","id":"'$NOTE'","tags":[],"title":"Home wifi","updated_at":"2026-11-03T08:00:00Z","url":null,"username":null'"$(fields '["notes"]')"'}'
     printf '%s\n' ']'
 }
 
@@ -87,9 +96,13 @@ reveal)
     case "$id:$field" in
     "$GH:password") printf '%s' 'gh-Pa55w0rd!fixture' ;;
     "$GH:username") printf '%s' 'vgupta' ;;
+    "$GH:notes") printf '%s' 'gh-recovery-codes-fixture' ;;
     "$VPN:password") printf '%s' 'vpn-s3cret-0002' ;;
     "$VPN:username") printf '%s' 'vikram.gupta' ;;
     "$CARD:card.number") printf '%s' '4111 1111 1111 1111' ;;
+    "$CARD:card.holder") printf '%s' 'V GUPTA' ;;
+    "$CARD:card.expiry") printf '%s' '12/29' ;;
+    "$CARD:card.cvv") printf '%s' 'cvv-Q7x-fixture' ;;
     "$NOTE:notes") printf '%s' 'ssid home; key not-a-real-key' ;;
     *)
         echo "yoink: no entry $id with a $field" >&2

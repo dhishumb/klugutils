@@ -73,8 +73,30 @@ pub mod legacy {
 
 /// `eprintln!` with the `pluck: ` prefix: the one logging call. The daemon's
 /// stderr goes to `pluck.log` (`log::install`), a client's to the terminal.
+/// In tests each line is also kept (`said`), so a test can check that a
+/// secret never reaches the log (3.36.0).
 macro_rules! say {
-    ($($arg:tt)*) => {
-        eprintln!("{}: {}", $crate::brand::LOG_PREFIX, format_args!($($arg)*))
-    };
+    ($($arg:tt)*) => {{
+        let line = format!($($arg)*);
+        #[cfg(test)]
+        $crate::brand::keep_said(&line);
+        eprintln!("{}: {}", $crate::brand::LOG_PREFIX, line);
+    }};
+}
+
+/// Every line `say!` wrote in this test process.
+#[cfg(test)]
+static SAID: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+#[cfg(test)]
+pub fn keep_said(line: &str) {
+    let mut s = SAID.lock().unwrap_or_else(|p| p.into_inner());
+    s.push_str(line);
+    s.push('\n');
+}
+
+/// What `say!` wrote so far in this test process (every test's lines).
+#[cfg(test)]
+pub fn said() -> String {
+    SAID.lock().unwrap_or_else(|p| p.into_inner()).clone()
 }

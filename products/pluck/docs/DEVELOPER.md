@@ -2040,6 +2040,32 @@ each:
     plan's Ctrl+Shift+b, k and h all clash with Ply's default
     `ctrl_shift_alias` (and h with `TUCK_KEY`), so Browser has a,
     Passwords y and HTTP none.
+52. **The Passwords drill-down (3.36.0, plan
+    `docs/plans/passwords-drilldown.md`, Designs 4 to 8).** A login row
+    has `child: Some(index + 1)` (its place in the list; `[0]` stays the
+    generator), so `Enter`/`Right` descend into `[k]`, the entry level
+    (`entry_rows`). A root search hit returns the same `Action::Descend`;
+    `PluckApp::descend_row` opens Passwords first (the login
+    highlighted, `from_root`) when the view is not inside a source. A
+    field row's id is `FIELD_TAG | index << 8 | field` (`field_of_row`;
+    `FIELDS` names Yoink's field, the label and the mask), so `activate`
+    and `keys` need no path. Rows follow `Login::entry_fields`: the
+    kind's rows, filtered by Yoink 2.0.1's `fields` when it is there.
+    `Ctrl+e` (`app::passwords_chords` → `toggle_reveal`) reads the field
+    with `revealed` on a thread; the answer (`Answer`, tagged with
+    `reveals`, which every `hide_values` bumps, so a late one is dropped)
+    becomes a `Shown` whose value is a `Zeroizing<String>`. `visit`
+    hides on leaving the entry and calls `expire(Instant::now())`; the
+    worker wakes the panel once `linger` is up; `on_hide`, `on_tuck`,
+    `on_open`, `on_show` and `visit_root` hide. Tests step the clock
+    (`expire(now + SECRET_LINGER)`) or shorten it (`set_linger`). Not
+    `Ctrl+r`: it is `reload_level` in every tree source and Passwords is
+    one; `Ctrl+e` is the reveal key of detail views and key levels, and
+    Passwords has no key editor, so it was free. The per-frame row's hint
+    and egui's text layout hold ordinary copies of a shown value while it
+    is on screen; only the source's copy is zeroized. In tests `say!`
+    also keeps its lines (`brand::said`), so a test asserts that no
+    revealed or pasted secret reached the log.
 
 ## Gotchas, in the order we hit them
 

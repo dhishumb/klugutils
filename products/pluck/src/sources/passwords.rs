@@ -19,16 +19,47 @@
 //!   thread once per panel show (by Passwords' top, or by a root search),
 //!   searched by title, username, URL and tags. A row shows the title and
 //!   the username, never a password. Root search finds a login by title.
-//! - **Enter** runs `yoink reveal <id> --field password` (a card's
-//!   `card.number`, a note's `notes`) after the panel hid; the value is read from the
-//!   child's stdout pipe, never put in argv or the log, and goes through
-//!   `paste::paste_secret`: capture suppressed (never in history), and
-//!   off the clipboard once pasted, or after `paste::SECRET_LINGER`.
-//! - **Ctrl+u** copies the username as a normal clip (it is not secret).
-//! - **Ctrl+o** opens the login's site in the Browser entry (Ermine, else
-//!   the default browser), then puts the password on the clipboard the
-//!   same way, without a paste keystroke (`paste::copy_secret`: the focus
-//!   is in the browser, maybe in its address bar).
+//! - **Enter** on a login (3.36.0, plan `docs/plans/passwords-drilldown.md`:
+//!   "show the names. then let the user drill down and get to it with a
+//!   reveal option", the user) opens it, from the list or from a root
+//!   search hit: a level named after the entry, one row per field it has
+//!   (Yoink 2.0.1's `fields`; without it, Yoink 2.0.0, every row for the
+//!   kind), then a dim row of its tags and when it was updated:
+//!
+//!   ```text
+//!   Passwords › GitHub
+//!     Password      ••••••••              Enter copy · Ctrl+e reveal
+//!     Username      vgupta                Enter copy
+//!     Site          github.com            Enter open site
+//!     Notes         ••••••••
+//!                   work, code · updated 2026-11-20
+//!   ```
+//!
+//!   A card is Number, Holder, Expiry, CVV and Notes; a note is Note.
+//!   Username and Site show their values (already in `ls`); every other
+//!   field is hidden.
+//! - **Enter on a field** runs `yoink reveal <id> --field <f>` after the
+//!   panel hid; the value is read from the child's stdout pipe, never put
+//!   in argv or the log, and goes through `paste::paste_secret`: capture
+//!   suppressed (never in history), and off the clipboard once pasted, or
+//!   after `paste::SECRET_LINGER`. Username copies as a normal clip, Site
+//!   opens the site and copies the password (as `Ctrl+o`). The Password
+//!   row is first, so Enter, Enter copies a password.
+//! - **Ctrl+e on a hidden field** reveals it in place (Pluck's reveal key,
+//!   as in a detail view or a level of keys; `Ctrl+r` is the reload of
+//!   every tree source, Passwords among them). The value is read on a
+//!   worker thread the same way and kept in a `Zeroizing<String>` here
+//!   only, never in the log, the history, a cache on disk or the search
+//!   (the level's search matches the labels, never a revealed value). It
+//!   is hidden, and zeroized, on `Ctrl+e` again, on leaving the entry, on
+//!   the panel hiding or tucking away, and `paste::SECRET_LINGER` after it
+//!   was read. Locked (exit 3) while revealing: the locked row.
+//! - **Ctrl+u** on a login copies the username as a normal clip (it is
+//!   not secret).
+//! - **Ctrl+o** on a login opens its site in the Browser entry (Ermine,
+//!   else the default browser), then puts the password on the clipboard
+//!   the same way, without a paste keystroke (`paste::copy_secret`: the
+//!   focus is in the browser, maybe in its address bar).
 //! - **New password…** asks the length and symbols in the search field
 //!   (`24`, `no symbols`), runs `yoink gen`, and copies the result as a
 //!   secret. **Save as login…** under it asks `title, username, URL` and
@@ -48,6 +79,7 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::Value;
+use zeroize::Zeroizing;
 
 use super::cli::{self, Bin, Runner, Tool};
 use super::{Action, Source, SourceId, Waker};
@@ -99,6 +131,85 @@ const SAVE_ROW_ID: u64 = SPECIAL | 4;
 const SAVE_ID: u64 = SPECIAL | 5;
 /// A generate row: `GEN_TAG | length << 1 | symbols`.
 const GEN_TAG: u64 = 0xE000_0000_0000_0000;
+/// A field row of an open entry (3.36.0): `FIELD_TAG | index << 8 |
+/// field`, `index` the entry's place in the list, `field` one of `FIELDS`.
+const FIELD_TAG: u64 = 0xD000_0000_0000_0000;
+const TOP_NIBBLE: u64 = 0xF000_0000_0000_0000;
+
+/// A field of an entry (3.36.0): Yoink's name for it (`reveal --field`,
+/// `ls --json`'s `fields`), the row's label, and what the row shows until
+/// it is revealed (None: its value, which `ls` lists already).
+pub struct Field {
+    pub name: &'static str,
+    pub label: &'static str,
+    pub mask: Option<&'static str>,
+}
+
+const DOTS: &str = "••••••••";
+
+/// Every field Yoink 2.0.1 names; a row id carries its index here.
+pub const FIELDS: [Field; 8] = [
+    Field {
+        name: "password",
+        label: "Password",
+        mask: Some(DOTS),
+    },
+    Field {
+        name: "username",
+        label: "Username",
+        mask: None,
+    },
+    Field {
+        name: "url",
+        label: "Site",
+        mask: None,
+    },
+    Field {
+        name: "notes",
+        label: "Notes",
+        mask: Some(DOTS),
+    },
+    Field {
+        name: "card.number",
+        label: "Number",
+        mask: Some("••••"),
+    },
+    Field {
+        name: "card.holder",
+        label: "Holder",
+        mask: Some("••••"),
+    },
+    Field {
+        name: "card.expiry",
+        label: "Expiry",
+        mask: Some("••••"),
+    },
+    Field {
+        name: "card.cvv",
+        label: "CVV",
+        mask: Some("•••"),
+    },
+];
+const F_PASSWORD: usize = 0;
+const F_USERNAME: usize = 1;
+const F_URL: usize = 2;
+const F_NOTES: usize = 3;
+const F_NUMBER: usize = 4;
+const F_HOLDER: usize = 5;
+const F_EXPIRY: usize = 6;
+const F_CVV: usize = 7;
+
+/// A field row's id.
+fn field_row_id(index: usize, field: usize) -> u64 {
+    FIELD_TAG | ((index as u64) << 8) | field as u64
+}
+
+/// A field row's entry index and field, from its id.
+fn field_of_row(id: u64) -> Option<(usize, usize)> {
+    (id & TOP_NIBBLE == FIELD_TAG)
+        .then_some((((id & !TOP_NIBBLE) >> 8) as usize, (id & 0xFF) as usize))
+        .filter(|(_, f)| *f < FIELDS.len())
+}
 
 /// The `yoink` CLI, looked up once per run.
 pub fn detect() -> Option<PathBuf> {
@@ -149,6 +260,10 @@ pub struct Login {
     pub tags: Vec<String>,
     #[serde(default)]
     pub updated_at: Option<String>,
+    /// Yoink 2.0.1: the names of the fields the entry has (non-empty),
+    /// never their values. None: an older Yoink, which does not say.
+    #[serde(default)]
+    pub fields: Option<Vec<String>>,
 }
 
 impl Login {
@@ -184,6 +299,45 @@ impl Login {
 
     fn username(&self) -> Option<&str> {
         self.username.as_deref().filter(|u| !u.trim().is_empty())
+    }
+
+    /// The entry level's fields (indices into `FIELDS`), in order: the
+    /// kind's rows, only those `fields` names when Yoink says (2.0.1).
+    pub fn entry_fields(&self) -> Vec<usize> {
+        let all: &[usize] = match self.kind().as_str() {
+            "card" => &[F_NUMBER, F_HOLDER, F_EXPIRY, F_CVV, F_NOTES],
+            "note" => &[F_NOTES],
+            _ => &[F_PASSWORD, F_USERNAME, F_URL, F_NOTES],
+        };
+        all.iter()
+            .copied()
+            .filter(|&f| {
+                self.fields
+                    .as_ref()
+                    .is_none_or(|have| have.iter().any(|h| h == FIELDS[f].name))
+            })
+            .collect()
+    }
+
+    /// A field's label here: a note's text is its Note.
+    fn label(&self, f: usize) -> &'static str {
+        if f == F_NOTES && self.kind() == "note" {
+            "Note"
+        } else {
+            FIELDS[f].label
+        }
+    }
+
+    /// The dim last row of the entry: its tags and when it was updated.
+    fn about(&self) -> Option<String> {
+        let mut v = Vec::new();
+        if !self.tags.is_empty() {
+            v.push(self.tags.join(", "));
+        }
+        if let Some(u) = self.updated_at.as_deref().filter(|u| !u.is_empty()) {
+            v.push(format!("updated {}", u.get(..10).unwrap_or(u)));
+        }
+        (!v.is_empty()).then(|| v.join(" · "))
     }
 
     /// The search inside Passwords: title, username, URL, tags (`q`
@@ -311,12 +465,34 @@ fn value_of(out: String, what: &str) -> Result<String, String> {
 /// `yoink reveal <id> --field <field>`: the value, read from the child's
 /// stdout. Blocking; on a worker thread.
 pub fn reveal(r: &dyn Runner, id: &str, field: &str) -> Result<String, String> {
+    match revealed(r, id, field) {
+        Got::Value(v) => Ok(v.to_string()),
+        Got::Locked(line) => Err(failed(Called::Locked(line))),
+        Got::Failed(e) => Err(e),
+    }
+}
+
+/// What a reveal got (3.36.0: a reveal in place tells a locked vault
+/// apart, to show the locked row).
+pub enum Got {
+    Value(Zeroizing<String>),
+    /// Exit 3: Yoink's line.
+    Locked(String),
+    Failed(String),
+}
+
+/// `reveal`, the value kept zeroized and a locked vault told apart.
+pub fn revealed(r: &dyn Runner, id: &str, field: &str) -> Got {
     if id.is_empty() || id.starts_with('-') {
-        return Err(format!("yoink: not an entry id: {id}"));
+        return Got::Failed(format!("yoink: not an entry id: {id}"));
     }
     match call(r, &args(&["reveal", id, "--field", field])) {
-        Called::Ok(out) => value_of(out, field),
-        c => Err(failed(c)),
+        Called::Ok(out) => match value_of(out, field) {
+            Ok(v) => Got::Value(Zeroizing::new(v)),
+            Err(e) => Got::Failed(e),
+        },
+        Called::Locked(line) => Got::Locked(line),
+        c => Got::Failed(failed(c)),
     }
 }
 
@@ -506,6 +682,29 @@ struct Typed {
     login: Option<NewLogin>,
 }
 
+/// A field shown revealed (3.36.0). Its value lives here only, and is
+/// zeroized when it is hidden (dropped).
+struct Shown {
+    /// The entry's Yoink id.
+    id: String,
+    /// Its index in `FIELDS`.
+    field: usize,
+    value: Zeroizing<String>,
+    /// When Yoink answered: hidden `linger` after.
+    at: Instant,
+}
+
+/// A reveal's answer, from its worker thread.
+struct Answer {
+    /// `PasswordsSource::reveals` when it was asked: an answer from before
+    /// a hide is dropped.
+    asked: u64,
+    id: String,
+    field: usize,
+    at: Instant,
+    got: Got,
+}
+
 pub struct PasswordsSource {
     bin: PathBuf,
     runner: Arc<dyn Runner>,
@@ -514,6 +713,15 @@ pub struct PasswordsSource {
     rx: Receiver<Called>,
     typed: Mutex<Typed>,
     status: Vec<String>,
+    /// Fields revealed in place (3.36.0), and those on their way.
+    shown: Vec<Shown>,
+    asking: Vec<(String, usize)>,
+    /// Bumped by every hide: answers asked for before it are dropped.
+    reveals: u64,
+    answers_tx: Sender<Answer>,
+    answers: Receiver<Answer>,
+    /// How long a revealed value stays: `paste::SECRET_LINGER`.
+    linger: Duration,
 }
 
 impl PasswordsSource {
@@ -525,6 +733,7 @@ impl PasswordsSource {
     /// The source over `runner` (a fixture in tests).
     pub fn with_runner(bin: PathBuf, runner: Arc<dyn Runner>) -> PasswordsSource {
         let (tx, rx) = mpsc::channel();
+        let (answers_tx, answers) = mpsc::channel();
         PasswordsSource {
             bin,
             runner,
@@ -533,7 +742,19 @@ impl PasswordsSource {
             rx,
             typed: Mutex::new(Typed::default()),
             status: Vec::new(),
+            shown: Vec::new(),
+            asking: Vec::new(),
+            reveals: 0,
+            answers_tx,
+            answers,
+            linger: crate::paste::SECRET_LINGER,
         }
+    }
+
+    /// A shorter linger (tests that wait for it in real time).
+    #[cfg(test)]
+    pub fn set_linger(&mut self, d: Duration) {
+        self.linger = d;
     }
 
     pub fn runner(&self) -> Arc<dyn Runner> {
@@ -552,10 +773,113 @@ impl PasswordsSource {
     /// The panel shows: the list is read again, once, by whichever of
     /// Passwords' top or a root search shows first.
     pub fn on_show(&mut self) {
+        self.hide_values();
         self.receive();
         if self.list != Load::Loading {
             self.list = Load::Idle;
         }
+    }
+
+    /// Every revealed value hidden (zeroized as it drops), and any reveal
+    /// still on its way dropped when it comes.
+    pub fn hide_values(&mut self) {
+        if !self.shown.is_empty() {
+            say!("yoink: revealed values hidden");
+        }
+        self.shown.clear();
+        self.asking.clear();
+        self.reveals += 1;
+    }
+
+    /// Values revealed longer than the linger at `now` hidden (the clock is
+    /// the caller's, so a test can step past the 30 s).
+    pub fn expire(&mut self, now: Instant) {
+        let linger = self.linger;
+        let before = self.shown.len();
+        self.shown
+            .retain(|s| now.saturating_duration_since(s.at) < linger);
+        if self.shown.len() < before {
+            say!("yoink: a revealed value hidden after the linger");
+        }
+    }
+
+    /// How many values are revealed now (tests).
+    #[cfg(test)]
+    pub fn revealed_count(&self) -> usize {
+        self.shown.len()
+    }
+
+    fn shown_value(&self, id: &str, field: usize) -> Option<&str> {
+        self.shown
+            .iter()
+            .find(|s| s.id == id && s.field == field)
+            .map(|s| s.value.as_str())
+    }
+
+    fn is_asking(&self, id: &str, field: usize) -> bool {
+        self.asking.iter().any(|(i, f)| i == id && *f == field)
+    }
+
+    /// `Ctrl+e` on a field row (3.36.0): a hidden field is read from Yoink
+    /// on a thread and shown in place; a revealed one is hidden again.
+    /// False: not a field that can be revealed (the chord is not ours).
+    pub fn toggle_reveal(&mut self, row: &Row, wake: &Waker) -> bool {
+        let Row::Node {
+            source: SourceId::Passwords,
+            id,
+            dim: false,
+            ..
+        } = row
+        else {
+            return false;
+        };
+        let Some((index, field)) = field_of_row(*id) else {
+            return false;
+        };
+        if FIELDS[field].mask.is_none() {
+            return false;
+        }
+        let Some(l) = self.logins().get(index) else {
+            return false;
+        };
+        let yid = l.id.clone();
+        if let Some(i) = self
+            .shown
+            .iter()
+            .position(|s| s.id == yid && s.field == field)
+        {
+            // Dropped: zeroized.
+            self.shown.remove(i);
+            return true;
+        }
+        if self.is_asking(&yid, field) {
+            return true;
+        }
+        self.asking.push((yid.clone(), field));
+        let r = self.runner.clone();
+        let tx = self.answers_tx.clone();
+        let wake = wake.clone();
+        let asked = self.reveals;
+        let linger = self.linger;
+        std::thread::spawn(move || {
+            let got = revealed(r.as_ref(), &yid, FIELDS[field].name);
+            let at = Instant::now();
+            let shown = matches!(got, Got::Value(_));
+            let _ = tx.send(Answer {
+                asked,
+                id: yid,
+                field,
+                at,
+                got,
+            });
+            wake();
+            // A frame once the linger is up, to hide it then.
+            if shown {
+                std::thread::sleep(linger + Duration::from_millis(50));
+                wake();
+            }
+        });
+        true
     }
 
     /// The list will be read again (a login saved, an unlock started).
@@ -593,6 +917,30 @@ impl PasswordsSource {
     }
 
     fn receive(&mut self) {
+        while let Ok(a) = self.answers.try_recv() {
+            if a.asked != self.reveals {
+                // Asked before a hide: dropped (a value zeroized).
+                continue;
+            }
+            self.asking.retain(|(i, f)| !(*i == a.id && *f == a.field));
+            match a.got {
+                Got::Value(value) => self.shown.push(Shown {
+                    id: a.id,
+                    field: a.field,
+                    value,
+                    at: a.at,
+                }),
+                Got::Locked(line) => {
+                    say!("yoink: the vault is locked; Passwords offers `yoink store unlock`");
+                    self.hide_values();
+                    self.list = Load::Locked(line);
+                }
+                Got::Failed(e) => {
+                    say!("yoink: not revealed: {e}");
+                    self.status.push(format!("not revealed: {e}"));
+                }
+            }
+        }
         while let Ok(c) = self.rx.try_recv() {
             self.list = match c {
                 Called::Ok(out) => match parse_list(&out) {
@@ -619,7 +967,9 @@ impl PasswordsSource {
         self.logins().iter().find(|l| l.row_id() == id)
     }
 
-    fn login_row(l: &Login) -> Row {
+    /// A login row: Enter opens it (3.36.0), the level `index + 1` (0 is
+    /// New password…).
+    fn login_row(index: usize, l: &Login) -> Row {
         let kind = l.kind();
         let tag = match l.url.as_deref().map(host).filter(|h| !h.is_empty()) {
             Some(h) => h,
@@ -632,9 +982,57 @@ impl PasswordsSource {
             hint: l.username().unwrap_or_default().to_string(),
             tag,
             id: l.row_id(),
-            child: None,
+            child: Some(index + 1),
             dim: false,
         }
+    }
+
+    /// The entry at level `[child]` (3.36.0): its index and login.
+    fn entry(&self, child: usize) -> Option<(usize, &Login)> {
+        let i = child.checked_sub(1)?;
+        self.logins().get(i).map(|l| (i, l))
+    }
+
+    /// An open entry's rows (3.36.0): one per field it has, the secret ones
+    /// hidden unless revealed, then its tags and when it was updated. The
+    /// search matches the labels (and the username and site shown), never
+    /// a revealed value.
+    fn entry_rows(&self, child: usize, query: &str) -> Vec<Row> {
+        let Some((index, l)) = self.entry(child) else {
+            return match &self.list {
+                Load::Locked(line) => vec![Self::node(LOCKED_LINE, line.clone(), LOCKED_ID, None)],
+                Load::Idle | Load::Loading => vec![Self::note("loading…")],
+                Load::Failed(e) => vec![Self::note(e.clone())],
+                Load::Ready(_) => vec![Self::note("This entry is no longer in the vault.")],
+            };
+        };
+        let q = query.trim().to_lowercase();
+        let mut v = Vec::new();
+        for f in l.entry_fields() {
+            let label = l.label(f);
+            let (value, shown_by_ls) = match f {
+                F_USERNAME => (l.username().unwrap_or_default().to_string(), true),
+                F_URL => (l.url.as_deref().map(host).unwrap_or_default(), true),
+                _ => match self.shown_value(&l.id, f) {
+                    // On one line: a note's line breaks as spaces.
+                    Some(v) => (v.replace(['\n', '\r', '\t'], " "), false),
+                    None if self.is_asking(&l.id, f) => ("revealing…".to_string(), false),
+                    None => (FIELDS[f].mask.unwrap_or(DOTS).to_string(), false),
+                },
+            };
+            let hit = q.is_empty()
+                || label.to_lowercase().contains(&q)
+                || (shown_by_ls && value.to_lowercase().contains(&q));
+            if hit {
+                v.push(Self::node(label, value, field_row_id(index, f), None));
+            }
+        }
+        if q.is_empty()
+            && let Some(about) = l.about()
+        {
+            v.push(Self::note(about));
+        }
+        v
     }
 
     fn node(
@@ -700,7 +1098,12 @@ impl PasswordsSource {
                 if new_hit {
                     v.push(new);
                 }
-                v.extend(list.iter().filter(|l| l.matches(&q)).map(Self::login_row));
+                v.extend(
+                    list.iter()
+                        .enumerate()
+                        .filter(|(_, l)| l.matches(&q))
+                        .map(|(i, l)| Self::login_row(i, l)),
+                );
                 if list.is_empty() {
                     v.push(Self::note("No logins in the vault yet."));
                 }
@@ -793,13 +1196,28 @@ impl PasswordsSource {
             (SAVE_ID, _) => vec!["Enter save and copy".into()],
             (LOCKED_ID, _) => vec!["Enter unlock in a terminal".into()],
             (id, _) if Gen::of_row(id).is_some() => vec!["Enter copy".into()],
+            (id, _) if field_of_row(id).is_some() => {
+                let Some((index, f)) = field_of_row(id) else {
+                    return Vec::new();
+                };
+                match f {
+                    F_USERNAME => vec!["Enter copy".into()],
+                    F_URL => vec!["Enter open site".into()],
+                    _ => {
+                        let shown = self
+                            .logins()
+                            .get(index)
+                            .is_some_and(|l| self.shown_value(&l.id, f).is_some());
+                        vec![
+                            "Enter copy".into(),
+                            format!("{m}e {}", if shown { "hide" } else { "reveal" }),
+                        ]
+                    }
+                }
+            }
             (id, _) => match self.login(id) {
                 Some(l) => {
-                    let mut v = vec![match l.secret_field() {
-                        "card.number" => "Enter copy number".to_string(),
-                        "notes" => "Enter copy note".to_string(),
-                        _ => "Enter copy password".to_string(),
-                    }];
+                    let mut v = vec!["Enter open".to_string()];
                     if l.username().is_some() {
                         v.push(format!("{m}u copy username"));
                     }
@@ -824,13 +1242,16 @@ impl PasswordsSource {
         else {
             return None;
         };
-        let l = self.login(*id)?;
-        Some(match l.username() {
+        Some(Self::username_of(self.login(*id)?))
+    }
+
+    fn username_of(l: &Login) -> Op {
+        match l.username() {
             Some(u) => Op::Username {
                 username: u.to_string(),
             },
             None => Op::Say(format!("{}: no username", l.title)),
-        })
+        }
     }
 
     /// `Ctrl+o` on a login: its site, then its password.
@@ -844,15 +1265,18 @@ impl PasswordsSource {
         else {
             return None;
         };
-        let l = self.login(*id)?;
-        Some(match l.url.as_deref().and_then(site_url) {
+        Some(Self::site_of(self.login(*id)?))
+    }
+
+    fn site_of(l: &Login) -> Op {
+        match l.url.as_deref().and_then(site_url) {
             Some(url) => Op::Site {
                 id: l.id.clone(),
                 field: l.secret_field(),
                 url,
             },
             None => Op::Say(format!("{}: no site to open", l.title)),
-        })
+        }
     }
 }
 
@@ -877,8 +1301,9 @@ impl Source for PasswordsSource {
         }
         self.logins()
             .iter()
-            .filter(|l| l.title.to_lowercase().contains(&q))
-            .map(Self::login_row)
+            .enumerate()
+            .filter(|(_, l)| l.title.to_lowercase().contains(&q))
+            .map(|(i, l)| Self::login_row(i, l))
             .collect()
     }
 
@@ -905,15 +1330,23 @@ impl Source for PasswordsSource {
                     None => return Action::Nothing,
                 }
             }
-            id => match Gen::of_row(id) {
-                Some(g) => Op::Generate(g),
-                None => match self.login(id) {
-                    Some(l) => Op::Copy {
-                        id: l.id.clone(),
-                        field: l.secret_field(),
-                    },
-                    None => return Action::Nothing,
-                },
+            id => match (Gen::of_row(id), field_of_row(id)) {
+                (Some(g), _) => Op::Generate(g),
+                // A field of an open entry (3.36.0).
+                (None, Some((index, f))) => {
+                    let Some(l) = self.logins().get(index) else {
+                        return Action::Nothing;
+                    };
+                    match f {
+                        F_USERNAME => Self::username_of(l),
+                        F_URL => Self::site_of(l),
+                        f => Op::Copy {
+                            id: l.id.clone(),
+                            field: FIELDS[f].name,
+                        },
+                    }
+                }
+                (None, None) => return Action::Nothing,
             },
         };
         Action::Passwords(op)
@@ -928,17 +1361,25 @@ impl Source for PasswordsSource {
             [] => self.top_rows(query),
             [0] => self.gen_rows(query),
             [0, 0] => self.save_rows(query),
+            [k] => self.entry_rows(*k, query),
             _ => Vec::new(),
         }
     }
 
     fn crumbs(&self, path: &[usize]) -> Vec<String> {
         let mut v = vec![NAME.to_string()];
-        if !path.is_empty() {
-            v.push("New password".into());
-        }
-        if path.len() > 1 {
-            v.push("Save as login".into());
+        match path {
+            [] => {}
+            [0, ..] => {
+                v.push("New password".into());
+                if path.len() > 1 {
+                    v.push("Save as login".into());
+                }
+            }
+            [k, ..] => v.push(
+                self.entry(*k)
+                    .map_or_else(|| "Entry".to_string(), |(_, l)| l.title.clone()),
+            ),
         }
         v
     }
@@ -953,7 +1394,23 @@ impl Source for PasswordsSource {
 
     fn visit(&mut self, path: &[usize], _query: &str, wake: &Waker) {
         self.receive();
-        if path.is_empty() && self.list == Load::Idle {
+        self.expire(Instant::now());
+        // Leaving the entry hides what it revealed.
+        let here = match path {
+            [k] => self.entry(*k).map(|(_, l)| l.id.clone()),
+            _ => None,
+        };
+        if self
+            .shown
+            .iter()
+            .map(|s| &s.id)
+            .chain(self.asking.iter().map(|(i, _)| i))
+            .any(|i| Some(i) != here.as_ref())
+        {
+            self.hide_values();
+        }
+        let entry = matches!(path, [k] if *k > 0);
+        if (path.is_empty() || entry) && self.list == Load::Idle {
             self.load(wake);
         }
     }
@@ -962,8 +1419,17 @@ impl Source for PasswordsSource {
     /// something is typed (an empty root runs nothing).
     fn visit_root(&mut self, query: &str, wake: &Waker) {
         self.receive();
+        if !self.shown.is_empty() || !self.asking.is_empty() {
+            self.hide_values();
+        }
         if !query.trim().is_empty() && self.list == Load::Idle {
             self.load(wake);
+        }
+    }
+
+    fn on_open(&mut self) {
+        if !self.shown.is_empty() || !self.asking.is_empty() {
+            self.hide_values();
         }
     }
 
@@ -975,6 +1441,12 @@ impl Source for PasswordsSource {
 
     fn on_hide(&mut self) {
         *self.typed() = Typed::default();
+        self.hide_values();
+    }
+
+    /// Tucked away: what is revealed is hidden, as on a hide.
+    fn on_tuck(&mut self) {
+        self.hide_values();
     }
 
     fn take_status(&mut self) -> Option<String> {
@@ -1131,14 +1603,27 @@ mod tests {
         }
         let hits = s.rows(0, "git");
         assert_eq!(texts(&hits), ["GitHub"]);
-        assert_eq!(
-            s.activate(&hits[0]),
-            Action::Passwords(Op::Copy {
-                id: GH_ID.into(),
-                field: "password"
-            })
-        );
+        // 3.36.0: Enter on a hit opens the entry (GitHub is first: level 1).
+        assert_eq!(s.activate(&hits[0]), Action::Descend(1));
+        assert_eq!(s.crumbs(&[1]), ["Passwords", "GitHub"]);
         let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    }
+
+    /// The rows of the entry a list row opens.
+    fn open(s: &PasswordsSource, row: &Row) -> (usize, Vec<Row>) {
+        let Action::Descend(k) = s.activate(row) else {
+            panic!("Enter on a login opens it: {row:?}");
+        };
+        (k, s.rows_at(&[k], 0, ""))
+    }
+
+    fn hints(rows: &[Row]) -> Vec<String> {
+        rows.iter()
+            .map(|r| match r {
+                Row::Node { hint, .. } => hint.clone(),
+                _ => panic!("tree rows"),
+            })
+            .collect()
     }
 
     #[test]
@@ -1146,40 +1631,298 @@ mod tests {
         let bin = yoink("yoink-reveal", false);
         let mut s = source(&bin);
         loaded(&mut s);
+        // 3.36.0: Enter opens the login; Enter on its first row, Password,
+        // copies it.
         let rows = s.rows_at(&[], 0, "github");
-        let Action::Passwords(Op::Copy { id, field }) = s.activate(&rows[0]) else {
-            panic!("Enter on a login copies it");
+        let (_, entry) = open(&s, &rows[0]);
+        let Action::Passwords(Op::Copy { id, field }) = s.activate(&entry[0]) else {
+            panic!("Enter on Password copies it");
         };
         let got = reveal(s.runner().as_ref(), &id, field).unwrap();
         assert_eq!(got, GH_PASSWORD, "exactly as printed, no newline added");
         let argv = argv_log(&bin);
         assert!(argv.contains(&format!("reveal {GH_ID} --field password")));
         assert!(!argv.contains(GH_PASSWORD), "never on a command line");
-        // A card copies its number.
+        // A card's first row is its number.
         let card = s.rows_at(&[], 0, "visa");
-        let Action::Passwords(Op::Copy { id, field }) = s.activate(&card[0]) else {
-            panic!("Enter on a card copies its number");
+        let (_, entry) = open(&s, &card[0]);
+        let Action::Passwords(Op::Copy { id, field }) = s.activate(&entry[0]) else {
+            panic!("Enter on Number copies it");
         };
         assert_eq!(field, "card.number");
         assert_eq!(
             reveal(s.runner().as_ref(), &id, field).unwrap(),
             "4111 1111 1111 1111"
         );
-        // A note copies its text.
+        // A note's only field row is its text.
         let note = s.rows_at(&[], 0, "wifi");
-        let Action::Passwords(Op::Copy { id, field }) = s.activate(&note[0]) else {
-            panic!("Enter on a note copies its text");
+        let (_, entry) = open(&s, &note[0]);
+        let Action::Passwords(Op::Copy { id, field }) = s.activate(&entry[0]) else {
+            panic!("Enter on Note copies it");
         };
         assert_eq!(field, "notes");
         assert_eq!(
             reveal(s.runner().as_ref(), &id, field).unwrap(),
             "ssid home; key not-a-real-key"
         );
-        assert_eq!(s.keys(Some(&note[0])), ["Enter copy note"]);
+        assert_eq!(s.keys(Some(&note[0])), ["Enter open"]);
+        assert_eq!(
+            s.keys(Some(&entry[0])),
+            ["Enter copy", &format!("{MOD_LABEL}e reveal")]
+        );
         // Not found (exit 1) and a flag for an id: errors, no value.
         let e = reveal(s.runner().as_ref(), "nope", "password").unwrap_err();
         assert!(e.contains("no entry nope"), "{e}");
         assert!(reveal(s.runner().as_ref(), "--field", "password").is_err());
+        let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    }
+
+    /// 3.36.0: an entry's rows follow Yoink 2.0.1's `fields`, in the kind's
+    /// order, the secret ones hidden, then its tags and date; without
+    /// `fields` (Yoink 2.0.0) every row for the kind.
+    #[test]
+    fn an_entry_lists_the_fields_it_has_hidden_then_its_tags_and_date() {
+        let bin = yoink("yoink-entry", false);
+        let mut s = source(&bin);
+        loaded(&mut s);
+        let top = s.rows_at(&[], 0, "");
+        let entry = |q: &str| open(&s, &s.rows_at(&[], 0, q)[0]).1;
+        let gh = entry("github");
+        assert_eq!(
+            texts(&gh),
+            ["Password", "Username", "Site", "Notes", ""],
+            "the dim row last"
+        );
+        assert_eq!(
+            hints(&gh),
+            [
+                "••••••••",
+                "vgupta",
+                "github.com",
+                "••••••••",
+                "work, code · updated 2026-11-20"
+            ]
+        );
+        assert!(matches!(gh[4], Row::Node { dim: true, .. }));
+        // Work VPN has no notes.
+        assert_eq!(texts(&entry("vpn")), ["Password", "Username", "Site", ""]);
+        // A card: number, holder, expiry, CVV (no notes here).
+        let card = entry("visa");
+        assert_eq!(texts(&card), ["Number", "Holder", "Expiry", "CVV", ""]);
+        assert_eq!(hints(&card)[..4], ["••••", "••••", "••••", "•••"]);
+        assert_eq!(texts(&entry("wifi")), ["Note", ""]);
+        // Searched by label, never by a hidden value.
+        let gh_row = &top[1];
+        let (k, _) = open(&s, gh_row);
+        assert_eq!(texts(&s.rows_at(&[k], 0, "pass")), ["Password"]);
+        assert_eq!(texts(&s.rows_at(&[k], 0, "vgupta")), ["Username"]);
+        assert!(s.rows_at(&[k], 0, "Pa55").is_empty());
+        let all = format!("{gh:?}{card:?}");
+        assert!(!all.contains(GH_PASSWORD) && !all.contains("4111"));
+
+        // Yoink 2.0.0: no `fields`, every row for the kind.
+        std::fs::write(bin.parent().unwrap().join("no-fields"), "").unwrap();
+        s.on_show();
+        loaded(&mut s);
+        assert!(s.logins().iter().all(|l| l.fields.is_none()));
+        let entry = |q: &str| open(&s, &s.rows_at(&[], 0, q)[0]).1;
+        assert_eq!(
+            texts(&entry("vpn")),
+            ["Password", "Username", "Site", "Notes", ""]
+        );
+        assert_eq!(
+            texts(&entry("visa")),
+            ["Number", "Holder", "Expiry", "CVV", "Notes", ""]
+        );
+        assert_eq!(texts(&entry("wifi")), ["Note", ""]);
+        let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    }
+
+    /// 3.36.0: Enter on a field: Password the secret paste, Username the
+    /// username clip, Site the site and then the password.
+    #[test]
+    fn enter_on_a_field_copies_it_the_way_its_kind_is_copied() {
+        let bin = yoink("yoink-fields", false);
+        let mut s = source(&bin);
+        loaded(&mut s);
+        let (_, gh) = open(&s, &s.rows_at(&[], 0, "github")[0]);
+        assert_eq!(
+            s.activate(&gh[0]),
+            Action::Passwords(Op::Copy {
+                id: GH_ID.into(),
+                field: "password"
+            })
+        );
+        assert_eq!(
+            s.activate(&gh[1]),
+            Action::Passwords(Op::Username {
+                username: "vgupta".into()
+            })
+        );
+        assert_eq!(
+            s.activate(&gh[2]),
+            Action::Passwords(Op::Site {
+                id: GH_ID.into(),
+                field: "password",
+                url: "https://github.com/login".into()
+            })
+        );
+        assert_eq!(
+            s.activate(&gh[3]),
+            Action::Passwords(Op::Copy {
+                id: GH_ID.into(),
+                field: "notes"
+            })
+        );
+        assert_eq!(s.activate(&gh[4]), Action::Nothing, "the dim row");
+        let (_, card) = open(&s, &s.rows_at(&[], 0, "visa")[0]);
+        let fields: Vec<_> = card[..4]
+            .iter()
+            .map(|r| match s.activate(r) {
+                Action::Passwords(Op::Copy { field, .. }) => field,
+                a => panic!("{a:?}"),
+            })
+            .collect();
+        assert_eq!(
+            fields,
+            ["card.number", "card.holder", "card.expiry", "card.cvv"]
+        );
+        let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    }
+
+    /// Visit `path` until `done` (a reveal on its thread).
+    fn visit_until(
+        s: &mut PasswordsSource,
+        path: &[usize],
+        done: impl Fn(&PasswordsSource) -> bool,
+    ) {
+        let until = Instant::now() + Duration::from_secs(10);
+        while !done(s) {
+            assert!(Instant::now() < until, "{:?}", s.rows_at(path, 0, ""));
+            std::thread::sleep(Duration::from_millis(10));
+            s.visit(path, "", &noop());
+        }
+    }
+
+    /// 3.36.0: Ctrl+e reveals a hidden field in place, and it is hidden
+    /// again on Ctrl+e, on leaving the entry, on the panel hiding or
+    /// tucking away, and after the linger; the value is never in the log,
+    /// the search or a row once hidden.
+    #[test]
+    fn ctrl_e_reveals_in_place_and_every_way_out_hides_it() {
+        let bin = yoink("yoink-inplace", false);
+        let mut s = source(&bin);
+        loaded(&mut s);
+        let wake = noop();
+        let (k, gh) = open(&s, &s.rows_at(&[], 0, "github")[0]);
+        let path = [k];
+        let shows = |s: &PasswordsSource| hints(&s.rows_at(&[k], 0, ""))[0] == GH_PASSWORD;
+        let reveal_pw = |s: &mut PasswordsSource| {
+            s.visit(&path, "", &wake);
+            assert!(s.toggle_reveal(&gh[0], &wake));
+            visit_until(s, &path, shows);
+        };
+        // Username and Site show their values: nothing to reveal.
+        assert!(!s.toggle_reveal(&gh[1], &wake));
+        assert!(!s.toggle_reveal(&gh[2], &wake));
+
+        reveal_pw(&mut s);
+        assert_eq!(
+            s.keys(Some(&gh[0])),
+            ["Enter copy", &format!("{MOD_LABEL}e hide")]
+        );
+        assert_eq!(
+            s.keys(Some(&gh[3])),
+            ["Enter copy", &format!("{MOD_LABEL}e reveal")],
+            "only the field revealed"
+        );
+        // Never searched: the entry's search, nor the root's.
+        assert!(s.rows_at(&path, 0, GH_PASSWORD).is_empty());
+        assert!(s.rows_at(&path, 0, "Pa55w0rd").is_empty());
+        assert!(s.rows(0, "pa55w0rd").is_empty());
+        assert!(argv_log(&bin).contains(&format!("reveal {GH_ID} --field password")));
+        assert!(!argv_log(&bin).contains(GH_PASSWORD));
+        // Ctrl+e again: hidden.
+        assert!(s.toggle_reveal(&gh[0], &wake));
+        assert!(!shows(&s));
+        assert_eq!(s.revealed_count(), 0);
+        // Leaving the entry (its top shown).
+        reveal_pw(&mut s);
+        s.visit(&[], "", &wake);
+        assert_eq!(s.revealed_count(), 0);
+        assert!(!shows(&s));
+        // Another entry.
+        reveal_pw(&mut s);
+        s.visit(&[k + 1], "", &wake);
+        assert_eq!(s.revealed_count(), 0);
+        // The panel hiding, or tucked away.
+        reveal_pw(&mut s);
+        s.on_hide();
+        assert!(!shows(&s));
+        reveal_pw(&mut s);
+        s.on_tuck();
+        assert!(!shows(&s));
+        // The linger, on the caller's clock: still shown just before it,
+        // hidden at it.
+        reveal_pw(&mut s);
+        s.expire(Instant::now() + crate::paste::SECRET_LINGER - Duration::from_secs(1));
+        assert!(shows(&s));
+        s.expire(Instant::now() + crate::paste::SECRET_LINGER);
+        assert!(!shows(&s));
+        // And in real time, the linger shortened: a visit after it hides.
+        s.set_linger(Duration::from_millis(100));
+        reveal_pw(&mut s);
+        std::thread::sleep(Duration::from_millis(150));
+        s.visit(&path, "", &wake);
+        assert!(!shows(&s));
+        // An answer that comes after a hide is dropped.
+        s.set_linger(crate::paste::SECRET_LINGER);
+        assert!(s.toggle_reveal(&gh[0], &wake));
+        s.on_hide();
+        std::thread::sleep(Duration::from_millis(300));
+        s.visit(&path, "", &wake);
+        assert_eq!(s.revealed_count(), 0, "asked before the hide");
+        // A card's CVV.
+        let (kc, card) = open(&s, &s.rows_at(&[], 0, "visa")[0]);
+        s.visit(&[kc], "", &wake);
+        assert!(s.toggle_reveal(&card[3], &wake));
+        visit_until(&mut s, &[kc], |s| {
+            hints(&s.rows_at(&[kc], 0, ""))[3] == "cvv-Q7x-fixture"
+        });
+        s.on_hide();
+        // Nothing revealed was ever logged.
+        let log = crate::brand::said();
+        for secret in [GH_PASSWORD, "cvv-Q7x-fixture", "Pa55w0rd"] {
+            assert!(
+                !log.lines().any(|l| l.contains(secret)),
+                "{secret} in the log"
+            );
+        }
+        assert!(
+            log.contains(&format!("yoink: reveal {GH_ID} exit 0")),
+            "the call is logged, its verb and id"
+        );
+        let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    }
+
+    /// 3.36.0: the vault locked while revealing: the entry is the locked
+    /// row, whose Enter unlocks in a terminal.
+    #[test]
+    fn locked_while_revealing_shows_the_locked_row() {
+        let bin = yoink("yoink-reveal-locked", false);
+        let mut s = source(&bin);
+        loaded(&mut s);
+        let wake = noop();
+        let (k, gh) = open(&s, &s.rows_at(&[], 0, "github")[0]);
+        std::fs::write(bin.parent().unwrap().join("locked"), "").unwrap();
+        s.visit(&[k], "", &wake);
+        assert!(s.toggle_reveal(&gh[0], &wake));
+        visit_until(&mut s, &[k], |s| s.locked());
+        let rows = s.rows_at(&[k], 0, "");
+        assert_eq!(texts(&rows), [LOCKED_LINE]);
+        assert_eq!(s.activate(&rows[0]), Action::Passwords(Op::Unlock));
+        assert_eq!(s.keys(Some(&rows[0])), ["Enter unlock in a terminal"]);
+        assert_eq!(s.revealed_count(), 0);
         let _ = std::fs::remove_dir_all(bin.parent().unwrap());
     }
 
@@ -1213,15 +1956,21 @@ mod tests {
         let card = &s.rows_at(&[], 0, "visa")[0];
         assert!(matches!(s.username_op(card), Some(Op::Say(_))));
         assert!(matches!(s.site_op(card), Some(Op::Say(_))));
+        // 3.36.0: the list footer.
         assert_eq!(
             s.keys(Some(gh)),
             [
-                "Enter copy password",
+                "Enter open",
                 &format!("{MOD_LABEL}u copy username"),
                 &format!("{MOD_LABEL}o open site")
             ]
         );
-        assert_eq!(s.keys(Some(card)), ["Enter copy number"]);
+        assert_eq!(s.keys(Some(card)), ["Enter open"]);
+        // Inside an entry: Username and Site have their own Enter.
+        let (_, entry) = open(&s, gh);
+        assert_eq!(s.keys(Some(&entry[1])), ["Enter copy"]);
+        assert_eq!(s.keys(Some(&entry[2])), ["Enter open site"]);
+        assert!(s.keys(Some(&entry[4])).is_empty(), "the dim row");
         let _ = std::fs::remove_dir_all(bin.parent().unwrap());
     }
 
@@ -1383,6 +2132,7 @@ mod tests {
             category: c,
             tags: vec![],
             updated_at: None,
+            fields: None,
         };
         // Yoink 2.0.0 writes login, card, note or a custom name.
         assert_eq!(l(Value::String("login".into())).kind(), "login");

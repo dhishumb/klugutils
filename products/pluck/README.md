@@ -38,8 +38,9 @@ short-lived clients that talk to it over a private Unix socket
   their own tab) and a one-line footer of keys.
 - **A launcher, too** — `Ctrl+Shift+Space` opens the panel one level up, on the
   main menu (3.22.0: grouped, named by what each entry does): **Clipboard**,
-  **Notes**, **Passwords** (3.35.0: Yoink's logins; `Enter` copies a
-  password as a self-clearing secret), **Browser**, then **Code** (repos, search code, ask,
+  **Notes**, **Passwords** (3.35.0: Yoink's logins; 3.36.0: `Enter` opens
+  one, its fields hidden, `Enter` copies a field as a self-clearing
+  secret and `Ctrl+e` shows it in place), **Browser**, then **Code** (repos, search code, ask,
   knowledge notes, open the editor), **Data & cloud** (cloud storage, databases, HTTP),
   **Run** (projects, containers, artifacts) and **System** (windows,
   processes, settings). Typing there searches everything at once, the old
@@ -508,6 +509,8 @@ command line.
 | `Enter` · `Ctrl+c` · `Ctrl+e` · `Ctrl+n` · `Ctrl+Backspace` | Issei, Env › a key | Edit its value · copy the value · reveal or hide the project's values · new key · delete (press twice) |
 | `Enter` · `Ctrl+t` · `Shift+Enter` · `Left` `Right` | Issei, Run › a project or a profile | Run it in the env on the row: pick where (Ply 2.7.0), or in the panel (prod: press twice, `Esc` cancels) · test it · debug it in a Debug tab (Issei 3.0.0, Kludge 8.0.0, Ply 3.5.0) · the env, remembered |
 | `Space` · `Enter` | Issei, the debug chooser | Debug or run the app · start the Debug tab |
+| `Enter` · `Ctrl+u` · `Ctrl+o` | Passwords, a login | Open it (3.36.0) · copy the username · open the site, then copy the password |
+| `Enter` · `Ctrl+e` | Passwords, a field of an open login | Copy it (a hidden one as a self-clearing secret; Site opens the site and copies the password) · show a hidden field in place or hide it again (hidden by itself after 30 s, on leaving, on the panel hiding) |
 | `Ctrl+Enter` · `Ctrl+o` · `Ctrl+p` | Issei, Run › a project or a profile | Launch with `--force` after pre-flight warnings · its last run · a one-off env policy for the next launch |
 | `Enter` | Issei, Where should this run? | Run it there (a new pane beside that pane, Ply 3.3.0; prod: press twice); type a name for a new Ply session |
 | `Enter` · `Ctrl+g` · `Ctrl+k` | Issei, Run › Running in Ply | Where it runs · go to its pane (Ply 3.2.0) · stop it through Ply (SIGHUP; Issei puts the `.env` back) |

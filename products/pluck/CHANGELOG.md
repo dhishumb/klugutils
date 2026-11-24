@@ -1,5 +1,42 @@
 # Changelog
 
+## v3.36.0 — 2026-11-23
+
+- **Passwords: open a login, reveal a field in place** (plan
+  `docs/plans/passwords-drilldown.md`, Designs 4 to 8). "show the names.
+  then let the user drill down and get to it with a reveal option" (the
+  user). The list is unchanged (title, username, site or kind), but
+  `Enter` (or `Right`) on a login now opens it, from the list or from a
+  main-menu search hit, instead of copying its password. The entry lists
+  the fields it has: a login's Password, Username, Site and Notes, a
+  card's Number, Holder, Expiry, CVV and Notes, a note's Note, then a dim
+  row of its tags and when it was updated. Only the fields Yoink 2.0.1's
+  `ls --json` names in `fields` are listed; with Yoink 2.0.0, which does
+  not say, every row for the kind is. Username and Site show their values;
+  every other field is hidden (`••••••••`).
+- **`Enter` on a field copies it**: a hidden one through the secret paste
+  as before (never in history, off the clipboard after 30 s), Username as
+  a normal clip, Site opens the site and copies the password. Password is
+  first and highlighted, so `Enter`, `Enter` copies a password.
+- **`Ctrl+e` on a hidden field shows it in place**, and again hides it.
+  The value is read with `yoink reveal <id> --field <f>` on a worker
+  thread (stdout pipe, never argv or the log) and kept only in Pluck's
+  memory, zeroized when hidden: on `Ctrl+e`, on leaving the entry, on the
+  panel hiding or tucking away, and 30 s after it was read. It is never
+  in the log, the clipboard history or the search (the entry's search
+  matches labels). The plan's `Ctrl+r` is the reload of every level-based
+  source, Passwords among them, so the reveal is `Ctrl+e`, Pluck's reveal
+  key in detail views and key levels. A locked vault while revealing
+  shows the locked row, whose `Enter` unlocks in a terminal.
+- Footers: a login `Enter open · Ctrl+u copy username · Ctrl+o open
+  site`; a hidden field `Enter copy · Ctrl+e reveal` (`Ctrl+e hide` when
+  shown); Username `Enter copy`; Site `Enter open site`. The main menu's
+  Passwords row reads "logins; Enter opens one".
+- Tests: the Yoink fixture (`yoink-2.0-spec.sh`) emits `fields` (and
+  leaves it out with a `no-fields` file); in tests `say!` keeps its lines
+  (`brand::said`) so the Passwords tests assert that no revealed, pasted
+  or generated secret reached the log.
+
 ## v3.35.0 — 2026-11-23
 
 - **Passwords: Yoink in the panel** (plan `docs/plans/yoink-2.0.md`,

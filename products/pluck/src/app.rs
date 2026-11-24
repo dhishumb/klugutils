@@ -1803,6 +1803,27 @@ impl PluckApp {
         self.status = None;
     }
 
+    /// Enter or Right on `row`, a group: one level down. A Passwords login
+    /// found by a root search (3.36.0) opens Passwords first, that login
+    /// highlighted, then the entry under it.
+    fn descend_row(&mut self, row: &Row, child: usize) {
+        if !matches!(self.view, View::In { .. }) && row.source() == SourceId::Passwords {
+            let id = match row {
+                Row::Node { id, .. } => *id,
+                _ => return,
+            };
+            self.enter_view(View::open(SourceId::Passwords, 0, true));
+            if let Some(i) = self
+                .rows()
+                .iter()
+                .position(|r| matches!(r, Row::Node { id: x, .. } if *x == id))
+            {
+                self.selected = i;
+            }
+        }
+        self.descend(child);
+    }
+
     /// Up one level, the selection put back. False at the source's top.
     fn ascend(&mut self) -> bool {
         let Some((selected, typed)) = (match &mut self.view {
@@ -2930,7 +2951,9 @@ impl PluckApp {
     // ───────────────────────── passwords ─────────────────────────
 
     /// `Ctrl+u` and `Ctrl+o` on a Passwords login (3.35.0), inside
-    /// Passwords or on a root search hit.
+    /// Passwords or on a root search hit; `Ctrl+e` on a field of an open
+    /// entry (3.36.0): reveal it in place, or hide it again (`Ctrl+r` is
+    /// the tree's reload).
     fn passwords_chords(
         &mut self,
         ctx: &egui::Context,
@@ -2947,6 +2970,13 @@ impl PluckApp {
         else {
             return false;
         };
+        if self.open_source() == Some(SourceId::Passwords) && chord(Key::E) {
+            let wake = self.waker(ctx);
+            if let Some(p) = self.registry.passwords.as_mut() {
+                p.toggle_reveal(row, &wake);
+            }
+            return true;
+        }
         let Some(p) = self.registry.passwords.as_ref() else {
             return false;
         };
@@ -3625,7 +3655,12 @@ impl PluckApp {
             }
         }
         self.value_shown = false;
-        for id in [SourceId::Kludge, SourceId::Http, SourceId::Issei] {
+        for id in [
+            SourceId::Kludge,
+            SourceId::Http,
+            SourceId::Issei,
+            SourceId::Passwords,
+        ] {
             if let Some(s) = self.registry.get_mut(id) {
                 s.on_tuck();
             }
@@ -3828,7 +3863,7 @@ impl PluckApp {
             Action::Signal { pid, force } => self.signal(pid, force),
             Action::Tatami { handle, then } => self.tatami_action(ctx, handle, then),
             Action::Container(op) => self.container_op(ctx, op),
-            Action::Descend(child) => self.descend(child),
+            Action::Descend(child) => self.descend_row(&row, child),
             Action::DescendSearching(child) => {
                 let typed = self.query.clone();
                 self.descend(child);
@@ -6156,10 +6191,11 @@ impl PluckApp {
                     self.open_node(ctx, *node);
                     return;
                 }
-                Some(Row::Node { child: Some(c), .. })
+                Some(row @ Row::Node { child: Some(c), .. })
                     if consume(Modifiers::NONE, Key::ArrowRight) =>
                 {
-                    self.descend(*c);
+                    let (row, c) = (row.clone(), *c);
+                    self.descend_row(&row, c);
                     return;
                 }
                 _ => {}
@@ -11669,8 +11705,9 @@ mod tests {
     }
 
     /// 3.35.0: Passwords shows only with `yoink` found, its logins are
-    /// root search hits by title (under its name), and Enter on one copies
-    /// its password; Ctrl+u and Ctrl+o are its second actions.
+    /// root search hits by title (under its name), and Enter on one opens
+    /// it (3.36.0; it copied the password before); Ctrl+u and Ctrl+o are
+    /// its second actions.
     #[cfg(unix)]
     #[test]
     fn passwords_is_an_entry_only_with_yoink_and_root_search_finds_a_login() {
@@ -11718,13 +11755,7 @@ mod tests {
             })
             .expect("the login is a hit");
         assert_eq!(root_prefix(&reg, hit), Some("Passwords"));
-        assert_eq!(
-            root_action(&reg, hit),
-            Action::Passwords(Op::Copy {
-                id: fixture::GH_ID.into(),
-                field: "password"
-            })
-        );
+        assert_eq!(root_action(&reg, hit), Action::Descend(1));
         let p = reg.passwords.as_ref().unwrap();
         assert!(matches!(p.username_op(hit), Some(Op::Username { .. })));
         assert!(matches!(p.site_op(hit), Some(Op::Site { .. })));
@@ -11752,8 +11783,11 @@ mod tests {
     }
 
     /// Passwords in the panel against `bin` (the fixture, or the real
-    /// Yoink behind a scratch wrapper): a login found by a root search and
-    /// Enter (its password through the secret paste), Ctrl+u inside
+    /// Yoink behind a scratch wrapper): a login found by a root search,
+    /// Enter (3.36.0: the entry opens, Password first and highlighted),
+    /// Ctrl+e (its password shown in place, nothing pasted, hidden again
+    /// on Ctrl+e and on the panel hiding), Enter (its password through the
+    /// secret paste; never in the log), Ctrl+u inside
     /// Passwords (its username, a normal clip), New password… with `12 no
     /// symbols` (a 12-letter secret), and Save as login (the new login
     /// listed by `yoink get`). Values go to `Pastes::RECORDED`, never the
@@ -11770,16 +11804,97 @@ mod tests {
         reg.menu = None;
         reg.passwords = Some(crate::sources::PasswordsSource::new(bin.to_path_buf()));
         let mut app = PluckApp::for_test(reg);
-        // Root search by title, Enter: the password, as a secret.
+        // Root search by title, Enter: the entry, Password highlighted.
         app.enter_view(View::Root);
         app.query = title.to_lowercase();
         select_when_shown(&mut app, &ctx, title);
         frame(&mut app, &ctx, vec![key_event(Key::Enter, Modifiers::NONE)]);
+        assert!(app.visible, "Enter opens the entry");
+        assert_eq!(app.open_source(), Some(SourceId::Passwords));
+        assert_eq!(path(&app).len(), 1);
+        assert_eq!(app.selected, 0);
+        assert_eq!(texts(&app)[0], "Password");
+        assert!(
+            super::hint_text(&app.view, &app.registry, app.mode)
+                .ends_with(&format!("Passwords › {title}")),
+            "the breadcrumb names the entry"
+        );
+        assert!(
+            footer(&app).starts_with("Enter copy   Ctrl+e reveal"),
+            "{}",
+            footer(&app)
+        );
+        // Ctrl+e: shown in place; nothing pasted (no history), no log.
+        let first_hint = |app: &PluckApp| match &app.rows()[0] {
+            Row::Node { hint, .. } => hint.clone(),
+            r => panic!("{r:?}"),
+        };
+        frame(&mut app, &ctx, vec![key_event(Key::E, Modifiers::CTRL)]);
+        let until = Instant::now() + Duration::from_secs(15);
+        while first_hint(&app) != password {
+            assert!(
+                Instant::now() < until,
+                "never revealed: {}",
+                first_hint(&app)
+            );
+            std::thread::sleep(Duration::from_millis(10));
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(
+            footer(&app).starts_with("Enter copy   Ctrl+e hide"),
+            "{}",
+            footer(&app)
+        );
+        assert!(
+            PASTED
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .iter()
+                .all(|(_, v)| v != password),
+            "a reveal pastes nothing"
+        );
+        frame(&mut app, &ctx, vec![key_event(Key::E, Modifiers::CTRL)]);
+        assert_ne!(first_hint(&app), password, "Ctrl+e again hides it");
+        // Shown again, then Enter: the panel hides (the value with it) and
+        // the password goes to the secret paste.
+        frame(&mut app, &ctx, vec![key_event(Key::E, Modifiers::CTRL)]);
+        let until = Instant::now() + Duration::from_secs(15);
+        while first_hint(&app) != password {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(10));
+            frame(&mut app, &ctx, vec![]);
+        }
+        frame(&mut app, &ctx, vec![key_event(Key::Enter, Modifiers::NONE)]);
         assert!(!app.visible, "Enter hides the panel first");
+        assert_eq!(app.registry.passwords.as_ref().unwrap().revealed_count(), 0);
+        assert_ne!(first_hint(&app), password, "hidden with the panel");
         assert_eq!(
             wait_pasted(|_, v| v == password).map(|p| p.0),
             Some("secret"),
             "the password went to paste_secret"
+        );
+        // Left goes up to the list, the login highlighted.
+        app.visible = true;
+        app.enter_view(View::Root);
+        app.query = title.to_lowercase();
+        select_when_shown(&mut app, &ctx, title);
+        frame(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::ArrowRight, Modifiers::NONE)],
+        );
+        assert_eq!(texts(&app)[0], "Password", "Right opens it too");
+        frame(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::ArrowLeft, Modifiers::NONE)],
+        );
+        assert!(path(&app).is_empty());
+        assert_eq!(texts(&app)[app.selected], title);
+        assert!(
+            footer(&app).starts_with("Enter open   Ctrl+u copy username   Ctrl+o open site"),
+            "{}",
+            footer(&app)
         );
         // Inside Passwords, Ctrl+u: the username, a normal clip.
         app.visible = true;
@@ -11843,6 +11958,14 @@ mod tests {
                 }
             }
             other => panic!("yoink get: {other:?}"),
+        }
+        // No password, revealed, pasted or generated, was ever logged.
+        let log = crate::brand::said();
+        for secret in [password, saved.as_str()] {
+            assert!(
+                !log.lines().any(|l| l.contains(secret)),
+                "a secret in the log"
+            );
         }
     }
 

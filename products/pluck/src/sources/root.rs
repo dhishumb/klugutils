@@ -148,7 +148,7 @@ pub const DIRECT: [Entry; 4] = [
     entry(
         EntryId::Passwords,
         "Passwords",
-        "logins; Enter copies a password",
+        "logins; Enter opens one",
         &["yoink", "password", "login", "vault", "generate"],
         Target::Source(SourceId::Passwords),
     ),

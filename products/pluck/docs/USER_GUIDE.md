@@ -132,7 +132,7 @@ eight rows, what the panel shows by default:
 │ Search                                                   │
 │ Clipboard      copy history                              │
 │ Notes          quick notes                               │
-│ Passwords      logins; Enter copies a password           │
+│ Passwords      logins; Enter opens one                   │
 │ Browser        tabs, panes, search the web               │
 │ Code           repos, search code, ask, knowledge notes › │
 │ Data & cloud   cloud storage, databases, HTTP requests  › │
@@ -314,22 +314,50 @@ jump key.
 │ GitHub             vgupta                     github.com │
 │ Work VPN           vikram.gupta         vpn.work.example │
 │ Visa card                                           card │
-│ Enter copy password   Ctrl+u copy username   Ctrl+o open site   Esc │
+│ Enter open   Ctrl+u copy username   Ctrl+o open site   Esc │
 └──────────────────────────────────────────────────────────┘
 ```
 
 - **The list** is `yoink ls --json`, read once each time the panel opens
   (no password is in it). Type to search titles, usernames, sites and
   tags. Typing at the main menu finds a login by its title.
-- **`Enter`** copies the password (a card's number, a note's text) as a
-  secret: it is read from Yoink's output, never put on a command line or
-  in the log, never kept in your clipboard history, marked concealed and
-  transient so other clipboard tools skip it too, and taken off the
-  clipboard once pasted (with Paste on select), or after 30 seconds, as
-  a Clipboard secret is.
-- **`Ctrl+u`** copies the username, as a normal clip.
-- **`Ctrl+o`** opens the site in Browser (Ermine, else your default
-  browser), then puts the password on the clipboard for your own
+- **`Enter`** (or `Right`) opens the entry (3.36.0; it copied the
+  password before), from the list or from a main-menu search hit. The
+  entry lists the fields it has, the secret ones hidden, then its tags
+  and when it was updated:
+
+  ```
+  ┌──────────────────────────────────────────────────────────┐
+  │ Search Passwords › GitHub                                │
+  │ Password           ••••••••                              │
+  │ Username           vgupta                                │
+  │ Site               github.com                            │
+  │ Notes              ••••••••                              │
+  │                    work, code · updated 2026-11-20       │
+  │ Enter copy   Ctrl+e reveal   Left back   Esc             │
+  └──────────────────────────────────────────────────────────┘
+  ```
+
+  A card lists Number, Holder, Expiry, CVV and Notes; a secure note its
+  Note. Only the fields the entry has are listed (Yoink 2.0.1 says which;
+  with Yoink 2.0.0 every row for the kind is).
+- **`Enter` on a field** copies it. A hidden field goes as a secret: it
+  is read from Yoink's output, never put on a command line or in the log,
+  never kept in your clipboard history, marked concealed and transient so
+  other clipboard tools skip it too, and taken off the clipboard once
+  pasted (with Paste on select), or after 30 seconds, as a Clipboard
+  secret is. Username copies as a normal clip; Site opens the site and
+  copies the password, as `Ctrl+o` does. Password is first and
+  highlighted, so `Enter`, `Enter` copies a password.
+- **`Ctrl+e` on a hidden field** shows its value in place, and `Ctrl+e`
+  again hides it. It is hidden by itself after 30 seconds, when you leave
+  the entry, and when the panel hides or is tucked away. A revealed value
+  is held only in Pluck's memory (wiped when hidden): never in the log,
+  the clipboard history or the search. (`Ctrl+r` stays the reload it is
+  in every list with levels.)
+- **`Ctrl+u`** on a login copies the username, as a normal clip.
+- **`Ctrl+o`** on a login opens the site in Browser (Ermine, else your
+  default browser), then puts the password on the clipboard for your own
   `Cmd+v` (no paste keystroke: the focus is in the browser).
 - **New password…** asks the length and symbols in the search field
   (`24`, `no symbols`, `32 no symbols`; 8 to 128, 20 with symbols when
@@ -338,8 +366,9 @@ jump key.
   last two can be left out) and runs `yoink gen --save`, which stores the
   new password as a login and copies it.
 - **Locked** (Yoink exits 3: this Mac has no key for the vault, or the
-  Keychain would have to ask): the list is one row, "The vault is locked
-  · Enter unlocks it in a terminal". `Enter` runs `yoink store unlock` in
+  Keychain would have to ask; also when it happens during a `Ctrl+e`):
+  the list is one row, "The vault is locked · Enter unlocks it in a
+  terminal". `Enter` runs `yoink store unlock` in
   a terminal window (Plyterm first, as Containers' shells do), where the
   Keychain can ask; the list is read again the next time the panel
   opens.
@@ -1938,7 +1967,8 @@ Clipboard only; on macOS `Cmd` works in place of `Ctrl` for them.
 | `Enter` / `Right` | Open the highlighted entry or group (main menu), or group (a tree level); act on a search hit |
 | `Left`          | Up one level: an entry to its group, a group to the main menu (with an empty search field) |
 | `Space` (nothing typed) | Main menu or a group: jump keys; then a letter opens its entry, `Esc` leaves (3.35.0) |
-| `Enter` · `Ctrl+u` · `Ctrl+o` (a login) | Passwords: copy the password · copy the username · open the site, then copy the password (3.35.0) |
+| `Enter` · `Ctrl+u` · `Ctrl+o` (a login) | Passwords: open the entry (3.36.0) · copy the username · open the site, then copy the password (3.35.0) |
+| `Enter` · `Ctrl+e` (a field of an entry) | Passwords: copy it (Username a normal clip, Site opens the site and copies the password) · show a hidden field in place, or hide it again (3.36.0) |
 | `Esc`           | The same; close at the main menu                                        |
 | `Enter` · `Shift+Enter` · `Ctrl+Enter` (Browser: New tab, a search, an address or a bookmark) | Open it in a new tab of Ermine · in a new pane beside the page · private |
 | `Enter` (Browser, Tabs) | Go to the tab or the pane                                       |
