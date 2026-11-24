@@ -31,6 +31,18 @@
 # The data dir (8.8.0): ~/.klugutils/data/kludge once that folder exists,
 # else ~/.kludge - as kludge itself finds it (shared/klug-paths).
 #
+# Linux (8.10.0): the binary goes to ~/.local/bin as on macOS; the server
+# still starts itself on the first `kludge` (no systemd unit). The store
+# key lives in the Secret Service (gnome-keyring, KeePassXC, ...) under the
+# Keychain's names (service dev.dhishumb.kludge, account db-key); with none
+# on the session bus the install stops before anything changes. A fresh
+# install writes the key there first (`db unlock --no-migrate`, read back);
+# an upgrade's store steps are the macOS ones. No code signing (macOS
+# only: one line says so). A plaintext store (Kludge before 7.0, e.g.
+# 5.5.0) is the safe upgrade's first-upgrade path: a dry run, the key
+# minted into the Secret Service and read back, an encrypted backup, the
+# plaintext kept as kludge.db.rollback-6x until the new server is proven.
+#
 # The binary (7.1.1): $KLUDGE_BIN when set (release tarballs set it to
 # ./kludge); otherwise this checkout is always built - `cargo build
 # --release [--features ...]`, a no-op when the build is current - and the
@@ -146,6 +158,13 @@ fi
 # it before the new server imports it into the database.
 LEGACY_CONFIG_FILE="$KLUDGE_DIR/config.toml"
 
+# Where the store key lives, as the messages name it.
+if [[ "$(uname -s)" == "Darwin" ]]; then
+    KEY_STORE_NAME="Keychain"
+else
+    KEY_STORE_NAME="Secret Service"
+fi
+
 bold() { printf '\033[1m%s\033[0m\n' "$*"; }
 info() { printf '\033[36m▸\033[0m %s\n' "$*"; }
 ok()   { printf '\033[32m✓\033[0m %s\n' "$*"; }
@@ -167,6 +186,12 @@ real_home_dir() {
 # `cd <dir> && pwd -P`, empty when it does not exist.
 canonical_dir() {
     (cd "$1" 2>/dev/null && pwd -P) || true
+}
+
+# A store kludge has not encrypted yet (6.x and older, e.g. Linux's 5.5.0):
+# the plain SQLite header. Such a store has no key yet.
+is_plaintext_store() {
+    [[ "$(head -c 15 "$1" 2>/dev/null)" == "SQLite format 3" ]]
 }
 
 # KLUG_SCRATCH=1 (8.8.0): a scratch install for tests - an ad-hoc
@@ -245,7 +270,10 @@ sign_binary() {
     # klugutils-codesign when it exists, else kludge-codesign (8.8.0).
     # KLUDGE_SKIP_CODESIGN=1 / KLUDGE_CODESIGN_CERT=<name> / KLUG_SCRATCH=1:
     # see scripts/codesign-lib.sh.
-    [[ "$(uname -s)" == "Darwin" ]] || return 0
+    if [[ "$(uname -s)" != "Darwin" ]]; then
+        info "code signing: macOS only (the Keychain trusts a signature); skipped here"
+        return 0
+    fi
     # shellcheck source=scripts/codesign-lib.sh
     source "$REPO_ROOT/scripts/codesign-lib.sh"
     if ! sign_for_keychain "$1"; then
@@ -356,8 +384,12 @@ migrate_preflight() {
     # only for the real folder, old or new, under the password database's
     # home, with neither KLUDGE_DB_PATH nor KLUG_HOME set; any other
     # folder's is a hash of its path, which the rename would change - the
-    # moved store would look for another item and not open.
-    if [[ -e "$LEGACY_DIR/kludge.db" && -z "${KLUDGE_TEST_DB_KEY:-}" ]]; then
+    # moved store would look for another item and not open. A plaintext
+    # store (8.10.0) has no key yet: it is minted after the move, under the
+    # new folder's account, so any account will do.
+    if [[ -e "$LEGACY_DIR/kludge.db" ]] && is_plaintext_store "$LEGACY_DIR/kludge.db"; then
+        info "the store in $LEGACY_DIR is not encrypted yet: its key is made after the move"
+    elif [[ -e "$LEGACY_DIR/kludge.db" && -z "${KLUDGE_TEST_DB_KEY:-}" ]]; then
         local real why=""
         real="$(real_home_dir)"
         if [[ -n "${KLUG_HOME:-}" ]]; then
@@ -368,7 +400,7 @@ migrate_preflight() {
             why="HOME=$HOME is not your home ($real)"
         fi
         if [[ -n "$why" ]]; then
-            warn "--migrate: the store in $LEGACY_DIR is keyed under a hashed Keychain account ($why); after the move it would look for another item and not open. Nothing changed"
+            warn "--migrate: the store in $LEGACY_DIR is keyed under a hashed $KEY_STORE_NAME account ($why); after the move it would look for another item and not open. Nothing changed"
             exit 1
         fi
     elif [[ -n "${KLUDGE_TEST_DB_KEY:-}" ]]; then
@@ -609,7 +641,7 @@ safe_upgrade() {
     new_version="$("$new" --version 2>/dev/null | awk '{print $NF}')"
     [[ -n "$new_version" ]] || abort_at "1 (stage)" "the new binary did not run ($new --version)"
     ok "1. staged kludge $new_version at $new"
-    if [[ "$(head -c 15 "$STORE" 2>/dev/null)" == "SQLite format 3" ]]; then
+    if is_plaintext_store "$STORE"; then
         plaintext=1
     fi
 
@@ -619,10 +651,16 @@ safe_upgrade() {
         abort_at "2 (dry run)" "the new build could not convert a copy of the store; nothing has changed and the old server is untouched"
     fi
 
-    # 3. The key, in the foreground: the one Keychain prompt.
-    info "macOS will ask once whether kludge may read its store key: enter your login password and choose Always Allow"
+    # 3. The key, in the foreground: the one Keychain prompt. On Linux the
+    # Secret Service: minted there for a plaintext store (written, read
+    # back); a locked keyring may ask for its password.
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+        info "macOS will ask once whether kludge may read its store key: enter your login password and choose Always Allow"
+    else
+        info "3. the store key: in the Secret Service (dev.dhishumb.kludge); a locked keyring may ask for its password"
+    fi
     if ! "$new" db unlock --no-migrate; then
-        abort_at "3 (store key)" "the new build cannot read the store key (denied or failed); the old server keeps running"
+        abort_at "3 (store key)" "the new build cannot read the store key from the $KEY_STORE_NAME (denied, missing or failed); nothing has changed and the old server keeps running"
     fi
 
     # 4. A backup, encrypted under the store key.
@@ -780,6 +818,16 @@ safe_upgrade() {
 if (( SAFE_UPGRADE )); then
     safe_upgrade
 else
+    # Linux (8.10.0): the store key first - minted into the Secret Service
+    # and read back - so a box with none stops here, nothing installed, not
+    # at the first start.
+    if [[ "$(uname -s)" != "Darwin" ]]; then
+        if ! "$SOURCE_BIN" db unlock --no-migrate; then
+            warn "install stopped: kludge keeps its store key in the Secret Service and could not keep it there (above)."
+            warn "Start one (gnome-keyring with --components=secrets, unlocked at login; or KeePassXC) and run the install again. Nothing was installed."
+            exit 1
+        fi
+    fi
     mkdir -p "$BIN_DIR"
     install -m 755 "$SOURCE_BIN" "$BIN_DIR/kludge"
     NEW_INSTALLED=1
@@ -970,7 +1018,7 @@ launched from, so a closed or crashed terminal reattaches with
 \`kludge --attach\`.
 
 Layout under $KLUDGE_DIR (created on first run):
-  kludge.db            the database (SQLCipher, keyed from the Keychain item
+  kludge.db            the database (SQLCipher, keyed from the $KEY_STORE_NAME item
                        dev.dhishumb.kludge / db-key): config documents
                        (config, keymaps, debug, rules, profile:<name>) with
                        history, HTTP collections, transcripts, workspaces,

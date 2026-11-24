@@ -103,17 +103,33 @@ a cargo test binary - `is_cargo_test_exe`: an exe under
 `target/*/deps/`, or since Rust 1.100's build-dir layout under
 `target/*/build/<pkg>/<hash>/out/` - every call is
 refused before any Security call), `FixedKey` (the test key,
-`TEST_DB_KEY_HEX`, or `KLUDGE_TEST_DB_KEY`'s), `Unavailable(why)`. The
+`TEST_DB_KEY_HEX`, or `KLUDGE_TEST_DB_KEY`'s), `Unavailable(why)`, and
+(8.10.0, Linux) `SecretService`: `keyring` 3 over D-Bus
+(`sync-secret-service`, no crypto feature - the plain session, as Ply
+and Yoink), service `dev.dhishumb.kludge`, the same account, the value
+64 hex digits in the default collection; every call on a
+`kludge-keyring` thread bounded by `HEADLESS_BOUND` (prompts off: a
+locked collection or no answer is `NEEDS_PROMPT`) or `INTERACTIVE_BOUND`
+(120 s, a terminal caller may answer the unlock prompt); refused inside
+a test binary like the Keychain; `keyring`'s D-Bus text goes through
+`secret_service_reason` (pure, tested everywhere): nothing answering
+(no bus, no `org.freedesktop.secrets`) is `NO_SECRET_SERVICE_WHY`,
+whose line is `NO_SECRET_SERVICE`. The
 process's provider (`key::provider()`): what `install_provider`
 installed - kludge-core's `main` installs `platform_provider()` (debug:
-`KLUDGE_TEST_DB_KEY` first; macOS: the Keychain; else `Unavailable("no
-Keychain on this platform")`) - else, in a process that installed none
+`KLUDGE_TEST_DB_KEY` first; macOS: the Keychain; Linux: the Secret
+Service; else `Unavailable("no Keychain on this platform")`) - else, in
+a process that installed none
 (every test binary), the fixed test key in debug builds and a refusal
 in release builds. `install_older_server_check` / `install_fatal` are
 the binary's hooks (the older server's version; print a pinned line and
 exit 1).
 
-**Pinned lines** (pub consts, tested verbatim; Pluck matches them):
+**Pinned lines** (pub consts, tested verbatim; Pluck matches them; on
+Linux `KEYCHAIN_UNAVAILABLE`, `KEY_MISSING` and `KEY_WRONG` name the
+Secret Service and `this machine's Secret Service` - `KEY_STORE_HERE`,
+which `db recover`'s lines use too - and `NO_SECRET_SERVICE` is `kludge:
+no Secret Service (start gnome-keyring); the store stays closed`):
 `KEYCHAIN_UNAVAILABLE` (`kludge: the store key is in the macOS
 Keychain, which is unavailable here (<why>); the store stays closed`,
 `<why>` = `no Keychain on this platform` / `keychain locked` / `access

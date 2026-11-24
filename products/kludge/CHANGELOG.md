@@ -6,6 +6,25 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [8.10.0] — 2026-11-24
+
+Upgrading: no protocol or data format change on macOS, where nothing behaves differently: `./scripts/install.sh --upgrade && kludge server restart`. On Linux this is the first release that opens its store: the key lives in the Secret Service. A Linux box on a release before 7.0 (such as 5.5.0, whose store is plain SQLite with no key anywhere) upgrades with `./scripts/install.sh --upgrade` or `--migrate` (what `klug migrate` runs), which takes the safe upgrade's first-upgrade path. Plan: klugutils `docs/plans/linux-wave-1.md`, Design 1 and 2.
+
+### Added
+
+- **Linux: the store key lives in the Secret Service** (gnome-keyring, KeePassXC, ...), under the Keychain item's names: service `dev.dhishumb.kludge`, account `db-key` (a scratch or overridden data dir: `db-key-<hash>`, as on macOS). It is minted for a missing or plaintext store, written, read back, and never written over a key that opens the store. The recovery key (`db-key.age`) works as on macOS. It uses `keyring` 3 over D-Bus, as Ply and Yoink do; building needs `pkg-config` and the D-Bus headers.
+- **No Secret Service is one line**: `kludge: no Secret Service (start gnome-keyring); the store stays closed`, exit 1. No key file is written, no store is created, and the store never opens without its key. Other Secret Service failures read `kludge: the store key is in the Secret Service, which is unavailable here (<why>); the store stays closed`. The missing / wrong key lines name `this machine's Secret Service` (`... has no key for it (account <a>)`, `... key does not open the store (account <a>)`).
+- **A locked keyring never blocks the server.** The server and headless callers (Pluck) give a Secret Service call 5 s and refuse with the existing `this build cannot read the store key without a prompt (account <a>); run in a terminal: kludge db unlock`. A terminal caller waits up to 120 s, so you can answer the keyring's unlock prompt.
+- **`install.sh` on Linux.** A fresh install writes the store key into the Secret Service first (`kludge db unlock --no-migrate`, read back). With no Secret Service it stops and installs nothing. An upgrade takes the macOS safe upgrade's steps, and code signing is skipped with one line. For a pre-7.0 plaintext store (5.5.0) those steps are: a dry run on a copy, the key minted into the Secret Service and read back, an encrypted backup `kludge.db.pre-8.10.0`, the plaintext kept as `kludge.db.rollback-6x` while the store is encrypted, the server started and checked, then the rollback copy dropped. On any failure the plaintext and the old binary go back. An encrypted store whose key the Secret Service does not hold stops at step 3 with nothing changed.
+- `kludge db unlock --no-migrate` with no store yet mints the key for the store the first start creates and creates no file: `unlocked: the key is ready for the new store (account <a>)`.
+- `scripts/secret-service-proof.sh` (Linux) proves all of this in a scratch HOME on a D-Bus session bus and a gnome-keyring of its own: the round trip, both kinds of no Secret Service, `--upgrade` and `--migrate` over a 5.5.0 store (a row left only in its write-ahead log included), a failed first upgrade undone byte for byte, and an unopenable store left alone.
+
+### Fixed
+
+- **Linux: a copy outlives its key.** On X11 a copy lives only while some process serves it. Every copy site dropped its clipboard handle at once, and with no clipboard manager (bare dwm) the copy vanished. The server, and a `--standalone` process, now hold one handle for their whole life.
+- `install.sh --migrate` no longer refuses a plaintext store because of its key's account. The store has no key yet: it is minted after the move, under the new folder's account.
+- Tests that failed on Linux: the thread audit (Linux cuts thread names to 15 bytes), the key handoff's closed-fd check (fd numbers are reused at once under parallel tests), Git bisect on git 2.56 (`<sha> is the first 'bad' commit`), a Git amend test in a HOME with no git identity, and an HTTP test that raced the tab's first tree load.
+
 ## [8.9.0] — 2026-11-24
 
 Upgrading: protocol 26 (`kludge http flows adopt` goes through the server), so restart the server after the install, as `./scripts/install.sh --upgrade && kludge server restart` does. No data format change: flows are the same `http/entries` rows as before. Plan `docs/plans/kludge-flows-section.md`; Pluck 3.37.0 reads the new verbs.

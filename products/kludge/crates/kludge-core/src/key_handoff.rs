@@ -145,6 +145,24 @@ mod tests {
         unsafe { libc::fcntl(fd, libc::F_GETFD) != -1 }
     }
 
+    /// `fd` moved to a high number, so "closed" can be checked by number:
+    /// fds are handed out lowest first and the tests run in parallel, so a
+    /// low one closed by the read is at once another test's file (seen on
+    /// Linux, 8.10.0).
+    fn high(fd: i32) -> i32 {
+        // SAFETY: getrlimit fills the struct; F_DUPFD_CLOEXEC and close act
+        // on an fd this test owns.
+        unsafe {
+            let mut lim: libc::rlimit = std::mem::zeroed();
+            assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim), 0);
+            let floor = (lim.rlim_cur.min(4096) * 3 / 4) as i32;
+            let h = libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, floor);
+            assert!(h >= floor, "dup {fd} to >= {floor}: {h}");
+            libc::close(fd);
+            h
+        }
+    }
+
     /// The key crosses the pipe, the fd is closed after the read, and it
     /// is in neither the command's argv nor its env.
     #[test]
@@ -174,9 +192,10 @@ mod tests {
         }));
         assert_eq!(key_fd_arg(&argv), Some(raw));
         // The daemon side: the key arrives and the fd is closed.
-        let got = read_key_fd(fd.into_raw_fd_for_test()).unwrap();
+        let r = high(fd.into_raw_fd_for_test());
+        let got = read_key_fd(r).unwrap();
         assert!(got.same_as(&key));
-        assert!(!is_open(raw), "the fd is closed after the read");
+        assert!(!is_open(r), "the fd is closed after the read");
     }
 
     #[test]
@@ -188,8 +207,9 @@ mod tests {
         let mut w = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(p[1]) });
         io::Write::write_all(&mut w, b"not hex").unwrap();
         drop(w);
-        assert!(read_key_fd(p[0]).is_err());
-        assert!(!is_open(p[0]));
+        let r = high(p[0]);
+        assert!(read_key_fd(r).is_err());
+        assert!(!is_open(r));
         assert_eq!(key_fd_arg(&["--key-fd".into(), "1".into()]), None);
         assert_eq!(key_fd_arg(&["--daemonize".into()]), None);
     }

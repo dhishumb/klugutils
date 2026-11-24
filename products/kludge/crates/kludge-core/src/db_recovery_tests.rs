@@ -270,7 +270,10 @@ fn recover_on_a_second_mac_keeps_the_rows() {
     let account = kludge_storage::key::account_for(&db2);
     assert_eq!(
         out.stdout,
-        format!("recovered: the store key is in this Mac's Keychain (account {account})\n")
+        format!(
+            "recovered: the store key is in {} (account {account})\n",
+            kludge_storage::key::KEY_STORE_HERE
+        )
     );
     assert_eq!(
         typed.prompts,
@@ -291,7 +294,10 @@ fn recover_on_a_second_mac_keeps_the_rows() {
     let out = run(&e2, "recover", &[], &mut Script::piped(&secret));
     assert_eq!(
         out.stdout,
-        "recovered: nothing to do, this Mac's Keychain key already opens the store\n"
+        format!(
+            "recovered: nothing to do, {} key already opens the store\n",
+            kludge_storage::key::KEY_STORE_HERE
+        )
     );
     assert_eq!(*mac2.sets.lock().unwrap(), 1);
     // The secret is in no output.
@@ -681,6 +687,52 @@ fn no_migrate_mints_the_key_and_leaves_the_store_plaintext() {
         out.stdout,
         format!("unlocked: this build reads the store key (account {account})\n")
     );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// 8.10.0: `--no-migrate` with no store yet mints the key (written, read
+/// back) and creates no file - Linux's installer proves the Secret Service
+/// keeps it before the first start. A second run reuses the item.
+#[test]
+fn no_migrate_without_a_store_mints_the_key_and_makes_no_file() {
+    let d = scratch("nomig-new");
+    let db = d.join("kludge.db");
+    let mac = Arc::new(Mac::default());
+    let account = kludge_storage::key::account_for(&db);
+    let out = run(
+        &env(&db, mac.clone(), None),
+        "unlock",
+        &["--no-migrate", "--json"],
+        &mut Script::piped(""),
+    );
+    assert_eq!(out.code(), 0, "{:?}", out.notes);
+    let v: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(v, serde_json::json!({"account": account, "changed": true}));
+    assert_eq!(*mac.sets.lock().unwrap(), 1);
+    assert!(mac.items.lock().unwrap().contains_key(&account));
+    let out = run(
+        &env(&db, mac.clone(), None),
+        "unlock",
+        &["--no-migrate"],
+        &mut Script::piped(""),
+    );
+    assert_eq!(out.stdout, format!("{KEY_READY_NEW} (account {account})\n"));
+    assert_eq!(*mac.sets.lock().unwrap(), 1, "the item is reused");
+    assert!(!db.exists(), "no store is created");
+    // No key store: the pinned line, exit 1, still no file.
+    let locked = Env {
+        provider: Arc::new(Locked),
+        ..env(&db, mac, None)
+    };
+    let out = run(&locked, "unlock", &["--no-migrate"], &mut Script::piped(""));
+    assert_eq!(
+        (out.code(), out.notes.clone()),
+        (
+            1,
+            vec![kludge_storage::key::key_needs_prompt_line(&account)]
+        )
+    );
+    assert!(!db.exists());
     let _ = std::fs::remove_dir_all(&d);
 }
 

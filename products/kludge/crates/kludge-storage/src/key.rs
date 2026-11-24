@@ -1,12 +1,14 @@
 //! The store's key (7.0): 32 random bytes per data dir, kept in the macOS
 //! Keychain as a generic password (service [`KEYCHAIN_SERVICE`], account
-//! [`keychain_account`]), handed to SQLCipher as a raw key
+//! [`keychain_account`]) - on Linux (8.10.0) in the Secret Service under
+//! the same service and account - handed to SQLCipher as a raw key
 //! (`PRAGMA key = "x'<64 hex>'"`, no passphrase KDF).
 //!
 //! Who supplies it is a [`KeyProvider`]:
 //!
-//! - **release builds**: the Keychain only ([`platform_provider`], which
-//!   `main` installs). `KLUDGE_TEST_DB_KEY` is ignored.
+//! - **release builds**: the Keychain (the Secret Service on Linux) only
+//!   ([`platform_provider`], which `main` installs). `KLUDGE_TEST_DB_KEY`
+//!   is ignored.
 //! - **debug builds**: `KLUDGE_TEST_DB_KEY=<64 hex>` when set (no
 //!   Keychain call at all), else the Keychain - except from a test binary
 //!   (an executable under `target/*/deps/`), which never reaches it.
@@ -18,7 +20,8 @@
 //!
 //! No Keychain (another platform, an SSH session, a locked keychain, a
 //! denied prompt) is one line ([`KEYCHAIN_UNAVAILABLE`]) and a closed
-//! store: never a plaintext fallback, never a key file.
+//! store: never a plaintext fallback, never a key file. On Linux, no
+//! Secret Service on the session bus is [`NO_SECRET_SERVICE`].
 //!
 //! A key is minted only for a missing store or a plaintext one about to
 //! be encrypted ([`mint`]); an encrypted store whose key is missing or
@@ -44,16 +47,47 @@ pub const TEST_DB_KEY_HEX: &str =
     "6b6c756467652074657374206b6579202d206e6f742061207365637265742121";
 
 /// No Keychain here: printed as is (`<why>` filled in), exit 1.
+#[cfg(not(target_os = "linux"))]
 pub const KEYCHAIN_UNAVAILABLE: &str = "kludge: the store key is in the macOS Keychain, which is unavailable here (<why>); the store stays closed";
+
+/// Linux (8.10.0): the Secret Service answered, but not with the key
+/// (`<why>`: `Secret Service locked`, `access denied`, ...): exit 1.
+#[cfg(target_os = "linux")]
+pub const KEYCHAIN_UNAVAILABLE: &str = "kludge: the store key is in the Secret Service, which is unavailable here (<why>); the store stays closed";
+
+/// Linux (8.10.0): nothing answers for `org.freedesktop.secrets` on the
+/// session bus (or there is no session bus): exit 1. Never a key file.
+pub const NO_SECRET_SERVICE: &str =
+    "kludge: no Secret Service (start gnome-keyring); the store stays closed";
+
+/// The [`KeyError`] reason behind [`NO_SECRET_SERVICE`].
+pub const NO_SECRET_SERVICE_WHY: &str = "no Secret Service";
+
+/// Where this platform keeps the key, as the refusal and recovery lines
+/// name it: `this Mac's Keychain`, on Linux `this machine's Secret
+/// Service`.
+#[cfg(not(target_os = "linux"))]
+pub const KEY_STORE_HERE: &str = "this Mac's Keychain";
+/// Where this platform keeps the key (Linux).
+#[cfg(target_os = "linux")]
+pub const KEY_STORE_HERE: &str = "this machine's Secret Service";
 
 /// A plaintext store while an older server holds it: exit 1.
 pub const OLDER_SERVER_RUNNING: &str = "kludge: the store needs a one-time encryption, but kludge server <old version> is still running; run: kludge server restart";
 
 /// An encrypted store and no Keychain item for its account: exit 1.
+#[cfg(not(target_os = "linux"))]
 pub const KEY_MISSING: &str = "kludge: the store is encrypted but this Mac's Keychain has no key for it (account <account>); restore it with: kludge db recover, or kludge db import <export>";
+/// An encrypted store and no Secret Service item for its account (Linux).
+#[cfg(target_os = "linux")]
+pub const KEY_MISSING: &str = "kludge: the store is encrypted but this machine's Secret Service has no key for it (account <account>); restore it with: kludge db recover, or kludge db import <export>";
 
 /// An encrypted store the Keychain item's key does not open: exit 1.
+#[cfg(not(target_os = "linux"))]
 pub const KEY_WRONG: &str = "kludge: this Mac's Keychain key does not open the store (account <account>); restore it with: kludge db recover, or kludge db import <export>";
+/// An encrypted store the Secret Service item's key does not open (Linux).
+#[cfg(target_os = "linux")]
+pub const KEY_WRONG: &str = "kludge: this machine's Secret Service key does not open the store (account <account>); restore it with: kludge db recover, or kludge db import <export>";
 
 /// 7.1: the Keychain item is there but this build may not read it without
 /// a prompt, and this process may not show one (the server, a headless
@@ -71,8 +105,12 @@ pub const NEEDS_PROMPT: &str = "the Keychain item needs a prompt";
 /// waits on a prompt.
 pub const HEADLESS_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// [`KEYCHAIN_UNAVAILABLE`] with its reason.
+/// [`KEYCHAIN_UNAVAILABLE`] with its reason ([`NO_SECRET_SERVICE`] for
+/// [`NO_SECRET_SERVICE_WHY`]).
 pub fn keychain_unavailable_line(why: &str) -> String {
+    if why == NO_SECRET_SERVICE_WHY {
+        return NO_SECRET_SERVICE.to_string();
+    }
     KEYCHAIN_UNAVAILABLE.replace("<why>", why)
 }
 
@@ -543,8 +581,8 @@ fn env_override() -> Option<Arc<dyn KeyProvider>> {
 }
 
 /// What the binary installs: debug builds take `KLUDGE_TEST_DB_KEY`
-/// first; then the macOS Keychain; elsewhere nothing (every open is
-/// [`KEYCHAIN_UNAVAILABLE`]).
+/// first; then the macOS Keychain; on Linux (8.10.0) the Secret Service;
+/// elsewhere nothing (every open is [`KEYCHAIN_UNAVAILABLE`]).
 pub fn platform_provider() -> Arc<dyn KeyProvider> {
     #[cfg(debug_assertions)]
     if let Some(p) = env_override() {
@@ -554,7 +592,11 @@ pub fn platform_provider() -> Arc<dyn KeyProvider> {
     {
         Arc::new(keychain::Keychain)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        Arc::new(secret_service::SecretService)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         Arc::new(Unavailable("no Keychain on this platform".into()))
     }
@@ -747,6 +789,154 @@ mod keychain {
 
         fn describe(&self, account: &str) -> String {
             format!("Keychain {KEYCHAIN_SERVICE}/{account}")
+        }
+    }
+}
+
+/// How long a Secret Service call may take when this process may prompt
+/// (`kludge db unlock` in a terminal): a locked collection waits on its
+/// unlock prompt, and the human needs time to answer it.
+pub const INTERACTIVE_BOUND: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// The reason of a `keyring` error text that means nothing answers for
+/// the Secret Service (no session bus, no `org.freedesktop.secrets` on
+/// it): [`NO_SECRET_SERVICE_WHY`]; anything else keeps its text. Pure, so
+/// it is tested on every platform.
+pub fn secret_service_reason(text: &str) -> String {
+    // libdbus's messages (what `keyring` shows: `DBus error: <message>`),
+    // and the error names in case a message carries one.
+    const UNREACHABLE: [&str; 14] = [
+        // ServiceUnknown: no `org.freedesktop.secrets` on the bus.
+        "org.freedesktop.secrets was not provided by any .service files",
+        // Activation found a service file but it did not start.
+        "Could not activate remote peer",
+        "Process org.freedesktop.secrets exited",
+        // No session bus.
+        "Failed to connect to socket",
+        "Unable to autolaunch",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "Could not parse server address",
+        "Connection refused",
+        "org.freedesktop.DBus.Error.ServiceUnknown",
+        "org.freedesktop.DBus.Error.NameHasNoOwner",
+        "org.freedesktop.DBus.Error.FileNotFound",
+        "org.freedesktop.DBus.Error.NoServer",
+        "org.freedesktop.DBus.Error.Spawn",
+        "org.freedesktop.DBus.Error.NotSupported",
+    ];
+    if UNREACHABLE.iter().any(|m| text.contains(m)) {
+        NO_SECRET_SERVICE_WHY.to_string()
+    } else {
+        format!("Secret Service: {text}")
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod secret_service {
+    //! The Secret Service provider (Linux, 8.10.0): `keyring` 3 over
+    //! D-Bus (`sync-secret-service`, as Ply and Yoink), service
+    //! [`KEYCHAIN_SERVICE`], the same account as the macOS item, the
+    //! value 64 hex digits, in the default collection (gnome-keyring's
+    //! `login`, unlocked at login by PAM). No Secret Service is
+    //! [`super::NO_SECRET_SERVICE`] and a closed store - never a key file.
+    //!
+    //! Every call runs on a `kludge-keyring` thread, bounded: a locked
+    //! collection makes the service show an unlock prompt and wait on it
+    //! (`dbus-secret-service` waits up to a year). With prompts off (the
+    //! server, a headless CLI caller) the bound is [`super::HEADLESS_BOUND`]
+    //! and running out, or a locked collection, is [`super::NEEDS_PROMPT`]
+    //! (`kludge db unlock` in a terminal answers it); with prompts on it is
+    //! [`super::INTERACTIVE_BOUND`].
+    use super::{DbKey, KEYCHAIN_SERVICE, KeyError, KeyProvider};
+
+    pub struct SecretService;
+
+    fn guard() -> Result<(), KeyError> {
+        #[cfg(debug_assertions)]
+        if super::in_test_binary() {
+            return Err(KeyError(
+                "a test binary never reaches the Secret Service".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// A `keyring` error as a [`KeyError`]: unreachable ->
+    /// [`super::NO_SECRET_SERVICE_WHY`]; locked or a dismissed prompt ->
+    /// [`super::NEEDS_PROMPT`] when this process may not prompt, else
+    /// `Secret Service locked`.
+    fn reason(e: keyring::Error, interactive: bool) -> KeyError {
+        match e {
+            keyring::Error::NoStorageAccess(_) if !interactive => {
+                KeyError(super::NEEDS_PROMPT.into())
+            }
+            keyring::Error::NoStorageAccess(_) => KeyError("Secret Service locked".into()),
+            keyring::Error::PlatformFailure(inner) => {
+                KeyError(super::secret_service_reason(&inner.to_string()))
+            }
+            keyring::Error::Ambiguous(items) => KeyError(format!(
+                "{} Secret Service items match this account; keep one",
+                items.len()
+            )),
+            e => KeyError(super::secret_service_reason(&e.to_string())),
+        }
+    }
+
+    fn call<T: Send + 'static>(
+        f: impl FnOnce() -> Result<T, keyring::Error> + Send + 'static,
+    ) -> Result<T, KeyError> {
+        let interactive = super::interaction_allowed();
+        let bound = if interactive {
+            super::INTERACTIVE_BOUND
+        } else {
+            super::HEADLESS_BOUND
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("kludge-keyring".into())
+            .spawn(move || {
+                let _ = tx.send(f());
+            })
+            .map_err(|e| KeyError(format!("no Secret Service thread: {e}")))?;
+        match rx.recv_timeout(bound) {
+            Ok(r) => r.map_err(|e| reason(e, interactive)),
+            Err(_) if interactive => Err(KeyError(format!(
+                "Secret Service: no answer within {} s (is its collection locked?)",
+                bound.as_secs()
+            ))),
+            Err(_) => Err(KeyError(super::NEEDS_PROMPT.into())),
+        }
+    }
+
+    fn entry(account: &str) -> Result<keyring::Entry, keyring::Error> {
+        keyring::Entry::new(KEYCHAIN_SERVICE, account)
+    }
+
+    impl KeyProvider for SecretService {
+        fn get(&self, account: &str) -> Result<Option<DbKey>, KeyError> {
+            guard()?;
+            let a = account.to_string();
+            let got = call(move || match entry(&a)?.get_password() {
+                Ok(s) => Ok(Some(super::Secret::new(s))),
+                Err(keyring::Error::NoEntry) => Ok(None),
+                Err(e) => Err(e),
+            })?;
+            match got {
+                None => Ok(None),
+                Some(hex) => DbKey::from_hex(hex.as_str())
+                    .map(Some)
+                    .ok_or_else(|| KeyError("the Secret Service item is not a 32-byte key".into())),
+            }
+        }
+
+        fn set(&self, account: &str, key: &DbKey) -> Result<(), KeyError> {
+            guard()?;
+            let (a, k) = (account.to_string(), key.clone());
+            call(move || entry(&a)?.set_password(k.hex().as_str()))
+        }
+
+        fn describe(&self, account: &str) -> String {
+            format!("Secret Service {KEYCHAIN_SERVICE}/{account}")
         }
     }
 }
@@ -960,6 +1150,7 @@ pub(crate) mod tests {
         assert!(p.sets.lock().unwrap().is_empty());
     }
 
+    #[cfg(not(target_os = "linux"))]
     #[test]
     fn the_pinned_lines_are_verbatim() {
         assert_eq!(
@@ -978,6 +1169,84 @@ pub(crate) mod tests {
             key_wrong_line("db-key-0123456789ab"),
             "kludge: this Mac's Keychain key does not open the store (account db-key-0123456789ab); restore it with: kludge db recover, or kludge db import <export>"
         );
+    }
+
+    /// Linux (8.10.0): the Secret Service's lines, and no Secret Service
+    /// at all is its own plain line.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_pinned_lines_are_verbatim() {
+        assert_eq!(
+            keychain_unavailable_line("Secret Service locked"),
+            "kludge: the store key is in the Secret Service, which is unavailable here (Secret Service locked); the store stays closed"
+        );
+        assert_eq!(
+            keychain_unavailable_line(NO_SECRET_SERVICE_WHY),
+            "kludge: no Secret Service (start gnome-keyring); the store stays closed"
+        );
+        assert_eq!(
+            older_server_line("5.5.0"),
+            "kludge: the store needs a one-time encryption, but kludge server 5.5.0 is still running; run: kludge server restart"
+        );
+        assert_eq!(
+            key_missing_line("db-key"),
+            "kludge: the store is encrypted but this machine's Secret Service has no key for it (account db-key); restore it with: kludge db recover, or kludge db import <export>"
+        );
+        assert_eq!(
+            key_wrong_line("db-key-0123456789ab"),
+            "kludge: this machine's Secret Service key does not open the store (account db-key-0123456789ab); restore it with: kludge db recover, or kludge db import <export>"
+        );
+        assert_eq!(
+            platform_provider_describe_for_tests("db-key"),
+            "Secret Service dev.dhishumb.kludge/db-key"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn platform_provider_describe_for_tests(account: &str) -> String {
+        secret_service::SecretService.describe(account)
+    }
+
+    /// What `keyring`'s D-Bus errors become: nothing answering is the one
+    /// plain reason, anything else keeps its text.
+    #[test]
+    fn an_unreachable_secret_service_is_its_own_reason() {
+        for text in [
+            // Seen on megabox (keyring 3.6.3, a bus with no Secret Service).
+            "DBus error: The name org.freedesktop.secrets was not provided by any .service files",
+            "DBus error: Unable to autolaunch a dbus-daemon without a $DISPLAY for X11",
+            "DBus error: Failed to connect to socket /run/user/1/bus: No such file or directory",
+            "DBus error: Failed to connect to socket /x: Connection refused",
+            "DBus error: Process org.freedesktop.secrets exited with status 1",
+            "x (org.freedesktop.DBus.Error.ServiceUnknown)",
+        ] {
+            assert_eq!(secret_service_reason(text), NO_SECRET_SERVICE_WHY, "{text}");
+        }
+        assert_eq!(
+            secret_service_reason("DBus error: Did not receive a reply"),
+            "Secret Service: DBus error: Did not receive a reply"
+        );
+        assert_eq!(
+            keychain_unavailable_line(&secret_service_reason(
+                "(org.freedesktop.DBus.Error.ServiceUnknown)"
+            )),
+            NO_SECRET_SERVICE
+        );
+    }
+
+    #[cfg(all(target_os = "linux", debug_assertions))]
+    #[test]
+    fn a_test_binary_never_reaches_the_secret_service() {
+        assert!(in_test_binary());
+        // The guard answers before any D-Bus call is made.
+        let e = secret_service::SecretService
+            .get("db-key-guard-test")
+            .unwrap_err();
+        assert!(e.0.contains("test binary"), "{e:?}");
+        let e = secret_service::SecretService
+            .set("db-key-guard-test", &DbKey::test_key())
+            .unwrap_err();
+        assert!(e.0.contains("test binary"), "{e:?}");
     }
 
     #[test]

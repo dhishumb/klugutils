@@ -46,9 +46,19 @@ age = { version = "0.11.5", default-features = false }
 rusqlite = { version = "0.41", features = ["bundled-sqlcipher", "backup"] }
 security-framework = { version = "3.7", features = ["OSX_10_15"] }
 
-# Elsewhere (the ubuntu CI) SQLCipher needs a crypto library: OpenSSL,
-# vendored (`openssl-src` joins Cargo.lock). Those targets have no
-# Keychain, so a release build there refuses to open a store; tests run
-# on the debug test key.
+# Elsewhere (Linux, the ubuntu CI) SQLCipher needs a crypto library:
+# OpenSSL, vendored (`openssl-src` joins Cargo.lock). Tests run on the
+# debug test key.
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 rusqlite = { version = "0.41", features = ["bundled-sqlcipher-vendored-openssl", "backup"] }
+
+# 8.10.0: on Linux the key lives in the Secret Service (gnome-keyring,
+# KeePassXC, ...) through `keyring` 3 over D-Bus, as Ply and Yoink keep
+# theirs - NEW DIRECT DEPENDENCY (with dbus-secret-service, dbus and
+# libdbus-sys, which links the system's libdbus-1; building needs its
+# headers and pkg-config). No crypto feature: the session is the plain
+# one, as Ply's and Yoink's (the secret crosses the user's own session
+# bus; docs/security.md). Other non-macOS targets have no provider, so a
+# release build there refuses to open a store.
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3", default-features = false, features = ["sync-secret-service"] }

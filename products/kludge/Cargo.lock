@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "aalpaca-gguf"
-version = "8.9.0"
+version = "8.10.0"
 dependencies = [
  "aalpaca-kernels-portable",
  "bytemuck",
@@ -14,7 +14,7 @@ dependencies = [
 
 [[package]]
 name = "aalpaca-kernels-metal"
-version = "8.9.0"
+version = "8.10.0"
 dependencies = [
  "objc2",
  "objc2-foundation",
@@ -23,7 +23,7 @@ dependencies = [
 
 [[package]]
 name = "aalpaca-kernels-portable"
-version = "8.9.0"
+version = "8.10.0"
 dependencies = [
  "bytemuck",
  "half",
@@ -32,7 +32,7 @@ dependencies = [
 
 [[package]]
 name = "aalpaca-lite"
-version = "8.9.0"
+version = "8.10.0"
 dependencies = [
  "aalpaca-gguf",
  "aalpaca-kernels-metal",
@@ -53,7 +53,7 @@ dependencies = [
 
 [[package]]
 name = "aalpaca-quant"
-version = "8.9.0"
+version = "8.10.0"
 dependencies = [
  "aalpaca-gguf",
  "aalpaca-kernels-portable",
@@ -65,14 +65,14 @@ dependencies = [
 
 [[package]]
 name = "aalpaca-sample"
-version = "8.9.0"
+version = "8.10.0"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "aalpaca-tensor"
-version = "8.9.0"
+version = "8.10.0"
 dependencies = [
  "aalpaca-kernels-portable",
  "bytemuck",
@@ -83,7 +83,7 @@ dependencies = [
 
 [[package]]
 name = "aalpaca-tokenize"
-version = "8.9.0"
+version = "8.10.0"
 dependencies = [
  "aalpaca-gguf",
  "regex",
@@ -1126,6 +1126,27 @@ name = "data-url"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be1e0bca6c3637f992fc1cc7cbc52a78c1ef6db076dbf1059c4323d6a2048376"
+
+[[package]]
+name = "dbus"
+version = "0.9.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3ab69f03cc8c4340c9c8e315114e1658e6775a9b16a04357973aa21cec22b32e"
+dependencies = [
+ "libc",
+ "libdbus-sys",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "dbus-secret-service"
+version = "4.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "708b509edf7889e53d7efb0ffadd994cc6c2345ccb62f55cfd6b0682165e4fa6"
+dependencies = [
+ "dbus",
+ "zeroize",
+]
 
 [[package]]
 name = "deltae"
@@ -2564,8 +2585,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "keyring"
+version = "3.6.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eebcc3aff044e5944a8fbaf69eb277d11986064cba30c468730e8b9909fb551c"
+dependencies = [
+ "dbus-secret-service",
+ "log",
+ "zeroize",
+]
+
+[[package]]
 name = "kludge-agent-azure-oauth"
-version = "8.9.0"
+version = "8.10.0"
 dependencies = [
  "kludge-agents",
  "kludge-config",
@@ -2578,7 +2610,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-agents"
-version = "8.9.0"
+version = "8.10.0"
 dependencies = [
  "aalpaca-lite",
  "fastembed",
@@ -2597,7 +2629,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-buffer"
-version = "8.9.0"
+version = "8.10.0"
 dependencies = [
  "crossterm",
  "edtui",
@@ -2617,7 +2649,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-config"
-version = "8.9.0"
+version = "8.10.0"
 dependencies = [
  "klug-paths",
  "serde",
@@ -2626,7 +2658,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-core"
-version = "8.9.0"
+version = "8.10.0"
 dependencies = [
  "age",
  "arboard",
@@ -2693,7 +2725,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-dap"
-version = "8.9.0"
+version = "8.10.0"
 dependencies = [
  "dirs 5.0.1",
  "kludge-log",
@@ -2708,7 +2740,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-ipc"
-version = "8.9.0"
+version = "8.10.0"
 dependencies = [
  "bincode",
  "crossterm",
@@ -2718,7 +2750,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-kg"
-version = "8.9.0"
+version = "8.10.0"
 dependencies = [
  "ignore",
  "kludge-config",
@@ -2732,11 +2764,11 @@ dependencies = [
 
 [[package]]
 name = "kludge-log"
-version = "8.9.0"
+version = "8.10.0"
 
 [[package]]
 name = "kludge-lsp"
-version = "8.9.0"
+version = "8.10.0"
 dependencies = [
  "async-lsp",
  "futures",
@@ -2749,7 +2781,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-oauth"
-version = "8.9.0"
+version = "8.10.0"
 dependencies = [
  "serde_json",
  "sha2 0.10.9",
@@ -2757,7 +2789,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-profiles"
-version = "8.9.0"
+version = "8.10.0"
 dependencies = [
  "regex",
  "serde",
@@ -2766,16 +2798,17 @@ dependencies = [
 
 [[package]]
 name = "kludge-sigv4"
-version = "8.9.0"
+version = "8.10.0"
 dependencies = [
  "sha2 0.10.9",
 ]
 
 [[package]]
 name = "kludge-storage"
-version = "8.9.0"
+version = "8.10.0"
 dependencies = [
  "age",
+ "keyring",
  "kludge-profiles",
  "klug-paths",
  "regex",
@@ -2788,7 +2821,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-tab-api"
-version = "8.9.0"
+version = "8.10.0"
 dependencies = [
  "crossterm",
  "kludge-config",
@@ -2800,7 +2833,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-tab-cloud"
-version = "8.9.0"
+version = "8.10.0"
 dependencies = [
  "arboard",
  "base64 0.22.1",
@@ -2823,7 +2856,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-tab-db"
-version = "8.9.0"
+version = "8.10.0"
 dependencies = [
  "crossterm",
  "kludge-agents",
@@ -2839,7 +2872,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-tab-editor"
-version = "8.9.0"
+version = "8.10.0"
 dependencies = [
  "arboard",
  "crossterm",
@@ -2862,7 +2895,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-tab-explorer"
-version = "8.9.0"
+version = "8.10.0"
 dependencies = [
  "arboard",
  "crossterm",
@@ -2882,7 +2915,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-tab-git"
-version = "8.9.0"
+version = "8.10.0"
 dependencies = [
  "aalpaca-lite",
  "arboard",
@@ -2904,7 +2937,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-tab-http"
-version = "8.9.0"
+version = "8.10.0"
 dependencies = [
  "arboard",
  "base64 0.22.1",
@@ -2935,7 +2968,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-tab-notes"
-version = "8.9.0"
+version = "8.10.0"
 dependencies = [
  "chrono",
  "crossterm",
@@ -2959,7 +2992,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-tab-settings"
-version = "8.9.0"
+version = "8.10.0"
 dependencies = [
  "arboard",
  "crossterm",
@@ -3036,6 +3069,15 @@ name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+
+[[package]]
+name = "libdbus-sys"
+version = "0.2.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "328c4789d42200f1eeec05bd86c9c13c7f091d2ba9a6ea35acdf51f31bc0f043"
+dependencies = [
+ "pkg-config",
+]
 
 [[package]]
 name = "libfuzzer-sys"

@@ -435,6 +435,56 @@ fn an_interrupted_migration_leaves_the_plaintext_and_retries() {
     cleanup(&db);
 }
 
+/// 8.10.0 (Linux): nothing answers for the Secret Service. A missing
+/// store is one plain line and no file at all; a plaintext one is left
+/// byte for byte. Never a key file, never a key minted.
+#[test]
+fn no_secret_service_is_one_line_and_creates_nothing() {
+    let gone = || FakeKeys {
+        fail_get: Some(crate::key::NO_SECRET_SERVICE_WHY.into()),
+        fail_set: Some(crate::key::NO_SECRET_SERVICE_WHY.into()),
+        ..Default::default()
+    };
+    let db = tmp_db("nosecretservice");
+    let dir = data_dir_of(&db);
+    let before: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    let fake = gone();
+    let e = prepare(&db, &fake, &no_server).err().unwrap();
+    assert_eq!(
+        e,
+        OpenRefusal::Pinned(crate::key::NO_SECRET_SERVICE.to_string())
+    );
+    assert_eq!(
+        crate::key::NO_SECRET_SERVICE,
+        "kludge: no Secret Service (start gnome-keyring); the store stays closed"
+    );
+    let after: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(before, after, "no file is created");
+    assert!(fake.sets.lock().unwrap().is_empty(), "never minted");
+    assert!(!db.exists());
+    plaintext_fixture(&db);
+    let bytes = std::fs::read(&db).unwrap();
+    let fake = gone();
+    let e = prepare(&db, &fake, &no_server).err().unwrap();
+    assert_eq!(
+        e,
+        OpenRefusal::Pinned(crate::key::NO_SECRET_SERVICE.to_string())
+    );
+    assert_eq!(
+        std::fs::read(&db).unwrap(),
+        bytes,
+        "the plaintext is untouched"
+    );
+    assert!(!sibling(&db, ".enc-tmp").exists());
+    cleanup(&db);
+}
+
 #[test]
 fn a_failing_key_provider_leaves_the_plaintext_untouched() {
     for fake in [
@@ -458,13 +508,14 @@ fn a_failing_key_provider_leaves_the_plaintext_untouched() {
         let OpenRefusal::Pinned(line) = &e else {
             panic!("{e:?}")
         };
-        assert!(
-            line.starts_with(
-                "kludge: the store key is in the macOS Keychain, which is unavailable here ("
-            ),
-            "{line}"
-        );
-        assert!(line.ends_with("); the store stays closed"), "{line}");
+        // macOS: "...in the macOS Keychain, which is unavailable here (";
+        // Linux: "...in the Secret Service, which is unavailable here (".
+        let (head, tail) = crate::key::KEYCHAIN_UNAVAILABLE
+            .split_once("<why>")
+            .unwrap();
+        assert!(line.starts_with(head), "{line}");
+        assert!(line.ends_with(tail), "{line}");
+        assert_eq!(tail, "); the store stays closed");
         assert_eq!(
             std::fs::read(&db).unwrap(),
             bytes,

@@ -100,7 +100,7 @@ one consistent interface:
 | TUI framework        | `ratatui` 0.30              |                                         |
 | Terminal backend     | `crossterm` 0.29            |                                         |
 | Error reporting      | `color-eyre` 0.6            |                                         |
-| Storage (KV + vec + text) | `rusqlite` 0.41 (`bundled-sqlcipher`: SQLCipher 4.19.0 / SQLite 3.53.4 over CommonCrypto on macOS, `bundled-sqlcipher-vendored-openssl` elsewhere) + `security-framework` 3.7 | All persistence: one encrypted file, `~/.kludge/kludge.db` (WAL; 7.0), keyed by a raw 32-byte key in the macOS Keychain (service `dev.dhishumb.kludge`, account `db-key`; any other data dir `db-key-<12 hex>`); a plaintext 6.x file is converted on the first open. KV tables are `tbl` values of one `kv(tbl, key, value)` table; see `crates/kludge-storage/CLAUDE.md` |
+| Storage (KV + vec + text) | `rusqlite` 0.41 (`bundled-sqlcipher`: SQLCipher 4.19.0 / SQLite 3.53.4 over CommonCrypto on macOS, `bundled-sqlcipher-vendored-openssl` elsewhere) + `security-framework` 3.7 | All persistence: one encrypted file, `~/.kludge/kludge.db` (WAL; 7.0), keyed by a raw 32-byte key in the macOS Keychain (service `dev.dhishumb.kludge`, account `db-key`; any other data dir `db-key-<12 hex>`) - on Linux (8.10.0) the Secret Service under the same names, through `keyring` 3 (`sync-secret-service`, as Ply and Yoink); a plaintext 6.x (or older: Linux's 5.5.0) file is converted on the first open. KV tables are `tbl` values of one `kv(tbl, key, value)` table; see `crates/kludge-storage/CLAUDE.md` |
 | Vector search        | `sqlite-vec` 0.1.10-alpha.4, **vendored** in `vendor/sqlite-vec` | One `vec0` table per vector table (`distance_metric=cosine`, exact KNN). Vendored because the crates.io package misses two of its C files; built with DiskANN / rescore off |
 | Full-text search     | SQLite FTS5 (in the bundled SQLite) | `fts_notes` (Notes `/`, the DB view's `/` on `notes/items`), `fts_http_history` (HTTP history `/`, bodies included), `fts_kg_symbols` (the code index's symbols); kept in step by the store itself. `fts_kg_chunks` (the code chunks' text, the full-text half of the hybrid search) is fed by the index run, dropped with its vector by the store |
 | HTTP                 | `reqwest` 0.12 (rustls)     | HTTP client tab + ollama / openai-compat / azure-oauth chat + embeddings |
@@ -119,7 +119,7 @@ one consistent interface:
 | DAP client           | hand-rolled (`kludge-dap`)  | Same `Content-Length:` framing as LSP, but JSON-RPC-style messages with `type:` discriminator |
 | Inline pty terminal  | `portable-pty` 0.9 + `vt100` 0.16 + `tui-term` 0.3 | Backtick-toggle terminal in chat slot |
 | Diff rendering       | `similar` 2                 | `!apply` step previews                  |
-| Clipboard            | `arboard` 3                 | Files-tab `Y` copy-path                  |
+| Clipboard            | `arboard` 3                 | Every copy (vim yanks, `Y`, the tabs' copies). On Linux the server holds one handle for its life (`clipboard_hold.rs`, 8.10.0) so an X11 copy outlives its handle |
 | Repo walker          | `ignore` 0.4                | gitignore-aware walk for `!index`       |
 | Hashing              | `sha2` 0.10 (+ `md-5` 0.10) | Chunk-id derivation + note-id derivation; `md-5` is the HTTP tab's Digest / NTLM MD5 - MD4 is in-crate |
 | Recovery key         | `age` 0.11.5 (no default features) | 7.1: the store key sealed to the user's X25519 recovery recipient (`db-key.age`), opened by `kludge db recover`; kludge-storage `recovery.rs` |
@@ -431,7 +431,11 @@ on the view.
   plaintext store, never over an encrypted one. Anything that copies
   the database (`VACUUM`, an export) produces an encrypted file.
   Creating, importing or trusting a certificate, and any real-Keychain
-  run (`scripts/keychain-proof.sh`), need the owner's OK.
+  run (`scripts/keychain-proof.sh`), need the owner's OK. On Linux the
+  provider is the Secret Service (`key::secret_service`), refused inside
+  a test binary like the Keychain; `scripts/secret-service-proof.sh`
+  proves it on a D-Bus bus and gnome-keyring of its own, never the
+  user's.
 - **Split shared state from view state.** `ChatPane` holds the
   conversation; `ChatView` holds the half-typed input, the scroll
   position and the context queued for the turn this session is about to

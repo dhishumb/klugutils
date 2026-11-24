@@ -8836,6 +8836,9 @@ mod diet_tests {
                     && !n.starts_with("kludge-")
                     && !n.starts_with("tokio-")
                     && !n.contains("thread_audit_child")
+                    // Linux cuts a thread's name to 15 bytes: the child's
+                    // test thread is `app::diet_tests` there.
+                    && !"app::diet_tests::thread_audit_child".starts_with(**n)
             })
             .collect();
         assert!(
@@ -12687,6 +12690,15 @@ mod git_status_key_tests {
         if git(&dir, &["init", "-q", "-b", "main"]).is_none() {
             eprintln!("skipped: no git");
             return None;
+        }
+        // The tab's own commits (an amend) read the repo's config: a HOME
+        // with no git identity (a scratch one, 8.10.0) must not fail them.
+        for (k, v) in [
+            ("user.name", "t"),
+            ("user.email", "t@t"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git(&dir, &["config", k, v])?;
         }
         std::fs::write(dir.join("a.txt"), "a\n").unwrap();
         std::fs::write(dir.join("b.txt"), "b\n").unwrap();

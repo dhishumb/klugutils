@@ -93,8 +93,8 @@ with `F4`; see [search.md](docs/guides/search.md).
 
 ## Install and upgrade
 
-kludge builds on macOS and Linux (macOS is the tested one). You need `git`,
-`bash` and a Rust toolchain (stable, 1.89 or later; install it with
+kludge builds and runs on macOS and Linux (see [Linux](#linux) below).
+You need `git`, `bash` and a Rust toolchain (stable, 1.89 or later; install it with
 [rustup](https://rustup.rs)). `ollama`, `gh`, `rg` and language servers
 are optional and found on `$PATH`; the bundled embedding model needs no
 server (`kludge fetch-models`).
@@ -154,7 +154,7 @@ Confirm:
 
 ```sh
 kludge --version
-# → kludge 8.9.0
+# → kludge 8.10.0
 ```
 
 For a guided first-run setup (profile name, embedding backend,
@@ -177,7 +177,7 @@ overwrite (the previous text stays in the document's history).
 ```sh
 git clone https://github.com/dhishumb/klugutils
 cd klugutils
-git checkout kludge-v8.9.0   # optional — pin to the latest tagged release
+git checkout kludge-v8.10.0   # optional — pin to the latest tagged release
 cd products/kludge
 ./scripts/install.sh          # builds release + installs to ~/.local/bin (kludge, and kl -> kludge)
 ```
@@ -190,7 +190,7 @@ If you'd rather run without installing:
 
 ```sh
 cargo run --release           # builds + launches
-./target/release/kludge --version   # → kludge 8.9.0
+./target/release/kludge --version   # → kludge 8.10.0
 ```
 
 The script always builds the checkout it runs from (`cargo build
@@ -231,6 +231,42 @@ manual rebuild. The server also checks daily for a newer tag
 
 `kludge init` is a first-run wizard; `INSTALL.md` covers restricted
 networks.
+
+### Linux
+
+Since 8.10.0 kludge runs on Linux (tested on Arch, X11 with dwm) the way
+it runs on a Mac: `./scripts/install.sh` builds and puts `kludge` and
+`kl` in `~/.local/bin`, and the server starts itself on the first
+`kludge` (no systemd unit needed).
+
+- **The store key lives in the Secret Service**, under the same names as
+  the macOS Keychain item: service `dev.dhishumb.kludge`, account
+  `db-key`. Any Secret Service works; gnome-keyring is the usual one
+  (`gnome-keyring-daemon --components=secrets`, unlocked at login by PAM:
+  `pam_gnome_keyring` in your display manager's PAM file). Check it with
+  `secret-tool search service dev.dhishumb.kludge`.
+- **With no Secret Service** kludge says
+  `kludge: no Secret Service (start gnome-keyring); the store stays closed`
+  and exits 1. It never writes a key file and never opens the store
+  without its key. A fresh install writes the key first and stops, with
+  nothing installed, when it cannot.
+- **A locked keyring**: a terminal `kludge` may ask for its password; the
+  server and headless callers (Pluck) never wait on that prompt and say
+  `run in a terminal: kludge db unlock`.
+- **Upgrading from a release before 7.0** (for example 5.5.0, whose
+  store is not encrypted): `./scripts/install.sh --upgrade` (or
+  `--migrate`, which `klug migrate` runs) takes the safe upgrade's steps.
+  It does a dry run on a copy, makes the key in the Secret Service and
+  reads it back, and writes an encrypted backup (`kludge.db.pre-<version>`).
+  Then it encrypts the store, keeping the plaintext as
+  `kludge.db.rollback-6x` until the new server answers. On any failure the
+  plaintext and the old binary go back.
+- **The clipboard**: copies are served by the kludge server for as long
+  as it runs, so they survive on a bare X11 window manager with no
+  clipboard manager. The server needs `DISPLAY` (it inherits the first
+  terminal's).
+- **Build dependencies**: a C compiler, `pkg-config` and the D-Bus
+  headers (`dbus` on Arch, `libdbus-1-dev` on Debian and Ubuntu).
 
 ## A short tour
 

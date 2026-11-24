@@ -1196,6 +1196,11 @@ pub fn serve() -> color_eyre::Result<()> {
     restrict_socket(&sock_path)?;
 
     let services = startup_services()?;
+    // 8.10.0 (Linux): one clipboard handle for the server's life, so a
+    // copy made in any session outlives its handle on X11.
+    if let Err(e) = crate::clipboard_hold::hold() {
+        eprintln!("kludge server: no clipboard ({e}); copies need a display");
+    }
     // 7.1: a plaintext copy an unfinished upgrade kept is never removed
     // silently; the log names it and the command that removes it.
     if let Some(line) =

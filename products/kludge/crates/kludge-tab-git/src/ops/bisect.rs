@@ -56,7 +56,8 @@ pub fn mark_argv(verb: &str) -> Vec<String> {
 
 /// `(steps, first bad)` from git's bisect chatter: `Bisecting: 3
 /// revisions left to test after this (roughly 2 steps)` / `<sha> is
-/// the first bad commit`.
+/// the first bad commit` (git 2.56 quotes the term: `<sha> is the first
+/// 'bad' commit`).
 pub fn parse_output(out: &str) -> (Option<u32>, Option<String>) {
     let mut steps = None;
     let mut first_bad = None;
@@ -67,7 +68,10 @@ pub fn parse_output(out: &str) -> (Option<u32>, Option<String>) {
                 .next()
                 .and_then(|n| n.parse().ok());
         }
-        if let Some(sha) = l.strip_suffix(" is the first bad commit") {
+        if let Some(sha) = l
+            .strip_suffix(" is the first bad commit")
+            .or_else(|| l.strip_suffix(" is the first 'bad' commit"))
+        {
             first_bad = Some(sha.trim().chars().take(8).collect());
         }
     }
@@ -129,6 +133,9 @@ mod tests {
         );
         assert_eq!((s, b.as_deref()), (Some(2), None));
         let (_, b) = parse_output("0123456789abcdef is the first bad commit\ncommit ...\n");
+        assert_eq!(b.as_deref(), Some("01234567"));
+        // git 2.56 quotes the term.
+        let (_, b) = parse_output("0123456789abcdef is the first 'bad' commit\ncommit ...\n");
         assert_eq!(b.as_deref(), Some("01234567"));
         let st = State {
             testing: Some("abc1234".into()),

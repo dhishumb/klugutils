@@ -50,7 +50,8 @@ pub(crate) const UNLOCK_USAGE: &str = "kludge db unlock [--dry-run|--no-migrate|
      item only after that, and the server never waits on a prompt. A\n\
      plaintext store is encrypted, as by any opener. --dry-run: no Keychain;\n\
      migrate a copy and say what the real migration will do. --no-migrate:\n\
-     the key only (minted for a plaintext store), never a migration.\n\
+     the key only (minted for a plaintext store or none yet), never a\n\
+     migration. On Linux the key is in the Secret Service.\n\
      --keep-rollback: migrate, keeping the plaintext as kludge.db.rollback-6x.\n\
      --drop-rollback: remove that copy and the lance.bak-* dirs.";
 
@@ -234,6 +235,10 @@ fn backup(env: &Env, tag: &str, keep: usize, json: bool) -> Out {
 pub(crate) const KEY_READY: &str =
     "unlocked: the key is ready; the store is encrypted when the new server starts";
 
+/// The line `--no-migrate` prints with no store yet (8.10.0), before the
+/// account.
+pub(crate) const KEY_READY_NEW: &str = "unlocked: the key is ready for the new store";
+
 /// `db unlock` (the opener path), `--no-migrate` (the key only) and
 /// `--keep-rollback` (the migration keeping the plaintext aside): the key
 /// proved to open the store. `changed`: this run converted a plaintext
@@ -244,6 +249,21 @@ fn unlock(env: &Env, mode: UnlockMode, json: bool) -> Out {
     };
     let account = kludge_storage::key::account_for(&env.db);
     let state = match file_state(&env.db) {
+        // 8.10.0: the key only, for the store the first start creates -
+        // written and read back now (Linux's installer: a Secret Service
+        // that cannot keep it fails the install, not the first start).
+        Ok(FileState::Missing) if mode == UnlockMode::NoMigrate => {
+            let p = &*env.provider;
+            let had = matches!(p.get(&account), Ok(Some(_)));
+            return match kludge_storage::key::mint(p, &account) {
+                Ok(_) => Out::data(
+                    json,
+                    serde_json::json!({"account": account, "changed": !had}),
+                    format!("{KEY_READY_NEW} (account {account})\n"),
+                ),
+                Err(e) => Out::failure(kludge_storage::key::refusal_line(&e, &account)),
+            };
+        }
         Ok(FileState::Missing) => {
             return Out::data(
                 json,
@@ -362,13 +382,15 @@ fn recover(env: &Env, json: bool, input: &mut dyn PassInput) -> Out {
     };
     match recovery::recover(&env.db, &secret, &*env.provider) {
         Ok(r) => {
+            // "this Mac's Keychain"; on Linux "this machine's Secret Service".
+            let here = kludge_storage::key::KEY_STORE_HERE;
             let text = if r.changed {
                 format!(
-                    "recovered: the store key is in this Mac's Keychain (account {})\n",
+                    "recovered: the store key is in {here} (account {})\n",
                     r.account
                 )
             } else {
-                "recovered: nothing to do, this Mac's Keychain key already opens the store\n".into()
+                format!("recovered: nothing to do, {here} key already opens the store\n")
             };
             Out::data(
                 json,

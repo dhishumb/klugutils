@@ -171,11 +171,30 @@ started the daemon. Nothing calls `env_clear`.
 No kludge code calls the Keychain (`security`), `pbcopy`, `osascript`
 or a notification API.
 
+### D-Bus: the Secret Service (Linux, 8.10.0)
+
+| what | where to | when | what it carries | user asked? |
+| --- | --- | --- | --- | --- |
+| The store key, read | `org.freedesktop.secrets` on the user's session bus (`keyring` 3, `dbus-secret-service`; gnome-keyring, KeePassXC...) - a search for service `dev.dhishumb.kludge` + the account, then the item's secret | every opener (the CLI, `server start`, which hands the key to the daemon over `--key-fd`); the daemon only when it was not handed one | the 64-hex key back, over the **plain** session (no DH transport encryption: the user's own bus, as Ply and Yoink; any process of the same uid on that bus can ask the service anyway) | auto |
+| The store key, written | the same; a new item in the default collection (`login`), label `<account>@dev.dhishumb.kludge:default (keyring v3.6.3)` | a missing store's first open, a plaintext store's migration, `db unlock --no-migrate` (the installer), `db recover`, `db import` - never over an item whose key opens the store | the key, then read back and compared | auto / yes |
+
+Every call runs on a `kludge-keyring` thread, bounded: 5 s for the server
+and headless callers (a locked collection is `KEY_NEEDS_PROMPT`: no
+unlock prompt is ever waited on there), 120 s for a terminal caller, who
+may answer the keyring's unlock prompt. A test binary never reaches the
+Secret Service (`a_test_binary_never_reaches_the_secret_service`). No
+Secret Service is one line, `kludge: no Secret Service (start
+gnome-keyring); the store stays closed`, exit 1: never a key file.
+
 ### Clipboard
 
 All copies use `arboard` in the process that owns the session - the
 server on the user's own machine (the socket is local). No OSC 52, no
-client-side copy.
+client-side copy. On Linux (8.10.0) the server (and a `--standalone`
+process) holds one clipboard handle for its whole life, so on X11 it
+keeps serving the last copy - a revealed secret included - until another
+program takes the selection or the server stops, as macOS's pasteboard
+keeps it until replaced (`clipboard_hold.rs`).
 
 | what | when |
 | --- | --- |
@@ -287,7 +306,11 @@ are created `0600` (and every file and directory is tightened on the server's st
     and FTS within 25% of plaintext.
   - sqlite-vec is compiled against the SQLCipher header.
 - **The key.** 32 random bytes in a Keychain generic password: service
-  `dev.dhishumb.kludge`, account `db-key` for `~/.kludge`.
+  `dev.dhishumb.kludge`, account `db-key` for `~/.kludge`. On Linux
+  (8.10.0) the same service and account in the Secret Service (see "D-Bus"
+  above); no Secret Service prints `kludge: no Secret Service (start
+  gnome-keyring); the store stays closed`, a locked one
+  `KEY_NEEDS_PROMPT` for the server and headless callers.
   - Any other data dir (`KLUDGE_DB_PATH`, an isolated daemon, a scratch
     run) uses `db-key-<first 12 hex of sha256(canonical dir)>`, so a
     scratch run can never touch the real item.

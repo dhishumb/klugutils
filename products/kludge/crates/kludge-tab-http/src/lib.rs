@@ -10232,9 +10232,16 @@ mod poll_tests {
             vars: vec![crate::import::kv("TENANT", "t-coll", true)],
             ..Collection::default()
         });
+        t.expanded.push(true);
+        // Stored too: the tab's first tree load (from the empty store) may
+        // land in a later poll and replace what was pushed (seen on Linux,
+        // 8.10.0); a load that read the store before this write is stale
+        // and read again.
+        t.save_collection(t.collections.len() - 1).unwrap();
         t.profile_changed("dev");
         settle_envs(&mut t);
-        let col = Some(t.collections.len() - 1);
+        let col = t.collections.iter().position(|c| c.name == "api");
+        assert!(col.is_some(), "the collection is there");
         let map = t.vars_map_for(col, "");
         assert_eq!(map.get("HOST").map(String::as_str), Some("shared.example"));
         assert_eq!(map.get("TENANT").map(String::as_str), Some("t-coll"));

@@ -6,6 +6,7 @@ mod chat;
 mod cli_help;
 mod cli_out;
 mod client;
+mod clipboard_hold;
 #[cfg(feature = "tab-cloud")]
 mod cloud_cmd;
 mod completions;
@@ -395,6 +396,9 @@ fn run_standalone() -> color_eyre::Result<()> {
     // (legacy import + defaults), then `Services`. The picker settings
     // are handed over in-process — there is no Welcome to carry them.
     let services: Arc<app::Services> = server::startup_services()?;
+    // 8.10.0: a copy outlives its handle on X11 (silent: no display just
+    // means copies fail where they are made).
+    let _ = clipboard_hold::hold();
     let picker = build_picker(&services.config().explorer.image_protocol);
     // Standalone mode: the session's context *is* the process
     // environment. Under the daemon each client reports its own.
