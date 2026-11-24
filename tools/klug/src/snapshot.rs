@@ -579,8 +579,24 @@ fn rotated_out<'a>(
         .find(|n| !was.contains_key(n) && pre_upgrade_stem(n) == Some(stem))
 }
 
+/// `name` is gone because an upgrading installer kept it aside as
+/// `<name>.pre-<version>` (the format moved on: Yoink 2.0.0 keeps 1.x's
+/// `vault.yoink` as `vault.yoink.pre-2.0.0`): that copy is new next to it.
+fn kept_aside<'a>(
+    name: &str,
+    was: &BTreeMap<&str, &DirItem>,
+    now: &BTreeMap<&'a str, &DirItem>,
+) -> Option<&'a str> {
+    now.keys()
+        .copied()
+        .find(|n| !was.contains_key(n) && pre_upgrade_stem(n) == Some(name))
+}
+
 /// `moved`: `now` is the same thing at its new place; a tighter mode there
-/// is expected (klug copies recovery.pub with mode 600).
+/// is expected (klug copies recovery.pub with mode 600). `relaxed`: klug
+/// ran this tenant's installer since the snapshot, so a folder or file it
+/// tightened (0755 -> 0700, 0644 -> 0600: no permission added) and a file
+/// it kept aside as `<name>.pre-<version>` are expected too.
 fn changes(before: &Entry, now: &Entry, relaxed: bool, moved: bool) -> (Vec<String>, Vec<String>) {
     let mut fails: Vec<String> = Vec::new();
     let mut expect: Vec<String> = Vec::new();
@@ -784,6 +800,8 @@ fn changes(before: &Entry, now: &Entry, relaxed: bool, moved: bool) -> (Vec<Stri
                 let what = format!("mode {} -> {}", opt(m0), opt(m1));
                 if moved && tighter(m0, m1) {
                     expect.push(what);
+                } else if relaxed && tighter(m0, m1) {
+                    expect.push(format!("{what} (tightened by its installer)"));
                 } else {
                     fails.push(what);
                 }
@@ -792,17 +810,26 @@ fn changes(before: &Entry, now: &Entry, relaxed: bool, moved: bool) -> (Vec<Stri
             let was: BTreeMap<&str, &DirItem> = i0.iter().map(|i| (i.name.as_str(), i)).collect();
             for (n, a) in &was {
                 match now.get(n) {
-                    None => match rotated_out(n, &was, &now) {
-                        Some(newer) => expect.push(format!(
+                    None => match (rotated_out(n, &was, &now), kept_aside(n, &was, &now)) {
+                        (Some(newer), _) => expect.push(format!(
                             "{n} is gone (its installer rotated it out for {newer}; it is in the backup)"
                         )),
-                        None => fails.push(format!("{n} is gone")),
+                        (None, Some(kept)) if relaxed => expect.push(format!(
+                            "{n} is gone (its installer kept it as {kept})"
+                        )),
+                        _ => fails.push(format!("{n} is gone")),
                     },
                     Some(b) => {
                         if a.kind != b.kind {
                             fails.push(format!("{n} was a {}, now a {}", a.kind, b.kind));
                         } else if a.mode != b.mode {
-                            fails.push(format!("{n} mode {} -> {}", a.mode, b.mode));
+                            let what = format!("{n} mode {} -> {}", a.mode, b.mode);
+                            let (m0, m1) = (Some(a.mode.clone()), Some(b.mode.clone()));
+                            if relaxed && tighter(&m0, &m1) {
+                                expect.push(format!("{what} (tightened by its installer)"));
+                            } else {
+                                fails.push(what);
+                            }
                         } else if a.size != b.size {
                             expect.push(format!(
                                 "{n} size {} -> {}",
@@ -997,5 +1024,94 @@ mod tests {
         let after = [item("state.db"), item("state.db.pre-3.10.0")];
         let now: BTreeMap<&str, &DirItem> = after.iter().map(|i| (i.name.as_str(), i)).collect();
         assert_eq!(rotated_out("state.db.pre-3.9.0", &was, &now), None);
+    }
+
+    fn file(name: &str, mode: &str) -> DirItem {
+        DirItem {
+            mode: mode.to_string(),
+            ..item(name)
+        }
+    }
+
+    fn dir(mode: &str, items: Vec<DirItem>) -> Entry {
+        Entry::Dir {
+            tenant: "yoink".to_string(),
+            path: "$KLUG_HOME/data/yoink".to_string(),
+            exists: true,
+            mode: Some(mode.to_string()),
+            items,
+        }
+    }
+
+    /// Yoink 2.0.0 through `klug update`: 1.x's vault.yoink kept as
+    /// vault.yoink.pre-2.0.0, the folder 0755 -> 0700 and the .bak 0644 ->
+    /// 0600. Expected when klug ran the installer; failures otherwise, and
+    /// a loosened mode or a plain loss fails either way.
+    #[test]
+    fn an_upgrade_that_keeps_the_old_format_aside_and_tightens_modes_is_expected() {
+        let before = dir(
+            "0755",
+            vec![
+                file("vault.yoink", "644"),
+                file("vault.yoink.bak", "644"),
+                file("notes.txt", "644"),
+            ],
+        );
+        let after = dir(
+            "0700",
+            vec![
+                file("vault.db", "600"),
+                file("vault.key", "600"),
+                file("vault.yoink.pre-2.0.0", "600"),
+                file("vault.yoink.bak", "600"),
+                file("notes.txt", "644"),
+            ],
+        );
+        let (fails, expect) = changes(&before, &after, true, false);
+        assert!(fails.is_empty(), "{fails:?}");
+        assert!(expect.contains(&"mode 0755 -> 0700 (tightened by its installer)".to_string()));
+        assert!(expect.contains(
+            &"vault.yoink is gone (its installer kept it as vault.yoink.pre-2.0.0)".to_string()
+        ));
+        assert!(
+            expect.contains(
+                &"vault.yoink.bak mode 644 -> 600 (tightened by its installer)".to_string()
+            )
+        );
+        // klug did not install it: the same changes fail.
+        let (fails, _) = changes(&before, &after, false, false);
+        assert_eq!(fails.len(), 3, "{fails:?}");
+        // A loosened mode, and a file gone with no copy kept, fail anyway.
+        let worse = dir(
+            "0777",
+            vec![
+                file("vault.yoink.pre-2.0.0", "600"),
+                file("vault.yoink.bak", "666"),
+            ],
+        );
+        let (fails, _) = changes(&before, &worse, true, false);
+        assert!(
+            fails.contains(&"mode 0755 -> 0777".to_string()),
+            "{fails:?}"
+        );
+        assert!(
+            fails.contains(&"vault.yoink.bak mode 644 -> 666".to_string()),
+            "{fails:?}"
+        );
+        assert!(
+            fails.contains(&"notes.txt is gone".to_string()),
+            "{fails:?}"
+        );
+        // A .pre-<version> copy that was already there explains nothing.
+        let was_kept = dir(
+            "0755",
+            vec![
+                file("vault.yoink", "644"),
+                file("vault.yoink.pre-2.0.0", "600"),
+            ],
+        );
+        let lost = dir("0755", vec![file("vault.yoink.pre-2.0.0", "600")]);
+        let (fails, _) = changes(&was_kept, &lost, true, false);
+        assert_eq!(fails, ["vault.yoink is gone"]);
     }
 }
