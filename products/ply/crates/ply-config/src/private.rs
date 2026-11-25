@@ -49,6 +49,24 @@ pub fn append(path: &Path) -> std::io::Result<std::fs::File> {
     Ok(f)
 }
 
+/// Open `path` for reading and writing in place (created empty if
+/// missing, never truncated), as a 0600 file in a 0700 directory: a
+/// small file several processes share under a lock.
+pub fn open_rw(path: &Path) -> std::io::Result<std::fs::File> {
+    if let Some(dir) = path.parent() {
+        create_dir(dir)?;
+    }
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path)?;
+    f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    Ok(f)
+}
+
 /// Clear the group and other bits on everything under `root`, `root`
 /// included. Symlinks are left alone and never followed: a config.toml
 /// linked from a dotfiles repo is that repo's business.
@@ -163,6 +181,22 @@ mod tests {
         assert_eq!(mode(&root.join("last_session")), 0o600);
         drop(append(&root.join("ai_history/s.jsonl")).unwrap());
         assert_eq!(mode(&root.join("ai_history/s.jsonl")), 0o600);
+        // A shared file opened in place keeps what it holds.
+        write(&root.join("open_windows"), "1 a\n").unwrap();
+        std::fs::set_permissions(
+            root.join("open_windows"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        drop(open_rw(&root.join("open_windows")).unwrap());
+        assert_eq!(mode(&root.join("open_windows")), 0o600);
+        assert_eq!(
+            std::fs::read_to_string(root.join("open_windows")).unwrap(),
+            "1 a\n"
+        );
+        drop(open_rw(&root.join("run2/attach.lock")).unwrap());
+        assert_eq!(mode(&root.join("run2")), 0o700);
+        assert_eq!(mode(&root.join("run2/attach.lock")), 0o600);
 
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_file(&outside);

@@ -6,6 +6,36 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [3.14.2] — 2026-11-24
+
+After a restart, each window comes back on its own session.
+
+### Fixed
+
+- **Two windows no longer open on one session after a restart.** macOS
+  reopens every Plyterm window when you log back in, each one a bare
+  `ply` in the same second, and a bare `ply` opened the last session you
+  used whatever was already on it. So both windows attached to the same
+  session (`ply ls`: `claude-dev (2 clients, sized to the smallest
+  (214×52))`), the big window drew the terminal on half the screen,
+  because plyd sizes a shared session to its smallest window, and the
+  other sessions stayed closed. Now a bare `ply` opens the last session
+  only when no window is on it. Otherwise it opens a session that had a
+  window when the Mac went down and has none now, most recent first;
+  else the most recently used session with no window; else a new one
+  (`default`, else `default-2`, …), never half of a shared one. Windows
+  starting together take turns (a lock beside plyd's socket,
+  `run/attach.lock`, held from asking plyd what is open until plyd has
+  counted the attach), so two can't both find the same session free.
+  Which sessions had a window is kept in `open_windows` in ply's folder
+  (0600): a window writes its line when it attaches and removes it when
+  you close it or quit it; a logout, restart or shutdown (told apart by
+  the quit's Apple Event), a kill, or `restart now` leaves it.
+  `ply attach <name>` and `$PLY_SESSION` attach where they say, window
+  or not, so sharing a session on purpose still works; a window
+  following its daemon onto a new build stays on its session the same
+  way.
+
 ## [3.14.1] — 2026-11-24
 
 A window never stays on an older build than its daemon.

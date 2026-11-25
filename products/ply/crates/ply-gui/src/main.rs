@@ -12,6 +12,7 @@ mod image_pipeline;
 mod input_map;
 mod keymap;
 mod macos;
+mod open_windows;
 mod osc52;
 mod palette;
 mod quad;
@@ -90,7 +91,7 @@ fn main() -> Result<()> {
         Some("__keep") => std::process::exit(cli::keep(&args[2..])?),
         Some("attach") => {
             let name = args.get(2).cloned().unwrap_or_else(|| "default".into());
-            run_gui_with_mode(name, StartupMode::AutoAttach)
+            run_gui_with_mode(client::Launch::Named(name), StartupMode::AutoAttach)
         }
         Some("rename") => {
             let old = args
@@ -198,11 +199,19 @@ fn main() -> Result<()> {
             // transparent / maximised combination on macOS never showed
             // the window cleanly enough to ship, so we land directly in
             // the user's last session and let them switch from there.
-            let session = std::env::var("PLY_SESSION")
-                .ok()
-                .or_else(load_last_session)
-                .unwrap_or_else(|| "default".into());
-            run_gui_with_mode(session, StartupMode::AutoAttach)
+            //
+            // $PLY_SESSION is a session asked for, attached whoever is on
+            // it. Otherwise the last session only when no window is on it:
+            // macOS relaunches every window after a restart, each a bare
+            // `ply`, and they must not all land on one session
+            // (`open_windows`).
+            let launch = match std::env::var("PLY_SESSION") {
+                Ok(session) => client::Launch::Named(session),
+                Err(_) => {
+                    client::Launch::Bare(load_last_session().unwrap_or_else(|| "default".into()))
+                }
+            };
+            run_gui_with_mode(launch, StartupMode::AutoAttach)
         }
     }
 }
@@ -305,7 +314,7 @@ fn print_help() {
     println!();
     println!("USAGE:");
     println!(
-        "    ply                       open the last-used session (or $PLY_SESSION) in a new window"
+        "    ply                       open the last-used session (or $PLY_SESSION) in a new window; another window on it: one with none"
     );
     println!("    ply attach <name>         attach to / create a named session");
     println!(
@@ -793,7 +802,7 @@ pub enum StartupMode {
     AutoAttach,
 }
 
-fn run_gui_with_mode(session: String, _mode: StartupMode) -> Result<()> {
+fn run_gui_with_mode(launch: client::Launch, _mode: StartupMode) -> Result<()> {
     let config = Arc::new(ply_config::load(&ply_config::default_path()));
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
@@ -844,7 +853,7 @@ fn run_gui_with_mode(session: String, _mode: StartupMode) -> Result<()> {
                 commands_rx,
                 INITIAL_COLS,
                 INITIAL_ROWS,
-                session,
+                launch,
                 true, // always auto-attach
             )) {
                 tracing::error!(error = ?e, "client task exited");

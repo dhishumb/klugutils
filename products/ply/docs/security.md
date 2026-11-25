@@ -47,12 +47,14 @@ readable are fixed too.
 | `state.db` (`-wal`, `-shm`) | every session's layout, cwds, pane names, and each pane's screen and scrollback; the shell command history (`[shell] history`, 50 000 commands with their directory and exit status); **encrypted** |
 | `state.db.bak-*` | what `ply store import --replace` replaced; encrypted the same way |
 | `db-key.age`, `db-key.age.recipient` | the state key sealed to your age recovery recipient, and which one |
+| `open_windows` | the sessions that have (or had, before a logout or restart) a window open, one line per window: its pid and session name |
 | `checkpoints/<name>/` | an encrypted copy of `state.db`, `config.toml`, `last_session`, `db-key.age` |
 | `ai_history/<session>.jsonl` | the AI sidecar's conversation, questions and answers |
 | `run/sock` | the daemon socket (`0600`, in a `0700` dir) |
 | `run/ctx-<pane>.txt` | the last 40 lines of a pane, for the AI sidecar; deleted after an hour, and on a cold daemon start |
 | `run/ai-diff-*.patch` | diffs the AI proposed, for the viewer; deleted after an hour, and on a cold daemon start |
 | `run/keymap.txt` | the key bindings, for the AI sidecar |
+| `run/attach.lock` | empty; a starting window holds it while it picks a session |
 | `shell/` | zsh integration files (`ZDOTDIR` shim) |
 | `config.toml`, `config.toml.bak-*` | settings; the backups are tightened like the rest |
 

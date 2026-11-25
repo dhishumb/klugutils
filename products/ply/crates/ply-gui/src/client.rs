@@ -283,24 +283,56 @@ async fn try_reattach(path: &std::path::Path, target: &Reattach) -> Attempt {
     }
 }
 
+/// What a window attaches to when it starts.
+pub enum Launch {
+    /// A session asked for (`ply attach`, `$PLY_SESSION`, a window
+    /// following its daemon): attached even with another window on it.
+    Named(String),
+    /// A bare `ply`: this session (the last one, else `default`) unless a
+    /// window is on it already ([`crate::open_windows::choose`]).
+    Bare(String),
+}
+
 pub async fn run(
     proxy: EventLoopProxy<UserEvent>,
     mut commands: UnboundedReceiver<ClientMsg>,
     initial_cols: u16,
     initial_rows: u16,
-    session: String,
+    launch: Launch,
     auto_attach: bool,
 ) -> Result<()> {
     let mut stream = connect_and_handshake().await?;
     // Attach (or create) the named session immediately — or, without
     // auto-attach, ask for the session list so the picker can populate;
     // the app sends `ClientMsg::Attach` itself once the user confirms.
+    // A bare launch chooses and attaches in one step, under the lock
+    // other windows starting now wait on.
+    let (session, attached) = match launch {
+        Launch::Bare(base) if auto_attach => {
+            let p = proxy.clone();
+            let name = crate::open_windows::attach_bare(
+                &mut stream,
+                &crate::open_windows::Places::real(),
+                &base,
+                initial_cols,
+                initial_rows,
+                |msg| {
+                    let _ = p.send_event(UserEvent::Server(msg));
+                },
+            )
+            .await?;
+            (Some(name), true)
+        }
+        Launch::Named(session) | Launch::Bare(session) => (Some(session), false),
+    };
     let mut target = Reattach {
-        session: auto_attach.then_some(session),
+        session: session.filter(|_| auto_attach),
         cols: initial_cols,
         rows: initial_rows,
     };
-    write_frame(&mut stream, &target.first_msg()).await?;
+    if !attached {
+        write_frame(&mut stream, &target.first_msg()).await?;
+    }
     let target = std::sync::Arc::new(std::sync::Mutex::new(std::mem::take(&mut target)));
 
     loop {

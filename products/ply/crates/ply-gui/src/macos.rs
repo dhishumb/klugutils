@@ -68,6 +68,77 @@ unsafe extern "C" {
 #[cfg(not(target_os = "macos"))]
 pub fn beep() {}
 
+/// Is macOS quitting us because the user is logging out, restarting or
+/// shutting down? Then the quit comes as a `quit` Apple Event carrying a
+/// reason, and it is still the current event while the app terminates;
+/// ⌘Q from the menu has no event, and a Dock quit has no reason. Apple's
+/// own recipe for telling the two apart.
+#[cfg(target_os = "macos")]
+pub fn session_is_ending() -> bool {
+    use objc2::msg_send;
+    use objc2::runtime::{AnyClass, AnyObject};
+
+    const fn code(c: &[u8; 4]) -> u32 {
+        u32::from_be_bytes(*c)
+    }
+    const QUIT_APPLICATION: u32 = code(b"quit");
+    const QUIT_REASON: u32 = code(b"why?");
+    // kAELogOut, kAEReallyLogOut, kAEShowRestartDialog,
+    // kAEShowShutdownDialog, kAERestart, kAEShutDown.
+    const ENDING: [u32; 6] = [
+        code(b"logo"),
+        code(b"rlgo"),
+        code(b"rrst"),
+        code(b"rsdn"),
+        code(b"rest"),
+        code(b"shut"),
+    ];
+    let Some(manager) = AnyClass::get(c"NSAppleEventManager") else {
+        return false;
+    };
+    // SAFETY: documented Foundation accessors with the argument and return
+    // types given (AEEventID, AEKeyword and OSType are all UInt32); every
+    // object is checked for nil before it is messaged.
+    unsafe {
+        let manager: *mut AnyObject = msg_send![manager, sharedAppleEventManager];
+        if manager.is_null() {
+            return false;
+        }
+        let event: *mut AnyObject = msg_send![manager, currentAppleEvent];
+        if event.is_null() {
+            return false;
+        }
+        let id: u32 = msg_send![event, eventID];
+        if id != QUIT_APPLICATION {
+            return false;
+        }
+        let mut why: *mut AnyObject = msg_send![event, attributeDescriptorForKeyword: QUIT_REASON];
+        if why.is_null() {
+            why = msg_send![event, paramDescriptorForKeyword: QUIT_REASON];
+        }
+        if why.is_null() {
+            return false;
+        }
+        let reason: u32 = msg_send![why, typeCodeValue];
+        ENDING.contains(&reason)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn session_is_ending() -> bool {
+    false
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    /// Outside a quit (a test has no current Apple Event) it says no, and
+    /// every message on the way is one Foundation answers.
+    #[test]
+    fn no_quit_event_is_not_a_logout() {
+        assert!(!super::session_is_ending());
+    }
+}
+
 /// The `NSWindow` behind a winit window, or null if winit handed us
 /// something else.
 #[cfg(target_os = "macos")]

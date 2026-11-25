@@ -114,7 +114,7 @@ Features at a glance:
 ### Install from a release
 
 ```sh
-VERSION=3.14.1
+VERSION=3.14.2
 gh release download v${VERSION} --repo dhishumb/plyterm -p '*.tar.gz'
 tar xzf ply-${VERSION}-aarch64-apple-darwin.tar.gz
 cd ply-${VERSION}-aarch64-apple-darwin
@@ -136,7 +136,7 @@ real plyterm flame. Drag it onto the Dock once to pin. Skip either with
 `PLY_SKIP_CODESIGN=1` / `PLY_SKIP_MACAPP=1`.
 
 ```sh
-ply --version   # → ply 3.14.1
+ply --version   # → ply 3.14.2
 ply             # or: open -a Plyterm
 ```
 
@@ -157,7 +157,7 @@ version handshake. `PLY_NO_RELAUNCH=1` leaves a running plyterm alone.
 ```sh
 git clone https://github.com/dhishumb/plyterm.git
 cd plyterm
-git checkout v3.14.1
+git checkout v3.14.2
 ./scripts/install.sh                          # builds, installs, seeds config
 SKIP_BUILD=1 ./scripts/install.sh --upgrade   # later: reuse target/release
 ```
@@ -171,7 +171,9 @@ cargo run --release -p ply-gui
 ## First five minutes
 
 1. **Launch plyterm.** It re-attaches to the last session you used (or
-   creates `default`). Your zsh setup runs as usual; plyterm's hooks load
+   creates `default`); a second window opens a session with no window on
+   it instead of sharing that one, and after a restart each window macOS
+   brings back returns to the session it had. Your zsh setup runs as usual; plyterm's hooks load
    after it.
 2. **Pick a keymap.** The default is unshifted ⌘ chords, nothing longer
    than two keys:

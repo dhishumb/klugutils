@@ -114,7 +114,7 @@ The same installer, with these differences:
 ## Starting and quitting
 
 ```sh
-ply                       # re-attach to the last session you used
+ply                       # re-attach to the last session you used (one with no window on it, see below)
 ply attach <name>         # attach (or create) a named session
 ply ls                    # list sessions: * running, (N windows) open on it
 ply rename <old> <new>    # rename a session
@@ -127,6 +127,19 @@ A bare `ply` opens a window when you type it or launch Plyterm from the
 Dock. Run from a script or an agent, with its output piped or in a file,
 it prints this help and exits 2 instead; `ply attach <name>` is how a
 script opens a window on purpose.
+
+A bare `ply` never puts a second window on a session that already has
+one (a shared session is drawn at the smaller window's size). With a
+window on your last session it opens, in order: a session that had a
+window before a logout or restart and has none now, then the most
+recently used session with no window, then a new session (`default`,
+else `default-2`, …). That is how every window macOS reopens after a
+restart comes back on its own session. Windows starting together take
+turns choosing, so they never pick the same one. `ply attach <name>`
+and `$PLY_SESSION` still attach where you say, window or not: that is
+how you share a session on purpose. Closing a window (or quitting it
+with ⌘Q) forgets its session; a logout, a restart or `restart now`
+keeps it, in `open_windows` in ply's folder.
 
 ### Scripting: `ply run`, `ply ls --json`, `ply close-pane`, `ply focus-pane`, `ply daemon stop`
 

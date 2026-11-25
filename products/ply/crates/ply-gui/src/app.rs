@@ -1021,6 +1021,9 @@ struct State {
     /// Active zellij-style key mode; `None` = normal.
     key_mode: Option<String>,
     quit_requested: bool,
+    /// Quitting for `restart now`: the window comes straight back, so it
+    /// keeps its line in `open_windows`.
+    restarting: bool,
     /// Last ⌘e file walk: (cwd, when, items). See the ⌘e chord.
     walk_cache: Option<(std::path::PathBuf, Instant, Arc<Vec<String>>)>,
     /// Ripgrep runs are debounced (typing `foobar` used to launch six full
@@ -1421,6 +1424,7 @@ impl ApplicationHandler<UserEvent> for App {
             font_previewed: None,
             key_mode: None,
             quit_requested: false,
+            restarting: false,
             walk_cache: None,
             rg_due: None,
             rg_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -1497,6 +1501,16 @@ impl ApplicationHandler<UserEvent> for App {
                 // Persist so the next launch attaches here by default
                 // instead of always falling back to "default".
                 save_last_session(&session);
+                // And that this window is on it, for the windows macOS
+                // relaunches after a restart. A reconnect to the same
+                // session changes nothing.
+                if state.current_session.as_deref() != Some(session.as_str()) {
+                    crate::open_windows::claim(
+                        &crate::open_windows::record_path(),
+                        std::process::id(),
+                        &session,
+                    );
+                }
                 // A clipboard answer was for the session it was given in;
                 // a reconnect to the same one (hot-swap) keeps it. What
                 // was held is refused by name, since `SendInput` only
@@ -1843,6 +1857,11 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Server(ServerMsg::SessionRenamed { old, new }) => {
                 if state.current_session.as_deref() == Some(old.as_str()) {
                     state.current_session = Some(new.clone());
+                    crate::open_windows::claim(
+                        &crate::open_windows::record_path(),
+                        std::process::id(),
+                        &new,
+                    );
                 }
                 // Patch the cached session list in place so the tab
                 // bar doesn't flicker waiting for a fresh ListSessions
@@ -2272,6 +2291,17 @@ impl ApplicationHandler<UserEvent> for App {
             }
 
             _ => {}
+        }
+    }
+
+    /// The last thing the window does: closing it, ⌘Q, `quit` and a
+    /// logout all end here (AppKit's terminate runs it too). Only the user
+    /// closing the window forgets its session; one ended by a logout or a
+    /// restart is what the relaunched windows come back on.
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        let restarting = self.state.as_ref().is_some_and(|s| s.restarting);
+        if crate::open_windows::forget_on_exit(restarting, crate::macos::session_is_ending()) {
+            crate::open_windows::release(&crate::open_windows::record_path(), std::process::id());
         }
     }
 
@@ -3526,6 +3556,7 @@ impl State {
                 if let Err(e) = crate::restart::spawn_helper() {
                     return Some(format!("restart failed: {e}"));
                 }
+                self.restarting = true;
                 self.quit_requested = true;
             }
             Action::Upgrade => {
