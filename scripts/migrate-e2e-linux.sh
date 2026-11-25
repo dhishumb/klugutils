@@ -460,18 +460,34 @@ ermine_debug_bundle() {
     fi
 }
 
-old_ermine() {   # Ermine 3.5.0 installed by its own installer over an old cache
+old_ermine() {   # Ermine 3.5.0 (its tag, not this checkout) installed by its own installer over an old cache
     ermine_debug_bundle || return 1
-    export ERMINE_BUNDLE="$T/ermine-bundle"
     export ERMINE_TEST_KEY=1f2e3d4c5b6a79881f2e3d4c5b6a79881f2e3d4c5b6a79881f2e3d4c5b6a7988
+    # The starting point is megabox's 3.5.0: a debug bundle built once from
+    # tag ermine-v3.5.0 into the cache, installed by that tag's installer.
+    local old_src="$CACHE/ermine-3.5.0-src" old_bundle="$CACHE/ermine-3.5.0-bundle" t0=$SECONDS
+    if [[ ! -x "$old_bundle/ermine" ]]; then
+        rm -rf "$old_src" "$old_bundle" && mkdir -p "$old_src"
+        if git -C "$WT" archive ermine-v3.5.0 products/ermine shared | tar -x -C "$old_src" \
+            && (cd "$old_src/products/ermine" && cargo xtask bundle) >"$LOGS/build-ermine-3.5.0.log" 2>&1 \
+            && mv "$old_src/products/ermine/bundle" "$old_bundle" && [[ -x "$old_bundle/ermine" ]]; then
+            ok "ermine: a 3.5.0 debug bundle from tag ermine-v3.5.0 ($((SECONDS - t0))s), cached"
+        else
+            tail -20 "$LOGS/build-ermine-3.5.0.log" | show; bad "ermine: the 3.5.0 bundle from its tag"; return 1
+        fi
+    elif [[ ! -d "$old_src/products/ermine/scripts" ]]; then
+        rm -rf "$old_src" && mkdir -p "$old_src" && git -C "$WT" archive ermine-v3.5.0 products/ermine shared | tar -x -C "$old_src"
+    fi
     mkdir -p "$HOME/.ermine/cache/Default"
     printf 'old cache\n' >"$HOME/.ermine/cache/Default/marker"
     chmod 700 "$HOME/.ermine"
-    local t0=$SECONDS
-    if (cd "$P/ermine" && ./scripts/install.sh) </dev/null >"$SL/ermine-install0.log" 2>&1 \
+    t0=$SECONDS
+    if (cd "$old_src/products/ermine" && ERMINE_BUNDLE="$old_bundle" ./scripts/install.sh) </dev/null >"$SL/ermine-install0.log" 2>&1 \
         && [[ "$("$B/ermine" --version 2>&1)" == *3.5.0* ]]; then
+        export ERMINE_BUNDLE="$T/ermine-bundle"   # klug's migrate moves it onto this checkout's build
         ok "ermine: 3.5.0 (debug bundle, ERMINE_TEST_KEY) installed by its installer ($((SECONDS - t0))s), ~/.ermine/cache from before"
     else
+        export ERMINE_BUNDLE="$T/ermine-bundle"
         tail -25 "$SL/ermine-install0.log" | show; bad "ermine: the 3.5.0 install"
     fi
 }
