@@ -150,7 +150,7 @@ pub enum KeyScope {
     All,
 }
 
-/// Answered synchronously inside the event tap callback.
+/// The answer the key waits for (on macOS, for a bounded time).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyDisposition {
     Pass,
@@ -237,8 +237,10 @@ impl MenuItem {
 
 /// Called on the main thread for every event.
 pub type EventSink = Box<dyn FnMut(PlatformEvent)>;
-/// Called on the main thread from inside the event tap. Must be fast and
-/// must not touch the platform.
+/// Called on the main thread for every key while the key waits. Must be
+/// fast and must not touch the platform. On macOS the tap is on a thread
+/// of its own and gives up on a late answer: the key then goes to the
+/// app and this is not called for it.
 pub type KeySink = Box<dyn FnMut(RawKeyEvent) -> KeyDisposition>;
 
 #[derive(Debug, Clone, PartialEq)]

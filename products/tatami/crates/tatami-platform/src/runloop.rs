@@ -67,7 +67,7 @@ pub(crate) fn main_run_loop() -> CFRetained<CFRunLoop> {
 }
 
 /// The pieces the waker needs, shared with other threads.
-struct Signal {
+pub(crate) struct Signal {
     source: CFRetained<CFRunLoopSource>,
     main: CFRetained<CFRunLoop>,
 }
@@ -79,7 +79,11 @@ unsafe impl Send for Signal {}
 unsafe impl Sync for Signal {}
 
 impl Signal {
-    fn fire(&self) {
+    pub(crate) fn new(source: CFRetained<CFRunLoopSource>, main: CFRetained<CFRunLoop>) -> Self {
+        Self { source, main }
+    }
+
+    pub(crate) fn fire(&self) {
         self.source.signal();
         self.main.wake_up();
     }

@@ -913,9 +913,10 @@ fn install_tap(daemon: &Rc<RefCell<Daemon>>) {
         let Some(d) = weak.upgrade() else {
             return KeyDisposition::Pass;
         };
-        // The tap callback runs on the main thread between run-loop
-        // callouts, so the daemon is free; if it somehow is not, the key
-        // must reach the app rather than vanish.
+        // The platform calls this on the main thread between run-loop
+        // callouts (the tap itself is on its own thread and waits for the
+        // answer only briefly), so the daemon is free; if it somehow is
+        // not, the key must reach the app rather than vanish.
         let Ok(mut dm) = d.try_borrow_mut() else {
             return KeyDisposition::Pass;
         };

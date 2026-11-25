@@ -836,8 +836,8 @@ impl<P: Platform> Reactor<P> {
         self.finish()
     }
 
-    /// Runs only the KeyState; queues resulting actions. Called from inside
-    /// the event tap: never touches the platform.
+    /// Runs only the KeyState; queues resulting actions. A keystroke is
+    /// waiting on the answer: never touches the platform.
     pub fn on_key(&mut self, raw: RawKeyEvent, now: Instant) -> KeyDisposition {
         // The info sheet is something to read: any key puts it away.
         if self.info.is_some()

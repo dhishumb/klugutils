@@ -6,6 +6,28 @@ All notable changes to tatami will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [1.6.2] - 2026-11-24
+
+### Fixed
+
+- **macOS: tatami can no longer hold the keyboard.** The key tap ran on
+  the main thread, the same one that talks to other apps over
+  Accessibility. Each of those calls can wait a full second on an app
+  that does not answer, a frame write is several of them, and for all
+  that time every keystroke on the Mac, in every app, waited in the tap
+  (the log's `event tap disabled by macOS; re-enabling`, 62 times in one
+  evening, is macOS giving up on it). After a restart, with the machine
+  loaded and the Accessibility dialog a window that errors on every
+  write, the whole system felt frozen. The tap now has a thread and a
+  run loop of its own, at user-interactive priority. Its callback hands
+  the key to the main thread and waits at most 50 ms for the answer; a
+  healthy daemon answers in well under a millisecond. With no answer in
+  time the key goes to the app untouched, and every key after it passes
+  without waiting until the main thread is back, which logs how many
+  keys went by. A key that passed this way is not acted on afterwards.
+  So a busy tatami costs a binding that does not fire, never a keystroke
+  that is late or lost.
+
 ## [1.6.1] - 2026-11-24
 
 ### Fixed

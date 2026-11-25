@@ -120,7 +120,17 @@ scripts/migrate-test.sh       # --migrate in a scratch HOME; runs on both OSes
 - **platform** is where `unsafe` lives, as thin wrappers with a one-line
   `// SAFETY:` each; the only exceptions are three libc calls for uids in
   `tatamid/src/ipc.rs` and `tatami/src/service.rs`. Everything in platform
-  runs on the main thread's run loop.
+  runs on the main thread's run loop, except the key tap.
+- **The keyboard is never ours to hold.** An active event tap delays
+  every keystroke on the Mac until its callback returns, and the main
+  thread can block for seconds (each AX call to a hung app waits out
+  `AX_TIMEOUT_SECS`). So the tap has its own thread (`event_tap.rs`);
+  its callback only hands the key to the main thread and waits at most
+  `KEY_BUDGET` (50 ms), then the key passes, and the following keys pass
+  without waiting until the main thread answers again. Nothing may be
+  added to the tap thread that can wait: no AX, no AppKit, no lock the
+  main thread holds while it works, no file or socket. A missed binding
+  is the price; a held key is not allowed.
 - **keymap** is generic over the action type and has no OS deps. It
   holds both keycode tables (`keycode/mac.rs`, `keycode/evdev.rs`),
   always compiled; a backend picks its own through `Platform::keyname`.
