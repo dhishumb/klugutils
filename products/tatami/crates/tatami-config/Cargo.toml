@@ -15,3 +15,6 @@ tracing = { workspace = true }
 thiserror = { workspace = true }
 klug-paths = { workspace = true }
 
+
+[dev-dependencies]
+tempfile = { workspace = true }

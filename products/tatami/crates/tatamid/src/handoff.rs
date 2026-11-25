@@ -12,6 +12,14 @@
 //! `enable` flag. Window identity crosses on its own: the restore matcher
 //! finds every window again by pid and window id.
 //!
+//! On macOS the new daemon is launchd's, never ours: macOS charges a
+//! process's Accessibility to whoever started it, so a tatamid spawned by
+//! one that a terminal started is the terminal's (the grant ticked for
+//! tatamid does not apply). There the old daemon writes the manifest,
+//! gives up the socket and asks launchd (`launchctl kickstart -k`); the
+//! tatamid launchd starts finds the manifest at its fixed path, with no
+//! `--adopt`, and takes it only while it is fresh ([`take_fresh`]).
+//!
 //! `tatamid --version` prints `handoff <format>` on its second line, and a
 //! swap refuses a binary that does not: a truncated file or a build from
 //! before hot swap would ignore `--adopt`, find the socket taken, and exit,
@@ -36,6 +44,47 @@ pub struct Manifest {
     #[serde(default = "yes")]
     pub enabled: bool,
     pub state: SavedState,
+    /// When it was written (Unix seconds); 0 from a build before 1.6.1,
+    /// which only ever named it on the command line.
+    #[serde(default)]
+    pub written_at: u64,
+}
+
+/// How old a manifest found without `--adopt` may be. launchd starts the
+/// new daemon within a second of the kickstart; one older than this is
+/// left from a swap that failed, and its layout is not the live one.
+pub const FRESH_FOR: u64 = 30;
+
+pub fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// A launchd-started daemon's look for a handoff at `path`: `None` when
+/// there is none; else it is read and removed either way, and is the
+/// manifest only when written within [`FRESH_FOR`] seconds of `now`.
+pub fn take_fresh(path: &Path, now: u64) -> Option<Result<Manifest, String>> {
+    if std::fs::symlink_metadata(path).is_err() {
+        return None;
+    }
+    Some(read_and_remove(path).and_then(|m| {
+        let age = now.saturating_sub(m.written_at);
+        if m.written_at == 0 || age > FRESH_FOR || m.written_at > now + 5 {
+            Err(format!(
+                "{} is stale (written {}), not this swap's; ignored",
+                path.display(),
+                if m.written_at == 0 {
+                    "by a build before 1.6.1".to_string()
+                } else {
+                    format!("{age} s ago")
+                }
+            ))
+        } else {
+            Ok(m)
+        }
+    }))
 }
 
 fn yes() -> bool {
@@ -145,6 +194,7 @@ mod tests {
             handoff: HANDOFF_FORMAT,
             version: "0.1.0".into(),
             enabled: false,
+            written_at: 1_000_000,
             state: SavedState {
                 version: STATE_VERSION,
                 saved_at: String::new(),
@@ -164,6 +214,38 @@ mod tests {
         assert_eq!(read_and_remove(&p).unwrap(), sample());
         assert!(!p.exists(), "read once, then gone");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_launchd_started_daemon_takes_a_fresh_handoff_and_ignores_a_stale_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("handoff");
+        let now = 1_000_000;
+        assert!(take_fresh(&p, now).is_none(), "none there");
+
+        write(&p, &sample()).unwrap();
+        assert_eq!(take_fresh(&p, now + 2).unwrap().unwrap(), sample());
+        assert!(!p.exists(), "taken");
+
+        write(&p, &sample()).unwrap();
+        let e = take_fresh(&p, now + FRESH_FOR + 1).unwrap().unwrap_err();
+        assert!(e.contains("stale"), "{e}");
+        assert!(!p.exists(), "a stale one is removed too");
+
+        // A 1.6.0 manifest (no time) left from a failed --adopt swap.
+        let mut old = serde_json::to_value(sample()).unwrap();
+        old.as_object_mut().unwrap().remove("written_at");
+        std::fs::write(&p, serde_json::to_vec(&old).unwrap()).unwrap();
+        assert!(
+            take_fresh(&p, now)
+                .unwrap()
+                .unwrap_err()
+                .contains("before 1.6.1")
+        );
+
+        // One from the future (a clock moved back) is not trusted either.
+        write(&p, &sample()).unwrap();
+        assert!(take_fresh(&p, now - 60).unwrap().is_err());
     }
 
     #[test]

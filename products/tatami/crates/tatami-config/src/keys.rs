@@ -84,6 +84,9 @@ fn resolve_keymap_in(name: &str, user_dir: Option<&Path>) -> Option<(String, Str
             return Some((user.display().to_string(), text));
         }
     }
+    // A preset named by its path in a folder `--migrate` has since moved.
+    let moved = crate::legacy::fallback("preset", name);
+    let name = moved.as_deref().unwrap_or(name);
     let path = match name.strip_prefix("~/") {
         Some(rest) => dirs::home_dir()?.join(rest),
         None => name.into(),

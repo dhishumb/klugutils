@@ -6,6 +6,60 @@ All notable changes to tatami will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [1.6.1] - 2026-11-24
+
+### Fixed
+
+- **Paths into the old folders work after `--migrate`.** `install.sh
+  --migrate` (1.6.0) moves `~/.config/tatami`, `~/.local/state/tatami`
+  and `~/.tatami` into `~/.klugutils/data/tatami` and removes them, so a
+  path the config named inside one of them named nothing afterwards: on
+  megabox `[info] command = "~/.config/tatami/sysinfo.sh"`, and alt+i
+  would have shown an error. The migrate now points every such path in
+  the moved `config.toml` at the same file in the new folder (`tatami
+  rewrite-old-paths`, from the new build, before the rename), in the
+  spelling it was written in (`~/…`, `$HOME/…`, `${HOME}/…`,
+  `$XDG_CONFIG_HOME/…`, absolute), only inside strings, keeping the
+  rest of each line and its comment; it prints one line per path, keeps
+  the original beside it as `config.toml.pre-1.6.1`, checks that only
+  the lines it named changed, and checks the moved files again with the
+  original standing in for the rewritten one. A rollback puts the
+  original back first (the file itself, byte for byte). A config that is
+  a link is left alone. And tatamid itself, about to run an `exec`, the
+  info command or a preset path that names a missing file in an old
+  folder whose counterpart in the new one exists, uses that and logs it
+  once, so a config restored from a backup or copied from a machine that
+  has not migrated still works.
+- **A rollback no longer leaves an empty `keymaps/`** in the old config
+  folder: the folders the migrate made inside the moved ones are removed
+  before they move back.
+- **macOS: a hot swap ends with a tatamid that launchd started.** After
+  an upgrade from a terminal the running daemon could be one that
+  launchd did not start (`tatamid --adopt …`, parent pid 1, while
+  `launchctl print` called the agent "not running"). macOS charges a
+  process's Accessibility to the process responsible for it, which a
+  child inherits and keeps after it is reparented, so that daemon was
+  the terminal's: the grant ticked for tatamid did not apply, and ticking
+  it again changed nothing. Now the old daemon never starts the new one
+  on macOS: it writes the handoff, gives up the socket and runs
+  `launchctl kickstart -k gui/<uid>/com.vgupta.tatami`; the tatamid
+  launchd starts finds the handoff at its fixed path (no `--adopt`, the
+  agent's arguments being fixed) and takes it only when it is under 30 s
+  old. When launchd ran the old one, `-k` stops it and it exits without
+  un-parking anything; when it did not, it exits on the new one's `ok`.
+  Without a loaded agent the daemon refuses to swap and keeps serving.
+  `tatami hot-swap` loads an agent that is on disk but not loaded first,
+  and with no daemon running has launchd start one. The installer never
+  starts tatamid from the terminal any more (only with
+  `TATAMI_NO_SERVICE=1`, and it says what that costs); a daemon from
+  before 1.6.1, which would spawn its successor itself, is restarted
+  through launchd instead (`tatami quit`, `launchctl kickstart`); and a
+  tatamid running beside a loaded agent that launchd calls "not running"
+  is moved under launchd even when its binary is unchanged. With no
+  agent loaded the running daemon is left as it is, with the way to move
+  it under launchd. `scripts/launchd-swap-test.sh` checks the installer
+  against a fake launchd.
+
 ## [1.6.0] - 2026-11-24
 
 ### Linux window manager

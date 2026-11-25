@@ -223,18 +223,26 @@ scripts/migrate-test.sh       # --migrate in a scratch HOME; runs on both OSes
   clock restarts on every change), plus a 5 s periodic save skipped when
   the bytes are unchanged, plus on exit.
   Nothing expensive on this path.
-- **Hot swap.** A spawn plus handover, never an `exec` over the running
-  process: macOS never shows a menu bar item to a process that exec'd
-  itself (verified; the item is simply absent until a cold start). Never
-  start the new daemon without the `--version` preflight (`tatamid …`
-  plus a `handoff N` line: a build from before hot swap ignores
-  `--adopt`, finds the socket taken and exits) and a written manifest.
-  Only the listening socket crosses, as the child's standard input; the
-  manifest is JSON, fields added with `#[serde(default)]`,
-  `HANDOFF_FORMAT` bumped only for a shape an old reader must refuse.
-  The old daemon is frozen (`handing_over`) from the spawn until the
-  child's `ok` (then `process::exit(0)`, nothing un-parked) or its
-  failure (then resume). The installer asks the daemon (`tatami
+- **Hot swap, macOS (1.6.1).** launchd starts the new daemon, never the
+  old daemon, the CLI or an installer: TCC checks Accessibility against
+  the responsible process, so a tatamid spawned from a terminal is
+  judged as that terminal and the user's tatamid tick never applies
+  (2026-11-24: an orphan tatamid outside launchd after a hot swap run
+  from a Plyterm shell; the user had re-ticked it many times). The old
+  daemon writes the manifest (`written_at`, fresh for 30 s), releases
+  the socket and has `launchctl kickstart -k gui/<uid>/com.vgupta.tatami`
+  run; launchd's daemon takes the fresh manifest from the fixed path
+  (`take_fresh`) and writes `ok`. Never an `exec` over the running
+  process either: macOS never shows a menu bar item to a process that
+  exec'd itself. No loaded agent means no hot swap.
+- **Hot swap, X11.** An `exec` (one display, one window manager); after
+  an install `/proc/self/exe` ends in ` (deleted)`, which is stripped.
+- **Both.** Never start the new daemon without the `--version` preflight
+  (`tatamid …` plus a `handoff N` line). The manifest is JSON, fields
+  added with `#[serde(default)]`, `HANDOFF_FORMAT` bumped only for a
+  shape an old reader must refuse. The old daemon is frozen
+  (`handing_over`) until the new one's `ok` (then exit, nothing
+  un-parked) or its failure (then rebind and resume). The installer asks the daemon (`tatami
   hot-swap`) and falls back to the cold restart on `unknown command` or
   `failed`. By hand: `kill -USR1 <exact pid>`, never `pkill -USR1 -x
   tatamid` (SIGUSR1 kills a pre-hot-swap tatamid).

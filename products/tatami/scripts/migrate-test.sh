@@ -15,6 +15,11 @@
 #   5. megabox's layout on 2026-11-24: only ~/.config/tatami (a config and
 #      a script beside it), ~/.klugutils already there for another
 #      product, XDG_RUNTIME_DIR set, a hand-installed 1.3.6 not running.
+#      Its config names the script (`[info] command =
+#      "~/.config/tatami/sysinfo.sh"`) and an exec binding names another:
+#      a failure after the rewrite puts the original back byte for byte;
+#      the migrate points both at data/tatami/config, keeps the original
+#      as config.toml.pre-1.6.1, and both commands run from there.
 #
 # Runs on macOS and on Linux (GNU stat and sha256sum; no plist or
 # signing there). KLUG_SCRATCH=1 throughout: ad-hoc signing, no
@@ -178,6 +183,8 @@ for pair in \
     cmp -s "$O/$from" "$NEW/$to" && ok "arrived: $to" || die "missing or changed: $to"
 done
 [[ "$(mode_of "$NEW")" == "700" ]] && ok "data/tatami is 0700" || die "data/tatami mode $(mode_of "$NEW")"
+[[ ! -e "$NEW/config/config.toml.pre-1.6.1" ]] && ok "no old path in the config: no backup" || die "a backup with nothing rewritten"
+! grep -q "config.toml line" "$SCR/out.log" && ok "no rewrite reported" || die "a rewrite reported: $(grep 'config.toml line' "$SCR/out.log")"
 [[ "$(field config)" == "$NEW/config/config.toml" ]] && ok "tatami paths: config" || die "config: $(field config)"
 [[ "$(field keymaps)" == "$NEW/config/keymaps" ]] && ok "tatami paths: keymaps" || die "keymaps: $(field keymaps)"
 [[ "$(field state)" == "$NEW/state" ]] && ok "tatami paths: state" || die "state: $(field state)"
@@ -213,7 +220,9 @@ step "oldest layout: only ~/.tatami/config.toml"
 scratch_env b
 old_binaries
 mkdir -p "$HOME/.tatami/run" "$HOME/.tatami/keymaps" "$HOME/.local/state/tatami"
-printf '[keys]\npreset = "old"\n' > "$HOME/.tatami/config.toml"
+printf '[info]\ncommand = "~/.tatami/stats.sh"\n[keys]\npreset = "old"\n' > "$HOME/.tatami/config.toml"
+printf '#!/bin/sh\necho stats\n' > "$HOME/.tatami/stats.sh"
+chmod 700 "$HOME/.tatami/stats.sh"
 printf 'extends = "tatami"\n' > "$HOME/.tatami/keymaps/old.toml"
 printf '%s\n' "$STATE_JSON" > "$HOME/.local/state/tatami/state.json"
 [[ "$("$NEW_BIN/tatami" paths | sed -n 's/^config  *//p')" == "$HOME/.tatami/config.toml" ]] \
@@ -221,6 +230,10 @@ printf '%s\n' "$STATE_JSON" > "$HOME/.local/state/tatami/state.json"
 run_install --migrate || { cat "$SCR/out.log"; die "--migrate failed (oldest)"; }
 NEW="$KLUG_HOME/data/tatami"
 grep -q 'preset = "old"' "$NEW/config/config.toml" && ok "config.toml joined config/" || die "oldest config not in config/"
+grep -qxF 'command = "~/.klugutils/data/tatami/run/stats.sh"' "$NEW/config/config.toml" \
+    && ok "~/.tatami/stats.sh now names run/stats.sh, where it went" || die "oldest: $(cat "$NEW/config/config.toml")"
+[[ "$(/bin/sh -c "$(sed -n 's/^command = "\(.*\)"$/\1/p' "$NEW/config/config.toml")")" == "stats" ]] \
+    && ok "and runs from there" || die "run/stats.sh did not run"
 [[ -f "$NEW/config/keymaps/old.toml" ]] && ok "its keymaps joined config/keymaps" || die "oldest keymaps lost"
 [[ -d "$NEW/run" && ! -e "$HOME/.tatami" ]] && ok "the old .tatami is now run/" || die ".tatami not moved"
 [[ "$(field config)" == "$NEW/config/config.toml" ]] && ok "tatami paths: config" || die "config: $(field config)"
@@ -256,22 +269,81 @@ for b in tatamid tatami; do
     chmod 755 "$BIN_DIR/$b"
 done
 mkdir -p "$HOME/.config/tatami" "$KLUG_HOME/data/yoink" "$KLUG_HOME/logs"
-printf '[info]\ncommand = "~/.config/tatami/sysinfo.sh"\n' > "$HOME/.config/tatami/config.toml"
-printf '#!/bin/sh\necho "load\t$(cut -d" " -f1 /proc/loadavg)"\n' > "$HOME/.config/tatami/sysinfo.sh"
+# megabox's config.toml, with one more binding: a script beside it.
+cat > "$HOME/.config/tatami/config.toml" <<'EOF'
+# tatami on this Linux box. Everything not set here is tatami's default;
+# `tatami keymap` prints the full preset this builds on.
+
+[info]
+command = "~/.config/tatami/sysinfo.sh"   # alt+i: system stats on the sheet
+
+[keys]
+preset = "tatami"
+# What the preset leaves to each machine: a terminal, a launcher, a lock.
+"alt+shift+enter" = "exec-and-forget ply-main"   # as in dwm
+"alt+shift+c" = "close"                          # as in dwm
+"alt+ctrl+l" = "exec-and-forget lock"            # ~/.local/bin/lock
+"alt+shift+s" = "exec-and-forget ~/.config/tatami/shot.sh"   # ~/.config/tatami/shot.sh, beside this
+EOF
+printf '#!/bin/sh\nprintf "ran\\t%%s\\n" "$0"\n' > "$HOME/.config/tatami/sysinfo.sh"
+printf '#!/bin/sh\nprintf "%%s\\n" "$0" > "$HOME/shot-ran"\n' > "$HOME/.config/tatami/shot.sh"
 chmod 600 "$HOME/.config/tatami/config.toml"
-chmod 700 "$HOME/.config/tatami" "$HOME/.config/tatami/sysinfo.sh"
+chmod 700 "$HOME/.config/tatami" "$HOME/.config/tatami/sysinfo.sh" "$HOME/.config/tatami/shot.sh"
 printf 'vault\n' > "$KLUG_HOME/data/yoink/vault.db"
 printf 'registry\n' > "$KLUG_HOME/registry.db"
-cp -R "$HOME" "$SCR/d-original-home"
 export XDG_RUNTIME_DIR="$SCR/d/run"
 mkdir -p "$XDG_RUNTIME_DIR"
+cp -R "$HOME" "$SCR/d-original-home"
+O="$SCR/d-original-home"
+NEW="$KLUG_HOME/data/tatami"
+before="$(tree_hash d)"
+
+for point in rewrite install; do
+    step "megabox: --migrate with KLUG_MIGRATE_FAIL_AFTER=$point"
+    if KLUG_MIGRATE_FAIL_AFTER="$point" run_install --migrate; then
+        cat "$SCR/out.log"; die "--migrate succeeded with a failure injected after $point"
+    fi
+    ok "exits non-zero"
+    grep -q "config.toml line 5: " "$SCR/out.log" && ok "the rewrite ran before the failure" || die "no rewrite before $point"
+    grep -q "put back the original config.toml" "$SCR/out.log" && ok "says it put the original back" || die "no word on the config"
+    cmp -s "$O/.config/tatami/config.toml" "$HOME/.config/tatami/config.toml" \
+        && ok "config.toml is the original, byte for byte" || die "config.toml after rollback: $(cat "$HOME/.config/tatami/config.toml")"
+    [[ "$(mode_of "$HOME/.config/tatami/config.toml")" == "600" ]] && ok "and still 0600" || die "config.toml mode"
+    [[ ! -e "$HOME/.config/tatami/config.toml.pre-1.6.1" ]] && ok "no backup left behind" || die "backup left in the old folder"
+    [[ ! -e "$NEW" && ! -e "$KLUG_HOME/data/.tatami.migrating" ]] && ok "no data/tatami, no stage" || die "data/tatami or the stage left"
+    if [[ "$before" != "$(tree_hash d)" ]]; then
+        cat "$SCR/out.log"; diff -r "$O" "$HOME" || true
+        die "the scratch HOME or bin dir changed"
+    fi
+    ok "every file, the binaries and ~/.klugutils are as they were"
+done
+
+step "megabox: --migrate"
 run_install --migrate || { cat "$SCR/out.log"; die "--migrate failed (megabox)"; }
 ok "exits 0"
-NEW="$KLUG_HOME/data/tatami"
-O="$SCR/d-original-home"
-cmp -s "$O/.config/tatami/config.toml" "$NEW/config/config.toml" && ok "arrived: config/config.toml" || die "config.toml"
+C="$NEW/config/config.toml"
+cmp -s "$O/.config/tatami/config.toml" "$NEW/config/config.toml.pre-1.6.1" \
+    && ok "the original is kept, byte for byte, as config/config.toml.pre-1.6.1" || die "backup missing or changed"
+grep -qxF 'command = "~/.klugutils/data/tatami/config/sysinfo.sh"   # alt+i: system stats on the sheet' "$C" \
+    && ok "[info] command names config/sysinfo.sh, comment kept" || die "info line: $(grep '^command' "$C")"
+grep -qxF '"alt+shift+s" = "exec-and-forget ~/.klugutils/data/tatami/config/shot.sh"   # ~/.config/tatami/shot.sh, beside this' "$C" \
+    && ok "the exec binding names config/shot.sh, its comment untouched" || die "binding: $(grep 'alt+shift+s' "$C")"
+[[ "$(diff "$NEW/config/config.toml.pre-1.6.1" "$C" | grep -c '^[<>]')" == "4" ]] \
+    && ok "only those two lines differ" || die "diff: $(diff "$NEW/config/config.toml.pre-1.6.1" "$C")"
+[[ "$(grep -c 'config.toml line' "$SCR/out.log")" == "2" ]] && ok "one line printed per reference" || die "printed: $(grep 'config.toml line' "$SCR/out.log")"
+grep -qF "config.toml line 5: ~/.config/tatami/sysinfo.sh → ~/.klugutils/data/tatami/config/sysinfo.sh" "$SCR/out.log" \
+    && ok "printed: line 5" || die "line 5 not printed"
+[[ "$(mode_of "$C")" == "600" ]] && ok "config.toml keeps 0600" || die "config.toml mode $(mode_of "$C")"
 cmp -s "$O/.config/tatami/sysinfo.sh" "$NEW/config/sysinfo.sh" && ok "arrived: config/sysinfo.sh" || die "sysinfo.sh"
 [[ "$(mode_of "$NEW/config/sysinfo.sh")" == "700" ]] && ok "sysinfo.sh keeps its mode (0700)" || die "sysinfo.sh mode $(mode_of "$NEW/config/sysinfo.sh")"
+# Run both as tatamid does (/bin/sh -c, so ~ expands as before).
+info_cmd="$(sed -n 's/^command = "\(.*\)" .*/\1/p' "$C")"
+[[ "$(/bin/sh -c "$info_cmd")" == "ran	$NEW/config/sysinfo.sh" ]] \
+    && ok "the info command runs config/sysinfo.sh" || die "info: $(/bin/sh -c "$info_cmd" 2>&1)"
+exec_cmd="$(sed -n 's/^"alt+shift+s" = "exec-and-forget \(.*\)" .*/\1/p' "$C")"
+/bin/sh -c "$exec_cmd" && [[ "$(cat "$HOME/shot-ran")" == "$NEW/config/shot.sh" ]] \
+    && ok "the exec binding runs config/shot.sh" || die "exec: $exec_cmd"
+rm -f "$HOME/shot-ran"
 [[ ! -e "$HOME/.config/tatami" ]] && ok "gone: .config/tatami" || die ".config/tatami still there"
 cmp -s "$O/.klugutils/data/yoink/vault.db" "$KLUG_HOME/data/yoink/vault.db" \
     && cmp -s "$O/.klugutils/registry.db" "$KLUG_HOME/registry.db" \

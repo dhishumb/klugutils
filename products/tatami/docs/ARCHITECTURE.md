@@ -40,50 +40,76 @@ a failing exit would have launchd respawn it every ten seconds.
 ### Daemon upgrade (hot swap)
 
 The daemon hands over to the `tatamid` on disk (`tatamid/src/main.rs`
-`hot_swap`, manifest in `handoff.rs`): a new process on the same
-socket; the Accessibility grant, keyed to the signing identity, carries
-over; no window moves and hidden workspaces stay parked. It is a spawn,
-not an `exec` over the running process: macOS never shows a menu bar
-item to a process that exec'd itself (verified with a two-line AppKit
-program: the item created after `execv` is simply absent), so an exec
-would cost the status item until the next cold start. Three triggers
-share the path: `SIGUSR1` (no socket needed), the `hot-swap`
-command (`tatami hot-swap`, `alt+s u`, the menu; it answers first and
-swaps on the next run-loop pass so the reply gets out), and the
-installer, which uses the command and falls back to a cold restart.
+`hot_swap`, manifest in `handoff.rs`, launchd in `launchd.rs`): the
+layout crosses in a manifest; no window moves and hidden workspaces
+stay parked. Three triggers share the path: `SIGUSR1` (no socket
+needed), the `hot-swap` command (`tatami hot-swap`, `alt+s u`, the
+menu; it answers first and swaps on the next run-loop pass so the reply
+gets out), and the installer, which uses the command and falls back to
+a cold restart.
 
-1. Preflight: `<current_exe> --version` must print `tatamid …` and a
+On macOS the new daemon is always launchd's. macOS charges a process's
+Accessibility to its responsible process, which a child inherits and
+keeps after it is reparented to launchd: a tatamid spawned by the
+installer, the CLI, or a daemon that a terminal started is that
+terminal's, the grant ticked for tatamid does not apply, and
+`launchctl print` calls the agent "not running" beside it (1.4.0 to
+1.5.0 left the user's Mac that way). One launchd starts is its own
+responsible process, signed as `com.vgupta.tatami`, and keeps the
+grant. Nor is it an `exec` over the running process: macOS never shows
+a menu bar item to a process that exec'd itself (verified with a
+two-line AppKit program). On Linux it is an `exec` (one display, one
+window manager; see Linux below).
+
+1. Preflight: `<own_exe> --version` must print `tatamid …` and a
    `handoff <format>` line this build hands off to. A truncated file or
    a build from before hot swap is refused before anything is touched.
+   macOS: the launchd agent must be loaded (`launchctl print`), or the
+   swap is refused and the daemon keeps serving.
 2. `state.json` is written, and the manifest (`handoff` next to the
    socket, mode 0600, whole-file rename): format, version, the `enable`
-   flag and the layout as a `SavedState`, so a disabled `restore` does
-   not lose it.
-3. The same path is spawned with `--adopt <manifest>`, the listening
-   socket as its standard input (`Stdio::from(OwnedFd)`), the log
-   inherited, in its own process group (`CommandExt::process_group`) so
-   a launchd-run parent's exit does not take it along. All safe std.
-   From this moment the old daemon is frozen (`handing_over`): `step`
-   returns at once, the key tap passes every key through, requests are
-   answered "a hot swap is in progress". A watcher thread polls
-   `swap-status` and the child.
-4. The new daemon reads and deletes the manifest, adopts the listener
-   from standard input after checking it is bound to the socket path,
-   runs the ordinary start-up with the manifest's layout in place of
-   `state.json` (the restore matcher finds every window by pid and
-   window id; `new_with(.., launch = false)` relaunches nothing and
-   `forget_pending` drops any placeholder at once, the manifest being
-   milliseconds old), creates its own AX observers, event tap and menu
-   bar item, and writes `ok <version>` to `swap-status`.
-5. On `ok` the old daemon exits with `process::exit(0)`: no save, no
-   un-park, no socket removal, since all of it is the new daemon's now
-   (and exit 0 keeps launchd from restarting the job). On `failed`, a
-   child that exited, or fifteen seconds of silence, the child is killed,
-   the manifest removed, `swap-status` says why, and the old daemon
-   resumes with a rescan and relayout.
+   flag, the layout as a `SavedState` (so a disabled `restore` does not
+   lose it) and the time it was written.
+3. From here the old daemon is frozen (`handing_over`): `step` returns
+   at once, the key tap passes every key through, requests are answered
+   "a hot swap is in progress".
+   - macOS: the socket file is unlinked (`IpcServer::release`) so the
+     new daemon binds its own, and a watcher thread runs `launchctl
+     kickstart -k gui/<uid>/com.vgupta.tatami` (in its own process
+     group, since launchd cleans up a stopped job's) and polls
+     `swap-status`. When launchd ran the old daemon, `-k` stops it with
+     SIGTERM, which a daemon handing over answers with a bare
+     `exit(0)`: no save, no un-park. When it did not (an orphan), the
+     old one waits for the new one's word.
+   - Linux: the same path is exec'd with `--adopt <manifest>` and the
+     listening socket as its standard input.
+4. The new daemon takes the manifest: named by `--adopt` (Linux, or a
+   swap from a build before 1.6.1), or, started by launchd with its
+   fixed arguments, from the fixed path, only when written within 30 s
+   (`handoff::take_fresh`; an older one is left from a swap that failed
+   and is removed and ignored). It runs the ordinary start-up with the
+   manifest's layout in place of `state.json` (the restore matcher finds
+   every window by pid and window id; `new_with(.., launch = false)`
+   relaunches nothing and `forget_pending` drops any placeholder at once,
+   the manifest being seconds old), creates its own AX observers, event
+   tap and menu bar item, and writes `ok <version>` to `swap-status`.
+5. On `ok` an old daemon still running exits with `process::exit(0)`:
+   no save, no un-park, no socket removal, since all of it is the new
+   daemon's now (and exit 0 keeps launchd from restarting the job). On
+   `failed` or fifteen seconds of silence, the manifest is removed,
+   `swap-status` says why, the old daemon binds the socket again (or
+   exits, when the new one came up late and holds it) and resumes with
+   a rescan and relayout.
+
+The installer never starts tatamid itself on macOS (only with
+`TATAMI_NO_SERVICE=1`): a cold restart is `tatami quit` and `launchctl
+kickstart`, a daemon from before 1.6.1 (which would spawn its successor)
+gets that instead of a swap, and a tatamid running beside a loaded
+agent that launchd calls "not running" is moved under launchd even
+when the binary is unchanged.
 
 The pid changes, so a `kill -USR1` needs a fresh `pgrep`; the socket
-and the state files do not.
+path and the state files do not.
 
 `tatami` is a thin client: argv goes to the daemon as one `Request`,
 untouched, and is parsed by the same `Action` parser the keymap uses,

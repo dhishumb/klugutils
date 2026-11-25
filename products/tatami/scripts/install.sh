@@ -29,7 +29,9 @@
 #             move the three old folders into ~/.klugutils/data/tatami
 #             (~/.config/tatami → config/, ~/.local/state/tatami → state/,
 #             ~/.tatami → run/, an only config.toml in ~/.tatami joining
-#             config/), install, point the launchd agent's log at the new
+#             config/), point the paths config.toml names in the old
+#             folders at the new ones (the original kept beside it as
+#             config.toml.pre-1.6.1), install, point the launchd agent's log at the new
 #             state folder, start tatamid and check that it answers on the
 #             new socket and loaded state.json. Any failure moves
 #             everything back, restores the binaries and the agent, starts
@@ -37,14 +39,21 @@
 #             it is --upgrade.
 #
 # A running tatamid is touched only when its binary changed, and then it
-# is hot-swapped: `tatami hot-swap` makes the daemon start the new binary
-# and hand it the socket and the layout (a new pid, same socket, no window
-# moves; the installer waits for the new daemon's `ok` in swap-status
-# next to the socket, and the old one exits on that). A daemon
-# from before hot swap, or a swap that fails, gets the cold restart:
+# is hot-swapped: `tatami hot-swap` makes the daemon hand the layout to
+# the new build (no window moves; the installer waits for the new
+# daemon's `ok` in swap-status next to the socket, and the old one exits
+# on that). On macOS the new daemon is always launchd's (`launchctl
+# kickstart -k`): macOS charges a process's Accessibility to whoever
+# started it, so a tatamid started from this script, a terminal, or a
+# daemon a terminal started lacks tatamid's own grant. So nothing here
+# starts tatamid by hand there (only TATAMI_NO_SERVICE=1 does), a daemon
+# from before 1.6.1 (which spawned its successor itself) gets the cold
+# restart through launchd, and a tatamid running outside launchd while
+# the agent is loaded (`launchctl print` says "not running") is moved
+# under launchd even when its binary is unchanged. The cold restart:
 # `tatami quit` saves the layout and un-parks every window, then launchd
-# (or this script) starts the new build, which puts every window back
-# from state.json. TATAMI_NO_RELAUNCH=1 leaves a running daemon alone.
+# starts the new build, which puts every window back from state.json.
+# TATAMI_NO_RELAUNCH=1 leaves a running daemon alone.
 #
 # Sources for the binaries (checked in order):
 #
@@ -63,7 +72,8 @@
 #   TATAMI_NO_SERVICE=1        ./scripts/install.sh   # don't install the launchd agent
 #   TATAMI_NO_RELAUNCH=1       ./scripts/install.sh   # don't touch a running daemon
 #   KLUG_SCRATCH=1             ./scripts/install.sh   # scratch HOME: see below
-#   KLUG_MIGRATE_FAIL_AFTER=rename|install            # --migrate fails there on purpose (tests)
+#   KLUG_SCRATCH_LAUNCHD=1     # with KLUG_SCRATCH=1: launchctl, pgrep and pkill are a test's fakes on PATH
+#   KLUG_MIGRATE_FAIL_AFTER=rewrite|rename|install    # --migrate fails there on purpose (tests)
 #
 # Why sign: macOS ties the Accessibility grant to the code signature. An
 # unsigned (ad-hoc) build has a new identity every time, so the checkbox
@@ -216,9 +226,16 @@ resolve_dirs() {
 resolve_dirs "$SOURCE_DIR/tatami"
 
 # launchd, pgrep and pkill see the real session even from a scratch HOME,
-# so a scratch run never asks them anything.
+# so a scratch run never asks them anything (unless a test put fakes of
+# them first on PATH: KLUG_SCRATCH_LAUNCHD=1).
+FAKE_SESSION=0
+[[ "$SCRATCH" == "1" && "${KLUG_SCRATCH_LAUNCHD:-0}" == "1" ]] && FAKE_SESSION=1
+real_session() {
+    [[ "$SCRATCH" != "1" || "$FAKE_SESSION" == "1" ]]
+}
 service_loaded() {
-    [[ "$LINUX" == "1" || "$SCRATCH" == "1" ]] && return 1
+    [[ "$LINUX" == "1" ]] && return 1
+    real_session || return 1
     launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1
 }
 daemon_running() {
@@ -226,8 +243,32 @@ daemon_running() {
         [[ -n "$(wm_pids)" ]]
         return
     fi
-    [[ "$SCRATCH" == "1" ]] && return 1
+    real_session || return 1
     pgrep -a -x tatamid >/dev/null 2>&1
+}
+# macOS: the pid launchd runs the agent as; empty when it runs none.
+launchd_pid() {
+    service_loaded || return 0
+    launchctl print "gui/$(id -u)/$LABEL" 2>/dev/null \
+        | sed -n 's/^[[:space:]]pid = \([0-9][0-9]*\)$/\1/p' | head -1
+}
+# macOS: a tatamid of ours that launchd did not start while its agent is
+# loaded (one started from a terminal, or by a hot swap before 1.6.1):
+# macOS checks its Accessibility against that terminal, not tatamid.
+orphan_pid() {
+    local lp pid
+    [[ "$LINUX" == "0" ]] && service_loaded || return 0
+    lp="$(launchd_pid)"
+    for pid in $(pgrep -u "$(id -u)" -x tatamid 2>/dev/null || true); do
+        if [[ "$pid" != "$lp" ]]; then
+            printf '%s\n' "$pid"
+            return 0
+        fi
+    done
+}
+# The running daemon's release, from `tatami ping`; empty with no answer.
+running_version() {
+    "$BIN_DIR/tatami" ping 2>/dev/null | sed -n 's/^pong: tatamid \([0-9][0-9.]*\).*/\1/p'
 }
 
 # Linux: this user's tatamids started from $BIN_DIR/tatamid, one pid per
@@ -564,18 +605,31 @@ smoke_test() {
     fi
 }
 
-# 5. The running daemon. Hot swap first: the daemon execs the new binary
-# in place and the new image writes `ok <version>` to swap-status next to
-# the socket (the old one writes `failed <why>` and keeps serving). A
-# daemon that does not know the command, or a failed swap, falls back to
-# the cold restart: via launchd when the agent is installed (it respawns
-# the new build), else by hand; `quit` saves state and un-parks every
-# window first, and the new build puts them back from state.json.
+# 5. The running daemon. Hot swap first: the daemon hands over to the new
+# build (Linux: an exec in place; macOS: launchd starts it) and the new
+# one writes `ok <version>` to swap-status next to the socket (the old
+# one writes `failed <why>` and keeps serving). A daemon that does not
+# know the command, one from before 1.6.1 on macOS, or a failed swap,
+# falls back to the cold restart through launchd: `quit` saves state and
+# un-parks every window first, and the new build puts them back from
+# state.json.
 hot_swap_daemon() {
-    local sock status out line pid
+    local sock status out line pid ver
     sock="$("$BIN_DIR/tatami" socket-path 2>/dev/null)" || return 1
     status="${sock%/*}/swap-status"
-    pid="$(pgrep -x tatamid | head -1)"
+    pid="$(pgrep -u "$(id -u)" -x tatamid | head -1)"
+    if [[ "$LINUX" == "0" ]]; then
+        ver="$(running_version)"
+        if [[ -z "$ver" ]] || ! version_ge "$ver" 1.6.1; then
+            info "tatamid ${ver:-(not answering)} would start the new build itself, and macOS would charge it to"
+            info "the terminal that started it: restarting it through launchd instead"
+            return 1
+        fi
+        if ! service_loaded; then
+            info "no launchd agent is loaded, and only launchd may start tatamid: restarting instead"
+            return 1
+        fi
+    fi
     rm -f "$status"
     if ! out="$("$BIN_DIR/tatami" hot-swap 2>&1)"; then
         case "$out" in
@@ -589,7 +643,19 @@ hot_swap_daemon() {
         if [[ -s "$status" ]]; then
             read -r line < "$status"
             case "$line" in
-                ok*) ok "hot-swapped the running daemon to tatamid ${line#ok } (pid $pid → $(pgrep -x tatamid | tail -1), no window moved)"; return 0 ;;
+                ok*)
+                    if [[ "$LINUX" == "0" ]]; then
+                        # The old one exits on the new one's word; launchd's
+                        # is the only one left.
+                        for _ in $(seq 1 20); do
+                            kill -0 "$pid" 2>/dev/null && [[ "$pid" != "$(launchd_pid)" ]] || break
+                            sleep 0.25
+                        done
+                        ok "hot-swapped the running daemon to tatamid ${line#ok } (pid $pid → $(launchd_pid), started by launchd; no window moved)"
+                    else
+                        ok "hot-swapped the running daemon to tatamid ${line#ok } (pid $pid → $(pgrep -u "$(id -u)" -x tatamid | tail -1), no window moved)"
+                    fi
+                    return 0 ;;
                 *)   warn "hot swap failed: ${line#failed }"; return 1 ;;
             esac
         fi
@@ -619,14 +685,27 @@ stop_daemon() {
     return 1
 }
 restart_daemon() {
+    local orphan
     if [[ "$LINUX" == "1" ]]; then linux_swap; return; fi
     if [[ -n "${TATAMI_NO_RELAUNCH:-}" ]]; then return; fi
     if ! daemon_running; then return; fi
-    if [[ "$DAEMON_CHANGED" != "1" ]]; then
+    orphan="$(orphan_pid)"
+    if [[ -n "$orphan" ]]; then
+        warn "tatamid (pid $orphan) runs outside launchd (launchctl calls $LABEL \"not running\"):"
+        warn "a terminal started it, or a hot swap before 1.6.1 did, so macOS checks its Accessibility"
+        warn "against that terminal and tatamid's own grant does not apply. Moving it under launchd."
+    elif [[ "$DAEMON_CHANGED" != "1" ]]; then
         info "the running daemon is unchanged — nothing to restart"
         return
     fi
     if hot_swap_daemon; then return; fi
+    # Without an agent nothing may start the new build here (see
+    # start_daemon_by_hand): leave the running one be rather than stop it.
+    if ! service_loaded && [[ "${TATAMI_NO_SERVICE:-0}" != "1" ]]; then
+        warn "no launchd agent is loaded, so nothing here may start tatamid: the running one (pid"
+        warn "$(pgrep -u "$(id -u)" -x tatamid | head -1)) keeps the old build. \`tatami service install\`, then \`tatami hot-swap\`."
+        return
+    fi
     info "restarting the running daemon on the new build (layout is saved and restored)…"
     stop_daemon "$BIN_DIR/tatami" || true
     if service_loaded; then
@@ -661,15 +740,33 @@ verify_daemon() {
             ;;
     esac
 }
+DAEMON_NOT_STARTED=0
 start_daemon_by_hand() {
     if [[ "$LINUX" == "1" ]]; then
         info "the X session starts tatamid (~/.xinitrc); this script never does"
         return
     fi
-    if [[ "$SCRATCH" == "1" ]]; then
+    if [[ "$SCRATCH" == "1" && "$FAKE_SESSION" != "1" ]]; then
         info "KLUG_SCRATCH=1 — not starting tatamid (it would manage the real desktop)"
+        DAEMON_NOT_STARTED=1
         return
     fi
+    # macOS charges a process's Accessibility to whoever started it: one
+    # started here is this terminal's, and the grant ticked for tatamid
+    # does not apply. launchd starts it, unless TATAMI_NO_SERVICE=1 asked
+    # for no agent.
+    if [[ "${TATAMI_NO_SERVICE:-0}" != "1" ]]; then
+        if [[ -f "$PLIST" ]] && "$BIN_DIR/tatami" service start >/dev/null 2>&1; then
+            ok "launchd started tatamid (\`tatami service start\`), not this terminal"
+        else
+            warn "launchd could not start tatamid (no agent at $PLIST, or \`tatami service start\` failed)."
+            warn "Not starting it from this terminal: macOS would check its Accessibility against the"
+            warn "terminal, not tatamid. \`tatami service install\` sets launchd up and starts it."
+            DAEMON_NOT_STARTED=1
+        fi
+        return
+    fi
+    warn "TATAMI_NO_SERVICE=1: starting tatamid from this terminal, which macOS asks Accessibility of"
     mkdir -p "$STATE_DIR/log"
     # Fully detached: no inherited stdio, or a pipeline running this script
     # (`install.sh | tee`) would wait on the daemon forever.
@@ -746,7 +843,10 @@ MIG_ACTIVE=0          # a failure from here on rolls everything back
 MIG_BACKUP=""         # the old binaries, sidecars and plist
 MIG_MOVES=()          # "src<TAB>dst", in the order done
 MIG_STAGED=0          # STAGE was renamed to NEW_DIR
+MIG_REWROTE=0         # config.toml was rewritten; the original is $MIG_CONFIG_BACKUP
+MIG_CONFIG_BACKUP="config.toml.pre-1.6.1"
 MIG_MADE_ROOT=()      # folders made for data/tatami, removed on rollback when empty
+MIG_MADE_DIRS=()      # folders made inside the moved ones, removed before they move back
 MIG_WAS_RUNNING=0
 MIG_WAS_LOADED=0
 MIG_HAD_PLIST=0
@@ -776,14 +876,55 @@ only_empty_dirs() {
     [[ -z "$(find "$1" \( -type f -o -type l \) -print -quit 2>/dev/null)" ]]
 }
 # The hash of every file under each folder given, sorted: the same list
-# before and after the move proves nothing was lost or changed.
+# before and after the move proves nothing was lost or changed. HASH_SKIP
+# names one file to leave out (the rewritten config.toml, whose original
+# is in the list as its backup).
 hashes() {
     local d
     for d in "$@"; do
         if [[ -d "$d" ]]; then
-            (cd "$d" && find . -type f -print | while IFS= read -r f; do sha256_of "$f"; done)
+            (cd "$d" && find . -type f -print | while IFS= read -r f; do
+                [[ "$d/${f#./}" == "${HASH_SKIP:-}" ]] || sha256_of "$f"
+            done)
         fi
     done | sort
+}
+
+# Paths config.toml names inside the folders just moved name nothing once
+# they are gone (megabox: [info] command = "~/.config/tatami/sysinfo.sh"):
+# the new build points each at the same file in its new folder, in the
+# same spelling (~, $HOME, absolute), comments and the rest of the line
+# as they were, and keeps the original as config.toml.pre-1.6.1. Runs in
+# the stage, before the rename, so the rollback finds both there.
+rewrite_old_paths() {
+    local cfg="$STAGE/config/config.toml" bak m src dst out line old new got want
+    local args=() lines=()
+    bak="$STAGE/config/$MIG_CONFIG_BACKUP"
+    [[ -f "$cfg" ]] || return 0
+    for m in ${MIG_MOVES[@]+"${MIG_MOVES[@]}"}; do
+        src="${m%%$'\t'*}"
+        dst="${m#*$'\t'}"
+        [[ "$dst" == "<rmdir>" ]] && continue
+        args+=("$src" "${dst/#"$STAGE"/$NEW_DIR}")
+    done
+    (( ${#args[@]} )) || return 0
+    out="$("$SOURCE_DIR/tatami" rewrite-old-paths "$cfg" "$bak" "${args[@]}")" \
+        || fail "could not point $NEW_DIR/config/config.toml at the new folders"
+    [[ -e "$bak" ]] || return 0
+    MIG_REWROTE=1
+    while IFS=$'\t' read -r line old new; do
+        [[ -n "$line" ]] || continue
+        info "config.toml line $line: $old → $new"
+        lines+=("$line")
+    done <<< "$out"
+    # Only the lines it named differ from the original, and no line was
+    # added or lost.
+    got="$(awk 'NR == FNR { a[FNR] = $0; n = FNR; next }
+                $0 != a[FNR] { print FNR }
+                END { if (FNR != n) print "length" }' "$bak" "$cfg" | sort -u)"
+    want="$(printf '%s\n' "${lines[@]}" | sort -u)"
+    [[ "$got" == "$want" ]] || fail "config.toml changed in lines it did not name (${got//$'\n'/ })"
+    ok "kept the original as $NEW_DIR/config/$MIG_CONFIG_BACKUP"
 }
 
 rollback() {
@@ -799,6 +940,18 @@ rollback() {
     if [[ "$MIG_STAGED" == "1" ]]; then
         mv "$NEW_DIR" "$STAGE" || warn "could not move $NEW_DIR back to $STAGE"
     fi
+    # The original config.toml (the file itself, renamed) goes back first,
+    # so it is what moves back to the old folder.
+    if [[ "$MIG_REWROTE" == "1" ]]; then
+        if mv -f "$STAGE/config/$MIG_CONFIG_BACKUP" "$STAGE/config/config.toml"; then
+            info "put back the original config.toml"
+        else
+            warn "could not put $STAGE/config/$MIG_CONFIG_BACKUP back as config.toml — do it by hand"
+        fi
+    fi
+    for d in ${MIG_MADE_DIRS[@]+"${MIG_MADE_DIRS[@]}"}; do
+        rmdir "$d" 2>/dev/null
+    done
     for (( i=${#MIG_MOVES[@]}-1; i>=0; i-- )); do
         src="${MIG_MOVES[$i]%%$'\t'*}"
         dst="${MIG_MOVES[$i]#*$'\t'}"
@@ -964,9 +1117,24 @@ migrate() {
         rmdir "$OLD_HOME_DIR" || fail "could not remove the emptied $OLD_HOME_DIR"
         MIG_MOVES+=("$OLD_HOME_DIR"$'\t'"<rmdir>")
     fi
+    # The folders the new layout needs, noted so a rollback does not
+    # leave an empty keymaps/ in the old config folder.
+    for d in "$STAGE/config/keymaps" "$STAGE/state/log" "$STAGE/run"; do
+        while [[ "$d" != "$STAGE" && ! -e "$d" ]]; do
+            MIG_MADE_DIRS+=("$d")
+            d="$(dirname "$d")"
+        done
+    done
     (umask 077; mkdir -p "$STAGE/config/keymaps" "$STAGE/state/log" "$STAGE/run")
     after="$(hashes "$STAGE/config" "$STAGE/state" "$STAGE/run")"
     [[ "$before" == "$after" ]] || fail "the moved files differ from the old ones (one is missing or changed)"
+    rewrite_old_paths
+    if [[ "$MIG_REWROTE" == "1" ]]; then
+        # Again, with the original standing in for the rewritten config.
+        after="$(HASH_SKIP="$STAGE/config/config.toml" hashes "$STAGE/config" "$STAGE/state" "$STAGE/run")"
+        [[ "$before" == "$after" ]] || fail "after the rewrite, the moved files differ from the old ones"
+    fi
+    fail_point rewrite
     mv "$STAGE" "$NEW_DIR" || fail "could not rename $STAGE to $NEW_DIR"
     MIG_STAGED=1
     ok "moved tatami's folders into $NEW_DIR (config/, state/, run/)"
@@ -1016,17 +1184,23 @@ migrate() {
         else
             start_daemon_by_hand
         fi
-        verify_daemon || fail "tatamid does not answer on $("$BIN_DIR/tatami" socket-path)"
-        if [[ -f "$STATE_DIR/state.json" ]]; then
-            if awk -v since="$since" 'substr($0, 1, 19) >= since' "$log" 2>/dev/null \
-                    | grep -qF -e "from $STATE_DIR/state.json" -e "ignoring $STATE_DIR/state.json"; then
-                ok "tatamid loaded $STATE_DIR/state.json"
-            else
-                fail "tatamid did not say it loaded $STATE_DIR/state.json (see $log)"
+        if [[ "$DAEMON_NOT_STARTED" == "1" ]]; then
+            # It ran without an agent: launchd cannot start it, and one
+            # started from here would lack the Accessibility grant.
+            MIG_STARTED=0
+        else
+            verify_daemon || fail "tatamid does not answer on $("$BIN_DIR/tatami" socket-path)"
+            if [[ -f "$STATE_DIR/state.json" ]]; then
+                if awk -v since="$since" 'substr($0, 1, 19) >= since' "$log" 2>/dev/null \
+                        | grep -qF -e "from $STATE_DIR/state.json" -e "ignoring $STATE_DIR/state.json"; then
+                    ok "tatamid loaded $STATE_DIR/state.json"
+                else
+                    fail "tatamid did not say it loaded $STATE_DIR/state.json (see $log)"
+                fi
             fi
         fi
     else
-        info "tatamid was not running; start it with \`tatami service start\` or \`tatamid\`"
+        info "tatamid was not running; start it with \`tatami service start\`"
     fi
 
     MIG_ACTIVE=0

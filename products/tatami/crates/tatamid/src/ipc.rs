@@ -40,8 +40,12 @@ pub type Waker = Arc<dyn Fn() + Send + Sync>;
 
 pub struct IpcServer {
     path: PathBuf,
-    /// A second handle on the listener, for a hot swap to hand across.
+    /// A second handle on the listener, for a hot swap to hand across
+    /// (Linux; macOS's new daemon is launchd's and binds its own).
+    #[cfg(target_os = "linux")]
     listener: UnixListener,
+    /// The socket file was given up to the next daemon: not ours to remove.
+    released: bool,
 }
 
 impl IpcServer {
@@ -87,8 +91,28 @@ impl IpcServer {
     }
 
     /// The listening socket itself, to pass to the next image.
+    #[cfg(target_os = "linux")]
     pub fn listener(&self) -> &UnixListener {
         &self.listener
+    }
+
+    /// macOS hot swap: unlink the socket so the daemon launchd starts can
+    /// bind its own at the same path. The listener thread keeps waiting
+    /// on a socket nobody can reach any more.
+    #[cfg(not(target_os = "linux"))]
+    pub fn release(&mut self) {
+        let _ = fs::remove_file(&self.path);
+        self.released = true;
+    }
+
+    /// After a swap that failed: serve again on a fresh socket. Fails with
+    /// `AddrInUse` when the new daemon came up after all and holds it.
+    #[cfg(not(target_os = "linux"))]
+    pub fn rebind(&mut self, tx: Sender<crate::MainMsg>, wake: Waker) -> io::Result<()> {
+        let fresh = IpcServer::start(self.path.clone(), tx, wake)?;
+        // The old value drops with `released` set: it leaves the new file.
+        drop(std::mem::replace(self, fresh));
+        Ok(())
     }
 
     fn serve_on(
@@ -97,6 +121,7 @@ impl IpcServer {
         tx: Sender<crate::MainMsg>,
         wake: Waker,
     ) -> io::Result<IpcServer> {
+        #[cfg(target_os = "linux")]
         let keep = listener.try_clone()?;
         let my_uid = unsafe_geteuid();
         thread::Builder::new()
@@ -124,14 +149,18 @@ impl IpcServer {
             })?;
         Ok(IpcServer {
             path,
+            #[cfg(target_os = "linux")]
             listener: keep,
+            released: false,
         })
     }
 }
 
 impl Drop for IpcServer {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        if !self.released {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -251,7 +280,7 @@ fn pump_events(mut stream: UnixStream, rx: Receiver<IpcEvent>) {
     }
 }
 
-fn unsafe_geteuid() -> u32 {
+pub(crate) fn unsafe_geteuid() -> u32 {
     // SAFETY: geteuid has no preconditions and cannot fail.
     unsafe { libc_geteuid() }
 }

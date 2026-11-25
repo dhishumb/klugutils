@@ -8,6 +8,7 @@
 //! a failed load.
 
 mod keys;
+pub mod legacy;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

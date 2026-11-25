@@ -54,18 +54,26 @@ git pull && ./scripts/install.sh --upgrade
 ```
 
 `--upgrade` installs and signs the binaries and, if the daemon's binary
-changed, **hot-swaps** the running daemon: it starts the new `tatamid`
-and hands it the socket and the layout, then exits once the new one is
-serving. No window moves, hidden workspaces stay hidden, the menu bar
+changed, **hot-swaps** the running daemon: it hands the layout to the
+new `tatamid`, which launchd starts (never the daemon, the installer or
+your terminal: macOS would check a tatamid a terminal started against
+the terminal's Accessibility, not tatamid's), then exits once the new
+one is serving. No window moves, hidden workspaces stay hidden, the menu bar
 item is the new daemon's, and a `tatami` command sent meanwhile is
 told to try again in a second. The installer prints the new version
 and the new pid once it is serving.
 `tatami hot-swap`, `alt+s u` or the menu bar item do the same at any
-time; `kill -USR1 <pid>` too. A daemon from before hot swap, or a swap
-that fails (the old daemon keeps running in that case and says why in
-the log), gets the cold restart instead: `tatami quit` saves the layout
-and puts every window back on screen, launchd (or the script) starts
-the new build, and the new build restores the layout. Nothing else is
+time; `kill -USR1 <pid>` too. They need the launchd agent (`tatami
+service install`); without it the daemon refuses and keeps running. A
+daemon from before 1.6.1 (it would start the new one itself), or a
+swap that fails (the old daemon keeps running in that case and says
+why in the log), gets the cold restart instead: `tatami quit` saves the
+layout and puts every window back on screen, launchd starts the new
+build, and the new build restores the layout. A tatamid running outside
+launchd (`launchctl print gui/$UID/com.vgupta.tatami` says "not
+running" while it runs, and its log says Accessibility is not granted
+though tatamid is ticked) is moved under launchd by the next install,
+binary changed or not. Nothing else is
 touched. `TATAMI_NO_RELAUNCH=1` leaves a running daemon alone;
 `SKIP_BUILD=1` reuses `target/release/`.
 
@@ -122,7 +130,15 @@ that folder exists:
 them once: it stops tatamid (the layout is saved first), moves the
 three folders in, installs, points the launchd agent's log at
 `state/log/`, starts tatamid and checks it answers on the new socket
-and loaded `state.json`. If any step fails it moves everything back,
+and loaded `state.json`. A path `config.toml` names inside an old
+folder (`[info] command = "~/.config/tatami/sysinfo.sh"`, an
+`exec-and-forget` of a script beside it) is pointed at the same file in
+the new one, in the same spelling (`~`, `$HOME`, absolute) with the
+rest of the line and its comment as they were; it prints one line per
+path and keeps the original as `config/config.toml.pre-1.6.1`. A config
+restored from a backup still works: tatamid runs a command whose old
+path is gone from the new folder instead, and says so once in its log.
+If any step fails it moves everything back,
 puts the old binaries and agent back, starts the old daemon and exits
 with the reason. Running it again changes nothing. Until then tatami
 reads the old folders as before. `TATAMI_CONFIG`, `TATAMI_STATE_DIR`,

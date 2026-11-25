@@ -289,6 +289,47 @@ pub fn run(args: &[String]) -> ExitCode {
     }
 }
 
+/// `tatami hot-swap` on macOS. The daemon asks launchd for the new
+/// tatamid (one started from here, a terminal, would be the terminal's
+/// for Accessibility and lose tatamid's grant), so launchd must be able
+/// to: an agent on disk but not loaded is loaded first, and with no
+/// daemon running there is nothing to swap, so launchd starts one.
+#[cfg(target_os = "macos")]
+pub fn hot_swap(args: Vec<String>) -> ExitCode {
+    let Some(plist) = plist_path() else {
+        eprintln!("tatami: HOME is not set");
+        return ExitCode::FAILURE;
+    };
+    let target = format!("gui/{}/{LABEL}", uid());
+    if !is_loaded(&target) {
+        if !plist.exists() {
+            eprintln!(
+                "tatami: no launchd agent ({}); only launchd may start tatamid on macOS, \
+                 or it loses the Accessibility grant. `tatami service install` sets it up",
+                plist.display()
+            );
+            return ExitCode::FAILURE;
+        }
+        if !bootstrap(&plist) {
+            eprintln!("tatami: launchctl bootstrap {} failed", plist.display());
+            return ExitCode::FAILURE;
+        }
+        println!(
+            "loaded the launchd agent {LABEL}: tatamid is started by launchd, never from a terminal"
+        );
+    }
+    if !daemon_running() {
+        return if launchctl(&["kickstart", &target]) {
+            println!("tatamid was not running: launchd started it (`tatami service start`)");
+            ExitCode::SUCCESS
+        } else {
+            eprintln!("tatami: launchctl could not start {LABEL}");
+            ExitCode::FAILURE
+        };
+    }
+    crate::request(args)
+}
+
 /// Quick environment checks that need no daemon.
 pub fn doctor() -> ExitCode {
     let sock = tatami_protocol::socket_path();

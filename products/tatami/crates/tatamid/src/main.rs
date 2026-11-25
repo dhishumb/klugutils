@@ -8,6 +8,8 @@
 
 mod handoff;
 mod ipc;
+#[cfg(not(target_os = "linux"))]
+mod launchd;
 mod logtrim;
 mod os;
 mod signals;
@@ -15,7 +17,9 @@ mod watch;
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
+#[cfg(target_os = "linux")]
 use std::os::fd::OwnedFd;
+#[cfg(target_os = "linux")]
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -106,7 +110,7 @@ fn main() {
         .windows(2)
         .find(|w| w[0] == "--adopt")
         .map(|w| PathBuf::from(&w[1]));
-    let manifest = adopt
+    let mut manifest = adopt
         .as_deref()
         .and_then(|p| match handoff::read_and_remove(p) {
             Ok(m) => Some(m),
@@ -115,6 +119,19 @@ fn main() {
                 None
             }
         });
+    // macOS: launchd started us with its fixed arguments; a swap's
+    // manifest is at its fixed path, and only a fresh one is this swap's.
+    let mut from_launchd_swap = false;
+    if cfg!(not(target_os = "linux")) && adopt.is_none() {
+        match handoff::take_fresh(&handoff::path(), handoff::now_secs()) {
+            Some(Ok(m)) => {
+                from_launchd_swap = true;
+                manifest = Some(m);
+            }
+            Some(Err(e)) => tracing::warn!("hot swap: {e}; starting from state.json"),
+            None => {}
+        }
+    }
 
     let main_loop = os::main_loop();
     let wake = main_loop.waker();
@@ -302,7 +319,7 @@ fn main() {
     drain_platform_events(&daemon);
 
     tracing::info!("tatamid {VERSION} ready on {}", sock.display());
-    if adopt.is_some() {
+    if adopt.is_some() || from_launchd_swap {
         handoff::write_status(&format!("ok {VERSION}"));
     }
     main_loop.run();
@@ -536,6 +553,16 @@ fn drain_channel(daemon: &Rc<RefCell<Daemon>>) {
             MainMsg::HotSwap(why) => {
                 tracing::info!("hot swap requested: {why}");
                 hot_swap(daemon);
+            }
+            // launchd's `kickstart -k` stopping us for the daemon it starts
+            // next: the windows and the layout are that one's now, so no
+            // save and no un-park.
+            MainMsg::Shutdown(why) if handing_over => {
+                tracing::info!(
+                    "hot swap: {why} while handing over; tatamid {VERSION} (pid {}) exits for launchd's",
+                    std::process::id()
+                );
+                std::process::exit(0);
             }
             MainMsg::Shutdown(why) => {
                 tracing::info!("shutting down: {why}");
@@ -803,16 +830,15 @@ fn shutdown(daemon: &Rc<RefCell<Daemon>>) {
     d.main_loop.stop();
 }
 
-/// Hand over to the `tatamid` on disk: the layout crosses in a manifest
-/// and the listening socket as the new process's standard input; every
-/// window stays exactly where it is, parked ones included, and the new
-/// daemon finds them again by pid and window id. A new process, not an
-/// exec over this one: macOS refuses a menu bar item to a process that
-/// exec'd itself (verified with a two-line AppKit program), so the menu
-/// bar icon would be gone until the next cold start. This process stops
-/// touching anything the moment the child is spawned and exits once the
-/// child says `ok`; if it never does, this one resumes and `swap-status`
-/// says why. Only ever runs our own path.
+/// Hand over to the `tatamid` on disk: the layout crosses in a manifest;
+/// every window stays exactly where it is, parked ones included, and the
+/// new daemon finds them again by pid and window id. macOS: launchd
+/// starts the new process (`launchd.rs`: one we started would be our
+/// terminal's for Accessibility), not an exec over this one (macOS
+/// refuses a menu bar item to a process that exec'd itself). Linux: an
+/// exec with the listener as standard input. This process stops touching
+/// anything once the handover starts and exits when the new one says
+/// `ok`; if it never does, this one resumes and `swap-status` says why.
 fn hot_swap(daemon: &Rc<RefCell<Daemon>>) {
     let Ok(mut d) = daemon.try_borrow_mut() else {
         tracing::warn!("hot swap: daemon busy; not swapped");
@@ -850,6 +876,22 @@ fn swap_result(daemon: &Rc<RefCell<Daemon>>, res: Result<String, String>) {
                 tracing::warn!("hot swap failed: {e}; tatamid {VERSION} resumes");
                 handoff::write_status(&format!("failed {e}"));
                 let _ = std::fs::remove_file(handoff::path());
+                // macOS gave the socket up for launchd's daemon: take it
+                // back, unless that one came up late and holds it.
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let (tx, wake) = (d.tx.clone(), d.main_loop.waker());
+                    match d.ipc.rebind(tx, wake) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                            tracing::info!(
+                                "hot swap: {e}; the new tatamid serves after all, this one exits"
+                            );
+                            std::process::exit(0);
+                        }
+                        Err(e) => tracing::error!("hot swap: cannot listen again: {e}"),
+                    }
+                }
                 d.handing_over = false;
             }
         }
@@ -917,12 +959,17 @@ impl Daemon {
                     self.handle_outcomes(more, now);
                 }
 
+                // A script named in a folder `--migrate` has since moved
+                // (a config restored from a backup) runs from its new one.
                 Outcome::Exec(cmd) => {
+                    let cmd = tatami_config::legacy::fallback("exec", &cmd).unwrap_or(cmd);
                     if let Err(e) = spawn_detached(&cmd) {
                         tracing::warn!("exec: cannot start /bin/sh: {e}");
                     }
                 }
-                Outcome::Info(cmd) => self.run_info(cmd),
+                Outcome::Info(cmd) => {
+                    self.run_info(tatami_config::legacy::fallback("info", &cmd).unwrap_or(cmd))
+                }
                 // These need the Rc, so `step` acts on them after the borrow ends.
                 Outcome::ReloadConfig => self.want_reload = true,
                 Outcome::Exit => self.want_exit = true,
@@ -1081,10 +1128,27 @@ impl Daemon {
         self.main_loop.set_timer(due);
     }
 
-    /// Returns only on failure: a successful exec never comes back.
+    /// Linux: returns only on failure (a successful exec never comes
+    /// back). macOS: returns once launchd has been asked; the watcher's
+    /// verdict comes back as `SwapResult`.
     fn start_handover(&mut self) -> Result<(), String> {
         let exe = own_exe().map_err(|e| format!("current_exe: {e}"))?;
         let next = handoff::preflight(&exe)?;
+        // macOS: only launchd may start the new daemon. Without the agent
+        // there is nothing to ask, and a daemon we spawned would be this
+        // one's terminal's for Accessibility: refuse, and keep serving.
+        #[cfg(not(target_os = "linux"))]
+        {
+            use launchd::Launchd;
+            let target = launchd::target(ipc::unsafe_geteuid());
+            if !launchd::System.loaded(&target) {
+                return Err(format!(
+                    "the launchd agent ({target}) is not loaded, and only launchd may start tatamid \
+                     (one started from here would not have the Accessibility grant); \
+                     `tatami service install` loads it, then swap again"
+                ));
+            }
+        }
         // The layout as of this instant, to state.json too in case the
         // new image never comes up.
         self.save_now(true);
@@ -1093,17 +1157,14 @@ impl Daemon {
             version: VERSION.to_string(),
             enabled: self.reactor.enabled(),
             state: self.reactor.snapshot(),
+            written_at: handoff::now_secs(),
         };
         let path = handoff::path();
-        handoff::write(&path, &manifest)?;
-        let listener = self.ipc.listener().try_clone().map_err(|e| {
-            let _ = std::fs::remove_file(&path);
-            format!("dup listener: {e}")
-        })?;
         let status = handoff::status_path();
         let _ = std::fs::remove_file(&status);
+        handoff::write(&path, &manifest)?;
         tracing::info!(
-            "hot swap: starting {} (tatamid {VERSION} → {next}), {} windows",
+            "hot swap: tatamid {VERSION} → {next} ({}), {} windows",
             exe.display(),
             manifest.state.window_count()
         );
@@ -1114,6 +1175,10 @@ impl Daemon {
         // we hid stay hidden and are adopted by their `WM_STATE`.
         #[cfg(target_os = "linux")]
         {
+            let listener = self.ipc.listener().try_clone().map_err(|e| {
+                let _ = std::fs::remove_file(&path);
+                format!("dup listener: {e}")
+            })?;
             let err = Command::new(&exe)
                 .arg("--adopt")
                 .arg(&path)
@@ -1123,63 +1188,26 @@ impl Daemon {
             Err(format!("exec {}: {err}", exe.display()))
         }
         #[cfg(not(target_os = "linux"))]
-        self.spawn_handover(exe, path, listener, status)
+        self.launchd_handover(status).inspect_err(|_| {
+            let _ = std::fs::remove_file(&path);
+        })
     }
 
-    /// macOS: a new process beside this one (see `hot_swap` for why not
-    /// an exec), watched until it says `ok` or fails.
+    /// macOS: launchd starts the new daemon (`launchd.rs` says why it
+    /// must be launchd), watched until it says `ok` or fails.
     #[cfg(not(target_os = "linux"))]
-    fn spawn_handover(
-        &mut self,
-        exe: PathBuf,
-        path: PathBuf,
-        listener: std::os::unix::net::UnixListener,
-        status: PathBuf,
-    ) -> Result<(), String> {
-        // The listener lands on the child's fd 0 through `Stdio`; stdout
-        // and stderr (the log) are inherited. Its own process group, so a
-        // launchd-run parent's exit does not take it along.
-        let mut child = Command::new(&exe)
-            .arg("--adopt")
-            .arg(&path)
-            .stdin(Stdio::from(OwnedFd::from(listener)))
-            .process_group(0)
-            .spawn()
-            .map_err(|e| {
-                let _ = std::fs::remove_file(&path);
-                format!("start {}: {e}", exe.display())
-            })?;
-        tracing::info!("hot swap: new tatamid is pid {}", child.id());
+    fn launchd_handover(&mut self, status: PathBuf) -> Result<(), String> {
+        let target = launchd::target(ipc::unsafe_geteuid());
+        self.ipc.release();
         self.handing_over = true;
-        // Watch from a thread: the main thread must stay free for the
-        // run loop, and the verdict comes back through the channel.
+        tracing::info!(
+            "hot swap: asking launchd for the new tatamid (launchctl kickstart -k {target})"
+        );
         let (tx, wake) = (self.tx.clone(), self.main_loop.waker());
         std::thread::Builder::new()
             .name("tatami-handover".into())
             .spawn(move || {
-                let deadline = Instant::now() + HANDOVER_TIMEOUT;
-                let res = loop {
-                    if let Ok(Some(st)) = child.try_wait() {
-                        break Err(format!("the new tatamid exited ({st}) before it was ready"));
-                    }
-                    let line = std::fs::read_to_string(&status).unwrap_or_default();
-                    let line = line.lines().next().unwrap_or("").trim();
-                    if let Some(v) = line.strip_prefix("ok ") {
-                        break Ok(v.trim().to_string());
-                    }
-                    if let Some(w) = line.strip_prefix("failed ") {
-                        let _ = child.kill();
-                        break Err(w.to_string());
-                    }
-                    if Instant::now() > deadline {
-                        let _ = child.kill();
-                        break Err(format!(
-                            "no word from the new tatamid after {} s",
-                            HANDOVER_TIMEOUT.as_secs()
-                        ));
-                    }
-                    std::thread::sleep(Duration::from_millis(50));
-                };
+                let res = launchd::hand_over(&launchd::System, &target, &status, HANDOVER_TIMEOUT);
                 let _ = tx.send(MainMsg::SwapResult(res));
                 wake();
             })

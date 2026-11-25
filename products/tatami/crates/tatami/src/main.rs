@@ -46,6 +46,9 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
+        Some("rewrite-old-paths") => rewrite_old_paths(&args[1..]),
+        #[cfg(target_os = "macos")]
+        Some("hot-swap") => service::hot_swap(args),
         Some("service") => service::run(&args[1..]),
         Some("doctor") => service::doctor(),
         Some("subscribe") => subscribe(args),
@@ -66,6 +69,50 @@ fn paths() -> String {
         state.join("log").join("tatamid.log").display(),
         socket_path().display(),
     )
+}
+
+/// `rewrite-old-paths FILE BACKUP FROM TO [FROM TO]...`: the installer's
+/// `--migrate`, once the folders have moved. Points the references in
+/// FILE to each FROM folder at its TO (the original kept as BACKUP) and
+/// prints one `line<TAB>old<TAB>new` per reference; prints nothing and
+/// touches nothing when there is none.
+fn rewrite_old_paths(args: &[String]) -> ExitCode {
+    use std::path::{Path, PathBuf};
+    use tatami_config::legacy::{Rewrite, rewrite_file};
+    let [file, backup, pairs @ ..] = args else {
+        return fail("usage: tatami rewrite-old-paths FILE BACKUP FROM TO [FROM TO]...");
+    };
+    if pairs.is_empty() || pairs.len() % 2 != 0 {
+        return fail("rewrite-old-paths: FROM and TO come in pairs");
+    }
+    let moves: Vec<(PathBuf, PathBuf)> = pairs
+        .chunks(2)
+        .map(|p| (PathBuf::from(&p[0]), PathBuf::from(&p[1])))
+        .collect();
+    match rewrite_file(
+        Path::new(file),
+        Path::new(backup),
+        &moves,
+        &klug_paths::System,
+    ) {
+        Ok(Rewrite::Nothing) => ExitCode::SUCCESS,
+        Ok(Rewrite::Done(changes)) => {
+            for c in changes {
+                println!("{}\t{}\t{}", c.line, c.old, c.new);
+            }
+            ExitCode::SUCCESS
+        }
+        Ok(Rewrite::Link(changes)) => {
+            eprintln!(
+                "tatami: {file} is a link, left as it is; tatamid runs these from the new folder:"
+            );
+            for c in changes {
+                eprintln!("  line {}: {} → {}", c.line, c.old, c.new);
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => fail(&format!("rewrite-old-paths: {e}")),
+    }
 }
 
 fn connect() -> Result<UnixStream, String> {
