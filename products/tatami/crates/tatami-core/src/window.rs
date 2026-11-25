@@ -39,6 +39,9 @@ pub struct Window {
     pub expected: Option<Rect>,
     /// Size the app insists on (it refused ours); layout stops fighting it.
     pub stubborn: Option<Size>,
+    /// The minimum the platform declared for it (`Platform::min_size`);
+    /// unlike `stubborn` it never expires.
+    pub declared_min: Option<Size>,
     pub minimized: bool,
     /// On no screen while its app runs: the app is hidden (Cmd-H), or it
     /// put the window away without closing it (Teams' close button).
@@ -58,9 +61,16 @@ impl Window {
             kind,
             expected: None,
             stubborn: None,
+            declared_min: None,
             minimized: info.minimized,
             hidden: false,
         }
+    }
+
+    /// The size it insists on per dimension (0: none): the declared
+    /// minimum and the refused size, whichever is larger.
+    pub fn insists(&self) -> Option<Size> {
+        larger(self.declared_min, self.stubborn)
     }
 
     /// Out of the user's sight, so out of the layout: a tile kept for it
@@ -79,4 +89,15 @@ impl Window {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Monitor {
     pub info: MonitorInfo,
+}
+
+/// Per dimension, the larger of two minimums (0 = none in that one).
+pub fn larger(a: Option<Size>, b: Option<Size>) -> Option<Size> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(Size {
+            w: a.w.max(b.w),
+            h: a.h.max(b.h),
+        }),
+        (a, b) => a.or(b),
+    }
 }

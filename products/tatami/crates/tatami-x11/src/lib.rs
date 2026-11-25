@@ -139,6 +139,14 @@ impl Platform for X11Platform {
         self.sh.st.borrow().wins.get(&xid(w)).map(|win| win.frame)
     }
 
+    /// `WM_NORMAL_HINTS`' minimum, which `set_frame` holds the window to:
+    /// the layout plans with it from the start instead of learning it
+    /// from a clamped write and forgetting it every half minute.
+    fn min_size(&self, w: WindowHandle) -> Option<tatami_protocol::Size> {
+        let st = self.sh.st.borrow();
+        st.wins.get(&xid(w)).and_then(|win| wm::outer_min(win.min))
+    }
+
     fn set_window_frame(
         &self,
         w: WindowHandle,
@@ -238,6 +246,14 @@ impl Platform for X11Platform {
             x: f64::from(p.root_x),
             y: f64::from(p.root_y),
         })
+    }
+
+    /// Only tatami's own leader-drag moves a tile without the core asking
+    /// (a tile's configure request is answered with where it already is),
+    /// so "the user's hand" is that drag being under way. Its moves reach
+    /// the reactor from inside `pump`, before the release ends it.
+    fn mouse_down(&self) -> bool {
+        self.sh.st.borrow().drag.is_some()
     }
 
     fn warp_mouse(&self, p: Point) {

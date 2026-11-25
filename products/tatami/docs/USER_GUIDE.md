@@ -69,6 +69,43 @@ the new build, and the new build restores the layout. Nothing else is
 touched. `TATAMI_NO_RELAUNCH=1` leaves a running daemon alone;
 `SKIP_BUILD=1` reuses `target/release/`.
 
+### On Linux (X11)
+
+On Linux tatami is the window manager, in dwm's place, and the X
+session starts it. `./scripts/install.sh` builds both binaries, puts
+them in `~/.local/bin` and writes the config if there is none; there is
+no launchd, no signing, and it never starts `tatamid`. In `~/.xinitrc`,
+instead of `exec dwm`:
+
+```sh
+while ! tatamid; do sleep 0.5; done   # a crash restarts it (windows come back); alt+s q ends the session
+```
+
+or, to fall back to dwm after three quick failures in a row:
+
+```sh
+fails=0
+while [ $fails -lt 3 ]; do
+  t=$(date +%s)
+  tatamid && exit 0
+  [ $(($(date +%s) - t)) -lt 5 ] && fails=$((fails + 1)) || fails=0
+  sleep 0.5
+done
+exec dwm
+```
+
+`./scripts/install.sh --upgrade` with tatami running swaps it in place
+(`tatami hot-swap`, an exec): the same pid, every window where it was,
+hidden workspaces still hidden. It finds the window manager by the file
+it was started from, so an install from ssh reaches it too. The running
+window manager is never stopped or killed: stopping it would close the
+session. When it cannot swap (a tatamid from before 1.6.0, or a swap
+that fails and leaves the old one running), the new binaries are
+installed, the installer says how to switch (`alt+s u`, or a new login)
+and exits 75, which klug reads as "waiting". `--migrate` while tatami is
+the window manager moves nothing and exits 75: run it during one login
+with another window manager, then switch back.
+
 ### Where tatami keeps its files
 
 Since 1.4, tatami keeps everything in one folder,
@@ -322,6 +359,11 @@ and `monitor-force-assignment` work as there. Changing the model needs a
 restart.
 
 ## The mouse
+
+On Linux, with Alt (the leader) held, the left button drags a window and
+the right button resizes it from its bottom-right corner, as in dwm. A
+floating window stays where it is put; a tile dropped over another swaps
+with it or snaps back.
 
 - **Drag a tile onto another monitor** and it moves to that monitor's
   visible workspace when you let go.

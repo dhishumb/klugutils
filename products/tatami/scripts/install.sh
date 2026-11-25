@@ -4,6 +4,15 @@
 # Installs two binaries: tatamid (the window manager daemon) and tatami
 # (the CLI). Same shape as plyterm's and kludge's installers.
 #
+# On Linux tatamid is the X11 window manager itself (in dwm's place), and
+# the X session starts it (`exec tatamid` in ~/.xinitrc), never this
+# script: no launchd, no signing. A running tatamid there is the session:
+# stopping it closes every window, so it is never stopped or killed from
+# here. It is swapped in place (`tatami hot-swap`, an exec that keeps
+# every window) when it can be; otherwise the binaries are installed, the
+# way to switch is printed, and the script exits 75, which klug reads as
+# "waiting" (see "Linux" below).
+#
 # Three install modes:
 #
 #   default   Full install — build (or reuse) release binaries, install
@@ -68,6 +77,20 @@
 # certificate, no launchctl, no pgrep/pkill, and tatamid is never started
 # (it would manage the real desktop beside yours). HOME and the bin dir
 # come from the environment.
+#
+# Linux. A running tatamid counts only when it was started from
+# $BIN_DIR/tatamid (the kernel's /proc/<pid>/exe; a debug or nested one is
+# not the window manager), and the CLI reaches it through the socket
+# settings in its own environment, so an install from ssh finds it too.
+#   - not running (the session runs dwm, or nothing): install; nothing else
+#   - 1.6.0 or later, and the binary changed: `tatami hot-swap`, and
+#     `ok <version>` in swap-status; same pid, every window where it was
+#   - older (it cannot find a replaced binary), or a swap that fails: the
+#     binaries are installed, the running one is untouched, the way to
+#     switch is printed, exit 75
+#   - --migrate while it runs: the folders cannot move under a running
+#     window manager, so nothing moves or is installed; exit 75 with the
+#     steps (one login on another window manager)
 
 set -euo pipefail
 
@@ -109,10 +132,34 @@ info() { printf '\033[36m▸\033[0m %s\n' "$*"; }
 ok()   { printf '\033[32m✓\033[0m %s\n' "$*"; }
 warn() { printf '\033[33m⚠\033[0m %s\n' "$*" >&2; }
 
-if [[ "$(uname -s)" != "Darwin" ]]; then
-    warn "tatami is a macOS window manager; nothing to install here"
-    exit 1
-fi
+# macOS: the tiling daemon under launchd. Linux: the X11 window manager,
+# which the X session starts (~/.xinitrc), never this script.
+case "$(uname -s)" in
+    Darwin) LINUX=0 ;;
+    Linux)  LINUX=1 ;;
+    *)
+        warn "tatami runs on macOS and on Linux (X11); nothing to install on $(uname -s)"
+        exit 1
+        ;;
+esac
+# Installed, but the running window manager is the user's to switch:
+# klug treats EX_TEMPFAIL as "waiting".
+EX_WAITING=75
+
+# sha256 of a file, in hex: shasum where there is one (macOS, most Linux),
+# else coreutils' sha256sum (Arch has no shasum on the default PATH, and
+# without this the migrate's before/after check compared two empty lists).
+sha256_of() {
+    if command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1" 2>/dev/null | awk '{print $1}'
+    elif command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" 2>/dev/null | awk '{print $1}'
+    fi
+}
+# In-place sed: BSD's -i takes a suffix argument, GNU's must not get one.
+sed_inplace() {
+    if [[ "$LINUX" == "1" ]]; then sed -i "$@"; else sed -i '' "$@"; fi
+}
 if [[ "$SCRATCH" == "1" ]]; then
     info "KLUG_SCRATCH=1 — HOME=$HOME, bin dir $BIN_DIR; ad-hoc signing, no launchctl, no daemon"
 fi
@@ -171,12 +218,148 @@ resolve_dirs "$SOURCE_DIR/tatami"
 # launchd, pgrep and pkill see the real session even from a scratch HOME,
 # so a scratch run never asks them anything.
 service_loaded() {
-    [[ "$SCRATCH" == "1" ]] && return 1
+    [[ "$LINUX" == "1" || "$SCRATCH" == "1" ]] && return 1
     launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1
 }
 daemon_running() {
+    if [[ "$LINUX" == "1" ]]; then
+        [[ -n "$(wm_pids)" ]]
+        return
+    fi
     [[ "$SCRATCH" == "1" ]] && return 1
     pgrep -a -x tatamid >/dev/null 2>&1
+}
+
+# Linux: this user's tatamids started from $BIN_DIR/tatamid, one pid per
+# line. The kernel's link names the file each was started from (with
+# " (deleted)" once an install replaced it); a debug tatamid of a test or
+# a nested session is not the window manager, and a scratch run sees only
+# its own bin dir's, never the real one.
+wm_pids() {
+    local pid exe want="$BIN_DIR/tatamid"
+    [[ -d "$BIN_DIR" ]] && want="$(cd -P "$BIN_DIR" && pwd)/tatamid"
+    for pid in $(pgrep -u "$(id -u)" -x tatamid 2>/dev/null || true); do
+        exe="$(readlink "/proc/$pid/exe" 2>/dev/null || true)"
+        [[ "${exe% (deleted)}" == "$want" ]] && printf '%s\n' "$pid"
+    done
+    return 0
+}
+# The installed CLI, aimed at window manager $1's socket: its HOME,
+# KLUG_HOME, XDG_RUNTIME_DIR and TATAMI_SOCK as it has them (from /proc),
+# so an install from ssh or a console, with another environment, still
+# reaches the one in the X session.
+wm_cli() {
+    local pid="$1" v val
+    local -a env=()
+    shift
+    for v in HOME KLUG_HOME XDG_RUNTIME_DIR TATAMI_SOCK; do
+        val="$(tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | sed -n "s/^$v=//p" | head -1)"
+        [[ -n "$val" ]] && env+=("$v=$val")
+    done
+    env -u KLUG_HOME -u XDG_RUNTIME_DIR -u TATAMI_SOCK ${env[@]+"${env[@]}"} "$BIN_DIR/tatami" "$@"
+}
+# version_ge A B: dotted A >= B.
+version_ge() {
+    local IFS=. i
+    local -a a b
+    read -r -a a <<< "$1"
+    read -r -a b <<< "$2"
+    for i in 0 1 2; do
+        (( ${a[i]:-0} > ${b[i]:-0} )) && return 0
+        (( ${a[i]:-0} < ${b[i]:-0} )) && return 1
+    done
+    return 0
+}
+
+# Linux: the running window manager, found before anything is installed.
+# A tatamid from 1.6.0 on swaps in place to the file at its path; an older
+# one asks for "<path> (deleted)" once the file is replaced and cannot.
+WM_PID="" WM_VERSION="" WM_CAN_SWAP=0
+LINUX_WAITING=0
+linux_preflight() {
+    local pids reply
+    pids="$(wm_pids)"
+    [[ -n "$pids" ]] || return 0
+    if [[ "$(printf '%s\n' "$pids" | wc -l | tr -d ' ')" != "1" ]]; then
+        warn "more than one tatamid runs from $BIN_DIR (pids $(printf '%s' "$pids" | tr '\n' ' ')); one window manager"
+        warn "was expected. Nothing installed."
+        exit "$EX_WAITING"
+    fi
+    WM_PID="$pids"
+    reply="$(wm_cli "$WM_PID" ping 2>/dev/null || true)"
+    WM_VERSION="$(printf '%s\n' "$reply" | sed -n 's/^pong: tatamid \([0-9][0-9.]*\).*/\1/p')"
+    if [[ -z "$WM_VERSION" ]]; then
+        warn "tatamid (pid $WM_PID) is your window manager but does not answer on its socket."
+        warn "Nothing installed; it is left as it is."
+        exit "$EX_WAITING"
+    fi
+    if version_ge "$WM_VERSION" 1.6.0; then WM_CAN_SWAP=1; fi
+    info "tatamid $WM_VERSION is your window manager (pid $WM_PID)"
+}
+# What to do about a window manager that kept running the old build.
+linux_how_to_switch() {
+    echo
+    warn "$1"
+    warn "The new build is installed in $BIN_DIR; the running tatamid (pid $WM_PID) is untouched."
+    if [[ "$WM_CAN_SWAP" == "1" ]]; then
+        warn "Switch in place, every window kept: alt+s u (or \`tatami hot-swap\`)."
+        warn "Or end the session (alt+s q closes it and its windows); ~/.xinitrc starts the new"
+        warn "tatamid at the next login."
+    else
+        warn "It cannot swap to a replaced binary (that came in 1.6.0). To switch, end the session:"
+        warn "alt+s q (or \`tatami quit\`) closes it and every window in it, and ~/.xinitrc starts"
+        warn "the new tatamid at the next login. Every later upgrade swaps in place."
+    fi
+    LINUX_WAITING=1
+}
+# Linux: put the window manager on the installed build, in place. Only
+# when it runs a file that is no longer installed (its exe link says
+# "(deleted)"): a rerun after a 75 still swaps, an unchanged install does
+# nothing. Never a stop or a kill.
+linux_swap() {
+    local exe sock status line
+    [[ -n "$WM_PID" ]] || return 0
+    exe="$(readlink "/proc/$WM_PID/exe" 2>/dev/null || true)"
+    if [[ "$exe" != *" (deleted)" ]]; then
+        info "tatamid $WM_VERSION (pid $WM_PID) already runs the installed build"
+        return 0
+    fi
+    if [[ -n "${TATAMI_NO_RELAUNCH:-}" ]]; then
+        linux_how_to_switch "TATAMI_NO_RELAUNCH is set: the window manager was not swapped."
+        return 0
+    fi
+    if [[ "$WM_CAN_SWAP" != "1" ]]; then
+        linux_how_to_switch "tatamid $WM_VERSION predates swapping in place on Linux."
+        return 0
+    fi
+    sock="$(wm_cli "$WM_PID" socket-path 2>/dev/null)" || sock=""
+    if [[ -z "$sock" ]]; then
+        linux_how_to_switch "could not ask tatamid for its socket."
+        return 0
+    fi
+    status="${sock%/*}/swap-status"
+    rm -f "$status"
+    # The reply can be cut by the exec itself; the status file decides.
+    wm_cli "$WM_PID" hot-swap >/dev/null 2>&1 || true
+    for _ in $(seq 1 40); do
+        if [[ -s "$status" ]]; then
+            read -r line < "$status"
+            case "$line" in
+                ok*)
+                    if kill -0 "$WM_PID" 2>/dev/null; then
+                        ok "swapped the window manager in place to tatamid ${line#ok } (pid $WM_PID, no window moved)"
+                        return 0
+                    fi
+                    linux_how_to_switch "tatamid said ok, but pid $WM_PID is gone."
+                    return 0 ;;
+                *)
+                    linux_how_to_switch "hot swap failed: ${line#failed }"
+                    return 0 ;;
+            esac
+        fi
+        sleep 0.25
+    done
+    linux_how_to_switch "no word from tatamid after 10 s (its output goes where ~/.xinitrc sends it)."
 }
 
 # 2. Install, remembering each unsigned build's hash: the installed copy
@@ -184,7 +367,7 @@ daemon_running() {
 # hash is what tells the relaunch step whether the daemon changed.
 binary_changed() {
     local src="$1" sidecar="$2" new old
-    new="$(shasum -a 256 "$src" 2>/dev/null | awk '{print $1}')" || return 0
+    new="$(sha256_of "$src")" || return 0
     [[ -n "$new" && -r "$sidecar" ]] || return 0
     old="$(cat "$sidecar" 2>/dev/null)" || return 0
     [[ "$new" != "$old" ]]
@@ -192,9 +375,26 @@ binary_changed() {
 
 # The identity the installed tatamid is signed with now, if any.
 current_signer() {
-    [[ -x "$BIN_DIR/tatamid" ]] || return 0
+    [[ "$LINUX" == "0" && -x "$BIN_DIR/tatamid" ]] || return 0
     # Unsigned or ad hoc: no Authority line, and codesign exits non-zero.
     { codesign -dvv "$BIN_DIR/tatamid" 2>&1 || true; } | sed -n 's/^Authority=//p' | head -1
+}
+
+# Linux: a new file renamed over the old one. Writing into the file a
+# running tatamid was started from fails (ETXTBSY), and after the rename
+# the running daemon keeps its own copy until it swaps. The same bytes
+# (nothing is signed there) are left alone: a new copy would make the
+# window manager's file "(deleted)" and swap it for nothing.
+put_binary() {
+    if [[ "$LINUX" == "1" ]]; then
+        local tmp="${2%/*}/.${2##*/}.new" have
+        if [[ -f "$2" ]] && have="$(sha256_of "$2")" && [[ -n "$have" && "$have" == "$(sha256_of "$1")" ]]; then
+            return 0
+        fi
+        install -m 755 "$1" "$tmp" && mv -f "$tmp" "$2"
+    else
+        install -m 755 "$1" "$2"
+    fi
 }
 
 DAEMON_CHANGED=0
@@ -207,8 +407,8 @@ install_binaries() {
         changed=0
         if binary_changed "$SOURCE_DIR/$b" "$sidecar"; then changed=1; fi
         [[ "$b" == "tatamid" ]] && DAEMON_CHANGED=$changed
-        install -m 755 "$SOURCE_DIR/$b" "$BIN_DIR/$b"
-        if hash="$(shasum -a 256 "$SOURCE_DIR/$b" 2>/dev/null | awk '{print $1}')" && [[ -n "$hash" ]]; then
+        put_binary "$SOURCE_DIR/$b" "$BIN_DIR/$b"
+        if hash="$(sha256_of "$SOURCE_DIR/$b")" && [[ -n "$hash" ]]; then
             printf '%s\n' "$hash" > "$sidecar" || rm -f "$sidecar"
         else
             rm -f "$sidecar"
@@ -300,6 +500,8 @@ sign_identity() {
 
 sign_for_tcc() {
     local b failed=0 cert
+    # X has no Accessibility grant to keep: nothing to sign.
+    [[ "$LINUX" == "1" ]] && return
     if [[ "${TATAMI_SKIP_CODESIGN:-0}" == "1" ]]; then
         info "TATAMI_SKIP_CODESIGN=1 — skipping signing (Accessibility will re-prompt after each install)"
         return
@@ -401,6 +603,8 @@ hot_swap_daemon() {
 # ask: the old one before an install, the new one after.
 stop_daemon() {
     local cli="$1"
+    # Linux: stopping the window manager ends the X session. Never.
+    [[ "$LINUX" == "1" ]] && return 1
     daemon_running || return 0
     "$cli" quit >/dev/null 2>&1 || pkill -TERM -x tatamid 2>/dev/null || true
     for _ in $(seq 1 40); do
@@ -415,6 +619,7 @@ stop_daemon() {
     return 1
 }
 restart_daemon() {
+    if [[ "$LINUX" == "1" ]]; then linux_swap; return; fi
     if [[ -n "${TATAMI_NO_RELAUNCH:-}" ]]; then return; fi
     if ! daemon_running; then return; fi
     if [[ "$DAEMON_CHANGED" != "1" ]]; then
@@ -457,6 +662,10 @@ verify_daemon() {
     esac
 }
 start_daemon_by_hand() {
+    if [[ "$LINUX" == "1" ]]; then
+        info "the X session starts tatamid (~/.xinitrc); this script never does"
+        return
+    fi
     if [[ "$SCRATCH" == "1" ]]; then
         info "KLUG_SCRATCH=1 — not starting tatamid (it would manage the real desktop)"
         return
@@ -483,15 +692,15 @@ migrate_config() {
     local f="$1" changed=0
     [[ -f "$f" ]] || return 0
     if grep -qE '^default = "h_tiles" +# .*h_accordion' "$f"; then
-        sed -i '' -E 's|^default = "h_tiles" +# .*|default = "h_master"         # dwm: one master window, the rest stacked beside it; "h_tiles" for i3 columns|' "$f"
+        sed_inplace -E 's|^default = "h_tiles" +# .*|default = "h_master"         # dwm: one master window, the rest stacked beside it; "h_tiles" for i3 columns|' "$f"
         changed=1
     fi
     if grep -qE '^attach = "master" +# .*"stack" puts it atop the stack' "$f"; then
-        sed -i '' -E 's|^attach = "master" +# .*|attach = "stack"             # a new window goes to the top of the stack, the master stays; "master" makes it the master (dwm)|' "$f"
+        sed_inplace -E 's|^attach = "master" +# .*|attach = "stack"             # a new window goes to the top of the stack, the master stays; "master" makes it the master (dwm)|' "$f"
         changed=1
     fi
     if grep -qE '^new_window = "own-workspace" +# .*"tile" opens it beside' "$f"; then
-        sed -i '' -E 's|^new_window = "own-workspace" +# .*|new_window = "tile"          # a new window joins the visible workspace; "own-workspace" gives it one of its own|' "$f"
+        sed_inplace -E 's|^new_window = "own-workspace" +# .*|new_window = "tile"          # a new window joins the visible workspace; "own-workspace" gives it one of its own|' "$f"
         changed=1
     fi
     if (( changed )); then
@@ -508,6 +717,14 @@ finish_upgrade() {
     esac
     echo
     bold "tatami upgraded."
+    if [[ "$LINUX" == "1" && -z "$WM_PID" ]]; then
+        info "tatamid is not running; the X session starts it (~/.xinitrc: exec tatamid)"
+    fi
+    linux_exit
+}
+# Linux: 75 when the window manager is still on the old build.
+linux_exit() {
+    if [[ "$LINUX" == "1" && "$LINUX_WAITING" == "1" ]]; then exit "$EX_WAITING"; fi
 }
 
 # --- --migrate ----------------------------------------------------------
@@ -564,9 +781,9 @@ hashes() {
     local d
     for d in "$@"; do
         if [[ -d "$d" ]]; then
-            (cd "$d" && find . -type f -exec shasum -a 256 {} + 2>/dev/null)
+            (cd "$d" && find . -type f -print | while IFS= read -r f; do sha256_of "$f"; done)
         fi
-    done | awk '{print $1}' | sort
+    done | sort
 }
 
 rollback() {
@@ -650,6 +867,18 @@ migrate() {
     local d b leftovers=() cli want_state want_config want_sock got before after log since
     if [[ -n "${TATAMI_CONFIG:-}" || -n "${TATAMI_STATE_DIR:-}" ]]; then
         fail "TATAMI_CONFIG / TATAMI_STATE_DIR are set: --migrate moves the default folders only; unset them first"
+    fi
+    # Linux: the folders cannot move under a running window manager (it
+    # writes the layout and watches the config), and stopping it closes
+    # the X session with every window in it.
+    if [[ "$LINUX" == "1" && -n "$WM_PID" && ! -d "$NEW_DIR" ]]; then
+        warn "tatamid $WM_VERSION (pid $WM_PID) is your window manager and keeps its folders open: they"
+        warn "cannot move under it, and stopping it closes the X session with every window in it."
+        warn "Nothing moved, nothing installed. Migrate during one login without tatami:"
+        warn "    echo dwm > ~/.config/wm      (or however ~/.xinitrc picks the window manager)"
+        warn "    log out and in; run this again (klug migrate, or scripts/install.sh --migrate)"
+        warn "    echo tatami > ~/.config/wm   and log out and in"
+        exit "$EX_WAITING"
     fi
 
     # Already migrated: old folders with nothing in them are leftovers;
@@ -767,8 +996,12 @@ migrate() {
     fi
 
     # Start it again (only if it ran, or launchd had it), and check that
-    # it answers on the new socket and loaded the moved state.json.
-    if [[ "$SCRATCH" == "1" ]]; then
+    # it answers on the new socket and loaded the moved state.json. On
+    # Linux it never ran (the preflight refuses), and the X session is
+    # what starts it.
+    if [[ "$LINUX" == "1" ]]; then
+        info "tatamid was not running; the X session starts it (~/.xinitrc: exec tatamid)"
+    elif [[ "$SCRATCH" == "1" ]]; then
         info "KLUG_SCRATCH=1 — not starting tatamid (it would manage the real desktop)"
     elif [[ "$MIG_WAS_RUNNING" == "1" || "$MIG_WAS_LOADED" == "1" ]]; then
         # The daemon trims its log as it starts, so its lines are found by
@@ -802,6 +1035,10 @@ migrate() {
     bold "tatami migrated to $NEW_DIR."
 }
 
+if [[ "$LINUX" == "1" ]]; then
+    linux_preflight
+fi
+
 if [[ "$MODE" == "migrate" ]]; then
     migrate
     exit 0
@@ -824,6 +1061,46 @@ if [[ -f "$CONFIG_FILE" ]]; then
 else
     "$BIN_DIR/tatami" config-template > "$CONFIG_FILE"
     ok "wrote default config to $CONFIG_FILE"
+fi
+
+# 7 (Linux). The X session starts tatamid; a running one is swapped.
+if [[ "$LINUX" == "1" ]]; then
+    linux_swap
+    echo
+    bold "tatami installed (the X11 window manager)."
+    echo
+    case ":${PATH}:" in
+        *":${BIN_DIR}:"*) ;;
+        *) warn "$BIN_DIR is not on your PATH. Add it:"; echo "    export PATH=\"$BIN_DIR:\$PATH\""; echo ;;
+    esac
+    cat <<EOF
+Next steps:
+
+  - Start it:        the X session starts tatamid, in dwm's place: in
+                     ~/.xinitrc, \`exec tatamid\` instead of \`exec dwm\`.
+                     A crash (a non-zero exit) is worth a restart, which
+                     brings every window back; a clean quit (alt+s q) ends
+                     the session. docs/USER_GUIDE.md ("Linux") has a loop
+                     that falls back to dwm.
+  - Try it first:    scripts/nested-x11.sh runs it in a window (Xephyr).
+  - Try the keys:    alt+h/j/k/l focus, alt+shift+h/j/k/l move, alt+1..9
+                     workspaces, alt+f fullscreen, alt+t float, alt+i info.
+                     Hold Alt for the key sheet. Alt and the left button
+                     drag a window, Alt and the right button resize it.
+  - All keys:        tatami keymap
+  - Config:          $CONFIG_FILE    (hot-reloaded; every option is in it, commented)
+  - Upgrades:        ./scripts/install.sh --upgrade swaps a running tatamid
+                     in place (alt+s u does it by hand), every window kept.
+
+Layout (\`tatami paths\` prints it):
+  $CONFIG_FILE      config (+ keymaps/ for your own presets)
+  $STATE_DIR/state.json   live layout, saved a second after every change
+  $STATE_DIR/x11-commands how each app was started, to bring them back after a crash
+
+Uninstall: rm $BIN_DIR/{tatamid,tatami} (and $CONFIG_DIR, $STATE_DIR for a clean slate)
+EOF
+    linux_exit
+    exit 0
 fi
 
 # 7. Start at login, and run now.

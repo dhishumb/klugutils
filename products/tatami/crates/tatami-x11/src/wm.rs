@@ -160,6 +160,20 @@ fn rect(x: i16, y: i16, w: u16, h: u16, border: u32) -> Rect {
     )
 }
 
+/// The size hints' minimum (inner size) as the outer frame the core plans
+/// with, 0 in a dimension with none; `None` without one.
+pub(crate) fn outer_min(min: (u32, u32)) -> Option<tatami_protocol::Size> {
+    let outer = |m: u32| {
+        if m > 1 {
+            f64::from(m + 2 * BORDER)
+        } else {
+            0.0
+        }
+    };
+    let (w, h) = (outer(min.0), outer(min.1));
+    (w > 0.0 || h > 0.0).then_some(tatami_protocol::Size { w, h })
+}
+
 /// Outer frame to X geometry: position, then the inner size.
 fn geometry(r: &Rect, min: (u32, u32)) -> (i32, i32, u32, u32) {
     let inner = |outer: f64, min: u32| {
@@ -1193,6 +1207,18 @@ mod tests {
         // A minimum larger than the tile wins; a degenerate rect is 1x1.
         assert_eq!(geometry(&r, (900, 100)), (10, 21, 900, 600));
         assert_eq!(geometry(&Rect::new(0.0, 0.0, 1.0, 1.0), (1, 1)).2, 1);
+    }
+
+    #[test]
+    fn the_minimum_the_core_plans_with_includes_the_border() {
+        assert_eq!(outer_min((1, 1)), None);
+        assert_eq!(outer_min((0, 0)), None);
+        let s = outer_min((700, 1)).unwrap();
+        assert_eq!((s.w, s.h), (f64::from(700 + 2 * BORDER), 0.0));
+        // What `set_frame` gives a tile planned at that minimum is the
+        // minimum itself: the read-back matches and nothing is learned.
+        let r = Rect::new(0.0, 0.0, s.w, 600.0);
+        assert_eq!(geometry(&r, (700, 1)).2, 700);
     }
 
     #[test]

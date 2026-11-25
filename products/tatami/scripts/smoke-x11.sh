@@ -15,7 +15,10 @@ cargo build -q -p tatami-x11 --example xprobe || exit 1
 B=$ROOT/target/debug; T=$B/tatami; P=$B/examples/xprobe
 TMP=$(mktemp -d /tmp/tt-x11.XXXX)
 mkdir "$TMP/cfg"
-export DISPLAY=:97 TATAMI_SOCK=$TMP/sock TATAMI_STATE_DIR=$TMP/state TATAMI_CONFIG=$TMP/cfg/config.toml
+# A display nobody has (from :97 up), never the session's own: other
+# builds and test servers may share the machine.
+N=97; while [ -e "/tmp/.X11-unix/X$N" ] || [ -e "/tmp/.X$N-lock" ]; do N=$((N + 1)); done
+export DISPLAY=:$N TATAMI_SOCK=$TMP/sock TATAMI_STATE_DIR=$TMP/state TATAMI_CONFIG=$TMP/cfg/config.toml
 export RUST_LOG=${RUST_LOG:-debug}
 printf '[layout]\ndefault = "h_tiles"\n[workspaces]\nnew_window = "tile"\n[info]\ncommand = "%s/scripts/sysinfo.sh"\n' "$ROOT" > "$TATAMI_CONFIG"
 
@@ -77,16 +80,18 @@ check "and leaving it puts the tile back" "$(geo term3 | cut -d' ' -f5)" 2
 xdotool key alt+i; sleep 0.6
 check "alt+i takes the keyboard for the info sheet" "$(xdotool key x; pause; focused)" term3
 "$T" move-node-to-workspace 3; pause
-OLD=$(pgrep -x tatamid | head -1)
+# As an install does: a new file at the daemon's path, the old one deleted
+# under it (`/proc/<pid>/exe` then says "(deleted)").
+cp "$B/tatamid" "$B/.tatamid.new" && mv -f "$B/.tatamid.new" "$B/tatamid"
 "$T" hot-swap >/dev/null; sleep 1.2
-check "hot swap keeps the pid (exec) and says ok" "$(pgrep -x tatamid | head -1) $(cut -d' ' -f1 "$TMP/swap-status")" "$OLD ok"
+check "hot swap keeps the pid (exec) and says ok" "$(kill -0 $TD && echo $TD) $(cut -d' ' -f1 "$TMP/swap-status")" "$TD ok"
 N0=$(grep -c "config reloaded" "$TMP/log"); "$T" reload-config >/dev/null; sleep 1
 check "a reload does not set off another" "$(($(grep -c "config reloaded" "$TMP/log") - N0))" 1
 check "and the layout, hidden windows included" "$(ws_of term3) $(mapped term3)" "ws=3 IsUnMapped"
 xdotool key alt+h; pause
 check "keys still work after it" "$(focused)" term1
 "$T" exec-and-forget "sleep 0.1"; sleep 0.4
-check "a launched program leaves no zombie" "$(ps -o stat= --ppid "$(pgrep -x tatamid | head -1)" | grep -c Z)" 0
+check "a launched program leaves no zombie" "$(ps -o stat= --ppid $TD | grep -c Z)" 0
 
 "$T" layout floating; pause
 set -- $(geo term1); X0=$1; Y0=$2; W0=$3; H0=$4
@@ -117,6 +122,18 @@ sleep 1.3
 "$T" quit >/dev/null; wait $TD 2>/dev/null; kill $XV; wait $XV 2>/dev/null
 start; sleep 1.5
 check "a quit is not a crash: nothing is started again" "$("$T" list-windows --all | wc -l)" 0
+
+# 1.5.0's no overlap, from the size hints: a window whose minimum is more
+# than half the monitor gets it from the first layout, and its neighbour
+# shrinks instead of being covered.
+L0=$(wc -l < "$TMP/log")
+st -t term4 -e sleep 600 2>/dev/null & PIDS="$PIDS $!"; sleep 0.4
+"$P" window wide 1600 & PIDS="$PIDS $!"; sleep 0.6
+set -- $(geo term4); AX=$1; AW=$(($3 + 2 * $5))
+set -- $(geo wide); BX=$1; BW=$(($3 + 2 * $5)); BIW=$3
+check "a window gets the minimum in its size hints" "$BIW" 1600
+check "and its neighbour shrinks: no overlap" "$([ $((AX + AW)) -le "$BX" ] || [ $((BX + BW)) -le "$AX" ] && echo apart)" apart
+check "the minimum is planned for, not learned" "$(tail -n +$((L0 + 1)) "$TMP/log" | grep -c "refuses its frame")" 0
 
 if [ "$KEEP" = "--keep" ]; then
   echo "running on DISPLAY=$DISPLAY, socket $TATAMI_SOCK, log $TMP/log; Ctrl-C to stop"

@@ -6,7 +6,7 @@
 
 use std::path::PathBuf;
 
-use tatami_protocol::{Rect, WindowHandle};
+use tatami_protocol::{Rect, Size, WindowHandle};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct MonitorInfo {
@@ -345,6 +345,15 @@ pub trait Platform {
     /// managing are returned (role `AXWindow`); the reactor filters by subrole.
     fn app_windows(&mut self, pid: i32) -> Vec<WindowInfo>;
     fn window_frame(&self, w: WindowHandle) -> Option<Rect>;
+    /// The smallest frame the window takes (0 in a dimension with none),
+    /// where the platform knows it before any write and enforces it
+    /// itself: X11's `WM_NORMAL_HINTS`, applied by the window manager.
+    /// The layout plans with it from the first write and never forgets
+    /// it. `None` (macOS): a minimum is learned from a refused write and
+    /// asked again after `STUBBORN_FOR`, since an app's can change.
+    fn min_size(&self, _w: WindowHandle) -> Option<Size> {
+        None
+    }
     fn set_window_frame(
         &self,
         w: WindowHandle,

@@ -20,6 +20,9 @@ pub struct Behaviour {
     pub ignore_frames: bool,
     /// Sizes below this are bumped up to it.
     pub min_size: Option<Size>,
+    /// `min_size` is declared up front (`Platform::min_size`), as X11's
+    /// size hints are, instead of only being enforced.
+    pub declares_min: bool,
     /// Sizes are floored to multiples of this (terminal cells).
     pub grid: Option<f64>,
     /// Sizes above this are cut to it, as macOS cuts a window to its
@@ -662,6 +665,15 @@ impl Platform for FakePlatform {
 
     fn mouse_down(&self) -> bool {
         self.st.borrow().mouse_down
+    }
+
+    fn min_size(&self, w: WindowHandle) -> Option<Size> {
+        let st = self.st.borrow();
+        let fw = st.windows.iter().find(|fw| fw.info.handle == w)?;
+        fw.behaviour
+            .declares_min
+            .then_some(fw.behaviour.min_size)
+            .flatten()
     }
 
     fn warp_mouse(&self, p: tatami_protocol::Point) {

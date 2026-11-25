@@ -123,8 +123,12 @@ platforms = ["macos", "linux"]                   # linux: store key in the Secre
 
 [tenant.tatami]
 upstream = "https://github.com/dhishumb/tatami.git"
-tag = "v1.5.0"
-# scripts/install.sh: BINS=(tatamid tatami), LABEL=com.vgupta.tatami.
+tag = "v1.6.0"
+# scripts/install.sh: BINS=(tatamid tatami), LABEL=com.vgupta.tatami (macOS).
+# On Linux the same two binaries in ~/.local/bin; ~/.xinitrc starts tatamid,
+# so there is no agent or unit. A running one is swapped in place (exec);
+# one that cannot be (older than 1.6.0, or --migrate under it) makes the
+# installer exit 75 with the way to switch, and it is never stopped.
 binaries = ["~/.local/bin/tatami", "~/.local/bin/tatamid"]
 version = ["~/.local/bin/tatami", "--version"]
 install = ["scripts/install.sh"]
@@ -138,7 +142,7 @@ config = [
     "~/.config/tatami/config.toml", "~/.config/tatami/keymaps", "~/.local/state/tatami",
     "$KLUG_HOME/data/tatami/config/config.toml", "$KLUG_HOME/data/tatami/config/keymaps", "$KLUG_HOME/data/tatami/state",
 ]
-platforms = ["macos"]                            # macOS only by design
+platforms = ["macos", "linux"]                   # linux: the X11 window manager (replaces dwm); xinitrc starts it
 
 [tenant.ermine]
 upstream = "https://github.com/dhishumb/ermine.git"

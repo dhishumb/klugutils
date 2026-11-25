@@ -313,7 +313,13 @@ the other must be the asked one. Stubborn holds for `STUBBORN_FOR`
 (30 s); its writes are verified once, with no rewrite (a write into or
 out of parking gets the full retries). `expire_stubborn` then forgets
 it, clears `expected`, and lays the workspace out again, so a size
-ignored while the app was launching is asked for once more. A frame
+ignored while the app was launching is asked for once more. A platform
+that knows a window's minimum before any write, and enforces it itself
+(`Platform::min_size`: X11's `WM_NORMAL_HINTS`, which the window
+manager applies), gives it once at adopt as `Window::declared_min`: the
+layout plans with the larger of it and a learned one from the first
+write, it never expires, and the window's writes are verified once.
+macOS declares none. A frame
 event matching `expected` is our own echo. A write that returns an AX
 *error* means the app is busy: the transaction retries on
 `ERROR_RETRY` (0.5, 2, 5 s) and past the last try leaves the window
@@ -637,7 +643,17 @@ window's substructure redirect and manages each client's own top-level.
 - **Monitors.** RandR `GetMonitors`; the id is the EDID's vendor,
   product and serial, else the output's name.
 - **Hot swap.** An `exec` over the running process: the close-on-exec
-  X connection hands the display back at that instant.
+  X connection hands the display back at that instant. The file run is
+  `/proc/self/exe` without the ` (deleted)` Linux adds once an install
+  has put a new file at the path (`own_exe`): that new file is the one
+  wanted. The installer never stops this daemon (it is the session); it
+  swaps it, or installs and exits 75 with the way to switch.
+- **Minimums and drags.** `min_size` answers the size hints' minimum
+  (plus the border), so 1.5.0's water-fill has it from the first layout.
+  `mouse_down` is "a leader drag is under way": the only moves of a tile
+  the core did not ask for are that drag's (a tile's own configure
+  request is refused), and its motion events reach the reactor from
+  inside `pump`, before the release ends it.
 - **Crash restore.** The core's restore asks the platform to launch a
   bundle id; here that is a window class, which is not a command. So
   `launch.rs` keeps the command line (`/proc/<pid>/cmdline`) of every

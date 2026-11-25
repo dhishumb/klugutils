@@ -11,9 +11,14 @@
 #      installed `tatami` resolves config, state and socket there;
 #   3. --migrate again: nothing moves (idempotent);
 #   4. the oldest layout (only ~/.tatami/config.toml): it joins config/;
-#      with both, the unused oldest one is kept in run/.
+#      with both, the unused oldest one is kept in run/;
+#   5. megabox's layout on 2026-11-24: only ~/.config/tatami (a config and
+#      a script beside it), ~/.klugutils already there for another
+#      product, XDG_RUNTIME_DIR set, a hand-installed 1.3.6 not running.
 #
-# KLUG_SCRATCH=1 throughout: ad-hoc signing, no launchctl, no pgrep/pkill.
+# Runs on macOS and on Linux (GNU stat and sha256sum; no plist or
+# signing there). KLUG_SCRATCH=1 throughout: ad-hoc signing, no
+# launchctl, no pgrep/pkill.
 # tatamid is never started: it would manage the real desktop next to the
 # user's own tatamid, so "answers on the new socket and loaded state.json"
 # is not checked here, only the moves and where the binary looks.
@@ -30,6 +35,11 @@ die()  { printf '  FAIL %s\n' "$*" >&2; exit 1; }
 step() { printf '\n== %s\n' "$*"; }
 
 real_tatamid="$(pgrep -x tatamid 2>/dev/null | sort | tr '\n' ' ' || true)"
+MAC=0; [[ "$(uname -s)" == "Darwin" ]] && MAC=1
+# sha256 of stdin or files: shasum on macOS, coreutils' sha256sum where
+# there is no shasum (Arch).
+if command -v shasum >/dev/null 2>&1; then SHA=(shasum -a 256); else SHA=(sha256sum); fi
+mode_of() { if [[ "$MAC" == "1" ]]; then stat -f %Lp "$1"; else stat -c %a "$1"; fi; }
 
 step "build (debug)"
 CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}" cargo build -q -p tatamid -p tatami
@@ -69,6 +79,7 @@ old_binaries() {
 }
 
 plist_for() {
+    [[ "$MAC" == "1" ]] || return 0
     mkdir -p "$HOME/Library/LaunchAgents"
     cat > "$HOME/Library/LaunchAgents/com.vgupta.tatami.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -105,7 +116,7 @@ old_layout() {
 # Every file under the scratch dir with its hash, for "nothing changed".
 tree_hash() {
     (cd "$SCR/$1" && find . \( -type f -o -type l -o -type d \) -print0 | sort -z \
-        | xargs -0 shasum -a 256 2>/dev/null; find . -type d | sort) | shasum -a 256 | awk '{print $1}'
+        | xargs -0 "${SHA[@]}" 2>/dev/null; find . -type d | sort) | "${SHA[@]}" | awk '{print $1}'
 }
 
 run_install() {
@@ -166,7 +177,7 @@ for pair in \
     from="${pair%%:*}" to="${pair#*:}"
     cmp -s "$O/$from" "$NEW/$to" && ok "arrived: $to" || die "missing or changed: $to"
 done
-[[ "$(stat -f %Lp "$NEW")" == "700" ]] && ok "data/tatami is 0700" || die "data/tatami mode $(stat -f %Lp "$NEW")"
+[[ "$(mode_of "$NEW")" == "700" ]] && ok "data/tatami is 0700" || die "data/tatami mode $(mode_of "$NEW")"
 [[ "$(field config)" == "$NEW/config/config.toml" ]] && ok "tatami paths: config" || die "config: $(field config)"
 [[ "$(field keymaps)" == "$NEW/config/keymaps" ]] && ok "tatami paths: keymaps" || die "keymaps: $(field keymaps)"
 [[ "$(field state)" == "$NEW/state" ]] && ok "tatami paths: state" || die "state: $(field state)"
@@ -174,11 +185,17 @@ done
 [[ "$("$BIN_DIR/tatami" keymap mine 2>/dev/null | grep -c 'alt+z')" -ge 1 ]] \
     && ok "the moved keymap loads from config/keymaps" || die "keymap 'mine' not found"
 PL="$HOME/Library/LaunchAgents/com.vgupta.tatami.plist"
-grep -qF "$NEW/state/log/tatamid.log" "$PL" && ok "plist names the new log" || die "plist: $(cat "$PL")"
-! grep -qF ".local/state" "$PL" && ok "plist names no old path" || die "plist still names the old log"
-grep -qF "<string>$BIN_DIR/tatamid</string>" "$PL" && ok "plist runs $BIN_DIR/tatamid" || die "plist daemon path"
+if [[ "$MAC" == "1" ]]; then
+    grep -qF "$NEW/state/log/tatamid.log" "$PL" && ok "plist names the new log" || die "plist: $(cat "$PL")"
+    ! grep -qF ".local/state" "$PL" && ok "plist names no old path" || die "plist still names the old log"
+    grep -qF "<string>$BIN_DIR/tatamid</string>" "$PL" && ok "plist runs $BIN_DIR/tatamid" || die "plist daemon path"
+else
+    [[ ! -e "$PL" ]] && ok "no plist on Linux" || die "a plist appeared on Linux"
+fi
 [[ "$("$BIN_DIR/tatami" --version)" == "tatami $NEW_VERSION"* ]] && ok "installed tatami $NEW_VERSION" || die "version"
-codesign -dv "$BIN_DIR/tatamid" 2>&1 | grep -q 'Signature=adhoc' && ok "signed ad hoc" || die "not ad-hoc signed"
+if [[ "$MAC" == "1" ]]; then
+    codesign -dv "$BIN_DIR/tatamid" 2>&1 | grep -q 'Signature=adhoc' && ok "signed ad hoc" || die "not ad-hoc signed"
+fi
 
 step "--migrate again"
 snap="$(tree_hash a)"
@@ -230,6 +247,47 @@ rm -rf "$HOME/.local/state/tatami"
 mkdir -p "$HOME/.local/state/tatami/log"
 run_install --migrate || { cat "$SCR/out.log"; die "--migrate failed on an empty leftover"; }
 [[ ! -e "$HOME/.local/state/tatami" ]] && ok "an empty leftover is removed" || die "empty leftover stays"
+
+# ---------------------------------------------------------------------------
+step "megabox: only ~/.config/tatami, ~/.klugutils there for another product, 1.3.6 not running"
+scratch_env d
+for b in tatamid tatami; do
+    printf '#!/bin/sh\necho "%s 1.3.6 (a27eb80)"\n' "$b" > "$BIN_DIR/$b"
+    chmod 755 "$BIN_DIR/$b"
+done
+mkdir -p "$HOME/.config/tatami" "$KLUG_HOME/data/yoink" "$KLUG_HOME/logs"
+printf '[info]\ncommand = "~/.config/tatami/sysinfo.sh"\n' > "$HOME/.config/tatami/config.toml"
+printf '#!/bin/sh\necho "load\t$(cut -d" " -f1 /proc/loadavg)"\n' > "$HOME/.config/tatami/sysinfo.sh"
+chmod 600 "$HOME/.config/tatami/config.toml"
+chmod 700 "$HOME/.config/tatami" "$HOME/.config/tatami/sysinfo.sh"
+printf 'vault\n' > "$KLUG_HOME/data/yoink/vault.db"
+printf 'registry\n' > "$KLUG_HOME/registry.db"
+cp -R "$HOME" "$SCR/d-original-home"
+export XDG_RUNTIME_DIR="$SCR/d/run"
+mkdir -p "$XDG_RUNTIME_DIR"
+run_install --migrate || { cat "$SCR/out.log"; die "--migrate failed (megabox)"; }
+ok "exits 0"
+NEW="$KLUG_HOME/data/tatami"
+O="$SCR/d-original-home"
+cmp -s "$O/.config/tatami/config.toml" "$NEW/config/config.toml" && ok "arrived: config/config.toml" || die "config.toml"
+cmp -s "$O/.config/tatami/sysinfo.sh" "$NEW/config/sysinfo.sh" && ok "arrived: config/sysinfo.sh" || die "sysinfo.sh"
+[[ "$(mode_of "$NEW/config/sysinfo.sh")" == "700" ]] && ok "sysinfo.sh keeps its mode (0700)" || die "sysinfo.sh mode $(mode_of "$NEW/config/sysinfo.sh")"
+[[ ! -e "$HOME/.config/tatami" ]] && ok "gone: .config/tatami" || die ".config/tatami still there"
+cmp -s "$O/.klugutils/data/yoink/vault.db" "$KLUG_HOME/data/yoink/vault.db" \
+    && cmp -s "$O/.klugutils/registry.db" "$KLUG_HOME/registry.db" \
+    && ok "the other product's data and klug's registry untouched" || die "something else under ~/.klugutils changed"
+[[ -d "$NEW/state/log" && -d "$NEW/run" ]] && ok "state/ and run/ made" || die "state/ or run/ missing"
+[[ "$(field config)" == "$NEW/config/config.toml" ]] && ok "tatami paths: config" || die "config: $(field config)"
+[[ "$(field state)" == "$NEW/state" ]] && ok "tatami paths: state" || die "state: $(field state)"
+[[ "$(field socket)" == "$XDG_RUNTIME_DIR/tatami/sock" ]] && ok "tatami paths: socket in XDG_RUNTIME_DIR" || die "socket: $(field socket)"
+[[ "$("$BIN_DIR/tatami" --version)" == "tatami $NEW_VERSION"* ]] && ok "1.3.6 replaced by $NEW_VERSION" || die "version"
+[[ "$(pgrep -x tatamid 2>/dev/null | sort | tr '\n' ' ' || true)" == "$real_tatamid" ]] && ok "started no tatamid" || die "a tatamid started"
+if [[ "$MAC" == "0" ]]; then
+    grep -q "X session starts it" "$SCR/out.log" && ok "says the X session starts it" || die "no word on starting"
+fi
+run_install --upgrade || { cat "$SCR/out.log"; die "--upgrade failed (megabox)"; }
+ok "--upgrade after it exits 0"
+unset XDG_RUNTIME_DIR
 
 # ---------------------------------------------------------------------------
 step "the user's tatamid"

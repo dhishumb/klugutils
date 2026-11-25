@@ -10,7 +10,7 @@ The user asked whether everything except Tatami runs on Linux; their goal is the
 | Pluck 3.38.0 (2026-11-24, wave 1) | yes | 821 pass, 0 fail, headless and on Xvfb (the clipboard tests accept the refusal with no display, and say so) | **Yes, on X11.** The store key in the Secret Service (closed, with a plain line, without one), a systemd user unit, one clipboard context, the panel on the pointer's monitor as a dialog dwm floats, Super hotkeys, a Ctrl+Shift+v paste into terminals, Kludge, Issei, Yoink, Ermine and an Apps source. Tatami stays macOS-only. |
 | Ermine 3.2.0 / 3.3.0 | yes, 145 s | 546 pass, 0 fail; smoke 230 pass | **Yes, full on X11,** once a Secret Service runs. Without one, its store stays closed. |
 | Yoink 1.0.0 | yes, 14 s (core and desktop) | 33 pass | **Yes.** Clipboard copy vanishes on bare X11 (the handle is dropped too early). |
-| Tatami 1.3.6 | no (objc2) | n/a | No, by design (AppKit and Accessibility). |
+| Tatami 1.6.0 (2026-11-24) | yes | 334 pass, 0 fail; smoke-x11 30, install-x11-test 27, migrate-test 64 | **Yes: it is the X11 window manager,** in dwm's place (`~/.xinitrc` starts it). Its keys are Alt chords (no Super, no Ctrl+Alt). `install.sh` swaps a running one in place and never stops it. 1.3.6 had no Linux build (objc2); the `linux-x11` branch is merged as 1.6.0. |
 
 ## The one shared decision: a store key on Linux
 

@@ -447,7 +447,7 @@ fn satisfied(w: &Window, frame: &Rect, target: &Rect, eps: f64) -> bool {
     if frame.approx_eq(target, eps) {
         return true;
     }
-    w.stubborn.is_some_and(|s| {
+    w.insists().is_some_and(|s| {
         let fits = |got: f64, want: f64, insist: f64| {
             (got - want).abs() <= eps || (insist > 0.0 && (got - insist).abs() <= eps)
         };
@@ -3342,7 +3342,8 @@ impl<P: Platform> Reactor<P> {
             },
         };
         let handle = info.handle;
-        let w = Window::new(&info, &app, kind);
+        let mut w = Window::new(&info, &app, kind);
+        w.declared_min = self.p.min_size(handle);
         let id = self.wins.insert(Managed {
             w,
             ws,
@@ -3846,14 +3847,20 @@ impl<P: Platform> Reactor<P> {
         let area = mon.info.visible;
         let mut out = std::mem::take(&mut self.scratch);
         out.clear();
-        // A window that has refused a size gets at least that size from the
-        // layout itself; weights are never touched for it.
+        // A window that has refused a size, or whose platform declared a
+        // minimum, gets at least that size from the layout itself; weights
+        // are never touched for it.
         let wins = &self.wins;
         let now = self.now;
         let min = |w: WindowId| {
-            wins.get(w)
-                .filter(|m| m.stubborn_until.is_some_and(|t| t > now))
-                .and_then(|m| m.w.stubborn)
+            wins.get(w).and_then(|m| {
+                let learned = m
+                    .stubborn_until
+                    .is_some_and(|t| t > now)
+                    .then_some(m.w.stubborn)
+                    .flatten();
+                crate::window::larger(m.w.declared_min, learned)
+            })
         };
         let params = layout::Params {
             area,
@@ -3932,7 +3939,10 @@ impl<P: Platform> Reactor<P> {
         let mons: Vec<Rect> = self.monitors.values().map(|m| m.info.frame).collect();
         let parking = parking::is_parked(&rect, &mons) || parking::is_parked(&cur, &mons);
         let m = &mut self.wins[id];
-        let stubborn = !parking && m.stubborn_until.is_some_and(|t| t > self.now);
+        // A declared minimum is enforced by the platform itself, so its
+        // writes land as asked: one check is all they need too.
+        let stubborn = !parking
+            && (m.stubborn_until.is_some_and(|t| t > self.now) || m.w.declared_min.is_some());
         let t0 = Instant::now();
         // Position first, then size, then position again: an app that clamps
         // the window to the screen (Chrome) would otherwise refuse a grow from

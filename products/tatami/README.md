@@ -1,9 +1,11 @@
 # tatami
 
-A tiling window manager for macOS in the spirit of AeroSpace, written in
-Rust, small and fast. It uses only the public Accessibility API: no SIP
-changes, no injected code. One daemon (`tatamid`) owns the windows; one
-thin CLI (`tatami`) talks to it over a Unix socket.
+A tiling window manager in the spirit of AeroSpace, written in Rust,
+small and fast: on macOS over the public Accessibility API (no SIP
+changes, no injected code), and on Linux as the X11 window manager
+itself, in dwm's place. One daemon (`tatamid`) owns the windows; one
+thin CLI (`tatami`) talks to it over a Unix socket. Both platforms share
+one core, so the layouts, keys, sheet, profiles and desks are the same.
 
 What it does differently from AeroSpace:
 
@@ -27,15 +29,16 @@ What it does differently from AeroSpace:
 
 ## Linux (X11)
 
-The same daemon runs as an X11 window manager (work in progress; macOS
-is the finished one). Build with `cargo build --release -p tatamid -p
-tatami`, put both binaries on your `PATH`, bind a terminal and a
-launcher in `~/.config/tatami/config.toml` (the preset binds neither):
+The same daemon is an X11 window manager there, replacing dwm.
+`scripts/install.sh` builds and installs both binaries into
+`~/.local/bin` (it never starts the window manager: the X session does).
+Bind a terminal and a launcher in the config (`tatami paths` prints
+where; the preset binds neither):
 
 ```toml
 [keys]
 "alt+enter" = "exec-and-forget st"
-"alt+d" = "exec-and-forget dmenu_run"
+"alt+space" = "exec-and-forget dmenu_run"     # dwm's alt+p is the preset's focus dfs-prev
 
 [info]
 command = "~/.local/share/tatami/sysinfo.sh"   # scripts/sysinfo.sh; alt+i shows it
@@ -55,9 +58,16 @@ were open and puts their windows back on their workspaces; after
 
 There is no bar: hold Alt for the keys, `alt+o` for the desk, `alt+i`
 for the clock and the system. With Alt held, the left mouse button
-moves a window and the right one resizes it. `scripts/smoke-x11.sh`
-runs the whole thing in a headless server without touching your
-session.
+moves a window and the right one resizes it. A window with a minimum
+size in its hints gets it from the first layout, and its neighbours
+shrink instead of being covered. `scripts/smoke-x11.sh` runs the whole
+thing in a headless server without touching your session.
+
+`scripts/install.sh --upgrade` swaps a running tatamid in place (an
+exec: same pid, every window where it was; `alt+s u` does it by hand).
+It never stops or kills the window manager: when a swap cannot happen
+it installs the binaries, says how to switch, and exits 75. Not there
+yet: `[border]` and font options, and `tatami service`.
 
 ## Install
 

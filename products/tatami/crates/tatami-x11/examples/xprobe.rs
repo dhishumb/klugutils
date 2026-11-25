@@ -3,13 +3,21 @@
 //!
 //!   cargo run -p tatami-x11 --example xprobe -- fullscreen <window-id> on|off|toggle
 //!   cargo run -p tatami-x11 --example xprobe -- activate <window-id>
+//!   cargo run -p tatami-x11 --example xprobe -- window <title> <min-width>
 //!
-//! Both send the EWMH client message a real app (or pager) would.
+//! The first two send the EWMH client message a real app (or pager)
+//! would; `window` opens a window with a minimum width in its size hints
+//! (`WM_NORMAL_HINTS`) and keeps it until killed.
 
 #[cfg(target_os = "linux")]
 fn main() -> std::process::ExitCode {
     use x11rb::connection::Connection;
-    use x11rb::protocol::xproto::{ClientMessageEvent, ConnectionExt as _, EventMask};
+    use x11rb::properties::WmSizeHints;
+    use x11rb::protocol::xproto::{
+        AtomEnum, ClientMessageEvent, ConnectionExt as _, CreateWindowAux, EventMask, PropMode,
+        WindowClass,
+    };
+    use x11rb::wrapper::ConnectionExt as _;
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -19,6 +27,52 @@ fn main() -> std::process::ExitCode {
         let atom = |name: &str| -> Result<u32, Box<dyn std::error::Error>> {
             Ok(conn.intern_atom(false, name.as_bytes())?.reply()?.atom)
         };
+        if let ["window", title, min_w] = a.as_slice() {
+            let w = conn.generate_id()?;
+            let black = conn.setup().roots[screen].black_pixel;
+            conn.create_window(
+                x11rb::COPY_DEPTH_FROM_PARENT,
+                w,
+                root,
+                0,
+                0,
+                300,
+                300,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new().background_pixel(black),
+            )?;
+            conn.change_property8(
+                PropMode::REPLACE,
+                w,
+                AtomEnum::WM_NAME,
+                AtomEnum::STRING,
+                title.as_bytes(),
+            )?;
+            conn.change_property8(
+                PropMode::REPLACE,
+                w,
+                AtomEnum::WM_CLASS,
+                AtomEnum::STRING,
+                b"xprobe\0XProbe\0",
+            )?;
+            conn.change_property32(
+                PropMode::REPLACE,
+                w,
+                atom("_NET_WM_PID")?,
+                AtomEnum::CARDINAL,
+                &[std::process::id()],
+            )?;
+            let mut hints = WmSizeHints::new();
+            hints.min_size = Some((min_w.parse()?, 1));
+            hints.set_normal_hints(&conn, w)?.check()?;
+            conn.map_window(w)?;
+            conn.flush()?;
+            loop {
+                conn.wait_for_event()?;
+            }
+        }
         let (window, kind, data) = match a.as_slice() {
             ["fullscreen", id, how] => {
                 let action = match *how {
@@ -40,7 +94,8 @@ fn main() -> std::process::ExitCode {
             ),
             _ => {
                 return Err(
-                    "usage: xprobe fullscreen <window-id> on|off|toggle | activate <window-id>"
+                    "usage: xprobe fullscreen <window-id> on|off|toggle | activate <window-id> \
+                     | window <title> <min-width>"
                         .into(),
                 );
             }

@@ -1,8 +1,10 @@
 # tatami — working notes for coding agents
 
-tatami is a tiling window manager for macOS: an AeroSpace-like daemon
-(`tatamid`) and a thin CLI (`tatami`), in Rust, using only the public
-Accessibility API (no SIP changes). The user's standing requirement is
+tatami is a tiling window manager: an AeroSpace-like daemon (`tatamid`)
+and a thin CLI (`tatami`), in Rust. On macOS it organises windows over
+the public Accessibility API (no SIP changes); on Linux it **is** the
+X11 window manager (substructure redirect, in dwm's place), not an
+organiser on top of one. One core serves both. The user's standing requirement is
 **speed and lightness**: std over frameworks, parse once at load, no
 dependency for a small need. This file is the rules that are easy to get
 wrong; the design is in `docs/` and the plan that started it.
@@ -13,7 +15,7 @@ wrong; the design is in `docs/` and the plan that started it.
 cargo fmt --all --check && cargo clippy --workspace --all-targets --features tatami-core/fake   # silent
 cargo test --workspace --features tatami-core/fake                                            # all green
 scripts/check-other-os.sh                                                                      # the other OS still compiles
-scripts/install.sh --upgrade                                                                   # install, sign, restart the daemon
+scripts/install.sh --upgrade                                                                   # install, sign, restart the daemon (Linux: swap the WM in place)
 ```
 
 - Never fix clippy with `#[allow]`; restructure.
@@ -46,7 +48,28 @@ scripts/smoke-x11.sh          # headless: Xvfb + tatamid + st, driven by the CLI
 scripts/smoke-x11.sh --keep   # same, then left running to poke at
 scripts/soak-x11.py 120       # random commands, keys and window deaths for 2 min; a failure prints its seed
 scripts/nested-x11.sh         # a session in a Xephyr window, to try by hand
+scripts/install-x11-test.sh   # install.sh against a scratch window manager on its own Xvfb
+scripts/migrate-test.sh       # --migrate in a scratch HOME; runs on both OSes
 ```
+
+- The installer never stops or kills a Linux tatamid: it is the X
+  session, and every window goes with it. A running one is swapped in
+  place (it must be from 1.6.0 on); anything else installs, prints the
+  way to switch and exits 75. `--migrate` under it exits 75 before
+  anything moves. Scripts run with GNU tools there: `sha256_of` (Arch
+  has no `shasum`), `sed_inplace`, `stat -c` against `stat -f`.
+- Linux's `/proc/self/exe` says `<path> (deleted)` once an install
+  replaces the file; the daemon's own path is `own_exe`, never a bare
+  `current_exe`.
+- A minimum the platform enforces itself (X11's size hints) is declared
+  through `Platform::min_size`, not learned through `stubborn`: learned,
+  it is forgotten every `STUBBORN_FOR` and the neighbour is covered
+  until the late verify learns it again.
+- On X11 `mouse_down` is the leader drag being under way; nothing else
+  moves a tile the core did not ask to move.
+- Scratch tests on a shared Linux box: a free display (never `:0`), the
+  scratch `XDG_RUNTIME_DIR` exported so no CLI reaches the real socket,
+  and only processes started from the scratch bin dir.
 
 - `tatami-platform` is empty off macOS and `tatami-x11` is empty off
   Linux (`#![cfg(target_os = …)]`, target-specific dependencies);

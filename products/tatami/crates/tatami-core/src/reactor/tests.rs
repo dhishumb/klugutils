@@ -458,6 +458,45 @@ fn a_refused_size_is_a_minimum_for_half_a_minute_then_asked_again() {
 }
 
 #[test]
+fn a_declared_minimum_is_planned_for_from_the_first_write_and_kept() {
+    // X11's size hints: the platform says the minimum up front and holds
+    // the window to it. Learned instead, the neighbour was covered until
+    // the late verify, and again for a moment every half minute.
+    let (f, h) = fake_with(
+        vec![mon("m1", 0.0)],
+        &[win("com.a", "a", 0.0), win("com.b", "b", 400.0)],
+    );
+    f.set_behaviour(
+        h[1],
+        Behaviour {
+            min_size: Some(Size { w: 700.0, h: 0.0 }),
+            declares_min: true,
+            ..Behaviour::default()
+        },
+    );
+    let mut t = start_logged(f, cfg(), None);
+    let widths: Vec<f64> = t
+        .calls()
+        .iter()
+        .filter_map(|c| match c {
+            FakeCall::SetFrame { window, rect, .. } if *window == h[1] => Some(rect.w),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(widths, vec![700.0], "never asked below its minimum");
+    assert_eq!(t.frame(h[0]), r(0.0, 0.0, 300.0, H));
+    assert_eq!(t.frame(h[1]), r(300.0, 0.0, 700.0, H));
+    t.elapse(Duration::from_secs(31));
+    t.settle();
+    let writes = t
+        .calls()
+        .iter()
+        .filter(|c| matches!(c, FakeCall::SetFrame { .. }))
+        .count();
+    assert_eq!(writes, 0, "a declared minimum is not asked again");
+}
+
+#[test]
 fn new_window_lands_on_the_monitor_under_its_centre() {
     let (mut t, h) = setup(
         vec![mon("m1", 0.0), mon("m2", W)],
@@ -3979,6 +4018,12 @@ fn the_log_names_apps_by_bundle_and_never_carries_titles_or_typing() {
         .with_ansi(false)
         .with_writer(move || sink.clone())
         .finish();
+    // With one dispatcher registered, tracing-core asks a callsite's
+    // interest of whichever thread reaches it first; a parallel test's
+    // thread (no subscriber) then caches "never" for good and the chord
+    // below goes unlogged (1 run in 3 on megabox). A second one, alive for
+    // the test, makes it ask every live dispatcher, ours included.
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     tracing::subscriber::with_default(sub, || {
         let (mut t, h) = setup(
             vec![mon_bar("m1", 0.0)],

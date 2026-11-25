@@ -6,6 +6,17 @@ All notable changes to tatami will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-11-24
+
+### Linux window manager
+
+On Linux tatami is now the window manager itself, in dwm's place: the
+same reactor, layouts, keys, sheet, overview, profiles and desks as on
+macOS, over X11 instead of Accessibility. It was built on a branch of
+1.3.6 (`linux-x11`) and is merged here onto 1.5.0, so the Linux window
+manager has 1.4.0's one folder and 1.5.0's tiles that do not overlap
+too, and the Mac keeps all of both.
+
 ### Added
 
 - **Linux, on X11.** tatami was macOS only: every crate but one was
@@ -31,8 +42,8 @@ All notable changes to tatami will be documented here. Format adapted from
   failure message) and for a moment after a workspace switch. A hot swap
   is an `exec` there, since two window managers cannot hold one display.
   `scripts/smoke-x11.sh` checks all of it in a headless server. Not
-  there yet: `[border]` and font
-  options, `tatami service` and `scripts/install.sh` for Linux.
+  there yet: `[border]` and font options, and `tatami service` (the X
+  session starts the daemon).
 - **An X server crash costs one login.** When the server dies it takes
   every window with it, and the saved layout used to be all that was
   left. The X11 backend now keeps the command line of every process
@@ -49,6 +60,34 @@ All notable changes to tatami will be documented here. Format adapted from
   output on the sheet, one `label<TAB>value` line per row, again every
   `refresh_ms` while it is open; any key closes it. tatami collects no
   statistics itself: `scripts/sysinfo.sh` is a starting point for Linux.
+- **`scripts/install.sh` on Linux.** It builds and installs `tatamid`
+  and `tatami` into `~/.local/bin` and seeds the config; no launchd, no
+  signing, and it never starts the window manager (`~/.xinitrc` does).
+  A running tatamid there is the X session, and stopping it closes
+  every window, so the installer never stops or kills it: one from
+  1.6.0 on is swapped in place (`tatami hot-swap`, an exec: same pid,
+  every window where it was), found by the file it was started from
+  and reached through the socket settings in its own environment, so an
+  install from ssh works. One that cannot swap (older, or a swap that
+  fails) keeps running; the binaries are installed, the way to switch
+  is printed (`alt+s u`, or one new login), and the script exits 75,
+  which klug reads as waiting. `--migrate` under a running one moves
+  nothing and exits 75 with the steps (one login on another window
+  manager), since its folders cannot move under it; otherwise it moves
+  `~/.config/tatami` (and `~/.tatami`, `~/.local/state/tatami`) into
+  `~/.klugutils/data/tatami` as on macOS. `scripts/install-x11-test.sh`
+  runs all of this against a scratch window manager on its own Xvfb;
+  `scripts/migrate-test.sh` now runs on Linux too.
+- **No overlap on Linux, from the first layout.** 1.5.0 water-fills a
+  row around a window's minimum, but learns the minimum from a write
+  the window refused, 800 ms later, and forgets it every 30 s to ask
+  again (an app's minimum can change on macOS). On X11 the window
+  manager itself holds a window to its `WM_NORMAL_HINTS` minimum, so the
+  neighbour was covered until the late look, and again for a moment
+  every half minute. The platform now declares a minimum it knows
+  (`Platform::min_size`); the layout plans with it from the first
+  write, never forgets it, and checks its writes once. macOS declares
+  none and learns as before.
 
 ### Fixed
 
@@ -73,6 +112,23 @@ All notable changes to tatami will be documented here. Format adapted from
   config binding lost its quotes on the way to the shell, so
   `open -a "Google Chrome"` asked for an app named `Google`, and a quoted
   `'#222222'` became a comment. It now reaches the shell as written.
+- **Linux: a hot swap after an install works.** The daemon swaps to the
+  file it was started from, and Linux names that file
+  `<path> (deleted)` once an install has put a new one at the path; the
+  swap ran a file that does not exist, failed, and the old daemon went
+  on. It now runs the file at the path, which is the new build.
+- **X11: only the user's drag swaps tiles.** 1.5.0 swaps a tile that
+  moved only while a mouse button is held; on X11 that is tatami's own
+  Alt-drag, so the X11 backend answers "held" for exactly that.
+- **The installer's checks work without `shasum`.** Arch has only
+  `sha256sum`: every build counted as changed, and `--migrate`'s
+  before-and-after check compared two empty lists and always passed.
+  A config line moved to a new default used BSD `sed -i ''`, which GNU
+  sed takes for a script.
+- **A test that read the log failed one run in three.** With a single
+  tracing dispatcher registered, a parallel test's thread could cache
+  "never log" for a line the test waited for. Nothing tatami does
+  changed.
 
 ## [1.5.0] - 2026-11-24
 

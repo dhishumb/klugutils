@@ -390,8 +390,30 @@ fn init_logging() {
 
 /// The `tatami` CLI installed next to this binary.
 fn sibling_cli() -> Option<PathBuf> {
-    let cli = std::env::current_exe().ok()?.with_file_name("tatami");
+    let cli = own_exe().ok()?.with_file_name("tatami");
     cli.exists().then_some(cli)
+}
+
+/// Where this binary is installed: what a hot swap runs next. Linux's
+/// `/proc/self/exe` says `<path> (deleted)` once an install has put a
+/// new file at that path, and the new file is exactly the one wanted;
+/// taken as it was, the swap after every install failed on a missing
+/// file and the old daemon went on.
+fn own_exe() -> std::io::Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    Ok(if cfg!(target_os = "linux") {
+        installed_path(exe)
+    } else {
+        exe
+    })
+}
+
+/// `exe` without the kernel's ` (deleted)` mark.
+fn installed_path(exe: PathBuf) -> PathBuf {
+    match exe.to_str().and_then(|s| s.strip_suffix(" (deleted)")) {
+        Some(p) => PathBuf::from(p),
+        None => exe,
+    }
 }
 
 fn load_config(path: &std::path::Path) -> tatami_config::Config {
@@ -1061,7 +1083,7 @@ impl Daemon {
 
     /// Returns only on failure: a successful exec never comes back.
     fn start_handover(&mut self) -> Result<(), String> {
-        let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+        let exe = own_exe().map_err(|e| format!("current_exe: {e}"))?;
         let next = handoff::preflight(&exe)?;
         // The layout as of this instant, to state.json too in case the
         // new image never comes up.
@@ -1300,4 +1322,21 @@ fn rfc3339_at(t: std::time::SystemTime) -> String {
     let mo = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if mo <= 2 { y + 1 } else { y };
     format!("{y:04}-{mo:02}-{d:02}T{h:02}:{m:02}:{s:02}Z")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_replaced_binary_is_found_at_its_path() {
+        assert_eq!(
+            installed_path(PathBuf::from("/home/u/.local/bin/tatamid (deleted)")),
+            PathBuf::from("/home/u/.local/bin/tatamid")
+        );
+        assert_eq!(
+            installed_path(PathBuf::from("/usr/bin/tatamid")),
+            PathBuf::from("/usr/bin/tatamid")
+        );
+    }
 }

@@ -319,7 +319,9 @@ mod tests {
         assert_eq!(ply.apps, ["$APP_DIR/Plyterm.app"]);
         assert_eq!(m.app_dirs(), ["/Applications", "~/Applications"]);
         assert!(m.old_identities().contains(&"hoarder-codesign".to_string()));
-        assert!(!m.get("tatami").unwrap().allowed_on("linux"));
+        // Tatami is the X11 window manager on Linux since 1.6.0.
+        let tatami = m.get("tatami").unwrap();
+        assert!(tatami.allowed_on("macos") && tatami.allowed_on("linux"));
         assert_eq!(m.get("ermine").unwrap().build_dirs(), ["target", "bundle"]);
         assert_eq!(m.get("issei").unwrap().build_dirs(), ["target"]);
         // Pluck's Secrets and Ermine's logins are granted with the db-keys.
