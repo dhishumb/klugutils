@@ -281,6 +281,12 @@ stop_daemons() {   # the scenario's own daemons, through their own commands
     [[ -x "$b/ply" && -S "$XDG_RUNTIME_DIR/ply/sock" ]] && "$b/ply" daemon stop --force >/dev/null 2>&1
     for p in ${WINDOWS[@]+"${WINDOWS[@]}"}; do kill -TERM "$p" 2>/dev/null; done
     WINDOWS=()
+    # Windows Ply's installer opened in place of the old ones (3.14.1: a
+    # 2.1.0 window can't follow plyd, so it is relaunched on its display):
+    # this scenario's own `ply` processes, by pid.
+    while read -r p _; do
+        [[ -n "$p" ]] && kill -TERM "$p" 2>/dev/null
+    done < <(procs_of "$R" | awk -v b="$b/ply" '$2 == b')
     for _ in $(seq 1 100); do [[ -z "$(procs_of "$R")" ]] && break; sleep 0.1; done
     return 0
 }
@@ -642,7 +648,10 @@ if [[ "$E2E_SCENARIO" != b ]]; then
     grep -E '^  ' "$SL/adopt.log" | show
     check "A: klug adopt points Ply below its pin at klug migrate" grep -q "ply: installed 2.1.0 is not the pin v$PIN_PLY; not adopted (\`klug migrate\` upgrades it and moves ~/.ply into" "$SL/adopt.log"
     check "A: klug adopt points Kludge below its pin at klug migrate" grep -q "kludge: installed 5.5.0 is not the pin v$PIN_KLUDGE; not adopted (\`klug migrate\` upgrades it and moves ~/.kludge into" "$SL/adopt.log"
-    [[ "$E2E_NO_ERMINE" == 1 ]] || check "A: klug adopt records Ermine 3.5.0 (as klug's run 1 did on megabox)" grep -q "ermine: adopted $PIN_ERMINE" "$SL/adopt.log"
+    # Ermine 3.5.0 is adopted when it is the pin; below the pin, adopt points
+    # at `klug migrate`, which upgrades it and moves ~/.ermine.
+    [[ "$E2E_NO_ERMINE" == 1 ]] || check "A: klug adopt records Ermine 3.5.0, or points it at klug migrate below the pin" \
+        grep -q -E "ermine: (adopted $PIN_ERMINE|installed 3\.5\.0 is not the pin .*klug migrate)" "$SL/adopt.log"
 
     step "A: klug status and plan migrate"
     klug "$SL/status0.log" status; show <"$SL/status0.log"
