@@ -114,7 +114,7 @@ Features at a glance:
 ### Install from a release
 
 ```sh
-VERSION=3.14.2
+VERSION=3.14.3
 gh release download v${VERSION} --repo dhishumb/plyterm -p '*.tar.gz'
 tar xzf ply-${VERSION}-aarch64-apple-darwin.tar.gz
 cd ply-${VERSION}-aarch64-apple-darwin
@@ -136,7 +136,7 @@ real plyterm flame. Drag it onto the Dock once to pin. Skip either with
 `PLY_SKIP_CODESIGN=1` / `PLY_SKIP_MACAPP=1`.
 
 ```sh
-ply --version   # → ply 3.14.2
+ply --version   # → ply 3.14.3
 ply             # or: open -a Plyterm
 ```
 
@@ -157,7 +157,7 @@ version handshake. `PLY_NO_RELAUNCH=1` leaves a running plyterm alone.
 ```sh
 git clone https://github.com/dhishumb/plyterm.git
 cd plyterm
-git checkout v3.14.2
+git checkout v3.14.3
 ./scripts/install.sh                          # builds, installs, seeds config
 SKIP_BUILD=1 ./scripts/install.sh --upgrade   # later: reuse target/release
 ```

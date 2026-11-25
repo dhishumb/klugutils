@@ -98,6 +98,13 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
     let mut output_task: Option<tokio::task::JoinHandle<()>> = None;
     static NEXT_CONN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let conn_id = NEXT_CONN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // Every `?` below leaves this function early. The session must stop
+    // counting this window's size whichever way it ends.
+    let mut counted = Counted {
+        mux: mux.clone(),
+        conn: conn_id,
+        session: None,
+    };
 
     loop {
         let msg: ClientMsg = match read_frame(&mut reader).await {
@@ -126,6 +133,10 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
                     let storage = mux.lock().await.storage();
                     crate::mux::detach_client(&prev, &storage, conn_id).await;
                 }
+
+                // From here the session counts our size, so from here it
+                // must be dropped if the window dies before `Attached` is out.
+                counted.session = Some(sess.clone());
 
                 // Sync window geometry, snapshot replays, subscribe — under
                 // the same lock so we don't miss any events between subscribe
@@ -837,7 +848,36 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
         let storage = mux.lock().await.storage();
         crate::mux::detach_client(&s, &storage, conn_id).await;
     }
+    counted.session = None;
     Ok(())
+}
+
+/// The session a connection's window size is counted in. Dropped with
+/// the connection's handler however that ends (an error return, a
+/// cancelled task), it takes the size out again. Without it a window that
+/// died while attaching stayed counted for the daemon's whole life, and a
+/// session shared with a small dead window stayed that small (`ply ls`:
+/// "2 clients" with one window open).
+struct Counted {
+    mux: Arc<Mutex<Mux>>,
+    conn: u64,
+    session: Option<Arc<Mutex<Session>>>,
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        let Some(session) = self.session.take() else {
+            return;
+        };
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let (mux, conn) = (self.mux.clone(), self.conn);
+        rt.spawn(async move {
+            let storage = mux.lock().await.storage();
+            crate::mux::detach_client(&session, &storage, conn).await;
+        });
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]

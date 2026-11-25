@@ -6,6 +6,24 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [3.14.3] — 2026-11-25
+
+A window that died while attaching no longer keeps the session small.
+
+### Fixed
+
+- **A session stays the size of its live window.** plyd sizes a session
+  to the smallest window on it, and counted a window from the moment it
+  asked to attach. If that window was gone before plyd's answer reached
+  it (killed, or closed by an update a moment after it reconnected), the
+  connection ended on a failed write and nothing took its size out
+  again. `ply ls` then said `claude-dev (2 clients, sized to the smallest
+  (214×52))` with one window open, the terminal drew on half the window,
+  and closing windows did not help: only a daemon restart forgot it. Now
+  the size is dropped however the connection ends. Installing this
+  version restarts the daemon in place, which also clears a session that
+  is stuck small today.
+
 ## [3.14.2] — 2026-11-24
 
 After a restart, each window comes back on its own session.
