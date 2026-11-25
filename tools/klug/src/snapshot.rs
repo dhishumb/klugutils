@@ -575,6 +575,16 @@ fn pre_upgrade_stem(name: &str) -> Option<&str> {
     (!stem.is_empty() && ver.starts_with(|c: char| c.is_ascii_digit())).then_some(stem)
 }
 
+/// `name` is a SQLite side file (`-wal`, `-shm`, `-journal`) whose
+/// database is still there: SQLite makes and removes these as it writes
+/// and checkpoints, so their going is no change to the data.
+fn sqlite_side_of<'a>(name: &str, now: &BTreeMap<&'a str, &DirItem>) -> Option<&'a str> {
+    let db = ["-wal", "-shm", "-journal"]
+        .iter()
+        .find_map(|s| name.strip_suffix(s))?;
+    now.get_key_value(db).map(|(k, _)| *k)
+}
+
 /// `name` is gone because an installer rotated it out: a newer
 /// `<stem>.pre-*` of the same stem appeared next to it.
 fn rotated_out<'a>(
@@ -847,6 +857,9 @@ fn changes_with(
                         {
                             expect.push(format!("{n} is gone (its installer converted it into {new})"))
                         }
+                        (None, None) if let Some(db) = sqlite_side_of(n, &now) => expect.push(format!(
+                            "{n} is gone (SQLite's side file of {db}, made and removed as it writes)"
+                        )),
                         _ => fails.push(format!("{n} is gone")),
                     },
                     Some(b) => {
@@ -1109,6 +1122,27 @@ mod tests {
         let lost = dir("0700", vec![file("notes", "600")]);
         let (fails, _) = changes_with(&before, &lost, true, false, &conv);
         assert_eq!(fails, ["state.redb is gone"]);
+    }
+
+    /// Kludge's store after a checkpoint: kludge.db-wal and -shm are gone
+    /// while kludge.db stays. Expected; the database itself gone is a loss.
+    #[test]
+    fn a_sqlite_side_file_is_expected_to_go_only_while_its_database_stays() {
+        let before = dir(
+            "0700",
+            vec![
+                file("kludge.db", "600"),
+                file("kludge.db-wal", "600"),
+                file("kludge.db-shm", "600"),
+            ],
+        );
+        let after = dir("0700", vec![file("kludge.db", "600")]);
+        let (fails, expect) = changes_with(&before, &after, false, false, &[]);
+        assert!(fails.is_empty(), "{fails:?}");
+        assert_eq!(expect.len(), 2, "{expect:?}");
+        let gone = dir("0700", vec![]);
+        let (fails, _) = changes_with(&before, &gone, false, false, &[]);
+        assert_eq!(fails.len(), 3, "{fails:?}");
     }
 
     /// Yoink 2.0.0 through `klug update`: 1.x's vault.yoink kept as
