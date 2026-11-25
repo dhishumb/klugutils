@@ -98,6 +98,11 @@ pub enum Response {
         secrets: usize,
         hotkeys_ok: bool,
         version: String,
+        /// macOS: whether the daemon holds the Accessibility grant, asked
+        /// now (3.38.1, for `klug privacy`). None elsewhere, and from an
+        /// older daemon.
+        #[serde(default)]
+        accessibility: Option<bool>,
     },
     /// A report to print (`DoctorKludge`).
     Text(String),
@@ -332,6 +337,9 @@ fn handle(req: Request) -> Response {
                 secrets,
                 hotkeys_ok: crate::hotkeys_ok(),
                 version: env!("CARGO_PKG_VERSION").to_string(),
+                // Only a check: never the system prompt.
+                accessibility: cfg!(target_os = "macos")
+                    .then(|| crate::platform::accessibility_trusted(false)),
             }
         }
         Request::Reload => {
@@ -770,6 +778,7 @@ mod tests {
                 secrets: 1,
                 hotkeys_ok: true,
                 version: "2.7.0".into(),
+                accessibility: Some(false),
             },
             Response::Pick("beta".into()),
             Response::Text("a\nreport".into()),
@@ -777,6 +786,17 @@ mod tests {
             Response::Error("nope".into()),
         ] {
             round_trip(&resp);
+        }
+    }
+
+    #[test]
+    fn an_older_daemons_status_has_no_accessibility() {
+        // 3.38.0 and before: no `accessibility` field. It reads as None, so
+        // `pluck status` prints no line and klug says it can't tell.
+        let old = r#"{"Status":{"pid":7,"uptime_s":1,"items":0,"pinned":0,"secrets":0,"hotkeys_ok":true,"version":"3.37.0"}}"#;
+        match serde_json::from_str::<Response>(old).unwrap() {
+            Response::Status { accessibility, .. } => assert_eq!(accessibility, None),
+            other => panic!("{}", other.kind()),
         }
     }
 

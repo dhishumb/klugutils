@@ -385,7 +385,7 @@ the `dist/Pluck.app` copy): build it, install it, keep nothing else;
 
 ```bash
 pluck --version       # pluck 3.6.0
-pluck status          # running, pid, items, agent, restarts
+pluck status          # running, pid, items, Accessibility, agent, restarts
 ```
 
 **First run:** macOS asks for **Accessibility** for Pluck (System
@@ -445,7 +445,7 @@ deletes nothing. Details in the
 | `pluck import-curl` | Open the panel on the Import curl form (Kludge), with the newest curl command you copied in it. |
 | `pluck doctor kludge` | Run Kludge's calls (`--version`, `kg roots`, `kg search`, `notes ls`, `http ls`) from the daemon and from the terminal: exit codes, times, stderr, sizes, whether Pluck reads each answer, and the environment; then one line each for `kludge embeddings check` (verdict, embedder, mismatched or re-embedding tables), `kludge server status --json` (running, embedder, re-embed) and `kludge ask --dry-run --json` (available, and the agent, its kind and where it was chosen; with Kludge 6.10.0 or 6.11.0 `kludge ask --help` and `[search] ask_agent`; never a real ask). Never a note's or code's text. Kludge › **Check Kludge** shows the same in the panel. |
 | `… \| pluck menu [--prompt TEXT]` | Pick one of stdin's lines in the panel; prints it (exit 0), or nothing on `Esc` (exit 1); errors exit 2. From a terminal, opens the launcher. |
-| `pluck status` | Running? pid, uptime, counts, hotkeys, the LaunchAgent, restarts. |
+| `pluck status` | Running? pid, uptime, counts, hotkeys, whether macOS grants Accessibility, the LaunchAgent, restarts. |
 | `pluck settings` | The Settings window (also: Spotlight → Pluck). |
 | `pluck daemon install\|uninstall` | Write and load / unload and remove the LaunchAgent (launch at login, restart on crash). |
 | `pluck daemon start\|stop\|restart\|status` | Control the daemon through launchd. `stop` unloads the agent so it stays stopped until the next login. |

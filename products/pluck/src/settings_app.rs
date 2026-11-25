@@ -288,6 +288,7 @@ impl SettingsApp {
                 secrets,
                 hotkeys_ok,
                 version,
+                ..
             }) => {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("● running").color(ok).strong());

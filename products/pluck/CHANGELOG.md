@@ -1,5 +1,21 @@
 # Changelog
 
+## v3.38.1 — 2026-11-25
+
+- **`pluck status` says whether Accessibility is granted.** The daemon
+  checks it when asked (never the system prompt) and the answer carries
+  it, so `pluck status` now prints `accessibility granted`, or
+  `accessibility NOT granted (System Settings → Privacy & Security →
+  Accessibility)`. Until now only the log said it, at start. klugutils'
+  `klug privacy status` reads this line to tell whether Pluck still has
+  the grant after a rebuild or a restart (plan `docs/plans/grant-once.md`
+  in klugutils). An older daemon answers without the field, and then
+  neither Pluck nor klug claims to know.
+- **The installer stops promising the grant persists.** Signing said "the
+  Accessibility grant persists across upgrades"; whether macOS kept it is
+  now measured, not promised, so it points at `pluck status` instead (and
+  says nothing about it in a klug run, which checks it itself).
+
 ## v3.38.0 — 2026-11-24
 
 **Linux (X11).** Plan `docs/plans/linux-wave-1.md` in klugutils,

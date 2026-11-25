@@ -2178,7 +2178,7 @@ store files itself. If the daemon is not running every command says
 | `pluck import-curl` | Open the panel on the Import curl form, with the newest curl command you copied in it. See [The Import curl form](#the-import-curl-form). |
 | `… \| pluck menu [--prompt TEXT]` | Show stdin's lines in the panel; print the picked one (exit 0), nothing on `Esc` (exit 1); errors exit 2. See [`pluck menu`](#pluck-menu). |
 | `pluck menu` | In a terminal (nothing piped in): open the launcher's root. |
-| `pluck status` | `running`, pid, uptime, item / pinned / secret counts, hotkeys, version, then `agent: installed, loaded, pid …` (the LaunchAgent) and `restarts since <time>: N` (daemon starts in the current `pluck.log`, which keeps the last hour). Without a daemon it prints `not running` and the agent lines, and exits 1. |
+| `pluck status` | `running`, pid, uptime, item / pinned / secret counts, hotkeys, on macOS `accessibility granted` or `accessibility NOT granted (System Settings → Privacy & Security → Accessibility)` (3.38.1; a daemon from before it says nothing there), version, then `agent: installed, loaded, pid …` (the LaunchAgent) and `restarts since <time>: N` (daemon starts in the current `pluck.log`, which keeps the last hour). Without a daemon it prints `not running` and the agent lines, and exits 1. |
 | `pluck settings` | Open the Settings window (what opening Pluck.app does). |
 | `pluck daemon` | Run the daemon in this terminal (what the LaunchAgent runs). |
 | `pluck daemon install` | Write `~/Library/LaunchAgents/com.dhishumb.pluck.plist` and load it: the daemon starts now, at every login, and within 5 s of any exit. Same as Settings → Launch at login. |

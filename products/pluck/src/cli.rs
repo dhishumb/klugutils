@@ -1063,6 +1063,18 @@ fn doctor_kludge() {
     );
 }
 
+/// `pluck status`'s Accessibility line, which `klug privacy` reads: None
+/// when the daemon doesn't say (not macOS, or a daemon before 3.38.1).
+fn accessibility_line(trusted: Option<bool>) -> Option<&'static str> {
+    trusted.map(|t| {
+        if t {
+            "accessibility granted"
+        } else {
+            "accessibility NOT granted (System Settings → Privacy & Security → Accessibility)"
+        }
+    })
+}
+
 fn status() -> Result<(), String> {
     let r = ipc::request(&Request::Status);
     if matches!(&r, Err(e) if e == ipc::DAEMON_NOT_RUNNING) {
@@ -1078,6 +1090,7 @@ fn status() -> Result<(), String> {
             secrets,
             hotkeys_ok,
             version,
+            accessibility,
         }) => {
             println!("running");
             println!("pid {pid}");
@@ -1088,6 +1101,9 @@ fn status() -> Result<(), String> {
                 "hotkeys {}",
                 if hotkeys_ok { "ok" } else { "not registered" }
             );
+            if let Some(line) = accessibility_line(accessibility) {
+                println!("{line}");
+            }
             println!("version {version}");
             if let Some(p) = ipc::socket_path() {
                 println!("socket {}", p.display());
@@ -1102,6 +1118,21 @@ fn status() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_says_whether_accessibility_is_granted() {
+        // What klug's privacy check reads (klugutils docs/plans/grant-once.md).
+        assert_eq!(
+            accessibility_line(Some(true)),
+            Some("accessibility granted")
+        );
+        assert!(
+            accessibility_line(Some(false))
+                .unwrap()
+                .starts_with("accessibility NOT granted")
+        );
+        assert_eq!(accessibility_line(None), None);
+    }
 
     fn strings(args: &[&str]) -> Vec<String> {
         args.iter().map(|s| s.to_string()).collect()
