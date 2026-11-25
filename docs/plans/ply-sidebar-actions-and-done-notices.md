@@ -45,9 +45,23 @@ The user, 2026-11-24:
      when = "hidden"   # also "unfocused" or "always"
      ```
      The palette gets `notify on`/`notify off`.
+   - **Full-screen programs,** which the user runs "most of the time" (Claude Code, the Kludge and Issei TUIs, vim). These emit no OSC 133 while they run, so three more sources feed the same marks and desktop path:
+     - **What the program says.**
+       - Besides OSC 9 and OSC 777: OSC 99 (kitty's notification protocol), plus BEL.
+       - Claude Code sends one of these when it finishes or needs input; its notification channel setting picks which.
+       - Ply answers terminal queries so that Claude Code's "auto" picks a channel Ply handles. The builder checks what Claude Code needs and documents the setting.
+       - These have no time threshold.
+     - **Our own TUIs.** Kludge and Issei send OSC 9 when one of their long tasks ends (an agent or chat run, a build, a sync, an index; whichever each has, at least 10 s), with a short text ("kludge: agent run done (2m 4s)").
+       - This is a small change in each product: Kludge 8.11.0 and Issei 3.5.0, built by the same builder or a second one in its own worktree.
+       - They send it only when stdout is a terminal, and the config can turn it off.
+     - **"Went quiet."**
+       - **The rule:** a pane on the alternate screen (full screen) that had output for at least `min_seconds` and then none for `[notify] quiet_seconds` (default 5) gets a "went quiet" notice, a • mark plus the desktop notice when hidden.
+       - **Once per burst.** It doesn't fire again until the pane has been busy again for `min_seconds`, so a cursor blink or clock doesn't count: output under 64 bytes per second is ignored.
+       - **Defaults:** on for full-screen panes, off for the normal screen (OSC 133 covers that).
+       - **Per pane:** `notify quiet on|off` in the palette, for the focused pane.
+       - **Config:** `[notify] quiet = "fullscreen"` (also `"all"` or `"off"`).
    - **Edge cases:**
-     - A shell without the integration gets no command marks, only BEL, OSC 9 and OSC 777.
-     - Full-screen programs (vim, less) don't emit 133 in between, so nothing fires until they exit.
+     - A shell without the integration gets no command marks, only BEL, OSC 9, 99 and 777 and "went quiet".
      - A command that finishes while you're looking at it gives nothing.
 3. **Windows follow the daemon.** This builds on 3.14.1 (`klug update` swaps plyd in place and windows re-exec), so the user gets 3.15.0 by a plain update.
 4. **Docs and version:** USER_GUIDE (sidebar keys, notices, `[notify]`), README key table, CHANGELOG 3.15.0, `Cargo.toml`, and klug.toml `tag = "v3.15.0"`. Spell keys out.
@@ -59,7 +73,8 @@ The user, 2026-11-24:
 - `crates/ply-daemon/src/{mux.rs, connection.rs}` and `crates/ply-protocol` (the event and the protocol bump)
 - docs
 - `Cargo.toml` and `Cargo.lock`
-- `klug.toml`
+- Kludge and Issei: wherever their long tasks end, plus a small shared OSC 9 helper
+- `klug.toml` (ply v3.15.0, kludge v8.11.0, issei v3.5.0)
 
 ## Tests that must pass
 
@@ -72,7 +87,12 @@ The user, 2026-11-24:
   - a rebound key works.
 - **Daemon:**
   - OSC 133 C then D;1 in a pane gives `CommandDone{exit:1}` with secs;
-  - BEL, OSC 9 and OSC 777 are parsed;
+  - BEL, OSC 9, OSC 99 and OSC 777 are parsed;
+  - **went quiet:**
+    - an alternate-screen pane busy 12 s and then silent 5 s fires once;
+    - a 1-byte-per-second clock never fires;
+    - a second burst fires again;
+    - a normal-screen pane doesn't fire by default;
   - an old client (the previous protocol) still attaches, with no event.
 - **Marks:**
   - a hidden pane's command marks its pane, tab and session;
@@ -82,6 +102,8 @@ The user, 2026-11-24:
   - the threshold (9 s none, 10 s one) and `when` modes, on a fake notifier;
   - on megabox, a real `notify-send` reaches a scratch notification daemon on Xvfb (dunst with a scratch config, or a D-Bus monitor on a private session bus);
   - on the Mac, the osascript fallback's command line, never sent to the user's real notification centre in tests.
+- **Kludge and Issei:** a long task ending writes OSC 9 to a terminal and nothing to a pipe, and the config turns it off. Each product's own gates pass.
+- **Claude Code:** inside a scratch Ply pane, its notification reaches Ply's marks. If Claude Code can't be run there, a recorded escape sequence of each channel stands in.
 - The workspace `cargo test`, clippy `-D warnings` and fmt on both machines, `test-migrate.sh`, and `test-linux-x11.sh`.
 
 ## Measurement
