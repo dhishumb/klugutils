@@ -106,10 +106,25 @@ no longer surprises: what breaks at login is checked at login.
    -n -b`, twice for Ply), then runs `klug doctor --login`. It refuses to
    run with unsaved Ply shells unless `--yes`. docs/RELEASING.md requires
    it for any change to a daemon, an agent or an installer.
-7. **Not done, and why.** tatamid stays a bare binary: Pluck is a bundle
-   and lost its grant the same way, so a bundle would not have helped.
-   Keychain items are not opened to `/usr/bin/security` (`-T`, `-A`):
-   any process could then read every store key.
+7. **tatamid's stale row.** An earlier session found that `tccutil`
+   cannot reset a bare binary's row; the user has to remove it with −
+   and add it again. Step 0 checks this again on macOS 27 (`tccutil reset
+   Accessibility com.vgupta.tatami`, then read the row). If it still
+   cannot, `privacy fix` for tatami opens Settings and says exactly
+   that ("remove tatamid with −, then add ~/.local/bin/tatamid"), and
+   the next Tatami release ships the daemon inside `Tatami.app` (bundle
+   id `com.vgupta.tatami`, `~/.local/bin/tatamid` kept as a link, as
+   Pluck does) so a reset works from then on. That costs one more grant,
+   so it is done together with whatever else changes the grant (design
+   3), never on its own.
+8. **Not done, and why.** Keychain items are not opened to
+   `/usr/bin/security` (`-T`, `-A`): any process could then read every
+   store key.
+9. **What runs without the user (2026-11-25, the user asleep: "execute
+   plan. dont wait for me").** Designs 4, 5 and 6 are built and tested
+   against fakes first; nothing that needs sudo, a click or a password
+   runs, no grant is reset, and no agent is installed on the real Mac.
+   Step 0 and the by-hand measurement wait for the user.
 
 ## Files
 
